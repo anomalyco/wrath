@@ -182,7 +182,7 @@ fn stepper(
 }
 
 /// A row of mutually exclusive choices; the active one is filled.
-fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: bool) -> El {
+pub(super) fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: bool) -> El {
     let group = if k.narrow { row().w_full().flex_wrap() } else if stretch { row().w_full() } else { row() };
     options.into_iter().fold(
         k.segment_track(group.key(key.clone()).role("radiogroup").label(label)),
@@ -225,15 +225,15 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: 
 
 type PressHandler = Box<dyn Fn(&mut State, &mut Tx)>;
 
-struct Segment {
-    label: String,
-    active: bool,
-    disabled: bool,
-    on_press: PressHandler,
+pub(super) struct Segment {
+    pub(super) label: String,
+    pub(super) active: bool,
+    pub(super) disabled: bool,
+    pub(super) on_press: PressHandler,
 }
 
 impl Segment {
-    fn new(label: impl Into<String>, active: bool, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> Self {
+    pub(super) fn new(label: impl Into<String>, active: bool, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> Self {
         Self {
             label: label.into(),
             active,
@@ -1137,26 +1137,43 @@ fn details(s: &State, k: &Kit, path: &str, name: &str, view: &DeviceView, wide_r
                 .collect();
             body = body.child(labeled(k, "Mode", segmented(k, format!("thermo-mode-{path}"), &format!("{name} mode"), modes, wide_row)));
             body = body.child(super::thermostat::range(s, k, path, name, t));
-            let accessory = |label: &str, ctl: El| {
-                if wide_row {
-                    row().center_y().gap(10.0)
-                        .child(text(label).font(ty_label()).color(k.c.text_muted)).child(ctl)
-                } else {
-                    labeled(k, label, ctl)
-                }
-            };
-            let mut extras = if wide_row { row().w_full().gap(24.0).flex_wrap() } else { col().w_full().gap(8.0) };
-            if let Some(eco) = t.eco {
-                extras = extras.child(accessory("Eco", button(k, dark, format!("thermo-eco-{path}"),
-                    if eco { "Turn off" } else { "Turn on" }, eco, busy, send(path, DeviceAction::SetEco(!eco)))));
-            }
             if let Some(running) = t.fan_timer_mode {
-                extras = extras.child(accessory(if running { "Fan on" } else { "Fan" },
-                    button(k, dark, format!("thermo-fan-{path}"), "Run for 15 min", false, busy,
-                        send(path, DeviceAction::RunFan))));
+                const FAN_TIMERS: [(&str, u64); 6] = [
+                    ("Off", 0),
+                    ("15m", 900),
+                    ("30m", 1800),
+                    ("1h", 3600),
+                    ("2h", 7200),
+                    ("4h", 14400),
+                ];
+                let opts = FAN_TIMERS
+                    .into_iter()
+                    .map(|(label, secs)| {
+                        let active = if secs == 0 {
+                            !running
+                        } else {
+                            running && t.fan_timer_seconds == Some(secs)
+                        };
+                        let mut seg = Segment::new(label, active, send(path, DeviceAction::RunFan(secs)));
+                        seg.disabled = busy;
+                        seg
+                    })
+                    .collect();
+                let fan_label = if running && t.fan_timer_seconds.is_none() { "Fan (on)" } else { "Fan" };
+                let picker = segmented(k, format!("thermo-fan-{path}"), &format!("{name} fan timer"), opts, true);
+                if k.narrow {
+                    body = body.child(
+                        col().w_full().gap(4.0)
+                            .child(text(fan_label).font(ty_label()).color(k.c.text_muted))
+                            .child(picker),
+                    );
+                } else {
+                    body = body.child(labeled(k, fan_label, picker));
+                }
             }
-            if !extras.children.is_empty() {
-                body = body.child(extras);
+            if let Some(eco) = t.eco {
+                body = body.child(labeled(k, "Eco", button(k, dark, format!("thermo-eco-{path}"),
+                    if eco { "Turn off" } else { "Turn on" }, eco, busy, send(path, DeviceAction::SetEco(!eco)))));
             }
             if wide_row {
                 body = body.justify_center().gap(16.0);

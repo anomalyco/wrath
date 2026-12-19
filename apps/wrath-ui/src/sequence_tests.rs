@@ -287,18 +287,12 @@ fn scale_drags_preview_cancel_and_commit_on_release() {
             assert_eq!(after["cool_celsius"], original["cool_celsius"]);
             assert_eq!(after["heat_celsius"] == original["heat_celsius"], cancel);
         }
-        let [x, y, w, h] = rt.presented(&format!("history-range-{path}")).unwrap().0;
-        let y = y + h / 2.0;
-        for cancel in [true, false] {
-            rt.pointer_down(x + w * 0.4, y);
-            rt.pointer_move(x + w - 5.0, y);
+        for target in ["6h", "90d"] {
+            let (hx, hy) = rt.find(&format!("history-range-{path}-{target}")).unwrap_or_else(|| panic!("missing {target}"));
+            rt.pointer_down(hx, hy);
+            rt.pointer_up(hx, hy);
             rt.frame(6.0 / 60.0);
-            assert_eq!(rt.state.devices.history_drag.as_ref().map(|d| d.1), Some(WINDOWS.len() - 1));
-            assert_eq!(rt.state.statistics[path].window, DEFAULT_WINDOW);
-            if cancel { rt.cancel_pointer(); } else { rt.pointer_up(x + w - 5.0, y); }
-            rt.frame(7.0 / 60.0);
-            assert!(rt.state.devices.history_drag.is_none());
-            assert_eq!(rt.state.statistics[path].window.short, if cancel { "24h" } else { "90d" });
+            assert_eq!(rt.state.statistics[path].window.short, target);
         }
     }
 }
@@ -322,12 +316,11 @@ fn thermostat_and_history_support_keyboard_steps() {
         rt.key(KeyEvent { key: Key::Up, mods: Default::default() });
         rt.frame(1.0 / 60.0);
         assert!(read(&rt) > original, "{handle} in {mode}");
-        let [x, y, w, h] = rt.presented(&format!("history-range-{path}")).unwrap().0;
-        rt.pointer_down(x + w * 0.4, y + h / 2.0);
-        rt.pointer_up(x + w * 0.4, y + h / 2.0);
-        rt.key(KeyEvent { key: Key::Left, mods: Default::default() });
+        let (hx, hy) = rt.find(&format!("history-range-{path}-1h")).unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.statistics[path].window.short, "12h");
+        assert_eq!(rt.state.statistics[path].window.short, "1h");
     }
 }
 
@@ -335,44 +328,41 @@ fn thermostat_and_history_support_keyboard_steps() {
 fn vertical_scroll_over_a_scale_preserves_both_settings() {
     use rune::TouchPhase::{Ended, Moved, Started};
     let path = paths::UPSTAIRS;
-    for prefix in ["thermo-track", "history-range"] {
-        let mut rt = render_scene("devices-narrow-bedroom-dark");
-        let original = rt.state.latest_value(path, "thermostat@1").unwrap().clone();
-        let key = format!("{prefix}-{path}");
-        let [x, y, w, h] = rt.presented(&key).unwrap().0;
-        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-        rt.touch(1, Started, cx, cy, 0.0);
-        rt.touch(1, Moved, cx + 4.0, cy - 52.0, 0.01);
-        rt.frame(1.0 / 60.0);
-        rt.touch(1, Ended, cx + 4.0, cy - 52.0, 0.02);
-        rt.frame(1.0 / 60.0);
-        assert!(rt.presented(&key).unwrap().0[1] < y, "scroll over {prefix}");
-        assert_eq!(rt.state.latest_value(path, "thermostat@1"), Some(&original));
-        assert_eq!(rt.state.statistics[path].window, DEFAULT_WINDOW);
-        assert!(rt.state.devices.thermo_drag.is_none() && rt.state.devices.history_drag.is_none());
-    }
+    let prefix = "thermo-track";
+    let mut rt = render_scene("devices-narrow-bedroom-dark");
+    let original = rt.state.latest_value(path, "thermostat@1").unwrap().clone();
+    let key = format!("{prefix}-{path}");
+    let [x, y, w, h] = rt.presented(&key).unwrap().0;
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    rt.touch(1, Started, cx, cy, 0.0);
+    rt.touch(1, Moved, cx + 4.0, cy - 52.0, 0.01);
+    rt.frame(1.0 / 60.0);
+    rt.touch(1, Ended, cx + 4.0, cy - 52.0, 0.02);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented(&key).unwrap().0[1] < y, "scroll over {prefix}");
+    assert_eq!(rt.state.latest_value(path, "thermostat@1"), Some(&original));
+    assert_eq!(rt.state.statistics[path].window, DEFAULT_WINDOW);
+    assert!(rt.state.devices.thermo_drag.is_none());
 }
 #[test]
 fn mobile_scale_touch_claims_only_horizontal_travel() {
     use rune::TouchPhase::{Cancelled, Ended, Moved, Started};
     let path = paths::UPSTAIRS;
-    for prefix in ["thermo-heat", "history-range"] {
-        for end in [Cancelled, Ended] {
-            let mut rt = render_scene("devices-narrow-bedroom-dark");
-            let key = format!("{prefix}-{path}");
-            let [x, y, w, h] = rt.presented(&key).unwrap().0;
-            let (cx, cy) = (x + w / 2.0, y + h / 2.0);
-            rt.touch(1, Started, cx, cy, 0.0);
-            rt.touch(1, Moved, cx - 50.0, cy + 2.0, 0.01);
-            rt.frame(1.0 / 60.0);
-            assert!(rt.state.devices.thermo_drag.is_some() || rt.state.devices.history_drag.is_some(), "{prefix}");
-            rt.touch(1, end, cx - 50.0, cy + 2.0, 0.02);
-            rt.frame(1.0 / 60.0);
-            assert!(rt.state.devices.thermo_drag.is_none() && rt.state.devices.history_drag.is_none());
-            let heat = &rt.state.latest_value(path, "thermostat@1").unwrap()["heat_celsius"];
-            assert_eq!(*heat != 19.0, prefix == "thermo-heat" && end == Ended);
-            assert_eq!(rt.state.statistics[path].window != DEFAULT_WINDOW, prefix == "history-range" && end == Ended);
-        }
+    let prefix = "thermo-heat";
+    for end in [Cancelled, Ended] {
+        let mut rt = render_scene("devices-narrow-bedroom-dark");
+        let key = format!("{prefix}-{path}");
+        let [x, y, w, h] = rt.presented(&key).unwrap().0;
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        rt.touch(1, Started, cx, cy, 0.0);
+        rt.touch(1, Moved, cx - 50.0, cy + 2.0, 0.01);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.devices.thermo_drag.is_some(), "{prefix}");
+        rt.touch(1, end, cx - 50.0, cy + 2.0, 0.02);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.devices.thermo_drag.is_none());
+        let heat = &rt.state.latest_value(path, "thermostat@1").unwrap()["heat_celsius"];
+        assert_eq!(*heat != 19.0, end == Ended);
     }
 }
 

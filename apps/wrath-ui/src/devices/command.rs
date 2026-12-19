@@ -68,7 +68,8 @@ pub enum DeviceAction {
     /// Speed in percent; zero turns the fan off.
     SetFanSpeed(f64),
     SetEco(bool),
-    RunFan,
+    /// Fan circulation timer in seconds (`0` turns it off).
+    RunFan(u64),
     SetThermostatMode(ThermoMode),
     SetThermostatTarget(f64),
     SetThermostatRange {
@@ -187,7 +188,8 @@ impl DeviceAction {
                 "Setting temperature…".to_owned()
             }
             Self::SetEco(_) => "Changing Eco mode…".to_owned(),
-            Self::RunFan => "Starting the fan…".to_owned(),
+            Self::RunFan(0) => "Stopping the fan…".to_owned(),
+            Self::RunFan(_) => "Starting the fan…".to_owned(),
             Self::MediaSetMuted(true) => "Muting…".to_owned(),
             Self::MediaSetMuted(false) => "Unmuting…".to_owned(),
             Self::MediaPlay => "Starting playback…".to_owned(),
@@ -388,7 +390,7 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
             }
         }
         DeviceAction::SetEco(eco) => req(t.pick("thermostat")?, json!({ "eco": eco })),
-        DeviceAction::RunFan => req(t.pick("thermostat")?, json!({ "fan_timer_seconds": 900 })),
+        DeviceAction::RunFan(seconds) => req(t.pick("thermostat")?, json!({ "fan_timer_seconds": seconds })),
         DeviceAction::MediaSetMuted(muted) => {
             let action = if *muted { "mute" } else { "unmute" };
             req(t.pick("media_player")?, json!({ "action": action }))
@@ -713,8 +715,12 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
             }
             out.push(("thermostat@1".to_owned(), merged(current, patch)));
         }
-        DeviceAction::RunFan => {
-            out.push(("thermostat@1".to_owned(), merged(t.get("thermostat@1"), json!({"fan_timer_mode":"on"}))));
+        DeviceAction::RunFan(seconds) => {
+            let mode = if *seconds == 0 { "off" } else { "on" };
+            out.push((
+                "thermostat@1".to_owned(),
+                merged(t.get("thermostat@1"), json!({"fan_timer_mode": mode, "fan_timer_seconds": seconds})),
+            ));
         }
         DeviceAction::MediaSetMuted(muted) => {
             out.push(("media_player@1".to_owned(), merged(t.get("media_player@1"), json!({"muted":muted}))));
@@ -1112,7 +1118,9 @@ mod tests {
             (DeviceAction::MediaSetMuted(true), json!({"action":"mute"})),
             (DeviceAction::MediaSetMuted(false), json!({"action":"unmute"})),
             (DeviceAction::SetEco(true), json!({"eco":true})),
-            (DeviceAction::RunFan, json!({"fan_timer_seconds":900})),
+            (DeviceAction::RunFan(0), json!({"fan_timer_seconds":0})),
+            (DeviceAction::RunFan(900), json!({"fan_timer_seconds":900})),
+            (DeviceAction::RunFan(3600), json!({"fan_timer_seconds":3600})),
         ] {
             assert_eq!(build_request(&t, &action, None).unwrap().payload, payload);
         }

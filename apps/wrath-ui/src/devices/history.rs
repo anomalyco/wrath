@@ -137,8 +137,18 @@ pub fn is_daily_only(thing: &ThingRecord) -> bool {
     has_daily && !has_live
 }
 
+/// Curated segmented-control stops for standard devices across 5m, 1h, and 1d buckets.
+pub const PICKER_WINDOWS: &[HistoryWindow] = &[
+    WINDOWS[0],  // 1h (5m)
+    WINDOWS[2],  // 6h (5m)
+    WINDOWS[4],  // 24h (1h)
+    WINDOWS[7],  // 7d (1h)
+    WINDOWS[9],  // 30d (1d)
+    WINDOWS[10], // 90d (1d)
+];
+
 pub fn windows_for(thing: &ThingRecord) -> &'static [HistoryWindow] {
-    if is_daily_only(thing) { DAILY_WINDOWS } else { WINDOWS }
+    if is_daily_only(thing) { DAILY_WINDOWS } else { PICKER_WINDOWS }
 }
 
 /// Returns a daily-bucket window for devices that only emit daily rollups (`energy_daily@1`),

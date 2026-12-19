@@ -3945,7 +3945,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             };
             state.things = snap.paths.paths;
             let previous_history = std::mem::take(&mut state.statistics);
-            state.devices.history_drag = None;
             state.devices.thermo_drag = None;
             state.snapshots.clear();
             state.maintenance_only = false;

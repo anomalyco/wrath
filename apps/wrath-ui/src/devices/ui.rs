@@ -85,7 +85,6 @@ pub struct DeviceUi {
     pub settings_expanded: BTreeSet<String>,
     /// Device tile whose inline slider is currently expanded for dragging.
     pub active_slider: Option<String>,
-    pub history_drag: Option<(String, usize)>,
     pub thermo_drag: Option<(String, Setpoint, f64)>,
     pub pending: BTreeMap<String, PendingCommand>,
     /// Devices whose recent identify request was confirmed, with ticks remaining.
@@ -142,7 +141,6 @@ impl DeviceUi {
     /// Forgets everything tied to the hub the client was connected to.
     pub fn clear_hub_state(&mut self) {
         self.expanded.clear();
-        self.history_drag = None;
         self.thermo_drag = None;
         self.pending.clear();
         self.identified.clear();
@@ -180,9 +178,6 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
             if state.devices.expanded.remove(&path) {
                 state.snapshots.remove(&path);
                 state.statistics.remove(&path);
-                if state.devices.history_drag.as_ref().is_some_and(|d| d.0 == path) {
-                    state.devices.history_drag = None;
-                }
                 if state.devices.thermo_drag.as_ref().is_some_and(|d| d.0 == path) {
                     state.devices.thermo_drag = None;
                 }

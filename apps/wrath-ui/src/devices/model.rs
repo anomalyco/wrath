@@ -324,6 +324,7 @@ impl ThermoMode {
 pub struct ThermostatView {
     pub eco: Option<bool>,
     pub fan_timer_mode: Option<bool>,
+    pub fan_timer_seconds: Option<u64>,
     pub mode: Option<ThermoMode>,
     /// A mode outside Off / Heat / Cool / Auto (dry, fan), already humanised.
     pub other_mode: Option<String>,
@@ -1024,6 +1025,7 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
             Some("off") => Some(false),
             _ => None,
         },
+        fan_timer_seconds: v.and_then(|p| p.get("fan_timer_seconds")).and_then(Value::as_u64),
         mode,
         other_mode,
         action,

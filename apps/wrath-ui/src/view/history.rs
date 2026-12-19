@@ -1,80 +1,30 @@
-//! Reading history, with a local preview until the time scale is released.
+//! Reading history with segmented time-range buttons.
 use super::{
     Kit,
-    controls_devices::{strip, ty_label, ty_value},
-    scale::{Scale, ticks},
+    controls_devices::{Segment, segmented, strip, ty_label, ty_value},
     surface,
 };
 use crate::devices::{
     format,
-    history::{Chart, DEFAULT_WINDOW, HistoryWindow, default_window, is_summable, is_zero_based, windows_for},
+    history::{Chart, HistoryWindow, default_window, is_summable, is_zero_based, windows_for},
     model::Detail,
 };
 use crate::protocol::ThingRecord;
 use crate::state::{Msg, State, dispatch};
-use rune::{Drag, El, Haptic, Key, KeyEvent, Phase, Tx, col, el, row, text};
+use rune::{El, Haptic, col, el, row, text};
 
-fn range_slider(k: &Kit, path: &str, windows: &'static [HistoryWindow], window: HistoryWindow) -> El {
-    let scale = Scale::new(k);
-    let narrow = k.narrow;
-    let last = windows.len().saturating_sub(1);
-    let index = windows.iter().position(|w| *w == window).unwrap_or(0);
-    let pos = if last == 0 { 0.0 } else { index as f32 / last as f32 };
-    let drag_path = path.to_owned();
-    let key_path = path.to_owned();
-    let fill = surface::style_slider_fill(el(), k.c.icon_muted, surface::R_SEGMENT, k.dark);
-    let rail = scale.rail().child(scale.band(k, 0.0, pos, fill)).child(scale.thumb(
-        k,
-        pos,
-        None,
-        el().a11y_hidden(),
-    ));
-    let slider = scale
-        .track(k)
-        .key(format!("history-range-{path}"))
-        .role("slider")
-        .label("Time range")
-        .description(window.label)
-        .focusable(true)
-        .child(rail)
-        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-            let next = match ev.key {
-                Key::Left | Key::Down => index.saturating_sub(1),
-                Key::Right | Key::Up => (index + 1).min(last),
-                _ => return false,
-            };
-            if next != index {
-                dispatch(s, Msg::SelectHistory { path: key_path.clone(), window: windows[next] }, tx);
-            }
-            true
-        })
-        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
-            if d.cancelled() || s.showing_stale_state() {
-                s.devices.history_drag = None;
-                return;
-            }
-            let claimed = scale.claimed(d, tx);
-            if !claimed && (d.phase != Phase::Up || narrow) {
-                return;
-            }
-            let next = (scale.position(d.x, d.w) * last as f32).round() as usize;
-            if d.phase == Phase::Up {
-                s.devices.history_drag = None;
-                let fallback = s.things.iter().find(|t| t.primary_path == drag_path).map_or(DEFAULT_WINDOW, default_window);
-                if s.statistics.get(&drag_path).map_or(fallback, |h| h.window) != windows[next] {
-                    tx.haptic(Haptic::Selection);
-                    dispatch(s, Msg::SelectHistory { path: drag_path.clone(), window: windows[next] }, tx);
-                }
-            } else if s.devices.history_drag.as_ref().is_none_or(|(_, i)| *i != next) {
+fn range_picker(k: &Kit, path: &str, windows: &'static [HistoryWindow], selected: HistoryWindow) -> El {
+    let options = windows
+        .iter()
+        .map(|&w| {
+            let path = path.to_owned();
+            Segment::new(w.short, w == selected, move |s, tx| {
                 tx.haptic(Haptic::Selection);
-                tx.instant();
-                s.devices.history_drag = Some((drag_path.clone(), next));
-            }
-        });
-    col()
-        .w_full()
-        .child(slider)
-        .child(ticks(k, [windows[0].short.to_owned(), windows[last].short.to_owned()]))
+                dispatch(s, Msg::SelectHistory { path: path.clone(), window: w }, tx);
+            })
+        })
+        .collect();
+    segmented(k, format!("history-range-{path}"), "Time range", options, true)
 }
 
 pub(super) fn history_strip(s: &State, k: &Kit, thing: &ThingRecord, detail: &Detail, split: bool) -> El {
@@ -83,12 +33,7 @@ pub(super) fn history_strip(s: &State, k: &Kit, thing: &ThingRecord, detail: &De
     let history = s.statistics.get(path).filter(|h| h.device_id == thing.thing_id.id);
     let chart = history.and_then(|h| h.chart.as_ref());
     let selected = history.map_or_else(|| default_window(thing), |h| h.window);
-    let window = s
-        .devices
-        .history_drag
-        .as_ref()
-        .filter(|(p, _)| p == path)
-        .map_or(selected, |(_, i)| windows[(*i).min(windows.len() - 1)]);
+    let window = selected;
     let metric = chart.map(|c| c.metric.as_str()).or_else(|| history.and_then(|h| h.metric));
     let label = match metric {
         Some("current_temp" | "current_celsius" | "celsius") => "Temperature".to_owned(),
@@ -182,7 +127,7 @@ pub(super) fn history_strip(s: &State, k: &Kit, thing: &ThingRecord, detail: &De
                 })),
         );
     }
-    body.child(range_slider(k, path, windows, window))
+    body.child(range_picker(k, path, windows, window))
 }
 
 fn co2_color(ppm: f64, dark: bool) -> rune::Color {
