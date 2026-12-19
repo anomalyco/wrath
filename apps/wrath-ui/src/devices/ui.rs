@@ -81,6 +81,12 @@ pub struct DeviceUi {
     pub unit: TempUnit,
     /// Rows showing their extra controls.
     pub expanded: BTreeSet<String>,
+    /// Expanded rows whose Room/Rename settings drawer is revealed.
+    pub settings_expanded: BTreeSet<String>,
+    /// Device tile whose inline slider is currently expanded for dragging.
+    pub active_slider: Option<String>,
+    pub history_drag: Option<(String, usize)>,
+    pub thermo_drag: Option<(String, Setpoint, f64)>,
     pub pending: BTreeMap<String, PendingCommand>,
     /// Devices whose recent identify request was confirmed, with ticks remaining.
     pub identified: BTreeMap<String, u32>,
@@ -136,6 +142,8 @@ impl DeviceUi {
     /// Forgets everything tied to the hub the client was connected to.
     pub fn clear_hub_state(&mut self) {
         self.expanded.clear();
+        self.history_drag = None;
+        self.thermo_drag = None;
         self.pending.clear();
         self.identified.clear();
         self.failures.clear();
@@ -149,6 +157,8 @@ impl DeviceUi {
 #[derive(Debug, Clone)]
 pub enum DeviceMsg {
     ToggleExpanded(String),
+    ToggleSettings(String),
+    SetActiveSlider(Option<String>),
     /// A press. Critical actions open the confirm; alarm actions that need a code open the keypad.
     Run { path: String, action: DeviceAction },
     /// The second step of a critical action.
@@ -170,6 +180,12 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
             if state.devices.expanded.remove(&path) {
                 state.snapshots.remove(&path);
                 state.statistics.remove(&path);
+                if state.devices.history_drag.as_ref().is_some_and(|d| d.0 == path) {
+                    state.devices.history_drag = None;
+                }
+                if state.devices.thermo_drag.as_ref().is_some_and(|d| d.0 == path) {
+                    state.devices.thermo_drag = None;
+                }
                 // Closing a device closes what was open inside it, so opening it again never
                 // starts mid-choice.
                 if state.rooms.picker.as_ref().is_some_and(|p| p.path == path) {
@@ -178,14 +194,15 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
                 if state.rooms.rename.as_ref().is_some_and(|r| r.path == path) {
                     state.rooms.rename = None;
                 }
+                state.devices.settings_expanded.remove(&path);
             } else {
                 state.devices.expanded.insert(path.clone());
-                let bucket = state
+                let window = state
                     .things
                     .iter()
                     .find(|t| t.primary_path == path)
-                    .map_or("1h", super::history::default_bucket);
-                return super::history::load(state, path, bucket);
+                    .map_or(super::history::DEFAULT_WINDOW, super::history::default_window);
+                return super::history::load(state, path, window);
             }
             Vec::new()
         }
@@ -282,6 +299,16 @@ pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
                 return Vec::new();
             };
             update(state, DeviceMsg::Run { path, action })
+        }
+        DeviceMsg::ToggleSettings(path) => {
+            if !state.devices.settings_expanded.remove(&path) {
+                state.devices.settings_expanded.insert(path);
+            }
+            Vec::new()
+        }
+        DeviceMsg::SetActiveSlider(path) => {
+            state.devices.active_slider = path;
+            Vec::new()
         }
         DeviceMsg::DismissFailure(path) => {
             state.devices.failures.remove(&path);

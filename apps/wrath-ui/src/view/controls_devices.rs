@@ -1,11 +1,11 @@
 //! Controls for the device kinds beyond lights, switches, locks and doors: alarm panels,
-//! thermostat modes and ranges, colour, fans, media, vacuums, irrigation, printers, cameras.
+//! thermostat modes and ranges, color, fans, media, vacuums, irrigation, printers, cameras.
 //!
 //! Every control here reads a [`DeviceView`] from the pure mapping in `crate::devices` and sends
 //! [`DeviceMsg`]s; nothing here decides what a payload means.
 
 use rune::{Align, Color, El, Icon, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
-use super::Kit;
+use super::{Kit, surface};
 use rune_theme_opencode::icons;
 
 use crate::devices::command::{ArmMode, DeviceAction};
@@ -18,19 +18,17 @@ use crate::devices::ui::{DeviceMsg, Setpoint};
 use crate::protocol::ThingRecord;
 use crate::state::{Msg, State, dispatch};
 use crate::view::controls::{
-    CoverBadgeTone, cover_status_badge_keyed, pill_action_button_compact,
+    CoverBadgeTone, cover_status_badge_keyed, pill_action_button,
 };
 
 /// Numbers people read at a glance: tabular figures so digits never shift as they change.
 pub(super) const fn ty_value() -> TextStyle {
-    TextStyle::new(12.5, 520.0).features("'tnum' 1").lh(17.0)
+    TextStyle::new(13.0, 500.0).lh(18.0).features("'tnum' 1")
 }
 
 pub(super) const fn ty_label() -> TextStyle {
-    TextStyle::new(11.5, 500.0).lh(15.0)
+    TextStyle::new(12.0, 500.0).lh(16.0)
 }
-
-const STEP_CAP: f32 = 26.0;
 
 pub(super) fn send(path: &str, action: DeviceAction) -> impl Fn(&mut State, &mut Tx) + 'static {
     let path = path.to_owned();
@@ -50,7 +48,7 @@ fn device_msg(msg: DeviceMsg) -> impl Fn(&mut State, &mut Tx) + 'static {
     move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::Device(msg.clone()), tx)
 }
 
-/// Colour for a fact's tone. Neutral facts stay muted.
+/// Color for a fact's tone. Neutral facts stay muted.
 pub(super) fn tone_color(k: &Kit, dark: bool, tone: Tone) -> Color {
     match tone {
         Tone::Neutral => k.c.text_muted,
@@ -91,7 +89,7 @@ fn button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    pill_action_button_compact(k, dark, key, label, None, primary, disabled, on_press)
+    pill_action_button(k, dark, key, label, None, primary, disabled, on_press)
 }
 
 fn icon_button(
@@ -103,7 +101,8 @@ fn icon_button(
     disabled: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let size = k.target_size(30.0);
+    let face = k.ctrl_h();
+    let size = k.target_size(face);
     let mut b = el()
         .key(key)
         .role("button")
@@ -111,16 +110,13 @@ fn icon_button(
         .disabled(disabled)
         .focusable(!disabled)
         .size(size, size)
-        .radius(size / 2.0)
+        .radius(surface::R_CTRL).continuous_corners()
         .center()
-        .fill(super::surface::control(dark))
         .hover(k.c.hover)
         .press(k.c.pressed)
-        .child(
-            icon(glyph, 13.0)
-                .color(if disabled { k.c.icon_faint } else { k.c.icon_base })
-                .a11y_hidden(),
-        );
+        .child(surface::icon_face(face, dark).child(
+            icon(glyph, 13.0).color(if disabled { k.c.icon_faint } else { k.c.icon_base }).a11y_hidden(),
+        ));
     if !disabled {
         b = b.on_press(on_press);
     }
@@ -140,9 +136,8 @@ fn stepper(
     on_dec: impl Fn(&mut State, &mut Tx) + 'static,
     on_inc: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let cap_bg = if dark { k.c.layer_03 } else { k.c.white };
-    let size = k.target_size(STEP_CAP);
-    let height = size + 4.0;
+    let face = k.cap_h();
+    let size = k.target_size(face);
     let cap = |suffix: &str, label: String, glyph: &'static Icon| {
         let mut c = el()
             .key(format!("{key}-{suffix}"))
@@ -151,16 +146,13 @@ fn stepper(
             .disabled(disabled)
             .focusable(!disabled)
             .size(size, size)
-            .radius(size / 2.0)
+            .radius(surface::R_CTRL).continuous_corners()
             .center()
-            .fill(cap_bg)
             .hover(k.c.hover)
             .press(k.c.pressed)
-            .child(
-                icon(glyph, 11.0)
-                    .color(if disabled { k.c.icon_faint } else { k.c.icon_base })
-                    .a11y_hidden(),
-            );
+            .child(surface::icon_face(face, dark).radius(k.cap_radius()).child(
+                icon(glyph, 12.0).color(if disabled { k.c.icon_faint } else { k.c.icon_base }).a11y_hidden(),
+            ));
         if disabled {
             c = c.a11y_hidden();
         }
@@ -172,18 +164,12 @@ fn stepper(
         dec = dec.on_press(on_dec);
         inc = inc.on_press(on_inc);
     }
-    row()
-        .key(key.clone())
+    let tray = if k.narrow { row().w_full() } else { row().w(width) };
+    k.segment_track(tray)
+        .key(key)
         .role("group")
         .label(format!("{noun} {value}"))
-        .w(width + 2.0 * (size - STEP_CAP))
-        .h(height)
-        .px(2.0)
-        .center_y()
-        .justify_between()
-        .radius(height / 2.0)
-        .fill(super::surface::control(dark))
-        .child(dec)
+        .child(dec.justify_start())
         .child(
             text(value)
                 .grow(1.0)
@@ -192,53 +178,41 @@ fn stepper(
                 .align(Align::Center)
                 .nowrap(),
         )
-        .child(inc)
+        .child(inc.justify_end())
 }
 
 /// A row of mutually exclusive choices; the active one is filled.
-fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>) -> El {
-    let size = k.target_size(24.0);
-    let group = if k.narrow { row().flex_wrap() } else { row() };
+fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: bool) -> El {
+    let group = if k.narrow { row().w_full().flex_wrap() } else if stretch { row().w_full() } else { row() };
     options.into_iter().fold(
-        group
-            .key(key.clone())
-            .role("radiogroup")
-            .label(label)
-            .center_y()
-            .gap(2.0)
-            // Four 44 pt touch targets and three 2 pt gaps leave 2 pt in a phone slot.
-            .px(if k.narrow { 1.0 } else { 2.0 })
-            .py(2.0)
-            .radius(size / 2.0 + 2.0)
-            .fill(super::surface::control(k.dark)),
+        k.segment_track(group.key(key.clone()).role("radiogroup").label(label)),
         |r, seg| {
-            let mut item = el()
+            let ink = if seg.active {
+                k.c.text_base
+            } else if seg.disabled {
+                k.c.text_faint
+            } else {
+                k.c.text_muted
+            };
+            let font = if k.compact_phone {
+                TextStyle::new(11.0, 500.0).lh(15.0)
+            } else {
+                k.ty.text_xsmall
+            };
+            let caption = text(&seg.label).font(font).color(ink).truncate().shrink().a11y_hidden();
+            let mut item = k
+                .segment(seg.active, if k.narrow { 0.0 } else { 8.0 }, caption)
                 .key(format!("{key}-{}", seg.label.to_ascii_lowercase().replace(' ', "-")))
                 .role("radio")
                 .label(seg.label.clone())
                 .checked(seg.active)
                 .disabled(seg.disabled)
-                .focusable(!seg.disabled)
-                .h(size)
-                .min_w(size)
-                .px(if k.narrow { 6.0 } else { 8.0 })
-                .center()
-                .radius(size / 2.0)
-                .fill(if seg.active { super::surface::control_active(k.dark) } else { Color::TRANSPARENT })
-                .hover(if seg.active { Color::TRANSPARENT } else { k.c.hover })
-                .child(
-                    text(seg.label.clone())
-                        .font(k.ty.text_xsmall)
-                        .color(if seg.active {
-                            k.c.text_base
-                        } else if seg.disabled {
-                            k.c.text_faint
-                        } else {
-                            k.c.text_muted
-                        })
-                        .nowrap()
-                        .a11y_hidden(),
-                );
+                .focusable(!seg.disabled);
+            if k.narrow || stretch {
+                // Reserve extra space for long source names in the smallest column.
+                let weight = if k.compact_phone { seg.label.chars().count().max(8) as f32 } else { 1.0 };
+                item = item.flex_basis(0.0).grow(weight).min_w(k.min_target());
+            }
             if !seg.disabled && !seg.active {
                 item = item.on_press(seg.on_press);
             }
@@ -267,21 +241,13 @@ impl Segment {
     }
 }
 
+pub(super) const DETAIL_INSET: f32 = 78.0;
+
 /// One labelled line inside a detail strip (`Mode  [Off Heat Cool Auto]`).
 pub(super) fn labeled(k: &Kit, label: &str, control: El) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .gap(10.0)
-        .flex_wrap()
-        .child(
-            text(label)
-                .w(64.0)
-                .font(ty_label())
-                .color(k.c.text_muted)
-                .nowrap(),
-        )
-        .child(control)
+    row().w_full().center_y().gap(10.0)
+        .child(text(label).w(DETAIL_INSET - 10.0).font(ty_label()).color(k.c.text_muted).truncate())
+        .child(row().grow(1.0).min_w(0.0).center_y().child(control))
 }
 
 pub(super) fn strip(key: String, label: &str) -> El {
@@ -350,7 +316,7 @@ fn helper_control(
                     seg
                 })
                 .collect();
-            segmented(k, format!("choice-{path}"), name, segments)
+            segmented(k, format!("choice-{path}"), name, segments, false)
         }
         HelperView::Choice { option, .. } => stepper(
             k,
@@ -384,11 +350,11 @@ fn helper_control(
                 }
                 Some("paused") => {
                     r = r
-                        .child(button(k, dark, format!("timer-resume-{path}"), "Resume", true, busy, send(path, DeviceAction::TimerResume)))
+                        .child(button(k, dark, format!("timer-resume-{path}"), "Resume", false, busy, send(path, DeviceAction::TimerResume)))
                         .child(button(k, dark, format!("timer-cancel-{path}"), "Cancel", false, busy, send(path, DeviceAction::TimerCancel)));
                 }
                 _ => {
-                    r = r.child(button(k, dark, format!("timer-start-{path}"), "Start", true, busy, send(path, DeviceAction::TimerStart)));
+                    r = r.child(button(k, dark, format!("timer-start-{path}"), "Start", false, busy, send(path, DeviceAction::TimerStart)));
                 }
             }
             r
@@ -444,7 +410,7 @@ pub(super) fn slot_control(
                     seg
                 })
                 .collect();
-            Some(segmented(k, format!("fan-speed-{path}"), &format!("{name} speed"), opts))
+            Some(segmented(k, format!("fan-speed-{path}"), &format!("{name} speed"), opts, false))
         }
         Detail::Thermostat(t) => {
             let unit = s.devices.unit;
@@ -472,6 +438,9 @@ pub(super) fn slot_control(
                 .target_c
                 .map(|c| format::temp(c, unit))
                 .unwrap_or_else(|| crate::protocol::NO_DATA.to_owned());
+            if s.devices.expanded.contains(path) {
+                return Some(readout(k, dark, format!("thermo-readout-{path}"), &value, Tone::Neutral));
+            }
             Some(stepper(
                 k,
                 dark,
@@ -495,22 +464,18 @@ pub(super) fn slot_control(
             }
             let playing = m.state == Some(MediaState::Playing);
             let off = m.state == Some(MediaState::Off);
+            let play = button(
+                k, dark, format!("media-play-{path}"), if playing { "Pause" } else { "Play" },
+                false, busy, send(path, if playing { DeviceAction::MediaPause } else { DeviceAction::MediaPlay }),
+            );
+            let playback = if k.narrow { row().w_full() } else { row().gap(6.0) };
             Some(
-                row()
+                playback
                     .key(format!("media-transport-{path}"))
                     .center_y()
-                    .gap(6.0)
-                    .child(icon_button(k, dark, format!("media-prev-{path}"), "Previous track", &icons::CHEVRON_LEFT, busy || off, send(path, DeviceAction::MediaPrevious)))
-                    .child(button(
-                        k,
-                        dark,
-                        format!("media-play-{path}"),
-                        if playing { "Pause" } else { "Play" },
-                        false,
-                        busy,
-                        send(path, if playing { DeviceAction::MediaPause } else { DeviceAction::MediaPlay }),
-                    ))
-                    .child(icon_button(k, dark, format!("media-next-{path}"), "Next track", &icons::CHEVRON_RIGHT, busy || off, send(path, DeviceAction::MediaNext))),
+                    .child(icon_button(k, dark, format!("media-prev-{path}"), "Previous track", &icons::CHEVRON_LEFT, busy || off, send(path, DeviceAction::MediaPrevious)).justify_start())
+                    .child(if k.narrow { play.grow(1.0) } else { play.min_w(64.0) })
+                    .child(icon_button(k, dark, format!("media-next-{path}"), "Next track", &icons::CHEVRON_RIGHT, busy || off, send(path, DeviceAction::MediaNext)).justify_end()),
             )
         }
         Detail::Vacuum(v) => {
@@ -565,7 +530,7 @@ pub(super) fn slot_control(
                         dark,
                         format!("alarm-disarm-{path}"),
                         "Disarm",
-                        true,
+                        false,
                         busy || confirming,
                         send(path, DeviceAction::AlarmDisarm),
                     ))
@@ -624,9 +589,26 @@ pub(super) fn slot_control(
     }
 }
 
+pub(super) struct RowLayout {
+    pub wide_row: bool,
+    pub linked: Option<El>,
+    pub level: Option<El>,
+}
+
+fn split_columns(k: &Kit, left: El, right: El) -> El {
+    row().w_full().px(16.0).pb(12.0).gap(24.0)
+        .child(left.px(0.0).pb(0.0).flex_basis(0.0).grow(1.0).min_w(0.0))
+        .child(el().w(1.0).fill(surface::hairline(k.dark)))
+        .child(right.flex_basis(0.0).grow(1.15).min_w(0.0))
+}
+
 /// Strips shown beneath a row: the alarm's actions, the critical confirm, the keypad, the
 /// expanded details, and the last failure.
-pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: &DeviceView, name: &str) -> Vec<El> {
+pub(super) fn strips(
+    s: &State, k: &Kit, thing: &ThingRecord, view: &DeviceView, name: &str, layout: RowLayout,
+) -> Vec<El> {
+    let dark = k.dark;
+    let RowLayout { wide_row, linked, level } = layout;
     let path = thing.primary_path.as_str();
     let mut out = Vec::new();
     let keypad_open = s.devices.keypad.as_ref().is_some_and(|kp| kp.path == path);
@@ -648,18 +630,56 @@ pub(super) fn strips(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, view: 
         out.push(keypad(k, dark, path, name, &kp.action, kp.digits.len()));
     }
     if s.devices.expanded.contains(path) {
+        let split = wide_row && view.kind == DeviceKind::Thermostat && has_details(view);
+        let history = || super::history::history_strip(s, k, thing, &view.detail, split);
         if has_details(view) {
-            out.extend(details(s, k, dark, path, name, view));
+            let controls = details(s, k, path, name, view, wide_row, level);
+            out.push(if split { split_columns(k, controls, history()) } else { controls });
         }
         if let Some(daily_el) = energy_daily_strip(s, k, path) {
             out.push(daily_el);
         }
         if matches!(view.detail, Detail::Camera(_)) {
             out.push(camera_strip(s, k, dark, thing));
-        } else if crate::devices::history::supports_history(view.kind, thing) {
-            out.push(history_strip(s, k, dark, thing));
+        } else if !split && crate::devices::history::supports_history(view.kind, thing) {
+            out.push(history());
         }
-        out.push(super::rooms::device_strip(s, k, dark, thing));
+        out.extend(linked);
+        let editing_room_or_name = s.rooms.picker.as_ref().is_some_and(|p| p.path == path)
+            || s.rooms.rename.as_ref().is_some_and(|r| r.path == path);
+        let settings_open = !k.narrow || s.devices.settings_expanded.contains(path) || editing_room_or_name;
+        if settings_open {
+            out.push(super::rooms::device_strip(s, k, dark, thing, wide_row));
+        }
+        if k.narrow {
+            let toggle_path = path.to_owned();
+            out.push(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .pb(if matches!(view.kind, DeviceKind::GarageDoor | DeviceKind::Lock) { 4.0 } else { 10.0 })
+                    .justify_end()
+                    .child(
+                        pill_action_button(
+                            k,
+                            dark,
+                            format!("device-settings-toggle-{path}"),
+                            if settings_open { "Done" } else { "Settings" },
+                            if settings_open { None } else { Some(&icons::SETTINGS_GEAR) },
+                            false,
+                            false,
+                            move |s: &mut State, tx| {
+                                dispatch(s, Msg::Device(DeviceMsg::ToggleSettings(toggle_path.clone())), tx);
+                            },
+                        )
+                        .label(if settings_open {
+                            format!("Hide settings for {name}")
+                        } else {
+                            format!("Room and name settings for {name}")
+                        }),
+                    ),
+            );
+        }
     }
     if let Some(failure) = s.devices.failures.get(path) {
         out.push(failure_line(k, dark, path, failure));
@@ -709,95 +729,6 @@ fn energy_daily_strip(s: &State, k: &Kit, path: &str) -> Option<El> {
     )
 }
 
-fn chart_summary(chart: &crate::devices::history::Chart, unit: format::TempUnit) -> String {
-    let number = |n| match chart.metric.as_str() {
-        "celsius" | "current_celsius" | "current_temp" => format::temp(n, unit),
-        "percent" => format::percent(n),
-        "watts" | "power_watts" => format::power(n),
-        "lux" => format::lux(n),
-        "ppm" => format::ppm(n),
-        "kwh" | "energy_kwh" | "solar_kwh" | "consumption_kwh" | "grid_import_kwh" | "grid_export_kwh" | "self_consumed_kwh" | "battery_charge_kwh" | "battery_discharge_kwh" => format!("{n:.2} kWh"),
-        _ => format!("{n:.2}"),
-    };
-    let mut summary = format!("Min {}   Max {}", number(chart.low), number(chart.high));
-    if let Some(total) = chart.total {
-        summary.push_str(&format!("   Total {}", number(total)));
-    }
-    summary
-}
-
-fn history_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
-    let path = &thing.primary_path;
-    let history = s.statistics.get(path).filter(|h| h.device_id == thing.thing_id.id);
-    let fallback = crate::devices::history::default_bucket(thing);
-    let active = history.map_or(fallback, |h| match &h.chart {
-        Some(chart) if h.failed => chart.bucket,
-        _ => h.bucket,
-    });
-    let options = [("24h", "1h"), ("7d", "1d")].into_iter().map(|(label, bucket)| {
-        let path = path.clone();
-        let mut option = Segment::new(label, bucket == active, move |s, tx| {
-            dispatch(s, Msg::SelectHistory { path: path.clone(), bucket }, tx);
-        });
-        option.disabled = s.connection.is_demo() && history.is_none();
-        option
-    }).collect();
-    let chart = history.and_then(|h| h.chart.as_ref()).filter(|c| c.bucket == active);
-    let label = match chart.map(|c| c.metric.as_str()) {
-        Some("current_temp" | "current_celsius" | "celsius") => "Temperature".to_owned(),
-        Some("kwh" | "energy_kwh") => "Energy".to_owned(),
-        Some("solar_kwh") => "Solar".to_owned(),
-        Some("consumption_kwh") => "Consumption".to_owned(),
-        Some("grid_import_kwh") => "Grid import".to_owned(),
-        Some("grid_export_kwh") => "Grid export".to_owned(),
-        Some("self_consumed_kwh") => "Self consumed".to_owned(),
-        Some("battery_charge_kwh") => "Battery charge".to_owned(),
-        Some("battery_discharge_kwh") => "Battery discharge".to_owned(),
-        Some("power_watts" | "watts") => "Power".to_owned(),
-        Some(metric) => crate::devices::model::humanize_word(metric),
-        None => "History".to_owned(),
-    };
-    let body = strip(format!("history-{path}"), "Reading history")
-        .child(row().w_full().center_y().gap(8.0)
-            .child(text(label).font(ty_value()).color(k.c.text_base).min_w(0.0).grow(1.0).truncate())
-            .child(segmented(k, format!("history-range-{path}"), "Time range", options)));
-    let body = if let Some(h) = history.filter(|h| h.failed) {
-        let range = if h.bucket == "1d" { "7 days" } else { "24 hours" };
-        let message = format!("Couldn't load the last {range}.");
-        let bucket = h.bucket;
-        let path = path.clone();
-        body.child(row().w_full().center_y().gap(8.0)
-            .child(text(message).key(format!("history-error-{path}")).role("status")
-                .font(ty_label()).color(k.c.text_base).min_w(0.0).grow(1.0).wrap())
-            .child(button(k, dark, format!("history-retry-{path}"), "Retry", false, false,
-                move |s, tx| dispatch(s, Msg::SelectHistory { path: path.clone(), bucket }, tx))))
-    } else if chart.is_none() {
-        let message = if history.is_some_and(|h| h.loading) { "Loading history…" } else { "No history available" };
-        return body.child(text(message).font(ty_label()).color(k.c.text_muted));
-    } else { body };
-    let Some(chart) = chart else { return body };
-    let summary = chart_summary(chart, s.devices.unit);
-    let floor = if chart.total.is_some() { 0.0 } else { chart.low };
-    let span = chart.high - floor;
-    let mut bars = row().key(format!("history-chart-{path}")).role("img").label(summary.clone())
-        .w_full().h(48.0).gap(3.0);
-    for value in &chart.values {
-        let mut slot = col().h(48.0).grow(1.0).min_w(0.0).justify_end().a11y_hidden();
-        if let Some(n) = value {
-            let fraction = if span > 0.0 { ((n - floor) / span).clamp(0.0, 1.0) as f32 }
-                else if chart.total.is_some() { 0.0 } else { 0.5 };
-            let bar_fill = if chart.metric == "solar_kwh" {
-                rune_theme_opencode::scale("amber", dark, 8)
-            } else {
-                k.c.icon_base
-            };
-            slot = slot.child(el().w_full().h(2.0 + 46.0 * fraction).radius(2.0).fill(bar_fill));
-        }
-        bars = bars.child(slot);
-    }
-    body.child(bars).child(text(summary).font(ty_label()).color(k.c.text_muted).w_full().wrap().a11y_hidden())
-}
-
 fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let path = thing.primary_path.clone();
     let snapshot = s.snapshots.get(&path).filter(|entry| entry.device_id == thing.thing_id.id);
@@ -807,7 +738,10 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
     let body = strip(format!("camera-{path}"), "Camera snapshot");
     let frame = image.filter(|i| i.error().is_none() && i.size().is_some());
     let body = if let Some(image) = frame {
-        body.child(el().key(format!("camera-frame-{path}")).w_full().h(176.0).radius(k.radius.md)
+        body.child(el().key(format!("camera-frame-{path}"))
+            .w_full().max_w(448.0).h(if k.narrow { 176.0 } else { 252.0 })
+            .fill(surface::chrome(dark)).radius(surface::R_INNER).continuous_corners()
+            .clip_rounded(surface::R_INNER)
             .role("img").label(format!("{} snapshot", s.device_name(&path)))
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fit))
     } else { body };
@@ -818,7 +752,7 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         None if s.connection.is_demo() => "Snapshots aren't available in the demo.".to_owned(),
         None => "No snapshot available".to_owned(),
     };
-    body.child(row().w_full().center_y().gap(8.0)
+    body.child(row().w_full().max_w(448.0).center_y().gap(8.0)
         .child(text(label).key(format!("camera-status-{path}")).role("status")
             .font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
         .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.connection.is_demo(),
@@ -840,28 +774,36 @@ fn alarm_actions(s: &State, k: &Kit, dark: bool, path: &str, name: &str) -> El {
             send(path, DeviceAction::AlarmArm(mode)),
         ));
     }
-    strip(format!("alarm-actions-{path}"), &format!("{name} actions")).child(r)
+    strip(format!("alarm-actions-{path}"), &format!("{name} actions"))
+        .child(el().w_full().h(1.0).fill(surface::hairline(dark)).a11y_hidden())
+        .child(r)
 }
 
 /// The second step of a critical action, matching the lock and door confirm strips.
 fn confirm_strip(k: &Kit, dark: bool, path: &str, question: &str, confirm_label: &str, action: DeviceAction) -> El {
     let p = path.to_owned();
-    strip(format!("device-confirm-{path}"), question)
+    let layout = if k.narrow { col() } else { row().center_y().flex_wrap().justify_between() };
+    surface::confirmation(layout, dark)
+        .key(format!("device-confirm-{path}"))
+        .role("group")
+        .label(question)
+        .px(16.0)
+        .pb(12.0)
+        .gap(8.0)
         .on_escape(device_msg(DeviceMsg::CancelConfirm))
         .child(
             text(question)
-                .w_full()
+                .min_w(0.0).shrink()
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted)
                 .wrap(),
         )
         .child(
             row()
-                .w_full()
                 .justify_end()
                 .gap(8.0)
                 .flex_wrap()
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("device-confirm-cancel-{path}"),
@@ -871,7 +813,7 @@ fn confirm_strip(k: &Kit, dark: bool, path: &str, question: &str, confirm_label:
                     false,
                     device_msg(DeviceMsg::CancelConfirm),
                 ))
-                .child(pill_action_button_compact(
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("device-confirm-yes-{path}"),
@@ -896,24 +838,27 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
     } else {
         "•".repeat(entered)
     };
+    let gap = 8.0;
+    let key_width = if k.narrow { 76.0 } else { 68.0 };
+    let width = key_width * 3.0 + gap * 2.0;
     let key_cell = |label: &str, msg: DeviceMsg, a11y: String| {
-        el().key(format!("keypad-{}-{path}", label.to_ascii_lowercase()))
+        k.outset(el(), false)
+            .key(format!("keypad-{}-{path}", label.to_ascii_lowercase()))
             .role("button")
             .label(a11y)
             .focusable(false)
-            .w(56.0)
-            .h(k.target_size(34.0))
-            .radius(10.0)
+            .w(key_width)
+            .radius(surface::R_CTRL).continuous_corners()
+            .press_scale(0.97)
             .center()
-            .fill(if dark { k.c.layer_02 } else { k.c.white })
             .hover(k.c.hover)
             .press(k.c.pressed)
             .on_press(device_msg(msg))
             .child(text(label.to_owned()).font(ty_value()).color(k.c.text_base).a11y_hidden())
     };
-    let mut grid = col().gap(6.0);
+    let mut grid = col().gap(if k.narrow { 0.0 } else { gap });
     for line in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"]] {
-        let mut r = row().gap(6.0);
+        let mut r = row().gap(gap);
         for d in line {
             let c = d.chars().next().unwrap_or('0');
             r = r.child(key_cell(d, DeviceMsg::KeypadDigit(c), d.to_owned()));
@@ -922,13 +867,14 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
     }
     grid = grid.child(
         row()
-            .gap(6.0)
-            .child(el().w(56.0).h(k.target_size(34.0)).a11y_hidden())
+            .gap(gap)
+            .child(el().w(key_width).h(k.hit_h()).a11y_hidden())
             .child(key_cell("0", DeviceMsg::KeypadDigit('0'), "0".to_owned()))
             .child(key_cell("⌫", DeviceMsg::KeypadBackspace, "Delete last digit".to_owned())),
     );
 
     strip(format!("keypad-{path}"), &format!("Code for {name}"))
+        .items_center()
         .focusable(true)
         .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
             let msg = match &ev.key {
@@ -947,26 +893,20 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
             }
         })
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(12.0)
+            surface::style_segment_track(row(), dark)
+                .w(width).h(k.ctrl_h()).center()
                 .child(
                     text(dots)
                         .key(format!("keypad-code-{path}"))
-                        .grow(1.0)
-                        .font(if entered == 0 { k.ty.text_xsmall } else { TextStyle::new(16.0, 600.0).lh(20.0).tracking(2.0) })
+                        .align(Align::Center)
+                        .font(if entered == 0 { k.ty.text_xsmall } else { TextStyle::new(16.0, 600.0).lh(20.0).tracking(4.0) })
                         .color(if entered == 0 { k.c.text_muted } else { k.c.text_base }),
                 ),
         )
         .child(grid)
         .child(
-            row()
-                .w_full()
-                .justify_end()
-                .gap(8.0)
-                .flex_wrap()
-                .child(pill_action_button_compact(
+            row().w(width).gap(gap)
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("keypad-cancel-{path}"),
@@ -975,28 +915,27 @@ fn keypad(k: &Kit, dark: bool, path: &str, name: &str, action: &DeviceAction, en
                     false,
                     false,
                     device_msg(DeviceMsg::KeypadCancel),
-                ))
-                .child(pill_action_button_compact(
+                ).flex_basis(0.0).grow(1.0))
+                .child(pill_action_button(
                     k,
                     dark,
                     format!("keypad-submit-{path}"),
                     &verb,
-                    Some(&icons::CHEVRON_RIGHT),
+                    None,
                     true,
                     entered < 4,
                     device_msg(DeviceMsg::KeypadSubmit),
-                )),
+                ).flex_basis(0.0).grow(1.0)),
         )
 }
 
 pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El {
-    row()
+    surface::alert_card(row(), dark, false)
         .key(format!("device-failure-{path}"))
         .role("alert")
         .label(message.to_owned())
-        .w_full()
-        .px(16.0)
-        .pb(10.0)
+        .mx(16.0).mb(12.0)
+        .pl(18.0).pr(8.0).py(6.0)
         .center_y()
         .gap(8.0)
         .child(
@@ -1008,39 +947,201 @@ pub(super) fn failure_line(k: &Kit, dark: bool, path: &str, message: &str) -> El
                 .wrap(),
         )
         .child(
-            el().key(format!("device-failure-dismiss-{path}"))
-                .role("button")
-                .label("Dismiss message")
-                .focusable(true)
-                .size(k.target_size(22.0), k.target_size(22.0))
-                .radius(k.target_size(22.0) / 2.0)
-                .center()
-                .hover(k.c.hover)
-                .on_press(device_msg(DeviceMsg::DismissFailure(path.to_owned())))
-                .child(icon(&icons::CLOSE_SMALL, 12.0).color(k.c.icon_base).a11y_hidden()),
+            k.icon_action(&icons::CLOSE_SMALL, "Dismiss message")
+                .key(format!("device-failure-dismiss-{path}"))
+                .on_press(device_msg(DeviceMsg::DismissFailure(path.to_owned()))),
         )
 }
-
-/// Colours offered on a colour bulb: hue, saturation, and the theme scale that previews it.
-const SWATCHES: [(&str, f64, &str); 7] = [
-    ("Red", 5.0, "coral"),
-    ("Orange", 32.0, "amber"),
-    ("Yellow", 52.0, "solaris"),
-    ("Green", 120.0, "apple"),
-    ("Cyan", 175.0, "mint"),
-    ("Blue", 225.0, "blue"),
-    ("Purple", 275.0, "lilac"),
-];
 
 /// White temperatures offered on a tunable bulb.
 const WHITES: [(&str, u32); 4] = [("Candle", 2200), ("Warm", 2700), ("Neutral", 4000), ("Daylight", 6500)];
 
-fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &DeviceView) -> Vec<El> {
+/// Smooth continuous HSV circular color wheel built from a GPU conic hue disc and a radial
+/// white center diffuser, with a draggable thumb indicator.
+fn color_wheel_control(
+    k: &Kit,
+    dark: bool,
+    path: &str,
+    name: &str,
+    current: Option<(f64, f64)>,
+    busy: bool,
+) -> El {
+    let diameter: f32 = if k.narrow { 152.0 } else { 136.0 };
+    let radius = diameter / 2.0;
+    let thumb: f32 = 18.0;
+    let (cur_hue, cur_sat) = current
+        .filter(|(_, s)| *s >= 0.02)
+        .unwrap_or((36.0, 0.0));
+    let angle = (cur_hue as f32).to_radians();
+    let track_r = (radius - thumb * 0.5 - 2.0).max(1.0);
+    let dist = (cur_sat.clamp(0.0, 1.0) as f32) * track_r;
+    let tx_pos = radius + dist * angle.sin() - thumb * 0.5;
+    let ty_pos = radius - dist * angle.cos() - thumb * 0.5;
+    let thumb_fill = if cur_sat >= 0.02 {
+        super::surface::hsv_to_color(cur_hue, cur_sat)
+    } else {
+        super::surface::srgba(255, 252, 245, 1.0)
+    };
+    let path_drag = path.to_owned();
+    let path_key = path.to_owned();
+    let desc = if cur_sat >= 0.02 {
+        format!("{}, {}% saturation", crate::devices::model::color_name(cur_hue, cur_sat), (cur_sat * 100.0).round() as u32)
+    } else {
+        "White".to_owned()
+    };
+    let wheel_stops: [(f32, rune::Color); 13] = std::array::from_fn(|i| {
+        (i as f32 / 12.0, surface::hsv_to_color(i as f64 * 30.0, 0.88))
+    });
+    let mut disc = el()
+        .key(format!("light-color-wheel-{path}"))
+        .role("slider")
+        .label(format!("{name} color"))
+        .description(desc)
+        .focusable(!busy)
+        .size(diameter, diameter)
+        .radius(radius)
+        .conic_gradient([0.5, 0.5], 0.0, wheel_stops)
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 2.0,
+            blur: 1.5,
+            spread: 0.0,
+            color: super::surface::srgba(0, 0, 0, if dark { 0.25 } else { 0.11 }),
+            inset: true,
+        })
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.5,
+            spread: 0.0,
+            color: if dark { super::surface::srgba(255, 255, 255, 0.08) } else { super::surface::srgba(255, 255, 255, 0.9) },
+            inset: false,
+        })
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(diameter, diameter)
+                .radius(radius)
+                .radial_gradient(
+                    [0.5, 0.5],
+                    radius,
+                    [
+                        (0.0, super::surface::srgba(255, 255, 255, 1.0)),
+                        (0.18, super::surface::srgba(255, 255, 255, 0.78)),
+                        (1.0, Color::TRANSPARENT),
+                    ],
+                )
+                .a11y_hidden(),
+        )
+        .child(
+            el().key(format!("light-color-thumb-{path}"))
+                .absolute(tx_pos, ty_pos)
+                .size(thumb, thumb)
+                .radius(thumb / 2.0)
+                .fill(thumb_fill)
+                .border(2.0, if cur_sat < 0.28 { surface::srgba(28, 28, 30, 0.90) } else { surface::srgba(250, 249, 246, 0.98) })
+                .box_shadow(rune::Shadow {
+                    x: 0.0,
+                    y: 2.0,
+                    blur: 1.5,
+                    spread: 0.0,
+                    color: super::surface::srgba(0, 0, 0, 0.25),
+                    inset: false,
+                })
+                .a11y_hidden(),
+        );
+    if !busy {
+        disc = disc
+            .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+                let cx = d.w.max(1.0) * 0.5;
+                let cy = d.h.max(1.0) * 0.5;
+                let dx = d.x - cx;
+                let dy = d.y - cy;
+                let max_r = (cx.min(cy) - thumb * 0.5 - 2.0).max(1.0);
+                let hue = f64::from(dx.atan2(-dy).to_degrees()).rem_euclid(360.0);
+                let sat = f64::from((dx * dx + dy * dy).sqrt() / max_r).clamp(0.0, 1.0);
+                let key = (path_drag.clone(), "color@1".to_owned());
+                match d.phase {
+                    rune::Phase::Down => {
+                        tx.instant();
+                        let prior = s.values.get(&key).cloned();
+                        s.drag_origin.insert(key.clone(), prior);
+                        s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
+                    }
+                    rune::Phase::Move => {
+                        tx.instant();
+                        s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
+                    }
+                    rune::Phase::Up => {
+                        let prior = s.drag_origin.remove(&key);
+                        if d.cancelled() {
+                            if let Some(prev) = prior {
+                                match prev {
+                                    Some(val) => { s.values.insert(key, val); }
+                                    None => { s.values.remove(&key); }
+                                }
+                            }
+                        } else {
+                            dispatch(
+                                s,
+                                Msg::Device(DeviceMsg::Run {
+                                    path: path_drag.clone(),
+                                    action: DeviceAction::SetColor { hue, saturation: sat },
+                                }),
+                                tx,
+                            );
+                        }
+                    }
+                }
+            })
+            .on_key(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let next = match ev.key {
+                    rune::Key::Right => Some(((cur_hue + 15.0).rem_euclid(360.0), cur_sat.max(0.25))),
+                    rune::Key::Left => Some(((cur_hue - 15.0).rem_euclid(360.0), cur_sat.max(0.25))),
+                    rune::Key::Up => Some((cur_hue, (cur_sat + 0.1).min(1.0))),
+                    rune::Key::Down => Some((cur_hue, (cur_sat - 0.1).max(0.0))),
+                    _ => None,
+                };
+                if let Some((hue, saturation)) = next {
+                    dispatch(
+                        s,
+                        Msg::Device(DeviceMsg::Run {
+                            path: path_key.clone(),
+                            action: DeviceAction::SetColor { hue, saturation },
+                        }),
+                        tx,
+                    );
+                    true
+                } else {
+                    false
+                }
+            });
+    }
+    if k.narrow { row().w_full() } else { row().w(230.0).shrink() }
+        .key(format!("light-colors-{path}"))
+        .py(4.0)
+        .center()
+        .child(
+            surface::style_segment_track(el(), dark)
+                .size(diameter + 12.0, diameter + 12.0)
+                .radius(radius + 6.0)
+                .border(1.0, surface::hairline(dark))
+                .center()
+                .child(disc.border(1.0, surface::srgba(0, 0, 0, 0.20))),
+        )
+        .label(format!("{name} color"))
+}
+
+fn details(s: &State, k: &Kit, path: &str, name: &str, view: &DeviceView, wide_row: bool, level: Option<El>) -> El {
+    let dark = k.dark;
+    let mut right = None;
     let busy = s.devices.pending.contains_key(path);
     let unit = s.devices.unit;
-    let mut body = strip(format!("device-details-{path}"), &format!("More controls for {name}"));
+    let mut body = strip(format!("device-details-{path}"), &format!("More controls for {name}")).pb(8.0);
     match &view.detail {
         Detail::Light(l) => {
+            if let Some(level) = level {
+                body = body.child(labeled(k, "Level", level));
+            }
             if l.supports_ct {
                 let in_white = l.color.is_none_or(|(_, sat)| sat < 0.05);
                 let opts = WHITES
@@ -1050,37 +1151,17 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                         Segment::new(*label, active, send(path, DeviceAction::SetColorTemp(*kelvin)))
                     })
                     .collect();
-                body = body.child(labeled(k, "White", segmented(k, format!("light-white-{path}"), &format!("{name} white"), opts)));
+                body = body.child(labeled(k, "White", segmented(k, format!("light-white-{path}"), &format!("{name} white"), opts, wide_row)));
             }
             if l.supports_color {
-                let size = k.target_size(22.0);
-                let mut swatches = row().key(format!("light-colors-{path}")).role("radiogroup").label(format!("{name} colour")).gap(8.0).flex_wrap();
-                if k.narrow {
-                    swatches = swatches.w_full();
+                let wheel = color_wheel_control(k, dark, path, name, l.color, busy);
+                if wide_row && (l.supports_ct || !body.children.is_empty()) {
+                    body = body.justify_center().gap(12.0);
+                    right = Some(row().center().gap(12.0)
+                        .child(text("Color").font(ty_label()).color(k.c.text_muted)).child(wheel));
+                } else {
+                    body = body.child(if k.narrow { wheel } else { labeled(k, "Color", wheel) });
                 }
-                for (label, hue, scale) in SWATCHES {
-                    let active = l.color.is_some_and(|(h, sat)| sat >= 0.05 && crate::devices::model::color_name(h, sat) == label);
-                    let mut sw = el()
-                        .key(format!("light-color-{}-{path}", label.to_ascii_lowercase()))
-                        .role("radio")
-                        .label(label)
-                        .checked(active)
-                        .focusable(!busy)
-                        .size(size, size)
-                        .center()
-                        .child(
-                            el().size(22.0, 22.0)
-                                .radius(11.0)
-                                .fill(rune_theme_opencode::scale(scale, dark, 9))
-                                .border(if active { 2.0 } else { 1.0 }, if active { k.c.text_base } else { k.c.border_muted })
-                                .a11y_hidden(),
-                        );
-                    if !busy {
-                        sw = sw.on_press(send(path, DeviceAction::SetColor { hue, saturation: 1.0 }));
-                    }
-                    swatches = swatches.child(sw);
-                }
-                body = body.child(labeled(k, "Colour", swatches));
             }
         }
         Detail::Thermostat(t) => {
@@ -1092,35 +1173,31 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                     seg
                 })
                 .collect();
-            body = body.child(labeled(k, "Mode", segmented(k, format!("thermo-mode-{path}"), &format!("{name} mode"), modes)));
+            body = body.child(labeled(k, "Mode", segmented(k, format!("thermo-mode-{path}"), &format!("{name} mode"), modes, wide_row)));
+            body = body.child(super::thermostat::range(s, k, path, name, t));
+            let accessory = |label: &str, ctl: El| {
+                if wide_row {
+                    row().center_y().gap(10.0)
+                        .child(text(label).font(ty_label()).color(k.c.text_muted)).child(ctl)
+                } else {
+                    labeled(k, label, ctl)
+                }
+            };
+            let mut extras = if wide_row { row().w_full().gap(24.0).flex_wrap() } else { col().w_full().gap(8.0) };
             if let Some(eco) = t.eco {
-                body = body.child(labeled(k, "Eco", button(k, dark, format!("thermo-eco-{path}"),
+                extras = extras.child(accessory("Eco", button(k, dark, format!("thermo-eco-{path}"),
                     if eco { "Turn off" } else { "Turn on" }, eco, busy, send(path, DeviceAction::SetEco(!eco)))));
             }
             if let Some(running) = t.fan_timer_mode {
-                body = body.child(labeled(k, if running { "Fan on" } else { "Fan" },
+                extras = extras.child(accessory(if running { "Fan on" } else { "Fan" },
                     button(k, dark, format!("thermo-fan-{path}"), "Run for 15 min", false, busy,
                         send(path, DeviceAction::RunFan))));
             }
-            if let Some((h, c)) = t.range {
-                for (label, which, value) in [("Heat to", Setpoint::Heat, h), ("Cool to", Setpoint::Cool, c)] {
-                    let slug = label.split(' ').next().unwrap_or("").to_ascii_lowercase();
-                    body = body.child(labeled(
-                        k,
-                        label,
-                        stepper(
-                            k,
-                            dark,
-                            format!("thermo-{slug}-{path}"),
-                            &format::temp(value, unit),
-                            &format!("{name} {}", label.to_lowercase()),
-                            128.0,
-                            busy,
-                            device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which, steps: -1 }),
-                            device_msg(DeviceMsg::StepThermostat { path: path.to_owned(), which, steps: 1 }),
-                        ),
-                    ));
-                }
+            if !extras.children.is_empty() {
+                body = body.child(extras);
+            }
+            if wide_row {
+                body = body.justify_center().gap(16.0);
             }
         }
         Detail::Media(m) => {
@@ -1149,7 +1226,7 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
                         )
                     })
                     .collect();
-                body = body.child(labeled(k, "Source", segmented(k, format!("media-source-{path}"), &format!("{name} source"), opts)));
+                body = body.child(labeled(k, "Source", segmented(k, format!("media-source-{path}"), &format!("{name} source"), opts, false)));
             }
         }
         Detail::Valve(_) => {
@@ -1211,13 +1288,16 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
         }
         body = body.child(labeled(k, "Locate", ctl));
     }
-    vec![body]
+    match right {
+        Some(right) => split_columns(k, body, right),
+        None => body,
+    }
 }
 
 /// The kinds whose disclosure label reads "More" rather than naming what is behind it.
 pub(super) fn disclosure_label(kind: DeviceKind) -> &'static str {
     match kind {
-        DeviceKind::Light => "Colour",
+        DeviceKind::Light => "Color",
         DeviceKind::Thermostat => "Mode",
         DeviceKind::MediaPlayer => "Sound",
         DeviceKind::Valve => "Run length",

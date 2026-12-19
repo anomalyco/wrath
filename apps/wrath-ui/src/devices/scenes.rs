@@ -38,6 +38,70 @@ fn expand(s: &mut State, path: &str) {
 const GARAGE: &str = "/home/garage/main-door";
 const OBSTRUCTED: &str = "devices-narrow-obstructed-dark";
 
+const GROUP: &str = "/home/hue/rooms/bedroom";
+
+fn linked_lights(s: &mut State, expanded: bool) {
+    home(s, true, HomeLayout::Grid, None);
+    let template = s.things.iter().find(|t| t.primary_path == paths::FLOOR_LAMP).unwrap().clone();
+    let layout = &mut s.rooms.layout.home;
+    layout.rooms.push(wrath_routines::rooms::LayoutRoom { id: "suite".into(), name: "Suite".into() });
+    for (i, (suffix, name, level)) in [
+        ("", "Bedroom", 0.6),
+        ("/left", "Reading lamp", 0.75),
+        ("/right", "Bedside lamp", 0.0),
+    ].into_iter().enumerate() {
+        let mut thing = template.clone();
+        let path = format!("{GROUP}{suffix}");
+        thing.primary_path.clone_from(&path);
+        thing.thing_id.id = format!("0196a100-0000-7000-8000-00000003{i:04x}");
+        layout.device_rooms.insert(path.clone(), Some("suite".into()));
+        layout.device_names.insert(path.clone(), name.into());
+        s.values.insert((path.clone(), "switch@1".into()), json!({"on": level > 0.0}));
+        s.values.insert((path.clone(), "brightness@1".into()), json!({"level": level}));
+        s.values.insert((path, "color_temp@1".into()), json!({"kelvin": 2700}));
+        s.things.push(thing);
+    }
+    s.refresh_room_index();
+    s.selected_room = s.room_key_for("Suite");
+    if expanded {
+        expand(s, GROUP);
+    }
+}
+
+fn climate_tiles(s: &mut State, dark: bool) {
+    home(s, dark, HomeLayout::Grid, None);
+    let template = s.things.iter().find(|t| t.primary_path == paths::UPSTAIRS).unwrap().clone();
+    let layout = &mut s.rooms.layout.home;
+    layout.rooms.push(wrath_routines::rooms::LayoutRoom { id: "climate".into(), name: "Climate".into() });
+    for (i, (name, mode, action)) in [
+        ("Downstairs", "auto", "cooling"),
+        ("Upstairs", "auto", "heating"),
+        ("Studio", "auto", "idle"),
+        ("Guest room", "off", "idle"),
+    ].into_iter().enumerate() {
+        let mut thing = template.clone();
+        let path = format!("/home/climate/zone-{i}");
+        thing.primary_path.clone_from(&path);
+        thing.thing_id.id = format!("0196a100-0000-7000-8000-00000002{i:04x}");
+        layout.device_rooms.insert(path.clone(), Some("climate".into()));
+        layout.device_names.insert(path.clone(), name.into());
+        s.values.insert((path, "thermostat@1".into()), json!({
+            "mode": mode, "hvac_action": action, "current_celsius": 22.0,
+            "heat_celsius": 19.0, "cool_celsius": 24.0, "online": true
+        }));
+        s.things.push(thing);
+    }
+    s.refresh_room_index();
+    s.selected_room = s.room_key_for("Climate");
+}
+
+fn grid_with_sun(s: &mut State, dark: bool) {
+    home(s, dark, HomeLayout::Grid, None);
+    s.values.insert(("/astronomy/sun".into(), "sun@1".into()), json!({
+        "next_rising": "2026-12-04T06:30:00Z", "next_setting": "2026-12-04T16:00:00Z"
+    }));
+}
+
 fn arm_away(s: &mut State) {
     dev(
         s,
@@ -70,6 +134,32 @@ fn den(s: &mut State, dark: bool) {
 fn bedroom(s: &mut State, dark: bool) {
     home(s, dark, HomeLayout::List, Some("Bedroom"));
     expand(s, paths::UPSTAIRS);
+}
+
+fn thermostat_scene(s: &mut State, dark: bool, mode: &str, history: bool) {
+    bedroom(s, dark);
+    s.devices.unit = TempUnit::Fahrenheit;
+    let payload = s.values.get_mut(&(paths::UPSTAIRS.into(), "thermostat@1".into())).unwrap();
+    payload["mode"] = json!(mode);
+    payload["target_celsius"] = json!(if mode == "cool" { 23.3 } else { 20.0 });
+    payload["eco"] = json!(false);
+    payload["fan_timer_mode"] = json!("off");
+    if history {
+        payload["hvac_action"] = json!("cooling");
+        let samples = [
+            21.6, 21.2, 20.7, 20.3, 20.1, 19.9, 19.6, 19.4, 19.6, 20.1, 20.6, 21.3,
+            21.8, 22.4, 23.0, 23.7, 24.3, 24.7, 24.5, 24.2, 23.9, 23.1, 22.5, 22.0,
+        ];
+        let record = s.statistics.get_mut(paths::UPSTAIRS).unwrap();
+        record.chart = Some(super::history::Chart {
+            window: record.window,
+            metric: "current_celsius".into(),
+            values: samples.into_iter().map(Some).collect(),
+            low: 19.4,
+            high: 24.7,
+            total: None,
+        });
+    }
 }
 
 fn hallway_keypad(s: &mut State, dark: bool) {
@@ -115,6 +205,16 @@ pub const SCENES: &[DeviceScene] = &[
         bedroom(s, false);
         let _ = update(s, Msg::SetTempUnit(TempUnit::Fahrenheit));
     }),
+    ("devices-thermo-history-light", false, (1280, 800), |s| thermostat_scene(s, false, "auto", true)),
+    ("devices-thermo-history-dark", true, (1280, 800), |s| thermostat_scene(s, true, "auto", true)),
+    ("devices-thermo-auto-dark", true, (1280, 800), |s| thermostat_scene(s, true, "auto", false)),
+    ("devices-thermo-heat-dark", true, (1280, 800), |s| thermostat_scene(s, true, "heat", false)),
+    ("devices-thermo-cool-dark", true, (1280, 800), |s| thermostat_scene(s, true, "cool", false)),
+    ("devices-thermo-off-dark", true, (1280, 800), |s| thermostat_scene(s, true, "off", false)),
+    ("devices-grid-expanded-dark", true, (1280, 800), |s| {
+        home(s, true, HomeLayout::Grid, None);
+        expand(s, paths::UPSTAIRS);
+    }),
     ("devices-living-thermostat-dark", true, (1280, 800), |s| {
         home(s, true, HomeLayout::List, Some("Living"));
         expand(s, "/home/living/thermostat");
@@ -142,7 +242,18 @@ pub const SCENES: &[DeviceScene] = &[
             "Robot Vacuum didn't answer in time. Check that it's on and connected.".to_owned(),
         );
     }),
-    ("devices-narrow-grid-dark", true, (420, 800), |s| home(s, true, HomeLayout::Grid, None)),
+    ("devices-narrow-grid-dark", true, (420, 800), |s| grid_with_sun(s, true)),
+    ("devices-narrow-grid-light", false, (390, 844), |s| grid_with_sun(s, false)),
+    ("devices-narrow-climate-dark", true, (390, 844), |s| climate_tiles(s, true)),
+    ("devices-narrow-climate-light", false, (390, 844), |s| climate_tiles(s, false)),
+    ("devices-narrow-linked-dark", true, (390, 844), |s| linked_lights(s, false)),
+    ("devices-narrow-linked-open-dark", true, (390, 844), |s| linked_lights(s, true)),
+    ("devices-narrow-garage-confirm-dark", true, (390, 844), |s| {
+        home(s, true, HomeLayout::List, Some("Garage"));
+        s.values.insert((GARAGE.into(), "cover@1".into()), json!({"state": "closed", "position": 0.0}));
+        expand(s, GARAGE);
+        let _ = update(s, Msg::ArmCoverConfirm { path: GARAGE.into(), position: 1.0 });
+    }),
     ("devices-narrow-list-light", false, (420, 800), |s| home(s, false, HomeLayout::List, None)),
     (OBSTRUCTED, true, (390, 844), |s| {
         home(s, true, HomeLayout::List, Some("Garage"));
@@ -164,6 +275,129 @@ pub const SCENES: &[DeviceScene] = &[
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn linked_lights_share_one_phone_tile_until_expanded_or_searched() {
+        let mut s = State::default();
+        linked_lights(&mut s, false);
+        let mut rt = Runtime::new(s, crate::view::view, (390.0, 844.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let children = [format!("{GROUP}/left"), format!("{GROUP}/right")];
+        assert!(rt.find(&format!("device-row-{GROUP}")).is_some());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("1/2 on")));
+        for path in &children {
+            assert!(rt.find(&format!("device-row-{path}")).is_none());
+        }
+        let (x, y) = rt.find(&format!("device-more-{GROUP}")).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        for path in &children {
+            assert!(rt.find(&format!("linked-light-{path}")).is_some());
+            assert!(rt.find(&format!("tile-slider-{path}")).is_some());
+        }
+        expand(&mut rt.state, &children[0]);
+        expand(&mut rt.state, GROUP);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("dimmer-{}", children[0])).is_some());
+        expand(&mut rt.state, &children[0]);
+        rt.state.thing_search = rune::TextEdit::new("lamp");
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        for path in &children {
+            assert!(rt.find(&format!("device-row-{path}")).is_some());
+        }
+    }
+
+    #[test]
+    fn phone_sliders_ignore_taps_and_scrolls_and_scrub_from_the_current_level() {
+        use rune::TouchPhase::{Cancelled, Ended, Moved, Started};
+        for (prefix, threshold) in [("tile-slider", 10.0), ("dimmer", 8.0)] {
+            for (dx, dy, end) in [(2.0, 0.0, Ended), (threshold - 0.5, 0.0, Ended),
+                (4.0, -55.0, Ended), (30.0, 1.0, Cancelled), (30.0, 1.0, Ended)] {
+                let mut s = State::default();
+                home(&mut s, true, HomeLayout::Grid, Some("Den"));
+                let path = paths::FLOOR_LAMP;
+                if prefix == "dimmer" {
+                    expand(&mut s, path);
+                }
+                expand(&mut s, paths::TV);
+                let mut rt = Runtime::new(s, crate::view::view, (390.0, 600.0), Env::new(true, 2.0));
+                rt.frame(0.0);
+                let key = format!("{prefix}-{path}");
+                let [left, top, width, height] = rt.presented(&key).unwrap().0;
+                let (x, y) = (left + 20.0, top + height / 2.0);
+                rt.touch(1, Started, x, y, 0.0);
+                rt.touch(1, Moved, x + dx, y + dy, 0.01);
+                rt.frame(1.0 / 60.0);
+                if dx < threshold {
+                    assert!(rt.state.pending_sets.is_empty());
+                } else {
+                    assert!(rt.state.latest_value(path, "brightness@1").unwrap()["level"].as_f64().unwrap() > 0.6);
+                }
+                rt.touch(1, end, x + dx, y + dy, 0.02);
+                rt.frame(1.0 / 60.0);
+                assert!(rt.state.devices.active_slider.is_none());
+                assert!(rt.state.drag_origin.is_empty());
+                if dx < threshold {
+                    assert!(rt.state.pending_sets.is_empty());
+                }
+                assert_eq!(rt.state.latest_value(path, "switch@1").unwrap()["on"], true);
+                let level = rt.state.latest_value(path, "brightness@1").unwrap()["level"].as_f64().unwrap();
+                let expected = if dx >= threshold && end == Ended { 0.6 + dx / width } else { 0.6 };
+                assert!((level - f64::from(expected)).abs() <= 0.0051, "{key}: {dx}, {dy}, {end:?}: {level}");
+                if dy < 0.0 {
+                    assert!(rt.presented(&key).unwrap().0[1] < top, "list must pan over {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phone_confirmation_buttons_share_the_width_and_keep_full_hit_targets() {
+        for (scene, kind, path) in [
+            ("devices-narrow-garage-confirm-dark", "cover", GARAGE),
+            ("home-lock-confirm-dark", "lock", "/home/entry/front-lock"),
+        ] {
+            let (_, setup) = crate::all_scenes().iter().find(|(name, _)| *name == scene).unwrap();
+            for width in [360.0, 390.0, 430.0] {
+                let mut state = State::default();
+                setup(&mut state);
+                let mut rt = Runtime::new(state, crate::view::view, (width, 844.0), Env::new(true, 2.0));
+                rt.frame(0.0);
+                let rect = |key: &str| rt.presented(&format!("{key}-{path}")).unwrap().0;
+                let cancel = rect(&format!("{kind}-confirm-cancel"));
+                let yes = rect(&format!("{kind}-confirm-yes"));
+                assert_eq!(cancel[1], yes[1]);
+                assert_eq!(cancel[3], 44.0);
+                assert_eq!(yes[3], 44.0);
+                assert!((cancel[2] - yes[2]).abs() <= 0.5);
+                assert!((yes[0] - cancel[0] - cancel[2] - 8.0).abs() <= 0.5);
+                if kind == "cover" {
+                    assert!(rect("device-row")[3] <= 200.0);
+                    assert!(rect("cover-btn")[1] < rect("device-subtitle")[1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phone_header_clears_sun_times_and_stays_fixed_during_scroll() {
+        let mut s = State::default();
+        grid_with_sun(&mut s, true);
+        let mut rt = Runtime::new(s, crate::view::view, (390.0, 844.0), Env::new(true, 2.0));
+        rt.set_safe_area([58.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+        let header = rt.presented("workspace-header").unwrap().0;
+        let start = rt.presented("home-overview").unwrap().0;
+        assert!(start[1] >= header[1] + header[3] + 8.0);
+        assert!(rt.presented("hdr-title").unwrap().0[1] >= 58.0);
+        rt.update(|_, tx| tx.scroll_to_instant("home-body", 0.0, 42.0));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.presented("workspace-header").unwrap().0, header);
+        assert!(rt.presented("home-overview").unwrap().0[1] < header[1] + header[3]);
+    }
 
     #[test]
     fn home_grid_gives_labels_the_space_beside_compact_or_missing_controls() {

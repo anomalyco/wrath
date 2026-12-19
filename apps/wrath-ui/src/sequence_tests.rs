@@ -6,6 +6,7 @@
 use rune::TextEdit;
 
 use crate::devices::demo::paths;
+use crate::devices::history::{DEFAULT_WINDOW, WINDOWS};
 use crate::devices::ui::DeviceMsg;
 use crate::rooms::RoomsMsg;
 use crate::state::{Msg, Section, State, update};
@@ -91,7 +92,12 @@ fn home_thermostat_only_offers_controls_for_reported_setpoints() {
     let mut rt = render_scene("devices-living-thermostat-dark");
     let path = "/home/living/thermostat";
     let target = format!("thermo-target-{path}-inc");
+    assert!(rt.presented(&format!("thermo-range-{path}")).is_some());
+    expand(&mut rt.state, path);
+    rt.invalidate();
+    rt.frame(2.0 / 60.0);
     assert!(rt.find(&target).is_some());
+    expand(&mut rt.state, path);
     for (report, range) in [
         (serde_json::json!({"target_mode": 0, "target_temp": 20.0}), false),
         (serde_json::json!({"mode": "off", "target_celsius": 20.0}), false),
@@ -101,18 +107,24 @@ fn home_thermostat_only_offers_controls_for_reported_setpoints() {
         rt.state.values.insert((path.into(), "thermostat@1".into()), report.clone());
         rt.invalidate();
         rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
         assert!(rt.find(&target).is_none(), "{report}");
         assert!(rt.presented(&format!("thermo-readout-{path}")).is_some(), "{report}");
         for side in ["heat", "cool"] {
-            assert_eq!(rt.find(&format!("thermo-{side}-{path}-inc")).is_some(), range, "{report}");
+            assert_eq!(rt.presented(&format!("thermo-{side}-{path}")).is_some(), range, "{report}");
         }
     }
 }
 
 #[test]
-fn a_phone_can_switch_homes_from_the_header() {
+fn a_phone_can_switch_homes_from_settings() {
     let mut rt = render_scene("narrow-home-dark");
-    let (x, y) = rt.find("home-switcher-btn").expect("switch home in the header");
+    let (sx, sy) = rt.find("bottom-nav-settings").expect("settings tab");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("home-switcher-btn").expect("switch home in Settings");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
@@ -124,12 +136,300 @@ fn a_phone_can_switch_homes_from_the_header() {
 }
 
 #[test]
+fn phone_grid_keeps_the_summary_on_one_line_and_the_thermostat_name_visible() {
+    let mut rt = render_scene("devices-narrow-grid-dark");
+    for width in [360.0, 390.0] {
+        rt.set_viewport((width, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(3.0 / 60.0);
+        let summary = rt.presented("home-summary-lights").unwrap().0;
+        let notice = rt.presented("home-integration-notice").unwrap().0;
+        assert_eq!(summary[1], notice[1], "summary wrapped at {width}");
+        let name = rt.state.device_name(paths::UPSTAIRS);
+        let elements = rt.elements();
+        let title = elements.iter().find(|e| e.text.as_deref() == Some(&name)).unwrap();
+        assert!(!title.text_cut, "thermostat title truncated at {width}");
+    }
+}
+
+#[test]
+fn tablet_details_use_the_width_left_by_the_rail() {
+    for (scene, detail, list) in [
+        ("activity-technical-dark", "trace-inspector", "timeline-main"),
+        ("routine-editor-full-dark", "routine-builder-card", "routines-list-pane"),
+    ] {
+        let mut rt = render_scene(scene);
+        for width in [768.0, 1024.0, 1280.0] {
+            rt.set_viewport((width, 1024.0), 2.0);
+            rt.frame(2.0 / 60.0);
+            rt.settle_all();
+            rt.frame(3.0 / 60.0);
+            let [left, _, w, _] = rt.presented(detail).expect("open detail").0;
+            assert!(left >= crate::view::RAIL_WIDTH && w >= 380.0 && left + w <= width, "{scene}: {left} + {w}");
+            assert_eq!(rt.presented(list).is_some(), width == 1280.0, "{scene} at {width}");
+        }
+    }
+}
+
+#[test]
+fn phone_time_window_keeps_all_stepper_buttons_inside_the_condition() {
+    let mut rt = render_scene("narrow-routine-editor-dark");
+    for width in [360.0, 390.0, 430.0] {
+        rt.set_viewport((width, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(3.0 / 60.0);
+        for end in ["from", "to"] {
+            let key = format!("routine-condition-{end}-0");
+            let [left, _, span, _] = rt.presented(&format!("{key}-row")).unwrap().0;
+            for unit in ["hour", "minute"] {
+                for side in ["dec", "inc"] {
+                    let button = format!("{key}-{unit}-{side}");
+                    let [x, _, w, h] = rt.presented(&button).unwrap().0;
+                    assert!(x >= left && x + w <= left + span && w >= 44.0 && h >= 44.0, "{button} at {width}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_phone_controls_share_one_column() {
+    for (scene, controls) in [
+        ("devices-narrow-den-light", vec![
+            ("dimmer", paths::FLOOR_LAMP),
+            ("light-white", paths::FLOOR_LAMP),
+            ("media-transport", paths::TV),
+            ("media-volume", paths::TV),
+        ]),
+        ("devices-narrow-bedroom-dark", vec![
+            ("thermo-mode", paths::UPSTAIRS),
+            ("thermo-range", paths::UPSTAIRS),
+            ("thermo-track", paths::UPSTAIRS),
+            ("history-range", paths::UPSTAIRS),
+        ]),
+    ] {
+        let mut rt = render_scene(scene);
+        for width in [360.0, 390.0, 430.0] {
+            rt.set_viewport((width, 844.0), 2.0);
+            rt.frame(2.0 / 60.0);
+            rt.settle_all();
+            rt.frame(3.0 / 60.0);
+            for (kind, path) in &controls {
+                let key = format!("{kind}-{path}");
+                let [x, _, w, h] = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}")).0;
+                let full = matches!(*kind, "thermo-range" | "thermo-track" | "history-range");
+                let left = if full { 30.0 } else { 108.0 };
+                let height = if *kind == "thermo-range" { 79.0 } else { 44.0 };
+                assert_eq!((x, x + w, h), (left, width - 30.0, height), "{key} at {width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_thermostat_keeps_its_geometry_across_modes() {
+    let path = paths::UPSTAIRS;
+    for width in [360.0, 390.0, 430.0, 1280.0] {
+        let mut rt = render_scene("devices-thermo-auto-dark");
+        rt.set_viewport((width, 844.0), 2.0);
+        let mut initial = None;
+        for (i, mode) in ["auto", "heat", "cool", "off"].into_iter().enumerate() {
+            let report = rt.state.values.get_mut(&(path.into(), "thermostat@1".into())).unwrap();
+            report["mode"] = serde_json::json!(mode);
+            rt.invalidate();
+            rt.frame((i * 2 + 2) as f64 / 60.0);
+            rt.settle_all();
+            rt.frame((i * 2 + 3) as f64 / 60.0);
+            let rect = |key: &str| rt.presented(&format!("{key}-{path}")).unwrap().0;
+            let height = rect("device-row")[3];
+            let track = rect("thermo-track");
+            let history = rect("history-range");
+            let (h, y, hy) = *initial.get_or_insert((height, track[1], history[1]));
+            assert!((height - h).abs() < 0.5 && (track[1] - y).abs() < 0.5 && (history[1] - hy).abs() < 0.5, "{mode} at {width}");
+            assert_eq!(rt.presented(&format!("thermo-heat-{path}")).is_some(), matches!(mode, "auto" | "heat"));
+            assert_eq!(rt.presented(&format!("thermo-cool-{path}")).is_some(), matches!(mode, "auto" | "cool"));
+            assert_eq!(rt.presented(&format!("thermo-fill-{path}")).is_some(), mode != "off");
+            if width >= 1200.0 {
+                assert!(track[0] + track[2] < history[0]);
+                assert!(track[2] > 400.0 && history[2] > 450.0);
+                let room = rect("room-button");
+                let rename = rect("rename");
+                assert!((room[1] + room[3] / 2.0 - rename[1] - rename[3] / 2.0).abs() < 0.5);
+            }
+        }
+    }
+}
+
+#[test]
+fn scale_drags_preview_cancel_and_commit_on_release() {
+    let path = paths::UPSTAIRS;
+    for width in [390.0, 1280.0] {
+        let mut rt = render_scene("devices-bedroom-dark");
+        rt.set_viewport((width, 844.0), 2.0);
+        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(3.0 / 60.0);
+        let original = rt.state.latest_value(path, "thermostat@1").unwrap().clone();
+        let [x, y, w, h] = rt.presented(&format!("thermo-heat-{path}")).unwrap().0;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        for cancel in [true, false] {
+            rt.pointer_down(x, y);
+            rt.pointer_move(x - 35.0, y);
+            rt.frame(4.0 / 60.0);
+            assert!(rt.state.devices.thermo_drag.is_some(), "missing preview at {width} cancel={cancel} pos={x},{y}");
+            assert_eq!(rt.state.latest_value(path, "thermostat@1"), Some(&original));
+            if cancel { rt.cancel_pointer(); } else { rt.pointer_up(x - 35.0, y); }
+            rt.frame(5.0 / 60.0);
+            assert!(rt.state.devices.thermo_drag.is_none());
+            let after = rt.state.latest_value(path, "thermostat@1").unwrap();
+            assert_eq!(after["cool_celsius"], original["cool_celsius"]);
+            assert_eq!(after["heat_celsius"] == original["heat_celsius"], cancel);
+        }
+        let [x, y, w, h] = rt.presented(&format!("history-range-{path}")).unwrap().0;
+        let y = y + h / 2.0;
+        for cancel in [true, false] {
+            rt.pointer_down(x + w * 0.4, y);
+            rt.pointer_move(x + w - 5.0, y);
+            rt.frame(6.0 / 60.0);
+            assert_eq!(rt.state.devices.history_drag.as_ref().map(|d| d.1), Some(WINDOWS.len() - 1));
+            assert_eq!(rt.state.statistics[path].window, DEFAULT_WINDOW);
+            if cancel { rt.cancel_pointer(); } else { rt.pointer_up(x + w - 5.0, y); }
+            rt.frame(7.0 / 60.0);
+            assert!(rt.state.devices.history_drag.is_none());
+            assert_eq!(rt.state.statistics[path].window.short, if cancel { "24h" } else { "90d" });
+        }
+    }
+}
+#[test]
+fn thermostat_and_history_support_keyboard_steps() {
+    use rune::{Key, KeyEvent};
+    let path = paths::UPSTAIRS;
+    for (mode, handle, field) in [
+        ("auto", "heat", "heat_celsius"),
+        ("auto", "cool", "cool_celsius"),
+        ("heat", "heat", "target_celsius"),
+        ("cool", "cool", "target_celsius"),
+    ] {
+        let mut rt = render_scene(&format!("devices-thermo-{mode}-dark"));
+        let read = |rt: &rune::Runtime<State>| rt.state.latest_value(path, "thermostat@1").unwrap()[field].as_f64().unwrap();
+        let original = read(&rt);
+        let key = format!("thermo-{handle}-{path}");
+        let (x, y) = rt.find(&key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.key(KeyEvent { key: Key::Up, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(read(&rt) > original, "{handle} in {mode}");
+        let [x, y, w, h] = rt.presented(&format!("history-range-{path}")).unwrap().0;
+        rt.pointer_down(x + w * 0.4, y + h / 2.0);
+        rt.pointer_up(x + w * 0.4, y + h / 2.0);
+        rt.key(KeyEvent { key: Key::Left, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.statistics[path].window.short, "12h");
+    }
+}
+
+#[test]
+fn vertical_scroll_over_a_scale_preserves_both_settings() {
+    use rune::TouchPhase::{Ended, Moved, Started};
+    let path = paths::UPSTAIRS;
+    for prefix in ["thermo-track", "history-range"] {
+        let mut rt = render_scene("devices-narrow-bedroom-dark");
+        let original = rt.state.latest_value(path, "thermostat@1").unwrap().clone();
+        let key = format!("{prefix}-{path}");
+        let [x, y, w, h] = rt.presented(&key).unwrap().0;
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        rt.touch(1, Started, cx, cy, 0.0);
+        rt.touch(1, Moved, cx + 4.0, cy - 52.0, 0.01);
+        rt.frame(1.0 / 60.0);
+        rt.touch(1, Ended, cx + 4.0, cy - 52.0, 0.02);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented(&key).unwrap().0[1] < y, "scroll over {prefix}");
+        assert_eq!(rt.state.latest_value(path, "thermostat@1"), Some(&original));
+        assert_eq!(rt.state.statistics[path].window, DEFAULT_WINDOW);
+        assert!(rt.state.devices.thermo_drag.is_none() && rt.state.devices.history_drag.is_none());
+    }
+}
+#[test]
+fn mobile_scale_touch_claims_only_horizontal_travel() {
+    use rune::TouchPhase::{Cancelled, Ended, Moved, Started};
+    let path = paths::UPSTAIRS;
+    for prefix in ["thermo-heat", "history-range"] {
+        for end in [Cancelled, Ended] {
+            let mut rt = render_scene("devices-narrow-bedroom-dark");
+            let key = format!("{prefix}-{path}");
+            let [x, y, w, h] = rt.presented(&key).unwrap().0;
+            let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+            rt.touch(1, Started, cx, cy, 0.0);
+            rt.touch(1, Moved, cx - 50.0, cy + 2.0, 0.01);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.devices.thermo_drag.is_some() || rt.state.devices.history_drag.is_some(), "{prefix}");
+            rt.touch(1, end, cx - 50.0, cy + 2.0, 0.02);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.devices.thermo_drag.is_none() && rt.state.devices.history_drag.is_none());
+            let heat = &rt.state.latest_value(path, "thermostat@1").unwrap()["heat_celsius"];
+            assert_eq!(*heat != 19.0, prefix == "thermo-heat" && end == Ended);
+            assert_eq!(rt.state.statistics[path].window != DEFAULT_WINDOW, prefix == "history-range" && end == Ended);
+        }
+    }
+}
+
+#[test]
+fn five_minute_history_keeps_missing_buckets_and_ignores_older_windows() {
+    let path = paths::UPSTAIRS.to_owned();
+    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    expand(&mut s, &path);
+    for window in [WINDOWS[2], WINDOWS[0]] {
+        update(&mut s, Msg::SelectHistory { path: path.clone(), window });
+    }
+    let history = &s.statistics[&path];
+    let generation = history.generation;
+    let result = serde_json::from_value(serde_json::json!({
+        "path":path, "device_id":history.device_id, "bucket":"5m","from":"2026-10-01T11:25:00Z",
+        "series":[{"schema_name":"thermostat@1","metric":"current_celsius","buckets":[
+            {"start":"2026-10-01T11:25:00Z","mean":21,"min":20,"max":22},
+            {"start":"2026-10-01T11:35:00Z","mean":23,"min":22,"max":24}
+        ]}]
+    })).unwrap();
+    s.finish_history(generation, Ok(result));
+    s.finish_history(generation - 1, Err(path.clone()));
+    let chart = s.statistics[&path].chart.as_ref().unwrap();
+    assert_eq!(chart.values.len(), 12);
+    assert_eq!(&chart.values[..3], &[Some(21.0), None, Some(23.0)]);
+    assert!(!s.statistics[&path].failed);
+}
+#[test]
+fn dimmer_knob_tracks_the_level_between_its_end_stops() {
+    let mut rt = render_scene("devices-narrow-den-light");
+    let path = paths::FLOOR_LAMP;
+    for level in [0.0_f32, 0.6, 1.0] {
+        rt.state.values.insert((path.into(), "brightness@1".into()), serde_json::json!({ "level": level }));
+        rt.invalidate();
+        rt.frame(2.0 / 60.0);
+        rt.settle_all();
+        rt.frame(3.0 / 60.0);
+        let [x, _, width, _] = rt.presented(&format!("dimmer-{path}")).unwrap().0;
+        let [left, _, w, h] = rt.presented(&format!("dimmer-handle-{path}")).unwrap().0;
+        assert_eq!((w, h), (16.0, 24.0));
+        let centre = left + w / 2.0 - x;
+        assert!((centre - (width * level).clamp(14.0, width - 14.0)).abs() <= 0.5, "{level}: {centre} of {width}");
+        if let Some((fill, _)) = rt.presented(&format!("dimmer-fill-{path}")) {
+            let right_gap = (fill[0] + fill[2]) - (left + w);
+            assert!((right_gap - 3.0).abs() <= 0.5, "{level}: expected 3pt right wrap around handle, got {right_gap}");
+        }
+    }
+}
+
+#[test]
 fn phone_controls_have_room_for_a_finger() {
     for (scene, keys) in [
+        ("narrow-connect-light", &["connect-command-copy", "connect-address", "connect-token", "connect-submit", "connect-demo"][..]),
         ("devices-narrow-den-light", &[
             "device-more-/home/den/floor-lamp",
             "light-white-/home/den/floor-lamp-daylight",
-            "light-color-purple-/home/den/floor-lamp",
+            "light-color-wheel-/home/den/floor-lamp",
         ][..]),
         ("devices-narrow-bedroom-dark", &["fan-speed-/home/bedroom/ceiling-fan-off"]),
         ("routine-sunrise-thermostat-dark", &["builder-trigger-Sunrise", "routine-sunset-steps-inc"]),
@@ -145,7 +445,7 @@ fn phone_controls_have_room_for_a_finger() {
         rt.frame(3.0 / 60.0);
         for key in keys {
             let [x, _, w, h] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
-            assert!(w >= 36.0 && h >= 44.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
+            assert!(w >= 44.0 && h >= 44.0 && x >= 14.0 && x + w <= 376.0, "{key}: x={x}, size={w}x{h}");
         }
     }
 }
@@ -177,7 +477,7 @@ fn phone_activity_replaces_the_list_and_close_returns_to_it() {
 #[test]
 fn phone_filters_and_settings_fit_the_minimum_window() {
     use crate::devices::format::TempUnit;
-    use crate::state::{EventFilter, SystemTab};
+    use crate::state::EventFilter;
 
     let check = |scene: &str, keys: Vec<String>| {
         let mut rt = render_scene(scene);
@@ -185,14 +485,14 @@ fn phone_filters_and_settings_fit_the_minimum_window() {
         rt.frame(2.0 / 60.0);
         for key in keys {
             let [x, _, w, h] = rt.presented(&key).unwrap_or_else(|| panic!("missing {key}")).0;
-            assert!(x >= 0.0 && x + w <= 360.0 && h >= 44.0, "{key}: x={x}, size={w}x{h}");
+            assert!(x >= 0.0 && x + w <= 360.0 && w >= 44.0 && h >= 44.0, "{key}: x={x}, size={w}x{h}");
         }
     };
     check("narrow-activity-dark", EventFilter::ALL.into_iter()
         .map(|f| format!("tl-filter-{}", f.label())).collect());
-    check("narrow-settings-dark", SystemTab::ALL.into_iter()
-        .map(|tab| format!("settings-tab-{}", tab.label()))
-        .chain(TempUnit::ALL.into_iter().map(|unit| format!("temp-unit-{}", unit.key()))).collect());
+    check("narrow-settings-dark", TempUnit::ALL.into_iter()
+        .map(|unit| format!("temp-unit-{}", unit.key()))
+        .chain(["theme-toggle-dark".into(), "theme-toggle-light".into(), "home-switcher-btn".into()]).collect());
     check("narrow-integrations-picker-dark", vec!["picker-back".into()]);
 }
 
@@ -380,6 +680,9 @@ fn phone_scene_actions_fit_below_their_descriptions() {
         ("integration-scene-name-/home/living/scenes/reading", "integration-activate-/home/living/scenes/reading"),
     ] {
         let description = rect(info);
+        if info.starts_with("scene-row-text-") {
+            assert!(description[2] >= 44.0 && description[3] >= 44.0, "{info}: {description:?}");
+        }
         let [x, y, w, h] = rect(action);
         assert!(y >= description[1] + description[3], "{action} must follow {info}");
         assert!(x >= 14.0 && x + w <= 376.0 && y + h <= nav[1] && h >= 36.0, "{action}: {:?}", rect(action));
@@ -410,10 +713,27 @@ fn live_device_details_load_history_and_camera_only_on_open() {
     use crate::state::Effect;
     let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
     let mut toggle = |path: &str| update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path.to_owned())));
-    assert!(matches!(toggle(paths::UPSTAIRS).as_slice(), [Effect::LoadStatistics { bucket: "1h", .. }]));
+    assert!(matches!(toggle(paths::UPSTAIRS).as_slice(), [Effect::LoadStatistics { window: DEFAULT_WINDOW, .. }]));
     assert!(toggle(paths::UPSTAIRS).is_empty());
     assert!(matches!(toggle(paths::DRIVEWAY).as_slice(), [Effect::LoadCameraSnapshot { .. }]));
     assert!(toggle(paths::DRIVEWAY).is_empty());
+}
+
+#[test]
+fn reconnect_reloads_the_selected_window_without_reusing_the_request() {
+    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let path = paths::UPSTAIRS.to_owned();
+    update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path.clone())));
+    let window = WINDOWS[2];
+    update(&mut s, Msg::SelectHistory { path: path.clone(), window });
+    let previous = s.statistics[&path].generation;
+    let mut snapshot = crate::empty_snapshot();
+    snapshot.paths.paths = s.things.clone();
+    let effects = update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot)));
+    assert!(effects.iter().any(|effect| matches!(effect,
+        crate::state::Effect::LoadStatistics { path: p, window: w, generation, .. }
+            if p == &path && *w == window && *generation > previous
+    )));
 }
 
 #[test]
@@ -493,7 +813,7 @@ fn history_switches_windows_discards_stale_answers_and_draws_counter_gaps() {
     let path = paths::WASHER.to_owned();
     s.thing_search = TextEdit::new("Washer");
     expand(&mut s, &path);
-    let effects = update(&mut s, Msg::SelectHistory { path: path.clone(), bucket: "1d" });
+    let effects = update(&mut s, Msg::SelectHistory { path: path.clone(), window: WINDOWS[8] });
     let [Effect::LoadStatistics { generation, metric: Some("kwh"), .. }] = effects.as_slice() else { panic!("history") };
     update(&mut s, Msg::StatisticsFailed { path: path.clone(), generation: generation - 1 });
     let history = &s.statistics[&path];
@@ -509,14 +829,14 @@ fn history_switches_windows_discards_stale_answers_and_draws_counter_gaps() {
     let chart = s.statistics[&path].chart.as_ref().unwrap();
     assert_eq!(&chart.values[..3], &[Some(2.0), None, Some(4.0)]);
     assert_eq!(chart.total, Some(6.0));
-    let effects = update(&mut s, Msg::SelectHistory { path: path.clone(), bucket: "1h" });
+    let effects = update(&mut s, Msg::SelectHistory { path: path.clone(), window: DEFAULT_WINDOW });
     let [Effect::LoadStatistics { generation, .. }] = effects.as_slice() else { panic!("refresh") };
     update(&mut s, Msg::StatisticsFailed { path: path.clone(), generation: *generation });
-    assert_eq!(s.statistics[&path].chart.as_ref().unwrap().bucket, "1d");
+    assert_eq!(s.statistics[&path].chart.as_ref().unwrap().window, WINDOWS[8]);
     assert!(s.statistics[&path].failed);
     let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
     rt.frame(0.0);
-    for key in ["history-range-/home/laundry/washer-24h", "history-range-/home/laundry/washer-7d",
+    for key in ["history-range-/home/laundry/washer",
         "history-error-/home/laundry/washer", "history-retry-/home/laundry/washer",
         "history-chart-/home/laundry/washer"] {
         let [x, _, width, _] = rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0;
@@ -528,7 +848,7 @@ fn history_switches_windows_discards_stale_answers_and_draws_counter_gaps() {
     rt.frame(1.0 / 60.0);
     let retry = &rt.state.statistics[&path];
     assert!(retry.loading && !retry.failed);
-    assert_eq!(retry.bucket, "1h");
+    assert_eq!(retry.window, DEFAULT_WINDOW);
 }
 
 #[test]

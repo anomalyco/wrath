@@ -379,7 +379,7 @@ pub fn extend(bundle: &mut FixtureBundle) {
                 "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
                 "saturation": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
             } }),
-            "Light colour as hue and saturation",
+            "Light color as hue and saturation",
         ),
     );
 

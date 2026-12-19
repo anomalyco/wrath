@@ -1,10 +1,17 @@
 //! Empty states for Home and Routines.
 
-use rune::{Align, El, col, text};
+use rune::{Align, El, Icon, col, icon, text};
+use super::surface;
 
 use crate::view::Kit;
 use crate::state::{SessionState, Msg, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
+
+pub(super) fn medallion(k: &Kit, glyph: &'static Icon) -> El {
+    surface::style_card(col(), k.dark, surface::R_INNER)
+        .size(44.0, 44.0).mb(8.0).center().a11y_hidden()
+        .child(icon(glyph, 22.0).color(k.c.icon_muted))
+}
 
 /// Home's body when the hub has reported no devices.
 pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
@@ -29,13 +36,15 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
     let mut block = col()
         .key("home-empty")
         .w_full()
-        .py(72.0)
+        .grow(1.0)
+        .py(44.0)
         .center()
         .gap(6.0)
+        .child(medallion(k, &surface::ICON_HOME))
         .child(
             text(title)
                 .key("home-empty-title")
-                .font(k.ty.ui_medium)
+                .font(super::ty_page_title())
                 .color(k.c.text_base),
         )
         .child(
@@ -48,7 +57,7 @@ pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
                 .wrap(),
         );
     if action {
-        block = block.child(col().pt(12.0).child(pill_action_button_compact(
+        block = block.child(col().pt(12.0).child(pill_action_button(
             k,
             dark,
             "home-empty-integrations".to_owned(),
@@ -70,15 +79,16 @@ pub(super) fn no_routines(k: &Kit) -> El {
         .w_full()
         .py(56.0)
         .center()
-        .gap(4.0)
+        .gap(6.0)
+        .child(medallion(k, &surface::ICON_BOLT))
         .child(
             text("No routines yet")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_muted),
+                .font(super::ty_page_title())
+                .color(k.c.text_base),
         )
         .child(
             text("Add a routine and your home will take care of the rest.")
                 .font(k.ty.text_xsmall)
-                .color(k.c.text_faint),
+                .color(k.c.text_muted).w_full().wrap().align(Align::Center),
         )
 }

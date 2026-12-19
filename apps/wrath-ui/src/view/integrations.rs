@@ -10,7 +10,7 @@ use crate::manage::form::{file_only, picker_list};
 use crate::manage::wire::{CatalogEntry, EntryState, FoundItem};
 use crate::manage::{Load, ManageMsg, ManagePage, not_addable_reason};
 use crate::state::{SessionState, Msg, State, dispatch};
-use crate::view::controls::pill_action_button_compact;
+use crate::view::controls::pill_action_button;
 use crate::view::system::{card, hairline, section_heading};
 use crate::view::{Kit, integrations_add, signal_danger, signal_ok, ty_mono_sm, ty_overline};
 
@@ -36,13 +36,12 @@ pub(super) fn back_link(k: &Kit, key: &str, label: &str, msg: ManageMsg) -> El {
         .role("button")
         .label(format!("Back to {label}"))
         .focusable(true)
-        .h(k.target_size(26.0))
-        .pl(4.0)
+        .h(k.hit_h())
+        .pl(0.0)
         .pr(10.0)
-        .ml(-4.0)
         .center_y()
         .gap(4.0)
-        .radius(k.radius.lg)
+        .radius(super::surface::R_CTRL).continuous_corners()
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press(send(msg))
@@ -121,10 +120,11 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
             col()
                 .key("integrations-empty")
                 .w_full()
-                .py(32.0)
+                .py(if k.narrow { 13.0 } else { 28.0 })
                 .center()
-                .gap(4.0)
-                .px(18.0)
+                .gap(6.0)
+                .children((!k.narrow).then(|| super::empty::medallion(k, &super::surface::ICON_PLUG)))
+                .px(16.0)
                 .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
                 .child(
                     text(detail)
@@ -150,7 +150,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
         .w_full()
         .center_y()
         .gap(12.0)
-        .child(pill_action_button_compact(
+        .child(pill_action_button(
             k,
             dark,
             "integrations-add-btn".to_owned(),
@@ -160,6 +160,9 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
             blocked.is_some(),
             send(ManageMsg::OpenPicker),
         ));
+    if list.is_empty() && blocked.is_none() && !k.narrow {
+        add_row = add_row.center();
+    }
     if let Some(reason) = blocked {
         add_row = add_row.child(
             text(reason)
@@ -172,11 +175,8 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
         );
     }
 
-    let mut section = col()
-        .key("integrations-section")
-        .w_full()
-        .gap(12.0)
-        .children((!k.narrow).then_some(header));
+    let mut section =
+        col().key("integrations-section").w_full().gap(8.0).children((!k.narrow).then_some(header));
     if let ManagePage::List { notice: Some(notice) } = &s.manage.page {
         section = section.child(
             text(notice)
@@ -214,7 +214,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
                 .child(found),
         );
     }
-    section.child(col().w_full().pt(8.0).child(add_row))
+    section.child(add_row)
 }
 
 fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
@@ -231,7 +231,7 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
         .focusable(true)
         .w_full()
         .min_h(52.0)
-        .pl(18.0)
+        .pl(16.0)
         .pr(14.0)
         .py(10.0)
         .center_y()
@@ -276,7 +276,7 @@ fn integration_row(k: &Kit, status: &IntegrationStatus, now_ms: u64) -> El {
                         .color(state_color(k, status.health()))
                         .a11y_hidden(),
                 )
-                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint).a11y_hidden()),
+                .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.icon_muted).a11y_hidden()),
         )
 }
 
@@ -300,7 +300,7 @@ fn found_row(s: &State, k: &Kit, dark: bool, item: &FoundItem) -> El {
         .key(format!("found-{}", item.found_id))
         .w_full()
         .min_h(52.0)
-        .px(18.0)
+        .px(16.0)
         .py(10.0)
         .center_y()
         .justify_between()
@@ -319,7 +319,7 @@ fn found_row(s: &State, k: &Kit, dark: bool, item: &FoundItem) -> El {
                 )
                 .child(sub),
         )
-        .child(pill_action_button_compact(
+        .child(pill_action_button(
             k,
             dark,
             format!("found-add-{}", item.found_id),
@@ -333,21 +333,22 @@ fn found_row(s: &State, k: &Kit, dark: bool, item: &FoundItem) -> El {
 
 fn picker_page(s: &State, k: &Kit) -> El {
     let query = s.manage.search.text.trim().to_owned();
-    let search = TextInput::new(&s.manage.search)
-        .label("Search integrations")
-        .placeholder("Search integrations")
-        .leading_icon(&icons::MAGNIFYING_GLASS)
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.manage.search)
-        .build(k)
-        .min_h(k.min_target())
+    let search = k
+        .input(
+            TextInput::new(&s.manage.search)
+                .label("Search integrations")
+                .placeholder("Search integrations")
+                .leading_icon(&icons::MAGNIFYING_GLASS)
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.manage.search),
+        )
         .key("integrations-search");
 
     let mut page = col()
         .key("integrations-picker")
         .w_full()
         .max_w(720.0)
-        .gap(14.0)
+        .gap(10.0)
         .child(back_link(k, "picker-back", "Integrations", ManageMsg::ShowList))
         .child(section_heading(k, "Add an integration"))
         .child(search);
@@ -395,14 +396,14 @@ fn picker_page(s: &State, k: &Kit) -> El {
             "picker-failed",
             message,
             Some(
-                Button::new("Try again")
-                    .icon(&icons::REFRESH)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(send(ManageMsg::ReloadCatalog))
-                    .build(k)
-                    .min_h(k.min_target())
-                    .key("picker-retry"),
+                k.secondary(
+                    Button::new("Try again")
+                        .icon(&icons::REFRESH)
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(send(ManageMsg::ReloadCatalog)),
+                )
+                .key("picker-retry"),
             ),
         ),
         (Load::Idle | Load::Loading, _) => {
@@ -427,7 +428,7 @@ fn picker_group(k: &Kit, label: &str, caption: Option<&str>, group_card: El) -> 
     col()
         .w_full()
         .gap(8.0)
-        .child(text(label.to_uppercase()).font(ty_overline()).color(k.c.text_muted))
+        .child(text(label).font(ty_overline()).color(k.c.text_muted))
         .children(caption.map(|c| {
             text(c)
                 .key("picker-file-only-reason")
@@ -459,7 +460,7 @@ fn entry_row(k: &Kit, entry: &CatalogEntry, reason: Option<String>) -> El {
     });
     // A phone has no room beside the name: the note takes the summary's line instead.
     let narrow = k.narrow;
-    let wraps = reason.is_some();
+    let wraps = narrow || reason.is_some();
     let subtitle = match (narrow, note, reason) {
         (_, _, Some(r)) => r,
         (true, Some(n), None) => n.to_owned(),
@@ -480,7 +481,7 @@ fn entry_row(k: &Kit, entry: &CatalogEntry, reason: Option<String>) -> El {
         .focusable(true)
         .w_full()
         .min_h(48.0)
-        .pl(18.0)
+        .pl(16.0)
         .pr(14.0)
         .py(8.0)
         .center_y()
@@ -513,7 +514,7 @@ fn entry_row(k: &Kit, entry: &CatalogEntry, reason: Option<String>) -> El {
                 .nowrap()
                 .a11y_hidden()
         }))
-        .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint).a11y_hidden())
+        .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.icon_muted).a11y_hidden())
 }
 
 fn no_match(k: &Kit, query: &str) -> El {
@@ -541,13 +542,13 @@ fn no_match(k: &Kit, query: &str) -> El {
         )
         .child(
             col().pt(10.0).child(
-                Button::new("Clear search")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(send(ManageMsg::ClearSearch))
-                    .build(k)
-                    .min_h(k.min_target())
-                    .key("picker-clear"),
+                k.secondary(
+                    Button::new("Clear search")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(send(ManageMsg::ClearSearch)),
+                )
+                .key("picker-clear"),
             ),
         )
 }

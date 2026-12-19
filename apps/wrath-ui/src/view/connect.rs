@@ -2,7 +2,7 @@
 //! stopped accepting is replaced. The demo home is an explicit second choice here.
 
 use rune::{El, ScrollSpec, Tx, col, el, row, text, text_input};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant};
+use super::surface;
 use rune_theme_opencode::icons;
 
 use crate::state::{Msg, State, dispatch};
@@ -27,13 +27,12 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
             .child(input)
     };
 
-    let address = row()
-        .w_full()
-        .h(46.0)
-        .px(14.0)
-        .center_y()
-        .radius(14.0)
-        .fill(super::surface::control(dark))
+    let well = || {
+        row().w_full().h(k.hit_h()).center_y()
+            .child(surface::style_segment_track(k.face(k.ctrl_h()), dark))
+    };
+    let input_pad = (k.hit_h() - k.ty.ui.line_px()) / 2.0;
+    let address = well()
         .child(
             text_input(&form.address, k.ty.ui)
                 .key("connect-address")
@@ -41,18 +40,13 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .color(k.c.text_base)
                 .placeholder(crate::connection::DEFAULT_HUB_URL, k.c.text_muted)
                 .on_edit(|s: &mut State| &mut s.connect.address)
+                .px(14.0).py(input_pad)
                 .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
                 .grow(1.0)
                 .min_w(0.0),
         );
 
-    let token = row()
-        .w_full()
-        .h(46.0)
-        .px(14.0)
-        .center_y()
-        .radius(14.0)
-        .fill(super::surface::control(dark))
+    let token = well()
         .child(
             text_input(&form.token, k.ty.ui)
                 .key("connect-token")
@@ -61,33 +55,28 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .color(k.c.text_base)
                 .placeholder("Paste the access token", k.c.text_muted)
                 .on_edit(|s: &mut State| &mut s.connect.token)
+                .px(14.0).py(input_pad)
                 .on_submit(|s: &mut State, tx| dispatch(s, Msg::SubmitConnect, tx))
                 .grow(1.0)
                 .min_w(0.0),
         );
 
-    let mut card = col()
+    let mut card = surface::style_card(col(), dark, surface::R_PAGE)
+        .padding(if k.narrow { 18.0 } else { 24.0 })
         .key("connect-form")
         .w_full()
         .max_w(FORM_WIDTH)
-        .gap(16.0)
+        .gap(if k.narrow { 12.0 } else { 16.0 })
         .child(
             row()
                 .center_y()
-                .gap(10.0)
-                .child(wrath_mark(k))
-                .child(text("Wrath").font(ty_page_title()).color(k.c.text_base)),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .pt(8.0)
+                .gap(12.0)
+                .child(wrath_mark(k).size(32.0, 32.0).clip_rounded(surface::R_BADGE))
                 .child(
-                    text("Connect to your hub")
-                        .key("connect-title")
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base),
+                    col().gap(2.0)
+                        .child(text("Wrath").font(ty_page_title()).color(k.c.text_base))
+                        .child(text("Connect to your hub").key("connect-title")
+                            .font(k.ty.ui).color(k.c.text_muted)),
                 ),
         )
         // The desktop app on the hub's own computer signs in with the hub's own token.
@@ -97,7 +86,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .w_full()
                 .gap(6.0)
                 .child(
-                    text("Run on your hub:")
+                    text("Run on your hub")
                         .key("connect-hint")
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted)
@@ -105,17 +94,11 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                         .wrap(),
                 )
                 .child(
-                    row()
+                    well()
                         .key("connect-command")
-                        .w_full()
-                        .h(k.target_size(34.0))
-                        .pl(12.0)
-                        .pr(4.0)
-                        .mt(2.0)
-                        .center_y()
+                        .pl(14.0)
+                        .pr(surface::INSET)
                         .justify_between()
-                        .radius(k.radius.lg)
-                        .fill(super::surface::control(dark))
                         .child(
                             text(TOKEN_COMMAND)
                                 .key("connect-command-text")
@@ -124,15 +107,19 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                                 .selectable(true),
                         )
                         .child(
-                            IconButton::new(&icons::COPY)
+                            el().size(k.hit_h(), k.hit_h())
+                                .role("button")
                                 .label("Copy the command")
-                                .variant(IconButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(|_: &mut State, tx: &mut Tx| tx.copy(TOKEN_COMMAND.to_owned()))
-                                .build(k)
-                                .min_h(k.min_target())
-                                .min_w(k.min_target())
-                                .key("connect-command-copy"),
+                                .help("Copy the command")
+                                .focusable(true)
+                                .center_y()
+                                .justify_end()
+                                .child(surface::icon_face(k.cap_h(), dark)
+                                    .radius(surface::R_SEGMENT)
+                                    .hover(k.c.hover)
+                                    .child(rune::icon(&icons::COPY, 14.0).color(k.c.icon_base).a11y_hidden()))
+                                .key("connect-command-copy")
+                                .on_press(|_: &mut State, tx: &mut Tx| tx.copy(TOKEN_COMMAND.to_owned())),
                         ),
                 ),
         )
@@ -142,13 +129,14 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
 
     if let Some(notice) = s.connection.notice() {
         card = card.child(
-            text(notice)
-                .key("connect-notice")
-                .role("alert")
-                .font(k.ty.text_xsmall)
-                .color(signal_danger(k))
-                .w_full()
-                .wrap(),
+            surface::alert_card(col(), dark, false)
+                .w_full().pl(18.0).pr(12.0).py(10.0)
+                .child(text(notice)
+                    .key("connect-notice")
+                    .role("alert")
+                    .font(k.ty.text_xsmall)
+                    .color(signal_danger(k))
+                    .w_full().wrap()),
         );
     }
 
@@ -185,13 +173,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
             )
             .w_full()
         }))
-        .child(
-            el().w_full()
-                .h(1.0)
-                .mt(8.0)
-                .fill(k.c.border_muted)
-                .a11y_hidden(),
-        )
+        .child(el().w_full().h(1.0).my(4.0).fill(surface::hairline(dark)).a11y_hidden())
         .child(
             row()
                 .w_full()
@@ -222,13 +204,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
         .role("main")
         .w_full()
         .h_full()
-        .fill(k.c.bg_base)
-        .child(
-            el().key("connect-titlebar")
-                .w_full()
-                .h(TITLEBAR_INSET.max(12.0))
-                .window_drag(),
-        )
+        .child(el().key("connect-titlebar").w_full().h(TITLEBAR_INSET.max(12.0)).window_drag())
         .child(
             col()
                 .key("connect-scroll")
@@ -236,7 +212,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(20.0)
+                .px(k.page_gutter())
+                .pt(8.0)
                 // Flexible space collapses before the card overflows, keeping the top reachable.
                 .child(el().grow(1.0))
                 .child(row().w_full().center().child(card))
@@ -281,13 +258,7 @@ fn local_hub_offer(k: &Kit, dark: bool, url: &str, submitting: bool) -> El {
                         .shrink(),
                 ),
         )
-        .child(
-            el().w_full()
-                .h(1.0)
-                .mt(8.0)
-                .fill(k.c.border_muted)
-                .a11y_hidden(),
-        )
+        .child(el().w_full().h(1.0).my(4.0).fill(surface::hairline(dark)).a11y_hidden())
 }
 
 /// The offer's words. The desktop app ships for macOS; on another system it names the

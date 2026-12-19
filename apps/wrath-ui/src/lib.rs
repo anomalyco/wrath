@@ -519,6 +519,9 @@ pub fn all_scenes() -> &'static [SceneEntry] {
     &ALL
 }
 
+#[cfg(target_vendor = "apple")]
+const NATIVE_FAMILIES: (&str, &str) = ("\"System Font\", Inter", "ui-monospace, \"IBM Plex Mono\"");
+
 /// Builds the configured Rune `App<State>` shared across native, web, and headless runners.
 pub fn build_app() -> App<State> {
     let mut spec = AppSpec::new("Wrath", (1280.0, 800.0), State::default, view::view);
@@ -527,7 +530,25 @@ pub fn build_app() -> App<State> {
     spec.min_size = Some((360.0, 560.0));
     spec.scenes = all_scenes();
     spec.fonts = rune_theme_opencode::FONTS;
-    spec.families = rune_theme_opencode::FAMILIES;
+    #[cfg(target_vendor = "apple")]
+    {
+        spec.families = NATIVE_FAMILIES;
+    }
+    #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
+    {
+        spec.families = ("\"Segoe UI\", system-ui, Inter", "ui-monospace, \"IBM Plex Mono\"");
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Put the browser face before bundled fonts only where the system stack is preferred.
+        let platform = web_sys::window().and_then(|w| w.navigator().platform().ok()).unwrap_or_default();
+        spec.families = if platform.starts_with("Mac") || platform.starts_with("iP") {
+            ("\"Rune Platform\", -apple-system, BlinkMacSystemFont, system-ui, Inter",
+             "\"Rune Platform\", ui-monospace, \"IBM Plex Mono\"")
+        } else {
+            rune_theme_opencode::FAMILIES
+        };
+    }
 
     // The saved appearance from the first frame, so a light choice never flashes dark.
     let saved = crate::store::load_preferences();
@@ -610,6 +631,20 @@ mod tests {
     use super::*;
     use crate::state::Effect;
     use rune::{Env, Runtime};
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn first_window_shapes_with_system_faces() {
+        use rune::text::{TextLayout, TextSystem, resolved_family_of};
+        let mut fonts = TextSystem::for_window(rune_theme_opencode::FONTS, super::NATIVE_FAMILIES);
+        let style = rune::TextStyle::new(13.0, 500.0);
+        for style in [style, style.mono()] {
+            let layout = fonts.layout_rich("atg1069", &[], style, 2.0, None);
+            let family = resolved_family_of(&TextLayout::Single(layout)).unwrap();
+            assert!(family.starts_with(".SF") || family.starts_with("SF ") || family == "System Font", "{family}");
+            assert_eq!(family.contains("Mono"), style.family == rune::Family::Mono);
+        }
+    }
 
     fn make_runtime(dark: bool) -> Runtime<State> {
         let s = State {

@@ -82,7 +82,7 @@ try {
   //    token is out of the address bar and the history entry before the app has loaded (see
   //    check/sign-in-link.mjs). The loading cover is dark.
   await signInWithHeldApp({ p, session, url: `${base}/#token=${encodeURIComponent(token)}`, token, expect,
-    whileHeld: () => cover('loading-cover-dark', 'rgb(22, 22, 22)') });
+    whileHeld: () => cover('loading-cover-dark', 'rgb(22, 26, 34)') });
   await p.until("document.querySelector('[data-rune-a11y]')", 'the app to start', 30000);
   await p.find('Settings', { role: 'tab', timeoutMs: 20000 });
   await p.waitText('Add an integration', 20000);
@@ -307,7 +307,7 @@ try {
   await session.send('Network.emulateNetworkConditions', { offline: false, latency: 200, downloadThroughput: 400000, uploadThroughput: -1 });
   await p.goto(`${base}/`);
   await p.until("document.querySelector('#loading')", 'the loading cover');
-  await cover('loading-cover-light', 'rgb(255, 255, 255)');
+  await cover('loading-cover-light', 'rgb(235, 234, 230)');
   await session.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await p.find('Switch to dark theme', { role: 'button', timeoutMs: 30000 });
   await snap('light-after-reload');

@@ -115,12 +115,12 @@ pub fn run_effects(
                 let _ = crate::store::save_preferences(&prefs);
             }
             Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call),
-            Effect::LoadStatistics { path, bucket, metric, generation } => {
+            Effect::LoadStatistics { path, window, metric, generation } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 let now = chrono::Utc::now().timestamp_millis() as u64;
                 #[cfg(target_arch = "wasm32")]
                 let now = js_sys::Date::now() as u64;
-                let body = statistics_body(&path, bucket, metric, now);
+                let body = statistics_body(&path, window, metric, now);
                 spawn_statistics(handle.clone(), config.clone(), path, body, generation);
             }
             Effect::LoadCameraSnapshot { path, device_id, generation } => {
@@ -185,16 +185,17 @@ pub fn run_effects(
 
 const MAX_STILL: usize = 4 * 1024 * 1024;
 
-fn statistics_body(path: &str, bucket: &str, metric: Option<&str>, now: u64) -> Value {
-    let (step, count) = crate::devices::history::resolution(bucket);
+fn statistics_body(path: &str, window: crate::devices::history::HistoryWindow, metric: Option<&str>, now: u64) -> Value {
+    let (step, count) = (window.step_ms(), window.count);
     // The API selects bucket starts in a half-open window. Include the current bucket.
     let from = (now / step).saturating_sub(count as u64 - 1) * step;
     let stamp = |ms| {
         let (y, m, d) = crate::activity::today(ms, 0);
         let hour = ms / 3_600_000 % 24;
-        format!("{y:04}-{m:02}-{d:02}T{hour:02}:00:00Z")
+        let minute = ms / 60_000 % 60;
+        format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:00Z")
     };
-    serde_json::json!({"path":path, "bucket":bucket, "metric":metric,
+    serde_json::json!({"path":path, "bucket":window.bucket, "metric":metric,
         "from":stamp(from), "to":stamp(from + step * count as u64)})
 }
 
@@ -1277,16 +1278,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn chart_windows_include_the_current_hour_or_day() {
+    fn chart_windows_include_the_current_bucket() {
         let now = crate::approval_words::timestamp_ms("2026-01-03T12:20:00Z").unwrap();
-        for (bucket, from, to) in [
-            ("1h", "2026-01-02T13:00:00Z", "2026-01-03T13:00:00Z"),
-            ("1d", "2025-12-28T00:00:00Z", "2026-01-04T00:00:00Z"),
+        use crate::devices::history::{DEFAULT_WINDOW, WINDOWS};
+        for (window, from, to) in [
+            (WINDOWS[0], "2026-01-03T11:25:00Z", "2026-01-03T12:25:00Z"),
+            (DEFAULT_WINDOW, "2026-01-02T13:00:00Z", "2026-01-03T13:00:00Z"),
+            (WINDOWS[8], "2025-12-21T00:00:00Z", "2026-01-04T00:00:00Z"),
         ] {
-            let query = statistics_body("/home/meter", bucket, Some("kwh"), now);
+            let query = statistics_body("/home/meter", window, Some("kwh"), now);
             assert_eq!(query["from"], from);
             assert_eq!(query["to"], to);
             assert_eq!(query["metric"], "kwh");
+        }
+        for &window in WINDOWS {
+            let query = statistics_body("/home/meter", window, None, now);
+            let stamp = |key: &str| crate::approval_words::timestamp_ms(query[key].as_str().unwrap()).unwrap();
+            let span = stamp("to") - stamp("from");
+            assert_eq!(span, window.step_ms() * window.count as u64);
+            assert!(window.count <= 200);
+            assert!(stamp("from") <= now && stamp("to") > now);
+            let max_days = match window.bucket { "5m" => 1, "1h" => 7, "1d" => 90, _ => unreachable!() };
+            assert!(span <= max_days * 86_400_000);
         }
     }
 

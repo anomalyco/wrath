@@ -180,7 +180,7 @@ impl DeviceAction {
             Self::ActivateScene => "Activating…".to_owned(),
             Self::TurnOn => "Turning on…".to_owned(),
             Self::TurnOff => "Turning off…".to_owned(),
-            Self::SetColorTemp(_) | Self::SetColor { .. } => "Changing colour…".to_owned(),
+            Self::SetColorTemp(_) | Self::SetColor { .. } => "Changing color…".to_owned(),
             Self::SetFanSpeed(_) => "Setting speed…".to_owned(),
             Self::SetThermostatMode(m) => format!("Switching to {}…", m.label().to_lowercase()),
             Self::SetThermostatTarget(_) | Self::SetThermostatRange { .. } => {

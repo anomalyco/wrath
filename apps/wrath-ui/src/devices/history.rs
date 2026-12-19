@@ -31,7 +31,7 @@ pub struct Bucket {
 
 pub struct History {
     pub generation: u64,
-    pub bucket: &'static str,
+    pub window: HistoryWindow,
     pub metric: Option<&'static str>,
     pub device_id: String,
     pub loading: bool,
@@ -50,7 +50,7 @@ pub struct Snapshot {
 }
 
 pub struct Chart {
-    pub bucket: &'static str,
+    pub window: HistoryWindow,
     pub metric: String,
     pub values: Vec<Option<f64>>,
     pub low: f64,
@@ -58,13 +58,43 @@ pub struct Chart {
     pub total: Option<f64>,
 }
 
-pub fn resolution(bucket: &str) -> (u64, usize) {
-    if bucket == "1d" {
-        (86_400_000, 7)
-    } else {
-        (3_600_000, 24)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryWindow {
+    pub bucket: &'static str,
+    pub count: usize,
+    pub short: &'static str,
+    pub label: &'static str,
+}
+
+impl HistoryWindow {
+    const fn new(bucket: &'static str, count: usize, short: &'static str, label: &'static str) -> Self {
+        Self { bucket, count, short, label }
+    }
+
+    pub fn step_ms(self) -> u64 {
+        match self.bucket {
+            "5m" => 300_000,
+            "1h" => 3_600_000,
+            "1d" => 86_400_000,
+            _ => unreachable!(),
+        }
     }
 }
+
+pub const WINDOWS: &[HistoryWindow] = &[
+    HistoryWindow::new("5m", 12, "1h", "Last hour"),
+    HistoryWindow::new("5m", 36, "3h", "Last 3 hours"),
+    HistoryWindow::new("5m", 72, "6h", "Last 6 hours"),
+    HistoryWindow::new("5m", 144, "12h", "Last 12 hours"),
+    HistoryWindow::new("1h", 24, "24h", "Last 24 hours"),
+    HistoryWindow::new("1h", 48, "2d", "Last 2 days"),
+    HistoryWindow::new("1h", 72, "3d", "Last 3 days"),
+    HistoryWindow::new("1h", 168, "7d", "Last 7 days"),
+    HistoryWindow::new("1d", 14, "14d", "Last 14 days"),
+    HistoryWindow::new("1d", 30, "30d", "Last 30 days"),
+    HistoryWindow::new("1d", 90, "90d", "Last 90 days"),
+];
+pub const DEFAULT_WINDOW: HistoryWindow = WINDOWS[4];
 
 const READINGS: &[(&str, &str)] = &[
     ("thermostat@1", "current_celsius"),
@@ -86,14 +116,18 @@ const READINGS: &[(&str, &str)] = &[
     ("battery@1", "level"),
 ];
 
-/// Returns `"1d"` for devices that only emit daily rollups (`energy_daily@1`), else `"1h"`.
-pub fn default_bucket(thing: &ThingRecord) -> &'static str {
+/// Daily-bucket default (14 days) for devices that only emit `energy_daily@1` rollups.
+pub const DAILY_DEFAULT_WINDOW: HistoryWindow = WINDOWS[8];
+
+/// Returns a daily-bucket window for devices that only emit daily rollups (`energy_daily@1`),
+/// else `DEFAULT_WINDOW` (24 hours).
+pub fn default_window(thing: &ThingRecord) -> HistoryWindow {
     let has_daily = thing.schemas_emitted.iter().any(|s| s == "energy_daily@1");
     let has_live = thing
         .schemas_emitted
         .iter()
         .any(|s| matches!(s.as_str(), "power@1" | "energy@1" | "energy.kwh@1"));
-    if has_daily && !has_live { "1d" } else { "1h" }
+    if has_daily && !has_live { DAILY_DEFAULT_WINDOW } else { DEFAULT_WINDOW }
 }
 
 pub fn supports_history(kind: DeviceKind, thing: &ThingRecord) -> bool {
@@ -106,8 +140,8 @@ pub fn supports_history(kind: DeviceKind, thing: &ThingRecord) -> bool {
         })
 }
 
-pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
-    if s.connection.is_demo() || !s.devices.expanded.contains(&path) {
+pub fn load(s: &mut State, path: String, window: HistoryWindow) -> Vec<Effect> {
+    if !s.devices.expanded.contains(&path) {
         return Vec::new();
     }
     let Some(thing) = s.things.iter().find(|t| t.primary_path == path) else {
@@ -118,6 +152,9 @@ pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
     s.detail_generation += 1;
     let generation = s.detail_generation;
     if kind == DeviceKind::Camera {
+        if s.connection.is_demo() {
+            return Vec::new();
+        }
         s.snapshots.insert(
             path.clone(),
             Snapshot {
@@ -128,21 +165,15 @@ pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
                 image: None,
             },
         );
-        return vec![Effect::LoadCameraSnapshot {
-            path,
-            device_id,
-            generation,
-        }];
+        return vec![Effect::LoadCameraSnapshot { path, device_id, generation }];
     }
     if !supports_history(kind, thing) {
         return Vec::new();
     }
-    let metric = READINGS.iter().find_map(|&(schema, field)| {
-        s.latest_value(&path, schema)?
-            .get(field)?
-            .as_f64()
-            .map(|_| field)
-    });
+    let metric = READINGS
+        .iter()
+        .find_map(|&(schema, field)| s.latest_value(&path, schema)?.get(field)?.as_f64().map(|_| field));
+    let demo = s.connection.is_demo();
     // Keep the last chart through a refresh, even when switching time ranges.
     let chart = s
         .statistics
@@ -153,20 +184,18 @@ pub fn load(s: &mut State, path: String, bucket: &'static str) -> Vec<Effect> {
         path.clone(),
         History {
             generation,
-            bucket,
+            window,
             metric,
             device_id,
-            loading: true,
+            loading: !demo,
             failed: false,
-            chart,
+            chart: chart.filter(|c| !demo || c.window == window),
         },
     );
-    vec![Effect::LoadStatistics {
-        path,
-        bucket,
-        metric,
-        generation,
-    }]
+    if demo {
+        return Vec::new();
+    }
+    vec![Effect::LoadStatistics { path, window, metric, generation }]
 }
 
 impl State {
@@ -175,8 +204,7 @@ impl State {
             Ok(result) => &result.path,
             Err(path) => path,
         };
-        let Some(history) = self.statistics.get_mut(path).filter(|h| h.generation == generation)
-        else {
+        let Some(history) = self.statistics.get_mut(path).filter(|h| h.generation == generation) else {
             return;
         };
         history.loading = false;
@@ -189,7 +217,7 @@ impl State {
 
 impl History {
     pub fn chart(&self, result: Statistics) -> Option<Chart> {
-        if self.device_id != result.device_id || self.bucket != result.bucket {
+        if self.device_id != result.device_id || self.window.bucket != result.bucket {
             return None;
         }
         let series = result
@@ -202,7 +230,7 @@ impl History {
                     .position(|&(schema, field)| schema == s.schema_name && field == s.metric)
                     .unwrap_or(usize::MAX)
             })?;
-        let (step, count) = resolution(self.bucket);
+        let (step, count) = (self.window.step_ms(), self.window.count);
         let start = crate::approval_words::timestamp_ms(&result.from)?.div_ceil(step);
         let mut values = vec![None; count];
         let mut low = f64::INFINITY;
@@ -232,13 +260,6 @@ impl History {
             return None;
         }
         let total = counter.then(|| values.iter().flatten().sum());
-        Some(Chart {
-            bucket: self.bucket,
-            metric: series.metric,
-            values,
-            low,
-            high,
-            total,
-        })
+        Some(Chart { window: self.window, metric: series.metric, values, low, high, total })
     }
 }
