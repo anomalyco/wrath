@@ -26,7 +26,7 @@ fn range_slider(k: &Kit, path: &str, window: HistoryWindow) -> El {
     let rail = scale.rail().child(scale.band(k, 0.0, pos, fill)).child(scale.thumb(
         k,
         pos,
-        k.c.icon_muted,
+        None,
         el().a11y_hidden(),
     ));
     let slider = scale
@@ -223,7 +223,7 @@ fn plot(
                 match detail {
                     Detail::Thermostat(t) if t.range.is_some_and(|(h, _)| *n < h) => heat,
                     Detail::Thermostat(t) if t.range.is_some_and(|(_, c)| *n > c) => cool,
-                    _ => k.c.icon_base,
+                    _ => k.c.icon_muted,
                 }
             };
             slot = slot.child(el().w_full().h(2.0 + (height - 2.0) * fraction).radius(2.0).fill(color));

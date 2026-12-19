@@ -49,12 +49,12 @@ impl Scale {
         ))
     }
 
-    pub fn thumb(self, k: &Kit, pos: f32, grip: Color, target: El) -> El {
+    pub fn thumb(self, k: &Kit, pos: f32, grip: Option<Color>, target: El) -> El {
         let w = k.target_size(2.0 * self.half);
         let cap = el()
             .size(2.0 * self.half, k.ctrl_h() - (surface::INSET + PAD) * 2.0)
             .center()
-            .child(el().size(1.5, if self.narrow { 10.0 } else { 8.0 }).radius(0.75).fill(grip));
+            .children(grip.map(|color| el().size(2.0, if self.narrow { 9.0 } else { 7.0 }).radius(1.0).fill(color)));
         el().left_frac(pos).h_full().w(0.0).child(
             target.absolute(-w / 2.0, 0.0).size(w, k.hit_h()).center().child(surface::style_slider_thumb(
                 cap,

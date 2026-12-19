@@ -11,7 +11,7 @@ pub(super) fn set_theme(light: bool) {
         let _ = root.set_attribute("data-theme", if light { "light" } else { "dark" });
     }
     if let Ok(Some(meta)) = document.query_selector("meta[name=theme-color]") {
-        let _ = meta.set_attribute("content", if light { "#ebeae6" } else { "#161a22" });
+        let _ = meta.set_attribute("content", if light { "#ecebe7" } else { "#181a1f" });
     }
 }
 

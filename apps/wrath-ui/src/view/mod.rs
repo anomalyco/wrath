@@ -388,6 +388,28 @@ fn theme(dark: bool) -> &'static rune_kit::Kit {
         ty.text_xsmall = TextStyle::new(12.0, 400.0).lh(16.0);
         ty.text_xsmall_medium = TextStyle::new(12.0, 500.0).lh(16.0);
         ty.mono = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+        let c = &mut kit.c;
+        if dark {
+            c.text_base = surface::srgb(224, 227, 232);
+            c.text_muted = surface::srgb(144, 150, 162);
+            c.text_faint = surface::srgb(102, 108, 120);
+            c.icon_base = surface::srgb(196, 200, 208);
+            c.icon_muted = surface::srgb(138, 144, 156);
+            c.icon_faint = surface::srgb(96, 102, 114);
+            c.border_muted = surface::hairline(true);
+            c.border_base = surface::srgba(218, 226, 240, 0.08);
+            c.border_strong = surface::srgba(218, 226, 240, 0.13);
+        } else {
+            c.text_base = surface::srgb(38, 41, 46);
+            c.text_muted = surface::srgb(104, 108, 116);
+            c.text_faint = surface::srgb(146, 149, 156);
+            c.icon_base = surface::srgb(74, 78, 86);
+            c.icon_muted = surface::srgb(112, 116, 124);
+            c.icon_faint = surface::srgb(154, 157, 164);
+            c.border_muted = surface::hairline(false);
+            c.border_base = surface::srgba(0, 0, 0, 0.07);
+            c.border_strong = surface::srgba(0, 0, 0, 0.12);
+        }
         kit
     })
 }

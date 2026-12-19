@@ -284,7 +284,7 @@ mod tests {
         rt.frame(0.0);
         let children = [format!("{GROUP}/left"), format!("{GROUP}/right")];
         assert!(rt.find(&format!("device-row-{GROUP}")).is_some());
-        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("1/2 on")));
+        assert!(!rt.elements().iter().any(|e| matches!(e.text.as_deref(), Some("1/2 on" | "2 lights" | "1 light"))));
         for path in &children {
             assert!(rt.find(&format!("device-row-{path}")).is_none());
         }
@@ -308,6 +308,24 @@ mod tests {
         for path in &children {
             assert!(rt.find(&format!("device-row-{path}")).is_some());
         }
+
+        // A group with a single underlying light presents as one plain light until Settings is opened.
+        let mut s = State::default();
+        linked_lights(&mut s, false);
+        s.things.retain(|t| t.primary_path != children[1]);
+        let mut rt = Runtime::new(s, crate::view::view, (390.0, 844.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find(&format!("device-row-{GROUP}")).is_some());
+        assert!(rt.find(&format!("device-row-{}", children[0])).is_none());
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref() == Some("1 light")));
+        expand(&mut rt.state, GROUP);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&format!("linked-light-{}", children[0])).is_none());
+        rt.state.devices.settings_expanded.insert(GROUP.to_owned());
+        rt.invalidate();
+        rt.frame(2.0 / 60.0);
+        assert!(rt.find(&format!("linked-light-{}", children[0])).is_some());
     }
 
     #[test]

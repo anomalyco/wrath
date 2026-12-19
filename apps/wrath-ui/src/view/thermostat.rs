@@ -165,7 +165,7 @@ pub(super) fn range(s: &State, k: &Kit, path: &str, name: &str, t: &ThermostatVi
         rail = rail.child(scale.band(k, start, end, band.key(format!("thermo-fill-{path}"))));
     }
     if let Some(current) = t.current_c {
-        let ink = if k.dark { surface::srgba(255, 255, 255, 0.55) } else { surface::srgba(20, 24, 32, 0.40) };
+        let ink = if k.dark { surface::srgba(230, 234, 240, 0.42) } else { surface::srgba(30, 34, 42, 0.30) };
         rail = rail.child(
             el().left_frac(domain.position(current))
                 .w(0.0)
@@ -194,7 +194,7 @@ pub(super) fn range(s: &State, k: &Kit, path: &str, name: &str, t: &ThermostatVi
                 dispatch(s, Msg::Device(DeviceMsg::StepThermostat { path: path.clone(), which, steps }), tx);
                 true
             });
-        rail = rail.child(scale.thumb(k, domain.position(c), ink, handle));
+        rail = rail.child(scale.thumb(k, domain.position(c), pair.then_some(ink), handle));
     }
     let mut track = scale.track(k).key(format!("thermo-track-{path}")).child(rail);
     if !active || busy {

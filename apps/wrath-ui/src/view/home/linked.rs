@@ -48,35 +48,6 @@ pub(super) fn needs_attention(s: &State, path: &str) -> bool {
         || s.cover_confirm.as_ref().is_some_and(|c| c.path == path)
 }
 
-pub(super) fn count(s: &State, members: &[&ThingRecord]) -> String {
-    let n = members.len();
-    let on = members.iter().filter(|t| s.is_active_light(t)).count();
-    if on > 0 && on < n {
-        format!("{on}/{n} on")
-    } else if n == 1 {
-        "1 light".to_owned()
-    } else {
-        format!("{n} lights")
-    }
-}
-
-pub(super) fn badge(k: &Kit, label: &str) -> El {
-    let layers = el().size(13.0, 12.0)
-        .child(el().absolute(0.0, 0.0).size(11.0, 8.0).radius(2.5).border(1.2, k.c.text_muted))
-        .child(el().absolute(2.0, 3.0).size(11.0, 8.0).radius(2.5)
-            .fill(surface::control(k.dark)).border(1.2, k.c.text_muted));
-    row().center_y().gap(5.0).px(7.0).h(24.0).radius(8.0)
-        .fill(surface::control(k.dark)).a11y_hidden()
-        .child(layers)
-        .child(text(label).font(k.ty.text_xsmall_medium).color(k.c.text_base).nowrap())
-}
-
-pub(super) fn peek(dark: bool) -> El {
-    el().pin(Some(8.0), None, Some(8.0), Some(-4.0)).h(34.0)
-        .radius(surface::R_PAGE).continuous_corners().a11y_hidden()
-        .fill(if dark { surface::control(dark) } else { surface::srgb(212, 209, 199) })
-}
-
 pub(super) fn toggle(badge: El, path: &str, name: &str, active: bool) -> El {
     let target = path.to_owned();
     el().key(format!("device-badge-btn-{path}"))
@@ -94,8 +65,8 @@ pub(super) fn toggle(badge: El, path: &str, name: &str, active: bool) -> El {
 
 pub(super) fn section(s: &State, k: &Kit, room: &str, members: &[&ThingRecord]) -> El {
     let mut stack = col().w_full().pl(14.0).gap(4.0)
-        .child(el().pin(Some(16.0), Some(5.0), None, Some(10.0)).w(2.0).radius(1.0)
-            .fill(surface::control_active(k.dark)).a11y_hidden());
+        .child(el().pin(Some(16.0), Some(5.0), None, Some(10.0)).w(1.5).radius(0.75)
+            .fill(if k.dark { surface::srgba(220, 228, 242, 0.10) } else { surface::srgba(0, 0, 0, 0.08) }).a11y_hidden());
     for member in members {
         let path = &member.primary_path;
         let name = display_name_in_room(s, member, room, members);
@@ -133,7 +104,8 @@ pub(super) fn section(s: &State, k: &Kit, room: &str, members: &[&ThingRecord]) 
             .children(dimmer.then(|| tile_inline_slider(path, &name, DeviceKind::Light, active,
                 s.devices.active_slider.as_deref() == Some(path), level, k.dark))));
     }
+    let heading = if members.len() == 1 { "Underlying light" } else { "Lights" };
     col().w_full().pb(4.0).gap(4.0)
-        .child(text("Linked lights").pl(16.0).font(ty_section_title()).color(k.c.text_muted))
+        .child(text(heading).pl(16.0).font(ty_section_title()).color(k.c.text_muted))
         .child(stack)
 }

@@ -1001,22 +1001,6 @@ fn color_wheel_control(
         .size(diameter, diameter)
         .radius(radius)
         .conic_gradient([0.5, 0.5], 0.0, wheel_stops)
-        .box_shadow(rune::Shadow {
-            x: 0.0,
-            y: 2.0,
-            blur: 1.5,
-            spread: 0.0,
-            color: super::surface::srgba(0, 0, 0, if dark { 0.25 } else { 0.11 }),
-            inset: true,
-        })
-        .box_shadow(rune::Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 0.5,
-            spread: 0.0,
-            color: if dark { super::surface::srgba(255, 255, 255, 0.08) } else { super::surface::srgba(255, 255, 255, 0.9) },
-            inset: false,
-        })
         .child(
             el().absolute(0.0, 0.0)
                 .size(diameter, diameter)
@@ -1126,7 +1110,7 @@ fn color_wheel_control(
                 .radius(radius + 6.0)
                 .border(1.0, surface::hairline(dark))
                 .center()
-                .child(disc.border(1.0, surface::srgba(0, 0, 0, 0.20))),
+                .child(disc.border(1.0, surface::hairline(dark))),
         )
         .label(format!("{name} color"))
 }

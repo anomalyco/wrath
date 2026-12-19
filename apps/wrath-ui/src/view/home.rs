@@ -574,8 +574,12 @@ fn room_section(
                     Some(short.as_str())
                 };
                 let members = groups.members(path);
-                let linked = (s.devices.expanded.contains(path) && !members.is_empty())
-                    .then(|| linked::section(s, k, &room_name, members));
+                let show_linked = s.devices.expanded.contains(path)
+                    && (members.len() >= 2
+                        || (members.len() == 1
+                            && (s.devices.settings_expanded.contains(path)
+                                || s.devices.expanded.contains(&members[0].primary_path))));
+                let linked = show_linked.then(|| linked::section(s, k, &room_name, members));
                 let row = device_row(s, k, dark, thing, false, row_label, linked);
                 grid = grid.child(row_card.child(row));
             } else {
@@ -1129,7 +1133,14 @@ fn tile_inline_slider(
         span = span.child(surface::style_slider_fill(fill, accent, bar_h / 2.0, dark));
     }
     let cap = el().pin(None, Some((bar_h - 14.0) / 2.0), Some(-7.0), None).size(14.0, 14.0);
-    span = span.child(surface::style_slider_thumb(cap, 5.5, dark));
+    let thumb = if active {
+        surface::style_slider_thumb(cap, 5.5, dark)
+    } else {
+        cap.radius(5.5)
+            .continuous_corners()
+            .fill(if dark { surface::srgb(108, 114, 126) } else { surface::srgb(238, 237, 232) })
+    };
+    span = span.child(thumb);
     let groove = surface::style_slider_track(row().w_full().h(bar_h).a11y_hidden(), bar_h / 2.0, dark)
         .child(slider_span(clamped, 7.0, span));
 
@@ -1180,15 +1191,17 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
 
     let palette = surface::device_palette(view.kind, active, intensity, climate_mode.as_deref(), dark);
     let badge = device_badge(s, path, &full_name, view.kind, palette, active.then_some(level.unwrap_or(0.66)), dark);
-    let count = (!members.is_empty() && s.devices.active_slider.as_deref() != Some(path))
-        .then(|| linked::count(s, members));
-
     let pending = s.devices.pending_label(path);
     let status = pending.as_deref().unwrap_or(&raw_status);
+    let more_label = if members.len() >= 2 {
+        format!("{full_name}, {status}, {} lights. Details", members.len())
+    } else {
+        format!("{full_name}, {status}. Details")
+    };
     let mut more_btn = row()
         .key(format!("device-more-{path}"))
         .role("button")
-        .label(format!("{full_name}, {}. Details", count.as_deref().unwrap_or(status)))
+        .label(more_label)
         .focusable(true)
         .min_w(44.0)
         .h(44.0)
@@ -1204,8 +1217,6 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
         });
     if pending.is_some() {
         more_btn = more_btn.child(rune_kit::Loader::new().size(16.0).color(k.c.icon_base).build(k).a11y_hidden());
-    } else if let Some(label) = count {
-        more_btn = more_btn.child(linked::badge(k, &label));
     } else if let Some(val) = metric {
         more_btn = more_btn.child(
             text(val)
@@ -1325,7 +1336,6 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
         .key(format!("device-row-{path}"))
         .grow(1.0)
         .min_w(0.0)
-        .children((!members.is_empty()).then(|| linked::peek(dark)))
         .child(tile_body)
 }
 

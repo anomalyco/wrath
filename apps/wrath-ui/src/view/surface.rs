@@ -1,4 +1,4 @@
-//! Overhead light on stone cards, raised controls and shallow recessed tracks.
+//! Calm flat-tonal surfaces, soft contrast tokens, and device icons.
 
 use rune::{Color, El, Icon, Shadow, Spring};
 
@@ -38,17 +38,6 @@ fn lerp_srgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {
     srgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
-/// Linearly blends two `Color`s in linear space.
-pub(super) fn mix_color(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-}
-
 /// Converts HSV (`hue_deg` in 0..360, `sat` in 0..1, full value) into Rune's linear sRGB `Color`.
 pub(super) fn hsv_to_color(hue_deg: f64, sat: f64) -> Color {
     let h = hue_deg.rem_euclid(360.0) / 60.0;
@@ -73,78 +62,42 @@ fn shadow(y: f32, blur: f32, spread: f32, color: Color, inset: bool) -> Shadow {
     Shadow { x: 0.0, y, blur, spread, color, inset }
 }
 
-fn shade(dark: bool, night: f32, day: f32) -> Color {
-    srgba(0, 0, 0, if dark { night } else { day })
-}
-
-// A muted reflection keeps hairlines soft in linear blending too.
-fn sheen(dark: bool, night: f32, day: f32) -> Color {
-    if dark { srgba(192, 194, 202, night) } else { srgba(255, 255, 255, day) }
-}
-
 pub(super) fn style_canvas(node: El, dark: bool) -> El {
-    let (top, bottom) = if dark {
-        (srgb(22, 26, 34), srgb(15, 18, 24))
-    } else {
-        (srgb(235, 234, 230), srgb(227, 225, 219))
-    };
-    let node = node.fill(top).gradient(top, bottom);
-    if !dark {
-        return node;
-    }
-    node.child(rune::el().absolute(0.0, 0.0).w_full().h_full().a11y_hidden()
-        .radial_gradient([0.0, 0.0], 680.0, [
-            (0.0, srgba(56, 72, 104, 0.16)),
-            (1.0, srgba(56, 72, 104, 0.0)),
-        ]))
+    node.fill(if dark { srgb(24, 26, 31) } else { srgb(236, 235, 231) })
 }
 
 pub(super) fn frost(node: El, dark: bool) -> El {
-    let (top, bottom) = if dark {
-        (srgba(22, 25, 32, 0.78), srgba(22, 25, 32, 0.52))
-    } else {
-        (srgba(235, 234, 230, 0.80), srgba(235, 234, 230, 0.54))
-    };
-    node.backdrop_blur(24.0).gradient(top, bottom)
-        .child(rune::el().pin(Some(0.0), None, Some(0.0), Some(0.0))
-            .h(0.5).fill(hairline(dark)).a11y_hidden())
+    let tint = if dark { srgba(24, 26, 31, 0.78) } else { srgba(236, 235, 231, 0.80) };
+    node.backdrop_blur(24.0)
+        .fill(tint)
+        .child(rune::el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(0.5).fill(hairline(dark)).a11y_hidden())
 }
 
 fn edge(dark: bool) -> Color {
-    if dark { srgba(210, 220, 240, 0.07) } else { srgba(0, 0, 0, 0.085) }
+    if dark { srgba(216, 224, 238, 0.055) } else { srgba(0, 0, 0, 0.05) }
 }
 
-fn elevated(node: El, dark: bool, radius: f32, top: Color, bottom: Color) -> El {
-    let catchlight = if dark { srgba(224, 232, 248, 0.095) } else { srgba(255, 255, 255, 0.94) };
-    node.radius(radius)
+fn panel(node: El, dark: bool, radius: f32, fill: Color) -> El {
+    let out = node
+        .radius(radius)
         .continuous_corners()
-        .fill(bottom)
-        .gradient(top, bottom)
-        .box_shadow(shadow(1.0, 0.0, 0.0, catchlight, true))
-        .box_shadow(shadow(-1.0, 0.0, 0.0, shade(dark, 0.30, 0.045), true))
-        .box_shadow(shadow(0.0, 0.0, 0.5, edge(dark), true))
-        .box_shadow(shadow(1.0, 1.5, 0.0, shade(dark, 0.34, 0.065), false))
-        .box_shadow(shadow(2.0, 4.0, -1.0, shade(dark, 0.18, 0.03), false))
+        .fill(fill)
+        .box_shadow(shadow(0.0, 0.0, 0.5, edge(dark), true));
+    if dark {
+        out
+    } else {
+        out.box_shadow(shadow(1.0, 2.0, 0.0, srgba(0, 0, 0, 0.025), false))
+    }
 }
 
 pub(super) fn style_card(node: El, dark: bool, radius: f32) -> El {
-    let (top, bottom) = if dark {
-        (srgb(34, 38, 47), srgb(28, 32, 40))
-    } else {
-        (srgb(249, 248, 246), srgb(244, 243, 240))
-    };
-    elevated(node, dark, radius, top, bottom)
+    panel(node, dark, radius, if dark { srgb(33, 36, 43) } else { srgb(247, 246, 243) })
 }
 
 /// Safety alerts need a stronger field than a recoverable inline error.
 pub(super) fn alert_card(node: El, dark: bool, urgent: bool) -> El {
     let card = if urgent {
-        let (top, bottom) = if dark {
-            (srgb(63, 27, 35), srgb(49, 22, 29))
-        } else {
-            (srgb(253, 238, 238), srgb(247, 227, 228))
-        };
-        elevated(node, dark, R_INNER, top, bottom)
+        panel(node, dark, R_INNER, if dark { srgb(56, 31, 36) } else { srgb(249, 236, 236) })
     } else {
         style_card(node, dark, R_INNER)
     };
@@ -159,26 +112,29 @@ pub(super) fn alert_card(node: El, dark: bool, urgent: bool) -> El {
 }
 
 pub(super) fn confirmation(node: El, dark: bool) -> El {
-    style_card(node, dark, R_INNER).mx(16.0).mb(12.0).pt(12.0)
+    panel(node, dark, R_INNER, if dark { srgb(39, 43, 51) } else { srgb(241, 240, 236) })
+        .mx(16.0)
+        .mb(12.0)
+        .pt(12.0)
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct DevicePalette {
-    surface: Option<(Color, Color)>,
+    surface: Option<Color>,
     badge: Color,
     pub ink: Color,
 }
 
 fn climate_palette(mode: &str, dark: bool) -> DevicePalette {
-    let (top, bottom, badge, ink) = match (mode, dark) {
-        ("cool" | "cooling", true) => (srgb(24, 50, 74), srgb(18, 38, 58), srgb(34, 68, 102), srgb(112, 188, 250)),
-        ("cool" | "cooling", false) => (srgb(233, 243, 253), srgb(222, 236, 250), srgb(202, 226, 248), srgb(28, 98, 174)),
-        ("heat" | "heating", true) => (srgb(68, 39, 28), srgb(52, 29, 21), srgb(92, 52, 36), srgb(244, 148, 98)),
-        ("heat" | "heating", false) => (srgb(252, 238, 230), srgb(249, 228, 217), srgb(244, 210, 192), srgb(184, 72, 32)),
-        (_, true) => (srgb(27, 49, 54), srgb(21, 38, 43), srgb(38, 66, 72), srgb(116, 198, 200)),
-        (_, false) => (srgb(231, 244, 244), srgb(220, 238, 238), srgb(198, 228, 228), srgb(30, 116, 120)),
+    let (surface, badge, ink) = match (mode, dark) {
+        ("cool" | "cooling", true) => (srgb(28, 46, 62), srgb(37, 60, 81), srgb(126, 180, 226)),
+        ("cool" | "cooling", false) => (srgb(233, 241, 249), srgb(212, 228, 243), srgb(54, 112, 166)),
+        ("heat" | "heating", true) => (srgb(58, 39, 32), srgb(74, 50, 41), srgb(218, 144, 108)),
+        ("heat" | "heating", false) => (srgb(249, 238, 232), srgb(240, 218, 206), srgb(172, 88, 54)),
+        (_, true) => (srgb(29, 46, 50), srgb(39, 61, 66), srgb(120, 180, 182)),
+        (_, false) => (srgb(232, 242, 242), srgb(211, 229, 229), srgb(54, 120, 124)),
     };
-    DevicePalette { surface: Some((top, bottom)), badge, ink }
+    DevicePalette { surface: Some(surface), badge, ink }
 }
 
 pub(super) fn device_palette(kind: DeviceKind, active: bool, intensity: f32, mode: Option<&str>, dark: bool) -> DevicePalette {
@@ -186,32 +142,32 @@ pub(super) fn device_palette(kind: DeviceKind, active: bool, intensity: f32, mod
         return DevicePalette {
             surface: None,
             badge: control(dark),
-            ink: if dark { srgb(158, 158, 162) } else { srgb(91, 90, 88) },
+            ink: if dark { srgb(144, 150, 162) } else { srgb(104, 108, 116) },
         };
     }
-    let (top, bottom, badge, ink) = match (kind, dark) {
+    let (surface, badge, ink) = match (kind, dark) {
         (DeviceKind::Thermostat, _) => return climate_palette(mode.unwrap_or("idle"), dark),
         (DeviceKind::Light, true) => (
-            lerp_srgb((42, 42, 46), (68, 58, 43), intensity),
-            lerp_srgb((33, 34, 38), (52, 44, 34), intensity),
-            srgb(78, 64, 42), brass(dark),
+            lerp_srgb((38, 39, 44), (56, 50, 41), intensity),
+            srgb(68, 59, 46),
+            brass(dark),
         ),
         (DeviceKind::Light, false) => (
-            lerp_srgb((249, 248, 245), (249, 242, 228), intensity),
-            lerp_srgb((244, 243, 239), (243, 234, 214), intensity),
-            srgb(240, 228, 204), brass(dark),
+            lerp_srgb((246, 245, 242), (245, 239, 227), intensity),
+            srgb(236, 226, 206),
+            brass(dark),
         ),
-        (DeviceKind::Fan, true) => (srgb(34, 46, 56), srgb(27, 37, 46), srgb(46, 62, 76), srgb(168, 206, 230)),
-        (DeviceKind::Fan, false) => (srgb(238, 244, 248), srgb(229, 238, 244), srgb(214, 229, 238), srgb(52, 102, 134)),
-        (_, true) => (srgb(42, 47, 58), srgb(34, 39, 49), control_active(dark), silver(dark)),
-        (_, false) => (srgb(254, 254, 252), srgb(250, 249, 246), srgb(232, 231, 226), silver(dark)),
+        (DeviceKind::Fan, true) => (srgb(35, 44, 52), srgb(45, 57, 67), srgb(156, 188, 210)),
+        (DeviceKind::Fan, false) => (srgb(236, 242, 246), srgb(218, 230, 238), srgb(70, 112, 140)),
+        (_, true) => (srgb(39, 43, 52), control_active(dark), silver(dark)),
+        (_, false) => (srgb(250, 249, 246), srgb(232, 231, 226), silver(dark)),
     };
-    DevicePalette { surface: Some((top, bottom)), badge, ink }
+    DevicePalette { surface: Some(surface), badge, ink }
 }
 
 pub(super) fn style_device_surface(node: El, palette: DevicePalette, dark: bool) -> El {
     match palette.surface {
-        Some((top, bottom)) => elevated(node, dark, R_PAGE, top, bottom),
+        Some(fill) => panel(node, dark, R_PAGE, fill),
         None => style_card(node, dark, R_PAGE),
     }
 }
@@ -222,161 +178,131 @@ pub(super) fn style_approval_card(node: El, dark: bool) -> El {
             .pin(Some(7.0), Some(12.0), None, Some(12.0))
             .w(2.5)
             .radius(1.25)
-            .fill(if dark { srgb(193, 133, 81) } else { srgb(161, 93, 53) })
+            .fill(amber(dark))
             .a11y_hidden(),
     )
 }
 
 pub(super) fn tactile_press(node: El, scale: f32, dark: bool) -> El {
     node.press_scale(scale)
-        .press_offset(0.0, 1.0)
-        .press_brightness(if dark { 1.04 } else { 0.985 })
-        .press_motion(Spring::new(0.12, 0.0), Spring::new(0.28, 0.12))
+        .press_brightness(if dark { 1.03 } else { 0.985 })
+        .press_motion(Spring::new(0.12, 0.0), Spring::new(0.26, 0.10))
 }
 
-fn raised(node: El, dark: bool, top: Color, bottom: Color, glint: Color) -> El {
-    node.continuous_corners()
-        .fill(bottom)
-        .gradient(top, bottom)
-        .box_shadow(shadow(1.0, 0.0, 0.0, glint, true))
+fn flat_control(node: El, dark: bool, radius: f32, fill: Color) -> El {
+    node.radius(radius)
+        .continuous_corners()
+        .fill(fill)
         .box_shadow(shadow(0.0, 0.0, 0.5, edge(dark), true))
-        .box_shadow(shadow(1.0, 1.5, 0.0, shade(dark, 0.30, 0.06), false))
 }
 
 pub(super) fn style_control_outset(node: El, active: bool, dark: bool) -> El {
-    let (top, bottom) = match (active, dark) {
-        (false, true) => (srgb(48, 53, 64), srgb(41, 46, 56)),
-        (false, false) => (srgb(241, 240, 236), srgb(234, 232, 227)),
-        (true, true) => (srgb(66, 72, 86), srgb(56, 62, 74)),
-        (true, false) => (srgb(253, 253, 251), srgb(248, 247, 244)),
-    };
-    raised(node.radius(R_CTRL), dark, top, bottom, sheen(dark, 0.10, 0.94))
+    let fill = if active { control_active(dark) } else { control(dark) };
+    flat_control(node, dark, R_CTRL, fill)
 }
 
 pub(super) fn style_control_primary(node: El, dark: bool) -> El {
-    let (top, bottom) = if dark {
-        (srgb(232, 229, 222), srgb(218, 214, 206))
-    } else {
-        (srgb(28, 28, 30), srgb(18, 18, 20))
-    };
-    raised(node.radius(R_CTRL), dark, top, bottom, sheen(!dark, 0.14, 0.90))
+    let fill = if dark { srgb(194, 198, 206) } else { srgb(58, 62, 70) };
+    node.radius(R_CTRL).continuous_corners().fill(fill)
 }
 
 pub(super) fn primary_ink(dark: bool) -> Color {
-    if dark { srgb(18, 18, 20) } else { srgb(246, 245, 242) }
+    if dark { srgb(26, 28, 33) } else { srgb(246, 245, 242) }
 }
 
 pub(super) fn icon_face(size: f32, dark: bool) -> El {
     style_control_outset(rune::el().size(size, size).center(), false, dark)
 }
 
-pub(super) fn badge(palette: DevicePalette, dark: bool) -> El {
-    let fill = palette.badge;
-    raised(
-        rune::el().size(32.0, 32.0).radius(R_BADGE).center(),
-        dark, fill, fill, sheen(dark, 0.085, 0.92),
-    )
+pub(super) fn badge(palette: DevicePalette, _dark: bool) -> El {
+    rune::el()
+        .size(32.0, 32.0)
+        .radius(R_BADGE)
+        .continuous_corners()
+        .fill(palette.badge)
+        .center()
 }
 
 pub(super) fn style_segment_track(node: El, dark: bool) -> El {
-    well(node, R_TRACK, dark)
+    let fill = if dark { srgb(25, 28, 34) } else { srgb(225, 224, 219) };
+    node.radius(R_TRACK)
+        .continuous_corners()
+        .fill(fill)
 }
 
 pub(super) fn style_segment_thumb(node: El, radius: f32, dark: bool) -> El {
     if dark {
-        return style_control_outset(node, true, true).radius(radius);
+        return node.radius(radius).continuous_corners().fill(srgb(56, 61, 72));
     }
     node.radius(radius)
         .continuous_corners()
-        .fill(srgb(253, 253, 251))
-        .box_shadow(shadow(0.0, 0.0, 1.0, srgba(0, 0, 0, 0.12), true))
-        .box_shadow(shadow(1.0, 2.0, 0.0, srgba(0, 0, 0, 0.11), false))
+        .fill(srgb(252, 251, 249))
+        .box_shadow(shadow(0.5, 1.5, 0.0, srgba(0, 0, 0, 0.06), false))
 }
 
 pub(super) fn style_slider_track(node: El, radius: f32, dark: bool) -> El {
-    let (top, bottom, edge) = if dark {
-        (srgb(52, 58, 70), srgb(56, 62, 74), srgba(255, 255, 255, 0.11))
-    } else {
-        (srgb(220, 218, 212), srgb(226, 224, 218), srgba(0, 0, 0, 0.08))
-    };
-    node.radius(radius)
-        .continuous_corners()
-        .fill(bottom)
-        .gradient(top, bottom)
-        .box_shadow(shadow(1.0, 0.0, 0.0, shade(dark, 0.36, 0.12), true))
-        .box_shadow(shadow(0.0, 0.0, 0.5, edge, true))
-}
-
-fn well(node: El, radius: f32, dark: bool) -> El {
-    let (top, bottom) = if dark {
-        (srgb(22, 25, 32), srgb(25, 29, 37))
-    } else {
-        (srgb(218, 216, 211), srgb(224, 222, 217))
-    };
-    node.radius(radius)
-        .continuous_corners()
-        .fill(bottom)
-        .gradient(top, bottom)
-        .box_shadow(shadow(1.0, 0.0, 0.0, shade(dark, 0.44, 0.12), true))
-        .box_shadow(shadow(0.0, 0.0, 0.5, edge(dark), true))
-        .box_shadow(shadow(1.0, 0.0, 0.0, sheen(dark, 0.055, 0.90), false))
+    let fill = if dark { srgb(48, 52, 62) } else { srgb(224, 223, 218) };
+    node.radius(radius).continuous_corners().fill(fill)
 }
 
 pub(super) fn switch_face(on: bool, dark: bool) -> El {
-    let slot = rune::el().size(38.0, 22.0).radius(11.0);
-    let slot = if on {
-        slot.fill(if dark { srgb(218, 214, 206) } else { srgb(30, 30, 33) })
-            .box_shadow(shadow(1.0, 0.0, 0.0, shade(dark, 0.22, 0.25), true))
-    } else {
-        well(slot, R_TRACK, dark)
-    };
-    let thumb = rune::el().absolute(if on { 19.0 } else { 3.0 }, 3.0).size(16.0, 16.0).radius(8.0);
-    let thumb = if on {
-        thumb.fill(if dark { srgb(22, 22, 24) } else { srgb(248, 247, 244) })
-    } else {
-        style_slider_thumb(thumb, 8.0, dark)
-    };
+    let slot = rune::el()
+        .size(38.0, 22.0)
+        .radius(11.0)
+        .fill(match (on, dark) {
+            (true, true) => srgb(192, 198, 208),
+            (true, false) => srgb(68, 73, 82),
+            (false, true) => srgb(48, 52, 62),
+            (false, false) => srgb(218, 217, 212),
+        });
+    let thumb = rune::el()
+        .absolute(if on { 19.0 } else { 3.0 }, 3.0)
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(match (on, dark) {
+            (true, true) => srgb(26, 28, 33),
+            (true, false) => srgb(250, 249, 247),
+            (false, true) => srgb(154, 160, 170),
+            (false, false) => srgb(250, 249, 247),
+        });
     slot.child(thumb).a11y_hidden()
 }
 
-pub(super) fn style_slider_fill(node: El, accent: Color, radius: f32, dark: bool) -> El {
-    let top = mix_color(accent, srgb(255, 255, 255), if dark { 0.04 } else { 0.008 });
-    let bottom = mix_color(accent, srgb(0, 0, 0), 0.08);
-    node.radius(radius)
-        .continuous_corners()
-        .fill(accent)
-        .gradient(top, bottom)
-        .box_shadow(shadow(1.0, 0.0, 0.0, sheen(dark, 0.09, 0.09), true))
+pub(super) fn style_slider_fill(node: El, accent: Color, radius: f32, _dark: bool) -> El {
+    node.radius(radius).continuous_corners().fill(accent)
 }
 
 pub(super) fn style_slider_thumb(node: El, radius: f32, dark: bool) -> El {
-    let (top, bottom) = if dark {
-        (srgb(119, 119, 121), srgb(73, 73, 76))
+    let (fill, line, drop) = if dark {
+        (srgb(206, 210, 218), srgba(0, 0, 0, 0.14), srgba(0, 0, 0, 0.12))
     } else {
-        (srgb(253, 252, 249), srgb(208, 206, 201))
+        (srgb(252, 251, 249), srgba(0, 0, 0, 0.08), srgba(0, 0, 0, 0.08))
     };
-    raised(node.radius(radius), dark, top, bottom, sheen(dark, 0.38, 0.98))
-        .box_shadow(shadow(0.0, 0.0, 0.5, shade(dark, 0.36, 0.20), true))
+    node.radius(radius)
+        .continuous_corners()
+        .fill(fill)
+        .box_shadow(shadow(0.0, 0.0, 0.5, line, true))
+        .box_shadow(shadow(0.5, 1.5, 0.0, drop, false))
 }
 
 pub(super) fn chrome(dark: bool) -> Color {
-    if dark { srgb(20, 23, 30) } else { srgb(240, 239, 235) }
+    if dark { srgb(22, 24, 29) } else { srgb(240, 239, 235) }
 }
 
 pub(super) fn control(dark: bool) -> Color {
-    if dark { srgb(48, 53, 64) } else { srgb(237, 236, 231) }
+    if dark { srgb(43, 47, 56) } else { srgb(235, 234, 229) }
 }
 
 pub(super) fn control_active(dark: bool) -> Color {
-    if dark { srgb(66, 72, 86) } else { srgb(251, 250, 248) }
+    if dark { srgb(58, 63, 74) } else { srgb(252, 251, 249) }
 }
 
 pub(super) fn hairline(dark: bool) -> Color {
-    if dark { srgba(220, 230, 248, 0.075) } else { srgba(0, 0, 0, 0.075) }
+    if dark { srgba(220, 228, 242, 0.055) } else { srgba(0, 0, 0, 0.055) }
 }
 
 pub(super) fn amber(dark: bool) -> Color {
-    if dark { srgb(204, 158, 86) } else { srgb(150, 106, 38) }
+    if dark { srgb(196, 158, 92) } else { srgb(156, 116, 52) }
 }
 
 pub(super) fn warning_dot(dark: bool) -> El {
@@ -385,23 +311,23 @@ pub(super) fn warning_dot(dark: bool) -> El {
 
 pub(super) fn slider_ink(light: bool, dark: bool) -> Color {
     match (light, dark) {
-        (true, false) => srgb(176, 132, 58),
+        (true, false) => srgb(162, 122, 54),
         (true, true) => brass(dark),
-        (false, true) => srgb(198, 198, 204),
-        (false, false) => silver(dark),
+        (false, true) => srgb(158, 164, 176),
+        (false, false) => srgb(96, 102, 112),
     }
 }
 
 pub(super) fn brass(dark: bool) -> Color {
-    if dark { srgb(238, 198, 122) } else { srgb(154, 112, 46) }
+    if dark { srgb(218, 182, 114) } else { srgb(156, 116, 52) }
 }
 
 pub(super) fn silver(dark: bool) -> Color {
-    if dark { srgb(224, 224, 228) } else { srgb(34, 34, 38) }
+    if dark { srgb(184, 190, 200) } else { srgb(76, 81, 90) }
 }
 
 pub(super) fn crimson(dark: bool) -> Color {
-    if dark { srgb(220, 126, 118) } else { srgb(156, 48, 42) }
+    if dark { srgb(206, 122, 116) } else { srgb(164, 68, 62) }
 }
 
 pub(super) fn climate_ink(mode: Option<&str>, dark: bool, muted: Color) -> Color {
