@@ -391,22 +391,22 @@ fn theme(dark: bool) -> &'static rune_kit::Kit {
         ty.mono = TextStyle::new(12.0, 400.0).mono().lh(18.0);
         let c = &mut kit.c;
         if dark {
-            c.text_base = surface::srgb(224, 227, 232);
-            c.text_muted = surface::srgb(144, 150, 162);
-            c.text_faint = surface::srgb(102, 108, 120);
-            c.icon_base = surface::srgb(196, 200, 208);
-            c.icon_muted = surface::srgb(138, 144, 156);
-            c.icon_faint = surface::srgb(96, 102, 114);
+            c.text_base = surface::srgb(228, 230, 235);
+            c.text_muted = surface::srgb(158, 164, 174);
+            c.text_faint = surface::srgb(112, 118, 130);
+            c.icon_base = surface::srgb(200, 204, 212);
+            c.icon_muted = surface::srgb(148, 154, 166);
+            c.icon_faint = surface::srgb(104, 110, 122);
             c.border_muted = surface::hairline(true);
-            c.border_base = surface::srgba(218, 226, 240, 0.08);
-            c.border_strong = surface::srgba(218, 226, 240, 0.13);
+            c.border_base = surface::srgba(255, 255, 255, 0.08);
+            c.border_strong = surface::srgba(255, 255, 255, 0.13);
         } else {
-            c.text_base = surface::srgb(38, 41, 46);
-            c.text_muted = surface::srgb(104, 108, 116);
-            c.text_faint = surface::srgb(146, 149, 156);
-            c.icon_base = surface::srgb(74, 78, 86);
-            c.icon_muted = surface::srgb(112, 116, 124);
-            c.icon_faint = surface::srgb(154, 157, 164);
+            c.text_base = surface::srgb(36, 39, 44);
+            c.text_muted = surface::srgb(88, 92, 100);
+            c.text_faint = surface::srgb(124, 128, 136);
+            c.icon_base = surface::srgb(68, 72, 80);
+            c.icon_muted = surface::srgb(96, 100, 108);
+            c.icon_faint = surface::srgb(138, 142, 150);
             c.border_muted = surface::hairline(false);
             c.border_base = surface::srgba(0, 0, 0, 0.07);
             c.border_strong = surface::srgba(0, 0, 0, 0.12);

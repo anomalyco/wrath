@@ -38,6 +38,30 @@ fn lerp_srgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color {
     srgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
 }
 
+/// Samples a 7-stop OKLCH gradient from `start` to `end` along the positive hue arc
+/// (warm -> sage/teal -> cool) with slightly softened midpoint chroma so complementary
+/// hues stay luminous without crossing the muddy grey neutral axis or turning neon.
+pub(super) fn oklch_ramp(start: Color, end: Color) -> [(f32, Color); 7] {
+    let [l1, a1, b1, _] = start.to_oklab();
+    let [l2, a2, b2, _] = end.to_oklab();
+    let c1 = a1.hypot(b1);
+    let c2 = a2.hypot(b2);
+    let h1 = b1.atan2(a1).to_degrees().rem_euclid(360.0);
+    let h2 = b2.atan2(a2).to_degrees().rem_euclid(360.0);
+    let dh = (h2 - h1).rem_euclid(360.0);
+    let mut stops = [(0.0, start); 7];
+    for (i, slot) in stops.iter_mut().enumerate() {
+        let t = i as f32 / 6.0;
+        let l = l1 + (l2 - l1) * t;
+        // Gently ease chroma in the center (0.72 at midpoint) to keep the teal transition serene.
+        let arch = 4.0 * t * (1.0 - t);
+        let c = (c1 + (c2 - c1) * t) * (1.0 - 0.28 * arch);
+        let h = (h1 + dh * t).rem_euclid(360.0);
+        *slot = (t, rune::color::oklch_mapped(l, c, h));
+    }
+    stops
+}
+
 /// Converts HSV (`hue_deg` in 0..360, `sat` in 0..1, full value) into Rune's linear sRGB `Color`.
 pub(super) fn hsv_to_color(hue_deg: f64, sat: f64) -> Color {
     let h = hue_deg.rem_euclid(360.0) / 60.0;
@@ -128,11 +152,11 @@ pub(super) struct DevicePalette {
 fn climate_palette(mode: &str, dark: bool) -> DevicePalette {
     let (surface, badge, ink) = match (mode, dark) {
         ("cool" | "cooling", true) => (srgb(28, 46, 62), srgb(37, 60, 81), srgb(126, 180, 226)),
-        ("cool" | "cooling", false) => (srgb(233, 241, 249), srgb(212, 228, 243), srgb(54, 112, 166)),
-        ("heat" | "heating", true) => (srgb(58, 39, 32), srgb(74, 50, 41), srgb(218, 144, 108)),
-        ("heat" | "heating", false) => (srgb(249, 238, 232), srgb(240, 218, 206), srgb(172, 88, 54)),
+        ("cool" | "cooling", false) => (srgb(233, 241, 249), srgb(212, 228, 243), srgb(38, 96, 152)),
+        ("heat" | "heating", true) => (srgb(58, 39, 32), srgb(74, 50, 41), srgb(220, 146, 110)),
+        ("heat" | "heating", false) => (srgb(249, 238, 232), srgb(240, 218, 206), srgb(154, 70, 36)),
         (_, true) => (srgb(29, 46, 50), srgb(39, 61, 66), srgb(120, 180, 182)),
-        (_, false) => (srgb(232, 242, 242), srgb(211, 229, 229), srgb(54, 120, 124)),
+        (_, false) => (srgb(232, 242, 242), srgb(211, 229, 229), srgb(36, 104, 108)),
     };
     DevicePalette { surface: Some(surface), badge, ink }
 }
@@ -141,8 +165,8 @@ pub(super) fn device_palette(kind: DeviceKind, active: bool, intensity: f32, mod
     if !active || mode == Some("off") {
         return DevicePalette {
             surface: None,
-            badge: control(dark),
-            ink: if dark { srgb(144, 150, 162) } else { srgb(104, 108, 116) },
+            badge: if dark { srgba(255, 255, 255, 0.085) } else { srgba(0, 0, 0, 0.055) },
+            ink: if dark { srgba(240, 242, 246, 0.68) } else { srgb(88, 92, 100) },
         };
     }
     let (surface, badge, ink) = match (kind, dark) {
@@ -245,9 +269,10 @@ pub(super) fn badge(palette: DevicePalette, dark: bool) -> El {
     )
 }
 
-/// Flat tonal tray (no sunken bevel) so the active thumb inside is the sole tactile layer.
+/// Flat translucent tray (no sunken bevel) so it harmonizes on neutral and tinted cards alike,
+/// leaving the active thumb inside as the sole tactile layer.
 pub(super) fn style_segment_track(node: El, dark: bool) -> El {
-    let fill = if dark { srgb(25, 28, 34) } else { srgb(225, 224, 219) };
+    let fill = if dark { srgba(0, 0, 0, 0.24) } else { srgba(0, 0, 0, 0.065) };
     node.radius(R_TRACK)
         .continuous_corners()
         .fill(fill)
@@ -261,9 +286,9 @@ pub(super) fn style_segment_thumb(node: El, radius: f32, dark: bool) -> El {
         .box_shadow(shadow(0.0, 0.0, 0.5, srgba(0, 0, 0, 0.07), true))
 }
 
-/// Flat tonal slider track so the thumb is the sole tactile layer.
+/// Flat translucent slider track so it stays clean and warm/cool-neutral on tinted cards.
 pub(super) fn style_slider_track(node: El, radius: f32, dark: bool) -> El {
-    let fill = if dark { srgb(48, 52, 62) } else { srgb(224, 223, 218) };
+    let fill = if dark { srgba(255, 255, 255, 0.12) } else { srgba(0, 0, 0, 0.085) };
     node.radius(radius).continuous_corners().fill(fill)
 }
 
@@ -319,11 +344,11 @@ pub(super) fn control_active(dark: bool) -> Color {
 }
 
 pub(super) fn hairline(dark: bool) -> Color {
-    if dark { srgba(220, 228, 242, 0.055) } else { srgba(0, 0, 0, 0.055) }
+    if dark { srgba(255, 255, 255, 0.065) } else { srgba(0, 0, 0, 0.06) }
 }
 
 pub(super) fn amber(dark: bool) -> Color {
-    if dark { srgb(196, 158, 92) } else { srgb(156, 116, 52) }
+    if dark { srgb(204, 164, 96) } else { srgb(128, 90, 28) }
 }
 
 pub(super) fn warning_dot(dark: bool) -> El {
@@ -332,23 +357,23 @@ pub(super) fn warning_dot(dark: bool) -> El {
 
 pub(super) fn slider_ink(light: bool, dark: bool) -> Color {
     match (light, dark) {
-        (true, false) => srgb(162, 122, 54),
+        (true, false) => srgb(134, 96, 32),
         (true, true) => brass(dark),
-        (false, true) => srgb(158, 164, 176),
-        (false, false) => srgb(96, 102, 112),
+        (false, true) => srgb(162, 168, 180),
+        (false, false) => srgb(90, 96, 106),
     }
 }
 
 pub(super) fn brass(dark: bool) -> Color {
-    if dark { srgb(218, 182, 114) } else { srgb(156, 116, 52) }
+    if dark { srgb(218, 182, 114) } else { srgb(128, 90, 28) }
 }
 
 pub(super) fn silver(dark: bool) -> Color {
-    if dark { srgb(184, 190, 200) } else { srgb(76, 81, 90) }
+    if dark { srgb(188, 194, 204) } else { srgb(72, 77, 86) }
 }
 
 pub(super) fn crimson(dark: bool) -> Color {
-    if dark { srgb(206, 122, 116) } else { srgb(164, 68, 62) }
+    if dark { srgb(226, 140, 134) } else { srgb(154, 58, 52) }
 }
 
 pub(super) fn sage(dark: bool) -> Color {
@@ -519,3 +544,67 @@ pub(super) static ICON_SENSOR: Icon = Icon {
     view: 20.0,
     body: r#"<circle cx="10" cy="10" r="2.2" fill="currentColor"/><path d="M6.4 13.6C4.4 11.6 4.4 8.4 6.4 6.4M13.6 6.4C15.6 8.4 15.6 11.6 13.6 13.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/>"#,
 };
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    fn ratio(fg: Color, bg: Color) -> f32 {
+        let a = fg.luminance();
+        let b = bg.luminance();
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn blend(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        Color {
+            r: fg.r * a + bg.r * (1.0 - a),
+            g: fg.g * a + bg.g * (1.0 - a),
+            b: fg.b * a + bg.b * (1.0 - a),
+            a: 1.0,
+        }
+    }
+
+    #[test]
+    fn core_text_and_accent_pairs_meet_wcag_aa() {
+        for dark in [true, false] {
+            let kit = crate::view::theme(dark);
+            let canvas = if dark { srgb(24, 26, 31) } else { srgb(236, 235, 231) };
+            let card = if dark { srgb(33, 36, 43) } else { srgb(247, 246, 243) };
+            let light_on = if dark { srgb(56, 50, 41) } else { srgb(245, 239, 227) };
+            let tray = blend(if dark { srgba(0, 0, 0, 0.24) } else { srgba(0, 0, 0, 0.065) }, card);
+            let cool = climate_palette("cool", dark).surface.unwrap();
+            let heat = climate_palette("heat", dark).surface.unwrap();
+            let auto = climate_palette("auto", dark).surface.unwrap();
+            for (name, bg) in [
+                ("canvas", canvas),
+                ("card", card),
+                ("light_on", light_on),
+                ("tray", tray),
+                ("cool", cool),
+                ("heat", heat),
+                ("auto", auto),
+            ] {
+                let r_base = ratio(kit.c.text_base, bg);
+                let r_muted = ratio(kit.c.text_muted, bg);
+                assert!(r_base >= 4.5, "dark={dark} text_base on {name}: {r_base:.2}");
+                assert!(r_muted >= 4.5, "dark={dark} text_muted on {name}: {r_muted:.2}");
+            }
+            for (name, fg, bg) in [
+                ("brass/card", brass(dark), card),
+                ("amber/light_on", amber(dark), light_on),
+                ("cool/cool", climate_palette("cool", dark).ink, cool),
+                ("heat/heat", climate_palette("heat", dark).ink, heat),
+                ("auto/auto", climate_palette("auto", dark).ink, auto),
+                ("sage/card", sage(dark), card),
+                ("crimson/card", crimson(dark), card),
+                ("crimson/light_on", crimson(dark), light_on),
+                ("primary/brass_slider", primary_ink(dark), slider_ink(true, dark)),
+                ("primary/silver_slider", primary_ink(dark), slider_ink(false, dark)),
+            ] {
+                let r = ratio(fg, bg);
+                assert!(r >= 4.5, "dark={dark} {name}: {r:.2}");
+            }
+        }
+    }
+}

@@ -152,7 +152,7 @@ pub(super) fn range(s: &State, k: &Kit, path: &str, name: &str, t: &ThermostatVi
                 domain.position(c),
                 el().radius(surface::R_SEGMENT)
                     .continuous_corners()
-                    .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, heat), (1.0, cool)]),
+                    .linear_gradient(std::f32::consts::FRAC_PI_2, surface::oklch_ramp(heat, cool)),
             ),
             (Some(h), None) => {
                 (0.0, domain.position(h), surface::style_slider_fill(el(), heat, surface::R_SEGMENT, k.dark))

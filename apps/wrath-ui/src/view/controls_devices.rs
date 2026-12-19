@@ -201,7 +201,7 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: 
             };
             let caption = text(&seg.label).font(font).color(ink).truncate().shrink().a11y_hidden();
             let mut item = k
-                .segment(seg.active, if k.narrow { 0.0 } else { 8.0 }, caption)
+                .segment(seg.active, if k.narrow { 0.0 } else { 12.0 }, caption)
                 .key(format!("{key}-{}", seg.label.to_ascii_lowercase().replace(' ', "-")))
                 .role("radio")
                 .label(seg.label.clone())
@@ -212,6 +212,8 @@ fn segmented(k: &Kit, key: String, label: &str, options: Vec<Segment>, stretch: 
                 // Reserve extra space for long source names in the smallest column.
                 let weight = if k.compact_phone { seg.label.chars().count().max(8) as f32 } else { 1.0 };
                 item = item.flex_basis(0.0).grow(weight).min_w(k.min_target());
+            } else {
+                item = item.min_w(46.0);
             }
             if !seg.disabled && !seg.active {
                 item = item.on_press(seg.on_press);

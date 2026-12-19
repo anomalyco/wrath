@@ -64,9 +64,11 @@ pub(super) fn toggle(badge: El, path: &str, name: &str, active: bool) -> El {
 }
 
 pub(super) fn section(s: &State, k: &Kit, room: &str, members: &[&ThingRecord]) -> El {
+    let rail_col = if k.dark { surface::srgba(255, 255, 255, 0.16) } else { surface::srgba(0, 0, 0, 0.12) };
+    let muted_ink = if k.dark { surface::srgba(244, 244, 246, 0.72) } else { k.c.text_muted };
     let mut stack = col().w_full().pl(14.0).gap(4.0)
         .child(el().pin(Some(16.0), Some(5.0), None, Some(10.0)).w(1.5).radius(0.75)
-            .fill(if k.dark { surface::srgba(220, 228, 242, 0.10) } else { surface::srgba(0, 0, 0, 0.08) }).a11y_hidden());
+            .fill(rail_col).a11y_hidden());
     for member in members {
         let path = &member.primary_path;
         let name = display_name_in_room(s, member, room, members);
@@ -97,8 +99,8 @@ pub(super) fn section(s: &State, k: &Kit, room: &str, members: &[&ThingRecord]) 
                 dispatch(s, Msg::Device(DeviceMsg::ToggleExpanded(target.clone())), tx);
             })
             .child(text(&name).font(ty_device_title()).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
-            .child(text(status).font(k.ty.text_xsmall_medium.features("'tnum' 1")).color(k.c.text_muted))
-            .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(k.c.text_muted).a11y_hidden());
+            .child(text(status).font(k.ty.text_xsmall_medium.features("'tnum' 1")).color(muted_ink))
+            .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(muted_ink).a11y_hidden());
         stack = stack.child(col().key(format!("linked-light-{path}")).w_full().px(16.0)
             .child(row().w_full().center_y().gap(12.0).child(badge).child(details))
             .children(dimmer.then(|| tile_inline_slider(path, &name, DeviceKind::Light, active,
@@ -106,6 +108,6 @@ pub(super) fn section(s: &State, k: &Kit, room: &str, members: &[&ThingRecord]) 
     }
     let heading = if members.len() == 1 { "Underlying light" } else { "Lights" };
     col().w_full().pb(4.0).gap(4.0)
-        .child(text(heading).pl(16.0).font(ty_section_title()).color(k.c.text_muted))
+        .child(text(heading).pl(16.0).font(ty_section_title()).color(muted_ink))
         .child(stack)
 }
