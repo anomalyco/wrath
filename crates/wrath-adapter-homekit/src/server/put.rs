@@ -8,6 +8,12 @@ use tokio::time::Instant;
 // Leave room for other controllers under the bus's per-principal pending request cap.
 pub(super) const MAX_CONCURRENT_ACCESSORIES: usize = 16;
 
+// Extra queue budget per additional ordinary accessory owned by the same adapter inside one
+// batch. Half-duplex serial transports (such as Insteon at ~500 ms per Direct ACK, 2 s timeout)
+// serialize concurrent writes behind one lock; a flat 5 s per-item deadline otherwise expires
+// the tail of a large scene while the adapter is actively draining earlier writes.
+pub(super) const BATCH_SIBLING_QUEUE_BUDGET_MS: u64 = 1_500;
+
 struct PutBatch {
     state: Arc<BridgeState>,
     conn_id: Uuid,
@@ -15,6 +21,7 @@ struct PutBatch {
     conn_cancel: CancellationToken,
     deadline: Instant,
     items: Vec<PutCharacteristicItem>,
+    sibling_counts: HashMap<u64, usize>,
 }
 
 #[derive(Clone)]
@@ -43,24 +50,29 @@ pub(super) async fn handle_put_characteristics(
         return invalid_write_response();
     }
 
-    let batch = PutBatch {
+    let mut batch = PutBatch {
         state: state.clone(),
         conn_id,
         controller: controller.clone(),
         conn_cancel: conn_cancel.clone(),
         deadline: Instant::now() + state.config.put_total_timeout,
         items: body.characteristics,
+        sibling_counts: HashMap::new(),
     };
     if let [item] = batch.items.as_slice() {
         return response(&batch.items, vec![batch.write(item).await]);
     }
 
     let mut groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-    for index in write_order(&state.snapshot.borrow().mapper, &batch.items) {
-        groups
-            .entry(batch.items[index].aid)
-            .or_default()
-            .push(index);
+    {
+        let snapshot = state.snapshot.borrow().clone();
+        for index in write_order(&snapshot.mapper, &batch.items) {
+            groups
+                .entry(batch.items[index].aid)
+                .or_default()
+                .push(index);
+        }
+        batch.sibling_counts = sibling_write_counts(state, &snapshot.mapper, &groups, &batch.items);
     }
 
     // Only the parent fills response slots. A failed task leaves its slots failed,
@@ -100,7 +112,66 @@ enum RequestKind {
     DirectDoor,
 }
 
+fn sibling_write_counts(
+    state: &BridgeState,
+    mapper: &BridgeMapper,
+    groups: &BTreeMap<u64, Vec<usize>>,
+    items: &[PutCharacteristicItem],
+) -> HashMap<u64, usize> {
+    let write_aids: Vec<u64> = groups
+        .iter()
+        .filter(|(_, indices)| indices.iter().any(|&i| items[i].value.is_some()))
+        .map(|(&aid, _)| aid)
+        .collect();
+    if write_aids.len() < 2 {
+        return HashMap::new();
+    }
+    let Some(session) = state.scoped_session() else {
+        return HashMap::new();
+    };
+    let mut aid_owners = Vec::with_capacity(write_aids.len());
+    let mut owner_counts: BTreeMap<wrath_adapter_sdk::wrath_core::PrincipalId, usize> =
+        BTreeMap::new();
+    for aid in write_aids {
+        let Some(owner) = mapper
+            .thing_id_for_aid(aid)
+            .and_then(|id| session.thing_record(id))
+            .and_then(|record| record.owner)
+        else {
+            continue;
+        };
+        *owner_counts.entry(owner.clone()).or_insert(0) += 1;
+        aid_owners.push((aid, owner));
+    }
+    aid_owners
+        .into_iter()
+        .filter_map(|(aid, owner)| {
+            let count = owner_counts[&owner];
+            (count > 1).then_some((aid, count))
+        })
+        .collect()
+}
+
 impl PutBatch {
+    fn remaining_ms(&self) -> u64 {
+        let ms = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        ms.max(1)
+    }
+
+    fn ordinary_deadline_ms(&self, aid: u64) -> u64 {
+        let base = self.state.config.request_deadline_ms.max(1);
+        let siblings = self.sibling_counts.get(&aid).copied().unwrap_or(1);
+        let per_sibling = BATCH_SIBLING_QUEUE_BUDGET_MS.min(base);
+        let extra = (siblings.saturating_sub(1) as u64).saturating_mul(per_sibling);
+        base.saturating_add(extra)
+            .min(self.remaining_ms())
+            .clamp(1, wrath_adapter_sdk::wrath_core::MAX_REQUEST_DEADLINE_MS)
+    }
+
     async fn acquire(&self, limit: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, HapStatus> {
         tokio::select! {
             biased;
@@ -255,9 +326,9 @@ impl PutBatch {
                 .request_deadline_ms
                 .max(state.config.critical_request_deadline_ms)
         } else {
-            state.config.request_deadline_ms
+            self.ordinary_deadline_ms(item.aid)
         };
-        let event = Event::request(
+        let mut event = Event::request(
             target.thing_id,
             target.path.clone(),
             target.request_schema.clone(),
@@ -268,6 +339,11 @@ impl PutBatch {
         );
         let (slot, gate) = self.permits(&event, protected).await?;
         self.check_dispatch(item, &event, protected)?;
+        if !protected {
+            if let EventKind::Request { deadline_ms, .. } = &mut event.kind {
+                *deadline_ms = (*deadline_ms).min(self.remaining_ms());
+            }
+        }
         tracing::info!(
             path = %target.path, schema = %target.request_schema, protected,
             aid = item.aid, iid = item.iid,

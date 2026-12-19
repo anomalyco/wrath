@@ -3542,6 +3542,11 @@ impl BridgeMapper {
         (self.accessories.get(&aid)?.thing_id == Some(thing_id)).then_some(aid)
     }
 
+    /// Returns the bridged `ThingId` currently mounted at `aid`, if any.
+    pub fn thing_id_for_aid(&self, aid: u64) -> Option<ThingId> {
+        self.accessories.get(&aid)?.thing_id
+    }
+
     /// Finds `(aid, iid)` for a bridged `thing_id` and HAP characteristic type.
     ///
     /// `hap_char_type` may be the short hex form (`"25"`) or the full canonical

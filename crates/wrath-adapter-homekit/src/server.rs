@@ -5944,4 +5944,140 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn put_batch_scales_deadline_per_owner_so_serial_scene_finishes() {
+        let h = harness().await;
+        h.store
+            .put_pairing(admin_controller(b"controller", 1))
+            .unwrap();
+        let make_owner = |name: &str| {
+            let mut m = scripted_owner_manifest();
+            m.principal = PrincipalId::new(format!("/adapters/{name}")).unwrap();
+            m
+        };
+        let (slot_a, mut rx_a) = mpsc::channel(1);
+        let (slot_b, mut rx_b) = mpsc::channel(1);
+        h.supervisor
+            .start_root_adapter(Arc::new(CtxCaptureAdapter {
+                manifest: make_owner("serial-bus"),
+                slot: slot_a,
+            }))
+            .unwrap();
+        h.supervisor
+            .start_root_adapter(Arc::new(CtxCaptureAdapter {
+                manifest: make_owner("fast-bridge"),
+                slot: slot_b,
+            }))
+            .unwrap();
+        let serial_owner = rx_a.recv().await.unwrap();
+        let fast_owner = rx_b.recv().await.unwrap();
+
+        let mut serial_ids = Vec::new();
+        for i in 0..18 {
+            let id = h
+                .bus
+                .paths()
+                .register_owned(
+                    Path::new(format!("/rooms/serial/s-{i}")).unwrap(),
+                    vec![schema("switch@1")],
+                    vec![schema("switch.request@1")],
+                    serial_owner.principal().clone(),
+                )
+                .unwrap();
+            serial_ids.push(id);
+        }
+        let fast_id = h
+            .bus
+            .paths()
+            .register_owned(
+                Path::new("/rooms/scene/fast-0").unwrap(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+                fast_owner.principal().clone(),
+            )
+            .unwrap();
+        let ev_only_id = h
+            .bus
+            .paths()
+            .register_owned(
+                Path::new("/rooms/scene/fast-ev").unwrap(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+                fast_owner.principal().clone(),
+            )
+            .unwrap();
+
+        let state = h.start(HomeKitBridgeConfig::default());
+        state.submit(Command::Refresh).await.unwrap();
+        let snap = state.snapshot.borrow().clone();
+        let mut items = Vec::new();
+        for id in &serial_ids {
+            let (aid, iid) = snap.mapper.find_characteristic(*id, hap_uuid::ON).unwrap();
+            items.push(json!({ "aid": aid, "iid": iid, "value": true }));
+        }
+        let (fast_aid, fast_iid) = snap.mapper.find_characteristic(fast_id, hap_uuid::ON).unwrap();
+        items.push(json!({ "aid": fast_aid, "iid": fast_iid, "value": true }));
+        let (ev_aid, ev_iid) = snap
+            .mapper
+            .find_characteristic(ev_only_id, hap_uuid::ON)
+            .unwrap();
+        items.push(json!({ "aid": ev_aid, "iid": ev_iid, "ev": true }));
+
+        let serial_rx = serial_owner.subscribe(
+            RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/rooms/serial/*").unwrap()),
+                SchemaPattern::Exact(schema("switch.request@1")),
+            ),
+            DeliveryClass::default(),
+        );
+        let fast_rx = fast_owner.subscribe(
+            RouteFilter::new(
+                GrantTarget::Thing(fast_id),
+                SchemaPattern::Exact(schema("switch.request@1")),
+            ),
+            DeliveryClass::default(),
+        );
+
+        let put = put_request(serde_json::to_vec(&json!({ "characteristics": items })).unwrap());
+        let controller = verified_admin(b"controller");
+        let cancel = CancellationToken::new();
+        let write = handle_put_characteristics(&put, Uuid::now_v7(), &controller, &state, &cancel);
+        let serve_fast = async {
+            let fast_ev = fast_rx.recv().await.unwrap().event;
+            let fast_deadline = match fast_ev.kind {
+                EventKind::Request { deadline_ms, .. } => deadline_ms,
+                _ => panic!("expected request"),
+            };
+            // ev-only sibling on fast-bridge must not inflate fast-0's 5 s deadline.
+            assert_eq!(
+                fast_deadline,
+                HomeKitBridgeConfig::default().request_deadline_ms
+            );
+            confirm(&fast_owner, &fast_ev, "switch@1");
+        };
+        let serve_serial = async {
+            let expected_serial = HomeKitBridgeConfig::default().request_deadline_ms
+                + 17 * put::BATCH_SIBLING_QUEUE_BUDGET_MS;
+            for _ in 0..18 {
+                let ev = serial_rx.recv().await.unwrap().event;
+                let deadline = match ev.kind {
+                    EventKind::Request { deadline_ms, .. } => deadline_ms,
+                    _ => panic!("expected request"),
+                };
+                assert_eq!(deadline, expected_serial);
+                // Simulate a half-duplex serial bus (~500 ms per light = 9 s total > 5 s base).
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                confirm(&serial_owner, &ev, "switch@1");
+            }
+        };
+        let serve = async {
+            tokio::join!(serve_fast, serve_serial);
+        };
+        let (resp, ()) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(write, serve) })
+                .await
+                .expect("serialized batch PUT should finish within 30 s");
+        assert_eq!(resp.status, 204, "body={}", String::from_utf8_lossy(&resp.body));
+    }
 }
