@@ -576,6 +576,12 @@ pub(super) fn slot_control(
             Tone::Neutral,
         )),
         Detail::Sensor | Detail::None if matches!(view.kind, DeviceKind::Sensor | DeviceKind::Other) => {
+            if let Some(inline) = super::gauges::sensor_visual(s, k, thing, view).and_then(|v| v.inline_desktop) {
+                if k.narrow && s.devices.expanded.contains(path) {
+                    return Some(el().key(format!("slot-empty-{path}")).a11y_hidden());
+                }
+                return Some(inline);
+            }
             let tone = view.alert.as_ref().map_or(Tone::Neutral, |a| a.tone);
             Some(readout(
                 k,
@@ -630,18 +636,30 @@ pub(super) fn strips(
         out.push(keypad(k, dark, path, name, &kp.action, kp.digits.len()));
     }
     if s.devices.expanded.contains(path) {
-        let split = wide_row && view.kind == DeviceKind::Thermostat && has_details(view);
+        let air_quality = super::gauges::read_air_quality(s, path);
+        let energy_daily = super::gauges::read_energy_daily(s, path);
+        let has_hist = !matches!(view.detail, Detail::Camera(_))
+            && crate::devices::history::supports_history(view.kind, thing);
+        let split_thermo = wide_row && view.kind == DeviceKind::Thermostat && has_details(view);
+        let split_energy = wide_row && !split_thermo && energy_daily.is_some() && has_hist;
+        let split_air = wide_row && !split_thermo && !split_energy && air_quality.is_some() && has_hist;
+        let split = split_thermo || split_energy || split_air;
         let history = || super::history::history_strip(s, k, thing, &view.detail, split);
         if has_details(view) {
             let controls = details(s, k, path, name, view, wide_row, level);
-            out.push(if split { split_columns(k, controls, history()) } else { controls });
+            out.push(if split_thermo { split_columns(k, controls, history()) } else { controls });
         }
-        if let Some(daily_el) = energy_daily_strip(s, k, path) {
-            out.push(daily_el);
+        if let Some(ed) = &energy_daily {
+            let panel = super::gauges::energy_daily_panel(k, path, ed, split_energy);
+            out.push(if split_energy { split_columns(k, panel, history()) } else { panel });
+        }
+        if let Some(aq) = air_quality {
+            let panel = super::gauges::air_quality_panel(k, path, aq, split_air);
+            out.push(if split_air { split_columns(k, panel, history()) } else { panel });
         }
         if matches!(view.detail, Detail::Camera(_)) {
             out.push(camera_strip(s, k, dark, thing));
-        } else if !split && crate::devices::history::supports_history(view.kind, thing) {
+        } else if !split && has_hist {
             out.push(history());
         }
         out.extend(linked);
@@ -685,48 +703,6 @@ pub(super) fn strips(
         out.push(failure_line(k, dark, path, failure));
     }
     out
-}
-
-fn energy_daily_strip(s: &State, k: &Kit, path: &str) -> Option<El> {
-    let val = s.latest_value(path, "energy_daily@1")?;
-    let date = val.get("date").and_then(|v| v.as_str()).unwrap_or("");
-    let complete = val.get("complete").and_then(|v| v.as_bool()).unwrap_or(false);
-    let status = if complete { "Final" } else { "In progress" };
-    let header = if date.is_empty() {
-        format!("Daily energy ({status})")
-    } else {
-        format!("{date}, {status}")
-    };
-    let mut rows = Vec::new();
-    for (field, label) in [
-        ("solar_kwh", "Solar generated"),
-        ("consumption_kwh", "Home used"),
-        ("self_consumed_kwh", "Self-consumed"),
-        ("grid_import_kwh", "Grid import"),
-        ("grid_export_kwh", "Grid export"),
-        ("battery_charge_kwh", "Battery charged"),
-        ("battery_discharge_kwh", "Battery discharged"),
-    ] {
-        if let Some(n) = val.get(field).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) {
-            rows.push(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(text(label).font(ty_label()).color(k.c.text_muted))
-                    .child(text(format!("{n:.2} kWh")).font(ty_value()).color(k.c.text_base)),
-            );
-        }
-    }
-    if rows.is_empty() {
-        return None;
-    }
-    Some(
-        strip(format!("energy-daily-{path}"), "Daily energy")
-            .child(text(header).font(ty_label()).color(k.c.text_muted))
-            .children(rows),
-    )
 }
 
 fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {

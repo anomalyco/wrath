@@ -162,6 +162,77 @@ fn thermostat_scene(s: &mut State, dark: bool, mode: &str, history: bool) {
     }
 }
 
+const SOLAR: &str = "/home/energy/solar";
+
+fn air_history_scene(s: &mut State, dark: bool) {
+    home(s, dark, HomeLayout::List, Some("Bedroom"));
+    expand(s, paths::AIR);
+    let samples = [
+        520.0, 510.0, 495.0, 505.0, 540.0, 590.0, 680.0, 760.0, 840.0, 910.0, 980.0, 890.0,
+        790.0, 720.0, 660.0, 640.0, 620.0, 650.0, 710.0, 760.0, 820.0, 740.0, 680.0, 640.0,
+    ];
+    let record = s.statistics.get_mut(paths::AIR).unwrap();
+    record.chart = Some(super::history::Chart {
+        window: record.window,
+        metric: "level".into(),
+        values: samples.into_iter().map(Some).collect(),
+        low: 495.0,
+        high: 980.0,
+        total: None,
+    });
+}
+
+fn solar_history_scene(s: &mut State, dark: bool, expanded: bool, full_flows: bool) {
+    home(s, dark, HomeLayout::Grid, None);
+    let template = s.things.iter().find(|t| t.primary_path == paths::AIR).unwrap().clone();
+    let layout = &mut s.rooms.layout.home;
+    layout.rooms.push(wrath_routines::rooms::LayoutRoom { id: "energy".into(), name: "Energy".into() });
+    let mut thing = template;
+    thing.primary_path = SOLAR.into();
+    thing.thing_id.id = "0196a100-0000-7000-8000-000000040001".into();
+    thing.schemas_emitted = vec!["energy_daily@1".into()];
+    thing.schemas_accepted.clear();
+    layout.device_rooms.insert(SOLAR.into(), Some("energy".into()));
+    layout.device_names.insert(SOLAR.into(), "Rooftop Solar".into());
+    let payload = if full_flows {
+        json!({
+            "date": "2026-12-19",
+            "solar_kwh": 27.4,
+            "consumption_kwh": 24.1,
+            "self_consumed_kwh": 19.2,
+            "grid_export_kwh": 8.2,
+            "grid_import_kwh": 4.9,
+            "complete": false
+        })
+    } else {
+        json!({
+            "date": "2026-12-19",
+            "solar_kwh": 8.8,
+            "complete": false
+        })
+    };
+    s.values.insert((SOLAR.into(), "energy_daily@1".into()), payload);
+    s.things.push(thing);
+    s.refresh_room_index();
+    s.selected_room = s.room_key_for("Energy");
+    if expanded {
+        expand(s, SOLAR);
+        let samples = [
+            24.2, 26.8, 18.4, 29.1, 30.5, 22.0, 11.3, 19.8, 25.6, 28.4, 27.1, 21.5, 26.9, 27.4,
+        ];
+        let total: f64 = samples.iter().sum();
+        let record = s.statistics.get_mut(SOLAR).unwrap();
+        record.chart = Some(super::history::Chart {
+            window: record.window,
+            metric: "solar_kwh".into(),
+            values: samples.into_iter().map(Some).collect(),
+            low: 11.3,
+            high: 30.5,
+            total: Some(total),
+        });
+    }
+}
+
 fn hallway_keypad(s: &mut State, dark: bool) {
     home(s, dark, HomeLayout::List, Some("Hallway"));
     arm_away(s);
@@ -207,6 +278,12 @@ pub const SCENES: &[DeviceScene] = &[
     }),
     ("devices-thermo-history-light", false, (1280, 800), |s| thermostat_scene(s, false, "auto", true)),
     ("devices-thermo-history-dark", true, (1280, 800), |s| thermostat_scene(s, true, "auto", true)),
+    ("devices-air-history-light", false, (1280, 800), |s| air_history_scene(s, false)),
+    ("devices-air-history-dark", true, (1280, 800), |s| air_history_scene(s, true)),
+    ("devices-solar-history-light", false, (1280, 800), |s| solar_history_scene(s, false, true, true)),
+    ("devices-solar-history-dark", true, (1280, 800), |s| solar_history_scene(s, true, true, true)),
+    ("devices-narrow-solar-dark", true, (390, 844), |s| solar_history_scene(s, true, false, true)),
+    ("devices-narrow-solar-open-dark", true, (390, 844), |s| solar_history_scene(s, true, true, false)),
     ("devices-thermo-auto-dark", true, (1280, 800), |s| thermostat_scene(s, true, "auto", false)),
     ("devices-thermo-heat-dark", true, (1280, 800), |s| thermostat_scene(s, true, "heat", false)),
     ("devices-thermo-cool-dark", true, (1280, 800), |s| thermostat_scene(s, true, "cool", false)),
@@ -326,6 +403,38 @@ mod tests {
         rt.invalidate();
         rt.frame(2.0 / 60.0);
         assert!(rt.find(&format!("linked-light-{}", children[0])).is_some());
+    }
+
+    #[test]
+    fn solar_daily_uses_daily_windows_and_totals_and_air_quality_renders_scale() {
+        let mut s = State::default();
+        solar_history_scene(&mut s, true, true, true);
+        let hist = &s.statistics[SOLAR];
+        assert_eq!(hist.window, crate::devices::history::DAILY_DEFAULT_WINDOW);
+        let parsed = hist.chart(serde_json::from_value(json!({
+            "path": SOLAR,
+            "device_id": hist.device_id,
+            "bucket": "1d",
+            "from": "2026-12-06T00:00:00Z",
+            "series": [{"schema_name": "energy_daily@1", "metric": "solar_kwh", "buckets": [
+                {"start": "2026-12-16T00:00:00Z", "mean": 9.0, "min": 9.0, "max": 9.0},
+                {"start": "2026-12-17T00:00:00Z", "mean": 8.0, "min": 8.0, "max": 8.0}
+            ]}]
+        })).unwrap()).unwrap();
+        assert_eq!(parsed.total, Some(17.0));
+        let mut rt = Runtime::new(s, crate::view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find(&format!("energy-daily-{SOLAR}")).is_some());
+        assert!(rt.find(&format!("history-chart-{SOLAR}")).is_some());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("7d")));
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("90d")));
+
+        let mut s = State::default();
+        air_history_scene(&mut s, false);
+        let mut rt = Runtime::new(s, crate::view::view, (1280.0, 800.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find(&format!("air-quality-{}", paths::AIR)).is_some());
+        assert!(rt.find(&format!("history-chart-{}", paths::AIR)).is_some());
     }
 
     #[test]

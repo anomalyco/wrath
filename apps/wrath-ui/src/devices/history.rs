@@ -116,18 +116,54 @@ const READINGS: &[(&str, &str)] = &[
     ("battery@1", "level"),
 ];
 
-/// Daily-bucket default (14 days) for devices that only emit `energy_daily@1` rollups.
-pub const DAILY_DEFAULT_WINDOW: HistoryWindow = WINDOWS[8];
+/// Daily-bucket stops for devices that only emit `energy_daily@1` rollups (no empty hourly stops).
+pub const DAILY_WINDOWS: &[HistoryWindow] = &[
+    HistoryWindow::new("1d", 7, "7d", "Last 7 days"),
+    HistoryWindow::new("1d", 14, "14d", "Last 14 days"),
+    HistoryWindow::new("1d", 30, "30d", "Last 30 days"),
+    HistoryWindow::new("1d", 60, "60d", "Last 60 days"),
+    HistoryWindow::new("1d", 90, "90d", "Last 90 days"),
+];
 
-/// Returns a daily-bucket window for devices that only emit daily rollups (`energy_daily@1`),
-/// else `DEFAULT_WINDOW` (24 hours).
-pub fn default_window(thing: &ThingRecord) -> HistoryWindow {
+/// Daily-bucket default (14 days) for devices that only emit `energy_daily@1` rollups.
+pub const DAILY_DEFAULT_WINDOW: HistoryWindow = DAILY_WINDOWS[1];
+
+pub fn is_daily_only(thing: &ThingRecord) -> bool {
     let has_daily = thing.schemas_emitted.iter().any(|s| s == "energy_daily@1");
     let has_live = thing
         .schemas_emitted
         .iter()
         .any(|s| matches!(s.as_str(), "power@1" | "energy@1" | "energy.kwh@1"));
-    if has_daily && !has_live { DAILY_DEFAULT_WINDOW } else { DEFAULT_WINDOW }
+    has_daily && !has_live
+}
+
+pub fn windows_for(thing: &ThingRecord) -> &'static [HistoryWindow] {
+    if is_daily_only(thing) { DAILY_WINDOWS } else { WINDOWS }
+}
+
+/// Returns a daily-bucket window for devices that only emit daily rollups (`energy_daily@1`),
+/// else `DEFAULT_WINDOW` (24 hours).
+pub fn default_window(thing: &ThingRecord) -> HistoryWindow {
+    if is_daily_only(thing) { DAILY_DEFAULT_WINDOW } else { DEFAULT_WINDOW }
+}
+
+pub fn is_summable(metric: &str) -> bool {
+    matches!(
+        metric,
+        "kwh"
+            | "energy_kwh"
+            | "solar_kwh"
+            | "consumption_kwh"
+            | "self_consumed_kwh"
+            | "grid_import_kwh"
+            | "grid_export_kwh"
+            | "battery_charge_kwh"
+            | "battery_discharge_kwh"
+    )
+}
+
+pub fn is_zero_based(metric: &str) -> bool {
+    is_summable(metric) || matches!(metric, "watts" | "power_watts" | "lux" | "percent")
 }
 
 pub fn supports_history(kind: DeviceKind, thing: &ThingRecord) -> bool {
@@ -259,7 +295,7 @@ impl History {
         if !low.is_finite() || !high.is_finite() {
             return None;
         }
-        let total = counter.then(|| values.iter().flatten().sum());
+        let total = (counter || is_summable(&series.metric)).then(|| values.iter().flatten().sum());
         Some(Chart { window: self.window, metric: series.metric, values, low, high, total })
     }
 }

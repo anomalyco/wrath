@@ -1097,6 +1097,10 @@ fn device_badge(
             .is_some_and(|st| st.eq_ignore_ascii_case("open") || st.eq_ignore_ascii_case("opening"))
             || position.is_some_and(|p| p > 0.2);
         if is_open { &surface::ICON_DOOR_OPEN } else { &surface::ICON_DOOR }
+    } else if s.latest_value(path, "energy_daily@1").is_some_and(|v| v.get("solar_kwh").is_some()) {
+        &surface::ICON_SUN
+    } else if s.latest_value(path, "energy_daily@1").is_some() {
+        &surface::ICON_BOLT
     } else {
         surface::device_icon(kind, shown)
     };
@@ -1189,7 +1193,16 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
     let more_path = path.clone();
     let next_on = !active;
 
-    let palette = surface::device_palette(view.kind, active, intensity, climate_mode.as_deref(), dark);
+    let sensor_vis = (!has_slider).then(|| super::gauges::sensor_visual(s, k, thing, &view)).flatten();
+    let mut palette = surface::device_palette(view.kind, active, intensity, climate_mode.as_deref(), dark);
+    if let Some(vis) = &sensor_vis {
+        palette.badge = vis.badge;
+        palette.ink = vis.ink;
+    }
+    let has_sensor_vis = sensor_vis.is_some();
+    let metric = sensor_vis.as_ref().and_then(|v| v.metric.clone()).or(metric);
+    let short_label = sensor_vis.as_ref().and_then(|v| v.subtitle.clone()).unwrap_or(short_label);
+    let subtitle_accent = sensor_vis.as_ref().and_then(|v| v.subtitle_color);
     let badge = device_badge(s, path, &full_name, view.kind, palette, active.then_some(level.unwrap_or(0.66)), dark);
     let pending = s.devices.pending_label(path);
     let status = pending.as_deref().unwrap_or(&raw_status);
@@ -1221,7 +1234,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
         more_btn = more_btn.child(
             text(val)
                 .font(ty_metric().features("'tnum' 1"))
-                .color(surface::climate_ink(climate_mode.as_deref(), dark, if active { k.c.text_base } else { k.c.text_muted }))
+                .color(surface::climate_ink(climate_mode.as_deref(), dark, if active || has_sensor_vis { k.c.text_base } else { k.c.text_muted }))
                 .nowrap()
                 .a11y_hidden(),
         );
@@ -1263,7 +1276,7 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
             text(pending.as_deref().unwrap_or(&short_label))
                 .key(format!("device-subtitle-{path}"))
                 .font(k.ty.text_xsmall.features("'tnum' 1"))
-                .color(surface::climate_ink(climate_mode.as_deref(), dark, k.c.text_muted))
+                .color(subtitle_accent.unwrap_or_else(|| surface::climate_ink(climate_mode.as_deref(), dark, k.c.text_muted)))
                 .truncate()
                 .shrink(),
         );
@@ -1305,13 +1318,15 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
         .child(labels);
 
     let slider_expanded = s.devices.active_slider.as_deref() == Some(path.as_str());
+    let sensor_meter = sensor_vis.and_then(|v| v.meter);
+    let has_meter = sensor_meter.is_some();
     let mut tile_inner = col()
         .w_full()
         .h(110.0)
         .px(if k.compact_phone { 12.0 } else { 14.0 })
         .pt(12.0)
         // Match the title baseline beside the fader by reserving its hit area minus the subtitle.
-        .pb(if has_slider { 0.0 } else { surface::H_TOUCH - 19.0 })
+        .pb(if has_slider { 0.0 } else if has_meter { 12.0 } else { surface::H_TOUCH - 19.0 })
         .child(upper);
     if has_slider {
         tile_inner = tile_inner.child(tile_inline_slider(
@@ -1323,6 +1338,8 @@ fn device_tile(s: &State, k: &Kit, dark: bool, thing: &ThingRecord, shown: &str,
             level.unwrap_or(if active { 1.0 } else { 0.0 }),
             dark,
         ));
+    } else if let Some(meter) = sensor_meter {
+        tile_inner = tile_inner.child(el().w_full().pt(8.0).child(meter));
     }
 
     let tile_body = surface::tactile_press(
@@ -1510,7 +1527,11 @@ fn device_row(
     };
     let row_raw = subtitle.as_deref().unwrap_or("");
     let row_level = device_level(s, thing, view.kind, row_active, row_raw);
-    let palette = surface::device_palette(view.kind, row_active, row_level.unwrap_or(0.9), row_climate.as_deref(), dark);
+    let mut palette = surface::device_palette(view.kind, row_active, row_level.unwrap_or(0.9), row_climate.as_deref(), dark);
+    if let Some(vis) = super::gauges::sensor_visual(s, k, thing, &view) {
+        palette.badge = vis.badge;
+        palette.ink = vis.ink;
+    }
     let mut row_badge = device_badge(s, path, &shown, view.kind, palette, row_active.then_some(row_level.unwrap_or(0.66)), dark);
     if k.narrow && view.kind == DeviceKind::Light && !stale && view.operable() && accepts_schema(thing, "switch") {
         row_badge = linked::toggle(row_badge, path, &name, row_active);

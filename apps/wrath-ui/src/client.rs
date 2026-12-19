@@ -1291,7 +1291,7 @@ mod tests {
             assert_eq!(query["to"], to);
             assert_eq!(query["metric"], "kwh");
         }
-        for &window in WINDOWS {
+        for &window in WINDOWS.iter().chain(crate::devices::history::DAILY_WINDOWS) {
             let query = statistics_body("/home/meter", window, None, now);
             let stamp = |key: &str| crate::approval_words::timestamp_ms(query[key].as_str().unwrap()).unwrap();
             let span = stamp("to") - stamp("from");

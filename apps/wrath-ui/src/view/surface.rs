@@ -121,7 +121,7 @@ pub(super) fn confirmation(node: El, dark: bool) -> El {
 #[derive(Clone, Copy)]
 pub(super) struct DevicePalette {
     surface: Option<Color>,
-    badge: Color,
+    pub badge: Color,
     pub ink: Color,
 }
 
@@ -351,6 +351,26 @@ pub(super) fn crimson(dark: bool) -> Color {
     if dark { srgb(206, 122, 116) } else { srgb(164, 68, 62) }
 }
 
+pub(super) fn sage(dark: bool) -> Color {
+    if dark { srgb(122, 184, 146) } else { srgb(52, 118, 78) }
+}
+
+pub(super) fn sage_badge(dark: bool) -> Color {
+    if dark { srgb(38, 56, 47) } else { srgb(212, 231, 219) }
+}
+
+pub(super) fn amber_badge(dark: bool) -> Color {
+    if dark { srgb(62, 52, 37) } else { srgb(239, 227, 206) }
+}
+
+pub(super) fn crimson_badge(dark: bool) -> Color {
+    if dark { srgb(62, 38, 38) } else { srgb(245, 220, 218) }
+}
+
+pub(super) fn cool_badge(dark: bool) -> Color {
+    if dark { srgb(37, 60, 81) } else { srgb(212, 228, 243) }
+}
+
 pub(super) fn climate_ink(mode: Option<&str>, dark: bool, muted: Color) -> Color {
     match mode {
         None | Some("off") => muted,
@@ -363,6 +383,9 @@ pub(super) fn device_icon(kind: DeviceKind, name: &str) -> &'static Icon {
     let lower = name.to_ascii_lowercase();
     if lower.contains("window") {
         return &ICON_WINDOW;
+    }
+    if lower.contains("solar") {
+        return &ICON_SUN;
     }
     match kind {
         DeviceKind::Light => &ICON_BULB,
@@ -483,6 +506,12 @@ pub(super) static ICON_SHIELD: Icon = Icon {
     name: "wrath-shield",
     view: 20.0,
     body: r#"<path d="M10 3.4L15.8 5.8V10.1C15.8 13.6 13.3 16.1 10 17.2C6.7 16.1 4.2 13.6 4.2 10.1V5.8L10 3.4Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub(super) static ICON_SUN: Icon = Icon {
+    name: "wrath-sun",
+    view: 20.0,
+    body: r#"<circle cx="10" cy="10" r="3.4" stroke="currentColor" stroke-width="1.7" fill="none"/><path d="M10 2.8V4.6M10 15.4V17.2M2.8 10H4.6M15.4 10H17.2M4.9 4.9L6.2 6.2M13.8 13.8L15.1 15.1M15.1 4.9L13.8 6.2M6.2 13.8L4.9 15.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
 };
 
 pub(super) static ICON_SENSOR: Icon = Icon {

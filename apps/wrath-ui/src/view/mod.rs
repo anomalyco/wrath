@@ -8,6 +8,7 @@ mod connect;
 mod controls;
 mod controls_devices;
 mod empty;
+mod gauges;
 mod history;
 mod home;
 mod integrations;
