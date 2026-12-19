@@ -200,7 +200,9 @@ fn slider_face(
     }
     let cap = el().key(format!("{prefix}-{handle}-{path}"))
         .pin(None, Some(inset + cap_pad), Some(-half), None)
-        .size(width, height);
+        .size(width, height)
+        .center()
+        .child(el().size(1.0, if k.narrow { 9.0 } else { 7.0 }).fill(surface::srgba(0, 0, 0, 0.22)));
     span = span.child(surface::style_slider_thumb(cap, cap_radius, dark));
     let groove = surface::style_slider_track(k.face(k.ctrl_h()), surface::R_TRACK, dark)
         .child(slider_span(level, half + cap_pad + inset, span));

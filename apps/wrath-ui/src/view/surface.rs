@@ -185,25 +185,44 @@ pub(super) fn style_approval_card(node: El, dark: bool) -> El {
 
 pub(super) fn tactile_press(node: El, scale: f32, dark: bool) -> El {
     node.press_scale(scale)
+        .press_offset(0.0, 0.5)
         .press_brightness(if dark { 1.03 } else { 0.985 })
         .press_motion(Spring::new(0.12, 0.0), Spring::new(0.26, 0.10))
 }
 
-fn flat_control(node: El, dark: bool, radius: f32, fill: Color) -> El {
+/// The single tactile layer: subtle top sheen, hairline edge, and soft lift on interactive
+/// foreground pieces (buttons, icon badges, thumbs). All parent cards, trays, and tracks stay flat.
+fn tactile(node: El, dark: bool, radius: f32, top: Color, bottom: Color, glint: Color) -> El {
     node.radius(radius)
         .continuous_corners()
-        .fill(fill)
+        .fill(bottom)
+        .gradient(top, bottom)
+        .box_shadow(shadow(1.0, 0.0, 0.0, glint, true))
         .box_shadow(shadow(0.0, 0.0, 0.5, edge(dark), true))
+        .box_shadow(shadow(1.0, 1.5, 0.0, srgba(0, 0, 0, if dark { 0.22 } else { 0.055 }), false))
+}
+
+fn sheen(dark: bool, night: f32, day: f32) -> Color {
+    if dark { srgba(218, 224, 236, night) } else { srgba(255, 255, 255, day) }
 }
 
 pub(super) fn style_control_outset(node: El, active: bool, dark: bool) -> El {
-    let fill = if active { control_active(dark) } else { control(dark) };
-    flat_control(node, dark, R_CTRL, fill)
+    let (top, bottom) = match (active, dark) {
+        (false, true) => (srgb(46, 50, 60), srgb(40, 44, 53)),
+        (false, false) => (srgb(240, 239, 235), srgb(233, 231, 226)),
+        (true, true) => (srgb(62, 67, 79), srgb(54, 59, 70)),
+        (true, false) => (srgb(253, 252, 250), srgb(248, 247, 244)),
+    };
+    tactile(node, dark, R_CTRL, top, bottom, sheen(dark, 0.08, 0.80))
 }
 
 pub(super) fn style_control_primary(node: El, dark: bool) -> El {
-    let fill = if dark { srgb(194, 198, 206) } else { srgb(58, 62, 70) };
-    node.radius(R_CTRL).continuous_corners().fill(fill)
+    let (top, bottom) = if dark {
+        (srgb(202, 206, 214), srgb(188, 192, 200))
+    } else {
+        (srgb(66, 70, 78), srgb(54, 58, 66))
+    };
+    tactile(node, dark, R_CTRL, top, bottom, sheen(!dark, 0.12, 0.72))
 }
 
 pub(super) fn primary_ink(dark: bool) -> Color {
@@ -214,15 +233,19 @@ pub(super) fn icon_face(size: f32, dark: bool) -> El {
     style_control_outset(rune::el().size(size, size).center(), false, dark)
 }
 
-pub(super) fn badge(palette: DevicePalette, _dark: bool) -> El {
-    rune::el()
-        .size(32.0, 32.0)
-        .radius(R_BADGE)
-        .continuous_corners()
-        .fill(palette.badge)
-        .center()
+pub(super) fn badge(palette: DevicePalette, dark: bool) -> El {
+    let fill = palette.badge;
+    tactile(
+        rune::el().size(32.0, 32.0).center(),
+        dark,
+        R_BADGE,
+        fill,
+        fill,
+        sheen(dark, 0.075, 0.78),
+    )
 }
 
+/// Flat tonal tray (no sunken bevel) so the active thumb inside is the sole tactile layer.
 pub(super) fn style_segment_track(node: El, dark: bool) -> El {
     let fill = if dark { srgb(25, 28, 34) } else { srgb(225, 224, 219) };
     node.radius(R_TRACK)
@@ -232,14 +255,13 @@ pub(super) fn style_segment_track(node: El, dark: bool) -> El {
 
 pub(super) fn style_segment_thumb(node: El, radius: f32, dark: bool) -> El {
     if dark {
-        return node.radius(radius).continuous_corners().fill(srgb(56, 61, 72));
+        return style_control_outset(node, true, true).radius(radius);
     }
-    node.radius(radius)
-        .continuous_corners()
-        .fill(srgb(252, 251, 249))
-        .box_shadow(shadow(0.5, 1.5, 0.0, srgba(0, 0, 0, 0.06), false))
+    tactile(node, false, radius, srgb(254, 253, 251), srgb(249, 248, 245), sheen(false, 0.0, 0.90))
+        .box_shadow(shadow(0.0, 0.0, 0.5, srgba(0, 0, 0, 0.07), true))
 }
 
+/// Flat tonal slider track so the thumb is the sole tactile layer.
 pub(super) fn style_slider_track(node: El, radius: f32, dark: bool) -> El {
     let fill = if dark { srgb(48, 52, 62) } else { srgb(224, 223, 218) };
     node.radius(radius).continuous_corners().fill(fill)
@@ -250,39 +272,38 @@ pub(super) fn switch_face(on: bool, dark: bool) -> El {
         .size(38.0, 22.0)
         .radius(11.0)
         .fill(match (on, dark) {
-            (true, true) => srgb(192, 198, 208),
+            (true, true) => srgb(188, 194, 204),
             (true, false) => srgb(68, 73, 82),
             (false, true) => srgb(48, 52, 62),
             (false, false) => srgb(218, 217, 212),
         });
-    let thumb = rune::el()
-        .absolute(if on { 19.0 } else { 3.0 }, 3.0)
-        .size(16.0, 16.0)
-        .radius(8.0)
-        .fill(match (on, dark) {
-            (true, true) => srgb(26, 28, 33),
-            (true, false) => srgb(250, 249, 247),
-            (false, true) => srgb(154, 160, 170),
-            (false, false) => srgb(250, 249, 247),
-        });
+    let thumb = rune::el().absolute(if on { 19.0 } else { 3.0 }, 3.0).size(16.0, 16.0);
+    let thumb = if on {
+        let (top, bottom, glint) = if dark {
+            (srgb(36, 39, 46), srgb(24, 26, 31), sheen(true, 0.14, 0.0))
+        } else {
+            (srgb(253, 252, 250), srgb(244, 243, 239), sheen(false, 0.0, 0.85))
+        };
+        tactile(thumb, dark, 8.0, top, bottom, glint)
+    } else {
+        style_slider_thumb(thumb, 8.0, dark)
+    };
     slot.child(thumb).a11y_hidden()
 }
 
+/// Flat solid fill so the wrapped handle remains the sole tactile layer.
 pub(super) fn style_slider_fill(node: El, accent: Color, radius: f32, _dark: bool) -> El {
     node.radius(radius).continuous_corners().fill(accent)
 }
 
 pub(super) fn style_slider_thumb(node: El, radius: f32, dark: bool) -> El {
-    let (fill, line, drop) = if dark {
-        (srgb(206, 210, 218), srgba(0, 0, 0, 0.14), srgba(0, 0, 0, 0.12))
+    let (top, bottom) = if dark {
+        (srgb(198, 202, 210), srgb(174, 179, 188))
     } else {
-        (srgb(252, 251, 249), srgba(0, 0, 0, 0.08), srgba(0, 0, 0, 0.08))
+        (srgb(254, 253, 251), srgb(236, 234, 229))
     };
-    node.radius(radius)
-        .continuous_corners()
-        .fill(fill)
-        .box_shadow(shadow(0.0, 0.0, 0.5, line, true))
-        .box_shadow(shadow(0.5, 1.5, 0.0, drop, false))
+    tactile(node, dark, radius, top, bottom, sheen(dark, 0.28, 0.92))
+        .box_shadow(shadow(0.0, 0.0, 0.5, srgba(0, 0, 0, if dark { 0.22 } else { 0.12 }), true))
 }
 
 pub(super) fn chrome(dark: bool) -> Color {
