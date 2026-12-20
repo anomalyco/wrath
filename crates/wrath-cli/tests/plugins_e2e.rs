@@ -603,7 +603,10 @@ fn list_reports_added_plugin_whose_folder_is_missing() {
 /// The single-file example in docs/plugins.md, written to `<into>/<id>/index.js`.
 fn script_plugin(into: &Path, id: &str) -> PathBuf {
     let doc = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins.md"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs/plugins.md"),
     )
     .unwrap();
     let example = doc

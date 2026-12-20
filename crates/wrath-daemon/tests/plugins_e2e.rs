@@ -2410,7 +2410,10 @@ fn drop_script(data_dir: &FsPath, id: &str, source: &str) -> PathBuf {
 /// The single-file example in docs/plugins.md, under another id.
 fn documented_example(id: &str) -> String {
     let doc = std::fs::read_to_string(
-        FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins.md"),
+        FsPath::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs/plugins.md"),
     )
     .unwrap();
     doc.split("```js\n")

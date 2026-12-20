@@ -4980,7 +4980,10 @@ export const spec = {
     #[tokio::test]
     async fn the_documented_example_reads_a_meter() {
         let doc = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins.md"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("docs/plugins.md"),
         )
         .unwrap();
         let example = doc
