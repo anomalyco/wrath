@@ -1128,11 +1128,19 @@ async fn sleep_or_shutdown(rt: &AdapterRuntime, duration: Duration) -> bool {
 }
 
 /// Polls the device listing after the startup poll, which failed `failures` times in a row.
+/// How long the device loop waits before its next poll after `failures` failed polls in a row.
+///
+/// The first retry after a failure (including a failed startup listing) comes after the
+/// regular interval; only further failures back off, doubling up to `cap_ms`.
+fn device_poll_delay_ms(base_ms: u64, failures: u32, cap_ms: u64) -> u64 {
+    codec::backoff_delay_ms(base_ms, failures.saturating_sub(1), cap_ms)
+}
+
 async fn device_loop(rt: AdapterRuntime, shared: Arc<Shared>, mut failures: u32) {
     let base = duration_millis(shared.config.poll_interval);
     let cap = duration_millis(MAX_POLL_INTERVAL);
     loop {
-        let delay = codec::backoff_delay_ms(base, failures, cap);
+        let delay = device_poll_delay_ms(base, failures, cap);
         if !sleep_or_shutdown(&rt, Duration::from_millis(delay)).await {
             break;
         }
@@ -1395,6 +1403,18 @@ pub const NEST_ADAPTER_ID: &str = ADAPTER_ID;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_startup_listing_retries_after_the_regular_interval() {
+        let base = 300_000;
+        let cap = 3_600_000;
+        assert_eq!(device_poll_delay_ms(base, 0, cap), base);
+        // The startup listing failed: the first retry is not doubled.
+        assert_eq!(device_poll_delay_ms(base, 1, cap), base);
+        assert_eq!(device_poll_delay_ms(base, 2, cap), 2 * base);
+        assert_eq!(device_poll_delay_ms(base, 3, cap), 4 * base);
+        assert_eq!(device_poll_delay_ms(base, 99, cap), cap);
+    }
 
     fn base_config() -> NestConfig {
         NestConfig::new("example-project").with_secret_handle("secret://nest-oauth")

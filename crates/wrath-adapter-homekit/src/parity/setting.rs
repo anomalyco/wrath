@@ -77,7 +77,8 @@ impl Setting {
         match self {
             Self::ManualAuto => &["manual", "auto"],
             Self::Direction => &["clockwise", "counter_clockwise"],
-            Self::HumidifierMode => &["humidifier", "dehumidifier", "auto"],
+            // HAP Target Humidifier Dehumidifier State: 0 auto, 1 humidifier, 2 dehumidifier.
+            Self::HumidifierMode => &["auto", "humidifier", "dehumidifier"],
             Self::HeaterMode => &["auto", "heat", "cool"],
             Self::Playback => &["playing", "paused", "idle"],
             _ => &[],
@@ -188,5 +189,28 @@ impl Setting {
             }
             _ => self.state(value),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn humidifier_mode_follows_hap_target_state_codes() {
+        for (code, label) in [(0, "auto"), (1, "humidifier"), (2, "dehumidifier")] {
+            assert_eq!(
+                Setting::HumidifierMode.state(&json!(code)),
+                Some(json!({"mode": label})),
+                "code {code}"
+            );
+            assert_eq!(
+                Setting::HumidifierMode.extract(&json!({"mode": label})),
+                Some(json!(code)),
+                "label {label}"
+            );
+        }
+        assert_eq!(Setting::HumidifierMode.max_code(), 2);
+        assert_eq!(Setting::HumidifierMode.state(&json!(3)), None);
     }
 }

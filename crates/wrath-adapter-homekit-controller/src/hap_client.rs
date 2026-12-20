@@ -1126,22 +1126,24 @@ fn validate_pairing_identifier(controller_id: &[u8]) -> Result<(), ControllerErr
 
 /// Encodes a HAP `Remove Pairing` request body (HAP R2 Section 6.9.3).
 ///
-/// `Method = RemovePairing (0x04)` plus the `Identifier` of the pairing to revoke.
-/// Pure and total: it never touches a socket, so it is directly unit-testable.
+/// `State = M1 (0x01)`, `Method = RemovePairing (0x04)` and the `Identifier` of the pairing
+/// to revoke. Pure and total: it never touches a socket, so it is directly unit-testable.
 pub fn encode_remove_pairing(controller_id: &[u8]) -> Result<Vec<u8>, ControllerError> {
     validate_pairing_identifier(controller_id)?;
     let mut tlv = TlvList::new();
-    tlv.push_u8(TlvTag::METHOD, PairingMethod::RemovePairing as u8)
+    tlv.push_u8(TlvTag::STATE, 0x01)
+        .push_u8(TlvTag::METHOD, PairingMethod::RemovePairing as u8)
         .push(TlvTag::IDENTIFIER, controller_id.to_vec());
     Ok(tlv.encode())
 }
 
 /// Encodes a HAP `List Pairings` request body (HAP R2 Section 6.9.4).
 ///
-/// `List Pairings` carries only `Method = ListPairings (0x05)`.
+/// `List Pairings` carries `State = M1 (0x01)` and `Method = ListPairings (0x05)`.
 pub fn encode_list_pairings() -> Vec<u8> {
     let mut tlv = TlvList::new();
-    tlv.push_u8(TlvTag::METHOD, PairingMethod::ListPairings as u8);
+    tlv.push_u8(TlvTag::STATE, 0x01)
+        .push_u8(TlvTag::METHOD, PairingMethod::ListPairings as u8);
     tlv.encode()
 }
 
@@ -1464,10 +1466,12 @@ mod tests {
     fn remove_pairing_encodes_method_and_identifier() {
         let wire = encode_remove_pairing(b"controller-a").expect("encode");
         let decoded = TlvList::decode(&wire).expect("decode");
+        assert_eq!(decoded.require_u8(TlvTag::STATE).expect("state"), 0x01);
         assert_eq!(
             decoded.require_u8(TlvTag::METHOD).expect("method"),
             PairingMethod::RemovePairing as u8
         );
+        assert_eq!(&wire[..3], &[TlvTag::STATE, 0x01, 0x01]);
         assert_eq!(
             decoded.require(TlvTag::IDENTIFIER).expect("identifier"),
             b"controller-a"
@@ -1479,9 +1483,10 @@ mod tests {
     }
 
     #[test]
-    fn list_pairings_encodes_only_the_method() {
+    fn list_pairings_encodes_the_state_and_method() {
         let wire = encode_list_pairings();
         let decoded = TlvList::decode(&wire).expect("decode");
+        assert_eq!(decoded.require_u8(TlvTag::STATE).expect("state"), 0x01);
         assert_eq!(
             decoded.require_u8(TlvTag::METHOD).expect("method"),
             PairingMethod::ListPairings as u8
@@ -1489,7 +1494,14 @@ mod tests {
         assert!(decoded.get(TlvTag::IDENTIFIER).is_none());
         assert_eq!(
             wire,
-            vec![TlvTag::METHOD, 0x01, PairingMethod::ListPairings as u8]
+            vec![
+                TlvTag::STATE,
+                0x01,
+                0x01,
+                TlvTag::METHOD,
+                0x01,
+                PairingMethod::ListPairings as u8
+            ]
         );
     }
 

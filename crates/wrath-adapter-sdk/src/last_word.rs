@@ -34,6 +34,10 @@
 //!   published for the schema, so a device that repeats the same state is published once. A
 //!   command or a confirmation forgets what was published for its device, and
 //!   [`LastWord::forget_published`] forgets it for every device when a session resyncs.
+//!   A word is remembered as published only when `publish` reports it was delivered (see
+//!   [`Delivered`]), so a failed emit does not hide the device's next identical report.
+//! - [`LastWord::confirm_reported`] is [`LastWord::confirm`] for a confirmation whose value
+//!   is known: once delivered, the device's identical echo of it is not published twice.
 //! - [`LastWord::device_word_after`] lets a handler wait, bounded, for the device's own word
 //!   after its command, so it can answer the request with what the device did rather than with
 //!   what was asked. It looks past a word that answers an older command still in flight.
@@ -77,6 +81,39 @@ use tokio::sync::watch;
 /// Stamps from different [`LastWord`]s are unrelated and must not be mixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WordStamp(u64);
+
+/// Whether a publish closure delivered what it was asked to publish.
+///
+/// [`LastWord::device_reported`] remembers a word as published only when it was delivered, so
+/// a failed emit does not suppress the next identical report.
+pub trait Delivered {
+    /// `true` when the value reached its destination.
+    fn delivered(&self) -> bool;
+}
+
+impl Delivered for () {
+    fn delivered(&self) -> bool {
+        true
+    }
+}
+
+impl Delivered for bool {
+    fn delivered(&self) -> bool {
+        *self
+    }
+}
+
+impl<T, E> Delivered for Result<T, E> {
+    fn delivered(&self) -> bool {
+        self.is_ok()
+    }
+}
+
+impl<T> Delivered for Option<T> {
+    fn delivered(&self) -> bool {
+        self.is_some()
+    }
+}
 
 /// What publishing a device's word meant.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,7 +161,8 @@ struct Device {
 
 impl Device {
     /// Records a word said at `now`; returns whether it changes what was last published for
-    /// `schema`, and what hearing it meant.
+    /// `schema`, and what hearing it meant. The caller remembers the word as published with
+    /// [`Device::delivered`] once its emit succeeded.
     fn heard(&mut self, now: u64, schema: &str, payload: &Value) -> (bool, Heard) {
         self.said_at = now;
         self.said.insert(schema.to_string(), (now, payload.clone()));
@@ -134,10 +172,17 @@ impl Device {
         };
         let changed = matches!(heard, Heard::Corrected { .. })
             || self.published.get(schema) != Some(payload);
-        if changed {
-            self.published.insert(schema.to_string(), payload.clone());
-        }
         (changed, heard)
+    }
+
+    /// Remembers `payload` as the last value published for `schema` when it was delivered;
+    /// forgets the schema's last value otherwise, so the next identical word is published.
+    fn delivered(&mut self, schema: &str, payload: &Value, delivered: bool) {
+        if delivered {
+            self.published.insert(schema.to_string(), payload.clone());
+        } else {
+            self.published.remove(schema);
+        }
     }
 }
 
@@ -228,23 +273,40 @@ impl LastWord {
         payload: &Value,
         publish: impl FnOnce() -> R,
     ) -> (R, Heard) {
-        self.device_reported(device, schema, payload, |_| publish())
+        self.report(device, schema, payload, |_| publish(), |_| true)
     }
 
     /// Like [`LastWord::device_said`], but `publish` is told whether the word changes what was
     /// last published for `schema` (`false` for a repeat), so it can skip emitting the same
-    /// state twice. The word is recorded, and a waiting handler hears it, either way.
-    pub fn device_reported<R>(
+    /// state twice. The word is recorded, and a waiting handler hears it, either way. It is
+    /// remembered as published only when `publish` returns a [`Delivered`] value, so a failed
+    /// emit does not suppress the device's next identical report.
+    pub fn device_reported<R: Delivered>(
         &self,
         device: &str,
         schema: &str,
         payload: &Value,
         publish: impl FnOnce(bool) -> R,
     ) -> (R, Heard) {
+        self.report(device, schema, payload, publish, R::delivered)
+    }
+
+    fn report<R>(
+        &self,
+        device: &str,
+        schema: &str,
+        payload: &Value,
+        publish: impl FnOnce(bool) -> R,
+        delivered: impl FnOnce(&R) -> bool,
+    ) -> (R, Heard) {
         let mut inner = self.inner.lock();
         let now = inner.tick();
-        let (changed, heard) = inner.device(device).heard(now, schema, payload);
+        let entry = inner.device(device);
+        let (changed, heard) = entry.heard(now, schema, payload);
         let published = publish(changed);
+        if changed {
+            entry.delivered(schema, payload, delivered(&published));
+        }
         drop(inner);
         self.spoke.send_modify(|count| *count = count.wrapping_add(1));
         (published, heard)
@@ -261,18 +323,31 @@ impl LastWord {
         position: u64,
         publish: impl FnOnce() -> R,
     ) -> Option<(R, Heard)> {
-        self.device_reported_in_order(device, schema, payload, position, |_| publish())
+        self.report_in_order(device, schema, payload, position, |_| publish(), |_| true)
     }
 
     /// Like [`LastWord::device_said_in_order`], but `publish` is told whether the word changes
-    /// what was last published for `schema` (`false` for a repeat).
-    pub fn device_reported_in_order<R>(
+    /// what was last published for `schema` (`false` for a repeat). Like
+    /// [`LastWord::device_reported`], a word whose emit failed is not remembered as published.
+    pub fn device_reported_in_order<R: Delivered>(
         &self,
         device: &str,
         schema: &str,
         payload: &Value,
         position: u64,
         publish: impl FnOnce(bool) -> R,
+    ) -> Option<(R, Heard)> {
+        self.report_in_order(device, schema, payload, position, publish, R::delivered)
+    }
+
+    fn report_in_order<R>(
+        &self,
+        device: &str,
+        schema: &str,
+        payload: &Value,
+        position: u64,
+        publish: impl FnOnce(bool) -> R,
+        delivered: impl FnOnce(&R) -> bool,
     ) -> Option<(R, Heard)> {
         let mut inner = self.inner.lock();
         let now = inner.tick();
@@ -283,6 +358,9 @@ impl LastWord {
         entry.position = Some(position);
         let (changed, heard) = entry.heard(now, schema, payload);
         let published = publish(changed);
+        if changed {
+            entry.delivered(schema, payload, delivered(&published));
+        }
         drop(inner);
         self.spoke.send_modify(|count| *count = count.wrapping_add(1));
         Some((published, heard))
@@ -339,6 +417,30 @@ impl LastWord {
         }
         entry.published.clear();
         Some(publish())
+    }
+
+    /// Like [`LastWord::confirm`], for a confirmation that publishes `payload` for `schema`:
+    /// once `publish` reports it [`Delivered`], the payload is remembered as published, so the
+    /// device's identical echo of it is not published a second time. A different word from the
+    /// device (it refused or clamped the command) is still published.
+    pub fn confirm_reported<R: Delivered>(
+        &self,
+        device: &str,
+        schema: &str,
+        command: WordStamp,
+        as_of: WordStamp,
+        payload: &Value,
+        publish: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut inner = self.inner.lock();
+        let entry = inner.device(device);
+        if entry.newest_command > command.0 || entry.said_at > as_of.0 {
+            return None;
+        }
+        entry.published.clear();
+        let published = publish();
+        entry.delivered(schema, payload, published.delivered());
+        Some(published)
     }
 
     /// Publishes `payload` for `schema` before the device confirmed `command`, like
@@ -704,6 +806,78 @@ mod tests {
         let (changed, heard) = words.device_reported(D, "switch@1", &off, |c| c);
         assert!(changed);
         assert!(matches!(heard, Heard::Corrected { .. }));
+    }
+
+    #[test]
+    fn a_failed_emit_does_not_suppress_the_same_report() {
+        let words = LastWord::new();
+        let on = json!({"on": true});
+        let failed: Result<(), ()> = words
+            .device_reported(D, "switch@1", &on, |changed| {
+                assert!(changed);
+                Err(())
+            })
+            .0;
+        assert!(failed.is_err());
+        // The emit failed, so the same word is still a change and is published again.
+        let (changed, _) = words.device_reported(D, "switch@1", &on, |changed| {
+            let ok: Result<bool, ()> = Ok(changed);
+            ok
+        });
+        assert_eq!(changed, Ok(true));
+        // Now it was delivered, so a repeat is skipped.
+        let (changed, _) = words.device_reported(D, "switch@1", &on, |changed| {
+            let ok: Result<bool, ()> = Ok(changed);
+            ok
+        });
+        assert_eq!(changed, Ok(false));
+    }
+
+    #[test]
+    fn a_failed_emit_in_order_does_not_suppress_the_same_report() {
+        let words = LastWord::new();
+        let on = json!({"on": true});
+        let failed = words.device_reported_in_order(D, "switch@1", &on, 1, |_| -> Result<(), ()> {
+            Err(())
+        });
+        assert!(failed.is_some());
+        let again = words.device_reported_in_order(D, "switch@1", &on, 2, |changed| changed);
+        assert_eq!(again.map(|(changed, _)| changed), Some(true));
+    }
+
+    #[test]
+    fn a_delivered_confirmation_skips_the_identical_echo() {
+        let words = LastWord::new();
+        let on = json!({"on": true});
+        let off = json!({"on": false});
+        let command = words.command_started(D);
+        let as_of = words.stamp();
+        let confirmed = words.confirm_reported(D, "switch@1", command, as_of, &on, || ());
+        assert!(confirmed.is_some());
+        assert!(!words.device_reported(D, "switch@1", &on, |c| c).0, "an echo is not repeated");
+        assert!(words.device_reported(D, "switch@1", &off, |c| c).0, "a refusal is published");
+    }
+
+    #[test]
+    fn a_confirmation_older_than_a_reported_push_is_not_published() {
+        let words = LastWord::new();
+        let command = words.command_started(D);
+        let as_of = words.stamp();
+        words.device_reported(D, "switch@1", &json!({"on": false}), |c| c);
+        let confirmed =
+            words.confirm_reported(D, "switch@1", command, as_of, &json!({"on": true}), || ());
+        assert!(confirmed.is_none());
+    }
+
+    #[test]
+    fn a_failed_confirmation_does_not_skip_the_echo() {
+        let words = LastWord::new();
+        let on = json!({"on": true});
+        let command = words.command_started(D);
+        let as_of = words.stamp();
+        let confirmed = words.confirm_reported(D, "switch@1", command, as_of, &on, || false);
+        assert_eq!(confirmed, Some(false));
+        assert!(words.device_reported(D, "switch@1", &on, |c| c).0);
     }
 
     #[test]

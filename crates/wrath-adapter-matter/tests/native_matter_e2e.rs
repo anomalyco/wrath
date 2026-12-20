@@ -417,10 +417,11 @@ async fn commission_toggle_critical_lock_restart_and_case_resumption_over_real_u
     assert!(!sim.fail_safe_armed());
     wait_for_subscribed(&adapter, node_id).await;
 
-    // Verify VaultStore persisted the 5 fabric entries + 1 node record as RadioKey(matter),
-    // and that a RadioKeysOnly encrypted backup preserves all 6 entries.
+    // Verify VaultStore persisted the sealed fabric, its 5-entry copy for older versions and
+    // 1 node record as RadioKey(matter), and that a RadioKeysOnly encrypted backup preserves
+    // all 7 entries.
     let vault_meta = vault.list_metadata(Some(&adapter_principal)).unwrap();
-    assert_eq!(vault_meta.len(), 6);
+    assert_eq!(vault_meta.len(), 7);
     for meta in &vault_meta {
         assert_eq!(meta.kind, matter_radio_kind());
         assert!(meta.allowed_hosts.is_empty());
@@ -440,7 +441,7 @@ async fn commission_toggle_critical_lock_restart_and_case_resumption_over_real_u
     let import_report = backup_target
         .import_encrypted_backup(&backup, b"e2e-backup-pass")
         .unwrap();
-    assert_eq!(import_report.radio_keys_imported, 6);
+    assert_eq!(import_report.radio_keys_imported, 7);
     let restored_fabric_store = VaultFabricStore::new(backup_target, adapter_principal.clone());
     assert!(restored_fabric_store.load_fabric().unwrap().is_some());
     assert_eq!(restored_fabric_store.load_nodes().unwrap().len(), 1);

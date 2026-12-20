@@ -35,6 +35,13 @@ pub const FABRIC_HUB_NOC_KEY_SECRET: &str = "matter.fabric.hub-noc-key";
 /// Vault secret name for the hub NOC Matter TLV certificate.
 pub const FABRIC_HUB_NOC_CERT_SECRET: &str = "matter.fabric.hub-noc";
 
+/// Vault secret name for the whole fabric (all five parts sealed together in one entry, so
+/// a save can never leave a partial fabric behind).
+pub const FABRIC_SECRET: &str = "matter.fabric.bundle";
+
+/// Version byte leading a sealed fabric bundle.
+const FABRIC_BUNDLE_VERSION: u8 = 1;
+
 /// Prefix for commissioned node records (carrying CASE resumption secrets).
 pub const NODE_RECORD_SECRET_PREFIX: &str = "matter.node.";
 
@@ -71,6 +78,10 @@ pub enum VaultFabricError {
     /// The stored hub NOC belongs to a different fabric id or hub node id than configured.
     #[error("stored Matter fabric identity does not match controller configuration")]
     FabricIdentityMismatch,
+
+    /// The sealed fabric bundle could not be decoded.
+    #[error("malformed Matter fabric bundle in vault")]
+    MalformedFabric,
 
     /// A persisted node secret name did not parse as a valid 16-hex-digit node id.
     #[error("malformed Matter node secret name '{secret_name}'")]
@@ -112,11 +123,30 @@ impl VaultFabricStore {
         format!("{NODE_RECORD_SECRET_PREFIX}{:016x}", node_id.get())
     }
 
-    /// Loads the five fabric entries from the vault and validates key/certificate integrity.
+    /// Loads the fabric from the vault and validates key/certificate integrity.
     ///
-    /// Returns `Ok(None)` only when all five entries are absent. A partial fabric fails
-    /// closed with [`VaultFabricError::IncompleteFabric`].
+    /// The single sealed bundle ([`FABRIC_SECRET`]) is read first. Without it, the five
+    /// entries older versions wrote are read instead; the next save replaces them with the
+    /// bundle. Returns `Ok(None)` only when neither exists. A partial set of older entries
+    /// fails closed with [`VaultFabricError::IncompleteFabric`].
     pub fn load_fabric(&self) -> Result<Option<FabricMaterial>, VaultFabricError> {
+        Ok(self.load_fabric_from_vault()?.map(|(fabric, _)| fabric))
+    }
+
+    /// Loads the fabric and reports whether it came from the older five-entry layout.
+    fn load_fabric_from_vault(&self) -> Result<Option<(FabricMaterial, bool)>, VaultFabricError> {
+        if let Some(entry) = self.vault.get(&self.principal, FABRIC_SECRET)? {
+            ensure_matter_radio_kind(FABRIC_SECRET, &entry.metadata.kind)?;
+            let parts = decode_fabric_bundle(entry.value.as_bytes())?;
+            let fabric =
+                FabricMaterial::from_parts(parts[0], parts[1], parts[2], parts[3], parts[4])?;
+            return Ok(Some((fabric, false)));
+        }
+        Ok(self.load_legacy_fabric()?.map(|fabric| (fabric, true)))
+    }
+
+    /// Reads the five separate fabric entries older versions wrote.
+    fn load_legacy_fabric(&self) -> Result<Option<FabricMaterial>, VaultFabricError> {
         let mut entries: Vec<Option<SecretEntry>> = Vec::with_capacity(FABRIC_SECRET_NAMES.len());
         let mut present = 0usize;
         for name in FABRIC_SECRET_NAMES {
@@ -162,7 +192,11 @@ impl VaultFabricStore {
         Ok(Some(fabric))
     }
 
-    /// Seals all five parts of `fabric` into the vault as `SecretKind::RadioKey { protocol: "matter" }`.
+    /// Seals all five parts of `fabric` into the vault in one entry ([`FABRIC_SECRET`]) as
+    /// `SecretKind::RadioKey { protocol: "matter" }`, so a failed save never leaves a partial
+    /// fabric. The five separate entries older versions read are then written as a copy, so a
+    /// hub moved back to an older version keeps its fabric; this version never reads them while
+    /// the single entry exists, so a copy left partial by a failed write is harmless.
     pub fn save_fabric(&self, fabric: &FabricMaterial) -> Result<(), VaultFabricError> {
         let root_key = fabric.root_key_bytes();
         let rcac_tlv = fabric.rcac_tlv()?;
@@ -170,11 +204,30 @@ impl VaultFabricStore {
         let hub_key = fabric.hub_key_bytes();
         let hub_noc_tlv = fabric.hub_noc_tlv()?;
 
-        self.put_radio_secret(FABRIC_ROOT_KEY_SECRET, root_key.as_slice().to_vec())?;
-        self.put_radio_secret(FABRIC_ROOT_CERT_SECRET, rcac_tlv)?;
-        self.put_radio_secret(FABRIC_IPK_EPOCH_KEY_SECRET, ipk_epoch.as_slice().to_vec())?;
-        self.put_radio_secret(FABRIC_HUB_NOC_KEY_SECRET, hub_key.as_slice().to_vec())?;
-        self.put_radio_secret(FABRIC_HUB_NOC_CERT_SECRET, hub_noc_tlv)?;
+        let bundle = encode_fabric_bundle([
+            root_key.as_slice(),
+            rcac_tlv.as_slice(),
+            ipk_epoch.as_slice(),
+            hub_key.as_slice(),
+            hub_noc_tlv.as_slice(),
+        ]);
+        self.put_radio_secret(FABRIC_SECRET, bundle)?;
+        let copies = [
+            (FABRIC_ROOT_KEY_SECRET, root_key.as_slice().to_vec()),
+            (FABRIC_ROOT_CERT_SECRET, rcac_tlv),
+            (FABRIC_IPK_EPOCH_KEY_SECRET, ipk_epoch.as_slice().to_vec()),
+            (FABRIC_HUB_NOC_KEY_SECRET, hub_key.as_slice().to_vec()),
+            (FABRIC_HUB_NOC_CERT_SECRET, hub_noc_tlv),
+        ];
+        for (name, bytes) in copies {
+            if let Err(err) = self.put_radio_secret(name, bytes) {
+                tracing::warn!(
+                    secret = name,
+                    error = %err,
+                    "Could not write the older copy of the Matter fabric to the vault"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -186,12 +239,21 @@ impl VaultFabricStore {
         now: UnixTime,
         rng: &mut R,
     ) -> Result<FabricMaterial, VaultFabricError> {
-        if let Some(fabric) = self.load_fabric()? {
+        if let Some((fabric, legacy)) = self.load_fabric_from_vault()? {
             let subject = fabric.hub_noc().subject();
             let fabric_matches = subject.fabric_id() == Some(config.fabric_id.get());
             let node_matches = subject.node_id() == Some(config.hub_node_id.get());
             if !fabric_matches || !node_matches {
                 return Err(VaultFabricError::FabricIdentityMismatch);
+            }
+            if legacy {
+                // Move to the single sealed entry; the older entries still work if this fails.
+                if let Err(err) = self.save_fabric(&fabric) {
+                    tracing::warn!(
+                        error = %err,
+                        "Could not move the Matter fabric to its single vault entry; will retry"
+                    );
+                }
             }
             return Ok(fabric);
         }
@@ -264,6 +326,49 @@ impl VaultFabricStore {
         self.vault.put(entry)?;
         Ok(())
     }
+}
+
+/// Seals the five fabric parts into one blob: a version byte, then each part as a big-endian
+/// `u32` length followed by its bytes.
+fn encode_fabric_bundle(parts: [&[u8]; 5]) -> Vec<u8> {
+    let len = 1 + parts.iter().map(|part| 4 + part.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(len);
+    out.push(FABRIC_BUNDLE_VERSION);
+    for part in parts {
+        let part_len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&part_len.to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// Splits a sealed fabric blob back into its five parts. Anything but exactly five parts of
+/// the known version is refused.
+fn decode_fabric_bundle(bytes: &[u8]) -> Result<[&[u8]; 5], VaultFabricError> {
+    let (&version, mut rest) = bytes
+        .split_first()
+        .ok_or(VaultFabricError::MalformedFabric)?;
+    if version != FABRIC_BUNDLE_VERSION {
+        return Err(VaultFabricError::MalformedFabric);
+    }
+    let mut parts: [&[u8]; 5] = [&[]; 5];
+    for part in &mut parts {
+        if rest.len() < 4 {
+            return Err(VaultFabricError::MalformedFabric);
+        }
+        let (len, tail) = rest.split_at(4);
+        let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        if tail.len() < len {
+            return Err(VaultFabricError::MalformedFabric);
+        }
+        let (value, tail) = tail.split_at(len);
+        *part = value;
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(VaultFabricError::MalformedFabric);
+    }
+    Ok(parts)
 }
 
 /// Returns the canonical [`SecretKind::RadioKey`] used for native Matter secrets.
@@ -382,6 +487,7 @@ mod tests {
         for name in FABRIC_SECRET_NAMES {
             assert!(is_valid_secret_name(name), "invalid secret name: {name}");
         }
+        assert!(is_valid_secret_name(FABRIC_SECRET));
         let node_name = VaultFabricStore::node_secret_name(NodeId::new(0x0001_0042).unwrap());
         assert!(is_valid_secret_name(&node_name));
     }
@@ -399,9 +505,11 @@ mod tests {
             .load_or_generate_fabric(&cfg, UnixTime::from_unix_seconds(FIXED_UNIX), &mut rng)
             .unwrap();
 
-        // All 5 entries exist as SecretKind::RadioKey { protocol: "matter" } with empty allowed_hosts.
+        // The sealed fabric and its five-entry copy for older versions exist as
+        // SecretKind::RadioKey { protocol: "matter" } with empty allowed_hosts.
         let metadata = vault.list_metadata(Some(&test_principal())).unwrap();
-        assert_eq!(metadata.len(), 5);
+        assert_eq!(metadata.len(), 6);
+        assert!(metadata.iter().any(|meta| meta.secret_name == FABRIC_SECRET));
         for meta in &metadata {
             assert_eq!(meta.kind, matter_radio_kind());
             assert!(meta.kind.requires_persistence());
@@ -441,7 +549,7 @@ mod tests {
         let report = restored_vault
             .import_encrypted_backup(&envelope, b"test-backup-passphrase")
             .unwrap();
-        assert_eq!(report.radio_keys_imported, 6);
+        assert_eq!(report.radio_keys_imported, 7);
 
         let restored_store = VaultFabricStore::new(restored_vault, test_principal());
         let loaded = restored_store
@@ -506,7 +614,15 @@ mod tests {
         assert!(!store_debug.contains(&ipk_hex));
         assert!(!store_debug.contains(&hub_hex));
 
-        // Delete one entry to simulate partial corruption.
+        // A damaged copy is never read while the single sealed entry exists.
+        assert!(vault
+            .delete(&test_principal(), FABRIC_ROOT_CERT_SECRET)
+            .unwrap());
+        assert!(store.load_fabric().unwrap().is_some());
+        save_legacy_fabric(&store, &fabric);
+
+        // Older versions wrote only five entries; delete one to simulate partial corruption.
+        assert!(vault.delete(&test_principal(), FABRIC_SECRET).unwrap());
         assert!(vault
             .delete(&test_principal(), FABRIC_HUB_NOC_KEY_SECRET)
             .unwrap());
@@ -549,11 +665,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, VaultFabricError::FabricIdentityMismatch));
 
-        // Overwrite one entry with CloudToken instead of RadioKey { protocol: "matter" }.
+        // Overwrite the fabric with CloudToken instead of RadioKey { protocol: "matter" }.
         vault
             .put(SecretEntry::new(
                 test_principal(),
-                FABRIC_IPK_EPOCH_KEY_SECRET,
+                FABRIC_SECRET,
                 Vec::new(),
                 SecretKind::CloudToken,
                 SecretValue::new(vec![0u8; 16]),
@@ -562,5 +678,67 @@ mod tests {
             .unwrap();
         let err = store.load_fabric().unwrap_err();
         assert!(matches!(err, VaultFabricError::WrongSecretKind { .. }));
+    }
+
+    /// Writes `fabric` the way older versions did: five separate entries.
+    fn save_legacy_fabric(store: &VaultFabricStore, fabric: &FabricMaterial) {
+        let parts = [
+            (FABRIC_ROOT_KEY_SECRET, fabric.root_key_bytes().as_slice().to_vec()),
+            (FABRIC_ROOT_CERT_SECRET, fabric.rcac_tlv().unwrap()),
+            (FABRIC_IPK_EPOCH_KEY_SECRET, fabric.ipk_epoch_bytes().as_slice().to_vec()),
+            (FABRIC_HUB_NOC_KEY_SECRET, fabric.hub_key_bytes().as_slice().to_vec()),
+            (FABRIC_HUB_NOC_CERT_SECRET, fabric.hub_noc_tlv().unwrap()),
+        ];
+        for (name, bytes) in parts {
+            store.put_radio_secret(name, bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_older_five_entry_fabric_loads_and_moves_to_one_entry() {
+        let vault = Arc::new(VaultStore::in_memory());
+        let store = VaultFabricStore::new(Arc::clone(&vault), test_principal());
+        let cfg = test_config();
+        let mut rng = DetRng::new(7);
+        let generated = FabricMaterial::generate(
+            &cfg,
+            UnixTime::from_unix_seconds(FIXED_UNIX),
+            &mut rng,
+        )
+        .unwrap();
+        save_legacy_fabric(&store, &generated);
+
+        let loaded = store.load_fabric().unwrap().expect("older fabric loads");
+        assert_eq!(loaded.hub_noc_tlv().unwrap(), generated.hub_noc_tlv().unwrap());
+
+        let migrated = store
+            .load_or_generate_fabric(&cfg, UnixTime::from_unix_seconds(FIXED_UNIX), &mut rng)
+            .unwrap();
+        assert_eq!(
+            migrated.root_key_bytes().as_slice(),
+            generated.root_key_bytes().as_slice()
+        );
+        assert!(vault.get(&test_principal(), FABRIC_SECRET).unwrap().is_some());
+        // Damage to the older copy no longer matters once the fabric has moved.
+        assert!(vault
+            .delete(&test_principal(), FABRIC_HUB_NOC_KEY_SECRET)
+            .unwrap());
+        let reloaded = store.load_fabric().unwrap().expect("bundle loads");
+        assert_eq!(reloaded.rcac_tlv().unwrap(), generated.rcac_tlv().unwrap());
+    }
+
+    #[test]
+    fn a_fabric_bundle_round_trips_and_refuses_damage() {
+        let parts: [&[u8]; 5] = [b"a", b"", b"ccc", b"dd", b"e"];
+        let bundle = encode_fabric_bundle(parts);
+        assert_eq!(decode_fabric_bundle(&bundle).unwrap(), parts);
+        assert!(decode_fabric_bundle(&[]).is_err());
+        assert!(decode_fabric_bundle(&bundle[..bundle.len() - 1]).is_err());
+        let mut trailing = bundle.clone();
+        trailing.push(0);
+        assert!(decode_fabric_bundle(&trailing).is_err());
+        let mut versioned = bundle;
+        versioned[0] = 9;
+        assert!(decode_fabric_bundle(&versioned).is_err());
     }
 }

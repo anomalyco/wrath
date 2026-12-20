@@ -1084,7 +1084,12 @@ fn decode_lock(config: &DiscoveryConfig, topic: &str, raw: &str, retained: bool)
         return (None, Vec::new());
     };
     let word = lock_word(config, &val);
-    let locked = word == Some("locked");
+    // A jammed bolt, or a word the lock never declared, says nothing about whether the door
+    // is secured: it is never reported as unlocked.
+    let locked = match word {
+        Some("jammed") | None => None,
+        Some(w) => Some(w == "locked"),
+    };
     let old = Projection::new(
         schemas::lock_state(),
         json!({
@@ -1092,20 +1097,22 @@ fn decode_lock(config: &DiscoveryConfig, topic: &str, raw: &str, retained: bool)
             "state": match word {
                 Some("locked") => "locked",
                 Some("unlocked") => "unlocked",
+                Some("jammed") => "jammed",
                 _ => "unknown",
             },
             "raw": val,
             "retained": retained,
         }),
     );
-    let standard = word
-        .map(|w| {
-            vec![Projection::new(
-                sdk::lock(),
-                json!({ "locked": locked, "state": w }),
-            )]
-        })
-        .unwrap_or_default();
+    // `lock@1` requires a `locked` boolean, so a jammed or unknown lock publishes only the
+    // MQTT lock state above, which keeps its word.
+    let standard = match (word, locked) {
+        (Some(w), Some(locked)) => vec![Projection::new(
+            sdk::lock(),
+            json!({ "locked": locked, "state": w }),
+        )],
+        _ => Vec::new(),
+    };
     (Some(old), standard)
 }
 
@@ -2660,13 +2667,29 @@ mod tests {
                 "UNLOCKED",
                 Some(json!({"locked": false, "state": "unlocked"})),
             ),
-            ("JAMMED", Some(json!({"locked": false, "state": "jammed"}))),
+            ("JAMMED", None),
             ("whatever", None),
         ] {
             let out = decode_state(&lock, &mut Map::new(), "l/state", raw, false, true);
             assert_eq!(standard(&out, "lock@1"), expected, "{raw}");
             assert!(standard(&out, "lock.state@1").is_some());
         }
+    }
+
+    #[test]
+    fn a_jammed_or_unknown_lock_is_never_reported_unlocked() {
+        let lock = config("lock", json!({"stat_t": "l/state"}));
+        for (raw, word) in [("JAMMED", "jammed"), ("whatever", "unknown")] {
+            // With the MQTT-only facts off, the lock state still reports the jam.
+            let out = decode_state(&lock, &mut Map::new(), "l/state", raw, false, false);
+            assert_eq!(standard(&out, "lock@1"), None, "{raw}");
+            let old = standard(&out, "lock.state@1").expect("lock state");
+            assert_eq!(old["locked"], Value::Null, "{raw}");
+            assert_eq!(old["state"], json!(word), "{raw}");
+        }
+        let out = decode_state(&lock, &mut Map::new(), "l/state", "UNLOCKED", false, true);
+        let old = standard(&out, "lock.state@1").expect("lock state");
+        assert_eq!(old["locked"], json!(false));
     }
 
     #[test]

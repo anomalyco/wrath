@@ -112,7 +112,27 @@ fn setpoint(value: f64) -> SdkResult<i16> {
     Ok(hundredths(value))
 }
 
-/// Translate a mode or occupied setpoint change, confirming exactly the values written.
+/// Joins attribute writes into one Write request, keeping their order, so a mode and its
+/// setpoints reach the thermostat together instead of leaving it half updated when a later
+/// write fails.
+fn one_write(commands: Vec<NodeCommand>) -> NodeCommand {
+    let mut attributes = Vec::new();
+    let mut timed = false;
+    for command in commands {
+        if let NodeCommand::Write {
+            attributes: more,
+            timed: more_timed,
+        } = command
+        {
+            attributes.extend(more);
+            timed |= more_timed;
+        }
+    }
+    NodeCommand::Write { attributes, timed }
+}
+
+/// Translate a mode or occupied setpoint change, confirming exactly the values written. Every
+/// attribute goes out in one Write request.
 pub fn thermostat_request_to_commands(
     endpoint: EndpointId,
     desired: &ThermostatState,
@@ -214,7 +234,7 @@ pub fn thermostat_request_to_commands(
     }
     let celsius = |n| f64::from(n) / 100.0;
     Ok((
-        commands,
+        vec![one_write(commands)],
         thermostat_state(
             mode,
             spec.cached_thermostat_local_c,
@@ -327,6 +347,28 @@ mod tests {
         assert_eq!(fact["heat_setpoint_celsius"], 20.0);
         assert_eq!(fact["cool_setpoint_celsius"], 25.0);
         assert!(thermostat_write(&mut node, json!({"heat_setpoint_celsius":24})).is_err());
+    }
+
+    #[test]
+    fn thermostat_mode_and_setpoint_go_out_in_one_write() {
+        let node = thermostat_node(Some(SystemMode::Off));
+        let ep = EndpointId::new(1);
+        let spec = node.project_endpoint(ep).unwrap();
+        let desired: ThermostatState =
+            serde_json::from_value(json!({"mode":"heat", "target_celsius":21})).unwrap();
+        let (commands, _) = thermostat_request_to_commands(ep, &desired, &spec).unwrap();
+        assert_eq!(commands.len(), 1);
+        let NodeCommand::Write { attributes, .. } = &commands[0] else {
+            panic!("expected a write")
+        };
+        let written: Vec<AttributeId> = attributes
+            .iter()
+            .map(|a| a.path.concrete().unwrap().attribute)
+            .collect();
+        assert_eq!(
+            written,
+            vec![thermostat::SYSTEM_MODE, thermostat::OCCUPIED_HEATING_SETPOINT]
+        );
     }
 
     #[test]

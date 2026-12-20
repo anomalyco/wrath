@@ -1690,8 +1690,16 @@ impl Projection {
                 json!({ "contact": !open, "open": open })
             }
             "lock" => {
+                // HAP `LockCurrentState`: 0 unsecured, 1 secured, 2 jammed, 3 unknown.
+                // `lock@1` requires a `locked` boolean, and a jammed or unknown bolt is
+                // neither, so those readings publish nothing rather than claim "unlocked".
                 let state = get(FieldRole::LockCurrent)?.as_u64()?;
-                json!({ "locked": state == 1, "state": state })
+                let locked = match state {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                json!({ "locked": locked, "state": state })
             }
             "cover" => {
                 // Garage doors expose `CurrentDoorState` only. Every HAP value 0..=4
@@ -4466,6 +4474,35 @@ pub(crate) mod tests {
         assert_eq!(normalized, json!({ "locked": false, "state": 0 }));
     }
 
+    #[test]
+    fn a_jammed_or_unknown_lock_is_never_reported_unlocked() {
+        for (current, expected) in [
+            (0, Some(json!({ "locked": false, "state": 0 }))),
+            (1, Some(json!({ "locked": true, "state": 1 }))),
+            (2, None),
+            (3, None),
+        ] {
+            let accessories = json!({
+                "accessories": [
+                    { "aid": 3, "services": [
+                        { "iid": 1, "type": "3E", "characteristics": [
+                            { "iid": 5, "type": "23", "value": "Front Lock", "perms": ["pr"] }]},
+                        { "iid": 8, "type": "45", "characteristics": [
+                            { "iid": 9, "type": "1D", "value": current, "perms": ["pr", "ev"] },
+                            { "iid": 10, "type": "1E", "value": 1, "perms": ["pr", "pw", "ev"] }]}
+                    ]}
+                ]
+            });
+            let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+            let reported = projection
+                .initial_updates()
+                .into_iter()
+                .find(|u| u.schema == lock())
+                .map(|u| u.payload);
+            assert_eq!(reported, expected, "LockCurrentState {current}");
+        }
+    }
+
     fn garage_door_accessory(door_state: u64) -> Value {
         json!({
             "accessories": [{
@@ -5053,6 +5090,10 @@ pub(crate) mod tests {
                 security_system(),
                 &[("66", json!(code), false), ("67", json!(code), true)],
             );
+        }
+        // A jammed (2) or unknown (3) lock publishes no `lock@1`; see
+        // `a_jammed_or_unknown_lock_is_never_reported_unlocked`.
+        for code in 0..=1 {
             round_trip(
                 "45",
                 lock(),
@@ -6166,7 +6207,8 @@ pub(crate) mod tests {
             json!({
                 "on": true,
                 "state": "humidifying",
-                "mode": "auto",
+                // HAP TargetHumidifierDehumidifierState 2 is dehumidifier.
+                "mode": "dehumidifier",
                 "humidity_percent": 48.0,
                 "humidifier_threshold_percent": 55.0,
                 "dehumidifier_threshold_percent": 45.0,
