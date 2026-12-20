@@ -7,7 +7,7 @@ Status: proposed, amends [0003, A device keeps its id across restarts](0003-a-de
 `AdapterContext::replace_hardware` mints a new `ThingId` for the device at a path and drops
 its retained state. It only checked that the path sits under the Adapter's `owned_prefix`.
 `unmount_owned` also checks that the Adapter registered the Thing. An Adapter holding
-`/home` could therefore replace a Thing another Adapter registered at `/home/child/dev`.
+`/zones` could therefore replace a Thing another Adapter registered at `/zones/child/dev`.
 That Adapter's grants pinned to the old id would stop matching, and its retained readings
 would vanish, without it doing anything.
 

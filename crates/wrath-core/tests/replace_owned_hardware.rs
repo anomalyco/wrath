@@ -2,8 +2,8 @@
 //!
 //! - `KernelPathState::replace_owned_hardware` (pure) refuses a Thing with another owner or
 //!   none, exactly as `unmount_owned_path` does, and leaves its identity alone.
-//! - `AdapterContext::replace_hardware`: an adapter holding `/home` cannot rotate the
-//!   identity of a Thing another adapter registered at `/home/child/dev`, and can still
+//! - `AdapterContext::replace_hardware`: an adapter holding `/zones` cannot rotate the
+//!   identity of a Thing another adapter registered at `/zones/child/dev`, and can still
 //!   replace its own.
 
 use std::sync::Arc;
@@ -45,7 +45,7 @@ fn replace_owned_hardware_refuses_someone_elses_thing() {
     let child = principal("/adapters/child");
     state
         .register(
-            p("/home/own"),
+            p("/zones/own"),
             vec![],
             vec![],
             Some(parent.clone()),
@@ -55,7 +55,7 @@ fn replace_owned_hardware_refuses_someone_elses_thing() {
         .unwrap();
     state
         .register(
-            p("/home/child/dev"),
+            p("/zones/child/dev"),
             vec![],
             vec![],
             Some(child.clone()),
@@ -64,10 +64,10 @@ fn replace_owned_hardware_refuses_someone_elses_thing() {
         )
         .unwrap();
     state
-        .register(p("/home/unowned"), vec![], vec![], None, id(3), t0())
+        .register(p("/zones/unowned"), vec![], vec![], None, id(3), t0())
         .unwrap();
 
-    for path in ["/home/child/dev", "/home/unowned"] {
+    for path in ["/zones/child/dev", "/zones/unowned"] {
         assert!(
             matches!(
                 state.replace_owned_hardware(&p(path), &parent, Uuid::from_u128(10), t0()),
@@ -77,26 +77,26 @@ fn replace_owned_hardware_refuses_someone_elses_thing() {
         );
     }
     assert!(matches!(
-        state.replace_owned_hardware(&p("/home/missing"), &parent, Uuid::from_u128(10), t0()),
+        state.replace_owned_hardware(&p("/zones/missing"), &parent, Uuid::from_u128(10), t0()),
         Err(CoreError::PathNotFound(_))
     ));
-    assert_eq!(state.resolve(&p("/home/child/dev")), Some(id(2)));
-    assert_eq!(state.resolve(&p("/home/unowned")), Some(id(3)));
+    assert_eq!(state.resolve(&p("/zones/child/dev")), Some(id(2)));
+    assert_eq!(state.resolve(&p("/zones/unowned")), Some(id(3)));
 
     let own = state
-        .replace_owned_hardware(&p("/home/own"), &parent, Uuid::from_u128(11), t0())
+        .replace_owned_hardware(&p("/zones/own"), &parent, Uuid::from_u128(11), t0())
         .unwrap();
     assert_eq!(own.previous_id, id(1));
-    assert_eq!(state.resolve(&p("/home/own")), Some(own.new_id));
+    assert_eq!(state.resolve(&p("/zones/own")), Some(own.new_id));
 
     let theirs = state
-        .replace_owned_hardware(&p("/home/child/dev"), &child, Uuid::from_u128(12), t0())
+        .replace_owned_hardware(&p("/zones/child/dev"), &child, Uuid::from_u128(12), t0())
         .unwrap();
     assert_eq!(theirs.previous_id, id(2));
-    assert_eq!(state.resolve(&p("/home/child/dev")), Some(theirs.new_id));
+    assert_eq!(state.resolve(&p("/zones/child/dev")), Some(theirs.new_id));
 }
 
-/// Holds `/home`, registers `/home/own`, then tries to replace each requested path and
+/// Holds `/zones`, registers `/zones/own`, then tries to replace each requested path and
 /// reports every result back.
 struct Parent {
     manifest: AdapterManifest,
@@ -116,7 +116,7 @@ impl Adapter for Parent {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        let thing = ctx.register_thing(p("/home/own"), vec![], vec![])?;
+        let thing = ctx.register_thing(p("/zones/own"), vec![], vec![])?;
         let _ = self.mounted.send(thing).await;
         let mut requests = self.requests.lock().await.take();
         loop {
@@ -148,7 +148,7 @@ async fn a_parent_prefix_cannot_replace_a_child_adapters_thing() {
     let child = principal("/adapters/child");
     let child_thing = bus
         .paths()
-        .register_owned(p("/home/child/dev"), vec![], vec![], child.clone())
+        .register_owned(p("/zones/child/dev"), vec![], vec![], child.clone())
         .unwrap();
 
     let (requests_tx, requests) = mpsc::channel(4);
@@ -161,7 +161,7 @@ async fn a_parent_prefix_cannot_replace_a_child_adapters_thing() {
             principal: parent.clone(),
             principal_kind: PrincipalKind::Adapter,
             subscriber_class: SubscriberClass::Standard,
-            owned_prefix: p("/home"),
+            owned_prefix: p("/zones"),
             is_policy_adapter: false,
             schemas_emitted: vec![],
             schemas_accepted: vec![],
@@ -178,26 +178,26 @@ async fn a_parent_prefix_cannot_replace_a_child_adapters_thing() {
         .expect("the adapter mounts its Thing")
         .expect("mounted");
 
-    requests_tx.send(p("/home/child/dev")).await.unwrap();
+    requests_tx.send(p("/zones/child/dev")).await.unwrap();
     let refused = tokio::time::timeout(Duration::from_secs(5), results.recv())
         .await
         .expect("answered")
         .expect("open");
     assert!(matches!(refused, Err(CoreError::Denied(_))), "{refused:?}");
     assert_eq!(
-        bus.paths().resolve(&p("/home/child/dev")),
+        bus.paths().resolve(&p("/zones/child/dev")),
         Some(child_thing)
     );
     assert_eq!(bus.paths().owner_of(child_thing), Some(child));
 
-    requests_tx.send(p("/home/own")).await.unwrap();
+    requests_tx.send(p("/zones/own")).await.unwrap();
     let replaced = tokio::time::timeout(Duration::from_secs(5), results.recv())
         .await
         .expect("answered")
         .expect("open")
         .expect("the owner replaces its own Thing");
     assert_ne!(replaced, own);
-    assert_eq!(bus.paths().resolve(&p("/home/own")), Some(replaced));
+    assert_eq!(bus.paths().resolve(&p("/zones/own")), Some(replaced));
 
     supervisor.stop_adapter(&parent);
 }
