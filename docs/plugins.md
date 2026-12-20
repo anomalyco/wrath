@@ -216,6 +216,9 @@ wrath plugins install ./p1-meter
 wrath plugins list
 ```
 
+After the systemd install, your login user cannot read `/etc/wrath` or `/var/lib/wrath`: run these
+as `sudo -u wrath wrath plugins ...`, or set `WRATH_URL` and `WRATH_TOKEN`.
+
 You can also copy the file to `<data_dir>/plugins/<id>/index.js` yourself. The folder name
 must match `spec.id`, and an id cannot be the id of a bundled integration.
 

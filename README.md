@@ -21,13 +21,15 @@ Install on macOS or Linux into `~/.wrath` (installs `wrathd`, `wrath`, `wrath-mc
 curl -fsSL https://raw.githubusercontent.com/anomalyco/wrath/dev/install | bash
 ```
 
-On Apple Silicon Macs, pass `--app` to also install signed `Wrath.app` (`curl -fsSL https://raw.githubusercontent.com/anomalyco/wrath/dev/install | bash -s -- --app`). Pass `--channel stable|beta|dev` to choose a release channel (defaults to `dev` while experimental), or remove the installation anytime with `rm -rf ~/.wrath`.
+On Apple Silicon Macs, pass `--app` to also install signed `Wrath.app` (`curl -fsSL https://raw.githubusercontent.com/anomalyco/wrath/dev/install | bash -s -- --app`). Only the `dev` channel is published so far (the default); `--channel beta` and `--channel stable` work once those releases are tagged. Remove the installation anytime with `rm -rf ~/.wrath`.
 
 Or run the container image from GitHub Container Registry:
 
 ```sh
-docker run -d --name wrath --restart unless-stopped -p 127.0.0.1:8787:8787 -v wrath-data:/var/lib/wrath ghcr.io/anomalyco/wrath
+docker run -d --name wrath --restart unless-stopped -p 127.0.0.1:8787:8787 -v wrath-data:/var/lib/wrath ghcr.io/anomalyco/wrath:dev
 ```
+
+Only the `:dev` tag is published so far; `:latest` will point to the first stable release once it is tagged.
 
 See [docs/install-docker.md](docs/install-docker.md) for Compose, host networking (needed for device discovery and Apple Home on Linux), and custom configuration.
 

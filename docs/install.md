@@ -19,7 +19,7 @@ helpers, so `wrathd` finds the web app automatically with no extra configuration
 
 Common options (pass after `bash -s --`):
 
-- `--channel stable|beta|dev`: pick a release channel (defaults to `dev` while experimental; `latest` aliases `stable`).
+- `--channel stable|beta|dev`: pick a release channel (defaults to `dev` while experimental; `latest` aliases `stable`). Only `dev` is published so far; `beta` and `stable` work once `0.1.0-beta.1` and a stable release are tagged.
 - `--app`: on Apple Silicon Macs (`macos-arm64`), also download, verify, and install signed `Wrath.app`.
 - `--version <version>`: install a specific GitHub Release version and verify it against `SHA256SUMS`.
 - `--archive <path>`: install from a local release tarball without network access.

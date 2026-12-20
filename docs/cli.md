@@ -394,7 +394,7 @@ typing the rest of the list again. Every `--add` for one list makes one device; 
 
 ```sh
 wrath integrations change helpers --remove switches.Kettle
-wrath integrations change tplink --add devices.name="Office plug" --add devices.host=192.168.1.30
+wrath integrations change kasa --add devices.name="Office plug" --add devices.host=192.168.1.30
 ```
 
 **Remove one.** `wrath` asks first. Without a person at the terminal, add `--yes`:

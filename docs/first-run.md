@@ -92,7 +92,9 @@ Integrations that will start (1):
 [Install](install.md#add-the-web-app).
 
 From a terminal on the same computer, `wrath status` shows the hub at a glance. It needs no
-flags there. See [The command line](cli.md).
+flags there when the hub runs as you. After the systemd install (`/etc/wrath` is `0750 root:wrath`,
+`/var/lib/wrath` is `0700 wrath:wrath`), run it as `sudo -u wrath wrath status`, or set
+`WRATH_URL` and `WRATH_TOKEN`. See [The command line](cli.md).
 
 ## Next
 
