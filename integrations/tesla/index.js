@@ -66,7 +66,7 @@ async function discover(ctx) {
     const reply = await ctx.http.fetch({ host: fleetHost(ctx.settings), path: "/api/1/vehicles" });
     if (!reply.ok) throw new Error("discovery failed");
     const vehicles = reply.json()?.response, found = [];
-    if (!Array.isArray(vehicles)) return [];
+    if (!Array.isArray(vehicles)) throw new Error("discovery failed");
     for (const car of vehicles.slice(0, 256)) {
         if (!validVin(car?.vin)) continue;
         if (car.state === "asleep") asleep.add(car.vin);
@@ -155,6 +155,8 @@ async function actuate(ctx, dev, cmd) {
 
 const run = wrath.definePollingIntegration({
     pollEveryMs: 300000,
+    // Discovery lists every vehicle on the account, so a removed vehicle is unmounted.
+    authoritative: true,
     discover,
     poll,
     decode: decodeState,

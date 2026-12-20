@@ -231,7 +231,10 @@ const wrath = (() => {
                 } else {
                     found = discoverAll ? await discoverAll(ctx) : await discover(ctx, target);
                 }
-                if (options.authoritative) {
+                // An authoritative discover lists everything at this target, so a
+                // device it no longer lists is gone. It must throw rather than
+                // return a partial list; a throw reaches here without unmounting.
+                if (options.authoritative && Array.isArray(found)) {
                     const live = new Set(found.map(record => record.id));
                     for (const [id, old] of devices) {
                         if (old.host === target.host && !live.has(id)) {

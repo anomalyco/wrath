@@ -3934,6 +3934,86 @@ async fn bundled_media_server_normalizes_players_and_posts_checked_commands() {
 }
 
 #[tokio::test]
+async fn bundled_media_command_reply_keeps_the_dialect_mounted_with_the_player() {
+    // The command reply omits the dialect. The decoder must take it from the
+    // device data the command carries, or a TV volume of 48 is not scaled to 0.48.
+    let source = script_source("media")
+        + r#"
+        let volume = 35;
+        ctx.http.fetch = async r => {
+            if (r.path === "/api/players") return {ok:true,json:()=>[{id:"tv.1",dialect:"tv",volume,mute:false,power:"paused"}]};
+            if (r.path !== "/api/players/tv.1/command" || r.method !== "POST") throw Error("unexpected write");
+            volume = 48;
+            return {ok:true,json:()=>({id:"tv.1",volume,mute:false,power:"paused"})};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("media", &[]),
+        json!({"host":"127.0.0.1","path":"/api"}),
+    )
+    .await;
+    let path = "/media/players/tv.1";
+    assert_eq!(
+        first_fact(&hub, path, "media_player@1").await["volume"],
+        0.35
+    );
+    let reply = hub
+        .request(
+            path,
+            hub::schema("media_player@1"),
+            json!({"action":"set_volume","volume":0.48}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.payload["volume"], 0.48);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn authoritative_cloud_discovery_unmounts_a_removed_device_only_after_a_full_inventory() {
+    hub::run_script("lanHttp:{}", r#"
+        let time = 0, calls = 0, mode = "both";
+        const removed = [];
+        const runPolls = wrath.definePollingIntegration({
+            authoritative: true,
+            discover: async () => {
+                if (mode === "fail") throw Error("transient");
+                const all = [{id:"a", profile:"lamp"}, {id:"b", profile:"lamp"}];
+                return mode === "both" ? all : all.slice(0, 1);
+            },
+            poll: async () => true,
+            decode: () => ({switch:{on:true}}),
+        });
+        const bus = {
+            ...ctx.bus,
+            unmount: async id => { await ctx.bus.unmount(id); removed.push(id); },
+            nextCommand: async () => {
+                calls++;
+                // A failed rediscovery keeps every device mounted.
+                if (calls === 1) { mode = "fail"; time += 300000; return null; }
+                // A complete inventory without "b" removes only "b".
+                if (calls === 2) { check(removed.length === 0); mode = "one"; time += 300000; return null; }
+                throw Error("finished");
+            },
+        };
+        try {
+            await runPolls({...ctx, cloud: {}, bus, clock: {now: () => time}});
+        } catch (failure) { check(failure.message === "finished"); }
+        check(removed.length === 1 && removed[0] === "b");
+    "#, Arc::default()).await;
+}
+
+#[test]
+fn cloud_account_integrations_unmount_devices_removed_from_the_account() {
+    // Each lists the whole account in one discovery and throws on a partial or
+    // malformed inventory, so the kit may drop what the account no longer has.
+    for id in ["august-yale", "came-connect", "ecobee", "rachio", "ring", "schlage", "tesla"] {
+        assert!(script_source(id).contains("authoritative: true"), "{id}");
+    }
+}
+
+#[tokio::test]
 async fn bundled_calendar_unfolds_text_and_keeps_nested_alarms_out() {
     let source = script_source("calendar")
         + r#"

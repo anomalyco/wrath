@@ -42,8 +42,10 @@ const spec = {
 };
 
 function identify(reply) {
+    const list = reply.json()?.thermostatList;
+    if (!Array.isArray(list)) throw new Error("ecobee discovery failed");
     const found = [];
-    for (const t of reply.json().thermostatList || []) {
+    for (const t of list) {
         if (!t.identifier) continue;
         const id = String(t.identifier), r = t.runtime || {}, s = t.settings || {};
         const data = {
@@ -152,6 +154,8 @@ function encodeCommand(dev, cmd) {
 
 const run = wrath.definePollingIntegration({
     pollEveryMs: 180000,
+    // Discovery lists every registered thermostat, so one removed from the account is unmounted.
+    authoritative: true,
     discover: async (ctx) => {
         const reply = await ctx.http.fetch({
             method: "GET",

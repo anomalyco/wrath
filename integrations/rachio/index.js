@@ -29,11 +29,11 @@ async function discover(ctx) {
     const info = await ctx.http.fetch({ path: "/person/info" });
     if (!info.ok) throw new Error("discovery failed");
     const person = info.json();
-    if (!validId(person?.id)) return [];
+    if (!validId(person?.id)) throw new Error("discovery failed");
     const reply = await ctx.http.fetch({ path: "/person/" + person.id });
     if (!reply.ok) throw new Error("discovery failed");
     const full = reply.json();
-    if (full?.id !== person.id || !Array.isArray(full?.devices)) return [];
+    if (full?.id !== person.id || !Array.isArray(full?.devices)) throw new Error("discovery failed");
     const found = [];
     for (const device of full.devices.slice(0, 32)) {
         if (!validId(device?.id) || !Array.isArray(device.zones)) continue;
@@ -99,6 +99,8 @@ async function actuate(ctx, dev, cmd) {
 
 const run = wrath.definePollingIntegration({
     pollEveryMs: 90000,
+    // Discovery lists every zone on the account, so a removed zone is unmounted.
+    authoritative: true,
     discover,
     poll,
     decode: decodeState,

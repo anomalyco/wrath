@@ -45,7 +45,12 @@ const spec = {
 
 function identify(reply, now) {
     const body = reply.json(), found = [];
-    for (const bell of [...(body.doorbots || []), ...(body.authorized_doorbots || [])]) {
+    const lists = [body?.doorbots, body?.authorized_doorbots];
+    // A reply without the device lists is not an empty account.
+    if (!lists.some(Array.isArray) || lists.some((l) => l !== undefined && !Array.isArray(l))) {
+        throw new Error("ring discovery failed");
+    }
+    for (const bell of lists.flatMap((l) => l || [])) {
         if (!bell || !/^[0-9]+$/.test(String(bell.id))) continue;
         const level = bell.battery_life == null ? NaN : Number(bell.battery_life);
         const data = { id: String(bell.id), online: bell.alerts?.connection !== "offline" };
@@ -104,6 +109,8 @@ const run = (ctx) => {
     const published = new Map();
     return wrath.definePollingIntegration({
         pollEveryMs: 20000,
+        // Discovery lists every doorbell on the account, so a removed one is unmounted.
+        authoritative: true,
         discover: async (inner) => {
             const reply = await inner.http.fetch({ method: "GET", path: "/clients_api/ring_devices" });
             if (!reply.ok) throw new Error("ring discovery failed");

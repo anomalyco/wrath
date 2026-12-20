@@ -30,12 +30,14 @@ export const spec = {
 
 export const run = wrath.definePollingIntegration({
     pollEveryMs: 60000,
+    // Discovery lists every lock on the account, so a lock removed there is unmounted.
+    authoritative: true,
     discover: async (ctx) => {
         const reply = await ctx.http.fetch({
             path: "/v1/devices",
             query: { archetype: "lock" },
         });
-        if (!reply.ok) throw new Error("discovery failed");
+        if (!reply.ok || !Array.isArray(reply.json())) throw new Error("discovery failed");
         const found = [];
         for (const lock of locks(reply)) {
             if (!deviceId(lock?.deviceId) || !lock.attributes) continue;

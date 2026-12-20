@@ -56,7 +56,7 @@ async function discover(ctx) {
     const reply = await ctx.http.fetch({ method: "GET", path: "/api/sites" });
     if (!reply.ok) throw new Error("came discovery failed");
     const data = reply.json().Data;
-    if (!Array.isArray(data)) return [];
+    if (!Array.isArray(data)) throw new Error("came discovery failed");
     const found = [];
     for (const site of data) {
         for (const device of site.Devices || []) {
@@ -66,7 +66,10 @@ async function discover(ctx) {
                 path: "/api/automations/" + device.Id + "/commands",
                 query: { language: "en-US" },
             });
-            if (!ask.ok) continue;
+            // A device with no command set (a gateway) answers 404. Any other
+            // failure throws: a partial inventory must not unmount the gates it skipped.
+            if (ask.status === 404) continue;
+            if (!ask.ok) throw new Error("came discovery failed");
             const commands = commandsOf(ask.json().Data);
             if (!commands) continue;
             found.push({
@@ -115,6 +118,8 @@ function encodeCommand(dev, cmd) {
 
 const run = wrath.definePollingIntegration({
     pollEveryMs: 30000,
+    // Discovery lists every gate on the account, so a removed gate is unmounted.
+    authoritative: true,
     discover: (ctx) => discover(ctx),
     poll: (dev) => pollRequest(dev),
     decode: (dev, reply) => decodeState(dev, reply),
