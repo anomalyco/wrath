@@ -4,11 +4,13 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [34 integrations below](#bundled-integrations) and the integrations in the
+the [35 integrations below](#bundled-integrations) and the integrations in the
 [configuration reference](#all-integrations). Of those with a `wrath.toml` section, 20 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
+[Home health](#home-health) is part of the hub, so it is not in the index below. It is set up
+in `wrath.toml`.
 
 Editing an integration (**Change settings** or `wrath integrations change <id>`) updates only
 the fields you pass. If you change the name of a device whose path comes from that name,
@@ -33,7 +35,7 @@ the hub's vault first if the form asks for a password, key or token.
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
 | [EV chargers](#ev-chargers) | Home network | OpenEVSE address or OCPP settings |
 | [Frigate cameras](#frigate-cameras) | Home network | Recorder or Reolink camera address |
-| Govee Cloud | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
+| [Govee Cloud](#govee) | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
 | [Govee LAN](#govee) | Home network | Lights with LAN Control on |
 | [Heating and cooling](#heating-and-cooling) | Home network | Venstar or Midea controller address |
 | [Irrigation](#irrigation) | Home network | OpenSprinkler address and password |
@@ -41,7 +43,7 @@ the hub's vault first if the form asks for a password, key or token.
 | [Media players](#media-players) | Home network | JSON media server address |
 | [Meross](#meross) | Home network | Address and local key of each device |
 | [Notifications](#notifications) | Home network | ntfy topic or webhook URL and signing key |
-| Nuki | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
+| [Nuki](#nuki) | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
 | [Rachio](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | API key from **Profile** in the Rachio app |
 | [Ring](#ring) | Cloud | Refresh token and matching hardware ID |
 | [Robot vacuums](#robot-vacuums) | Home network | Valetudo robot address |
@@ -49,16 +51,17 @@ the hub's vault first if the form asks for a password, key or token.
 | [Shelly](#shelly) | Home network | Address of each relay, dimmer or shutter and its password if set |
 | [Smart TVs](#smart-tvs) | Home network | Roku or Sony TV address |
 | [Solar and smart meters](#solar-and-smart-meters) | Home network | Gateway or meter address |
-| Somfy TaHoma | Home network | Hub address and local API token from Developer Mode |
+| [Somfy TaHoma](#somfy-tahoma) | Home network | Hub address and local API token from Developer Mode |
 | [Sonoff](#sonoff) | Home network | Address, device ID and optional key |
 | [Sonos](#sonos) | Home network | Speaker addresses and IDs |
+| [Sunrun](#sunrun) | Cloud | mySunrun account and the hub's vault |
 | [Tesla](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | North American Fleet API client ID and refresh token |
-| [TP-Link Kasa](#tp-link-kasa-and-tapo) | Home network | Bulb, plug or power strip on your network. Its address is optional. |
+| [TP-Link Kasa](#tp-link-kasa) | Home network | Bulb, plug or power strip on your network. Its address is optional. |
 | [Tuya](#tuya) | Home network | Address, device ID, protocol version and local key |
 | [UniFi](#unifi) | Home network | Console address and API key |
 | [WiZ](#wiz) | Home network | Lights and plugs on your network |
 | [WLED](#wled) | Home network | Controller address |
-| Yeelight | Home network | Name and address of each bulb or strip |
+| [Yeelight](#yeelight) | Home network | Name and address of each bulb or strip |
 
 Nuki and Somfy TaHoma send their tokens unencrypted over your home network. Use them
 only on a trusted network. If you already installed a plugin for an integration above,
@@ -107,7 +110,7 @@ again if you change that device's address or previously set up credentials in
 devices = [{ name = "Kitchen relay", host = "192.168.1.21", family = "switch" }]
 ```
 
-### TP-Link Kasa and Tapo
+### TP-Link Kasa
 
 Choose **TP-Link Kasa** for bulbs, dimmers, plugs and power strips on port 9999.
 The hub finds devices automatically over UDP. To use TCP, turn on **Use TCP**
@@ -335,9 +338,10 @@ token in the app. For an older gateway without authentication, set `scheme`
 to `http` for port 80. SunSpec reads integer models on port 502, starting
 at register 40000 on unit 1. Set `sunspec_base`, `unit_id` and `meter_role`
 if needed. The meter role defaults to `grid`. DSMR reads complete P1
-telegrams on port 1502. For an MQTT reader, enable the hub's local MQTT
-broker connection, choose `mqtt` and enter the exact topic carrying raw
-telegrams. Compressed streams and custom Envoy certificate authorities
+telegrams on port 1502. For an MQTT reader, enable the hub's `[mqtt]` broker
+connection, then set `transport = "mqtt"` and the exact `topic` carrying raw
+telegrams on the first meter entry. When the first meter uses MQTT, the hub
+ignores TCP meters listed after it. Compressed streams and custom Envoy certificate authorities
 are unavailable. Review those settings before upgrading.
 
 ```toml
@@ -351,12 +355,12 @@ Read daily solar production, consumption, grid import/export and Brightbox
 battery charge from a mySunrun account. Sunrun publishes no public homeowner
 API; this uses the same `gateway.sunrun.com` endpoints as the mySunrun app
 and reports home-local daily totals (`energy_daily@1`) on an hourly 3-day
-rolling poll.
+rolling poll. Run in a real home.
 
 1. Turn on the hub's [vault](configuration.md#vault) (`enabled = true` under
    `[vault]` in `wrath.toml`) if it is not already enabled.
 2. Run the interactive login helper to request a 6-digit SMS or email code
-   and seal both tokens straight into the hub vault (nothing is printed):
+   and seal both tokens straight into the hub vault (the tokens are never printed):
 
 ```sh
 wrath sunrun login
@@ -411,6 +415,26 @@ reporting a separate status. Review routines that use the old `vacuum` control.
 devices = [{ name = "Downstairs", host = "192.168.1.77" }]
 ```
 
+### Nuki
+
+Choose **Nuki** for Nuki smart locks paired with a Nuki Bridge. The hub talks to the bridge on
+port 8080 over plain HTTP and lists every lock paired with it. In the Nuki app, open **Manage
+Bridge**, turn on the HTTP API and copy the token it shows. Locks are protected devices, so
+requests from routines, family members and assistants wait for your approval.
+
+### Somfy TaHoma
+
+Choose **Somfy TaHoma** for Somfy io and RTS blinds and roller shutters through a TaHoma or
+Connectivity Kit hub. The hub uses the local API on port 8443 with a developer token from
+Developer Mode. For a hub with a self-signed certificate, enter its public key digest
+(SHA-256, 64 hex digits) in **Hub public key**.
+
+### Yeelight
+
+Choose **Yeelight** for Yeelight Wi-Fi bulbs and light strips. The hub talks to each one on
+port 55443 and finds them over SSDP when discovery is on. Turn on **LAN Control** for each
+light in the Yeelight app first.
+
 ## All integrations
 
 Integrations with a `wrath.toml` section, by category. For the other integrations, see
@@ -427,7 +451,7 @@ checks this table against the hub's own list.
 | [Insteon](#insteon) | `insteon` | Lights | Form | Real equipment |
 | [Lutron Caseta](#lutron-caseta) | `lutron` | Lights | Button press | Real equipment |
 | [Philips Hue](#philips-hue) | `hue` | Lights | Button press | Real equipment |
-| [Apple Home](#apple-home) | `homekit` | Bridges and hubs | Form | Simulated devices |
+| [Apple Home](#apple-home) | `homekit` | Bridges and hubs | Form | Real equipment |
 | [Home Assistant](#home-assistant) | `ha_bridge` | Bridges and hubs | Form | Real equipment |
 | [HomeKit accessories](#homekit-accessories) | `homekit_controller` | Bridges and hubs | Form | Simulated devices |
 | [Linked hubs](configuration.md#linked-hubs) | `federation` | Bridges and hubs | Config file | Simulated devices |
@@ -435,18 +459,18 @@ checks this table against the hub's own list.
 | [MQTT](#mqtt) | `mqtt` | Bridges and hubs | Form | Simulated devices |
 | [Z-Wave](#z-wave) | `zwave` | Bridges and hubs | Form | Simulated devices |
 | [Zigbee](#zigbee) | `zigbee` | Bridges and hubs | Form | Simulated devices |
-| [Google Nest](#google-nest) | `nest` | Climate | Config file | Simulated devices |
+| [Google Nest](#google-nest) | `nest` | Climate | Config file | Real equipment |
 | [Energy](#energy) | `energy` | Energy | Form | Simulated devices |
 | [Power estimates](#power-estimates) | `powercalc` | Energy | Config file | Simulated devices |
 | [Alarm panel](#alarm-panel) | `alarm` | Security | Form | Simulated devices |
 | [Cameras](#cameras) | `camera` | Security | Form | Simulated devices |
-| [Genie Aladdin Connect](#genie-aladdin-connect) | `aladdin` | Security | Config file | Simulated devices |
+| [Genie Aladdin Connect](#genie-aladdin-connect) | `aladdin` | Security | Config file | Real equipment |
 | [Bluetooth sensors](#bluetooth-sensors) | `ble` | Sensors | Form | Simulated devices |
 | [ESPHome](#esphome) | `esphome` | Sensors | Form | Simulated devices |
 | [Presence](#presence) | `presence` | Sensors | Form | Simulated devices |
 | [Room presence](#room-presence) | `room_presence` | Sensors | Config file | Simulated devices |
 | [Weather](#weather) | `weather` | Sensors | Form | Real equipment |
-| [Apple TV](#apple-tv) | `appletv` | Media | Form | Simulated devices |
+| [Apple TV](#apple-tv) | `appletv` | Media | Form | Real equipment |
 | [Google Cast](#google-cast) | `cast` | Media | Form | Simulated devices |
 | [Helpers](#helpers) | `helpers` | Other | Form | Simulated devices |
 | [Schedules](#schedules) | `scheduler` | Other | Config file | Simulated devices |
@@ -841,8 +865,10 @@ is the alternative.
 **You need:** the device's address, and its encryption key if the device uses one (it is in the
 device's ESPHome configuration under `api: encryption: key`).
 
-**Devices that appear:** everything the device exposes: lights, switches, sensors, binary
-sensors, climate, covers and buttons. The hub reports W or kW as watts and Wh or kWh as
+**Devices that appear:** the entities the device exposes: lights, switches, fans, sensors, text
+sensors, binary sensors, climate, covers, locks, valves, numbers, selects and buttons. Locks
+and valves are protected devices, so requests from routines, family members and assistants wait
+for your approval. The hub reports W or kW as watts and Wh or kWh as
 kilowatt-hours alongside the original readings. To include a meter in [Energy](#energy), bind
 its sensor path (for example, `/esphome/sensor/meter`) to a role in `[[energy.bindings]]`.
 
@@ -896,7 +922,7 @@ configuration updates (`c#`) and local address moves.
 ### Apple Home
 
 `[homekit]`. The reverse of HomeKit accessories: makes your Wrath devices appear in Apple's Home
-app. See [Apple Home](apple-home.md) for the whole setup.
+app. Run in a real home. See [Apple Home](apple-home.md) for the whole setup.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Apple Home**. It
 asks for nothing. The app then shows the pairing code and a QR code to scan in the Home app. The
@@ -1036,8 +1062,7 @@ Family members need approval to operate them.
 ### Genie Aladdin Connect
 
 `[aladdin]`. Connects to Genie garage door openers through the Aladdin Connect cloud service.
-Tested against simulated devices built from the published service description; it has not yet
-been run against a live Genie account.
+Run in a real home.
 
 **Add it:** in the configuration file, as below. Genie Aladdin Connect needs a sign-in with your
 Genie account, which the app can't do.
@@ -1087,7 +1112,7 @@ wrathd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token
 ### Google Nest
 
 `[nest]`. Connects to Nest thermostats, cameras and doorbells through Google's Smart Device
-Management service. This is a cloud integration.
+Management service. This is a cloud integration. Run in a real home.
 
 **Add it:** in the configuration file, as below. Google Nest needs a sign-in with your Google
 account, which the app can't do.
@@ -1457,7 +1482,7 @@ host = "192.168.1.90"
 
 ### Apple TV
 
-`[appletv]`. Controls Apple TVs and AirPlay 2 devices on your home network.
+`[appletv]`. Controls Apple TVs and AirPlay 2 devices on your home network. Run in a real home.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Apple TV**. It
 asks for each Apple TV's name and address. Select **Add another device** for each one after the
@@ -1554,8 +1579,10 @@ measured by scanners in each room.
 **Add it:** in the configuration file, as below. Room presence needs each Bluetooth scanner placed
 and measured in its room.
 
-**You need:** a Bluetooth scanner in each room that reports to the hub (see
-[Bluetooth sensors](#bluetooth-sensors)) and the Bluetooth address of each device to track.
+**You need:** a Bluetooth scanner in each room that publishes `ble.advertisement@1` events on the
+hub's bus, and the Bluetooth address of each device to track. The hub has no scanner of its
+own and no bundled integration publishes these events yet (see
+[Bluetooth sensors](#bluetooth-sensors)), so this works only with a source you supply.
 
 **Devices that appear:** the current room for each tracked device, and occupancy per room.
 
@@ -1576,6 +1603,7 @@ address = "AA:BB:CC:DD:EE:01"
 | --- | --- | --- |
 | `scanners` | none | Each scanner's `id` and the `room` it covers. |
 | `devices` | none | Each device's `id` and Bluetooth `address`. |
+| `bus_source_glob` | `"/ble/**"` | Where on the bus to read `ble.advertisement@1` events from. |
 | `dwell_secs` | built in | How long a device must stay closer to a new room before it moves. |
 
 ### Bluetooth sensors
@@ -1586,8 +1614,9 @@ RuuviTag, SwitchBot and Xiaomi. It never connects to them.
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Bluetooth
 sensors**. It asks for nothing. The configuration file below is the alternative.
 
-**You need:** a source of Bluetooth readings. The hub reads them from other integrations, such as
-an ESPHome Bluetooth proxy.
+**You need:** something that publishes `ble.advertisement@1` events on the hub's bus. The hub has
+no Bluetooth radio or scanner of its own, and no bundled integration, ESPHome included, publishes
+Bluetooth advertisements yet. Until one does, enabling `[ble]` alone finds no devices.
 
 **Devices that appear:** temperature, humidity, pressure, light, contact, motion, CO2, battery
 and button readings.
@@ -1596,6 +1625,10 @@ and button readings.
 [ble]
 enabled = true
 ```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `bus_source_glob` | `"/ble/raw/**"` | Where on the bus to read `ble.advertisement@1` events from. Change it if your own source publishes elsewhere. |
 
 ## Outdoors and appliances
 
@@ -1855,8 +1888,12 @@ quantity = 1
 ### Voice control
 
 `[voice]`. A voice pipeline that runs in your home: speech to text and text to speech through
-servers on this machine, and a matcher that turns phrases into actions. This version includes no
-microphone input, so nothing wakes it. The example shows the settings, turned off.
+servers on this machine, and a matcher that turns phrases into actions.
+
+**Not usable yet.** The hub has no wake word or microphone source, so the pipeline from
+satellite to speech to text, intent and speech never starts. The example below only documents
+the settings, turned off. If you enable it anyway, declare exactly one satellite or the hub
+refuses to start the integration.
 
 **Add it:** in the configuration file, as below. Voice control needs speech services and a list of
 what it may control.

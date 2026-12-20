@@ -16,7 +16,7 @@ From a terminal, `wrath integrations add homekit` does the same, and
 ## Where the bridge listens
 
 The bridge listens on TCP port 51826 on every network connection of the hub's computer
-(`0.0.0.0`), so your iPhone, iPad and home hub can reach it. Everything after pairing is
+(`[::]`, which covers IPv4 and IPv6), so your iPhone, iPad and home hub can reach it. Everything after pairing is
 encrypted, and the bridge shows or changes no device for anything that has not paired with the
 code.
 
@@ -42,12 +42,12 @@ Add this to your configuration file:
 ```toml
 [homekit]
 enabled = true
-bind_addr = "0.0.0.0:51826"
+bind_addr = "[::]:51826"
 bridge_name = "Wrath"
 scope = "/**"
 ```
 
-- `bind_addr` is where the bridge listens: `0.0.0.0` (every network connection) or this
+- `bind_addr` is where the bridge listens: `[::]` (every network connection, IPv4 and IPv6) or this
   computer's address on your home network, then the port. Your iPhone must be able to reach it.
 - `scope` chooses which devices Apple Home sees. The default, `"/**"`, offers every device the
   bridge knows how to show, so you can leave it out. To offer only one integration's devices,
@@ -55,7 +55,7 @@ scope = "/**"
 
 Run `wrathd check`, then restart the hub.
 
-## Garage doors, locks and the alarm from the Home app
+## Locks, garage doors, valves and the alarm from the Home app
 
 By default, Apple Home waits for your approval in Wrath to operate locks, garage doors, valves
 and alarms. This includes [Genie Aladdin Connect](integrations.md#genie-aladdin-connect) doors
@@ -142,7 +142,13 @@ wrath integrations apple-home
 
 ## The pairing file
 
-The pairing lives in `<data_dir>/homekit-pairings.json`. Backups include it. If you delete it,
+When the [vault](configuration.md#vault) is on, which the starter configuration does, the bridge
+keys and pairings are sealed inside the vault and an old `homekit-pairings.json` is moved into it
+automatically. Backups include the vault. To start over, use
+`wrath integrations remove homekit` and add it again, as shown above, then remove the bridge from
+the Home app and pair again.
+
+Without the vault, the pairing lives in `<data_dir>/homekit-pairings.json`. If you delete it,
 remove the bridge from the Home app and pair again. If the file is damaged, the hub says so and
 leaves it alone: delete it, restart the hub, then remove the bridge from the Home app and pair
 again.

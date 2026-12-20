@@ -5,8 +5,9 @@ equipment, such as a Philips Hue bridge or an MQTT broker. Once an integration i
 devices appear on the app's Home screen.
 
 Most integrations are added from the app or from the command line; both use the same form and
-the same checks. A few, such as the alarm panel or notifications, need choices a form cannot
-hold, and you set them up in the configuration file instead. The
+the same checks. A few need choices or a sign-in that a form cannot hold, and you set them up in the
+configuration file instead: linked hubs, Google Nest, power estimates, Genie Aladdin Connect,
+room presence, schedules, voice control, and webhooks and web polling. The
 [integrations reference](integrations.md#all-integrations) says which is which.
 
 Give your devices a fixed address in your router, so the hub can always find them.

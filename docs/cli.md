@@ -154,12 +154,12 @@ See [Rooms and device names](rooms.md) for where rooms come from.
 
 ### Approvals
 
-Unlocking a door, moving a garage door or changing the alarm may need your approval, depending
-on the access token in use. `wrath` then says so and waits, 60 seconds by default
+Unlocking a door, moving a garage door or cover, opening a valve or changing the alarm may need
+your approval, depending on the access token in use. Your own token goes straight through. `wrath` then says so and waits, 60 seconds by default
 (`--wait <seconds>` changes it):
 
 ```text
-Unlocking Front Door needs your approval. Waiting while someone allows it in the Wrath app, or runs: wrath approvals allow 3f9c2a1b
+Unlocking Front Door needs your approval. Waiting while someone allows it in the app, or runs: wrath approvals allow 3f9c2a1b
 ```
 
 Allow or deny it from the app, or from another terminal:

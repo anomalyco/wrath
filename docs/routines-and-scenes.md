@@ -112,10 +112,11 @@ See [Security in plain words](security.md#approvals).
 
 Open **Routines > Scenes**.
 
-- **New scene** saves how your devices are set right now, under a name you give it.
+- **Capture current state** saves how your devices are set right now, under a name you give it.
+  **Pick devices & settings** lets you choose what the scene sets instead.
 - **Activate** brings it back.
-- Select a scene to see what it sets. **Rename** changes only its name. **Update from your home
-  now** saves the current settings in its place and keeps the name. **Delete** removes it.
+- Select a scene to see what it sets. **Rename** changes only its name. **Edit settings**, then
+  **Update scene**, saves new settings in its place and keeps the name. **Delete** removes it.
 
 From a terminal:
 

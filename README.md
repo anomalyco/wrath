@@ -7,11 +7,11 @@
 
 One place to run and automate your smart home. A single local Rust hub (`wrathd`), a web and macOS app, a CLI (`wrath`), local routines and scenes, an Apple Home Bridge, and an MCP server (`wrath-mcp`) with MCP events.
 
-> **Experimental.** Wrath is early software (0.1.0). Philips Hue, Lutron Caseta, Insteon, Home Assistant, Weather, and Sunrise and sunset have run on real hardware; the rest are protocol-tested. Open an issue if something misbehaves with your gear.
+> **Experimental.** Wrath is early software (0.1.0). Philips Hue, Lutron Caseta, Insteon, Home Assistant, Weather, Sunrise and sunset, Apple Home, Apple TV, Genie Aladdin Connect, Google Nest and Sunrun have run on real hardware; the rest are protocol-tested. Open an issue if something misbehaves with your gear.
 
 ---
 
-`wrathd` talks to your devices directly over your home network and serves the app on `127.0.0.1:8787`. Control lights, locks, climate, sensors and media from a browser, `Wrath.app`, a terminal, Apple Home or an AI assistant. Write automations as plain sentences, save scenes, and hold sensitive changes (locks, garage doors, covers, valves and the alarm) for your approval before anything moves.
+`wrathd` talks to your devices directly over your home network and serves the app on `127.0.0.1:8787`. Control lights, locks, climate, sensors and media from a browser, `Wrath.app`, a terminal, Apple Home or an AI assistant. Write automations as plain sentences, save scenes, and require your approval before routines, family members or Apple Home move locks, garage doors, covers, valves or the alarm. Your own actions go straight through.
 
 ## Install
 
@@ -68,12 +68,12 @@ See [docs/adding-devices.md](docs/adding-devices.md) for app, CLI, and config-fi
 | --- | --- | --- |
 | Google Cast | Google Cast speakers and screens | Each device's address |
 | MQTT | Devices that report through an MQTT broker | The broker's address, user name and password |
-| Matter | Matter devices through a Matter server | A Matter server with the devices commissioned |
+| Matter | Matter devices through a Matter server or the hub's built-in Matter controller | A Matter server with the devices commissioned, or the hub's vault turned on for the built-in controller |
 | Tuya | Tuya plugs, switches and lights on your network | Each device's address, ID and local key |
 | ESPHome | A device running ESPHome | Its address and encryption key |
 | Shelly | Shelly switches, plugs and meters | Each device's address, and its password if set |
 | Zigbee | Zigbee devices through Zigbee2MQTT | Zigbee2MQTT and its MQTT broker |
-| Smart TVs | LG, Samsung, Sony, Hisense and Roku TVs | Each TV's address and brand |
+| Smart TVs | Roku TVs and Sony Bravia TVs | Each TV's address (and Sony's pre-shared key, if set) |
 | Apple Home | This hub's devices in the Home app | An iPhone, iPad or Mac on the same network |
 | Sonos | Sonos speakers | Each speaker's address and `RINCON_` ID |
 | Apple TV | Apple TV | Each device's address |
@@ -93,7 +93,7 @@ All 53 integrations, with examples and setup notes, are in [docs/integrations.md
   wrath routines add "At sunset, turn on the porch light"
   ```
 
-  Routines parse and run locally on the hub with no cloud service or language model, and **Routines > Test** replays recent home activity without touching real devices. Save and restore device states as scenes with `wrath scenes save "Evening"` and `wrath scenes activate evening`. See [docs/routines-and-scenes.md](docs/routines-and-scenes.md).
+  Routines parse and run locally on the hub with no cloud service or language model, and **Dry run** on a routine replays recent home activity without touching real devices. Save and restore device states as scenes with `wrath scenes save "Evening"` and `wrath scenes activate evening`. See [docs/routines-and-scenes.md](docs/routines-and-scenes.md).
 - **Apple Home Bridge.** Enable the bridge with `wrath integrations add homekit` (or in **Settings > Integrations**), then run `wrath integrations apple-home` to print the pairing code and QR code for Apple's Home app. See [docs/apple-home.md](docs/apple-home.md).
 - **MCP server and events (`wrath-mcp`).** Connect OpenCode, Claude Code, Codex, Cursor, or any MCP client with a scoped `agent` token:
 
@@ -140,8 +140,8 @@ All 53 integrations, with examples and setup notes, are in [docs/integrations.md
 | `wrath set <device> <setting> <value>` | Set brightness, temperature, position, volume, speed or color-temp |
 | `wrath lock`, `unlock`, `open`, `close <device>` | Locks, garage doors, shades, blinds and valves |
 | `wrath arm home\|away\|night`, `wrath disarm` | Arm or disarm the alarm |
-| `wrath routines`, `add`, `run`, `on`, `off`, `remove` | Manage and run routines |
-| `wrath scenes`, `save`, `activate`, `rename` | List, save, activate or rename scenes |
+| `wrath routines`, `add`, `run`, `on`, `off`, `rename`, `remove` | Manage and run routines |
+| `wrath scenes`, `show`, `save`, `activate`, `rename`, `remove` | List, inspect, save, activate, rename or delete scenes |
 | `wrath approvals`, `allow <id>`, `deny <id>` | Review pending approval requests |
 | `wrath integrations`, `found`, `available`, `add`, `continue`, `change`, `off`, `on`, `remove`, `apple-home` | Manage integrations and show the Apple Home pairing code |
 | `wrath watch [--room <room>]` | Stream live events from your home |

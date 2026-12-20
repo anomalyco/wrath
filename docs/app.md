@@ -28,7 +28,7 @@ Your rooms and their devices. Each row shows the device's state in words ("On, 5
 integration cannot reach it) and the controls that fit it: a switch, a slider, a thermostat's
 range, a lock's button. A device that is not answering offers no controls until it answers.
 
-Locks, garage doors and the alarm ask you to confirm before they act.
+Locks, garage doors, covers, valves and the alarm ask you to confirm before they act.
 
 ![Home, in the demo home](images/home-dark.png)
 
@@ -40,8 +40,8 @@ says who asked and why, with **Allow** and **Deny**. See
 
 ## Activity
 
-What happened, newest first: devices changing, routines running, approvals. Search and filter
-by room.
+What happened, newest first: devices changing, routines running, approvals. Filter with **All**, **Device
+changes** and **Requests**. To narrow it to one room, select that room in the sidebar.
 
 ## Routines
 

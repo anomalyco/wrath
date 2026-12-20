@@ -1,17 +1,18 @@
 # Start the hub at login (macOS)
 
-`deploy/macos/start-at-login.sh` makes your Mac start the hub when you log in, and start it
+`~/.wrath/deploy/macos/start-at-login.sh` makes your Mac start the hub when you log in, and start it
 again if it stops by mistake. It runs the hub as you, with the same configuration and data as
 when you run `wrathd` yourself, and needs no `sudo`.
 
 ## Set it up
 
 Install `wrathd` first ([Install](install.md)). If a hub is running in a terminal,
-stop it, then run the script from the top of the repository:
+stop it, then run the script the installer put in `~/.wrath` (if you built from source, it is
+`deploy/macos/start-at-login.sh` at the top of the repository):
 
 ```sh
 pkill -x wrathd
-deploy/macos/start-at-login.sh
+~/.wrath/deploy/macos/start-at-login.sh
 wrath status
 ```
 
@@ -27,7 +28,7 @@ The script refuses while another hub is running, so two hubs never compete for t
 
 - Status: `wrath status`
 - Messages: `tail -f ~/Library/Logs/wrath/wrathd.log`
-- After you edit the configuration, or reinstall `wrathd`: run `deploy/macos/start-at-login.sh`
+- After you edit the configuration, or reinstall `wrathd`: run `~/.wrath/deploy/macos/start-at-login.sh`
   again. It stops the hub and starts it with the new settings.
 - `pkill -x wrathd` stops the hub until you next log in: launchd starts it again only when it
   stops by mistake, not when it is asked to stop.
@@ -39,7 +40,7 @@ logged in, use a Linux machine ([Install as a service](install-systemd.md)) or
 ## Stop starting it at login
 
 ```sh
-deploy/macos/start-at-login.sh --remove
+~/.wrath/deploy/macos/start-at-login.sh --remove
 ```
 
 This stops the hub and deletes the agent. Your configuration, devices, routines and the log are

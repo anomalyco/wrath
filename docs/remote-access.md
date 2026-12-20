@@ -50,20 +50,6 @@ changes sent from pages on any other name. Behind a proxy that means:
 - **The hub's limits still apply.** Every request through the proxy arrives on the proxy's
   connections, which count towards the hub's limit of 512 open connections.
 
-## How the opt-in relay works
+## Relay
 
-The Wrath source also contains a relay (`crates/wrath-relay`) for reaching a hub from outside
-without opening a port. The hub you install does not include it, so you cannot turn it on. This is
-how it works, so you know what it would and would not do:
-
-- **Off unless you turn it on.** The hub would make no relay connection by default, and every
-  person's remote access would be off until an admin allowed it for that person.
-- **The hub dials out.** Your hub keeps one outgoing connection to a relay server that you host.
-  Your phone connects to the same relay, which passes messages between the two. Nothing in your
-  home accepts incoming connections.
-- **End-to-end encrypted.** The phone and the hub encrypt everything between themselves. The relay
-  cannot read your commands or your devices' states. It does see when you connect, from where, and
-  how much you send.
-- **Same rules as at home.** A request through the relay is checked against the same access
-  token and role as one made in your living room.
-- **Invites.** An admin can invite a family member with a single-use link or QR code that expires.
+The source tree includes an unfinished relay crate (`crates/wrath-relay`). It is not built into the hub you install, so you cannot turn it on.

@@ -18,7 +18,7 @@ Open the sign-in link printed by the second command.
 
 ## With Docker Compose
 
-Using the repository's `compose.yaml`:
+From a clone of the repository, use its `compose.yaml`:
 
 ```sh
 docker compose pull
@@ -42,8 +42,8 @@ cross Docker's default bridge network. On Linux, run the container on the host n
 
 ## Your configuration
 
-The image ships `deploy/docker/wrath.toml` at `/etc/wrath/wrath.toml`. To customize it, copy it,
-edit it, and mount it read-only:
+The image ships `deploy/docker/wrath.toml` at `/etc/wrath/wrath.toml`. To customize it, copy
+that file from a clone of the repository, edit it, and mount it read-only:
 
 ```sh
 cp deploy/docker/wrath.toml wrath.toml

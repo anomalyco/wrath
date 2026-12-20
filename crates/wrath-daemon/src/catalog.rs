@@ -768,7 +768,7 @@ pub(crate) fn builtin_spec(driver: BuiltinIntegration) -> Result<Spec, &'static 
         Zigbee => form("hubs", "Zigbee devices through Zigbee2MQTT.", ZIGBEE_FIELDS),
         AppleTv => form("media", "Apple TV.", APPLETV_FIELDS),
         Cast => form("media", "Google Cast speakers and screens.", CAST_FIELDS),
-        Ble => form("sensors", "Bluetooth temperature and humidity sensors, heard through ESPHome Bluetooth proxies.", &[]),
+        Ble => form("sensors", "Bluetooth temperature and humidity sensors, read from Bluetooth advertisements on the hub's bus.", &[]),
         Alarm => form("security", "A home alarm with codes and sirens.", household::ALARM),
         AdaptiveLighting => form("lights", "Lights that follow the sun through the day.", ADAPTIVE_LIGHTING_FIELDS),
         PowerCalc => file("energy", "Estimates of what your devices use.",

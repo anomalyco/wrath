@@ -144,7 +144,7 @@ passphrase = "${WRATH_VAULT_PASSPHRASE}"
 ```toml
 [recorder]
 enabled = true
-max_age_days = 90
+max_age_days = 90 # the default is 30
 ```
 
 | Setting | Default | What it does |
@@ -204,7 +204,7 @@ by default (`search = true`), so the hub sends bounded local queries and reports
 [discovery]
 enabled = true
 mdns = true
-ssdp = true
+ssdp = true # the starter configuration turns this off
 search = true
 ```
 
