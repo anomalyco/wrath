@@ -3959,11 +3959,26 @@ fn validate_http_section(
             require_non_empty(&webhook.route_id, &format!("{field}.route_id"))?;
             require_path_prefix(&webhook.thing_path, &format!("{field}.thing_path"))?;
             require_mapping(&webhook.mapping, &format!("{field}.mapping"))?;
-            if webhook.secret.is_none() {
-                return Err(ConfigError::Validation(format!(
-                    "{field}.secret is required: an unauthenticated webhook would let any \
-                     local process inject ExternalUntrusted Events"
-                )));
+            match webhook.secret.as_deref() {
+                None if webhook.secret_handle.is_some() => {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.secret is required: a secret_handle alone cannot verify \
+                         signatures, so the webhook would accept unsigned requests"
+                    )));
+                }
+                None => {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.secret is required: an unauthenticated webhook would let any \
+                         local process inject ExternalUntrusted Events"
+                    )));
+                }
+                Some(secret) if secret.trim().is_empty() => {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.secret must not be empty or whitespace: an empty HMAC key \
+                         lets anyone sign requests"
+                    )));
+                }
+                Some(_) => {}
             }
             if !seen_routes.insert(webhook.route_id.as_str()) {
                 return Err(ConfigError::Validation(format!(
@@ -11342,6 +11357,21 @@ mapping = { schema = "weather.reading@1", fields = { temperature = "current.temp
                 "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/a\"\nmapping = { schema = \"x@1\" }\n",
                 "http.webhooks[0].secret is required",
             ),
+            // A handle with no resolved secret cannot verify anything.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/a\"\nsecret_handle = \"secret://http/a\"\nmapping = { schema = \"x@1\" }\n",
+                "http.webhooks[0].secret is required",
+            ),
+            // An empty secret is an HMAC key anyone can sign with.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/a\"\nsecret = \"\"\nmapping = { schema = \"x@1\" }\n",
+                "http.webhooks[0].secret must not be empty",
+            ),
+            // A placeholder that expands to whitespace is just as empty.
+            (
+                "[http]\nenabled = true\nname = \"http-unit\"\n\n[[http.webhooks]]\nroute_id = \"a\"\nthing_path = \"/adapters/http-unit/a\"\nsecret = \"${BLANK}\"\nmapping = { schema = \"x@1\" }\n",
+                "http.webhooks[0].secret must not be empty",
+            ),
             // Nothing to do.
             (
                 "[http]\nenabled = true\nname = \"http-unit\"\n",
@@ -11373,8 +11403,10 @@ mapping = { schema = "weather.reading@1", fields = { temperature = "current.temp
                 "http.allowed_cidrs",
             ),
         ] {
-            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), |name| {
-                (name == "S").then(|| "expanded".to_string())
+            let err = DaemonConfig::from_toml_str_with_env(&minimal_toml(body), |name| match name {
+                "S" => Some("expanded".to_string()),
+                "BLANK" => Some("   ".to_string()),
+                _ => None,
             })
             .expect_err("an unsafe http configuration must be refused");
             let message = err.to_string();

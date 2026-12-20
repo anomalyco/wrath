@@ -214,6 +214,29 @@ impl EgressPolicy {
         self.check_host_and_ips(host, &ips)?;
         Ok(url)
     }
+
+    /// Resolves `host` once and validates every resolved IP against this policy.
+    ///
+    /// Returns the validated socket addresses so the caller can dial (or pin) exactly
+    /// these, closing the resolve-then-connect DNS-rebinding window. IP literals are
+    /// validated without touching the resolver.
+    pub async fn resolve_checked(&self, host: &str, port: u16) -> SdkResult<Vec<SocketAddr>> {
+        self.check_host_only(host)?;
+        let addrs = resolve_host_addrs(host, port).await?;
+        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        self.check_host_and_ips(host, &ips)?;
+        Ok(addrs)
+    }
+
+    /// A `reqwest` DNS resolver that validates every answer against this policy at
+    /// connection time. Pair it with `no_proxy()`. `reqwest` never consults a resolver
+    /// for an IP-literal URL, so callers must still check such hosts with
+    /// [`Self::resolve_checked`] (or [`Self::check_host_and_ips`]) before sending.
+    pub fn reqwest_resolver(&self) -> Arc<impl Resolve + 'static> {
+        Arc::new(EgressValidatingResolver {
+            policy: Arc::new(self.clone()),
+        })
+    }
 }
 
 /// Custom `reqwest` DNS resolver that enforces [`EgressPolicy`] at connection time

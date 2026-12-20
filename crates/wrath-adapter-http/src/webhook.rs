@@ -97,6 +97,43 @@ impl WebhookEndpointConfig {
         self.timestamp_header = header.into();
         self
     }
+
+    /// Whether this endpoint asked for signatures: a secret or a secret handle is configured.
+    fn expects_signature(&self) -> bool {
+        self.hmac_secret.is_some() || self.secret_handle.is_some()
+    }
+
+    /// The HMAC key, only when it is present and not empty or whitespace.
+    fn usable_secret(&self) -> Option<&[u8]> {
+        self.hmac_secret
+            .as_deref()
+            .filter(|secret| !secret.iter().all(u8::is_ascii_whitespace))
+    }
+
+    /// Checks that an endpoint asking for signatures can actually verify them.
+    ///
+    /// An empty or whitespace secret is an HMAC key anyone can sign with, and a secret handle
+    /// without a resolved secret cannot verify anything, so both are refused rather than
+    /// silently accepting unsigned requests.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the route when the configured secret is unusable.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.expects_signature() && self.usable_secret().is_none() {
+            return Err(match self.hmac_secret {
+                Some(_) => format!(
+                    "webhook '{}' has an empty or whitespace signing secret",
+                    self.route_id
+                ),
+                None => format!(
+                    "webhook '{}' declares a secret handle but no resolved signing secret",
+                    self.route_id
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Configuration for [`HttpWebhookAdapter`].
@@ -216,7 +253,17 @@ async fn handle_webhook(
         );
     };
 
-    if let Some(secret) = &endpoint.config.hmac_secret {
+    // Fail closed: an endpoint that asked for signatures but holds no usable key refuses every
+    // request instead of falling through to the unsigned path.
+    if endpoint.config.expects_signature() && endpoint.config.usable_secret().is_none() {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "signing_secret_unavailable",
+            format!("webhook '{route_id}' has no usable signing secret"),
+        );
+    }
+
+    if let Some(secret) = endpoint.config.usable_secret() {
         let Some(sig_header) = headers
             .get(endpoint.config.signature_header.as_str())
             .and_then(|v| v.to_str().ok())
@@ -506,6 +553,10 @@ pub(crate) fn register_webhook_endpoints(
     ctx: &AdapterContext,
     endpoints: &[WebhookEndpointConfig],
 ) -> Result<HashMap<String, RegisteredWebhookEndpoint>, CoreError> {
+    // Refuse to start before registering anything when any endpoint cannot verify signatures.
+    for ep in endpoints {
+        ep.validate().map_err(CoreError::Adapter)?;
+    }
     let mut map = HashMap::with_capacity(endpoints.len());
     for ep in endpoints {
         register_schema_idempotent(
@@ -566,5 +617,58 @@ impl Adapter for HttpWebhookAdapter {
             self.config.max_body_bytes,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    fn endpoint() -> WebhookEndpointConfig {
+        WebhookEndpointConfig::new(
+            "doorbell",
+            Path::new("/adapters/http/doorbell").unwrap(),
+            PayloadMapping::new(SchemaName::parse("doorbell.ring@1").unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_real_secret_validates() {
+        let ep = endpoint().with_hmac_secret(b"a-real-secret".to_vec());
+        assert!(ep.validate().is_ok());
+        assert_eq!(ep.usable_secret(), Some(&b"a-real-secret"[..]));
+    }
+
+    #[test]
+    fn an_unsigned_endpoint_with_no_secret_or_handle_validates() {
+        let ep = endpoint();
+        assert!(ep.validate().is_ok());
+        assert!(!ep.expects_signature());
+    }
+
+    #[test]
+    fn an_empty_secret_is_refused() {
+        let ep = endpoint().with_hmac_secret(b"".to_vec());
+        assert!(ep.expects_signature());
+        assert!(ep.usable_secret().is_none());
+        let err = ep.validate().unwrap_err();
+        assert!(err.contains("empty or whitespace"), "{err}");
+    }
+
+    #[test]
+    fn a_whitespace_secret_is_refused() {
+        let ep = endpoint().with_hmac_secret(b" \t\n ".to_vec());
+        assert!(ep.usable_secret().is_none());
+        let err = ep.validate().unwrap_err();
+        assert!(err.contains("empty or whitespace"), "{err}");
+    }
+
+    #[test]
+    fn a_handle_without_a_secret_is_refused() {
+        let ep = endpoint().with_secret_handle("secret://webhook/doorbell");
+        assert!(ep.expects_signature());
+        assert!(ep.usable_secret().is_none());
+        let err = ep.validate().unwrap_err();
+        assert!(err.contains("no resolved signing secret"), "{err}");
     }
 }

@@ -3663,6 +3663,13 @@ pub fn validate_ws_url(
     if url_host_is_local(&url, allowed_cidrs) {
         return Ok(url);
     }
+    // A remote target must be a public address. A loopback, private, CGNAT, link-local, ULA,
+    // multicast, unspecified or IPv4-mapped literal outside `allowed_cidrs` is refused here, and
+    // a hostname is resolved, checked and pinned to a public address by the dialer at connect
+    // time (internet egress never reaches a non-public address), which defeats DNS rebinding.
+    if let Err(message) = require_public_remote_host(host) {
+        return Err(format!("{field_name}: {message}"));
+    }
     match url.scheme() {
         "ws" => Err(format!(
             "{field_name}: cleartext ws:// is only allowed for local hosts; use wss:// for '{host}'"
@@ -3672,6 +3679,27 @@ pub fn validate_ws_url(
         )),
         _ => Ok(url),
     }
+}
+
+/// Refuses a remote host that names this machine or a non-public address.
+fn require_public_remote_host(host: &str) -> Result<(), String> {
+    let bare = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    let lower = bare.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err(format!(
+            "'{host}' is this machine; add its range to allowed_cidrs to use it locally"
+        ));
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if wrath_adapter_sdk::http::is_non_public_ip(ip)
+            || wrath_adapter_sdk::http::is_cloud_metadata_ip(ip)
+        {
+            return Err(format!(
+                "'{host}' is not a public address; add its range to allowed_cidrs to use it locally"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` when the URL host is `localhost`, a `.local` name, a single-label mDNS name or
@@ -4245,6 +4273,39 @@ mod tests {
                 "{url} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn remote_tls_refuses_non_public_targets_outside_allowed_cidrs() {
+        // Only one narrow LAN range is allowed, so everything below is "remote".
+        let cidrs = vec!["192.168.50.0/24".to_string()];
+        for url in [
+            "wss://127.0.0.1/api/websocket",
+            "wss://127.8.9.10:8123/api/websocket",
+            "wss://[::1]/api/websocket",
+            "wss://10.0.0.5/api/websocket",
+            "wss://172.16.4.4/api/websocket",
+            "wss://192.168.1.10/api/websocket",
+            "wss://100.64.1.1/api/websocket",
+            "wss://169.254.10.10/api/websocket",
+            "wss://[fe80::1]/api/websocket",
+            "wss://[fd12:3456::1]/api/websocket",
+            "wss://0.0.0.0/api/websocket",
+            "wss://[::]/api/websocket",
+            "wss://224.0.0.251/api/websocket",
+            "wss://[ff02::1]/api/websocket",
+            "wss://[::ffff:10.0.0.5]/api/websocket",
+            "wss://[::ffff:127.0.0.1]/api/websocket",
+            "wss://ha.localhost/api/websocket",
+        ] {
+            assert!(
+                validate_ws_url(url, &cidrs, "ws_url", true).is_err(),
+                "{url} must be refused under remote TLS"
+            );
+        }
+        // A public name still works with the opt-in, and an allowed LAN address stays local.
+        assert!(validate_ws_url("wss://ha.example.com/api/websocket", &cidrs, "ws_url", true).is_ok());
+        assert!(validate_ws_url("ws://192.168.50.7:8123/api/websocket", &cidrs, "ws_url", false).is_ok());
     }
 
     #[test]

@@ -1006,19 +1006,17 @@ fn normalize_host(host: &str) -> String {
     unbracketed.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Whether `parent` covers `child`, with exactly the grant intersection
+/// semantics from `wrath_core`: a bare `*` covers nothing, `*.example.com`
+/// covers strict subdomains only (never the apex), and malformed patterns
+/// cover nothing.
 fn host_pattern_covers(parent: &str, child: &str) -> bool {
-    let p = normalize_host(parent);
-    let c = normalize_host(child);
-    if p == "*" || p == c {
-        return true;
-    }
-    if let Some(suffix) = p.strip_prefix("*.") {
-        if let Some(child_suffix) = c.strip_prefix("*.") {
-            return child_suffix == suffix || child_suffix.ends_with(&format!(".{suffix}"));
-        }
-        return c == suffix || c.ends_with(&format!(".{suffix}"));
-    }
-    false
+    let child_rule = EgressRule::HostPattern { hosts: vec![normalize_host(child)] };
+    let parent_rule = EgressRule::HostPattern { hosts: vec![normalize_host(parent)] };
+    matches!(
+        child_rule.intersect(&parent_rule),
+        Some(EgressRule::HostPattern { hosts }) if !hosts.is_empty()
+    )
 }
 
 fn cidr_is_subset_of(child: &str, parent: &str) -> bool {
@@ -1083,5 +1081,40 @@ fn format_schema_pattern(pattern: &SchemaPattern) -> String {
         SchemaPattern::Any => "*".to_string(),
         SchemaPattern::Family(f) => format!("{f}@*"),
         SchemaPattern::Exact(s) => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod host_pattern_tests {
+    use super::host_pattern_covers;
+
+    #[test]
+    fn bare_star_covers_nothing() {
+        assert!(!host_pattern_covers("*", "example.com"));
+        assert!(!host_pattern_covers("*", "a.example.com"));
+        assert!(!host_pattern_covers("*", "*.example.com"));
+    }
+
+    #[test]
+    fn wildcard_does_not_cover_apex() {
+        assert!(!host_pattern_covers("*.example.com", "example.com"));
+        assert!(!host_pattern_covers("*.example.com", "EXAMPLE.com."));
+    }
+
+    #[test]
+    fn wildcard_covers_subdomains() {
+        assert!(host_pattern_covers("*.example.com", "a.example.com"));
+        assert!(host_pattern_covers("*.example.com", "b.a.example.com"));
+        assert!(host_pattern_covers("*.example.com", "*.a.example.com"));
+        assert!(host_pattern_covers("*.example.com", "*.example.com"));
+        assert!(!host_pattern_covers("*.example.com", "badexample.com"));
+        assert!(!host_pattern_covers("*.example.com", "example.org"));
+    }
+
+    #[test]
+    fn exact_host_covers_only_itself() {
+        assert!(host_pattern_covers("example.com", "Example.COM"));
+        assert!(!host_pattern_covers("example.com", "a.example.com"));
+        assert!(!host_pattern_covers("example.com", "*.example.com"));
     }
 }

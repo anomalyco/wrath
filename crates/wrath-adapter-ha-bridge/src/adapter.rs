@@ -13,6 +13,8 @@
 //!   reconnect resyncs while preserving every Thing's immutable [`ThingId`].
 
 use wrath_adapter_sdk::health::{publish_health_quietly, HealthReport, HealthTracker};
+use wrath_adapter_sdk::http::{is_cloud_metadata_ip, is_non_public_ip};
+use wrath_adapter_sdk::wrath_core::grant::host_matches_pattern;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
@@ -413,20 +415,27 @@ pub fn validate_ws_url_against_egress(
                     "HostPattern egress rule has no permitted hosts".to_string(),
                 ));
             }
-            let host_lower = host.to_ascii_lowercase();
-            let matched = hosts.iter().any(|pat| {
-                let pat_lower = pat.trim().to_ascii_lowercase();
-                if pat_lower.is_empty() || pat_lower == "*" {
-                    return false;
+            // An internet rule must never reach a loopback, private, link-local, CGNAT, ULA,
+            // multicast, unspecified or metadata address, whether written as a literal or as a
+            // name that always means this machine. Hostnames are resolved and re-checked by the
+            // transport right before dialing, and the socket is pinned to the checked address.
+            if host.eq_ignore_ascii_case("localhost")
+                || host.to_ascii_lowercase().ends_with(".localhost")
+            {
+                return Err(BridgeError::Config(format!(
+                    "ws_url host '{host}' is local and cannot use internet HostPattern egress"
+                )));
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_non_public_ip(ip) || is_cloud_metadata_ip(ip) {
+                    return Err(BridgeError::Config(format!(
+                        "ws_url address '{ip}' is not a public address and cannot use internet HostPattern egress"
+                    )));
                 }
-                if pat_lower == host_lower {
-                    return true;
-                }
-                if let Some(suffix) = pat_lower.strip_prefix("*.") {
-                    return host_lower == suffix || host_lower.ends_with(&format!(".{suffix}"));
-                }
-                false
-            });
+            }
+            // Same rules as grants: a bare '*' matches nothing and '*.example.com' covers
+            // strict subdomains only, never the apex.
+            let matched = hosts.iter().any(|pat| host_matches_pattern(pat.trim(), host));
             if !matched {
                 return Err(BridgeError::Config(format!(
                     "ws_url host '{host}' does not match any declared HostPattern egress entry"
@@ -678,7 +687,8 @@ impl HaBridgeAdapter {
     /// Creates a bridge Adapter using the real `tokio-tungstenite` WebSocket transport
     /// (with `rustls` TLS support for `wss://`).
     pub fn new(config: HaBridgeConfig) -> Self {
-        Self::with_transport(config, Arc::new(TungsteniteTransport::new()))
+        let transport = TungsteniteTransport::with_egress(config.egress.clone());
+        Self::with_transport(config, Arc::new(transport))
     }
 
     /// Validating constructor that checks `ws_url` against `egress` and validates the manifest
@@ -1311,7 +1321,9 @@ pub async fn read_local_snapshot(
     let config = HaBridgeConfig::new(ws_url, token);
     validate_ws_url_against_egress(ws_url, &config.egress)?;
     tokio::time::timeout(config.sync_timeout * 7, async {
-        let mut conn = TungsteniteTransport.connect(ws_url).await?;
+        let mut conn = TungsteniteTransport::with_egress(config.egress.clone())
+            .connect(ws_url)
+            .await?;
         let (_keep_alive, mut shutdown) = watch::channel(false);
         config.perform_handshake(&mut *conn, &mut shutdown).await?;
         let mut next_id = 1;
@@ -2262,6 +2274,39 @@ mod tests {
         assert!(validate_ws_url_against_egress("ws://ha.example.com/api/websocket", &remote).is_err());
         assert!(validate_ws_url_against_egress("wss://evil.org/api/websocket", &remote).is_err());
         assert!(validate_ws_url_against_egress("wss://ha.example.com/api/websocket", &EgressRule::None).is_err());
+        // A wildcard covers strict subdomains only, never the apex, and a bare '*' covers nothing.
+        assert!(validate_ws_url_against_egress("wss://example.com/api/websocket", &remote).is_err());
+        let star = EgressRule::HostPattern { hosts: vec!["*".to_string()] };
+        assert!(validate_ws_url_against_egress("wss://ha.example.com/api/websocket", &star).is_err());
+    }
+
+    #[test]
+    fn internet_egress_refuses_non_public_and_local_targets() {
+        for (url, host) in [
+            ("wss://127.0.0.1/api/websocket", "127.0.0.1"),
+            ("wss://[::1]/api/websocket", "::1"),
+            ("wss://10.1.2.3/api/websocket", "10.1.2.3"),
+            ("wss://192.168.1.10/api/websocket", "192.168.1.10"),
+            ("wss://172.16.0.1/api/websocket", "172.16.0.1"),
+            ("wss://100.64.0.1/api/websocket", "100.64.0.1"),
+            ("wss://169.254.169.254/api/websocket", "169.254.169.254"),
+            ("wss://[fe80::1]/api/websocket", "fe80::1"),
+            ("wss://[fd00::1]/api/websocket", "fd00::1"),
+            ("wss://0.0.0.0/api/websocket", "0.0.0.0"),
+            ("wss://[::]/api/websocket", "::"),
+            ("wss://224.0.0.1/api/websocket", "224.0.0.1"),
+            ("wss://[::ffff:127.0.0.1]/api/websocket", "::ffff:127.0.0.1"),
+            ("wss://localhost/api/websocket", "localhost"),
+        ] {
+            let rule = EgressRule::HostPattern { hosts: vec![host.to_string()] };
+            assert!(
+                validate_ws_url_against_egress(url, &rule).is_err(),
+                "{url} must be refused under internet egress"
+            );
+        }
+        let public = EgressRule::HostPattern { hosts: vec!["203.0.113.9".to_string()] };
+        // Documentation ranges are non-public too.
+        assert!(validate_ws_url_against_egress("wss://203.0.113.9/api/websocket", &public).is_err());
     }
 
     #[test]
