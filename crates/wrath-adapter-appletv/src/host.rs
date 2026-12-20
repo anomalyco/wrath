@@ -554,8 +554,13 @@ impl Adapter for AppleTvAdapter {
 pub fn build_appletv_adapter(config: AppleTvConfig) -> SdkResult<AppleTvAdapter> {
     config.validate()?;
 
+    let policy = EgressPolicy::local_only(config.egress_cidrs.clone());
+    // Every hostname answer is validated against the declared CIDRs at connect time, and an
+    // ambient proxy (which would resolve DNS itself) is never used.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(policy.reqwest_resolver())
         .connect_timeout(config.request_timeout)
         .timeout(config.request_timeout)
         .build()
@@ -574,7 +579,7 @@ pub fn build_appletv_adapter(config: AppleTvConfig) -> SdkResult<AppleTvAdapter>
         state: Mutex::new(AppleTvState::default()),
         devices,
         client,
-        policy: EgressPolicy::local_only(config.egress_cidrs.clone()),
+        policy,
         owned_prefix: config.owned_prefix.clone(),
         accepted: accepted.clone(),
         wire: config.wire.clone(),
@@ -807,10 +812,14 @@ async fn perform_airplay(
     endpoint: &AppleTvEndpoint,
     request: &AirPlayRequest,
 ) -> SdkResult<Vec<u8>> {
-    shell
-        .policy
-        .check_host_only(&endpoint.host)
-        .map_err(|err| SdkError::EgressDenied(err.to_string()))?;
+    // Validate the resolved addresses, not just the host text: an IP literal never reaches the
+    // client's validating resolver, and a hostname is checked again there at connect time.
+    tokio::time::timeout(
+        shell.request_timeout,
+        shell.policy.resolve_checked(&endpoint.host, endpoint.airplay_port),
+    )
+    .await
+    .map_err(|_| SdkError::Timeout(format!("resolving {} timed out", endpoint.host)))??;
     let url = endpoint.airplay_url(&request.target)?;
 
     let method = reqwest::Method::from_bytes(request.method.as_str().as_bytes())
@@ -860,18 +869,28 @@ async fn companion_exchange(
     endpoint: &AppleTvEndpoint,
     out: &[u8],
 ) -> SdkResult<Vec<CompanionFrame>> {
-    shell
-        .policy
-        .check_host_only(&endpoint.host)
-        .map_err(|err| SdkError::EgressDenied(err.to_string()))?;
     let address = endpoint.companion_address()?;
+    // Resolve once, validate every address against the declared CIDRs, and dial exactly the
+    // validated addresses, so a second DNS answer can never swap the target.
+    let addrs = tokio::time::timeout(
+        shell.request_timeout,
+        shell.policy.resolve_checked(&endpoint.host, endpoint.companion_port),
+    )
+    .await
+    .map_err(|_| SdkError::Timeout(format!("resolving {address} timed out")))??;
 
-    let mut stream = tokio::time::timeout(shell.request_timeout, TcpStream::connect(&address))
+    let mut stream = tokio::time::timeout(shell.request_timeout, TcpStream::connect(&addrs[..]))
         .await
         .map_err(|_| SdkError::Timeout(format!("connecting to {address} timed out")))?
         .map_err(SdkError::Io)?;
-    stream.write_all(out).await.map_err(SdkError::Io)?;
-    stream.flush().await.map_err(SdkError::Io)?;
+    tokio::time::timeout(shell.request_timeout, stream.write_all(out))
+        .await
+        .map_err(|_| SdkError::Timeout(format!("writing to {address} timed out")))?
+        .map_err(SdkError::Io)?;
+    tokio::time::timeout(shell.request_timeout, stream.flush())
+        .await
+        .map_err(|_| SdkError::Timeout(format!("flushing to {address} timed out")))?
+        .map_err(SdkError::Io)?;
 
     let bytes = read_window(
         &mut stream,

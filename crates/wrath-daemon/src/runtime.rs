@@ -3021,14 +3021,23 @@ fn build_http_adapter(http: &crate::config::HttpSection) -> Result<Arc<dyn Adapt
             .with_signature_header(webhook.signature_header.clone())
             .with_timestamp_header(webhook.timestamp_header.clone())
             .with_replay_window_secs(webhook.replay_window_secs);
-            if let Some(secret) = webhook
+            // Fail closed: a webhook without a usable HMAC secret (missing, empty, whitespace or
+            // only a handle) would accept unsigned requests, so it never starts.
+            let Some(secret) = webhook
                 .secret
                 .as_deref()
                 .map(str::trim)
                 .filter(|secret| !secret.is_empty())
-            {
-                endpoint = endpoint.with_hmac_secret(secret.as_bytes().to_vec());
-            }
+            else {
+                return Err(adapter_failed(
+                    "http",
+                    format!(
+                        "webhook '{}' has no usable signing secret; refusing to accept unsigned requests",
+                        webhook.route_id
+                    ),
+                ));
+            };
+            endpoint = endpoint.with_hmac_secret(secret.as_bytes().to_vec());
             if let Some(handle) = webhook.secret_handle.as_deref() {
                 endpoint = endpoint.with_secret_handle(handle.to_string());
             }
@@ -6163,6 +6172,18 @@ mod tests {
         let mut bad_glob = http_section();
         bad_glob.clock_glob = "not-a-glob/**".to_string();
         assert!(build_http_adapter(&bad_glob).is_err());
+    }
+
+    #[test]
+    fn build_http_adapter_fails_closed_without_a_usable_webhook_secret() {
+        for secret in [None, Some(String::new()), Some("   ".to_string())] {
+            let mut section = http_section();
+            section.webhooks[0].secret = secret.clone();
+            assert!(
+                build_http_adapter(&section).is_err(),
+                "secret {secret:?} with a handle must not start an unsigned webhook"
+            );
+        }
     }
 
     /// Clean daemon shutdown must cancel `watch_soft_parts` before stopping adapters so

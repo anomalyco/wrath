@@ -276,7 +276,11 @@ impl ReadOnlyHaBridgeAdapter {
     ///
     /// Validates the configuration (URL vs. egress, manifest invariants) before returning.
     pub fn try_new(config: HaBridgeConfig) -> Result<Self, BridgeError> {
-        let transport = Arc::new(ReadOnlyWsTransport::tungstenite());
+        // The dialer checks every resolved address against the configured egress and pins the
+        // socket to it, so a DNS answer can never redirect the mirror.
+        let transport = Arc::new(ReadOnlyWsTransport::new(Arc::new(
+            TungsteniteTransport::with_egress(config.egress.clone()),
+        )));
         Self::try_with_wrapped_transport(config, transport)
     }
 
