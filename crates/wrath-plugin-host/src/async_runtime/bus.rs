@@ -2,8 +2,8 @@
 //! versions, safety classes, causality and response identities stay in Rust.
 
 use super::{error, invoke, methods, milliseconds, text, Call, Op, V};
-use crate::engine::{codes, normalise_command, progress, Progress, MAX_DEVICES, MAX_SLUG_LEN};
 use crate::manifest::{Derived, ADAPTER_ERROR_SCHEMA};
+use crate::shared::{codes, normalise_command, progress, Progress, MAX_DEVICES, MAX_SLUG_LEN};
 use crate::traits::{is_retained_trait, StandardProfile};
 use psychoscript::{HostFunction, HostResult};
 use serde_json::{json, Value};

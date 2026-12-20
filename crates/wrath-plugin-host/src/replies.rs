@@ -33,9 +33,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::codec::{CodecContext, CodecError, CodecRequest, CodecRunner, Device, Found, HttpCall};
-use crate::engine::normalise_command;
 use crate::manifest::{Derived, Transport};
 use crate::psychoscript::PsychoScriptCodec;
+use crate::shared::normalise_command;
 use crate::traits::StandardProfile;
 
 /// The hub's time in a replay unless the file says otherwise: 2023-11-14 22:13:20 UTC.
