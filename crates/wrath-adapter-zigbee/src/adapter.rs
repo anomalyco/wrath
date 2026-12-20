@@ -36,13 +36,14 @@ use wrath_adapter_sdk::wrath_core::{
     Path, SchemaName, SchemaPattern,
 };
 use wrath_adapter_sdk::{
-    adapter_ack_name, adapter_ack_schema, AdapterApp, AdapterRuntime, HandlerResponse,
+    adapter_ack_name, adapter_ack_schema, names, AdapterApp, AdapterRuntime, HandlerResponse,
     RequestContext, SdkError, SdkResult,
 };
 
 use crate::codec::{
-    availability_key, capability_key, is_safe_topic_segment, parse_capability_key, slugify,
-    ZigbeeCapability, ZigbeeCodec, ZigbeeCommand, ZigbeeFrame, ZigbeeState, MAX_DEVICES,
+    assign_display_names, availability_key, capability_key, clean_display_name, display_names,
+    is_safe_topic_segment, parse_capability_key, slugify, DisplayNameRequest, ZigbeeCapability,
+    ZigbeeCodec, ZigbeeCommand, ZigbeeFrame, ZigbeeState, MAX_DEVICES,
     MAX_EXPOSES_PER_DEVICE, MAX_FRIENDLY_NAME_BYTES, MAX_PAYLOAD_BYTES, MAX_TOPIC_PREFIX_BYTES,
 };
 use crate::schemas::{
@@ -364,11 +365,53 @@ impl ZigbeeConfig {
                 } else {
                     Vec::new()
                 };
-                out.push((format!("{prefix}/{key}"), vec![schema], accepted));
+                out.push((format!("{prefix}/{key}"), vec![schema, names::name()], accepted));
             }
         }
         Ok(out)
     }
+
+    /// The name every declared capability thing is shown by, by key, before the bridge
+    /// reports the device.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`ZigbeeConfig::validate`] reports.
+    pub fn declared_display_names(&self) -> SdkResult<BTreeMap<ThingKey, String>> {
+        self.validate()?;
+        let mut requests = Vec::new();
+        for device in &self.declared_devices {
+            let slug = slugify(&device.friendly_name);
+            let mut base = clean_display_name(&device.friendly_name);
+            if base.is_empty() {
+                base = "Zigbee device".to_string();
+            }
+            let several = device.capabilities.len() > 1;
+            for capability in &device.capabilities {
+                let Ok(key) = capability_key(&slug, *capability) else {
+                    continue;
+                };
+                requests.push(DisplayNameRequest {
+                    key,
+                    base: base.clone(),
+                    capability: *capability,
+                    several,
+                    short_tag: None,
+                    unique_tag: slug.clone(),
+                });
+            }
+        }
+        Ok(assign_display_names(&requests))
+    }
+}
+
+/// `emitted` plus `name@1` when `key` is a capability thing, which is shown by its own name.
+fn with_name(key: &ThingKey, mut emitted: Vec<SchemaName>) -> Vec<SchemaName> {
+    let name = names::name();
+    if parse_capability_key(key).is_some() && !emitted.contains(&name) {
+        emitted.push(name);
+    }
+    emitted
 }
 
 /// Mounts are shared unchanged across ordinary device reports.
@@ -385,6 +428,7 @@ pub struct ZigbeeShared {
     transport: Arc<dyn ZigbeeTransport>,
     publish_timeout: Duration,
     snapshot: watch::Receiver<Arc<Snapshot>>,
+    declared_names: BTreeMap<ThingKey, String>,
 }
 
 impl ZigbeeShared {
@@ -430,6 +474,7 @@ impl ZigbeeAdapter {
     /// cannot be mounted.
     pub fn new(config: ZigbeeConfig, transport: Arc<dyn ZigbeeTransport>) -> SdkResult<Self> {
         let codec = config.codec()?;
+        let declared_names = config.declared_display_names()?;
         let (updates, snapshot) = watch::channel(Arc::new(Snapshot::default()));
         let generation = Arc::new(tokio::sync::Semaphore::new(1));
         let shared = ZigbeeShared {
@@ -437,6 +482,7 @@ impl ZigbeeAdapter {
             transport,
             publish_timeout: config.publish_timeout,
             snapshot,
+            declared_names,
         };
 
         let mut builder = AdapterApp::builder(config.name.trim(), config.owned_prefix.as_str())?
@@ -568,10 +614,21 @@ async fn pump(
     let mut snapshot = shared.snapshot.borrow().clone();
     let prefix = rt.ctx().manifest().owned_prefix.as_str().trim_end_matches('/');
     let mut last = BTreeMap::new();
+    // The name last shown for each mounted capability thing.
+    let mut named: BTreeMap<ThingKey, String> = BTreeMap::new();
+    // A declared device is shown by its name before the bridge first reports it.
+    for (key, name) in &shared.declared_names {
+        if let Some(thing) = rt.thing(format!("{prefix}/{key}")) {
+            if let Err(err) = names::publish(&thing, name) {
+                tracing::warn!(%key, %err, "The hub did not take the name of a Zigbee device");
+            }
+        }
+    }
     if !snapshot.mounted.is_empty() {
         // Retirement preserves ids, not retained values. Seed suppression only
         // from facts that actually survived on this bus.
-        let capacity = snapshot.mounted.len();
+        // Each thing retains at most its reading and the name it is shown by.
+        let capacity = snapshot.mounted.len().saturating_mul(2);
         let retained = rt.subscribe_observer(
             format!("{prefix}/**"), SchemaPattern::Any, DeliveryClass::Latest { capacity },
         )?;
@@ -590,6 +647,7 @@ async fn pump(
         mounted.retain(|key, emitted| mount(&rt, key, emitted));
         last.retain(|key, _| mounted.contains_key(key));
         updates.send_replace(snapshot.clone());
+        sync_names(&rt, &snapshot, &mut named);
     }
     for filter in shared.codec.subscription_filters() {
         if let Err(err) = shared.transport.subscribe(&filter).await {
@@ -632,6 +690,10 @@ async fn pump(
                             mounted: snapshot.mounted.clone(),
                         };
                         for delta in &deltas {
+                            if let ThingDelta::Remove { key } = delta {
+                                // A remounted thing (new hardware) shows its name again.
+                                named.remove(key);
+                            }
                             update_mount(&rt, &mut next, &mut last, delta);
                         }
                         // A handler reacting to the first fact must see the whole batch.
@@ -640,6 +702,7 @@ async fn pump(
                         for delta in deltas {
                             emit_delta(&rt, &snapshot, &mut last, delta);
                         }
+                        sync_names(&rt, &snapshot, &mut named);
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "zigbee frame rejected");
@@ -649,6 +712,31 @@ async fn pump(
         }
     }
     Ok(())
+}
+
+/// Shows every mounted capability thing by its current name, once per change.
+///
+/// A rename on the bridge keeps the thing (and its identity) and only changes the name.
+fn sync_names(
+    rt: &AdapterRuntime<ZigbeeShared>,
+    snapshot: &Snapshot,
+    named: &mut BTreeMap<ThingKey, String>,
+) {
+    named.retain(|key, _| snapshot.mounted.contains_key(key));
+    let prefix = rt.ctx().manifest().owned_prefix.as_str().trim_end_matches('/');
+    for (key, name) in display_names(&snapshot.pure) {
+        if !snapshot.mounted.contains_key(&key) || named.get(&key) == Some(&name) {
+            continue;
+        }
+        let Some(thing) = rt.thing(format!("{prefix}/{key}")) else {
+            continue;
+        };
+        if let Err(err) = names::publish(&thing, &name) {
+            tracing::warn!(%key, %err, "The hub did not take the name of a Zigbee device");
+        }
+        // Tried once per change: a refused name is not retried on every report.
+        named.insert(key, name);
+    }
 }
 
 pub(crate) fn retire(
@@ -706,7 +794,11 @@ fn update_mount(
     else {
         return;
     };
-    if !emitted.is_empty() && mount(rt, key, &emitted) {
+    if emitted.is_empty() {
+        return;
+    }
+    let emitted = with_name(key, emitted);
+    if mount(rt, key, &emitted) {
         Arc::make_mut(&mut next.mounted).insert(key.clone(), emitted);
     }
 }
@@ -945,6 +1037,39 @@ mod tests {
         assert_eq!(things[1].2.len(), 1);
         assert!(things[2].2.is_empty());
         assert!(things[0].2.is_empty());
+        // Every capability thing carries its own name; the lock stays Critical-only on commands.
+        assert!(things[1].1.contains(&names::name()));
+        assert!(things[2].1.contains(&names::name()));
+        assert!(!things[0].1.contains(&names::name()));
+        assert!(!things[1].2.contains(&names::name()));
+
+        let shown = config.declared_display_names().expect("names");
+        assert_eq!(
+            shown.get(&ThingKey::new("front-door/lock").unwrap()).map(String::as_str),
+            Some("Front Door Lock")
+        );
+        assert_eq!(
+            shown.get(&ThingKey::new("front-door/battery").unwrap()).map(String::as_str),
+            Some("Front Door Battery")
+        );
+    }
+
+    #[test]
+    fn only_capability_things_carry_a_name() {
+        let lamp = ThingKey::new("lamp/switch").unwrap();
+        let emitted = with_name(&lamp, vec![crate::schemas::switch()]);
+        assert_eq!(emitted, vec![crate::schemas::switch(), names::name()]);
+        assert_eq!(with_name(&lamp, emitted.clone()), emitted, "never twice");
+        let availability = ThingKey::new("lamp/availability").unwrap();
+        assert_eq!(
+            with_name(&availability, vec![crate::schemas::availability()]),
+            vec![crate::schemas::availability()]
+        );
+        assert_eq!(
+            accepted_schemas(&lamp, &emitted),
+            vec![crate::schemas::switch()],
+            "a name is never a command"
+        );
     }
 
     #[test]

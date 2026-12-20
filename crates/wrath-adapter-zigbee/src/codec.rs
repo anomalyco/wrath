@@ -29,7 +29,10 @@
 //! owned prefix, plus `<slug>/availability`. Keys are built from [`slugify`] of the bridge's
 //! friendly name, so no bridge-supplied string ever reaches a key unfiltered, and each thing
 //! advertises exactly one schema — which is what lets a `lock@1`, `cover@1` or `blind@1`
-//! thing be pinned on its own.
+//! thing be pinned on its own. Each capability thing is also shown by a retained `name@1`
+//! ([`display_names`]): the friendly name, plus the capability when the device has several
+//! things, so no two things read alike. The key follows the device's IEEE address across a
+//! rename, and new hardware under an old friendly name is removed and mounted afresh.
 //!
 //! # Honest state
 //!
@@ -101,6 +104,10 @@ pub const BATTERY_SCHEMA_TAG: &str = "battery@1";
 pub const BUTTON_SCHEMA_TAG: &str = "button@1";
 /// Schema tag of an availability thing (`{"status": "up" | "down"}`).
 pub const AVAILABILITY_SCHEMA_TAG: &str = "availability@1";
+/// Schema tag of the name a thing is shown by (`{"name": <string>}`).
+pub const NAME_SCHEMA_TAG: &str = "name@1";
+/// Longest display name, in bytes. Equal to the shared `name@1` bound.
+pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 
 /// Largest number of devices this codec tracks.
 pub const MAX_DEVICES: usize = 256;
@@ -272,6 +279,35 @@ impl ZigbeeCapability {
             Self::Co => "co",
             Self::Battery => "battery",
             Self::Button => "button",
+        }
+    }
+
+    /// The words a person reads for this capability, used to tell a device's things apart.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Switch => "Switch",
+            Self::Brightness => "Brightness",
+            Self::Color => "Color",
+            Self::ColorTemp => "Color Temperature",
+            Self::Outlet => "Outlet",
+            Self::Power => "Power",
+            Self::Energy => "Energy",
+            Self::Lock => "Lock",
+            Self::Blind => "Blind",
+            Self::Cover => "Cover",
+            Self::Thermostat => "Thermostat",
+            Self::Contact => "Contact",
+            Self::Motion => "Motion",
+            Self::Occupancy => "Occupancy",
+            Self::Temperature => "Temperature",
+            Self::Humidity => "Humidity",
+            Self::Illuminance => "Light Level",
+            Self::Leak => "Leak",
+            Self::Smoke => "Smoke",
+            Self::Co => "Carbon Monoxide",
+            Self::Battery => "Battery",
+            Self::Button => "Button",
         }
     }
 
@@ -739,10 +775,43 @@ impl ZigbeeCodec {
     ) -> Result<Vec<ThingDelta>, AlgebraError> {
         let documents =
             parse_bridge_devices(payload, self.max_devices, self.max_exposes_per_device)?;
+        let listed: BTreeSet<String> = documents
+            .iter()
+            .map(|document| document.friendly_name.clone())
+            .collect();
 
         let mut devices: BTreeMap<String, ZigbeeDevice> = BTreeMap::new();
+        // Old friendly name -> new one, for a device the bridge renamed (same IEEE address).
+        let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+        // Friendly names now answered by different hardware (a replaced lock keeps its name).
+        let mut swapped: Vec<String> = Vec::new();
         for document in documents {
-            let previous = next.devices.get(&document.friendly_name);
+            let same_name = next.devices.get(&document.friendly_name);
+            let hardware_changed = same_name.is_some_and(|device| {
+                matches!(
+                    (device.ieee.as_deref(), document.ieee.as_deref()),
+                    (Some(old), Some(new)) if !same_ieee(old, new)
+                )
+            });
+            let previous = if hardware_changed {
+                // New hardware never inherits the old device's identity, state or approvals.
+                swapped.push(document.friendly_name.clone());
+                None
+            } else if same_name.is_some() {
+                same_name
+            } else {
+                let moved = document.ieee.as_deref().and_then(|ieee| {
+                    next.devices.values().find(|device| {
+                        !listed.contains(&device.friendly_name)
+                            && !renamed.contains_key(&device.friendly_name)
+                            && device.ieee.as_deref().is_some_and(|old| same_ieee(old, ieee))
+                    })
+                });
+                if let Some(device) = moved {
+                    renamed.insert(device.friendly_name.clone(), document.friendly_name.clone());
+                }
+                moved
+            };
             let fields = previous
                 .map(|device| device.fields.clone())
                 .unwrap_or_default();
@@ -771,7 +840,10 @@ impl ZigbeeCodec {
         let gone: Vec<String> = next
             .devices
             .keys()
-            .filter(|name| !devices.contains_key(*name))
+            .filter(|name| {
+                (!devices.contains_key(*name) && !renamed.contains_key(*name))
+                    || swapped.contains(*name)
+            })
             .cloned()
             .collect();
         for name in &gone {
@@ -780,7 +852,16 @@ impl ZigbeeCodec {
             }
         }
 
-        let slugs = assign_slugs(devices.keys(), &next.slugs);
+        // A renamed device keeps its slug, so its things keep their identity.
+        let previous_slugs: BTreeMap<String, String> = next
+            .slugs
+            .iter()
+            .map(|(slug, name)| {
+                let name = renamed.get(name).unwrap_or(name);
+                (slug.clone(), name.clone())
+            })
+            .collect();
+        let slugs = assign_slugs(devices.keys(), &previous_slugs);
         for (slug, name) in &slugs {
             if let Some(device) = devices.get_mut(name) {
                 device.slug = slug.clone();
@@ -1072,6 +1153,175 @@ pub fn parse_availability_key(key: &ThingKey) -> Option<String> {
         return None;
     }
     Some(segments[0].to_string())
+}
+
+/// Drops control characters, collapses whitespace runs to one space and trims the ends.
+#[must_use]
+pub fn clean_display_name(raw: &str) -> String {
+    let kept: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Cuts `text` to at most `max` bytes without splitting a character.
+fn cut_on_char(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The last four hex digits of an IEEE address (`0x00158d0000000001` is `0001`).
+#[must_use]
+pub fn ieee_short(ieee: &str) -> Option<String> {
+    let trimmed = ieee.trim();
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let hex: String = digits
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if hex.is_empty() {
+        return None;
+    }
+    Some(hex[hex.len().saturating_sub(4)..].to_string())
+}
+
+/// Whether two IEEE addresses name the same radio.
+#[must_use]
+pub fn same_ieee(a: &str, b: &str) -> bool {
+    let norm = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// One display name: `base`, then `label` when the device has several things, then
+/// `(tag)` when another thing would otherwise be shown by the same name.
+///
+/// The label and the tag are kept whole; the base is cut on a character boundary so the
+/// whole name fits [`MAX_DISPLAY_NAME_BYTES`].
+#[must_use]
+pub fn compose_display_name(base: &str, label: Option<&str>, tag: Option<&str>) -> String {
+    let mut tail = String::new();
+    if let Some(label) = label {
+        tail.push(' ');
+        tail.push_str(label);
+    }
+    if let Some(tag) = tag {
+        tail.push_str(" (");
+        tail.push_str(tag);
+        tail.push(')');
+    }
+    let tail = cut_on_char(&tail, MAX_DISPLAY_NAME_BYTES);
+    let room = MAX_DISPLAY_NAME_BYTES.saturating_sub(tail.len());
+    let base = cut_on_char(base, room).trim_end();
+    if base.is_empty() {
+        tail.trim_start().to_string()
+    } else {
+        format!("{base}{tail}")
+    }
+}
+
+/// One capability thing to name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayNameRequest {
+    /// The thing's key.
+    pub key: ThingKey,
+    /// The device's name, already cleaned and never empty.
+    pub base: String,
+    /// The capability the thing carries.
+    pub capability: ZigbeeCapability,
+    /// Whether the device has more than one capability thing.
+    pub several: bool,
+    /// A short tag for the device (the end of its IEEE address), when it has one.
+    pub short_tag: Option<String>,
+    /// A tag no other device shares (its key segment).
+    pub unique_tag: String,
+}
+
+/// Gives every requested thing a display name no other requested thing shares.
+///
+/// A thing is shown by its device's name, plus its capability when the device has several
+/// things. When two things would still be shown alike (two devices given the same name), each
+/// gets its device's short tag, and when even that is shared, the device's unique tag.
+#[must_use]
+pub fn assign_display_names(requests: &[DisplayNameRequest]) -> BTreeMap<ThingKey, String> {
+    let label = |request: &DisplayNameRequest| request.several.then(|| request.capability.label());
+    let mut names: Vec<String> = requests
+        .iter()
+        .map(|request| compose_display_name(&request.base, label(request), None))
+        .collect();
+    for round in 0..2 {
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for name in &names {
+            *seen.entry(name.to_lowercase()).or_default() += 1;
+        }
+        for (at, request) in requests.iter().enumerate() {
+            if seen.get(&names[at].to_lowercase()).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+            let tag = match (round, request.short_tag.as_deref()) {
+                (0, Some(short)) => short,
+                _ => request.unique_tag.as_str(),
+            };
+            names[at] = compose_display_name(&request.base, label(request), Some(tag));
+        }
+    }
+    requests
+        .iter()
+        .zip(names)
+        .map(|(request, name)| (request.key.clone(), name))
+        .collect()
+}
+
+/// The display name of every capability thing `state` tracks.
+///
+/// A device is shown by its bridge friendly name; one with several things adds the
+/// capability (`Desk Lamp Switch`, `Desk Lamp Brightness`), and two devices shown alike are
+/// told apart by the end of their IEEE address.
+#[must_use]
+pub fn display_names(state: &ZigbeeState) -> BTreeMap<ThingKey, String> {
+    let mut requests = Vec::new();
+    for device in state.devices.values() {
+        if device.slug.is_empty() {
+            continue;
+        }
+        let short_tag = device.ieee.as_deref().and_then(ieee_short);
+        let mut base = clean_display_name(&device.friendly_name);
+        if base.is_empty() {
+            base = match &short_tag {
+                Some(short) => format!("Zigbee {short}"),
+                None => "Zigbee device".to_string(),
+            };
+        }
+        let several = device.capabilities.len() > 1;
+        for capability in &device.capabilities {
+            let Ok(key) = capability_key(&device.slug, *capability) else {
+                continue;
+            };
+            requests.push(DisplayNameRequest {
+                key,
+                base: base.clone(),
+                capability: *capability,
+                several,
+                short_tag: short_tag.clone(),
+                unique_tag: device.slug.clone(),
+            });
+        }
+    }
+    assign_display_names(&requests)
 }
 
 /// Classifies one topic against `prefix`.
@@ -1656,10 +1906,18 @@ fn color_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
             return Some(hue_saturation_payload(xy_to_hue_saturation(x, y)));
         }
     }
-    let direct: Map<_, _> = ["hue", "saturation"]
-        .into_iter()
-        .filter_map(|key| field_f64(fields, key).map(|v| (key.to_owned(), json!(v))))
-        .collect();
+    // Top-level channels use the same units as the nested ones: hue in degrees, saturation in
+    // percent, so both land on the `color@1` ranges.
+    let mut direct = Map::new();
+    if let Some(hue) = field_f64(fields, "hue") {
+        direct.insert("hue".to_string(), json!(round1(hue.clamp(0.0, 360.0))));
+    }
+    if let Some(saturation) = field_f64(fields, "saturation") {
+        direct.insert(
+            "saturation".to_string(),
+            json!(round3(saturation.clamp(0.0, 100.0) / 100.0)),
+        );
+    }
     if !direct.is_empty() {
         return Some(Value::Object(direct));
     }
@@ -2462,13 +2720,44 @@ mod tests {
         );
         let fields = BTreeMap::from([
             ("hue".into(), json!(180.0)),
-            ("saturation".into(), json!(0.5)),
+            ("saturation".into(), json!(50.0)),
         ]);
         assert!(capabilities_from_fields(&fields).contains(&ZigbeeCapability::Color));
         assert_eq!(
             color_state(&fields),
             Some(json!({"hue":180.0,"saturation":0.5}))
         );
+    }
+
+    #[test]
+    fn top_level_hue_and_saturation_use_the_shared_ranges() {
+        let fields = BTreeMap::from([
+            ("hue".into(), json!(200.0)),
+            ("saturation".into(), json!(100)),
+        ]);
+        assert_eq!(
+            color_state(&fields),
+            Some(json!({"hue":200.0,"saturation":1.0})),
+            "the bridge's percent is the shared 0.0 to 1.0"
+        );
+        let fields = BTreeMap::from([
+            ("hue".into(), json!(400.0)),
+            ("saturation".into(), json!(250.0)),
+        ]);
+        assert_eq!(
+            color_state(&fields),
+            Some(json!({"hue":360.0,"saturation":1.0}))
+        );
+        let fields = BTreeMap::from([
+            ("hue".into(), json!(-20.0)),
+            ("saturation".into(), json!(-5.0)),
+        ]);
+        assert_eq!(
+            color_state(&fields),
+            Some(json!({"hue":0.0,"saturation":0.0}))
+        );
+        let fields = BTreeMap::from([("saturation".into(), json!(25.0))]);
+        assert_eq!(color_state(&fields), Some(json!({"saturation":0.25})));
     }
 
     #[test]
@@ -2670,6 +2959,181 @@ mod tests {
             .collect();
         assert!(removed.contains(&"living-room-lamp/availability"));
         assert!(removed.contains(&"living-room-lamp/switch"));
+    }
+
+    fn removed_keys(deltas: &[ThingDelta]) -> Vec<&str> {
+        deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                ThingDelta::Remove { key } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn replaced_hardware_under_the_same_name_is_removed_and_starts_fresh() {
+        let (state, _) = codec()
+            .decode_frame(
+                &ZigbeeState::default(),
+                frame("zigbee2mqtt/bridge/devices", INVENTORY),
+            )
+            .expect("inventory decodes");
+        let (state, _) = codec()
+            .decode_frame(
+                &state,
+                frame("zigbee2mqtt/front-door", r#"{"state":"LOCK","battery":90}"#),
+            )
+            .expect("state decodes");
+
+        // The same friendly name now answers from a different radio.
+        let swapped = INVENTORY.replace("0x00158d0000000002", "0x00158d00000000ff");
+        let (next, deltas) = codec()
+            .decode_frame(&state, frame("zigbee2mqtt/bridge/devices", &swapped))
+            .expect("inventory decodes");
+        let removed = removed_keys(&deltas);
+        assert!(removed.contains(&"front-door/lock"), "{removed:?}");
+        assert!(removed.contains(&"front-door/availability"));
+        assert!(!removed.iter().any(|key| key.starts_with("living-room-lamp")));
+        let device = next.device_by_slug("front-door").expect("still tracked");
+        assert_eq!(device.ieee.as_deref(), Some("0x00158d00000000ff"));
+        assert!(device.fields.is_empty(), "new hardware inherits no old state");
+        assert!(upsert_state(&deltas, "front-door/lock").is_none());
+
+        // The same radio again changes nothing.
+        let (_, deltas) = codec()
+            .decode_frame(&next, frame("zigbee2mqtt/bridge/devices", &swapped))
+            .expect("inventory decodes");
+        assert!(removed_keys(&deltas).is_empty());
+    }
+
+    #[test]
+    fn a_renamed_device_keeps_its_things_and_shows_the_new_name() {
+        let (state, _) = codec()
+            .decode_frame(
+                &ZigbeeState::default(),
+                frame("zigbee2mqtt/bridge/devices", INVENTORY),
+            )
+            .expect("inventory decodes");
+        let (state, _) = codec()
+            .decode_frame(
+                &state,
+                frame("zigbee2mqtt/Living Room Lamp", r#"{"state":"ON","brightness":254}"#),
+            )
+            .expect("state decodes");
+        assert_eq!(
+            display_names(&state)
+                .get(&key("living-room-lamp/switch"))
+                .map(String::as_str),
+            Some("Living Room Lamp Switch")
+        );
+
+        let renamed = INVENTORY.replace("Living Room Lamp", "Reading Lamp");
+        let (next, deltas) = codec()
+            .decode_frame(&state, frame("zigbee2mqtt/bridge/devices", &renamed))
+            .expect("inventory decodes");
+        assert!(removed_keys(&deltas).is_empty(), "a rename is not a removal");
+        let device = next.device_by_slug("living-room-lamp").expect("same slug");
+        assert_eq!(device.friendly_name, "Reading Lamp");
+        assert_eq!(
+            upsert_state(&deltas, "living-room-lamp/switch"),
+            Some(json!({ "on": true }))
+        );
+        let names = display_names(&next);
+        assert_eq!(
+            names.get(&key("living-room-lamp/switch")).map(String::as_str),
+            Some("Reading Lamp Switch")
+        );
+        assert_eq!(
+            names.get(&key("living-room-lamp/brightness")).map(String::as_str),
+            Some("Reading Lamp Brightness")
+        );
+        assert_eq!(
+            codec()
+                .encode_command(
+                    &next,
+                    &key("living-room-lamp/switch"),
+                    command(SWITCH_SCHEMA_TAG, json!({ "on": false }))
+                )
+                .expect("encodes")
+                .topic,
+            "zigbee2mqtt/Reading Lamp/set"
+        );
+    }
+
+    #[test]
+    fn every_capability_thing_gets_a_distinct_display_name() {
+        let inventory = r#"[
+            { "ieee_address": "0x00158d000000a1b2", "friendly_name": "Desk Lamp",
+              "definition": { "exposes": [ { "type": "light", "features": [
+                  { "type": "switch", "property": "state" },
+                  { "type": "numeric", "property": "brightness" } ] } ] } },
+            { "ieee_address": "0x00158d000000c3d4", "friendly_name": "desk lamp ",
+              "definition": { "exposes": [ { "type": "light", "features": [
+                  { "type": "switch", "property": "state" },
+                  { "type": "numeric", "property": "brightness" } ] } ] } },
+            { "ieee_address": "0x00158d000000e5f6", "friendly_name": "Hall Sensor",
+              "definition": { "exposes": [
+                  { "type": "numeric", "property": "temperature" } ] } }
+        ]"#;
+        let (state, _) = codec()
+            .decode_frame(
+                &ZigbeeState::default(),
+                frame("zigbee2mqtt/bridge/devices", inventory),
+            )
+            .expect("inventory decodes");
+        let names = display_names(&state);
+        let mut shown: Vec<&str> = names.values().map(String::as_str).collect();
+        shown.sort_unstable();
+        assert_eq!(
+            shown,
+            vec![
+                "Desk Lamp Brightness (a1b2)",
+                "Desk Lamp Switch (a1b2)",
+                "Hall Sensor",
+                "desk lamp Brightness (c3d4)",
+                "desk lamp Switch (c3d4)",
+            ]
+        );
+        let mut lowered: Vec<String> = names.values().map(|name| name.to_lowercase()).collect();
+        lowered.sort_unstable();
+        lowered.dedup();
+        assert_eq!(lowered.len(), names.len(), "no two things are shown alike");
+    }
+
+    #[test]
+    fn display_names_are_clean_bounded_and_utf8_safe() {
+        assert_eq!(clean_display_name("  Caf\u{e9}\u{7}  Strip\t "), "Caf\u{e9} Strip");
+        assert_eq!(ieee_short("0x00158D000000A1B2").as_deref(), Some("a1b2"));
+        assert_eq!(ieee_short("0x").as_deref(), None);
+        assert!(same_ieee("0x00158D000000A1B2", "00158d000000a1b2"));
+
+        let long = "\u{e9}".repeat(100);
+        let name = compose_display_name(&long, Some("Color Temperature"), Some("a1b2"));
+        assert!(name.len() <= MAX_DISPLAY_NAME_BYTES, "{} bytes", name.len());
+        assert!(name.ends_with(" Color Temperature (a1b2)"), "{name}");
+        assert_eq!(compose_display_name("Lamp", None, None), "Lamp");
+
+        let base = "x".repeat(MAX_DISPLAY_NAME_BYTES);
+        let requests: Vec<DisplayNameRequest> = ["aa", "bb"]
+            .into_iter()
+            .map(|slug| DisplayNameRequest {
+                key: key(&format!("{slug}/switch")),
+                base: base.clone(),
+                capability: ZigbeeCapability::Switch,
+                several: false,
+                short_tag: Some("0001".to_string()),
+                unique_tag: slug.to_string(),
+            })
+            .collect();
+        let names = assign_display_names(&requests);
+        assert_eq!(
+            names.get(&key("aa/switch")).map(|name| name.ends_with(" (aa)")),
+            Some(true),
+            "a shared short tag falls back to the unique one"
+        );
+        assert_ne!(names.get(&key("aa/switch")), names.get(&key("bb/switch")));
+        assert!(names.values().all(|name| name.len() <= MAX_DISPLAY_NAME_BYTES));
     }
 
     #[test]

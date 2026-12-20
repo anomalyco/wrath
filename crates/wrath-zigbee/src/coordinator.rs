@@ -713,8 +713,13 @@ impl CoordinatorEngine {
         if let Some(flight) = self.in_flight {
             if now >= flight.deadline {
                 self.in_flight = None;
-                self.fail(CoordinatorError::CommandTimeout(flight.frame_id.0));
-                return;
+                // Only a startup command stops the engine. A runtime command (permit-join or a
+                // unicast to one sleeping or unreachable device) is reported and the network
+                // keeps running.
+                self.command_error(flight, CoordinatorError::CommandTimeout(flight.frame_id.0));
+                if matches!(self.phase, Phase::Failed(_)) {
+                    return;
+                }
             }
         }
         if self.phase_deadline.is_some_and(|at| now >= at) {

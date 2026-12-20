@@ -644,6 +644,167 @@ async fn a_declared_and_pinned_lock_emits_and_accepts_commands() {
     );
 }
 
+fn desk_lamp_inventory(friendly_name: &str, ieee: &str) -> String {
+    format!(
+        r#"[{{ "ieee_address": "{ieee}", "friendly_name": "{friendly_name}", "definition": {{ "exposes": [
+            {{ "type": "switch", "name": "state", "property": "state", "access": 7 }}
+        ] }} }}]"#
+    )
+}
+
+#[tokio::test]
+async fn every_capability_thing_is_shown_by_a_distinct_name() {
+    let rig = Rig::start(ZigbeeConfig::new().expect("config")).await;
+    rig.publish("zigbee2mqtt/bridge/devices", LAMP_INVENTORY)
+        .await;
+    rig.publish(
+        "zigbee2mqtt/Kitchen Lamp",
+        r#"{"state":"ON","brightness":127}"#,
+    )
+    .await;
+    rig.publish(
+        "zigbee2mqtt/hallway-sensor",
+        r#"{"temperature":19.5,"battery":80}"#,
+    )
+    .await;
+
+    for (path, shown) in [
+        ("/zigbee/kitchen-lamp/switch", "Kitchen Lamp Switch"),
+        ("/zigbee/kitchen-lamp/brightness", "Kitchen Lamp Brightness"),
+        ("/zigbee/hallway-sensor/temperature", "hallway-sensor Temperature"),
+        ("/zigbee/hallway-sensor/battery", "hallway-sensor Battery"),
+    ] {
+        let fact = rig
+            .harness
+            .next_fact_matching(path, schema("name@1"), FACT_TIMEOUT)
+            .await
+            .unwrap_or_else(|err| panic!("{path} has no name: {err}"));
+        assert_eq!(fact.payload, json!({ "name": shown }), "{path}");
+    }
+    // The availability thing is not a device of its own and carries no name.
+    assert!(rig
+        .harness
+        .next_fact_matching(
+            "/zigbee/kitchen-lamp/availability",
+            schema("name@1"),
+            Duration::from_millis(200),
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_declared_lock_is_shown_by_its_name() {
+    let config = ZigbeeConfig::new()
+        .expect("config")
+        .with_declared_devices([DeclaredDevice::new("Front Door", [ZigbeeCapability::Lock])]);
+    let rig = Rig::start(config).await;
+    let name = rig
+        .harness
+        .next_fact_matching("/zigbee/front-door/lock", schema("name@1"), FACT_TIMEOUT)
+        .await
+        .expect("the declared lock is named");
+    assert_eq!(name.payload, json!({ "name": "Front Door" }));
+    // The lock still accepts only its own Critical command, never the name.
+    let manifest = rig.adapter.manifest();
+    assert!(manifest
+        .schemas_accepted
+        .iter()
+        .all(|accepted| accepted.as_str() != "name@1"));
+}
+
+#[tokio::test]
+async fn replaced_hardware_under_the_same_name_gets_a_new_identity() {
+    let switch = "/zigbee/desk-lamp/switch";
+    let rig = Rig::start(ZigbeeConfig::new().expect("config")).await;
+    rig.publish(
+        "zigbee2mqtt/bridge/devices",
+        &desk_lamp_inventory("Desk Lamp", "0x00158d0000000001"),
+    )
+    .await;
+    rig.publish("zigbee2mqtt/Desk Lamp", r#"{"state":"ON"}"#)
+        .await;
+    let first = rig
+        .harness
+        .next_fact_matching(switch, schema("switch@1"), FACT_TIMEOUT)
+        .await
+        .expect("switch fact");
+
+    // The bridge now reports different hardware under the same friendly name.
+    rig.publish(
+        "zigbee2mqtt/bridge/devices",
+        &desk_lamp_inventory("Desk Lamp", "0x00158d00000000ff"),
+    )
+    .await;
+    rig.publish("zigbee2mqtt/Desk Lamp", r#"{"state":"ON"}"#)
+        .await;
+    let second = rig
+        .harness
+        .next_fact_matching(switch, schema("switch@1"), FACT_TIMEOUT)
+        .await
+        .expect("the new hardware reports again, even with the same value");
+    assert_ne!(
+        second.thing_id, first.thing_id,
+        "new hardware must never inherit the old identity or its approvals"
+    );
+
+    // The same hardware reported again keeps its identity.
+    rig.publish(
+        "zigbee2mqtt/bridge/devices",
+        &desk_lamp_inventory("Desk Lamp", "0x00158D00000000FF"),
+    )
+    .await;
+    rig.publish("zigbee2mqtt/Desk Lamp", r#"{"state":"OFF"}"#)
+        .await;
+    let third = rig
+        .harness
+        .next_fact_matching(switch, schema("switch@1"), FACT_TIMEOUT)
+        .await
+        .expect("switch fact");
+    assert_eq!(third.payload, json!({ "on": false }));
+    assert_eq!(third.thing_id, second.thing_id);
+}
+
+#[tokio::test]
+async fn a_rename_on_the_bridge_keeps_the_thing_and_shows_the_new_name() {
+    let switch = "/zigbee/desk-lamp/switch";
+    let mut rig = Rig::start(ZigbeeConfig::new().expect("config")).await;
+    rig.publish(
+        "zigbee2mqtt/bridge/devices",
+        &desk_lamp_inventory("Desk Lamp", "0x00158d0000000001"),
+    )
+    .await;
+    rig.publish("zigbee2mqtt/Desk Lamp", r#"{"state":"ON"}"#)
+        .await;
+    let before = rig
+        .harness
+        .next_fact_matching(switch, schema("name@1"), FACT_TIMEOUT)
+        .await
+        .expect("name fact");
+    assert_eq!(before.payload, json!({ "name": "Desk Lamp" }));
+
+    rig.publish(
+        "zigbee2mqtt/bridge/devices",
+        &desk_lamp_inventory("Reading Lamp", "0x00158d0000000001"),
+    )
+    .await;
+    let after = rig
+        .harness
+        .next_fact_matching(switch, schema("name@1"), FACT_TIMEOUT)
+        .await
+        .expect("the new name is shown");
+    assert_eq!(after.payload, json!({ "name": "Reading Lamp" }));
+    assert_eq!(after.thing_id, before.thing_id, "a rename keeps the identity");
+
+    let response = rig
+        .harness
+        .request(switch, schema("switch@1"), json!({ "on": false }))
+        .await
+        .expect("correlated response");
+    assert_eq!(response.schema, schema("adapter.ack@1"));
+    assert_eq!(rig.next_publish().await.topic, "zigbee2mqtt/Reading Lamp/set");
+}
+
 #[tokio::test]
 async fn the_transport_is_subscribed_to_the_bridge_grammar() {
     let rig = Rig::start(ZigbeeConfig::new().expect("config")).await;

@@ -21,7 +21,7 @@ use wrath_adapter_sdk::wrath_core::{
     Grant, GrantEffect, GrantTarget, Path, PrincipalId, SchemaName, SchemaPattern,
 };
 use wrath_adapter_sdk::{
-    adapter_ack_name, adapter_ack_schema, adapter_error_schema, AdapterApp, AdapterRuntime,
+    adapter_ack_name, adapter_ack_schema, adapter_error_schema, names, AdapterApp, AdapterRuntime,
     HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
 };
 use wrath_adapter_vault::VaultStore;
@@ -35,8 +35,13 @@ use wrath_zigbee::ids::{Eui64, PermitJoinSecs};
 use wrath_zigbee::zcl::{GlobalCommand, ZclDirection, ZclFrame};
 
 use crate::adapter::{DEFAULT_ADAPTER_NAME, DEFAULT_OWNED_PREFIX};
-use crate::codec::{availability_key, capability_key, parse_capability_key, ZigbeeCapability};
-use crate::native::project::{device_slug, NativeProjector, NativeZclAction, ProjectedOutput};
+use crate::codec::{
+    assign_display_names, availability_key, capability_key, parse_capability_key,
+    DisplayNameRequest, ZigbeeCapability,
+};
+use crate::native::project::{
+    device_slug, native_device_name, NativeProjector, NativeZclAction, ProjectedOutput,
+};
 use crate::native::vault_network::{NetworkSlotName, StoredNetwork, VaultNetworkStore};
 use crate::schemas::{
     capability_schema, command_schema_names, emitted_schema_names, identify_request,
@@ -299,10 +304,35 @@ impl NativeZigbeeConfig {
                 } else {
                     Vec::new()
                 };
-                out.push((format!("{prefix}/{key}"), vec![schema], accepted));
+                out.push((format!("{prefix}/{key}"), vec![schema, names::name()], accepted));
             }
         }
         Ok(out)
+    }
+
+    /// The name every declared capability thing is shown by, by key, before the device joins.
+    pub fn declared_display_names(&self) -> SdkResult<BTreeMap<ThingKey, String>> {
+        self.validate()?;
+        let mut requests = Vec::new();
+        for device in &self.declared_devices {
+            let slug = device_slug(device.eui64);
+            let base = native_device_name(&slug);
+            let several = device.capabilities.len() > 1;
+            for &capability in &device.capabilities {
+                let Ok(key) = capability_key(&slug, capability) else {
+                    continue;
+                };
+                requests.push(DisplayNameRequest {
+                    key,
+                    base: base.clone(),
+                    capability,
+                    several,
+                    short_tag: None,
+                    unique_tag: slug.clone(),
+                });
+            }
+        }
+        Ok(assign_display_names(&requests))
     }
 }
 
@@ -361,6 +391,7 @@ pub struct NativeZigbeeShared {
     devices_tx: watch::Sender<Vec<DeviceInfo>>,
     devices_rx: watch::Receiver<Vec<DeviceInfo>>,
     setup: Mutex<Option<DriverSetup>>,
+    declared_names: BTreeMap<ThingKey, String>,
 }
 
 impl NativeZigbeeShared {
@@ -441,6 +472,7 @@ impl NativeZigbeeAdapter {
         S: NativeByteStream + 'static,
     {
         config.validate()?;
+        let declared_names = config.declared_display_names()?;
 
         let principal = PrincipalId::new(format!("/adapters/{}", config.name.trim()))?;
         let bus_path = Path::new(BUS_PATH)?;
@@ -498,6 +530,7 @@ impl NativeZigbeeAdapter {
             devices_tx,
             devices_rx,
             setup: Mutex::new(Some(setup)),
+            declared_names,
         };
 
         let mut builder = AdapterApp::builder(config.name.trim(), config.owned_prefix.as_str())?
@@ -801,6 +834,16 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
     let mut cmd_open = true;
     let mut shutdown = rt.shutdown();
     let mut read_buf = [0u8; 512];
+
+    // A declared device is shown by its name before it joins.
+    for (key, name) in &shared.declared_names {
+        let Some(thing) = thing_path(&rt, key).and_then(|path| rt.thing(path)) else {
+            continue;
+        };
+        if let Err(err) = names::publish(&thing, name) {
+            tracing::warn!(key = %key, error = %err, "hub did not take the name of a Zigbee device");
+        }
+    }
 
     // Queue initial CANCEL + RST bytes before entering select.
     drain_stack(&rt, &shared, &mut state, t0);
@@ -1211,6 +1254,28 @@ fn apply_projected_output(
         }
     }
 
+    for (key, name) in projected.names {
+        let identifiable = state.projector.is_key_identifiable(&key);
+        let Some((_, capability)) = parse_capability_key(&key) else {
+            continue;
+        };
+        let Ok(schema) = SchemaTag::new(capability.schema_tag()) else {
+            continue;
+        };
+        let Some(mounted) = ensure_mounted(
+            rt,
+            &mut state.mounted,
+            &key,
+            std::slice::from_ref(&schema),
+            identifiable,
+        ) else {
+            continue;
+        };
+        if let Err(err) = names::publish(&mounted.handle, &name) {
+            tracing::warn!(key = %key, error = %err, "hub did not take the name of a Zigbee device");
+        }
+    }
+
     for (node, ep, cluster, attrs) in projected.follow_up_reads {
         if let Err(err) = state.engine.read_attributes(node, ep, cluster, attrs, now) {
             tracing::warn!(error = %err, "failed to enqueue follow-up ZCL read");
@@ -1234,12 +1299,16 @@ fn ensure_mounted<'a>(
     if !mounted.contains_key(key.as_str()) {
         let path = thing_path(rt, key)?;
         // Resolve the live identity even if the SDK cached an earlier mount.
-        let emitted: Vec<SchemaName> = schemas
+        let mut emitted: Vec<SchemaName> = schemas
             .iter()
             .filter_map(|tag| SchemaName::parse(tag.as_str()).ok())
             .collect();
         if emitted.is_empty() {
             return None;
+        }
+        // A capability thing is shown by its own name.
+        if parse_capability_key(key).is_some() && !emitted.contains(&names::name()) {
+            emitted.push(names::name());
         }
         let accepted = accepted_schemas(key, &emitted, identifiable);
         match rt.mount_thing(path, emitted, accepted) {
@@ -1440,6 +1509,17 @@ mod tests {
                 "/zigbee/001788010bccddee/availability",
                 "/zigbee/001788010bccddee/lock",
             ]
+        );
+        // The lock carries its name; it still accepts only its Critical command.
+        assert!(things[1].1.contains(&names::name()));
+        assert_eq!(things[1].2, vec![capability_schema(ZigbeeCapability::Lock).name]);
+        assert!(!things[0].1.contains(&names::name()));
+        let shown = cfg.declared_display_names().expect("names");
+        assert_eq!(
+            shown
+                .get(&ThingKey::new("001788010bccddee/lock").unwrap())
+                .map(String::as_str),
+            Some("Zigbee ddee")
         );
     }
 

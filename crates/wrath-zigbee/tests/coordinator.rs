@@ -770,6 +770,60 @@ fn a_silent_ncp_times_out_on_the_fake_clock() {
 }
 
 #[test]
+fn a_runtime_command_timeout_is_reported_without_stopping_the_network() {
+    let (mut engine, mut ncp) = started(13);
+    events(&mut engine);
+    engine
+        .send_command(
+            node(0x3333),
+            ep(1),
+            &ClusterCommand::OnOff(OnOffCommand::On),
+            t(100),
+        )
+        .unwrap();
+    // The unicast leaves, but the NCP never answers it.
+    assert!(engine.poll_transmit().is_some());
+    let deadline = engine.poll_timeout().unwrap();
+    engine.handle_timeout(deadline);
+    assert_eq!(engine.phase(), Phase::Ready);
+    assert_eq!(
+        events(&mut engine),
+        vec![CoordinatorEvent::CommandFailed {
+            frame_id: FrameId::SEND_UNICAST,
+            error: CoordinatorError::CommandTimeout(FrameId::SEND_UNICAST.0),
+        }]
+    );
+
+    // The engine still takes and completes later commands.
+    engine
+        .permit_join(PermitJoinSecs::new(60).unwrap(), deadline)
+        .unwrap();
+    pump(&mut engine, &mut ncp, deadline);
+    assert_eq!(engine.phase(), Phase::Ready);
+    assert_eq!(ncp.permits.last(), Some(&60));
+}
+
+#[test]
+fn a_runtime_permit_join_timeout_is_reported_without_stopping_the_network() {
+    let (mut engine, _ncp) = started(13);
+    events(&mut engine);
+    engine
+        .permit_join(PermitJoinSecs::new(30).unwrap(), t(100))
+        .unwrap();
+    assert!(engine.poll_transmit().is_some());
+    let deadline = engine.poll_timeout().unwrap();
+    engine.handle_timeout(deadline);
+    assert_eq!(engine.phase(), Phase::Ready);
+    assert_eq!(
+        events(&mut engine),
+        vec![CoordinatorEvent::CommandFailed {
+            frame_id: FrameId::PERMIT_JOINING,
+            error: CoordinatorError::CommandTimeout(FrameId::PERMIT_JOINING.0),
+        }]
+    );
+}
+
+#[test]
 fn a_network_that_never_comes_up_times_out() {
     let mut engine = CoordinatorEngine::new(config());
     let mut ncp = Ncp::new(13);

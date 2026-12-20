@@ -19,6 +19,7 @@
 //! it, which would hide exactly the information a household needs most. There is no valve
 //! capability in this adapter's set, so no valve schema is declared.
 
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas as canonical;
 use wrath_adapter_sdk::wrath_core::{Schema, SchemaName};
 
@@ -327,6 +328,8 @@ pub fn zigbee_schemas() -> Vec<Schema> {
         .map(capability_schema)
         .collect();
     out.push(availability_schema());
+    // Every capability thing carries the name it is shown by.
+    out.push(names::name_schema());
     out
 }
 
@@ -346,6 +349,7 @@ pub fn emitted_schema_names() -> Vec<SchemaName> {
         .map(|capability| name(capability.schema_tag()))
         .collect();
     out.push(availability());
+    out.push(names::name());
     out
 }
 
@@ -413,7 +417,16 @@ mod tests {
     #[test]
     fn descriptor_sets_are_deduplicated_and_complete() {
         let schemas = zigbee_schemas();
-        assert_eq!(schemas.len(), ZigbeeCapability::ALL.len() + 1);
+        assert_eq!(schemas.len(), ZigbeeCapability::ALL.len() + 2);
+        let display = schemas
+            .iter()
+            .find(|schema| schema.name == names::name())
+            .expect("every capability thing can carry its name");
+        assert_eq!(display, &names::name_schema());
+        assert_eq!(display.safety, SafetyClass::Standard);
+        assert!(display.retained);
+        assert_eq!(names::name().as_str(), crate::codec::NAME_SCHEMA_TAG);
+        assert_eq!(names::MAX_NAME_LEN, crate::codec::MAX_DISPLAY_NAME_BYTES);
         let mut names: Vec<&str> = schemas.iter().map(|schema| schema.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
