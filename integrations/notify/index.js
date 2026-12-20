@@ -46,6 +46,16 @@ function message(channel, p, sent_at) {
   return wire;
 }
 
+// An http(s) URL with a DNS name, an IPv4 address or a bracketed IPv6 address. No user info,
+// whitespace or control characters; the host still decides which addresses may be reached.
+const urlPattern =
+  /^https?:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:.]*:[0-9a-f:.]*\])(?::\d{1,5})?(\/[^\s\x00-\x1f\x7f]*)?$/i;
+function channelTarget(url) {
+  const match = typeof url === "string" && url.length <= 2048 ? urlPattern.exec(url) : null;
+  if (!match) throw Error("Invalid channel URL");
+  return { host: match[1].replace(/^\[|\]$/g, "").toLowerCase(), path: match[2] || "/" };
+}
+
 function channelId(name) {
   if (/^[A-Za-z0-9._-]{1,64}$/.test(name) && name !== "." && name !== "..") return name;
   const stem = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 47).replace(/^-|-$/g, "");
@@ -91,9 +101,9 @@ export async function run(ctx) {
             result.delivered = true;
             result.message_id = "mock-" + (++serial);
           } else {
-            const match = /^https?:\/\/([0-9.]+)(?::\d+)?(\/.*)?$/.exec(channel.url);
+            const target = channelTarget(channel.url);
             const headers = channel.kind === "webhook" ? { "X-Wrath-Priority": priority, "X-Wrath-Channel": channel.name } : {};
-            const reply = await ctx.http.fetch({ host: match[1], path: match[2] || "/", method: "POST", headers, body });
+            const reply = await ctx.http.fetch({ host: target.host, path: target.path, method: "POST", headers, body });
             result.status_code = reply.status;
             result.delivered = reply.ok;
             if (reply.ok && channel.kind === "ntfy") {

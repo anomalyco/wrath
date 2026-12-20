@@ -43,13 +43,13 @@ const spec = {
     ],
 };
 
-function identify(reply) {
+function identify(reply, now) {
     const body = reply.json(), found = [];
     for (const bell of [...(body.doorbots || []), ...(body.authorized_doorbots || [])]) {
         if (!bell || !/^[0-9]+$/.test(String(bell.id))) continue;
         const level = bell.battery_life == null ? NaN : Number(bell.battery_life);
         const data = { id: String(bell.id), online: bell.alerts?.connection !== "offline" };
-        if (!data.online) data.since = Date.now();
+        if (!data.online) data.since = now;
         if (Number.isFinite(level)) data.battery = Math.min(100, Math.max(0, level));
         found.push({
             id: wrath.deviceId(bell.id),
@@ -69,7 +69,7 @@ function pollRequest(dev) {
 async function decodeState(ctx, published, dev, reply) {
     const events = reply.json();
     if (!Array.isArray(events)) return {};
-    const data = dev.data || {}, now = Date.now();
+    const data = dev.data || {}, now = ctx.clock.now();
     const at = (e) => (e && e.id != null ? Date.parse(e.created_at) : NaN);
     const recent = (e, kind, window) => e && e.kind === kind && now - at(e) >= 0 && now - at(e) < window;
     const rings = events.filter((e) => recent(e, "ding", RING_MS)).reverse();
@@ -107,7 +107,7 @@ const run = (ctx) => {
         discover: async (inner) => {
             const reply = await inner.http.fetch({ method: "GET", path: "/clients_api/ring_devices" });
             if (!reply.ok) throw new Error("ring discovery failed");
-            return identify(reply);
+            return identify(reply, inner.clock.now());
         },
         poll: (dev) => pollRequest(dev),
         decode: (dev, reply) => decodeState(ctx, published, dev, reply),

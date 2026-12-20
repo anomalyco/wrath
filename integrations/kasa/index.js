@@ -94,9 +94,13 @@ function command(dev, cmd) {
 async function exchange(ctx, host, bytes, parse) {
     if (ctx.udp) return wrath.udpRequest(ctx, host, bytes, parse);
     await ctx.tcp.connect({ host });
-    await ctx.tcp.send({ bytes });
-    const response = await ctx.tcp.recv();
-    await ctx.tcp.close();
+    let response;
+    try {
+        await ctx.tcp.send({ bytes });
+        response = await ctx.tcp.recv();
+    } finally {
+        await ctx.tcp.close();
+    }
     if (!response) throw new Error("Kasa connection closed");
     return parse({ host, bytes: response });
 }

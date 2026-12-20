@@ -70,10 +70,15 @@ function command(cmd) {
   const p = cmd.payload;
   switch (cmd.trait) {
     case "switch": return frame("turn", { value: p.on ? 1 : 0 });
-    case "brightness": return frame("brightness", { value: Math.max(1, Math.round(p.level * 100)) });
-    case "color_temp": return frame("colorwc", { color: { r: 0, g: 0, b: 0 }, colorTemInKelvin: p.kelvin });
+    case "brightness":
+      if (!Number.isFinite(p.level)) throw new Error("Invalid brightness");
+      return frame("brightness", { value: Math.min(100, Math.max(1, Math.round(p.level * 100))) });
+    case "color_temp":
+      if (!Number.isFinite(p.kelvin)) throw new Error("Invalid color temperature");
+      return frame("colorwc", { color: { r: 0, g: 0, b: 0 }, colorTemInKelvin: Math.min(9000, Math.max(2000, Math.round(p.kelvin))) });
     case "color": {
       const color = p.r !== undefined ? { r: p.r, g: p.g, b: p.b } : wrath.hsToRgb(p.hue, p.saturation ?? 1);
+      if (![color.r, color.g, color.b].every(n => Number.isInteger(n) && n >= 0 && n <= 255)) throw new Error("Invalid color");
       return frame("colorwc", { color, colorTemInKelvin: 0 });
     }
     default: throw new Error("Unsupported command");

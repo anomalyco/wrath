@@ -4353,6 +4353,43 @@ async fn bundled_notify_posts_to_the_default_channel_and_deduplicates_success() 
 }
 
 #[tokio::test]
+async fn bundled_notify_accepts_named_and_ipv6_channels_but_not_user_info() {
+    let source = script_source("notify")
+        + r#"
+        const seen = [];
+        ctx.http.fetch = async r => {
+            seen.push(r.host + r.path);
+            if (seen.length > 2 || r.host !== ["ntfy.local", "fd00::1"][seen.length - 1] || r.path !== "/send")
+                throw Error("bad delivery");
+            return {ok:true,status:200,json:()=>({})};
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("notify", &[]),
+        json!({"channels":[
+            {"name":"named","kind":"ntfy","topic":"house","url":"http://NTFY.local/send"},
+            {"name":"six","kind":"ntfy","topic":"house","url":"http://[fd00::1]:8080/send"},
+            {"name":"sneaky","kind":"ntfy","topic":"house","url":"http://127.0.0.1@evil.example/send"}
+        ]}),
+    )
+    .await;
+    first_fact(&hub, "/notify/send", "name@1").await;
+    for (channel, delivered) in [("named", true), ("six", true), ("sneaky", false)] {
+        let result = hub
+            .request(
+                &format!("/notify/channels/{channel}"),
+                hub::schema("notify.send.request@1"),
+                json!({"body":"Ready"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.payload["delivered"], delivered, "{channel}: {:?}", result.payload);
+    }
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn signed_notification_authenticates_exactly_the_posted_bytes() {
     const KEY: &str = "test signing key";
     async fn receive(headers: HeaderMap, body: axum::body::Bytes) -> StatusCode {

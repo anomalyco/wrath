@@ -84,8 +84,9 @@ function decode(device, reply) {
 function patch(cmd) {
   const p = cmd.payload;
   if (cmd.trait === "switch" && typeof p.on === "boolean") return { on: p.on };
-  if (cmd.trait === "brightness" && Number.isFinite(p.level)) return { bri: Math.round(p.level * 255) };
-  if (cmd.trait === "color_temp" && Number.isFinite(p.kelvin)) return { cct: Math.round((p.kelvin - 2000) * 255 / 4500) };
+  const byte = n => Math.min(255, Math.max(0, Math.round(n)));
+  if (cmd.trait === "brightness" && Number.isFinite(p.level)) return { bri: byte(p.level * 255) };
+  if (cmd.trait === "color_temp" && Number.isFinite(p.kelvin)) return { cct: byte((p.kelvin - 2000) * 255 / 4500) };
   if (cmd.trait === "color") {
     const rgb = p.r !== undefined ? p : wrath.hsToRgb(p.hue, p.saturation);
     const col = [rgb.r, rgb.g, rgb.b];

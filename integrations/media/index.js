@@ -93,6 +93,8 @@ function validId(id) {
 export async function run(ctx) {
   const { host, path = "", snapshot_period_secs = 30 } = ctx.settings;
   const base = path.replace(/\/$/, "") + "/players";
+  // A zero, negative or non-numeric interval must not turn the loop into a busy poll.
+  const period = Math.min(3600, Math.max(1, Number(snapshot_period_secs) || 30)) * 1000;
   const known = new Set();
   let active = new Set(), failures = 0, next = 0;
   await ctx.bus.mount({ id: "status", profile: "status" });
@@ -137,7 +139,7 @@ export async function run(ctx) {
       await ctx.bus.emit("status", "media.status", { snapshot_players: total, published_players: found.size,
         skipped_players: total - found.size, lifetime_players: known.size, lifetime_budget: 256, budget_exhausted: known.size >= 256,
         consecutive_failures: failures, last_snapshot_ok: failures === 0, degraded: failures > 0 || total > found.size });
-      next = ctx.clock.now() + snapshot_period_secs * 1000;
+      next = ctx.clock.now() + period;
     }
     const cmd = await ctx.bus.nextCommand(Math.max(0, next - ctx.clock.now()));
     if (!cmd) continue;

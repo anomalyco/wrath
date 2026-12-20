@@ -143,7 +143,8 @@ const controllers = wrath.definePollingIntegration({
     return venstar(reply.json(), d.data.unit);
   },
   decode: (d, state) => {
-    d.data.last = state;
+    // Keep the raw reading for commands; the comfort figures below go only to the fact.
+    d.data.last = { ...state };
     const facts = { thermostat: state };
     if (state.current_celsius !== undefined) facts.temperature = { celsius: state.current_celsius };
     if (state.humidity !== undefined) facts.humidity = { percent: state.humidity };

@@ -48,9 +48,13 @@ function ssdpIdOf(target) {
 
 async function rpc(ctx, host, request) {
   await ctx.tcp.connect({ host });
-  await ctx.tcp.send(JSON.stringify(request));
-  const raw = await ctx.tcp.recv();
-  await ctx.tcp.close();
+  let raw;
+  try {
+    await ctx.tcp.send(JSON.stringify(request));
+    raw = await ctx.tcp.recv();
+  } finally {
+    await ctx.tcp.close();
+  }
   if (raw === null || raw === undefined) throw new Error("Yeelight connection closed");
   return JSON.parse(new TextDecoder().decode(raw));
 }

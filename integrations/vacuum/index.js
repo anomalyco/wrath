@@ -130,9 +130,15 @@ function command(data, p) {
   throw Error("Invalid robot command");
 }
 
+// Rediscovery replaces the device record, so keep each robot's runtime state across it.
+const robotData = new Map();
 const robots = wrath.definePollingIntegration({
   pollEveryMs: 30000, poll, decode,
-  discover: async (_, t) => [{ id: wrath.deviceId(t.name + "-robot"), name: t.name, profile: "robot", data: {} }],
+  discover: async (_, t) => {
+    const id = wrath.deviceId(t.name + "-robot");
+    if (!robotData.has(id)) robotData.set(id, {});
+    return [{ id, name: t.name, profile: "robot", data: robotData.get(id) }];
+  },
   actuate: async (ctx, device, cmd) => {
     const req = command(device.data, cmd.payload);
     if (!(await ctx.http.fetch({ host: device.host, ...req })).ok) throw Error("Robot refused command");

@@ -68,8 +68,9 @@ function decodeState(dev, reply) {
     const value = (name) => item.states.find((s) => s.name === name)?.value;
     const closure = value("core:ClosureState");
     const openClosed = value("core:OpenClosedState");
-    if (closure !== undefined) {
-        const pct = Math.min(100, Math.max(0, Number(closure)));
+    const closed = typeof closure === "number" || (typeof closure === "string" && closure.trim()) ? Number(closure) : NaN;
+    if (Number.isFinite(closed)) {
+        const pct = Math.min(100, Math.max(0, closed));
         const position = Math.round(100 - pct) / 100;
         const state = position === 1 ? "open" : position === 0 ? "closed" : "stopped";
         return { blind: { state, position } };
@@ -84,7 +85,9 @@ function encodeCommand(dev, cmd) {
     const pos = p.position !== undefined ? p.position : p.target_position;
     let command = null;
     if (pos !== undefined) {
-        const clamped = Math.min(1, Math.max(0, Number(pos)));
+        const target = typeof pos === "number" || (typeof pos === "string" && pos.trim()) ? Number(pos) : NaN;
+        if (!Number.isFinite(target)) return null;
+        const clamped = Math.min(1, Math.max(0, target));
         command = { name: "setClosure", parameters: [Math.round((1 - clamped) * 100)] };
     } else if (p.action === "open" || p.action === "close" || p.action === "stop") {
         command = { name: p.action, parameters: [] };

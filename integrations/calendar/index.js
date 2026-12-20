@@ -100,7 +100,9 @@ function parse(source) {
 }
 
 export async function run(ctx) {
-  const active = new Set(), known = new Set();
+  // `sent` holds the last payload published for each active event, so an unchanged event is not
+  // published again on every read.
+  const active = new Set(), known = new Set(), sent = new Map();
   await ctx.bus.mount({ id: "feed", profile: "feed" });
   while (true) {
     try {
@@ -120,6 +122,7 @@ export async function run(ctx) {
           await ctx.bus.emit(id, "calendar.event", { status: "removed" });
           await ctx.bus.unmount(id);
           active.delete(id);
+          sent.delete(id);
         }
       }
       for (const id of accepted.keys()) {
@@ -131,11 +134,16 @@ export async function run(ctx) {
         events: accepted.size, skipped_lines: skipped, skipped_events: missed, tracked_keys: active.size,
         lifetime_keys: known.size, lifetime_budget: 16384, budget_exhausted: known.size >= 16384, read_complete: !skipped && !missed });
       for (const [id, event] of accepted) {
+        const payload = JSON.stringify(event);
+        if (sent.get(id) === payload) continue;
         await ctx.bus.mount({ id, profile: "event" });
         await ctx.bus.emit(id, "calendar.event", event);
+        sent.set(id, payload);
       }
       await ctx.bus.emit("feed", "availability", { status: "up" });
     } catch {
+      // Publish every event again once the feed is back.
+      sent.clear();
       await ctx.bus.emit("feed", "availability", { status: "down" });
     }
     await ctx.clock.sleep(60000);

@@ -30,12 +30,14 @@ async function request(ctx, host, method, data) {
   return result.data;
 }
 
-let latest;
+// The last reading of each device, keyed by its address.
+const latest = new Map();
 async function read(ctx, host, confirming) {
-  if (!confirming && latest && latest.host === host && ctx.clock.now() < latest.until) return latest.data;
+  const last = latest.get(host);
+  if (!confirming && last && ctx.clock.now() < last.until) return last.data;
   const data = await request(ctx, host, "info", {});
   if (!data || typeof data !== "object" || data.online === false) throw Error("Missing device information");
-  latest = { host, data, until: ctx.clock.now() + 800 };
+  latest.set(host, { data, until: ctx.clock.now() + 800 });
   return data;
 }
 
@@ -44,7 +46,7 @@ async function discover(ctx, target) {
   try {
     info = await read(ctx, target.host);
   } catch (failure) {
-    if (latest) throw failure;
+    if (latest.has(target.host)) throw failure;
   }
   if (Array.isArray(info?.switches)) {
     const found = [];
