@@ -283,6 +283,21 @@ async fn wait_for_thing(harness: &TestHarness, path: &str) -> Path {
     }
 }
 
+async fn assert_emitted(harness: &TestHarness, path: &str, expected: &[SchemaName]) -> ThingId {
+    let path = wait_for_thing(harness, path).await;
+    let bus = harness.bus();
+    let id = bus.paths().resolve(&path).unwrap();
+    let actual = bus.paths().get(id).unwrap().schemas_emitted;
+    assert_eq!(actual.len(), expected.len(), "{path}: {actual:?}");
+    for schema in expected {
+        assert!(
+            actual.contains(schema),
+            "{path} missing {schema}: {actual:?}"
+        );
+    }
+    id
+}
+
 fn lock_writes(mock: &MockZwaveServer) -> Vec<RecordedSetValue> {
     mock.recorded_set_values()
         .into_iter()
@@ -509,7 +524,17 @@ async fn discovery_projects_every_supported_command_class() {
     assert_eq!(brightness.payload, json!({ "level": 1.0 }));
 
     // Multilevel Sensor -> temperature@1 (converted from °F), humidity@1, zwave.sensor@1.
-    wait_for_thing(&harness, "/zwave/node/6").await;
+    assert_emitted(
+        &harness,
+        "/zwave/node/6",
+        &[
+            schemas::temperature(),
+            schemas::humidity(),
+            zwave_sensor(),
+            names::name(),
+        ],
+    )
+    .await;
     let temperature = harness
         .next_fact_matching("/zwave/node/6", schemas::temperature(), WAIT)
         .await
@@ -569,6 +594,9 @@ async fn discovery_projects_every_supported_command_class() {
     assert!(motion_record
         .schemas_emitted
         .contains(&zwave_notification()));
+    assert!(motion_record
+        .schemas_emitted
+        .contains(&schemas::occupancy()));
     assert!(
         motion_record.schemas_accepted.is_empty(),
         "a Notification Thing is read-only"
@@ -637,6 +665,121 @@ async fn discovery_projects_every_supported_command_class() {
         "a Door Lock Thing must never accept switch@1"
     );
 
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn discovery_limits_measurements_to_matching_values_on_each_endpoint() {
+    let mock = MockZwaveServer::start().await;
+    let mut dimmer = multilevel_switch_node(2, 50);
+    dimmer.values.extend([
+        ZwaveValue::new(CC_MULTILEVEL_SENSOR, 0, "Internal TEMPERATURE").with_value(json!(32)),
+        ZwaveValue::new(CC_NOTIFICATION, 0, "Heat Alarm").with_value(json!(0)),
+        ZwaveValue::new(CC_MULTILEVEL_SENSOR, 1, "Relative Humidity").with_value(json!(58)),
+        ZwaveValue::new(CC_MULTILEVEL_SENSOR, 2, "Illuminance").with_value(json!(120)),
+        ZwaveValue::new(CC_NOTIFICATION, 3, "Smoke Alarm").with_value(json!(0)),
+    ]);
+    mock.set_nodes(vec![dimmer]);
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).unwrap();
+    harness.mount_app(app).await.unwrap();
+    assert_emitted(
+        &harness,
+        "/zwave/node/2",
+        &[
+            schemas::switch(),
+            schemas::brightness(),
+            schemas::temperature(),
+            zwave_sensor(),
+            zwave_notification(),
+            names::name(),
+        ],
+    )
+    .await;
+    assert_emitted(
+        &harness,
+        "/zwave/node/2/ep/1",
+        &[schemas::humidity(), zwave_sensor(), names::name()],
+    )
+    .await;
+    let light_path = "/zwave/node/2/ep/2";
+    let light_id = assert_emitted(&harness, light_path, &[zwave_sensor(), names::name()]).await;
+    assert_emitted(
+        &harness,
+        "/zwave/node/2/ep/3",
+        &[zwave_notification(), names::name()],
+    )
+    .await;
+
+    mock.push_value_updated(
+        2,
+        &ZwaveValueId::new(CC_MULTILEVEL_SENSOR, 2, "Air temperature"),
+        json!(23.5),
+    );
+    let reading = harness
+        .next_fact_matching(light_path, schemas::temperature(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(reading.payload["celsius"], json!(23.5));
+    let updated = [zwave_sensor(), names::name(), schemas::temperature()];
+    assert_eq!(
+        assert_emitted(&harness, light_path, &updated).await,
+        light_id
+    );
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn node_ready_adds_measurements_without_changing_identity_or_acceptance() {
+    let mock = MockZwaveServer::start().await;
+    let mut dimmer = multilevel_switch_node(2, 50);
+    dimmer
+        .values
+        .push(ZwaveValue::new(CC_MULTILEVEL_SENSOR, 0, "Temperature").with_value(json!(25)));
+    mock.set_nodes(vec![dimmer.clone()]);
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).unwrap();
+    harness.mount_app(app).await.unwrap();
+    let path = "/zwave/node/2";
+    let mut expected = vec![
+        schemas::switch(),
+        schemas::brightness(),
+        schemas::temperature(),
+        zwave_sensor(),
+        names::name(),
+    ];
+    let id = assert_emitted(&harness, path, &expected).await;
+    let accepted = harness.bus().paths().get(id).unwrap().schemas_accepted;
+
+    let mut complete = dimmer.clone();
+    complete
+        .values
+        .push(ZwaveValue::new(CC_MULTILEVEL_SENSOR, 0, "Humidity").with_value(json!(45.5)));
+    mock.push_node_ready(complete);
+    wait_for_fact_with(
+        &harness,
+        path,
+        schemas::humidity(),
+        &json!({"percent": 45.5}),
+    )
+    .await;
+    expected.push(schemas::humidity());
+    assert_eq!(assert_emitted(&harness, path, &expected).await, id);
+
+    // A partial refresh must not forget the humidity declaration.
+    dimmer.name = Some("Renamed dimmer".into());
+    mock.push_node_ready(dimmer);
+    assert_eq!(
+        assert_retained_name(&harness, path, "Renamed dimmer").await,
+        id
+    );
+    assert_eq!(assert_emitted(&harness, path, &expected).await, id);
+    assert_eq!(
+        harness.bus().paths().get(id).unwrap().schemas_accepted,
+        accepted
+    );
     mock.shutdown();
     harness.shutdown();
 }
@@ -716,6 +859,130 @@ async fn live_membership_changes_refresh_name_suffixes_on_both_nodes() {
 // ---------------------------------------------------------------------------
 // 2. Live pushes
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn keyed_home_security_motion_reports_detection_and_idle() {
+    let mock = MockZwaveServer::start().await;
+    let motion = ZwaveValue::new(CC_NOTIFICATION, 0, "Home Security")
+        .with_property_key(json!("Motion sensor status"))
+        .with_value(json!(8));
+    let motion_id = motion.value_id().unwrap();
+    let mut sensor = notification_node(7);
+    sensor.values = vec![motion];
+    let mut alarm = notification_node(8);
+    alarm.values = vec![ZwaveValue::new(CC_NOTIFICATION, 0, "Home Security")
+        .with_property_key(json!("Tampering status"))
+        .with_value(json!(0))];
+    mock.set_nodes(vec![sensor, alarm]);
+    let harness = TestHarness::new();
+    harness
+        .mount_app(build_zwave_adapter(config_for(&mock)).unwrap())
+        .await
+        .unwrap();
+
+    let expected = [zwave_notification(), names::name(), schemas::occupancy()];
+    let sensor_path = "/zwave/node/7";
+    let alarm_path = "/zwave/node/8";
+    assert_emitted(&harness, sensor_path, &expected).await;
+    let alarm_id = assert_emitted(&harness, alarm_path, &expected[..2]).await;
+    wait_for_fact_with(
+        &harness,
+        sensor_path,
+        schemas::occupancy(),
+        &json!({"occupied": true}),
+    )
+    .await;
+    mock.push_value_updated(7, &motion_id, json!(0));
+    wait_for_fact_with(
+        &harness,
+        sensor_path,
+        schemas::occupancy(),
+        &json!({"occupied": false}),
+    )
+    .await;
+
+    // A newly interviewed value may first report idle.
+    mock.push_value_updated(8, &motion_id, json!(0));
+    wait_for_fact_with(
+        &harness,
+        alarm_path,
+        schemas::occupancy(),
+        &json!({"occupied": false}),
+    )
+    .await;
+    assert_eq!(
+        assert_emitted(&harness, alarm_path, &expected).await,
+        alarm_id
+    );
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn late_sensor_and_motion_facts_widen_only_matching_standard_endpoints() {
+    let mock = MockZwaveServer::start().await;
+    let mut sensor = multilevel_sensor_node(6);
+    sensor.values.truncate(1);
+    let mut alarm = notification_node(7);
+    alarm.values = vec![ZwaveValue::new(CC_NOTIFICATION, 0, "Tamper").with_value(json!(0))];
+    let mut door = door_lock_node(4, 255);
+    door.values.extend(notification_node(4).values);
+    mock.set_nodes(vec![sensor, alarm, door]);
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).unwrap();
+    harness.mount_app(app).await.unwrap();
+    let sensor_path = "/zwave/node/6";
+    let alarm_path = "/zwave/node/7";
+    let mut sensor_schemas = vec![schemas::temperature(), zwave_sensor(), names::name()];
+    let mut alarm_schemas = vec![zwave_notification(), names::name()];
+    let door_schemas = [lock(), zwave_notification(), names::name()];
+    let sensor_id = assert_emitted(&harness, sensor_path, &sensor_schemas).await;
+    let alarm_id = assert_emitted(&harness, alarm_path, &alarm_schemas).await;
+    let door_id = assert_emitted(&harness, "/zwave/node/4", &door_schemas).await;
+
+    // Mismatched classes and critical devices must ignore these measurements.
+    mock.push_notification(4, 7, 7, "Home Security", "Motion detection");
+    mock.push_notification(6, 7, 6, "Home Security", "Motion detection");
+    let humidity = ZwaveValueId::new(CC_MULTILEVEL_SENSOR, 0, "Humidity");
+    mock.push_value_updated(7, &humidity, json!(30.5));
+    mock.push_value_added(6, &humidity, json!(53.5));
+    wait_for_fact_with(
+        &harness,
+        sensor_path,
+        schemas::humidity(),
+        &json!({"percent": 53.5}),
+    )
+    .await;
+    sensor_schemas.push(schemas::humidity());
+    assert_eq!(
+        assert_emitted(&harness, sensor_path, &sensor_schemas).await,
+        sensor_id
+    );
+    assert_eq!(
+        assert_emitted(&harness, alarm_path, &alarm_schemas).await,
+        alarm_id
+    );
+    assert_eq!(
+        assert_emitted(&harness, "/zwave/node/4", &door_schemas).await,
+        door_id
+    );
+
+    mock.push_notification(7, 7, 7, "Home Security", "Motion detection");
+    wait_for_fact_with(
+        &harness,
+        alarm_path,
+        schemas::occupancy(),
+        &json!({"occupied": true}),
+    )
+    .await;
+    alarm_schemas.push(schemas::occupancy());
+    assert_eq!(
+        assert_emitted(&harness, alarm_path, &alarm_schemas).await,
+        alarm_id
+    );
+    mock.shutdown();
+    harness.shutdown();
+}
 
 #[tokio::test]
 async fn live_value_updates_and_notifications_become_exact_facts() {
@@ -1247,6 +1514,95 @@ fn lock_payload_matches_the_declared_schema_shape() {
 // ---------------------------------------------------------------------------
 // 7. Hardware identity: swaps rotate the ThingId, partial snapshots never downgrade
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn hardware_replacements_register_only_the_new_projection() {
+    let mock = MockZwaveServer::start().await;
+    let mut sensor = multilevel_sensor_node(6);
+    sensor.product_id = Some(1);
+    sensor.values.truncate(1);
+    mock.set_nodes(vec![sensor]);
+    let harness = TestHarness::new();
+    harness
+        .mount_app(build_zwave_adapter(config_for(&mock)).unwrap())
+        .await
+        .unwrap();
+    let path = "/zwave/node/6";
+    let mut expected = vec![schemas::temperature(), zwave_sensor(), names::name()];
+    let original = assert_emitted(&harness, path, &expected).await;
+
+    let mut combined = multilevel_sensor_node(6);
+    combined.product_id = Some(2);
+    mock.push_node_ready(combined);
+    wait_for_fact_with(
+        &harness,
+        path,
+        schemas::humidity(),
+        &json!({"percent": 48.5}),
+    )
+    .await;
+    expected.push(schemas::humidity());
+    let replacement = assert_emitted(&harness, path, &expected).await;
+    assert_ne!(replacement, original);
+
+    mock.push_node_ready(lock_with_hardware(6, 255, 3));
+    let door = assert_retained_name(&harness, path, "Front door").await;
+    assert_ne!(door, replacement);
+    assert_eq!(
+        assert_emitted(&harness, path, &[lock(), names::name()]).await,
+        door
+    );
+    assert_eq!(
+        harness.bus().paths().get(door).unwrap().schemas_accepted,
+        vec![lock()]
+    );
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn completed_barrier_interview_discards_provisional_sensor_schemas() {
+    let mock = MockZwaveServer::start().await;
+    let mut node = multilevel_sensor_node(6);
+    node.values.truncate(1);
+    mock.set_nodes(vec![node.clone()]);
+    let harness = TestHarness::new();
+    harness
+        .mount_app(build_zwave_adapter(config_for(&mock)).unwrap())
+        .await
+        .unwrap();
+    let path = "/zwave/node/6";
+    let id = assert_emitted(
+        &harness,
+        path,
+        &[schemas::temperature(), zwave_sensor(), names::name()],
+    )
+    .await;
+    node.name = Some("Garage door".into());
+    node.values.extend(barrier_node(6).values);
+    mock.push_node_ready(node);
+    assert_eq!(
+        assert_retained_name(&harness, path, "Garage door").await,
+        id
+    );
+    assert_eq!(
+        assert_emitted(&harness, path, &[schemas::cover(), names::name()]).await,
+        id
+    );
+    assert!(harness
+        .bus()
+        .paths()
+        .get(id)
+        .unwrap()
+        .schemas_accepted
+        .is_empty());
+    assert!(harness
+        .bus()
+        .retained_event(id, &schemas::temperature())
+        .is_none());
+    mock.shutdown();
+    harness.shutdown();
+}
 
 #[tokio::test]
 async fn hardware_swap_from_switch_to_lock_rotates_identity_and_requires_approval() {
