@@ -17,8 +17,8 @@ use wrath_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
 };
 use wrath_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, SseConfig,
-    ThingHandle,
+    AdapterApp, AdapterRuntime, HandlerResponse, LastWord, RequestContext, SdkError, SdkResult,
+    SseConfig, ThingHandle,
 };
 use wrath_adapter_sdk::wrath_core::{SchemaName, SchemaPattern};
 
@@ -224,6 +224,30 @@ impl RunnerState {
     }
 }
 
+/// Event stream connections versus resource resyncs: frames flow only while the resources were
+/// read on the newest connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Link {
+    /// Connections the event stream has opened, counting reconnects.
+    connects: u64,
+    /// The connection whose resources were last read in full.
+    synced: u64,
+}
+
+impl Link {
+    fn opened(&mut self) {
+        self.connects = self.connects.saturating_add(1);
+    }
+
+    fn synced(&self) -> bool {
+        self.synced == self.connects
+    }
+
+    fn stale(&self) -> bool {
+        self.synced < self.connects
+    }
+}
+
 /// On cancellation, retire only this runner, preserving its last published allocations.
 struct RunnerLease<'a> {
     tx: &'a watch::Sender<Arc<Session>>,
@@ -318,6 +342,9 @@ impl Session {
 
 struct HueShell {
     session: watch::Receiver<Arc<Session>>,
+    /// What the projection last published per path and schema, so the bridge repeating a state
+    /// (the same state in two frames, or a frame repeating discovery) is published once.
+    words: LastWord,
     http: BridgeHttpClient,
     base_url: String,
 }
@@ -371,6 +398,7 @@ impl HueAdapter {
         let (session_tx, session) = watch::channel(Arc::new(Session::new(allocations)));
         let shell = Arc::new(HueShell {
             session: session.clone(),
+            words: LastWord::new(),
             http,
             base_url: config.base_url,
         });
@@ -570,6 +598,21 @@ fn schema_name(schema: HueSchema) -> SchemaName {
     }
 }
 
+/// Emits a projected fact unless it repeats the state last published for its schema.
+fn emit_changed(words: &LastWord, handle: &ThingHandle, path: &str, fact: &HueFact) {
+    match fact.word() {
+        Some((schema, value)) => {
+            let schema = schema_name(schema);
+            words.device_reported(handle.path().as_str(), schema.as_str(), &value, |changed| {
+                if changed {
+                    emit_fact(handle, path, fact);
+                }
+            });
+        }
+        None => emit_fact(handle, path, fact),
+    }
+}
+
 fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
     let outcome: SdkResult<()> = match fact {
         HueFact::Scene(state) => handle.emit_typed(state).map(|_| ()),
@@ -659,7 +702,12 @@ fn is_identify_bridge_rejection(err: &SdkError) -> bool {
 
 /// Keep mounting and facts in the owner's turn. A failed mount is forgotten
 /// immediately, before the next request can be planned.
-fn apply_projection(rt: &AdapterRuntime, reducer: &mut HueReducer, effects: &mut Vec<HueEffect>) {
+fn apply_projection(
+    rt: &AdapterRuntime,
+    words: &LastWord,
+    reducer: &mut HueReducer,
+    effects: &mut Vec<HueEffect>,
+) {
     effects.retain(|effect| {
         match effect {
             HueEffect::MountThing { path, schemas } => {
@@ -686,7 +734,7 @@ fn apply_projection(rt: &AdapterRuntime, reducer: &mut HueReducer, effects: &mut
                 }
             }
             HueEffect::EmitFact { path, fact } => match rt.thing(path) {
-                Some(handle) => emit_fact(&handle, path, fact),
+                Some(handle) => emit_changed(words, &handle, path, fact),
                 None => tracing::warn!(
                     path = %path,
                     "A Hue change has no device in the hub; skipping it"
@@ -724,6 +772,9 @@ async fn handle_request(
     input: HueInput,
 ) -> SdkResult<HandlerResponse> {
     let inbox = shell.session.borrow().runner.inbox().cloned().ok_or_else(disconnected)?;
+    // The confirmation is published outside the projection, so the bridge's next word about
+    // this path is published even when it repeats the last one (it may refuse the command).
+    shell.words.command_started(req.path().as_str());
     let intent = input.update_intent();
     for effect in submit(&inbox, input, None).await? {
         let result = match effect {
@@ -802,23 +853,25 @@ async fn run_hue_session(
     // the stream advances, and dropping this runner cancels both halves.
     let bridge = async {
         let url = format!("{}/eventstream/clip/v2", shell.base_url);
-        // Both HTTP backends report success after the SSE response headers arrive.
-        // Hold the first frame until discovery finishes, letting the stream apply
-        // backpressure to later frames instead of growing an unbounded event queue.
-        let (opened, mut connected) = watch::channel(false);
-        let (ready, discovered) = watch::channel(false);
+        // Both HTTP backends report success after the SSE response headers arrive, on the
+        // first connection and on every reconnect. Hold frames until discovery (or the resync
+        // after a reconnect) finishes, letting the stream apply backpressure to later frames
+        // instead of growing an unbounded event queue. A resync reads every resource again,
+        // so a change made while the stream was down is not left stale.
+        let link = Arc::new(watch::channel(Link::default()).0);
         let report = rt.connection_report();
+        let opened = Arc::clone(&link);
         let cfg = sse.with_connection_report(Arc::new(move |status| {
             if status.is_ok() {
-                opened.send_replace(true);
+                opened.send_modify(Link::opened);
             }
             report(status);
         }));
         let inbox = &inbox;
         let stream = shell.http.stream_sse(&url, cfg, rt.shutdown(), |ev| {
-            let mut gate = discovered.clone();
+            let mut gate = link.subscribe();
             async move {
-                gate.wait_for(|done| *done).await.map_err(|_| disconnected())?;
+                gate.wait_for(Link::synced).await.map_err(|_| disconnected())?;
                 match pure_codec::decode_sse_frame(&ev.data) {
                     Ok(containers) => {
                         submit(inbox, HueInput::SseFrame { containers }, None).await?;
@@ -831,13 +884,16 @@ async fn run_hue_session(
             }
         });
         let discover = async {
-            connected
-                .wait_for(|open| *open)
+            let mut connected = link.subscribe();
+            while let Ok(target) = connected
+                .wait_for(Link::stale)
                 .await
-                .map_err(|_| disconnected())?;
-            rt.track(discover_initial_resources(&shell, inbox).await)?;
-            ready.send_replace(true);
-            Ok::<(), SdkError>(())
+                .map(|state| state.connects)
+            {
+                rt.track(discover_initial_resources(&shell, inbox).await)?;
+                link.send_modify(|state| state.synced = target);
+            }
+            Err::<(), SdkError>(disconnected())
         };
         tokio::try_join!(stream, discover)?;
         Ok(())
@@ -851,6 +907,10 @@ async fn run_hue_session(
             result = &mut bridge => return result,
             Some(msg) = inputs.recv() => msg,
         };
+        if matches!(input, HueInput::Discovered { .. }) {
+            // A (re)discovery publishes every state again, even one that did not change.
+            shell.words.forget_published();
+        }
         let revision = reducer.allocations_revision();
         let next_runner = session.runner.after_projection(&input);
         let mut effects = reducer.reduce(input);
@@ -858,7 +918,7 @@ async fn run_hue_session(
             .then(|| reducer.export_allocations());
         let mut publish = session.persistence.update(changed, path_store.as_ref());
         if !rt.is_shutdown() {
-            apply_projection(&rt, &mut reducer, &mut effects);
+            apply_projection(&rt, &shell.words, &mut reducer, &mut effects);
             if expected_inventory.is_some_and(|n| reducer.state().inventory_len() == n) {
                 rt.inventory_complete();
             }
@@ -966,6 +1026,33 @@ mod tests {
         assert!(!rx.borrow().runner.ready());
         drop(lease);
         assert!(matches!(rx.borrow().runner, RunnerState::Stopped));
+    }
+
+    #[test]
+    fn a_reconnect_holds_frames_until_resources_are_read_again() {
+        let mut link = Link::default();
+        assert!(link.synced() && !link.stale());
+        link.opened();
+        assert!(link.stale() && !link.synced(), "the first connection needs discovery");
+        link.synced = link.connects;
+        assert!(link.synced());
+        link.opened();
+        assert!(link.stale(), "a reconnect needs a resync");
+        let target = link.connects;
+        link.opened();
+        link.synced = target;
+        assert!(link.stale(), "a resync for an older connection is not enough");
+    }
+
+    #[test]
+    fn a_repeated_state_is_skipped_and_identify_is_never_a_state() {
+        let words = LastWord::new();
+        let on = HueFact::Switch(SwitchState { on: true });
+        let (schema, value) = on.word().unwrap();
+        let schema = schema_name(schema);
+        assert!(words.device_reported("/hue/a", schema.as_str(), &value, |c| c).0);
+        assert!(!words.device_reported("/hue/a", schema.as_str(), &value, |c| c).0);
+        assert!(HueFact::Identify(Default::default()).word().is_none());
     }
 
     #[test]

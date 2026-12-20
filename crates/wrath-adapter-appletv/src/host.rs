@@ -662,7 +662,7 @@ pub fn build_appletv_adapter(config: AppleTvConfig) -> SdkResult<AppleTvAdapter>
             if !inputs.is_empty() {
                 fold_and_publish(&shell, &runtime, inputs).await?;
             }
-            let _ = poll_round(&shell, &runtime).await;
+            // The first poll runs at the start of `on_run`, so startup never waits on a device.
             Ok(())
         }
     });
@@ -1070,10 +1070,7 @@ async fn run_poll_loop(shell: Arc<Shell>, runtime: AdapterRuntime<Arc<Shell>>) -
     let mut shutdown = runtime.shutdown();
     let mut ticker = tokio::time::interval(shell.poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first tick of a fresh interval fires immediately, and `on_init` has already polled:
-    // consume it so a device is not polled twice at startup.
-    ticker.tick().await;
-
+    // The first tick of a fresh interval fires immediately: that is the startup poll.
     loop {
         tokio::select! {
             _ = ticker.tick() => {

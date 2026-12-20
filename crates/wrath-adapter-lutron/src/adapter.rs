@@ -437,9 +437,18 @@ fn perform_facts(rt: &AdapterRuntime, words: &LastWord, effects: Vec<LutronEffec
                         }
                     };
                     let payload = payload.unwrap_or_default();
-                    words.device_said(handle.path().as_str(), schema.as_str(), &payload, || {
-                        emit_fact(&handle, &fact)
-                    });
+                    // A status the bridge repeats (a subscription snapshot, or a push
+                    // that changes nothing) is published once.
+                    words.device_reported(
+                        handle.path().as_str(),
+                        schema.as_str(),
+                        &payload,
+                        |changed| {
+                            if changed {
+                                emit_fact(&handle, &fact);
+                            }
+                        },
+                    );
                 }
                 None => tracing::debug!(
                     path = %path,
@@ -535,6 +544,8 @@ async fn sync_bridge(
     let snapshot = Arc::new(reducer);
     topology.send_replace(Arc::clone(&snapshot));
 
+    // A (re)connection publishes every status again, even one that did not change.
+    words.forget_published();
     let zone_sub = leap_subscribe(client, ZONE_STATUS_URL).await?;
     let effects = pure_codec::project_zone_statuses(snapshot.state(), zone_sub.body.as_ref());
     perform_facts(rt, words, effects);

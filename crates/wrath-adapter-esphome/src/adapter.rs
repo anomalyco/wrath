@@ -967,12 +967,24 @@ where
                     match connector.connect().await {
                         Ok(mut transport) => {
                             rt.connected();
-                            match run_session(&mut transport, &rt, &mounts, &cfg, &publish)
-                                .await
-                            {
+                            let mut live = false;
+                            let result = run_session(
+                                &mut transport,
+                                &rt,
+                                &mounts,
+                                &cfg,
+                                &publish,
+                                &mut live,
+                            )
+                            .await;
+                            // A session that came up resets the backoff, however it ended: a
+                            // node that drops after hours of service is retried promptly.
+                            if live {
+                                backoff = cfg.initial_backoff;
+                            }
+                            match result {
                                 Ok(()) => {
                                     tracing::debug!("ESPHome session ended cleanly");
-                                    backoff = cfg.initial_backoff;
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "ESPHome session failed");
@@ -1908,6 +1920,7 @@ async fn run_session(
     mounts: &Mounts,
     cfg: &EsphomeConfig,
     publish: &watch::Sender<Option<Arc<Topology>>>,
+    established: &mut bool,
 ) -> SdkResult<()> {
     // 1. Hello handshake.
     let hello = HelloRequest {
@@ -2019,6 +2032,7 @@ async fn run_session(
         publish,
     };
     publish.send_replace(Some(Arc::clone(&live.topology)));
+    *established = true;
     live_loop(transport, rt, &live.topology, cfg, commands).await
 }
 
@@ -2212,6 +2226,33 @@ fn command_is_stale(
     reply.is_closed() || tokio::time::Instant::now() >= deadline
 }
 
+/// Keepalive bookkeeping for a live session: a ping goes out after a quiet interval, and a
+/// second quiet interval with that ping unanswered means the node is gone, even when the
+/// connection still accepts writes.
+#[derive(Debug, Default)]
+struct Keepalive {
+    ping_unanswered: bool,
+}
+
+impl Keepalive {
+    /// The node sent a frame: it is alive.
+    fn heard(&mut self) {
+        self.ping_unanswered = false;
+    }
+
+    /// A keepalive interval passed with no frame: `Ok` to send a ping, or the error that ends a
+    /// session whose node never answered the previous one.
+    fn quiet(&mut self) -> SdkResult<()> {
+        if self.ping_unanswered {
+            return Err(SdkError::Disconnected(
+                "ESPHome node stopped answering keepalive pings".to_string(),
+            ));
+        }
+        self.ping_unanswered = true;
+        Ok(())
+    }
+}
+
 async fn live_loop(
     transport: &mut Box<dyn FrameTransport>,
     rt: &AdapterRuntime,
@@ -2220,6 +2261,7 @@ async fn live_loop(
     mut commands: mpsc::Receiver<OutboundCommand>,
 ) -> SdkResult<()> {
     let mut shutdown = rt.shutdown();
+    let mut keepalive = Keepalive::default();
 
     loop {
         // The receive future buffers partial frames inside the transport, so it is
@@ -2261,11 +2303,13 @@ async fn live_loop(
             }
             frame = tokio::time::timeout(cfg.keepalive_interval, transport.recv_frame()) => {
                 let Ok(frame) = frame else {
+                    keepalive.quiet()?;
                     send_frame_with_timeout(transport, msg::PING_REQUEST, &[], cfg.request_timeout)
                         .await?;
                     continue;
                 };
                 let Some((msg_type, payload)) = frame? else { return Ok(()) };
+                keepalive.heard();
                 if !handle_live_frame(transport, topology, msg_type, &payload, cfg).await? {
                     return Ok(());
                 }
@@ -2833,6 +2877,18 @@ mod tests {
         assert!(
             !command_is_stale(&tx, tokio::time::Instant::now() + Duration::from_millis(50)),
             "a future deadline must not be stale"
+        );
+    }
+
+    #[test]
+    fn a_node_that_never_answers_a_keepalive_ping_is_disconnected() {
+        let mut keepalive = Keepalive::default();
+        assert!(keepalive.quiet().is_ok(), "the first quiet interval sends a ping");
+        keepalive.heard();
+        assert!(keepalive.quiet().is_ok(), "an answered ping keeps the session");
+        assert!(
+            matches!(keepalive.quiet(), Err(SdkError::Disconnected(_))),
+            "a second quiet interval with the ping unanswered ends the session"
         );
     }
 

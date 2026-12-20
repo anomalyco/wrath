@@ -46,6 +46,11 @@ use crate::protocol::{
 };
 use crate::serial_port::{SerialPortConfig, SerialPortTransport};
 
+/// How many frames the router may read between a local press and its group cleanup for the
+/// cleanup to still count as that press's echo. Other devices' frames and the modem's own
+/// replies interleave, so the cleanup is rarely the very next frame.
+const CLEANUP_WINDOW: u64 = 16;
+
 /// Hardware specification reported by an Adapter built without a concrete device path.
 const DEFAULT_HARDWARE_SPEC: &str = "serial:insteon-2413s";
 
@@ -152,17 +157,21 @@ impl AdapterState {
         let Ok(value) = serde_json::to_value(payload) else {
             return;
         };
-        let _ = self.words.device_said_in_order(
+        let _ = self.words.device_reported_in_order(
             device.thing.path().as_str(),
             T::schema_name().as_str(),
             &value,
             position,
-            || {
+            |changed| {
                 update();
+                // A local press is the person's own action and is always published; a report
+                // that repeats the state last published (a status reply, a duplicate frame) is not.
                 if local {
-                    device.thing.physical_control(payload)
+                    device.thing.physical_control(payload).map(|_| ())
+                } else if changed {
+                    device.thing.emit_typed(payload).map(|_| ())
                 } else {
-                    device.thing.emit_typed(payload)
+                    Ok(())
                 }
             },
         );
@@ -513,6 +522,8 @@ async fn run_plm_loop<T: ByteTransport>(
     );
     let _ = discovery_tx.send_replace(None);
     *state.session.lock() = None;
+    // A new session reads every device again; publish each state even when it did not change.
+    state.words.forget_published();
     let run = DiscoveryRun {
         rt: &rt,
         session: &session,
@@ -1015,6 +1026,18 @@ async fn handle_thermostat_request(
     HandlerResponse::typed(&confirmed)
 }
 
+/// Whether a group cleanup read at `position` for `group` and `cmd1` repeats the device's
+/// last local press: same group and command, read shortly after it.
+fn echoes_press(press: Option<(u64, u8, u8)>, position: u64, group: u8, cmd1: u8) -> bool {
+    press.is_some_and(|(at, press_group, press_cmd)| {
+        press_group == group
+            && press_cmd == cmd1
+            && position
+                .checked_sub(at)
+                .is_some_and(|gap| (1..=CLEANUP_WINDOW).contains(&gap))
+    })
+}
+
 fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, position: u64) {
     let Some(device) = state.device_by_address(msg.from) else {
         tracing::debug!(from = %msg.from, cmd1 = format!("0x{:02X}", msg.cmd1), "ignored message from unknown Insteon address");
@@ -1039,11 +1062,7 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
                 _ => return,
             };
             let cleanup = msg_type == MessageType::GroupCleanup;
-            if cleanup
-                && position.checked_sub(1).is_some_and(|previous| {
-                    device.last_broadcast == Some((previous, msg.cmd2, msg.cmd1))
-                })
-            {
+            if cleanup && echoes_press(device.last_broadcast, position, msg.cmd2, msg.cmd1) {
                 return;
             }
             let level = if !on {
@@ -1577,14 +1596,38 @@ mod tests {
                 .unwrap()
                 .id
         };
+        let remembered = || state.device_by_address(device.address).unwrap().last_broadcast;
         handle_unsolicited_standard(&state, broadcast, 1);
         let press = last();
-        handle_unsolicited_standard(&state, cleanup, 2);
+        // Frames from elsewhere were read at 2 and 3; the cleanup is still the press's echo.
+        handle_unsolicited_standard(&state, cleanup, 4);
         assert_eq!(last(), press);
-        handle_unsolicited_standard(&state, broadcast, 3);
-        let press = last();
-        handle_unsolicited_standard(&state, StandardMessage { cmd2: 2, ..cleanup }, 4);
-        assert_ne!(last(), press);
+        assert_eq!(remembered(), Some((1, 1, CMD_LIGHT_ON)));
+        handle_unsolicited_standard(&state, broadcast, 5);
+        handle_unsolicited_standard(&state, StandardMessage { cmd2: 2, ..cleanup }, 6);
+        assert_eq!(remembered(), None, "another group's cleanup is not this press's echo");
+        handle_unsolicited_standard(&state, broadcast, 7);
+        handle_unsolicited_standard(&state, cleanup, 8 + CLEANUP_WINDOW);
+        assert_eq!(remembered(), None, "a cleanup long after the press is handled");
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_repeated_status_is_published_once() {
+        let (harness, state, device) = fixture(DeviceCategory::Dimmer).await;
+        let last = || {
+            harness
+                .bus()
+                .retained_event(device.thing.id(), &SwitchState::schema_name())
+                .unwrap()
+                .id
+        };
+        apply_level(&state, &device, 1, true, Some(0xff), None);
+        let first = last();
+        apply_level(&state, &device, 2, true, Some(0xff), None);
+        assert_eq!(last(), first);
+        apply_level(&state, &device, 3, false, Some(0), None);
+        assert_ne!(last(), first);
         harness.shutdown();
     }
 

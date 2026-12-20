@@ -501,6 +501,7 @@ async fn hue_live_sse_push_emits_normalized_facts_and_handles_add_and_delete() {
         .unwrap();
 
     // 1. Live CLIP v2 SSE `update` frame on a light immediately emits normalized Wrath Facts.
+    // The lamp was already on at discovery, so only what changed is published.
     bridge.push_sse(json!([
         {
             "id": "ev-update-1",
@@ -514,17 +515,6 @@ async fn hue_live_sse_push_emits_normalized_facts_and_handles_add_and_delete() {
             }]
         }
     ]));
-
-    let sw = harness
-        .next_fact_matching(
-            "/hue/rooms/zone-alpha/desk-lamp",
-            schemas::switch(),
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sw.thing_id, desk_id);
-    assert_eq!(sw.payload, json!({ "on": true }));
 
     let br = harness
         .next_fact_matching(
@@ -547,6 +537,17 @@ async fn hue_live_sse_push_emits_normalized_facts_and_handles_add_and_delete() {
         .unwrap();
     assert_eq!(ct.thing_id, desk_id);
     assert_eq!(ct.payload, json!({ "kelvin": 4000, "mireds": 250 }));
+    assert!(
+        harness
+            .next_fact_matching(
+                "/hue/rooms/zone-alpha/desk-lamp",
+                schemas::switch(),
+                Duration::from_millis(1),
+            )
+            .await
+            .is_err(),
+        "an unchanged switch state is not published again"
+    );
 
     // 2. Live SSE `grouped_light` update emits normalized Fact on the parent Room Thing.
     bridge.push_sse(json!([

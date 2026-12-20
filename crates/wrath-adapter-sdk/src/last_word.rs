@@ -29,6 +29,11 @@
 //!   published only when it was read after everything already published for the device, so a
 //!   handler that wakes late can never publish an older reply over a newer push, and a push
 //!   the reader read before a reply can never be published after it.
+//! - [`LastWord::device_reported`] and [`LastWord::device_reported_in_order`] record the word
+//!   like their `device_said` counterparts and tell `publish` whether it changes what was last
+//!   published for the schema, so a device that repeats the same state is published once. A
+//!   command or a confirmation forgets what was published for its device, and
+//!   [`LastWord::forget_published`] forgets it for every device when a session resyncs.
 //! - [`LastWord::device_word_after`] lets a handler wait, bounded, for the device's own word
 //!   after its command, so it can answer the request with what the device did rather than with
 //!   what was asked. It looks past a word that answers an older command still in flight.
@@ -111,6 +116,29 @@ struct Device {
     optimistic: BTreeMap<String, Value>,
     /// The highest stream position published for the device, for ordered sessions.
     position: Option<u64>,
+    /// The last value published per schema, so a repeat of it can be skipped. Cleared by a
+    /// command (its answer is always published) and by a confirmation, whose payload this path
+    /// does not see.
+    published: BTreeMap<String, Value>,
+}
+
+impl Device {
+    /// Records a word said at `now`; returns whether it changes what was last published for
+    /// `schema`, and what hearing it meant.
+    fn heard(&mut self, now: u64, schema: &str, payload: &Value) -> (bool, Heard) {
+        self.said_at = now;
+        self.said.insert(schema.to_string(), (now, payload.clone()));
+        let heard = match self.optimistic.remove(schema) {
+            Some(requested) if requested != *payload => Heard::Corrected { requested },
+            _ => Heard::Said,
+        };
+        let changed = matches!(heard, Heard::Corrected { .. })
+            || self.published.get(schema) != Some(payload);
+        if changed {
+            self.published.insert(schema.to_string(), payload.clone());
+        }
+        (changed, heard)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -182,7 +210,10 @@ impl LastWord {
     pub fn command_started(&self, device: &str) -> WordStamp {
         let mut inner = self.inner.lock();
         let now = inner.tick();
-        inner.device(device).newest_command = now;
+        let entry = inner.device(device);
+        entry.newest_command = now;
+        // The device's answer to a command is published even when it repeats the state.
+        entry.published.clear();
         WordStamp(now)
     }
 
@@ -197,21 +228,25 @@ impl LastWord {
         payload: &Value,
         publish: impl FnOnce() -> R,
     ) -> (R, Heard) {
+        self.device_reported(device, schema, payload, |_| publish())
+    }
+
+    /// Like [`LastWord::device_said`], but `publish` is told whether the word changes what was
+    /// last published for `schema` (`false` for a repeat), so it can skip emitting the same
+    /// state twice. The word is recorded, and a waiting handler hears it, either way.
+    pub fn device_reported<R>(
+        &self,
+        device: &str,
+        schema: &str,
+        payload: &Value,
+        publish: impl FnOnce(bool) -> R,
+    ) -> (R, Heard) {
         let mut inner = self.inner.lock();
         let now = inner.tick();
-        let entry = inner.device(device);
-        entry.said_at = now;
-        entry
-            .said
-            .insert(schema.to_string(), (now, payload.clone()));
-        let heard = match entry.optimistic.remove(schema) {
-            Some(requested) if requested != *payload => Heard::Corrected { requested },
-            _ => Heard::Said,
-        };
-        let published = publish();
+        let (changed, heard) = inner.device(device).heard(now, schema, payload);
+        let published = publish(changed);
         drop(inner);
-        self.spoke
-            .send_modify(|count| *count = count.wrapping_add(1));
+        self.spoke.send_modify(|count| *count = count.wrapping_add(1));
         (published, heard)
     }
 
@@ -226,6 +261,19 @@ impl LastWord {
         position: u64,
         publish: impl FnOnce() -> R,
     ) -> Option<(R, Heard)> {
+        self.device_reported_in_order(device, schema, payload, position, |_| publish())
+    }
+
+    /// Like [`LastWord::device_said_in_order`], but `publish` is told whether the word changes
+    /// what was last published for `schema` (`false` for a repeat).
+    pub fn device_reported_in_order<R>(
+        &self,
+        device: &str,
+        schema: &str,
+        payload: &Value,
+        position: u64,
+        publish: impl FnOnce(bool) -> R,
+    ) -> Option<(R, Heard)> {
         let mut inner = self.inner.lock();
         let now = inner.tick();
         let entry = inner.device(device);
@@ -233,16 +281,19 @@ impl LastWord {
             return None;
         }
         entry.position = Some(position);
-        entry.said_at = now;
-        entry.said.insert(schema.to_string(), (now, payload.clone()));
-        let heard = match entry.optimistic.remove(schema) {
-            Some(requested) if requested != *payload => Heard::Corrected { requested },
-            _ => Heard::Said,
-        };
-        let published = publish();
+        let (changed, heard) = entry.heard(now, schema, payload);
+        let published = publish(changed);
         drop(inner);
         self.spoke.send_modify(|count| *count = count.wrapping_add(1));
         Some((published, heard))
+    }
+
+    /// Forgets what was published for every device, so the next word about each schema is
+    /// published even when it repeats: call it when a session (re)connects and resyncs.
+    pub fn forget_published(&self) {
+        for device in self.inner.lock().devices.values_mut() {
+            device.published.clear();
+        }
     }
 
     /// Publishes a confirmation of `command` built from a reply read at `position` in the
@@ -265,6 +316,7 @@ impl LastWord {
             return None;
         }
         entry.position = Some(position);
+        entry.published.clear();
         Some(publish())
     }
 
@@ -285,6 +337,7 @@ impl LastWord {
         if entry.newest_command > command.0 || entry.said_at > as_of.0 {
             return None;
         }
+        entry.published.clear();
         Some(publish())
     }
 
@@ -305,6 +358,7 @@ impl LastWord {
             return None;
         }
         entry.optimistic.insert(schema.to_string(), payload.clone());
+        entry.published.clear();
         Some(publish())
     }
 
@@ -602,6 +656,54 @@ mod tests {
         let newer = words.command_started(D);
         assert!(words.confirm_in_order(D, newer, 8, || ()).is_some());
         assert!(words.confirm_in_order(D, older, 7, || ()).is_none());
+    }
+
+    #[test]
+    fn a_repeated_word_is_reported_unchanged_until_a_confirmation_or_resync() {
+        let words = LastWord::new();
+        let on = json!({"on": true});
+        let changed = |payload: &Value| words.device_reported(D, "switch@1", payload, |c| c).0;
+        assert!(changed(&on), "the first word is published");
+        assert!(!changed(&on), "a repeat is skipped");
+        assert!(changed(&json!({"on": false})));
+        assert!(!changed(&json!({"on": false})));
+        assert!(
+            words.device_reported(D, "brightness@1", &on, |c| c).0,
+            "schemas are independent"
+        );
+        words.command_started(D);
+        assert!(changed(&json!({"on": false})), "a command's answer is always published");
+        assert!(!changed(&json!({"on": false})));
+        let command = words.command_started(D);
+        assert!(changed(&json!({"on": false})));
+        let as_of = words.stamp();
+        assert!(words.confirm(D, command, as_of, || ()).is_some());
+        assert!(changed(&json!({"on": false})), "a confirmation forgets what was published");
+        words.forget_published();
+        assert!(changed(&json!({"on": false})), "a resync publishes again");
+    }
+
+    #[test]
+    fn a_repeat_in_order_still_advances_the_position() {
+        let words = LastWord::new();
+        let on = json!({"on": true});
+        let changed =
+            |position| words.device_reported_in_order(D, "switch@1", &on, position, |c| c);
+        assert_eq!(changed(1).map(|(changed, _)| changed), Some(true));
+        assert_eq!(changed(2).map(|(changed, _)| changed), Some(false), "a repeat");
+        assert!(changed(1).is_none(), "the repeat still advanced the position");
+    }
+
+    #[test]
+    fn a_correction_is_published_even_when_it_repeats() {
+        let words = LastWord::new();
+        let off = json!({"on": false});
+        words.device_said(D, "switch@1", &off, || ());
+        let command = words.command_started(D);
+        words.confirm_optimistic(D, "switch@1", command, &json!({"on": true}), || ());
+        let (changed, heard) = words.device_reported(D, "switch@1", &off, |c| c);
+        assert!(changed);
+        assert!(matches!(heard, Heard::Corrected { .. }));
     }
 
     #[test]

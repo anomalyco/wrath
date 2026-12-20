@@ -45,7 +45,7 @@ use wrath_adapter_appletv::host::{
 };
 use wrath_adapter_appletv::pairing::PairingHandle;
 use wrath_adapter_sdk::testing::TestHarness;
-use wrath_adapter_sdk::wrath_core::{Adapter, Event, SchemaName};
+use wrath_adapter_sdk::wrath_core::{Adapter, Event, Path, SchemaName};
 
 const DEVICE_ID: &str = "AABBCCDDEEFF";
 const DEVICE_PATH: &str = "/appletv/devices/AABBCCDDEEFF";
@@ -249,8 +249,33 @@ async fn start_adapter(
         .await
         .expect("adapter becomes ready")
         .expect("startup succeeds");
+    wait_startup_poll(&harness).await;
 
     (harness, adapter)
+}
+
+/// Waits until the startup poll, which runs once the adapter runs rather than during startup,
+/// has finished and reported its outcome on the status thing. Reads the retained fact, so the
+/// queued facts a test awaits are left in place.
+async fn wait_startup_poll(harness: &TestHarness) {
+    let status = Path::new(STATUS_PATH).expect("status path");
+    let schema = status_schema_name().expect("schema name");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let polled = harness
+                .bus()
+                .paths()
+                .resolve(&status)
+                .and_then(|id| harness.bus().retained_event(id, &schema))
+                .is_some_and(|fact| fact.payload["last_poll_ok"].is_boolean());
+            if polled {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the startup poll finishes");
 }
 
 /// Awaits facts on one path and schema until one satisfies `accept`.
@@ -812,6 +837,7 @@ async fn start_stateful(
         .await
         .expect("adapter becomes ready")
         .expect("startup succeeds");
+    wait_startup_poll(&harness).await;
     let _ = await_fact_where(
         &harness,
         DEVICE_PATH,

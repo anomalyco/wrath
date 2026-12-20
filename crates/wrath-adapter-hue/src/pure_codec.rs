@@ -255,6 +255,31 @@ pub enum HueFact {
     Identify(IdentifyRequest),
 }
 
+impl HueFact {
+    /// The schema and value this fact publishes, so the shell can skip a repeat of the same
+    /// state. `None` for a button press, an event that is never a repeat, and for identify,
+    /// which is never emitted.
+    pub fn word(&self) -> Option<(HueSchema, serde_json::Value)> {
+        use serde_json::to_value;
+        let (schema, value) = match self {
+            Self::Scene(state) => (HueSchema::Scene, to_value(state)),
+            Self::Switch(state) => (HueSchema::Switch, to_value(state)),
+            Self::Brightness(state) => (HueSchema::Brightness, to_value(state)),
+            Self::ColorTemp(state) => (HueSchema::ColorTemp, to_value(state)),
+            Self::Color(reading) => (HueSchema::Color, to_value(reading)),
+            Self::Availability(reading) => (HueSchema::Availability, to_value(reading)),
+            Self::Motion(reading) => (HueSchema::Motion, to_value(reading)),
+            Self::Contact(reading) => (HueSchema::Contact, to_value(reading)),
+            Self::Temperature(reading) => (HueSchema::Temperature, to_value(reading)),
+            Self::Illuminance(reading) => (HueSchema::Illuminance, to_value(reading)),
+            Self::Battery(reading) => (HueSchema::Battery, to_value(reading)),
+            Self::Name(display_name) => (HueSchema::Name, to_value(display_name)),
+            Self::Button(_) | Self::Identify(_) => return None,
+        };
+        Some((schema, value.ok()?))
+    }
+}
+
 /// Cleans a UTF-8 Hue resource display name for `name@1`: removes control characters, trims
 /// outer whitespace, and truncates safely at a UTF-8 character boundary within [`MAX_NAME_LEN`]
 /// bytes. Returns `None` when nothing remains.

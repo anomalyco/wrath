@@ -919,13 +919,7 @@ impl CameraAdapter {
             )
             .map_err(CameraError::Sdk)?;
 
-        let init_path = self.config.path.clone();
-        let init_source_id = self.config.source_id.clone();
-        builder = builder.on_init(move |rt: AdapterRuntime<CameraState>| {
-            let path = init_path.clone();
-            let source_id = init_source_id.clone();
-            async move { initialize(rt, path, source_id).await }
-        });
+        builder = builder.on_init(initialize);
 
         let run_path = self.config.path.clone();
         let run_source_id = self.config.source_id.clone();
@@ -939,31 +933,24 @@ impl CameraAdapter {
     }
 }
 
-/// Startup hook: resets what a previous run left behind, then tries to bring the camera up.
+/// Startup hook: resets what a previous run left behind. It never waits on the camera.
 ///
-/// A camera that does not answer does **not** fail startup. The hub watches every camera
-/// adapter of the integration together, so one failed adapter would stop every other camera
-/// of the home. Instead the camera reads as down with the reason (`availability@1` and the
-/// adapter's connection health), nothing it has not seen is published, and the poll loop tries
-/// again on every tick. The probe and the stream-source call are each wrapped in the
-/// adapter-side startup timeout ([`CameraState::startup_timeout`]), and every await is raced
-/// against shutdown.
+/// The camera is brought up by the poll loop's first tick, as soon as the adapter runs. A
+/// camera that does not answer does **not** fail startup or hold it up: the hub watches every
+/// camera adapter of the integration together, so one slow or failed adapter would stall every
+/// other camera of the home. Instead the camera reads as down with the reason
+/// (`availability@1` and the adapter's connection health), nothing it has not seen is
+/// published, and the poll loop tries again on every tick. The probe and the stream-source call
+/// are each wrapped in the adapter-side startup timeout ([`CameraState::startup_timeout`]),
+/// and every await is raced against shutdown.
 ///
 /// The shared availability state is reset first: `CameraState` outlives a single run, so a
 /// restart must not inherit a stuck `down` flag or a stale cached source or capability set from
 /// the previous generation.
-async fn initialize(
-    rt: AdapterRuntime<CameraState>,
-    path: String,
-    source_id: String,
-) -> SdkResult<()> {
-    let state = rt.state();
-
+async fn initialize(rt: AdapterRuntime<CameraState>) -> SdkResult<()> {
     // A restarted adapter must not report a previous generation's availability or serve a
     // previous generation's upstream.
-    *state.snapshot.write() = CameraSnapshot::default();
-
-    try_bring_up(&rt, path.as_str(), source_id.as_str()).await;
+    *rt.state().snapshot.write() = CameraSnapshot::default();
     Ok(())
 }
 
@@ -1329,9 +1316,10 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: Str
             tracing::debug!(pruned, "pruned expired camera stream offers");
         }
 
+        // The first tick, which fires at once, brings the camera up at startup; a camera that
+        // came up is polled in the same tick.
         let reached = state.snapshot.read().lifecycle.probe().is_some();
-        if !reached {
-            try_bring_up(&rt, path.as_str(), source_id.as_str()).await;
+        if !reached && !try_bring_up(&rt, path.as_str(), source_id.as_str()).await {
             continue;
         }
 

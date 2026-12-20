@@ -1127,19 +1127,15 @@ async fn sleep_or_shutdown(rt: &AdapterRuntime, duration: Duration) -> bool {
     }
 }
 
-async fn device_loop(rt: AdapterRuntime, shared: Arc<Shared>) {
+/// Polls the device listing after the startup poll, which failed `failures` times in a row.
+async fn device_loop(rt: AdapterRuntime, shared: Arc<Shared>, mut failures: u32) {
     let base = duration_millis(shared.config.poll_interval);
     let cap = duration_millis(MAX_POLL_INTERVAL);
-    let mut failures = 0u32;
-    let mut first = !shared.snapshot().state.polled;
     loop {
-        if !first {
-            let delay = codec::backoff_delay_ms(base, failures, cap);
-            if !sleep_or_shutdown(&rt, Duration::from_millis(delay)).await {
-                break;
-            }
+        let delay = codec::backoff_delay_ms(base, failures, cap);
+        if !sleep_or_shutdown(&rt, Duration::from_millis(delay)).await {
+            break;
         }
-        first = false;
         if rt.is_shutdown() {
             break;
         }
@@ -1256,25 +1252,23 @@ pub fn build_nest_adapter_with_broker(
     let init_shared = Arc::clone(&shared);
     let run_shared = Arc::clone(&shared);
     let app = builder
-        .on_init(move |rt| {
-            let shared = Arc::clone(&init_shared);
-            async move {
-                let mut state = NestState::default();
-                if let Some(body) = shared.fetch_devices(&rt).await {
-                    shared.apply_listing(&rt, &mut state, &body, |_| true);
-                }
-                shared.initialize(state);
-                Ok(())
-            }
+        // Startup never waits on Google: the device loop's first poll runs as soon as the
+        // adapter runs, and reports the outcome through connection health.
+        .on_init(move |_rt| {
+            init_shared.initialize(NestState::default());
+            async { Ok(()) }
         })
         .on_run(move |rt| {
             let shared = Arc::clone(&run_shared);
             async move {
                 let mut fence = StateFence::new();
                 let (mut runner, mut next) = shared.start()?;
-                let device = device_loop(rt.clone(), Arc::clone(&shared));
-                let events = pubsub_loop(rt.clone(), Arc::clone(&shared));
                 let polls = async {
+                    // The startup listing goes into the inbox before any event, so an event
+                    // never names a device that is not mounted yet.
+                    let failures = u32::from(!shared.poll_devices_once(&rt).await);
+                    let device = device_loop(rt.clone(), Arc::clone(&shared), failures);
+                    let events = pubsub_loop(rt.clone(), Arc::clone(&shared));
                     tokio::join!(device, events);
                 };
                 tokio::pin!(polls);

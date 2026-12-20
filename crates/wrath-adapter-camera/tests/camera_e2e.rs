@@ -333,8 +333,21 @@ struct Rig {
 
 impl Rig {
     /// Mounts the camera adapter and waits for it to signal readiness.
+    /// Mounts the camera adapter and waits for its first probe, which runs once the adapter
+    /// runs rather than during startup, to report the camera's availability.
     async fn mount(&self) -> SdkResult<AdapterHandle> {
-        self.harness.mount_app(Arc::clone(&self.app)).await
+        let handle = self.harness.mount_app(Arc::clone(&self.app)).await?;
+        let camera = Path::new(CAMERA_PATH).expect("the camera path is valid");
+        let bus = self.harness.bus();
+        let probed = wait_until(WAIT, || {
+            bus.paths()
+                .resolve(&camera)
+                .and_then(|id| bus.retained_event(id, &availability()))
+                .is_some()
+        })
+        .await;
+        assert!(probed, "the first probe reports the camera's availability");
+        Ok(handle)
     }
 
     /// Submits a `camera.stream.request@1` and returns the parsed offer payload.
