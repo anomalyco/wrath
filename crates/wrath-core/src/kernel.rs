@@ -539,6 +539,30 @@ impl KernelPathState {
         Ok((thing_id, !self.has_mounts(thing_id)))
     }
 
+    /// Replaces the hardware mounted at `path` only when its Thing's registered owner is
+    /// exactly `owner`, under one guard.
+    ///
+    /// The same rule as [`Self::unmount_owned_path`]: holding a prefix above another
+    /// adapter's Thing is not ownership of it. A Thing with another owner, or none, is
+    /// refused with `CoreError::Denied` and keeps its identity (ADR 0023).
+    pub fn replace_owned_hardware(
+        &mut self,
+        path: &Path,
+        owner: &PrincipalId,
+        new_uuid: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<ReplacementResult, CoreError> {
+        let thing_id = self
+            .resolve(path)
+            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        if self.owner_of(thing_id).as_ref() != Some(owner) {
+            return Err(CoreError::Denied(format!(
+                "'{owner}' does not own the Thing mounted at '{path}'"
+            )));
+        }
+        self.replace_hardware(path, new_uuid, now)
+    }
+
     /// Explicitly replaces the backing hardware mounted at `path`.
     ///
     /// `new_uuid` supplies only the fresh identity bits; the generation is derived HERE, under

@@ -350,10 +350,13 @@ impl AdapterContext {
         self.change_mount(path, || self.bus.unmount_owned_path(self.principal(), path))
     }
 
-    /// Explicitly replaces the backing hardware at `path`, minting a brand-new `ThingId`
-    /// so old grants pinned to the previous identity never transfer.
+    /// Explicitly replaces the backing hardware at `path`, a mount under this adapter's
+    /// `owned_prefix` of a Thing this adapter registered, minting a brand-new `ThingId`
+    /// so old grants pinned to the previous identity never transfer (ADR 0023).
     pub fn replace_hardware(&self, path: &Path) -> Result<ReplacementResult, CoreError> {
-        let result = self.change_mount(path, || self.bus.paths().replace_hardware(path))?;
+        let result = self.change_mount(path, || {
+            self.bus.paths().replace_owned_hardware(path, self.principal())
+        })?;
         self.bus.evict_retained_for_thing(result.previous_id);
         Ok(result)
     }

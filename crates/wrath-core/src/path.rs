@@ -765,6 +765,21 @@ impl PathTree {
         })
     }
 
+    /// Replaces the hardware mounted at `path` only when its Thing is owned by exactly
+    /// `owner`, under one guard. See
+    /// [`crate::kernel::KernelPathState::replace_owned_hardware`].
+    pub fn replace_owned_hardware(
+        &self,
+        path: &Path,
+        owner: &PrincipalId,
+    ) -> Result<ReplacementResult, CoreError> {
+        self.mutate(path, |state| {
+            let result =
+                state.replace_owned_hardware(path, owner, Uuid::now_v7(), monotonic_utc_now())?;
+            Ok((result.new_id, result))
+        })
+    }
+
     /// Resolves a path to its currently mounted `ThingId`.
     pub fn resolve(&self, path: &Path) -> Option<ThingId> {
         self.state.read().resolve(path)
