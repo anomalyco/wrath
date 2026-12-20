@@ -308,13 +308,14 @@ static void wrath_present_scanner(void *ctx, WrathQrCallback cb) {
         return;
     }
     [session addOutput:output];
+    // The output is joined to the camera when the configuration is committed; only then does
+    // it list the codes it can find. Every path above commits exactly once before returning.
+    [session commitConfiguration];
     if (![output.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
-        [session commitConfiguration];
         wrath_deliver_on_main(ctx, cb, nil, @"QR scanning is not supported on this camera.");
         return;
     }
     output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
-    [session commitConfiguration];
 
     WrathQrScannerController *scanner =
         [[WrathQrScannerController alloc] initWithSession:session output:output ctx:ctx callback:cb];
