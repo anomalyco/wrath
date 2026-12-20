@@ -41,6 +41,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `wrath status` | Hub health, integrations, up to five devices not answering and today's Energy summary when present. |
 | `wrath devices [--room <room>]` | Every device and its state. `--room "No room"` lists the devices in no room. |
 | `wrath devices show <device>` | Inspect a device's reading, availability, capabilities, path and integration. |
+| `wrath devices schema <device>` | The schemas a device advertises, each field they take (name, aliases, type, whether it is writable) and its current state. A custom plugin schema the catalog does not know is listed with `known: false`. |
 | `wrath history <device>` | Recorded numeric readings, grouped by metric and UTC time bucket. |
 | `wrath logs` | Read recent local warnings and errors, or save a redacted text file with `--export <path>`. |
 | `wrath devices move <device> --to <room>`, `wrath devices move <device> --no-room` | Move a device to a room, or out of every room. |
@@ -49,7 +50,8 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `wrath rooms` | Rooms and how many devices each has, and how many are in no room. |
 | `wrath rooms add <name>`, `wrath rooms rename <room> --to <name>`, `wrath rooms remove <room> [--yes]` | Make, rename or remove a room. Removing a room with devices asks first. |
 | `wrath on <device>`, `wrath off <device>`, `wrath toggle <device>` | Turn a device on or off. A toggle is decided by the hub, one at a time per device, so toggles sent together each flip it once; it needs routines turned on (`[flows]`). |
-| `wrath set <device> <setting> <value>` | Change brightness, temperature, position, volume, speed or color-temp, or a thermostat's mode (`wrath set thermostat mode heat`: heat, cool, auto or off). |
+| `wrath set <device> <setting> <value>` | Change brightness, temperature, position, volume, speed or color-temp, or a thermostat's mode (`wrath set thermostat mode heat`: heat, cool, auto or off). `fan 30m` runs a thermostat's fan for a time (`off` stops it); on a fan, `fan` is its speed. Any other writable field the device advertises works by name, such as `eco on`. |
+| `wrath send <device> [<schema>] <payload>` | Send a JSON object to a device. Leave out the schema to use the one schema of the device that takes every key; `-` reads the payload from standard input (up to 64 KiB). |
 | `wrath lock <device>`, `wrath unlock <device>` | Lock or unlock. |
 | `wrath open <device>`, `wrath close <device>` | A garage door, shade, blind or valve. |
 | `wrath arm home\|away\|night`, `wrath disarm` | The alarm. Name the alarm when you have more than one. |
@@ -114,6 +116,25 @@ wrath set "ceiling lamp" brightness 40
 
 ```text
 Ceiling Lamp brightness is 40%
+```
+
+A thermostat's fan runs for a time, and any field a device advertises can be set by name:
+
+```sh
+wrath set "Hallway Thermostat" fan 30m
+wrath set "Hallway Thermostat" eco on
+```
+
+`wrath send` sends a JSON object as it is. Name the schema, or leave it out when only one schema
+of the device takes every key of the payload. A schema this `wrath` does not know, such as a
+custom plugin's, is sent as written; the hub checks it.
+
+```sh
+wrath devices schema "Hallway Thermostat"
+wrath send "Hallway Thermostat" thermostat@1 '{"fan_timer_seconds":1800}'
+wrath send "Hallway Thermostat" '{"fan_timer_seconds":1800}'
+echo '{"fan_timer_seconds":1800}' | wrath send "Hallway Thermostat" -
+wrath send "Hallway Thermostat" --dry-run '{"eco":true}'
 ```
 
 When a name fits more than one device, `wrath` lists them and changes nothing:
@@ -528,9 +549,11 @@ Each option of `wrath` and `wrathd`, command by command. `wrath <command> --help
 
 **Devices**
 
-- `wrath on`, `wrath off`, `wrath toggle`, `wrath set`, `wrath lock`, `wrath unlock`, `wrath open`, `wrath close`, `wrath arm`, `wrath disarm` take `--wait <seconds>`: how long to wait for the device to answer, or for someone to approve the change (60 unless you say).
+- `wrath on`, `wrath off`, `wrath toggle`, `wrath set`, `wrath send`, `wrath lock`, `wrath unlock`, `wrath open`, `wrath close`, `wrath arm`, `wrath disarm` take `--wait <seconds>`: how long to wait for the device to answer, or for someone to approve the change (60 unless you say).
 - A lock, garage door, cover, valve or the alarm takes a change at once and gets there later, so `wrath` says what is true: `Garage Door is opening` until the device says it is open. At a terminal it then waits, up to `--wait` seconds and never more than 60, and says `Garage Door is open`, or `Garage Door is still opening` (exit 0) when it has not got there yet. A script is not kept waiting. With `--json` the answer carries `asked` (the state asked for) and `now` (the state the device reports now).
-- `wrath on`, `wrath off`, `wrath toggle`, `wrath set`, `wrath lock`, `wrath unlock`, `wrath open`, `wrath close`, `wrath arm`, `wrath disarm` take `--yes`: send a change to a lock, garage door or the alarm without asking to confirm it first, for scripts.
+- `wrath on`, `wrath off`, `wrath toggle`, `wrath set`, `wrath send`, `wrath lock`, `wrath unlock`, `wrath open`, `wrath close`, `wrath arm`, `wrath disarm` take `--yes`: send a change to a lock, garage door or the alarm without asking to confirm it first, for scripts.
+- `wrath send <device> [<schema>] <payload> --dry-run`: print the device, its path, the schema and the payload, and send nothing.
+- `wrath devices schema <device>`: with `--json`, the device's `id`, `name`, `path`, `kind`, `capabilities`, `schemas` (each with `known`, and for known ones `description`, `retention`, `writable`, `actuates` and `fields`) and `state`.
 - `wrath devices [--room <room>] [--kind <kind>] [--match <text>] [--unavailable]`: combine filters to narrow the list.
 - `wrath history <device> [--bucket <size>] [--from <RFC3339>] [--to <RFC3339>] [--metric <name>]`: [recorded readings](#history-and-logs).
 - `wrath devices move <device> --to <room>`, or `--no-room`: where the device is.

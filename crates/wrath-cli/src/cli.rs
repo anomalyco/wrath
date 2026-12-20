@@ -90,9 +90,19 @@ or name like orange), temperature (degrees C), position (0 to 100, percent open)
 100), speed (0 to 100), color-temp (kelvin).\n\nNumbers, choices, counters and timers that live \
 in the hub: value (a number), option (one of its options, next or previous), count (up, down or \
 reset), timer (start, pause, resume, cancel, finish, or a time such as 5m to start it for). For \
-example: wrath set \"House mode\" option away"
+example: wrath set \"House mode\" option away\n\nA thermostat's fan runs for a time: wrath set \
+\"Hallway Thermostat\" fan 30m (off to stop it). Any other field the device can change works too, \
+such as eco on: wrath devices schema <device> lists them."
     )]
     Set(SetArgs),
+
+    /// Send a JSON object to a device, for example: wrath send "Hallway Thermostat" '{"fan_timer_seconds":1800}'
+    #[command(
+        after_help = "Name the schema before the payload, such as thermostat@1, or leave it out to \
+use the one schema of the device that takes every key of the payload. A payload of - is read from \
+standard input (up to 64 KiB). wrath devices schema <device> lists what the device takes."
+    )]
+    Send(SendArgs),
 
     /// Lock a lock
     Lock(DeviceArgs),
@@ -139,7 +149,7 @@ example: wrath set \"House mode\" option away"
     /// Sign in to Sunrun via one-time code and seal tokens in the hub vault
     Sunrun(crate::sunrun::SunrunArgs),
 
-    /// Test, install, list and remove plugins: plugin.toml and codec.js (needs no hub)
+    /// Create, inspect, test, install, list and remove single-file index.js plugins (needs no hub)
     Plugins(crate::plugins::PluginsArgs),
 
     /// Preview a migration to Wrath without changing either home
@@ -226,6 +236,11 @@ pub struct DevicesArgs {
 pub enum DevicesCommand {
     /// Inspect a device and its current reading
     Show {
+        #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
+        device: Vec<String>,
+    },
+    /// List the schemas a device takes, their fields and its state, for wrath send
+    Schema {
         #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
         device: Vec<String>,
     },
@@ -360,6 +375,37 @@ pub struct SetArgs {
 
     #[command(flatten)]
     pub wait: WaitArgs,
+}
+
+/// Arguments for `wrath send`.
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// The device: its name, Room/Name, id or path
+    #[arg(value_name = "DEVICE")]
+    pub device: String,
+
+    /// The schema (optional), then the JSON object to send, or - to read it from standard input
+    #[arg(required = true, num_args = 1..=2, value_name = "[SCHEMA] PAYLOAD")]
+    pub target: Vec<String>,
+
+    /// Print the device, path, schema and payload without sending anything
+    #[arg(long)]
+    pub dry_run: bool,
+
+    #[command(flatten)]
+    pub wait: WaitArgs,
+}
+
+impl SendArgs {
+    /// The schema named before the payload, if any.
+    pub fn schema(&self) -> Option<&str> {
+        (self.target.len() == 2).then(|| self.target[0].as_str())
+    }
+
+    /// The payload, or `-` for standard input.
+    pub fn payload(&self) -> &str {
+        self.target.last().map_or("", String::as_str)
+    }
 }
 
 /// How to arm an alarm.

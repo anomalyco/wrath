@@ -20,6 +20,7 @@ pub mod plugins;
 pub mod problem;
 pub mod rooms;
 pub mod routines;
+pub mod send;
 pub mod setup;
 pub mod sunrun;
 
@@ -220,6 +221,12 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         use std::io::IsTerminal as _;
         !json && std::io::stdin().is_terminal()
     };
+    // `wrath send <device> -` reads its payload first: standard input is then spent.
+    let piped = match &cli.command {
+        Command::Send(args) if args.payload() == "-" => Some(send::read_payload(&mut *input)?),
+        _ => None,
+    };
+    let interactive = interactive && piped.is_none();
     let mut confirm = everyday::Confirm { input: &mut *input, interactive };
     let confirm = &mut confirm;
     match &cli.command {
@@ -227,6 +234,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         Command::History(args) => everyday::history(&hub, args, out).await,
         Command::Devices(args) => match &args.command {
             None | Some(cli::DevicesCommand::Show { .. }) => everyday::devices(&hub, args, out).await,
+            Some(cli::DevicesCommand::Schema { device }) => send::schema(&hub, device, out).await,
             Some(cli::DevicesCommand::Identify { device, seconds }) => {
                 everyday::identify(&hub, device, *seconds, confirm, out, err).await
             }
@@ -244,6 +252,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         Command::Off(args) => everyday::control(&hub, args, Action::Off, "off", confirm, out, err).await,
         Command::Toggle(args) => everyday::control(&hub, args, Action::Toggle, "toggle", confirm, out, err).await,
         Command::Set(args) => everyday::set(&hub, args, confirm, out, err).await,
+        Command::Send(args) => send::send(&hub, args, piped, confirm, out, err).await,
         Command::Lock(args) => everyday::control(&hub, args, Action::Lock, "lock", confirm, out, err).await,
         Command::Unlock(args) => everyday::control(&hub, args, Action::Unlock, "unlock", confirm, out, err).await,
         Command::Open(args) => everyday::control(&hub, args, Action::Open, "open", confirm, out, err).await,

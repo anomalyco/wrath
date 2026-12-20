@@ -71,7 +71,7 @@ impl Hub {
     }
 
     /// Read names and confirmation rules from the same hub snapshot.
-    async fn inventory(&self) -> Result<(Vec<Device>, BTreeMap<uuid::Uuid, HazardClass>), Problem> {
+    pub(crate) async fn inventory(&self) -> Result<(Vec<Device>, BTreeMap<uuid::Uuid, HazardClass>), Problem> {
         let list = self.client.device_policies().await.map_err(|e| self.problem(&e))?;
         Ok((list.devices, list.policies.into_iter().map(|p| (p.id, p.hazard)).collect()))
     }
@@ -98,7 +98,7 @@ fn quoted_list(labels: &[String]) -> String {
 }
 
 /// Resolves the device a person named, or explains which ones they might mean.
-fn pick_device<'a>(found: Found<'a, Device>, query: &str, verb: &str) -> Result<&'a Device, Problem> {
+pub(crate) fn pick_device<'a>(found: Found<'a, Device>, query: &str, verb: &str) -> Result<&'a Device, Problem> {
     if find::normalize(query).is_empty() {
         return Err(crate::rooms::empty_name("device", "Kitchen/Lamp"));
     }
@@ -518,9 +518,9 @@ pub async fn integrations<W: Write>(hub: &Hub, out: &mut W) -> Done {
 // ---------------------------------------------------------------------------------------
 
 /// What happened to a request that may have needed approval.
-struct Sent {
-    reply: Result<RequestResponse, ClientError>,
-    approval: Option<GrantAskPayload>,
+pub(crate) struct Sent {
+    pub(crate) reply: Result<RequestResponse, ClientError>,
+    pub(crate) approval: Option<GrantAskPayload>,
 }
 
 /// Send the request and print approval instructions to stderr while waiting for its answer.
@@ -592,7 +592,7 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
 }
 
 /// Turns a request's outcome into "done" or a problem.
-fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Value, Problem> {
+pub(crate) fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Value, Problem> {
     let name = &device.name;
     let reply = match sent.reply.as_ref() {
         Ok(reply) => reply,
@@ -730,12 +730,12 @@ pub struct Confirm<'a> {
 }
 
 /// Always confirm locks, garage doors and alarms, even on hubs without hazard metadata.
-fn needs_confirmation(device: &Device, hazard: Option<&HazardClass>) -> bool {
+pub(crate) fn needs_confirmation(device: &Device, hazard: Option<&HazardClass>) -> bool {
     matches!(device.kind, DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Alarm)
         || matches!(hazard, Some(HazardClass::Critical | HazardClass::ProtectedLoad))
 }
 
-async fn run_action<W: Write, E: Write>(
+pub(crate) async fn run_action<W: Write, E: Write>(
     hub: &Hub,
     (words, verb): (&[String], &str),
     action: Action,
@@ -766,10 +766,7 @@ async fn run_action<W: Write, E: Write>(
             .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
         pick_device(found, &query, verb)?
     };
-    // A lock, door or the alarm may wait for approval and then for the device to confirm it.
-    let deadline_ms = wait
-        .wait
-        .map_or_else(|| deadlines::default_deadline_ms(device.kind, 60_000), |secs| secs.saturating_mul(1000));
+    let deadline_ms = deadline_ms(device, wait);
     // A change to a lock, garage door, cover, valve or the alarm is always sent, never
     // skipped on the state the hub holds: that state is stale while an earlier change is still
     // on its way, and the device has the last word (`docs/security.md`).
@@ -778,44 +775,10 @@ async fn run_action<W: Write, E: Write>(
     let asked = action.clone();
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
-    if !matches!(asked, Action::Identify { .. })
-        && needs_confirmation(device, hazards.get(&device.id))
-        && !wait.yes
-    {
-        if !confirm.interactive {
-            return Err(Problem::usage(
-                "confirm_change",
-                format!(
-                    "{} needs your confirmation first, so nothing was sent. To send it without \
-                     asking, run the same command with --yes.",
-                    plan.doing
-                ),
-            ));
-        }
-        let _ = write!(err, "{}: type yes to send it: ", plan.doing);
-        let _ = err.flush();
-        let mut line = String::new();
-        confirm
-            .input
-            .read_line(&mut line)
-            .map_err(|e| Problem::failed("input_failed", format!("Couldn't read standard input: {e}.")))?;
-        if !line.trim().eq_ignore_ascii_case("yes") {
-            return Err(Problem::failed("cancelled", "Nothing was sent."));
-        }
+    if !matches!(asked, Action::Identify { .. }) && needs_confirmation(device, hazards.get(&device.id)) {
+        confirm_change(&plan.doing, wait.yes, confirm, err)?;
     }
-    // A toggle goes to the hub, which decides on or off one toggle at a time per device.
-    let path = Path::new(plan.via.as_deref().unwrap_or(device.path.as_str()))
-        .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
-    let schema = SchemaName::parse(&plan.schema)
-        .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
-    let body = SubmitRequestBody {
-        path,
-        schema,
-        payload: plan.payload.clone(),
-        deadline_ms: wrath_client::clamp_deadline_ms(deadline_ms),
-        caused_by: None,
-    };
-    let sent = send_watching_approval(hub, body, &plan.doing, err).await;
+    let sent = submit(hub, device, &plan, deadline_ms, err).await?;
     // A group answers for each of its devices: say which did it and which did not, never
     // "nothing changed" while some did.
     if let Ok(reply) = sent.reply.as_ref() {
@@ -894,6 +857,65 @@ async fn run_action<W: Write, E: Write>(
     Ok(())
 }
 
+/// How long to wait for `device`: a lock, door or the alarm may wait for approval and then
+/// for the device to confirm it.
+pub(crate) fn deadline_ms(device: &Device, wait: &crate::cli::WaitArgs) -> u64 {
+    wait.wait
+        .map_or_else(|| deadlines::default_deadline_ms(device.kind, 60_000), |secs| secs.saturating_mul(1000))
+}
+
+/// Asks the person at the terminal before a critical or protected change; a script says
+/// `--yes`.
+pub(crate) fn confirm_change<E: Write>(doing: &str, yes: bool, confirm: &mut Confirm<'_>, err: &mut E) -> Done {
+    if yes {
+        return Ok(());
+    }
+    if !confirm.interactive {
+        return Err(Problem::usage(
+            "confirm_change",
+            format!(
+                "{doing} needs your confirmation first, so nothing was sent. To send it without \
+                 asking, run the same command with --yes."
+            ),
+        ));
+    }
+    let _ = write!(err, "{doing}: type yes to send it: ");
+    let _ = err.flush();
+    let mut line = String::new();
+    confirm
+        .input
+        .read_line(&mut line)
+        .map_err(|e| Problem::failed("input_failed", format!("Couldn't read standard input: {e}.")))?;
+    if !line.trim().eq_ignore_ascii_case("yes") {
+        return Err(Problem::failed("cancelled", "Nothing was sent."));
+    }
+    Ok(())
+}
+
+/// Sends `plan` to `device` (or where the plan says) and waits for its answer, telling the
+/// person when it waits for approval.
+pub(crate) async fn submit<E: Write>(
+    hub: &Hub,
+    device: &Device,
+    plan: &Planned,
+    deadline_ms: u64,
+    err: &mut E,
+) -> Result<Sent, Problem> {
+    // A toggle goes to the hub, which decides on or off one toggle at a time per device.
+    let path = Path::new(plan.via.as_deref().unwrap_or(device.path.as_str()))
+        .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
+    let schema = SchemaName::parse(&plan.schema)
+        .map_err(|_| Problem::usage("bad_schema", format!("\"{}\" is not a schema name.", plan.schema)))?;
+    let body = SubmitRequestBody {
+        path,
+        schema,
+        payload: plan.payload.clone(),
+        deadline_ms: wrath_client::clamp_deadline_ms(deadline_ms),
+        caused_by: None,
+    };
+    Ok(send_watching_approval(hub, body, &plan.doing, err).await)
+}
+
 /// Longest a command at a terminal waits for a slow device to say it got there.
 const MAX_WAIT_TO_GET_THERE_SECS: u64 = 60;
 
@@ -964,7 +986,7 @@ const SET_WORDS: &str =
     "brightness, color, temperature, position, volume, speed, color-temp, value, option, count or timer";
 
 /// What `wrath set <device> <setting> <value>` asks for, from the last two words.
-fn set_action(setting: &str, value: &str, device: &str) -> Result<Action, Problem> {
+pub(crate) fn set_action(setting: &str, value: &str, device: &str) -> Result<Action, Problem> {
     let word = setting.to_ascii_lowercase().replace(['-', '_'], "");
     match word.as_str() {
         "color" | "colour" => control::parse_color(value)
@@ -1055,8 +1077,17 @@ pub async fn set<W: Write, E: Write>(
         ));
     }
     let (device_words, tail) = args.words.split_at(n - 2);
-    let action = set_action(&tail[0], &tail[1], &device_words.join(" "))?;
-    run_action(hub, (device_words, "set"), action, &args.wait, confirm, out, err).await
+    // A thermostat's fan timer and any other writable field the device advertises are read
+    // from its schemas; everything else keeps its everyday meaning.
+    let action = match set_action(&tail[0], &tail[1], &device_words.join(" ")) {
+        Err(problem) if problem.code == "unknown_setting" => None,
+        _ if crate::send::is_fan_word(&tail[0]) => None,
+        other => Some(other?),
+    };
+    match action {
+        Some(action) => run_action(hub, (device_words, "set"), action, &args.wait, confirm, out, err).await,
+        None => crate::send::set_field(hub, device_words, (&tail[0], &tail[1]), &args.wait, confirm, out, err).await,
+    }
 }
 
 fn alarm<'a>(devices: &'a [Device], verb: &str) -> Result<&'a Device, Problem> {

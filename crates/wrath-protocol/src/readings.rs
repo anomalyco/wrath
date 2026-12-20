@@ -634,6 +634,19 @@ fn project_thermostat(facts: &mut Facts<'_>, p: &mut Projection) {
     if let Some(action) = family.and_then(|f| facts.str(f, "hvac_action")) {
         p.set("action", action);
     }
+    if let Some(f) = family {
+        if let Some(fan) = facts.str(f, "fan_timer_mode") {
+            p.set("fan_timer_mode", fan.to_ascii_lowercase());
+        }
+        if let Some(seconds) = facts.num(f, thermostat::FAN_TIMER_SECONDS).filter(|s| *s >= 0.0) {
+            // Whole seconds stay integers so scripts can compare them exactly.
+            if seconds.fract() == 0.0 && seconds <= u64::MAX as f64 {
+                p.set(thermostat::FAN_TIMER_SECONDS, seconds as u64);
+            } else {
+                p.set(thermostat::FAN_TIMER_SECONDS, seconds);
+            }
+        }
+    }
     if let Some(target) = target {
         p.set("target_celsius", target);
         if mode.as_deref() != Some("off") {
@@ -1068,6 +1081,25 @@ mod tests {
         assert_eq!(reading.state["target_celsius"], 22.0);
         assert_eq!(reading.state["heat_setpoint_celsius"], 18.5);
         assert_eq!(reading.state["cool_setpoint_celsius"], 25.0);
+    }
+
+    #[test]
+    fn thermostat_projects_fan_timer_only_when_reported() {
+        let kind = DeviceKind::Thermostat;
+        let retained = seed(kind, BTreeMap::from([("thermostat".into(), json!({
+            "mode":"heat","target_celsius":21.0,"fan_timer_mode":"on","fan_timer_seconds":1800
+        }))]));
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.state["fan_timer_mode"], "on");
+        assert_eq!(reading.state["fan_timer_seconds"], 1800);
+        assert_eq!(reading.summary, "Heat, 21 °C");
+
+        let retained = seed(kind, BTreeMap::from([("thermostat".into(), json!({
+            "mode":"heat","target_celsius":21.0
+        }))]));
+        let reading = project(kind, Some(&retained), None, false);
+        assert!(reading.state.get("fan_timer_mode").is_none());
+        assert!(reading.state.get("fan_timer_seconds").is_none());
     }
 
     #[test]
