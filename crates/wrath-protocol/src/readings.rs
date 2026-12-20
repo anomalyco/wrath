@@ -1006,16 +1006,24 @@ fn project_adaptive_lighting(facts: &mut Facts<'_>, p: &mut Projection, lead: bo
 /// Keep only the scalar display inputs. Per-source totals can be large and
 /// contain paths outside the viewer's scope.
 fn project_energy(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
-    for family in ["energy.summary", "energy_price"] {
+    for family in ["energy.summary", "energy_daily", "energy_price"] {
         let Some(payload) = facts.get(family) else { continue };
-        let (numbers, strings): (&[&str], &[&str]) = if family == "energy.summary" {
-            (&[
+        let (numbers, strings): (&[&str], &[&str]) = match family {
+            "energy.summary" => (&[
                 "grid_import_kwh", "grid_export_kwh", "solar_kwh", "net_cost",
                 "current_import_price_per_kwh", "current_export_price_per_kwh",
-            ], &["currency"])
-        } else {
-            (&["import_price_per_kwh", "export_price_per_kwh"], &["currency", "start", "end"])
+            ], &["currency"]),
+            "energy_daily" => (&[
+                "solar_kwh", "consumption_kwh", "grid_import_kwh", "grid_export_kwh",
+                "self_consumed_kwh", "battery_charge_kwh", "battery_discharge_kwh",
+            ], &["date"]),
+            _ => (&["import_price_per_kwh", "export_price_per_kwh"], &["currency", "start", "end"]),
         };
+        if family == "energy_daily" {
+            if let Some(complete) = facts.bool(family, "complete") {
+                p.set("complete", complete);
+            }
+        }
         for key in numbers {
             if let Some(value) = facts.num(family, key) {
                 p.set(key, value);
@@ -1102,5 +1110,35 @@ mod tests {
         let negative = group(json!({"member_count": -3, "unknown_count": i64::MAX}));
         let reading = project(DeviceKind::Other, Some(&negative), None, false);
         assert_eq!(reading.state["member_count"], 0);
+    }
+
+    #[test]
+    fn energy_daily_rollups_render_their_totals() {
+        let kind = DeviceKind::Sensor;
+        let solar = json!({
+            "date": "2026-12-18", "timezone": "America/Los_Angeles", "source": "sunrun",
+            "complete": false, "solar_kwh": 12.34
+        });
+        let retained = seed(kind, BTreeMap::from([("energy_daily".into(), solar)]));
+        assert!(retained["energy_daily"].get("source").is_none());
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.summary, "Solar 12.3 kWh");
+        assert_eq!(reading.state["date"], "2026-12-18");
+        assert_eq!(reading.state["complete"], false);
+
+        let flows = json!({
+            "date": "2026-12-18", "complete": true, "solar_kwh": 27.2, "consumption_kwh": 24.4,
+            "grid_import_kwh": 2.6, "grid_export_kwh": 5.4, "self_consumed_kwh": 21.8,
+            "battery_charge_kwh": 3.0, "battery_discharge_kwh": 2.5
+        });
+        let retained = seed(kind, BTreeMap::from([("energy_daily".into(), flows)]));
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.summary, "Solar 27.2 kWh, used 24.4 kWh, in 2.6 kWh, out 5.4 kWh");
+        assert_eq!(reading.state["battery_discharge_kwh"], 2.5);
+        assert_eq!(reading.state["self_consumed_kwh"], 21.8);
+
+        let grid_only = json!({"date": "2026-12-18", "complete": true, "grid_import_kwh": 8.0});
+        let retained = seed(kind, BTreeMap::from([("energy_daily".into(), grid_only)]));
+        assert_eq!(project(kind, Some(&retained), None, false).summary, "In 8.0 kWh");
     }
 }

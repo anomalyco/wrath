@@ -103,6 +103,9 @@ const READINGS: &[(&str, &str)] = &[
     ("energy_daily@1", "consumption_kwh"),
     ("energy_daily@1", "grid_export_kwh"),
     ("energy_daily@1", "grid_import_kwh"),
+    ("energy_daily@1", "self_consumed_kwh"),
+    ("energy_daily@1", "battery_charge_kwh"),
+    ("energy_daily@1", "battery_discharge_kwh"),
     ("energy.summary@1", "grid_import_kwh"),
     ("energy@1", "kwh"),
     ("energy.kwh@1", "kwh"),
@@ -216,9 +219,7 @@ pub fn load(s: &mut State, path: String, window: HistoryWindow) -> Vec<Effect> {
     if !supports_history(kind, thing) {
         return Vec::new();
     }
-    let metric = READINGS
-        .iter()
-        .find_map(|&(schema, field)| s.latest_value(&path, schema)?.get(field)?.as_f64().map(|_| field));
+    let metric = metric_for(window, |schema| s.latest_value(&path, schema));
     let demo = s.connection.is_demo();
     // Keep the last chart through a refresh, even when switching time ranges.
     let chart = s
@@ -242,6 +243,18 @@ pub fn load(s: &mut State, path: String, window: HistoryWindow) -> Vec<Effect> {
         return Vec::new();
     }
     vec![Effect::LoadStatistics { path, window, metric, generation }]
+}
+
+/// The first reading the device reports that the window's bucket can chart. Daily rollups only
+/// have `1d` buckets, so a hybrid device charts its live meter on finer windows.
+fn metric_for<'a>(
+    window: HistoryWindow,
+    latest: impl Fn(&str) -> Option<&'a serde_json::Value>,
+) -> Option<&'static str> {
+    READINGS
+        .iter()
+        .filter(|&&(schema, _)| schema != "energy_daily@1" || window.bucket == "1d")
+        .find_map(|&(schema, field)| latest(schema)?.get(field)?.as_f64().map(|_| field))
 }
 
 impl State {
@@ -307,5 +320,30 @@ impl History {
         }
         let total = (counter || is_summable(&series.metric)).then(|| values.iter().flatten().sum());
         Some(Chart { window: self.window, metric: series.metric, values, low, high, total })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hybrid_energy_devices_pick_a_metric_the_bucket_can_chart() {
+        let daily = json!({"date": "2026-12-18", "solar_kwh": 27.2});
+        let power = json!({"watts": 840.0});
+        let latest = |schema: &str| match schema {
+            "energy_daily@1" => Some(&daily),
+            "power@1" => Some(&power),
+            _ => None,
+        };
+        assert_eq!(metric_for(DEFAULT_WINDOW, latest), Some("watts"));
+        assert_eq!(metric_for(WINDOWS[0], latest), Some("watts"));
+        assert_eq!(metric_for(WINDOWS[9], latest), Some("solar_kwh"));
+
+        let battery = json!({"date": "2026-12-18", "battery_discharge_kwh": 2.5});
+        let only_battery = |schema: &str| (schema == "energy_daily@1").then_some(&battery);
+        assert_eq!(metric_for(DAILY_DEFAULT_WINDOW, only_battery), Some("battery_discharge_kwh"));
+        assert_eq!(metric_for(DEFAULT_WINDOW, only_battery), None);
     }
 }

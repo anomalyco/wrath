@@ -765,7 +765,7 @@ impl EnergyTracker {
             .daily
             .ingest(row, trusted_source, today, now, expected_zone)?;
         if changed {
-            self.ledger.updated_at = Some(now);
+            self.touch(now);
         }
         Ok(changed)
     }

@@ -253,6 +253,7 @@ fn kind_for_name(record: &ThingRecord, name: &str) -> DeviceKind {
         "energy",
         "energy.summary",
         "energy_price",
+        "energy_daily",
         "air_quality",
         "sensor",
         "binary_sensor",
@@ -574,6 +575,21 @@ mod tests {
         let price = devices.iter().find(|d| d.path.as_str() == "/prices/spot").unwrap();
         assert_eq!(price.summary, "2.96 SEK/kWh");
         assert_eq!(price.state["export_price_per_kwh"], 1.02);
+    }
+
+    #[test]
+    fn daily_rollup_devices_are_sensors_with_their_totals() {
+        let solar = record("/sunrun/site", &["name@1", "energy_daily@1"], &[], None);
+        let retained = RetainedState::from([(solar.thing_id, facts(&[
+            ("name", json!({"name": "Sunrun Solar"})),
+            ("energy_daily", json!({"date": "2026-12-18", "complete": false, "solar_kwh": 27.2,
+                "consumption_kwh": 24.4, "grid_import_kwh": 2.6, "grid_export_kwh": 5.4})),
+        ]))]);
+        let devices = derive_devices(&[solar], &retained, &NotAnswering::new(),
+            &[], &HomeLayout::default());
+        assert_eq!(devices[0].kind, DeviceKind::Sensor);
+        assert_eq!(devices[0].summary, "Solar 27.2 kWh, used 24.4 kWh, in 2.6 kWh, out 5.4 kWh");
+        assert_eq!(devices[0].state["solar_kwh"], 27.2);
     }
 
     #[test]

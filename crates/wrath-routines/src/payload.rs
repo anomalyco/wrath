@@ -20,6 +20,17 @@ pub fn energy_reading(family: &str, fields: &serde_json::Map<String, Value>) -> 
     if family == "energy_price" {
         return Some(format!("{:.2} {}/kWh", number("import_price_per_kwh")?, currency?));
     }
+    if family == "energy_daily" {
+        let parts: Vec<String> = [
+            ("solar_kwh", "Solar"), ("consumption_kwh", "used"),
+            ("grid_import_kwh", "in"), ("grid_export_kwh", "out"),
+        ]
+        .into_iter()
+        .filter_map(|(key, label)| Some(format!("{label} {}", crate::format::energy(number(key)?))))
+        .collect();
+        let text = parts.join(", ");
+        return (!text.is_empty()).then(|| title_case_word(&text));
+    }
     if family != "energy.summary" {
         return None;
     }
@@ -131,7 +142,7 @@ pub fn summarize_payload(schema: &str, payload: &Value, unit: TempUnit) -> Strin
             Some(watts) => format!("{watts:.0} W"),
             None => human_fallback_value(payload, unit),
         },
-        "energy.summary@1" | "energy_price@1" => payload.as_object()
+        "energy.summary@1" | "energy_price@1" | "energy_daily@1" => payload.as_object()
             .and_then(|fields| energy_reading(crate::names::schema_family(schema), fields))
             .unwrap_or_else(|| human_fallback_value(payload, unit)),
         "energy@1" => match payload.get("kwh").and_then(Value::as_f64) {

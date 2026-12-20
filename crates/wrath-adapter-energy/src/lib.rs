@@ -410,16 +410,19 @@ impl EnergyEngine {
         }
         let result = if event.schema == power() {
             let reading: PowerReading = serde_json::from_value(event.payload.clone())?;
-            self.note_provenance(&event.provenance());
             self.ingest_power(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
         } else {
             let reading: EnergyReading = serde_json::from_value(event.payload.clone())?;
-            self.note_provenance(&event.provenance());
             self.ingest_energy(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
         };
-        result
+        // Only a reading the tracker actually counted can taint the totals.
+        let counted = result
             .map(|role| role.is_some())
-            .map_err(|err| SdkError::handler("invalid_energy_reading", err.to_string()))
+            .map_err(|err| SdkError::handler("invalid_energy_reading", err.to_string()))?;
+        if counted {
+            self.note_provenance(&event.provenance());
+        }
+        Ok(counted)
     }
 
     /// Rejects a reading dated too far behind or ahead of the bus clock.

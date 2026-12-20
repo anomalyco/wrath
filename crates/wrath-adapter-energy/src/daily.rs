@@ -154,6 +154,13 @@ impl DailyLedger {
         row.source = source.to_string();
 
         let date_key = row.date.clone();
+        // A date older than everything retained would be pruned straight away: not a change.
+        if self.days.len() >= MAX_RETAINED_DAILY_DATES
+            && !self.days.contains_key(&date_key)
+            && self.days.keys().next().is_some_and(|oldest| date_key < *oldest)
+        {
+            return Ok(false);
+        }
         let entry = self.days.entry(date_key).or_default();
         if let Some(existing) = entry.get(source) {
             if *existing == row {
@@ -329,6 +336,14 @@ mod tests {
                 .ingest(sample(&day, 10.0, true, "2026-12-18T12:00:00Z"), "/sunrun/site", today, now, None)
                 .unwrap();
         }
+        assert_eq!(ledger.len_dates(), MAX_RETAINED_DAILY_DATES);
+
+        // A backfilled day older than the retained window is valid but not kept.
+        let old = (today - Duration::days(200)).format("%Y-%m-%d").to_string();
+        let changed = ledger
+            .ingest(sample(&old, 10.0, true, "2026-12-18T12:00:00Z"), "/sunrun/site", today, now, None)
+            .unwrap();
+        assert!(!changed);
         assert_eq!(ledger.len_dates(), MAX_RETAINED_DAILY_DATES);
     }
 }

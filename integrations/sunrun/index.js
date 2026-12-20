@@ -102,29 +102,53 @@ function localDateInZone(ms, tz) {
     return formatUtcDate(ms);
 }
 
+// The zone's UTC offset in effect at the instant `ms`.
+function zoneOffsetMs(ms, tz) {
+    const p = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+    }).formatToParts(new Date(ms));
+    const get = (t) => Number(p.find((x) => x.type === t)?.value);
+    const h = get("hour") === 24 ? 0 : get("hour");
+    return Date.UTC(get("year"), get("month") - 1, get("day"), h, get("minute"), get("second")) - ms;
+}
+
 function dayMidnightIso(dateStr, tz) {
     const parts = dateStr.split("-").map(Number);
     const utcGuess = Date.UTC(parts[0], parts[1] - 1, parts[2], 0, 0, 0);
     if (tz && tz !== "UTC" && typeof Intl !== "undefined" && Intl.DateTimeFormat) {
         try {
-            const p = new Intl.DateTimeFormat("en-US", {
-                timeZone: tz,
-                year: "numeric",
-                month: "2-digit",
-                day: "2-digit",
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit",
-                hour12: false,
-            }).formatToParts(new Date(utcGuess));
-            const get = (t) => Number(p.find((x) => x.type === t)?.value);
-            const h = get("hour") === 24 ? 0 : get("hour");
-            const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), h, get("minute"), get("second"));
-            const offsetMs = asUtc - utcGuess;
-            return new Date(utcGuess - offsetMs).toISOString();
+            // Re-read the offset at the candidate local midnight: a DST change between UTC
+            // midnight and local midnight would otherwise shift the boundary by an hour.
+            const candidate = utcGuess - zoneOffsetMs(utcGuess, tz);
+            const offsetMs = zoneOffsetMs(candidate, tz);
+            if (Number.isFinite(offsetMs)) return new Date(utcGuess - offsetMs).toISOString();
         } catch (_) {}
     }
     return `${dateStr}T00:00:00.000Z`;
+}
+
+const ROW_TS_RE = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}:?\d{2})?)?$/;
+const UTC_MIDNIGHT_RE = /^00:00(?::00(?:\.0+)?)?$/;
+
+// The home-local day a Sunrun row belongs to. A dated instant (with an offset) is read in the
+// site's zone so rows near midnight do not drift a day; a bare date, an offset-less local time
+// or a UTC-midnight label already names the local day.
+function rowDate(timestamp, tz) {
+    if (typeof timestamp !== "string") return null;
+    const m = ROW_TS_RE.exec(timestamp);
+    if (!m) return null;
+    if (!m[3] || (m[3] === "Z" && UTC_MIDNIGHT_RE.test(m[2]))) return m[1];
+    const ms = Date.parse(timestamp);
+    if (!Number.isFinite(ms)) return null;
+    const date = localDateInZone(ms, tz);
+    return DATE_RE.test(date) ? date : null;
 }
 
 function findAggregateBattery(groups) {
@@ -138,10 +162,10 @@ function findAggregateBattery(groups) {
 }
 
 function normalizeDailyRow(row, batteryByDate, meta, todayStr, nowIso) {
-    if (!row || typeof row.timestamp !== "string") return null;
-    const date = row.timestamp.slice(0, 10);
-    if (!DATE_RE.test(date)) return null;
+    if (!row) return null;
     const tz = meta.timezone || "UTC";
+    const date = rowDate(row.timestamp, tz);
+    if (!date || !DATE_RE.test(date)) return null;
     const out = {
         date,
         timezone: tz,
@@ -327,9 +351,8 @@ export const run = wrath.definePollingIntegration({
                 const agg = findAggregateBattery(batGroups);
                 const perf = Array.isArray(agg?.performanceData) ? agg.performanceData : [];
                 for (const b of perf) {
-                    if (b && typeof b.timestamp === "string") {
-                        batteryByDate.set(b.timestamp.slice(0, 10), b);
-                    }
+                    const date = rowDate(b?.timestamp, meta.timezone);
+                    if (date) batteryByDate.set(date, b);
                 }
             } catch (_) {}
         }
