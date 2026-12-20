@@ -52,6 +52,8 @@ pub struct PluginContract {
     pub helpers: Vec<Item>,
     pub fixture: FixtureInfo,
     pub traits: Vec<TraitInfo>,
+    /// Traits a profile may name besides `traits`: `connection_status` and the services.
+    pub service_traits: Vec<ServiceTraitInfo>,
     pub portable_templates: Vec<&'static str>,
     pub commands: Vec<Item>,
 }
@@ -130,6 +132,30 @@ pub struct TransportInfo {
 pub struct FixtureInfo {
     pub file: &'static str,
     pub fields: Vec<Item>,
+}
+
+/// A service trait (or `connection_status`) a profile may name: the schema it publishes and
+/// the request it takes, if any.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceTraitInfo {
+    pub name: &'static str,
+    pub schema: &'static str,
+    pub request: Option<&'static str>,
+}
+
+fn service_traits() -> Vec<ServiceTraitInfo> {
+    let mut out = vec![ServiceTraitInfo {
+        name: "connection_status",
+        schema: "connection_status@1",
+        request: None,
+    }];
+    for &name in crate::traits::SERVICE_TRAITS {
+        if let Some((schema, request)) = crate::traits::service(name) {
+            out.push(ServiceTraitInfo { name, schema, request });
+        }
+    }
+    out
 }
 
 /// One trait a profile may name.
@@ -339,7 +365,7 @@ pub fn contract() -> PluginContract {
             "An mqtt plugin receives whole messages on one exact topic from the hub's broker and cannot publish. The topic may not contain # or + wildcards.",
             "Secrets are fields of kind secret, referenced as secret://<key> in headers, query or auth. The script never reads their value.",
             "The id cannot be the id of a bundled integration or a name the hub keeps for itself.",
-            "Every trait in a profile must be a trait listed below; emit only traits the device's profile declares, plus availability.",
+            "Every trait in a profile must be a trait or service trait listed below (connection_status included); emit only traits the device's profile declares, plus availability.",
             "Device ids are letters, digits, dashes and underscores; make one with wrath.deviceId(raw).",
             "No files, environment, modules or system clock: use ctx.clock, ctx.kv and ctx.crypto.",
         ],
@@ -351,8 +377,8 @@ pub fn contract() -> PluginContract {
                 ctx_binding: "ctx.http.fetch({ host, path, method, query, headers, body })",
                 fixture_supported: true,
                 fixture_input: Some("httpReplies"),
-                options: vec!["port", "tls", "cidrs", "headers", "query", "auth"],
-                notes: "host is an IPv4 address from ctx.targets. tls is true, { tofu: true }, { spkiSha256: hex } or { pinByHost: true }. A reply has status, headers, text, bytes, ok and json().",
+                options: vec!["port", "tls", "cidrs", "headers", "query", "auth", "cleartext"],
+                notes: "host is an IPv4 address from ctx.targets. tls is true, { tofu: true }, { spkiSha256: hex } or { pinByHost: true }. Without tls, a secret in headers, query or basic/bearer auth is refused unless cleartext: true says the device offers nothing better; the setup screen then warns that it crosses the network unencrypted. cleartext cannot be combined with tls. A reply has status, headers, text, bytes, ok and json().",
             },
             TransportInfo {
                 name: "cloudHttp",
@@ -454,6 +480,7 @@ pub fn contract() -> PluginContract {
             ],
         },
         traits,
+        service_traits: service_traits(),
         portable_templates: PORTABLE_TEMPLATES.to_vec(),
         commands: vec![
             item("wrath plugins spec", "This guide; wrath --json plugins spec prints the contract as JSON."),
@@ -677,6 +704,17 @@ pub fn render_markdown(c: &PluginContract) -> String {
         );
     }
 
+    s.push_str("\n## Service traits\n\nA profile may also name these. Each publishes a fixed schema; some take a fixed request.\n\n| Name | Schema | Request |\n| --- | --- | --- |\n");
+    for t in &c.service_traits {
+        let _ = writeln!(
+            s,
+            "| `{}` | `{}` | {} |",
+            t.name,
+            t.schema,
+            t.request.map_or_else(|| "none".to_string(), |r| format!("`{r}`"))
+        );
+    }
+
     let templates: Vec<String> = c
         .portable_templates
         .iter()
@@ -710,6 +748,24 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort_unstable();
         assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn service_traits_and_connection_status_are_in_the_contract_and_accepted() {
+        let c = contract();
+        let names: Vec<&str> = c.service_traits.iter().map(|t| t.name).collect();
+        assert_eq!(names.len(), crate::traits::SERVICE_TRAITS.len() + 1);
+        for name in ["connection_status", "notification", "television", "camera_snapshot"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        for t in &c.service_traits {
+            let profile = wrath_core::DeviceProfile::new("device", [t.name]).expect(t.name);
+            assert!(crate::traits::validate_profile(&profile).is_ok(), "{}", t.name);
+        }
+        let lan = c.transports.iter().find(|t| t.name == "lanHttp").unwrap();
+        assert!(lan.options.contains(&"cleartext"));
+        let text = render_markdown(&c);
+        assert!(text.contains("notify.send.request@1"));
     }
 
     #[test]

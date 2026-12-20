@@ -19,7 +19,7 @@
 //! Secret values are read from an environment variable or stdin, never from a command-line
 //! flag, so they do not appear in the process list or shell history.
 
-use std::io::Read as _;
+use std::io::{BufRead as _, IsTerminal as _, Read as _};
 use std::path::Path;
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -261,6 +261,18 @@ fn read_secret(
         Some(name) => Zeroizing::new(std::env::var(name).map_err(|_| {
             format!("environment variable {name} is not set (refusing to read {label} from a flag)")
         })?),
+        None if std::io::stdin().is_terminal() => {
+            // A person is typing: ask, hide what they type, and stop at the first line
+            // instead of waiting for an end-of-input they may not know how to send.
+            eprint!("Enter {label}: ");
+            let mut buffer = Zeroizing::new(String::new());
+            {
+                let _hidden = NoEcho::start();
+                std::io::stdin().lock().read_line(&mut buffer)?;
+            }
+            eprintln!();
+            buffer
+        }
         None => {
             let mut buffer = Zeroizing::new(String::new());
             std::io::stdin().read_to_string(&mut buffer)?;
@@ -274,6 +286,38 @@ fn read_secret(
         return Err(format!("{label} is empty").into());
     }
     Ok(value)
+}
+
+/// Turns terminal echo off while it lives and back on when dropped, so a typed secret or
+/// passphrase is not shown. Only start it when standard input is a terminal: piped input
+/// never touches terminal settings.
+pub struct NoEcho {
+    active: bool,
+}
+
+impl NoEcho {
+    /// Turns echo off. Does nothing (and restores nothing) when `stty` is unavailable.
+    pub fn start() -> Self {
+        let active = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        Self { active }
+    }
+}
+
+impl Drop for NoEcho {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
 }
 
 #[cfg(test)]

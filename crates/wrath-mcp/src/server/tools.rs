@@ -26,20 +26,20 @@ impl McpServer {
         let boolean = json!({"type":"boolean"});
         let event_id = json!({"type":"string","format":"uuid"});
         let cause = json!({"oneOf":[event_id,{"type":"array","minItems":1,"maxItems":1,"items":event_id}]});
-        let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Reuse only for exact retries."});
+        let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Exact retries only."});
         let mut tools = vec![
-            json!({"name":"home_status","description":"Rooms, health, overrides and approvals.","inputSchema":no_args}),
-            json!({"name":"list_devices","description":"Find devices. Continue with next_cursor.",
+            json!({"name":"home_status","description":"Rooms, health, overrides, approvals.","inputSchema":no_args}),
+            json!({"name":"list_devices","description":"Find devices; use next_cursor.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{
                     "room":string,"kind":string,"hazard":{"enum":["normal","protected_load","critical"]},
                     "available":boolean,"has_issue":boolean,"overridden":boolean,"query":string,
                     "include_actions":boolean,"limit":{"type":"integer","default":40},"cursor":string
                 }}}),
-            json!({"name":"get_device","description":"Actions, limits and history by id, path or name.",
+            json!({"name":"get_device","description":"Actions, limits, history by id/path/name.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{
                     "device":string,"history":{"enum":["5m","1h","1d"]},"from":{"type":"string","format":"date-time"}
                 },"required":["device"]}}),
-            json!({"name":"control_device","description":"Preview or change one device. Units: Celsius, kelvin, percent.",
+            json!({"name":"control_device","description":"Change/preview device (C, K, %; fan timer: value s, 0=off; eco: option on/off).",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action"],"properties":{
                     "device":string,"action":{"type":"string","enum":CONTROL_ACTIONS},
                     "dry_run":boolean,"idempotency_key":key,"caused_by":cause,
@@ -49,25 +49,25 @@ impl McpServer {
                 }}}),
             json!({"name":"list_scenes","description":"List scenes and optional members.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean,"cursor":string,"limit":{"type":"integer"}}}}),
-            json!({"name":"activate_scene","description":"Run or preview a scene by id or name.",
+            json!({"name":"activate_scene","description":"Run or preview a scene.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string,"dry_run":boolean,"caused_by":cause},"required":["scene"]}}),
-            json!({"name":"undo_action","description":"Restore unchanged devices within five minutes.",
+            json!({"name":"undo_action","description":"Undo unchanged devices within 5m.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["undo_token"],"properties":{"undo_token":string}}}),
-            json!({"name":"request_approval","description":"Ask an admin for a protected change.",
+            json!({"name":"request_approval","description":"Ask admin for protected change.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action","reason"],
                     "properties":{"device":string,"action":string,"value":{"type":"number"},"option":string,"reason":string,"caused_by":cause}}}),
             json!({"name":"list_routines","description":"List routines and drafts.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"cursor":string,"limit":{"type":"integer"},
                     "lifecycle":{"enum":["active","paused","shadow","pending_approval"]}}}}),
-            json!({"name":"get_routine","description":"Inspect a routine or draft by id.",
+            json!({"name":"get_routine","description":"Inspect routine/draft by id.",
                 "inputSchema":{"type":"object","required":["routine"],"additionalProperties":false,"properties":{"routine":string}}}),
-            json!({"name":"simulate_routine","description":"Replay a routine or spec. See wrath://spec/flow-v1.",
+            json!({"name":"simulate_routine","description":"Replay routine/spec (wrath://spec/flow-v1).",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"routine":string,"spec":{"type":"object"},
                     "window":{"enum":["24h","7d"]},"synthetic_events":{"type":"array"},"initial_states":{"type":"array"}}}}),
-            json!({"name":"propose_routine","description":"Replay seven days and stage for admin review.",
+            json!({"name":"propose_routine","description":"Replay 7d; stage for admin review.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["spec","reason"],"properties":{
                     "spec":{"type":"object"},"reason":string,"replaces":string,"mode":{"enum":["shadow","pending_approval"]},"caused_by":cause}}}),
-            json!({"name":"explain_causality","description":"Trace a device or routine. Use 24h, 7d, RFC3339 or start/end.",
+            json!({"name":"explain_causality","description":"Trace device/routine (24h, 7d, RFC3339, start/end).",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"device":string,"routine":string,
                     "at_or_window":string,"window":{"enum":["24h","7d"]},"at":{"type":"string","format":"date-time"},"event_id":event_id}}}),
             json!({
@@ -107,8 +107,7 @@ impl McpServer {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 600000,
-                            "default": 5000,
-                            "description": "How long to wait for the answer, in milliseconds (1 to 600000)"
+                            "description": "How long to wait for the answer, in milliseconds (1 to 600000). Default 60000, longer for a lock, door, valve or alarm, which may wait for approval"
                         },
                         "timeout_ms": {
                             "type": "integer",

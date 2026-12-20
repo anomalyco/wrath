@@ -31,8 +31,15 @@ impl McpServer {
                 None,
             );
         };
-        let deadline_ms =
-            clamp_deadline_ms(parsed.deadline_ms.or(parsed.timeout_ms).unwrap_or(5_000));
+        // Unless asked otherwise, wait as long as control_device would: a lock, door, valve or
+        // the alarm may first wait for a person's approval, then for the device to confirm.
+        let deadline_ms = match parsed.deadline_ms.or(parsed.timeout_ms) {
+            Some(asked) => clamp_deadline_ms(asked),
+            None => {
+                let (_, kind) = self.target_name_and_kind(&path, &schema).await;
+                clamp_deadline_ms(wrath_protocol::deadlines::default_deadline_ms(kind, CONTROL_DEADLINE_MS))
+            }
+        };
         let what = format!("This request to {}", device_words(&path));
         let body = SubmitRequestBody {
             path, schema, payload: parsed.payload, deadline_ms, caused_by: parsed.caused_by.map(EventId),
@@ -614,14 +621,19 @@ struct ControlToolArgs {
     seconds: Option<i64>,
 }
 
+/// The longest fan timer `set_fan_timer` asks for: one day.
+const MAX_FAN_TIMER_SECS: u64 = 86_400;
+
 /// The actions `control_device` accepts.
-pub(super) const CONTROL_ACTIONS: [&str; 30] = [
+pub(super) const CONTROL_ACTIONS: [&str; 32] = [
     "turn_on",
     "turn_off",
     "toggle",
     "set_brightness",
     "set_temperature",
     "set_mode",
+    "set_fan_timer",
+    "set_eco",
     "set_position",
     "set_volume",
     "set_speed",
@@ -658,6 +670,8 @@ pub(super) fn sample_for(word: &str, device: &Device) -> (Option<f64>, Option<&'
         "set_value" => (Some(device.state.get("min").and_then(Value::as_f64).unwrap_or(0.0)), None, None),
         "choose_option" => (None, Some("next"), None),
         "set_mode" => (None, Some("heat"), None),
+        "set_fan_timer" => (Some(900.0), None, None),
+        "set_eco" => (None, Some("on"), None),
         _ => (Some(50.0), None, None),
     }
 }
@@ -696,6 +710,26 @@ pub(super) fn control_action(
             .and_then(ThermostatMode::parse)
             .map(Action::Mode)
             .ok_or_else(|| format!("{word} needs heat, cool, auto or off in 'option'.")),
+        "set_fan_timer" => {
+            // Seconds in 'value' (or 'seconds'); 0 turns the fan timer off.
+            let secs = value.or_else(|| seconds.map(|s| s as f64));
+            secs.filter(|s| s.fract() == 0.0 && (0.0..=MAX_FAN_TIMER_SECS as f64).contains(s))
+                .map(|s| Action::FanTimer(s as u64))
+                .ok_or_else(|| {
+                    format!("{word} needs whole seconds from 0 to {MAX_FAN_TIMER_SECS} in 'value', for example 1800; 0 turns the fan timer off.")
+                })
+        }
+        "set_eco" => {
+            let from_option = option.and_then(|o| match o.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" => Some(true),
+                "off" | "false" | "no" => Some(false),
+                _ => None,
+            });
+            from_option
+                .or_else(|| value.map(|v| v != 0.0))
+                .map(Action::Eco)
+                .ok_or_else(|| format!("{word} needs on or off in 'option'."))
+        }
         "set_position" => setting(Setting::Position),
         "set_volume" => setting(Setting::Volume),
         "set_speed" => setting(Setting::Speed),

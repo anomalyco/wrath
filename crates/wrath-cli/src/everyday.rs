@@ -37,6 +37,11 @@ use crate::home::find::{self, Found};
 use crate::home::text;
 use crate::problem::{self, Exit, Problem};
 
+/// How long an event feed may stay silent before it counts as gone. The hub sends a keepalive
+/// every 15 seconds, so a healthy feed never waits this long; a half-open connection (the hub
+/// restarted, the Wi-Fi dropped) ends with an error instead of hanging forever.
+pub(crate) const SSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Where routines and scenes are managed.
 const ROUTINES_PATH: &str = "/adapters/flow";
 pub(crate) const ROUTINE_LIST: &str = "flow.list.request@1";
@@ -540,7 +545,8 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
     };
     let mut asks = hub.client.watch_events(&query).await
         .inspect_err(|e| warn(err, e))
-        .ok();
+        .ok()
+        .map(|stream| stream.idle_timeout(SSE_IDLE_TIMEOUT));
     // Connected precedes the first event. Read it in the same loop so errors surface once.
     let mut me: Option<PrincipalId> = None;
     let client = hub.client.clone();
@@ -935,7 +941,7 @@ async fn wait_to_get_there(
         capacity: Some(16),
         include_retained: Some(false),
     };
-    let mut stream = hub.client.watch_events(&query).await.ok()?;
+    let mut stream = hub.client.watch_events(&query).await.ok()?.idle_timeout(SSE_IDLE_TIMEOUT);
     let watch = async {
         // It may have got there before the feed opened.
         loop {
@@ -2111,6 +2117,10 @@ fn watch_room(rooms: &[wrath_protocol::Room], query: &str) -> Result<WatchRoom, 
 }
 
 pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mut W, err: &mut E) -> Done {
+    // Nothing asked for: stop before opening the feed, rather than after printing one line.
+    if args.limit == Some(0) {
+        return Ok(());
+    }
     let mut known: BTreeMap<String, Device> = hub
         .devices()
         .await?
@@ -2132,7 +2142,12 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
         include_retained: Some(false),
     };
     let home = crate::home_time::fetch(&hub.client).await;
-    let mut stream = hub.client.watch_events(&query).await.map_err(|e| hub.problem(&e))?;
+    let mut stream = hub
+        .client
+        .watch_events(&query)
+        .await
+        .map_err(|e| hub.problem(&e))?
+        .idle_timeout(SSE_IDLE_TIMEOUT);
     let mut lines = 0usize;
     // Changes waiting for approval, by correlation id: their approval, device and who asked.
     let mut waiting: BTreeMap<String, (uuid::Uuid, String, String)> = BTreeMap::new();

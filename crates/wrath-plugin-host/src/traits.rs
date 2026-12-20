@@ -18,6 +18,27 @@ pub const ALL_TRAITS: &[&TraitSpec] = &{
     specs
 };
 
+/// Service traits a profile may name besides [`ALL_TRAITS`]: each publishes a fixed schema
+/// (and, for some, takes a fixed request). The same names [`service`] knows.
+pub const SERVICE_TRAITS: &[&str] = &[
+    "calendar_event",
+    "calendar_feed",
+    "camera_snapshot",
+    "camera_status",
+    "detection",
+    "doorbell_ring",
+    "ev_charger",
+    "media_announce",
+    "media_status",
+    "notification",
+    "presence",
+    "printer3d",
+    "sonos_control",
+    "sonos_status",
+    "speaker_group",
+    "television",
+];
+
 /// Traits a plugin cannot name yet, and why.
 pub const NOT_YET: &[(&str, &str)] = &[];
 
@@ -105,7 +126,7 @@ impl StandardProfile for DeviceProfile {
 
 // Keep services in a closed vocabulary. A guest cannot choose schema names,
 // versions, retention or the relationship between a command and its answer.
-fn service(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+pub(crate) fn service(name: &str) -> Option<(&'static str, Option<&'static str>)> {
     Some(match name {
         "camera_snapshot" => ("camera.snapshot@1", None),
         "camera_status" => ("camera.status@1", None),

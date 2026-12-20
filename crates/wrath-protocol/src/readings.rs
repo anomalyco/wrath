@@ -635,6 +635,12 @@ fn project_thermostat(facts: &mut Facts<'_>, p: &mut Projection) {
         p.set("action", action);
     }
     if let Some(f) = family {
+        if let Some(eco) = facts.bool(f, thermostat::ECO) {
+            p.set(thermostat::ECO, eco);
+        }
+        if let Some(units) = facts.str(f, thermostat::DISPLAY_UNITS) {
+            p.set(thermostat::DISPLAY_UNITS, units.to_ascii_lowercase());
+        }
         if let Some(fan) = facts.str(f, "fan_timer_mode") {
             p.set("fan_timer_mode", fan.to_ascii_lowercase());
         }
@@ -974,6 +980,9 @@ fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
             p.part(format!("Battery {}%", level.round() as i64));
         }
     }
+    if let Some(charging) = facts.bool("battery", "charging") {
+        p.set("battery_charging", charging);
+    }
 }
 
 fn project_adaptive_lighting(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
@@ -1100,6 +1109,42 @@ mod tests {
         let reading = project(kind, Some(&retained), None, false);
         assert!(reading.state.get("fan_timer_mode").is_none());
         assert!(reading.state.get("fan_timer_seconds").is_none());
+    }
+
+    #[test]
+    fn thermostat_projects_eco_and_display_units_only_when_reported() {
+        let kind = DeviceKind::Thermostat;
+        let retained = seed(kind, BTreeMap::from([("thermostat".into(), json!({
+            "mode":"heat","target_celsius":21.0,"eco":true,"display_units":"Fahrenheit"
+        }))]));
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.state["eco"], true);
+        assert_eq!(reading.state["display_units"], "fahrenheit");
+        assert_eq!(reading.summary, "Heat, 21 °C");
+
+        let retained = seed(kind, BTreeMap::from([("thermostat".into(), json!({
+            "mode":"heat","target_celsius":21.0
+        }))]));
+        let reading = project(kind, Some(&retained), None, false);
+        assert!(reading.state.get("eco").is_none());
+        assert!(reading.state.get("display_units").is_none());
+        assert_eq!(reading.summary, "Heat, 21 °C");
+    }
+
+    #[test]
+    fn battery_charging_is_projected_only_when_reported() {
+        let kind = DeviceKind::Sensor;
+        let with = |battery: Value| {
+            let retained = seed(kind, BTreeMap::from([("battery".into(), battery)]));
+            project(kind, Some(&retained), None, false)
+        };
+        let charging = with(json!({"level": 80, "charging": true}));
+        let plain = with(json!({"level": 80}));
+        assert_eq!(charging.state["battery_charging"], true);
+        assert_eq!(charging.state["battery_percent"], 80.0);
+        assert!(plain.state.get("battery_charging").is_none());
+        assert_eq!(charging.summary, plain.summary);
+        assert_eq!(with(json!({"level": 80, "charging": false})).state["battery_charging"], false);
     }
 
     #[test]

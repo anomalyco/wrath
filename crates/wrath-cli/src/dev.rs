@@ -61,6 +61,9 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             let resp = client.list_grants().await?;
             format::write_grants(out, &resp, json)?;
         }
+        DevCommand::Watch(args) if args.limit == Some(0) => {
+            // Nothing asked for: stop before opening the feed, rather than after one event.
+        }
         DevCommand::Watch(args) => {
             let query = EventStreamQuery {
                 path_glob: Some(args.pattern),
@@ -69,7 +72,10 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
                 capacity: None,
                 include_retained: Some(!args.no_retained),
             };
-            let mut stream = client.watch_events(&query).await?;
+            let mut stream = client
+                .watch_events(&query)
+                .await?
+                .idle_timeout(crate::everyday::SSE_IDLE_TIMEOUT);
             let mut seen_events = 0usize;
 
             while let Some(item) = stream.next_message().await {

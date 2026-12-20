@@ -140,34 +140,71 @@ pub fn script_id_problem(id: &str) -> Option<String> {
     })
 }
 
-/// SHA-256 over the plain files directly in a plugin folder, by name, length and content.
-/// `None` when the folder cannot be read. Hidden files and links are left out, as the loader
-/// never reads them.
+/// SHA-256 over the files the loader reads from a plugin folder (`index.js`, `plugin.toml`,
+/// `codec.js`), by name, length and content; a missing file counts as missing. Other files
+/// never change what runs, so they are left out. `None` when one of those files cannot be
+/// read as the loader would read it: a link, not a plain file, or larger than the loader
+/// accepts. A folder that reads `None` later than it loaded counts as changed.
 fn folder_digest(dir: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
-    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|entry| (entry.file_name().to_string_lossy().to_string(), entry.path()))
-        .filter(|(name, _)| !name.starts_with('.'))
-        .collect();
-    files.sort();
+    use wrath_plugin_host::package::{
+        CODEC_FILE, MANIFEST_FILE, MAX_CODEC_BYTES, MAX_MANIFEST_BYTES, SCRIPT_FILE,
+    };
     let mut hash = Sha256::new();
-    for (name, path) in files {
-        let mut file = std::fs::File::open(&path).ok()?;
-        let len = file.metadata().ok()?.len();
+    for (name, max) in [
+        (SCRIPT_FILE, MAX_CODEC_BYTES),
+        (MANIFEST_FILE, MAX_MANIFEST_BYTES),
+        (CODEC_FILE, MAX_CODEC_BYTES),
+    ] {
         hash.update(name.as_bytes());
         hash.update([0]);
-        hash.update(len.to_le_bytes());
-        std::io::copy(&mut file, &mut hash).ok()?;
+        match read_capped_plain_file(&dir.join(name), max)? {
+            None => hash.update([0]),
+            Some(bytes) => {
+                hash.update([1]);
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(&bytes);
+            }
+        }
     }
     let mut hex = String::with_capacity(64);
     for byte in hash.finalize() {
         let _ = write!(hex, "{byte:02x}");
     }
     Some(hex)
+}
+
+/// Reads at most `max` bytes of the plain file at `path`. `Some(None)` when it does not
+/// exist; `None` when it is a link or not a plain file, when it is larger than `max`, or
+/// when it was swapped for another file between the check and the read.
+fn read_capped_plain_file(path: &Path, max: u64) -> Option<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let before = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    if !before.file_type().is_file() || before.len() > max {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // The path was checked without following links; the open file must be that same
+        // file, not one a link put there in between.
+        if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(Some(bytes))
 }
 
 fn ranges(network: Option<&PluginNetwork>) -> Option<Vec<&str>> {
@@ -1531,5 +1568,26 @@ export async function run(ctx) {
             secret_hosts(&govee, &Map::new()),
             vec!["openapi.api.govee.com".to_string()]
         );
+    }
+
+    #[test]
+    fn the_folder_digest_reads_only_the_loaded_files_and_refuses_oversize_or_linked_ones() {
+        use wrath_plugin_host::package::MAX_MANIFEST_BYTES;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.js"), "export const spec = {};").unwrap();
+        let first = folder_digest(dir.path()).expect("readable");
+        std::fs::write(dir.path().join("notes.txt"), "not read by the loader").unwrap();
+        assert_eq!(folder_digest(dir.path()).as_ref(), Some(&first));
+        std::fs::write(dir.path().join("index.js"), "export const spec = { a: 1 };").unwrap();
+        assert_ne!(folder_digest(dir.path()).as_ref(), Some(&first));
+        let big = vec![b'#'; MAX_MANIFEST_BYTES as usize + 1];
+        std::fs::write(dir.path().join("plugin.toml"), big).unwrap();
+        assert_eq!(folder_digest(dir.path()), None, "an oversize file is never hashed");
+        std::fs::remove_file(dir.path().join("plugin.toml")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("notes.txt"), dir.path().join("codec.js")).unwrap();
+            assert_eq!(folder_digest(dir.path()), None, "a link is never followed");
+        }
     }
 }

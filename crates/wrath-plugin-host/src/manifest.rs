@@ -1427,7 +1427,7 @@ fn http_transport(
             Some(HttpAuth::Basic { .. }) | Some(HttpAuth::Bearer { .. }) | Some(HttpAuth::Raw { .. })
         );
     if secret_as_is && !tls && !section.cleartext {
-        return problem("on the local network a secret in a header, a query or basic/bearer auth crosses the LAN unencrypted; use digest, or add [http] cleartext = true if the device offers nothing better (the setup screen will say so)");
+        return problem("on the local network a secret in a header, a query or basic/bearer auth crosses the LAN unencrypted; use digest, or set capabilities.lanHttp.cleartext: true in index.js (cleartext = true under [http] in a plugin.toml) if the device offers nothing better (the setup screen will say so)");
     }
     Ok((Transport::LanHttp { port }, cidrs, plan(section.cleartext)))
 }
