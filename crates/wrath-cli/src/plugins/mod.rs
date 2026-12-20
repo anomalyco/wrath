@@ -13,6 +13,11 @@
 //! - `wrath plugins install DIR` checks the plugin the same way, shows what it may reach that
 //!   the installed copy may not (asking for `--yes`), and puts it in place in one step.
 //! - `wrath plugins list` and `wrath plugins remove ID` read and change the hub's plugins folder.
+//! - `wrath plugins new ID --kind KIND` writes a working `index.js` and fixture to start from,
+//!   and `wrath plugins spec` prints the authoring contract (Markdown, or JSON with `--json`).
+
+mod scaffold;
+pub use scaffold::PluginKind;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -74,6 +79,20 @@ pub enum PluginsCommand {
         #[arg(long, value_name = "PATH")]
         data_dir: Option<PathBuf>,
     },
+    /// Start a new index.js plugin, with a fixture that wrath plugins test runs
+    New {
+        /// The plugin's id: lowercase letters, digits and dashes
+        #[arg(value_name = "ID")]
+        id: String,
+        /// The transport it uses
+        #[arg(long, value_enum)]
+        kind: PluginKind,
+        /// The folder to create <ID> in [default: this folder]
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
+    /// Print the plugin authoring guide: every trait, field, transport and limit
+    Spec,
     /// Take a plugin out of the hub's plugins folder
     Remove {
         /// The plugin's id
@@ -219,6 +238,18 @@ pub fn run<W: Write, E: Write>(
         } => {
             let data = data_dir(flag.as_deref(), config)?;
             install(dir, &data, *yes, json, out)
+        }
+        PluginsCommand::New { id, kind, out: dir } => {
+            scaffold::new(id, *kind, dir.as_deref(), json, out)
+        }
+        PluginsCommand::Spec => {
+            let contract = wrath_daemon::plugins::host::contract::contract();
+            if json {
+                crate::format::write_json(out, &contract).map_err(io_problem)
+            } else {
+                let text = wrath_daemon::plugins::host::contract::render_markdown(&contract);
+                out.write_all(text.as_bytes()).map_err(io_problem)
+            }
         }
         PluginsCommand::List { data_dir: flag } => {
             let data = data_dir(flag.as_deref(), config)?;

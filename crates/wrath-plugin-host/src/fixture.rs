@@ -44,10 +44,14 @@ pub const FIXTURE_FILE: &str = "tests/fixture.json";
 pub const MAX_FIXTURE_BYTES: usize = 1024 * 1024;
 /// The deadline when a fixture names none.
 pub const DEFAULT_DEADLINE_MS: u64 = 2_000;
-const MAX_ITEMS: usize = 1024;
+/// The shortest and longest deadline a fixture may ask for.
+pub const MIN_DEADLINE_MS: u64 = 100;
+pub const MAX_DEADLINE_MS: u64 = 15_000;
+/// The most entries in any one fixture list.
+pub const MAX_ITEMS: usize = 1024;
 const MAX_FACTS: usize = 1024;
 /// The hub drops larger MQTT messages, so a fixture may not rely on them.
-const MAX_MQTT_BYTES: usize = 8192;
+pub const MAX_MQTT_BYTES: usize = 8192;
 
 /// A frame: text as written, or bytes as `{ "base64": "..." }`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -186,7 +190,7 @@ impl ScriptFixture {
         Duration::from_millis(
             self.deadline_ms
                 .unwrap_or(DEFAULT_DEADLINE_MS)
-                .clamp(100, 15_000),
+                .clamp(MIN_DEADLINE_MS, MAX_DEADLINE_MS),
         )
     }
 }

@@ -50,8 +50,10 @@ pub const ADAPTER_ERROR_SCHEMA: &str = "adapter.error@1";
 
 const MAX_EVERY_SECS: u32 = 86_400;
 const MAX_STALE_AFTER: u32 = 100;
-const MAX_PROFILES: usize = 32;
-const MAX_FIELDS: usize = 32;
+/// The most device profiles one plugin declares.
+pub const MAX_PROFILES: usize = 32;
+/// The most top-level fields in one setup form.
+pub const MAX_FIELDS: usize = 32;
 
 /// A refusal of a `plugin.toml`: one plain sentence.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

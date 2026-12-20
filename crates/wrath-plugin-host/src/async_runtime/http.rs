@@ -16,7 +16,7 @@ use wrath_adapter_vault::{
     SystemDnsResolver,
 };
 
-pub(super) const MAX_BODY: usize = 512 * 1024;
+pub(crate) const MAX_BODY: usize = 512 * 1024;
 
 pub(super) fn broker(source: &Arc<EgressBroker>) -> Arc<EgressBroker> {
     if source.config().max_redirects == 0 && source.config().max_response_bytes <= MAX_BODY {

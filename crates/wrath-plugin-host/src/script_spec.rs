@@ -39,6 +39,13 @@ pub struct ScriptPackage {
 /// the socket with broker messages, so nothing ever connects to it.
 const MQTT_PLACEHOLDER_PORT: u64 = 1502;
 
+/// CPU budget for evaluating the `spec` initializer once, during inspection.
+pub const SPEC_TIMEOUT_MS: u64 = 10;
+/// Heap budget for evaluating the `spec` initializer.
+pub const SPEC_HEAP_BYTES: u64 = 1024 * 1024;
+/// The most cloud hosts `egressHosts` may name.
+pub const MAX_EGRESS_HOSTS: usize = 32;
+
 pub(crate) fn diagnostic(d: Diagnostic) -> PluginProblem {
     PluginProblem(format!(
         "index.js: {}: {}",
@@ -153,8 +160,8 @@ impl ScriptPackage {
                 .map_err(invalid)?;
         let inspect = Runtime::make().clock(FixedClock(0)).limits(Limits {
             clock: Clock::ThreadCpu,
-            timeout_ms: Some(10),
-            max_heap_bytes: Some(1024 * 1024),
+            timeout_ms: Some(SPEC_TIMEOUT_MS),
+            max_heap_bytes: Some(SPEC_HEAP_BYTES),
             max_output_bytes: Some(MAX_MANIFEST_BYTES as usize),
             max_source_bytes: Some(MAX_CODEC_BYTES as usize * 4),
             ..Limits::default()
@@ -201,7 +208,7 @@ impl ScriptPackage {
         let hosts: Vec<String> = match caps.remove("egressHosts") {
             Some(raw) => {
                 let hosts: Vec<String> = serde_json::from_value(raw).map_err(invalid)?;
-                if hosts.is_empty() || hosts.len() > 32 {
+                if hosts.is_empty() || hosts.len() > MAX_EGRESS_HOSTS {
                     return Err(invalid("expected 1 to 32 cloud hosts"));
                 }
                 for host in &hosts {

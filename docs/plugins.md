@@ -5,6 +5,26 @@ A plugin adds a device or service that Wrath does not support yet. It is one Jav
 [integrations/](../integrations/) use the same format, and some of them make good starting
 points (see [Starting from a bundled integration](#starting-from-a-bundled-integration)).
 
+## Start here
+
+Two commands give a person or a coding agent everything needed to write a plugin:
+
+```sh
+wrath plugins spec
+wrath plugins new my-sensor --kind lan-http
+```
+
+`wrath plugins spec` prints the live authoring contract, generated from the hub's own checks:
+every trait and its fields, the five transports, setup field kinds, `ctx` and `wrath` helpers,
+limits and the fixture format. `wrath --json plugins spec` prints the same as JSON, and the
+Markdown works as a skill file for a coding agent.
+
+`wrath plugins new <id> --kind <kind>` writes `<id>/index.js` and a `tests/fixture.json` that
+passes `wrath plugins test` as it is. The kinds are `lan-http`, `cloud-http`, `tcp`, `udp` and
+`mqtt`; a `udp` plugin gets no fixture, because UDP plugins cannot run offline yet. Add
+`--out <dir>` to create it somewhere other than this folder. Then change the template to match
+your device and its fixture to a real, redacted message or reply.
+
 ## What a plugin is
 
 `index.js` exports two things:
@@ -246,7 +266,8 @@ read how a device protocol works, not as a starting point.
 
 ## Writing one with a coding agent
 
-To support a device Wrath does not know yet, point a coding agent at this page and one of the
+To support a device Wrath does not know yet, give a coding agent the output of
+`wrath plugins spec`, have it start with `wrath plugins new <id> --kind <kind>` or one of the
 templates above, describe the device and how it talks, and ask for a single `index.js` and a
 `tests/fixture.json` built from a real, redacted message or reply. Run
 `wrath plugins test` on the result before you install it, read what it may reach, and check its

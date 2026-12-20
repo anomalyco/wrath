@@ -569,6 +569,8 @@ Each option of `wrath` and `wrathd`, command by command. `wrath <command> --help
 - `wrath plugins install <DIR> --data-dir <PATH>`, `wrath plugins list --data-dir <PATH>` and `wrath plugins remove <id> --data-dir <PATH>`: the hub's data folder, whose `plugins` folder they use (the one in the hub's `wrath.toml` unless you say).
 - `wrath plugins test <DIR> --fixture <PATH>`: run an `index.js` plugin's `run(ctx)` offline against this fixture instead of `<DIR>/tests/fixture.json` (see [Plugins](plugins.md#testing-with-a-fixture)).
 - `wrath plugins install <DIR> --yes`: install an update that may reach more than the copy installed now, without asking.
+- `wrath plugins new <ID> --kind <KIND>`: start a new `index.js` plugin for this transport (`lan-http`, `cloud-http`, `tcp`, `udp` or `mqtt`), with a `tests/fixture.json` that `wrath plugins test` runs (none for `udp`, which runs only on the hub); `wrath plugins new <ID> --out <DIR>`: the folder to create `<ID>` in (this folder unless you say).
+- `wrath plugins spec`: print the plugin authoring guide, generated from the hub's own checks: every trait and its fields, the transports, setup field kinds, helpers and limits. `wrath --json plugins spec` prints the same contract as JSON for coding agents.
 
 **`wrathd`**
 

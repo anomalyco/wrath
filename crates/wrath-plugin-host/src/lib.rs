@@ -51,6 +51,7 @@
 #![forbid(unsafe_code)]
 
 pub mod async_runtime;
+pub mod contract;
 pub mod fixture;
 pub mod script_spec;
 pub use async_runtime::ScriptAdapter;

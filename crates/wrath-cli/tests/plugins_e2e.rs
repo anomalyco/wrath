@@ -891,3 +891,100 @@ fn an_http_plugin_fixture_answers_fetch_offline_and_ends_at_its_deadline() {
         text(&failed)
     );
 }
+
+#[test]
+fn new_scaffolds_a_plugin_for_every_kind_that_passes_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (kind, fixture) in [
+        ("lan-http", true),
+        ("cloud-http", true),
+        ("tcp", true),
+        ("mqtt", true),
+        ("udp", false),
+    ] {
+        let id = format!("my-{kind}");
+        let made = wrath(&["plugins", "new", &id, "--kind", kind, "--out", s(tmp.path())]);
+        assert!(made.status.success(), "{kind}: {}", text(&made));
+        let dir = tmp.path().join(&id);
+        assert!(dir.join("index.js").is_file(), "{kind}");
+        assert_eq!(dir.join("tests/fixture.json").is_file(), fixture, "{kind}");
+        assert!(text(&made).contains("wrath plugins test"), "{kind}: {}", text(&made));
+        if !fixture {
+            assert!(text(&made).contains("without opening a socket"), "{}", text(&made));
+        }
+
+        let tested = wrath(&["--json", "plugins", "test", s(&dir)]);
+        assert!(tested.status.success(), "{kind}: {}", text(&tested));
+        let doc: Value = serde_json::from_slice(&tested.stdout).unwrap();
+        assert_eq!(doc["id"], Value::from(id.as_str()), "{kind}: {doc}");
+        assert_eq!(doc["compiled"], true, "{kind}: {doc}");
+        assert_eq!(doc["executed"], fixture, "{kind}: {doc}");
+        if fixture {
+            assert_eq!(doc["passed"], true, "{kind}: {doc}");
+            assert!(doc["failures"].as_array().unwrap().is_empty(), "{kind}: {doc}");
+        }
+    }
+
+    // The JSON form names the files it wrote.
+    let made = wrath(&["--json", "plugins", "new", "json-meter", "--kind", "mqtt", "--out", s(tmp.path())]);
+    assert!(made.status.success(), "{}", text(&made));
+    let doc: Value = serde_json::from_slice(&made.stdout).unwrap();
+    assert_eq!(doc["kind"], "mqtt");
+    assert_eq!(doc["fixture"], true);
+    assert!(doc["files"].as_array().unwrap().contains(&Value::from("tests/fixture.json")));
+}
+
+#[test]
+fn new_refuses_bundled_ids_bad_ids_and_existing_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let refused = wrath(&["plugins", "new", "solar", "--kind", "mqtt", "--out", s(tmp.path())]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("bundled integration"), "{}", text(&refused));
+    assert!(!tmp.path().join("solar").exists());
+
+    let refused = wrath(&["plugins", "new", "Bad_Id", "--kind", "tcp", "--out", s(tmp.path())]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(!tmp.path().join("Bad_Id").exists());
+
+    let dir = tmp.path().join("taken");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("index.js"), "keep me").unwrap();
+    let refused = wrath(&["plugins", "new", "taken", "--kind", "lan-http", "--out", s(tmp.path())]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("already exists"), "{}", text(&refused));
+    assert_eq!(fs::read_to_string(dir.join("index.js")).unwrap(), "keep me");
+    assert!(!dir.join("tests").exists());
+}
+
+#[test]
+fn spec_prints_the_contract_as_json_and_markdown() {
+    let output = wrath(&["--json", "plugins", "spec"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["schemaVersion"], 1);
+    let transports: Vec<&str> = doc["transports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for name in ["lanHttp", "cloudHttp", "tcp", "udp", "mqtt"] {
+        assert!(transports.contains(&name), "{name}: {transports:?}");
+    }
+    let traits: Vec<&str> = doc["traits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for name in ["power", "switch", "energy_daily"] {
+        assert!(traits.contains(&name), "{name}: {traits:?}");
+    }
+
+    let output = wrath(&["plugins", "spec"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let words = String::from_utf8_lossy(&output.stdout);
+    assert!(words.starts_with("# "), "{words}");
+    assert!(words.contains("wrath plugins new"), "{words}");
+    assert!(!words.contains('\u{2014}') && !words.contains('\u{00B7}'));
+}

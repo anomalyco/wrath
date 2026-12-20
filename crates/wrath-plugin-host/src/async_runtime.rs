@@ -11,6 +11,7 @@ mod tls_pin;
 
 pub(crate) use bus::grant_discovery;
 pub(crate) use http::reserved_header;
+pub(crate) use http::MAX_BODY as MAX_HTTP_BODY_BYTES;
 
 use crate::manifest::{FieldKind, Transport, PLUGIN_KV_BYTES};
 use crate::psychoscript::{hex_of, unhex, MAX_CODEC_BYTES, MAX_OUTPUT_BYTES, SLICE_MS};
@@ -32,6 +33,10 @@ use wrath_adapter_vault::{EgressBroker, EgressRequest, EgressResponse};
 use wrath_core::{Adapter, AdapterContext, AdapterManifest, CoreError};
 
 pub(crate) const HEAP_BYTES: u64 = 8 * 1024 * 1024;
+/// Network operations (fetch, connect, send, broadcast) one plugin may start per second.
+pub(crate) const NETWORK_CALLS_PER_SEC: u32 = 32;
+/// How long `ctx.mqtt.recv()` or a receive-only `ctx.tcp.recv()` waits before it throws.
+pub(crate) const INPUT_WAIT_SECS: u64 = 30;
 
 pub(crate) fn limits() -> Limits {
     Limits {
@@ -212,7 +217,7 @@ impl ScriptAdapter {
                     let Some(input) = input else {
                         return Err(error("MQTT input unavailable"));
                     };
-                    tokio::time::timeout(Duration::from_secs(30), input())
+                    tokio::time::timeout(Duration::from_secs(INPUT_WAIT_SECS), input())
                         .await
                         .ok()
                         .flatten()
@@ -226,7 +231,7 @@ impl ScriptAdapter {
             let recv = HostFunction::new_async(move |_, _| {
                 let input = input.clone();
                 async move {
-                    tokio::time::timeout(Duration::from_secs(30), input())
+                    tokio::time::timeout(Duration::from_secs(INPUT_WAIT_SECS), input())
                         .await
                         .ok()
                         .flatten()
@@ -309,7 +314,7 @@ impl Adapter for ScriptAdapter {
             self.manifest().principal.clone(),
             Default::default(),
             wrath_core::RateLimit {
-                max_events: 32,
+                max_events: NETWORK_CALLS_PER_SEC,
                 window_ms: 1000,
                 cooldown_ms: None,
             },
