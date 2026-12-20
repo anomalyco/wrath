@@ -685,6 +685,49 @@ async fn an_announcement_prepares_loads_holds_and_restores() {
 }
 
 #[tokio::test]
+async fn an_announcement_whose_request_runs_out_of_time_still_restores() {
+    let (receiver, port) = start_fake_receiver(false).await;
+    let (harness, adapter) = start_adapter(port).await;
+    await_connected(&harness).await;
+    let announce = pin_announce(&harness, &adapter);
+
+    // The request's deadline passes long before the hold ends, so its handler is dropped.
+    let _ = harness
+        .request_as(
+            &PrincipalId::root(),
+            DEVICE_PATH,
+            announce,
+            json!({
+                "action": "announce",
+                "uri": ANNOUNCE_URI,
+                "kind": "doorbell",
+                "volume": 0.8,
+                "duration_ms": 1_500
+            }),
+            300,
+        )
+        .await;
+
+    // The receiver is still restored, and is free for the next media command.
+    await_receiver("the restore after a cancelled announcement", || {
+        !receiver.is_launched()
+            && receiver.volume().0 == 0.25
+            && receiver.payloads_of("STOP").len() == 1
+    })
+    .await;
+    let control = control_schema_name().expect("schema name");
+    let launched = harness
+        .request(
+            DEVICE_PATH,
+            control,
+            json!({ "action": "launch_app", "app_id": "CC1AD845" }),
+        )
+        .await
+        .expect("the request is answered");
+    assert_eq!(launched.payload["ok"], true, "{:?}", launched.payload);
+}
+
+#[tokio::test]
 async fn an_announcement_uri_outside_the_local_network_is_refused() {
     let (receiver, port) = start_fake_receiver(false).await;
     let (harness, adapter) = start_adapter(port).await;

@@ -18,7 +18,7 @@ use wrath_adapter_sdk::schemas::{
 };
 use wrath_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, LastWord, RequestContext, SdkError, SdkResult,
-    SseConfig, ThingHandle,
+    SseConfig, ThingHandle, WordStamp,
 };
 use wrath_adapter_sdk::wrath_core::{SchemaName, SchemaPattern};
 
@@ -603,17 +603,19 @@ fn emit_changed(words: &LastWord, handle: &ThingHandle, path: &str, fact: &HueFa
     match fact.word() {
         Some((schema, value)) => {
             let schema = schema_name(schema);
+            // A failed emit is not remembered, so the bridge's next identical word retries it.
             words.device_reported(handle.path().as_str(), schema.as_str(), &value, |changed| {
-                if changed {
-                    emit_fact(handle, path, fact);
-                }
+                !changed || emit_fact(handle, path, fact)
             });
         }
-        None => emit_fact(handle, path, fact),
+        None => {
+            emit_fact(handle, path, fact);
+        }
     }
 }
 
-fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
+/// Emits a projected fact; returns whether it was delivered.
+fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) -> bool {
     let outcome: SdkResult<()> = match fact {
         HueFact::Scene(state) => handle.emit_typed(state).map(|_| ()),
         HueFact::Switch(state) => handle.emit_typed(state).map(|_| ()),
@@ -636,31 +638,78 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
         HueFact::Name(display_name) => names::publish(handle, display_name),
         HueFact::Identify(_) => Ok(()),
     };
-    if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "Could not publish a Hue change");
+    match outcome {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(path = %path, error = %err, "Could not publish a Hue change");
+            false
+        }
     }
 }
 
-fn confirm(req: &RequestContext, fact: &HueFact) -> SdkResult<HandlerResponse> {
+/// When a confirmation is published: `command` is the request's stamp and `as_of` the moment
+/// the bridge answered it.
+#[derive(Clone, Copy)]
+struct Confirmation {
+    command: WordStamp,
+    as_of: WordStamp,
+}
+
+/// Publishes a confirmed fact through the device's ordered path, so it never overwrites a newer
+/// event-stream word and the bridge's identical echo of it is not published again.
+fn publish_confirmation(
+    words: &LastWord,
+    req: &RequestContext,
+    when: Confirmation,
+    fact: &HueFact,
+    emit: impl FnOnce() -> SdkResult<()>,
+) {
+    let Some((schema, value)) = fact.word() else {
+        let _ = emit();
+        return;
+    };
+    let schema = schema_name(schema);
+    let published = words.confirm_reported(
+        req.path().as_str(),
+        schema.as_str(),
+        when.command,
+        when.as_of,
+        &value,
+        emit,
+    );
+    if let Some(Err(err)) = published {
+        tracing::warn!(path = %req.path(), error = %err, "Could not publish a Hue change");
+    }
+}
+
+fn confirm(
+    words: &LastWord,
+    when: Confirmation,
+    req: &RequestContext,
+    fact: &HueFact,
+) -> SdkResult<HandlerResponse> {
+    let publish = |emit: &dyn Fn() -> SdkResult<()>| {
+        publish_confirmation(words, req, when, fact, emit);
+    };
     match fact {
         HueFact::Scene(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            publish(&|| req.emit_typed_fact_caused_by(state).map(|_| ()));
             HandlerResponse::typed(state)
         }
         HueFact::Switch(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            publish(&|| req.emit_typed_fact_caused_by(state).map(|_| ()));
             HandlerResponse::typed(state)
         }
         HueFact::Brightness(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            publish(&|| req.emit_typed_fact_caused_by(state).map(|_| ()));
             HandlerResponse::typed(state)
         }
         HueFact::ColorTemp(state) => {
-            let _ = req.emit_typed_fact_caused_by(state);
+            publish(&|| req.emit_typed_fact_caused_by(state).map(|_| ()));
             HandlerResponse::typed(state)
         }
         HueFact::Color(reading) => {
-            let _ = req.emit_typed_fact_caused_by(reading);
+            publish(&|| req.emit_typed_fact_caused_by(reading).map(|_| ()));
             HandlerResponse::typed(reading)
         }
         HueFact::Identify(identify) => HandlerResponse::typed(identify),
@@ -774,7 +823,10 @@ async fn handle_request(
     let inbox = shell.session.borrow().runner.inbox().cloned().ok_or_else(disconnected)?;
     // The confirmation is published outside the projection, so the bridge's next word about
     // this path is published even when it repeats the last one (it may refuse the command).
-    shell.words.command_started(req.path().as_str());
+    let command = shell.words.command_started(req.path().as_str());
+    // A confirmation is valid as of the bridge's last answer: an event-stream word read after
+    // it is newer and wins.
+    let mut as_of = shell.words.stamp();
     let intent = input.update_intent();
     for effect in submit(&inbox, input, None).await? {
         let result = match effect {
@@ -801,7 +853,10 @@ async fn handle_request(
                 resource_id,
                 update,
             } => shell.put(HueResourceType::Scene, &resource_id, &update, intent).await,
-            HueEffect::Confirmed { fact } => return confirm(&req, &fact),
+            HueEffect::Confirmed { fact } => {
+                let when = Confirmation { command, as_of };
+                return confirm(&shell.words, when, &req, &fact);
+            }
             HueEffect::Rejected { code, message } => {
                 return Err(SdkError::handler(code, message))
             }
@@ -815,6 +870,7 @@ async fn handle_request(
             tracing::warn!(path = %req.path(), code = err.error_code(), "Hue command failed");
             return Err(err);
         }
+        as_of = shell.words.stamp();
     }
     Err(SdkError::Protocol(
         "hue request produced no confirmation".into(),
@@ -1042,6 +1098,27 @@ mod tests {
         link.opened();
         link.synced = target;
         assert!(link.stale(), "a resync for an older connection is not enough");
+    }
+
+    #[test]
+    fn a_confirmation_never_overwrites_a_newer_event_and_its_echo_is_not_repeated() {
+        let words = LastWord::new();
+        let on = HueFact::Switch(SwitchState { on: true });
+        let (schema, value) = on.word().unwrap();
+        let schema = schema_name(schema);
+        // The bridge's event arrives after its answer: the confirmation is not published.
+        let command = words.command_started("/hue/a");
+        let as_of = words.stamp();
+        let (_, off) = HueFact::Switch(SwitchState { on: false }).word().unwrap();
+        assert!(words.device_reported("/hue/a", schema.as_str(), &off, |c| c).0);
+        let late = words.confirm_reported("/hue/a", schema.as_str(), command, as_of, &value, || ());
+        assert!(late.is_none());
+        // A confirmation published first makes the identical echo a repeat.
+        let command = words.command_started("/hue/a");
+        let as_of = words.stamp();
+        let first = words.confirm_reported("/hue/a", schema.as_str(), command, as_of, &value, || ());
+        assert!(first.is_some());
+        assert!(!words.device_reported("/hue/a", schema.as_str(), &value, |c| c).0);
     }
 
     #[test]

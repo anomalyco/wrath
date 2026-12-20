@@ -92,7 +92,7 @@ pub use pure::{
     StreamAdapter, ThingDelta, ThingKey, VerificationAttempt, VerificationStep,
 };
 pub use fence::{FenceStamp, StateFence};
-pub use last_word::{Answer, Heard, LastWord, WordStamp};
+pub use last_word::{Answer, Delivered, Heard, LastWord, WordStamp};
 pub use panic::{catch_panic, panic_detail, panic_failure, panic_message, PANIC_REASON};
 pub use schemas::{
     layout, name_payload, traits, MAX_NAME_LEN, NAME_SCHEMA,

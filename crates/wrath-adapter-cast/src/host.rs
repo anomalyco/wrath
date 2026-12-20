@@ -101,6 +101,9 @@ pub const MAX_OUTBOUND_QUEUE: usize = 64;
 pub const MAX_SESSION_WAIT: Duration = Duration::from_secs(10);
 /// How often a waiting announcement looks for that session.
 pub const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Longest a single frame write (and its flush) may take before the session is treated as
+/// stuck, so a receiver that stops reading cannot freeze its connection.
+pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Egress CIDRs a local Cast household typically lives on.
 ///
 /// `192.168.0.0/16` is one of the three RFC 1918 private blocks and is never a real host address,
@@ -805,6 +808,15 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
         (plan, id, outputs)
     };
     let device = plan.device().to_owned();
+    // From here on the receiver is claimed: if this request is cancelled or fails part way,
+    // the guard restores it and ends the announcement so later media commands still work.
+    let mut cleanup = AnnouncementCleanup {
+        shell: Arc::clone(&shell),
+        runtime: runtime.clone(),
+        plan: plan.clone(),
+        id,
+        armed: true,
+    };
     publish_outputs(&shell, &runtime, outputs)?;
 
     let mut failure: Option<String> = None;
@@ -866,39 +878,17 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
 
     tokio::time::sleep(Duration::from_millis(plan.announcement().duration_ms())).await;
 
-    let request_id = shell
-        .lock_state()
-        .announcement_request_id(&device, id)
-        .ok_or_else(announcement_interrupted)?;
-    let outcome = if plan.announcement().restore() {
-        let steps = shell.codec.announce_restore_steps(
-            &device,
-            plan.snapshot(),
-            session.as_ref(),
-            request_id,
-        );
-        let sent = match steps {
-            Ok(steps) => send_steps(&shell, &runtime, &device, steps, Some(id))
-                .await
-                .is_ok(),
-            Err(_) => false,
-        };
-        if failure.is_none() && sent {
-            codec::RestoreOutcome::Restored
-        } else {
-            codec::RestoreOutcome::Failed
-        }
-    } else if failure.is_none() {
-        codec::RestoreOutcome::NotRequested
-    } else {
-        codec::RestoreOutcome::Failed
-    };
-
-    fold(
+    let ended = end_announcement(
         &shell,
         &runtime,
-        vec![codec::announcement_finished_input(&device, id, outcome).map_err(algebra)?],
-    )?;
+        &plan,
+        id,
+        session.as_ref(),
+        failure.is_some(),
+    )
+    .await;
+    cleanup.armed = false;
+    let outcome = ended?;
 
     if let Some(message) = failure {
         return Err(SdkError::handler("announce_failed", message));
@@ -911,6 +901,94 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
         "duration_ms": plan.announcement().duration_ms(),
         "restored": outcome == codec::RestoreOutcome::Restored,
     })))
+}
+
+/// Restores the receiver when the announcement asked for it, then ends the announcement so
+/// the receiver takes media commands again. Returns how it ended.
+async fn end_announcement(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    plan: &codec::AnnouncePlan,
+    id: AnnouncementId,
+    session: Option<&SessionRef>,
+    failed: bool,
+) -> SdkResult<codec::RestoreOutcome> {
+    let device = plan.device();
+    let request_id = shell
+        .lock_state()
+        .announcement_request_id(device, id)
+        .ok_or_else(announcement_interrupted)?;
+    let outcome = if plan.announcement().restore() {
+        let steps = shell
+            .codec
+            .announce_restore_steps(device, plan.snapshot(), session, request_id);
+        let sent = match steps {
+            Ok(steps) => send_steps(shell, runtime, device, steps, Some(id))
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !failed && sent {
+            codec::RestoreOutcome::Restored
+        } else {
+            codec::RestoreOutcome::Failed
+        }
+    } else if failed {
+        codec::RestoreOutcome::Failed
+    } else {
+        codec::RestoreOutcome::NotRequested
+    };
+    fold(
+        shell,
+        runtime,
+        vec![codec::announcement_finished_input(device, id, outcome).map_err(algebra)?],
+    )?;
+    Ok(outcome)
+}
+
+/// Ends a claimed announcement whose request stopped before it could: the request was
+/// cancelled (its caller went away or timed out) or failed part way. Dropped while armed, it
+/// restores the receiver and ends the announcement on a separate task.
+struct AnnouncementCleanup {
+    shell: Arc<Shell>,
+    runtime: AdapterRuntime<Arc<Shell>>,
+    plan: codec::AnnouncePlan,
+    id: AnnouncementId,
+    armed: bool,
+}
+
+impl Drop for AnnouncementCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let shell = Arc::clone(&self.shell);
+        let runtime = self.runtime.clone();
+        let plan = self.plan.clone();
+        let id = self.id;
+        handle.spawn(async move {
+            let session = {
+                let state = shell.lock_state();
+                state
+                    .devices()
+                    .get(plan.device())
+                    .and_then(codec::primary_session)
+                    .filter(|session| plan.accepts_session(session))
+            };
+            if let Err(err) =
+                end_announcement(&shell, &runtime, &plan, id, session.as_ref(), true).await
+            {
+                tracing::debug!(
+                    device = plan.device(),
+                    error = %err,
+                    "An interrupted Cast announcement had already ended"
+                );
+            }
+        });
+    }
 }
 
 fn announcement_interrupted() -> SdkError {
@@ -1370,11 +1448,28 @@ async fn write_steps(writer: &mut BoxWriter, steps: &[CastStep]) -> SdkResult<()
     Ok(())
 }
 
-/// Writes one framed message and flushes it.
+/// Writes one framed message and flushes it, within [`FRAME_WRITE_TIMEOUT`].
 async fn write_frame(writer: &mut BoxWriter, bytes: &[u8]) -> SdkResult<()> {
-    writer.write_all(bytes).await.map_err(SdkError::Io)?;
-    writer.flush().await.map_err(SdkError::Io)?;
-    Ok(())
+    write_frame_within(writer, bytes, FRAME_WRITE_TIMEOUT).await
+}
+
+/// Writes and flushes one framed message, failing once `limit` passes so a receiver that
+/// stops reading cannot hold the session forever.
+async fn write_frame_within<W>(writer: &mut W, bytes: &[u8], limit: Duration) -> SdkResult<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let write = async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    };
+    match tokio::time::timeout(limit, write).await {
+        Ok(result) => result.map_err(SdkError::Io),
+        Err(_) => Err(SdkError::Timeout(format!(
+            "writing to the Cast receiver took longer than {} ms",
+            limit.as_millis()
+        ))),
+    }
 }
 
 /// Strips the owned prefix from a bus path and validates the remainder as a thing key.
@@ -1584,5 +1679,27 @@ mod tests {
             .expect("valid")
             .with_egress_cidrs(["127.0.0.0/8"]);
         assert!(build_cast_adapter(config).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_stops_reading_cannot_hold_a_write_forever() {
+        // The peer never reads, so the second write cannot fit in the pipe.
+        let (mut writer, _peer) = tokio::io::duplex(8);
+        let frame = vec![0u8; 64];
+        let err = write_frame_within(&mut writer, &frame, Duration::from_millis(50))
+            .await
+            .expect_err("a stuck write times out");
+        assert!(matches!(err, SdkError::Timeout(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_frame_is_written_and_flushed_within_the_limit() {
+        let (mut writer, mut peer) = tokio::io::duplex(64);
+        write_frame_within(&mut writer, b"hello", Duration::from_secs(1))
+            .await
+            .expect("written");
+        let mut read = [0u8; 5];
+        peer.read_exact(&mut read).await.expect("read");
+        assert_eq!(&read, b"hello");
     }
 }

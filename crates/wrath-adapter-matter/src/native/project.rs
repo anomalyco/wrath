@@ -495,11 +495,12 @@ impl NodeProjectionState {
         self.root_product_name.as_deref()
     }
 
-    /// Returns the node's root BasicInformation node label, if reported, else custom label.
+    /// Returns the name the person gave the node, if any, else its root BasicInformation
+    /// node label. A name the person chose always wins over the device's own.
     pub fn node_label(&self) -> Option<&str> {
-        self.root_label
+        self.custom_label
             .as_deref()
-            .or(self.custom_label.as_deref())
+            .or(self.root_label.as_deref())
     }
 
     /// Returns the node's reported OperationalCredentials fabrics list, if any.
@@ -604,9 +605,10 @@ impl NodeProjectionState {
                 .or(parent_bridged_name)
                 .or_else(|| self.custom_label.clone())
         } else {
-            self.root_label
+            // A name the person chose wins over the device's own node label.
+            self.custom_label
                 .clone()
-                .or_else(|| self.custom_label.clone())
+                .or_else(|| self.root_label.clone())
                 .or_else(|| self.root_product_name.clone())
         };
 
