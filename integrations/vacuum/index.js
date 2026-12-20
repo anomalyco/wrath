@@ -1,16 +1,16 @@
 // Valetudo REST v2: https://valetudo.cloud/pages/integrations/rest.html
-export const spec = {
+export const spec = ({ port = 80 } = {}) => ({
   id: "vacuum", name: "Robot vacuums", category: "other",
   summary: "Run a Valetudo robot, clean selected rooms and check the battery.",
-  capabilities: { lanHttp: { port: 80 } },
+  capabilities: { lanHttp: { port } },
   discovery: { targetsField: "devices", every_secs: 300 },
   profiles: { robot: ["select", "battery"] },
   fields: [{ key: "devices", label: "Robots", kind: "group", required: true, items: [
     { key: "name", label: "Name", kind: "text", required: true },
     { key: "host", label: "Address", kind: "host", required: true },
-      { key: "port", label: "Port", kind: "number" },
+    { key: "port", label: "Port", kind: "number" },
   ] }],
-};
+});
 
 const api = "/api/v2/robot/";
 const caps = api + "capabilities/";

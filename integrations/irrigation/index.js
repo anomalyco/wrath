@@ -1,10 +1,9 @@
 // OpenSprinkler API: https://openthings.freshdesk.com/support/solutions/folders/5000096111
-export const spec = (() => {
-  const authenticated = true;
+export const spec = ({ port = 80, authenticated = true } = {}) => {
   return {
     id: "irrigation", name: "Irrigation", category: "other",
     summary: "Water garden zones with an OpenSprinkler controller.",
-    capabilities: { lanHttp: { port: 80, cleartext: true, query: authenticated ? { pw: "secret://password" } : {} } },
+    capabilities: { lanHttp: { port, cleartext: true, query: authenticated ? { pw: "secret://password" } : {} } },
     discovery: { targetsField: "devices", every_secs: 120 },
     profiles: { zone: ["valve"], controller: ["valve"] },
     fields: [
@@ -19,7 +18,7 @@ export const spec = (() => {
       ...(authenticated ? [{ key: "password", label: "Password", kind: "secret", help: "Leave empty only if the controller ignores passwords." }] : []),
     ],
   };
-})();
+};
 
 async function request(ctx, host, path, write = false) {
   const reply = await ctx.http.fetch({ host, path });

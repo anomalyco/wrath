@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use serde_json::Value;
 use wrath_plugin_host::ScriptPackage;
 
 use super::{Installed, Program};
@@ -115,56 +116,51 @@ pub(super) fn catalog(ranges: Option<&[&str]>) -> BTreeMap<&'static str, Arc<Ins
 /// Select the transport before the host inspects the script's authority.
 /// A TCP session has no UDP or broadcast permission.
 pub(super) fn kasa_tcp(ranges: Option<&[&str]>) -> Result<ScriptPackage, String> {
-    let source = bundle!("kasa").source;
-    let source = replace_once_checked(source, "const useTcp = false;", "const useTcp = true;")?;
-    let package = ScriptPackage::compile(&source, ranges).map_err(|err| err.to_string())?;
+    let mut params = Params::new();
+    param(&mut params, "useTcp", true);
+    let package = ScriptPackage::compile_with_params(bundle!("kasa").source, &params, ranges)
+        .map_err(|err| err.to_string())?;
     if package.derived().id != "kasa" || package.derived().tcp.is_none() {
         return Err("Could not load the Kasa TCP transport.".into());
     }
     Ok(package)
 }
 
-/// Replace the first `needle` in a bundled script, or fail when the script no longer has it,
-/// so a renamed line can never silently leave a transport or credential setting unchanged.
-fn replace_once_checked(source: &str, needle: &str, replacement: &str) -> Result<String, String> {
-    if !source.contains(needle) {
-        return Err(format!("The bundled script no longer contains `{needle}`."));
-    }
-    Ok(source.replacen(needle, replacement, 1))
-}
-
 pub(super) fn dns_name(host: &str) -> bool {
     wrath_plugin_host::script_spec::check_host(host).is_ok()
 }
 
+type Params = serde_json::Map<String, Value>;
+
+fn param(params: &mut Params, key: &str, value: impl Into<Value>) {
+    params.insert(key.to_owned(), value.into());
+}
+
 /// Compile the selected transport with only checked ports and exact DNS names.
+/// Each choice reaches the script's `spec` function as a typed parameter;
+/// the shipped source itself is never edited.
 pub(super) fn instance(
     script: &ScriptPackage,
-    device: &serde_json::Value,
+    device: &Value,
     authenticated: bool,
 ) -> Result<ScriptPackage, String> {
     let d = script.derived();
     let id = d.id.as_str();
-    let (mut source, default) = match id {
-        "tv" => {
-            let mut source = bundle!("tv").source.to_owned();
-            if device["brand"] == "roku" {
-                source = replace_once_checked(&source, "port: 80", "port: 8060")?;
-                (source, 8060)
-            } else {
-                (source, 80)
-            }
-        }
+    let mut params = Params::new();
+    let (source, default) = match id {
+        "tv" => (
+            bundle!("tv").source,
+            if device["brand"] == "roku" { 8060 } else { 80 },
+        ),
         "calendar" | "media" => {
             let tls = authenticated || device["scheme"] == "https";
-            let port = if tls { 443 } else { 80 };
+            param(&mut params, "tls", tls);
             let source = if id == "media" {
                 bundle!("media").source
             } else {
                 bundle!("calendar").source
             };
-            let source = replace_once_checked(source, "const tls = true;", &format!("const tls = {tls};"))?;
-            (replace_once_checked(&source, "port: 443", &format!("port: {port}"))?, port)
+            (source, if tls { 443 } else { 80 })
         }
         "notify" => {
             let url = device["url"].as_str().and_then(|s| url::Url::parse(s).ok());
@@ -177,23 +173,19 @@ pub(super) fn instance(
             } else {
                 ""
             };
-            let source = replace_once_checked(
-                bundle!("notify").source,
-                "const fields = [",
-                r#"const fields = [{ key: "default_channel", label: "Default", kind: "text" },"#,
-            )?;
-            let source = replace_once_checked(&source, "const tls = false;", &format!("const tls = {tls};"))?;
-            let source = replace_once_checked(&source, "const auth = \"hmacsha256\";", &format!("const auth = \"{auth}\";"))?;
-            (replace_once_checked(&source, "port: 80", &format!("port: {port}"))?, port)
+            param(&mut params, "includeDefaultChannel", true);
+            param(&mut params, "tls", tls);
+            param(&mut params, "auth", auth);
+            (bundle!("notify").source, port)
         }
-        "hvac" if device["kind"] == "venstar" => (
-            replace_once_checked(bundle!("hvac").source, "const useTcp = true;", "const useTcp = false;")?,
-            80,
-        ),
-        "hvac" => (bundle!("hvac").source.to_owned(), 6444),
-        "tuya" => (bundle!("tuya").source.to_owned(), 6668),
-        "vacuum" => (bundle!("vacuum").source.to_owned(), 80),
-        "irrigation" => (bundle!("irrigation").source.to_owned(), 80),
+        "hvac" if device["kind"] == "venstar" => {
+            param(&mut params, "useTcp", false);
+            (bundle!("hvac").source, 80)
+        }
+        "hvac" => (bundle!("hvac").source, 6444),
+        "tuya" => (bundle!("tuya").source, 6668),
+        "vacuum" => (bundle!("vacuum").source, 80),
+        "irrigation" => (bundle!("irrigation").source, 80),
         "solar" => {
             let (transport, port) = match device["dialect"].as_str() {
                 Some("sunspec") => ("sunspec", 502),
@@ -201,19 +193,13 @@ pub(super) fn instance(
                 Some("envoy") if device["scheme"] == "http" => ("http", 80),
                 _ => ("https", 443),
             };
-            (
-                replace_once_checked(
-                    bundle!("solar").source,
-                    "const transport = \"https\";",
-                    &format!("const transport = \"{transport}\";"),
-                )?,
-                port,
-            )
+            param(&mut params, "transport", transport);
+            (bundle!("solar").source, port)
         }
         _ => return Ok(script.clone()),
     };
     if !authenticated && matches!(id, "irrigation" | "solar" | "calendar" | "media" | "tv") {
-        source = replace_once_checked(&source, "const authenticated = true;", "const authenticated = false;")?;
+        param(&mut params, "authenticated", false);
     }
     // A named server uses the host's HTTPS-only cloud transport. Only a
     // validated literal DNS name enters the manifest, never a URL or path.
@@ -224,12 +210,9 @@ pub(super) fn instance(
             }
             let port = device["port"].as_u64().unwrap_or(443);
             let origin = format!("https://{host}:{port}");
-            let source = replace_once_checked(
-                &source,
-                "lanHttp: { port: 443, tls: tls || undefined,",
-                &format!("cloudHttp: {{ baseUrl: \"{origin}\","),
-            )?;
-            let instance = ScriptPackage::compile(&source, None).map_err(|e| e.to_string())?;
+            param(&mut params, "cloudOrigin", origin.as_str());
+            let instance = ScriptPackage::compile_with_params(source, &params, None)
+                .map_err(|e| e.to_string())?;
             if !matches!(&instance.derived().transport, wrath_plugin_host::manifest::Transport::CloudHttp { base_url, .. } if base_url == &origin)
             {
                 return Err("Could not select the HTTPS server.".into());
@@ -237,12 +220,11 @@ pub(super) fn instance(
             return Ok(instance);
         }
     }
-    if let Some(port) = device["port"].as_u64() {
-        source = replace_once_checked(&source, &format!("port: {default}"), &format!("port: {port}"))?;
-    }
-    let ranges = d.lan_cidrs.iter().map(String::as_str).collect::<Vec<_>>();
-    let instance = ScriptPackage::compile(&source, Some(&ranges)).map_err(|e| e.to_string())?;
     let expected = device["port"].as_u64().unwrap_or(default);
+    param(&mut params, "port", expected);
+    let ranges = d.lan_cidrs.iter().map(String::as_str).collect::<Vec<_>>();
+    let instance = ScriptPackage::compile_with_params(source, &params, Some(&ranges))
+        .map_err(|e| e.to_string())?;
     if !matches!(instance.derived().transport, wrath_plugin_host::manifest::Transport::LanHttp { port } if u64::from(port)==expected)
     {
         return Err("Could not select the configured device port.".into());
@@ -256,12 +238,92 @@ mod tests {
     use std::{fs, path::Path};
 
     #[test]
-    fn a_missing_needle_is_an_error_not_a_silent_no_op() {
-        assert_eq!(
-            replace_once_checked("const tls = true; port: 80", "port: 80", "port: 81").as_deref(),
-            Ok("const tls = true; port: 81")
-        );
-        assert!(replace_once_checked("const authenticated = false;", "const authenticated = true;", "x").is_err());
+    fn every_device_variant_selects_its_plan_through_spec_params() {
+        use serde_json::json;
+        use wrath_plugin_host::manifest::Transport;
+        let all = catalog(None);
+        // (id, device, authenticated, port, tcp, has secret)
+        for (id, device, authenticated, port, tcp, secret) in [
+            ("tv", json!({"brand":"roku"}), true, 8060, false, true),
+            ("tv", json!({"brand":"bravia"}), true, 80, false, true),
+            ("tv", json!({"brand":"bravia","port":8081}), false, 8081, false, false),
+            ("calendar", json!({"scheme":"https"}), true, 443, false, true),
+            ("calendar", json!({"scheme":"http"}), false, 80, false, false),
+            ("media", json!({"scheme":"https","port":8443}), true, 8443, false, true),
+            ("media", json!({"scheme":"http"}), false, 80, false, false),
+            (
+                "notify",
+                json!({"kind":"webhook","url":"https://10.0.0.5/hook"}),
+                false,
+                443,
+                false,
+                true,
+            ),
+            (
+                "notify",
+                json!({"kind":"ntfy","url":"http://10.0.0.5:8910"}),
+                true,
+                8910,
+                false,
+                true,
+            ),
+            (
+                "notify",
+                json!({"kind":"ntfy","url":"https://10.0.0.5"}),
+                false,
+                443,
+                false,
+                false,
+            ),
+            ("hvac", json!({"kind":"venstar"}), false, 80, false, false),
+            ("hvac", json!({"kind":"venstar","port":8080}), false, 8080, false, false),
+            ("hvac", json!({"kind":"midea"}), true, 6444, true, true),
+            ("hvac", json!({"kind":"midea","port":6445}), true, 6445, true, true),
+            ("tuya", json!({}), true, 6668, true, true),
+            ("tuya", json!({"port":6669}), true, 6669, true, true),
+            ("vacuum", json!({}), false, 80, false, false),
+            ("irrigation", json!({}), true, 80, false, true),
+            ("irrigation", json!({"port":8080}), false, 8080, false, false),
+            ("solar", json!({"dialect":"envoy"}), true, 443, false, true),
+            ("solar", json!({"dialect":"envoy"}), false, 443, false, false),
+            ("solar", json!({"dialect":"envoy","scheme":"http"}), false, 80, false, false),
+            ("solar", json!({"dialect":"sunspec","port":1503}), false, 1503, true, false),
+            ("solar", json!({"dialect":"dsmr"}), false, 1502, true, false),
+        ] {
+            let Program::Script(base) = &all[id].program else {
+                panic!()
+            };
+            let plan = instance(base, &device, authenticated).unwrap();
+            let plan = plan.derived();
+            assert_eq!(plan.id, id);
+            assert_eq!(!plan.secret_fields.is_empty(), secret, "{id} {device}");
+            if tcp {
+                assert_eq!(plan.tcp.as_ref().unwrap().port, port, "{id} {device}");
+            } else {
+                assert!(plan.tcp.is_none(), "{id} {device}");
+                assert!(
+                    matches!(plan.transport, Transport::LanHttp { port: p } if p == port),
+                    "{id} {device}"
+                );
+            }
+            if id == "notify" {
+                assert!(plan.fields.iter().any(|f| f.key == "default_channel"));
+            }
+        }
+        // The shipped defaults are unchanged: no default channel, UDP Kasa, Midea HVAC.
+        assert!(!all["notify"]
+            .derived
+            .fields
+            .iter()
+            .any(|f| f.key == "default_channel"));
+        assert!(all["kasa"].derived.tcp.is_none());
+        assert!(all["kasa"].derived.discovery.broadcast);
+        assert_eq!(all["hvac"].derived.tcp.as_ref().unwrap().port, 6444);
+        assert_eq!(all["tuya"].derived.tcp.as_ref().unwrap().port, 6668);
+        assert!(matches!(
+            all["solar"].derived.transport,
+            Transport::LanHttp { port: 443 }
+        ));
     }
 
     #[test]

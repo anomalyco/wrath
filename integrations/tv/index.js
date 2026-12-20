@@ -1,7 +1,6 @@
 // Roku ECP: https://developer.roku.com/docs/developer-program/dev-tools/external-control-api.md
 // BRAVIA REST API: https://pro-bravia.sony.net/develop/integrate/rest-api/spec/
-export const spec = (() => {
-  const authenticated = true;
+export const spec = ({ port = 80, authenticated = true } = {}) => {
   const fields = [{ key: "devices", label: "Televisions", kind: "group", required: true, items: [
     { key: "name", label: "Name", kind: "text", required: true },
     { key: "host", label: "Address", kind: "host", required: true },
@@ -12,10 +11,10 @@ export const spec = (() => {
   if (authenticated) fields.push({ key: "key", label: "Pre-shared key", kind: "secret" });
   return {
     id: "tv", name: "Smart TVs", category: "media", summary: "Control Roku and Sony TVs on your network.",
-    capabilities: { lanHttp: { port: 80, cleartext: authenticated, headers: authenticated ? { "X-Auth-PSK": "secret://key" } : {} } },
+    capabilities: { lanHttp: { port, cleartext: authenticated, headers: authenticated ? { "X-Auth-PSK": "secret://key" } : {} } },
     profiles: { screen: ["television", "media_player"] }, discovery: { targetsField: "devices" }, fields,
   };
-})();
+};
 
 function identifier(native) {
   let hash = 2166136261;

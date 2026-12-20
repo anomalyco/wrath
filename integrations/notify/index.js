@@ -1,8 +1,7 @@
 // https://docs.ntfy.sh/publish/ . The host pins each channel and signs webhook bytes.
-export const spec = (() => {
-  const auth = "hmacsha256";
-  const tls = false;
+export const spec = ({ tls = false, port = 80, auth = "hmacsha256", includeDefaultChannel = false } = {}) => {
   const fields = [
+    ...(includeDefaultChannel ? [{ key: "default_channel", label: "Default", kind: "text" }] : []),
     { key: "channels", label: "Channels", kind: "group", required: true, help: "The first channel receives alerts by default.", items: [
       { key: "name", label: "Name", kind: "text", required: true },
       { key: "kind", label: "Service", kind: "select", required: true, options: ["ntfy", "webhook", "mock"] },
@@ -15,11 +14,11 @@ export const spec = (() => {
     help: "Required for a webhook. An ntfy token sent over HTTP crosses your network unencrypted." });
   return {
     id: "notify", name: "Notifications", category: "other", summary: "Send alerts through ntfy or a signed webhook.",
-    capabilities: { lanHttp: { port: 80, tls: tls || undefined, cleartext: !tls && auth === "bearer",
+    capabilities: { lanHttp: { port, tls: tls || undefined, cleartext: !tls && auth === "bearer",
       auth: auth ? { scheme: auth, secret: "secret" } : undefined } },
     profiles: { channel: ["notification"] }, fields,
   };
-})();
+};
 
 const priorities = ["min", "low", "default", "high", "urgent"];
 const size = s => new TextEncoder().encode(s).length;

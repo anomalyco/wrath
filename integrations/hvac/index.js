@@ -1,6 +1,5 @@
 // Venstar Local API: https://developer.venstar.com/documentation/
-export const spec = (() => {
-  const useTcp = true;
+export const spec = ({ useTcp = true, port } = {}) => {
   const fields = [{ key: "devices", label: "Controllers", kind: "group", required: true, items: [
     { key: "name", label: "Name", kind: "text", required: true },
     { key: "host", label: "Address", kind: "host", required: true },
@@ -13,11 +12,11 @@ export const spec = (() => {
   return {
     id: "hvac", name: "Heating and cooling", category: "climate",
     summary: "Adjust Venstar thermostats and Midea air conditioners on your network.",
-    capabilities: useTcp ? { tcp: { port: 6444, raw: true, secret: "key" } } : { lanHttp: { port: 80 } },
+    capabilities: useTcp ? { tcp: { port: port ?? 6444, raw: true, secret: "key" } } : { lanHttp: { port: port ?? 80 } },
     discovery: { targetsField: "devices", every_secs: 300 },
     profiles: { climate: ["thermostat", "temperature", "humidity"] }, fields,
   };
-})();
+};
 
 const modes = ["off", "heat", "cool", "auto"];
 const acModes = ["auto", "cool", "dry", "heat", "fan"];

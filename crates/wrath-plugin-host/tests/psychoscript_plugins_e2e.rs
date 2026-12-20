@@ -128,8 +128,22 @@ async fn mount_script(
     broker: Arc<EgressBroker>,
     settings: Value,
 ) -> wrath_adapter_sdk::testing::TestHarness {
+    mount_script_with(source, json!({}), broker, settings).await
+}
+
+/// Mount a script whose `spec` function receives the given host parameters.
+async fn mount_script_with(
+    source: &str,
+    params: Value,
+    broker: Arc<EgressBroker>,
+    settings: Value,
+) -> wrath_adapter_sdk::testing::TestHarness {
     use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
-    let script = ScriptPackage::compile(source, Some(&["127.0.0.1/32"])).unwrap();
+    let Value::Object(params) = params else {
+        panic!("spec params must be an object")
+    };
+    let script =
+        ScriptPackage::compile_with_params(source, &params, Some(&["127.0.0.1/32"])).unwrap();
     let adapter = ScriptAdapter::new(script, broker, Arc::new(MemoryKv::new()), settings)
         .with_udp_network(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)
         .with_clock(hub::clock());
@@ -324,7 +338,7 @@ async fn lan_irrigation_caps_the_run_and_confirms_the_zone() {
 
 #[tokio::test]
 async fn lan_hvac_converts_venstar_setpoints_and_preserves_schedule() {
-    let source = script_source("hvac").replace("const useTcp = true;", "const useTcp = false;")
+    let source = script_source("hvac")
         + r#"
         let heat = 68;
         ctx.http.fetch = async req => {
@@ -337,8 +351,9 @@ async fn lan_hvac_converts_venstar_setpoints_and_preserves_schedule() {
             return {ok:true,json:()=>({mode:1,heat_setpoint:heat,cool_setpoint:77,temp:68,humidity:55,schedule:1})};
         };
     "#;
-    let hub = mount_script(
+    let hub = mount_script_with(
         &source,
+        json!({"useTcp": false}),
         vault_broker("hvac", &[]),
         json!({"devices":[{"name":"Hall","host":"127.0.0.1","kind":"venstar"}]}),
     )
@@ -394,10 +409,11 @@ async fn lan_hvac_version_two_checks_the_token_before_reporting_state() {
         reply.extend(aes.encrypt_padded_vec_mut::<Pkcs7>(&plain));
         stream.write_all(&reply).await.unwrap();
     });
-    let source = script_source("hvac").replace("port: 6444", &format!("port: {port}"));
+    let source = script_source("hvac");
     let secret = format!("{}:{}", "12".repeat(16), "23".repeat(16));
-    let hub = mount_script(
+    let hub = mount_script_with(
         &source,
+        json!({ "port": port }),
         vault_broker("hvac", &[("key", &secret)]),
         json!({"devices":[{"name":"Room","host":"127.0.0.1","kind":"midea","midea_version":"2"}]}),
     )
@@ -480,9 +496,10 @@ async fn lan_hvac_binary_query_and_status_include_the_xor_byte() {
         reply.push(reply[3..].iter().fold(0, |a, b| a ^ b));
         stream.write_all(&reply).await.unwrap();
     });
-    let source = script_source("hvac").replace("port: 6444", &format!("port: {port}"));
-    let hub = mount_script(
+    let source = script_source("hvac");
+    let hub = mount_script_with(
         &source,
+        json!({ "port": port }),
         vault_broker("hvac", &[]),
         json!({"devices":[{"name":"Room","host":"127.0.0.1","kind":"midea"}]}),
     )
@@ -560,15 +577,15 @@ async fn lan_solar_reads_only_the_integer_sunspec_model_and_its_scale_factors() 
             stream.write_all(&reply).await.unwrap();
         }
     });
-    let source = script_source("solar").replace(
-        "const transport = \"https\";",
-        "const transport = \"sunspec\";",
-    );
-    let package = wrath_plugin_host::ScriptPackage::compile(&source, None).unwrap();
+    let source = script_source("solar");
+    let sunspec = json!({"transport": "sunspec"});
+    let package =
+        wrath_plugin_host::ScriptPackage::compile_with_params(&source, sunspec.as_object().unwrap(), None)
+            .unwrap();
     assert!(package.derived().accepted_schemas().is_empty());
-    let source = source.replace("port: 502", &format!("port: {port}"));
-    let hub = mount_script(
+    let hub = mount_script_with(
         &source,
+        json!({"transport": "sunspec", "port": port}),
         vault_broker("solar", &[]),
         json!({"devices":[{"name":"Roof","host":"127.0.0.1","dialect":"sunspec"}]}),
     )
@@ -639,8 +656,8 @@ async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() 
             stream.write_all(&frame).await.unwrap();
         }
     });
-    let source = script_source("tuya").replace("port: 6668", &format!("port: {port}"));
-    let hub = mount_script(&source, vault_broker("tuya",&[("local_key",key)]),
+    let source = script_source("tuya");
+    let hub = mount_script_with(&source, json!({ "port": port }), vault_broker("tuya",&[("local_key",key)]),
         json!({"devices":[{"name":"Plug","host":"127.0.0.1","device_id":"test","dp_map":r#"{"bindings":[{"dp":6,"surface":"brightness"},{"dp":5,"surface":"switch"},{"dp":7,"surface":"color"}]}"#}]})).await;
     let path = "/tuya/plug-channel0";
     assert_eq!(first_fact(&hub, path, "switch@1").await["on"], false);
@@ -778,10 +795,10 @@ async fn lan_tuya_negotiates_a_fresh_authenticated_session_before_querying() {
                 stream.write_all(&head).await.unwrap();
             }
         });
-        let source = script_source("tuya").replace("port: 6668", &format!("port: {port}"));
+        let source = script_source("tuya");
         let map = json!({"bindings":[{"dp":1,"surface":"switch"},{"dp":2,"surface":"brightness","scale":{"kind":"percent","min":0,"max":1000}},{"dp":3,"surface":"power","scale":{"kind":"scaled","divisor":10}}]});
         let version = if modern { "3.5" } else { "3.4" };
-        let hub=mount_script(&source,vault_broker("tuya",&[("local_key",local)]),
+        let hub=mount_script_with(&source,json!({ "port": port }),vault_broker("tuya",&[("local_key",local)]),
             json!({"devices":[{"name":"Lamp","host":"127.0.0.1","device_id":"fixture","version":version,"dp_map":map.to_string()}]})).await;
         assert_eq!(
             first_fact(&hub, "/tuya/lamp-channel0", "brightness@1").await["level"],
@@ -815,11 +832,9 @@ fn signed_dsmr(body: &[u8]) -> Vec<u8> {
 async fn lan_solar_reads_a_complete_meter_telegram_from_the_receive_only_broker() {
     use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
     let frame = signed_dsmr(b"/METER\r\n\r\n1-0:1.7.0(001.230*kW)\r\n1-0:1.8.1(002.345*kWh)\r\n!");
-    let source = script_source("solar").replace(
-        "const transport = \"https\";",
-        "const transport = \"dsmr\";",
-    );
-    let package = ScriptPackage::compile(&source, None).unwrap();
+    let source = script_source("solar");
+    let dsmr = json!({"transport": "dsmr"});
+    let package = ScriptPackage::compile_with_params(&source, dsmr.as_object().unwrap(), None).unwrap();
     let settings = json!({"devices":[{"name":"Home","dialect":"dsmr","transport":"mqtt","topic":"meter/Raw"}]});
     let adapter = ScriptAdapter::new(
         package,
@@ -856,11 +871,9 @@ async fn lan_solar_reads_mqtt_telegrams_continuously_without_poll_lag() {
         signed_dsmr(b"/METER\r\n1-0:1.7.0(003.200*kW)\r\n!"),
     ]);
     let index = Arc::new(AtomicUsize::new(0));
-    let source = script_source("solar").replace(
-        "const transport = \"https\";",
-        "const transport = \"dsmr\";",
-    );
-    let package = ScriptPackage::compile(&source, None).unwrap();
+    let source = script_source("solar");
+    let dsmr = json!({"transport": "dsmr"});
+    let package = ScriptPackage::compile_with_params(&source, dsmr.as_object().unwrap(), None).unwrap();
     let settings = json!({"devices":[{"name":"Home","dialect":"dsmr","transport":"mqtt","topic":"meter/Raw"}]});
     let adapter = ScriptAdapter::new(
         package,
@@ -919,11 +932,9 @@ async fn lan_solar_mqtt_marks_down_after_bad_frames_and_recovers_per_channel() {
         signed_dsmr(b"/METER\r\n1-0:2.7.0(000.300*kW)\r\n!"),
     ]);
     let index = Arc::new(AtomicUsize::new(0));
-    let source = script_source("solar").replace(
-        "const transport = \"https\";",
-        "const transport = \"dsmr\";",
-    );
-    let package = ScriptPackage::compile(&source, None).unwrap();
+    let source = script_source("solar");
+    let dsmr = json!({"transport": "dsmr"});
+    let package = ScriptPackage::compile_with_params(&source, dsmr.as_object().unwrap(), None).unwrap();
     let settings = json!({"devices":[{"name":"Home","dialect":"dsmr","transport":"mqtt","topic":"meter/Raw"}]});
     let adapter = ScriptAdapter::new(
         package,
@@ -1815,11 +1826,10 @@ async fn first_party_kasa_uses_length_prefixed_frames_for_a_configured_plug() {
             stream.write_all(&response).await.unwrap();
         }
     });
-    let source = script_source("kasa")
-        .replacen("const useTcp = false;", "const useTcp = true;", 1)
-        .replace("port: 9999", &format!("port: {port}"));
-    let harness = mount_script(
+    let source = script_source("kasa").replace("port: 9999", &format!("port: {port}"));
+    let harness = mount_script_with(
         &source,
+        json!({"useTcp": true}),
         vault_broker("kasa", &[]),
         json!({"tcp":true,"devices":[{"name":"Desk","host":"127.0.0.1"}]}),
     )
@@ -4407,7 +4417,7 @@ async fn signed_notification_authenticates_exactly_the_posted_bytes() {
         StatusCode::NO_CONTENT
     }
     let port = listen(Router::new().route("/event", post(receive))).await;
-    let source = script_source("notify").replacen("port: 80", &format!("port: {port}"), 1);
+    let source = script_source("notify");
     let broker = vault_broker("notify", &[]);
     broker
         .store()
@@ -4420,7 +4430,7 @@ async fn signed_notification_authenticates_exactly_the_posted_bytes() {
             None,
         ))
         .unwrap();
-    let hub = mount_script(&source,broker,json!({"channels":[{"name":"door","kind":"webhook","url":format!("http://127.0.0.1:{port}/event")}]})).await;
+    let hub = mount_script_with(&source,json!({ "port": port }),broker,json!({"channels":[{"name":"door","kind":"webhook","url":format!("http://127.0.0.1:{port}/event")}]})).await;
     first_fact(&hub, "/notify/send", "name@1").await;
     let result = hub
         .request(
@@ -5194,5 +5204,170 @@ export async function run(ctx) {
                 .any(|f| f == "HTTP GET /v1/meter?site=home had no matching entry in httpReplies"),
             "{report:?}"
         );
+    }
+}
+
+/// Host-chosen spec parameters: typed values select a plan, never a source edit.
+mod spec_params {
+    use serde_json::{json, Map, Value};
+    use wrath_plugin_host::manifest::Transport;
+    use wrath_plugin_host::ScriptPackage;
+
+    const SOURCE: &str = r#"
+export const spec = ({ port = 8080, tls = false, name = "Params lamp", note = "text" } = {}) => ({
+  id: "params-lamp", name, category: "lights", summary: "A lamp with host-chosen options.",
+  capabilities: { lanHttp: { port, tls: tls || undefined } },
+  discovery: { targetsField: "devices" },
+  profiles: { lamp: ["switch"] },
+  fields: [
+    { key: "devices", label: "Lamps", kind: "group", required: true, items: [
+      { key: "name", label: "Name", kind: "text", required: true },
+      { key: "host", label: "Address", kind: "host", required: true },
+    ] },
+    ...(note === null ? [] : [{ key: "note", label: "Note", kind: note }]),
+  ],
+});
+export async function run(ctx) {}
+"#;
+
+    const OBJECT: &str = r#"
+export const spec = {
+  id: "params-lamp", name: "Params lamp", category: "lights", summary: "A lamp with fixed options.",
+  capabilities: { lanHttp: { port: 8080 } },
+  discovery: { targetsField: "devices" },
+  profiles: { lamp: ["switch"] },
+  fields: [{ key: "devices", label: "Lamps", kind: "group", required: true, items: [
+    { key: "name", label: "Name", kind: "text", required: true },
+    { key: "host", label: "Address", kind: "host", required: true },
+  ] }],
+};
+export async function run(ctx) {}
+"#;
+
+    fn params(value: Value) -> Map<String, Value> {
+        let Value::Object(map) = value else {
+            panic!("expected an object")
+        };
+        map
+    }
+
+    fn compile(value: Value) -> Result<ScriptPackage, String> {
+        ScriptPackage::compile_with_params(SOURCE, &params(value), None).map_err(|e| e.to_string())
+    }
+
+    fn plan(script: &ScriptPackage) -> (String, wrath_core::AdapterManifest) {
+        let derived = script.derived();
+        let mut manifest = derived.adapter_manifest("1");
+        // Grant ids and timestamps are minted per call; compare only what the plan decides.
+        for grant in &mut manifest.bus_grants {
+            grant.id = Default::default();
+            grant.created_at = Default::default();
+        }
+        (format!("{derived:?}"), manifest)
+    }
+
+    #[test]
+    fn primitive_params_reach_a_function_spec_and_defaults_apply_without_them() {
+        let plain = ScriptPackage::compile(SOURCE, None).unwrap();
+        let empty = compile(json!({})).unwrap();
+        assert_eq!(plan(&plain), plan(&empty));
+        assert!(matches!(plain.derived().transport, Transport::LanHttp { port: 8080 }));
+        assert_eq!(plain.derived().name, "Params lamp");
+        assert_eq!(plain.derived().fields.len(), 2);
+
+        let chosen = compile(json!({"port": 8443, "tls": true, "name": "Hall lamp", "note": null}))
+            .unwrap();
+        assert!(matches!(chosen.derived().transport, Transport::LanHttp { port: 8443 }));
+        assert_eq!(chosen.derived().name, "Hall lamp");
+        assert_eq!(chosen.derived().fields.len(), 1);
+
+        // An unknown parameter is ignored, as with any options object.
+        let extra = compile(json!({"unused": 1.5})).unwrap();
+        assert_eq!(plan(&plain), plan(&extra));
+
+        // A plain object spec ignores parameters entirely.
+        let object = ScriptPackage::compile_with_params(OBJECT, &params(json!({"port": 9000})), None)
+            .unwrap();
+        assert!(matches!(object.derived().transport, Transport::LanHttp { port: 8080 }));
+    }
+
+    #[test]
+    fn params_must_be_identifiers_with_primitive_values() {
+        for bad in [json!({"bad-key": 1}), json!({"": 1}), json!({"9port": 1})] {
+            let error = compile(bad).unwrap_err();
+            assert!(error.contains("spec param name must be an identifier"), "{error}");
+        }
+        let keyed = |key: String| {
+            let mut map = Map::new();
+            map.insert(key, json!(1));
+            ScriptPackage::compile_with_params(SOURCE, &map, None)
+        };
+        assert!(keyed("k".repeat(65)).is_err());
+        assert!(keyed("k".repeat(64)).is_ok());
+        assert!(keyed("_ok_2".into()).is_ok());
+        for bad in [json!({"port": {"value": 80}}), json!({"port": [80]})] {
+            let error = compile(bad).unwrap_err();
+            assert!(error.contains("spec param must be a primitive value"), "{error}");
+        }
+        // A string stays data: it cannot close the object literal and run code.
+        // The spec ignores `unused`, so any thrown error could only come from injection.
+        let sneaky = "x\"}); throw Error(\"injected\"); ({\"a\":\"\u{2028}\u{2029}";
+        let plain = compile(json!({})).unwrap();
+        let quoted = compile(json!({ "unused": sneaky })).unwrap();
+        assert_eq!(plan(&plain), plan(&quoted));
+    }
+
+    #[test]
+    fn comments_and_formatting_inside_a_function_spec_leave_the_plan_unchanged() {
+        let reformatted = SOURCE
+            .replacen(
+                "export const spec = (",
+                "// The host passes options; formatting must not matter.\nexport const spec =\n  (  /* options */ ",
+                1,
+            )
+            .replacen("capabilities: { lanHttp: { port, tls: tls || undefined } },", "capabilities: {\n    // One LAN transport.\n    lanHttp: {\n      port,\n      tls: tls || undefined,\n    },\n  },", 1);
+        assert_ne!(reformatted, SOURCE);
+        for value in [json!({}), json!({"port": 8443, "tls": true}), json!({"note": null})] {
+            let original = compile(value.clone()).unwrap();
+            let edited =
+                ScriptPackage::compile_with_params(&reformatted, &params(value), None).unwrap();
+            assert_eq!(plan(&original), plan(&edited));
+        }
+    }
+
+    #[test]
+    fn bundled_function_specs_compile_to_their_shipped_defaults() {
+        let root = super::integrations();
+        for (id, port) in [
+            ("tv", 80),
+            ("calendar", 443),
+            ("media", 443),
+            ("notify", 80),
+            ("vacuum", 80),
+            ("irrigation", 80),
+            ("solar", 443),
+        ] {
+            let source = std::fs::read_to_string(root.join(id).join("index.js")).unwrap();
+            assert!(!source.contains("Do not reformat"), "{id}");
+            let script = ScriptPackage::compile(&source, None).unwrap();
+            assert!(
+                matches!(script.derived().transport, Transport::LanHttp { port: p } if p == port),
+                "{id}"
+            );
+            let same = ScriptPackage::compile_with_params(&source, &Map::new(), None).unwrap();
+            assert_eq!(plan(&script), plan(&same), "{id}");
+        }
+        for (id, port) in [("hvac", 6444), ("tuya", 6668)] {
+            let source = std::fs::read_to_string(root.join(id).join("index.js")).unwrap();
+            let script = ScriptPackage::compile(&source, None).unwrap();
+            assert_eq!(script.derived().tcp.as_ref().unwrap().port, port, "{id}");
+        }
+        let kasa = std::fs::read_to_string(root.join("kasa").join("index.js")).unwrap();
+        let udp = ScriptPackage::compile(&kasa, None).unwrap();
+        assert!(udp.derived().tcp.is_none() && udp.derived().discovery.broadcast);
+        let tcp = ScriptPackage::compile_with_params(&kasa, &params(json!({"useTcp": true})), None)
+            .unwrap();
+        assert_eq!(tcp.derived().tcp.as_ref().unwrap().port, 9999);
+        assert!(!tcp.derived().discovery.broadcast);
     }
 }

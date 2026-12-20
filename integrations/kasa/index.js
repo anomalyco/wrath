@@ -112,8 +112,7 @@ async function discover(ctx, target) {
 }
 
 // The host selects one transport at compile time. Both use the same codec.
-export const spec = (() => {
-    const useTcp = false;
+export const spec = ({ useTcp = false } = {}) => {
     return {
         id: "kasa",
         name: "TP-Link Kasa",
@@ -129,7 +128,7 @@ export const spec = (() => {
             metered: ["switch", "power", "energy"],
         },
     };
-})();
+};
 
 export const run = wrath.definePollingIntegration({
     pollEveryMs: 10000,

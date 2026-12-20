@@ -1,8 +1,8 @@
 // Tuya LAN protocol: https://developer.tuya.com/en/docs/iot/
-export const spec = {
+export const spec = ({ port = 6668 } = {}) => ({
   id: "tuya", name: "Tuya", category: "lights",
   summary: "Control Tuya plugs, switches, lights, blinds and fans on your network.",
-  capabilities: { tcp: { port: 6668, raw: true, secret: "local_key" } },
+  capabilities: { tcp: { port, raw: true, secret: "local_key" } },
   discovery: { targetsField: "devices", every_secs: 300 },
   profiles: {
     relay: ["switch"], socket: ["outlet"], light: ["switch", "brightness", "color", "color_temp"],
@@ -20,7 +20,7 @@ export const spec = {
     ] },
     { key: "local_key", label: "Local key", kind: "secret", required: true, help: "Enter the 16 characters shown on the Tuya developer site." },
   ],
-};
+});
 
 const utf8 = s => new TextEncoder().encode(s);
 function join(...parts) {

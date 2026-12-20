@@ -151,13 +151,57 @@ pub fn check_host(host: &str) -> Result<(), PluginProblem> {
     Ok(())
 }
 
+/// Longest accepted spec parameter name.
+const MAX_PARAM_KEY: usize = 64;
+
+/// Check host-chosen spec parameters and render them as one frozen JS object literal.
+/// Only primitive values pass, so a parameter can select a branch but never inject code.
+fn params_literal(params: &Map<String, Value>) -> Result<String, PluginProblem> {
+    for (key, value) in params {
+        let mut bytes = key.bytes();
+        let valid_key = key.len() <= MAX_PARAM_KEY
+            && bytes
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+            && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_');
+        if !valid_key {
+            return Err(invalid("spec param name must be an identifier"));
+        }
+        let primitive = match value {
+            Value::Null | Value::Bool(_) | Value::String(_) => true,
+            Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+            Value::Array(_) | Value::Object(_) => false,
+        };
+        if !primitive {
+            return Err(invalid("spec param must be a primitive value"));
+        }
+    }
+    let json = serde_json::to_string(params).map_err(invalid)?;
+    Ok(json.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029"))
+}
+
 impl ScriptPackage {
     /// `lan_ranges` is a trusted test rig override, just as for `load_plugin`.
     pub fn compile(source: &str, lan_ranges: Option<&[&str]>) -> Result<Self, PluginProblem> {
+        Self::compile_with_params(source, &Map::new(), lan_ranges)
+    }
+
+    /// Compile with host-chosen primitive parameters. A spec written as a function,
+    /// `export const spec = ({ port = 80 } = {}) => ({ ... })`, receives them as one frozen
+    /// object; any other spec ignores them. The parameters only shape the inspected spec.
+    /// The live code is the script's own text, never a rewritten copy.
+    pub fn compile_with_params(
+        source: &str,
+        params: &Map<String, Value>,
+        lan_ranges: Option<&[&str]>,
+    ) -> Result<Self, PluginProblem> {
+        let params = params_literal(params)?;
         let (init, code) = split(source)?;
-        let expression =
-            crate::psychoscript::guard_script(&format!("(\n{init}\n)"), 1024 * 1024, true)
-                .map_err(invalid)?;
+        let wrapped = format!(
+            "(() => {{ const __wrathSpecParams = Object.freeze({params}); const __wrathSpecValue = (\n{init}\n); return typeof __wrathSpecValue === \"function\" ? __wrathSpecValue(__wrathSpecParams) : __wrathSpecValue; }})()"
+        );
+        let expression = crate::psychoscript::guard_script(&wrapped, 1024 * 1024, true)
+            .map_err(invalid)?;
         let inspect = Runtime::make().clock(FixedClock(0)).limits(Limits {
             clock: Clock::ThreadCpu,
             timeout_ms: Some(SPEC_TIMEOUT_MS),

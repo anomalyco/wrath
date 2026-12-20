@@ -1,7 +1,6 @@
 // A JSON bridge exposes a snapshot and returns the changed player after each write.
-export const spec = (() => {
-  const authenticated = true;
-  const tls = true;
+// A named HTTPS server replaces the LAN transport with one exact cloud origin.
+export const spec = ({ tls = true, port = 443, authenticated = true, cloudOrigin = null } = {}) => {
   const fields = [
     { key: "host", label: "Server address", kind: "host", required: true },
     { key: "port", label: "Port", kind: "number" },
@@ -14,11 +13,12 @@ export const spec = (() => {
   return {
     id: "media", name: "Media players", category: "media",
     summary: "Control players through a local media server.",
-    capabilities: { lanHttp: { port: 443, tls: tls || undefined,
-      auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } },
+    capabilities: typeof cloudOrigin === "string"
+      ? { cloudHttp: { baseUrl: cloudOrigin, auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } }
+      : { lanHttp: { port, tls: tls || undefined, auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } },
     profiles: { player: ["media_player"], status: ["media_status"] }, fields,
   };
-})();
+};
 
 function clean(text) {
   if (typeof text !== "string") return undefined;

@@ -1,7 +1,6 @@
 // RFC 5545 content lines: https://www.rfc-editor.org/rfc/rfc5545#section-3.1
-export const spec = (() => {
-  const authenticated = true;
-  const tls = true;
+// A named HTTPS server replaces the LAN transport with one exact cloud origin.
+export const spec = ({ tls = true, port = 443, authenticated = true, cloudOrigin = null } = {}) => {
   const fields = [
     { key: "host", label: "Server address", kind: "host", required: true },
     { key: "port", label: "Port", kind: "number" },
@@ -12,11 +11,12 @@ export const spec = (() => {
   return {
     id: "calendar", name: "Calendar", category: "other",
     summary: "Read events from a calendar feed on your network.",
-    capabilities: { lanHttp: { port: 443, tls: tls || undefined,
-      auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } },
+    capabilities: typeof cloudOrigin === "string"
+      ? { cloudHttp: { baseUrl: cloudOrigin, auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } }
+      : { lanHttp: { port, tls: tls || undefined, auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } },
     profiles: { event: ["calendar_event"], feed: ["calendar_feed"] }, fields,
   };
-})();
+};
 
 function dateValue(raw) {
   const m = /^(\d{4})(\d\d)(\d\d)(?:T(\d\d)(\d\d)(\d\d)(Z?))?$/.exec(raw);

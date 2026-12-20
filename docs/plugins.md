@@ -31,6 +31,10 @@ your device and its fixture to a real, redacted message or reply.
 
 - `spec`: a plain object that says who the plugin is, what it may reach, its device
   profiles and its setup form. The hub reads it without running any other code.
+  `spec` may instead be a function that takes one options object and returns that plain
+  object, as in `({ port = 80 } = {}) => ({ ... })`. The hub calls it with `{}`, so the
+  defaults apply; bundled integrations receive checked per-device values such as a port, never
+  rewritten source. `run(ctx)` sees the returned object as `spec`.
 - `async function run(ctx)`: the program. It mounts devices, reports their state and answers
   commands through `ctx`.
 

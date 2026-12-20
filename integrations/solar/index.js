@@ -1,9 +1,7 @@
 // SunSpec Modbus: https://sunspec.org/sunspec-modbus-specifications/
 // DSMR P1: https://www.netbeheernederland.nl/
-export const spec = (() => {
-  // Do not reformat: crates/wrath-daemon/src/plugins/bundled.rs rewrites these two lines verbatim per device.
-  const transport = "https";
-  const authenticated = true;
+// The host passes the meter's transport, credentials and port; each transport has its own default port.
+export const spec = ({ transport = "https", authenticated = true, port } = {}) => {
   const fields = [{ key: "devices", label: "Meters", kind: "group", required: true, items: [
     { key: "name", label: "Name", kind: "text", required: true },
     { key: "dialect", label: "Type", kind: "select", options: ["envoy", "sunspec", "dsmr"], required: true },
@@ -20,14 +18,14 @@ export const spec = (() => {
   return {
     id: "solar", name: "Solar and smart meters", category: "energy",
     summary: "Read production, consumption and grid use from an inverter or smart meter.",
-    capabilities: transport === "https" ? { lanHttp: { port: 443, tls: true, auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } }
-      : transport === "http" ? { lanHttp: { port: 80 } }
-      : transport === "sunspec" ? { tcp: { port: 502, raw: true } }
-      : { tcp: { port: 1502, framing: "newline" } },
+    capabilities: transport === "https" ? { lanHttp: { port: port ?? 443, tls: true, auth: authenticated ? { scheme: "bearer", secret: "token" } : undefined } }
+      : transport === "http" ? { lanHttp: { port: port ?? 80 } }
+      : transport === "sunspec" ? { tcp: { port: port ?? 502, raw: true } }
+      : { tcp: { port: port ?? 1502, framing: "newline" } },
     discovery: { targetsField: "devices", every_secs: 60 },
     profiles: { meter: ["power", "energy"], storage: ["power", "battery"] }, fields,
   };
-})();
+};
 
 const roles = { production: "solar", "grid-import": "grid_import", "grid-export": "grid_export",
                 "grid-net": "grid_net", battery: "battery_net" };
