@@ -1189,8 +1189,7 @@ pub(crate) async fn start_builtin(
             .await
         }
         Backup => {
-            start_backup_adapter(supervisor, grants, section!(backup), &config.daemon.data_dir)
-                .await
+            start_backup_adapter(supervisor, grants, section!(backup), config).await
         }
         Diagnostics => start_diagnostics_adapter(supervisor, grants, section!(diagnostics)).await,
         Helpers => {
@@ -3607,8 +3606,9 @@ async fn start_backup_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::BackupSection,
-    data_dir: &FsPath,
+    hub: &DaemonConfig,
 ) -> Result<(), DaemonError> {
+    let data_dir = hub.daemon.data_dir.as_path();
     let passphrase = section
         .passphrase
         .as_deref()
@@ -3635,6 +3635,8 @@ async fn start_backup_adapter(
     )
     .with_retention(section.retention_keep)
     .with_include_recorder(section.include_recorder)
+    // The same file list as `wrathd backup create`: vault key, plugins, integrations and all.
+    .with_bundle_source(Arc::new(crate::backup::HubBundleSource::new(hub.clone())))
     .with_restore_roots(section.restore_roots.clone())
     .with_owned_prefix(
         WrathPath::new(section.owned_prefix.trim()).map_err(|err| adapter_failed("backup", err))?,

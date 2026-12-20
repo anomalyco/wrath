@@ -385,6 +385,44 @@ pub struct BackupConfig {
     pub passphrase: Arc<dyn PassphraseSource>,
     /// Key ids this adapter accepts; each is declared as a direct local secret.
     pub key_ids: Vec<String>,
+    /// Decides, per create, which relative paths under the source root are archived.
+    ///
+    /// `None` archives [`BundlePlan::default_for`]. A host that knows the full list of files it
+    /// needs to come back (its vault key, installed plugins, saved integrations and so on) sets
+    /// its own source here so the in-app backup and any other backup path share one list.
+    pub bundle: Option<Arc<dyn BundleSource>>,
+}
+
+/// The relative paths one create archives from the source root, and which must be present.
+///
+/// Every path is collected under the same guards as the default bundle: no symlinks, no
+/// absolute paths or `..`, depth, length, count and size caps, and `.db` entries together with
+/// their `-wal` and `-shm` sidecars.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundlePlan {
+    /// Relative paths (files or directories) to archive.
+    pub paths: Vec<String>,
+    /// Relative file paths that must have been collected, or the create fails closed.
+    pub required: Vec<String>,
+}
+
+impl BundlePlan {
+    /// [`default_bundle_paths`] with `state.db` and `vault.bin` required.
+    pub fn default_for(include_recorder: bool) -> Self {
+        Self {
+            paths: default_bundle_paths(include_recorder),
+            required: MANDATORY_ENTRIES.iter().map(|entry| (*entry).to_string()).collect(),
+        }
+    }
+}
+
+/// Supplies the [`BundlePlan`] for each create, so the list follows the live installation.
+///
+/// Called on the blocking thread that performs the create, while the operation lock is held.
+/// An error refuses the create before anything is written or pruned.
+pub trait BundleSource: Send + Sync + 'static {
+    /// Returns the plan for one create; `include_recorder` is the effective recorder choice.
+    fn plan(&self, include_recorder: bool) -> BackupResult<BundlePlan>;
 }
 
 impl BackupConfig {
@@ -415,6 +453,15 @@ impl BackupConfig {
             include_recorder: false,
             passphrase,
             key_ids,
+            bundle: None,
+        }
+    }
+
+    /// Replaces the default bundle with `source`, asked for a fresh plan on every create.
+    pub fn with_bundle_source(self, source: Arc<dyn BundleSource>) -> Self {
+        Self {
+            bundle: Some(source),
+            ..self
         }
     }
 
@@ -599,9 +646,9 @@ fn require_absolute_root(path: &FsPath, what: &str) -> SdkResult<()> {
 /// Handler behaviour:
 ///
 /// - **create** — validates the key id, resolves the passphrase, fails closed when the source
-///   root is missing or is not a directory, builds the bundle from `default_bundle_paths`, creates
-///   the archive, fails closed when nothing was collected or a mandatory entry (`state.db` or
-///   `vault.bin`) is missing, writes it atomically under a fresh
+///   root is missing or is not a directory, builds the bundle from [`BackupConfig::bundle`] (or
+///   `default_bundle_paths` when unset), creates the archive, fails closed when nothing was
+///   collected or a required entry (by default `state.db` or `vault.bin`) is missing, writes it atomically under a fresh
 ///   [`BackupStore::next_name`](crate::store::BackupStore::next_name), reads it back and opens it
 ///   in full, and only then prunes by retention — never deleting the archive just written. A
 ///   prune failure is logged and the create still answers `ok: true`. A request may only *raise*
@@ -872,15 +919,15 @@ fn require_source_root(config: &BackupConfig) -> BackupResult<()> {
 /// Fails closed when the collected set is empty or a mandatory entry is missing.
 ///
 /// An archive of nothing is a valid container but a useless backup, and writing one would rotate
-/// real archives out through retention pruning. `state.db` and `vault.bin` are mandatory;
-/// `recorder.db`, `homekit-pairings.json` and `config/` are optional.
-fn require_collected(included: &[String]) -> BackupResult<()> {
+/// real archives out through retention pruning. Every entry of `required` must be collected;
+/// for the default bundle that is `state.db` and `vault.bin`.
+fn require_collected(included: &[String], required: &[String]) -> BackupResult<()> {
     if included.is_empty() {
         return Err(BackupError::Rejected(
             "no files were collected from the source root; refusing to write an archive".to_string(),
         ));
     }
-    for entry in MANDATORY_ENTRIES {
+    for entry in required {
         if !included.iter().any(|path| path == entry) {
             return Err(BackupError::Rejected(format!(
                 "mandatory source entry '{entry}' is missing; refusing to write an archive"
@@ -905,7 +952,10 @@ fn create_blocking(
     require_source_root(config)?;
 
     let include_recorder = request.include_recorder.unwrap_or(config.include_recorder);
-    let bundle = default_bundle_paths(include_recorder);
+    let plan = match &config.bundle {
+        Some(source) => source.plan(include_recorder)?,
+        None => BundlePlan::default_for(include_recorder),
+    };
     let options = CreateOptions {
         label: request.label.clone(),
         kdf: config.kdf,
@@ -913,11 +963,11 @@ fn create_blocking(
     };
     let created = create_archive(
         &config.source_root,
-        &bundle,
+        &plan.paths,
         passphrase.as_slice(),
         &options,
     )?;
-    require_collected(&created.included)?;
+    require_collected(&created.included, &plan.required)?;
 
     let store = BackupStore::new(&config.store_root, keep)?;
     let name = store.next_name(options.created_at);
@@ -1855,6 +1905,7 @@ mod tests {
                 "a very long passphrase".to_string(),
             )])),
             key_ids: vec!["backup-main".to_string()],
+            bundle: None,
         }
     }
 
@@ -2561,6 +2612,119 @@ mod tests {
     }
 
     /// Returns the sorted file names in `dir`; an absent directory is empty.
+    /// A host bundle: the vault key, a user plugin and a saved integration beside the defaults.
+    struct HostBundle;
+
+    impl BundleSource for HostBundle {
+        fn plan(&self, _include_recorder: bool) -> BackupResult<BundlePlan> {
+            let paths: Vec<String> = [
+                "state.db",
+                "vault.bin",
+                "vault.key",
+                "access-token",
+                "helpers.json",
+                "homekit-pairings.json",
+                "integrations/porch-meter.toml",
+                "plugins/porch-meter/index.js",
+                "plugin-state/porch-meter.json",
+                "config/home.toml",
+            ]
+            .iter()
+            .map(|path| (*path).to_string())
+            .collect();
+            let required = [
+                "state.db",
+                "vault.bin",
+                "vault.key",
+                "integrations/porch-meter.toml",
+                "plugins/porch-meter/index.js",
+            ]
+            .iter()
+            .map(|path| (*path).to_string())
+            .collect();
+            Ok(BundlePlan { paths, required })
+        }
+    }
+
+    fn seed_host_source(root: &FsPath) {
+        seed_source(root);
+        for (rel, body) in [
+            ("vault.key", "vault-key-bytes"),
+            ("access-token", "token-bytes"),
+            ("helpers.json", "{}"),
+            ("integrations/porch-meter.toml", "[integrations.porch-meter]\n"),
+            ("plugins/porch-meter/index.js", "export const spec = {};\n"),
+            ("plugin-state/porch-meter.json", "{\"k\":1}"),
+            ("config/home.toml", "name = \"Home\"\n"),
+        ] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("parent is created");
+            fs::write(&path, body).expect("host file is written");
+        }
+    }
+
+    #[test]
+    fn a_bundle_source_archives_and_restores_host_files_at_their_relative_paths() {
+        let dir = test_dir("host-bundle");
+        let config = test_config(&dir).with_bundle_source(Arc::new(HostBundle));
+        seed_host_source(&config.source_root);
+
+        let (created, _) = create_blocking(&config, &create_request()).expect("archive is created");
+        for wanted in [
+            "vault.key",
+            "vault.bin",
+            "state.db",
+            "access-token",
+            "integrations/porch-meter.toml",
+            "plugins/porch-meter/index.js",
+            "plugin-state/porch-meter.json",
+        ] {
+            assert!(
+                created.included.iter().any(|path| path == wanted),
+                "{wanted} in {:?}",
+                created.included
+            );
+        }
+        // Only the planned files: the configuration tree is not taken wholesale.
+        assert!(!created.included.iter().any(|path| path == "config/nested/a.json"));
+
+        let target = dir.join("restore");
+        restore_blocking(
+            &config,
+            &restore_request(&created.archive, &target, false, false),
+        )
+        .expect("restore completes");
+        for rel in &created.included {
+            assert_eq!(
+                fs::read(target.join(rel)).expect("restored file is readable"),
+                fs::read(config.source_root.join(rel)).expect("source file is readable"),
+                "{rel}"
+            );
+        }
+        for secret in ["vault.key", "vault.bin", "access-token"] {
+            let mode = fs::metadata(target.join(secret))
+                .expect("restored secret exists")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{secret}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bundle_source_fails_closed_when_a_required_entry_is_missing() {
+        let dir = test_dir("host-bundle-missing");
+        let config = test_config(&dir).with_bundle_source(Arc::new(HostBundle));
+        seed_host_source(&config.source_root);
+        fs::remove_file(config.source_root.join("vault.key")).expect("vault.key is removed");
+
+        let err = create_blocking(&config, &create_request())
+            .expect_err("a source without vault.key must be refused");
+        assert_eq!(err.code(), "request_rejected");
+        assert!(dir_entries_sorted(&config.store_root).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn dir_entries_sorted(dir: &FsPath) -> Vec<String> {
         let mut names: Vec<String> = match fs::read_dir(dir) {
             Ok(reader) => reader

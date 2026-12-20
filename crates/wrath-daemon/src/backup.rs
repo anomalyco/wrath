@@ -553,6 +553,130 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
     sources
 }
 
+/// The hub's configuration file, when it is kept in the data folder.
+pub const HUB_CONFIG_FILE: &str = "wrath.toml";
+
+/// What the in-app `[backup]` Adapter archives, as paths relative to the data folder.
+///
+/// Built from [`hub_backup_sources`], the same list `wrathd backup create` uses, so the two
+/// backups can never take different files. A restore of the archive into an empty folder puts
+/// every file back at the same relative path, which is where a hub using that folder as its
+/// data folder looks for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HubBundle {
+    /// Every file to archive, sorted, relative to the data folder with `/` separators.
+    pub paths: Vec<String>,
+    /// The files the hub cannot come back without; the archive is refused when one is missing.
+    pub required: Vec<String>,
+}
+
+/// Lists what an in-app backup of the hub described by `config` takes.
+///
+/// Fails, writing nothing, when [`HubBackupSources::require_complete`] does, or when a file
+/// the hub needs lies outside the data folder (the in-app archive only holds paths inside it;
+/// `wrathd backup create` takes such a setup). `include_recorder` adds the activity history.
+/// SQLite databases are archived with their `-wal` and `-shm` side files by the Adapter.
+pub fn hub_bundle(
+    config: &crate::config::DaemonConfig,
+    include_recorder: bool,
+) -> Result<HubBundle, String> {
+    let data = &config.daemon.data_dir;
+    let sources = hub_backup_sources(config);
+    sources.require_complete()?;
+
+    let relative = |path: &Path| -> Result<String, String> {
+        let outside = || {
+            format!(
+                "no backup was made: {} is outside the data folder {}, and the in-app backup \
+                 only takes files inside it. Fix: keep it in the data folder, or use \
+                 wrathd backup create",
+                path.display(),
+                data.display()
+            )
+        };
+        let tail = path.strip_prefix(data).map_err(|_| outside())?;
+        let mut parts = Vec::new();
+        for part in tail.components() {
+            match part {
+                std::path::Component::Normal(name) => {
+                    parts.push(name.to_str().ok_or_else(outside)?.to_string());
+                }
+                _ => return Err(outside()),
+            }
+        }
+        if parts.is_empty() {
+            return Err(outside());
+        }
+        Ok(parts.join("/"))
+    };
+
+    let mut paths = BTreeSet::new();
+    let mut required = BTreeSet::new();
+    let mut take = |path: &Path, must: bool| -> Result<(), String> {
+        let rel = relative(path)?;
+        if must {
+            required.insert(rel.clone());
+        }
+        paths.insert(rel);
+        Ok(())
+    };
+    for path in [&sources.state_db_path, &sources.vault_path].into_iter().flatten() {
+        take(path, true)?;
+    }
+    for path in [&sources.rooms_path, &sources.homekit_pairing_path].into_iter().flatten() {
+        take(path, false)?;
+    }
+    for (key, path) in &sources.extra_files {
+        // The same entries the restore of `wrathd backup` treats as required.
+        let must = key == crate::access::VAULT_KEY_FILE
+            || key.starts_with("integration-")
+            || key.starts_with("plugin-");
+        take(path, must)?;
+    }
+    let config_file = data.join(HUB_CONFIG_FILE);
+    if config_file.is_file() {
+        take(&config_file, false)?;
+    }
+    if include_recorder {
+        let recorder = config
+            .recorder
+            .as_ref()
+            .and_then(|section| section.db_path.clone())
+            .unwrap_or_else(|| data.join("recorder.db"));
+        take(&recorder, false)?;
+    }
+    Ok(HubBundle {
+        paths: paths.into_iter().collect(),
+        required: required.into_iter().collect(),
+    })
+}
+
+/// Hands the in-app `[backup]` Adapter a fresh [`hub_bundle`] on every create.
+pub struct HubBundleSource {
+    config: crate::config::DaemonConfig,
+}
+
+impl HubBundleSource {
+    /// A source for the hub described by `config`.
+    pub fn new(config: crate::config::DaemonConfig) -> Self {
+        Self { config }
+    }
+}
+
+impl wrath_adapter_backup::BundleSource for HubBundleSource {
+    fn plan(
+        &self,
+        include_recorder: bool,
+    ) -> wrath_adapter_backup::BackupResult<wrath_adapter_backup::BundlePlan> {
+        let bundle = hub_bundle(&self.config, include_recorder)
+            .map_err(wrath_adapter_backup::BackupError::Rejected)?;
+        Ok(wrath_adapter_backup::BundlePlan {
+            paths: bundle.paths,
+            required: bundle.required,
+        })
+    }
+}
+
 /// Files the hub described by `config` writes that a backup leaves out on purpose, each with
 /// the reason: [`LEFT_OUT_OF_BACKUPS`] in the data folder, and the activity history and backup
 /// folder wherever the configuration puts them.

@@ -519,3 +519,128 @@ export async function run(ctx) {{
     assert!(plugins.get("shed-meter").is_some() && plugins.get("porch-meter").is_some());
     assert_eq!(plugins.saved_ids(), ["porch-meter"]);
 }
+
+/// The in-app `[backup]` Adapter takes exactly the files `wrathd backup create` takes, at their
+/// paths relative to the data folder, and its encrypted archive, unpacked into an empty folder,
+/// gives a data folder with the vault key, the vault, a user plugin and a saved integration in
+/// place, so a hub pointed at it opens its vault instead of failing on a missing key.
+#[test]
+fn in_app_backup_takes_what_the_cli_backup_takes_and_restores_it_in_place() {
+    use std::collections::BTreeSet;
+    use wrath_adapter_backup::{create_archive, extract, open_archive, BundleSource, CreateOptions};
+    use wrath_daemon::backup::{hub_bundle, HubBundleSource};
+
+    let temp = tempfile::tempdir().unwrap();
+    // Canonical, so a temporary folder reached through a symlink passes the symlink guards.
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let config = config(&base);
+    let data = &config.daemon.data_dir;
+    std::fs::create_dir_all(data.join("config/flows")).unwrap();
+
+    rusqlite::Connection::open(&config.daemon.state_db)
+        .unwrap()
+        .execute_batch("CREATE TABLE fixture (id INTEGER)")
+        .unwrap();
+    std::fs::write(&config.vault.as_ref().unwrap().path, "vault").unwrap();
+    let key = wrath_daemon::access::generate_vault_key().unwrap();
+    std::fs::write(data.join("vault.key"), format!("{key}\n")).unwrap();
+    std::fs::write(data.join("access-token"), "fixture-access-token-value").unwrap();
+    std::fs::write(data.join("helpers.json"), "{}").unwrap();
+    std::fs::write(data.join("config/home.toml"), "name = \"Home\"\n").unwrap();
+    let script = r#"export const spec = {
+  id: "porch-meter", name: "Porch meter", category: "energy",
+  summary: "Reads one plug's power over HTTP.",
+  capabilities: { lanHttp: { port: 8080 } },
+  profiles: { meter: ["power"] },
+  fields: [{ key: "host", label: "Address", kind: "host", required: true }],
+};
+export async function run(ctx) {
+  const id = wrath.deviceId("plug");
+  await ctx.bus.mount({ id, name: "Plug", profile: "meter" });
+  for (;;) await ctx.clock.sleep(60000);
+}
+"#;
+    std::fs::create_dir_all(data.join("plugins/porch-meter")).unwrap();
+    std::fs::write(data.join("plugins/porch-meter/index.js"), script).unwrap();
+    std::fs::create_dir_all(data.join("integrations")).unwrap();
+    let saved = "[integrations.porch-meter]\nenabled = false\nhost = \"porch-plug.local\"\n";
+    std::fs::write(data.join("integrations/porch-meter.toml"), saved).unwrap();
+
+    // One list: what the CLI backup reads is what the in-app backup archives.
+    let cli: BTreeSet<String> = hub_backup_sources(&config)
+        .files()
+        .iter()
+        .map(|path| {
+            path.strip_prefix(data)
+                .expect("inside the data folder")
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let bundle = hub_bundle(&config, false).unwrap();
+    let in_app: BTreeSet<String> = bundle.paths.iter().cloned().collect();
+    assert_eq!(in_app, cli, "the in-app backup and wrathd backup take different files");
+    for wanted in [
+        "state.db",
+        "vault.bin",
+        "vault.key",
+        "access-token",
+        "helpers.json",
+        "config/home.toml",
+        "plugins/porch-meter/index.js",
+        "integrations/porch-meter.toml",
+    ] {
+        assert!(in_app.contains(wanted), "{wanted} in {in_app:?}");
+    }
+    for must in ["state.db", "vault.bin", "vault.key", "plugins/porch-meter/index.js", "integrations/porch-meter.toml"] {
+        assert!(bundle.required.iter().any(|path| path == must), "{must} is required");
+    }
+
+    // The source the Adapter is given yields the same plan, and the archive holds all of it.
+    let plan = HubBundleSource::new(config.clone()).plan(false).unwrap();
+    assert_eq!(plan.paths, bundle.paths);
+    assert_eq!(plan.required, bundle.required);
+    let passphrase = b"fixture archive phrase";
+    let created = create_archive(data, &plan.paths, passphrase, &CreateOptions::default()).unwrap();
+    for rel in &plan.paths {
+        assert!(created.included.contains(rel), "{rel} in {:?}", created.included);
+    }
+    assert!(created.skipped.is_empty(), "{:?}", created.skipped);
+
+    let restored = base.join("restored");
+    let opened = open_archive(&created.bytes, passphrase).unwrap();
+    extract(&opened, &restored).unwrap();
+    for rel in &plan.paths {
+        assert_eq!(
+            std::fs::read(restored.join(rel)).unwrap(),
+            std::fs::read(data.join(rel)).unwrap(),
+            "{rel}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for secret in ["vault.key", "vault.bin", "access-token"] {
+            let mode = std::fs::metadata(restored.join(secret)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{secret}");
+        }
+    }
+
+    // A hub pointed at the restored folder finds its vault key and everything it needs.
+    let file = base.join("restored.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[daemon]\nbus_id = \"backup-restored\"\ndata_dir = \"{}\"\n\
+             log_level = \"warn\"\n\n[vault]\nenabled = true\n",
+            restored.display()
+        ),
+    )
+    .unwrap();
+    let restored_config = DaemonConfig::load_with_env(&file, |_| None).unwrap();
+    let opened_key = wrath_daemon::access::vault_passphrase(&restored_config).unwrap();
+    assert_eq!(opened_key.as_str(), key.as_str());
+    assert_eq!(hub_backup_sources(&restored_config).require_complete(), Ok(()));
+    let again = hub_bundle(&restored_config, false).unwrap();
+    assert_eq!(again.paths, bundle.paths);
+}
