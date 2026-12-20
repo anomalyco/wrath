@@ -20,8 +20,8 @@
 //! | 98 `Door Lock` | `lock@1`, [`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical), emit + accept (only `lock@1` accepted) |
 //! | 102 `Barrier Operator` / 106 `Window Covering` / 118 legacy `Lock` / motor device classes | `cover@1` ([`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical)), **emit only** |
 //! | 64 `Thermostat Mode` / 67 `Thermostat Setpoint` | `thermostat@1` (emit + accept) |
-//! | 49 `Multilevel Sensor` | `temperature@1`, `humidity@1`, `zwave.sensor@1` (emit only) |
-//! | 113 `Notification` | `zwave.notification@1`, `occupancy@1` (emit only) |
+//! | 49 `Multilevel Sensor` | `zwave.sensor@1`, plus `temperature@1` and `humidity@1` only for matching values (emit only) |
+//! | 113 `Notification` | `zwave.notification@1`, plus `occupancy@1` only for motion status values or motion notifications (emit only) |
 //!
 //! Network management lives on one more Thing, `{prefix}/controller` (see
 //! [`ZwaveConfig::controller_path`]). It accepts `zwave.controller@1`
@@ -783,6 +783,56 @@ impl MountedThing {
         self.schemas_emitted.contains(schema)
     }
 
+    /// A live reading can reveal a new measurement on a known Command Class.
+    /// Its raw schema records the class even before the interview completes.
+    fn can_report(&self, schema: &SchemaName) -> bool {
+        if self.is_critical {
+            return self.emits(schema)
+                && (schema == &lock()
+                    || schema == &schemas::cover()
+                    || schema == &zwave_notification());
+        }
+        // A newly discovered lock can suppress switching on a sibling even
+        // though the kernel still remembers its earlier declarations.
+        if self.switch_command_class.is_none()
+            && (schema == &schemas::switch() || schema == &schemas::brightness())
+        {
+            return false;
+        }
+        if self.emits(schema) {
+            return true;
+        }
+        if schema == &schemas::occupancy() {
+            return self.emits(&zwave_notification());
+        }
+        (schema == &schemas::temperature() || schema == &schemas::humidity())
+            && self.emits(&zwave_sensor())
+    }
+
+    /// Re-register only new outputs, keeping the same identity and actuation grants.
+    /// The kernel retains prior declarations even across incomplete snapshots.
+    fn widen_emitted<'a>(
+        &mut self,
+        rt: &AdapterRuntime,
+        schemas: impl IntoIterator<Item = &'a SchemaName>,
+    ) -> SdkResult<()> {
+        let mut emitted = self.schemas_emitted.clone();
+        for schema in schemas {
+            if !emitted.contains(schema) {
+                emitted.push(schema.clone());
+            }
+        }
+        if emitted.len() != self.schemas_emitted.len() {
+            self.handle = rt.mount_thing(
+                self.handle.path().as_str(),
+                emitted.clone(),
+                self.accepted_schemas.iter().cloned().collect(),
+            )?;
+            self.schemas_emitted = emitted;
+        }
+        Ok(())
+    }
+
     fn accepts(&self, schema: &SchemaName) -> bool {
         self.accepted_schemas.contains(schema)
     }
@@ -844,7 +894,7 @@ impl<'a> NodeContext<'a> {
     }
 }
 
-/// Maps the Command Classes present on an endpoint onto Wrath Schemas.
+/// Maps the values present on one endpoint onto Wrath Schemas.
 ///
 /// Safety rules applied here, in order:
 ///
@@ -853,10 +903,11 @@ impl<'a> NodeContext<'a> {
 ///    ([`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical)) and
 ///    accepts nothing: a garage door or shutter is never an ordinary `switch@1`.
 /// 3. On a node that carries a Door Lock, sibling endpoints are never Standard-actuatable.
-fn project_endpoint(
-    command_classes: &BTreeSet<u16>,
-    context: &NodeContext<'_>,
-) -> Option<Projection> {
+fn project_endpoint(values: &[&ZwaveValue], context: &NodeContext<'_>) -> Option<Projection> {
+    let command_classes: BTreeSet<u16> = values
+        .iter()
+        .filter_map(|value| value.command_class)
+        .collect();
     if command_classes.contains(&CC_DOOR_LOCK) {
         let mut emitted = vec![lock(), names::name()];
         if command_classes.contains(&CC_NOTIFICATION) {
@@ -870,7 +921,7 @@ fn project_endpoint(
         });
     }
 
-    if context.is_motor_or_barrier(command_classes) {
+    if context.is_motor_or_barrier(&command_classes) {
         let mut emitted = vec![schemas::cover(), names::name()];
         if command_classes.contains(&CC_NOTIFICATION) {
             emitted.push(zwave_notification());
@@ -907,14 +958,26 @@ fn project_endpoint(
         push_emitted(schemas::thermostat());
         accepted.insert(schemas::thermostat());
     }
+    let has_property = |class, matches: fn(&str) -> bool| {
+        values.iter().any(|value| {
+            value.command_class == Some(class)
+                && value.property_text().as_deref().is_some_and(matches)
+        })
+    };
     if command_classes.contains(&CC_MULTILEVEL_SENSOR) {
-        push_emitted(schemas::temperature());
-        push_emitted(schemas::humidity());
         push_emitted(zwave_sensor());
+        if has_property(CC_MULTILEVEL_SENSOR, is_temperature_property) {
+            push_emitted(schemas::temperature());
+        }
+        if has_property(CC_MULTILEVEL_SENSOR, is_humidity_property) {
+            push_emitted(schemas::humidity());
+        }
     }
     if command_classes.contains(&CC_NOTIFICATION) {
         push_emitted(zwave_notification());
-        push_emitted(schemas::occupancy());
+        if values.iter().any(|value| is_motion_value(value)) {
+            push_emitted(schemas::occupancy());
+        }
     }
 
     // Node-level lock isolation (M11): a Door Lock anywhere on the node means no sibling
@@ -1905,43 +1968,42 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
     };
     let key = (node_id, args.endpoint_or_root());
 
-    if kind == ZwaveEventKind::Notification {
-        let (handle, facts) = {
-            let mut guard = topology.write();
-            let Some(mounted) = guard.things.get_mut(&key) else {
-                return;
-            };
-            let mut facts = Vec::new();
-            append_notification_facts(mounted, &args, &mut facts);
-            (mounted.handle.clone(), facts)
-        };
-        emit_facts(topology, &handle, facts);
-        return;
-    }
-
-    let Some(command_class) = args.command_class else {
-        return;
-    };
-    let value = ZwaveValue {
-        command_class: Some(command_class),
-        endpoint: Some(key.1),
-        property: args.property.clone(),
-        property_key: args.property_key.clone(),
-        value: args.new_value.clone(),
-        metadata: args.metadata.clone(),
-    };
-
-    let (handle, facts) = {
+    let mut facts = Vec::new();
+    let (handle, pending) = {
         let mut guard = topology.write();
         let Some(mounted) = guard.things.get_mut(&key) else {
             return;
         };
-        let mut facts = Vec::new();
-        if value.value.is_some() {
+        if kind == ZwaveEventKind::Notification {
+            append_notification_facts(mounted, &args, &mut facts);
+        } else if args.new_value.is_some() {
+            let value = ZwaveValue {
+                command_class: args.command_class,
+                endpoint: Some(key.1),
+                property: args.property,
+                property_key: args.property_key,
+                value: args.new_value,
+                metadata: args.metadata,
+            };
             append_value_facts(mounted, &value, &mut facts);
         }
-        (mounted.handle.clone(), facts)
+        let pending = facts
+            .iter()
+            .any(|(schema, _)| !mounted.emits(schema))
+            .then(|| mounted.clone());
+        (mounted.handle.clone(), pending)
     };
+
+    // Only the connection loop updates topology. Release the lock while registering
+    // a new reading, and keep any already-declared facts if registration fails.
+    if let Some(mut mounted) = pending {
+        if let Err(err) = mounted.widen_emitted(rt, facts.iter().map(|(schema, _)| schema)) {
+            tracing::warn!(node_id, error = %err, "Could not register a new Z-Wave reading");
+            facts.retain(|(schema, _)| mounted.emits(schema));
+        } else {
+            topology.write().things.insert(key, mounted);
+        }
+    }
     emit_facts(topology, &handle, facts);
 }
 
@@ -2079,41 +2141,46 @@ fn apply_node(
             break;
         }
 
-        let command_classes: BTreeSet<u16> = values
-            .iter()
-            .filter_map(|value| value.command_class)
-            .collect();
-        let Some(projection) = project_endpoint(&command_classes, &context) else {
+        let Some(mut projection) = project_endpoint(&values, &context) else {
             continue;
         };
         let key: ThingKey = (node.node_id, endpoint);
         let path = cfg.node_path(node.node_id, endpoint);
 
-        let existing = topology.read().get(&key).cloned();
-        let handle = match existing {
-            Some(previous) => {
-                let fingerprint_changed = previous.fingerprint.conflicts_with(&fingerprint);
-                // A Critical Thing on *unchanged* hardware is never downgraded and never
-                // widened: if a partial snapshot lost its critical Command Class or would add
-                // a Standard actuation schema, the previous projection stays in force.
-                // (Different hardware is a genuine replacement and rotates the identity.)
-                let keeps_critical = previous.is_critical
-                    && projection.is_critical
-                    && previous
-                        .accepted_schemas
-                        .iter()
-                        .all(|schema| projection.accepted.contains(schema));
-                if previous.is_critical && !fingerprint_changed && !keeps_critical {
-                    tracing::warn!(
-                        path = %path,
-                        node_id = node.node_id,
-                        endpoint,
-                        "Refused to lower or widen a protected Z-Wave device's protection from the Z-Wave server's list"
-                    );
-                    continue;
-                }
+        let mut existing = topology.read().get(&key).cloned();
+        if let Some(previous) = &existing {
+            let fingerprint_changed = previous.fingerprint.conflicts_with(&fingerprint);
+            // A Critical Thing on unchanged hardware never gains standard actuation:
+            // if a partial snapshot lost its critical Command Class or would add
+            // a Standard actuation schema, the previous projection stays in force.
+            // (Different hardware is a genuine replacement and rotates the identity.)
+            let keeps_critical = previous.is_critical
+                && projection.is_critical
+                && previous
+                    .accepted_schemas
+                    .iter()
+                    .all(|schema| projection.accepted.contains(schema));
+            if previous.is_critical && !fingerprint_changed && !keeps_critical {
+                tracing::warn!(
+                    path = %path,
+                    node_id = node.node_id,
+                    endpoint,
+                    "Refused to lower or widen a protected Z-Wave device's protection from the Z-Wave server's list"
+                );
+                continue;
+            }
 
-                if fingerprint_changed || previous.would_gain(&projection.accepted) {
+            let replace = fingerprint_changed || previous.would_gain(&projection.accepted);
+            let became_critical = projection.is_critical && !previous.is_critical;
+            if replace || became_critical {
+                // Stop routing requests and reports through the old projection before
+                // changing the mount, even if the runtime subsequently refuses the reset.
+                {
+                    let mut guard = topology.write();
+                    guard.path_index.remove(&path);
+                    guard.things.remove(&key);
+                }
+                if replace {
                     // New hardware (or new capabilities on unknown hardware): retire the old
                     // identity so grants pinned to it can never reach this device.
                     match previous.handle.replace_hardware() {
@@ -2124,20 +2191,36 @@ fn apply_node(
                                 replacement_thing_id = %replacement.id(),
                                 "z-wave hardware identity replaced"
                             );
-                            replacement
                         }
                         Err(err) => {
                             tracing::warn!(
                                 path = %path,
                                 error = %err,
-                                "Could not set up a Z-Wave device again; keeping the old one"
+                                "Could not rotate a Z-Wave device identity"
                             );
                             continue;
                         }
                     }
-                } else {
-                    previous.handle.clone()
                 }
+                // Replacement copies the old declarations, and an in-place mount only
+                // adds to them. Unmount first so the next mount claims the remembered
+                // identity with exactly the new projection, including for a newly
+                // discovered barrier that must shed its provisional sensor schemas.
+                if let Err(err) = rt.ctx().unmount_owned(previous.handle.path()) {
+                    tracing::warn!(%path, error = %err, "Could not reset Z-Wave device schemas");
+                    continue;
+                }
+                existing = None;
+            }
+        }
+        let handle = match existing {
+            Some(mut previous) => {
+                if let Err(err) = previous.widen_emitted(rt, &projection.emitted) {
+                    tracing::warn!(%path, error = %err, "Could not register new Z-Wave readings");
+                    continue;
+                }
+                projection.emitted = previous.schemas_emitted;
+                previous.handle
             }
             None => {
                 if topology.read().things.len() >= cfg.max_things {
@@ -2337,7 +2420,7 @@ fn push_fact_typed<T: serde::Serialize>(
     schema: SchemaName,
     payload: &T,
 ) {
-    if !mounted.emits(&schema) {
+    if !mounted.can_report(&schema) {
         return;
     }
     match serde_json::to_value(payload) {
@@ -2354,7 +2437,7 @@ fn push_fact(
     schema: SchemaName,
     payload: Value,
 ) {
-    if mounted.emits(&schema) {
+    if mounted.can_report(&schema) {
         facts.push((schema, payload));
     }
 }
@@ -2466,9 +2549,42 @@ fn append_value_facts(
             }
         }
         CC_MULTILEVEL_SENSOR => append_sensor_facts(mounted, value, &property, facts),
-        CC_NOTIFICATION => append_motion_facts(mounted, value, &property, facts),
+        CC_NOTIFICATION => append_motion_facts(mounted, value, facts),
         _ => {}
     }
+}
+
+fn is_temperature_property(property: &str) -> bool {
+    property.to_ascii_lowercase().contains("temperature")
+}
+
+fn is_humidity_property(property: &str) -> bool {
+    property.to_ascii_lowercase().contains("humidity")
+}
+
+fn is_motion_property(property: &str) -> bool {
+    property.eq_ignore_ascii_case("motion sensor status")
+}
+
+/// Z-Wave JS can name the status directly or key it under Home Security.
+fn is_motion_value(value: &ZwaveValue) -> bool {
+    if value.command_class != Some(CC_NOTIFICATION) {
+        return false;
+    }
+    let Some(property) = value
+        .property
+        .as_ref()
+        .and_then(|property| property.as_str())
+    else {
+        return false;
+    };
+    is_motion_property(property)
+        || (property.eq_ignore_ascii_case("Home Security")
+            && value
+                .property_key
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(is_motion_property))
 }
 
 /// Projects the Z-Wave `Notification` value `Motion sensor status` onto `occupancy@1`.
@@ -2478,10 +2594,9 @@ fn append_value_facts(
 fn append_motion_facts(
     mounted: &MountedThing,
     value: &ZwaveValue,
-    property: &str,
     facts: &mut Vec<(SchemaName, Value)>,
 ) {
-    if !property.eq_ignore_ascii_case("motion sensor status") {
+    if !is_motion_value(value) {
         return;
     }
     match value.as_i64() {
@@ -2511,9 +2626,7 @@ fn append_sensor_facts(
         return;
     };
     let unit = value.unit().map(str::to_string);
-    let normalized = property.to_ascii_lowercase();
-
-    if normalized.contains("temperature") {
+    if is_temperature_property(property) {
         if let Some(celsius) = normalize_temperature(raw, value.unit()) {
             let reading = TemperatureReading {
                 celsius,
@@ -2524,7 +2637,7 @@ fn append_sensor_facts(
         }
         return;
     }
-    if normalized.contains("humidity") {
+    if is_humidity_property(property) {
         if let Some(percent) = normalize_humidity(raw) {
             let reading = HumidityReading { percent };
             push_fact_typed(mounted, facts, schemas::humidity(), &reading);
@@ -2849,13 +2962,19 @@ mod tests {
     #[test]
     fn door_lock_endpoints_accept_only_lock() {
         let projection = project_endpoint(
-            &BTreeSet::from([CC_DOOR_LOCK, CC_BINARY_SWITCH, CC_NOTIFICATION]),
+            &[
+                &ZwaveValue::new(CC_DOOR_LOCK, 0, "currentMode"),
+                &ZwaveValue::new(CC_BINARY_SWITCH, 0, "currentValue"),
+                &ZwaveValue::new(CC_NOTIFICATION, 0, "Motion sensor status"),
+            ],
             &node_context(None, true),
         )
         .expect("lock endpoint projects");
         assert_eq!(projection.accepted, BTreeSet::from([lock()]));
-        assert!(projection.emitted.contains(&lock()));
-        assert!(projection.emitted.contains(&names::name()));
+        assert_eq!(
+            projection.emitted,
+            vec![lock(), names::name(), zwave_notification()]
+        );
         assert!(!projection.accepted.contains(&schemas::switch()));
         assert!(projection.is_critical);
         assert_eq!(
@@ -2867,7 +2986,7 @@ mod tests {
     #[test]
     fn dimmer_endpoints_accept_both_switch_and_brightness() {
         let projection = project_endpoint(
-            &BTreeSet::from([CC_MULTILEVEL_SWITCH]),
+            &[&ZwaveValue::new(CC_MULTILEVEL_SWITCH, 0, "currentValue")],
             &node_context(None, false),
         )
         .unwrap();
@@ -2887,14 +3006,17 @@ mod tests {
             "specific": { "key": 6, "label": "Motor Control Class B" }
         }));
 
-        for (command_classes, device_class) in [
-            (BTreeSet::from([CC_MULTILEVEL_SWITCH]), Some(&motor_class)),
-            (BTreeSet::from([CC_BARRIER_OPERATOR]), None),
-            (BTreeSet::from([CC_WINDOW_COVERING]), None),
-            (BTreeSet::from([CC_LEGACY_LOCK]), None),
+        for (command_class, device_class) in [
+            (CC_MULTILEVEL_SWITCH, Some(&motor_class)),
+            (CC_BARRIER_OPERATOR, None),
+            (CC_WINDOW_COVERING, None),
+            (CC_LEGACY_LOCK, None),
         ] {
-            let projection = project_endpoint(&command_classes, &node_context(device_class, false))
-                .expect("barrier endpoints still project");
+            let projection = project_endpoint(
+                &[&ZwaveValue::new(command_class, 0, "currentValue")],
+                &node_context(device_class, false),
+            )
+            .expect("barrier endpoints still project");
             assert!(projection.is_critical);
             assert_eq!(projection.emitted, vec![schemas::cover(), names::name()]);
             assert!(
@@ -2910,10 +3032,8 @@ mod tests {
     #[test]
     fn lock_nodes_never_expose_standard_actuatable_siblings() {
         // Endpoint 1 only carries Binary Switch, but the node also has a Door Lock elsewhere.
-        let projection = project_endpoint(
-            &BTreeSet::from([CC_BINARY_SWITCH]),
-            &node_context(None, true),
-        );
+        let switch = ZwaveValue::new(CC_BINARY_SWITCH, 1, "currentValue");
+        let projection = project_endpoint(&[&switch], &node_context(None, true));
         assert!(
             projection.is_none(),
             "a switch sibling of a lock endpoint is not a Standard-actuatable Thing"
@@ -2921,7 +3041,10 @@ mod tests {
 
         // A sibling that also reports a sensor keeps its read-only schemas.
         let sensor_sibling = project_endpoint(
-            &BTreeSet::from([CC_BINARY_SWITCH, CC_MULTILEVEL_SENSOR]),
+            &[
+                &switch,
+                &ZwaveValue::new(CC_MULTILEVEL_SENSOR, 1, "Air temperature"),
+            ],
             &node_context(None, true),
         )
         .expect("read-only sibling schemas survive");
@@ -2933,8 +3056,9 @@ mod tests {
 
     #[test]
     fn unknown_endpoints_are_not_projected() {
-        assert!(project_endpoint(&BTreeSet::from([1u16, 2u16]), &NodeContext::default()).is_none());
-        assert!(project_endpoint(&BTreeSet::new(), &NodeContext::default()).is_none());
+        let unsupported = ZwaveValue::new(1, 0, "Temperature");
+        assert!(project_endpoint(&[&unsupported], &NodeContext::default()).is_none());
+        assert!(project_endpoint(&[], &NodeContext::default()).is_none());
     }
 
     #[test]

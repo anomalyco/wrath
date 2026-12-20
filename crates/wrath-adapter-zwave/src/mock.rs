@@ -355,6 +355,21 @@ impl MockZwaveServer {
 
     /// Pushes a live `value updated` event and mirrors the value into the mock snapshot.
     pub fn push_value_updated(&self, node_id: u16, value_id: &ZwaveValueId, new_value: Value) {
+        self.push_value_event("value updated", node_id, value_id, new_value);
+    }
+
+    /// Pushes a live `value added` event and mirrors the value into the mock snapshot.
+    pub fn push_value_added(&self, node_id: u16, value_id: &ZwaveValueId, new_value: Value) {
+        self.push_value_event("value added", node_id, value_id, new_value);
+    }
+
+    fn push_value_event(
+        &self,
+        event: &str,
+        node_id: u16,
+        value_id: &ZwaveValueId,
+        new_value: Value,
+    ) {
         {
             let mut state = self.state.write();
             if let Some(node) = state.nodes.iter_mut().find(|node| node.node_id == node_id) {
@@ -381,7 +396,7 @@ impl MockZwaveServer {
         let frame = ServerMessage::Event(EventMessage {
             event: ZwaveEvent {
                 source: Some("node".to_string()),
-                event: "value updated".to_string(),
+                event: event.to_string(),
                 node_id: Some(node_id),
                 fields: Map::new(),
                 args: Some(json!({
