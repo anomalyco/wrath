@@ -2207,7 +2207,7 @@ fn apply_node(
                 // identity with exactly the new projection, including for a newly
                 // discovered barrier that must shed its provisional sensor schemas.
                 if let Err(err) = rt.ctx().unmount_owned(previous.handle.path()) {
-                    tracing::warn!(%path, error = %err, "Could not reset Z-Wave device schemas");
+                    tracing::warn!(%path, error = %err, "Could not reset a Z-Wave device's readings");
                     continue;
                 }
                 existing = None;
