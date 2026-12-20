@@ -294,7 +294,10 @@ async fn two_cameras_work_apart_one_that_stops_answering_is_named_and_one_can_be
     // Both appear as devices of the camera integration, each under its own name, and work.
     let (cameras, status) = api
         .wait_for("both cameras work", |cameras, status| {
-            working(cameras, "/cameras/porch") && working(cameras, "/cameras/garden") && status["state"] == "running"
+            working(cameras, "/cameras/porch")
+                && working(cameras, "/cameras/garden")
+                && status["state"] == "running"
+                && status.get("message").is_none_or(Value::is_null)
         })
         .await;
     let mut listed: Vec<(String, String)> = cameras

@@ -332,7 +332,6 @@ struct Rig {
 }
 
 impl Rig {
-    /// Mounts the camera adapter and waits for it to signal readiness.
     /// Mounts the camera adapter and waits for its first probe, which runs once the adapter
     /// runs rather than during startup, to report the camera's availability.
     async fn mount(&self) -> SdkResult<AdapterHandle> {
