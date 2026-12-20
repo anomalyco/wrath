@@ -8,7 +8,8 @@ when you run `wrathd` yourself, and needs no `sudo`.
 
 Install `wrathd` first ([Install](install.md)). If a hub is running in a terminal,
 stop it, then run the script the installer put in `~/.wrath` (if you built from source, it is
-`deploy/macos/start-at-login.sh` at the top of the repository):
+`deploy/macos/start-at-login.sh` at the top of the repository). If `wrathd` is not found, open a
+new shell so `~/.wrath/bin` is on your `PATH`, or run with `WRATH_BIN=~/.wrath/bin/wrathd`:
 
 ```sh
 pkill -x wrathd
@@ -22,7 +23,7 @@ The script writes `~/Library/LaunchAgents/anomaly.wrath.plist`, a launchd agent,
 loads it. The hub's messages go to `~/Library/Logs/wrath/wrathd.log`. The hub keeps its
 configuration in `~/.config/wrath` and its data in `~/.local/share/wrath`, as before.
 
-The script refuses while another hub is running, so two hubs never compete for the same port.
+The script waits up to 5 seconds for a stopped hub to exit, then refuses while another hub is running, so two hubs never compete for the same port.
 
 ## Day to day
 

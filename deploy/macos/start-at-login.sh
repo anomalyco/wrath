@@ -63,12 +63,17 @@ if $remove; then
 fi
 
 bin=${WRATH_BIN:-$(command -v wrathd || true)}
-[[ -n $bin && -x $bin ]] || fail "wrathd was not found. Install it first: cargo install --locked --path crates/wrath-daemon"
+[[ -n $bin && -x $bin ]] || fail "wrathd was not found. Open a new shell so ~/.wrath/bin is on PATH, set WRATH_BIN=~/.wrath/bin/wrathd, or install it first: cargo install --locked --path crates/wrath-daemon"
 case $bin in
     /*) ;;
     *) bin=$PWD/$bin ;;
 esac
 
+# A hub just stopped with pkill can take a moment to exit: wait up to 5 seconds.
+for ((i = 0; i < 25; i++)); do
+    pgrep -x wrathd >/dev/null 2>&1 || break
+    sleep 0.2
+done
 if running=$(pgrep -x wrathd 2>/dev/null); then
     fail "a hub is already running (process $(echo "$running" | tr '\n' ' ' | sed 's/ $//')). Stop it first with: pkill -x wrathd"
 fi

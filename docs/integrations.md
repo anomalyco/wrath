@@ -1072,6 +1072,9 @@ Genie account, which the app can't do.
 **Devices that appear:** each garage door, with open and close. The hub waits until the door
 reports it has finished moving before it says it is done, and asks you to confirm first.
 
+The `api.example.com` addresses below are placeholders: replace them with the Genie Aladdin
+service address and host for your account.
+
 ```toml
 [clock]
 enabled = true
@@ -1089,7 +1092,8 @@ allowed_hosts = ["api.example.com"]
 initial_doors = ["main"]
 ```
 
-Save the Genie sign-in for `/adapters/aladdin`, with the token address your Genie account uses:
+Save the Genie sign-in for `/adapters/aladdin`, with the token address your Genie account uses
+(replace the placeholder `api.example.com` with your real Genie host):
 
 ```sh
 wrathd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token-url <token address> --allowed-host api.example.com

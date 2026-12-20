@@ -1,8 +1,11 @@
 # Install with Docker
 
-The Wrath container image (`ghcr.io/anomalyco/wrath`) bundles `wrathd`, `wrath`, and the web app.
+The Wrath container image (`ghcr.io/anomalyco/wrath:dev`) bundles `wrathd`, `wrath`, and the web app.
 It listens on port 8787, stores all state in one volume, runs as a non-root user, and needs no
 environment variables.
+
+Only the `:dev` tag is published so far. `:latest` will point to the first stable release once it
+is tagged.
 
 ## Quick start
 
@@ -10,7 +13,7 @@ environment variables.
 docker run -d --name wrath --restart unless-stopped \
   -p 127.0.0.1:8787:8787 \
   -v wrath-data:/var/lib/wrath \
-  ghcr.io/anomalyco/wrath
+  ghcr.io/anomalyco/wrath:dev
 docker exec wrath wrathd token
 ```
 
@@ -78,7 +81,7 @@ Your `wrath-data` volume is preserved. See [Upgrading](upgrading.md).
 
 ## Building the image locally
 
-If you are working from a local checkout:
+If you are working from a local checkout, uncomment `build: .` in `compose.yaml`, then:
 
 ```sh
 docker compose up -d --build

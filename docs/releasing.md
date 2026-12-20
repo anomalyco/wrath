@@ -6,7 +6,7 @@ Building is separated from signing and publishing:
 
 - **Build and verification jobs** (`build-web`, `build-linux-x64`, `build-linux-arm64`, `build-macos-arm64`, `build-macos-x64`, `build-macos-app`, `build-docker-amd64`, `build-docker-arm64`, `verify-tarball`, `verify-macos`) run repository code (`cargo`, `apps/wrath-ui/web/build.sh`, `apps/wrath-ui/macos/bundle.sh`, `scripts/package-release.sh`, `docker buildx build`) with no deployment environment, no secrets, and no OIDC token. Each build job uploads its output through `.github/release/upload` and exports the `SHA256SUMS` digest.
 - **Signing, attestation, and publish jobs** (`sign-macos`, `attest`, `publish-ghcr`, `publish-release-service`, `github`) run in the `release` environment (restricted to `dev`). They sparse-checkout only `.github/release/` (plus `docs/releases/` for release notes) with `persist-credentials: false`, verify every artifact against the digest reported by the job that built it (`.github/release/verify-artifacts.sh`), and treat downloaded artifacts strictly as data.
-- **Boundary ownership**: `.github/CODEOWNERS` assigns `/.github/` to `@thdxr`, paired with a `dev` branch ruleset requiring pull requests and code-owner review.
+- **Boundary ownership**: `.github/CODEOWNERS` assigns `/.github/` to a repository maintainer, paired with a `dev` branch ruleset requiring pull requests and code-owner review.
 
 ## Workflow graph
 
@@ -116,7 +116,7 @@ The multi-arch container image `ghcr.io/anomalyco/wrath` ships `linux/amd64` and
 
 ## One-time repository setup
 
-1. Create branch ruleset `release boundary (.github needs Dax)` on `refs/heads/dev` requiring pull requests and code-owner review (`.github/CODEOWNERS`), with `@thdxr` as bypass actor.
+1. Create branch ruleset `release boundary` on `refs/heads/dev` requiring pull requests and code-owner review (`.github/CODEOWNERS`), with the release maintainer as bypass actor.
 2. Create GitHub Actions environment `release` restricted to selected branch `dev` with no required reviewers and no static secrets.
 3. Add environment variables `MACOS_SIGNING=true`, `APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID` in the `release` environment once `arn:aws:iam::604439173067:role/github/wrath-release` is deployed from `anomalyco/secrets`.
 4. Under repository Actions settings, enable **Require actions to be pinned to a full-length commit SHA**.
