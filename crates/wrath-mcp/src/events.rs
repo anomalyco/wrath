@@ -59,6 +59,9 @@ pub(crate) const INITIAL_BACKOFF_MS: u64 = 100;
 pub(crate) const MAX_BACKOFF_MS: u64 = 5_000;
 /// Capacity requested on the live-only hub SSE stream.
 const LIVE_SSE_CAPACITY: usize = 256;
+/// The hub writes an SSE keepalive comment every 15 seconds while idle. Treat
+/// three missed keepalives (rounded up to a minute) as a half-open stream.
+pub(crate) const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 mod alerts;
 mod catalog;
@@ -167,6 +170,7 @@ pub struct EventHub {
     updates: mpsc::Sender<Update>,
     stop: Notify,
     wake_pump: Notify,
+    sse_idle: Duration,
 }
 
 fn shutting_down() -> (i32, String) {
@@ -196,6 +200,17 @@ impl EventHub {
         index: McpIndex,
         identity: Arc<wrath_protocol::GrantsResponse>,
     ) -> Arc<Self> {
+        Self::with_idle(client, out_tx, heartbeat_ms, index, identity, SSE_IDLE_TIMEOUT)
+    }
+
+    fn with_idle(
+        client: WrathClient,
+        out_tx: mpsc::Sender<String>,
+        heartbeat_ms: u64,
+        index: McpIndex,
+        identity: Arc<wrath_protocol::GrantsResponse>,
+        sse_idle: Duration,
+    ) -> Arc<Self> {
         let (snapshots, state) = watch::channel(Arc::new(HubState::default()));
         let (updates, inbox) = mpsc::channel(LIVE_SSE_CAPACITY);
         let hub = Arc::new(Self {
@@ -208,6 +223,7 @@ impl EventHub {
             heartbeat_ms: heartbeat_ms.max(MIN_HEARTBEAT_MS),
             stop: Notify::new(),
             wake_pump: Notify::new(),
+            sse_idle,
         });
         tokio::spawn(Arc::clone(&hub).run(inbox, snapshots));
         hub
@@ -450,7 +466,7 @@ impl EventHub {
             let connect = self.client.watch_events(&query).await;
 
             let mut stream = match connect {
-                Ok(stream) => stream,
+                Ok(stream) => stream.idle_timeout(self.sse_idle),
                 Err(err) => {
                     if let Some((msg, reason)) = fatal_auth_error(&err) {
                         self.terminate_all_streams(msg, reason).await;
@@ -540,6 +556,20 @@ impl EventHub {
                 let seeded = self.snapshot().pump == PumpLifecycle::Connected;
                 tokio::select! {
                     biased;
+                    () = self.index.disconnected() => {
+                        // A direct hub call failed in transport. This stream may be
+                        // half-open: drop it and reconnect for a fresh directory.
+                        if !self.notify_transient_disconnect(
+                            "Lost connection to the Wrath hub; reconnecting.",
+                            self.index.disconnect_cause(),
+                        ).await {
+                            break 'reconnect;
+                        }
+                        let wait = Duration::from_millis(backoff_ms);
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+                        tokio::time::sleep(wait).await;
+                        continue 'reconnect;
+                    }
                     (ticket, result) = &mut fetch => {
                         fetch = Box::pin(self.index.fetch(&self.client));
                         match result {
@@ -914,6 +944,120 @@ mod tests {
         assert!(hub.snapshot().streams.is_empty());
         assert!(hub.register_stream(id, request()).await.is_err());
         assert!(hub.subscribe_resource(ResourceUri::Status).await.is_err());
+        hub.shutdown().await;
+    }
+
+    /// A hub whose event streams each wait for the test, say hello, then go silent
+    /// without even a keepalive comment, as a half-open connection would.
+    async fn silent_hub() -> (String, mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (streams_tx, streams) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let streams_tx = streams_tx.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    if head.starts_with(b"GET /v1/events") {
+                        let (open, opened) = oneshot::channel::<()>();
+                        if streams_tx.send(open).is_err() || opened.await.is_err() {
+                            return;
+                        }
+                        let hello = json!({"type":"connected","principal":"/agents/test","grant_epoch":1});
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: control\ndata: {hello}\n\n"
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        std::future::pending::<()>().await;
+                    } else {
+                        let body = r#"{"devices":[]}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (base, streams)
+    }
+
+    async fn until_connected(index: &McpIndex) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while index.read().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pump publishes a fresh directory");
+    }
+
+    async fn next_stream(streams: &mut mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+        tokio::time::timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .expect("the pump opens a stream")
+            .expect("hub is running")
+            .send(())
+            .unwrap();
+    }
+
+    async fn pump(sse_idle: Duration) -> (Arc<EventHub>, McpIndex, mpsc::UnboundedReceiver<oneshot::Sender<()>>) {
+        let (base, streams) = silent_hub().await;
+        let client = WrathClient::new(&base, Some("test-token".to_owned())).unwrap();
+        let identity = serde_json::from_value(json!({
+            "principal":"/agents/test", "grant_epoch":1, "grants":[]
+        }))
+        .unwrap();
+        let index = McpIndex::default();
+        let hub = EventHub::with_idle(
+            client,
+            mpsc::channel(16).0,
+            60_000,
+            index.clone(),
+            Arc::new(identity),
+            sse_idle,
+        );
+        (hub, index, streams)
+    }
+
+    #[tokio::test]
+    async fn a_silent_hub_stream_invalidates_the_index_and_reconnects() {
+        let (hub, index, mut streams) = pump(Duration::from_millis(500)).await;
+        next_stream(&mut streams).await;
+        until_connected(&index).await;
+
+        // No byte arrives for the idle window: the pump gives up on the
+        // stream, stops serving the snapshot and opens another one.
+        let second = tokio::time::timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .expect("the pump reconnects")
+            .expect("hub is running");
+        assert_eq!(index.disconnect_cause(), Some(TransportCause::Timeout));
+        assert!(matches!(index.read().await, Err(ClientError::Sse(_))));
+        second.send(()).unwrap();
+        until_connected(&index).await;
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_direct_call_drops_the_hub_stream_and_reconnects() {
+        // The idle watchdog cannot fire here: only the invalidation can.
+        let (hub, index, mut streams) = pump(SSE_IDLE_TIMEOUT).await;
+        next_stream(&mut streams).await;
+        until_connected(&index).await;
+        index.invalidate(Invalidation::Disconnected(Some(TransportCause::ConnectionRefused)));
+        assert!(matches!(index.read().await, Err(ClientError::Sse(_))));
+        next_stream(&mut streams).await;
+        until_connected(&index).await;
         hub.shutdown().await;
     }
 

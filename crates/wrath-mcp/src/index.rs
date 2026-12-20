@@ -352,6 +352,14 @@ impl McpIndex {
         }
     }
 
+    /// Resolves once the index is unavailable, so the pump can drop a stream
+    /// that a failed direct hub call proved unreachable.
+    pub async fn disconnected(&self) {
+        let mut rx = self.state.subscribe();
+        // The index owns the sender, so the watch never closes under it.
+        let _ = rx.wait_for(|state| matches!(**state, State::Unavailable(_))).await;
+    }
+
     pub fn revoked(&self) -> bool {
         matches!(&**self.state.borrow(), State::Revoked)
     }

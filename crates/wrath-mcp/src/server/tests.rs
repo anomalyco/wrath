@@ -375,3 +375,57 @@ async fn offline_discovery_cannot_negotiate_or_activate_a_session() {
     assert!(server.activate(Some(&session), true, true).is_none());
     assert!(!server.modern());
 }
+
+#[tokio::test]
+async fn a_hub_a_direct_call_cannot_reach_stops_serving_the_device_snapshot() {
+    use wrath_client::client::local::Exchange;
+
+    let mut server = McpServer::new("http://simulation.invalid", "test");
+    let mut requests = server.client.isolate();
+    let directory = serde_json::from_value(json!({"devices":[{
+        "id": wrath_core::ThingId::mint().id, "path":"/home/den/lamp", "name":"Lamp", "room":"Den",
+        "integration":"sim", "kind":"switch", "available":true, "summary":"On",
+        "state":{"on":true}, "capabilities":["switch@1"]
+    }]}))
+    .unwrap();
+    server.index.reseed();
+    let ((ticket, inventory), ()) = tokio::join!(server.index.fetch(&server.client), async {
+        let Some(Exchange::Directory(reply)) = requests.recv().await else { panic!("expected the directory") };
+        reply.send(Ok(directory)).unwrap();
+    });
+    server
+        .index
+        .publish(&ticket, inventory.unwrap(), &mut crate::index::Pending::default())
+        .unwrap();
+
+    let tool = |name: &str, args: Value| Some(json!({"name":name,"arguments":args}));
+    let body = |reply: JsonRpcResponse| -> Value {
+        let result = reply.result.unwrap();
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let listed = server.handle_tools_call(json!(1), tool("list_devices", json!({}))).await;
+    assert_eq!(listed.result.unwrap()["isError"], false);
+
+    // The hub went away: every direct call times out.
+    let status = server.handle_tools_call(json!(2), tool("home_status", json!({})));
+    tokio::pin!(status);
+    let status = loop {
+        tokio::select! {
+            biased;
+            reply = &mut status => break reply,
+            Some(exchange) = requests.recv() => {
+                let Exchange::Json { reply, .. } = exchange else { panic!("expected a hub call") };
+                let _ = reply.send(Err(ClientError::Timeout(String::new())));
+            }
+        }
+    };
+    assert_eq!(body(status)["code"], "hub_unavailable");
+
+    // The old snapshot is no longer passed off as the home's current state.
+    for (name, args) in [("list_devices", json!({})), ("get_device", json!({"device":"Lamp"}))] {
+        let error = body(server.handle_tools_call(json!(3), tool(name, args)).await);
+        assert_eq!(error["code"], "hub_unavailable", "{name}");
+        assert_eq!(error["cause"], json!({"kind":"timeout"}), "{name}");
+    }
+    assert_eq!(server.index.disconnect_cause(), Some(TransportCause::Timeout));
+}

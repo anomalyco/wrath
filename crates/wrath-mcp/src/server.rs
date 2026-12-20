@@ -45,7 +45,7 @@ use crate::events::{
     event_types_list, parse_event_stream_params, parse_resource_uri_params, EventHub, ResourceUri,
     DEFAULT_HEARTBEAT_MS, EVENTS_EXTENSION_ID, MIN_HEARTBEAT_MS,
 };
-use crate::index::McpIndex;
+use crate::index::{Invalidation, McpIndex};
 mod control_device;
 mod routines;
 mod tools;
@@ -1050,6 +1050,11 @@ impl McpServer {
 
     /// A client error as a tool error: a stable `status` code and a plain `message`.
     fn client_err(&self, err: &ClientError) -> Value {
+        if matches!(err, ClientError::Transport(_) | ClientError::Timeout(_)) {
+            // The hub did not answer a direct call. Never keep serving the device
+            // snapshot as current: readers fail until the pump reconnects.
+            self.index.invalidate(Invalidation::Disconnected(err.transport_cause()));
+        }
         if matches!(err, ClientError::Sse(_)) {
             if let Some(cause) = self.index.disconnect_cause() {
                 return unreachable_tool(cause, self.client.base_url());

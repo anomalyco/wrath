@@ -53,6 +53,8 @@ pub const DEFAULT_MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HTTP_RESPONSE_BYTES: usize = DEFAULT_MAX_HTTP_RESPONSE_BYTES;
 /// Default TCP/TLS connect timeout for HTTP and SSE requests.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle time before the OS probes a pooled or streaming connection.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Default total timeout for standard REST calls.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Extra margin added to `deadline_ms` when awaiting `POST /v1/requests`.
@@ -463,6 +465,9 @@ impl WrathClient {
         let http = Client::builder()
             .default_headers(headers)
             .connect_timeout(connect_timeout)
+            // Probe idle sockets so a hub that restarted or vanished from the LAN
+            // breaks the connection instead of leaving it half-open forever.
+            .tcp_keepalive(Some(TCP_KEEPALIVE))
             // Never follow redirects: an HTTP 3xx from a malicious or compromised
             // endpoint must not replay the Bearer capability token to another origin.
             .redirect(Policy::none())
@@ -903,6 +908,8 @@ pub struct SseStream {
     parser: SseParser,
     pending: VecDeque<Result<SseMessage, ClientError>>,
     finished: bool,
+    /// Longest silence allowed between raw chunks, and its running deadline.
+    idle: Option<(Duration, Pin<Box<tokio::time::Sleep>>)>,
 }
 
 impl fmt::Debug for SseStream {
@@ -924,7 +931,17 @@ impl SseStream {
             parser: SseParser::with_limits(max_line_bytes, max_frame_bytes),
             pending: VecDeque::new(),
             finished: false,
+            idle: None,
         }
+    }
+
+    /// Ends the stream with [`ClientError::Timeout`] when no bytes arrive for `after`.
+    ///
+    /// Any chunk resets the deadline, including keepalive comments that never surface as
+    /// messages, so a quiet but healthy stream stays open while a half-open one ends.
+    pub fn idle_timeout(mut self, after: Duration) -> Self {
+        self.idle = Some((after, Box::pin(tokio::time::sleep(after))));
+        self
     }
 
     /// Awaits the next decoded SSE message, or `None` when the server closes the stream.
@@ -946,8 +963,23 @@ impl Stream for SseStream {
                 return Poll::Ready(None);
             }
             match this.inner.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if let Some((_, silence)) = this.idle.as_mut() {
+                        if std::future::Future::poll(silence.as_mut(), cx).is_ready() {
+                            this.finished = true;
+                            return Poll::Ready(Some(Err(ClientError::Timeout(
+                                "SSE stream went silent".to_string(),
+                            ))));
+                        }
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(Some(Ok(chunk))) => {
+                    if let Some((after, silence)) = this.idle.as_mut() {
+                        if let Some(at) = tokio::time::Instant::now().checked_add(*after) {
+                            silence.as_mut().reset(at);
+                        }
+                    }
                     for parsed in this.parser.push_bytes(&chunk) {
                         this.pending.push_back(parsed.map_err(ClientError::Sse));
                     }
@@ -2120,6 +2152,65 @@ mod tests {
             ),
             other => panic!("expected a Timeout error, got {other:?}"),
         }
+    }
+
+    /// Serves `chunks` (each after `gap`) on `/v1/events`, then holds the stream open
+    /// without another byte when `stall` is set, or closes it.
+    async fn sse_server(chunks: usize, gap: Duration, stall: bool) -> String {
+        let app = Router::new().route(
+            "/v1/events",
+            get(move || async move {
+                let comments = futures_util::stream::unfold(0usize, move |sent| async move {
+                    if sent == chunks {
+                        return None;
+                    }
+                    tokio::time::sleep(gap).await;
+                    Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(b":\n\n")), sent + 1))
+                });
+                let tail = futures_util::stream::iter(stall.then_some(()))
+                    .then(|()| std::future::pending::<Result<bytes::Bytes, std::io::Error>>());
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(comments.chain(tail)),
+                )
+                    .into_response()
+            }),
+        );
+        spawn(app).await
+    }
+
+    #[tokio::test]
+    async fn a_silent_event_stream_times_out() {
+        let base = sse_server(1, Duration::ZERO, true).await;
+        let client = WrathClient::new(&base, Some(SECRET_TOKEN.to_string())).unwrap();
+        let mut stream = client
+            .watch_events(&EventStreamQuery::default())
+            .await
+            .unwrap()
+            .idle_timeout(Duration::from_millis(100));
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next_message())
+            .await
+            .expect("the idle watchdog must end a stalled stream");
+        match first {
+            Some(Err(err @ ClientError::Timeout(_))) => {
+                assert_eq!(err.transport_cause(), Some(crate::error::TransportCause::Timeout));
+            }
+            other => panic!("expected a Timeout error, got {other:?}"),
+        }
+        assert!(stream.next_message().await.is_none(), "stream must terminate");
+    }
+
+    #[tokio::test]
+    async fn keepalive_comments_keep_a_quiet_event_stream_open() {
+        // Comments every 30 ms for well over the 100 ms idle window, then a clean close.
+        let base = sse_server(10, Duration::from_millis(30), false).await;
+        let client = WrathClient::new(&base, Some(SECRET_TOKEN.to_string())).unwrap();
+        let mut stream = client
+            .watch_events(&EventStreamQuery::default())
+            .await
+            .unwrap()
+            .idle_timeout(Duration::from_millis(100));
+        assert!(stream.next_message().await.is_none(), "comments must not time out");
     }
 
     #[tokio::test]
