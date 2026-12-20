@@ -14,6 +14,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::TypedSchema;
 use wrath_adapter_sdk::wrath_core::{SafetyClass, Schema, SchemaName};
 
@@ -163,9 +164,10 @@ pub fn zwave_controller_status_schema() -> Schema {
     .with_description("Where adding, removing or re-routing Z-Wave devices stands")
 }
 
-/// Returns every Z-Wave-specific schema descriptor declared by this Adapter.
+/// Schema definitions for the hub's integration conflict check.
 pub fn zwave_schemas() -> Vec<Schema> {
     vec![
+        names::name_schema(),
         lock_schema(),
         zwave_sensor_schema(),
         zwave_notification_schema(),
@@ -174,9 +176,10 @@ pub fn zwave_schemas() -> Vec<Schema> {
     ]
 }
 
-/// Returns the [`SchemaName`]s of every Z-Wave-specific schema this Adapter speaks.
+/// Names of the definitions in [`zwave_schemas`].
 pub fn zwave_schema_names() -> Vec<SchemaName> {
     vec![
+        names::name(),
         lock(),
         zwave_sensor(),
         zwave_notification(),
@@ -300,7 +303,19 @@ mod tests {
         let status = zwave_controller_status_schema();
         assert_eq!(status.safety, SafetyClass::Standard);
         assert!(status.retained && !status.ephemeral);
-        assert_eq!(zwave_schemas().len(), zwave_schema_names().len());
+    }
+
+    #[test]
+    fn startup_definitions_include_the_shared_endpoint_name() {
+        let schemas = zwave_schemas();
+        assert!(schemas.contains(&names::name_schema()));
+        assert_eq!(
+            schemas
+                .into_iter()
+                .map(|schema| schema.name)
+                .collect::<Vec<_>>(),
+            zwave_schema_names()
+        );
     }
 
     #[test]

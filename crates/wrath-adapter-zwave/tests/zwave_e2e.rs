@@ -17,7 +17,7 @@
 //! 7. Hardware identity: a switch swapped for a lock rotates the `ThingId` (so a pre-existing
 //!    `lock@1` Allow is downgraded to `Ask`), and a partial snapshot that forgets CC 98 can
 //!    never downgrade a Critical Thing.
-//! 8. Motor/barrier endpoints are `cover@1` only, and a lock node never exposes a
+//! 8. Motor/barrier endpoints accept no actuation, and a lock node never exposes a
 //!    Standard-actuatable sibling endpoint.
 //! 9. No command is ever sent during a handshake window or after its deadline.
 //! 10. A failed `node.set_value` result never publishes a `locked: true` Fact, and a jammed
@@ -38,14 +38,14 @@ use wrath_adapter_sdk::wrath_core::{
     GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, SafetyClass, SchemaName,
     SchemaPattern, SubscriberClass, ThingId,
 };
-use wrath_adapter_sdk::{SdkError, TestHarness};
+use wrath_adapter_sdk::{names, SdkError, TestHarness};
 use wrath_adapter_zwave::mock::{MockZwaveServer, RecordedSetValue};
 use wrath_adapter_zwave::{
     build_zwave_adapter, lock, lock_schema, zwave_notification, zwave_sensor, LockState,
     TungsteniteTransport, WsTransport, ZwaveClassEntry, ZwaveConfig, ZwaveDeviceClass, ZwaveNode,
-    ZwaveValue, ZwaveValueId, ZwaveValueMetadata, CC_BINARY_SWITCH, CC_CONFIGURATION, CC_DOOR_LOCK,
-    CC_MULTILEVEL_SENSOR, CC_MULTILEVEL_SWITCH, CC_NOTIFICATION, CC_THERMOSTAT_MODE,
-    CC_THERMOSTAT_SETPOINT,
+    ZwaveValue, ZwaveValueId, ZwaveValueMetadata, CC_BARRIER_OPERATOR, CC_BINARY_SWITCH,
+    CC_CONFIGURATION, CC_DOOR_LOCK, CC_MULTILEVEL_SENSOR, CC_MULTILEVEL_SWITCH, CC_NOTIFICATION,
+    CC_THERMOSTAT_MODE, CC_THERMOSTAT_SETPOINT,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -83,6 +83,23 @@ fn multilevel_switch_node(node_id: u16, level: u8) -> ZwaveNode {
             ZwaveValue::new(CC_MULTILEVEL_SWITCH, 0, "currentValue").with_value(json!(level)),
             ZwaveValue::new(CC_MULTILEVEL_SWITCH, 0, "targetValue").with_value(json!(level)),
         ],
+        ..Default::default()
+    }
+}
+
+fn dual_dimmer_node(node_id: u16, name: Option<&str>) -> ZwaveNode {
+    let mut node = multilevel_switch_node(node_id, 50);
+    node.name = name.map(str::to_owned);
+    node.values
+        .push(ZwaveValue::new(CC_MULTILEVEL_SWITCH, 1, "currentValue").with_value(json!(25)));
+    node
+}
+
+fn barrier_node(node_id: u16) -> ZwaveNode {
+    ZwaveNode {
+        node_id,
+        name: Some("Garage door".into()),
+        values: vec![ZwaveValue::new(CC_BARRIER_OPERATOR, 0, "currentState").with_value(json!(0))],
         ..Default::default()
     }
 }
@@ -298,6 +315,24 @@ async fn wait_for_fact_with(
     }
 }
 
+async fn assert_retained_name(harness: &TestHarness, path: &str, expected: &str) -> ThingId {
+    let payload = names::name_payload(expected);
+    wait_for_fact_with(harness, path, names::name(), &payload).await;
+    let bus = harness.bus();
+    let id = bus
+        .paths()
+        .resolve(&Path::new(path).unwrap())
+        .expect("mounted endpoint");
+    let record = bus.paths().get(id).expect("endpoint record");
+    assert!(record.schemas_emitted.contains(&names::name()));
+    assert!(!record.schemas_accepted.contains(&names::name()));
+    let retained = bus
+        .retained_event(id, &names::name())
+        .expect("retained endpoint name");
+    assert_eq!(retained.payload, payload, "{path}");
+    id
+}
+
 fn last_switch_write(mock: &MockZwaveServer) -> RecordedSetValue {
     mock.recorded_set_values()
         .into_iter()
@@ -438,7 +473,9 @@ async fn discovery_projects_every_supported_command_class() {
         thermostat,
         multilevel_sensor_node(6),
         notification_node(7),
+        dual_dimmer_node(8, None),
         dual_relay_node(9),
+        barrier_node(10),
     ]);
 
     let harness = TestHarness::new();
@@ -546,7 +583,34 @@ async fn discovery_projects_every_supported_command_class() {
         .expect("endpoint Thing switch@1 Fact");
     assert_eq!(secondary.payload, json!({ "on": true }));
 
-    // Door Lock -> lock@1 only, registered SafetyClass::Critical and retained.
+    let name_schema = harness.bus().schemas().get(&names::name()).unwrap();
+    assert_eq!(name_schema.safety, SafetyClass::Standard);
+    assert!(name_schema.retained);
+    for (path, name) in [
+        ("/zwave/node/2", "Porch light"),
+        ("/zwave/node/4", "Front door"),
+        ("/zwave/node/8", "Node 8"),
+        ("/zwave/node/8/ep/1", "Node 8 ep 1"),
+        ("/zwave/node/9", "Dual relay"),
+        ("/zwave/node/9/ep/1", "Dual relay ep 1"),
+    ] {
+        assert_retained_name(&harness, path, name).await;
+    }
+    let cover = assert_retained_name(&harness, "/zwave/node/10", "Garage door").await;
+    let cover_record = harness.bus().paths().get(cover).unwrap();
+    assert!(cover_record.schemas_accepted.is_empty());
+    assert!(cover_record.schemas_emitted.contains(&schemas::cover()));
+    assert_eq!(
+        harness
+            .bus()
+            .schemas()
+            .get(&schemas::cover())
+            .unwrap()
+            .safety,
+        SafetyClass::Critical
+    );
+
+    // Door Lock accepts only lock@1, registered SafetyClass::Critical and retained.
     let lock_path = wait_for_thing(&harness, "/zwave/node/4").await;
     let registered = harness
         .bus()
@@ -572,6 +636,78 @@ async fn discovery_projects_every_supported_command_class() {
         !record.schemas_accepted.contains(&schemas::switch()),
         "a Door Lock Thing must never accept switch@1"
     );
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn multi_channel_names_stay_distinct_and_renames_preserve_identity() {
+    let mock = MockZwaveServer::start().await;
+    let mut nodes = vec![
+        dual_dimmer_node(2, None),
+        dual_dimmer_node(3, None),
+        dual_dimmer_node(4, Some("Hall")),
+        dual_dimmer_node(5, Some(" hall\t")),
+        // Neither the controller nor a node beyond the cap can force a suffix on Office.
+        dual_dimmer_node(1, Some("Office")),
+        dual_dimmer_node(6, Some("Office")),
+    ];
+    mock.set_nodes(nodes.clone());
+    let harness = TestHarness::new();
+    let cfg = config_for(&mock).with_max_nodes(4);
+    harness
+        .mount_app(build_zwave_adapter(cfg).unwrap())
+        .await
+        .unwrap();
+
+    assert_retained_name(&harness, "/zwave/node/2/ep/1", "Node 2 ep 1").await;
+    assert_retained_name(&harness, "/zwave/node/3/ep/1", "Node 3 ep 1").await;
+    let root = assert_retained_name(&harness, "/zwave/node/4", "Hall (Node 4)").await;
+    let channel = assert_retained_name(&harness, "/zwave/node/4/ep/1", "Hall (Node 4) ep 1").await;
+    assert_retained_name(&harness, "/zwave/node/5/ep/1", "hall (Node 5) ep 1").await;
+
+    nodes[2].name = Some("Office".into());
+    mock.set_nodes(nodes);
+    mock.drop_active_connections();
+    wait_for_sync(&mock, 2).await;
+    assert_eq!(
+        assert_retained_name(&harness, "/zwave/node/4", "Office").await,
+        root
+    );
+    assert_eq!(
+        assert_retained_name(&harness, "/zwave/node/4/ep/1", "Office ep 1").await,
+        channel
+    );
+    assert_retained_name(&harness, "/zwave/node/5/ep/1", "hall ep 1").await;
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn live_membership_changes_refresh_name_suffixes_on_both_nodes() {
+    let mock = MockZwaveServer::start().await;
+    let unsupported = ZwaveNode {
+        node_id: 7,
+        name: Some("Desk".into()),
+        values: vec![ZwaveValue::new(0xffff, 0, "unsupported")],
+        ..Default::default()
+    };
+    mock.set_nodes(vec![dual_dimmer_node(2, Some("Desk")), unsupported]);
+    let harness = TestHarness::new();
+    harness
+        .mount_app(build_zwave_adapter(config_for(&mock)).unwrap())
+        .await
+        .unwrap();
+    let path = "/zwave/node/2/ep/1";
+    let id = assert_retained_name(&harness, path, "Desk ep 1").await;
+
+    mock.push_node_added(dual_dimmer_node(3, Some("Desk")), false);
+    assert_retained_name(&harness, "/zwave/node/3", "Desk (Node 3)").await;
+    assert_retained_name(&harness, path, "Desk (Node 2) ep 1").await;
+    mock.push_node_removed(3);
+    assert_eq!(assert_retained_name(&harness, path, "Desk ep 1").await, id);
 
     mock.shutdown();
     harness.shutdown();
@@ -1216,22 +1352,25 @@ async fn partial_snapshot_never_downgrades_a_critical_lock() {
     harness.mount_app(app).await.expect("mount the adapter");
     wait_for_sync(&mock, 1).await;
     let path = wait_for_thing(&harness, "/zwave/node/4").await;
-    let critical_id = harness
-        .bus()
-        .paths()
-        .resolve(&path)
-        .expect("the lock Thing is mounted");
+    let critical_id = assert_retained_name(&harness, path.as_str(), "Front door").await;
 
     // Same hardware, but a partial snapshot that only reports the Binary Switch CC.
     mock.set_nodes(vec![switch_with_hardware(4, false, 0x0200)]);
     mock.drop_active_connections();
     wait_for_sync(&mock, 2).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
     assert_eq!(
-        harness.bus().paths().resolve(&path),
-        Some(critical_id),
-        "a partial snapshot must neither rotate nor downgrade a Critical Thing"
+        assert_retained_name(&harness, path.as_str(), "Hall switch").await,
+        critical_id,
+        "a partial snapshot can rename a Critical Thing without rotating it"
+    );
+    assert_eq!(
+        harness
+            .bus()
+            .paths()
+            .get(critical_id)
+            .unwrap()
+            .schemas_accepted,
+        vec![lock()]
     );
 
     for (schema, payload) in [

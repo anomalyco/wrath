@@ -14,9 +14,10 @@
 //!
 //! | Endpoint | Wrath Schema |
 //! | --- | --- |
+//! | Every mounted node endpoint | `name@1` (retained, emit only) |
 //! | 37 `Binary Switch` | `switch@1` (emit + accept) |
 //! | 38 `Multilevel Switch` | `brightness@1` + `switch@1` (emit + accept) |
-//! | 98 `Door Lock` | `lock@1`, [`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical), **accept only** |
+//! | 98 `Door Lock` | `lock@1`, [`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical), emit + accept (only `lock@1` accepted) |
 //! | 102 `Barrier Operator` / 106 `Window Covering` / 118 legacy `Lock` / motor device classes | `cover@1` ([`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical)), **emit only** |
 //! | 64 `Thermostat Mode` / 67 `Thermostat Setpoint` | `thermostat@1` (emit + accept) |
 //! | 49 `Multilevel Sensor` | `temperature@1`, `humidity@1`, `zwave.sensor@1` (emit only) |
@@ -41,7 +42,7 @@
 //!   `brightness@1`, and a node that carries a Door Lock never exposes a Standard-actuatable
 //!   sibling endpoint.
 //! - Each Thing tracks its hardware fingerprint and accepted-schema set. When the hardware
-//!   changes, or the projected schemas would *gain* a schema, the old identity is retired
+//!   changes or the Thing would accept a new schema, the old identity is retired
 //!   with [`ThingHandle::replace_hardware`] so no grant pinned to the previous `ThingId`
 //!   can ever reach the new device. A Critical Thing is never downgraded in place, even if
 //!   a partial snapshot forgets its critical Command Class.
@@ -71,6 +72,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::http::EgressPolicy;
 use wrath_adapter_sdk::last_word::{agrees, describe};
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{
     self, BrightnessState, HumidityReading, OccupancyState, SwitchState, TemperatureReading,
     ThermostatState,
@@ -386,6 +388,8 @@ where
         .emit_typed_schema::<TemperatureReading>()
         .emit_typed_schema::<HumidityReading>()
         .emit_typed_schema::<OccupancyState>()
+        .register_schema(names::name_schema())
+        .emit_schema(names::name())
         .register_schema(lock_schema())
         .emit_schema(lock())
         .accept_schema(lock())
@@ -755,6 +759,9 @@ impl Topology {
 #[derive(Clone)]
 struct MountedThing {
     node_id: u16,
+    /// Bounded label before adding suffixes, shared by the node's endpoints.
+    node_name: Arc<str>,
+    disambiguated: bool,
     endpoint: u16,
     handle: ThingHandle,
     /// Hardware identity of the node when this Thing was mounted.
@@ -851,7 +858,7 @@ fn project_endpoint(
     context: &NodeContext<'_>,
 ) -> Option<Projection> {
     if command_classes.contains(&CC_DOOR_LOCK) {
-        let mut emitted = vec![lock()];
+        let mut emitted = vec![lock(), names::name()];
         if command_classes.contains(&CC_NOTIFICATION) {
             emitted.push(zwave_notification());
         }
@@ -864,7 +871,7 @@ fn project_endpoint(
     }
 
     if context.is_motor_or_barrier(command_classes) {
-        let mut emitted = vec![schemas::cover()];
+        let mut emitted = vec![schemas::cover(), names::name()];
         if command_classes.contains(&CC_NOTIFICATION) {
             emitted.push(zwave_notification());
         }
@@ -921,6 +928,8 @@ fn project_endpoint(
     if emitted.is_empty() {
         return None;
     }
+    // A name alone must never mount an unsupported endpoint or a suppressed lock sibling.
+    emitted.push(names::name());
     let switch_command_class = if command_classes.contains(&CC_MULTILEVEL_SWITCH) {
         Some(CC_MULTILEVEL_SWITCH)
     } else if command_classes.contains(&CC_BINARY_SWITCH) {
@@ -1727,7 +1736,7 @@ fn handle_event(deps: &Deps<'_>, live: &mut Live, event: &ZwaveEvent) {
         }
         ControllerEvent::NodeReady { node } => mount_live_node(deps, &node),
         ControllerEvent::NodeRemoved { node_id } => {
-            retire_matching(deps.rt, deps.topology, |(id, _)| id == node_id);
+            remove_live_node(deps.rt, deps.topology, node_id);
         }
         _ => {}
     }
@@ -1755,6 +1764,56 @@ fn mount_live_node(deps: &Deps<'_>, node: &ZwaveNode) {
         return;
     }
     apply_node(deps.rt, deps.topology, node, deps.cfg);
+    refresh_names(deps.topology, [node]);
+}
+
+fn remove_live_node(rt: &AdapterRuntime, topology: &RwLock<Topology>, node_id: u16) {
+    retire_matching(rt, topology, |(id, _)| id == node_id);
+    refresh_names(topology, []);
+}
+
+/// Resolve names only after mounting or retiring endpoints. A partial report can
+/// rename a protected Thing even when its capability projection was rejected.
+fn refresh_names<'a>(topology: &RwLock<Topology>, nodes: impl IntoIterator<Item = &'a ZwaveNode>) {
+    let updates: HashMap<u16, Arc<str>> = nodes
+        .into_iter()
+        .map(|node| (node.node_id, clean_node_name(node).into()))
+        .collect();
+    let mut changes = Vec::new();
+    {
+        let mut guard = topology.write();
+        for thing in guard.things.values_mut() {
+            if let Some(name) = updates.get(&thing.node_id) {
+                thing.node_name = Arc::clone(name);
+            }
+        }
+        let duplicates = duplicate_names(
+            guard
+                .things
+                .iter()
+                .map(|(&key, thing)| (key, thing.node_name.as_ref())),
+        );
+        for thing in guard.things.values_mut() {
+            let duplicate = !thing.node_name.is_empty() && duplicates.contains(&thing.node_id);
+            if updates.contains_key(&thing.node_id) || duplicate != thing.disambiguated {
+                thing.disambiguated = duplicate;
+                let name = format_endpoint_name(
+                    &thing.node_name,
+                    thing.node_id,
+                    thing.endpoint,
+                    duplicate,
+                );
+                changes.push((thing.handle.clone(), name));
+            }
+        }
+    }
+    for (handle, name) in changes {
+        emit_facts(
+            topology,
+            &handle,
+            vec![(names::name(), names::name_payload(&name))],
+        );
+    }
 }
 
 /// Publishes the controller session as `zwave.controller_status@1`. The status never holds
@@ -1817,7 +1876,7 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
 
     if kind == ZwaveEventKind::NodeRemoved {
         if let Some(node_id) = event.node_id_or_args() {
-            retire_matching(rt, topology, |(id, _)| id == node_id);
+            remove_live_node(rt, topology, node_id);
         }
         return;
     }
@@ -1886,6 +1945,78 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
     emit_facts(topology, &handle, facts);
 }
 
+/// Bound the label before comparing names. Whitespace separates words even when the
+/// server used tabs or line breaks; other control characters have no display form.
+fn clean_node_name(node: &ZwaveNode) -> String {
+    let mut name = String::new();
+    let mut space = false;
+    for ch in node.name.as_deref().unwrap_or_default().chars() {
+        if ch.is_whitespace() {
+            space = !name.is_empty();
+        } else if !ch.is_control() {
+            if name.len() + usize::from(space) + ch.len_utf8() > names::MAX_NAME_LEN {
+                break;
+            }
+            if space {
+                name.push(' ');
+                space = false;
+            }
+            name.push(ch);
+        }
+    }
+    name
+}
+
+/// Keep all channels of a node consistently suffixed. Compare the resolved
+/// node names, then the actual bounded labels (including endpoint suffixes).
+fn duplicate_names<'a>(
+    endpoints: impl Iterator<Item = (ThingKey, &'a str)> + Clone,
+) -> BTreeSet<u16> {
+    let mut owners = HashMap::new();
+    let mut duplicates = BTreeSet::new();
+    for ((id, _), name) in endpoints.clone() {
+        let base = format_endpoint_name(name, id, 0, false);
+        let first = *owners.entry(base.to_lowercase()).or_insert(id);
+        if first != id {
+            duplicates.extend([first, id]);
+        }
+    }
+
+    // A literal name can also match a newly suffixed label. Each pass either
+    // adds a node to the set or finishes; never truncate a previously built label.
+    loop {
+        let mut labels = HashMap::new();
+        let mut collisions = BTreeSet::new();
+        for (key @ (id, endpoint), name) in endpoints.clone() {
+            let label = format_endpoint_name(name, id, endpoint, duplicates.contains(&id));
+            let first = *labels.entry(label.to_lowercase()).or_insert(key);
+            if first != key {
+                collisions.extend([first.0, id]);
+            }
+        }
+        let previous = duplicates.len();
+        duplicates.extend(collisions);
+        if duplicates.len() == previous {
+            return duplicates;
+        }
+    }
+}
+
+fn format_endpoint_name(name: &str, id: u16, endpoint: u16, disambiguate_node: bool) -> String {
+    let mut suffix = if name.is_empty() {
+        format!("Node {id}")
+    } else if disambiguate_node {
+        format!(" (Node {id})")
+    } else {
+        String::new()
+    };
+    if endpoint != 0 {
+        suffix.push_str(&format!(" ep {endpoint}"));
+    }
+    let end = name.floor_char_boundary(names::MAX_NAME_LEN - suffix.len());
+    format!("{}{suffix}", name[..end].trim_end())
+}
+
 /// Mounts or refreshes every Thing described by a `start_listening` snapshot.
 fn apply_state(
     rt: &AdapterRuntime,
@@ -1906,21 +2037,18 @@ fn apply_state(
         })
         .collect();
     retire_matching(rt, topology, |key| !active.contains(&key));
-    let mut projected_nodes = 0usize;
-    for node in &state.nodes {
-        if node.is_controller() {
-            continue;
-        }
-        if projected_nodes >= cfg.max_nodes {
-            tracing::warn!(
-                limit = cfg.max_nodes,
-                "z-wave snapshot exceeds max_nodes; ignoring the rest"
-            );
-            break;
-        }
-        projected_nodes += 1;
+    let mut nodes = state.nodes.iter().filter(|node| !node.is_controller());
+    let projected: Vec<_> = nodes.by_ref().take(cfg.max_nodes).collect();
+    if nodes.next().is_some() {
+        tracing::warn!(
+            limit = cfg.max_nodes,
+            "z-wave snapshot exceeds max_nodes; ignoring the rest"
+        );
+    }
+    for node in &projected {
         apply_node(rt, topology, node, cfg);
     }
+    refresh_names(topology, projected);
 }
 
 /// Mounts or refreshes the Things of one node.
@@ -2037,6 +2165,9 @@ fn apply_node(
 
         let mut mounted = MountedThing {
             node_id: node.node_id,
+            // Filled by refresh_names once the full mounted set is known.
+            node_name: Arc::default(),
+            disambiguated: false,
             endpoint,
             handle: handle.clone(),
             fingerprint: fingerprint.clone(),
@@ -2052,7 +2183,7 @@ fn apply_node(
             mounted.absorb_metadata(value);
         }
 
-        let mut facts: Vec<(SchemaName, Value)> = Vec::new();
+        let mut facts = Vec::new();
         for value in &values {
             append_value_facts(&mut mounted, value, &mut facts);
         }
@@ -2624,6 +2755,97 @@ mod tests {
         assert_eq!(rootless.node_glob(), "/node/**");
     }
 
+    fn endpoint_name(node: &ZwaveNode, endpoint: u16, disambiguate_node: bool) -> String {
+        format_endpoint_name(
+            &clean_node_name(node),
+            node.node_id,
+            endpoint,
+            disambiguate_node,
+        )
+    }
+
+    #[test]
+    fn endpoint_names_clean_the_label_and_identify_each_channel() {
+        let mut node = ZwaveNode {
+            node_id: 12,
+            ..Default::default()
+        };
+        for name in [None, Some(" \n\t \u{0000}\u{009f} ")] {
+            node.name = name.map(str::to_owned);
+            assert_eq!(endpoint_name(&node, 0, false), "Node 12");
+            assert_eq!(endpoint_name(&node, 3, true), "Node 12 ep 3");
+        }
+        node.name = Some("  Ca\u{0000}fé\t\n light  ".into());
+        assert_eq!(endpoint_name(&node, 0, false), "Café light");
+        assert_eq!(endpoint_name(&node, 3, false), "Café light ep 3");
+        assert_eq!(endpoint_name(&node, 0, true), "Café light (Node 12)");
+        assert_eq!(endpoint_name(&node, 3, true), "Café light (Node 12) ep 3");
+    }
+
+    #[test]
+    fn duplicate_names_compare_resolved_nodes_and_formatted_endpoints() {
+        let prefix = "x".repeat(names::MAX_NAME_LEN - " ep 1".len());
+        let left = format!("{prefix}aaaaa");
+        let right = format!("{prefix}bbbbb");
+        let endpoints = [
+            ((2, 0), "Café"),
+            ((3, 1), "CAFÉ"),
+            ((4, 0), "Study"),
+            ((4, 1), "Study"),
+            ((5, 0), ""),
+            ((6, 0), ""),
+            ((7, 0), "node 5"),
+            ((8, 1), "Desk"),
+            ((9, 0), "desk ep 1"),
+            ((10, 1), left.as_str()),
+            ((11, 1), right.as_str()),
+            ((12, 0), "Desk (Node 8) ep 1"),
+        ];
+        let duplicates = duplicate_names(endpoints.into_iter());
+        assert_eq!(duplicates, BTreeSet::from([2, 3, 5, 7, 8, 9, 10, 11, 12]));
+        let labels: BTreeSet<_> = endpoints
+            .into_iter()
+            .map(|((id, endpoint), name)| {
+                format_endpoint_name(name, id, endpoint, duplicates.contains(&id)).to_lowercase()
+            })
+            .collect();
+        assert_eq!(labels.len(), endpoints.len());
+        assert!(labels.contains("node 5"));
+        assert!(labels.contains("node 5 (node 7)"));
+        for id in [10, 11] {
+            let suffix = format!(" (node {id}) ep 1");
+            assert!(labels.contains(&format!(
+                "{}{suffix}",
+                "x".repeat(names::MAX_NAME_LEN - suffix.len())
+            )));
+        }
+    }
+
+    #[test]
+    fn long_names_keep_the_node_and_endpoint_suffixes_on_utf8_boundaries() {
+        for id in [12, 13] {
+            let node = ZwaveNode {
+                node_id: id,
+                name: Some("灯".repeat(80)),
+                ..Default::default()
+            };
+            let suffix = format!(" (Node {id}) ep 1");
+            let prefix = "灯".repeat((names::MAX_NAME_LEN - suffix.len()) / "灯".len());
+            let name = endpoint_name(&node, 1, true);
+            assert_eq!(name, format!("{prefix}{suffix}"));
+            assert!(name.len() <= names::MAX_NAME_LEN);
+        }
+        let node = ZwaveNode {
+            node_id: 2,
+            name: Some(format!("{} 灯", "a".repeat(names::MAX_NAME_LEN - 6))),
+            ..Default::default()
+        };
+        assert_eq!(
+            endpoint_name(&node, 1, false),
+            format!("{} ep 1", "a".repeat(names::MAX_NAME_LEN - 6))
+        );
+    }
+
     #[test]
     fn door_lock_endpoints_accept_only_lock() {
         let projection = project_endpoint(
@@ -2633,6 +2855,7 @@ mod tests {
         .expect("lock endpoint projects");
         assert_eq!(projection.accepted, BTreeSet::from([lock()]));
         assert!(projection.emitted.contains(&lock()));
+        assert!(projection.emitted.contains(&names::name()));
         assert!(!projection.accepted.contains(&schemas::switch()));
         assert!(projection.is_critical);
         assert_eq!(
@@ -2673,7 +2896,7 @@ mod tests {
             let projection = project_endpoint(&command_classes, &node_context(device_class, false))
                 .expect("barrier endpoints still project");
             assert!(projection.is_critical);
-            assert_eq!(projection.emitted, vec![schemas::cover()]);
+            assert_eq!(projection.emitted, vec![schemas::cover(), names::name()]);
             assert!(
                 projection.accepted.is_empty(),
                 "a barrier endpoint accepts no actuation schema at all"

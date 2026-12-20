@@ -26,7 +26,8 @@
 //!
 //! # Physical safety
 //!
-//! Door Lock Things are mounted with **only** `lock@1`, which is declared
+//! Every node endpoint publishes its retained `name@1`. Door Lock Things accept only
+//! `lock@1`, which is declared
 //! [`wrath_adapter_sdk::wrath_core::SafetyClass::Critical`]. Physical barrier, shutter,
 //! garage/gate and legacy-lock endpoints are exposed as `cover@1` (also
 //! `SafetyClass::Critical`) and accept no actuation schema at all; they are never ordinary
@@ -39,7 +40,7 @@
 //! any schema a Thing does not list as accepted, so there is no `switch@1` bypass for a
 //! physical bolt, gate or garage door.
 //!
-//! Hardware identity is tracked per Thing: a swapped device, a projected schema *gain*, or a
+//! Hardware identity is tracked per Thing: a swapped device, a gain in accepted schemas, or a
 //! `node removed` event all retire the old `ThingId` with
 //! [`wrath_adapter_sdk::ThingHandle::replace_hardware`], so grants pinned to a previous
 //! device can never silently transfer to whatever is mounted at that path next.
