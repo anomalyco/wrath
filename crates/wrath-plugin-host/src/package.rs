@@ -16,6 +16,8 @@ use crate::psychoscript::PsychoScriptCodec;
 pub const MANIFEST_FILE: &str = "plugin.toml";
 /// The codec's file name.
 pub const CODEC_FILE: &str = "codec.js";
+/// A single-file plugin's script: `spec` and `run(ctx)`.
+pub const SCRIPT_FILE: &str = "index.js";
 /// The recorded replies `wrath plugins test` replays.
 pub const REPLIES_FILE: &str = "tests/replies.toml";
 /// The largest `plugin.toml`.
@@ -47,7 +49,7 @@ pub struct LoadedPlugin {
     pub codec: Arc<PsychoScriptCodec>,
 }
 
-/// Both supported formats. A folder with a manifest keeps its original meaning.
+/// Both supported formats. A folder holds exactly one of them.
 #[derive(Debug, Clone)]
 pub enum LoadedIntegration {
     Legacy(Box<LoadedPlugin>),
@@ -59,9 +61,13 @@ pub fn load_integration(
     lan_ranges: Option<&[&str]>,
 ) -> Result<LoadedIntegration, PluginProblem> {
     plain_dir(dir)?;
+    let script = std::fs::symlink_metadata(dir.join(SCRIPT_FILE)).is_ok();
     match std::fs::symlink_metadata(dir.join(MANIFEST_FILE)) {
+        Ok(_) if script => Err(PluginProblem(format!(
+            "the plugin folder contains both {MANIFEST_FILE} and {SCRIPT_FILE}; keep only one format"
+        ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let source = read_plain_file(dir, "index.js", MAX_CODEC_BYTES)?;
+            let source = read_plain_file(dir, SCRIPT_FILE, MAX_CODEC_BYTES)?;
             crate::ScriptPackage::compile(&source, lan_ranges)
                 .map(Box::new)
                 .map(LoadedIntegration::Script)

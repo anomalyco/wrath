@@ -338,7 +338,54 @@ const wrath = (() => {
         };
     }
 
+    // DSMR P1 smart meter telegrams (IEC 62056-21 framing, CRC-16/ARC). Accepts the
+    // telegram as an array of lines, a string or bytes. Returns watts and watt-hours;
+    // a reading the telegram does not carry is undefined.
+    function dsmrLines(input) {
+        if (Array.isArray(input) && input.every(line => typeof line === "string")) return input;
+        let text = input;
+        if (typeof input !== "string") {
+            if (!input || typeof input.length !== "number") throw new TypeError("expected a telegram");
+            text = new TextDecoder().decode(Array.isArray(input) ? new Uint8Array(input) : input);
+        }
+        if (text.length > 16384) throw new Error("Invalid telegram");
+        return text.replace(/\r?\n$/, "").split(/\r?\n/);
+    }
+
+    function dsmrTelegram(input) {
+        const lines = dsmrLines(input);
+        if (lines.length > 1024) throw new Error("Invalid telegram");
+        if (!lines[0]?.startsWith("/") || !/^![0-9a-fA-F]{4}$/.test(lines[lines.length - 1])) {
+            throw new Error("Incomplete telegram");
+        }
+        const body = lines.slice(0, -1).join("\r\n") + "\r\n!";
+        let crc = 0;
+        for (let i = 0; i < body.length; i++) {
+            crc ^= body.charCodeAt(i);
+            for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xa001 : 0);
+        }
+        if (crc !== parseInt(lines[lines.length - 1].slice(1), 16)) throw new Error("Checksum mismatch");
+        const values = {};
+        for (const line of lines) {
+            const match = /^1-0:([12])\.([78])\.([012])\((\d+(?:\.\d+)?)\*(kWh?)\)$/.exec(line);
+            if (match && match[5] === (match[2] === "7" ? "kW" : "kWh")) {
+                values[match[1] + match[2] + match[3]] = Number(match[4]) * 1000;
+            }
+        }
+        const total = id => {
+            const a = values[id + "81"], b = values[id + "82"];
+            return values[id + "80"] ?? (a !== undefined || b !== undefined ? (a ?? 0) + (b ?? 0) : undefined);
+        };
+        return {
+            import_w: values["170"],
+            export_w: values["270"],
+            import_wh: total("1"),
+            export_wh: total("2"),
+        };
+    }
+
     return Object.freeze({
+        dsmr: Object.freeze({ telegram: dsmrTelegram }),
         definePollingIntegration,
         discoverUdp,
         udpRequest,

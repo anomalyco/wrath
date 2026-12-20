@@ -467,6 +467,7 @@ fn collect_backup_bindings<'a>(
             for file in [
                 wrath_plugin_host::package::MANIFEST_FILE,
                 wrath_plugin_host::package::CODEC_FILE,
+                wrath_plugin_host::package::SCRIPT_FILE,
             ] {
                 if let Some(id) = id("plugin-", &format!("-{file}")) {
                     bind(key, root.join(plugins::PLUGINS_DIR).join(id).join(file), true);

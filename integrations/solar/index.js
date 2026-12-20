@@ -79,27 +79,10 @@ function envoy(production, meters) {
 }
 
 function telegram(lines) {
-  if (!lines[0]?.startsWith("/") || !/^![0-9a-fA-F]{4}$/.test(lines[lines.length - 1])) throw Error("Incomplete telegram");
-  const body = lines.slice(0, -1).join("\r\n") + "\r\n!";
-  let crc = 0;
-  for (let i = 0; i < body.length; i++) {
-    crc ^= body.charCodeAt(i);
-    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xa001 : 0);
-  }
-  if (crc !== parseInt(lines[lines.length - 1].slice(1), 16)) throw Error("Checksum mismatch");
-  const values = {};
-  for (const line of lines) {
-    const match = /^1-0:([12])\.([78])\.([012])\((\d+(?:\.\d+)?)\*(kWh?)\)$/.exec(line);
-    if (match && match[5] === (match[2] === "7" ? "kW" : "kWh")) {
-      values[match[1] + match[2] + match[3]] = Number(match[4]) * 1000;
-    }
-  }
+  const reading = wrath.dsmr.telegram(lines);
   const out = {};
-  for (const [id, key] of [["1", "grid-import"], ["2", "grid-export"]]) {
-    const a = values[id + "81"], b = values[id + "82"];
-    const wh = values[id + "80"] ?? (a !== undefined || b !== undefined ? (a ?? 0) + (b ?? 0) : undefined);
-    record(out, key, values[id + "70"], wh);
-  }
+  record(out, "grid-import", reading.import_w, reading.import_wh);
+  record(out, "grid-export", reading.export_w, reading.export_wh);
   return out;
 }
 

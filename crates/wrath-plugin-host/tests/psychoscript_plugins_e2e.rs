@@ -4692,3 +4692,345 @@ async fn bundled_reolink_binds_stills_to_the_configured_channel() {
     assert_eq!(still["query"], json!(["cmd=Snap", "channel=2"]));
     hub.shutdown();
 }
+
+/// A receive-only MQTT plugin: one exact topic chosen in its settings, messages delivered by
+/// the hub through `ctx.mqtt.recv()`, and no socket of its own. Also the shared DSMR helper.
+mod mqtt_capability {
+    use super::{hub, signed_dsmr};
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use wrath_adapter_vault::{EgressBroker, VaultStore};
+    use wrath_core::AdapterStatus;
+    use wrath_plugin_host::kv::MemoryKv;
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+
+    const SPEC: &str = r#"
+export const spec = {
+  id: "custom-mqtt", name: "Custom meter", category: "energy",
+  summary: "Reads a smart meter from one MQTT topic.",
+  capabilities: { mqtt: { topicField: "topic" } },
+  profiles: { meter: ["power"] },
+  fields: [{ key: "topic", label: "MQTT topic", kind: "text", required: true }],
+};
+"#;
+
+    fn source(spec: &str, run: &str) -> String {
+        format!(
+            r#"{spec}
+            export async function run(ctx) {{
+                function check(b) {{ if (!b) throw Error("check failed"); }}
+                {run}
+            }}
+            "#
+        )
+    }
+
+    fn compile(spec: &str) -> Result<ScriptPackage, String> {
+        ScriptPackage::compile(&source(spec, ""), None).map_err(|e| e.to_string())
+    }
+
+    fn signed(body: &str) -> String {
+        String::from_utf8(signed_dsmr(body.as_bytes())).unwrap()
+    }
+
+    fn telegram() -> String {
+        signed(concat!(
+            "/TST5\r\n\r\n",
+            "1-0:1.8.1(000123.500*kWh)\r\n",
+            "1-0:1.8.2(000001.000*kWh)\r\n",
+            "1-0:2.8.0(000010.000*kWh)\r\n",
+            "1-0:1.7.0(01.230*kW)\r\n",
+            "1-0:2.7.0(00.000*kW)\r\n",
+            "!"
+        ))
+    }
+
+    /// Run the script to completion under the real supervisor. A failed check fails the adapter.
+    async fn finish(source: &str, input: Option<Vec<u8>>) -> Result<(), String> {
+        let script = ScriptPackage::compile(source, None).map_err(|e| e.to_string())?;
+        let mut adapter = ScriptAdapter::new(
+            script,
+            Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory()))),
+            Arc::new(MemoryKv::new()),
+            json!({ "topic": "meters/p1" }),
+        );
+        if let Some(frame) = input {
+            adapter = adapter.with_tcp_input(move || {
+                let frame = frame.clone();
+                async move { Some(frame) }
+            });
+        }
+        let harness = hub::hub();
+        let handle = harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match harness.supervisor().status(&handle.principal) {
+                    Some(AdapterStatus::Failed { message }) => return Err(message),
+                    Some(AdapterStatus::Stopped) => return Ok(()),
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await
+        .expect("script did not finish");
+        harness.shutdown();
+        outcome
+    }
+
+    #[test]
+    fn an_mqtt_capability_compiles_to_a_receive_only_local_plugin() {
+        let script = compile(SPEC).unwrap();
+        assert_eq!(script.mqtt_topic_field(), Some("topic"));
+        let derived = script.derived();
+        assert_eq!(derived.mqtt_topic_field.as_deref(), Some("topic"));
+        assert!(derived.is_tcp());
+        assert_eq!(
+            derived.connection(),
+            wrath_plugin_host::manifest::Connection::Local
+        );
+        assert!(derived.http.oauth.is_none() && derived.secret_fields.is_empty());
+
+        // topicField defaults to "topic".
+        let default = SPEC.replace("{ topicField: \"topic\" }", "{}");
+        assert_eq!(compile(&default).unwrap().mqtt_topic_field(), Some("topic"));
+        // Any top-level text field can hold the topic.
+        let renamed = SPEC
+            .replace("topicField: \"topic\"", "topicField: \"meter_topic\"")
+            .replace("key: \"topic\"", "key: \"meter_topic\"");
+        assert_eq!(
+            compile(&renamed).unwrap().mqtt_topic_field(),
+            Some("meter_topic")
+        );
+        // Other transports never carry one.
+        let udp = SPEC.replace("mqtt: { topicField: \"topic\" }", "udp: { port: 5000 }");
+        assert_eq!(compile(&udp).unwrap().mqtt_topic_field(), None);
+    }
+
+    #[test]
+    fn mqtt_never_mixes_with_internet_or_another_transport() {
+        for caps in [
+            "mqtt: { topicField: \"topic\" }, egressHosts: [\"api.example.org\"]",
+            "mqtt: { topicField: \"topic\" }, cloudHttp: { baseUrl: \"https://api.example.org\" }",
+            "mqtt: { topicField: \"topic\" }, lanHttp: { port: 80 }",
+            "mqtt: { topicField: \"topic\" }, tcp: { port: 1502 }",
+        ] {
+            let spec = SPEC.replace("mqtt: { topicField: \"topic\" }", caps);
+            let error = compile(&spec).unwrap_err();
+            assert!(
+                error.contains("local and internet access cannot mix"),
+                "{caps}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_topic_field_must_be_a_declared_top_level_text_field() {
+        let missing = SPEC.replace("topicField: \"topic\"", "topicField: \"nowhere\"");
+        assert!(compile(&missing).unwrap_err().contains("topicField"));
+        let number = SPEC.replace("kind: \"text\"", "kind: \"number\"");
+        assert!(compile(&number).unwrap_err().contains("topicField"));
+        let secret = SPEC.replace("kind: \"text\"", "kind: \"secret\"");
+        assert!(compile(&secret).is_err());
+        let no_fields = SPEC.replace(
+            "fields: [{ key: \"topic\", label: \"MQTT topic\", kind: \"text\", required: true }],",
+            "",
+        );
+        assert!(compile(&no_fields).unwrap_err().contains("topicField"));
+        let not_text = SPEC.replace("topicField: \"topic\"", "topicField: 7");
+        assert!(compile(&not_text).unwrap_err().contains("topicField"));
+    }
+
+    #[test]
+    fn unknown_mqtt_options_are_refused() {
+        for options in [
+            "{ topicField: \"topic\", host: \"192.0.2.2\" }",
+            "{ topicField: \"topic\", port: 1883 }",
+            "{ topic: \"meters/#\" }",
+        ] {
+            let spec = SPEC.replace("{ topicField: \"topic\" }", options);
+            assert!(
+                compile(&spec).unwrap_err().contains("unknown mqtt option"),
+                "{options}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_mqtt_plugin_reads_hub_messages_through_ctx_mqtt_and_never_gets_a_socket() {
+        let run = r#"
+            check(ctx.tcp === undefined && ctx.http === undefined && ctx.udp === undefined);
+            check(typeof ctx.mqtt.recv === "function" && ctx.mqtt.publish === undefined);
+            check(ctx.settings.topic === "meters/p1");
+            const reading = wrath.dsmr.telegram(await ctx.mqtt.recv());
+            check(reading.import_w === 1230 && reading.export_w === 0);
+            check(reading.import_wh === 124500 && reading.export_wh === 10000);
+        "#;
+        finish(&source(SPEC, run), Some(telegram().into_bytes()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_mqtt_plugin_without_hub_input_is_refused_cleanly() {
+        let run = r#"
+            check(ctx.tcp === undefined && ctx.http === undefined && ctx.udp === undefined);
+            let message = "";
+            try { await ctx.mqtt.recv(); } catch (e) { message = String(e?.message ?? e); }
+            check(message.includes("MQTT input unavailable"));
+        "#;
+        finish(&source(SPEC, run), None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_dsmr_helper_checks_the_crc_and_reads_lines_text_and_bytes() {
+        let frame = serde_json::to_string(&telegram()).unwrap();
+        let run = format!(
+            r#"
+            const frame = {frame};
+            const same = r => r.import_w === 1230 && r.export_w === 0
+                && r.import_wh === 124500 && r.export_wh === 10000;
+            check(same(wrath.dsmr.telegram(frame)));
+            check(same(wrath.dsmr.telegram(frame.replace(/\r\n$/, "").split("\r\n"))));
+            const codes = [];
+            for (let i = 0; i < frame.length; i++) codes.push(frame.charCodeAt(i));
+            check(same(wrath.dsmr.telegram(codes)));
+            check(same(wrath.dsmr.telegram(new Uint8Array(codes))));
+            "#
+        );
+        finish(&source(SPEC, &run), None).await.unwrap();
+    }
+
+    /// Unit cases for wrath.dsmr.telegram: malformed input, a CRC mismatch, zero readings,
+    /// missing tariffs and export registers.
+    #[tokio::test]
+    async fn the_dsmr_helper_handles_malformed_zero_partial_and_export_telegrams() {
+        let quote = |body: &str| serde_json::to_string(&signed(body)).unwrap();
+        let zero = quote(concat!(
+            "/ZERO\r\n\r\n",
+            "1-0:1.8.0(000000.000*kWh)\r\n",
+            "1-0:2.8.0(000000.000*kWh)\r\n",
+            "1-0:1.7.0(00.000*kW)\r\n",
+            "1-0:2.7.0(00.000*kW)\r\n",
+            "!"
+        ));
+        let power_only = quote("/PWR\r\n\r\n1-0:1.7.0(00.250*kW)\r\n!");
+        let one_tariff = quote("/T1\r\n\r\n1-0:1.8.1(000002.000*kWh)\r\n!");
+        let export = quote(concat!(
+            "/EXP\r\n\r\n",
+            "1-0:1.7.0(00.000*kW)\r\n",
+            "1-0:2.7.0(00.500*kW)\r\n",
+            "1-0:2.8.1(000002.500*kWh)\r\n",
+            "1-0:2.8.2(000001.250*kWh)\r\n",
+            "!"
+        ));
+        let export_total = quote(concat!(
+            "/EXT\r\n\r\n",
+            "1-0:2.8.0(000004.000*kWh)\r\n",
+            "1-0:2.8.1(000001.000*kWh)\r\n",
+            "!"
+        ));
+        let wrong_unit = quote("/UNIT\r\n\r\n1-0:1.7.0(01.230*kWh)\r\n1-0:1.8.0(000001.000*kW)\r\n!");
+        let good = serde_json::to_string(&telegram()).unwrap();
+        let run = format!(
+            r#"
+            const fails = (input, message) => {{
+                try {{ wrath.dsmr.telegram(input); }} catch (e) {{ return e.message === message; }}
+                return false;
+            }};
+            const good = {good};
+            // Malformed input.
+            check(fails(42, "expected a telegram"));
+            check(fails(null, "expected a telegram"));
+            check(fails("", "Incomplete telegram"));
+            check(fails("not a telegram", "Incomplete telegram"));
+            check(fails(good.replace("/TST5", "TST5"), "Incomplete telegram"));
+            check(fails(good.replace(/![0-9A-F]{{4}}/, "!"), "Incomplete telegram"));
+            check(fails(good.replace(/![0-9A-F]{{4}}/, "!XYZW"), "Incomplete telegram"));
+            check(fails("/" + "x".repeat(16384) + "\r\n!0000", "Invalid telegram"));
+            // A CRC mismatch: one changed digit, or a wrong checksum.
+            check(fails(good.replace("01.230*kW", "09.230*kW"), "Checksum mismatch"));
+            check(fails(good.replace(/!([0-9A-F]{{4}})/, (_, c) => "!" + (c === "0000" ? "0001" : "0000")), "Checksum mismatch"));
+            // Zero is a reading, not a missing value.
+            const zero = wrath.dsmr.telegram({zero});
+            check(zero.import_w === 0 && zero.export_w === 0);
+            check(zero.import_wh === 0 && zero.export_wh === 0);
+            // Missing registers stay undefined; one tariff alone is the total.
+            const power = wrath.dsmr.telegram({power_only});
+            check(power.import_w === 250 && power.export_w === undefined);
+            check(power.import_wh === undefined && power.export_wh === undefined);
+            const tariff = wrath.dsmr.telegram({one_tariff});
+            check(tariff.import_wh === 2000 && tariff.import_w === undefined);
+            // Export: 2.7.0 watts and the 2.8.x tariffs, with 2.8.0 winning when present.
+            const exported = wrath.dsmr.telegram({export});
+            check(exported.export_w === 500 && exported.import_w === 0);
+            check(exported.export_wh === 3750 && exported.import_wh === undefined);
+            check(wrath.dsmr.telegram({export_total}).export_wh === 4000);
+            // A register in the wrong unit is ignored rather than misread.
+            const unit = wrath.dsmr.telegram({wrong_unit});
+            check(unit.import_w === undefined && unit.import_wh === undefined);
+            "#
+        );
+        finish(&source(SPEC, &run), None).await.unwrap();
+    }
+
+    /// The example in docs/plugins.md compiles and reads a meter, so the docs cannot drift.
+    #[tokio::test]
+    async fn the_documented_example_reads_a_meter() {
+        let doc = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins.md"),
+        )
+        .unwrap();
+        let example = doc
+            .split("```js\n")
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .expect("a js example in docs/plugins.md");
+        assert!(example.contains("ctx.mqtt.recv()"));
+        let script = ScriptPackage::compile(example, None).unwrap();
+        assert_eq!(script.mqtt_topic_field(), Some("topic"));
+        let frame = telegram().into_bytes();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let adapter = ScriptAdapter::new(
+            script,
+            Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory()))),
+            Arc::new(MemoryKv::new()),
+            json!({ "topic": "meters/p1" }),
+        )
+        .with_clock(hub::clock())
+        .with_tcp_input(move || {
+            let first = !sent.swap(true, std::sync::atomic::Ordering::Relaxed);
+            let frame = frame.clone();
+            async move {
+                if first {
+                    Some(frame)
+                } else {
+                    std::future::pending().await
+                }
+            }
+        });
+        let harness = hub::hub();
+        harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        let power = harness
+            .next_fact_matching(
+                "/p1-meter/grid",
+                hub::schema("power@1"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(power.payload["watts"], 1230);
+        let energy = harness
+            .next_fact_matching(
+                "/p1-meter/grid",
+                hub::schema("energy@1"),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(energy.payload["kwh"], 124.5);
+        harness.shutdown();
+    }
+}

@@ -105,7 +105,9 @@ impl ScriptAdapter {
     }
 
     /// Replace the TCP socket with a receive-only stream of frames supplied
-    /// by a trusted broker. No connect, send, or key access is exposed.
+    /// by a trusted broker. No connect, send, or key access is exposed. For a
+    /// plugin that declares `capabilities.mqtt`, the same stream backs
+    /// `ctx.mqtt.recv()` and `ctx.tcp` is not bound at all.
     pub fn with_tcp_input<F, Fut>(mut self, receive: F) -> Self
     where
         F: Fn() -> Fut + Send + Sync + 'static,
@@ -184,6 +186,25 @@ impl ScriptAdapter {
         if self.local.is_some() {
             api.push(("http", namespace(&tx, &["fetch"])));
             api.push(("stream", namespace(&tx, &["open", "read", "write"])));
+        } else if derived.mqtt_topic_field.is_some() {
+            // An MQTT plugin never gets a socket, an HTTP client or UDP: only ctx.mqtt.recv()
+            // over the subscription the hub owns, even before the hub attaches it.
+            let input = self.tcp_input.clone();
+            let recv = HostFunction::new_async(move |_, _| {
+                let input = input.clone();
+                async move {
+                    let Some(input) = input else {
+                        return Err(error("MQTT input unavailable"));
+                    };
+                    tokio::time::timeout(Duration::from_secs(30), input())
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(V::Bytes)
+                        .ok_or_else(|| error("MQTT input unavailable"))
+                }
+            });
+            api.push(("mqtt", V::object([("recv", V::from(recv))])));
         } else if let (Some(input), Some(_)) = (&self.tcp_input, &derived.tcp) {
             let input = input.clone();
             let recv = HostFunction::new_async(move |_, _| {

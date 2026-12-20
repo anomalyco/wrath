@@ -21,7 +21,7 @@ pub(crate) fn supported(id: &str) -> bool {
 }
 
 pub(crate) fn reservation(plugin: &super::Installed) -> Option<&'static str> {
-    if !matches!(plugin.program, super::Program::Script(_)) {
+    if !plugin.bundled {
         return None;
     }
     LOCAL.into_iter().find(|id| *id == plugin.derived.id)
@@ -799,7 +799,7 @@ pub(crate) async fn snapshot(
     fact: &wrath_core::Event,
 ) -> Option<Vec<u8>> {
     let plugin = plugins.get("frigate")?;
-    if !matches!(plugin.program, super::Program::Script(_)) {
+    if !plugin.bundled {
         return None;
     }
     let settings = plugin.validate(section).ok()?;

@@ -38,8 +38,7 @@ async fn pin(
     learner: &dyn crate::cert_pin::CertificateLearner,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> AdminResult<()> {
-    if !matches!(installed.program, super::Program::Script(_))
-        || !matches!(installed.id(), "unifi" | "bambu")
+    if !installed.bundled || !matches!(installed.id(), "unifi" | "bambu")
     {
         return Ok(());
     }

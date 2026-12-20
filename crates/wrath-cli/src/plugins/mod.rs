@@ -1,12 +1,14 @@
 //! `wrath plugins`: test, install, list and remove plugins. Offline: it needs no hub.
 //!
-//! A plugin is two files, `plugin.toml` and `codec.js`, and usually `tests/replies.toml`.
-//! Every command reads a plugin through the hub's own loader, so `test` and `install` accept
-//! exactly what the hub loads and refuse what it refuses, with the same sentence.
+//! A plugin is one `index.js` that exports `spec` and `run(ctx)` (see docs/plugins.md), or
+//! the older pair `plugin.toml` and `codec.js` with `tests/replies.toml`. Every command reads a
+//! plugin through the hub's own loader, so `test` and `install` accept exactly what the hub
+//! loads and refuse what it refuses, with the same sentence.
 //!
-//! - `wrath plugins test [DIR]` derives the manifest and prints what it grants, lints the codec
-//!   against its `[profiles]`, and replays `tests/replies.toml` with a test clock and a fixed
-//!   seed, so the same files always give the same bytes.
+//! - `wrath plugins test [DIR]` compiles `index.js` and prints what its spec grants; it does
+//!   not start `run(ctx)` or replay any frames yet. For the
+//!   older format it derives the manifest, lints the codec against its `[profiles]`, and
+//!   replays `tests/replies.toml` with a test clock and a fixed seed.
 //! - `wrath plugins install DIR` checks the plugin the same way, shows what it may reach that
 //!   the installed copy may not (asking for `--yes`), and puts it in place in one step.
 //! - `wrath plugins list` and `wrath plugins remove ID` read and change the hub's plugins folder.
@@ -19,11 +21,12 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use wrath_daemon::plugins::host::manifest::{Derived, FieldKind, TcpFraming, Transport};
 use wrath_daemon::plugins::host::package::{
-    load_plugin, plain_dir, read_optional_plain_file, LoadedPlugin, CODEC_FILE, MANIFEST_FILE,
-    MAX_REPLIES_BYTES, REPLIES_FILE,
+    load_integration, plain_dir, read_optional_plain_file, LoadedIntegration, CODEC_FILE,
+    MANIFEST_FILE, MAX_REPLIES_BYTES, REPLIES_FILE, SCRIPT_FILE,
 };
 use wrath_daemon::plugins::host::replies::{lint, replay, Replies};
 use wrath_daemon::plugins::host::traits::StandardProfile;
+use wrath_daemon::plugins::host::ScriptPackage;
 use wrath_daemon::plugins::{PLUGINS_DIR, SETTINGS_DIR};
 
 use wrath_core::{EgressRule, SandboxCapability};
@@ -123,16 +126,52 @@ fn data_dir(flag: Option<&Path>, config: Option<&Path>) -> Result<PathBuf, Probl
     }
 }
 
+/// Whether the hub's own configuration file, for this same data folder, has a section for
+/// `id` (a hand-written `[integrations.<id>]`). Settings saved through the hub are checked
+/// in `remove` from the data folder itself.
+fn configured_in(config: Option<&Path>, data: &Path, id: &str) -> bool {
+    use wrath_daemon::locate::{locate_from_env, Located};
+    let Ok(Located::Found(path, _)) = locate_from_env(config) else {
+        return false;
+    };
+    wrath_daemon::DaemonConfig::load(&path).is_ok_and(|config| {
+        config.daemon.data_dir == data && wrath_daemon::managed::has_section(&config, id)
+    })
+}
+
+fn still_added(id: &str) -> Problem {
+    Problem::new(
+        Exit::Failed,
+        "still_added",
+        format!("{id} is still added on the hub. Remove it first with: wrath integrations remove {id}. That also forgets its devices and secrets."),
+    )
+}
+
+/// The line that names an MQTT subscription, so an install or update shows it.
+fn mqtt_line(derived: &Derived) -> Option<String> {
+    derived
+        .mqtt_topic_field
+        .as_ref()
+        .map(|field| format!("MQTT subscribe (read-only, field '{field}')"))
+}
+
 /// One line per capability, in the wire shape the hub enforces.
 fn capability_lines(derived: &Derived) -> Vec<String> {
-    derived
+    let mut lines: Vec<String> = derived
         .capabilities
         .iter()
         .map(|c| serde_json::to_string(c).unwrap_or_default())
-        .collect()
+        .collect();
+    lines.extend(mqtt_line(derived));
+    lines
 }
 
 fn transport_words(derived: &Derived) -> String {
+    if let Some(field) = &derived.mqtt_topic_field {
+        return format!(
+            "MQTT messages on the one exact topic in its {field} setting, through the hub's own broker (receive only)"
+        );
+    }
     if let Some(tcp) = &derived.tcp {
         let framing = match tcp.framing {
             TcpFraming::Newline => "newline",
@@ -175,22 +214,116 @@ pub fn run<W: Write, E: Write>(
         }
         PluginsCommand::Remove { id, data_dir: flag } => {
             let data = data_dir(flag.as_deref(), config)?;
+            if configured_in(config, &data, id) {
+                return Err(still_added(id));
+            }
             remove(id, &data, json, out)
         }
     }
 }
 
-fn load(dir: &Path) -> Result<LoadedPlugin, Problem> {
-    load_plugin(dir, None).map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))
+fn load(dir: &Path) -> Result<LoadedIntegration, Problem> {
+    let loaded = load_integration(dir, None)
+        .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?;
+    let derived = derived_of(&loaded);
+    let problem = match &loaded {
+        LoadedIntegration::Script(_) => wrath_daemon::plugins::script_id_problem(&derived.id),
+        LoadedIntegration::Legacy(_) => None,
+    };
+    if let Some(problem) = problem.or_else(|| wrath_daemon::plugins::id_problem(&derived.id, false))
+    {
+        return Err(Problem::failed("plugin_refused", sentence(&problem)));
+    }
+    Ok(loaded)
+}
+
+fn derived_of(loaded: &LoadedIntegration) -> &Derived {
+    match loaded {
+        LoadedIntegration::Script(script) => script.derived(),
+        LoadedIntegration::Legacy(plugin) => &plugin.derived,
+    }
+}
+
+fn profile_lines(derived: &Derived) -> String {
+    let mut text = String::new();
+    for (name, profile) in &derived.profiles {
+        let traits: Vec<String> = profile
+            .traits
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect();
+        let takes: Vec<String> = profile
+            .accepts()
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect();
+        text.push_str(&format!(
+            "Profile {name}: {} (takes {}).\n",
+            traits.join(", "),
+            if takes.is_empty() {
+                "nothing".to_string()
+            } else {
+                takes.join(", ")
+            }
+        ));
+    }
+    let secrets: Vec<&str> = derived
+        .fields
+        .iter()
+        .filter(|f| f.kind == FieldKind::Secret)
+        .map(|f| f.key.as_str())
+        .collect();
+    if !secrets.is_empty() {
+        text.push_str(&format!(
+            "Secrets, sealed in the hub's vault: {}.\n",
+            secrets.join(", ")
+        ));
+    }
+    text
+}
+
+/// `wrath plugins test` for a single-file plugin: it compiled, so say what it may reach.
+fn test_script<W: Write>(script: &ScriptPackage, json: bool, out: &mut W) -> Result<(), Problem> {
+    let derived = script.derived();
+    if json {
+        let document = json!({
+            "id": derived.id,
+            "name": derived.name,
+            "format": SCRIPT_FILE,
+            "connection": derived.connection(),
+            "reaches": transport_words(derived),
+            "mqtt_topic_field": derived.mqtt_topic_field,
+            "compiled": true,
+            "executed": false,
+            "capabilities": derived.capabilities,
+            "profiles": derived.profiles.iter().map(|(name, p)| (name.clone(), json!(p.traits.iter().map(|t| t.as_str().to_string()).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
+        });
+        return crate::format::write_json(out, &document).map_err(io_problem);
+    }
+    let mut text = format!(
+        "{} ({}): {}\nReaches {}.\nCapabilities, derived from {SCRIPT_FILE}:\n",
+        derived.name,
+        derived.id,
+        derived.summary,
+        transport_words(derived)
+    );
+    for line in capability_lines(derived) {
+        text.push_str(&format!("  {line}\n"));
+    }
+    text.push_str(&profile_lines(derived));
+    text.push_str(&format!(
+        "{SCRIPT_FILE} compiled; no frames executed (run(ctx) was not started).\n"
+    ));
+    write_lines(out, &text)
 }
 
 /// `wrath plugins test`.
 pub fn test<W: Write>(dir: &Path, json: bool, out: &mut W) -> Result<(), Problem> {
-    let loaded = load(dir)?;
+    let loaded = match load(dir)? {
+        LoadedIntegration::Script(script) => return test_script(&script, json, out),
+        LoadedIntegration::Legacy(loaded) => loaded,
+    };
     let derived = &loaded.derived;
-    if let Some(problem) = wrath_daemon::plugins::id_problem(&derived.id, false) {
-        return Err(Problem::failed("plugin_refused", sentence(&problem)));
-    }
     let replies = match read_optional_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
         .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?
     {
@@ -258,41 +391,7 @@ pub fn test<W: Write>(dir: &Path, json: bool, out: &mut W) -> Result<(), Problem
 ",
             table.join(", ")
         ));
-        for (name, profile) in &derived.profiles {
-            let traits: Vec<String> = profile
-                .traits
-                .iter()
-                .map(|t| t.as_str().to_string())
-                .collect();
-            let takes: Vec<String> = profile
-                .accepts()
-                .iter()
-                .map(|s| s.as_str().to_string())
-                .collect();
-            text.push_str(&format!(
-                "Profile {name}: {} (takes {}).
-",
-                traits.join(", "),
-                if takes.is_empty() {
-                    "nothing".to_string()
-                } else {
-                    takes.join(", ")
-                }
-            ));
-        }
-        let secrets: Vec<&str> = derived
-            .fields
-            .iter()
-            .filter(|f| f.kind == FieldKind::Secret)
-            .map(|f| f.key.as_str())
-            .collect();
-        if !secrets.is_empty() {
-            text.push_str(&format!(
-                "Secrets, sealed in the hub's vault: {}.
-",
-                secrets.join(", ")
-            ));
-        }
+        text.push_str(&profile_lines(derived));
         let mut functions = vec!["identify", "decodeState"];
         if exports.poll {
             functions.push("poll");
@@ -440,7 +539,7 @@ fn capability_diff(old: &Derived, new: &Derived) -> (Vec<String>, Vec<String>) {
         .filter(|c| !covered(c, &old.capabilities))
         .map(line)
         .collect();
-    let removed: Vec<String> = old
+    let mut removed: Vec<String> = old
         .capabilities
         .iter()
         .filter(|c| !new.capabilities.contains(c))
@@ -448,6 +547,10 @@ fn capability_diff(old: &Derived, new: &Derived) -> (Vec<String>, Vec<String>) {
         .collect();
     if new.http.cleartext && !old.http.cleartext {
         added.push("a secret crosses your network unencrypted (cleartext = true)".to_string());
+    }
+    if old.mqtt_topic_field != new.mqtt_topic_field {
+        added.extend(mqtt_line(new));
+        removed.extend(mqtt_line(old));
     }
     (added, removed)
 }
@@ -474,12 +577,14 @@ pub fn install<W: Write>(
     out: &mut W,
 ) -> Result<(), Problem> {
     let loaded = load(dir)?;
-    let derived = &loaded.derived;
-    if let Some(problem) = wrath_daemon::plugins::id_problem(&derived.id, false) {
-        return Err(Problem::failed("plugin_refused", sentence(&problem)));
-    }
-    let replies_text = read_optional_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
-        .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?;
+    let derived = derived_of(&loaded);
+    let script = matches!(loaded, LoadedIntegration::Script(_));
+    let replies_text = if script {
+        None
+    } else {
+        read_optional_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
+            .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?
+    };
     let folder = data.join(PLUGINS_DIR);
     if std::fs::symlink_metadata(&folder).is_ok() {
         plain_dir(&folder).map_err(|e| {
@@ -498,12 +603,12 @@ pub fn install<W: Write>(
                     sentence(&format!("{e}; remove it by hand first")),
                 )
             })?;
-            load_plugin(&target, None).ok()
+            load_integration(&target, None).ok()
         }
         Err(_) => None,
     };
     let (added, removed) = match &installed {
-        Some(old) => capability_diff(&old.derived, derived),
+        Some(old) => capability_diff(derived_of(old), derived),
         None => (capability_lines(derived), Vec::new()),
     };
     let updating = std::fs::symlink_metadata(&target).is_ok();
@@ -546,8 +651,12 @@ pub fn install<W: Write>(
         )
     })?;
     let result = (|| {
-        copy_plain(&dir.join(MANIFEST_FILE), &staging.join(MANIFEST_FILE))?;
-        copy_plain(&dir.join(CODEC_FILE), &staging.join(CODEC_FILE))?;
+        if script {
+            copy_plain(&dir.join(SCRIPT_FILE), &staging.join(SCRIPT_FILE))?;
+        } else {
+            copy_plain(&dir.join(MANIFEST_FILE), &staging.join(MANIFEST_FILE))?;
+            copy_plain(&dir.join(CODEC_FILE), &staging.join(CODEC_FILE))?;
+        }
         if let Some(text) = &replies_text {
             std::fs::create_dir_all(staging.join("tests"))
                 .map_err(|e| Problem::failed("not_installed", e.to_string()))?;
@@ -562,7 +671,7 @@ pub fn install<W: Write>(
             })?;
         }
         // What was copied must load exactly as the source did.
-        load_plugin(&staging, None)
+        load_integration(&staging, None)
             .map_err(|e| Problem::failed("not_installed", sentence(&e.to_string())))?;
         let old = folder.join(format!(".replaced-{}-{stamp}", derived.id));
         if updating {
@@ -651,18 +760,27 @@ pub fn list<W: Write>(data: &Path, json: bool, out: &mut W) -> Result<(), Proble
             }));
             continue;
         }
-        match load_plugin(&folder.join(name), None) {
-            Ok(loaded) if loaded.derived.id == *name => {
-                if let Some(problem) = wrath_daemon::plugins::id_problem(&loaded.derived.id, false) {
+        match load_integration(&folder.join(name), None) {
+            Ok(loaded) if derived_of(&loaded).id == *name => {
+                let derived = derived_of(&loaded);
+                let (format, problem) = match &loaded {
+                    LoadedIntegration::Script(_) => {
+                        (SCRIPT_FILE, wrath_daemon::plugins::script_id_problem(name))
+                    }
+                    LoadedIntegration::Legacy(_) => (MANIFEST_FILE, None),
+                };
+                if let Some(problem) =
+                    problem.or_else(|| wrath_daemon::plugins::id_problem(&derived.id, false))
+                {
                     rows.push(json!({ "id": name, "added": added, "problem": problem }));
                 } else {
                     rows.push(json!({
-                        "id": name, "name": loaded.derived.name, "category": loaded.derived.category,
-                        "connection": loaded.derived.connection(), "added": added, "problem": null,
+                        "id": name, "name": derived.name, "category": derived.category,
+                        "connection": derived.connection(), "format": format, "added": added, "problem": null,
                     }));
                 }
             }
-            Ok(loaded) => rows.push(json!({ "id": name, "added": added, "problem": format!("the folder '{name}' holds the plugin '{}'", loaded.derived.id) })),
+            Ok(loaded) => rows.push(json!({ "id": name, "added": added, "problem": format!("the folder '{name}' holds the plugin '{}'", derived_of(&loaded).id) })),
             Err(e) => rows.push(json!({ "id": name, "added": added, "problem": e.to_string() })),
         }
     }
@@ -727,12 +845,13 @@ pub fn remove<W: Write>(id: &str, data: &Path, json: bool, out: &mut W) -> Resul
             ),
         ));
     }
-    if data.join(SETTINGS_DIR).join(format!("{id}.json")).exists() {
-        return Err(Problem::new(
-            Exit::Failed,
-            "still_added",
-            format!("{id} is still added on the hub. Remove it first with: wrath integrations remove {id}. That also forgets its devices and secrets."),
-        ));
+    // Saved settings live in the managed `integrations/<id>.toml` or, before migration, in
+    // `plugin-settings/<id>.json`. Either one means the hub still runs the plugin.
+    let saved = wrath_daemon::plugins::Plugins::new(data, None).saved_ids();
+    if saved.iter().any(|saved| saved == id)
+        || data.join(SETTINGS_DIR).join(format!("{id}.json")).exists()
+    {
+        return Err(still_added(id));
     }
     let meta = std::fs::symlink_metadata(&target)
         .map_err(|e| Problem::failed("not_removed", e.to_string()))?;

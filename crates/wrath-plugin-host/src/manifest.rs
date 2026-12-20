@@ -440,6 +440,9 @@ pub struct Derived {
     pub controls_devices: bool,
     /// The secret fields, by key.
     pub secret_fields: Vec<String>,
+    /// For a receive-only MQTT script, the text field that holds its exact topic. The hub
+    /// subscribes for it and the script only reads messages, never a socket.
+    pub mqtt_topic_field: Option<String>,
 }
 
 impl Derived {
@@ -1029,6 +1032,7 @@ impl PluginManifest {
             request_timeout,
             controls_devices,
             secret_fields,
+            mqtt_topic_field: None,
         })
     }
 

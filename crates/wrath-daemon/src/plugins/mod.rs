@@ -31,7 +31,7 @@ use wrath_plugin_host::engine::{PluginAdapter, Target};
 use wrath_plugin_host::manifest::{
     Derived, FieldKind as PluginFieldKind, FieldSpec, OAuthPlan, Transport, OAUTH_ACCESS,
 };
-use wrath_plugin_host::package::{load_plugin, LoadedPlugin};
+use wrath_plugin_host::package::{load_integration, LoadedIntegration};
 use wrath_plugin_host::tcp::{TcpLanBroker, TcpLanPolicy};
 use wrath_plugin_host::transport::HostTransport;
 use wrath_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
@@ -79,6 +79,10 @@ pub struct PluginNetwork {
 pub struct Installed {
     pub derived: Derived,
     program: Program,
+    /// Shipped in this binary. Only a bundled integration may use the host-owned sessions,
+    /// pre-migration settings and vault names the hub keys by id; a user's folder never
+    /// inherits that trust, whatever id or format it has.
+    bundled: bool,
 }
 
 enum Program {
@@ -123,6 +127,14 @@ pub fn id_problem(id: &str, built_in_set_up: bool) -> Option<String> {
         }
     }
     None
+}
+
+/// Why a user's `index.js` cannot take `id`. The hub trusts bundled scripts with host-owned
+/// sessions and pre-migration settings by id; a user's script never inherits that trust.
+pub fn script_id_problem(id: &str) -> Option<String> {
+    bundled::is_bundled(id).then(|| {
+        format!("'{id}' is the id of a bundled integration; give the plugin in index.js another id")
+    })
 }
 
 fn ranges(network: Option<&PluginNetwork>) -> Option<Vec<&str>> {
@@ -279,9 +291,25 @@ impl Plugins {
         dir: &Path,
         name: &str,
         set_up: &dyn Fn(&str) -> bool,
-    ) -> Result<LoadedPlugin, String> {
+    ) -> Result<Installed, String> {
         let ranges = ranges(self.network());
-        let loaded = load_plugin(dir, ranges.as_deref()).map_err(|e| e.to_string())?;
+        let loaded = match load_integration(dir, ranges.as_deref()).map_err(|e| e.to_string())? {
+            LoadedIntegration::Script(script) => {
+                if let Some(problem) = script_id_problem(&script.derived().id) {
+                    return Err(problem);
+                }
+                Installed {
+                    derived: script.derived().clone(),
+                    program: Program::Script(script),
+                    bundled: false,
+                }
+            }
+            LoadedIntegration::Legacy(loaded) => Installed {
+                derived: loaded.derived,
+                program: Program::Legacy(loaded.codec),
+                bundled: false,
+            },
+        };
         let id = &loaded.derived.id;
         if id != name {
             return Err(format!("the folder '{name}' holds the plugin '{id}'; a plugin's folder is named after its id"));
@@ -295,12 +323,7 @@ impl Plugins {
     fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<(), String> {
         let dir = self.folder().join(name);
         let loaded = self.read_one(&dir, name, set_up)?;
-        self.publish(name, || {
-            Arc::new(Installed {
-                derived: loaded.derived,
-                program: Program::Legacy(loaded.codec),
-            })
-        });
+        self.publish(name, || Arc::new(loaded));
         Ok(())
     }
 
@@ -323,19 +346,31 @@ impl Plugins {
         if self.snapshot.borrow().builtins.contains(id) && local::supported(id) {
             return self.bundled.get(id).cloned();
         }
-        if let Some(local) = self.snapshot.borrow().entries.get(id) {
-            return local.as_ref().ok().cloned();
+        if let Some(Ok(local)) = self.snapshot.borrow().entries.get(id) {
+            return Some(local.clone());
         }
         let bundled = self.bundled.get(id)?;
+        (!self.shadows_bundled(id)).then(|| bundled.clone())
+    }
+
+    /// Whether a folder in `plugins/` replaces the bundled integration `id`. Only an older
+    /// `plugin.toml` folder can: an `index.js` may never take a bundled id, so a refused one
+    /// is reported in `refused()` while the bundled integration keeps working.
+    fn shadows_bundled(&self, id: &str) -> bool {
         let folder = self.folder();
         match std::fs::symlink_metadata(&folder) {
             Ok(meta) if meta.is_dir() => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(bundled.clone()),
-            _ => return None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            _ => return true,
         }
-        match std::fs::symlink_metadata(folder.join(id)) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(bundled.clone()),
-            _ => None,
+        let dir = folder.join(id);
+        match std::fs::symlink_metadata(&dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(meta) if meta.is_dir() => {
+                std::fs::symlink_metadata(dir.join(host::package::MANIFEST_FILE)).is_ok()
+                    || std::fs::symlink_metadata(dir.join(host::package::SCRIPT_FILE)).is_err()
+            }
+            _ => true,
         }
     }
 
@@ -358,7 +393,7 @@ impl Plugins {
                 | "solar"
                 | "irrigation"
                 | "vacuum"
-        ) && matches!(self.get(id)?.program, Program::Script(_))
+        ) && self.get(id)?.bundled
         {
             return config.integrations.get(id).cloned();
         }
@@ -381,7 +416,7 @@ impl Plugins {
         all.extend(
             self.bundled
                 .keys()
-                .filter(|id| !plugins.entries.contains_key(**id))
+                .filter(|id| !matches!(plugins.entries.get(**id), Some(Ok(_))))
                 .filter_map(|id| self.get(id)),
         );
         all.sort_by(|a, b| a.id().cmp(b.id()));
@@ -679,6 +714,14 @@ pub fn check_form(
             return problem(&spec.key, format!("{} needs {}.", derived.name, spec.label));
         }
     }
+    if let Some(field) = &derived.mqtt_topic_field {
+        let topic = checked.values.get(field).and_then(Value::as_str);
+        if topic.is_none_or(|topic| {
+            wrath_adapter_mqtt::discovery::validate_concrete_mqtt_topic(field, topic).is_err()
+        }) {
+            return problem(field, "Enter one exact MQTT topic, without # or +.");
+        }
+    }
     digest::check_service(derived, &mut checked, saved, sealed)?;
     if local::supported(&derived.id) {
         local::check(&derived.id, &checked, sealed)?;
@@ -747,7 +790,7 @@ fn same_service(
     // The original Tesla bundle only supported North America. Keep its vault
     // restriction until settings are saved, and never extend this to local overrides.
     const TESLA_NA: &str = "fleet-api.prd.na.vn.cloud.tesla.com";
-    let legacy_tesla = matches!(installed.program, Program::Script(_))
+    let legacy_tesla = installed.bundled
         && installed.id() == "tesla"
         && credential.allowed_hosts == [TESLA_NA]
         && hosts.iter().any(|host| host == TESLA_NA);
@@ -774,7 +817,7 @@ impl Installed {
             return Err(format!("{} includes a service that the bundled integration cannot connect to. Review its settings.", self.derived.name));
         }
         let mut fields = settings.fields.clone();
-        let local = local::supported(self.id()) && matches!(self.program, Program::Script(_));
+        let local = local::supported(self.id()) && self.bundled;
         if local {
             if let Some(raw) = fields.get("legacy") {
                 return local::from_legacy(self.id(), raw, settings.enabled);
@@ -807,7 +850,7 @@ impl Installed {
                 };
                 let handle = format!("secret://{name}");
                 if value != handle {
-                    if matches!(self.id(), "tv" | "notify" | "calendar" | "media") {
+                    if self.bundled && matches!(self.id(), "tv" | "notify" | "calendar" | "media") {
                         if let Some(name) = value
                             .as_str()
                             .and_then(|v| v.strip_prefix("secret://"))
@@ -914,7 +957,11 @@ impl IntegrationDriver for Installed {
         }
         let dir = data_dir.join(PLUGINS_DIR).join(id);
         if dir.is_dir() {
-            for name in [host::package::MANIFEST_FILE, host::package::CODEC_FILE] {
+            let names: &[&str] = match self.program {
+                Program::Legacy(_) => &[host::package::MANIFEST_FILE, host::package::CODEC_FILE],
+                Program::Script(_) => &[host::package::SCRIPT_FILE],
+            };
+            for name in names {
                 files.push((format!("plugin-{id}-{name}"), dir.join(name)));
             }
         }
@@ -932,14 +979,12 @@ impl IntegrationDriver for Installed {
             return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in wrath.toml", derived.name));
         }
         if let Program::Script(script) = &self.program {
-            if local::supported(self.id()) {
+            if self.bundled && local::supported(self.id()) {
                 return local::start(script, &settings, vault, ctx.ready, &self.derived.lan_cidrs);
             }
         }
-        if digest::grouped(derived)
-            || (derived.id == "vacuum" && matches!(self.program, Program::Script(_)))
-        {
-            let Program::Script(script) = &self.program else {
+        if digest::grouped(derived) || (derived.id == "vacuum" && self.bundled) {
+            let (Program::Script(script), true) = (&self.program, self.bundled) else {
                 return Err("Device passwords require the bundled integration.".into());
             };
             return Ok(vec![
@@ -1010,18 +1055,32 @@ impl IntegrationDriver for Installed {
         let values = Value::Object(settings.values);
         let codec = match &self.program {
             Program::Script(script) => {
-                let package = if self.id() == "kasa" && values["tcp"] == true {
+                let package = if self.bundled && self.id() == "kasa" && values["tcp"] == true {
                     bundled::kasa_tcp(ranges(ctx.network).as_deref())?
-                } else if matches!(self.id(), "media" | "calendar") {
+                } else if self.bundled && matches!(self.id(), "media" | "calendar") {
                     bundled::instance(script, &values, !settings.secrets.is_empty())?
                 } else {
                     (**script).clone()
                 };
+                let topic = script
+                    .mqtt_topic_field()
+                    .map(|field| {
+                        values[field]
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| format!("Enter the MQTT topic for {}.", derived.name))
+                    })
+                    .transpose()?;
                 let mut adapter = ScriptAdapter::new(package, broker, store, values);
                 if let Some(network) = ctx.network {
                     adapter = adapter.with_udp_network(network.bind, network.broadcast);
                 }
-                if self.id() == "govee" && ctx.network.is_none() {
+                if let Some(topic) = topic {
+                    let suffix = format!("plugin-{}", derived.id);
+                    adapter =
+                        digest::subscribe_topic(adapter, &suffix, &topic, ctx.mqtt, vault).await?;
+                }
+                if self.bundled && self.id() == "govee" && ctx.network.is_none() {
                     return Ok(vec![Arc::new(fixed_replies::FixedReplies(
                         adapter.with_udp_network(Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST),
                     ))]);
@@ -1091,6 +1150,139 @@ mod tests {
             .unwrap()
             .derive()
             .unwrap()
+    }
+
+    const CUSTOM_MQTT: &str = r#"
+export const spec = {
+  id: "custom-mqtt", name: "Custom meter", category: "energy",
+  summary: "Reads a smart meter from one MQTT topic.",
+  capabilities: { mqtt: { topicField: "topic" } },
+  profiles: { meter: ["power"] },
+  fields: [{ key: "topic", label: "MQTT topic", kind: "text", required: true }],
+};
+export async function run(ctx) {
+  if (ctx.tcp || ctx.http || ctx.udp) throw Error("socket exposed");
+  for (;;) await ctx.mqtt.recv();
+}
+"#;
+
+    fn drop_in(dir: &Path, id: &str, source: &str) {
+        let folder = dir.join(PLUGINS_DIR).join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(host::package::SCRIPT_FILE), source).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_in_index_js_mqtt_plugin_loads_checks_its_topic_and_subscribes() {
+        let dir = tempfile::tempdir().unwrap();
+        drop_in(dir.path(), "custom-mqtt", CUSTOM_MQTT);
+        let plugins = Plugins::new(dir.path(), None);
+        plugins.scan(&|_| false);
+        assert!(plugins.refused().is_empty(), "{:?}", plugins.refused());
+        let installed = plugins.get("custom-mqtt").expect("loaded");
+        assert!(matches!(installed.program, Program::Script(_)));
+        assert_eq!(installed.derived.mqtt_topic_field.as_deref(), Some("topic"));
+        assert!(plugins.all().iter().any(|p| p.id() == "custom-mqtt"));
+        assert_eq!(
+            installed.spec().entry.connection,
+            IntegrationConnection::Local
+        );
+        assert_eq!(
+            installed
+                .backup_files(
+                    &crate::config::DaemonConfig::from_toml_str(&format!(
+                        "[daemon]\nbind_addr = '127.0.0.1:0'\ndata_dir = '{}'",
+                        dir.path().display()
+                    ))
+                    .unwrap()
+                )
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            ["plugin-custom-mqtt-index.js"]
+        );
+
+        let settings = |topic: &str| DriverSettings {
+            enabled: true,
+            fields: Map::from_iter([("topic".into(), topic.into())]),
+        };
+        for bad in ["#", "meters/#", "meters/+/raw", "", "   "] {
+            assert!(installed.validate(&settings(bad)).is_err(), "{bad:?}");
+        }
+        assert!(!installed.bundled);
+        let checked = installed.validate(&settings("meters/p1/raw")).unwrap();
+        assert_eq!(checked.values["topic"], "meters/p1/raw");
+
+        let ctx = |mqtt| DriverContext {
+            ready: watch::channel(None).0,
+            mqtt,
+            sightings: watch::channel(Arc::default()).1,
+            data_dir: dir.path(),
+            vault: None,
+            network: None,
+        };
+        let refused = installed.start(ctx(None), checked.clone()).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("Enable MQTT")),
+            "{:?}",
+            refused.map(|a| a.len())
+        );
+        let broker = crate::config::MqttSection {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 1,
+            allowed_cidrs: vec!["127.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let mut wildcard = checked.clone();
+        wildcard.values.insert("topic".into(), "meters/#".into());
+        assert!(installed.start(ctx(Some(&broker)), wildcard).await.is_err());
+        let adapters = installed.start(ctx(Some(&broker)), checked).await.unwrap();
+        assert_eq!(adapters.len(), 1);
+    }
+
+    #[test]
+    fn a_dropped_in_index_js_cannot_take_a_bundled_id_or_shadow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        drop_in(
+            dir.path(),
+            "solar",
+            &CUSTOM_MQTT.replace("\"custom-mqtt\"", "\"solar\""),
+        );
+        let plugins = Plugins::new(dir.path(), None);
+        // Before and after the scan, the refused folder never hides the bundled integration.
+        assert!(plugins.get("solar").is_some_and(|p| p.bundled));
+        plugins.scan(&|_| false);
+        assert!(plugins.refused()["solar"].contains("bundled integration"));
+        let solar = plugins.get("solar").expect("the bundled solar integration stays");
+        assert!(solar.bundled);
+        assert!(solar.derived.mqtt_topic_field.is_none());
+        assert!(plugins
+            .all()
+            .iter()
+            .any(|p| p.id() == "solar" && p.bundled));
+    }
+
+    #[test]
+    fn a_folder_with_both_formats_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        drop_in(dir.path(), "custom-mqtt", CUSTOM_MQTT);
+        std::fs::write(
+            dir.path()
+                .join(PLUGINS_DIR)
+                .join("custom-mqtt")
+                .join(host::package::MANIFEST_FILE),
+            "id = 'custom-mqtt'\n",
+        )
+        .unwrap();
+        let plugins = Plugins::new(dir.path(), None);
+        plugins.scan(&|_| false);
+        assert!(plugins.get("custom-mqtt").is_none());
+        assert!(
+            plugins.refused()["custom-mqtt"].contains("both plugin.toml and index.js"),
+            "{:?}",
+            plugins.refused()
+        );
     }
 
     #[test]

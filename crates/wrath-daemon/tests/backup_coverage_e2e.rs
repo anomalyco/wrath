@@ -448,3 +448,74 @@ async fn bundled_settings_and_vault_survive_an_encrypted_restore() {
     assert_eq!(local["state"], "added");
     hub.shutdown().await.unwrap();
 }
+
+/// A user's own `index.js` plugin, installed only or set up, comes back from an encrypted backup
+/// byte for byte, with its saved settings, and loads on the restored hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_index_js_plugins_survive_an_encrypted_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let data = &config.daemon.data_dir;
+    let script = |id: &str| {
+        format!(
+            r#"export const spec = {{
+  id: "{id}", name: "Meter {id}", category: "energy",
+  summary: "Reads one plug's power over HTTP.",
+  capabilities: {{ lanHttp: {{ port: 8080 }} }},
+  profiles: {{ meter: ["power"] }},
+  fields: [{{ key: "host", label: "Address", kind: "host", required: true }}],
+}};
+export async function run(ctx) {{
+  const id = wrath.deviceId("plug");
+  await ctx.bus.mount({{ id, name: "Plug", profile: "meter" }});
+  for (;;) await ctx.clock.sleep(60000);
+}}
+"#
+        )
+    };
+    for id in ["shed-meter", "porch-meter"] {
+        let folder = data.join("plugins").join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("index.js"), script(id)).unwrap();
+    }
+    // porch-meter is set up (turned off, so the restored hub never dials it); shed-meter is
+    // only installed.
+    std::fs::create_dir_all(data.join("integrations")).unwrap();
+    let saved = "[integrations.porch-meter]\nenabled = false\nhost = \"192.0.2.10\"\n";
+    std::fs::write(data.join("integrations/porch-meter.toml"), saved).unwrap();
+    rusqlite::Connection::open(&config.daemon.state_db)
+        .unwrap()
+        .execute_batch("CREATE TABLE fixture (id INTEGER)")
+        .unwrap();
+    std::fs::write(&config.vault.as_ref().unwrap().path, "vault").unwrap();
+    std::fs::write(data.join("vault.key"), "key").unwrap();
+
+    let keys: Vec<String> = hub_backup_sources(&config)
+        .extra_files
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in ["plugin-shed-meter-index.js", "plugin-porch-meter-index.js"] {
+        assert!(keys.iter().any(|k| k == key), "{key} in {keys:?}");
+    }
+
+    round_trip(&dir, &config);
+
+    for id in ["shed-meter", "porch-meter"] {
+        assert_eq!(
+            std::fs::read_to_string(data.join("plugins").join(id).join("index.js")).unwrap(),
+            script(id),
+            "{id}"
+        );
+        assert!(!data.join("plugins").join(id).join("plugin.toml").exists());
+    }
+    assert_eq!(
+        std::fs::read_to_string(data.join("integrations/porch-meter.toml")).unwrap(),
+        saved
+    );
+    let plugins = wrath_daemon::plugins::Plugins::new(data, None);
+    plugins.scan(&|_| false);
+    assert!(plugins.refused().is_empty(), "{:?}", plugins.refused());
+    assert!(plugins.get("shed-meter").is_some() && plugins.get("porch-meter").is_some());
+    assert_eq!(plugins.saved_ids(), ["porch-meter"]);
+}

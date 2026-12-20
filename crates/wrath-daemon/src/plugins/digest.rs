@@ -727,11 +727,32 @@ pub(super) async fn adapter(
     Ok(Arc::new(Instances(instances)))
 }
 
-/// The script receives complete messages on one exact topic. The broker
-/// connection, credentials and reconnect handling stay in the hub.
+/// A solar meter's topic, under a client id named after the meter.
 async fn subscribe(
     adapter: super::ScriptAdapter,
     device: &Value,
+    mqtt: Option<&crate::config::MqttSection>,
+    vault: Option<&Arc<super::VaultStore>>,
+) -> Result<super::ScriptAdapter, String> {
+    let topic = device["topic"].as_str().ok_or("Enter a meter topic.")?;
+    let suffix = format!(
+        "meter-{}",
+        slug(device["name"].as_str().unwrap_or_default()).ok_or("Enter a meter name.")?
+    );
+    subscribe_topic(adapter, &suffix, topic, mqtt, vault).await
+}
+
+/// The largest MQTT message a script receives. Larger messages are dropped.
+const MAX_MQTT_MESSAGE_BYTES: usize = 8192;
+
+/// The script receives complete messages on one exact topic. The broker
+/// connection, credentials and reconnect handling stay in the hub, and the
+/// script gets no socket: only `ctx.mqtt.recv()` over this subscription (or
+/// `ctx.tcp.recv()` for the bundled solar meter, which predates `capabilities.mqtt`).
+pub(super) async fn subscribe_topic(
+    adapter: super::ScriptAdapter,
+    client_suffix: &str,
+    topic: &str,
     mqtt: Option<&crate::config::MqttSection>,
     vault: Option<&Arc<super::VaultStore>>,
 ) -> Result<super::ScriptAdapter, String> {
@@ -739,11 +760,10 @@ async fn subscribe(
     use wrath_adapter_mqtt::{MqttTransport, MqttTransportEvent, QoS, RumqttcTransport};
     let mqtt = mqtt
         .filter(|m| m.enabled)
-        .ok_or("Enable MQTT before adding a meter topic.")?;
-    let topic = device["topic"]
-        .as_str()
-        .ok_or("Enter a meter topic.")?
-        .to_owned();
+        .ok_or("Enable MQTT before adding an MQTT topic.")?;
+    wrath_adapter_mqtt::discovery::validate_concrete_mqtt_topic("topic", topic)
+        .map_err(|_| "Enter one exact MQTT topic, without # or +.")?;
+    let topic = topic.to_owned();
     let wrath_core::EgressRule::LocalOnly { cidrs } = crate::runtime::mqtt_egress(mqtt) else {
         return Err("Choose a local MQTT broker.".into());
     };
@@ -758,11 +778,7 @@ async fn subscribe(
         .await
         .map_err(|e| e.to_string())?;
     config.host = addr.ip().to_string();
-    config.client_id = format!(
-        "{}-meter-{}",
-        mqtt.client_id,
-        slug(device["name"].as_str().unwrap_or_default()).ok_or("Enter a meter name.")?
-    );
+    config.client_id = format!("{}-{client_suffix}", mqtt.client_id);
     let client = Arc::new(RumqttcTransport::connect(config));
     Ok(adapter.with_tcp_input(move || {
         let client = client.clone();
@@ -774,7 +790,7 @@ async fn subscribe(
                         client.subscribe(&topic, QoS::AtMostOnce).await.ok()?
                     }
                     MqttTransportEvent::Message(msg)
-                        if msg.topic == topic && msg.payload.len() <= 8192 =>
+                        if msg.topic == topic && msg.payload.len() <= MAX_MQTT_MESSAGE_BYTES =>
                     {
                         return Some(msg.payload)
                     }
@@ -789,7 +805,8 @@ async fn subscribe(
                                     reconnected = true;
                                 }
                                 MqttTransportEvent::Message(msg)
-                                    if msg.topic == topic && msg.payload.len() <= 8192 =>
+                                    if msg.topic == topic
+                                        && msg.payload.len() <= MAX_MQTT_MESSAGE_BYTES =>
                                 {
                                     return Some(msg.payload);
                                 }

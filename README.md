@@ -62,6 +62,8 @@ No hardware handy? Create a virtual switch with `wrath integrations add helpers 
 
 See [docs/adding-devices.md](docs/adding-devices.md) for app, CLI, and config-file setup, and [docs/integrations.md](docs/integrations.md) for every integration.
 
+A device Wrath does not support yet can be added with a single-file plugin; see [docs/plugins.md](docs/plugins.md).
+
 ## Popular integrations
 
 | Integration | What it connects | You need |

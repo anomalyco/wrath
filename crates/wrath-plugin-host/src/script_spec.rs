@@ -35,6 +35,10 @@ pub struct ScriptPackage {
     pub(crate) tls: Option<Tls>,
 }
 
+/// The port of the receive-only placeholder behind `capabilities.mqtt`. The host replaces
+/// the socket with broker messages, so nothing ever connects to it.
+const MQTT_PLACEHOLDER_PORT: u64 = 1502;
+
 pub(crate) fn diagnostic(d: Diagnostic) -> PluginProblem {
     PluginProblem(format!(
         "index.js: {}: {}",
@@ -223,8 +227,24 @@ impl ScriptPackage {
             return Err(invalid("local and internet access cannot mix"));
         }
         let mut tls = None;
+        let mut mqtt_topic_field = None;
         let key = match kind.as_str() {
             "udp" | "tcp" => kind.as_str(),
+            "mqtt" => {
+                // The hub owns the broker connection and subscribes to one exact topic.
+                // The script only receives whole messages through ctx.mqtt.recv().
+                let field = match options.remove("topicField") {
+                    None => "topic".to_owned(),
+                    Some(Value::String(field)) => field,
+                    Some(_) => return Err(invalid("mqtt topicField must be a field key")),
+                };
+                if !options.is_empty() {
+                    return Err(invalid("unknown mqtt option; mqtt takes only topicField"));
+                }
+                options.insert("port".into(), Value::from(MQTT_PLACEHOLDER_PORT));
+                mqtt_topic_field = Some(field);
+                "tcp"
+            }
             "cloudHttp" => {
                 rename(options, "baseUrl", "base_url")?;
                 if !options.contains_key("base_url") {
@@ -297,6 +317,18 @@ impl ScriptPackage {
                 }
             }
         }
+        if let Some(field) = mqtt_topic_field {
+            if !derived
+                .fields
+                .iter()
+                .any(|f| f.key == field && f.kind == FieldKind::Text)
+            {
+                return Err(invalid(format!(
+                    "mqtt topicField '{field}' must name a top-level text field"
+                )));
+            }
+            derived.mqtt_topic_field = Some(field);
+        }
         if tls.is_some() && derived.http.cleartext {
             return Err(invalid("TLS excludes cleartext"));
         }
@@ -367,5 +399,10 @@ impl ScriptPackage {
 
     pub fn derived(&self) -> &Derived {
         &self.derived
+    }
+
+    /// For a receive-only MQTT plugin, the setting that holds its exact topic.
+    pub fn mqtt_topic_field(&self) -> Option<&str> {
+        self.derived.mqtt_topic_field.as_deref()
     }
 }

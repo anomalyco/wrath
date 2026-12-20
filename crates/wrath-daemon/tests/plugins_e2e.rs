@@ -33,6 +33,11 @@ const VAULT_KEY: &str = "plugins-e2e-vault-passphrase-0123456789";
 const TOKEN: &str = "nuki-bridge-token-from-the-form";
 
 fn hub_config(dir: &FsPath) -> DaemonConfig {
+    hub_config_with(dir, "")
+}
+
+/// The fixture hub, with `extra` sections (such as `[mqtt]`) appended.
+fn hub_config_with(dir: &FsPath, extra: &str) -> DaemonConfig {
     let dir = dir.display();
     let toml = format!(
         r#"
@@ -48,7 +53,7 @@ log_level = "warn"
 enabled = true
 path = "{dir}/vault.bin"
 passphrase = "${{WRATH_VAULT_KEY}}"
-"#
+{extra}"#
     );
     DaemonConfig::from_toml_str_with_env(&toml, |name| match name {
         "WRATH_ROOT_TOKEN" => Some(ROOT_TOKEN.to_string()),
@@ -2364,4 +2369,470 @@ async fn saved_frigate_network_and_camera_selection_survive_migration_and_restar
         );
         hub.shutdown().await.unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single-file index.js plugins
+// ---------------------------------------------------------------------------------------------
+
+/// A never-before-seen HTTP plugin: one plug's power from `GET /power` on the device.
+const PORCH_METER: &str = r#"
+export const spec = {
+  id: "porch-meter", name: "Porch meter", category: "energy",
+  summary: "Reads one smart plug's power over HTTP.",
+  capabilities: { lanHttp: { port: PORT } },
+  profiles: { meter: ["power"] },
+  fields: [{ key: "host", label: "Address", kind: "host", required: true }],
+};
+
+export async function run(ctx) {
+  const host = ctx.settings.host;
+  const id = wrath.deviceId("plug");
+  await ctx.bus.mount({ id, name: "Plug", profile: "meter" });
+  for (;;) {
+    try {
+      const reply = await ctx.http.fetch({ host, path: "/power" });
+      if (reply.ok) await ctx.bus.emit(id, "power", { watts: reply.json().watts });
+    } catch {}
+    await ctx.clock.sleep(250);
+  }
+}
+"#;
+
+/// Writes `source` as `<data_dir>/plugins/<id>/index.js`.
+fn drop_script(data_dir: &FsPath, id: &str, source: &str) -> PathBuf {
+    let dir = data_dir.join("plugins").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.js"), source).unwrap();
+    dir
+}
+
+/// The single-file example in docs/plugins.md, under another id.
+fn documented_example(id: &str) -> String {
+    let doc = std::fs::read_to_string(
+        FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins.md"),
+    )
+    .unwrap();
+    doc.split("```js\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("a js example in docs/plugins.md")
+        .replacen("id: \"p1-meter\"", &format!("id: \"{id}\""), 1)
+}
+
+/// A plug on loopback that reports `watts`.
+async fn fake_plug(watts: Arc<std::sync::atomic::AtomicU64>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = Router::new()
+        .route(
+            "/power",
+            get(
+                |State(watts): State<Arc<std::sync::atomic::AtomicU64>>| async move {
+                    Json(json!({ "watts": watts.load(std::sync::atomic::Ordering::SeqCst) }))
+                },
+            ),
+        )
+        .with_state(watts);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    port
+}
+
+fn power_route(prefix: &str) -> wrath_core::Route {
+    use wrath_core::{
+        DeliveryClass, GrantTarget, PathGlob, Route, RouteFilter, SchemaPattern, SubscriberClass,
+    };
+    Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::new(format!("{prefix}/**")).unwrap()),
+            SchemaPattern::Any,
+        ),
+        DeliveryClass::Latest { capacity: 64 },
+    )
+}
+
+/// The next `power@1` fact on `$sub`, in watts.
+macro_rules! next_watts {
+    ($sub:expr, $why:expr) => {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let event = $sub.recv().await.expect("subscription").event;
+                if event.kind == wrath_core::EventKind::Fact && event.schema.as_str() == "power@1" {
+                    return event.payload["watts"].as_f64().expect("watts");
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no power reading: {}", $why))
+    };
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_http_index_js_plugin_is_offered_set_up_survives_restart_and_removes_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let watts = Arc::new(std::sync::atomic::AtomicU64::new(42));
+    let port = fake_plug(Arc::clone(&watts)).await;
+    let options = || DaemonOptions {
+        plugin_network: Some(PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".to_string()],
+            bind: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+        }),
+        ..DaemonOptions::default()
+    };
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options())
+        .await
+        .expect("the hub starts");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let catalog = api.get("/v1/integrations/catalog").await;
+    assert!(!catalog["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "porch-meter"));
+
+    // Dropped in after the hub started: the next catalog fetch offers it with its form.
+    drop_script(
+        dir.path(),
+        "porch-meter",
+        &PORCH_METER.replace("PORT", &port.to_string()),
+    );
+    let catalog = api.get("/v1/integrations/catalog").await;
+    let offered = entry(&catalog, "porch-meter");
+    assert_eq!(offered["name"], "Porch meter");
+    assert_eq!(offered["state"], "not_added");
+    assert_eq!(offered["connection"], "local");
+    assert_eq!(offered["add"], "form");
+    assert_eq!(offered["fields"][0]["key"], "host");
+
+    let sub = daemon.bus().subscribe(power_route("/porch-meter"));
+    let (status, added) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::POST,
+            "/v1/integrations/porch-meter",
+            Some(json!({ "values": { "host": "127.0.0.1" } })),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+    assert_eq!(added["integration"]["state"], "running", "{added}");
+    assert_eq!(next_watts!(sub, "first start"), 42.0);
+    assert!(dir.path().join("integrations/porch-meter.toml").is_file());
+    daemon.shutdown().await.expect("the hub stops");
+
+    // A restart runs it again from the saved settings, with a fresh reading.
+    watts.store(77, std::sync::atomic::Ordering::SeqCst);
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options())
+        .await
+        .expect("the hub starts again");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let sub = daemon.bus().subscribe(power_route("/porch-meter"));
+    assert_eq!(next_watts!(sub, "after restart"), 77.0);
+    assert_eq!(
+        entry(&api.get("/v1/integrations/catalog").await, "porch-meter")["state"],
+        "added"
+    );
+
+    // Removed from the hub, then its folder: nothing is left behind or reported missing.
+    let (status, body) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::DELETE,
+            "/v1/integrations/porch-meter",
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    assert!(!dir.path().join("integrations/porch-meter.toml").exists());
+    assert_eq!(
+        entry(&api.get("/v1/integrations/catalog").await, "porch-meter")["state"],
+        "not_added"
+    );
+    daemon.shutdown().await.expect("the hub stops");
+    std::fs::remove_dir_all(dir.path().join("plugins/porch-meter")).unwrap();
+    let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
+    plugins.scan(&|_| false);
+    assert!(plugins.get("porch-meter").is_none());
+    assert!(!plugins.refused().contains_key("porch-meter"));
+    assert!(!plugins.saved_ids().iter().any(|id| id == "porch-meter"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_index_js_folders_are_reported_and_never_hide_a_bundled_integration() {
+    let dir = tempfile::tempdir().unwrap();
+    // An index.js that tries to take the bundled solar id.
+    drop_script(
+        dir.path(),
+        "solar",
+        &documented_example("solar").replace("name: \"P1 meter\"", "name: \"Not solar\""),
+    );
+    // A folder that holds both formats.
+    let mixed = drop_script(dir.path(), "mixed-meter", &documented_example("mixed-meter"));
+    std::fs::write(
+        mixed.join("plugin.toml"),
+        "id = \"mixed-meter\"\nname = \"Mixed\"\n",
+    )
+    .unwrap();
+
+    let plugins = wrath_daemon::plugins::Plugins::new(dir.path(), None);
+    plugins.scan(&|_| false);
+    let refused = plugins.refused();
+    assert!(refused["solar"].contains("bundled integration"), "{refused:?}");
+    assert!(
+        refused["mixed-meter"].contains("both plugin.toml and index.js"),
+        "{refused:?}"
+    );
+    assert!(plugins.get("mixed-meter").is_none());
+    let solar = plugins.get("solar").expect("the bundled solar integration");
+    assert_ne!(solar.derived.name, "Not solar");
+
+    let daemon = DaemonRuntime::start(hub_config(dir.path()))
+        .await
+        .expect("the hub starts");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let catalog = api.get("/v1/integrations/catalog").await;
+    let solar = entry(&catalog, "solar");
+    assert_ne!(solar["name"], "Not solar", "{solar}");
+    assert_eq!(solar["state"], "not_added");
+    assert!(!catalog["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "mixed-meter"));
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+/// What the fake broker saw: one SUBSCRIBE, and the connection it came on. Sending `None`
+/// drops the connection.
+struct Subscribed {
+    client_id: String,
+    topic: String,
+    conn: tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>,
+}
+
+fn mqtt_length(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let byte = (n % 128) as u8;
+        n /= 128;
+        out.push(if n > 0 { byte | 0x80 } else { byte });
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+fn mqtt_string(body: &[u8], at: usize) -> Option<(String, usize)> {
+    let len = usize::from(u16::from_be_bytes([*body.get(at)?, *body.get(at + 1)?]));
+    let text = body.get(at + 2..at + 2 + len)?;
+    Some((String::from_utf8_lossy(text).into_owned(), at + 2 + len))
+}
+
+/// A QoS 0 PUBLISH from the broker.
+fn mqtt_publish(topic: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x30];
+    mqtt_length(2 + topic.len() + payload.len(), &mut out);
+    out.extend((topic.len() as u16).to_be_bytes());
+    out.extend(topic.as_bytes());
+    out.extend(payload);
+    out
+}
+
+/// A minimal MQTT 3.1.1 broker on loopback: it answers CONNECT, SUBSCRIBE, UNSUBSCRIBE,
+/// PINGREQ and QoS 1/2 publishes, enough for the hub's clients, and reports each SUBSCRIBE.
+async fn fake_mqtt_broker() -> (u16, tokio::sync::mpsc::UnboundedReceiver<Subscribed>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen, events) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = stream.into_split();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
+                let writing = tokio::spawn(async move {
+                    while let Some(Some(frame)) = rx.recv().await {
+                        if writer.write_all(&frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = writer.shutdown().await;
+                });
+                let mut client_id = String::new();
+                while let Ok(first) = reader.read_u8().await {
+                    let (mut len, mut shift) = (0usize, 0);
+                    loop {
+                        let Ok(byte) = reader.read_u8().await else { return };
+                        len |= usize::from(byte & 0x7f) << shift;
+                        shift += 7;
+                        if byte & 0x80 == 0 {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    if reader.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    let packet_id = |at: usize| body.get(at..at + 2).unwrap_or_default().to_vec();
+                    let reply = match first >> 4 {
+                        1 => {
+                            client_id = mqtt_string(&body, 10).map(|(id, _)| id).unwrap_or_default();
+                            vec![0x20, 2, 0, 0]
+                        }
+                        3 => {
+                            let qos = (first >> 1) & 3;
+                            let Some((_, at)) = mqtt_string(&body, 0).filter(|_| qos > 0) else {
+                                continue;
+                            };
+                            [vec![if qos == 1 { 0x40 } else { 0x50 }, 2], packet_id(at)].concat()
+                        }
+                        6 => [vec![0x70, 2], packet_id(0)].concat(),
+                        8 => {
+                            let (mut at, mut granted) = (2, Vec::new());
+                            while let Some((topic, next)) = mqtt_string(&body, at) {
+                                granted.push(0);
+                                at = next + 1;
+                                let conn = tx.clone();
+                                let _ = seen.send(Subscribed { client_id: client_id.clone(), topic, conn });
+                            }
+                            let mut out = vec![0x90];
+                            mqtt_length(2 + granted.len(), &mut out);
+                            [out, packet_id(0), granted].concat()
+                        }
+                        10 => [vec![0xb0, 2], packet_id(0)].concat(),
+                        12 => vec![0xd0, 0],
+                        _ => break,
+                    };
+                    if tx.send(Some(reply)).is_err() {
+                        break;
+                    }
+                }
+                let _ = tx.send(None);
+                let _ = writing.await;
+            });
+        }
+    });
+    (port, events)
+}
+
+/// A signed DSMR telegram reading `kw` of import, padded to exactly `size` bytes.
+fn dsmr(kw: &str, size: Option<usize>) -> Vec<u8> {
+    let sign = |body: String| {
+        let mut crc = 0u16;
+        for byte in body.bytes() {
+            crc ^= u16::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xa001 } else { crc >> 1 };
+            }
+        }
+        format!("{body}{crc:04X}\r\n").into_bytes()
+    };
+    let body = |filler: &str| {
+        format!("/TST5\r\n\r\n{filler}1-0:1.8.0(000100.000*kWh)\r\n1-0:1.7.0({kw}*kW)\r\n!")
+    };
+    let Some(size) = size else {
+        return sign(body(""));
+    };
+    let pad = size - sign(body("")).len() - "0-0:96.13.0()\r\n".len();
+    let framed = sign(body(&format!("0-0:96.13.0({})\r\n", "A".repeat(pad))));
+    assert_eq!(framed.len(), size);
+    framed
+}
+
+async fn next_subscription(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<Subscribed>,
+    client_suffix: &str,
+) -> Subscribed {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let found = events.recv().await.expect("the broker runs");
+            if found.client_id.ends_with(client_suffix) {
+                return found;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no client ending in {client_suffix} subscribed"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mqtt_index_js_plugin_subscribes_reads_drops_oversize_and_recovers_after_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, mut subscriptions) = fake_mqtt_broker().await;
+    drop_script(dir.path(), "grid-meter", &documented_example("grid-meter"));
+    let config = hub_config_with(
+        dir.path(),
+        &format!(
+            "\n[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\nport = {port}\nallowed_cidrs = [\"127.0.0.1/32\"]\n"
+        ),
+    );
+    let daemon = DaemonRuntime::start(config).await.expect("the hub starts");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let sub = daemon.bus().subscribe(power_route("/grid-meter"));
+
+    // A wildcard is refused at setup; one exact topic is accepted.
+    let (status, refused) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::POST,
+            "/v1/integrations/grid-meter",
+            Some(json!({ "values": { "topic": "meters/#" } })),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    let (status, added) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::POST,
+            "/v1/integrations/grid-meter",
+            Some(json!({ "values": { "topic": "meters/p1" } })),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+
+    // The hub subscribes for the plugin, on its own client, to exactly that topic.
+    let meter = next_subscription(&mut subscriptions, "-plugin-grid-meter").await;
+    assert_eq!(meter.topic, "meters/p1");
+    let send = |conn: &Subscribed, payload: Vec<u8>| {
+        conn.conn
+            .send(Some(mqtt_publish("meters/p1", &payload)))
+            .expect("the connection is open");
+    };
+    send(&meter, dsmr("01.230", None));
+    assert_eq!(next_watts!(sub, "a valid telegram"), 1230.0);
+
+    // 8,193 bytes is over the limit and dropped; 8,192 bytes is read.
+    send(&meter, dsmr("09.000", Some(8193)));
+    send(&meter, dsmr("02.000", Some(8192)));
+    assert_eq!(
+        next_watts!(sub, "the 8,192-byte telegram"),
+        2000.0,
+        "the 8,193-byte telegram must never be delivered"
+    );
+
+    // The broker drops the connection; the hub reconnects, subscribes again, and the next
+    // reading arrives.
+    meter.conn.send(None).unwrap();
+    let again = next_subscription(&mut subscriptions, "-plugin-grid-meter").await;
+    assert_eq!(again.topic, "meters/p1");
+    assert_eq!(again.client_id, meter.client_id);
+    send(&again, dsmr("03.000", None));
+    assert_eq!(next_watts!(sub, "after the reconnect"), 3000.0);
+    daemon.shutdown().await.expect("the hub stops");
 }

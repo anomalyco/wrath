@@ -21,6 +21,7 @@ One topic per page. Start at the top if this is your first time.
 - [Apple Home](apple-home.md): show your devices in the Home app on iPhone, iPad and Mac.
 - [Routines and scenes](routines-and-scenes.md): let your home act on its own.
 - [The command line](cli.md): control your home from a terminal with `wrath`.
+- [Plugins](plugins.md): add a device Wrath does not support yet with one `index.js` file.
 
 ## Keep it running
 

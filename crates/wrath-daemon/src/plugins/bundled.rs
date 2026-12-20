@@ -58,6 +58,11 @@ const BUNDLES: &[Bundle] = &[
     bundle!("yeelight"),
 ];
 
+/// Whether `id` belongs to an integration shipped in this binary.
+pub fn is_bundled(id: &str) -> bool {
+    BUNDLES.iter().any(|bundle| bundle.id == id)
+}
+
 impl Bundle {
     fn load(&self, ranges: Option<&[&str]>) -> Result<Installed, String> {
         let fixed_replies = self.id == "govee" && ranges.is_none();
@@ -88,6 +93,7 @@ impl Bundle {
         Ok(Installed {
             derived,
             program: Program::Script(Box::new(script)),
+            bundled: true,
         })
     }
 }

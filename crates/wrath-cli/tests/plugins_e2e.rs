@@ -599,3 +599,148 @@ fn list_reports_added_plugin_whose_folder_is_missing() {
     );
 }
 
+
+/// The single-file example in docs/plugins.md, written to `<into>/<id>/index.js`.
+fn script_plugin(into: &Path, id: &str) -> PathBuf {
+    let doc = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins.md"),
+    )
+    .unwrap();
+    let example = doc
+        .split("```js\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("a js example in docs/plugins.md")
+        .replacen("id: \"p1-meter\"", &format!("id: \"{id}\""), 1);
+    let dir = into.join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("index.js"), example).unwrap();
+    dir
+}
+
+#[test]
+fn a_single_file_index_js_plugin_tests_installs_and_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let dir = script_plugin(&tmp.path().join("src"), "p1-meter");
+
+    let tested = wrath(&["plugins", "test", s(&dir)]);
+    assert!(tested.status.success(), "{}", text(&tested));
+    let words = text(&tested);
+    assert!(words.contains("Capabilities, derived from index.js:"), "{words}");
+    assert!(words.contains("receive only"), "{words}");
+    assert!(words.contains("compiled; no frames executed"), "{words}");
+    assert!(words.contains("MQTT subscribe (read-only, field 'topic')"), "{words}");
+    let tested = wrath(&["--json", "plugins", "test", s(&dir)]);
+    assert!(tested.status.success(), "{}", text(&tested));
+    let doc: Value = serde_json::from_slice(&tested.stdout).unwrap();
+    assert_eq!(doc["format"], "index.js");
+    assert_eq!(doc["mqtt_topic_field"], "topic");
+    assert_eq!(doc["connection"], "local");
+    assert_eq!(doc["compiled"], true);
+    assert_eq!(doc["executed"], false);
+
+    let installed = wrath(&["plugins", "install", s(&dir), "--data-dir", s(&data)]);
+    assert!(installed.status.success(), "{}", text(&installed));
+    let target = data.join("plugins/p1-meter");
+    assert!(target.join("index.js").is_file());
+    assert!(!target.join("plugin.toml").exists() && !target.join("codec.js").exists());
+    // The same plugin again reaches nothing new, so it updates without --yes.
+    let again = wrath(&["plugins", "install", s(&dir), "--data-dir", s(&data)]);
+    assert!(again.status.success(), "{}", text(&again));
+    // Moving the topic to another setting is a change the owner must see and accept.
+    let source = fs::read_to_string(dir.join("index.js")).unwrap();
+    fs::write(
+        dir.join("index.js"),
+        source
+            .replacen("topicField: \"topic\"", "topicField: \"meter_topic\"", 1)
+            .replacen("key: \"topic\"", "key: \"meter_topic\"", 1),
+    )
+    .unwrap();
+    let moved = wrath(&["plugins", "install", s(&dir), "--data-dir", s(&data)]);
+    assert!(!moved.status.success(), "{}", text(&moved));
+    assert!(
+        text(&moved).contains("MQTT subscribe (read-only, field 'meter_topic')"),
+        "{}",
+        text(&moved)
+    );
+    let moved = wrath(&["plugins", "install", s(&dir), "--data-dir", s(&data), "--yes"]);
+    assert!(moved.status.success(), "{}", text(&moved));
+
+    // A legacy plugin is listed beside it.
+    let legacy = wrath(&[
+        "plugins",
+        "install",
+        s(&example("nuki")),
+        "--data-dir",
+        s(&data),
+    ]);
+    assert!(legacy.status.success(), "{}", text(&legacy));
+    let listed = wrath(&["--json", "plugins", "list", "--data-dir", s(&data)]);
+    assert!(listed.status.success(), "{}", text(&listed));
+    let doc: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let rows = doc["plugins"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!(row("p1-meter")["problem"], Value::Null, "{doc}");
+    assert_eq!(row("p1-meter")["format"], "index.js");
+    assert_eq!(row("p1-meter")["name"], "P1 meter");
+    assert_eq!(row("nuki")["problem"], Value::Null, "{doc}");
+    assert_eq!(row("nuki")["format"], "plugin.toml");
+
+    // Saved settings in the managed integrations/<id>.toml keep the plugin in use.
+    fs::create_dir_all(data.join("integrations")).unwrap();
+    fs::write(
+        data.join("integrations/p1-meter.toml"),
+        "[integrations.p1-meter]\nenabled = true\ntopic = \"meters/p1\"\n",
+    )
+    .unwrap();
+    let refused = wrath(&["plugins", "remove", "p1-meter", "--data-dir", s(&data)]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(text(&refused).contains("still added"), "{}", text(&refused));
+    assert!(target.join("index.js").is_file());
+    fs::remove_file(data.join("integrations/p1-meter.toml")).unwrap();
+
+    let removed = wrath(&["plugins", "remove", "p1-meter", "--data-dir", s(&data)]);
+    assert!(removed.status.success(), "{}", text(&removed));
+    assert!(!target.exists());
+}
+
+#[test]
+fn a_single_file_plugin_is_refused_in_the_same_words_by_test_and_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let bundled = script_plugin(&tmp.path().join("a"), "solar");
+    let mixed = script_plugin(&tmp.path().join("b"), "mixed-meter");
+    let source = fs::read_to_string(mixed.join("index.js")).unwrap();
+    fs::write(
+        mixed.join("index.js"),
+        source.replacen(
+            "mqtt: { topicField: \"topic\" }",
+            "mqtt: { topicField: \"topic\" }, egressHosts: [\"api.example.com\"]",
+            1,
+        ),
+    )
+    .unwrap();
+    let wildcard = script_plugin(&tmp.path().join("c"), "odd-meter");
+    let source = fs::read_to_string(wildcard.join("index.js")).unwrap();
+    fs::write(
+        wildcard.join("index.js"),
+        source.replacen("topicField: \"topic\"", "topicField: \"topic\", host: \"192.0.2.2\"", 1),
+    )
+    .unwrap();
+    for (dir, words) in [
+        (&bundled, "is the id of a bundled integration"),
+        (&mixed, "local and internet access cannot mix"),
+        (&wildcard, "unknown mqtt option"),
+    ] {
+        for args in [
+            vec!["plugins", "test", s(dir)],
+            vec!["plugins", "install", s(dir), "--data-dir", s(&data)],
+        ] {
+            let output = wrath(&args);
+            assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+            assert!(text(&output).contains(words), "{words:?} in {}", text(&output));
+        }
+    }
+    assert!(!data.join("plugins").exists() || fs::read_dir(data.join("plugins")).unwrap().next().is_none());
+}
