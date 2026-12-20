@@ -144,3 +144,11 @@ and saved any files you still need from it, such as earlier backups.
 
 The `[backup]` section lets apps and routines create and check backups through the API, and
 prunes old ones. See [configuration.md](configuration.md#backups).
+
+These archives are encrypted with the `[backup]` passphrase and take the same files as
+`wrathd backup create`: the state database, the vault and its `vault.key`, the access
+token, saved integrations in `integrations/`, installed plugins in `plugins/` (including
+`index.js` plugins), `plugin-state/`, the helper files and the configuration tree. Each is
+kept at its path inside the data folder, so a restore into an empty folder gives a data folder
+a hub can start from. A file the hub needs that lives outside the data folder makes the backup
+fail with a message; use `wrathd backup create` for that setup.

@@ -1,8 +1,9 @@
 //! `wrath-adapter-backup`: removable encrypted backup and disaster-recovery adapter for Wrath.
 //!
 //! This adapter creates atomic, AEAD-encrypted, passphrase-protected `.wrathbak` archives of a
-//! Wrath data directory (`state.db`, `vault.bin`, `homekit-pairings.json`, `config/` recursively
-//! and optionally `recorder.db`), verifies them, restores them into a fresh directory and prunes
+//! Wrath data directory (by default `state.db`, `vault.bin`, `homekit-pairings.json`, `config/`
+//! recursively and optionally `recorder.db`; a host can supply its own list through
+//! [`BundleSource`]), verifies them, restores them into a fresh directory and prunes
 //! old archives by retention.
 //!
 //! # How it follows Wrath's rules for adapters
@@ -84,7 +85,8 @@ pub mod schemas;
 pub mod store;
 
 pub use adapter::{
-    build_backup_app, default_bundle_paths, BackupConfig, BackupState, EnvLookup, EnvPassphrase,
+    build_backup_app, default_bundle_paths, BackupConfig, BackupState, BundlePlan, BundleSource,
+    EnvLookup, EnvPassphrase,
     EnvSource, FilePassphrase, PassphraseSource, ProcessEnv, StaticPassphrase, BACKUP_THING_PATH,
     DEFAULT_OWNED_PREFIX, DEFAULT_RETENTION_KEEP,
 };
