@@ -133,6 +133,7 @@ export async function run(ctx) {
 | `ctx.clock.now()`, `ctx.clock.sleep(ms)` | Time, from the hub |
 | `ctx.kv.get`, `set`, `delete` | A small private store (64 KiB) |
 | `ctx.crypto` | `sha256`, `md5`, `crc32`, base64, hex and random bytes |
+| `ctx.log.warn`, `info`, `debug` | One line in the hub's log: at most 256 bytes and 16 lines a second, credentials redacted |
 
 Only the namespace for the declared transport exists: an `mqtt` plugin has `ctx.mqtt` and no
 `ctx.http`, `ctx.tcp` or `ctx.udp`.

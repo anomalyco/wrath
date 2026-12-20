@@ -263,14 +263,20 @@ export const run = wrath.definePollingIntegration({
                 const tz = entry?.data?.site?.tzName;
                 if (typeof tz === "string" && tz.trim()) timezone = tz.trim();
             }
-        } catch (_) {}
+        } catch (err) {
+            // The site overview is optional: the time zone falls back to the account's.
+            ctx.log?.debug("site overview unavailable: " + wrath.errMessage(err));
+        }
 
         try {
             const off = await getJson(ctx, `/performance-api/v1/product-offerings/${prospectId}`);
             if (off && (off.hasStorage === true || off.brightBox === true)) {
                 hasStorage = true;
             }
-        } catch (_) {}
+        } catch (err) {
+            // Optional: storage is also detected from the contract.
+            ctx.log?.debug("product offerings unavailable: " + wrath.errMessage(err));
+        }
 
         // If Intl is unavailable in the script runtime, fall back to UTC midnight timestamps.
         if (!timezone || typeof Intl === "undefined" || !Intl.DateTimeFormat) {
@@ -354,7 +360,10 @@ export const run = wrath.definePollingIntegration({
                     const date = rowDate(b?.timestamp, meta.timezone);
                     if (date) batteryByDate.set(date, b);
                 }
-            } catch (_) {}
+            } catch (err) {
+                // Production is still reported without the daily battery rows.
+                ctx.log?.debug("daily battery history unavailable: " + wrath.errMessage(err));
+            }
         }
 
         const normalized = [];

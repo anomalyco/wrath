@@ -149,7 +149,9 @@ export async function run(ctx) {
       await ctx.stream.open();
       events = true;
       stats.subscriptions = speakers.size * 3;
-    } catch {}
+    } catch (err) {
+      ctx.log?.info("live updates unavailable, polling instead: " + wrath.errMessage(err));
+    }
   }
   let next = 0;
   while (true) {
@@ -164,7 +166,8 @@ export async function run(ctx) {
           await ctx.bus.emit(id, "availability", { status: "down" });
         }
       }
-      try { stats.groups = await groups(ctx, devices[0]); } catch {}
+      try { stats.groups = await groups(ctx, devices[0]); }
+      catch (err) { ctx.log?.debug("could not read speaker groups: " + wrath.errMessage(err)); }
       stats.consecutive_failures = ok ? 0 : stats.consecutive_failures + 1;
       await ctx.bus.emit("status", "sonos.status", { ...stats, last_poll_ok: ok, degraded: !ok });
       next = ctx.clock.now() + Math.max(1, poll_interval_secs) * 1000;
@@ -173,13 +176,20 @@ export async function run(ctx) {
       try {
         const speaker = await ctx.stream.read(250);
         if (speaker && speakers.has("speakers/" + speaker)) next = 0;
-      } catch { events = false; stats.subscriptions = 0; }
+      } catch (err) {
+        ctx.log?.info("live updates stopped, polling instead: " + wrath.errMessage(err));
+        events = false;
+        stats.subscriptions = 0;
+      }
     }
     const cmd = await ctx.bus.nextCommand(events ? 1 : Math.max(0, next - ctx.clock.now()));
     if (!cmd) continue;
     try {
       await control(ctx, speakers.get(cmd.id), cmd, stats);
       next = 0;
-    } catch { await ctx.bus.refuse(); }
+    } catch (err) {
+      ctx.log?.warn("refused a speaker command: " + wrath.errMessage(err));
+      await ctx.bus.refuse();
+    }
   }
 }

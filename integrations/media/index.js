@@ -151,7 +151,8 @@ export async function run(ctx) {
       if (!raw || typeof raw !== "object" || (raw.id && raw.id !== player)) throw Error("Wrong player");
       await ctx.bus.emit(cmd.id, "media_player", decode({ dialect: cmd.data?.dialect, ...raw }));
       next = 0;
-    } catch {
+    } catch (err) {
+      ctx.log?.warn("refused a player command: " + wrath.errMessage(err));
       await ctx.bus.refuse();
     }
   }

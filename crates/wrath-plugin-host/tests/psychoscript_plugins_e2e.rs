@@ -5403,6 +5403,73 @@ export async function run(ctx) {
             "{report:?}"
         );
     }
+
+    const LOGGER: &str = r#"
+export const spec = {
+  id: "cloud-logger", name: "Cloud logger", category: "energy",
+  summary: "Writes log lines and checks the error helpers.",
+  capabilities: { cloudHttp: { baseUrl: "https://api.example.com" } },
+  profiles: { meter: ["power"] },
+};
+
+export async function run(ctx) {
+  ctx.log.warn("line one\r\nline\ttwo\u0007");
+  ctx.log.info("x".repeat(400));
+  ctx.log.warn("auth failed: Bearer secret123");
+  if (ctx.log.debug(42) !== undefined) throw Error("log returned a value");
+  for (let i = 0; i < 40; i++) ctx.log.warn("burst " + i);
+  let passed = 0;
+  try { wrath.rethrowBug(new Error("network down")); passed++; } catch (e) {}
+  for (const bug of [new ReferenceError("r"), new TypeError("t")]) {
+    try { wrath.rethrowBug(bug); } catch (e) { if (e === bug) passed++; }
+  }
+  if (wrath.errMessage(new TypeError("bad")) !== "TypeError: bad") throw Error("errMessage");
+  if (wrath.errMessage("plain") !== "plain") throw Error("errMessage");
+  await ctx.bus.mount({ id: "grid", name: "Grid", profile: "meter" });
+  await ctx.bus.emit("grid", "power", { watts: passed });
+  for (;;) await ctx.bus.nextCommand(50);
+}
+"#;
+
+    #[tokio::test]
+    async fn ctx_log_lines_are_flat_bounded_redacted_and_rate_limited() {
+        let script = ScriptPackage::compile(LOGGER, None).unwrap();
+        let fixture = json!({
+            "deadlineMs": 5_000,
+            "expectFacts": [{ "device": "grid", "schema": "power", "contains": { "watts": 3 } }]
+        });
+        let (report, _) = run(&script, &fixture).await;
+        assert!(report.executed && report.passed, "{report:?}");
+        let logs = &report.logs;
+        assert_eq!(logs[0], "warn: line one  line two", "{logs:?}");
+        assert_eq!(logs[1], format!("info: {}", "x".repeat(256)), "{logs:?}");
+        assert_eq!(logs[2], "warn: auth failed: Bearer [redacted]", "{logs:?}");
+        assert_eq!(logs[3], "debug: 42", "{logs:?}");
+        assert!(logs.iter().all(|l| !l.contains("secret123") && !l.contains('\n')));
+        // A burst of 40 lines is cut to the per-second budget instead of failing the plugin.
+        let bursts = logs.iter().filter(|l| l.starts_with("warn: burst ")).count();
+        assert!(bursts > 0 && bursts < 40, "{logs:?}");
+        assert!(logs.len() <= 32, "{logs:?}");
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert!(serialized["logs"].is_array());
+    }
+
+    #[tokio::test]
+    async fn rethrow_bug_lets_a_script_mistake_stop_the_plugin() {
+        let source = LOGGER.replace(
+            "let passed = 0;",
+            "let passed = 0; try { missing.call(); } catch (e) { wrath.rethrowBug(e); }",
+        );
+        let script = ScriptPackage::compile(&source, None).unwrap();
+        let fixture = json!({
+            "deadlineMs": 2_000,
+            "expectFacts": [{ "device": "grid", "schema": "power", "contains": { "watts": 3 } }]
+        });
+        let (report, _) = run(&script, &fixture).await;
+        // The ReferenceError is not swallowed: run(ctx) stops before the reading.
+        assert!(!report.passed, "{report:?}");
+        assert!(!report.mounts.contains(&"grid".to_string()), "{report:?}");
+    }
 }
 
 /// Host-chosen spec parameters: typed values select a plan, never a source edit.

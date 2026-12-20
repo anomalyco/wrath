@@ -193,7 +193,11 @@ async function ocpp(ctx, d) {
           const change = command(cmd, d, port.fact);
           pending = { id: String(++sequence), change, port, connector: n, until: ctx.clock.now() + 10000 };
           await ctx.stream.write([2, pending.id, ...remote(n, port, change, d)]);
-        } catch { pending = null; await ctx.bus.refuse(); }
+        } catch (err) {
+          ctx.log?.warn("refused a charger command: " + wrath.errMessage(err));
+          pending = null;
+          await ctx.bus.refuse();
+        }
       }
     } catch {
       if (pending) await ctx.bus.refuse();
@@ -228,6 +232,9 @@ export async function run(ctx) {
       await override(ctx, d, change);
       if (change.amps) limit = change.amps;
       await ctx.bus.ack();
-    } catch { await ctx.bus.refuse(); }
+    } catch (err) {
+      ctx.log?.warn("refused a charger command: " + wrath.errMessage(err));
+      await ctx.bus.refuse();
+    }
   }
 }
