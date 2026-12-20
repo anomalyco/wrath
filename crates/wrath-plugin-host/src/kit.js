@@ -45,6 +45,20 @@ const wrath = (() => {
         }
     }
 
+    // A mistake in the script itself must not be swallowed like a device failure.
+    function rethrowBug(err) {
+        if (err instanceof ReferenceError || err instanceof TypeError || err instanceof SyntaxError
+            || err instanceof RangeError || err instanceof URIError) {
+            throw err;
+        }
+    }
+
+    function errMessage(err) {
+        return err && typeof err.message === "string"
+            ? `${err.name || "Error"}: ${err.message}`
+            : String(err);
+    }
+
     function backoff(attempt, initial = 1000, limit = 60000) {
         return Math.min(limit, initial * 2 ** Math.min(30, Math.max(0, attempt)));
     }
@@ -272,8 +286,11 @@ const wrath = (() => {
                 if (!host) return;
                 try {
                     await add({ ...payload, host }, payload.fingerprint);
-                } catch {
+                } catch (err) {
                     // A stale or unreachable sighting must not stop polling other devices.
+                    // A device that answers with something other than JSON is not a bug.
+                    if (!(err instanceof SyntaxError)) rethrowBug(err);
+                    ctx.log?.warn("skipped a discovered device: " + errMessage(err));
                 }
             }
 
@@ -308,6 +325,7 @@ const wrath = (() => {
                     try {
                         await add(target);
                     } catch (failure) {
+                        ctx.log?.debug("will retry a target: " + errMessage(failure));
                         failed.push(target);
                     }
                 }
@@ -393,6 +411,8 @@ const wrath = (() => {
         discoverUdp,
         udpRequest,
         confirmAfterWrite,
+        rethrowBug,
+        errMessage,
         backoff,
         deviceId,
         cameraId,

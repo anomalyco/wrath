@@ -113,7 +113,10 @@ export async function run(ctx) {
           const p = cmd.id === light ? { action: "set_chamber_light", on: cmd.payload.on } : cmd.payload;
           await ctx.stream.write(encode(p, current.state, ++sequence));
           await ctx.bus.ack();
-        } catch { await ctx.bus.refuse(); }
+        } catch (err) {
+          ctx.log?.warn("refused a printer command: " + wrath.errMessage(err));
+          await ctx.bus.refuse();
+        }
       }
     } catch {
       await ctx.bus.emit(job, "availability", { status: "down" });

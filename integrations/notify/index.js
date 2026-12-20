@@ -70,8 +70,10 @@ export async function run(ctx) {
       await ctx.bus.mount({ ...record, id: "channels/" + channelId(ctx, channel.name) });
       if (channel.name === (ctx.settings.default_channel ?? ctx.settings.channels[0].name))
         await ctx.bus.mount({ ...record, id: "send" });
-    } catch {
+    } catch (err) {
       // A rejected channel must not prevent delivery to the remaining ones.
+      wrath.rethrowBug(err);
+      ctx.log?.warn("skipped channel: " + wrath.errMessage(err));
       continue;
     }
   }
@@ -112,7 +114,11 @@ export async function run(ctx) {
               } catch { /* A successful response need not include an id. */ }
             }
           }
-        } catch { result.delivered = false; }
+        } catch (err) {
+          // A bad address or an unreachable sink is reported as a failed delivery.
+          ctx.log?.warn("delivery failed: " + wrath.errMessage(err));
+          result.delivered = false;
+        }
         if (result.delivered) {
           bucket.tokens--;
           if (p.dedup_key) {
@@ -122,6 +128,9 @@ export async function run(ctx) {
         } else result.error = "Delivery failed";
       }
       await ctx.bus.emit(cmd.id, "notify.delivery", result);
-    } catch { await ctx.bus.refuse(); }
+    } catch (err) {
+      ctx.log?.warn("refused a notification: " + wrath.errMessage(err));
+      await ctx.bus.refuse();
+    }
   }
 }

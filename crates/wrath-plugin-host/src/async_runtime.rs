@@ -6,12 +6,14 @@
 mod bus;
 mod http;
 mod lan;
+mod log;
 mod session;
 mod tls_pin;
 
 pub(crate) use bus::grant_discovery;
 pub(crate) use http::reserved_header;
 pub(crate) use http::MAX_BODY as MAX_HTTP_BODY_BYTES;
+pub use log::LogSink;
 
 use crate::manifest::{FieldKind, Transport, PLUGIN_KV_BYTES};
 use crate::psychoscript::{hex_of, unhex, MAX_CODEC_BYTES, MAX_OUTPUT_BYTES, SLICE_MS};
@@ -86,6 +88,7 @@ pub struct ScriptAdapter {
     settings: Value,
     udp_network: Option<(Ipv4Addr, Ipv4Addr)>,
     clock: Arc<dyn Clock>,
+    log_sink: Option<LogSink>,
 }
 
 impl ScriptAdapter {
@@ -112,6 +115,7 @@ impl ScriptAdapter {
             local: None,
             http_stub: None,
             clock: Arc::new(SystemClock::default()),
+            log_sink: None,
         }
     }
 
@@ -153,6 +157,12 @@ impl ScriptAdapter {
         self.script.manifest.validate()?;
         self.local = Some(Arc::new(factory));
         Ok(self)
+    }
+
+    /// Also keep each `ctx.log` line, up to 64, for an offline run's report.
+    pub fn with_log_sink(mut self, sink: LogSink) -> Self {
+        self.log_sink = Some(sink);
+        self
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -202,6 +212,7 @@ impl ScriptAdapter {
             ),
             ("crypto", crypto()),
             ("kv", namespace(&tx, &["get", "set", "delete"])),
+            ("log", log::bind(&derived.id, self.log_sink.clone())),
         ];
         inbox.bind(&tx, &mut api);
         if self.local.is_some() {

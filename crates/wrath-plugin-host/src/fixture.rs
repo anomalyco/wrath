@@ -214,6 +214,9 @@ pub struct FixtureReport {
     pub failures: Vec<String>,
     /// Why `run(ctx)` stopped with an error, if it did.
     pub error: Option<String>,
+    /// What the plugin wrote with `ctx.log`, as `level: text`, at most 64 lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
 }
 
 /// `power@1` for `power`, as written otherwise.
@@ -542,7 +545,10 @@ pub async fn run_script_fixture(pkg: &ScriptPackage, fixture: &ScriptFixture) ->
         crate::replies::DEFAULT_SEED,
     ));
     let store = Arc::new(MemoryKv::new());
-    let mut adapter = ScriptAdapter::new(pkg.clone(), broker, store, settings).with_clock(clock);
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let mut adapter = ScriptAdapter::new(pkg.clone(), broker, store, settings)
+        .with_clock(clock)
+        .with_log_sink(logs.clone());
     let unmatched = Arc::new(Mutex::new(Vec::new()));
     if mqtt {
         let frames = decode("mqttFrames", &fixture.mqtt_frames, &mut failures);
@@ -639,6 +645,7 @@ pub async fn run_script_fixture(pkg: &ScriptPackage, fixture: &ScriptFixture) ->
     }
     report.mounts = run.mounts();
     report.facts = run.facts;
+    report.logs = std::mem::take(&mut *logs.lock());
     report.passed = failures.is_empty();
     report.failures = failures;
     report

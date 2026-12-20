@@ -235,6 +235,9 @@ export async function run(ctx) {
       }
       await read();
       await ctx.bus.refuse();
-    } catch { await ctx.bus.refuse(); }
+    } catch (err) {
+      ctx.log?.warn("refused a TV command: " + wrath.errMessage(err));
+      await ctx.bus.refuse();
+    }
   }
 }

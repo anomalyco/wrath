@@ -124,7 +124,9 @@ export async function run(ctx) {
       try {
         await presence(ctx, phones, await clients(get, d));
         signedIn = ok = true;
-      } catch {}
+      } catch (err) {
+        ctx.log?.debug("could not read network clients: " + wrath.errMessage(err));
+      }
     }
     // Network is the primary sign-in when enabled. Do not try a second
     // resource with a refused credential during startup.
@@ -139,7 +141,9 @@ export async function run(ctx) {
           await ctx.stream.open({ cursor: result.lastUpdateId });
           streaming = true;
         }
-      } catch {}
+      } catch (err) {
+        ctx.log?.debug("could not read cameras: " + wrath.errMessage(err));
+      }
     }
     await ctx.bus.emit("console", "availability", { status: ok || streaming ? "up" : "down" });
     const until = ctx.clock.now() + Math.max(1, d.poll_interval_secs || 15) * 1000;
@@ -150,7 +154,10 @@ export async function run(ctx) {
         const [a, body] = packet;
         if (a.modelKey === "camera" && ["add", "update"].includes(a.action)) await update(ctx, cameras, a.id, body);
         if (a.modelKey === "event" && a.action === "add") await update(ctx, cameras, body.camera, {}, body);
-      } catch { streaming = false; }
+      } catch (err) {
+        ctx.log?.info("live camera updates stopped: " + wrath.errMessage(err));
+        streaming = false;
+      }
     }
     if (!streaming) await ctx.clock.sleep(Math.max(1, until - ctx.clock.now()));
   }
