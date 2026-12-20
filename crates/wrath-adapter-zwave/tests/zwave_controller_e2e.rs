@@ -13,6 +13,8 @@
 //! 6. Malformed controller events and refused commands leave the session usable.
 //! 7. A reconnect resumes what the server's snapshot says is in progress; servers before
 //!    schema 8 refuse inclusion without a frame.
+//! 8. A command the server never answers is undone when it times out, so the controller
+//!    does not stay busy until the next reconnect.
 
 use std::time::Duration;
 
@@ -100,7 +102,6 @@ async fn wait_for_thing(harness: &TestHarness, path: &str) -> ThingId {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
-
 
 /// Awaits a `zwave.controller_status@1` Fact equal to `expected`, skipping earlier ones.
 async fn wait_for_status(harness: &TestHarness, expected: Value) {
@@ -880,6 +881,52 @@ async fn servers_before_schema_8_refuse_inclusion_without_a_frame() {
     // Exclusion still works on such a server.
     ask_ok(&harness, json!({ "action": "begin_exclusion" })).await;
     assert_eq!(command_names(&mock), ["controller.begin_exclusion"]);
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Timed-out commands are undone
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_command_the_server_never_answers_is_undone_when_it_times_out() {
+    let mock = MockZwaveServer::start().await;
+    let harness = start(&mock).await;
+
+    mock.set_controller_silent(true);
+    // The answer is a timeout: an adapter error or the hub's own rejection, whichever is
+    // first. Either way it is never a status.
+    if let Ok(response) = harness
+        .request(
+            CONTROLLER,
+            zwave_controller(),
+            json!({ "action": "begin_exclusion" }),
+        )
+        .await
+    {
+        assert_ne!(
+            response.schema,
+            zwave_controller_status(),
+            "an unanswered command never succeeds: {}",
+            response.payload
+        );
+    }
+    assert_eq!(command_names(&mock), ["controller.begin_exclusion"]);
+    // Sent, so the status moved on; unanswered, so it comes back.
+    wait_for_status(&harness, json!({ "phase": "excluding" })).await;
+    wait_for_status(&harness, json!({ "phase": "idle" })).await;
+
+    // The controller is usable again without a reconnect.
+    mock.set_controller_silent(false);
+    let body = ask_ok(&harness, json!({ "action": "begin_exclusion" })).await;
+    assert_eq!(body, json!({ "phase": "excluding" }));
+    assert_eq!(
+        command_names(&mock),
+        ["controller.begin_exclusion", "controller.begin_exclusion"]
+    );
+    assert_eq!(mock.connection_count(), 1, "no reconnect was needed");
 
     mock.shutdown();
     harness.shutdown();

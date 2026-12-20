@@ -27,6 +27,10 @@
 //! 12. Snapshot caps bound mounted Things; thousands of unique value updates do not grow the
 //!     adapter's projection.
 //! 13. Contradictory lock payloads and half-valid thermostat requests never reach the server.
+//! 14. Live readings without inline metadata use the unit the server declared earlier,
+//!     a reconnect that reports a lock mid-interview keeps it, dual heat/cool setpoints are
+//!     tracked and written per mode, meters, batteries and the operating state project
+//!     narrowly, and a read-only thermostat mode is refused without a write.
 
 use std::time::Duration;
 
@@ -43,9 +47,10 @@ use wrath_adapter_zwave::mock::{MockZwaveServer, RecordedSetValue};
 use wrath_adapter_zwave::{
     build_zwave_adapter, lock, lock_schema, zwave_notification, zwave_sensor, LockState,
     TungsteniteTransport, WsTransport, ZwaveClassEntry, ZwaveConfig, ZwaveDeviceClass, ZwaveNode,
-    ZwaveValue, ZwaveValueId, ZwaveValueMetadata, CC_BARRIER_OPERATOR, CC_BINARY_SWITCH,
-    CC_CONFIGURATION, CC_DOOR_LOCK, CC_MULTILEVEL_SENSOR, CC_MULTILEVEL_SWITCH, CC_NOTIFICATION,
-    CC_THERMOSTAT_MODE, CC_THERMOSTAT_SETPOINT,
+    ZwaveValue, ZwaveValueId, ZwaveValueMetadata, CC_BARRIER_OPERATOR, CC_BATTERY,
+    CC_BINARY_SWITCH, CC_CONFIGURATION, CC_DOOR_LOCK, CC_METER, CC_MULTILEVEL_SENSOR,
+    CC_MULTILEVEL_SWITCH, CC_NOTIFICATION, CC_THERMOSTAT_MODE, CC_THERMOSTAT_OPERATING_STATE,
+    CC_THERMOSTAT_SETPOINT,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -1311,7 +1316,9 @@ async fn critical_lock_blocks_tainted_llm_and_requires_human_approval() {
         llm_agent.clone(),
         Origin::LlmDerived,
     );
-    tainted.inherit_taint(&wrath_core::Provenance::from_origin(wrath_core::Origin::ExternalUntrusted));
+    tainted.inherit_taint(&wrath_core::Provenance::from_origin(
+        wrath_core::Origin::ExternalUntrusted,
+    ));
     let outcome = harness.bus().request(tainted).await;
     assert!(
         matches!(outcome, Err(CoreError::Denied(_)))
@@ -2572,4 +2579,506 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
             "round {round}: the node is {node_now}, yet the switch was published as {states:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Metadata, partial reconnects, dual setpoints, meters and read-only values
+// ---------------------------------------------------------------------------
+
+/// Awaits a Fact on `path`/`schema` whose payload satisfies `accept`.
+async fn wait_for_fact_where(
+    harness: &TestHarness,
+    path: &str,
+    schema: SchemaName,
+    accept: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "no Fact on '{path}' reached the expected shape"
+        );
+        let fact = harness
+            .next_fact_matching(path, schema.clone(), remaining)
+            .await
+            .expect("Fact while waiting for the expected shape");
+        if accept(&fact.payload) {
+            return fact.payload;
+        }
+    }
+}
+
+fn close_to(value: &Value, expected: f64) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|got| (got - expected).abs() < 0.05)
+}
+
+fn writable(unit_text: &str, writeable: bool) -> ZwaveValueMetadata {
+    ZwaveValueMetadata {
+        unit: Some(unit_text.to_string()),
+        writeable: Some(writeable),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn live_fahrenheit_updates_without_metadata_use_the_declared_unit() {
+    let mock = MockZwaveServer::start().await;
+    let mut sensor = multilevel_sensor_node(6);
+    sensor.values[0] = ZwaveValue::new(CC_MULTILEVEL_SENSOR, 0, "Air temperature")
+        .with_value(json!(50.0))
+        .with_metadata(unit("°F"));
+    mock.set_nodes(vec![sensor, thermostat_node(5, "heat", 60.8, "°F")]);
+
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).expect("build the adapter");
+    harness.mount_app(app).await.expect("mount the adapter");
+    wait_for_sync(&mock, 1).await;
+    wait_for_thing(&harness, "/zwave/node/6").await;
+    wait_for_thing(&harness, "/zwave/node/5").await;
+
+    // Live updates carry no metadata at all; the snapshot said Fahrenheit.
+    mock.push_value_updated(
+        6,
+        &ZwaveValueId::new(CC_MULTILEVEL_SENSOR, 0, "Air temperature"),
+        json!(71.6),
+    );
+    let reading = wait_for_fact_where(&harness, "/zwave/node/6", schemas::temperature(), |p| {
+        p["raw_value"] == json!(71.6)
+    })
+    .await;
+    assert!(
+        close_to(&reading["celsius"], 22.0),
+        "71.6 °F is 22 °C, not 71.6 °C: {reading}"
+    );
+    assert_eq!(reading["unit"], json!("°F"));
+
+    mock.push_value_updated(
+        5,
+        &ZwaveValueId::with_property_key(CC_THERMOSTAT_SETPOINT, 0, "setpoint", Some(json!("1"))),
+        json!(71.6),
+    );
+    let climate = wait_for_fact_where(&harness, "/zwave/node/5", schemas::thermostat(), |p| {
+        p["target_celsius"].as_f64().is_some_and(|c| c > 18.0)
+    })
+    .await;
+    assert!(
+        close_to(&climate["target_celsius"], 22.0),
+        "a Fahrenheit setpoint update is converted: {climate}"
+    );
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn partial_reconnect_keeps_a_critical_lock_that_is_still_being_interviewed() {
+    let mock = MockZwaveServer::start().await;
+    mock.set_nodes(vec![
+        lock_with_hardware(4, 255, 0x0200),
+        binary_switch_node(2, true),
+    ]);
+
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).expect("build the adapter");
+    harness.mount_app(app).await.expect("mount the adapter");
+    wait_for_sync(&mock, 1).await;
+    wait_for_mounted_count(&harness, "/zwave/node/**", 2).await;
+    let path = wait_for_thing(&harness, "/zwave/node/4").await;
+    let critical_id = harness.bus().paths().resolve(&path).expect("lock mounted");
+
+    // After the reconnect the server still lists the lock, but its interview has not
+    // finished: no values yet. The switch node is gone for real.
+    mock.set_nodes(vec![ZwaveNode {
+        node_id: 4,
+        name: Some("Front door".to_string()),
+        ready: Some(false),
+        manufacturer_id: Some(0x0001),
+        product_type: Some(0x0001),
+        product_id: Some(0x0200),
+        values: Vec::new(),
+        ..Default::default()
+    }]);
+    mock.drop_active_connections();
+    wait_for_sync(&mock, 2).await;
+    wait_for_mounted_count(&harness, "/zwave/node/**", 1).await;
+
+    assert_eq!(
+        harness.bus().paths().resolve(&path),
+        Some(critical_id),
+        "a lock that is still listed keeps its identity across a partial snapshot"
+    );
+    assert_eq!(
+        harness
+            .bus()
+            .paths()
+            .get(critical_id)
+            .expect("lock record")
+            .schemas_accepted,
+        vec![lock()]
+    );
+    assert_not_mounted(&harness, "/zwave/node/2");
+
+    // A settled report of the same lock still keeps the same identity.
+    mock.set_nodes(vec![lock_with_hardware(4, 255, 0x0200)]);
+    mock.drop_active_connections();
+    wait_for_sync(&mock, 3).await;
+    assert_retained_name(&harness, path.as_str(), "Front door").await;
+    assert_eq!(harness.bus().paths().resolve(&path), Some(critical_id));
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+fn dual_setpoint_thermostat(node_id: u16) -> ZwaveNode {
+    ZwaveNode {
+        node_id,
+        name: Some("Den thermostat".to_string()),
+        ready: Some(true),
+        values: vec![
+            ZwaveValue::new(CC_THERMOSTAT_MODE, 0, "mode").with_value(json!(1)),
+            ZwaveValue::new(CC_THERMOSTAT_SETPOINT, 0, "setpoint")
+                .with_property_key(json!(1))
+                .with_value(json!(20.0))
+                .with_metadata(unit("°C")),
+            ZwaveValue::new(CC_THERMOSTAT_SETPOINT, 0, "setpoint")
+                .with_property_key(json!(2))
+                .with_value(json!(25.0))
+                .with_metadata(unit("°C")),
+        ],
+        ..Default::default()
+    }
+}
+
+fn setpoint_writes(mock: &MockZwaveServer) -> Vec<RecordedSetValue> {
+    mock.recorded_set_values()
+        .into_iter()
+        .filter(|frame| frame.command_class == CC_THERMOSTAT_SETPOINT)
+        .collect()
+}
+
+#[tokio::test]
+async fn dual_setpoint_thermostats_track_and_write_each_setpoint_type() {
+    let mock = MockZwaveServer::start().await;
+    mock.set_nodes(vec![dual_setpoint_thermostat(7)]);
+
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).expect("build the adapter");
+    harness.mount_app(app).await.expect("mount the adapter");
+    wait_for_sync(&mock, 1).await;
+    wait_for_thing(&harness, "/zwave/node/7").await;
+
+    let climate = wait_for_fact_where(&harness, "/zwave/node/7", schemas::thermostat(), |p| {
+        p.get("cool_setpoint_celsius").is_some() && p.get("heat_setpoint_celsius").is_some()
+    })
+    .await;
+    assert_eq!(climate["mode"], json!("heat"));
+    assert_eq!(climate["heat_setpoint_celsius"], json!(20.0));
+    assert_eq!(climate["cool_setpoint_celsius"], json!(25.0));
+    assert_eq!(
+        climate["target_celsius"],
+        json!(20.0),
+        "while heating the target is the heating setpoint"
+    );
+
+    // Cooling: the target goes to setpoint type 2.
+    let response = harness
+        .request(
+            "/zwave/node/7",
+            schemas::thermostat(),
+            json!({ "mode": "cool", "target_celsius": 24.0 }),
+        )
+        .await
+        .expect("thermostat@1 request is answered");
+    assert_eq!(
+        response.schema,
+        schemas::thermostat(),
+        "{}",
+        response.payload
+    );
+    assert_eq!(response.payload["target_celsius"], json!(24.0));
+    assert_eq!(response.payload["cool_setpoint_celsius"], json!(24.0));
+    assert_eq!(response.payload["heat_setpoint_celsius"], json!(20.0));
+    let writes = setpoint_writes(&mock);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].property_key, Some(json!(2)));
+    assert_eq!(writes[0].value, json!(24.0));
+
+    // An explicit heating setpoint goes to type 1, whatever the mode.
+    let response = harness
+        .request(
+            "/zwave/node/7",
+            schemas::thermostat(),
+            json!({ "heat_setpoint_celsius": 19.0 }),
+        )
+        .await
+        .expect("thermostat@1 request is answered");
+    assert_eq!(
+        response.schema,
+        schemas::thermostat(),
+        "{}",
+        response.payload
+    );
+    let writes = setpoint_writes(&mock);
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    assert_eq!(writes[1].property_key, Some(json!(1)));
+    assert_eq!(writes[1].value, json!(19.0));
+
+    // A live report on the cooling type updates the cooling setpoint only.
+    mock.push_value_updated(
+        7,
+        &ZwaveValueId::with_property_key(CC_THERMOSTAT_SETPOINT, 0, "setpoint", Some(json!(2))),
+        json!(23.0),
+    );
+    let climate = wait_for_fact_where(&harness, "/zwave/node/7", schemas::thermostat(), |p| {
+        p["cool_setpoint_celsius"] == json!(23.0)
+    })
+    .await;
+    assert_eq!(climate["heat_setpoint_celsius"], json!(19.0));
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn meters_batteries_and_operating_states_project_narrowly() {
+    let mock = MockZwaveServer::start().await;
+    let kwh = ZwaveValue::new(CC_METER, 0, "value")
+        .with_property_key(json!(65537))
+        .with_value(json!(12.5))
+        .with_metadata(unit("kWh"));
+    let volts = ZwaveValue::new(CC_METER, 0, "value")
+        .with_property_key(json!(66561))
+        .with_value(json!(120.0))
+        .with_metadata(unit("V"));
+    let mut plug = binary_switch_node(8, true);
+    plug.values.extend([kwh, volts]);
+
+    let watt_meter = ZwaveNode {
+        node_id: 10,
+        name: Some("Panel meter".to_string()),
+        ready: Some(true),
+        values: vec![
+            ZwaveValue::new(CC_METER, 0, "value")
+                .with_property_key(json!(66049))
+                .with_value(json!(42.0))
+                .with_metadata(unit("W")),
+            ZwaveValue::new(CC_METER, 0, "value")
+                .with_property_key(json!(65537))
+                .with_value(json!(2500.0))
+                .with_metadata(unit("Wh")),
+        ],
+        ..Default::default()
+    };
+
+    let mut sensor = multilevel_sensor_node(11);
+    sensor.values.truncate(1);
+    sensor
+        .values
+        .push(ZwaveValue::new(CC_BATTERY, 0, "level").with_value(json!(80)));
+
+    let mut thermostat = thermostat_node(12, "heat", 21.0, "°C");
+    thermostat
+        .values
+        .push(ZwaveValue::new(CC_THERMOSTAT_OPERATING_STATE, 0, "state").with_value(json!(1)));
+
+    mock.set_nodes(vec![plug, watt_meter, sensor, thermostat]);
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).expect("build the adapter");
+    harness.mount_app(app).await.expect("mount the adapter");
+    wait_for_sync(&mock, 1).await;
+
+    // Only the schemas a value actually carries are declared.
+    let plug_id = assert_emitted(
+        &harness,
+        "/zwave/node/8",
+        &[schemas::switch(), schemas::energy(), names::name()],
+    )
+    .await;
+    assert_emitted(
+        &harness,
+        "/zwave/node/10",
+        &[schemas::power(), schemas::energy(), names::name()],
+    )
+    .await;
+    assert_emitted(
+        &harness,
+        "/zwave/node/11",
+        &[
+            zwave_sensor(),
+            schemas::temperature(),
+            schemas::battery(),
+            names::name(),
+        ],
+    )
+    .await;
+    assert_emitted(
+        &harness,
+        "/zwave/node/12",
+        &[schemas::thermostat(), names::name()],
+    )
+    .await;
+
+    wait_for_fact_with(
+        &harness,
+        "/zwave/node/8",
+        schemas::energy(),
+        &json!({ "kwh": 12.5, "cumulative": true }),
+    )
+    .await;
+    wait_for_fact_with(
+        &harness,
+        "/zwave/node/10",
+        schemas::power(),
+        &json!({ "watts": 42.0 }),
+    )
+    .await;
+    wait_for_fact_with(
+        &harness,
+        "/zwave/node/10",
+        schemas::energy(),
+        &json!({ "kwh": 2.5, "cumulative": true }),
+    )
+    .await;
+    wait_for_fact_with(
+        &harness,
+        "/zwave/node/11",
+        schemas::battery(),
+        &json!({ "level": 80.0 }),
+    )
+    .await;
+    let climate = wait_for_fact_where(&harness, "/zwave/node/12", schemas::thermostat(), |p| {
+        p.get("hvac_action").is_some()
+    })
+    .await;
+    assert_eq!(climate["hvac_action"], json!("heating"));
+    assert_eq!(climate["mode"], json!("heat"));
+
+    // A late power value in kW widens the plug additively, without a new identity.
+    mock.push_value_added_with_metadata(
+        8,
+        &ZwaveValueId::with_property_key(CC_METER, 0, "value", Some(json!(66049))),
+        json!(1.5),
+        unit("kW"),
+    );
+    wait_for_fact_with(
+        &harness,
+        "/zwave/node/8",
+        schemas::power(),
+        &json!({ "watts": 1500.0 }),
+    )
+    .await;
+    assert_eq!(
+        assert_emitted(
+            &harness,
+            "/zwave/node/8",
+            &[
+                schemas::switch(),
+                schemas::energy(),
+                schemas::power(),
+                names::name()
+            ],
+        )
+        .await,
+        plug_id,
+        "a late measurement never rotates the identity"
+    );
+    // The next update carries no unit; the remembered kW still applies.
+    mock.push_value_updated(
+        8,
+        &ZwaveValueId::with_property_key(CC_METER, 0, "value", Some(json!(66049))),
+        json!(2.0),
+    );
+    wait_for_fact_with(
+        &harness,
+        "/zwave/node/8",
+        schemas::power(),
+        &json!({ "watts": 2000.0 }),
+    )
+    .await;
+
+    // The operating state follows the equipment; the mode stays what it was set to.
+    for (state, action) in [(2, "cooling"), (0, "idle")] {
+        mock.push_value_updated(
+            12,
+            &ZwaveValueId::new(CC_THERMOSTAT_OPERATING_STATE, 0, "state"),
+            json!(state),
+        );
+        let climate = wait_for_fact_where(&harness, "/zwave/node/12", schemas::thermostat(), |p| {
+            p["hvac_action"] == json!(action)
+        })
+        .await;
+        assert_eq!(climate["mode"], json!("heat"));
+    }
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn a_read_only_thermostat_mode_is_refused_without_a_write() {
+    let mock = MockZwaveServer::start().await;
+    mock.set_nodes(vec![ZwaveNode {
+        node_id: 13,
+        name: Some("Office thermostat".to_string()),
+        ready: Some(true),
+        values: vec![
+            ZwaveValue::new(CC_THERMOSTAT_MODE, 0, "mode")
+                .with_value(json!(1))
+                .with_metadata(ZwaveValueMetadata {
+                    writeable: Some(false),
+                    ..Default::default()
+                }),
+            ZwaveValue::new(CC_THERMOSTAT_SETPOINT, 0, "setpoint")
+                .with_property_key(json!(1))
+                .with_value(json!(20.0))
+                .with_metadata(writable("°C", true)),
+        ],
+        ..Default::default()
+    }]);
+
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).expect("build the adapter");
+    harness.mount_app(app).await.expect("mount the adapter");
+    wait_for_sync(&mock, 1).await;
+    wait_for_thing(&harness, "/zwave/node/13").await;
+
+    let response = harness
+        .request(
+            "/zwave/node/13",
+            schemas::thermostat(),
+            json!({ "mode": "cool", "target_celsius": 22.0 }),
+        )
+        .await
+        .expect("the request is answered");
+    assert_eq!(response.schema, schemas::adapter_error());
+    assert_eq!(response.payload["code"], json!("read_only_setting"));
+    assert!(
+        mock.recorded_set_values().is_empty(),
+        "a read-only mode must not be written, and nothing else in the request either"
+    );
+
+    // The writable setpoint alone still works.
+    let response = harness
+        .request(
+            "/zwave/node/13",
+            schemas::thermostat(),
+            json!({ "target_celsius": 21.0 }),
+        )
+        .await
+        .expect("the request is answered");
+    assert_eq!(
+        response.schema,
+        schemas::thermostat(),
+        "{}",
+        response.payload
+    );
+    let writes = setpoint_writes(&mock);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].property_key, Some(json!(1)));
+
+    mock.shutdown();
+    harness.shutdown();
 }
