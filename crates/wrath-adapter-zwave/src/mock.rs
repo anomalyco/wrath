@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::protocol::{
     ClientCommand, EventMessage, ResultMessage, ServerMessage, VersionMessage, ZwaveEvent,
-    ZwaveNode, ZwaveState, ZwaveValue, ZwaveValueId,
+    ZwaveNode, ZwaveState, ZwaveValue, ZwaveValueId, ZwaveValueMetadata,
 };
 
 /// One `node.set_value` command observed by [`MockZwaveServer`].
@@ -99,6 +99,8 @@ struct MockState {
     controller_result: Option<Value>,
     /// `state.controller` sent with the `start_listening` snapshot, when set.
     controller_state: Option<Value>,
+    /// When `true`, controller commands are recorded but never answered.
+    controller_silent: bool,
 }
 
 /// Controllable handle to a running [`MockZwaveServer`].
@@ -138,6 +140,7 @@ impl MockZwaveServer {
             unknown_commands: BTreeSet::new(),
             controller_result: None,
             controller_state: None,
+            controller_silent: false,
         }));
         let connections = Arc::new(AtomicUsize::new(0));
         let syncs = Arc::new(AtomicUsize::new(0));
@@ -266,6 +269,12 @@ impl MockZwaveServer {
         self.state.write().controller_state = controller;
     }
 
+    /// Makes the mock record every controller command without ever answering it, the way a
+    /// stalled server does, so the caller's deadline is what ends the command.
+    pub fn set_controller_silent(&self, silent: bool) {
+        self.state.write().controller_silent = silent;
+    }
+
     /// Every controller-management command observed so far, in arrival order.
     pub fn recorded_controller_commands(&self) -> Vec<RecordedControllerCommand> {
         self.state.read().controller_commands.clone()
@@ -355,12 +364,24 @@ impl MockZwaveServer {
 
     /// Pushes a live `value updated` event and mirrors the value into the mock snapshot.
     pub fn push_value_updated(&self, node_id: u16, value_id: &ZwaveValueId, new_value: Value) {
-        self.push_value_event("value updated", node_id, value_id, new_value);
+        self.push_value_event("value updated", node_id, value_id, new_value, None);
     }
 
     /// Pushes a live `value added` event and mirrors the value into the mock snapshot.
     pub fn push_value_added(&self, node_id: u16, value_id: &ZwaveValueId, new_value: Value) {
-        self.push_value_event("value added", node_id, value_id, new_value);
+        self.push_value_event("value added", node_id, value_id, new_value, None);
+    }
+
+    /// Pushes a live `value added` event that carries the value's metadata (unit, label,
+    /// writeability), the way a real server announces a newly interviewed value.
+    pub fn push_value_added_with_metadata(
+        &self,
+        node_id: u16,
+        value_id: &ZwaveValueId,
+        new_value: Value,
+        metadata: ZwaveValueMetadata,
+    ) {
+        self.push_value_event("value added", node_id, value_id, new_value, Some(metadata));
     }
 
     fn push_value_event(
@@ -369,6 +390,7 @@ impl MockZwaveServer {
         node_id: u16,
         value_id: &ZwaveValueId,
         new_value: Value,
+        metadata: Option<ZwaveValueMetadata>,
     ) {
         {
             let mut state = self.state.write();
@@ -380,32 +402,47 @@ impl MockZwaveServer {
                         && value.property_key == value_id.property_key
                 });
                 match existing {
-                    Some(value) => value.value = Some(new_value.clone()),
-                    None => node.values.push(
-                        ZwaveValue::new(
+                    Some(value) => {
+                        value.value = Some(new_value.clone());
+                        if let Some(metadata) = &metadata {
+                            value.metadata = Some(metadata.clone());
+                        }
+                    }
+                    None => {
+                        let mut value = ZwaveValue::new(
                             value_id.command_class,
                             value_id.endpoint,
                             value_id.property.clone(),
                         )
-                        .with_value(new_value.clone()),
-                    ),
+                        .with_value(new_value.clone());
+                        value.property_key = value_id.property_key.clone();
+                        value.metadata = metadata.clone();
+                        node.values.push(value);
+                    }
                 }
             }
         }
 
+        let mut args = json!({
+            "commandClass": value_id.command_class,
+            "endpoint": value_id.endpoint,
+            "property": value_id.property,
+            "propertyKey": value_id.property_key,
+            "newValue": new_value,
+        });
+        if let (Some(metadata), Some(object)) = (metadata, args.as_object_mut()) {
+            object.insert(
+                "metadata".to_string(),
+                serde_json::to_value(metadata).unwrap_or(Value::Null),
+            );
+        }
         let frame = ServerMessage::Event(EventMessage {
             event: ZwaveEvent {
                 source: Some("node".to_string()),
                 event: event.to_string(),
                 node_id: Some(node_id),
                 fields: Map::new(),
-                args: Some(json!({
-                    "commandClass": value_id.command_class,
-                    "endpoint": value_id.endpoint,
-                    "property": value_id.property,
-                    "propertyKey": value_id.property_key,
-                    "newValue": new_value,
-                })),
+                args: Some(args),
             },
         });
         self.broadcast(frame);
@@ -564,7 +601,17 @@ async fn handle_connection(
                             }
                             _ => None,
                         };
+                        let silent = state.read().controller_silent
+                            && !matches!(
+                                command,
+                                ClientCommand::Initialize { .. }
+                                    | ClientCommand::StartListening { .. }
+                                    | ClientCommand::SetValue { .. }
+                            );
                         let reply = process_command(command, &state, &syncs, &mut listening);
+                        if silent {
+                            continue;
+                        }
                         if send_frame(&mut ws, reply).await.is_err() {
                             break;
                         }

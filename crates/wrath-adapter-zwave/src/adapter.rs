@@ -19,7 +19,10 @@
 //! | 38 `Multilevel Switch` | `brightness@1` + `switch@1` (emit + accept) |
 //! | 98 `Door Lock` | `lock@1`, [`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical), emit + accept (only `lock@1` accepted) |
 //! | 102 `Barrier Operator` / 106 `Window Covering` / 118 legacy `Lock` / motor device classes | `cover@1` ([`SafetyClass::Critical`](wrath_adapter_sdk::wrath_core::SafetyClass::Critical)), **emit only** |
-//! | 64 `Thermostat Mode` / 67 `Thermostat Setpoint` | `thermostat@1` (emit + accept) |
+//! | 64 `Thermostat Mode` / 67 `Thermostat Setpoint` | `thermostat@1` (emit + accept); every setpoint type is tracked by `propertyKey` (`1` heating, `2` cooling) |
+//! | 66 `Thermostat Operating State` | `hvac_action` of an already projected `thermostat@1` |
+//! | 50 `Meter` | `power@1` (values in `W`/`kW`) and `energy@1` (values in `kWh`/`Wh`), only for matching values (emit only) |
+//! | 128 `Battery` | `battery@1` (emit only, also on Critical Things) |
 //! | 49 `Multilevel Sensor` | `zwave.sensor@1`, plus `temperature@1` and `humidity@1` only for matching values (emit only) |
 //! | 113 `Notification` | `zwave.notification@1`, plus `occupancy@1` only for motion status values or motion notifications (emit only) |
 //!
@@ -48,7 +51,12 @@
 //!   a partial snapshot forgets its critical Command Class.
 //! - Hardware identity is never guessed: a partial snapshot without identity fields is not
 //!   a hardware swap, and a removal is not a silent identity transfer.
-//! - No protocol payload can panic the Adapter, and no per-value state is retained.
+//! - No protocol payload can panic the Adapter. Per-value state is limited to a bounded
+//!   metadata cache (unit, writeability, label, states) per endpoint, so a live
+//!   `value updated` that omits its unit is still read in the unit the server declared.
+//! - A node that is still listed by the server is never retired by a reconnect snapshot that
+//!   reports it with no values (an unfinished interview), and a Critical endpoint is never
+//!   retired while its node is listed.
 //!
 //! # The last word is the node's
 //!
@@ -90,9 +98,10 @@ use crate::controller::{
 use crate::protocol::{
     negotiate_schema_version, parse_server_message, sanitize_path_segment, ClientCommand,
     HardwareFingerprint, NodeValueArgs, ResultMessage, ServerMessage, VersionMessage,
-    ZwaveDeviceClass, ZwaveEvent, ZwaveEventKind, ZwaveNode, ZwaveState, ZwaveValue, ZwaveValueId,
-    CC_BARRIER_OPERATOR, CC_BINARY_SWITCH, CC_DOOR_LOCK, CC_LEGACY_LOCK, CC_MULTILEVEL_SENSOR,
-    CC_MULTILEVEL_SWITCH, CC_NOTIFICATION, CC_THERMOSTAT_MODE, CC_THERMOSTAT_SETPOINT,
+    ZwaveDeviceClass, ZwaveEvent, ZwaveEventKind, ZwaveNode, ZwaveProperty, ZwaveState, ZwaveValue,
+    ZwaveValueId, ZwaveValueMetadata, CC_BARRIER_OPERATOR, CC_BATTERY, CC_BINARY_SWITCH,
+    CC_DOOR_LOCK, CC_LEGACY_LOCK, CC_METER, CC_MULTILEVEL_SENSOR, CC_MULTILEVEL_SWITCH,
+    CC_NOTIFICATION, CC_THERMOSTAT_MODE, CC_THERMOSTAT_OPERATING_STATE, CC_THERMOSTAT_SETPOINT,
     CC_WINDOW_COVERING, DOOR_LOCK_JAMMED, DOOR_LOCK_SECURED, DOOR_LOCK_UNSECURED,
 };
 use crate::schemas::{
@@ -127,6 +136,20 @@ pub const DEFAULT_MAX_THINGS: usize = 4096;
 const MAX_SETPOINT_CELSIUS: f64 = 60.0;
 /// Default floor for a single thermostat setpoint written in Celsius.
 const MIN_SETPOINT_CELSIUS: f64 = -50.0;
+/// Ceiling on value metadata entries remembered per endpoint.
+const MAX_CACHED_METADATA_PER_ENDPOINT: usize = 256;
+/// Ceiling on thermostat setpoint types tracked per endpoint (Z-Wave defines 16).
+const MAX_SETPOINT_TYPES: usize = 16;
+/// Longest unit, label or property key text remembered from value metadata.
+const MAX_CACHED_TEXT_BYTES: usize = 64;
+/// Largest serialized `states` map remembered from value metadata.
+const MAX_CACHED_STATES_BYTES: usize = 2048;
+/// `Thermostat Setpoint` type (`propertyKey`) for heating.
+const SETPOINT_HEATING: &str = "1";
+/// `Thermostat Setpoint` type (`propertyKey`) for cooling.
+const SETPOINT_COOLING: &str = "2";
+/// `Thermostat Setpoint` type (`propertyKey`) for auto changeover.
+const SETPOINT_AUTO_CHANGEOVER: &str = "10";
 
 /// Configuration for [`build_zwave_adapter`].
 #[derive(Clone)]
@@ -388,6 +411,12 @@ where
         .emit_typed_schema::<TemperatureReading>()
         .emit_typed_schema::<HumidityReading>()
         .emit_typed_schema::<OccupancyState>()
+        .register_schema(schemas::power_schema())
+        .emit_schema(schemas::power())
+        .register_schema(schemas::energy_schema())
+        .emit_schema(schemas::energy())
+        .register_schema(schemas::battery_schema())
+        .emit_schema(schemas::battery())
         .register_schema(names::name_schema())
         .emit_schema(names::name())
         .register_schema(lock_schema())
@@ -506,10 +535,15 @@ where
             async move {
                 // Validate *every* field before the first `node.set_value` frame leaves the
                 // adapter, so a half-applied thermostat write is impossible.
-                if desired.mode.is_none() && desired.target_celsius.is_none() {
+                if desired.mode.is_none()
+                    && desired.target_celsius.is_none()
+                    && desired.heat_setpoint_celsius.is_none()
+                    && desired.cool_setpoint_celsius.is_none()
+                {
                     return Err(SdkError::handler(
                         "invalid_thermostat_request",
-                        "thermostat@1 requires at least one of 'mode' or 'target_celsius'"
+                        "thermostat@1 requires at least one of 'mode', 'target_celsius', \
+                         'heat_setpoint_celsius' or 'cool_setpoint_celsius'"
                             .to_string(),
                     ));
                 }
@@ -525,39 +559,89 @@ where
                     None => None,
                 };
                 let canonical_mode = mode_number.and_then(thermostat_mode_name);
-                let setpoint_celsius = match desired.target_celsius {
-                    Some(target_celsius) => {
-                        if !target_celsius.is_finite()
-                            || !(MIN_SETPOINT_CELSIUS..=MAX_SETPOINT_CELSIUS)
-                                .contains(&target_celsius)
-                        {
-                            return Err(SdkError::handler(
-                                "invalid_setpoint",
-                                format!(
-                                    "target_celsius must be finite and in {MIN_SETPOINT_CELSIUS}..={MAX_SETPOINT_CELSIUS}, got {target_celsius}"
-                                ),
-                            ));
-                        }
-                        Some(target_celsius)
-                    }
-                    None => None,
-                };
+                let target = checked_setpoint("target_celsius", desired.target_celsius)?;
+                let heat =
+                    checked_setpoint("heat_setpoint_celsius", desired.heat_setpoint_celsius)?;
+                let cool =
+                    checked_setpoint("cool_setpoint_celsius", desired.cool_setpoint_celsius)?;
 
                 let mounted =
                     lookup_mounted(&topology, req.path().as_str(), &schemas::thermostat())?;
+
+                // Which setpoint type each requested temperature goes to: the target follows
+                // the mode being asked for (or the current one), heating and cooling go to
+                // their own types.
+                let mode_for_target = canonical_mode
+                    .map(str::to_string)
+                    .or_else(|| mounted.climate.mode.clone());
+                let mut setpoint_writes: Vec<SetpointWrite> = Vec::new();
+                if let Some(celsius) = target {
+                    let key = mounted.active_setpoint_key(mode_for_target.as_deref());
+                    push_setpoint_write(&mounted, &mut setpoint_writes, key, celsius)?;
+                }
+                for (requested, key, field) in [
+                    (heat, SETPOINT_HEATING, "heat_setpoint_celsius"),
+                    (cool, SETPOINT_COOLING, "cool_setpoint_celsius"),
+                ] {
+                    let Some(celsius) = requested else {
+                        continue;
+                    };
+                    if !mounted.setpoints.contains_key(key) {
+                        return Err(SdkError::handler(
+                            "unsupported_setpoint",
+                            format!("this thermostat reports no setpoint for '{field}'"),
+                        ));
+                    }
+                    push_setpoint_write(
+                        &mounted,
+                        &mut setpoint_writes,
+                        Some(key.to_string()),
+                        celsius,
+                    )?;
+                }
+
+                // A value the device declares read-only is refused before anything is sent
+                // or assumed.
+                if mode_number.is_some()
+                    && mounted.refuses_writes(CC_THERMOSTAT_MODE, "mode", None)
+                {
+                    return Err(SdkError::handler(
+                        "read_only_setting",
+                        "this thermostat does not allow its mode to be changed".to_string(),
+                    ));
+                }
+                for write in &setpoint_writes {
+                    if mounted.refuses_writes(
+                        CC_THERMOSTAT_SETPOINT,
+                        "setpoint",
+                        write.key.as_deref(),
+                    ) {
+                        return Err(SdkError::handler(
+                            "read_only_setting",
+                            "this thermostat does not allow that setpoint to be changed"
+                                .to_string(),
+                        ));
+                    }
+                }
+
                 let client = active_client(&slot)?;
 
-                let mut confirmed = mounted.climate.clone();
+                let mut assumed = mounted.clone();
                 if let Some(canonical) = canonical_mode {
-                    confirmed.mode = Some(canonical.to_string());
+                    assumed.climate.mode = Some(canonical.to_string());
                 }
-                if let Some(target_celsius) = setpoint_celsius {
-                    confirmed.target_celsius = Some(target_celsius);
+                for write in &setpoint_writes {
+                    assumed.record_setpoint(write.property_key.as_ref(), write.celsius);
                 }
+                assumed.refresh_setpoints();
+                let confirmed = assumed.climate.clone();
+                let confirmed_setpoints = assumed.setpoints.clone();
                 // What the node should report: only what was asked for.
                 let wanted = ThermostatState {
                     mode: canonical_mode.map(str::to_string),
-                    target_celsius: setpoint_celsius,
+                    target_celsius: target,
+                    heat_setpoint_celsius: heat,
+                    cool_setpoint_celsius: cool,
                     ..ThermostatState::default()
                 };
                 let writes = async {
@@ -574,17 +658,17 @@ where
                         .await?;
                 }
 
-                if let Some(target_celsius) = setpoint_celsius {
-                    let raw_setpoint = if mounted.setpoint_unit_fahrenheit {
-                        target_celsius * 9.0 / 5.0 + 32.0
+                for write in &setpoint_writes {
+                    let raw_setpoint = if write.fahrenheit {
+                        write.celsius * 9.0 / 5.0 + 32.0
                     } else {
-                        target_celsius
+                        write.celsius
                     };
                     let value_id = ZwaveValueId::with_property_key(
                         CC_THERMOSTAT_SETPOINT,
                         mounted.endpoint,
                         "setpoint",
-                        mounted.setpoint_property_key.clone(),
+                        write.property_key.clone(),
                     );
                     client
                         .set_value(
@@ -618,6 +702,7 @@ where
                             .get_mut(&(mounted.node_id, mounted.endpoint))
                         {
                             existing.climate = confirmed.clone();
+                            existing.setpoints = confirmed_setpoints.clone();
                         }
                     },
                 )
@@ -738,9 +823,11 @@ enum LinkState {
 
 /// The Adapter's projection of the current server state.
 ///
-/// Only Things and their paths are retained: individual values are *not* cached (they are
-/// projected into Facts and dropped), so a loquacious device cannot grow Adapter memory and
-/// no User Code / PIN value is ever retained by this process.
+/// Things, their paths and a bounded metadata cache per endpoint are retained. Individual
+/// values are *not* cached (they are projected into Facts and dropped), apart from the
+/// handful a merged Fact is built from (thermostat setpoints, battery level), so a loquacious
+/// device cannot grow Adapter memory and no User Code / PIN value is ever retained by this
+/// process.
 #[derive(Default)]
 struct Topology {
     things: HashMap<ThingKey, MountedThing>,
@@ -774,8 +861,177 @@ struct MountedThing {
     /// Command Class used to switch this endpoint on or off (`37` or `38`).
     switch_command_class: Option<u16>,
     climate: ThermostatState,
-    setpoint_property_key: Option<Value>,
-    setpoint_unit_fahrenheit: bool,
+    /// Thermostat setpoints by setpoint type (the normalized `propertyKey`).
+    setpoints: BTreeMap<String, Setpoint>,
+    /// Battery state assembled from the `level` and `isLow` values.
+    battery: BatteryLevel,
+    /// Metadata the server declared for this endpoint's values (bounded by
+    /// [`MAX_CACHED_METADATA_PER_ENDPOINT`]). Live `value updated` events usually omit it.
+    value_meta: BTreeMap<ValueKey, CachedMeta>,
+}
+
+/// Address of a value within one endpoint: Command Class, property and normalized key.
+type ValueKey = (u16, ZwaveProperty, String);
+
+/// The parts of a value's metadata worth keeping once the snapshot is gone.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CachedMeta {
+    unit: Option<String>,
+    writeable: Option<bool>,
+    label: Option<String>,
+    states: Option<Value>,
+}
+
+impl CachedMeta {
+    fn from_metadata(metadata: &ZwaveValueMetadata) -> Self {
+        Self {
+            unit: metadata.unit_str().map(bounded_text),
+            writeable: metadata.writeable,
+            label: metadata.label.as_deref().map(bounded_text),
+            states: metadata.states.clone().filter(|states| {
+                serde_json::to_string(states)
+                    .map(|text| text.len() <= MAX_CACHED_STATES_BYTES)
+                    .unwrap_or(false)
+            }),
+        }
+    }
+
+    /// A later report that leaves a field out keeps what an earlier one said.
+    fn merge(&mut self, newer: CachedMeta) {
+        if newer.unit.is_some() {
+            self.unit = newer.unit;
+        }
+        if newer.writeable.is_some() {
+            self.writeable = newer.writeable;
+        }
+        if newer.label.is_some() {
+            self.label = newer.label;
+        }
+        if newer.states.is_some() {
+            self.states = newer.states;
+        }
+    }
+
+    fn is_fahrenheit(&self) -> bool {
+        self.unit
+            .as_deref()
+            .is_some_and(|unit| unit.contains('F') || unit.contains('f'))
+    }
+}
+
+/// One thermostat setpoint type.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Setpoint {
+    /// The key exactly as the server spelled it, used to address writes.
+    property_key: Option<Value>,
+    celsius: Option<f64>,
+}
+
+/// Battery state assembled from separate values.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct BatteryLevel {
+    level: Option<f64>,
+    low: Option<bool>,
+}
+
+impl BatteryLevel {
+    fn payload(&self) -> Option<Value> {
+        let mut out = serde_json::Map::new();
+        if let Some(level) = self.level {
+            out.insert("level".to_string(), json!(level));
+        }
+        if let Some(low) = self.low {
+            out.insert("low".to_string(), json!(low));
+        }
+        (!out.is_empty()).then_some(Value::Object(out))
+    }
+}
+
+/// One setpoint write a thermostat request turns into.
+struct SetpointWrite {
+    /// Normalized setpoint type, `None` when the thermostat reported no type at all.
+    key: Option<String>,
+    property_key: Option<Value>,
+    celsius: f64,
+    fahrenheit: bool,
+}
+
+/// Cuts remembered text to [`MAX_CACHED_TEXT_BYTES`] on a character boundary.
+fn bounded_text(text: &str) -> String {
+    let text = text.trim();
+    text[..text.floor_char_boundary(MAX_CACHED_TEXT_BYTES)].to_string()
+}
+
+/// Normalized `propertyKey`: `1` and `"1"` address the same setpoint type.
+fn key_text(key: Option<&Value>) -> String {
+    match key {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => bounded_text(text),
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(integer) => integer.to_string(),
+            None => bounded_text(&number.to_string()),
+        },
+        Some(other) => bounded_text(&other.to_string()),
+    }
+}
+
+fn metadata_key(value: &ZwaveValue) -> Option<ValueKey> {
+    Some((
+        value.command_class?,
+        value.property.clone()?,
+        key_text(value.property_key.as_ref()),
+    ))
+}
+
+/// Range-checks one requested temperature before anything is written.
+fn checked_setpoint(field: &str, requested: Option<f64>) -> SdkResult<Option<f64>> {
+    match requested {
+        Some(celsius)
+            if !celsius.is_finite()
+                || !(MIN_SETPOINT_CELSIUS..=MAX_SETPOINT_CELSIUS).contains(&celsius) =>
+        {
+            Err(SdkError::handler(
+                "invalid_setpoint",
+                format!(
+                    "{field} must be finite and in {MIN_SETPOINT_CELSIUS}..={MAX_SETPOINT_CELSIUS}, got {celsius}"
+                ),
+            ))
+        }
+        other => Ok(other),
+    }
+}
+
+/// Adds one setpoint write, merging a repeat of the same type and refusing two different
+/// temperatures for it.
+fn push_setpoint_write(
+    mounted: &MountedThing,
+    writes: &mut Vec<SetpointWrite>,
+    key: Option<String>,
+    celsius: f64,
+) -> SdkResult<()> {
+    if let Some(existing) = writes.iter().find(|write| write.key == key) {
+        if (existing.celsius - celsius).abs() > 0.01 {
+            return Err(SdkError::handler(
+                "invalid_thermostat_request",
+                "the request asks for two different temperatures for the same setpoint".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    let property_key = key
+        .as_deref()
+        .and_then(|key| mounted.setpoints.get(key))
+        .and_then(|setpoint| setpoint.property_key.clone());
+    let fahrenheit = mounted
+        .metadata_for(CC_THERMOSTAT_SETPOINT, "setpoint", key.as_deref())
+        .is_some_and(CachedMeta::is_fahrenheit);
+    writes.push(SetpointWrite {
+        key,
+        property_key,
+        celsius,
+        fahrenheit,
+    });
+    Ok(())
 }
 
 impl MountedThing {
@@ -790,7 +1046,8 @@ impl MountedThing {
             return self.emits(schema)
                 && (schema == &lock()
                     || schema == &schemas::cover()
-                    || schema == &zwave_notification());
+                    || schema == &zwave_notification()
+                    || schema == &schemas::battery());
         }
         // A newly discovered lock can suppress switching on a sibling even
         // though the kernel still remembers its earlier declarations.
@@ -804,6 +1061,14 @@ impl MountedThing {
         }
         if schema == &schemas::occupancy() {
             return self.emits(&zwave_notification());
+        }
+        // Read-only measurements are only produced from a value of the matching Command
+        // Class (and, for meters, unit), so a late one may add its schema.
+        if schema == &schemas::power()
+            || schema == &schemas::energy()
+            || schema == &schemas::battery()
+        {
+            return true;
         }
         (schema == &schemas::temperature() || schema == &schemas::humidity())
             && self.emits(&zwave_sensor())
@@ -842,18 +1107,128 @@ impl MountedThing {
         accepted.iter().any(|schema| !self.accepts(schema))
     }
 
+    /// Remembers what a value's metadata says (bounded), and the setpoint type a
+    /// `Thermostat Setpoint` value belongs to, even before it has a reading.
     fn absorb_metadata(&mut self, value: &ZwaveValue) {
-        if value.command_class != Some(CC_THERMOSTAT_SETPOINT) {
+        if value.command_class == Some(CC_THERMOSTAT_SETPOINT) && value.property_is("setpoint") {
+            let key = key_text(value.property_key.as_ref());
+            if self.setpoints.contains_key(&key) || self.setpoints.len() < MAX_SETPOINT_TYPES {
+                self.setpoints.entry(key).or_insert_with(|| Setpoint {
+                    property_key: value.property_key.clone(),
+                    celsius: None,
+                });
+            }
+        }
+        let (Some(metadata), Some(key)) = (value.metadata.as_ref(), metadata_key(value)) else {
+            return;
+        };
+        let cached = CachedMeta::from_metadata(metadata);
+        if cached == CachedMeta::default() {
             return;
         }
-        if !value.property_is("setpoint") {
+        if !self.value_meta.contains_key(&key)
+            && self.value_meta.len() >= MAX_CACHED_METADATA_PER_ENDPOINT
+        {
             return;
         }
-        if self.setpoint_property_key.is_none() {
-            self.setpoint_property_key = value.property_key.clone();
+        self.value_meta.entry(key).or_default().merge(cached);
+    }
+
+    /// Completes a live value's metadata from what the server declared earlier, so a
+    /// `value updated` without a unit is not read as Celsius or watts by default.
+    fn fill_metadata(&self, value: &mut ZwaveValue) {
+        let Some(key) = metadata_key(value) else {
+            return;
+        };
+        let Some(cached) = self.value_meta.get(&key) else {
+            return;
+        };
+        let metadata = value
+            .metadata
+            .get_or_insert_with(ZwaveValueMetadata::default);
+        if metadata.unit_str().is_none() {
+            metadata.unit = cached.unit.clone();
         }
-        if let Some(metadata) = value.metadata.as_ref() {
-            self.setpoint_unit_fahrenheit = metadata.is_fahrenheit();
+        if metadata.writeable.is_none() {
+            metadata.writeable = cached.writeable;
+        }
+        if metadata.label.is_none() {
+            metadata.label = cached.label.clone();
+        }
+        if metadata.states.is_none() {
+            metadata.states = cached.states.clone();
+        }
+    }
+
+    fn metadata_for(
+        &self,
+        command_class: u16,
+        property: &str,
+        property_key: Option<&str>,
+    ) -> Option<&CachedMeta> {
+        self.value_meta.get(&(
+            command_class,
+            ZwaveProperty::from(property),
+            property_key.unwrap_or_default().to_string(),
+        ))
+    }
+
+    /// `true` only when the device explicitly declared the value read-only.
+    fn refuses_writes(
+        &self,
+        command_class: u16,
+        property: &str,
+        property_key: Option<&str>,
+    ) -> bool {
+        self.metadata_for(command_class, property, property_key)
+            .is_some_and(|meta| meta.writeable == Some(false))
+    }
+
+    /// Records one setpoint reading under its type and refreshes the merged climate.
+    fn record_setpoint(&mut self, property_key: Option<&Value>, celsius: f64) {
+        let key = key_text(property_key);
+        if !self.setpoints.contains_key(&key) && self.setpoints.len() >= MAX_SETPOINT_TYPES {
+            return;
+        }
+        let slot = self.setpoints.entry(key).or_insert_with(|| Setpoint {
+            property_key: property_key.cloned(),
+            celsius: None,
+        });
+        slot.celsius = Some(celsius);
+        self.refresh_setpoints();
+    }
+
+    /// The setpoint type the single `target_celsius` stands for in `mode`: heating while
+    /// heating, cooling while cooling, the sole type of a single-setpoint thermostat, and
+    /// heating (or the lowest type) otherwise.
+    fn active_setpoint_key(&self, mode: Option<&str>) -> Option<String> {
+        let preferred = match mode {
+            Some("heat") => Some(SETPOINT_HEATING),
+            Some("cool") => Some(SETPOINT_COOLING),
+            Some("auto") => Some(SETPOINT_AUTO_CHANGEOVER),
+            _ => None,
+        };
+        if let Some(key) = preferred.filter(|key| self.setpoints.contains_key(*key)) {
+            return Some(key.to_string());
+        }
+        if self.setpoints.contains_key(SETPOINT_HEATING) && self.setpoints.len() > 1 {
+            return Some(SETPOINT_HEATING.to_string());
+        }
+        self.setpoints.keys().next().cloned()
+    }
+
+    /// Rebuilds the setpoint fields of `thermostat@1` from the tracked types.
+    fn refresh_setpoints(&mut self) {
+        let celsius = |key: &str| self.setpoints.get(key).and_then(|slot| slot.celsius);
+        let heat = celsius(SETPOINT_HEATING);
+        let cool = celsius(SETPOINT_COOLING);
+        let target = self
+            .active_setpoint_key(self.climate.mode.as_deref())
+            .and_then(|key| celsius(key.as_str()));
+        self.climate.heat_setpoint_celsius = heat;
+        self.climate.cool_setpoint_celsius = cool;
+        if target.is_some() {
+            self.climate.target_celsius = target;
         }
     }
 }
@@ -913,6 +1288,9 @@ fn project_endpoint(values: &[&ZwaveValue], context: &NodeContext<'_>) -> Option
         if command_classes.contains(&CC_NOTIFICATION) {
             emitted.push(zwave_notification());
         }
+        if values.iter().any(|value| is_battery_value(value)) {
+            emitted.push(schemas::battery());
+        }
         return Some(Projection {
             emitted,
             accepted: BTreeSet::from([lock()]),
@@ -925,6 +1303,9 @@ fn project_endpoint(values: &[&ZwaveValue], context: &NodeContext<'_>) -> Option
         let mut emitted = vec![schemas::cover(), names::name()];
         if command_classes.contains(&CC_NOTIFICATION) {
             emitted.push(zwave_notification());
+        }
+        if values.iter().any(|value| is_battery_value(value)) {
+            emitted.push(schemas::battery());
         }
         return Some(Projection {
             emitted,
@@ -978,6 +1359,22 @@ fn project_endpoint(values: &[&ZwaveValue], context: &NodeContext<'_>) -> Option
         if values.iter().any(|value| is_motion_value(value)) {
             push_emitted(schemas::occupancy());
         }
+    }
+    // Narrow: a meter or battery schema only for a value that actually carries it.
+    if values
+        .iter()
+        .any(|value| meter_kind(value) == Some(MeterKind::Power))
+    {
+        push_emitted(schemas::power());
+    }
+    if values
+        .iter()
+        .any(|value| meter_kind(value) == Some(MeterKind::Energy))
+    {
+        push_emitted(schemas::energy());
+    }
+    if values.iter().any(|value| is_battery_value(value)) {
+        push_emitted(schemas::battery());
     }
 
     // Node-level lock isolation (M11): a Door Lock anywhere on the node means no sibling
@@ -1319,7 +1716,7 @@ async fn run_session(
                 }
             }
             () = sleep_until_deadline(next_deadline) => {
-                sweep_expired(&mut live.pending);
+                sweep_expired(deps, &mut live);
             }
             maybe_command = command_rx.recv() => {
                 let Some(command) = maybe_command else {
@@ -1976,8 +2373,8 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
         };
         if kind == ZwaveEventKind::Notification {
             append_notification_facts(mounted, &args, &mut facts);
-        } else if args.new_value.is_some() {
-            let value = ZwaveValue {
+        } else {
+            let mut value = ZwaveValue {
                 command_class: args.command_class,
                 endpoint: Some(key.1),
                 property: args.property,
@@ -1985,7 +2382,13 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
                 value: args.new_value,
                 metadata: args.metadata,
             };
-            append_value_facts(mounted, &value, &mut facts);
+            // Remember what this event declares, then complete what it leaves out (live
+            // updates rarely repeat the unit).
+            mounted.absorb_metadata(&value);
+            mounted.fill_metadata(&mut value);
+            if value.value.is_some() {
+                append_value_facts(mounted, &value, &mut facts);
+            }
         }
         let pending = facts
             .iter()
@@ -2088,6 +2491,21 @@ fn apply_state(
 ) {
     // Reconcile against the full snapshot before applying mount caps. An endpoint
     // present with incomplete metadata is still present, especially for locks.
+    let listed: BTreeSet<u16> = state
+        .nodes
+        .iter()
+        .filter(|node| !node.is_controller())
+        .map(|node| node.node_id)
+        .collect();
+    // A node reported with no values, or not ready yet, is still being interviewed (often
+    // right after a reconnect): what it reports is partial, so none of its endpoints go.
+    let settled: BTreeSet<u16> = state
+        .nodes
+        .iter()
+        .filter(|node| !node.is_controller())
+        .filter(|node| !node.values.is_empty() && node.ready != Some(false))
+        .map(|node| node.node_id)
+        .collect();
     let active: BTreeSet<ThingKey> = state
         .nodes
         .iter()
@@ -2098,7 +2516,16 @@ fn apply_state(
                 .map(move |value| (node.node_id, value.endpoint_or_root()))
         })
         .collect();
-    retire_matching(rt, topology, |key| !active.contains(&key));
+    let critical: BTreeSet<ThingKey> = topology
+        .read()
+        .things
+        .iter()
+        .filter(|(_, thing)| thing.is_critical)
+        .map(|(key, _)| *key)
+        .collect();
+    retire_matching(rt, topology, |key| {
+        retire_on_snapshot(key, &listed, &settled, &active, &critical)
+    });
     let mut nodes = state.nodes.iter().filter(|node| !node.is_controller());
     let projected: Vec<_> = nodes.by_ref().take(cfg.max_nodes).collect();
     if nodes.next().is_some() {
@@ -2111,6 +2538,28 @@ fn apply_state(
         apply_node(rt, topology, node, cfg);
     }
     refresh_names(topology, projected);
+}
+
+/// Whether a reconnect snapshot retires the Thing at `key`.
+///
+/// Only a node the server no longer lists goes. A listed node keeps every endpoint while
+/// its report is partial, and a Critical endpoint (a lock, a garage door) is kept for as
+/// long as its node is listed: only `node removed` or the node leaving the list retires it.
+fn retire_on_snapshot(
+    key: ThingKey,
+    listed: &BTreeSet<u16>,
+    settled: &BTreeSet<u16>,
+    active: &BTreeSet<ThingKey>,
+    critical: &BTreeSet<ThingKey>,
+) -> bool {
+    let (node_id, _) = key;
+    if !listed.contains(&node_id) {
+        return true;
+    }
+    if active.contains(&key) || !settled.contains(&node_id) {
+        return false;
+    }
+    !critical.contains(&key)
 }
 
 /// Mounts or refreshes the Things of one node.
@@ -2213,6 +2662,12 @@ fn apply_node(
                 existing = None;
             }
         }
+        // What the server declared about these values survives a re-projection of the same
+        // hardware, so a snapshot that omits metadata does not lose the units.
+        let previous_meta = existing
+            .as_ref()
+            .map(|previous| previous.value_meta.clone())
+            .unwrap_or_default();
         let handle = match existing {
             Some(mut previous) => {
                 if let Err(err) = previous.widen_emitted(rt, &projection.emitted) {
@@ -2259,8 +2714,9 @@ fn apply_node(
             is_critical: projection.is_critical,
             switch_command_class: projection.switch_command_class,
             climate: ThermostatState::default(),
-            setpoint_property_key: None,
-            setpoint_unit_fahrenheit: false,
+            setpoints: BTreeMap::new(),
+            battery: BatteryLevel::default(),
+            value_meta: previous_meta,
         };
         for value in &values {
             mounted.absorb_metadata(value);
@@ -2268,7 +2724,9 @@ fn apply_node(
 
         let mut facts = Vec::new();
         for value in &values {
-            append_value_facts(&mut mounted, value, &mut facts);
+            let mut value = (*value).clone();
+            mounted.fill_metadata(&mut value);
+            append_value_facts(&mut mounted, &value, &mut facts);
         }
 
         {
@@ -2533,6 +2991,8 @@ fn append_value_facts(
                     .or_else(|| value.as_str().and_then(thermostat_mode_canonical))
                 {
                     mounted.climate.mode = Some(mode.to_string());
+                    // The single target follows the setpoint type of the new mode.
+                    mounted.refresh_setpoints();
                     push_thermostat(mounted, facts);
                 }
             }
@@ -2543,14 +3003,130 @@ fn append_value_facts(
                     .as_f64()
                     .and_then(|raw| normalize_temperature(raw, value.unit()))
                 {
-                    mounted.climate.target_celsius = Some(celsius);
+                    mounted.record_setpoint(value.property_key.as_ref(), celsius);
                     push_thermostat(mounted, facts);
                 }
+            }
+        }
+        CC_THERMOSTAT_OPERATING_STATE => {
+            // What the equipment is doing now; the mode it is set to (CC 64) is untouched.
+            if property == "state" {
+                if let Some(action) = value.as_i64().and_then(hvac_action_name) {
+                    mounted.climate.hvac_action = Some(action.to_string());
+                    push_thermostat(mounted, facts);
+                }
+            }
+        }
+        CC_BATTERY => {
+            if property == "level" {
+                if let Some(level) = value.as_f64().and_then(normalize_battery_level) {
+                    mounted.battery.level = Some(level);
+                } else {
+                    return;
+                }
+            } else if property == "isLow" {
+                if let Some(low) = value.as_bool() {
+                    mounted.battery.low = Some(low);
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+            if let Some(payload) = mounted.battery.payload() {
+                push_fact(mounted, facts, schemas::battery(), payload);
+            }
+        }
+        CC_METER => {
+            let Some(raw) = value.as_f64() else {
+                return;
+            };
+            match meter_kind(value) {
+                Some(MeterKind::Power) => {
+                    if let Some(watts) = meter_convert(raw, value.unit()) {
+                        push_fact(mounted, facts, schemas::power(), json!({ "watts": watts }));
+                    }
+                }
+                Some(MeterKind::Energy) => {
+                    if let Some(kwh) = meter_convert(raw, value.unit()) {
+                        if kwh >= 0.0 {
+                            push_fact(
+                                mounted,
+                                facts,
+                                schemas::energy(),
+                                json!({ "kwh": kwh, "cumulative": true }),
+                            );
+                        }
+                    }
+                }
+                None => {}
             }
         }
         CC_MULTILEVEL_SENSOR => append_sensor_facts(mounted, value, &property, facts),
         CC_NOTIFICATION => append_motion_facts(mounted, value, facts),
         _ => {}
+    }
+}
+
+/// What a `Meter` value measures, read from its unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeterKind {
+    /// Instantaneous power (`W`, `kW`), published in watts.
+    Power,
+    /// Accumulated energy (`kWh`, `Wh`), published in kilowatt-hours.
+    Energy,
+}
+
+/// `Some` only for a `Meter` `value` whose unit is power or energy; voltage, current and
+/// gas or water meters are not projected.
+fn meter_kind(value: &ZwaveValue) -> Option<MeterKind> {
+    if value.command_class != Some(CC_METER) || !value.property_is("value") {
+        return None;
+    }
+    match value.unit()?.trim().to_ascii_lowercase().as_str() {
+        "w" | "kw" => Some(MeterKind::Power),
+        "kwh" | "wh" => Some(MeterKind::Energy),
+        _ => None,
+    }
+}
+
+/// Converts a meter reading in `unit` into watts (power) or kilowatt-hours (energy):
+/// `kW * 1000` and `Wh / 1000`.
+fn meter_convert(raw: f64, unit: Option<&str>) -> Option<f64> {
+    let converted = match unit?.trim().to_ascii_lowercase().as_str() {
+        "w" | "kwh" => raw,
+        "kw" => raw * 1000.0,
+        "wh" => raw / 1000.0,
+        _ => return None,
+    };
+    converted.is_finite().then_some(converted)
+}
+
+/// A `Battery` value that becomes `battery@1`.
+fn is_battery_value(value: &ZwaveValue) -> bool {
+    value.command_class == Some(CC_BATTERY)
+        && (value.property_is("level") || value.property_is("isLow"))
+}
+
+/// Battery level in percent; anything outside `0..=100` is not a level.
+fn normalize_battery_level(raw: f64) -> Option<f64> {
+    (raw.is_finite() && (0.0..=100.0).contains(&raw)).then_some(raw)
+}
+
+/// Maps a `Thermostat Operating State` code onto the `hvac_action` spelling.
+///
+/// `0` idle, `1` heating, `2` cooling, `3` fan only, `4` pending heat, `5` pending
+/// cool, `6` venting; the auxiliary and staged codes (`7..=11`) are heating or cooling.
+fn hvac_action_name(state: i64) -> Option<&'static str> {
+    match state {
+        0 => Some("idle"),
+        1 | 7 | 8 | 10 | 11 => Some("heating"),
+        2 | 9 => Some("cooling"),
+        3 => Some("fan"),
+        4 => Some("pending_heat"),
+        5 => Some("pending_cool"),
+        6 => Some("venting"),
+        _ => None,
     }
 }
 
@@ -2794,19 +3370,33 @@ async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-fn sweep_expired(pending: &mut HashMap<u64, PendingCommand>) {
+/// Fails every command whose deadline passed. A network-management command that timed
+/// out is undone in the session (unless an event has moved it on since), so adding,
+/// removing or re-routing devices never stays stuck until the next reconnect.
+fn sweep_expired(deps: &Deps<'_>, live: &mut Live) {
     let now = tokio::time::Instant::now();
-    let expired: Vec<u64> = pending
+    let expired: Vec<u64> = live
+        .pending
         .iter()
         .filter(|(_, command)| command.deadline <= now)
         .map(|(message_id, _)| *message_id)
         .collect();
     for message_id in expired {
-        if let Some(command) = pending.remove(&message_id) {
-            let _ = command.respond.send(Err(SdkError::Timeout(
-                "z-wave command timed out waiting for a result".to_string(),
-            )));
+        let Some(command) = live.pending.remove(&message_id) else {
+            continue;
+        };
+        if let PendingKind::Controller(pending) = command.kind {
+            if live.session.rollback(pending.undo) {
+                publish_status(deps.controller, &live.session);
+            }
+            tracing::warn!(
+                phase = live.session.state().phase(),
+                "The Z-Wave server did not answer a network request in time"
+            );
         }
+        let _ = command.respond.send(Err(SdkError::Timeout(
+            "z-wave command timed out waiting for a result".to_string(),
+        )));
     }
 }
 
@@ -3059,6 +3649,137 @@ mod tests {
         let unsupported = ZwaveValue::new(1, 0, "Temperature");
         assert!(project_endpoint(&[&unsupported], &NodeContext::default()).is_none());
         assert!(project_endpoint(&[], &NodeContext::default()).is_none());
+    }
+
+    fn metered(property: &str, unit: &str) -> ZwaveValue {
+        ZwaveValue::new(CC_METER, 0, property)
+            .with_property_key(json!(65537))
+            .with_metadata(ZwaveValueMetadata {
+                unit: Some(unit.to_string()),
+                ..Default::default()
+            })
+    }
+
+    #[test]
+    fn meters_project_only_power_and_energy_units() {
+        assert_eq!(meter_kind(&metered("value", "W")), Some(MeterKind::Power));
+        assert_eq!(meter_kind(&metered("value", "kW")), Some(MeterKind::Power));
+        assert_eq!(
+            meter_kind(&metered("value", "kWh")),
+            Some(MeterKind::Energy)
+        );
+        assert_eq!(meter_kind(&metered("value", "Wh")), Some(MeterKind::Energy));
+        assert_eq!(meter_kind(&metered("value", "V")), None);
+        assert_eq!(meter_kind(&metered("reset", "kWh")), None);
+        assert_eq!(meter_kind(&ZwaveValue::new(CC_METER, 0, "value")), None);
+        assert_eq!(meter_convert(1.5, Some("kW")), Some(1500.0));
+        assert_eq!(meter_convert(42.0, Some("W")), Some(42.0));
+        assert_eq!(meter_convert(2500.0, Some("Wh")), Some(2.5));
+        assert_eq!(meter_convert(12.5, Some("kWh")), Some(12.5));
+        assert_eq!(meter_convert(1.0, Some("A")), None);
+        assert_eq!(meter_convert(1.0, None), None);
+
+        let power_only = project_endpoint(
+            &[&metered("value", "W"), &metered("value", "V")],
+            &NodeContext::default(),
+        )
+        .expect("a power meter projects");
+        assert_eq!(power_only.emitted, vec![schemas::power(), names::name()]);
+        assert!(power_only.accepted.is_empty());
+        let voltage_only = project_endpoint(&[&metered("value", "V")], &NodeContext::default());
+        assert!(
+            voltage_only.is_none(),
+            "a voltage reading alone mounts nothing"
+        );
+    }
+
+    #[test]
+    fn batteries_project_on_standard_and_critical_endpoints() {
+        let level = ZwaveValue::new(CC_BATTERY, 0, "level").with_value(json!(80));
+        let projection = project_endpoint(&[&level], &NodeContext::default()).unwrap();
+        assert_eq!(projection.emitted, vec![schemas::battery(), names::name()]);
+        let lock_projection = project_endpoint(
+            &[&ZwaveValue::new(CC_DOOR_LOCK, 0, "currentMode"), &level],
+            &node_context(None, true),
+        )
+        .unwrap();
+        assert!(lock_projection.emitted.contains(&schemas::battery()));
+        assert_eq!(lock_projection.accepted, BTreeSet::from([lock()]));
+        assert_eq!(normalize_battery_level(100.0), Some(100.0));
+        assert_eq!(normalize_battery_level(255.0), None);
+        assert_eq!(normalize_battery_level(f64::NAN), None);
+    }
+
+    #[test]
+    fn operating_states_map_to_hvac_actions() {
+        assert_eq!(hvac_action_name(0), Some("idle"));
+        assert_eq!(hvac_action_name(1), Some("heating"));
+        assert_eq!(hvac_action_name(2), Some("cooling"));
+        assert_eq!(hvac_action_name(3), Some("fan"));
+        assert_eq!(hvac_action_name(4), Some("pending_heat"));
+        assert_eq!(hvac_action_name(5), Some("pending_cool"));
+        assert_eq!(hvac_action_name(6), Some("venting"));
+        assert_eq!(hvac_action_name(99), None);
+    }
+
+    #[test]
+    fn setpoint_keys_normalize_numbers_and_strings() {
+        assert_eq!(key_text(Some(&json!(1))), "1");
+        assert_eq!(key_text(Some(&json!("1"))), "1");
+        assert_eq!(key_text(Some(&json!(" 2 "))), "2");
+        assert_eq!(key_text(None), "");
+        assert_eq!(key_text(Some(&Value::Null)), "");
+        assert!(key_text(Some(&json!("x".repeat(500)))).len() <= MAX_CACHED_TEXT_BYTES);
+    }
+
+    #[test]
+    fn reconnect_snapshots_only_retire_nodes_that_left() {
+        let listed = BTreeSet::from([4, 9]);
+        let settled = BTreeSet::from([9]);
+        let active = BTreeSet::from([(9, 0)]);
+        let critical = BTreeSet::from([(4, 0), (9, 2)]);
+        let retire = |key| retire_on_snapshot(key, &listed, &settled, &active, &critical);
+        assert!(retire((7, 0)), "a node the server no longer lists goes");
+        assert!(
+            !retire((4, 0)),
+            "a node still being interviewed keeps its lock"
+        );
+        assert!(
+            !retire((4, 1)),
+            "a node still being interviewed keeps every endpoint"
+        );
+        assert!(!retire((9, 0)));
+        assert!(
+            retire((9, 1)),
+            "a settled node that lost a Standard endpoint drops it"
+        );
+        assert!(
+            !retire((9, 2)),
+            "a Critical endpoint stays while its node is listed"
+        );
+    }
+
+    #[test]
+    fn cached_metadata_keeps_earlier_fields_and_bounds_text() {
+        let mut cached = CachedMeta::from_metadata(&ZwaveValueMetadata {
+            unit: Some("°F".to_string()),
+            writeable: Some(false),
+            label: Some("L".repeat(500)),
+            ..Default::default()
+        });
+        assert!(cached.is_fahrenheit());
+        assert!(cached.label.as_deref().unwrap().len() <= MAX_CACHED_TEXT_BYTES);
+        cached.merge(CachedMeta {
+            writeable: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(cached.unit.as_deref(), Some("°F"));
+        assert_eq!(cached.writeable, Some(true));
+        let huge_states = CachedMeta::from_metadata(&ZwaveValueMetadata {
+            states: Some(json!({ "k": "v".repeat(MAX_CACHED_STATES_BYTES) })),
+            ..Default::default()
+        });
+        assert_eq!(huge_states.states, None);
     }
 
     #[test]

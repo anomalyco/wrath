@@ -34,8 +34,13 @@ pub const CC_BINARY_SWITCH: u16 = 37;
 pub const CC_MULTILEVEL_SWITCH: u16 = 38;
 /// Command Class identifier for `Multilevel Sensor` (`0x31`).
 pub const CC_MULTILEVEL_SENSOR: u16 = 49;
+/// Command Class identifier for `Meter` (`0x32`): power, energy, voltage and current.
+pub const CC_METER: u16 = 50;
 /// Command Class identifier for `Thermostat Mode` (`0x40`).
 pub const CC_THERMOSTAT_MODE: u16 = 64;
+/// Command Class identifier for `Thermostat Operating State` (`0x42`): what the HVAC
+/// equipment is doing right now (idle, heating, cooling), not the mode it is set to.
+pub const CC_THERMOSTAT_OPERATING_STATE: u16 = 66;
 /// Command Class identifier for `Thermostat Setpoint` (`0x43`).
 pub const CC_THERMOSTAT_SETPOINT: u16 = 67;
 /// Command Class identifier for `Door Lock` (`0x62`).
@@ -50,6 +55,8 @@ pub const CC_CONFIGURATION: u16 = 112;
 pub const CC_NOTIFICATION: u16 = 113;
 /// Command Class identifier for the legacy `Lock` Command Class (`0x76`).
 pub const CC_LEGACY_LOCK: u16 = 118;
+/// Command Class identifier for `Battery` (`0x80`).
+pub const CC_BATTERY: u16 = 128;
 
 /// `Door Lock` `currentMode`/`targetMode` value for a fully secured (locked) bolt.
 pub const DOOR_LOCK_SECURED: u8 = 255;
