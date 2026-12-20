@@ -212,6 +212,8 @@ pub fn esphome_schemas() -> Vec<Schema> {
         number_schema(),
         select_schema(),
         text_sensor_schema(),
+        // The shared name definition: every Thing here publishes the name it is shown by.
+        wrath_adapter_sdk::names::name_schema(),
     ]
 }
 

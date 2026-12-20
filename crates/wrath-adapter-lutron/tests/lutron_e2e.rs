@@ -23,6 +23,7 @@ use wrath_adapter_lutron::{
     build_lutron_adapter, leap_tls_config, CommuniqueType, LeapHeader, LeapMessage, LutronConfig,
     ZoneKind, DEFAULT_LEAP_PORT,
 };
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{self, AdapterErrorPayload};
 use wrath_adapter_sdk::tcp_json::DuplexConnector;
 use wrath_adapter_sdk::TestHarness;
@@ -468,15 +469,37 @@ async fn discovery_mounts_dimmer_switch_and_occupancy_things() {
         .resolve(&Path::new(cfg.zone_path("2")).unwrap())
         .expect("wall switch zone 2 must be mounted");
     let wall_switch = paths.get(switch_id).unwrap();
-    assert_eq!(wall_switch.schemas_emitted, vec![schemas::switch()]);
+    assert_eq!(wall_switch.schemas_emitted, vec![schemas::switch(), names::name()]);
     assert_eq!(wall_switch.schemas_accepted, vec![schemas::switch()]);
 
     let occ_id = paths
         .resolve(&Path::new(cfg.occupancy_path("1")).unwrap())
         .expect("occupancy group 1 must be mounted");
     let occ = paths.get(occ_id).unwrap();
-    assert_eq!(occ.schemas_emitted, vec![schemas::occupancy()]);
+    assert_eq!(occ.schemas_emitted, vec![schemas::occupancy(), names::name()]);
     assert!(occ.schemas_accepted.is_empty());
+
+    // Every mounted Thing publishes a retained name, distinct and within the limit.
+    let shown = |id| {
+        harness
+            .bus()
+            .retained_event(id, &names::name())
+            .expect("a retained name")
+            .payload["name"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let dimmer_name = shown(dimmer_id);
+    let switch_name = shown(switch_id);
+    let occ_name = shown(occ_id);
+    assert_eq!(dimmer_name, "Dimmer 1");
+    assert_eq!(switch_name, "Switch 1");
+    for name in [&dimmer_name, &switch_name, &occ_name] {
+        assert!(!name.is_empty() && name.len() <= names::MAX_NAME_LEN, "{name}");
+    }
+    assert_ne!(occ_name, dimmer_name);
+    assert_ne!(occ_name, switch_name);
 
     // Bridge controller device must not be mounted as a zone.
     assert!(paths.resolve(&Path::new("/lutron/zone/bridge").unwrap()).is_none());

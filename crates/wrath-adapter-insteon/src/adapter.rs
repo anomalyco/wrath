@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{
     self, BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState,
     TypedSchema,
@@ -65,6 +66,9 @@ pub struct InsteonConfig {
     /// Wrath Path under `owned_prefix` (e.g. `"/home/living_room/ceiling_lamp"`).
     /// Insteon PLM hardware EEPROM stores only hex addresses, never room/friendly names.
     pub device_paths: BTreeMap<String, String>,
+    /// Optional mapping from Insteon address (e.g. `"aa.bb.cc"`) to the name the device is
+    /// shown by. A device without one is shown as `Insteon aa.bb.cc`.
+    pub device_names: BTreeMap<String, String>,
     /// Linked addresses to skip without contacting them.
     pub ignore_addresses: Vec<String>,
     /// Only mount devices that answer a status query during discovery.
@@ -84,6 +88,7 @@ impl Default for InsteonConfig {
             hardware_spec: DEFAULT_HARDWARE_SPEC.to_string(),
             session: PlmSessionConfig::default(),
             device_paths: BTreeMap::new(),
+            device_names: BTreeMap::new(),
             ignore_addresses: Vec::new(),
             hide_unresponsive: false,
             poll_initial_status: true,
@@ -291,6 +296,7 @@ impl InsteonAdapter {
             hardware_spec,
             session,
             device_paths,
+            device_names,
             ignore_addresses,
             hide_unresponsive,
             poll_initial_status,
@@ -308,6 +314,12 @@ impl InsteonAdapter {
                 .map(|(addr, path)| Ok((addr.parse()?, path)))
                 .collect::<SdkResult<_>>()?,
             ignored: ignore_addresses.iter().map(|addr| addr.parse()).collect::<SdkResult<_>>()?,
+            names: display_names(
+                device_names
+                    .into_iter()
+                    .map(|(addr, name)| Ok((addr.parse()?, name)))
+                    .collect::<SdkResult<Vec<_>>>()?,
+            ),
             hide_unresponsive,
             poll_initial_status,
             catalog_path,
@@ -336,6 +348,8 @@ impl InsteonAdapter {
             .hardware(hardware_spec)
             .register_schema(schemas::availability_schema())
             .emit_schema(schemas::availability())
+            .register_schema(names::name_schema())
+            .emit_schema(names::name())
             .emit_typed_schema::<TemperatureReading>()
             .emit_typed_schema::<HumidityReading>()
             .on_request_typed::<SwitchState, _, _>(all_glob, move |req, desired| {
@@ -440,6 +454,8 @@ impl InsteonAdapter {
 #[derive(Clone)]
 struct Discovery {
     paths: BTreeMap<InsteonAddress, String>,
+    /// Configured names, cleaned and told apart, by address.
+    names: BTreeMap<InsteonAddress, String>,
     ignored: BTreeSet<InsteonAddress>,
     hide_unresponsive: bool,
     poll_initial_status: bool,
@@ -765,10 +781,19 @@ impl DiscoveryRun<'_> {
             None => {
                 let mut emitted = category.schemas_emitted();
                 emitted.push(schemas::availability());
+                emitted.push(names::name());
                 self.rt
                     .mount_thing(&path, emitted, category.schemas_accepted())?
             }
         };
+        // Published on every discovery, so a renamed device shows its new name on the same Thing.
+        // Preserve path-derived friendly names for devices mapped via `device_paths` unless an
+        // explicit `device_names` entry is configured.
+        if self.config.names.contains_key(&addr) || !self.config.paths.contains_key(&addr) {
+            if let Err(error) = names::publish(&thing, &display_name(&self.config.names, addr)) {
+                tracing::debug!(%error, address = %addr, "could not publish an Insteon name");
+            }
+        }
         let mut registry = self.state.devices.write();
         if let Some(entry) = registry
             .current_mut(addr, thing.path())
@@ -799,6 +824,71 @@ impl DiscoveryRun<'_> {
         registry.mount(managed.clone());
         Ok(managed)
     }
+}
+
+/// Configured names cleaned of control characters and outer space, empty ones dropped, and a
+/// name given to two devices told apart by each device's address.
+fn display_names(configured: Vec<(InsteonAddress, String)>) -> BTreeMap<InsteonAddress, String> {
+    let cleaned: BTreeMap<InsteonAddress, String> = configured
+        .into_iter()
+        .map(|(addr, name)| (addr, clean_name(&name)))
+        .filter(|(_, name)| !name.is_empty())
+        .collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for name in cleaned.values() {
+        *counts.entry(name.to_lowercase()).or_default() += 1;
+    }
+    cleaned
+        .into_iter()
+        .map(|(addr, name)| {
+            let repeated = counts.get(&name.to_lowercase()).is_some_and(|count| *count > 1);
+            let shown = if repeated {
+                fit_name(&name, &format!(" ({addr})"))
+            } else {
+                fit_name(&name, "")
+            };
+            (addr, shown)
+        })
+        .collect()
+}
+
+/// The name `addr` is shown by: its configured name, else `Insteon aa.bb.cc`.
+fn display_name(names: &BTreeMap<InsteonAddress, String>, addr: InsteonAddress) -> String {
+    names
+        .get(&addr)
+        .cloned()
+        .unwrap_or_else(|| format!("Insteon {addr}"))
+}
+
+/// `raw` without control characters, with outer space trimmed.
+fn clean_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// `stem` cut at a character boundary so `stem` plus `suffix` fits in
+/// [`names::MAX_NAME_LEN`] bytes; the suffix that tells two names apart is always kept whole.
+fn fit_name(stem: &str, suffix: &str) -> String {
+    let suffix = cut_to(suffix, names::MAX_NAME_LEN / 2);
+    let mut out = cut_to(stem, names::MAX_NAME_LEN - suffix.len())
+        .trim_end()
+        .to_string();
+    out.push_str(suffix);
+    out
+}
+
+/// The longest start of `text` that fits in `max` bytes, cut at a character boundary.
+fn cut_to(text: &str, max: usize) -> &str {
+    let end = text
+        .char_indices()
+        .map(|(index, ch)| index + ch.len_utf8())
+        .take_while(|end| *end <= max)
+        .last()
+        .unwrap_or(0);
+    &text[..end]
 }
 
 fn collapse_aldb_records(records: &[AllLinkRecord]) -> BTreeMap<InsteonAddress, (u8, u8, u8)> {
@@ -1354,6 +1444,36 @@ mod tests {
         let state = AdapterState::default();
         state.devices.write().mount(device.clone());
         (harness, state, device)
+    }
+
+    #[test]
+    fn configured_names_are_cleaned_bounded_and_told_apart() {
+        let a = InsteonAddress::new(1, 2, 3);
+        let b = InsteonAddress::new(4, 5, 6);
+        let c = InsteonAddress::new(7, 8, 9);
+        let d = InsteonAddress::new(0x0a, 0x0b, 0x0c);
+        let shown_names = display_names(vec![
+            (a, " Porch\u{7}Light \n".to_string()),
+            (b, "porch light".to_string()),
+            (c, "é".repeat(names::MAX_NAME_LEN)),
+            (d, " \t ".to_string()),
+        ]);
+        assert_eq!(display_name(&shown_names, a), "PorchLight");
+        assert_eq!(display_name(&shown_names, b), "porch light");
+        let long = display_name(&shown_names, c);
+        assert!(long.len() <= names::MAX_NAME_LEN && long.starts_with('é'));
+        assert_eq!(display_name(&shown_names, d), "Insteon 0a.0b.0c");
+
+        let twins = display_names(vec![(a, "Lamp".to_string()), (b, "LAMP".to_string())]);
+        assert_eq!(display_name(&twins, a), "Lamp (01.02.03)");
+        assert_eq!(display_name(&twins, b), "LAMP (04.05.06)");
+        let long_twins = display_names(vec![
+            (a, "x".repeat(names::MAX_NAME_LEN + 9)),
+            (b, "x".repeat(names::MAX_NAME_LEN + 9)),
+        ]);
+        let shown = display_name(&long_twins, b);
+        assert!(shown.len() <= names::MAX_NAME_LEN && shown.ends_with(" (04.05.06)"));
+        assert_ne!(display_name(&long_twins, a), shown);
     }
 
     fn catalog_file(label: &str) -> PathBuf {

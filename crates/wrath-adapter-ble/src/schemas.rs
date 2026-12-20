@@ -39,6 +39,7 @@ use serde_json::json;
 use wrath_adapter_sdk::schemas::{
     humidity as sdk_humidity, temperature as sdk_temperature, TypedSchema,
 };
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::wrath_core::{SafetyClass, Schema, SchemaName};
 
 /// The canonical `temperature@1` and `humidity@1` descriptors, re-exported so a caller does
@@ -354,6 +355,7 @@ pub fn ble_schemas() -> Vec<Schema> {
         battery_schema(),
         button_schema(),
         ble_advertisement_schema(),
+        names::name_schema(),
     ]
 }
 
@@ -372,6 +374,7 @@ pub fn ble_emitted_schema_names() -> Vec<SchemaName> {
         co2(),
         battery(),
         button(),
+        names::name(),
     ]
 }
 
@@ -404,6 +407,7 @@ mod tests {
                 "battery@1".to_string(),
                 "button@1".to_string(),
                 "ble.advertisement@1".to_string(),
+                "name@1".to_string(),
             ]
         );
     }
@@ -454,6 +458,7 @@ mod tests {
             .map(|name| name.as_str().to_string())
             .collect();
         assert!(!emitted.contains(&"ble.advertisement@1".to_string()));
-        assert_eq!(emitted.len(), 9);
+        assert!(emitted.contains(&"name@1".to_string()));
+        assert_eq!(emitted.len(), 10);
     }
 }

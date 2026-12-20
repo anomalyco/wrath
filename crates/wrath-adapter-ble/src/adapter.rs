@@ -34,6 +34,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use tokio::sync::watch;
 
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
 use wrath_adapter_sdk::wrath_core::{
     BusAction, CoreError, DeliveryClass, Grant, GrantEffect, GrantTarget, Path, PrincipalId,
@@ -41,7 +42,10 @@ use wrath_adapter_sdk::wrath_core::{
 };
 
 use crate::adv::RawAdvertisement;
-use crate::pure_codec::{BleEffect, BleFact, BleInput, BleReducer, BleSchema};
+use crate::pure_codec::{BleEffect, BleFact, BleInput, BleReducer, BleSchema, MAX_NAME_BYTES};
+
+// A name the pure core builds always fits the hub's name limit.
+const _: () = assert!(MAX_NAME_BYTES == names::MAX_NAME_LEN);
 use crate::schemas::{self, ble_advertisement, ble_emitted_schema_names, ble_schemas};
 use crate::source::{advertisement_from_json, BleAdvertisementSource};
 
@@ -240,7 +244,7 @@ async fn apply_effects(
         match effect {
             BleEffect::MountThing { path, schema } => {
                 let name = schema_name(schema);
-                match rt.mount_thing(&path, vec![name], Vec::new()) {
+                match rt.mount_thing(&path, vec![name, names::name()], Vec::new()) {
                     Ok(_) => shell.mark_discovered(),
                     Err(err) => {
                         tracing::warn!(
@@ -259,6 +263,13 @@ async fn apply_effects(
                     "A Bluetooth sensor reading has no device in the hub; skipping it"
                 ),
             },
+            BleEffect::PublishName { path, name } => {
+                if let Some(handle) = rt.thing(&path) {
+                    if let Err(err) = names::publish(&handle, &name) {
+                        tracing::debug!(path = %path, error = %err, "could not publish a Bluetooth sensor name");
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -525,6 +536,7 @@ mod tests {
             "co2@1",
             "battery@1",
             "button@1",
+            "name@1",
         ] {
             assert!(emitted.contains(&expected), "missing {expected}");
         }
@@ -536,6 +548,62 @@ mod tests {
             manifest.schemas_accepted.is_empty(),
             "a passive sensor accepts no Request"
         );
+    }
+
+    #[tokio::test]
+    async fn two_sensors_publish_distinct_retained_names_per_reading() {
+        let harness = wrath_adapter_sdk::TestHarness::new();
+        let (source, sender) = crate::source::ChannelSource::new(8).expect("channel builds");
+        let adapter = BleAdapter::build(BleAdapterConfig::new().without_bus_source(), Arc::new(source))
+            .expect("builds");
+        harness.mount_app(adapter.app()).await.expect("mounts");
+        // BTHome v2: 25.00 degrees and 50.55 percent, named `Sensor A` (with a stray control byte).
+        let frame = |mac: [u8; 6], name: &[u8]| {
+            let mut payload = vec![0x02, 0x01, 0x06];
+            payload.push(u8::try_from(name.len() + 1).unwrap());
+            payload.push(0x09);
+            payload.extend_from_slice(name);
+            payload.extend_from_slice(&[0x0A, 0x16, 0xD2, 0xFC, 0x40, 0x02, 0xC4, 0x09, 0x03, 0xBF, 0x13]);
+            RawAdvertisement::new(crate::adv::MacAddress::new(mac), Some(-60), payload)
+        };
+        let first = [0x54, 0x48, 0xE6, 0x8F, 0x80, 0xA5];
+        let second = [0x54, 0x48, 0xE6, 0x8F, 0x80, 0xA6];
+        sender.try_send(frame(first, b"Sensor A\x07")).expect("sends");
+        sender.try_send(frame(second, b"Sensor A")).expect("sends");
+        adapter.wait_discovered().await.expect("discovered");
+
+        let bus = harness.bus();
+        let mut shown = Vec::new();
+        for path in [
+            "/ble/sensor-a/temperature",
+            "/ble/sensor-a/humidity",
+            "/ble/sensor-a-2/temperature",
+            "/ble/sensor-a-2/humidity",
+        ] {
+            let mut name = None;
+            for _ in 0..200 {
+                let id = bus.paths().resolve(&Path::new(path).expect("path"));
+                if let Some(event) = id.and_then(|id| bus.retained_event(id, &names::name())) {
+                    name = event.payload["name"].as_str().map(str::to_owned);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            shown.push(name.unwrap_or_else(|| panic!("no name for {path}")));
+        }
+        assert_eq!(
+            shown,
+            vec![
+                "Sensor A Temperature".to_string(),
+                "Sensor A Humidity".to_string(),
+                "Sensor A Temperature (54:48:E6:8F:80:A6)".to_string(),
+                "Sensor A Humidity (54:48:E6:8F:80:A6)".to_string(),
+            ]
+        );
+        for name in &shown {
+            assert!(name.len() <= names::MAX_NAME_LEN);
+        }
+        harness.shutdown();
     }
 
     #[test]
