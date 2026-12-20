@@ -929,6 +929,48 @@ pub fn activation_deadline(deadline_ms: u64) -> u64 {
     deadline_ms.clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS)
 }
 
+/// Extra queue budget per additional device owned by the same adapter inside one Scene
+/// activation. Half-duplex serial transports (such as an Insteon PLM at about 500 ms per
+/// Direct ACK) serialize concurrent writes behind one lock; a flat per-entry deadline
+/// otherwise expires the tail of a large scene while the adapter is still draining it.
+/// Matches the HomeKit bridge's batch write budget.
+pub const SCENE_SIBLING_QUEUE_BUDGET_MS: u64 = 1_500;
+
+/// Widens each request's deadline by [`SCENE_SIBLING_QUEUE_BUDGET_MS`] for every other
+/// device in `events` that shares its owning adapter, capped at `max_ms` and
+/// [`MAX_FLOW_REQUEST_DEADLINE_MS`]. Requests whose owner is unknown, or that are the only
+/// device of their owner, keep their deadline. Pass only ordinary requests: changes that
+/// wait for a person already wait the longest the hub allows.
+pub fn scale_deadlines_per_owner(
+    events: &mut [Event],
+    owner_of: &dyn Fn(ThingId) -> Option<PrincipalId>,
+    max_ms: u64,
+) {
+    let owners: Vec<Option<PrincipalId>> = events.iter().map(|ev| owner_of(ev.thing_id)).collect();
+    let mut devices: BTreeMap<&PrincipalId, BTreeSet<ThingId>> = BTreeMap::new();
+    for (event, owner) in events.iter().zip(&owners) {
+        if let Some(owner) = owner {
+            devices.entry(owner).or_default().insert(event.thing_id);
+        }
+    }
+    let siblings: Vec<usize> = owners
+        .iter()
+        .map(|owner| owner.as_ref().and_then(|o| devices.get(o)).map_or(1, BTreeSet::len))
+        .collect();
+    let cap = max_ms.clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS);
+    for (event, siblings) in events.iter_mut().zip(siblings) {
+        if siblings < 2 {
+            continue;
+        }
+        if let EventKind::Request { deadline_ms, .. } = &mut event.kind {
+            let base = (*deadline_ms).max(1);
+            let per_sibling = SCENE_SIBLING_QUEUE_BUDGET_MS.min(base);
+            let extra = (siblings.saturating_sub(1) as u64).saturating_mul(per_sibling);
+            *deadline_ms = base.saturating_add(extra).min(cap.max(base));
+        }
+    }
+}
+
 /// Whether `entry` repeats another state the same device is kept under in `entries`.
 fn is_repeat(entry: &SceneEntry, entries: &[SceneEntry]) -> bool {
     REPEATED_STATES.iter().any(|(repeat, original)| {
@@ -1469,6 +1511,96 @@ mod tests {
         );
         assert!(tainted.events[0].provenance().llm_derived);
         assert!(tainted.events[0].provenance().tainted_by_external);
+    }
+
+    fn request_deadline(event: &Event) -> u64 {
+        match event.kind {
+            EventKind::Request { deadline_ms, .. } => deadline_ms,
+            _ => panic!("expected request"),
+        }
+    }
+
+    #[test]
+    fn scene_deadlines_scale_per_shared_owner() {
+        let cause = fact("/adapters/flow", "scene.activate.request@1", json!({}), Origin::Human);
+        let serial = PrincipalId::new("/adapters/serial-bus").unwrap();
+        let fast = PrincipalId::new("/adapters/fast-bridge").unwrap();
+        let mut entries: Vec<SceneEntry> = (0..10)
+            .map(|i| entry(&format!("/rooms/serial/s-{i}"), "switch@1", json!({ "on": true })))
+            .collect();
+        entries.push(entry("/rooms/fast/f-0", "switch@1", json!({ "on": true })));
+        entries.push(entry("/rooms/other/o-0", "switch@1", json!({ "on": true })));
+        let spec = scene("evening", entries);
+        let ids: BTreeMap<String, ThingId> = spec
+            .entries
+            .iter()
+            .map(|e| (e.target_path.as_str().to_owned(), ThingId::mint()))
+            .collect();
+        let resolve = |p: &Path| ids.get(p.as_str()).copied();
+        let owner_of = |id: ThingId| {
+            let path = ids.iter().find(|(_, v)| **v == id).map(|(k, _)| k.as_str())?;
+            if path.starts_with("/rooms/serial/") {
+                Some(serial.clone())
+            } else if path.starts_with("/rooms/fast/") {
+                Some(fast.clone())
+            } else {
+                None
+            }
+        };
+        let mut plan = build_scene_activation_events(
+            &spec, &cause, &PrincipalId::root(), &resolve, &[], crate::DEFAULT_SCENE_DEADLINE_MS,
+        );
+        assert_eq!(plan.events.len(), 12);
+        scale_deadlines_per_owner(&mut plan.events, &owner_of, crate::MAX_SCENE_ACTIVATE_TOTAL_MS);
+        for event in &plan.events {
+            let expected = if event.path.as_str().starts_with("/rooms/serial/") {
+                5_000 + 9 * 1_500
+            } else {
+                5_000
+            };
+            assert_eq!(request_deadline(event), expected, "{}", event.path);
+        }
+        assert_eq!(5_000 + 9 * SCENE_SIBLING_QUEUE_BUDGET_MS, 18_500);
+
+        // A single action keeps the default.
+        let single = scene("one", vec![entry("/rooms/serial/s-0", "switch@1", json!({ "on": true }))]);
+        let mut plan = build_scene_activation_events(
+            &single, &cause, &PrincipalId::root(), &resolve, &[], crate::DEFAULT_SCENE_DEADLINE_MS,
+        );
+        scale_deadlines_per_owner(&mut plan.events, &owner_of, crate::MAX_SCENE_ACTIVATE_TOTAL_MS);
+        assert_eq!(request_deadline(&plan.events[0]), 5_000);
+
+        // Two entries on the same device count as one device.
+        let same = scene(
+            "same",
+            vec![
+                entry("/rooms/serial/s-0", "switch@1", json!({ "on": true })),
+                entry("/rooms/serial/s-0", "brightness@1", json!({ "level": 0.5 })),
+            ],
+        );
+        let mut plan = build_scene_activation_events(
+            &same, &cause, &PrincipalId::root(), &resolve, &[], crate::DEFAULT_SCENE_DEADLINE_MS,
+        );
+        scale_deadlines_per_owner(&mut plan.events, &owner_of, crate::MAX_SCENE_ACTIVATE_TOTAL_MS);
+        assert!(plan.events.iter().all(|ev| request_deadline(ev) == 5_000));
+    }
+
+    #[test]
+    fn scene_deadline_scaling_is_capped() {
+        let cause = fact("/adapters/flow", "scene.activate.request@1", json!({}), Origin::Human);
+        let owner = PrincipalId::new("/adapters/serial-bus").unwrap();
+        let entries: Vec<SceneEntry> = (0..40)
+            .map(|i| entry(&format!("/rooms/serial/s-{i}"), "switch@1", json!({ "on": true })))
+            .collect();
+        let spec = scene("big", entries);
+        let resolve = |_: &Path| Some(ThingId::mint());
+        let owner_of = |_: ThingId| Some(owner.clone());
+        let mut plan = build_scene_activation_events(
+            &spec, &cause, &PrincipalId::root(), &resolve, &[], crate::DEFAULT_SCENE_DEADLINE_MS,
+        );
+        scale_deadlines_per_owner(&mut plan.events, &owner_of, crate::MAX_SCENE_ACTIVATE_TOTAL_MS);
+        let cap = crate::MAX_SCENE_ACTIVATE_TOTAL_MS.min(MAX_FLOW_REQUEST_DEADLINE_MS);
+        assert!(plan.events.iter().all(|ev| request_deadline(ev) == cap));
     }
 
     #[test]

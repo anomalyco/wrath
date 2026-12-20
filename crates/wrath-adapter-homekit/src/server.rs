@@ -405,6 +405,9 @@ pub struct HomeKitBridgeConfig {
     pub exclude: Vec<PathGlob>,
     /// Also expose virtual groups as accessories alongside individual devices.
     pub include_groups: bool,
+    /// Offer recallable scenes as momentary switches (off by default). Scenes only take
+    /// accessory slots that no real device needs.
+    pub expose_scenes: bool,
     /// Allow paired controllers to operate protected devices without a Wrath approval.
     pub allow_critical_control: bool,
     /// Request deadline in milliseconds when translating Apple Home writes to Wrath Requests.
@@ -476,6 +479,7 @@ impl Default for HomeKitBridgeConfig {
             scope: PathGlob::new("/rooms/**").expect("static default scope valid"),
             exclude: Vec::new(),
             include_groups: false,
+            expose_scenes: false,
             allow_critical_control: false,
             request_deadline_ms: 5_000,
             critical_request_deadline_ms: DEFAULT_CRITICAL_REQUEST_DEADLINE_MS,
@@ -662,6 +666,7 @@ impl BridgeOwner {
             config.mode,
         );
         mapper.include_groups = config.include_groups;
+        mapper.expose_scenes = config.expose_scenes;
         mapper.exclude = Arc::from(config.exclude.as_slice());
         let current = Arc::new(Snapshot {
             discovery: Discovery::Initial,
@@ -6079,5 +6084,120 @@ mod tests {
                 .await
                 .expect("serialized batch PUT should finish within 30 s");
         assert_eq!(resp.status, 204, "body={}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scene_switch_recalls_the_scene_and_settles_back_to_ready() {
+        let h = harness().await;
+        let _ = h
+            .bus
+            .schemas()
+            .register(Schema::new(schema("scene@1"), json!({ "type": "object" })));
+        h.store
+            .put_pairing(admin_controller(b"controller", 1))
+            .unwrap();
+        let (slot, mut rx) = mpsc::channel(1);
+        h.supervisor
+            .start_root_adapter(Arc::new(CtxCaptureAdapter {
+                manifest: scripted_owner_manifest(),
+                slot,
+            }))
+            .unwrap();
+        let owner = rx.recv().await.unwrap();
+        let scene_id = h
+            .bus
+            .paths()
+            .register_owned(
+                Path::new("/rooms/den/scenes/good-night").unwrap(),
+                vec![schema("scene@1")],
+                vec![schema("scene@1")],
+                owner.principal().clone(),
+            )
+            .unwrap();
+
+        let state = h.start(HomeKitBridgeConfig {
+            expose_scenes: true,
+            ..HomeKitBridgeConfig::default()
+        });
+        state.submit(Command::Refresh).await.unwrap();
+        let (aid, iid) = state
+            .snapshot
+            .borrow()
+            .mapper
+            .find_characteristic(scene_id, hap_uuid::ON)
+            .expect("scene is a switch");
+
+        let conn = Uuid::now_v7();
+        let (tx, mut frames) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+        state.register_subscriber(conn, b"controller".to_vec(), tx, CancellationToken::new());
+        state.set_subscription(conn, aid, iid, true);
+        let requests = owner.subscribe(
+            RouteFilter::new(
+                GrantTarget::Thing(scene_id),
+                SchemaPattern::Exact(schema("scene@1")),
+            ),
+            DeliveryClass::default(),
+        );
+
+        let controller = verified_admin(b"controller");
+        let cancel = CancellationToken::new();
+        let press = put_request(
+            serde_json::to_vec(&json!({ "characteristics": [
+                { "aid": aid, "iid": iid, "value": true }
+            ]}))
+            .unwrap(),
+        );
+        let write = handle_put_characteristics(&press, conn, &controller, &state, &cancel);
+        let serve = async {
+            let ev = requests.recv().await.unwrap().event;
+            assert_eq!(ev.schema.as_str(), "scene@1");
+            assert_eq!(ev.payload, json!({ "active": true }));
+            confirm(&owner, &ev, "scene@1");
+        };
+        let (resp, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(write, serve)
+        })
+        .await
+        .expect("scene press finishes");
+        assert_eq!(resp.status, 204, "body={}", String::from_utf8_lossy(&resp.body));
+        let reset = drain_event_frames(&mut frames);
+        assert!(
+            reset.iter().any(|frame| frame["characteristics"]
+                .as_array()
+                .is_some_and(|chars| chars.iter().any(|c| c["aid"] == json!(aid)
+                    && c["iid"] == json!(iid)
+                    && c["value"] == json!(false)))),
+            "the writer is told the button is ready again: {reset:?}"
+        );
+        assert_eq!(
+            state.snapshot.borrow().mapper.read_characteristic(aid, iid),
+            Ok(json!(false))
+        );
+
+        // Releasing the button sends nothing and succeeds.
+        let release = put_request(
+            serde_json::to_vec(&json!({ "characteristics": [
+                { "aid": aid, "iid": iid, "value": false }
+            ]}))
+            .unwrap(),
+        );
+        let resp = handle_put_characteristics(&release, conn, &controller, &state, &cancel).await;
+        assert_eq!(resp.status, 204, "body={}", String::from_utf8_lossy(&resp.body));
+        // The owner's own subscription also sees its earlier answer (same schema); only a
+        // new Request would mean the release recalled the scene.
+        let recalled = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                match requests.recv().await {
+                    Some(delivery) if matches!(delivery.event.kind, EventKind::Request { .. }) => {
+                        return true;
+                    }
+                    Some(_) => continue,
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(!recalled, "releasing a scene switch must not recall the scene");
     }
 }

@@ -251,7 +251,7 @@ impl PutBatch {
         };
         let protected = self.check_value(item, &snapshot)?;
         let target = match snapshot.mapper.resolve_write(item.aid, item.iid, value) {
-            WriteResolution::TransitionRead => return Ok(None),
+            WriteResolution::TransitionRead | WriteResolution::NoOp => return Ok(None),
             WriteResolution::Identify { aid, thing_id } => {
                 state.emit_identify_event(aid, thing_id);
                 return Ok(None);
@@ -379,6 +379,15 @@ impl PutBatch {
                 rejected = matches!(&reply, Ok(Event { kind: EventKind::Rejection { .. }, .. }));
                 let reply = write_reply(reply)?;
                 state.submit(Command::Event(reply, Some(conn_id))).await?;
+                let momentary = state.snapshot.borrow().mapper.is_momentary(item.aid, item.iid);
+                if momentary {
+                    // A scene switch was pressed: show it ready again everywhere, the
+                    // writer included, so Apple Home never leaves a scene "On".
+                    state.broadcast_characteristic_updates(
+                        &[(item.aid, item.iid, Value::Bool(false))],
+                        None,
+                    );
+                }
                 if item.r.unwrap_or(false) {
                     let value = state.snapshot.borrow().mapper
                         .read_characteristic(item.aid, item.iid).ok();

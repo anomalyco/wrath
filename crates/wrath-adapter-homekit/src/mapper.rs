@@ -1799,6 +1799,68 @@ fn encode_switch_on(v: &Value) -> Option<Value> {
     Some(SwitchCommand { on }.to_value())
 }
 
+/// Schema a scene Thing both reports and accepts (`{"active": true}` recalls it).
+const SCENE_SCHEMA: &str = "scene@1";
+
+/// Whether `rec` is only a recallable scene: it takes `scene@1` requests and speaks
+/// nothing a device would (a panel that also reports `switch@1` stays a device).
+fn is_scene_only(rec: &ThingRecord) -> bool {
+    rec.schemas_accepted.iter().any(|s| s.as_str() == SCENE_SCHEMA)
+        && rec.schemas_emitted.iter().chain(&rec.schemas_accepted).all(|s| {
+            matches!(
+                s.family(),
+                "scene" | "availability" | "name" | "identify" | "identify.request"
+            )
+        })
+}
+
+/// A HAP `On` write as a boolean, or `None` when it is not one.
+fn hap_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(n.as_u64()? != 0),
+        _ => None,
+    }
+}
+
+/// Projection of a recallable scene as a momentary HAP `Switch` (`0x49`).
+///
+/// `On` always reads `false`, so Apple Home and Siri always see a ready button.
+/// Writing `true` recalls the scene with `scene@1` `{"active": true}`, the same request
+/// the Wrath app sends. Writing `false` is a no-op (see [`WriteResolution::NoOp`]).
+/// Only used when [`BridgeMapper::expose_scenes`] is on; never part of the registry, so
+/// bridges that leave it off project exactly what they did before.
+fn scene_switch_rule() -> &'static SchemaProjectionRule {
+    static RULE: std::sync::LazyLock<SchemaProjectionRule> = std::sync::LazyLock::new(|| {
+        let scene = schema(SCENE_SCHEMA);
+        SchemaProjectionRule {
+            name: "scene".to_string(),
+            service_type: hap_uuid::SWITCH.to_string(),
+            required_schemas: vec![scene.clone()],
+            any_of_schemas: Vec::new(),
+            excluded_if_present: Vec::new(),
+            safety: SafetyClass::Standard,
+            characteristics: vec![CharacteristicRule {
+                hap_type: hap_uuid::ON.to_string(),
+                format: HapFormat::Bool,
+                perms: perms_rw_ev(),
+                unit: None,
+                min_value: None,
+                max_value: None,
+                min_step: None,
+                default_value: json!(false),
+                state_schema: scene.clone(),
+                request_schema: Some(scene),
+                extract_state: Arc::new(|_: &Value| Some(json!(false))),
+                encode_write: Some(Arc::new(|v: &Value| {
+                    hap_bool(v).filter(|on| *on).map(|_| json!({ "active": true }))
+                })),
+            }],
+        }
+    });
+    &RULE
+}
+
 /// The two `brightness@1` level conventions this bridge has to accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrightnessUnit {
@@ -2456,6 +2518,8 @@ pub enum WriteResolution {
     TransitionRead,
     /// Target is an Accessory `Identify` characteristic (handled by bridge identify event).
     Identify { aid: u64, thing_id: Option<ThingId> },
+    /// Releasing a momentary scene switch (`On = false`): nothing to send, and success.
+    NoOp,
     /// Characteristic is missing, read-only, or value is invalid.
     Error(HapStatus),
 }
@@ -2580,6 +2644,9 @@ pub struct BridgeMapper {
     registry: Arc<ProjectionRegistry>,
     /// Include virtual groups as accessories on the next topology sync.
     pub include_groups: bool,
+    /// Offer recallable scenes (`scene@1`) as momentary switches on the next topology sync.
+    /// They only take accessory slots no real device needs.
+    pub expose_scenes: bool,
     /// Skip matching primary paths on the next topology sync.
     pub exclude: Arc<[PathGlob]>,
     persist_aids: bool,
@@ -2630,6 +2697,7 @@ impl BridgeMapper {
             metadata,
             registry: Arc::new(registry),
             include_groups: false,
+            expose_scenes: false,
             exclude: Arc::default(),
             persist_aids: false,
             mode,
@@ -2788,23 +2856,16 @@ impl BridgeMapper {
         let mut availability_by_parent = HashMap::new();
         let registry = Arc::clone(&self.registry);
         let mut eligible = Vec::new();
+        // Scenes are only bridged after every real device, so they never take its slot.
+        let mut scenes: Vec<&ThingRecord> = Vec::new();
         let mut removed_excluded = false;
         for rec in sorted {
-            if self.exclude.iter().any(|glob| glob.matches(&rec.primary_path)) {
+            let scene_off = !self.expose_scenes && is_scene_only(rec);
+            if scene_off || self.exclude.iter().any(|glob| glob.matches(&rec.primary_path)) {
                 // After a restart the old AID may be the only evidence of a removal.
-                // Retire it once so even an empty bridge announces the new c#.
-                if let Some(entry) = Arc::make_mut(&mut self.ledger).remove(&rec.thing_id) {
-                    let aid = entry.aid;
-                    self.hydrating.remove(&rec.thing_id);
-                    removed_excluded = true;
-                    self.cached_values.remove(&rec.thing_id);
-                    if self.persist_aids {
-                        self.pending_aid_writes.push(PendingAidWrite::Remove {
-                            thing_id: Some(rec.thing_id),
-                            aid,
-                        });
-                    }
-                }
+                // Retire it once so even an empty bridge announces the new c#. A scene
+                // only holds a slot while scenes are offered.
+                removed_excluded |= self.retire(rec.thing_id);
                 continue;
             }
             // The system and adapter namespaces describe the hub, not its devices.
@@ -2827,7 +2888,11 @@ impl BridgeMapper {
             // Live hierarchy filters depend on which siblings have mounted so far.
             // The stored device has already passed them.
             if self.is_placeholder(rec.thing_id) {
-                eligible.push((rec, registry.project(&all_schemas)));
+                if self.expose_scenes && is_scene_only(rec) {
+                    scenes.push(rec);
+                } else {
+                    eligible.push((rec, registry.project(&all_schemas)));
+                }
                 continue;
             }
 
@@ -2846,6 +2911,9 @@ impl BridgeMapper {
                 _ => true,
             });
             if !device {
+                if self.expose_scenes && is_scene_only(rec) {
+                    scenes.push(rec);
+                }
                 continue;
             }
             if !self.include_groups {
@@ -2880,6 +2948,10 @@ impl BridgeMapper {
             }
             eligible.push((rec, rules));
         }
+
+        let scene_ids: HashSet<ThingId> = scenes.iter().map(|rec| rec.thing_id).collect();
+        let devices = eligible.len();
+        eligible.extend(scenes.into_iter().map(|rec| (rec, vec![scene_switch_rule()])));
 
         // Collect all currently active ThingIds BEFORE allocating so slot reclamation
         // can never steal a persisted AID from another active Thing later in the list.
@@ -2930,12 +3002,17 @@ impl BridgeMapper {
             }
             dropped_at_cap = eligible.len().saturating_sub(1);
         } else {
-            for (rec, rules) in &eligible {
+            for (index, (rec, rules)) in eligible.iter().enumerate() {
                 let mut entry = match Arc::make_mut(&mut self.ledger).remove(&rec.thing_id) {
                     Some(saved) if self.persist_aids => saved,
                     Some(saved) => PersistedAidEntry::new(rec.thing_id, saved.aid),
                     None => {
-                        let Some(aid) = self.allocate_aid(&active_thing_ids) else {
+                        // A real device may take the slot of a scene, never the reverse.
+                        let Some(aid) = self.allocate_aid(&active_thing_ids).or_else(|| {
+                            (index < devices)
+                                .then(|| self.reclaim_scene_aid(&scene_ids))
+                                .flatten()
+                        }) else {
                             // Later records may already own a slot.
                             dropped_at_cap += 1;
                             continue;
@@ -3352,6 +3429,16 @@ impl BridgeMapper {
         Ok(ch.value.clone().unwrap_or(Value::Null))
     }
 
+    /// Returns whether `(aid, iid)` is the `On` of a momentary scene switch, which
+    /// always settles back to `false` once pressed.
+    pub fn is_momentary(&self, aid: u64, iid: u64) -> bool {
+        self.characteristic(aid, iid).is_ok_and(|(_, _, ch)| {
+            ch.binding
+                .as_ref()
+                .is_some_and(|b| b.state_schema.as_str() == SCENE_SCHEMA)
+        })
+    }
+
     /// Returns whether `(aid, iid)` supports `ev` notifications.
     ///
     /// Addressing is by IID, so full and short UUID spellings are irrelevant here;
@@ -3392,6 +3479,10 @@ impl BridgeMapper {
                 let Some(binding) = &ch.binding else {
                     return WriteResolution::Error(HapStatus::ReadOnlyCharacteristic);
                 };
+                // A momentary scene switch is only pressed, never released.
+                if binding.state_schema.as_str() == SCENE_SCHEMA && hap_bool(value) == Some(false) {
+                    return WriteResolution::NoOp;
+                }
                 if let Some(request) = binding
                     .request_schema
                     .as_ref()
@@ -3944,6 +4035,149 @@ mod tests {
         assert_eq!(mapper.aid_for_thing(sensor), Some(MIN_BRIDGED_AID));
         assert_eq!(mapper.accessories.len(), 2);
         assert!(mapper.find_characteristic(sensor, hap_uuid::BATTERY_LEVEL).is_some());
+    }
+
+    fn mount_scene(tree: &PathTree, path: &str) -> ThingId {
+        tree.register(
+            Path::new(path).unwrap(),
+            vec![schema("name@1"), schema("scene@1"), schema("availability@1")],
+            vec![schema("scene@1")],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scenes_stay_hidden_unless_offered() {
+        let tree = PathTree::new();
+        let scene = mount_scene(&tree, "/rooms/den/scenes/good-night");
+        let lamp = tree
+            .register(
+                Path::new("/rooms/den/lamp").unwrap(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .unwrap();
+        let mut mapper =
+            BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        assert!(!mapper.expose_scenes);
+        mapper.sync_things(&tree.list());
+        assert_eq!(mapper.aid_for_thing(scene), None);
+        assert_eq!(mapper.aid_for_thing(lamp), Some(MIN_BRIDGED_AID));
+        assert_eq!(mapper.accessories.len(), 2);
+        assert_eq!(mapper.dropped_thing_count(), 0);
+    }
+
+    #[test]
+    fn an_offered_scene_is_a_momentary_switch() {
+        let tree = PathTree::new();
+        let scene = mount_scene(&tree, "/rooms/den/scenes/good-night");
+        // A panel that also reports a switch stays a device, projected as before.
+        let panel = tree
+            .register(
+                Path::new("/rooms/den/panel").unwrap(),
+                vec![schema("scene@1"), schema("switch@1")],
+                vec![schema("scene@1"), schema("switch.request@1")],
+            )
+            .unwrap();
+        let mut mapper =
+            BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.expose_scenes = true;
+        assert!(mapper.sync_things(&tree.list()));
+
+        let aid = mapper.aid_for_thing(scene).expect("scene bridged");
+        let services = accessory_services(&mapper, aid);
+        assert_eq!(
+            service_types(&services),
+            [short_type(hap_uuid::ACCESSORY_INFORMATION), short_type(hap_uuid::SWITCH)]
+        );
+        let (on_aid, on) = mapper.find_characteristic(scene, hap_uuid::ON).unwrap();
+        assert_eq!(on_aid, aid);
+        assert!(mapper.is_momentary(aid, on));
+        assert_eq!(mapper.read_characteristic(aid, on), Ok(json!(false)));
+
+        for pressed in [json!(true), json!(1)] {
+            let WriteResolution::WrathRequest(target) = mapper.resolve_write(aid, on, &pressed)
+            else {
+                panic!("pressing a scene switch recalls the scene");
+            };
+            assert_eq!(target.thing_id, scene);
+            assert_eq!(target.request_schema.as_str(), "scene@1");
+            assert_eq!(target.payload, json!({ "active": true }));
+        }
+        for released in [json!(false), json!(0)] {
+            assert!(matches!(mapper.resolve_write(aid, on, &released), WriteResolution::NoOp));
+        }
+        assert!(matches!(
+            mapper.resolve_write(aid, on, &json!("on")),
+            WriteResolution::Error(HapStatus::InvalidValueInRequest)
+        ));
+
+        // The scene reporting itself active, or answering the press, never latches On.
+        let scene_schema = schema("scene@1");
+        assert!(mapper
+            .apply_wrath_event(scene, &scene_schema, &json!({ "active": true }))
+            .is_empty());
+        assert!(mapper
+            .apply_wrath_response(scene, &scene_schema, &json!({ "active": true }))
+            .is_empty());
+        assert_eq!(mapper.read_characteristic(aid, on), Ok(json!(false)));
+
+        let (panel_aid, panel_on) = mapper.find_characteristic(panel, hap_uuid::ON).unwrap();
+        assert!(!mapper.is_momentary(panel_aid, panel_on));
+        let WriteResolution::WrathRequest(target) =
+            mapper.resolve_write(panel_aid, panel_on, &json!(false))
+        else {
+            panic!("a real switch still turns off");
+        };
+        assert_eq!(target.request_schema.as_str(), "switch.request@1");
+
+        // Turning the option off again retires the scene's slot.
+        mapper.expose_scenes = false;
+        assert!(mapper.sync_things(&tree.list()));
+        assert_eq!(mapper.aid_for_thing(scene), None);
+        assert!(mapper.aid_for_thing(panel).is_some());
+    }
+
+    #[test]
+    fn scenes_never_take_a_slot_a_device_needs() {
+        let capacity = (MAX_BRIDGED_AID - MIN_BRIDGED_AID + 1) as usize;
+        let tree = PathTree::new();
+        // Scene paths sort before every device, so only the scene-last order protects them.
+        let scenes: Vec<ThingId> = (0..3)
+            .map(|i| mount_scene(&tree, &format!("/rooms/aa/scenes/s-{i}")))
+            .collect();
+        let mount_device = |i: usize| {
+            tree.register(
+                Path::new(format!("/rooms/den/plug-{i:03}")).unwrap(),
+                vec![schema("switch@1")],
+                vec![schema("switch.request@1")],
+            )
+            .unwrap()
+        };
+        let mut devices: Vec<ThingId> = (0..capacity - 1).map(mount_device).collect();
+        let mut mapper =
+            BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
+        mapper.expose_scenes = true;
+        mapper.sync_things(&tree.list());
+        assert!(devices.iter().all(|id| mapper.aid_for_thing(*id).is_some()));
+        let bridged = |mapper: &BridgeMapper| {
+            scenes.iter().filter(|id| mapper.aid_for_thing(**id).is_some()).count()
+        };
+        assert_eq!(bridged(&mapper), 1, "only the one spare slot goes to a scene");
+        assert_eq!(mapper.dropped_thing_count(), 2);
+        assert_eq!(mapper.accessories.len(), capacity + 1);
+
+        // A new device takes the scene's slot instead of being dropped.
+        devices.push(mount_device(capacity - 1));
+        mapper.sync_things(&tree.list());
+        assert!(devices.iter().all(|id| mapper.aid_for_thing(*id).is_some()));
+        assert_eq!(bridged(&mapper), 0);
+        assert_eq!(mapper.dropped_thing_count(), 3);
+        assert_eq!(mapper.accessories.len(), capacity + 1);
+        assert!(mapper
+            .accessories
+            .keys()
+            .all(|aid| *aid == BRIDGE_ROOT_AID || (MIN_BRIDGED_AID..=MAX_BRIDGED_AID).contains(aid)));
     }
 
     fn mount_lighting_groups(tree: &PathTree) {

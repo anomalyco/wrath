@@ -159,6 +159,7 @@ otherwise.
 | `setup_code` | picked for you | Your own code instead, as `"${VARIABLE}"` or `"secret://<name>"`. Eight digits as `XXX-XX-XXX`; easy codes like `123-45-678` are refused. |
 | `pairing_store_path` | `<data_dir>/homekit-pairings.json` | Where the pairing is kept. |
 | `advertise_mdns` | `true` | Announce the bridge on your network. |
+| `expose_scenes` | `false` | Show each scene as a button in the Home app and Siri. Turning it on recalls the scene, and the button turns itself off again. Scenes only use accessory slots no device needs. |
 
 To control a HomeKit accessory from Wrath instead, see
 [HomeKit accessories](integrations.md#homekit-accessories).

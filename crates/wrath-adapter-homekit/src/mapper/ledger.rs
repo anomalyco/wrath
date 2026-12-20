@@ -173,6 +173,34 @@ impl BridgeMapper {
             .is_some_and(|id| self.is_placeholder(id))
     }
 
+    /// Forgets the slot of `thing_id`, if it holds one. Returns `true` when it did.
+    pub(super) fn retire(&mut self, thing_id: ThingId) -> bool {
+        let Some(entry) = Arc::make_mut(&mut self.ledger).remove(&thing_id) else {
+            return false;
+        };
+        self.hydrating.remove(&thing_id);
+        self.cached_values.remove(&thing_id);
+        if self.persist_aids {
+            self.pending_aid_writes.push(PendingAidWrite::Remove {
+                thing_id: Some(thing_id),
+                aid: entry.aid,
+            });
+        }
+        true
+    }
+
+    /// Frees the highest slot held by one of `scenes` for a real device once every slot
+    /// is taken. The scene is then counted as dropped instead of the device.
+    pub(super) fn reclaim_scene_aid(&mut self, scenes: &HashSet<ThingId>) -> Option<u64> {
+        let (aid, thing_id) = self
+            .ledger
+            .values()
+            .filter(|entry| scenes.contains(&entry.thing_id))
+            .map(|entry| (entry.aid, entry.thing_id))
+            .max()?;
+        self.retire(thing_id).then_some(aid)
+    }
+
     pub(super) fn allocate_aid(&mut self, active: &HashSet<ThingId>) -> Option<u64> {
         let reserved: HashSet<_> = self.ledger.values().map(|entry| entry.aid).collect();
         let free = (self.next_aid..=MAX_BRIDGED_AID)

@@ -4823,6 +4823,10 @@ pub struct HomeKitSection {
     /// Also offer virtual groups as accessories alongside their members.
     #[serde(default)]
     pub include_groups: bool,
+    /// Offer recallable scenes as momentary switches in Apple Home. Off by default; scenes
+    /// only take accessory slots no real device needs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expose_scenes: bool,
     /// Whether to advertise the bridge over mDNS.
     pub advertise_mdns: bool,
 }
@@ -4840,6 +4844,7 @@ impl Default for HomeKitSection {
             allow_critical_control: false,
             exclude: Vec::new(),
             include_groups: false,
+            expose_scenes: false,
             advertise_mdns: true,
         }
     }
@@ -4857,6 +4862,7 @@ impl fmt::Debug for HomeKitSection {
             .field("scope", &self.scope)
             .field("exclude", &self.exclude)
             .field("include_groups", &self.include_groups)
+            .field("expose_scenes", &self.expose_scenes)
             .field("allow_critical_control", &self.allow_critical_control)
             .field("advertise_mdns", &self.advertise_mdns)
             .finish()
@@ -10870,6 +10876,19 @@ secret_handle = "secret://camera_unit"
             let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None).unwrap();
             assert_eq!(config.homekit.unwrap().include_groups, expected);
         }
+    }
+
+    #[test]
+    fn homekit_scenes_are_opt_in_and_stay_out_of_default_files() {
+        for (setting, expected) in [("", false), ("expose_scenes = true", true)] {
+            let raw = minimal_toml(&format!("[homekit]\n{setting}\n"));
+            let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None).unwrap();
+            assert_eq!(config.homekit.unwrap().expose_scenes, expected);
+        }
+        let off = toml::to_string(&HomeKitSection::default()).unwrap();
+        assert!(!off.contains("expose_scenes"), "{off}");
+        let on = toml::to_string(&HomeKitSection { expose_scenes: true, ..HomeKitSection::default() }).unwrap();
+        assert!(on.contains("expose_scenes = true"), "{on}");
     }
 
     #[test]

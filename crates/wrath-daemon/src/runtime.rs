@@ -2751,6 +2751,7 @@ fn start_homekit_adapter(
             .collect::<Result<_, _>>()?,
         allow_critical_control: homekit.allow_critical_control,
         include_groups: homekit.include_groups,
+        expose_scenes: homekit.expose_scenes,
         ..HomeKitBridgeConfig::default()
     };
     let adapter = HomeKitBridgeAdapter::with_listener(listener, config.clone(), pairing_store, advertiser)

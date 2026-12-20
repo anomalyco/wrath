@@ -4315,12 +4315,20 @@ fn spawn_scene_activation(
             .scene_entries_unresolved
             .fetch_add(plan.unresolved as u64, Ordering::Relaxed);
         let requested = plan.events.len();
+        let owners: HashMap<ThingId, PrincipalId> = plan
+            .events
+            .iter()
+            .filter_map(|event| {
+                let owner = session.as_ref()?.thing_record(event.thing_id)?.owner?;
+                Some((event.thing_id, owner))
+            })
+            .collect();
         let outcome = dispatch_scene_activation(
             &ctx,
             semaphore,
             Arc::clone(&stats),
             &req,
-            plan.events,
+            (plan.events, &owners),
             (&req.emitter, scene_display_name(&scene)),
             Duration::from_millis(total_ms),
             &mut shutdown,
@@ -4580,7 +4588,7 @@ async fn dispatch_scene_activation(
     semaphore: Arc<Semaphore>,
     stats: Arc<FlowEngineStats>,
     cause: &Event,
-    events: Vec<Event>,
+    (events, owners): (Vec<Event>, &HashMap<ThingId, PrincipalId>),
     (requester, scene_name): (&PrincipalId, String),
     total_deadline: Duration,
     shutdown: &mut watch::Receiver<bool>,
@@ -4621,7 +4629,11 @@ async fn dispatch_scene_activation(
             }
         });
     }
-    let events = events_now;
+    let mut events = events_now;
+    // Devices behind one adapter may be written one at a time (a serial bus): give each
+    // ordinary setting room to wait behind its siblings, within the activation's budget.
+    let total_ms = u64::try_from(total_deadline.as_millis()).unwrap_or(u64::MAX);
+    scene::scale_deadlines_per_owner(&mut events, &|id| owners.get(&id).cloned(), total_ms);
     // At most two reports per setting: sent, then answered. Keep both even if
     // the deadline cancels the task between sending and receiving its answer.
     let (progress, mut reports) = mpsc::channel(2 * MAX_SCENE_ENTRIES);
