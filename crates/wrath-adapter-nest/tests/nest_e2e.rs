@@ -396,6 +396,7 @@ async fn a_thermostat_polls_and_executes_a_real_command_document() {
         .await
         .expect("a humidity fact");
     assert_eq!(humidity.payload["percent"], 44.0);
+    commandable(&harness).await;
 
     let units = harness
         .request(
@@ -714,7 +715,35 @@ async fn start(config: NestConfig) -> (TestHarness, Arc<Mock>) {
         .await
         .expect("a thermostat fact from the first poll");
     assert_eq!(first.payload["heat_celsius"], 20.0);
+    commandable(&harness).await;
     (harness, mock)
+}
+
+/// Waits, bounded, until a request for the thermostat finds it.
+///
+/// The integration emits a listing's facts from its state owner before it publishes the
+/// snapshot that request handlers read, so a request sent the moment the first fact arrives
+/// can still be answered `unknown_thing`. A display preference reads that snapshot and never
+/// reaches the cloud, so it probes readiness without touching the fake cloud or its `Hold`.
+async fn commandable(harness: &TestHarness) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let probe = harness
+                .request(
+                    THERMOSTAT_PATH,
+                    schemas::thermostat(),
+                    json!({"display_units": "celsius"}),
+                )
+                .await
+                .expect("the readiness probe is answered");
+            if probe.payload["code"] != "unknown_thing" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the thermostat becomes commandable");
 }
 
 /// Waits until the cloud has received an acknowledgement naming `ack`. The integration
