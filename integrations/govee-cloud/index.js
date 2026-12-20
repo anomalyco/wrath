@@ -35,6 +35,7 @@ export const spec = {
 };
 
 const POLL_MS = 60000;
+const DISCOVER_MS = spec.discovery.every_secs * 1000;
 
 function body(device, capability) {
   const data = device.data || {};
@@ -90,10 +91,15 @@ export async function run(ctx) {
   async function discover() {
     const reply = await ctx.http.fetch({ path: "/router/api/v1/user/devices" });
     if (!reply.ok) throw new Error("Govee devices request failed");
-    const data = reply.json().data || [];
+    // Only a complete, well-formed inventory may remove devices, so a transient or
+    // malformed reply throws and keeps every device mounted.
+    const json = reply.json();
+    if (!json || typeof json !== "object" || (json.code !== undefined && json.code !== 200)
+        || !Array.isArray(json.data)) throw new Error("Malformed Govee device list");
     const found = [];
-    for (const d of data) {
-      const caps = d.capabilities || [];
+    for (const d of json.data) {
+      if (!d || typeof d !== "object") throw new Error("Malformed Govee device");
+      const caps = Array.isArray(d.capabilities) ? d.capabilities : [];
       const can = (instance) => caps.some(cap => cap.instance === instance);
       const profile = can("colorRgb") ? "color"
         : can("colorTemperatureK") ? "tunable"
@@ -112,6 +118,13 @@ export async function run(ctx) {
       await ctx.bus.mount(device);
       devices.set(device.id, device);
       await refresh(device);
+    }
+    const seen = new Set(found.map(device => device.id));
+    for (const id of [...devices.keys()]) {
+      if (seen.has(id)) continue;
+      await ctx.bus.unmount(id);
+      devices.delete(id);
+      retries.delete(id);
     }
   }
 
@@ -177,27 +190,25 @@ export async function run(ctx) {
     }
   }
 
-  let ready = false;
-  try {
-    await discover();
-    ready = true;
-  } catch (failure) {
-    ready = false;
+  // Rediscover every spec.discovery.every_secs, and on each poll until one succeeds.
+  let rediscoverAt = 0;
+  async function rediscover() {
+    if (ctx.clock.now() < rediscoverAt) return;
+    try {
+      await discover();
+      rediscoverAt = ctx.clock.now() + DISCOVER_MS;
+    } catch (failure) {
+      rediscoverAt = 0;
+    }
   }
+  await rediscover();
   let next = ctx.clock.now() + POLL_MS;
   while (true) {
     const wait = Math.max(0, next - ctx.clock.now());
     const event = await ctx.bus.nextCommand(wait, true);
     if (event) await command(event);
     if (!event || ctx.clock.now() >= next) {
-      if (!ready) {
-        try {
-          await discover();
-          ready = true;
-        } catch (failure) {
-          ready = false;
-        }
-      }
+      await rediscover();
       for (const device of devices.values()) await refresh(device);
       next = ctx.clock.now() + POLL_MS;
     }
