@@ -39,7 +39,7 @@ impl McpServer {
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{
                     "device":string,"history":{"enum":["5m","1h","1d"]},"from":{"type":"string","format":"date-time"}
                 },"required":["device"]}}),
-            json!({"name":"control_device","description":"Preview or change one device. Units: Celsius, kelvin, percent.",
+            json!({"name":"control_device","description":"Preview or change one device. Units: Celsius, kelvin, percent. Fan timer: seconds in value, 0 is off. Eco: on or off in option.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action"],"properties":{
                     "device":string,"action":{"type":"string","enum":CONTROL_ACTIONS},
                     "dry_run":boolean,"idempotency_key":key,"caused_by":cause,
@@ -107,8 +107,7 @@ impl McpServer {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 600000,
-                            "default": 5000,
-                            "description": "How long to wait for the answer, in milliseconds (1 to 600000)"
+                            "description": "How long to wait for the answer, in milliseconds (1 to 600000). Default 60000, longer for a lock, door, valve or alarm, which may wait for approval"
                         },
                         "timeout_ms": {
                             "type": "integer",

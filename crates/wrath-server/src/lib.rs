@@ -1677,11 +1677,25 @@ async fn handle_stream_events(
     let filter = match agent {
         Some(agent) => agent.scope_filter(),
         None => RouteFilter::new(GrantTarget::PathGlob(glob), schema),
-    }.with_retained(include_retained);
+    };
 
+    // The live subscription never replays retained state: its queue is bounded by
+    // `capacity` (at most MAX_SSE_SUBSCRIBER_CAPACITY), and a hub with more retained
+    // entries than that would silently lose the oldest ones on connect. The retained
+    // snapshot is read through its own one-shot subscription with room for every entry,
+    // taken after the live one so nothing published in between is missed (an event in both
+    // is sent twice, the newer copy last), and streamed before any live event.
     let sub = session
-        .subscribe(filter, delivery)
+        .subscribe(filter.clone().with_retained(false), delivery)
         .map_err(ApiError::from_core)?;
+    let mut retained: std::collections::VecDeque<Event> = if include_retained {
+        let snapshot = session
+            .subscribe(filter.with_retained(true), snapshot_delivery())
+            .map_err(ApiError::from_core)?;
+        drain_retained(snapshot).into()
+    } else {
+        std::collections::VecDeque::new()
+    };
     let mut parent_epoch = parent.map(|axum::Extension(ParentEpoch(rx))| rx);
     let mut epoch_rx = session.watch_epoch();
     let initial_epoch = session.grant_epoch();
@@ -1785,8 +1799,13 @@ async fn handle_stream_events(
                         if tx.send(Ok(frame)).await.is_err() { break; }
                     }
                 }
-                maybe_delivery = sub.recv() => {
-                    let Some(delivery) = maybe_delivery else {
+                maybe_delivery = async {
+                    match retained.pop_front() {
+                        Some(event) => Some((event, None)),
+                        None => sub.recv().await.map(|delivery| (delivery.event, delivery.ack)),
+                    }
+                } => {
+                    let Some((event, ack)) = maybe_delivery else {
                         break;
                     };
                     if *epoch_rx.borrow() != initial_epoch {
@@ -1810,7 +1829,7 @@ async fn handle_stream_events(
                             }
                         }
                     }
-                    let thing_id = delivery.event.thing_id;
+                    let thing_id = event.thing_id;
                     let is_hidden = *hidden.entry(thing_id).or_insert_with(|| {
                         stream_session.thing_record(thing_id).is_some_and(|record| {
                             devices::hidden_protected_kind(&record, |schema| {
@@ -1820,21 +1839,21 @@ async fn handle_stream_events(
                     });
                     // Diagnostics publishes every subject on one path. A read
                     // grant on that path is not a read grant on each subject.
-                    let hidden_subject = delivery.event.schema.family() == "device.health"
-                        && !wrath_protocol::HealthSubject::deserialize(&delivery.event.payload)
+                    let hidden_subject = event.schema.family() == "device.health"
+                        && !wrath_protocol::HealthSubject::deserialize(&event.payload)
                             .is_ok_and(|subject| {
                                 stream_session.resolve_path(&subject.path) == Some(subject.thing_id)
                                     && stream_session.thing_safety(subject.thing_id).is_some()
                             });
                     if is_hidden || hidden_subject {
-                        if let Some(ack) = delivery.ack {
+                        if let Some(ack) = ack {
                             ack.ack();
                         }
                         continue;
                     }
                     let frame = EventFrame {
-                        id: delivery.event.id,
-                        event: delivery.event,
+                        id: event.id,
+                        event,
                     };
                     // Format the UUID into a stack buffer (no per-event `String`) and stream
                     // the frame JSON straight into the SSE event buffer, so no intermediate
@@ -1852,7 +1871,7 @@ async fn handle_stream_events(
                             break;
                         }
                     }
-                    if let Some(ack) = delivery.ack {
+                    if let Some(ack) = ack {
                         ack.ack();
                     }
                 }

@@ -222,7 +222,7 @@ fn mistakes_are_sentences() {
         problem(&nuki.replace("query = { token = \"secret://token\" }", "")),
         "the secret field 'token' is never sent; name it in [http] headers, query or auth"
     );
-    let cleartext = "on the local network a secret in a header, a query or basic/bearer auth crosses the LAN unencrypted; use digest, or add [http] cleartext = true if the device offers nothing better (the setup screen will say so)";
+    let cleartext = "on the local network a secret in a header, a query or basic/bearer auth crosses the LAN unencrypted; use digest, or set capabilities.lanHttp.cleartext: true in index.js (cleartext = true under [http] in a plugin.toml) if the device offers nothing better (the setup screen will say so)";
     assert_eq!(problem(&nuki.replace("cleartext = true", "")), cleartext);
     assert_eq!(
         problem(&shelly.replace("scheme = \"digest\"", "scheme = \"basic\"")),

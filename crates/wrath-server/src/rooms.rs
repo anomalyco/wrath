@@ -388,6 +388,9 @@ async fn prepare(
             Json(RoomResponse { room: Room { id, name: room.name, device_count } }).into_response()
         }
         Change::Delete(id) => {
+            if listed.iter().any(|room| room.id == id) {
+                check_room_can_empty(&devices, &id)?;
+            }
             let paths: Vec<_> = devices.iter().filter(|d| d.room_id.as_ref() == Some(&id))
                 .map(|d| d.path.as_str()).collect();
             let devices_unassigned = rooms::delete_room(&mut layout, &listed, &id, &paths).map_err(room_error)?;
@@ -421,18 +424,46 @@ fn move_device(
     device: &Device,
     room: Option<&str>,
 ) -> Result<(), Response> {
-    if room.is_some() && room != device.room_id.as_deref() {
-        // A display label can differ from both the saved name and the integration's name.
-        check_device_name(devices, device, room, Some(&device.name))?;
-        if let Some(user) = device.user_name.as_deref().filter(|user| *user != device.name) {
-            check_device_name(devices, device, room, Some(user))?;
-        }
-        if device.own_name != device.name {
-            check_device_name(devices, device, room, None)?;
-        }
+    // "No room" is a place too: two devices there may not share a name either.
+    if room != device.room_id.as_deref() {
+        check_names_fit(devices, device, room)?;
     }
     rooms::assign_room(layout, listed, device.path.as_str(), room)
         .map_err(|err| layout_error(err, "room").into_response())
+}
+
+/// Whether `device` can sit in `room` (`None` for no room) among `devices` without its
+/// names clashing with another device there.
+fn check_names_fit(devices: &[Device], device: &Device, room: Option<&str>) -> Result<(), Response> {
+    // A display label can differ from both the saved name and the integration's name.
+    check_device_name(devices, device, room, Some(&device.name))?;
+    if let Some(user) = device.user_name.as_deref().filter(|user| *user != device.name) {
+        check_device_name(devices, device, room, Some(user))?;
+    }
+    if device.own_name != device.name {
+        check_device_name(devices, device, room, None)?;
+    }
+    Ok(())
+}
+
+/// Deleting a room puts its devices in no room: refuse when one would then share a name
+/// with a device already there, or with another device leaving the same room.
+fn check_room_can_empty(devices: &[Device], id: &str) -> Result<(), Response> {
+    let after: Vec<Device> = devices
+        .iter()
+        .cloned()
+        .map(|mut device| {
+            if device.room_id.as_deref() == Some(id) {
+                device.room_id = None;
+                device.room = None;
+            }
+            device
+        })
+        .collect();
+    for device in devices.iter().filter(|device| device.room_id.as_deref() == Some(id)) {
+        check_names_fit(&after, device, None)?;
+    }
+    Ok(())
 }
 
 fn check_device_name(
@@ -572,10 +603,36 @@ mod tests {
             assert_eq!(layout, HomeLayout::default());
         }
         move_to(&mut layout, Some("study")).unwrap();
-        move_to(&mut layout, None).unwrap();
+        // No room is a place too: "Lamp" (/helpers/e) is already there.
+        let before = layout.clone();
+        let conflict = move_to(&mut layout, None).unwrap_err();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(layout, before, "a refused move changes nothing");
+        let without_e: Vec<Device> = devices.iter().filter(|d| d.path.as_str() != "/helpers/e").cloned().collect();
+        move_device(&mut layout, &listed, &without_e, &without_e[0], None).unwrap();
         assert_eq!(layout.device_rooms["/helpers/a"], None);
         move_to(&mut layout, Some("office")).unwrap();
         assert_eq!(layout.device_rooms["/helpers/a"].as_deref(), Some("office"));
+    }
+
+    #[test]
+    fn deleting_a_room_refuses_names_that_would_clash_in_no_room() {
+        let devices = vec![
+            device("/helpers/a", "Lamp", Some("Study")),
+            device("/helpers/b", "lamp", None),
+            device("/helpers/c", "Fan", Some("Hall")),
+            device("/helpers/d", "Fan", Some("Office")),
+            device("/helpers/e", "Desk", Some("Office")),
+        ];
+        let conflict = check_room_can_empty(&devices, "study").unwrap_err();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        // Two devices leaving at once, and one leaving alone, with nothing to clash with.
+        check_room_can_empty(&devices, "office").unwrap();
+        check_room_can_empty(&devices, "hall").unwrap();
+        let mut both = devices.clone();
+        both[3].room_id = Some("hall".into());
+        both[3].room = Some("Hall".into());
+        assert!(check_room_can_empty(&both, "hall").is_err(), "two devices called Fan leave together");
     }
 
     #[test]

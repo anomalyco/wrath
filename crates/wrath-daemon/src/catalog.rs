@@ -934,7 +934,16 @@ pub fn validate_values(
             check_group(field, &items, current.get(field.key), saved_secrets, ctx, &mut out)?;
             continue;
         }
-        check_field(field, sent, current.get(field.key), saved_secrets, ctx, field.key, &mut out)?;
+        // An optional setting sent empty (`""` or `null`) is cleared rather than kept: only
+        // a key left out keeps its saved value. Secrets sent empty still keep the saved
+        // secret (forgetting one is `clear_secrets`), and a required setting sent empty
+        // keeps its saved value as before.
+        let cleared = sent.is_none()
+            && !field.required
+            && field.kind != FieldKind::Secret
+            && submitted.get(field.key).is_some_and(is_blank);
+        let saved = if cleared { None } else { current.get(field.key) };
+        check_field(field, sent, saved, saved_secrets, ctx, field.key, &mut out)?;
     }
     check_needs(spec.fields, |key| key.to_string(), saved_secrets, &out).map_err(|field| FieldError::invalid(field, PASSWORD_NEEDS_USER_MESSAGE))?;
     if let Some(driver) = BuiltinIntegration::parse(spec.id) {
@@ -2594,6 +2603,23 @@ mod tests {
         let saved = values_from_config("homekit", &config).expect("read back");
         assert_eq!(saved.values.get("port"), Some(&json!(51900)));
         assert_eq!(saved.values.get("listen_address"), Some(&json!("192.168.1.20")));
+    }
+
+    #[test]
+    fn an_optional_setting_sent_empty_is_cleared_and_one_left_out_is_kept() {
+        let saved = BTreeMap::from([
+            ("port".to_string(), json!(51900)),
+            ("listen_address".to_string(), json!("192.168.1.20")),
+        ]);
+        let kept = check_with("homekit", json!({ "port": 51900 }), &saved, &BTreeSet::new()).unwrap();
+        assert_eq!(kept.values.get("listen_address"), Some(&json!("192.168.1.20")));
+        for empty in [json!(""), Value::Null] {
+            let cleared =
+                check_with("homekit", json!({ "port": 51900, "listen_address": empty }), &saved, &BTreeSet::new()).unwrap();
+            assert!(!cleared.values.contains_key("listen_address"));
+            let section = build_section("homekit", &cleared, &BTreeMap::new(), true, &ctx(false)).unwrap();
+            assert_eq!(section["bind_addr"].as_str(), Some("[::]:51900"));
+        }
     }
 
     #[test]

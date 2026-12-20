@@ -1532,10 +1532,18 @@ fn load_persisted_flows(config: &DaemonConfig) -> CliResult<Vec<FlowSpec>> {
 
 async fn read_passphrase(args: &PassphraseArgs) -> CliResult<Zeroizing<String>> {
     if args.passphrase_stdin {
-        if std::io::stdin().is_terminal() {
+        let typed = std::io::stdin().is_terminal();
+        if typed {
             eprint!("Backup passphrase: ");
         }
-        let mut line = tokio::task::spawn_blocking(read_line_from_stdin).await??;
+        let mut line = tokio::task::spawn_blocking(move || {
+            let _hidden = typed.then(wrath_daemon::vault_cli::NoEcho::start);
+            read_line_from_stdin()
+        })
+        .await??;
+        if typed {
+            eprintln!();
+        }
         while line.ends_with(['\r', '\n']) {
             line.pop();
         }

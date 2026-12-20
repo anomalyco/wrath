@@ -225,6 +225,10 @@ pub enum Action {
     SetColor { hue: f64, saturation: f64 },
     /// Ask a physical device to blink, flash or beep so a person can locate it.
     Identify { seconds: Option<u16> },
+    /// Run a thermostat's fan for this many seconds; 0 turns the fan timer off.
+    FanTimer(u64),
+    /// Turn a thermostat's eco mode on or off.
+    Eco(bool),
 }
 
 impl Action {
@@ -452,6 +456,7 @@ pub fn done_words(action: &Action) -> &'static str {
         Action::Timer(_) => "changed",
         Action::Mode(_) | Action::SetColor { .. } => "set",
         Action::Identify { .. } => "identified",
+        Action::FanTimer(_) | Action::Eco(_) => "set",
     }
 }
 
@@ -521,6 +526,12 @@ pub fn abilities(device: &Device, accepted: &[String]) -> Vec<&'static str> {
     }
     if a.pick("thermostat").is_some() {
         out.extend(["set temperature", "set mode"]);
+        if reports_fan_timer(device) {
+            out.push("set fan timer");
+        }
+        if device.state.contains_key("eco") {
+            out.push("set eco");
+        }
     }
     if a.pick("fan").is_some() {
         out.push("set speed");
@@ -746,6 +757,52 @@ pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Plan
         },
         Action::SetColor { hue, saturation } => plan_color(device, accepted, hue, saturation),
         Action::Identify { seconds } => plan_identify(device, accepted, seconds),
+        // Only a thermostat that reports a fan timer or eco mode is asked to change one.
+        Action::FanTimer(seconds) => match a.pick("thermostat") {
+            Some(schema) if reports_fan_timer(device) => {
+                let (doing, done) = if seconds == 0 {
+                    (format!("Turning off the fan timer of {name}"), format!("The fan timer of {name} is off"))
+                } else {
+                    let time = duration_words(seconds);
+                    (format!("Running the fan of {name} for {time}"), format!("The fan of {name} runs for {time}"))
+                };
+                Ok(planned(schema, json!({ "fan_timer_seconds": seconds }), doing, done))
+            }
+            _ => Err(cannot(device, accepted, "run its fan on a timer")),
+        },
+        Action::Eco(on) => match a.pick("thermostat") {
+            Some(schema) if device.state.contains_key("eco") => {
+                let word = if on { "on" } else { "off" };
+                Ok(planned(
+                    schema,
+                    json!({ "eco": on }),
+                    format!("Turning eco mode {word} on {name}"),
+                    format!("Eco mode is {word} on {name}"),
+                ))
+            }
+            _ => Err(cannot(device, accepted, "switch eco mode")),
+        },
+    }
+}
+
+/// Whether a thermostat reports a fan timer, so it can be asked to run one.
+fn reports_fan_timer(device: &Device) -> bool {
+    device.state.contains_key("fan_timer_seconds") || device.state.contains_key("fan_timer_mode")
+}
+
+/// A number of seconds in words: `90 seconds`, `30 minutes`, `2 hours`.
+fn duration_words(seconds: u64) -> String {
+    let (n, unit) = if seconds.is_multiple_of(3600) {
+        (seconds / 3600, "hour")
+    } else if seconds.is_multiple_of(60) {
+        (seconds / 60, "minute")
+    } else {
+        (seconds, "second")
+    };
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
     }
 }
 
@@ -1460,6 +1517,29 @@ mod tests {
         let lock = device("Hall", "Front Door", DeviceKind::Lock);
         let err = plan(&lock, &accepts(&["lock@1"]), Action::Toggle).unwrap_err();
         assert_eq!(err.0, "Front Door can't be toggled. It can: lock, unlock.");
+    }
+
+    #[test]
+    fn a_thermostat_runs_its_fan_timer_and_eco_mode_only_when_it_reports_them() {
+        let mut thermostat = device("Hall", "Thermostat", DeviceKind::Thermostat);
+        let accepted = accepts(&["thermostat@1"]);
+        assert!(plan(&thermostat, &accepted, Action::FanTimer(1800)).is_err());
+        assert!(plan(&thermostat, &accepted, Action::Eco(true)).is_err());
+        assert!(!abilities(&thermostat, &accepted).contains(&"set eco"));
+        thermostat.state.insert("fan_timer_seconds".into(), json!(0));
+        thermostat.state.insert("eco".into(), json!(false));
+        let fan = plan(&thermostat, &accepted, Action::FanTimer(1800)).unwrap();
+        assert_eq!((fan.schema.as_str(), &fan.payload), ("thermostat@1", &json!({"fan_timer_seconds": 1800})));
+        assert_eq!(fan.doing, "Running the fan of Thermostat for 30 minutes");
+        let off = plan(&thermostat, &accepted, Action::FanTimer(0)).unwrap();
+        assert_eq!(off.payload, json!({"fan_timer_seconds": 0}));
+        let eco = plan(&thermostat, &accepted, Action::Eco(true)).unwrap();
+        assert_eq!(eco.payload, json!({"eco": true}));
+        let can = abilities(&thermostat, &accepted);
+        assert!(can.contains(&"set fan timer") && can.contains(&"set eco"), "{can:?}");
+        let lamp = device("Hall", "Lamp", DeviceKind::Light);
+        assert!(plan(&lamp, &accepts(&["switch@1"]), Action::Eco(true)).is_err());
+        assert_eq!(done_words(&Action::Eco(false)), "set");
     }
 
     #[test]
