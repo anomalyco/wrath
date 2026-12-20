@@ -146,6 +146,21 @@ pub struct CatalogEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct CatalogResponse {
     pub integrations: Vec<CatalogEntry>,
+    /// Plugin folders the hub skipped, each with a plain sentence saying why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_errors: Vec<PluginFolderError>,
+    /// Plugins whose files changed on disk since the hub loaded them. The running copy stays
+    /// as it was until the hub restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins_needing_restart: Vec<String>,
+}
+
+/// One plugin folder the hub did not load. The message never carries a secret or a full path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PluginFolderError {
+    /// The folder's name under the plugins folder.
+    pub id: String,
+    pub message: String,
 }
 
 /// Something supported that the hub saw on the home network.

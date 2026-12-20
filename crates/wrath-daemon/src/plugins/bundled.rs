@@ -94,6 +94,7 @@ impl Bundle {
             derived,
             program: Program::Script(Box::new(script)),
             bundled: true,
+            source_digest: None,
         })
     }
 }

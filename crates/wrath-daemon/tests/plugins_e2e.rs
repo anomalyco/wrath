@@ -2618,6 +2618,102 @@ async fn refused_index_js_folders_are_reported_and_never_hide_a_bundled_integrat
     daemon.shutdown().await.expect("the hub stops");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_catalog_reports_new_skipped_and_changed_plugin_folders_without_leaking_secrets() {
+    const LEAKY: &str = "sk-test-EXAMPLE1234567890abcdefXYZ";
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = DaemonRuntime::start(hub_config(dir.path()))
+        .await
+        .expect("the hub starts");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let catalog = api.get("/v1/integrations/catalog").await;
+    assert!(catalog.get("plugin_errors").is_none(), "{catalog}");
+    assert!(catalog.get("plugins_needing_restart").is_none(), "{catalog}");
+
+    // Two folders dropped in after the hub started: one good, one that does not parse and
+    // carries a key in its source.
+    let source = PORCH_METER.replace("PORT", "8080");
+    let porch = drop_script(dir.path(), "porch-meter", &source);
+    let broken = drop_script(
+        dir.path(),
+        "broken-meter",
+        &format!("const key = \"{LEAKY}\";\nexport const spec = {{ id: \"broken-meter\",\n"),
+    );
+    let catalog = api.get("/v1/integrations/catalog").await;
+    let raw = catalog.to_string();
+    assert_eq!(entry(&catalog, "porch-meter")["name"], "Porch meter");
+    assert!(!catalog["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "broken-meter"));
+    let errors = catalog["plugin_errors"].as_array().expect("skipped folders");
+    let skipped = errors
+        .iter()
+        .find(|e| e["id"] == "broken-meter")
+        .unwrap_or_else(|| panic!("broken-meter is reported: {catalog}"));
+    assert!(
+        !skipped["message"].as_str().unwrap().trim().is_empty(),
+        "{skipped}"
+    );
+    assert!(!errors.iter().any(|e| e["id"] == "porch-meter"), "{catalog}");
+    assert!(!raw.contains(LEAKY), "a key in the source never reaches the catalog: {raw}");
+    assert!(!raw.contains(ROOT_TOKEN) && !raw.contains(VAULT_KEY));
+    let data_dir = dir.path().display().to_string();
+    assert!(!raw.contains(&data_dir), "no full path in the catalog: {raw}");
+    assert!(catalog.get("plugins_needing_restart").is_none(), "{catalog}");
+
+    // An edit to the loaded plugin waits for a restart; the running copy stays as it was.
+    std::fs::write(
+        porch.join("index.js"),
+        source.replace("Porch meter", "Porch meter two"),
+    )
+    .unwrap();
+    let catalog = api.get("/v1/integrations/catalog").await;
+    assert_eq!(catalog["plugins_needing_restart"], json!(["porch-meter"]), "{catalog}");
+    assert_eq!(entry(&catalog, "porch-meter")["name"], "Porch meter");
+
+    // Fixing the broken folder loads it on the next fetch, and the skipped list empties.
+    std::fs::write(
+        broken.join("index.js"),
+        PORCH_METER
+            .replace("PORT", "8081")
+            .replace("porch-meter", "broken-meter")
+            .replace("Porch meter", "Broken meter"),
+    )
+    .unwrap();
+    let catalog = api.get("/v1/integrations/catalog").await;
+    assert_eq!(entry(&catalog, "broken-meter")["name"], "Broken meter");
+    assert!(catalog.get("plugin_errors").is_none(), "{catalog}");
+
+    // A skipped folder that is deleted is no longer reported.
+    let gone = drop_script(dir.path(), "gone-meter", "export const spec = {");
+    let catalog = api.get("/v1/integrations/catalog").await;
+    assert!(catalog["plugin_errors"]
+        .as_array()
+        .is_some_and(|errors| errors.iter().any(|e| e["id"] == "gone-meter")));
+    std::fs::remove_dir_all(gone).unwrap();
+    let catalog = api.get("/v1/integrations/catalog").await;
+    assert!(catalog.get("plugin_errors").is_none(), "{catalog}");
+
+    // After a restart the edited copy runs and nothing waits.
+    daemon.shutdown().await.expect("the hub stops");
+    let daemon = DaemonRuntime::start(hub_config(dir.path()))
+        .await
+        .expect("the hub starts again");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let catalog = api.get("/v1/integrations/catalog").await;
+    assert_eq!(entry(&catalog, "porch-meter")["name"], "Porch meter two");
+    assert!(catalog.get("plugins_needing_restart").is_none(), "{catalog}");
+    daemon.shutdown().await.expect("the hub stops");
+}
+
 /// What the fake broker saw: one SUBSCRIBE, and the connection it came on. Sending `None`
 /// drops the connection.
 struct Subscribed {

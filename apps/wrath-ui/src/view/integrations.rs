@@ -350,14 +350,25 @@ fn picker_page(s: &State, k: &Kit) -> El {
         .max_w(720.0)
         .gap(10.0)
         .child(back_link(k, "picker-back", "Integrations", ManageMsg::ShowList))
-        .child(section_heading(k, "Add an integration"))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(section_heading(k, "Add an integration"))
+                .children(
+                    (s.manage.catalog.ready().is_some() && s.manage.unavailable.is_none())
+                        .then(|| refresh_button(k)),
+                ),
+        )
         .child(search);
 
     let body = match (&s.manage.catalog, &s.manage.unavailable) {
         (_, Some(reason)) => quiet_block(k, "picker-unavailable", reason, None),
         (Load::Ready(entries), _) => {
             let picker = picker_list(entries, &query);
-            if picker.is_empty() {
+            let body = if picker.is_empty() {
                 no_match(k, &query)
             } else {
                 let mut list = col().key("picker-groups").w_full().gap(18.0);
@@ -389,7 +400,12 @@ fn picker_page(s: &State, k: &Kit) -> El {
                     ));
                 }
                 list
-            }
+            };
+            col()
+                .w_full()
+                .gap(18.0)
+                .children(plugin_notes(s, k))
+                .child(body)
         }
         (Load::Failed(message), _) => quiet_block(
             k,
@@ -421,6 +437,79 @@ fn picker_page(s: &State, k: &Kit) -> El {
     };
     page = page.child(body);
     page
+}
+
+/// What the hub says about plugin folders: the ones it skipped, each with why, and the ones
+/// whose updates wait for a restart. Nothing when all is well.
+fn plugin_notes(s: &State, k: &Kit) -> Vec<El> {
+    let mut notes = Vec::new();
+    if !s.manage.plugin_errors.is_empty() {
+        let mut skipped = card(k, "picker-plugin-errors");
+        for (idx, error) in s.manage.plugin_errors.iter().enumerate() {
+            if idx > 0 {
+                skipped = skipped.child(hairline(k, &format!("picker-plugin-error-sep-{idx}")));
+            }
+            skipped = skipped.child(
+                col()
+                    .key(format!("picker-plugin-error-{idx}"))
+                    .w_full()
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(2.0)
+                    .child(
+                        text(&error.id)
+                            .font(ty_mono_sm())
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink(),
+                    )
+                    .children((!error.message.trim().is_empty()).then(|| {
+                        text(&error.message)
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_muted)
+                            .w_full()
+                            .wrap()
+                    })),
+            );
+        }
+        notes.push(
+            col()
+                .key("picker-plugin-errors-group")
+                .w_full()
+                .gap(8.0)
+                .child(text("Skipped plugin folders").font(ty_overline()).color(k.c.text_muted))
+                .child(
+                    text("Fix the folder, then refresh the list.")
+                        .key("picker-plugin-errors-reason")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(skipped),
+        );
+    }
+    if !s.manage.needing_restart.is_empty() {
+        notes.push(quiet_block(
+            k,
+            "picker-plugins-restart",
+            &format!("Restart the hub to load updates to: {}.", s.manage.needing_restart.join(", ")),
+            None,
+        ));
+    }
+    notes
+}
+
+/// Asks the hub for the list again, for a plugin folder added since it was fetched.
+fn refresh_button(k: &Kit) -> El {
+    k.secondary(
+        Button::new("Refresh")
+            .icon(&icons::REFRESH)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(send(ManageMsg::ReloadCatalog)),
+    )
+    .key("picker-refresh")
 }
 
 /// One picker heading, an optional line under it, and its card.

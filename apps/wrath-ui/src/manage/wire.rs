@@ -373,6 +373,37 @@ pub fn catalog_from(value: &Value) -> Vec<CatalogEntry> {
         .collect()
 }
 
+/// One plugin folder the hub skipped, with the hub's sentence saying why.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PluginFolderError {
+    pub id: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// The most skipped folders or pending updates the picker lists.
+const MAX_PLUGIN_NOTES: usize = 32;
+
+/// The plugin folders the hub skipped. Older hubs leave the list out.
+pub fn plugin_errors_from(value: &Value) -> Vec<PluginFolderError> {
+    list(value, "plugin_errors")
+        .filter_map(|item| serde_json::from_value::<PluginFolderError>(item.clone()).ok())
+        .filter(|e| !e.id.trim().is_empty())
+        .take(MAX_PLUGIN_NOTES)
+        .collect()
+}
+
+/// The plugins whose files changed since the hub loaded them. Older hubs leave the list out.
+pub fn needing_restart_from(value: &Value) -> Vec<String> {
+    list(value, "plugins_needing_restart")
+        .filter_map(|item| item.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .take(MAX_PLUGIN_NOTES)
+        .collect()
+}
+
 /// Every usable item of the found list.
 pub fn found_from(value: &Value) -> Vec<FoundItem> {
     list(value, "found")

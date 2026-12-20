@@ -334,6 +334,12 @@ pub struct ManageUi {
     pub unavailable: Option<String>,
     pub found: Vec<FoundItem>,
     found_loading: bool,
+    /// A fetch of a catalog already shown is under way; the list stays up meanwhile.
+    catalog_refreshing: bool,
+    /// Plugin folders the hub skipped, from the last catalog.
+    pub plugin_errors: Vec<wire::PluginFolderError>,
+    /// Plugins whose files changed since the hub loaded them, from the last catalog.
+    pub needing_restart: Vec<String>,
     pub search: TextEdit,
     pub homekit: Load<(HomekitPairing, Option<rune::Pixels>)>,
     /// Stands in for an input that no longer exists, so a late edit has somewhere to go.
@@ -540,6 +546,26 @@ pub fn on_shown(state: &mut State) -> Vec<Effect> {
     effects
 }
 
+/// Asks the hub again for a catalog already shown, so a plugin folder added since appears.
+/// The shown list stays up until the answer arrives.
+fn refresh_catalog(state: &mut State) -> Option<Effect> {
+    if state.connection.is_demo()
+        || !state.connection.is_connected()
+        || state.manage.unavailable.is_some()
+        || state.manage.catalog.ready().is_none()
+        || state.manage.catalog_refreshing
+    {
+        return None;
+    }
+    state.manage.catalog_refreshing = true;
+    Some(call(
+        AdminOp::Catalog,
+        AdminMethod::Get,
+        "/v1/integrations/catalog".to_owned(),
+        None,
+    ))
+}
+
 /// `true` when Settings > Integrations is what the person is looking at.
 pub fn is_shown(state: &State) -> bool {
     state.section == Section::System && state.system_tab == SystemTab::Integrations
@@ -562,13 +588,19 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             };
             show_settings(state);
             effects.extend(on_shown(state));
+            // Opening the picker again shows plugin folders added since the last visit.
+            if matches!(msg, ManageMsg::OpenPicker) {
+                effects.extend(refresh_catalog(state));
+            }
             effects
         }
         ManageMsg::ReloadCatalog => {
             if matches!(state.manage.catalog, Load::Failed(_)) {
                 state.manage.catalog = Load::Idle;
             }
-            on_shown(state)
+            let mut effects = on_shown(state);
+            effects.extend(refresh_catalog(state));
+            effects
         }
         ManageMsg::ClearSearch => {
             state.manage.search = TextEdit::new("");
@@ -1039,13 +1071,22 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
     }
     match op {
         AdminOp::Catalog => {
+            let refreshing = std::mem::take(&mut state.manage.catalog_refreshing);
             state.manage.catalog = match result {
-                Ok(body) => Load::Ready(wire::catalog_from(&body)),
+                Ok(body) => {
+                    state.manage.plugin_errors = wire::plugin_errors_from(&body);
+                    state.manage.needing_restart = wire::needing_restart_from(&body);
+                    Load::Ready(wire::catalog_from(&body))
+                }
                 Err(f) if f.not_available() => {
                     state.manage.unavailable = Some(NOT_AVAILABLE.to_owned());
                     Load::Idle
                 }
                 Err(f) if f.code == "root_only" => Load::Idle,
+                // A failed refresh keeps the list already shown.
+                Err(_) if refreshing && state.manage.catalog.ready().is_some() => {
+                    return Vec::new();
+                }
                 Err(f) => Load::Failed(f.message),
             };
             Vec::new()
@@ -1896,5 +1937,50 @@ mod tests {
         s.manage.clear_hub_state();
         assert_eq!(s.manage.catalog, Load::Idle);
         assert!(s.manage.found.is_empty() && s.manage.adding().is_none());
+    }
+
+    #[test]
+    fn a_loaded_catalog_is_fetched_again_on_refresh_and_on_reopening_the_picker() {
+        let mut s = loaded();
+        let ops = |fx: &[Effect]| -> Vec<AdminOp> { calls(fx).into_iter().map(|c| c.0).collect() };
+
+        let fx = m(&mut s, ManageMsg::ReloadCatalog);
+        assert!(ops(&fx).contains(&AdminOp::Catalog), "{:?}", ops(&fx));
+        assert!(s.manage.catalog.ready().is_some(), "the list stays up while it refreshes");
+        // One refresh at a time.
+        assert!(!ops(&m(&mut s, ManageMsg::ReloadCatalog)).contains(&AdminOp::Catalog));
+
+        // A plugin folder dropped in since: the next answer lists it, its skipped neighbour
+        // and an update waiting for a restart.
+        let mut body = samples::catalog_json();
+        body["integrations"].as_array_mut().unwrap().push(json!({
+            "id": "porch-meter", "name": "Porch meter", "category": "energy",
+            "summary": "Reads one smart plug's power.", "connection": "local", "add": "form",
+            "state": "not_added", "allowed": true, "fields": [], "steps": []
+        }));
+        body["plugin_errors"] = json!([
+            { "id": "broken-meter", "message": "index.js could not be read: unexpected token on line 3" },
+            { "id": "", "message": "dropped" },
+            "not an object"
+        ]);
+        body["plugins_needing_restart"] = json!(["porch-meter", 7, ""]);
+        hub(&mut s, AdminOp::Catalog, body);
+        assert!(s.manage.entry("porch-meter").is_some());
+        assert_eq!(s.manage.plugin_errors.len(), 1);
+        assert_eq!(s.manage.plugin_errors[0].id, "broken-meter");
+        assert_eq!(s.manage.needing_restart, ["porch-meter"]);
+
+        // Leaving and opening the picker again asks once more.
+        m(&mut s, ManageMsg::ShowList);
+        let fx = m(&mut s, ManageMsg::OpenPicker);
+        assert!(ops(&fx).contains(&AdminOp::Catalog), "{:?}", ops(&fx));
+
+        // A failed refresh keeps the list; an answer without the new lists clears them.
+        refuse(&mut s, AdminOp::Catalog, 500, r#"{"error":{"code":"internal","message":"Try again."}}"#);
+        assert!(s.manage.entry("porch-meter").is_some());
+        m(&mut s, ManageMsg::ReloadCatalog);
+        hub(&mut s, AdminOp::Catalog, samples::catalog_json());
+        assert!(s.manage.plugin_errors.is_empty() && s.manage.needing_restart.is_empty());
+        assert!(s.manage.entry("porch-meter").is_none());
     }
 }

@@ -162,6 +162,11 @@ When the hub sees a change:
 - An **update** to a plugin the hub already loaded (a changed `index.js`) takes effect only after
   the hub restarts. Until then the hub keeps running the copy it loaded.
 
+The **Add an integration** list shows both: a folder the hub skipped is listed under
+**Skipped plugin folders** with the reason, and a changed plugin is named in a note asking you to
+restart the hub. Use **Refresh** there after changing a folder. The same facts are in
+`GET /v1/integrations/catalog` as `plugin_errors` and `plugins_needing_restart`.
+
 Then add the plugin from **Settings > Integrations** in the app or with
 `wrath integrations add <id>`. To take it away, remove the integration first
 (`wrath integrations remove <id>`), then `wrath plugins remove <id>`; the second command refuses

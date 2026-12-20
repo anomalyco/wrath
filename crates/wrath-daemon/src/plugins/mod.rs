@@ -83,6 +83,9 @@ pub struct Installed {
     /// pre-migration settings and vault names the hub keys by id; a user's folder never
     /// inherits that trust, whatever id or format it has.
     bundled: bool,
+    /// SHA-256 of the folder's files as they were read, for a plugin loaded from disk. A
+    /// different digest later means the files changed and only a restart runs the new copy.
+    source_digest: Option<String>,
 }
 
 enum Program {
@@ -135,6 +138,36 @@ pub fn script_id_problem(id: &str) -> Option<String> {
     bundled::is_bundled(id).then(|| {
         format!("'{id}' is the id of a bundled integration; give the plugin in index.js another id")
     })
+}
+
+/// SHA-256 over the plain files directly in a plugin folder, by name, length and content.
+/// `None` when the folder cannot be read. Hidden files and links are left out, as the loader
+/// never reads them.
+fn folder_digest(dir: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| (entry.file_name().to_string_lossy().to_string(), entry.path()))
+        .filter(|(name, _)| !name.starts_with('.'))
+        .collect();
+    files.sort();
+    let mut hash = Sha256::new();
+    for (name, path) in files {
+        let mut file = std::fs::File::open(&path).ok()?;
+        let len = file.metadata().ok()?.len();
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(len.to_le_bytes());
+        std::io::copy(&mut file, &mut hash).ok()?;
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Some(hex)
 }
 
 fn ranges(network: Option<&PluginNetwork>) -> Option<Vec<&str>> {
@@ -203,6 +236,7 @@ impl Plugins {
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.forget_removed_refusals(&[]);
                 self.check_missing_saved();
                 return;
             }
@@ -224,6 +258,7 @@ impl Plugins {
             .filter(|name| !name.starts_with('.'))
             .collect();
         names.sort();
+        self.forget_removed_refusals(&names);
         for name in names {
             if matches!(self.snapshot.borrow().entries.get(&name), Some(Ok(_))) {
                 continue;
@@ -293,7 +328,9 @@ impl Plugins {
         set_up: &dyn Fn(&str) -> bool,
     ) -> Result<Installed, String> {
         let ranges = ranges(self.network());
-        let loaded = match load_integration(dir, ranges.as_deref()).map_err(|e| e.to_string())? {
+        // Read before loading: an edit made while loading shows up as a changed digest.
+        let source_digest = folder_digest(dir);
+        let mut loaded = match load_integration(dir, ranges.as_deref()).map_err(|e| e.to_string())? {
             LoadedIntegration::Script(script) => {
                 if let Some(problem) = script_id_problem(&script.derived().id) {
                     return Err(problem);
@@ -302,14 +339,17 @@ impl Plugins {
                     derived: script.derived().clone(),
                     program: Program::Script(script),
                     bundled: false,
+                    source_digest: None,
                 }
             }
             LoadedIntegration::Legacy(loaded) => Installed {
                 derived: loaded.derived,
                 program: Program::Legacy(loaded.codec),
                 bundled: false,
+                source_digest: None,
             },
         };
+        loaded.source_digest = source_digest;
         let id = &loaded.derived.id;
         if id != name {
             return Err(format!("the folder '{name}' holds the plugin '{id}'; a plugin's folder is named after its id"));
@@ -421,6 +461,65 @@ impl Plugins {
         );
         all.sort_by(|a, b| a.id().cmp(b.id()));
         all
+    }
+
+    // A refused folder that was deleted is no longer worth reporting. A saved plugin whose
+    // folder is missing is reported again by check_missing_saved.
+    fn forget_removed_refusals(&self, present: &[String]) {
+        let saved = self.saved_ids();
+        self.snapshot.send_if_modified(|plugins| {
+            let gone: Vec<String> = plugins
+                .entries
+                .iter()
+                .filter(|(id, entry)| {
+                    entry.is_err() && !present.contains(id) && !saved.contains(id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if gone.is_empty() {
+                return false;
+            }
+            let entries = &mut Arc::make_mut(plugins).entries;
+            for id in gone {
+                entries.remove(&id);
+            }
+            true
+        });
+    }
+
+    /// The folders that were not loaded, each with a sentence safe to show the owner: no
+    /// secret, and no path beyond the plugins folder.
+    pub fn folder_errors(&self) -> Vec<wrath_protocol::PluginFolderError> {
+        let data_dir = self.data_dir.display().to_string();
+        let folder = self.folder().display().to_string();
+        self.refused()
+            .into_iter()
+            .map(|(id, reason)| {
+                let mut message = reason.replace(&folder, "the plugins folder");
+                if !data_dir.is_empty() {
+                    message = message.replace(&data_dir, "the data folder");
+                }
+                wrath_protocol::PluginFolderError {
+                    id: wrath_adapter_diagnostics::redact::redact_text(&id),
+                    message: wrath_adapter_diagnostics::redact::redact_text(&message),
+                }
+            })
+            .collect()
+    }
+
+    /// The plugins loaded from disk whose files changed since, by id. The running copy stays
+    /// as it was until the hub restarts.
+    pub fn needing_restart(&self) -> Vec<String> {
+        let plugins = self.snapshot.borrow().clone();
+        let folder = self.folder();
+        plugins
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let loaded = entry.as_ref().ok()?.source_digest.as_ref()?;
+                (folder_digest(&folder.join(id)).as_ref() != Some(loaded)).then(|| id.clone())
+            })
+            .collect()
     }
 
     /// The folders that were not loaded, with why.

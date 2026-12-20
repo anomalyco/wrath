@@ -1893,7 +1893,12 @@ impl AdminSnapshot {
         let offered = crate::driver::IntegrationRegistry::new(plugins).catalog(&self.config, &books.base, watch);
         integrations.retain(|entry| !offered.iter().any(|plugin| plugin.id == entry.id));
         integrations.extend(offered);
-        Ok(CatalogResponse { integrations })
+        // Already on the blocking pool (see `read`): the scan above and these reads touch disk.
+        Ok(CatalogResponse {
+            integrations,
+            plugin_errors: plugins.folder_errors(),
+            plugins_needing_restart: plugins.needing_restart(),
+        })
     }
 
     fn settings(&self, runtime: &IntegrationRuntime, id: &str) -> AdminResult<IntegrationSettings> {

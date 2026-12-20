@@ -637,6 +637,7 @@ routes! {
         CatalogStep,
         CatalogEntry,
         CatalogResponse,
+        PluginFolderError,
         FoundItem,
         FoundResponse,
         AddIntegrationRequest,

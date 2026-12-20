@@ -62,6 +62,17 @@ fn picker(s: &mut State, dark: bool) {
     manage(s, ManageMsg::OpenPicker);
 }
 
+/// The picker after a refresh: one plugin folder skipped, one update waiting for a restart.
+fn picker_plugin_notes(s: &mut State, dark: bool) {
+    picker(s, dark);
+    let mut body = samples::catalog_json();
+    body["plugin_errors"] = serde_json::json!([
+        { "id": "porch-meter", "message": "index.js could not be read: unexpected end of input on line 12." }
+    ]);
+    body["plugins_needing_restart"] = serde_json::json!(["garage-meter"]);
+    hub(s, AdminOp::Catalog, body);
+}
+
 fn form_error(s: &mut State, dark: bool) {
     connected(s, dark);
     manage(s, ManageMsg::OpenPicker);
@@ -259,6 +270,7 @@ pub const SCENES: &[ManageScene] = &[
     ("narrow-integrations-apple-home-dark", true, PHONE, |s| apple_home(s, true)),
     ("integrations-health-dark", true, WIDE, |s| health(s, true)),
     ("integrations-health-light", false, WIDE, |s| health(s, false)),
+    ("integrations-picker-plugin-notes-dark", true, WIDE, |s| picker_plugin_notes(s, true)),
     ("integrations-picker-file-only-dark", true, WIDE, |s| {
         picker(s, true);
         s.manage.search = TextEdit::new("presence");
@@ -331,6 +343,9 @@ mod tests {
             ("connect-local-hub-dark", "connect-local-submit"),
             ("integrations-health-dark", "integration-state-shelly"),
             ("integrations-picker-file-only-dark", "picker-entry-room_presence"),
+            ("integrations-picker-dark", "picker-refresh"),
+            ("integrations-picker-plugin-notes-dark", "picker-plugin-error-0"),
+            ("integrations-picker-plugin-notes-dark", "picker-plugins-restart"),
             ("integrations-group-dark", "group-add-devices"),
             ("integrations-group-dark", "group-remove-devices.1"),
             ("integrations-group-dark", "field-error-devices.1.host"),

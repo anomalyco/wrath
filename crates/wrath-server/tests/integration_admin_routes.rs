@@ -61,6 +61,8 @@ impl IntegrationAdmin for FakeAdmin {
         self.record("catalog".into());
         Ok(CatalogResponse {
             integrations: Vec::new(),
+            plugin_errors: Vec::new(),
+            plugins_needing_restart: Vec::new(),
         })
     }
 
