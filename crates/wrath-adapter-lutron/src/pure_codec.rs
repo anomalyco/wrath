@@ -35,6 +35,9 @@ pub const MAX_ID_LEN: usize = 128;
 /// Maximum number of characters kept from a bridge-supplied area or zone name before slugging.
 pub const MAX_NAME_LEN: usize = 128;
 
+/// Longest name, in bytes, a zone or occupancy group is shown by. Equal to the hub's name limit.
+pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
+
 /// Maximum number of characters [`sanitize_bridge_text`] keeps.
 pub const MAX_SANITIZED_TEXT_CHARS: usize = 256;
 
@@ -151,6 +154,8 @@ struct ResolvedZone {
     zone_id: String,
     kind: ZoneKind,
     path: String,
+    /// The name shown for the zone, published as `name@1`.
+    name: String,
 }
 
 /// An occupancy group resolved from LEAP discovery.
@@ -158,6 +163,8 @@ struct ResolvedZone {
 struct ResolvedOccupancy {
     group_id: String,
     path: String,
+    /// The name shown for the group, published as `name@1`.
+    name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +214,32 @@ impl LutronTopology {
         match self.by_path.get(path)? {
             MountedId::Zone(id) => self.zones_by_id.get(id),
             MountedId::Occupancy(_) => None,
+        }
+    }
+
+    fn name_at(&self, path: &str) -> Option<&str> {
+        match self.by_path.get(path)? {
+            MountedId::Zone(id) => self.zones_by_id.get(id).map(|zone| zone.name.as_str()),
+            MountedId::Occupancy(id) => self
+                .occupancy_by_id
+                .get(id)
+                .map(|group| group.name.as_str()),
+        }
+    }
+
+    fn set_name(&mut self, path: &str, name: String) {
+        match self.by_path.get(path) {
+            Some(MountedId::Zone(id)) => {
+                if let Some(zone) = self.zones_by_id.get_mut(id) {
+                    zone.name = name;
+                }
+            }
+            Some(MountedId::Occupancy(id)) => {
+                if let Some(group) = self.occupancy_by_id.get_mut(id) {
+                    group.name = name;
+                }
+            }
+            None => {}
         }
     }
 
@@ -294,6 +327,15 @@ impl LutronState {
             MountedId::Occupancy(id) => Some(id),
             MountedId::Zone(_) => None,
         }
+    }
+
+    /// The name shown for the zone or occupancy group mounted at `path`, if any.
+    ///
+    /// Names are cleaned of control characters, trimmed, at most [`MAX_DISPLAY_NAME_BYTES`]
+    /// bytes and never repeated across the bridge: a repeated zone name is told apart by its
+    /// area and, when that is not enough, by its id.
+    pub fn display_name(&self, path: &str) -> Option<&str> {
+        self.topology.name_at(path)
     }
 
     /// Number of mounted zones.
@@ -481,6 +523,18 @@ fn apply_topology(
         );
     }
 
+    // Area href -> the area's name as shown, for every area that is not the synthetic root.
+    let mut area_name_by_href: BTreeMap<String, String> = BTreeMap::new();
+    for area in &areas.areas {
+        if area.name.eq_ignore_ascii_case("root") {
+            continue;
+        }
+        let name = clean_name(&area.name);
+        if !name.is_empty() {
+            area_name_by_href.insert(area.href.clone(), name);
+        }
+    }
+
     // Zone href -> owning area href; a later area wins over an earlier one.
     let mut area_href_by_zone: BTreeMap<String, String> = BTreeMap::new();
     for area in &areas.areas {
@@ -512,6 +566,7 @@ fn apply_topology(
     // A Topology input is a full snapshot, so the next model is built from scratch and swapped
     // in at the end: ids and paths the bridge no longer reports stop resolving.
     let mut next = LutronTopology::default();
+    let mut seeds: Vec<NameSeed> = Vec::new();
 
     for zone in &zones.zones {
         let Some(zone_id) = href_id(&zone.href) else {
@@ -542,9 +597,28 @@ fn apply_topology(
             zone_id: zone_id.to_string(),
             kind,
             path: path.clone(),
+            name: String::new(),
         }) {
             continue;
         }
+        let zone_name = clean_name(&zone.name);
+        seeds.push(NameSeed {
+            path: path.clone(),
+            base: if zone_name.is_empty() {
+                format!("Zone {zone_id}")
+            } else {
+                zone_name
+            },
+            area: zone
+                .associated_area
+                .as_ref()
+                .map(|area| area.href.as_str())
+                .or_else(|| area_href_by_zone.get(&zone.href).map(String::as_str))
+                .and_then(|href| area_name_by_href.get(href))
+                .cloned(),
+            id: zone_id.to_string(),
+            kind: "zone",
+        });
         let (emitted, accepted) = match kind {
             ZoneKind::Dimmer => (
                 vec![LutronSchema::Switch, LutronSchema::Brightness],
@@ -577,14 +651,37 @@ fn apply_topology(
         if !next.mount_group(ResolvedOccupancy {
             group_id: group_id.to_string(),
             path: path.clone(),
+            name: String::new(),
         }) {
             continue;
         }
+        let area = group
+            .associated_areas
+            .first()
+            .and_then(|area| area_name_by_href.get(&area.href))
+            .cloned();
+        let group_name = group.name.as_deref().map(clean_name).unwrap_or_default();
+        let base = match (group_name.is_empty(), &area) {
+            (false, _) => group_name,
+            (true, Some(area)) => format!("{area} Occupancy"),
+            (true, None) => format!("Occupancy {group_id}"),
+        };
+        seeds.push(NameSeed {
+            path: path.clone(),
+            base,
+            area,
+            id: group_id.to_string(),
+            kind: "occupancy",
+        });
         effects.push(LutronEffect::MountThing {
             path,
             emitted: vec![LutronSchema::Occupancy],
             accepted: Vec::new(),
         });
+    }
+
+    for (path, name) in display_names(&seeds) {
+        next.set_name(&path, name);
     }
 
     // Compare paths so a friendly rename retires the old mount and a path
@@ -597,6 +694,88 @@ fn apply_topology(
     state.topology = next;
 
     effects
+}
+
+/// What a mounted zone or occupancy group is named from, before repeats are told apart.
+struct NameSeed {
+    path: String,
+    base: String,
+    area: Option<String>,
+    id: String,
+    kind: &'static str,
+}
+
+/// Bridge text as a name: control characters and escape sequences dropped, outer space trimmed.
+fn clean_name(raw: &str) -> String {
+    sanitize_bridge_text(raw).trim().to_string()
+}
+
+/// `stem` cut at a character boundary so `stem` plus `suffix` fits in
+/// [`MAX_DISPLAY_NAME_BYTES`] bytes; the suffix that tells two names apart is always kept whole.
+fn fit_name(stem: &str, suffix: &str) -> String {
+    let suffix = cut_to(suffix, MAX_NAME_SUFFIX_BYTES);
+    let mut out = cut_to(stem, MAX_DISPLAY_NAME_BYTES.saturating_sub(suffix.len()))
+        .trim_end()
+        .to_string();
+    out.push_str(suffix);
+    out
+}
+
+/// Longest suffix, in bytes, that tells two names apart; a longer one is cut.
+const MAX_NAME_SUFFIX_BYTES: usize = 64;
+
+/// The longest start of `text` that fits in `max` bytes, cut at a character boundary.
+fn cut_to(text: &str, max: usize) -> &str {
+    let mut end = 0usize;
+    for (index, ch) in text.char_indices() {
+        let next = index.saturating_add(ch.len_utf8());
+        if next > max {
+            break;
+        }
+        end = next;
+    }
+    text.get(..end).unwrap_or_default()
+}
+
+/// Which of `labels` share a name with another one, ignoring case.
+fn repeated(labels: &[String]) -> Vec<bool> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for label in labels {
+        let count = counts.entry(label.to_lowercase()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    labels
+        .iter()
+        .map(|label| counts.get(&label.to_lowercase()).is_some_and(|count| *count > 1))
+        .collect()
+}
+
+/// One distinct name per seed, by path: a repeated name gets its area in front, then its id
+/// after it, then its kind and id, until no two names on the bridge are the same.
+fn display_names(seeds: &[NameSeed]) -> Vec<(String, String)> {
+    let mut stems: Vec<String> = seeds.iter().map(|seed| fit_name(&seed.base, "")).collect();
+    let clashes = repeated(&stems);
+    for ((stem, seed), clash) in stems.iter_mut().zip(seeds).zip(clashes) {
+        if let (true, Some(area)) = (clash, &seed.area) {
+            if !seed.base.to_lowercase().contains(&area.to_lowercase()) {
+                *stem = fit_name(&format!("{area} {}", seed.base), "");
+            }
+        }
+    }
+    let mut labels = stems.clone();
+    let clashes = repeated(&labels);
+    for (((label, stem), seed), clash) in labels.iter_mut().zip(&stems).zip(seeds).zip(clashes) {
+        if clash {
+            *label = fit_name(stem, &format!(" ({})", seed.id));
+        }
+    }
+    let clashes = repeated(&labels);
+    for (((label, stem), seed), clash) in labels.iter_mut().zip(&stems).zip(seeds).zip(clashes) {
+        if clash {
+            *label = fit_name(stem, &format!(" ({} {})", seed.kind, seed.id));
+        }
+    }
+    seeds.iter().map(|seed| seed.path.clone()).zip(labels).collect()
 }
 
 fn friendly_zone_path(
@@ -1839,6 +2018,71 @@ mod tests {
             "n".repeat(MAX_NAME_LEN)
         );
         assert_eq!(mounted_paths(&effects), vec![expected]);
+    }
+
+    #[test]
+    fn every_mounted_resource_has_a_distinct_clean_name() {
+        let mut reducer = LutronReducer::new("/lutron", false);
+        let long = "L".repeat(MAX_DISPLAY_NAME_BYTES + 40);
+        reducer.reduce(LutronInput::Topology {
+            areas: areas(serde_json::json!({
+                "Areas": [
+                    { "href": "/area/1", "Name": "Kitchen" },
+                    { "href": "/area/2", "Name": "Den" }
+                ]
+            })),
+            devices: devices(serde_json::json!({ "Devices": [] })),
+            zones: zones(serde_json::json!({
+                "Zones": [
+                    { "href": "/zone/1", "Name": " Lamp\u{1b}[31m\n", "ControlType": "Dimmed", "AssociatedArea": { "href": "/area/1" } },
+                    { "href": "/zone/2", "Name": "Lamp", "ControlType": "Switched", "AssociatedArea": { "href": "/area/2" } },
+                    { "href": "/zone/3", "Name": "Lamp", "ControlType": "Switched", "AssociatedArea": { "href": "/area/2" } },
+                    { "href": "/zone/4", "Name": "", "ControlType": "Switched" },
+                    { "href": "/zone/5", "Name": long.clone(), "ControlType": "Switched" },
+                    { "href": "/zone/6", "Name": long, "ControlType": "Switched" }
+                ]
+            })),
+            occupancy_groups: groups(serde_json::json!({
+                "OccupancyGroups": [
+                    { "href": "/occupancygroup/1", "AssociatedAreas": [{ "href": "/area/1" }] }
+                ]
+            })),
+        });
+        let state = reducer.state();
+        let name = |path: &str| state.display_name(path).unwrap().to_string();
+        assert_eq!(name("/lutron/zone/1"), "Kitchen Lamp");
+        assert_eq!(name("/lutron/zone/2"), "Den Lamp (2)");
+        assert_eq!(name("/lutron/zone/3"), "Den Lamp (3)");
+        assert_eq!(name("/lutron/zone/4"), "Zone 4");
+        assert_eq!(name("/lutron/occupancy/1"), "Kitchen Occupancy");
+        let five = name("/lutron/zone/5");
+        let six = name("/lutron/zone/6");
+        assert!(five.ends_with(" (5)") && six.ends_with(" (6)"), "{five} / {six}");
+        let all = [
+            "/lutron/zone/1",
+            "/lutron/zone/2",
+            "/lutron/zone/3",
+            "/lutron/zone/4",
+            "/lutron/zone/5",
+            "/lutron/zone/6",
+            "/lutron/occupancy/1",
+        ]
+        .map(name);
+        for (index, label) in all.iter().enumerate() {
+            assert!(!label.is_empty() && label.len() <= MAX_DISPLAY_NAME_BYTES, "{label}");
+            assert!(!label.chars().any(char::is_control), "{label:?}");
+            assert_eq!(label.trim(), label);
+            assert!(all.iter().skip(index + 1).all(|other| other != label), "{label} repeats");
+        }
+    }
+
+    #[test]
+    fn fitting_a_name_keeps_the_suffix_and_char_boundaries() {
+        let stem = "é".repeat(MAX_DISPLAY_NAME_BYTES);
+        let fitted = fit_name(&stem, " (12)");
+        assert!(fitted.len() <= MAX_DISPLAY_NAME_BYTES);
+        assert!(fitted.ends_with(" (12)"));
+        assert_eq!(fit_name("Lamp", ""), "Lamp");
     }
 
     #[test]

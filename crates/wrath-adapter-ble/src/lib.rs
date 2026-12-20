@@ -41,6 +41,7 @@
 //! | `co2@1` | emits | carbon-dioxide concentration in parts per million |
 //! | `battery@1` | emits | battery level in percent with its low flag |
 //! | `button@1` | emits | a momentary button action |
+//! | `name@1` | emits | the name each Thing is shown by, such as `Sensor A Temperature` |
 //! | `ble.advertisement@1` | receives | one raw advertisement, from any source |
 //!
 //! Every schema is [`SafetyClass::Standard`](wrath_adapter_sdk::wrath_core::SafetyClass::Standard): a passive

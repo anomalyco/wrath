@@ -48,6 +48,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::last_word::{agrees, describe};
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas as standard;
 use wrath_adapter_sdk::schemas::TypedSchema;
 use wrath_adapter_sdk::wrath_core::SchemaName;
@@ -319,6 +320,10 @@ struct MountedEntity {
     key: u32,
     kind: EntityKind,
     path: String,
+    /// The entity's name as the node reported it, cleaned.
+    name: String,
+    /// The entity's object id as the node reported it.
+    object_id: String,
     handle: ThingHandle,
     unit: Option<String>,
     device_class: Option<String>,
@@ -445,6 +450,7 @@ where
         .register_schemas(standard::common_schemas())
         .register_schemas(esphome_schemas::esphome_schemas())
         .register_schemas(esphome_schemas::shared_schemas())
+        .emit_schema(names::name())
         .emit_typed_schema::<TextSensorReading>()
         .bidirectional_typed_schema::<NumberValue>()
         .bidirectional_typed_schema::<SelectOption>()
@@ -1742,6 +1748,126 @@ fn truncate_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
+/// `raw` without control characters, with outer space trimmed.
+fn clean_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// `stem` cut at a character boundary so `stem` plus `suffix` fits in
+/// [`names::MAX_NAME_LEN`] bytes; the suffix that tells two names apart is always kept whole.
+fn fit_name(stem: &str, suffix: &str) -> String {
+    let suffix = cut_to(suffix, names::MAX_NAME_LEN / 2);
+    let mut out = cut_to(stem, names::MAX_NAME_LEN - suffix.len())
+        .trim_end()
+        .to_string();
+    out.push_str(suffix);
+    out
+}
+
+/// The longest start of `text` that fits in `max` bytes, cut at a character boundary.
+fn cut_to(text: &str, max: usize) -> &str {
+    let end = text
+        .char_indices()
+        .map(|(index, ch)| index + ch.len_utf8())
+        .take_while(|end| *end <= max)
+        .last()
+        .unwrap_or(0);
+    &text[..end]
+}
+
+/// The name a node is shown by: its friendly name, else its host name.
+fn node_display_name(friendly_name: &str, node_name: &str) -> String {
+    let friendly = clean_name(friendly_name);
+    let shown = if friendly.is_empty() {
+        clean_name(node_name)
+    } else {
+        friendly
+    };
+    if shown.is_empty() {
+        "ESPHome node".to_string()
+    } else {
+        fit_name(&shown, "")
+    }
+}
+
+/// Which of `labels` share a name with another one, ignoring case.
+fn repeated(labels: &[String]) -> Vec<bool> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for label in labels {
+        *counts.entry(label.to_lowercase()).or_default() += 1;
+    }
+    labels
+        .iter()
+        .map(|label| counts.get(&label.to_lowercase()).is_some_and(|count| *count > 1))
+        .collect()
+}
+
+/// One distinct name per entity, in order: the node's name and the entity's
+/// (`Attic Node Temperature`), so two nodes with the same entity names never read the same.
+/// A name repeated on one node gets its kind, then its object id, then its kind and key.
+fn entity_display_names(node: &str, entities: &[NameParts<'_>]) -> Vec<String> {
+    let stems: Vec<String> = entities
+        .iter()
+        .map(|entity| {
+            let mut base = entity.name.to_string();
+            if base.is_empty() {
+                base = clean_name(&entity.object_id.replace(['_', '-'], " "));
+            }
+            if base.is_empty() {
+                let kind = entity.kind.label();
+                let mut chars = kind.chars();
+                let kind = match chars.next() {
+                    Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+                    None => kind.to_string(),
+                };
+                base = format!("{kind} {:08x}", entity.key);
+            }
+            if node.is_empty() || base.to_lowercase().starts_with(&node.to_lowercase()) {
+                fit_name(&base, "")
+            } else {
+                fit_name(&format!("{node} {base}"), "")
+            }
+        })
+        .collect();
+    let mut labels = stems.clone();
+    for stage in 0..3 {
+        let clashes = repeated(&labels);
+        for (((label, stem), entity), clash) in
+            labels.iter_mut().zip(&stems).zip(entities).zip(clashes)
+        {
+            if clash {
+                *label = fit_name(stem, &name_suffix(stage, entity));
+            }
+        }
+    }
+    labels
+}
+
+/// What tells a repeated entity name apart at `stage`: its kind, then its object id, then
+/// its kind and key.
+fn name_suffix(stage: u8, entity: &NameParts<'_>) -> String {
+    match stage {
+        0 => format!(" ({})", entity.kind.label()),
+        1 if !entity.object_id.is_empty() => format!(" ({})", entity.object_id),
+        1 => format!(" ({:08x})", entity.key),
+        _ => format!(" ({} {:08x})", entity.kind.label(), entity.key),
+    }
+}
+
+/// What an entity's name is made from.
+struct NameParts<'a> {
+    kind: EntityKind,
+    key: u32,
+    /// The entity's name, cleaned.
+    name: &'a str,
+    /// The entity's object id, cleaned and bounded.
+    object_id: &'a str,
+}
+
 struct DiscoveredEntity<'a> {
     key: u32,
     kind: EntityKind,
@@ -1806,7 +1932,9 @@ fn mount_entity(
         path = format!("{path}-{key:08x}");
     }
 
-    let schemas = entity_schemas(kind, unit.as_deref(), device_class.as_deref(), &meta);
+    let mut schemas = entity_schemas(kind, unit.as_deref(), device_class.as_deref(), &meta);
+    // Every entity publishes the name it is shown by; what it accepts is unchanged.
+    schemas.0.push(names::name());
     let previous = mounts.paths.borrow().get(&path).cloned();
     if previous.is_none() && mounts.paths.borrow().len() >= cfg.max_entities {
         return Err(SdkError::Protocol(format!(
@@ -1839,6 +1967,8 @@ fn mount_entity(
             key,
             kind,
             path,
+            name: clean_name(name),
+            object_id: cut_to(&clean_name(object_id), 48).to_string(),
             handle,
             unit,
             device_class,
@@ -1988,7 +2118,11 @@ async fn run_session(
     let node_path = cfg.node_path();
     let node_handle = match rt.thing(&node_path) {
         Some(handle) => handle,
-        None => rt.mount_thing(&node_path, vec![esphome_schemas::node_info()], Vec::new())?,
+        None => rt.mount_thing(
+            &node_path,
+            vec![esphome_schemas::node_info(), names::name()],
+            Vec::new(),
+        )?,
     };
     let node_name = if device.name.trim().is_empty() {
         if hello_response.name.trim().is_empty() {
@@ -2006,6 +2140,10 @@ async fn run_session(
         model: non_empty(&device.model),
     };
     node_handle.emit_typed(&node_info)?;
+    let node_label = node_display_name(&device.friendly_name, &node_info.name);
+    if let Err(error) = names::publish(&node_handle, &node_label) {
+        tracing::debug!(%error, "could not publish the ESPHome node name");
+    }
 
     // 4. Each discovery builds fresh routes, retaining the lifetime mount budget.
     let (sender, commands) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -2015,6 +2153,23 @@ async fn run_session(
         sender,
     };
     discover_entities(transport, rt, &mut topology, mounts, cfg).await?;
+    // Published after every discovery, so a renamed entity shows its new name on the same Thing.
+    let mut entities: Vec<&MountedEntity> = topology.by_key.values().map(Arc::as_ref).collect();
+    entities.sort_by(|a, b| a.path.cmp(&b.path));
+    let parts: Vec<NameParts<'_>> = entities
+        .iter()
+        .map(|entity| NameParts {
+            kind: entity.kind,
+            key: entity.key,
+            name: &entity.name,
+            object_id: &entity.object_id,
+        })
+        .collect();
+    for (entity, name) in entities.iter().zip(entity_display_names(&node_label, &parts)) {
+        if let Err(error) = names::publish(&entity.handle, &name) {
+            tracing::debug!(%error, path = %entity.path, "could not publish an ESPHome name");
+        }
+    }
 
     // 5. Subscribe to live state pushes.
     send_frame_with_timeout(
@@ -2890,6 +3045,62 @@ mod tests {
             matches!(keepalive.quiet(), Err(SdkError::Disconnected(_))),
             "a second quiet interval with the ping unanswered ends the session"
         );
+    }
+
+    #[test]
+    fn entity_names_carry_the_node_and_never_repeat() {
+        fn parts<'a>(kind: EntityKind, key: u32, name: &'a str, object_id: &'a str) -> NameParts<'a> {
+            NameParts {
+                kind,
+                key,
+                name,
+                object_id,
+            }
+        }
+        let long = "é".repeat(100);
+        let entities = [
+            parts(EntityKind::Sensor, 1, "Temperature", "temperature"),
+            parts(EntityKind::Sensor, 2, "temperature", "temperature_2"),
+            parts(EntityKind::Light, 3, "Lamp", "lamp"),
+            parts(EntityKind::Switch, 3, "Lamp", "lamp"),
+            parts(EntityKind::Cover, 4, "Attic Node Garage", "garage"),
+            parts(EntityKind::Lock, 5, "", "front_door"),
+            parts(EntityKind::BinarySensor, 6, "", ""),
+            parts(EntityKind::Sensor, 7, long.as_str(), "a"),
+            parts(EntityKind::Sensor, 8, long.as_str(), "b"),
+        ];
+        let shown = entity_display_names("Attic Node", &entities);
+        assert_eq!(
+            shown[..7],
+            [
+                "Attic Node Temperature (temperature)",
+                "Attic Node temperature (temperature_2)",
+                "Attic Node Lamp (light)",
+                "Attic Node Lamp (switch)",
+                "Attic Node Garage",
+                "Attic Node front door",
+                "Attic Node Binary sensor 00000006",
+            ]
+        );
+        assert!(shown[7].ends_with(" (a)") && shown[8].ends_with(" (b)"));
+        for (index, name) in shown.iter().enumerate() {
+            assert!(!name.is_empty() && name.len() <= names::MAX_NAME_LEN, "{name}");
+            assert!(shown.iter().skip(index + 1).all(|other| other.to_lowercase() != name.to_lowercase()));
+        }
+        // Two nodes with the same entity names read differently.
+        let kitchen = entity_display_names("Kitchen", &entities[..1]);
+        let porch = entity_display_names("Porch", &entities[..1]);
+        assert_ne!(kitchen, porch);
+        assert_eq!(kitchen, ["Kitchen Temperature"]);
+    }
+
+    #[test]
+    fn a_node_is_named_by_its_friendly_name_cleaned() {
+        assert_eq!(node_display_name(" Attic\u{7} Node\n", "attic-node"), "Attic Node");
+        assert_eq!(node_display_name("  ", "attic-node"), "attic-node");
+        assert_eq!(node_display_name("", ""), "ESPHome node");
+        let long = node_display_name(&"é".repeat(200), "x");
+        assert!(long.len() <= names::MAX_NAME_LEN && long.chars().all(|ch| ch == 'é'));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::schemas::{self, BrightnessState, OccupancyState, SwitchState, TypedSchema};
 use wrath_adapter_sdk::tcp_json::{
     StreamConnector, TcpJsonClient, TcpJsonConfig, TlsConnector, TlsConnectorConfig,
@@ -37,6 +38,9 @@ use crate::leap::{
 use crate::pure_codec::{
     self, LutronCommand, LutronEffect, LutronFact, LutronInput, LutronReducer, LutronSchema,
 };
+
+// A name the pure core builds always fits the hub's name limit.
+const _: () = assert!(pure_codec::MAX_DISPLAY_NAME_BYTES == names::MAX_NAME_LEN);
 
 /// Configuration for [`build_lutron_adapter`] and [`build_lutron_tls_adapter`].
 #[derive(Debug, Clone)]
@@ -198,6 +202,8 @@ pub fn build_lutron_adapter<C: StreamConnector + Clone>(
         .bidirectional_typed_schema::<SwitchState>()
         .bidirectional_typed_schema::<BrightnessState>()
         .emit_typed_schema::<OccupancyState>()
+        .register_schema(names::name_schema())
+        .emit_schema(names::name())
         .on_request_typed::<SwitchState, _, _>(&zone_glob, move |req, desired| {
             let snapshot = switches.borrow().clone();
             let effects =
@@ -394,19 +400,32 @@ fn perform_mounts(rt: &AdapterRuntime, reducer: &mut LutronReducer, effects: Vec
                 emitted,
                 accepted,
             } => {
-                let emitted_schemas: Vec<SchemaName> =
+                let mut emitted_schemas: Vec<SchemaName> =
                     emitted.into_iter().map(schema_name).collect();
+                emitted_schemas.push(names::name());
+                let display_name = reducer.state().display_name(&path).map(str::to_owned);
                 let accepted_schemas: Vec<SchemaName> =
                     accepted.into_iter().map(schema_name).collect();
                 // The runtime caches the previous Thing even after a core unmount.
                 // Its idempotent mount also restores a returning path.
-                if let Err(err) = rt.mount_thing(&path, emitted_schemas, accepted_schemas) {
-                    tracing::warn!(
-                        path = %path,
-                        error = %err,
-                        "Could not add a Lutron device it found; looking for the rest"
-                    );
-                    reducer.reduce(LutronInput::Forget { path });
+                match rt.mount_thing(&path, emitted_schemas, accepted_schemas) {
+                    // Published on every discovery, so a name changed in the Lutron app
+                    // shows up after the next sync on the same Thing.
+                    Ok(thing) => {
+                        if let Some(display_name) = display_name {
+                            if let Err(err) = names::publish(&thing, &display_name) {
+                                tracing::debug!(%path, error = %err, "could not publish a Lutron name");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %path,
+                            error = %err,
+                            "Could not add a Lutron device it found; looking for the rest"
+                        );
+                        reducer.reduce(LutronInput::Forget { path });
+                    }
                 }
             }
             other => {
@@ -631,6 +650,8 @@ mod tests {
             .emit_typed_schema::<SwitchState>()
             .emit_typed_schema::<BrightnessState>()
             .emit_typed_schema::<OccupancyState>()
+            .register_schema(names::name_schema())
+            .emit_schema(names::name())
             .on_init(move |rt| {
                 tx.try_send(rt).unwrap();
                 async { Ok(()) }
@@ -682,6 +703,70 @@ mod tests {
             resolve("/test/occupancy/1"),
             Some(rt.thing("/test/occupancy/1").unwrap().id())
         );
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn every_mounted_zone_publishes_a_distinct_retained_name() {
+        let harness = wrath_adapter_sdk::TestHarness::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = AdapterApp::builder("test", "/test")
+            .unwrap()
+            .emit_typed_schema::<SwitchState>()
+            .emit_typed_schema::<BrightnessState>()
+            .emit_typed_schema::<OccupancyState>()
+            .register_schema(names::name_schema())
+            .emit_schema(names::name())
+            .on_init(move |rt| {
+                tx.try_send(rt).unwrap();
+                async { Ok(()) }
+            })
+            .build()
+            .unwrap();
+        harness.mount_app(Arc::new(app)).await.unwrap();
+        let rt = rx.recv().await.unwrap();
+        let mut reducer = LutronReducer::new("/test", false);
+        let mut sync = |second: &str| {
+            let areas: AreasBody = serde_json::from_str(
+                r#"{"Areas":[{"href":"/area/1","Name":"Kitchen"},{"href":"/area/2","Name":"Den"}]}"#,
+            )
+            .unwrap();
+            let zones: ZonesBody = serde_json::from_str(
+                &r#"{"Zones":[
+                    {"href":"/zone/1","Name":"Lamp","ControlType":"Dimmed","AssociatedArea":{"href":"/area/1"}},
+                    {"href":"/zone/2","Name":"SECOND","ControlType":"Switched","AssociatedArea":{"href":"/area/2"}}
+                ]}"#
+                    .replace("SECOND", second),
+            )
+            .unwrap();
+            let effects = reducer.reduce(LutronInput::Topology {
+                areas,
+                devices: DevicesBody::default(),
+                zones,
+                occupancy_groups: OccupancyGroupsBody::default(),
+            });
+            perform_mounts(&rt, &mut reducer, effects);
+        };
+        let shown = |path: &str| {
+            let id = harness
+                .bus()
+                .paths()
+                .resolve(&Path::new(path).unwrap())
+                .unwrap();
+            let event = harness.bus().retained_event(id, &names::name()).unwrap();
+            (id, event.payload["name"].as_str().unwrap().to_string())
+        };
+        sync("Lamp");
+        let (kitchen_id, kitchen) = shown("/test/zone/1");
+        let (den_id, den) = shown("/test/zone/2");
+        assert_eq!(kitchen, "Kitchen Lamp");
+        assert_eq!(den, "Den Lamp");
+        for name in [&kitchen, &den] {
+            assert!(name.len() <= names::MAX_NAME_LEN);
+        }
+        sync("Reading Light");
+        assert_eq!(shown("/test/zone/1"), (kitchen_id, "Lamp".to_string()));
+        assert_eq!(shown("/test/zone/2"), (den_id, "Reading Light".to_string()));
         harness.shutdown();
     }
 }

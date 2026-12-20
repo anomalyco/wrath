@@ -27,6 +27,7 @@ use wrath_adapter_sdk::schemas::{
     self, AdapterErrorPayload, BrightnessState, HumidityReading, SwitchState, TemperatureReading,
     ThermostatState,
 };
+use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::{ByteChannel, FrameCodec, SdkError, SerialFrameConfig, TestHarness};
 use wrath_core::{
     Adapter, EventKind, Path, PrincipalKind, RejectionReason, SandboxCapability, SubscriberClass,
@@ -553,6 +554,50 @@ async fn aldb_discovery_mounts_dimmer_switch_module_and_thermostat_things() {
     assert_eq!(module.category, DeviceCategory::Switch);
     assert_eq!(module.subcat, 0x37);
 
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn every_discovered_device_publishes_a_retained_name() {
+    let harness = TestHarness::new();
+    let (adapter_chan, peer_chan) = ByteChannel::pair(4096);
+    let _mock = spawn_mock_2413s_plm(peer_chan, MockPlmState::standard_fixture());
+    let mut config = fast_test_config();
+    config.device_names = [
+        ("11.22.33".to_string(), " Hall\nDimmer ".to_string()),
+        ("22.33.44".to_string(), "Porch".to_string()),
+        ("22.33.55".to_string(), "porch".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let adapter = InsteonAdapter::build(adapter_chan, config).unwrap();
+    harness.mount_app(adapter.app()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let bus = harness.bus();
+    let shown = |path: &str| {
+        let id = bus.paths().resolve(&Path::new(path).unwrap()).unwrap();
+        let record = bus.paths().get(id).unwrap();
+        assert!(record.schemas_emitted.contains(&names::name()), "{path}");
+        bus.retained_event(id, &names::name()).unwrap().payload["name"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let all = [
+        (shown("/insteon/dimmer/11.22.33"), "HallDimmer"),
+        (shown("/insteon/switch/22.33.44"), "Porch (22.33.44)"),
+        (shown("/insteon/switch/22.33.55"), "porch (22.33.55)"),
+        (shown("/insteon/thermostat/33.44.55"), "Insteon 33.44.55"),
+    ];
+    for (index, (name, expected)) in all.iter().enumerate() {
+        assert_eq!(name, expected);
+        assert!(name.len() <= names::MAX_NAME_LEN);
+        assert!(all.iter().skip(index + 1).all(|(other, _)| other != name));
+    }
     harness.shutdown();
 }
 

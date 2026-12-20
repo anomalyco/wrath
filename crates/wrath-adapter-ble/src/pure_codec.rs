@@ -89,6 +89,8 @@ pub const MAX_PATH_SUFFIX: u32 = 64;
 pub const MAX_SLUG_CHARS: usize = 32;
 /// How many characters of a device label are inspected before slugging.
 pub const MAX_LABEL_CHARS: usize = 64;
+/// Longest name, in bytes, a capability Thing is shown by. Equal to the hub's name limit.
+pub const MAX_NAME_BYTES: usize = 128;
 /// Slug prefix used when an advertisement carries no usable local name.
 pub const FALLBACK_SLUG: &str = "ble";
 /// Battery level at or below which a battery fact reports `low` when the device says nothing.
@@ -173,6 +175,21 @@ impl BleSchema {
             Self::Co2 => "co2",
             Self::Battery => "battery",
             Self::Button => "button",
+        }
+    }
+
+    /// The word a person reads for this capability, as in `Sensor A Temperature`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Temperature => "Temperature",
+            Self::Humidity => "Humidity",
+            Self::Pressure => "Pressure",
+            Self::Illuminance => "Illuminance",
+            Self::Contact => "Contact",
+            Self::Motion => "Motion",
+            Self::Co2 => "CO2",
+            Self::Battery => "Battery",
+            Self::Button => "Button",
         }
     }
 }
@@ -811,6 +828,103 @@ pub fn capability_segment(schema: BleSchema, index: u8) -> String {
     }
 }
 
+/// The label of one capability Thing: `Temperature`, or `Button 2` for a second button.
+pub fn capability_label(schema: BleSchema, index: u8) -> String {
+    if schema == BleSchema::Button && index > 0 {
+        format!("{} {}", schema.label(), index.saturating_add(1))
+    } else {
+        schema.label().to_string()
+    }
+}
+
+/// A device's name as a person reads it: control characters dropped, outer space trimmed.
+fn clean_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// `stem` cut at a character boundary so `stem` plus `suffix` fits in [`MAX_NAME_BYTES`];
+/// the suffix, which tells two names apart, is always kept whole.
+fn fit_name(stem: &str, suffix: &str) -> String {
+    let suffix = cut_to(suffix, MAX_NAME_SUFFIX_BYTES);
+    let mut out = cut_to(stem, MAX_NAME_BYTES.saturating_sub(suffix.len()))
+        .trim_end()
+        .to_string();
+    out.push_str(suffix);
+    out
+}
+
+/// Longest suffix, in bytes, that tells two names apart; a longer one is cut.
+const MAX_NAME_SUFFIX_BYTES: usize = 64;
+
+/// The longest start of `text` that fits in `max` bytes, cut at a character boundary.
+fn cut_to(text: &str, max: usize) -> &str {
+    let mut end = 0usize;
+    for (index, ch) in text.char_indices() {
+        let next = index.saturating_add(ch.len_utf8());
+        if next > max {
+            break;
+        }
+        end = next;
+    }
+    text.get(..end).unwrap_or_default()
+}
+
+/// The name a capability Thing of `device` is shown by: the device's name and the capability,
+/// with the address that tells two same-named devices apart kept at the end.
+pub fn thing_name(device: &BleDevice, schema: BleSchema, index: u8) -> String {
+    let tag = device
+        .name_tag
+        .as_deref()
+        .map(|tag| format!(" ({tag})"))
+        .unwrap_or_default();
+    fit_name(
+        &device.name,
+        &format!(" {}{tag}", capability_label(schema, index)),
+    )
+}
+
+/// The address as a person reads it, `54:48:E6:8F:80:A5`.
+fn readable_mac(mac: MacAddress) -> String {
+    mac.octets()
+        .iter()
+        .map(|octet| format!("{octet:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Names `mac` from its label, or its address when it has none. A device whose name another
+/// device already holds untagged is tagged with its own address, so no two read the same.
+/// Returns whether the name changed.
+fn name_device(state: &mut BleState, mac: MacAddress) -> bool {
+    let Some(device) = state.devices.get(&mac) else {
+        return false;
+    };
+    let label = device.label.as_deref().map(clean_name).unwrap_or_default();
+    let name = if label.is_empty() {
+        format!("BLE {}", readable_mac(mac))
+    } else {
+        label
+    };
+    let key = name.to_lowercase();
+    let taken = state.devices.values().any(|other| {
+        other.mac != mac && other.name_tag.is_none() && other.name.to_lowercase() == key
+    });
+    let tag = taken.then(|| readable_mac(mac));
+    let Some(device) = state.devices.get_mut(&mac) else {
+        return false;
+    };
+    if device.name == name && device.name_tag == tag {
+        return false;
+    }
+    device.name = name;
+    device.name_tag = tag;
+    true
+}
+
 /// Everything the shell must do, in order, to realise one reducer step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BleEffect {
@@ -827,6 +941,14 @@ pub enum BleEffect {
         path: String,
         /// Fact payload.
         fact: BleFact,
+    },
+    /// Publish the name the Thing mounted at `path` is shown by, after it is mounted and again
+    /// whenever its device is renamed.
+    PublishName {
+        /// Wrath path of the Thing.
+        path: String,
+        /// The name, at most [`MAX_NAME_BYTES`] bytes.
+        name: String,
     },
 }
 
@@ -853,6 +975,10 @@ pub struct BleDevice {
     pub label: Option<String>,
     /// Path allocated to this device; never changes once allocated.
     pub path: Option<String>,
+    /// Name the device's Things are shown by, before the capability.
+    pub name: String,
+    /// Address that tells this device apart from another device with the same name.
+    pub name_tag: Option<String>,
     /// Last retransmission token seen.
     pub last_token: Option<DedupToken>,
     /// Capability paths the shell has been asked to mount.
@@ -868,6 +994,8 @@ impl BleDevice {
             protocol: None,
             label: None,
             path: None,
+            name: String::new(),
+            name_tag: None,
             last_token: None,
             mounted: BTreeSet::new(),
             emitted: BTreeMap::new(),
@@ -1145,10 +1273,23 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
         }
     }
 
+    let mut effects = Vec::new();
+    if name_device(state, mac) {
+        if let Some(device) = state.devices.get(&mac) {
+            for path in &device.mounted {
+                if let Some((_, schema, index)) = state.capability_paths.get(path).copied() {
+                    effects.push(BleEffect::PublishName {
+                        path: path.clone(),
+                        name: thing_name(device, schema, index),
+                    });
+                }
+            }
+        }
+    }
+
     let readings = readings_from_frame(&frame);
     let capabilities = facts_from_readings(&readings);
 
-    let mut effects = Vec::new();
     for capability in capabilities {
         let Some(path) = ensure_capability_path(
             state,
@@ -1168,6 +1309,10 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
             effects.push(BleEffect::MountThing {
                 path: path.clone(),
                 schema: capability.schema,
+            });
+            effects.push(BleEffect::PublishName {
+                path: path.clone(),
+                name: thing_name(device, capability.schema, capability.index),
             });
         }
         if let Publication::State(reading) = capability.fact.publication() {

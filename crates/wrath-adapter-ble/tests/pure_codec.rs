@@ -19,7 +19,7 @@ use wrath_adapter_ble::mibeacon::{
 };
 use wrath_adapter_ble::pure_codec::{
     advertisement_from_bus_payload, decode_advertisement, facts_from_readings, readings_from_frame,
-    reduce, slugify_segment, BleEffect, BleFact, BleInput, BleProtocol, BleReducer, BleSchema,
+    reduce, slugify_segment, BleEffect, MAX_NAME_BYTES, BleFact, BleInput, BleProtocol, BleReducer, BleSchema,
     ButtonAction, DecodedFrame, DedupToken, SensorReading, LOW_BATTERY_PERCENT, MAX_SLUG_CHARS,
 };
 use wrath_adapter_ble::ruuvi::{decode_ruuvi, decode_ruuvi_rawv2, RuuviError};
@@ -1415,4 +1415,95 @@ fn a_dedup_token_is_read_from_the_frame_it_belongs_to() {
         wrath_adapter_ble::pure_codec::dedup_token(&frame),
         Some(DedupToken::RuuviSequence(205))
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------------------
+
+/// A BTHome v2 temperature and humidity frame behind the complete local name `name`.
+fn named_frame(mac: MacAddress, name: &str) -> RawAdvertisement {
+    let mut payload = Vec::new();
+    payload.push(u8::try_from(name.len() + 1).unwrap());
+    payload.push(0x09);
+    payload.extend_from_slice(name.as_bytes());
+    payload.extend_from_slice(&[0x0A, 0x16, 0xD2, 0xFC, 0x40, 0x02, 0xC4, 0x09, 0x03, 0xBF, 0x13]);
+    RawAdvertisement::new(mac, Some(-60), payload)
+}
+
+fn published_names(effects: &[BleEffect]) -> Vec<(String, String)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            BleEffect::PublishName { path, name } => Some((path.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_mounted_capability_is_named_after_its_device_and_reading() {
+    let mut reducer = BleReducer::new("/ble", true);
+    let unnamed = reducer.reduce(BleInput::Advertisement(adv(&bthome_payload(&[0x02, 0xC4, 0x09]))));
+    assert_eq!(
+        published_names(&unnamed),
+        vec![(
+            "/ble/ble-5448e68f80a5/temperature".to_string(),
+            "BLE 54:48:E6:8F:80:A5 Temperature".to_string()
+        )]
+    );
+
+    let other = MacAddress::new([0x54, 0x48, 0xE6, 0x8F, 0x80, 0xB0]);
+    let twin = MacAddress::new([0x54, 0x48, 0xE6, 0x8F, 0x80, 0xB1]);
+    let first = reducer.reduce(BleInput::Advertisement(named_frame(other, "\tSensor A\u{1b}")));
+    let second = reducer.reduce(BleInput::Advertisement(named_frame(twin, "sensor a")));
+    assert_eq!(
+        published_names(&first),
+        vec![
+            ("/ble/sensor-a/temperature".to_string(), "Sensor A Temperature".to_string()),
+            ("/ble/sensor-a/humidity".to_string(), "Sensor A Humidity".to_string()),
+        ]
+    );
+    assert_eq!(
+        published_names(&second),
+        vec![
+            (
+                "/ble/sensor-a-2/temperature".to_string(),
+                "sensor a Temperature (54:48:E6:8F:80:B1)".to_string()
+            ),
+            (
+                "/ble/sensor-a-2/humidity".to_string(),
+                "sensor a Humidity (54:48:E6:8F:80:B1)".to_string()
+            ),
+        ]
+    );
+    // The same frame again renames nothing.
+    assert!(published_names(&reducer.reduce(BleInput::Advertisement(named_frame(other, "\tSensor A\u{1b}")))).is_empty());
+}
+
+#[test]
+fn a_renamed_device_republishes_its_names_on_the_same_paths() {
+    let mut reducer = BleReducer::new("/ble", false);
+    reducer.reduce(BleInput::Advertisement(named_frame(MAC, "Porch")));
+    let renamed = reducer.reduce(BleInput::Advertisement(named_frame(MAC, "Porch Sensor")));
+    assert_eq!(
+        published_names(&renamed),
+        vec![
+            ("/ble/porch/humidity".to_string(), "Porch Sensor Humidity".to_string()),
+            ("/ble/porch/temperature".to_string(), "Porch Sensor Temperature".to_string()),
+        ]
+    );
+    assert!(!renamed.iter().any(|effect| matches!(effect, BleEffect::MountThing { .. })));
+}
+
+#[test]
+fn a_long_name_is_cut_on_a_character_boundary_and_keeps_its_reading() {
+    let mut reducer = BleReducer::new("/ble", true);
+    let long = "\u{e9}".repeat(64);
+    let effects = reducer.reduce(BleInput::Advertisement(named_frame(MAC, &long)));
+    assert_eq!(published_names(&effects).len(), 2);
+    for (_, name) in published_names(&effects) {
+        assert!(name.len() <= MAX_NAME_BYTES, "{name}");
+        assert!(name.ends_with(" Temperature") || name.ends_with(" Humidity"), "{name}");
+    }
 }
