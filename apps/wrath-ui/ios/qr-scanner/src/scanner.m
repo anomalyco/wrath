@@ -135,14 +135,22 @@ static UIViewController *wrath_top_view_controller(void) {
     self.callbackCtx = NULL;
     self.callback = NULL;
 
-    if (shouldDismiss && self.presentingViewController && !self.isBeingDismissed) {
-        [self dismissViewControllerAnimated:YES completion:^{
-            preview.session = nil;
-            wrath_deliver_on_main(ctx, cb, value, error);
-        }];
-    } else {
+    // gWrathQrActive is cleared by the delivery, so it must only run once the scanner is
+    // fully gone; otherwise a second scan could try to present while this one still dismisses.
+    void (^deliver)(void) = ^{
         preview.session = nil;
         wrath_deliver_on_main(ctx, cb, value, error);
+    };
+    if (shouldDismiss && self.presentingViewController && !self.isBeingDismissed) {
+        [self dismissViewControllerAnimated:YES completion:deliver];
+    } else if (self.isBeingDismissed && self.transitionCoordinator) {
+        [self.transitionCoordinator animateAlongsideTransition:nil
+                                                    completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            (void)context;
+            deliver();
+        }];
+    } else {
+        deliver();
     }
 }
 

@@ -590,7 +590,7 @@ pub fn build_app() -> App<State> {
             let effects = s.startup_effects();
             let handle = s.app_handle.clone();
             let config = s.config.clone();
-            run_effects(handle.as_ref(), &config, effects);
+            run_effects(handle.as_ref(), &config, s.session_generation, effects);
         });
     })
 }
@@ -848,7 +848,7 @@ mod tests {
                 token: Some("hub-token".to_owned()),
             }),
         );
-        assert_eq!(effects, vec![Effect::Bootstrap]);
+        assert_eq!(effects, vec![Effect::Bootstrap { generation: s.session_generation }]);
         assert_eq!(s.config.token.as_deref(), Some("hub-token"));
 
         // The web app served by the hub never looks at the computer it runs on.
@@ -870,7 +870,7 @@ mod tests {
         );
         assert!(!s.connection.form_open());
         assert_eq!(s.connection, crate::state::SessionState::connecting());
-        assert_eq!(s.startup_effects(), vec![crate::state::Effect::Bootstrap]);
+        assert_eq!(s.startup_effects(), vec![crate::state::Effect::Bootstrap { generation: s.session_generation }]);
         assert!(s.things.is_empty(), "never sample data while connecting");
     }
 
@@ -895,7 +895,7 @@ mod tests {
         s.connect.address = rune::TextEdit::new("hub.local:8787/");
         assert!(update(&mut s, Msg::SubmitConnect).is_empty(), "no token, no attempt");
         s.connect.token = rune::TextEdit::new("secret");
-        assert_eq!(update(&mut s, Msg::SubmitConnect), vec![crate::state::Effect::Bootstrap]);
+        assert_eq!(update(&mut s, Msg::SubmitConnect), vec![crate::state::Effect::Bootstrap { generation: s.session_generation }]);
         assert_eq!(s.config.base_url, "http://hub.local:8787");
         assert!(s.connection.form_open() && s.connection.submitting());
 
@@ -945,7 +945,7 @@ mod tests {
                 panic!("expected a scheduled reconnect, got {effects:?}");
             };
             delays.push(delay_ms);
-            assert_eq!(update(&mut s, Msg::ReconnectDue(generation)), vec![crate::state::Effect::Bootstrap]);
+            assert_eq!(update(&mut s, Msg::ReconnectDue(generation)), vec![crate::state::Effect::Bootstrap { generation }]);
         }
         assert_eq!(delays, [1_000, 2_000, 4_000]);
 
@@ -958,7 +958,7 @@ mod tests {
 
         // Retry cancels the pending timer: its late firing must not start a second loop.
         let stale = s.session_generation;
-        assert_eq!(update(&mut s, Msg::RetryConnect), vec![crate::state::Effect::Bootstrap]);
+        assert_eq!(update(&mut s, Msg::RetryConnect), vec![crate::state::Effect::Bootstrap { generation: s.session_generation }]);
         let _ = update(
             &mut s,
             Msg::TransportOffline(crate::hub_error::HubError::Unreachable),
@@ -1034,7 +1034,7 @@ mod tests {
             base_url: "http://192.0.2.5:8787".to_owned(),
             token: Some("fresh".to_owned()),
         };
-        assert_eq!(update(&mut s, Msg::SignInLink(link.clone())), vec![Effect::Bootstrap]);
+        assert_eq!(update(&mut s, Msg::SignInLink(link.clone())), vec![Effect::Bootstrap { generation: s.session_generation }]);
         assert!(s.connection.submitting(), "the Connect screen closes once the hub answers");
         let effects = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
         assert!(!s.connection.form_open() && s.connection.is_connected());
@@ -1306,7 +1306,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
 
         let effects = update(&mut rt.state, Msg::SubmitAddHome);
-        assert_eq!(effects, vec![Effect::Bootstrap]);
+        assert_eq!(effects, vec![Effect::Bootstrap { generation: rt.state.session_generation }]);
         assert_eq!(rt.state.active_home_name(), "Lake House");
         assert_eq!(rt.state.homes.len(), 2);
         assert!(!rt.state.home_switcher_open);

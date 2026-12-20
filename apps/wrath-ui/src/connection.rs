@@ -85,8 +85,12 @@ pub fn connect_link(base_url: &str, token: &str) -> String {
 /// Parses a scanned QR payload or `wrath://` link into a hub address and access token.
 ///
 /// Accepts either:
-/// - `http(s)://host[:port][/]#token=<token>` (the link `wrathd token` prints), or
+/// - `http(s)://host[:port][/base/path][/]#token=<token>` (the link `wrathd token` prints, and
+///   what [`connect_link`] builds for a hub served under a path prefix), or
 /// - `wrath://connect#url=<encoded>&token=<encoded>` (or `?` instead of `#`).
+///
+/// The base path may only hold plain segments: no `.` or `..`, empty segments, escapes,
+/// queries or credentials.
 pub fn parse_connect_link(raw: &str) -> Option<crate::client::ConnectionConfig> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -126,8 +130,12 @@ pub fn parse_connect_link(raw: &str) -> Option<crate::client::ConnectionConfig> 
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let authority = after_scheme.trim_end_matches('/');
-    if authority.contains(['/', '?', '#', '\\', '@']) {
+    let rest = after_scheme.trim_end_matches('/');
+    let (authority, base_path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() || authority.contains(['?', '#', '\\', '@', '%']) {
+        return None;
+    }
+    if !base_path.is_empty() && !base_path.split('/').all(is_plain_path_segment) {
         return None;
     }
     let base_url = normalize_address(base_trimmed).ok()?;
@@ -136,6 +144,14 @@ pub fn parse_connect_link(raw: &str) -> Option<crate::client::ConnectionConfig> 
         return None;
     }
     Some(crate::client::ConnectionConfig { base_url, token: Some(decoded_token) })
+}
+
+/// A base path segment a hub can be served under: unreserved characters only, never `.`/`..`.
+fn is_plain_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
 fn strict_percent_decode(raw: &str) -> Option<String> {
@@ -437,16 +453,48 @@ mod tests {
         assert!(parse_connect_link("not a link").is_none());
         assert!(parse_connect_link("http://192.0.2.10:8787/").is_none());
         assert!(parse_connect_link("http://192.0.2.10:8787/#token=").is_none());
-        assert!(parse_connect_link("http://192.0.2.10:8787/extra#token=abc").is_none());
+        assert!(parse_connect_link("http://192.0.2.10:8787/extra?x=1#token=abc").is_none());
         assert!(parse_connect_link("ftp://192.0.2.10/#token=abc").is_none());
         assert!(parse_connect_link("wrath://other#url=http://192.0.2.10:8787&token=abc").is_none());
         assert!(parse_connect_link("http://192.0.2.1@evil.example/#token=abc").is_none());
         assert!(parse_connect_link("wrath://connect#url=http%3A%2F%2F192.0.2.10%23evil&token=abc").is_none());
         assert!(parse_connect_link("wrath://connect#url=http%3A%2F%2F192.0.2.10%5Cevil&token=abc").is_none());
-        assert!(parse_connect_link("wrath://connect#url=http%3A%2F%2F192.0.2.10%2Fextra&token=abc").is_none());
+        assert!(parse_connect_link("wrath://connect#url=http%3A%2F%2F192.0.2.10%2F..%2Fextra&token=abc").is_none());
         assert!(parse_connect_link("http://192.0.2.10:8787/#token=bad%0D%0A").is_none());
         assert!(parse_connect_link("http://192.0.2.10:8787/#token=bad%00").is_none());
         assert!(parse_connect_link("http://192.0.2.10:8787/#token=%FF").is_none());
         assert!(parse_connect_link("http://192.0.2.10:8787/#token=%2").is_none());
+    }
+
+    #[test]
+    fn sign_in_links_round_trip_for_root_and_path_prefixed_hubs() {
+        for (typed, base) in [
+            ("http://192.0.2.10:8787/", "http://192.0.2.10:8787"),
+            ("https://hub.example/wrath/", "https://hub.example/wrath"),
+            ("https://hub.example/home/wrath-1", "https://hub.example/home/wrath-1"),
+        ] {
+            let normalized = normalize_address(typed).unwrap();
+            assert_eq!(normalized, base);
+            let parsed = parse_connect_link(&connect_link(&normalized, "a+b/c")).expect("round-trip");
+            assert_eq!(parsed.base_url, base);
+            assert_eq!(parsed.token.as_deref(), Some("a+b/c"));
+        }
+
+        let deep = parse_connect_link("wrath://connect#url=https%3A%2F%2Fhub.example%2Fwrath%2F&token=abc")
+            .expect("path-prefixed deep link");
+        assert_eq!(deep.base_url, "https://hub.example/wrath");
+
+        for bad in [
+            "https://hub.example/a/../b/#token=abc",
+            "https://hub.example/./b/#token=abc",
+            "https://hub.example/a//b/#token=abc",
+            "https://hub.example/a%2e%2e/#token=abc",
+            "https://hub.example/a b/#token=abc",
+            "https://user:pw@hub.example/wrath/#token=abc",
+            "https://hub.example/wrath@evil/#token=abc",
+            "https:///wrath/#token=abc",
+        ] {
+            assert!(parse_connect_link(bad).is_none(), "{bad}");
+        }
     }
 }

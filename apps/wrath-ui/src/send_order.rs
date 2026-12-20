@@ -21,7 +21,7 @@ pub type DeviceSends = BTreeMap<String, VecDeque<Effect>>;
 
 /// Holds back each request for a device that already has one on its way.
 pub fn order(sends: &mut DeviceSends, effects: Vec<Effect>) -> Vec<Effect> {
-    if effects.iter().any(|effect| matches!(effect, Effect::Bootstrap)) {
+    if effects.iter().any(|effect| matches!(effect, Effect::Bootstrap { .. })) {
         // A fresh connection: nothing from the old one is still on its way.
         sends.clear();
     }

@@ -9,6 +9,7 @@
 //! [`crate::hub_error::describe`]; no status code, URL or OS error text reaches a person.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::AppHandle;
 use serde_json::Value;
@@ -73,20 +74,46 @@ pub struct ServerSnapshot {
     pub grants: GrantsResponse,
 }
 
+/// The session generation the app is on (`State::session_generation`). A bootstrap or
+/// event stream started for an older one delivers nothing more and closes its connection
+/// at its next read.
+static LIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn is_live(generation: u64) -> bool {
+    LIVE_GENERATION.load(Ordering::Acquire) == generation
+}
+
+/// Records the app's current session generation, retiring streams from older ones.
+fn set_live_generation(generation: u64) {
+    LIVE_GENERATION.store(generation, Ordering::Release);
+}
+
+/// Delivers a transport reply tagged with the session generation it belongs to; the state
+/// machine drops it once that session is gone.
+fn deliver_session(handle: &AppHandle<State>, generation: u64, msg: Msg, instant: bool) {
+    deliver_msg(handle, Msg::Session { generation, msg: Box::new(msg) }, instant);
+}
+
 /// Executes a batch of side effects produced by the pure state machine.
+///
+/// `generation` is the state's current `session_generation`, after the update that produced
+/// `effects`.
 pub fn run_effects(
     handle: Option<&AppHandle<State>>,
     config: &ConnectionConfig,
+    generation: u64,
     effects: Vec<Effect>,
 ) {
     let Some(handle) = handle else { return };
+    set_live_generation(generation);
     for effect in effects {
         match effect {
-            Effect::Bootstrap => {
-                spawn_bootstrap(handle.clone(), config.clone());
+            Effect::Bootstrap { generation } => {
+                spawn_bootstrap(handle.clone(), config.clone(), generation);
             }
-            Effect::StartSse => {
-                spawn_sse(handle.clone(), config.clone());
+            Effect::StartSse { generation } => {
+                spawn_extras(handle.clone(), config.clone(), generation);
+                spawn_sse(handle.clone(), config.clone(), generation);
             }
             Effect::SendRequest { body, rollback } => {
                 spawn_request(handle.clone(), config.clone(), body, rollback);
@@ -173,7 +200,7 @@ pub fn run_effects(
                         let effects = crate::state::update(s, Msg::QrScanned(outcome));
                         let handle = s.app_handle.clone();
                         let config = s.config.clone();
-                        run_effects(handle.as_ref(), &config, effects);
+                        run_effects(handle.as_ref(), &config, s.session_generation, effects);
                     });
                 });
             }
@@ -343,6 +370,17 @@ fn deliver_msg(handle: &AppHandle<State>, msg: Msg, instant: bool) {
     });
 }
 
+fn forward_sse(handle: &AppHandle<State>, generation: u64, parsed: Result<SseMessage, String>) {
+    match parsed {
+        Ok(SseMessage::Control(ctrl)) => deliver_session(handle, generation, Msg::SseControl(ctrl), false),
+        Ok(SseMessage::Event(frame)) => {
+            deliver_session(handle, generation, Msg::EventReceived(Box::new(frame.event)), false);
+        }
+        // One malformed frame is skipped; the stream itself is still healthy.
+        Err(_) => {}
+    }
+}
+
 /// Reads `/v1/health` leniently: only reachability matters, and hubs differ in what else
 /// they report there.
 fn health_from(value: &Value) -> Result<HealthResponse, HubError> {
@@ -379,22 +417,23 @@ fn integrations_from(value: Value) -> Vec<Value> {
 /// snapshot. Each is optional: a hub without one of these routes simply leaves it empty.
 fn deliver_extras(
     handle: &AppHandle<State>,
+    generation: Option<u64>,
     hub: Option<HubInfo>,
     integrations: Option<Value>,
     approvals: Option<Value>,
 ) {
+    let deliver = |msg: Msg| match generation {
+        Some(generation) => deliver_session(handle, generation, msg, false),
+        None => deliver_msg(handle, msg, false),
+    };
     if let Some(info) = hub {
-        deliver_msg(handle, Msg::HubInfoLoaded(info), false);
+        deliver(Msg::HubInfoLoaded(info));
     }
     if let Some(list) = integrations {
-        deliver_msg(handle, Msg::IntegrationsLoaded(integrations_from(list)), false);
+        deliver(Msg::IntegrationsLoaded(integrations_from(list)));
     }
     if let Some(body) = approvals {
-        deliver_msg(
-            handle,
-            Msg::ApprovalsLoaded(crate::integrations::approvals_from(&body)),
-            false,
-        );
+        deliver(Msg::ApprovalsLoaded(crate::integrations::approvals_from(&body)));
     }
 }
 
@@ -550,7 +589,7 @@ mod native {
         }
     }
 
-    pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig) {
+    pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
         let _ = rune::task::spawn("wrath-bootstrap", move || {
             let http = agent(Duration::from_secs(15));
             let base = config.base_url.trim_end_matches('/');
@@ -569,26 +608,42 @@ mod native {
                     grants,
                 })
             })();
-            match result {
-                Ok(snap) => {
-                    deliver_msg(&handle, Msg::SnapshotLoaded(Box::new(snap)), true);
-                    let hub = get_json::<HubInfo>(&http, &format!("{base}/v1/hub"), None).ok();
-                    let integrations =
-                        get_json::<Value>(&http, &format!("{base}/v1/integrations"), token).ok();
-                    let approvals =
-                        get_json::<Value>(&http, &format!("{base}/v1/approvals"), token).ok();
-                    deliver_extras(&handle, hub, integrations, approvals);
-                }
-                Err(err) => deliver_msg(&handle, Msg::TransportOffline(err), false),
+            if !is_live(generation) {
+                return;
+            }
+            let (msg, instant) = match result {
+                Ok(snap) => (Msg::SnapshotLoaded(Box::new(snap)), true),
+                Err(err) => (Msg::TransportOffline(err), false),
+            };
+            deliver_session(&handle, generation, msg, instant);
+        });
+    }
+
+    /// The hub's identity, integration list and waiting approvals, once a session is up.
+    pub fn spawn_extras(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
+        let _ = rune::task::spawn("wrath-extras", move || {
+            let http = agent(Duration::from_secs(15));
+            let base = config.base_url.trim_end_matches('/');
+            let token = config.token.as_deref();
+            let hub = get_json::<HubInfo>(&http, &format!("{base}/v1/hub"), None).ok();
+            let integrations = get_json::<Value>(&http, &format!("{base}/v1/integrations"), token).ok();
+            let approvals = get_json::<Value>(&http, &format!("{base}/v1/approvals"), token).ok();
+            if is_live(generation) {
+                deliver_extras(&handle, Some(generation), hub, integrations, approvals);
             }
         });
     }
 
-    pub fn spawn_sse(handle: AppHandle<State>, config: ConnectionConfig) {
+    pub fn spawn_sse(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
         let Some(token) = config.token.clone() else {
             return;
         };
         let _ = rune::task::spawn("wrath-sse", move || {
+            let offline = |err: HubError| {
+                if is_live(generation) {
+                    deliver_session(&handle, generation, Msg::TransportOffline(err), false);
+                }
+            };
             let stream_agent = ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(4))
                 .build();
@@ -600,46 +655,33 @@ mod native {
                 .call()
             {
                 Ok(r) => r,
-                Err(err) => {
-                    deliver_msg(&handle, Msg::TransportOffline(call_error(err)), false);
-                    return;
-                }
+                Err(err) => return offline(call_error(err)),
             };
             let mut reader = resp.into_reader();
             let mut parser = SseParser::new();
             let mut buf = [0u8; 4096];
             loop {
-                match reader.read(&mut buf) {
+                let read = reader.read(&mut buf);
+                // A newer session took over: drop the socket without a word.
+                if !is_live(generation) {
+                    return;
+                }
+                match read {
                     Ok(0) => {
                         for parsed in parser.finish() {
-                            forward_sse(&handle, parsed);
+                            forward_sse(&handle, generation, parsed);
                         }
-                        deliver_msg(&handle, Msg::TransportOffline(HubError::StreamEnded), false);
-                        break;
+                        return offline(HubError::StreamEnded);
                     }
                     Ok(n) => {
                         for parsed in parser.push_bytes(&buf[..n]) {
-                            forward_sse(&handle, parsed);
+                            forward_sse(&handle, generation, parsed);
                         }
                     }
-                    Err(_) => {
-                        deliver_msg(&handle, Msg::TransportOffline(HubError::StreamEnded), false);
-                        break;
-                    }
+                    Err(_) => return offline(HubError::StreamEnded),
                 }
             }
         });
-    }
-
-    fn forward_sse(handle: &AppHandle<State>, parsed: Result<SseMessage, String>) {
-        match parsed {
-            Ok(SseMessage::Control(ctrl)) => deliver_msg(handle, Msg::SseControl(ctrl), false),
-            Ok(SseMessage::Event(frame)) => {
-                deliver_msg(handle, Msg::EventReceived(Box::new(frame.event)), false);
-            }
-            // One malformed frame is skipped; the stream itself is still healthy.
-            Err(_) => {}
-        }
     }
 
     /// Reads the hub's list of waiting approvals once.
@@ -648,7 +690,7 @@ mod native {
             let http = agent(Duration::from_secs(10));
             let base = config.base_url.trim_end_matches('/');
             if let Ok(body) = get_json::<Value>(&http, &format!("{base}/v1/approvals"), config.token.as_deref()) {
-                deliver_extras(&handle, None, None, Some(body));
+                deliver_extras(&handle, None, None, None, Some(body));
             }
         });
     }
@@ -1008,7 +1050,7 @@ mod web {
         });
     }
 
-    pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig) {
+    pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
         wasm_bindgen_futures::spawn_local(async move {
             let base = config.base_url.trim_end_matches('/');
             let tok = config.token.as_deref();
@@ -1026,33 +1068,44 @@ mod web {
                 })
             }
             .await;
-            match result {
-                Ok(snap) => {
-                    deliver_msg(&handle, Msg::SnapshotLoaded(Box::new(snap)), true);
-                    let hub = fetch_json::<HubInfo>("GET", &format!("{base}/v1/hub"), None, None)
-                        .await
-                        .ok();
-                    let integrations =
-                        fetch_json::<Value>("GET", &format!("{base}/v1/integrations"), tok, None)
-                            .await
-                            .ok();
-                    let approvals =
-                        fetch_json::<Value>("GET", &format!("{base}/v1/approvals"), tok, None)
-                            .await
-                            .ok();
-                    deliver_extras(&handle, hub, integrations, approvals);
-                }
-                Err(err) => deliver_msg(&handle, Msg::TransportOffline(err), false),
+            if !is_live(generation) {
+                return;
+            }
+            let (msg, instant) = match result {
+                Ok(snap) => (Msg::SnapshotLoaded(Box::new(snap)), true),
+                Err(err) => (Msg::TransportOffline(err), false),
+            };
+            deliver_session(&handle, generation, msg, instant);
+        });
+    }
+
+    /// The hub's identity, integration list and waiting approvals, once a session is up.
+    pub fn spawn_extras(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let base = config.base_url.trim_end_matches('/');
+            let tok = config.token.as_deref();
+            let hub = fetch_json::<HubInfo>("GET", &format!("{base}/v1/hub"), None, None).await.ok();
+            let integrations = fetch_json::<Value>("GET", &format!("{base}/v1/integrations"), tok, None).await.ok();
+            let approvals = fetch_json::<Value>("GET", &format!("{base}/v1/approvals"), tok, None).await.ok();
+            if is_live(generation) {
+                deliver_extras(&handle, Some(generation), hub, integrations, approvals);
             }
         });
     }
 
-    pub fn spawn_sse(handle: AppHandle<State>, config: ConnectionConfig) {
+    pub fn spawn_sse(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
         let Some(token) = config.token.clone() else {
             return;
         };
         wasm_bindgen_futures::spawn_local(async move {
-            let offline = |err: HubError| deliver_msg(&handle, Msg::TransportOffline(err), false);
+            let offline = |err: HubError| {
+                if is_live(generation) {
+                    deliver_session(&handle, generation, Msg::TransportOffline(err), false);
+                }
+            };
+            if !is_live(generation) {
+                return;
+            }
             let Some(window) = web_sys::window() else { return };
             let Ok(headers) = web_sys::Headers::new() else { return };
             let _ = headers.set("Accept", "text/event-stream");
@@ -1081,7 +1134,13 @@ mod web {
             };
             let mut parser = SseParser::new();
             loop {
-                let Ok(chunk_val) = JsFuture::from(reader.read()).await else {
+                let chunk = JsFuture::from(reader.read()).await;
+                // A newer session took over: close the stream without a word.
+                if !is_live(generation) {
+                    let _ = reader.cancel();
+                    return;
+                }
+                let Ok(chunk_val) = chunk else {
                     return offline(HubError::StreamEnded);
                 };
                 let done = js_sys::Reflect::get(&chunk_val, &wasm_bindgen::JsValue::from_str("done"))
@@ -1090,7 +1149,7 @@ mod web {
                     .unwrap_or(false);
                 if done {
                     for parsed in parser.finish() {
-                        forward_sse(&handle, parsed);
+                        forward_sse(&handle, generation, parsed);
                     }
                     return offline(HubError::StreamEnded);
                 }
@@ -1100,21 +1159,10 @@ mod web {
                 };
                 let bytes = js_sys::Uint8Array::new(&val).to_vec();
                 for parsed in parser.push_bytes(&bytes) {
-                    forward_sse(&handle, parsed);
+                    forward_sse(&handle, generation, parsed);
                 }
             }
         });
-    }
-
-    fn forward_sse(handle: &AppHandle<State>, parsed: Result<SseMessage, String>) {
-        match parsed {
-            Ok(SseMessage::Control(ctrl)) => deliver_msg(handle, Msg::SseControl(ctrl), false),
-            Ok(SseMessage::Event(frame)) => {
-                deliver_msg(handle, Msg::EventReceived(Box::new(frame.event)), false);
-            }
-            // One malformed frame is skipped; the stream itself is still healthy.
-            Err(_) => {}
-        }
     }
 
     /// Reads the hub's list of waiting approvals once.
@@ -1122,7 +1170,7 @@ mod web {
         wasm_bindgen_futures::spawn_local(async move {
             let base = config.base_url.trim_end_matches('/').to_owned();
             if let Ok(body) = fetch_json::<Value>("GET", &format!("{base}/v1/approvals"), config.token.as_deref(), None).await {
-                deliver_extras(&handle, None, None, Some(body));
+                deliver_extras(&handle, None, None, None, Some(body));
             }
         });
     }
@@ -1264,12 +1312,12 @@ mod web {
 #[cfg(not(target_arch = "wasm32"))]
 use native::{
     spawn_camera, spawn_statistics, schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
-    spawn_error_logs, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
+    spawn_error_logs, spawn_extras, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 #[cfg(target_arch = "wasm32")]
 use web::{
     spawn_camera, spawn_statistics, schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
-    spawn_error_logs, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
+    spawn_error_logs, spawn_extras, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 
 #[cfg(test)]

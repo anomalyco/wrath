@@ -88,6 +88,8 @@ pub const SAFETY_CONFIRM_BUDGET_MS: u64 = 90_000;
 pub const COVER_REQUEST_DEADLINE_MS: u64 = SAFETY_CONFIRM_BUDGET_MS;
 /// Maximum retained events kept in the in-memory live stream ring buffer.
 pub const MAX_EVENTS: usize = 500;
+/// Maximum answered approvals kept for the Recent list.
+pub const MAX_RESOLVED_APPROVALS: usize = 50;
 /// Status shown when the hub refuses this token the routines (a guest's).
 const ROUTINES_NOT_ALLOWED: &str = "This access token can't see or change routines. Ask the person who runs the hub.";
 /// Status shown when a routine could only be kept on this computer.
@@ -966,8 +968,11 @@ pub struct RoomNode {
 pub enum Effect {
     LoadStatistics { path: String, window: crate::devices::history::HistoryWindow, metric: Option<&'static str>, generation: u64 },
     LoadCameraSnapshot { path: String, device_id: String, generation: u64 },
-    Bootstrap,
-    StartSse,
+    /// Loads the hub snapshot for session `generation`. Its replies arrive wrapped in
+    /// [`Msg::Session`] so a superseded attempt can never land.
+    Bootstrap { generation: u64 },
+    /// Opens the event stream and loads the hub's extras for session `generation`.
+    StartSse { generation: u64 },
     SendRequest {
         body: SubmitRequestBody,
         rollback: Option<OptimisticRollback>,
@@ -1216,6 +1221,10 @@ pub enum Msg {
     DismissError,
     RetryConnect,
     SnapshotLoaded(Box<ServerSnapshot>),
+    /// A transport reply tagged with the session generation it was started for. It is
+    /// dropped unless that generation is still current, so a bootstrap or stream left over
+    /// from a previous hub, sign-in or reconnect never touches the current session.
+    Session { generation: u64, msg: Box<Msg> },
     SseControl(StreamControl),
     EventReceived(Box<Event>),
     /// The response to this client's POST, including the hub-assigned request ID.
@@ -1457,7 +1466,7 @@ impl State {
     /// (desktop only) look for a hub on this computer.
     pub fn startup_effects(&self) -> Vec<Effect> {
         if matches!(self.connection, SessionState::Connecting(_)) {
-            vec![Effect::Bootstrap]
+            vec![Effect::Bootstrap { generation: self.session_generation }]
         } else if self.looks_for_local_hub() {
             vec![Effect::FindLocalHub]
         } else {
@@ -2098,6 +2107,15 @@ impl State {
 
 /// Pure state transition function: mutates `state` and returns any transport [`Effect`]s to run.
 pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
+    let msg = match msg {
+        Msg::Session { generation, msg } => {
+            if generation != state.session_generation {
+                return Vec::new();
+            }
+            return update(state, *msg);
+        }
+        msg => msg,
+    };
     // A device's changes reach the hub one at a time, in the order they were made.
     if let Msg::RequestSettled { path } = &msg {
         return crate::send_order::settled(&mut state.device_sends, path).into_iter().collect();
@@ -2112,6 +2130,8 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
     tick_cover_confirm(state);
     crate::devices::ui::tick(state);
     match msg {
+        // Unwrapped by `update` before it gets here.
+        Msg::Session { .. } => Vec::new(),
         Msg::Device(msg) => crate::devices::ui::update(state, msg),
         Msg::ToggleMaintenance => {
             state.maintenance_only = !state.maintenance_only;
@@ -2409,7 +2429,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 attempt: 0,
                 previous_problem: state.connection.problem().cloned(),
             });
-            vec![Effect::Bootstrap]
+            vec![Effect::Bootstrap { generation: state.session_generation }]
         }
         Msg::ToggleSwitch { path, on } => {
             if state.showing_stale_state() {
@@ -2860,6 +2880,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     decided_at: "Just now".to_owned(),
                 },
             );
+            state.resolved_approvals.truncate(MAX_RESOLVED_APPROVALS);
             Vec::new()
         }
         Msg::ToggleFlow { flow_id } => {
@@ -3632,7 +3653,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             clear_hub_derived_state(state);
             state.last_error = None;
             begin_connecting(state);
-            vec![Effect::Bootstrap]
+            vec![Effect::Bootstrap { generation: state.session_generation }]
         }
         Msg::LocalHubSignIn(config) => {
             let SessionState::Connecting(ConnectAttempt::ReadingLocalToken { url }) = &state.connection else {
@@ -3660,7 +3681,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             clear_hub_derived_state(state);
             state.last_error = None;
             begin_connecting(state);
-            vec![Effect::Bootstrap]
+            vec![Effect::Bootstrap { generation: state.session_generation }]
         }
         Msg::ExploreDemo => {
             let mut demo = State::new_preview(state.config.clone());
@@ -3764,12 +3785,19 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::OpenUrl(raw) => {
             // Prefill the Connect form and ask the user to confirm rather than auto-connecting,
             // since custom URL schemes can be triggered by any app or page.
-            if !state.connection.form_open() && !state.connection.is_demo() {
+            // Only a signed-out (or demo) app is prefilled: a link must never hijack a
+            // connection attempt in flight or a signed-in session.
+            let demo = state.connection.is_demo();
+            if !demo && !matches!(state.connection, SessionState::SignedOut { .. }) {
                 return Vec::new();
             }
             let Some(config) = crate::connection::parse_connect_link(&raw) else {
                 return Vec::new();
             };
+            if demo {
+                clear_hub_derived_state(state);
+                state.session_generation += 1;
+            }
             let host = display_host(&config.base_url).to_owned();
             state.connect.address = TextEdit::new(&config.base_url);
             state.connect.token = TextEdit::new(config.token.as_deref().unwrap_or_default());
@@ -3812,7 +3840,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.connection = SessionState::Connecting(ConnectAttempt::Automatic {
                 attempt: *attempt, previous_problem: Some(problem.clone()),
             });
-            vec![Effect::Bootstrap]
+            vec![Effect::Bootstrap { generation: state.session_generation }]
         }
         Msg::ApprovalsLoaded(list) => {
             apply_hub_approvals(state, list);
@@ -3885,7 +3913,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     clear_hub_derived_state(state);
                 }
                 begin_connecting(state);
-                return vec![Effect::Bootstrap];
+                return vec![Effect::Bootstrap { generation: state.session_generation }];
             }
             Vec::new()
         }
@@ -3927,7 +3955,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.last_error = None;
             clear_hub_derived_state(state);
             begin_connecting(state);
-            vec![Effect::Bootstrap]
+            vec![Effect::Bootstrap { generation: state.session_generation }]
         }
         Msg::SnapshotLoaded(snap) => {
             if matches!(state.connection, SessionState::Demo | SessionState::SignedOut { .. } | SessionState::Connecting(ConnectAttempt::ReadingLocalToken { .. })) {
@@ -3990,7 +4018,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.flow_removed.clear();
             state.selected_event_id = None;
             state.error_logs = ErrorLogsState::Idle;
-            let mut effects = vec![Effect::StartSse];
+            let mut effects = vec![Effect::StartSse { generation: state.session_generation }];
             for path in state.devices.expanded.clone() {
                 let window = previous_history.get(&path).map(|h| h.window).unwrap_or_else(|| {
                     state
@@ -4096,6 +4124,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                         decided_at: state.clock_at_home_ms(state.clock_ms),
                     },
                 );
+                state.resolved_approvals.truncate(MAX_RESOLVED_APPROVALS);
             }
             Vec::new()
         }
@@ -4204,7 +4233,7 @@ pub fn dispatch(state: &mut State, msg: Msg, tx: &mut Tx) {
     }
     let handle = state.app_handle.clone();
     let config = state.config.clone();
-    run_effects(handle.as_ref(), &config, effects);
+    run_effects(handle.as_ref(), &config, state.session_generation, effects);
 }
 
 fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
@@ -4404,6 +4433,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                     decided_at: state.clock_at_home(&event.timestamp),
                 },
             );
+            state.resolved_approvals.truncate(MAX_RESOLVED_APPROVALS);
             // The hub's list, so anything else answered meanwhile leaves too.
             if state.connection.is_connected() {
                 effects.push(Effect::LoadApprovals);
@@ -4706,6 +4736,7 @@ fn maybe_load_error_logs(state: &mut State) -> Vec<Effect> {
 /// scenes, grants or adapter list under the new hub's name, and no stale fact may satisfy a
 /// lock precondition or a compare-and-set confirmation on the new hub.
 fn clear_hub_derived_state(state: &mut State) {
+    state.pair_qr_open = false;
     state.things.clear();
     state.values.clear();
     state.events.clear();
@@ -7116,6 +7147,84 @@ mod tests {
     }
 
     #[test]
+    fn transport_replies_from_an_older_session_generation_are_ignored() {
+        fn fact(id: &str) -> Event {
+            Event {
+                path: "/lights/porch".to_owned(),
+                schema: "light.state@1".to_owned(),
+                payload: json!({ "on": true }),
+                kind: EventKind::Fact,
+                ..adapter_error_event(id, "/lights/porch", "x", "x")
+            }
+        }
+        fn tagged(generation: u64, msg: Msg) -> Msg {
+            Msg::Session { generation, msg: Box::new(msg) }
+        }
+        let mut state = connected_state();
+        let old = state.session_generation;
+        // Switching to another hub starts a new session generation.
+        let config = ConnectionConfig { base_url: "http://192.0.2.30:8787".into(), token: Some("next".into()) };
+        let fx = update(&mut state, Msg::SignInLink(config));
+        let current = state.session_generation;
+        assert_ne!(old, current);
+        assert_eq!(fx, vec![Effect::Bootstrap { generation: current }]);
+        let connecting = state.connection.clone();
+
+        // The old hub's stream and bootstrap can no longer land.
+        assert!(update(&mut state, tagged(old, Msg::EventReceived(Box::new(fact("ev-old"))))).is_empty());
+        assert!(state.events.is_empty() && state.values.is_empty());
+        assert!(update(&mut state, tagged(old, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot())))).is_empty());
+        assert!(update(&mut state, tagged(old, Msg::TransportOffline(HubError::StreamEnded))).is_empty());
+        assert_eq!(state.connection, connecting);
+
+        // The current bootstrap connects and opens the stream for the next generation.
+        let fx = update(&mut state, tagged(current, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot()))));
+        assert!(state.connection.is_connected());
+        let live = state.session_generation;
+        assert_eq!(fx[0], Effect::StartSse { generation: live });
+
+        // Only the live stream's events and failures count.
+        let before = (state.events.len(), state.values.len());
+        assert!(update(&mut state, tagged(current, Msg::EventReceived(Box::new(fact("ev-bootstrap-gen"))))).is_empty());
+        assert_eq!((state.events.len(), state.values.len()), before);
+        assert!(update(&mut state, tagged(current, Msg::TransportOffline(HubError::StreamEnded))).is_empty());
+        assert!(state.connection.is_connected());
+        update(&mut state, tagged(live, Msg::EventReceived(Box::new(fact("ev-live")))));
+        assert_ne!((state.events.len(), state.values.len()), before);
+
+        // Signing out retires the live stream too.
+        update(&mut state, Msg::SignOut);
+        let fx = update(&mut state, tagged(live, Msg::TransportOffline(HubError::StreamEnded)));
+        assert!(fx.is_empty());
+        assert!(matches!(state.connection, SessionState::SignedOut { notice: None, .. }));
+    }
+
+    #[test]
+    fn resolved_approvals_and_deep_links_stay_bounded() {
+        let mut s = connected_state();
+        let pending = s.approvals.first().cloned().expect("the demo home has approvals");
+        for i in 0..(MAX_RESOLVED_APPROVALS + 10) {
+            let mut ask = pending.clone();
+            ask.ask.approval_id = format!("a-{i}");
+            s.approvals.push(ask);
+            update(&mut s, Msg::ApprovalConfirmed { approval_id: format!("a-{i}"), approved: true });
+        }
+        assert_eq!(s.resolved_approvals.len(), MAX_RESOLVED_APPROVALS);
+        assert_eq!(s.resolved_approvals[0].approval_id, format!("a-{}", MAX_RESOLVED_APPROVALS + 9));
+
+        // A deep link never takes over a connection attempt already on its way.
+        let mut s = State::new(None, None);
+        s.connect.address = TextEdit::new("http://192.0.2.40:8787");
+        s.connect.token = TextEdit::new("mine");
+        update(&mut s, Msg::SubmitConnect);
+        assert!(matches!(s.connection, SessionState::Connecting(_)));
+        let fx = update(&mut s, Msg::OpenUrl("wrath://connect#url=http%3A%2F%2F192.0.2.99%3A8787&token=evil".into()));
+        assert!(fx.is_empty());
+        assert!(matches!(s.connection, SessionState::Connecting(_)));
+        assert_eq!(s.config.base_url, "http://192.0.2.40:8787");
+    }
+
+    #[test]
     fn qr_scan_and_open_url_connect_only_when_appropriate() {
         let mut s = State::new(None, None);
         let fx = update(&mut s, Msg::StartQrScan);
@@ -7140,7 +7249,7 @@ mod tests {
         assert!(s.connection.notice().unwrap().contains("192.0.2.20:8787"));
         // Valid scanned link starts connecting with that hub and token.
         let fx = update(&mut s, Msg::QrScanned(Ok(Some("http://192.0.2.10:8787/#token=secret123".into()))));
-        assert!(fx.iter().any(|e| matches!(e, Effect::Bootstrap)));
+        assert!(fx.iter().any(|e| matches!(e, Effect::Bootstrap { .. })));
         assert_eq!(s.config.base_url, "http://192.0.2.10:8787");
         assert_eq!(s.config.token.as_deref(), Some("secret123"));
         // An external OpenUrl cannot replace a live non-demo connection.
@@ -8016,7 +8125,7 @@ mod tests {
         assert!(s.scenes.is_empty());
         assert!(!s.routines_live);
         assert_eq!(effects.len(), 6);
-        assert_eq!(effects[0], Effect::StartSse);
+        assert_eq!(effects[0], Effect::StartSse { generation: s.session_generation });
         assert!(
             effects[3..5].iter().all(|e| matches!(e, Effect::Admin(c) if c.path == "/v1/devices" || c.path == "/v1/rooms")),
             "each device's room and the rooms come from the hub"
