@@ -696,15 +696,24 @@ impl DriverState {
 }
 
 // EZSP failures identify only the command type. Reserve one slot until a
-// terminal event, even if the original caller times out and drops its receiver.
+// terminal event, even if the original caller times out and drops its receiver,
+// but only until `deadline`: a lost reply must not leave every later request busy.
 enum PermitJoinWaiter {
     Idle,
     Awaiting {
         secs: PermitJoinSecs,
         reply: oneshot::Sender<SdkResult<()>>,
+        deadline: ZigbeeInstant,
     },
 }
 impl PermitJoinWaiter {
+    /// Releases a reservation whose terminal event never arrived by its deadline.
+    fn expire(&mut self, now: ZigbeeInstant) {
+        if matches!(self, Self::Awaiting { deadline, .. } if now >= *deadline) {
+            self.complete(Err(SdkError::Timeout("Zigbee permit-join timed out".to_string())));
+        }
+    }
+
     fn complete(&mut self, result: SdkResult<()>) {
         if let Self::Awaiting { reply, .. } = std::mem::replace(self, Self::Idle) {
             let _ = reply.send(result);
@@ -726,6 +735,8 @@ struct LoopState {
     ezsp_pending: VecDeque<AshPayload>,
     send: SendState,
     permit: PermitJoinWaiter,
+    /// How long a permit-join reservation is held waiting for its terminal event.
+    permit_reserve_ms: u64,
     driver: DriverState,
 }
 
@@ -768,6 +779,8 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
     };
 
     let t0 = now(start);
+    // Twice the engine's own command timeout, so its terminal event normally arrives first.
+    let permit_reserve_ms = setup.coord_config.command_timeout_ms.saturating_mul(2);
     let mut state = LoopState {
         ash: AshLink::new(setup.ash_config, t0),
         engine: CoordinatorEngine::new(setup.coord_config),
@@ -776,6 +789,7 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
         ezsp_pending: VecDeque::new(),
         send: SendState::Idle,
         permit: PermitJoinWaiter::Idle,
+        permit_reserve_ms,
         driver: DriverState::Starting {
             persist_on_up: setup.persist_on_up,
             ncp_version: None,
@@ -880,6 +894,7 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
 fn handle_loop_command(cmd: LoopCommand, state: &mut LoopState, now: ZigbeeInstant) {
     match cmd {
         LoopCommand::PermitJoin { secs, reply } => {
+            state.permit.expire(now);
             if !matches!(state.permit, PermitJoinWaiter::Idle) {
                 let _ = reply.send(Err(SdkError::handler(
                     "busy",
@@ -888,7 +903,10 @@ fn handle_loop_command(cmd: LoopCommand, state: &mut LoopState, now: ZigbeeInsta
                 return;
             }
             match state.engine.permit_join(secs, now) {
-                Ok(()) => state.permit = PermitJoinWaiter::Awaiting { secs, reply },
+                Ok(()) => {
+                    let deadline = now.saturating_add_millis(state.permit_reserve_ms);
+                    state.permit = PermitJoinWaiter::Awaiting { secs, reply, deadline };
+                }
                 Err(err) => {
                     let _ = reply.send(Err(SdkError::Protocol(err.to_string())));
                 }
@@ -1356,11 +1374,27 @@ mod tests {
     }
 
     #[test]
+    fn a_permit_reservation_without_a_reply_expires_at_its_deadline() {
+        let (reply, mut rx) = oneshot::channel();
+        let mut waiter = PermitJoinWaiter::Awaiting {
+            secs: PermitJoinSecs::CLOSED,
+            reply,
+            deadline: ZigbeeInstant::from_millis(10_000),
+        };
+        waiter.expire(ZigbeeInstant::from_millis(9_999));
+        assert!(matches!(waiter, PermitJoinWaiter::Awaiting { .. }));
+        waiter.expire(ZigbeeInstant::from_millis(10_000));
+        assert!(matches!(waiter, PermitJoinWaiter::Idle));
+        assert!(matches!(rx.try_recv(), Ok(Err(SdkError::Timeout(_)))));
+    }
+
+    #[test]
     fn unrelated_permit_events_do_not_release_the_pending_request() {
         let (reply, mut rx) = oneshot::channel();
         let mut waiter = PermitJoinWaiter::Awaiting {
             secs: PermitJoinSecs::CLOSED,
             reply,
+            deadline: ZigbeeInstant::from_millis(10_000),
         };
         waiter.changed(PermitJoinSecs::MAX);
         assert!(matches!(

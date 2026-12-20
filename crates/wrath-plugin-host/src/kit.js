@@ -190,7 +190,8 @@ const wrath = (() => {
                     ? await ctx.http.fetch(request)
                     : request;
                 if (reply?.ok === false) throw new Error("poll failed");
-                const facts = await decode(device, reply);
+                // A decoder may return nothing for a reply it does not recognise.
+                const facts = (await decode(device, reply)) ?? {};
                 let confirmed = false;
                 for (const name of Object.keys(facts)) {
                     const accepted = await ctx.bus.emit(device.id, name, facts[name]);

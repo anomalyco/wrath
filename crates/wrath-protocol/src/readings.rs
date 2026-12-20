@@ -336,16 +336,17 @@ fn project_group(facts: &mut Facts<'_>, p: &mut Projection) {
     else {
         return;
     };
-    let members = facts.int(family, "member_count").unwrap_or(0);
-    let on_count = facts.int(family, "on_count").unwrap_or(0);
-    let unknown = facts.int(family, "unknown_count").unwrap_or(0);
+    // Counts come from the integration: clamp them so a bad report cannot underflow.
+    let members = facts.int(family, "member_count").unwrap_or(0).max(0);
+    let on_count = facts.int(family, "on_count").unwrap_or(0).clamp(0, members);
+    let unknown = facts.int(family, "unknown_count").unwrap_or(0).clamp(0, members);
     let any_on = facts.bool(family, "any_on");
     p.set("member_count", members);
     p.set("on_count", on_count);
     if unknown > 0 {
         p.set("unknown_count", unknown);
     }
-    let reported = members - unknown;
+    let reported = members.saturating_sub(unknown);
     if family != "group.binary_sensor" && !p.state.contains_key("on") {
         if let Some(on) = any_on.filter(|_| reported > 0) {
             p.set("on", on);
@@ -1083,5 +1084,23 @@ mod tests {
         assert_eq!(reading.summary, "Today 1.2 kWh bought, 4.0 kWh produced, 0.5 kWh sold");
         assert_eq!(reading.state["current_export_price_per_kwh"], 0.0);
         assert!(retained["energy.summary"].get("sources").is_none());
+    }
+
+    #[test]
+    fn group_counts_from_a_bad_report_are_clamped() {
+        let group = |counts: Value| BTreeMap::from([("group.switch".to_string(), counts)]);
+        let wild = group(json!({"member_count": 2, "on_count": 1, "unknown_count": i64::MIN, "any_on": true}));
+        let reading = project(DeviceKind::Other, Some(&wild), None, false);
+        assert_eq!(reading.state["member_count"], 2);
+        assert!(reading.state.get("unknown_count").is_none());
+
+        let over = group(json!({"member_count": 2, "on_count": 0, "unknown_count": 5}));
+        let reading = project(DeviceKind::Other, Some(&over), None, false);
+        assert_eq!(reading.state["unknown_count"], 2);
+        assert!(reading.summary.contains("2 of 2 not reporting"));
+
+        let negative = group(json!({"member_count": -3, "unknown_count": i64::MAX}));
+        let reading = project(DeviceKind::Other, Some(&negative), None, false);
+        assert_eq!(reading.state["member_count"], 0);
     }
 }

@@ -31,8 +31,12 @@ use crate::store::{OAuthWrite, VaultStore};
 /// Default lifetime assumed when a token endpoint omits `expires_in`, in seconds.
 const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 3000;
 
-/// Upper bound on an accepted `expires_in`, so a hostile value cannot overflow the clock.
-const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 3_155_760_000;
+/// Upper bound on an accepted token lifetime (one year), so a hostile or misread value
+/// cannot overflow the clock or postpone a refresh indefinitely.
+const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Epoch values above this are milliseconds, not seconds (seconds reach it in the year 2286).
+const MS_EPOCH_THRESHOLD: i64 = 10_000_000_000;
 
 /// Refresh lead time before `expires_at` when an access token is proactively refreshed.
 const DEFAULT_REFRESH_SKEW_SECS: i64 = 30;
@@ -600,7 +604,8 @@ struct RawGetTokenData {
     #[serde(rename = "refreshToken", default)]
     refresh_token: Option<String>,
     #[serde(rename = "accessTokenExp", default)]
-    access_token_exp: Option<i64>,
+    #[zeroize(skip)]
+    access_token_exp: Option<serde_json::Value>,
 }
 
 impl HttpOAuthRefresher {
@@ -659,10 +664,12 @@ impl HttpOAuthRefresher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(SecretValue::from_utf8);
-        let exp_hint = data.as_ref().and_then(|d| d.access_token_exp);
+        let exp_hint = data
+            .as_ref()
+            .and_then(|d| d.access_token_exp.as_ref())
+            .and_then(epoch_from_json);
         if let Some(access) = new_access {
             let expires_at = exp_hint
-                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
                 .or_else(|| decode_jwt_expiry(&access))
                 .filter(|dt| *dt > now)
                 .map(|dt| {
@@ -701,11 +708,26 @@ impl HttpOAuthRefresher {
 
 /// Extracts the numeric `exp` claim from an unverified JWT payload for proactive refresh timing.
 pub fn decode_jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
-    let payload_b64 = token.trim().split('.').nth(1)?;
+    let payload_b64 = token.trim().split('.').nth(1)?.trim_end_matches('=');
     let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let exp = val.get("exp")?.as_i64()?;
-    DateTime::<Utc>::from_timestamp(exp, 0)
+    epoch_from_json(val.get("exp")?)
+}
+
+/// Reads an epoch timestamp given as an integer, a whole float or a numeric string, in
+/// seconds or milliseconds.
+fn epoch_from_json(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    let whole = |f: f64| (f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15).then_some(f as i64);
+    let ts = match value {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().and_then(whole))?,
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            s.parse::<i64>().ok().or_else(|| s.parse::<f64>().ok().and_then(whole))?
+        }
+        _ => return None,
+    };
+    let secs = if ts > MS_EPOCH_THRESHOLD { ts / 1000 } else { ts };
+    DateTime::<Utc>::from_timestamp(secs, 0)
 }
 
 /// Token endpoint success payload; unrelated fields are ignored.
@@ -1075,6 +1097,36 @@ mod tests {
     use serde_json::json;
 
     type Fields = Form<HashMap<String, String>>;
+
+    fn jwt_with(payload: serde_json::Value) -> String {
+        let body = BASE64.encode(payload.to_string()).replace('+', "-").replace('/', "_");
+        format!("e30.{body}.sig")
+    }
+
+    #[test]
+    fn epochs_accept_seconds_milliseconds_floats_and_strings() {
+        let secs = 1_900_000_000;
+        let want = DateTime::<Utc>::from_timestamp(secs, 0);
+        for value in [json!(secs), json!(secs * 1000), json!(1_900_000_000.0), json!("1900000000"), json!(" 1900000000000 ")] {
+            assert_eq!(epoch_from_json(&value), want, "{value}");
+        }
+        assert_eq!(epoch_from_json(&json!(1_900_000_000.5)), None);
+        assert_eq!(epoch_from_json(&json!("soon")), None);
+        assert_eq!(epoch_from_json(&json!(true)), None);
+    }
+
+    #[test]
+    fn jwt_expiry_tolerates_padding_and_non_integer_exp() {
+        let want = DateTime::<Utc>::from_timestamp(1_900_000_000, 0);
+        // A payload whose standard encoding ends in `=` padding.
+        let padded = jwt_with(json!({"exp": 1_900_000_000, "a": "b"}));
+        assert!(padded.split('.').nth(1).unwrap().ends_with('='));
+        assert_eq!(decode_jwt_expiry(&padded), want);
+        assert_eq!(decode_jwt_expiry(&jwt_with(json!({"exp": 1_900_000_000.0}))), want);
+        assert_eq!(decode_jwt_expiry(&jwt_with(json!({"exp": "1900000000"}))), want);
+        assert_eq!(decode_jwt_expiry(&jwt_with(json!({"exp": 1_900_000_000_000_i64}))), want);
+        assert_eq!(decode_jwt_expiry("not-a-jwt"), None);
+    }
 
     async fn serve(router: Router) -> OAuthCredential {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

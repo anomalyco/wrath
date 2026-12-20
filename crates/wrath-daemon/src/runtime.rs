@@ -2227,15 +2227,25 @@ fn apply_household_role(grants: &GrantTable, record: &PrincipalRecord) -> Result
                 continue;
             }
             for pinned in live.iter().filter(|pin| pin.parent_grant_id == Some(grant.id)) {
-                let _ = grants.revoke_grant(pinned.id, &PrincipalId::root());
+                revoke_live_grant(grants, &record.principal, pinned.id)?;
             }
-            let _ = grants.revoke_grant(grant.id, &PrincipalId::root());
+            revoke_live_grant(grants, &record.principal, grant.id)?;
         }
         if !held {
             grants.add_grant(wanted)?;
         }
     }
     Ok(())
+}
+
+/// Revokes `grant_id` as root. A grant an earlier cascading revocation already removed is
+/// fine; any other failure is returned so the caller never reports a role it did not apply.
+fn revoke_live_grant(grants: &GrantTable, principal: &PrincipalId, grant_id: uuid::Uuid) -> Result<(), CoreError> {
+    match grants.revoke_grant(grant_id, &PrincipalId::root()) {
+        Ok(_) => Ok(()),
+        Err(_) if !grants.list_for_principal(principal).iter().any(|g| g.id == grant_id) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Installs a monotone `Deny` preventing `principal` from receiving `setup.flow.step@1`.
@@ -5061,10 +5071,10 @@ impl Adapter for DaemonHttpAdapter {
 
 fn bearer_from_headers(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let value = raw
-        .strip_prefix("Bearer ")
-        .or_else(|| raw.strip_prefix("bearer "))?;
-    Some(value.trim().to_string())
+    let (scheme, value) = raw.trim_start().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| value.trim().to_string())
 }
 
 async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<PrincipalId> {
@@ -5095,9 +5105,13 @@ async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<P
             .is_some_and(|before| before != record.created_at)
     };
     if replaced {
-        let _ = state
+        if let Err(err) = state
             .grants
-            .revoke_all_for_principal(&record.principal, &PrincipalId::root());
+            .revoke_all_for_principal(&record.principal, &PrincipalId::root())
+        {
+            tracing::warn!(principal = %record.principal, error = %err, "could not drop the grants of a replaced access record");
+            return None;
+        }
     }
     // Role migration is a boot/first-use operation. Reinstalling defaults
     // on each bearer exchange would undo a live grant revocation, including
@@ -5133,7 +5147,10 @@ async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<P
         let now = chrono::Utc::now();
         for grant in persisted_grants {
             if !grant.is_expired(now) {
-                let _ = state.grants.add_grant(grant);
+                if let Err(err) = state.grants.add_grant(grant) {
+                    tracing::warn!(principal = %record.principal, error = %err, "could not restore a stored grant");
+                    return None;
+                }
             }
         }
     }

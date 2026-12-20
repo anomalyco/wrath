@@ -280,8 +280,9 @@ impl Adapter for VaultAdapter {
 
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    // A dropped sender never changes again: stop instead of spinning.
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }

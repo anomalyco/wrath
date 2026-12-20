@@ -1140,6 +1140,13 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<CallerAuth, Api
     Ok(caller)
 }
 
+/// The token from an `Authorization` value; the `Bearer` scheme name is case-insensitive
+/// (RFC 7235).
+fn bearer_token(raw: &str) -> Option<&str> {
+    let (scheme, token) = raw.trim_start().split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
 /// The session the request's access token opens, without logging where it came from.
 fn check_token(
     state: &AppState,
@@ -1150,9 +1157,7 @@ fn check_token(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(ApiError::missing_token)?;
-    let bearer = raw_header
-        .strip_prefix("Bearer ")
-        .or_else(|| raw_header.strip_prefix("bearer "))
+    let bearer = bearer_token(raw_header)
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -2145,6 +2150,16 @@ async fn handle_submit_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        for raw in ["Bearer tok", "bearer tok", "BEARER tok", "bEaReR tok"] {
+            assert_eq!(bearer_token(raw).map(str::trim), Some("tok"), "{raw}");
+        }
+        assert_eq!(bearer_token("Basic tok"), None);
+        assert_eq!(bearer_token("Bearertok"), None);
+        assert_eq!(bearer_token("tok"), None);
+    }
 
     #[test]
     fn ambiguous_session_modes_never_fall_back_to_standard_access() {

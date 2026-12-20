@@ -109,12 +109,21 @@ pub(super) fn catalog(ranges: Option<&[&str]>) -> BTreeMap<&'static str, Arc<Ins
 /// A TCP session has no UDP or broadcast permission.
 pub(super) fn kasa_tcp(ranges: Option<&[&str]>) -> Result<ScriptPackage, String> {
     let source = bundle!("kasa").source;
-    let source = source.replacen("const useTcp = false;", "const useTcp = true;", 1);
+    let source = replace_once_checked(source, "const useTcp = false;", "const useTcp = true;")?;
     let package = ScriptPackage::compile(&source, ranges).map_err(|err| err.to_string())?;
     if package.derived().id != "kasa" || package.derived().tcp.is_none() {
         return Err("Could not load the Kasa TCP transport.".into());
     }
     Ok(package)
+}
+
+/// Replace the first `needle` in a bundled script, or fail when the script no longer has it,
+/// so a renamed line can never silently leave a transport or credential setting unchanged.
+fn replace_once_checked(source: &str, needle: &str, replacement: &str) -> Result<String, String> {
+    if !source.contains(needle) {
+        return Err(format!("The bundled script no longer contains `{needle}`."));
+    }
+    Ok(source.replacen(needle, replacement, 1))
 }
 
 pub(super) fn dns_name(host: &str) -> bool {
@@ -133,7 +142,7 @@ pub(super) fn instance(
         "tv" => {
             let mut source = bundle!("tv").source.to_owned();
             if device["brand"] == "roku" {
-                source = source.replacen("port: 80", "port: 8060", 1);
+                source = replace_once_checked(&source, "port: 80", "port: 8060")?;
                 (source, 8060)
             } else {
                 (source, 80)
@@ -147,12 +156,8 @@ pub(super) fn instance(
             } else {
                 bundle!("calendar").source
             };
-            (
-                source
-                    .replacen("const tls = true;", &format!("const tls = {tls};"), 1)
-                    .replacen("port: 443", &format!("port: {port}"), 1),
-                port,
-            )
+            let source = replace_once_checked(source, "const tls = true;", &format!("const tls = {tls};"))?;
+            (replace_once_checked(&source, "port: 443", &format!("port: {port}"))?, port)
         }
         "notify" => {
             let url = device["url"].as_str().and_then(|s| url::Url::parse(s).ok());
@@ -165,24 +170,17 @@ pub(super) fn instance(
             } else {
                 ""
             };
-            (
-                bundle!("notify")
-                    .source
-                    .replacen("const fields = [", r#"const fields = [{ key: "default_channel", label: "Default", kind: "text" },"#, 1)
-                    .replacen("const tls = false;", &format!("const tls = {tls};"), 1)
-                    .replacen(
-                        "const auth = \"hmacsha256\";",
-                        &format!("const auth = \"{auth}\";"),
-                        1,
-                    )
-                    .replacen("port: 80", &format!("port: {port}"), 1),
-                port,
-            )
+            let source = replace_once_checked(
+                bundle!("notify").source,
+                "const fields = [",
+                r#"const fields = [{ key: "default_channel", label: "Default", kind: "text" },"#,
+            )?;
+            let source = replace_once_checked(&source, "const tls = false;", &format!("const tls = {tls};"))?;
+            let source = replace_once_checked(&source, "const auth = \"hmacsha256\";", &format!("const auth = \"{auth}\";"))?;
+            (replace_once_checked(&source, "port: 80", &format!("port: {port}"))?, port)
         }
         "hvac" if device["kind"] == "venstar" => (
-            bundle!("hvac")
-                .source
-                .replacen("const useTcp = true;", "const useTcp = false;", 1),
+            replace_once_checked(bundle!("hvac").source, "const useTcp = true;", "const useTcp = false;")?,
             80,
         ),
         "hvac" => (bundle!("hvac").source.to_owned(), 6444),
@@ -197,22 +195,18 @@ pub(super) fn instance(
                 _ => ("https", 443),
             };
             (
-                bundle!("solar").source.replacen(
+                replace_once_checked(
+                    bundle!("solar").source,
                     "const transport = \"https\";",
                     &format!("const transport = \"{transport}\";"),
-                    1,
-                ),
+                )?,
                 port,
             )
         }
         _ => return Ok(script.clone()),
     };
     if !authenticated && matches!(id, "irrigation" | "solar" | "calendar" | "media" | "tv") {
-        source = source.replacen(
-            "const authenticated = true;",
-            "const authenticated = false;",
-            1,
-        );
+        source = replace_once_checked(&source, "const authenticated = true;", "const authenticated = false;")?;
     }
     // A named server uses the host's HTTPS-only cloud transport. Only a
     // validated literal DNS name enters the manifest, never a URL or path.
@@ -223,11 +217,11 @@ pub(super) fn instance(
             }
             let port = device["port"].as_u64().unwrap_or(443);
             let origin = format!("https://{host}:{port}");
-            let source = source.replacen(
+            let source = replace_once_checked(
+                &source,
                 "lanHttp: { port: 443, tls: tls || undefined,",
                 &format!("cloudHttp: {{ baseUrl: \"{origin}\","),
-                1,
-            );
+            )?;
             let instance = ScriptPackage::compile(&source, None).map_err(|e| e.to_string())?;
             if !matches!(&instance.derived().transport, wrath_plugin_host::manifest::Transport::CloudHttp { base_url, .. } if base_url == &origin)
             {
@@ -237,7 +231,7 @@ pub(super) fn instance(
         }
     }
     if let Some(port) = device["port"].as_u64() {
-        source = source.replacen(&format!("port: {default}"), &format!("port: {port}"), 1);
+        source = replace_once_checked(&source, &format!("port: {default}"), &format!("port: {port}"))?;
     }
     let ranges = d.lan_cidrs.iter().map(String::as_str).collect::<Vec<_>>();
     let instance = ScriptPackage::compile(&source, Some(&ranges)).map_err(|e| e.to_string())?;
@@ -253,6 +247,15 @@ pub(super) fn instance(
 mod tests {
     use super::*;
     use std::{fs, path::Path};
+
+    #[test]
+    fn a_missing_needle_is_an_error_not_a_silent_no_op() {
+        assert_eq!(
+            replace_once_checked("const tls = true; port: 80", "port: 80", "port: 81").as_deref(),
+            Ok("const tls = true; port: 81")
+        );
+        assert!(replace_once_checked("const authenticated = false;", "const authenticated = true;", "x").is_err());
+    }
 
     #[test]
     fn device_transports_keep_only_the_requested_port_and_credentials() {

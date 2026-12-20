@@ -610,17 +610,33 @@ impl EncryptedFileVault {
             .map_err(|e| VaultError::StorageIo(format!("failed serializing vault: {e}")))?;
 
         let tmp_path = tmp_sibling_path(&self.path);
-        fs::write(&tmp_path, &serialized)
-            .map_err(|e| VaultError::StorageIo(format!("failed writing temp vault file: {e}")))?;
-
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // Owner-only from creation, so the secrets are never readable by others, even briefly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp_path)
+            .map_err(|e| VaultError::StorageIo(format!("failed creating temp vault file: {e}")))?;
+        // A stale temp file left by an earlier crash keeps its old mode: tighten it before writing.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&tmp_path, perms).map_err(|e| {
+            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| {
                 VaultError::StorageIo(format!("failed setting vault permissions: {e}"))
             })?;
         }
+        {
+            use std::io::Write as _;
+            file.write_all(&serialized)
+                .map_err(|e| VaultError::StorageIo(format!("failed writing temp vault file: {e}")))?;
+        }
+        file.sync_all()
+            .map_err(|e| VaultError::StorageIo(format!("failed syncing temp vault file: {e}")))?;
+        drop(file);
 
         fs::rename(&tmp_path, &self.path)
             .map_err(|e| VaultError::StorageIo(format!("failed committing vault file: {e}")))?;
