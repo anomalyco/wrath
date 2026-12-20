@@ -20,7 +20,9 @@
 //!
 //! # Cycle rollover
 //!
-//! Cycles are UTC calendar boundaries ([`cycle_bounds`]). Rollover zeroes the total, the
+//! Cycles are calendar boundaries in the meter's zone ([`UtilityMeterConfig::zone`], UTC when
+//! unset; see [`cycle_bounds_in`]), each boundary found on its own day, so daylight saving
+//! is followed: a local day can last 23 or 25 hours. Rollover zeroes the total, the
 //! sample count and the reset count, but deliberately **keeps** the source baseline: dropping
 //! it would make the first reading of the new cycle contribute its whole absolute value as a
 //! delta.
@@ -92,6 +94,8 @@ use wrath_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
 use wrath_adapter_sdk::wrath_core::{DeliveryClass, EventId, EventKind, SchemaName, SchemaPattern};
+
+use wrath_adapter_flow::HomeZone;
 
 use crate::config::{parse_path, trusted_tick_now, validate_name, METER_RESET_FRACTION};
 use crate::error::{HelpersError, HelpersResult};
@@ -176,6 +180,8 @@ pub struct UtilityMeterConfig {
     pub source: MeterSource,
     /// Reset cycle.
     pub cycle: MeterCycle,
+    /// Time zone whose days, weeks and months the cycles follow. `None` reads them in UTC.
+    pub zone: Option<HomeZone>,
 }
 
 impl UtilityMeterConfig {
@@ -193,7 +199,14 @@ impl UtilityMeterConfig {
             source_path: source_path.into(),
             source,
             cycle,
+            zone: None,
         }
+    }
+
+    /// Follows `zone`'s calendar (daylight saving included) instead of UTC's.
+    pub fn with_zone(mut self, zone: HomeZone) -> Self {
+        self.zone = Some(zone);
+        self
     }
 
     /// Validates this meter's own configuration.
@@ -221,6 +234,15 @@ impl UtilityMeterConfig {
 /// Returns `date` at 00:00:00 UTC, or `None` when chrono's range cannot represent it.
 fn midnight_utc(date: NaiveDate) -> Option<DateTime<Utc>> {
     date.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc())
+}
+
+/// Returns the first instant of local `date` in `zone` (UTC when `None`), or `None` when the
+/// calendar cannot hold it. A midnight skipped by a clock change starts at the end of the jump.
+fn midnight_in(date: NaiveDate, zone: Option<&HomeZone>) -> Option<DateTime<Utc>> {
+    match zone {
+        None => midnight_utc(date),
+        Some(zone) => zone.exact_time_on(date, 0, 0).map(|exact| exact.at),
+    }
 }
 
 /// Returns `date - days`, or `None` when the result would leave chrono's range.
@@ -275,7 +297,20 @@ fn add_days(date: NaiveDate, days: i64) -> Option<NaiveDate> {
 /// `(now, now)` pair: a zero-length cycle that cannot accumulate, which the accumulator
 /// treats as "no usable cycle" rather than as an error.
 pub fn cycle_bounds(cycle: MeterCycle, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
-    let today = now.date_naive();
+    cycle_bounds_in(cycle, now, None)
+}
+
+/// Returns the `[start, end)` bounds of the cycle containing `now` on `zone`'s calendar, as
+/// [`cycle_bounds`] does for UTC (`None`).
+///
+/// Each boundary is the local midnight of its own date, so a cycle that spans a daylight
+/// saving change is an hour shorter or longer than its nominal length.
+pub fn cycle_bounds_in(
+    cycle: MeterCycle,
+    now: DateTime<Utc>,
+    zone: Option<&HomeZone>,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let today = zone.map_or_else(|| now.date_naive(), |zone| zone.local_date(now));
 
     let start_date = match cycle {
         MeterCycle::Daily => Some(today),
@@ -304,7 +339,7 @@ pub fn cycle_bounds(cycle: MeterCycle, now: DateTime<Utc>) -> (DateTime<Utc>, Da
     };
 
     match (start_date, end_date) {
-        (Some(start), Some(end)) => match (midnight_utc(start), midnight_utc(end)) {
+        (Some(start), Some(end)) => match (midnight_in(start, zone), midnight_in(end, zone)) {
             // A non-empty, forward-ordered interval is the only usable cycle.
             (Some(start), Some(end)) if end > start => (start, end),
             _ => (now, now),
@@ -361,6 +396,9 @@ pub struct MeterAccumulator {
     /// and the next source reading or tick retries it.
     #[serde(skip)]
     needs_publish: bool,
+    /// Calendar the cycles follow; comes from the configuration, never from saved state.
+    #[serde(skip)]
+    zone: Option<HomeZone>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -378,9 +416,16 @@ impl SavedMeter {
                 && saved.source.is_power() == matches!(saved.meter.reading, Reading::Power { .. })
                 && saved.meter.total >= 0.0
                 && saved.meter.last_source.is_none_or(|value| value >= 0.0)
-                && cycle_bounds(cfg.cycle, saved.meter.cycle_start) == (saved.meter.cycle_start, saved.meter.cycle_end)
             {
-                saved.meter.advance(now);
+                saved.meter.zone = cfg.zone;
+                let bounds = cycle_bounds_in(cfg.cycle, saved.meter.cycle_start, cfg.zone.as_ref());
+                if bounds == (saved.meter.cycle_start, saved.meter.cycle_end) {
+                    saved.meter.advance(now);
+                } else {
+                    // Saved on another calendar (the zone changed): start the current cycle
+                    // on this one, keeping the source baseline so no reading becomes a spike.
+                    saved.meter.restart_cycle(now);
+                }
                 saved.meter.needs_publish = true;
                 return saved;
             }
@@ -388,7 +433,7 @@ impl SavedMeter {
         Self {
             source_path: cfg.source_path.clone(),
             source: cfg.source,
-            meter: MeterAccumulator::for_source(cfg.cycle, cfg.source, now),
+            meter: MeterAccumulator::for_source_in(cfg.cycle, cfg.source, now, cfg.zone),
         }
     }
 }
@@ -411,6 +456,7 @@ impl MeterAccumulator {
             samples: 0,
             reading: Reading::Counter,
             needs_publish: true,
+            zone: None,
         }
     }
 
@@ -418,9 +464,26 @@ impl MeterAccumulator {
     /// or, for a power source, one that counts each reading's watts over the time until the
     /// next reading, in kWh.
     pub fn for_source(cycle: MeterCycle, source: MeterSource, now: DateTime<Utc>) -> Self {
+        Self::for_source_in(cycle, source, now, None)
+    }
+
+    /// As [`MeterAccumulator::for_source`], with cycles on `zone`'s calendar (UTC when
+    /// `None`).
+    pub fn for_source_in(
+        cycle: MeterCycle,
+        source: MeterSource,
+        now: DateTime<Utc>,
+        zone: Option<HomeZone>,
+    ) -> Self {
         let mut accumulator = Self::new(cycle, now);
         if source.is_power() {
             accumulator.reading = Reading::Power { since: None };
+        }
+        if zone.is_some() {
+            accumulator.zone = zone;
+            let (start, end) = cycle_bounds_in(cycle, now, zone.as_ref());
+            accumulator.cycle_start = start;
+            accumulator.cycle_end = end;
         }
         accumulator
     }
@@ -588,7 +651,7 @@ impl MeterAccumulator {
 
     /// Re-anchors the cycle on `now`, zeroing the accumulated state but keeping the baseline.
     fn restart_cycle(&mut self, now: DateTime<Utc>) {
-        let (start, end) = cycle_bounds(self.cycle, now);
+        let (start, end) = cycle_bounds_in(self.cycle, now, self.zone.as_ref());
         self.cycle_start = start;
         self.cycle_end = end;
         self.total = 0.0;
@@ -1080,6 +1143,45 @@ mod tests {
         let (start, end) = cycle_bounds(MeterCycle::Daily, at(2026, 3, 15, 0));
         assert_eq!(start, at(2026, 3, 15, 0));
         assert_eq!(end, at(2026, 3, 16, 0));
+    }
+
+    #[test]
+    fn zoned_bounds_follow_local_midnight_across_daylight_saving() {
+        let amsterdam = HomeZone::named("Europe/Amsterdam").unwrap();
+        // Clocks go forward on 2026-03-29: that local day lasts 23 hours.
+        let (start, end) = cycle_bounds_in(MeterCycle::Daily, at(2026, 3, 29, 12), Some(&amsterdam));
+        assert_eq!(start, at(2026, 3, 28, 23));
+        assert_eq!(end, at(2026, 3, 29, 22));
+        // Half an hour before local midnight UTC is already the next local day.
+        let (start, _) = cycle_bounds_in(MeterCycle::Daily, at(2026, 6, 30, 22), Some(&amsterdam));
+        assert_eq!(start, at(2026, 6, 30, 22));
+        let (start, end) = cycle_bounds_in(MeterCycle::Monthly, at(2026, 10, 31, 23), Some(&amsterdam));
+        assert_eq!((start, end), (at(2026, 10, 31, 23), at(2026, 11, 30, 23)));
+        // No zone is UTC.
+        assert_eq!(
+            cycle_bounds_in(MeterCycle::Daily, at(2026, 3, 29, 12), None),
+            cycle_bounds(MeterCycle::Daily, at(2026, 3, 29, 12))
+        );
+    }
+
+    #[test]
+    fn a_meter_saved_in_utc_moves_to_its_zone_keeping_the_baseline() {
+        let utc = UtilityMeterConfig::new("/helpers/meter", "Meter", "/grid", MeterSource::Energy, MeterCycle::Daily);
+        let zoned = utc.clone().with_zone(HomeZone::named("Europe/Amsterdam").unwrap());
+        let now = at(2026, 3, 15, 13);
+        let mut saved = SavedMeter::restore(&utc, None, now);
+        saved.meter.observe(20.0, now);
+        saved.meter.observe(23.0, now);
+        let data = serde_json::to_value(saved).unwrap();
+        let mut restored = SavedMeter::restore(&zoned, Some(data), now);
+        assert_eq!(restored.meter.cycle_start, at(2026, 3, 14, 23));
+        assert_eq!(restored.meter.total, 0.0);
+        assert_eq!(restored.meter.last_source, Some(23.0));
+        restored.meter.observe(25.0, now);
+        assert_eq!(restored.meter.total, 2.0);
+        // Rollover stays on the zone's calendar.
+        assert!(restored.meter.advance(at(2026, 3, 15, 23)));
+        assert_eq!(restored.meter.cycle_start, at(2026, 3, 15, 23));
     }
 
     #[test]

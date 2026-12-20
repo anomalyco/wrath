@@ -1807,7 +1807,7 @@ traits = ["switch@1"]
 | `input_booleans`, `input_numbers`, `input_selects` | none | Switches, numbers with `min`, `max` and `step`, and choice lists with `options`. |
 | `counters`, `timers` | none | Counters with `step`, and timers with `duration_secs`. |
 | `groups` | none | A `kind` (`light`, `switch` or `binary_sensor`) and its `members`, each a `path` and the `state_schema` it reports (`switch@1` for a switch). |
-| `utility_meters`, `aggregates` | none | Daily, weekly or monthly totals, and sums or averages of other readings. |
+| `utility_meters`, `aggregates` | none | Daily, weekly or monthly totals, restarting at local midnight in `[daemon] time_zone` (daylight saving included), and sums or averages of other readings. |
 | `proxies` | none | Virtual proxies that mirror a `target` device (with optional `fallback`, `traits`, `read_only`, and `transform` such as `{ kind = "invert" }` for boolean traits or `{ kind = "linear", scale = 1.0, offset = -0.5 }` for numeric sensors). |
 
 Each helper's `path` must start with `/helpers/`.

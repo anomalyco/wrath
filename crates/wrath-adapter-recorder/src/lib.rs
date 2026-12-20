@@ -52,7 +52,8 @@ use wrath_adapter_sdk::wrath_core::{
 pub use store::{
     QueryOrder, QueryScope, RecorderQueryRequest, RecorderQueryResponse, RecorderStatsQueryRequest,
     RecorderStatsQueryResponse, RecorderStorage, RecorderStore, RetentionPolicy, StatBucket,
-    StatsQueryResult, StatsResolution, DAILY_BUCKET_SECONDS, DEFAULT_QUERY_LIMIT,
+    StatsQueryResult, StatsResolution, DAILY_BUCKET_SECONDS, DEFAULT_MAX_AGE_DAYS,
+    DEFAULT_MAX_EVENTS, DEFAULT_QUERY_LIMIT,
     HOURLY_BUCKET_SECONDS, MAX_METRICS_PER_EVENT, MAX_METRIC_KEY_LEN, MAX_METRIC_MAGNITUDE,
     MAX_QUERY_LIMIT, MAX_SCAN_ROWS, MAX_SERIES_PER_THING, MAX_TOTAL_SERIES,
     SHORT_TERM_BUCKET_SECONDS,

@@ -4516,8 +4516,8 @@ impl Default for RecorderSection {
         Self {
             enabled: false,
             db_path: None,
-            max_age_days: Some(30),
-            max_events: Some(1_000_000),
+            max_age_days: Some(wrath_adapter_recorder::DEFAULT_MAX_AGE_DAYS),
+            max_events: Some(wrath_adapter_recorder::DEFAULT_MAX_EVENTS),
             purge_interval_secs: 3_600,
         }
     }
@@ -8929,6 +8929,19 @@ mod tests {
 
     fn minimal_toml(extra: &str) -> String {
         format!("[daemon]\nbus_id = \"home\"\n{extra}")
+    }
+
+    #[test]
+    fn recorder_section_defaults_match_the_recorder_retention_policy() {
+        let section = RecorderSection::default();
+        let policy = wrath_adapter_recorder::RetentionPolicy::default();
+        assert_eq!(section.max_age_days, Some(30));
+        assert_eq!(section.max_events, Some(1_000_000));
+        assert_eq!(
+            section.max_age_days.map(|days| days * 86_400_000),
+            policy.max_age_ms
+        );
+        assert_eq!(section.max_events, policy.max_events);
     }
 
     #[test]

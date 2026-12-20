@@ -1259,7 +1259,8 @@ fn short_term_max_age_purges_only_short_term_buckets_while_hourly_and_daily_surv
 
     // Existing defaults are unchanged.
     let defaults = RetentionPolicy::default();
-    assert_eq!(defaults.max_events, Some(100_000));
+    assert_eq!(defaults.max_events, Some(1_000_000));
+    assert_eq!(defaults.max_age_ms, Some(30 * 24 * 60 * 60 * 1_000));
     assert_eq!(defaults.short_term_max_age_ms, None);
 }
 

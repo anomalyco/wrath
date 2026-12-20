@@ -108,6 +108,17 @@ pub enum RecorderStorage {
     SqliteFile(PathBuf),
 }
 
+/// Default maximum age of raw recorded events, in days.
+///
+/// The single source of truth for both [`RetentionPolicy::default`] and the daemon's
+/// `[recorder]` section defaults.
+pub const DEFAULT_MAX_AGE_DAYS: u64 = 30;
+
+/// Default maximum number of retained raw events.
+pub const DEFAULT_MAX_EVENTS: usize = 1_000_000;
+
+const MILLIS_PER_DAY: u64 = 24 * 60 * 60 * 1_000;
+
 /// Rolling retention policy enforced by [`RecorderStore`].
 ///
 /// `max_age_ms` and `max_events` apply strictly to raw event history. The hourly and
@@ -170,8 +181,8 @@ fn default_rollup_max_future_skew_ms() -> Option<u64> {
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
-            max_age_ms: Some(7 * 24 * 60 * 60 * 1_000),
-            max_events: Some(100_000),
+            max_age_ms: Some(DEFAULT_MAX_AGE_DAYS * MILLIS_PER_DAY),
+            max_events: Some(DEFAULT_MAX_EVENTS),
             purge_interval_ms: default_purge_interval_ms(),
             short_term_max_age_ms: None,
             hourly_max_age_ms: None,

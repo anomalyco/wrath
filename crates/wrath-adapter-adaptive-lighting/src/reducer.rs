@@ -18,7 +18,8 @@ use wrath_adapter_sdk::traits::ColorTempCommand;
 
 use crate::config::{AdaptiveLightingConfig, Capability, ConfigError, ZoneConfig};
 use crate::curve::{
-    circadian_target, clamp_kelvin, CircadianTarget, MAX_ELEVATION_DEG, MIN_ELEVATION_DEG,
+    circadian_target, clamp_kelvin, kelvin_to_mireds, CircadianTarget, MAX_ELEVATION_DEG,
+    MIN_ELEVATION_DEG,
 };
 
 /// Canonical schema tag of the retained zone status Fact.
@@ -193,7 +194,25 @@ impl<T> Default for Ack<T> {
     }
 }
 
-impl<T: Copy + Into<f64>> Ack<T> {
+/// A commanded quantity whose wire form may be coarser than its in-memory value.
+trait Commanded: Copy + Into<f64> {
+    /// Whether `self` and `other` produce the same command on the wire.
+    fn same_command(self, _other: Self) -> bool {
+        false
+    }
+}
+
+impl Commanded for f64 {}
+
+/// Kelvin travels as rounded mireds, so 1K steps that land on the same mired value
+/// (and reports read back through that rounding) are the same command.
+impl Commanded for u32 {
+    fn same_command(self, other: Self) -> bool {
+        kelvin_to_mireds(self) == kelvin_to_mireds(other)
+    }
+}
+
+impl<T: Commanded> Ack<T> {
     fn last_commanded(self) -> Option<T> {
         match self {
             Self::Idle { last_commanded, .. } => last_commanded,
@@ -223,7 +242,9 @@ impl<T: Copy + Into<f64>> Ack<T> {
         force: bool,
         turning_on: bool,
     ) -> bool {
-        let close = |v: T| (v.into() - target.into()).abs() <= deadband.into();
+        let close = |v: T| {
+            (v.into() - target.into()).abs() <= deadband.into() || v.same_command(target)
+        };
         if !turning_on && matches!(self, Self::Idle { .. }) && reported.is_some_and(close) {
             *self = Self::Idle {
                 last_commanded: Some(target),
@@ -1252,6 +1273,23 @@ mod tests {
         );
         let (_, effects) = reducer.step(&state, sleep(false));
         assert!(requests(&effects).is_empty());
+    }
+
+    #[test]
+    fn zero_kelvin_deadband_ignores_mired_rounding_but_not_real_steps() {
+        assert_eq!(kelvin_to_mireds(2_701), kelvin_to_mireds(2_703));
+        let mut colour = Ack::default();
+        assert!(colour.plan(2_701_u32, None, 0, false, false));
+        // A target 2K away that rounds to the same mired value is the same command.
+        assert!(!colour.plan(2_703, None, 0, false, false));
+        // A report read back through mired rounding settles the light.
+        let mut idle = Ack::default();
+        assert!(!idle.plan(2_701_u32, Some(2_703), 0, false, false));
+        // A step that changes the mired value is still sent.
+        assert_ne!(kelvin_to_mireds(2_701), kelvin_to_mireds(2_800));
+        assert!(colour.plan(2_800, None, 0, false, false));
+        // Force still re-sends.
+        assert!(colour.plan(2_800, None, 0, true, false));
     }
 
     #[test]

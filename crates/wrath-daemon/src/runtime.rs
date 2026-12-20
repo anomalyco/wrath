@@ -1194,8 +1194,15 @@ pub(crate) async fn start_builtin(
         }
         Diagnostics => start_diagnostics_adapter(supervisor, grants, section!(diagnostics)).await,
         Helpers => {
-            start_helpers_adapter(supervisor, grants, section!(helpers), &config.daemon.data_dir)
-                .await
+            let home = config.daemon.home_zone().unwrap_or_default();
+            start_helpers_adapter(
+                supervisor,
+                grants,
+                section!(helpers),
+                &home,
+                &config.daemon.data_dir,
+            )
+            .await
         }
         Camera => {
             let section = section!(camera);
@@ -3691,6 +3698,7 @@ async fn start_helpers_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::HelpersSection,
+    home: &wrath_adapter_flow::HomeZone,
     data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
     let mut config = HelpersConfig::new(section.owned_prefix.trim())
@@ -3802,13 +3810,17 @@ async fn start_helpers_adapter(
                 ));
             }
         };
-        config = config.with_utility_meter(UtilityMeterConfig::new(
-            helper.path.trim(),
-            helper.name.trim(),
-            helper.source_path.trim(),
-            source,
-            cycle,
-        ));
+        // Meter cycles follow the home's calendar, like `daemon.time_zone` documents.
+        config = config.with_utility_meter(
+            UtilityMeterConfig::new(
+                helper.path.trim(),
+                helper.name.trim(),
+                helper.source_path.trim(),
+                source,
+                cycle,
+            )
+            .with_zone(*home),
+        );
     }
     for helper in &section.aggregates {
         let mut sources = Vec::with_capacity(helper.sources.len());

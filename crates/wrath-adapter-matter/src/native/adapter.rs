@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use rand_core::{TryCryptoRng, TryRng};
+use rand_core::{TryCryptoRng, TryRng, UnwrapErr};
 use serde_json::Value;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
@@ -324,11 +324,28 @@ impl MatterClock for FixedUnixClock {
     }
 }
 
-/// OS entropy source implementing `rand_core 0.10` `CryptoRng` for [`MatterController`].
+/// OS entropy source implementing `rand_core 0.10` `TryCryptoRng` for [`MatterController`].
+///
+/// Fallible: an OS CSPRNG failure surfaces as `Err`. The shell probes it once at startup
+/// (see [`probe_os_rng`]) and fails closed, then hands the infallible `CryptoRng`
+/// consumers an [`UnwrapErr`] wrapper.
 struct OsCryptoRng;
 
+/// The infallible view of [`OsCryptoRng`] the Matter controller requires.
+fn os_crypto_rng() -> UnwrapErr<OsCryptoRng> {
+    UnwrapErr(OsCryptoRng)
+}
+
+/// Checks the OS CSPRNG works before any cryptographic state is created.
+fn probe_os_rng() -> SdkResult<()> {
+    let mut probe = [0u8; 32];
+    OsCryptoRng
+        .try_fill_bytes(&mut probe)
+        .map_err(|err| SdkError::Protocol(format!("OS CSPRNG unavailable: {err}")))
+}
+
 impl TryRng for OsCryptoRng {
-    type Error = core::convert::Infallible;
+    type Error = getrandom::Error;
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         let mut buf = [0u8; 4];
@@ -343,11 +360,7 @@ impl TryRng for OsCryptoRng {
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        if let Err(err) = getrandom::fill(dst) {
-            // OS CSPRNG failure is unrecoverable for cryptographic operations.
-            panic!("OS CSPRNG failure: {err}");
-        }
-        Ok(())
+        getrandom::fill(dst)
     }
 }
 
@@ -1502,8 +1515,9 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
         .local_addr()
         .map_err(|e| SdkError::Protocol(format!("UDP local_addr failed: {e}")))?;
 
+    probe_os_rng()?;
     let fabric_store = VaultFabricStore::new(Arc::clone(&shared.vault), rt.principal().clone());
-    let mut rng = OsCryptoRng;
+    let mut rng = os_crypto_rng();
     let now = shared.config.clock.now();
     let fabric = fabric_store
         .load_or_generate_fabric(&shared.config.controller, now.unix, &mut rng)
@@ -1572,7 +1586,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
         mut action_rx,
     } = shell;
 
-    let mut rng = OsCryptoRng;
+    let mut rng = os_crypto_rng();
     let mut pending: HashMap<
         RequestId,
         oneshot::Sender<Result<ControllerReply, NativeMatterError>>,
@@ -2160,6 +2174,17 @@ fn emit_endpoint_fact(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_rng_is_fallible_and_the_controller_view_is_infallible() {
+        fn assert_crypto_rng<R: rand_core::CryptoRng>(_: &R) {}
+        let mut buf = [0u8; 32];
+        let filled: Result<(), getrandom::Error> = OsCryptoRng.try_fill_bytes(&mut buf);
+        assert!(filled.is_ok());
+        assert!(probe_os_rng().is_ok());
+        let rng = os_crypto_rng();
+        assert_crypto_rng(&rng);
+    }
 
     #[test]
     fn no_route_tracks_exact_destinations_and_only_changes_on_loss_or_recovery() {
