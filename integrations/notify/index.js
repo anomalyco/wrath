@@ -55,7 +55,7 @@ function channelTarget(url) {
   return { host: match[1].replace(/^\[|\]$/g, "").toLowerCase(), path: match[2] || "/" };
 }
 
-function channelId(name) {
+function channelId(ctx, name) {
   if (/^[A-Za-z0-9._-]{1,64}$/.test(name) && name !== "." && name !== "..") return name;
   const stem = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 47).replace(/^-|-$/g, "");
   return (stem || "channel") + "-" + ctx.crypto.sha256(name).slice(0, 16);
@@ -67,7 +67,7 @@ export async function run(ctx) {
   for (const channel of ctx.settings.channels) {
     try {
       const record = { name: channel.name, profile: "channel", data: channel };
-      await ctx.bus.mount({ ...record, id: "channels/" + channelId(channel.name) });
+      await ctx.bus.mount({ ...record, id: "channels/" + channelId(ctx, channel.name) });
       if (channel.name === (ctx.settings.default_channel ?? ctx.settings.channels[0].name))
         await ctx.bus.mount({ ...record, id: "send" });
     } catch {

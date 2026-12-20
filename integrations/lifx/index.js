@@ -108,11 +108,11 @@ function decode(device, bytes) {
   const start = device.profile === "zone" ? 38 : 36;
   const color = [0, 2, 4, 6].map(offset => view.getUint16(start + offset, true));
   colors.set(device.id, color);
-  const facts = {
-    brightness: { level: color[2] / 65535 },
-    color: { hue: color[0] * 360 / 65535, saturation: color[1] / 65535 },
-  };
-  if (color[3] > 0) facts.color_temp = { kelvin: color[3], mireds: Math.round(1000000 / color[3]) };
+  const facts = { brightness: { level: color[2] / 65535 } };
+  // A bulb shows its kelvin only at zero saturation. Emit one of the two, since the host
+  // drops the retained color when a color_temp fact arrives and the other way round.
+  if (color[1] > 0) facts.color = { hue: color[0] * 360 / 65535, saturation: color[1] / 65535 };
+  else if (color[3] > 0) facts.color_temp = { kelvin: color[3], mireds: Math.round(1000000 / color[3]) };
   if (device.profile === "light") facts.switch = { on: view.getUint16(46, true) !== 0 };
   return facts;
 }
@@ -132,7 +132,10 @@ async function actuate(ctx, device, cmd) {
   const color = colors.get(device.id)?.slice();
   if (!color) throw Error("Read the light first");
   if (cmd.trait === "brightness" && Number.isFinite(p.level)) color[2] = Math.round(p.level * 65535);
-  else if (cmd.trait === "color_temp" && Number.isFinite(p.kelvin)) color[3] = p.kelvin;
+  else if (cmd.trait === "color_temp" && Number.isFinite(p.kelvin)) {
+    color[1] = 0; // White mode, so the bulb applies the kelvin.
+    color[3] = p.kelvin;
+  }
   else if (cmd.trait === "color" && p.hue >= 0 && p.hue <= 360 && p.saturation >= 0 && p.saturation <= 1) {
     color[0] = Math.round(p.hue * 65535 / 360);
     color[1] = Math.round(p.saturation * 65535);

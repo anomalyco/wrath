@@ -1110,13 +1110,35 @@ async fn lan_lifx_matches_the_mac_and_sequence_and_preserves_color_on_dim() {
         first_fact(&hub, path, "brightness@1").await,
         json!({"level":1})
     );
+    // A saturated bulb reports only color, so a color_temp fact cannot drop its retained color.
+    assert_eq!(
+        first_fact(&hub, path, "color@1").await,
+        json!({"hue":32768.0 * 360.0 / 65535.0,"saturation":1})
+    );
+    first_fact(&hub, path, "switch@1").await;
+    let quiet = Duration::from_millis(200);
+    assert!(
+        hub.next_fact_matching(path, hub::schema("color_temp@1"), quiet)
+            .await
+            .is_err(),
+        "a saturated bulb must not report color_temp"
+    );
     let answer = hub
         .request(path, hub::schema("brightness@1"), json!({"level":0.5}))
         .await
         .unwrap();
     assert_eq!(answer.payload, json!({"level":32768.0/65535.0}));
     let zone = "/lifx/desk-zone-0";
-    assert_eq!(first_fact(&hub, zone, "color_temp@1").await, json!({"kelvin":3500,"mireds":286}));
+    assert_eq!(
+        first_fact(&hub, zone, "color_temp@1").await,
+        json!({"kelvin":3500,"mireds":286})
+    );
+    assert!(
+        hub.next_fact_matching(zone, hub::schema("color@1"), quiet)
+            .await
+            .is_err(),
+        "a white zone reports only color_temp"
+    );
     let answer = hub
         .request(zone, hub::schema("color_temp@1"), json!({"kelvin":4000}))
         .await
@@ -4004,6 +4026,67 @@ async fn authoritative_cloud_discovery_unmounts_a_removed_device_only_after_a_fu
     "#, Arc::default()).await;
 }
 
+#[tokio::test]
+async fn govee_cloud_rediscovers_hourly_and_keeps_devices_on_a_failed_inventory() {
+    // Each idle wait jumps an hour: a failed reply, a malformed reply, then an
+    // inventory where lamp-b was replaced by lamp-c. Only the last may unmount.
+    let source = script_source("govee-cloud")
+        + r#"
+        let skew = 0, calls = 0, mode = "ab";
+        const removed = [];
+        const now = ctx.clock.now;
+        ctx.clock.now = () => now() + skew;
+        const device = id => ({ device: id, sku: "H1", deviceName: id,
+            capabilities: [{ instance: "powerSwitch" }] });
+        const lists = {
+            ab: { code: 200, data: [device("lamp-a"), device("lamp-b")] },
+            ac: { code: 200, data: [device("lamp-a"), device("lamp-c")] },
+            malformed: { code: 200, data: { devices: [] } },
+        };
+        ctx.http.fetch = async r => {
+            if (r.path === "/router/api/v1/user/devices") {
+                if (mode === "fail") return { ok: false, status: 503, json: () => ({}) };
+                return { ok: true, status: 200, json: () => lists[mode] };
+            }
+            if (r.path === "/router/api/v1/device/state") return { ok: true, status: 200, json: () =>
+                ({ payload: { capabilities: [{ instance: "powerSwitch", state: { value: 0 } }] } }) };
+            throw Error("unexpected API request");
+        };
+        const unmount = ctx.bus.unmount;
+        ctx.bus.unmount = async id => { removed.push(id); return unmount(id); };
+        const nextCommand = ctx.bus.nextCommand;
+        ctx.bus.nextCommand = async (ms, events) => {
+            calls++;
+            if (calls <= 3) {
+                if (removed.length) throw Error("unmounted before a full inventory");
+                mode = ["fail", "malformed", "ac"][calls - 1];
+                skew += 3600000;
+                return null;
+            }
+            if (calls === 4) {
+                if (removed.join() !== "lamp-b") throw Error("expected only lamp-b removed");
+                await ctx.bus.emit("lamp-a", "switch", { on: true });
+            }
+            return nextCommand(ms, events);
+        };
+    "#;
+    let hub = mount_script(&source, vault_broker("govee-cloud", &[]), json!({})).await;
+    for device in ["lamp-a", "lamp-b", "lamp-c"] {
+        first_fact(&hub, &format!("/govee-cloud/{device}"), "name@1").await;
+    }
+    // The script reports on only after its checks passed.
+    loop {
+        let fact = hub
+            .next_fact_matching("/govee-cloud/lamp-a", hub::schema("switch@1"), WAIT)
+            .await
+            .expect("rediscovery checks passed");
+        if fact.payload == json!({"on":true}) {
+            break;
+        }
+    }
+    hub.shutdown();
+}
+
 #[test]
 fn cloud_account_integrations_unmount_devices_removed_from_the_account() {
     // Each lists the whole account in one discovery and throws on a partial or
@@ -4475,6 +4558,41 @@ async fn bundled_notify_accepts_named_and_ipv6_channels_but_not_user_info() {
             .await
             .unwrap();
         assert_eq!(result.payload["delivered"], delivered, "{channel}: {:?}", result.payload);
+    }
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_notify_mounts_and_sends_on_a_multi_word_channel() {
+    use sha2::Digest;
+    let hub = mount_script(
+        &script_source("notify"),
+        vault_broker("notify", &[]),
+        json!({"channels":[{"name":"Family Alerts","kind":"mock"}]}),
+    )
+    .await;
+    let hash = format!("{:x}", sha2::Sha256::digest(b"Family Alerts"));
+    let path = format!("/notify/channels/family-alerts-{}", &hash[..16]);
+    assert_eq!(
+        first_fact(&hub, &path, "name@1").await["name"],
+        "Family Alerts"
+    );
+    for target in [path.as_str(), "/notify/send"] {
+        let result = hub
+            .request(
+                target,
+                hub::schema("notify.send.request@1"),
+                json!({"body":"Dinner is ready"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.payload["delivered"],
+            true,
+            "{target}: {:?}",
+            result.payload
+        );
+        assert_eq!(result.payload["channel"], "Family Alerts");
     }
     hub.shutdown();
 }
