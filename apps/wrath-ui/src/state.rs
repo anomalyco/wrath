@@ -1145,6 +1145,9 @@ pub enum Msg {
     ClearDryRun,
     ManagementRequestFailed {
         message: String,
+        /// The routine change the failed request carried, so only its optimistic edit is
+        /// rolled back.
+        target: Option<ManagementTarget>,
     },
     // Visual Routine builder
     OpenNewRoutine,
@@ -2436,6 +2439,8 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 row_offline(state, &path);
                 return Vec::new();
             }
+            // A new press replaces whatever the row said about the last one.
+            state.devices.failures.remove(&path);
             let target_schema = request_schema(state, &path, &["outlet", "fan", "switch"], "switch@1");
             let fact = fact_schema(&target_schema);
             let payload = json!({ "on": on });
@@ -2479,6 +2484,8 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 }
                 return Vec::new();
             }
+            // A new drag replaces whatever the row said about the last change.
+            state.devices.failures.remove(&path);
             let clamped = (f64::from(level.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
             let is_on = clamped > 0.0;
             let bright_key = (path.clone(), "brightness@1".to_owned());
@@ -3185,8 +3192,17 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 }),
             )]
         }
-        Msg::ManagementRequestFailed { message } => {
-            state.routines_status = Some(message);
+        Msg::ManagementRequestFailed { message, target } => {
+            // The hub never got the change: undo just that change's optimistic edit.
+            let restored = match target {
+                Some(ManagementTarget::Upsert(id)) => upsert_refused(state, &id),
+                Some(ManagementTarget::Remove(id)) => remove_refused(state, &id),
+                None => None,
+            };
+            state.routines_status = Some(match restored {
+                Some(said) => format!("{} {said}", message.trim_end()),
+                None => message,
+            });
             if state.dry_run.running() { state.dry_run = DryRunState::Idle; }
             Vec::new()
         }
@@ -4200,7 +4216,11 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 return Vec::new();
             }
             if !crate::devices::ui::observe_request_failed(state, rollback.as_ref()) {
-                state.last_error = Some(message);
+                match &rollback {
+                    // A switch or dimmer change that never got through is said on its own row.
+                    Some(rb) => row_failure(state, &rb.path, message),
+                    None => state.last_error = Some(message),
+                }
             }
             if let Some(rb) = rollback {
                 clear_pending_for_path(state, &rb.path);
@@ -4887,14 +4907,35 @@ pub fn request_failed(
 /// [`request_failed`] for a routines or scenes management request: a refusal is said on
 /// Routines, any other failure as [`Msg::ManagementRequestFailed`].
 pub fn management_request_failed(
-    path: &str,
+    body: &SubmitRequestBody,
     err: &crate::hub_error::HubError,
     message: String,
 ) -> Msg {
     if matches!(err, crate::hub_error::HubError::Forbidden { .. }) {
-        Msg::RequestRefused { path: path.to_owned(), message }
+        Msg::RequestRefused { path: body.path.clone(), message }
     } else {
-        Msg::ManagementRequestFailed { message }
+        Msg::ManagementRequestFailed { message, target: ManagementTarget::of(body) }
+    }
+}
+
+/// The routine a management request changes optimistically, by its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagementTarget {
+    /// `flow.upsert.request@1`: a new, renamed, edited or switched routine.
+    Upsert(String),
+    /// `flow.remove.request@1`: a deleted routine (or a renamed one's old id).
+    Remove(String),
+}
+
+impl ManagementTarget {
+    /// The routine `body` changes, when it changes one.
+    pub fn of(body: &SubmitRequestBody) -> Option<Self> {
+        let id = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+        match body.schema.as_str() {
+            FLOW_UPSERT_REQUEST_SCHEMA => id(body.payload.get("spec").and_then(|spec| spec.get("id"))).map(Self::Upsert),
+            FLOW_REMOVE_REQUEST_SCHEMA => id(body.payload.get("id")).map(Self::Remove),
+            _ => None,
+        }
     }
 }
 
@@ -5433,6 +5474,65 @@ pub(crate) fn refresh_scene_labels(state: &mut State) {
     rename(&mut state.routine_builder.spec);
 }
 
+const UPSERT_REFUSED: &str = "The hub didn't save that change. The routine is as it was.";
+const REMOVE_REFUSED: &str = "The hub didn't remove that routine, so it's back in the list.";
+
+/// Undoes the optimistic edit of an upsert for `id` the hub refused or never got. Returns
+/// what Routines says about it, or `None` when no edit for `id` was waiting.
+fn upsert_refused(state: &mut State, id: &str) -> Option<String> {
+    if let Some(old) = state.routine_ui.renames.remove(id) {
+        // The new name was refused: the routine is as it was, under its old name.
+        state.routine_ui.unconfirmed.remove(id);
+        state.flow_rollback.remove(id);
+        if let Some(removed) = state.flow_removed.remove(&old) {
+            match state.flows.iter().position(|f| f.id == id) {
+                Some(index) => state.flows[index] = removed.summary,
+                None => {
+                    let index = removed.index.min(state.flows.len());
+                    state.flows.insert(index, removed.summary);
+                }
+            }
+        }
+        return Some("The hub didn't save the new name. The routine is as it was.".to_owned());
+    }
+    if state.routine_ui.unconfirmed.remove(id) {
+        // The hub refused a routine it never had: take the row away again.
+        state.flows.retain(|f| f.id != id);
+        state.flow_rollback.remove(id);
+        return Some("The hub didn't accept the new routine, so it wasn't added.".to_owned());
+    }
+    let previous = state.flow_rollback.remove(id)?;
+    if let Some(flow) = state.flows.iter_mut().find(|f| f.id == id) {
+        flow.active = previous;
+    }
+    Some(UPSERT_REFUSED.to_owned())
+}
+
+/// Puts back a routine whose removal (`id`) the hub refused or never got. Returns what
+/// Routines says about it, or `None` when no removal for `id` was waiting.
+fn remove_refused(state: &mut State, id: &str) -> Option<String> {
+    let retired = state.routine_ui.retiring.remove(id);
+    let removed = state.flow_removed.remove(id);
+    let had_removal = removed.is_some();
+    if let Some(removed) = removed {
+        let index = removed.index.min(state.flows.len());
+        state.flows.insert(index, removed.summary);
+    }
+    if let Some(new_id) = retired {
+        // The hub kept the old one too: show both, as the hub has them.
+        let name = state
+            .flows
+            .iter()
+            .find(|f| f.id == new_id)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "The routine".to_owned());
+        return Some(format!(
+            "{name} is saved, but the hub kept the routine under its old name too. Delete the one you don't want."
+        ));
+    }
+    had_removal.then(|| REMOVE_REFUSED.to_owned())
+}
+
 /// Applies one Flow/Scene management response, returning any follow-up effects.
 fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
     let payload = &event.payload;
@@ -5498,74 +5598,25 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                 }
             } else {
                 let _ = error;
-                if let Some(old) = state.routine_ui.renames.remove(&id) {
-                    // The new name was refused: the routine is as it was, under its old name.
-                    state.routine_ui.unconfirmed.remove(&id);
-                    state.flow_rollback.remove(&id);
-                    if let Some(removed) = state.flow_removed.remove(&old) {
-                        match state.flows.iter().position(|f| f.id == id) {
-                            Some(index) => state.flows[index] = removed.summary,
-                            None => {
-                                let index = removed.index.min(state.flows.len());
-                                state.flows.insert(index, removed.summary);
-                            }
-                        }
-                    }
-                    state.routines_status = Some(
-                        "The hub didn't save the new name. The routine is as it was.".to_owned(),
-                    );
-                } else if state.routine_ui.unconfirmed.remove(&id) {
-                    // The hub refused a routine it never had: take the row away again.
-                    state.flows.retain(|f| f.id != id);
-                    state.flow_rollback.remove(&id);
-                    state.routines_status = Some(
-                        "The hub didn't accept the new routine, so it wasn't added.".to_owned(),
-                    );
-                } else {
-                    if let Some(previous) = state.flow_rollback.remove(&id)
-                        && let Some(flow) = state.flows.iter_mut().find(|f| f.id == id)
-                    {
-                        flow.active = previous;
-                    }
-                    state.routines_status =
-                        Some("The hub didn't save that change. The routine is as it was.".to_owned());
-                }
+                let said = upsert_refused(state, &id).unwrap_or_else(|| UPSERT_REFUSED.to_owned());
+                state.routines_status = Some(said);
             }
             Vec::new()
         }
         FLOW_REMOVE_RESPONSE_SCHEMA => {
             let id = str_field(payload, "id").unwrap_or_default().to_owned();
-            let retired = state.routine_ui.retiring.remove(&id);
             if ok {
+                let retired = state.routine_ui.retiring.remove(&id);
                 state.flow_removed.remove(&id);
                 state.flow_rollback.remove(&id);
                 // Retiring a renamed routine's old id is part of the rename, not a delete.
                 if retired.is_none() {
                     state.routines_status = Some("Routine deleted.".to_owned());
                 }
-            } else if let Some(new_id) = retired {
-                // The hub kept the old one too: show both, as the hub has them.
-                if let Some(removed) = state.flow_removed.remove(&id) {
-                    let index = removed.index.min(state.flows.len());
-                    state.flows.insert(index, removed.summary);
-                }
-                let name = state
-                    .flows
-                    .iter()
-                    .find(|f| f.id == new_id)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| "The routine".to_owned());
-                state.routines_status = Some(format!(
-                    "{name} is saved, but the hub kept the routine under its old name too. Delete the one you don't want."
-                ));
             } else {
-                if let Some(removed) = state.flow_removed.remove(&id) {
-                    let index = removed.index.min(state.flows.len());
-                    state.flows.insert(index, removed.summary);
-                }
                 let _ = error;
-                state.routines_status =
-                    Some("The hub didn't remove that routine, so it's back in the list.".to_owned());
+                let said = remove_refused(state, &id).unwrap_or_else(|| REMOVE_REFUSED.to_owned());
+                state.routines_status = Some(said);
             }
             Vec::new()
         }
@@ -8000,7 +8051,7 @@ mod tests {
             Msg::RequestFailed { .. }
         ));
         assert!(matches!(
-            management_request_failed(FLOW_MANAGEMENT_PATH, &err, "x".to_owned()),
+            management_request_failed(&list_body(), &err, "x".to_owned()),
             Msg::ManagementRequestFailed { .. }
         ));
     }
@@ -8011,7 +8062,7 @@ mod tests {
         let mut s = State::default();
         let err = refusal_403();
         let message = crate::hub_error::describe(&err, "127.0.0.1:8787").sentence();
-        let _ = update(&mut s, management_request_failed(FLOW_MANAGEMENT_PATH, &err, message));
+        let _ = update(&mut s, management_request_failed(&list_body(), &err, message));
         assert_eq!(s.last_error, None, "no banner");
         assert_eq!(s.routines_status.as_deref(), Some(ROUTINES_NOT_ALLOWED));
     }
@@ -8556,11 +8607,116 @@ mod tests {
             &mut s,
             Msg::ManagementRequestFailed {
                 message: "HTTP 503".to_owned(),
+                target: None,
             },
         );
         assert!(s.last_error.is_none());
         assert_eq!(s.routines_status.as_deref(), Some("HTTP 503"));
         assert!(!s.dry_run.running());
+    }
+
+    /// A management request body that changes no routine.
+    fn list_body() -> SubmitRequestBody {
+        let Effect::SendManagementRequest { body } = management_effect(FLOW_LIST_REQUEST_SCHEMA, json!({})) else {
+            unreachable!()
+        };
+        body
+    }
+
+    /// The failure a management request that never reached the hub is delivered as.
+    fn never_arrived(effects: &[Effect]) -> Msg {
+        let [Effect::SendManagementRequest { body }] = effects else { panic!("one request: {effects:?}") };
+        management_request_failed(body, &crate::hub_error::HubError::Unreachable, "Can't reach your hub.".to_owned())
+    }
+
+    #[test]
+    fn a_toggle_or_dim_clears_the_rows_old_failure_and_a_lost_request_is_said_on_the_row() {
+        let lamp = "/home/kitchen/counter";
+        let mut s = connected_state();
+        s.devices.failures.insert(lamp.to_owned(), "Counter didn't respond.".to_owned());
+        let effects = update(&mut s, Msg::ToggleSwitch { path: lamp.to_owned(), on: true });
+        assert!(!s.devices.failures.contains_key(lamp), "a new press replaces the old sentence");
+        let [Effect::SendRequest { rollback, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        let _ = update(
+            &mut s,
+            Msg::RequestFailed { message: "Can't reach your hub.".to_owned(), rollback: rollback.clone(), approval_id: None },
+        );
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+        assert_eq!(s.devices.failures.get(lamp).map(String::as_str), Some("Can't reach your hub."));
+        assert_eq!(s.latest_value(lamp, "switch@1"), Some(&json!({ "on": false })));
+        let _ = update(&mut s, Msg::RequestSettled { path: lamp.to_owned() });
+
+        let ceiling = "/home/living/ceiling";
+        s.devices.failures.insert(ceiling.to_owned(), "Ceiling didn't respond.".to_owned());
+        let effects = update(&mut s, Msg::SetDimmer { path: ceiling.to_owned(), level: 0.4, commit: true });
+        assert!(!s.devices.failures.contains_key(ceiling));
+        let [Effect::SendRequest { rollback, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        let _ = update(
+            &mut s,
+            Msg::RequestFailed { message: "Can't reach your hub.".to_owned(), rollback: rollback.clone(), approval_id: None },
+        );
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.devices.failures.get(ceiling).map(String::as_str), Some("Can't reach your hub."));
+    }
+
+    #[test]
+    fn a_routine_change_that_never_reached_the_hub_is_undone() {
+        let mut s = connected_state();
+        let _ = update(
+            &mut s,
+            Msg::EventReceived(Box::new(management_event(
+                "ev-list-lost",
+                FLOW_LIST_RESPONSE_SCHEMA,
+                json!({ "ok": true, "flows": [
+                    sample_flow_spec("flow-garage-motion", true),
+                    sample_flow_spec("flow-porch", true),
+                ] }),
+            ))),
+        );
+        assert_eq!(s.flows.len(), 2);
+
+        // Switching a routine off: both switches are on their way, one is lost.
+        let lost = update(&mut s, Msg::ToggleFlow { flow_id: "flow-garage-motion".to_owned() });
+        let _ = update(&mut s, Msg::ToggleFlow { flow_id: "flow-porch".to_owned() });
+        assert_eq!(s.flow_rollback.len(), 2);
+        let _ = update(&mut s, never_arrived(&lost));
+        assert!(s.flows.iter().find(|f| f.id == "flow-garage-motion").unwrap().active, "switched back on");
+        assert!(!s.flows.iter().find(|f| f.id == "flow-porch").unwrap().active, "the other change still waits");
+        assert!(!s.flow_rollback.contains_key("flow-garage-motion"));
+        assert_eq!(s.flow_rollback.get("flow-porch"), Some(&true), "only the lost change is undone");
+        assert!(s.last_error.is_none());
+        let status = s.routines_status.clone().unwrap_or_default();
+        assert!(status.starts_with("Can't reach your hub.") && status.contains("as it was"), "{status}");
+
+        // Deleting a routine: the lost removal puts it back where it was.
+        let _ = update(&mut s, Msg::EditRoutine("flow-garage-motion".to_owned()));
+        let _ = update(&mut s, Msg::Routine(crate::routine_edit::RoutineMsg::ArmDelete));
+        let lost = update(&mut s, Msg::DeleteRoutine("flow-garage-motion".to_owned()));
+        assert_eq!(s.flows.len(), 1);
+        let _ = update(&mut s, never_arrived(&lost));
+        assert_eq!(s.flows.first().map(|f| f.id.as_str()), Some("flow-garage-motion"));
+        assert!(s.flow_removed.is_empty());
+
+        // A new routine the hub never got is taken away again.
+        let mut added = s.flows[0].clone();
+        added.id = "flow-new".to_owned();
+        s.flows.push(added);
+        s.routine_ui.unconfirmed.insert("flow-new".to_owned());
+        let _ = update(
+            &mut s,
+            Msg::ManagementRequestFailed {
+                message: "Can't reach your hub.".to_owned(),
+                target: Some(ManagementTarget::Upsert("flow-new".to_owned())),
+            },
+        );
+        assert!(!s.flows.iter().any(|f| f.id == "flow-new"));
+        assert!(s.routine_ui.unconfirmed.is_empty());
+
+        // A failure that names no routine changes none.
+        let before = s.flows.clone();
+        let _ = update(&mut s, management_request_failed(&list_body(), &crate::hub_error::HubError::Unreachable, "x".to_owned()));
+        assert_eq!(s.flows, before);
+        assert_eq!(s.flow_rollback.get("flow-porch"), Some(&true));
     }
 
     #[test]

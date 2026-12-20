@@ -91,7 +91,13 @@ fn set_live_generation(generation: u64) {
 /// Delivers a transport reply tagged with the session generation it belongs to; the state
 /// machine drops it once that session is gone.
 fn deliver_session(handle: &AppHandle<State>, generation: u64, msg: Msg, instant: bool) {
-    deliver_msg(handle, Msg::Session { generation, msg: Box::new(msg) }, instant);
+    deliver_msg(handle, session_msg(generation, msg), instant);
+}
+
+/// Tags `msg` with the session generation it belongs to, so the state drops it once the
+/// person signs out or switches hubs before it lands.
+fn session_msg(generation: u64, msg: Msg) -> Msg {
+    Msg::Session { generation, msg: Box::new(msg) }
 }
 
 /// Executes a batch of side effects produced by the pure state machine.
@@ -116,13 +122,13 @@ pub fn run_effects(
                 spawn_sse(handle.clone(), config.clone(), generation);
             }
             Effect::SendRequest { body, rollback } => {
-                spawn_request(handle.clone(), config.clone(), body, rollback);
+                spawn_request(handle.clone(), config.clone(), body, rollback, generation);
             }
             Effect::SendManagementRequest { body } => {
-                spawn_management_request(handle.clone(), config.clone(), body);
+                spawn_management_request(handle.clone(), config.clone(), body, generation);
             }
             Effect::SubmitApproval { approval_id, body } => {
-                spawn_approval(handle.clone(), config.clone(), approval_id, body);
+                spawn_approval(handle.clone(), config.clone(), approval_id, body, generation);
             }
             Effect::ScheduleReconnect {
                 delay_ms,
@@ -130,7 +136,7 @@ pub fn run_effects(
             } => {
                 schedule_reconnect(handle.clone(), delay_ms, generation);
             }
-            Effect::LoadApprovals => spawn_load_approvals(handle.clone(), config.clone()),
+            Effect::LoadApprovals => spawn_load_approvals(handle.clone(), config.clone(), generation),
             Effect::ScheduleClock { delay_ms } => schedule_clock(handle.clone(), delay_ms),
             Effect::SaveConnection(saved) => {
                 // A failed save only means the next launch asks again; nothing to show now.
@@ -141,7 +147,7 @@ pub fn run_effects(
                 // A failed save only means the next launch starts in the default unit.
                 let _ = crate::store::save_preferences(&prefs);
             }
-            Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call),
+            Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call, generation),
             Effect::LoadStatistics { path, window, metric, generation } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 let now = chrono::Utc::now().timestamp_millis() as u64;
@@ -349,8 +355,24 @@ fn admin_body(config: &ConnectionConfig, text: &str) -> Result<Value, AdminFailu
         .map_err(|_| AdminFailure::unreachable(config.sentence(&HubError::UnexpectedReply)))
 }
 
-fn deliver_admin(handle: &AppHandle<State>, op: AdminOp, result: Result<Value, AdminFailure>) {
-    deliver_msg(handle, admin_answer(op, result), false);
+fn deliver_admin(handle: &AppHandle<State>, generation: u64, op: AdminOp, result: Result<Value, AdminFailure>) {
+    deliver_msg(handle, admin_reply(generation, op, result), false);
+}
+
+/// A hub answer to an integration call, tagged with the session that asked for it.
+fn admin_reply(generation: u64, op: AdminOp, result: Result<Value, AdminFailure>) -> Msg {
+    session_msg(generation, admin_answer(op, result))
+}
+
+/// The hub's answer to an approval decision, tagged with the session that sent it.
+fn approval_reply(generation: u64, approval_id: String, result: Result<ApprovalDecisionResponse, String>) -> Msg {
+    session_msg(
+        generation,
+        match result {
+            Ok(resp) => Msg::ApprovalConfirmed { approval_id: resp.approval_id, approved: resp.approved },
+            Err(message) => Msg::RequestFailed { message, rollback: None, approval_id: Some(approval_id) },
+        },
+    )
 }
 
 /// The message a hub answer is delivered as: room answers go to the rooms state machine.
@@ -685,12 +707,12 @@ mod native {
     }
 
     /// Reads the hub's list of waiting approvals once.
-    pub fn spawn_load_approvals(handle: AppHandle<State>, config: ConnectionConfig) {
+    pub fn spawn_load_approvals(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
         let _ = rune::task::spawn("wrath-approvals", move || {
             let http = agent(Duration::from_secs(10));
             let base = config.base_url.trim_end_matches('/');
             if let Ok(body) = get_json::<Value>(&http, &format!("{base}/v1/approvals"), config.token.as_deref()) {
-                deliver_extras(&handle, None, None, None, Some(body));
+                deliver_extras(&handle, Some(generation), None, None, Some(body));
             }
         });
     }
@@ -717,6 +739,7 @@ mod native {
         config: ConnectionConfig,
         body: SubmitRequestBody,
         rollback: Option<OptimisticRollback>,
+        generation: u64,
     ) {
         let _ = rune::task::spawn("wrath-request", move || {
             let timeout = Duration::from_millis(body.deadline_ms.saturating_add(15_000));
@@ -726,16 +749,16 @@ mod native {
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => {
-                    deliver_msg(&handle, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false);
+                    deliver_session(&handle, generation, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false);
                 }
                 Err(err) => {
                     let message = config.sentence(&err);
                     let msg = crate::state::request_failed(&body.path, &err, message, rollback);
-                    deliver_msg(&handle, msg, false);
+                    deliver_session(&handle, generation, msg, false);
                 }
             }
             // After the answer, so the device's next change starts from it.
-            deliver_msg(&handle, Msg::RequestSettled { path: body.path }, false);
+            deliver_session(&handle, generation, Msg::RequestSettled { path: body.path }, false);
         });
     }
 
@@ -745,6 +768,7 @@ mod native {
         handle: AppHandle<State>,
         config: ConnectionConfig,
         body: SubmitRequestBody,
+        generation: u64,
     ) {
         let _ = rune::task::spawn("wrath-management", move || {
             let timeout = Duration::from_millis(body.deadline_ms.saturating_add(15_000));
@@ -754,19 +778,19 @@ mod native {
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => {
-                    deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false);
+                    deliver_session(&handle, generation, Msg::EventReceived(Box::new(resp.outcome)), false);
                 }
                 Err(err) => {
                     let message = config.sentence(&err);
-                    let msg = crate::state::management_request_failed(&body.path, &err, message);
-                    deliver_msg(&handle, msg, false);
+                    let msg = crate::state::management_request_failed(&body, &err, message);
+                    deliver_session(&handle, generation, msg, false);
                 }
             }
         });
     }
 
     /// One call to the integration routes; a pairing poll waits out its delay first.
-    pub fn spawn_admin(handle: AppHandle<State>, config: ConnectionConfig, call: AdminCall) {
+    pub fn spawn_admin(handle: AppHandle<State>, config: ConnectionConfig, call: AdminCall, generation: u64) {
         let _ = rune::task::spawn("wrath-admin", move || {
             if call.delay_ms > 0 {
                 // Only paces the next pairing poll; the state machine drops a stale answer.
@@ -796,7 +820,7 @@ mod native {
                     Err(AdminFailure::unreachable(config.sentence(&transport_error(&t))))
                 }
             };
-            deliver_admin(&handle, call.op, result);
+            deliver_admin(&handle, generation, call.op, result);
         });
     }
 
@@ -838,18 +862,11 @@ mod native {
         config: ConnectionConfig,
         approval_id: String,
         body: ApprovalDecisionRequest,
+        generation: u64,
     ) {
         if !is_safe_path_segment(&approval_id) {
-            deliver_msg(
-                &handle,
-                Msg::RequestFailed {
-                    message: "This approval can't be answered from here. Refresh and try again."
-                        .to_owned(),
-                    rollback: None,
-                    approval_id: Some(approval_id),
-                },
-                false,
-            );
+            let message = "This approval can't be answered from here. Refresh and try again.".to_owned();
+            deliver_msg(&handle, approval_reply(generation, approval_id, Err(message)), false);
             return;
         }
         let _ = rune::task::spawn("wrath-approval", move || {
@@ -860,25 +877,8 @@ mod native {
             );
             let result: Result<ApprovalDecisionResponse, HubError> =
                 post_json(&http, &url, config.token.as_deref(), &body);
-            match result {
-                Ok(resp) => deliver_msg(
-                    &handle,
-                    Msg::ApprovalConfirmed {
-                        approval_id: resp.approval_id,
-                        approved: resp.approved,
-                    },
-                    false,
-                ),
-                Err(err) => deliver_msg(
-                    &handle,
-                    Msg::RequestFailed {
-                        message: config.sentence(&err),
-                        rollback: None,
-                        approval_id: Some(approval_id),
-                    },
-                    false,
-                ),
-            }
+            let result = result.map_err(|err| config.sentence(&err));
+            deliver_msg(&handle, approval_reply(generation, approval_id, result), false);
         });
     }
 }
@@ -1011,7 +1011,7 @@ mod web {
     }
 
     /// One call to the integration routes; a pairing poll waits out its delay first.
-    pub fn spawn_admin(handle: AppHandle<State>, config: ConnectionConfig, call: AdminCall) {
+    pub fn spawn_admin(handle: AppHandle<State>, config: ConnectionConfig, call: AdminCall, generation: u64) {
         let delay = call.delay_ms;
         let run = move || {
             wasm_bindgen_futures::spawn_local(async move {
@@ -1022,7 +1022,7 @@ mod web {
                     Ok((status, text)) => Err(admin_failure(&config, status, &text)),
                     Err(err) => Err(AdminFailure::unreachable(config.sentence(&err))),
                 };
-                deliver_admin(&handle, call.op, result);
+                deliver_admin(&handle, generation, call.op, result);
             });
         };
         if delay == 0 {
@@ -1166,11 +1166,11 @@ mod web {
     }
 
     /// Reads the hub's list of waiting approvals once.
-    pub fn spawn_load_approvals(handle: AppHandle<State>, config: ConnectionConfig) {
+    pub fn spawn_load_approvals(handle: AppHandle<State>, config: ConnectionConfig, generation: u64) {
         wasm_bindgen_futures::spawn_local(async move {
             let base = config.base_url.trim_end_matches('/').to_owned();
             if let Ok(body) = fetch_json::<Value>("GET", &format!("{base}/v1/approvals"), config.token.as_deref(), None).await {
-                deliver_extras(&handle, None, None, None, Some(body));
+                deliver_extras(&handle, Some(generation), None, None, Some(body));
             }
         });
     }
@@ -1208,6 +1208,7 @@ mod web {
         config: ConnectionConfig,
         body: SubmitRequestBody,
         rollback: Option<OptimisticRollback>,
+        generation: u64,
     ) {
         wasm_bindgen_futures::spawn_local(async move {
             let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
@@ -1218,15 +1219,15 @@ mod web {
                 Err(err) => Err(err),
             };
             match result {
-                Ok(resp) => deliver_msg(&handle, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false),
+                Ok(resp) => deliver_session(&handle, generation, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false),
                 Err(err) => {
                     let message = config.sentence(&err);
                     let msg = crate::state::request_failed(&body.path, &err, message, rollback);
-                    deliver_msg(&handle, msg, false)
+                    deliver_session(&handle, generation, msg, false)
                 }
             }
             // After the answer, so the device's next change starts from it.
-            deliver_msg(&handle, Msg::RequestSettled { path: body.path }, false);
+            deliver_session(&handle, generation, Msg::RequestSettled { path: body.path }, false);
         });
     }
 
@@ -1236,6 +1237,7 @@ mod web {
         handle: AppHandle<State>,
         config: ConnectionConfig,
         body: SubmitRequestBody,
+        generation: u64,
     ) {
         wasm_bindgen_futures::spawn_local(async move {
             let url = format!("{}/v1/requests", config.base_url.trim_end_matches('/'));
@@ -1246,11 +1248,11 @@ mod web {
                 Err(err) => Err(err),
             };
             match result {
-                Ok(resp) => deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false),
+                Ok(resp) => deliver_session(&handle, generation, Msg::EventReceived(Box::new(resp.outcome)), false),
                 Err(err) => {
                     let message = config.sentence(&err);
-                    let msg = crate::state::management_request_failed(&body.path, &err, message);
-                    deliver_msg(&handle, msg, false)
+                    let msg = crate::state::management_request_failed(&body, &err, message);
+                    deliver_session(&handle, generation, msg, false)
                 }
             }
         });
@@ -1261,18 +1263,11 @@ mod web {
         config: ConnectionConfig,
         approval_id: String,
         body: ApprovalDecisionRequest,
+        generation: u64,
     ) {
         if !is_safe_path_segment(&approval_id) {
-            deliver_msg(
-                &handle,
-                Msg::RequestFailed {
-                    message: "This approval can't be answered from here. Refresh and try again."
-                        .to_owned(),
-                    rollback: None,
-                    approval_id: Some(approval_id),
-                },
-                false,
-            );
+            let message = "This approval can't be answered from here. Refresh and try again.".to_owned();
+            deliver_msg(&handle, approval_reply(generation, approval_id, Err(message)), false);
             return;
         }
         wasm_bindgen_futures::spawn_local(async move {
@@ -1286,25 +1281,8 @@ mod web {
                 }
                 Err(err) => Err(err),
             };
-            match result {
-                Ok(resp) => deliver_msg(
-                    &handle,
-                    Msg::ApprovalConfirmed {
-                        approval_id: resp.approval_id,
-                        approved: resp.approved,
-                    },
-                    false,
-                ),
-                Err(err) => deliver_msg(
-                    &handle,
-                    Msg::RequestFailed {
-                        message: config.sentence(&err),
-                        rollback: None,
-                        approval_id: Some(approval_id),
-                    },
-                    false,
-                ),
-            }
+            let result = result.map_err(|err| config.sentence(&err));
+            deliver_msg(&handle, approval_reply(generation, approval_id, result), false);
         });
     }
 }
@@ -1363,6 +1341,42 @@ mod tests {
         .expect("new shape");
         assert_eq!(new.status, "degraded");
         assert_eq!(health_from(&json!({ "hello": "world" })), Err(HubError::UnexpectedReply));
+    }
+
+    #[test]
+    fn admin_device_and_approval_replies_from_an_older_session_are_dropped() {
+        use crate::manage::Load;
+        use crate::state::{SessionState, update};
+        let mut s = State {
+            connection: SessionState::Connected {
+                hub_info: None,
+                bus_id: "bus-1".to_owned(),
+                principal: "/principals/root".to_owned(),
+                grant_epoch: 1,
+            },
+            ..State::default()
+        };
+        let old = s.session_generation;
+        // Signing out or switching hubs starts a new session generation.
+        s.session_generation += 1;
+        let live = s.session_generation;
+        let failed = |message: &str| -> Result<Value, AdminFailure> { Err(AdminFailure::unreachable(message.to_owned())) };
+
+        assert!(update(&mut s, admin_reply(old, AdminOp::Catalog, failed("Old hub."))).is_empty());
+        assert!(matches!(s.manage.catalog, Load::Idle), "the old hub's catalog answer never lands");
+        let _ = update(&mut s, approval_reply(old, "a-1".to_owned(), Err("Old hub.".to_owned())));
+        let _ = update(
+            &mut s,
+            session_msg(old, Msg::RequestFailed { message: "Old hub.".to_owned(), rollback: None, approval_id: None }),
+        );
+        let _ = update(&mut s, session_msg(old, Msg::RequestSettled { path: "/home/lamp".to_owned() }));
+        assert_eq!(s.last_error, None, "the old hub's errors never reach the new session");
+
+        // The current session's replies still land.
+        let _ = update(&mut s, admin_reply(live, AdminOp::Catalog, failed("Now.")));
+        assert!(matches!(&s.manage.catalog, Load::Failed(message) if message == "Now."));
+        let _ = update(&mut s, approval_reply(live, "a-1".to_owned(), Err("Now.".to_owned())));
+        assert_eq!(s.last_error.as_deref(), Some("Now."));
     }
 
     /// A hub on this computer: its files as `wrathd` leaves them, and a real listener that
