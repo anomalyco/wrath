@@ -531,10 +531,11 @@ pub fn attribute_field(
                 return None;
             }
             let fraction = f64::from(raw) / 254.0;
+            // The same units the bridge publishes: hue in degrees, saturation in percent.
             Some(if attribute == 0 {
                 ("hue", json!(fraction * 360.0))
             } else {
-                ("saturation", json!(fraction))
+                ("saturation", json!(fraction * 100.0))
             })
         }
         (CLUSTER_COLOR_CONTROL, 0x0003 | 0x0004) => {
@@ -914,7 +915,7 @@ mod tests {
 
     #[test]
     fn color_and_light_measurements_use_zcl_units() {
-        for (attr, key, expected) in [(0, "hue", 180.0), (1, "saturation", 0.5)] {
+        for (attr, key, expected) in [(0, "hue", 180.0), (1, "saturation", 50.0)] {
             assert_eq!(
                 attribute_field(CLUSTER_COLOR_CONTROL, attr, ZclValue::Uint8(127)),
                 Some((key, json!(expected)))

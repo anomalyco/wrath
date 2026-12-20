@@ -31,7 +31,8 @@ use wrath_zigbee::zcl::{AttributeRecord, FrameType, ReadAttributeResult, ZclValu
 use wrath_zigbee::zdo::SimpleDescriptor;
 
 use crate::codec::{
-    availability_key, capability_key, parse_capability_key, xy_to_hue_saturation, ZigbeeCapability,
+    assign_display_names, availability_key, capability_key, parse_capability_key,
+    xy_to_hue_saturation, DisplayNameRequest, ZigbeeCapability,
     AVAILABILITY_SCHEMA_TAG, LOW_BATTERY_PERCENT, MAX_BRIGHTNESS_RAW, MAX_COLOR_TEMP_KELVIN,
     MAX_MIREDS, MAX_SETPOINT_CELSIUS, MIN_COLOR_TEMP_KELVIN, MIN_MIREDS, MIN_SETPOINT_CELSIUS,
 };
@@ -148,6 +149,16 @@ pub struct ProjectedOutput {
     pub follow_up_reads: Vec<(UnicastAddr, EndpointId, ClusterId, Vec<AttributeId>)>,
     /// Follow-up ZCL cluster commands (e.g. IAS Zone Enroll Response).
     pub follow_up_commands: Vec<(UnicastAddr, EndpointId, ClusterCommand)>,
+    /// Capability things whose display name is new or changed, with that name.
+    pub names: Vec<(ThingKey, String)>,
+}
+
+/// The name a native device is shown by before a person names it: `Zigbee` and the end of
+/// its IEEE address (`001788010bccddee` is `Zigbee ddee`).
+#[must_use]
+pub fn native_device_name(slug: &str) -> String {
+    let short = slug.get(slug.len().saturating_sub(4)..).unwrap_or(slug);
+    format!("Zigbee {short}")
 }
 
 /// Maps a list of interviewed [`SimpleDescriptor`]s (and optional discovered IAS [`ZoneType`])
@@ -213,7 +224,20 @@ pub fn capabilities_from_endpoints(
             }
         }
     }
+    strip_barrier_switch(&mut caps);
     caps
+}
+
+/// Whether a capability set holds a barrier (`lock@1` or `cover@1`, both Critical).
+fn has_barrier(caps: &BTreeMap<ZigbeeCapability, EndpointId>) -> bool {
+    caps.keys().any(|capability| capability.is_critical())
+}
+
+/// Removes a Standard `switch@1` from a device that also has a barrier, as the Zigbee2MQTT
+/// projection does, so a switch command can never actuate a lock or a cover. Returns whether a
+/// switch was removed.
+fn strip_barrier_switch(caps: &mut BTreeMap<ZigbeeCapability, EndpointId>) -> bool {
+    has_barrier(caps) && caps.remove(&ZigbeeCapability::Switch).is_some()
 }
 
 /// Maps an IAS [`ZoneType`] to its standard Wrath sensor capability.
@@ -701,6 +725,7 @@ pub struct NativeProjector {
     devices: BTreeMap<Eui64, TrackedDevice>,
     by_node: BTreeMap<UnicastAddr, Eui64>,
     by_slug: BTreeMap<String, Eui64>,
+    named: BTreeMap<ThingKey, String>,
 }
 
 impl NativeProjector {
@@ -716,8 +741,63 @@ impl NativeProjector {
         self.devices.len()
     }
 
+    /// The display name of every capability thing, by key.
+    #[must_use]
+    pub fn display_names(&self) -> &BTreeMap<ThingKey, String> {
+        &self.named
+    }
+
     /// Folds one [`CoordinatorEvent`] into thing mounts, state deltas, and follow-up ZCL actions.
     pub fn apply_event(&mut self, event: &CoordinatorEvent) -> ProjectedOutput {
+        let before = self.shape();
+        let mut out = self.apply_event_inner(event);
+        let reshaped = matches!(
+            event,
+            CoordinatorEvent::DeviceInterviewed { .. } | CoordinatorEvent::DeviceLeft { .. }
+        );
+        if reshaped || self.shape() != before {
+            self.refresh_names(&mut out);
+        }
+        out
+    }
+
+    /// How many devices and capability things are tracked; names only change with it.
+    fn shape(&self) -> (usize, usize) {
+        let things = self.devices.values().map(|dev| dev.capabilities.len()).sum();
+        (self.devices.len(), things)
+    }
+
+    /// Recomputes every display name and reports the ones that are new or changed.
+    fn refresh_names(&mut self, out: &mut ProjectedOutput) {
+        let mut requests = Vec::new();
+        for dev in self.devices.values() {
+            let base = native_device_name(&dev.slug);
+            let several = dev.capabilities.len() > 1;
+            for &capability in dev.capabilities.keys() {
+                let Ok(key) = capability_key(&dev.slug, capability) else {
+                    continue;
+                };
+                requests.push(DisplayNameRequest {
+                    key,
+                    base: base.clone(),
+                    capability,
+                    several,
+                    short_tag: None,
+                    unique_tag: dev.slug.clone(),
+                });
+            }
+        }
+        let names = assign_display_names(&requests);
+        self.named.retain(|key, _| names.contains_key(key));
+        for (key, name) in names {
+            if self.named.get(&key) != Some(&name) {
+                self.named.insert(key.clone(), name.clone());
+                out.names.push((key, name));
+            }
+        }
+    }
+
+    fn apply_event_inner(&mut self, event: &CoordinatorEvent) -> ProjectedOutput {
         let mut out = ProjectedOutput::default();
         match event {
             CoordinatorEvent::DeviceJoined { eui64, node, .. }
@@ -735,12 +815,17 @@ impl NativeProjector {
                     .iter()
                     .find(|desc| desc.has_input(clusters::IAS_ZONE))
                     .map(|desc| desc.endpoint);
+                let mut dropped_switch = false;
                 let caps_with_identify: Vec<(ZigbeeCapability, bool)> =
                     if let Some(dev) = self.devices.get_mut(eui64) {
                         dev.endpoints = endpoints.clone();
                         dev.ias_endpoint = ias_ep;
+                        let had_switch = dev.capabilities.contains_key(&ZigbeeCapability::Switch);
                         dev.capabilities =
                             capabilities_from_endpoints(endpoints, dev.ias_zone_type);
+                        dropped_switch = had_switch
+                            && has_barrier(&dev.capabilities)
+                            && !dev.capabilities.contains_key(&ZigbeeCapability::Switch);
                         dev.capabilities
                             .iter()
                             .map(|(&cap, &ep)| (cap, dev.endpoint_supports_identify(ep)))
@@ -749,6 +834,9 @@ impl NativeProjector {
                         Vec::new()
                     };
                 push_availability(&slug, "up", &mut out);
+                if dropped_switch {
+                    push_switch_removal(&slug, &mut out);
+                }
                 for (cap, identifiable) in caps_with_identify {
                     if let Some(thing) = projected_thing(&slug, cap, identifiable) {
                         out.mounts.push(thing);
@@ -1043,6 +1131,8 @@ impl NativeProjector {
                 continue;
             };
             match attr {
+                // A lock or cover never gets a Standard switch, even if it reports On/Off.
+                Attribute::OnOff(_) if has_barrier(&dev.capabilities) => {}
                 Attribute::OnOff(on) => {
                     dev.capabilities
                         .entry(ZigbeeCapability::Switch)
@@ -1264,6 +1354,9 @@ impl NativeProjector {
             }
         }
 
+        if strip_barrier_switch(&mut dev.capabilities) {
+            push_switch_removal(&dev.slug, out);
+        }
         if color_changed {
             if let Some(payload) = dev.color.to_payload() {
                 push_capability_upsert(&dev.slug, ZigbeeCapability::Color, payload, out);
@@ -1365,6 +1458,13 @@ fn projected_thing(
         identifiable,
         critical: capability.is_critical(),
     })
+}
+
+/// Retires a switch thing a barrier device must not keep.
+fn push_switch_removal(slug: &str, out: &mut ProjectedOutput) {
+    if let Ok(key) = capability_key(slug, ZigbeeCapability::Switch) {
+        out.deltas.push(ThingDelta::Remove { key });
+    }
 }
 
 fn push_availability(slug: &str, status: &str, out: &mut ProjectedOutput) {
@@ -1515,9 +1615,18 @@ mod tests {
         );
 
         let schemas: Vec<&str> = out.mounts.iter().map(|m| m.schema.as_str()).collect();
+        // A device with a lock or a cover never keeps a Standard switch.
+        assert!(!schemas.contains(&"switch@1"), "{schemas:?}");
+        let light = interview(
+            &mut projector,
+            eui("00:17:88:01:0b:cc:dd:ef"),
+            node(0x1235),
+            ep(1),
+            vec![clusters::ON_OFF, clusters::LEVEL_CONTROL],
+        );
+        assert!(light.mounts.iter().any(|m| m.schema.as_str() == "switch@1"));
         for expected in [
             "availability@1",
-            "switch@1",
             "brightness@1",
             "color@1",
             "color_temp@1",
@@ -1583,7 +1692,8 @@ mod tests {
                 })
             };
 
-        // OnOff -> switch@1
+        // OnOff on a device with a lock or a cover projects no switch@1 (see
+        // `a_barrier_never_keeps_a_standard_switch` for a plain light).
         let out = report(
             &mut projector,
             clusters::ON_OFF,
@@ -1592,14 +1702,7 @@ mod tests {
                 value: ZclValue::Bool(Some(true)),
             }],
         );
-        assert_eq!(
-            out.deltas,
-            vec![ThingDelta::Upsert {
-                key: ThingKey::new(format!("{slug}/switch")).expect("key"),
-                schemas: vec![SchemaTag::new("switch@1").expect("tag")],
-                state: json!({ "on": true }),
-            }]
-        );
+        assert!(out.deltas.is_empty(), "{:?}", out.deltas);
 
         // LevelControl -> brightness@1
         let out = report(
@@ -2030,5 +2133,144 @@ mod tests {
             projector.resolve_command(&temp_key, &id_schema, &json!({ "duration_s": 10 })),
             Err(ProjectionError::UnsupportedCommand(_))
         ));
+    }
+
+    fn on_off(projector: &mut NativeProjector, dev: Eui64, addr: UnicastAddr) -> ProjectedOutput {
+        projector.apply_event(&CoordinatorEvent::AttributeReport {
+            node: addr,
+            eui64: Some(dev),
+            endpoint: ep(1),
+            cluster: clusters::ON_OFF,
+            attributes: vec![AttributeRecord {
+                id: AttributeId::new(0x0000),
+                value: ZclValue::Bool(Some(true)),
+            }],
+        })
+    }
+
+    #[test]
+    fn a_barrier_never_keeps_a_standard_switch() {
+        // A plain light keeps its switch.
+        let mut projector = NativeProjector::new();
+        let bulb = eui("00:12:4b:00:00:00:00:01");
+        interview(&mut projector, bulb, node(0x0101), ep(1), vec![clusters::ON_OFF]);
+        let out = on_off(&mut projector, bulb, node(0x0101));
+        assert_eq!(
+            out.deltas,
+            vec![ThingDelta::Upsert {
+                key: ThingKey::new(format!("{}/switch", device_slug(bulb))).expect("key"),
+                schemas: vec![SchemaTag::new("switch@1").expect("tag")],
+                state: json!({ "on": true }),
+            }]
+        );
+
+        for barrier in [clusters::DOOR_LOCK, clusters::WINDOW_COVERING] {
+            let mut projector = NativeProjector::new();
+            let dev = eui("00:12:4b:00:00:00:00:02");
+            let addr = node(0x0202);
+            let slug = device_slug(dev);
+            let switch_key = ThingKey::new(format!("{slug}/switch")).expect("key");
+
+            // Interviewed with On/Off beside the barrier: no switch thing at all.
+            let out = interview(&mut projector, dev, addr, ep(1), vec![clusters::ON_OFF, barrier]);
+            assert!(!out.mounts.iter().any(|m| m.key == switch_key));
+            assert!(out.mounts.iter().any(|m| m.critical));
+            let out = on_off(&mut projector, dev, addr);
+            assert!(out.deltas.is_empty(), "{:?}", out.deltas);
+            let err = projector
+                .resolve_command(
+                    &switch_key,
+                    &SchemaTag::new("switch@1").expect("tag"),
+                    &json!({ "on": true }),
+                )
+                .expect_err("a switch command can never reach a barrier");
+            assert_eq!(err.code(), "unknown_thing");
+
+            // On/Off reported before the interview, then the interview finds the barrier: the
+            // early switch thing is retired.
+            let mut projector = NativeProjector::new();
+            projector.apply_event(&CoordinatorEvent::DeviceAnnounced {
+                eui64: dev,
+                node: addr,
+            });
+            let early = on_off(&mut projector, dev, addr);
+            assert!(early
+                .deltas
+                .iter()
+                .any(|d| matches!(d, ThingDelta::Upsert { key, .. } if *key == switch_key)));
+            let out = interview(&mut projector, dev, addr, ep(1), vec![clusters::ON_OFF, barrier]);
+            assert!(out
+                .deltas
+                .contains(&ThingDelta::Remove { key: switch_key.clone() }));
+            assert!(projector
+                .resolve_command(
+                    &switch_key,
+                    &SchemaTag::new("switch@1").expect("tag"),
+                    &json!({ "on": true }),
+                )
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn every_native_capability_thing_gets_a_distinct_name() {
+        let mut projector = NativeProjector::new();
+        let lamp = eui("00:17:88:01:0b:cc:dd:ee");
+        let lock = eui("00:17:88:01:0b:cc:aa:bb");
+        let sensor = eui("00:17:88:01:0b:00:12:34");
+        let out = interview(
+            &mut projector,
+            lamp,
+            node(0x1001),
+            ep(1),
+            vec![clusters::ON_OFF, clusters::LEVEL_CONTROL],
+        );
+        let lamp_slug = device_slug(lamp);
+        let names: BTreeMap<ThingKey, String> = out.names.into_iter().collect();
+        assert_eq!(
+            names
+                .get(&ThingKey::new(format!("{lamp_slug}/switch")).unwrap())
+                .map(String::as_str),
+            Some("Zigbee ddee Switch")
+        );
+        assert_eq!(
+            names
+                .get(&ThingKey::new(format!("{lamp_slug}/brightness")).unwrap())
+                .map(String::as_str),
+            Some("Zigbee ddee Brightness")
+        );
+
+        let out = interview(&mut projector, lock, node(0x1002), ep(1), vec![clusters::DOOR_LOCK]);
+        assert_eq!(
+            out.names,
+            vec![(
+                ThingKey::new(format!("{}/lock", device_slug(lock))).unwrap(),
+                "Zigbee aabb".to_string()
+            )],
+            "a single-thing device is shown by its own name, and only new names are reported"
+        );
+
+        interview(
+            &mut projector,
+            sensor,
+            node(0x1003),
+            ep(1),
+            vec![clusters::TEMPERATURE_MEASUREMENT],
+        );
+        let shown = projector.display_names();
+        let mut lowered: Vec<String> = shown.values().map(|name| name.to_lowercase()).collect();
+        lowered.sort_unstable();
+        lowered.dedup();
+        assert_eq!(lowered.len(), shown.len());
+        assert_eq!(shown.len(), 4);
+
+        // An unchanged report names nothing again; a leave forgets the names.
+        let out = on_off(&mut projector, lamp, node(0x1001));
+        assert!(out.names.is_empty());
+        projector.apply_event(&CoordinatorEvent::DeviceLeft {
+            eui64: lock,
+            node: node(0x1002),
+        });
+        assert_eq!(projector.display_names().len(), 3);
     }
 }
