@@ -747,3 +747,147 @@ fn a_single_file_plugin_is_refused_in_the_same_words_by_test_and_install() {
     }
     assert!(!data.join("plugins").exists() || fs::read_dir(data.join("plugins")).unwrap().next().is_none());
 }
+
+/// The first `lang` code block of docs/plugins.md.
+fn doc_block(lang: &str) -> String {
+    let doc = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs/plugins.md"),
+    )
+        .unwrap();
+    doc.split(&format!("```{lang}\n"))
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("a code block in docs/plugins.md")
+        .to_string()
+}
+
+#[test]
+fn a_fixture_runs_index_js_offline_and_a_wrong_reading_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = script_plugin(&tmp.path().join("src"), "p1-meter");
+
+    // Without a fixture the run stays compile-only.
+    let compiled = wrath(&["--json", "plugins", "test", s(&dir)]);
+    assert!(compiled.status.success(), "{}", text(&compiled));
+    let doc: Value = serde_json::from_slice(&compiled.stdout).unwrap();
+    assert_eq!((doc["compiled"].clone(), doc["executed"].clone()), (Value::Bool(true), Value::Bool(false)));
+
+    // The documented fixture passes, and the compile and the run are reported apart.
+    let fixture = doc_block("json");
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(dir.join("tests/fixture.json"), &fixture).unwrap();
+    let passed = wrath(&["plugins", "test", s(&dir)]);
+    let words = text(&passed);
+    assert!(passed.status.success(), "{words}");
+    assert!(words.contains("Compile: index.js compiled."), "{words}");
+    assert!(words.contains("Run: run(ctx) against tests/fixture.json: passed."), "{words}");
+    assert!(words.contains("Mounted: grid"), "{words}");
+    assert!(!words.contains("no frames executed") && !words.contains("Failure:"), "{words}");
+    let passed = wrath(&["--json", "plugins", "test", s(&dir)]);
+    assert!(passed.status.success(), "{}", text(&passed));
+    let doc: Value = serde_json::from_slice(&passed.stdout).unwrap();
+    assert_eq!(doc["compiled"], true);
+    assert_eq!(doc["executed"], true);
+    assert_eq!(doc["passed"], true, "{doc}");
+    assert_eq!(doc["fixture"], "tests/fixture.json");
+    assert!(doc["failures"].as_array().unwrap().is_empty(), "{doc}");
+    assert!(doc["mounts"].as_array().unwrap().contains(&Value::from("grid")), "{doc}");
+    assert!(
+        doc["facts"].as_array().unwrap().iter().any(|f| f["device"] == "grid"
+            && f["schema"] == "power@1"
+            && f["payload"]["watts"].as_f64() == Some(1230.0)),
+        "{doc}"
+    );
+
+    // The same plugin with a wrong expected wattage fails, and says what it saw.
+    let mut wrong: Value = serde_json::from_str(&fixture).unwrap();
+    wrong["expectFacts"][0]["contains"]["watts"] = Value::from(9999);
+    wrong["deadlineMs"] = Value::from(500);
+    let wrong_path = tmp.path().join("wrong.json");
+    fs::write(&wrong_path, wrong.to_string()).unwrap();
+    let failed = wrath(&["plugins", "test", s(&dir), "--fixture", s(&wrong_path)]);
+    let words = text(&failed);
+    assert_eq!(failed.status.code(), Some(1), "{words}");
+    assert!(words.contains("Compile: index.js compiled."), "{words}");
+    assert!(words.contains(": failed."), "{words}");
+    assert!(
+        words.contains("Failure: expected a power@1 fact on grid containing {\"watts\":9999}"),
+        "{words}"
+    );
+    assert!(words.contains("1230") && words.contains("did not pass"), "{words}");
+    let failed = wrath(&["--json", "plugins", "test", s(&dir), "--fixture", s(&wrong_path)]);
+    assert_eq!(failed.status.code(), Some(1), "{}", text(&failed));
+    let doc: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(doc["executed"], true);
+    assert_eq!(doc["passed"], false, "{doc}");
+    assert_eq!(doc["ok"], false, "{doc}");
+    let failures = doc["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1, "{doc}");
+    assert!(failures[0].as_str().unwrap().contains("9999"), "{doc}");
+
+    // A misspelled field is refused by name; a missing fixture is a usage error.
+    fs::write(&wrong_path, r#"{"expectFact": []}"#).unwrap();
+    let refused = wrath(&["plugins", "test", s(&dir), "--fixture", s(&wrong_path)]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(text(&refused).contains("expectFact"), "{}", text(&refused));
+    let missing = tmp.path().join("nowhere.json");
+    let missing = wrath(&["plugins", "test", s(&dir), "--fixture", s(&missing)]);
+    assert_eq!(missing.status.code(), Some(2), "{}", text(&missing));
+}
+
+const CLOUD_PLUGIN: &str = r#"
+export const spec = {
+  id: "cloud-meter", name: "Cloud meter", category: "energy",
+  summary: "Reads grid power from a cloud API.",
+  capabilities: { cloudHttp: { baseUrl: "https://api.example.com" } },
+  profiles: { meter: ["power"] },
+};
+
+export async function run(ctx) {
+  const grid = wrath.deviceId("grid");
+  await ctx.bus.mount({ id: grid, name: "Grid", profile: "meter" });
+  for (;;) {
+    const reply = await ctx.http.fetch({ path: "/v1/meter" });
+    if (reply.ok) await ctx.bus.emit(grid, "power", { watts: reply.json().watts });
+    await ctx.bus.nextCommand(50);
+  }
+}
+"#;
+
+#[test]
+fn an_http_plugin_fixture_answers_fetch_offline_and_ends_at_its_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cloud-meter");
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(dir.join("index.js"), CLOUD_PLUGIN).unwrap();
+    let fixture = |watts: u32| {
+        serde_json::json!({
+            "httpReplies": [{ "method": "GET", "pathContains": "/v1/meter", "body": { "watts": 1230 } }],
+            "deadlineMs": 400,
+            "expectMounts": ["grid"],
+            "expectFacts": [{ "device": "grid", "schema": "power", "contains": { "watts": watts } }]
+        })
+        .to_string()
+    };
+    fs::write(dir.join("tests/fixture.json"), fixture(1230)).unwrap();
+    let passed = wrath(&["--json", "plugins", "test", s(&dir)]);
+    assert!(passed.status.success(), "{}", text(&passed));
+    let doc: Value = serde_json::from_slice(&passed.stdout).unwrap();
+    assert_eq!(doc["executed"], true);
+    assert_eq!(doc["passed"], true, "{doc}");
+
+    // A reading that never arrives ends at the deadline rather than hanging.
+    fs::write(dir.join("tests/fixture.json"), fixture(1)).unwrap();
+    let started = std::time::Instant::now();
+    let failed = wrath(&["plugins", "test", s(&dir)]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(failed.status.code(), Some(1), "{}", text(&failed));
+    assert!(
+        text(&failed).contains("Failure: expected a power@1 fact on grid containing {\"watts\":1}"),
+        "{}",
+        text(&failed)
+    );
+}

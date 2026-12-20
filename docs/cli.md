@@ -567,6 +567,7 @@ Each option of `wrath` and `wrathd`, command by command. `wrath <command> --help
 **Plugins**
 
 - `wrath plugins install <DIR> --data-dir <PATH>`, `wrath plugins list --data-dir <PATH>` and `wrath plugins remove <id> --data-dir <PATH>`: the hub's data folder, whose `plugins` folder they use (the one in the hub's `wrath.toml` unless you say).
+- `wrath plugins test <DIR> --fixture <PATH>`: run an `index.js` plugin's `run(ctx)` offline against this fixture instead of `<DIR>/tests/fixture.json` (see [Plugins](plugins.md#testing-with-a-fixture)).
 - `wrath plugins install <DIR> --yes`: install an update that may reach more than the copy installed now, without asking.
 
 **`wrathd`**

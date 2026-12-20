@@ -28,7 +28,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
-use wrath_adapter_vault::EgressBroker;
+use wrath_adapter_vault::{EgressBroker, EgressRequest, EgressResponse};
 use wrath_core::{Adapter, AdapterContext, AdapterManifest, CoreError};
 
 pub(crate) const HEAP_BYTES: u64 = 8 * 1024 * 1024;
@@ -67,8 +67,13 @@ pub trait LocalSession: Send {
 
 type SessionFactory = Arc<dyn Fn() -> Box<dyn LocalSession> + Send + Sync>;
 
+/// Answers a checked `ctx.http.fetch` request from memory. `None` fails the call as a
+/// network error would.
+pub type HttpStub = Arc<dyn Fn(&EgressRequest) -> Option<EgressResponse> + Send + Sync>;
+
 pub struct ScriptAdapter {
     local: Option<SessionFactory>,
+    http_stub: Option<HttpStub>,
     tcp_input: Option<TcpInput>,
     script: ScriptPackage,
     broker: Arc<EgressBroker>,
@@ -100,6 +105,7 @@ impl ScriptAdapter {
             udp_network: None,
             tcp_input: None,
             local: None,
+            http_stub: None,
             clock: Arc::new(SystemClock::default()),
         }
     }
@@ -114,6 +120,16 @@ impl ScriptAdapter {
         Fut: std::future::Future<Output = Option<Vec<u8>>> + Send + 'static,
     {
         self.tcp_input = Some(Arc::new(move || Box::pin(receive())));
+        self
+    }
+
+    /// Answer `ctx.http.fetch` from `stub` for an offline fixture. The request still passes
+    /// the origin, method and header checks, but nothing reaches the network or the vault.
+    pub fn with_http_stub(
+        mut self,
+        stub: impl Fn(&EgressRequest) -> Option<EgressResponse> + Send + Sync + 'static,
+    ) -> Self {
+        self.http_stub = Some(Arc::new(stub));
         self
     }
 
@@ -323,9 +339,13 @@ impl Adapter for ScriptAdapter {
                             .map(|value| V::from_json(&value))
                             .map_err(|_| error("local exchange failed"))
                     }
-                    Op::Method("fetch") => {
-                        http::fetch(&self.script, &self.settings, &broker, &mut kv, &args).await
-                    }
+                    Op::Method("fetch") => match &self.http_stub {
+                        Some(stub) => http::stub_fetch(&self.script, stub, &args),
+                        None => {
+                            http::fetch(&self.script, &self.settings, &broker, &mut kv, &args)
+                                .await
+                        }
+                    },
                     Op::Method(
                         name @ ("send" | "recv" | "connect" | "close" | "broadcast" | "crypt"),
                     ) => {

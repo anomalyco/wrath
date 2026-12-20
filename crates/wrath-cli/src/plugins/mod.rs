@@ -5,8 +5,9 @@
 //! plugin through the hub's own loader, so `test` and `install` accept exactly what the hub
 //! loads and refuse what it refuses, with the same sentence.
 //!
-//! - `wrath plugins test [DIR]` compiles `index.js` and prints what its spec grants; it does
-//!   not start `run(ctx)` or replay any frames yet. For the
+//! - `wrath plugins test [DIR]` compiles `index.js` and prints what its spec grants. With
+//!   `tests/fixture.json` (or `--fixture PATH`) it also runs `run(ctx)` offline against the
+//!   fixture's frames and replies and checks its expected devices and facts. For the
 //!   older format it derives the manifest, lints the codec against its `[profiles]`, and
 //!   replays `tests/replies.toml` with a test clock and a fixed seed.
 //! - `wrath plugins install DIR` checks the plugin the same way, shows what it may reach that
@@ -19,6 +20,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
+use wrath_daemon::plugins::host::fixture::{
+    run_script_fixture, FixtureReport, ScriptFixture, FIXTURE_FILE, MAX_FIXTURE_BYTES,
+};
 use wrath_daemon::plugins::host::manifest::{Derived, FieldKind, TcpFraming, Transport};
 use wrath_daemon::plugins::host::package::{
     load_integration, plain_dir, read_optional_plain_file, LoadedIntegration, CODEC_FILE,
@@ -48,6 +52,9 @@ pub enum PluginsCommand {
         /// The plugin's folder [default: this folder]
         #[arg(value_name = "DIR")]
         dir: Option<PathBuf>,
+        /// Run an index.js against this fixture [default: DIR/tests/fixture.json when present]
+        #[arg(long, value_name = "PATH")]
+        fixture: Option<PathBuf>,
     },
     /// Check a plugin and put it in the hub's plugins folder
     Install {
@@ -199,7 +206,12 @@ pub fn run<W: Write, E: Write>(
 ) -> Result<(), Problem> {
     let _ = err;
     match &args.command {
-        PluginsCommand::Test { dir } => test(dir.as_deref().unwrap_or(Path::new(".")), json, out),
+        PluginsCommand::Test { dir, fixture } => test(
+            dir.as_deref().unwrap_or(Path::new(".")),
+            fixture.as_deref(),
+            json,
+            out,
+        ),
         PluginsCommand::Install {
             dir,
             data_dir: flag,
@@ -282,9 +294,87 @@ fn profile_lines(derived: &Derived) -> String {
     text
 }
 
-/// `wrath plugins test` for a single-file plugin: it compiled, so say what it may reach.
-fn test_script<W: Write>(script: &ScriptPackage, json: bool, out: &mut W) -> Result<(), Problem> {
+/// The fixture to run: `--fixture`, or `tests/fixture.json` in the plugin's folder.
+fn read_fixture(
+    dir: &Path,
+    flag: Option<&Path>,
+) -> Result<Option<(String, ScriptFixture)>, Problem> {
+    let refused = |name: &str, e: String| {
+        Problem::failed("fixture_refused", sentence(&format!("{name}: {e}")))
+    };
+    let (name, text) = match flag {
+        Some(path) => {
+            let name = path.display().to_string();
+            let size = std::fs::metadata(path).map_err(|e| {
+                Problem::usage("fixture_missing", sentence(&format!("{name}: {e}")))
+            })?;
+            if size.len() > MAX_FIXTURE_BYTES as u64 {
+                return Err(refused(
+                    &name,
+                    format!("larger than {MAX_FIXTURE_BYTES} bytes"),
+                ));
+            }
+            let text = std::fs::read_to_string(path).map_err(|e| refused(&name, e.to_string()))?;
+            (name, text)
+        }
+        None => match read_optional_plain_file(dir, FIXTURE_FILE, MAX_FIXTURE_BYTES as u64)
+            .map_err(|e| refused(FIXTURE_FILE, e.to_string()))?
+        {
+            Some(text) => (FIXTURE_FILE.to_string(), text),
+            None => return Ok(None),
+        },
+    };
+    let fixture = ScriptFixture::parse(&text).map_err(|e| refused(&name, e))?;
+    Ok(Some((name, fixture)))
+}
+
+/// Runs the fixture on a runtime of its own, so a stuck plugin cannot outlive its deadline.
+fn execute(script: &ScriptPackage, fixture: ScriptFixture) -> Result<FixtureReport, Problem> {
+    let script = script.clone();
+    let failed = |e: String| Problem::failed("fixture_failed", sentence(&e));
+    std::thread::Builder::new()
+        .name("plugin-fixture".into())
+        .spawn(move || -> Result<FixtureReport, String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(runtime.block_on(run_script_fixture(&script, &fixture)))
+        })
+        .map_err(|e| failed(e.to_string()))?
+        .join()
+        .map_err(|_| failed("the fixture run stopped unexpectedly".into()))?
+        .map_err(failed)
+}
+
+/// `wrath plugins test` for a single-file plugin: it compiled, so say what it may reach, then
+/// run its fixture when it has one.
+fn test_script<W: Write>(
+    script: &ScriptPackage,
+    dir: &Path,
+    fixture: Option<&Path>,
+    json: bool,
+    out: &mut W,
+) -> Result<(), Problem> {
     let derived = script.derived();
+    let run = match read_fixture(dir, fixture)? {
+        Some((name, fixture)) => Some((name, execute(script, fixture)?)),
+        None => None,
+    };
+    if let Some((name, report)) = &run {
+        write_run(script, name, report, json, out)?;
+        if !report.passed {
+            let first = report.failures.first().map_or("", String::as_str);
+            return Err(Problem::failed(
+                "fixture_failed",
+                sentence(&format!(
+                    "{name} did not pass: {} failure(s). The first: {first}",
+                    report.failures.len()
+                )),
+            ));
+        }
+        return Ok(());
+    }
     if json {
         let document = json!({
             "id": derived.id,
@@ -317,12 +407,96 @@ fn test_script<W: Write>(script: &ScriptPackage, json: bool, out: &mut W) -> Res
     write_lines(out, &text)
 }
 
+/// The compile and execution results of a fixture run, kept apart.
+fn write_run<W: Write>(
+    script: &ScriptPackage,
+    name: &str,
+    report: &FixtureReport,
+    json: bool,
+    out: &mut W,
+) -> Result<(), Problem> {
+    let derived = script.derived();
+    if json {
+        let document = json!({
+            "id": derived.id,
+            "name": derived.name,
+            "format": SCRIPT_FILE,
+            "connection": derived.connection(),
+            "reaches": transport_words(derived),
+            "mqtt_topic_field": derived.mqtt_topic_field,
+            "capabilities": derived.capabilities,
+            "profiles": derived.profiles.iter().map(|(name, p)| (name.clone(), json!(p.traits.iter().map(|t| t.as_str().to_string()).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),
+            "fixture": name,
+            "compiled": report.compiled,
+            "executed": report.executed,
+            "passed": report.passed,
+            "mounts": report.mounts,
+            "facts": report.facts,
+            "failures": report.failures,
+            "run_error": report.error,
+        });
+        return crate::format::write_json(out, &document).map_err(io_problem);
+    }
+    let mut text = format!(
+        "{} ({}): {}\nReaches {}.\nCapabilities, derived from {SCRIPT_FILE}:\n",
+        derived.name,
+        derived.id,
+        derived.summary,
+        transport_words(derived)
+    );
+    for line in capability_lines(derived) {
+        text.push_str(&format!("  {line}\n"));
+    }
+    text.push_str(&profile_lines(derived));
+    text.push_str(&format!("Compile: {SCRIPT_FILE} compiled.\n"));
+    if !report.executed {
+        text.push_str(&format!("Run: {name}: run(ctx) was not started.\n"));
+    } else {
+        let verdict = if report.passed { "passed" } else { "failed" };
+        text.push_str(&format!("Run: run(ctx) against {name}: {verdict}.\n"));
+        let mounts = if report.mounts.is_empty() {
+            "none".to_string()
+        } else {
+            report.mounts.join(", ")
+        };
+        text.push_str(&format!("Mounted: {mounts}.\n"));
+        // The latest fact for each device and trait, in the order they first appeared.
+        let mut latest: Vec<(&str, &str, &Value)> = Vec::new();
+        for fact in &report.facts {
+            let key = (fact.device.as_str(), fact.schema.as_str());
+            match latest.iter_mut().find(|(d, s, _)| (*d, *s) == key) {
+                Some(slot) => slot.2 = &fact.payload,
+                None => latest.push((key.0, key.1, &fact.payload)),
+            }
+        }
+        text.push_str(&format!("Facts: {} emitted.\n", report.facts.len()));
+        for (device, schema, payload) in latest.iter().take(32) {
+            text.push_str(&format!("  {device} {schema} {payload}\n"));
+        }
+    }
+    for failure in &report.failures {
+        text.push_str(&format!("Failure: {failure}\n"));
+    }
+    write_lines(out, &text)
+}
+
 /// `wrath plugins test`.
-pub fn test<W: Write>(dir: &Path, json: bool, out: &mut W) -> Result<(), Problem> {
+pub fn test<W: Write>(
+    dir: &Path,
+    fixture: Option<&Path>,
+    json: bool,
+    out: &mut W,
+) -> Result<(), Problem> {
     let loaded = match load(dir)? {
-        LoadedIntegration::Script(script) => return test_script(&script, json, out),
+        LoadedIntegration::Script(script) => return test_script(&script, dir, fixture, json, out),
         LoadedIntegration::Legacy(loaded) => loaded,
     };
+    if fixture.is_some() {
+        return Err(Problem::usage(
+            "fixture_unsupported",
+            format!("--fixture runs an {SCRIPT_FILE} plugin; this folder has {MANIFEST_FILE}, which replays {REPLIES_FILE} instead."),
+        ));
+    }
     let derived = &loaded.derived;
     let replies = match read_optional_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
         .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?

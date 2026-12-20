@@ -5037,3 +5037,162 @@ export const spec = {
         harness.shutdown();
     }
 }
+
+/// `wrath plugins test` with a fixture: `run(ctx)` offline against frames or canned replies.
+mod fixture_runner {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{json, Value};
+    use wrath_plugin_host::{run_script_fixture, FixtureReport, ScriptFixture, ScriptPackage};
+
+    /// The first `lang` code block of docs/plugins.md, so the docs cannot drift.
+    fn doc_block(lang: &str) -> String {
+        let doc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("docs/plugins.md"),
+        )
+        .unwrap();
+        doc.split(&format!("```{lang}\n"))
+            .nth(1)
+            .and_then(|rest| rest.split("```").next())
+            .expect("a code block in docs/plugins.md")
+            .to_string()
+    }
+
+    async fn run(script: &ScriptPackage, fixture: &Value) -> (FixtureReport, Duration) {
+        let fixture = ScriptFixture::parse(&fixture.to_string()).unwrap();
+        let started = Instant::now();
+        let report = run_script_fixture(script, &fixture).await;
+        (report, started.elapsed())
+    }
+
+    fn has_fact(report: &FixtureReport, device: &str, schema: &str, key: &str, value: f64) -> bool {
+        report.facts.iter().any(|f| {
+            f.device == device && f.schema == schema && f.payload[key].as_f64() == Some(value)
+        })
+    }
+
+    #[tokio::test]
+    async fn the_documented_fixture_passes_and_a_wrong_wattage_fails() {
+        let script = ScriptPackage::compile(&doc_block("js"), None).unwrap();
+        let good: Value = serde_json::from_str(&doc_block("json")).unwrap();
+        let (report, _) = run(&script, &good).await;
+        assert!(
+            report.compiled && report.executed && report.passed,
+            "{report:?}"
+        );
+        assert!(report.mounts.contains(&"grid".to_string()), "{report:?}");
+        assert!(has_fact(&report, "grid", "power@1", "watts", 1230.0));
+        assert!(report.failures.is_empty() && report.error.is_none());
+
+        let mut wrong = good.clone();
+        wrong["expectFacts"][0]["contains"]["watts"] = json!(9999);
+        wrong["deadlineMs"] = json!(500);
+        let (report, took) = run(&script, &wrong).await;
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(report.executed && !report.passed, "{report:?}");
+        assert_eq!(report.failures.len(), 1, "{report:?}");
+        let failure = &report.failures[0];
+        assert!(
+            failure.contains("power@1 fact on grid")
+                && failure.contains("9999")
+                && failure.contains("1230"),
+            "{failure}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fixture_must_use_the_plugins_own_transport_and_names_unknown_fields() {
+        let script = ScriptPackage::compile(&doc_block("js"), None).unwrap();
+        let fixture = json!({
+            "settings": { "topic": "meters/p1" },
+            "httpReplies": [{ "pathContains": "/" }],
+            "deadlineMs": 100,
+        });
+        let (report, _) = run(&script, &fixture).await;
+        assert!(!report.passed, "{report:?}");
+        assert!(
+            report.failures[0].contains("httpReplies is set"),
+            "{report:?}"
+        );
+        let error = ScriptFixture::parse(r#"{"expectFact": []}"#).unwrap_err();
+        assert!(error.contains("expectFact"), "{error}");
+    }
+
+    const CLOUD: &str = r#"
+export const spec = {
+  id: "cloud-meter", name: "Cloud meter", category: "energy",
+  summary: "Reads grid power from a cloud API.",
+  capabilities: { cloudHttp: { baseUrl: "https://api.example.com" } },
+  profiles: { meter: ["power"], lamp: ["switch"] },
+};
+
+export async function run(ctx) {
+  const grid = wrath.deviceId("grid");
+  await ctx.bus.mount({ id: grid, name: "Grid", profile: "meter" });
+  await ctx.bus.mount({ id: "relay", name: "Relay", profile: "lamp" });
+  for (;;) {
+    const reply = await ctx.http.fetch({ path: "/v1/meter?site=home" });
+    if (reply.ok) await ctx.bus.emit(grid, "power", { watts: reply.json().watts });
+    const command = await ctx.bus.nextCommand(50);
+    if (command) await ctx.bus.emit(command.id, command.trait, command.payload);
+  }
+}
+"#;
+
+    fn cloud_fixture(path: &str, expected_watts: u32, deadline_ms: u64) -> Value {
+        json!({
+            "httpReplies": [
+                { "method": "GET", "pathContains": path, "body": { "watts": 1230 } }
+            ],
+            "commands": [{ "device": "relay", "schema": "switch@1", "payload": { "on": true } }],
+            "deadlineMs": deadline_ms,
+            "expectMounts": ["grid", "relay"],
+            "expectFacts": [
+                { "device": "grid", "schema": "power", "contains": { "watts": expected_watts } },
+                { "device": "relay", "schema": "switch@1", "contains": { "on": true } }
+            ]
+        })
+    }
+
+    #[tokio::test]
+    async fn an_http_plugin_runs_offline_against_canned_replies_and_commands() {
+        let script = ScriptPackage::compile(CLOUD, None).unwrap();
+        let (report, _) = run(&script, &cloud_fixture("/v1/meter", 1230, 5_000)).await;
+        assert!(report.executed && report.passed, "{report:?}");
+        assert!(has_fact(&report, "grid", "power@1", "watts", 1230.0));
+        assert_eq!(
+            report.mounts,
+            ["grid".to_string(), "relay".to_string()],
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_plugin_stops_at_its_deadline_and_names_unanswered_requests() {
+        let script = ScriptPackage::compile(CLOUD, None).unwrap();
+        // A reading that never arrives: the run ends at the deadline instead of hanging.
+        let (report, took) = run(&script, &cloud_fixture("/v1/meter", 9999, 300)).await;
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(report.executed && !report.passed, "{report:?}");
+        assert!(
+            report.failures.iter().any(|f| f.contains("9999")),
+            "{report:?}"
+        );
+
+        // A request nothing in httpReplies answers fails like a network error, and is named.
+        let (report, took) = run(&script, &cloud_fixture("/v2/other", 1230, 1_000)).await;
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(!report.passed, "{report:?}");
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|f| f == "HTTP GET /v1/meter?site=home had no matching entry in httpReplies"),
+            "{report:?}"
+        );
+    }
+}

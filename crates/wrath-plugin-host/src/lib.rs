@@ -51,8 +51,10 @@
 #![forbid(unsafe_code)]
 
 pub mod async_runtime;
+pub mod fixture;
 pub mod script_spec;
 pub use async_runtime::ScriptAdapter;
+pub use fixture::{run_script_fixture, FixtureReport, RecordedFact, ScriptFixture};
 pub use script_spec::ScriptPackage;
 
 pub mod codec;

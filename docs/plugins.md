@@ -137,10 +137,51 @@ Check a plugin:
 wrath plugins test ./p1-meter
 ```
 
-For an `index.js` this compiles the file and prints what its `spec` may reach. It does not start
-`run(ctx)` or replay any messages yet: the output says "compiled; no frames executed", and
-`--json` reports `"executed": false`. A plugin that compiles can still fail when it runs, so
-check its first readings after you add it.
+For an `index.js` this compiles the file and prints what its `spec` may reach. Without a
+fixture it does not start `run(ctx)`: the output says "compiled; no frames executed", and
+`--json` reports `"executed": false`.
+
+### Testing with a fixture
+
+Put a fixture in `p1-meter/tests/fixture.json` and `wrath plugins test` also runs `run(ctx)`
+offline against it, with a test clock and a private store, and checks what it mounted and
+reported:
+
+```json
+{
+  "settings": { "topic": "meters/p1" },
+  "mqttFrames": ["/METER\r\n\r\n1-0:1.7.0(01.230*kW)\r\n1-0:1.8.1(000123.500*kWh)\r\n!59FD\r\n"],
+  "expectMounts": ["grid"],
+  "expectFacts": [
+    { "device": "grid", "schema": "power@1", "contains": { "watts": 1230 } },
+    { "device": "grid", "schema": "energy@1", "contains": { "kwh": 123.5 } }
+  ]
+}
+```
+
+```sh
+wrath plugins test ./p1-meter
+wrath plugins test ./p1-meter --fixture ./p1-meter/tests/other.json
+```
+
+The output reports the compile and the run separately, with the devices mounted, the facts
+emitted and one line per failure; `--json` adds `"executed": true`, `"passed"`, `"mounts"`,
+`"facts"` and `"failures"`. The command exits non-zero when an expectation does not hold.
+
+| Field | What it does |
+| --- | --- |
+| `settings` | The plugin's settings, as the form would save them. A secret gets a dummy vault entry for this run only |
+| `mqttFrames` | `mqtt` only: messages for `ctx.mqtt.recv()`, in order, as text or `{ "base64": "..." }` |
+| `tcpFrames` | `tcp` only: frames for `ctx.tcp.recv()`, in order. The run has no `connect` or `send` |
+| `httpReplies` | `lanHttp` and `cloudHttp`: `{ method, pathContains, status, headers, body }`. The first match answers each `ctx.http.fetch`; a request with no match fails and is reported |
+| `commands` | `{ device, schema, payload }` sent once the device is mounted; add `"refused": true` when the plugin should refuse it |
+| `deadlineMs` | How long the run may take, 2000 by default, between 100 and 15000 |
+| `expectMounts` | Device ids that must be mounted |
+| `expectFacts` | `{ device, schema, contains }`: at least one fact must hold every value in `contains` |
+
+Nothing in a fixture run reaches your network, an MQTT broker or the hub's vault. UDP plugins
+cannot run offline yet. A plugin that passes its fixture can still meet a device that behaves
+differently, so check its first readings after you add it.
 
 Install it into the hub's plugins folder. The command shows what the plugin may reach and asks
 for `--yes` when an update may reach more than the copy installed now, including a change to
@@ -201,6 +242,7 @@ read how a device protocol works, not as a starting point.
 ## Writing one with a coding agent
 
 To support a device Wrath does not know yet, point a coding agent at this page and one of the
-templates above, describe the device and how it talks, and ask for a single `index.js`. Run
+templates above, describe the device and how it talks, and ask for a single `index.js` and a
+`tests/fixture.json` built from a real, redacted message or reply. Run
 `wrath plugins test` on the result before you install it, read what it may reach, and check its
 first readings once it is added.

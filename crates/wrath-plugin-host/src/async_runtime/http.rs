@@ -12,7 +12,8 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use url::Url;
 use wrath_adapter_vault::{
-    manifest_allows_host, EgressBroker, EgressRequest, SecretKind, SecretValue, SystemDnsResolver,
+    manifest_allows_host, EgressBroker, EgressRequest, EgressResponse, SecretKind, SecretValue,
+    SystemDnsResolver,
 };
 
 pub(super) const MAX_BODY: usize = 512 * 1024;
@@ -255,7 +256,22 @@ pub(super) async fn fetch(
     if let Some(auth) = auth {
         response.body = auth.open(&response.body)?;
     }
-    Ok(V::object([
+    Ok(reply(response))
+}
+
+/// An offline fixture: the same request checks, answered from memory.
+pub(super) fn stub_fetch(script: &ScriptPackage, stub: &super::HttpStub, args: &[V]) -> HostResult {
+    let req = request(
+        script,
+        args.first().ok_or_else(|| error("expected request"))?,
+    )?;
+    let mut response = stub(&req).ok_or_else(|| error("HTTP request failed"))?;
+    response.body.truncate(MAX_BODY);
+    Ok(reply(response))
+}
+
+fn reply(response: EgressResponse) -> V {
+    V::object([
         ("status", V::Number(response.status.into())),
         (
             "headers",
@@ -266,5 +282,5 @@ pub(super) async fn fetch(
             String::from_utf8_lossy(&response.body).into_owned().into(),
         ),
         ("bytes", V::Bytes(response.body)),
-    ]))
+    ])
 }
