@@ -392,19 +392,24 @@ impl<'a> Devices<'a> {
                     && matches!(reading, "" | "power" | "energy");
             }
             if self.derived.id == "bambu" {
+                let ams_sensor = key.strip_prefix("ams-").and_then(|s| s.split_once('-'))
+                    .is_some_and(|(unit, kind)| {
+                        matches!(unit, "0" | "1" | "2" | "3")
+                            && matches!((kind, profile), ("temperature", "sensor") | ("humidity", "humidity"))
+                    });
                 return !group.is_empty()
                     && group.len() <= 48
                     && group
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && matches!(
+                    && (ams_sensor || matches!(
                         key,
                         "printer"
                             | "bed-temperature"
                             | "nozzle-temperature"
                             | "chamber-temperature"
                             | "chamber-light"
-                    );
+                    ));
             }
             matches!(
                 (self.derived.id.as_str(), group),
@@ -730,6 +735,8 @@ mod tests {
             ("blind", json!({"vertical_tilt":"0.2"})),
             ("blind", json!({"target_vertical_tilt":2})),
             ("fan", json!({"speed":101})),
+            ("printer3d", json!({"state":"idle","ams":[{"remaining_percent":101}]})),
+            ("printer3d", json!({"state":"idle","hms_errors":[{"code":"bad"}]})),
             ("thermostat", json!({"heat_celsius":"20"})),
             ("thermostat", json!({"cool_setpoint_celsius":false})),
             ("thermostat", json!({"display_units":"other"})),

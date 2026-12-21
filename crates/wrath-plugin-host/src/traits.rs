@@ -180,7 +180,25 @@ pub fn service_schemas() -> Vec<wrath_core::Schema> {
             "state":{"enum":["idle","preparing","printing","paused","finished","failed"]},
             "progress_percent":{"type":"number","minimum":0,"maximum":100},"remaining_minutes":{"type":"integer","minimum":0},
             "layer":{"type":"integer","minimum":0},"total_layers":{"type":"integer","minimum":0},
-            "speed":{"enum":["silent","standard","sport","ludicrous"]},"ams":{"type":"array","maxItems":16},"hms_errors":{"type":"array","maxItems":32}
+            "speed":{"enum":["silent","standard","sport","ludicrous"]},"speed_percent":{"type":"integer","minimum":0,"maximum":500},
+            "nozzle_type":{"type":"string","maxLength":32},"nozzle_diameter_mm":{"type":"number","minimum":0,"maximum":2},
+            "nozzle_target_celsius":{"type":"number","minimum":-50,"maximum":500},
+            "bed_target_celsius":{"type":"number","minimum":-50,"maximum":500},
+            "part_fan_percent":{"type":"integer","minimum":0,"maximum":100},
+            "aux_fan_percent":{"type":"integer","minimum":0,"maximum":100},
+            "chamber_fan_percent":{"type":"integer","minimum":0,"maximum":100},
+            "heatbreak_fan_percent":{"type":"integer","minimum":0,"maximum":100},
+            "sd_card_present":{"type":"boolean"},"timelapse_enabled":{"type":"boolean"},
+            "has_print_error":{"type":"boolean"},
+            "hms_errors":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
+                "attr":{"type":"integer","minimum":0},"code":{"type":"integer","minimum":0}
+            }}},
+            "ams":{"type":"array","maxItems":16,"items":{"type":"object","properties":{
+                "unit":{"type":"integer","minimum":0},"slot":{"type":"integer","minimum":0},
+                "filament":{"type":"string","maxLength":24},"color":{"type":"string","maxLength":8},
+                "remaining_percent":{"type":"integer","minimum":0,"maximum":100},
+                "low":{"type":"boolean"},"active":{"type":"boolean"}
+            }}}
         }})).with_safety(SafetyClass::Critical),
         schema("media.announce@1", true, json!({"type":"object","required":["phase","kind","volume","duration_ms","restored"],"properties":{
             "phase":{"enum":["started","finished","failed"]},"kind":{"enum":["tts","doorbell","intercom"]},

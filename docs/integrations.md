@@ -1650,7 +1650,10 @@ another device** for each one after the first. The configuration file below is t
 under network settings), saved in the vault.
 
 **Devices that appear:** the printer with job progress, temperatures, the chamber light and
-pause, resume and stop.
+pause, resume and stop. When reported, the printer's device state (via the API and MCP) also
+includes layer counts, speed, fans, nozzle size, temperature targets, errors and filament use
+per AMS slot, including the active slot. Each connected AMS appears as its own temperature and
+relative humidity sensors. A humidity level alone does not give a percentage.
 
 ```toml
 [bambu]

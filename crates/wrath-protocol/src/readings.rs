@@ -159,6 +159,27 @@ impl<'a> Facts<'a> {
         Some(parsed)
     }
 
+    /// Snapshot and live readers must see the same selected columns, including an empty list.
+    fn rows(&mut self, family: &str, key: &str, limit: usize, columns: &[&str]) -> Option<Value> {
+        let items = self.get(family)?.get(key)?.as_array()?;
+        let rows = items.iter().take(limit).filter_map(Value::as_object).map(|row| {
+            let fields = columns.iter().filter_map(|&column| {
+                let value = row.get(column)?;
+                if value.is_number() || value.is_boolean() || value.is_string() {
+                    Some((column.to_owned(), value.clone()))
+                } else {
+                    None
+                }
+            });
+            Value::Object(fields.collect())
+        });
+        let value = Value::Array(rows.collect());
+        if let Some(fields) = self.fields.as_mut() {
+            fields.insert(key.into(), value.clone());
+        }
+        Some(value)
+    }
+
     fn bool(&mut self, family: &str, key: &str) -> Option<bool> {
         self.read(family, key, Value::as_bool)
     }
@@ -800,14 +821,44 @@ fn project_printer(facts: &mut Facts<'_>, p: &mut Projection) {
         p.set("state", word);
         p.part(sentence_word(word));
     }
-    if let Some(progress) = facts.num("printer3d", "progress_percent").map(fraction) {
+    // The printer schema is always percent, including the first 1% of a job.
+    if let Some(percent) = facts.num("printer3d", "progress_percent") {
+        let progress = (percent / 100.0).clamp(0.0, 1.0);
         p.set("progress", round2(progress));
         if progress > 0.0 && progress < 1.0 {
             p.part(percent_text(progress));
         }
     }
-    if let Some(minutes) = facts.int("printer3d", "remaining_minutes") {
-        p.set("remaining_minutes", minutes);
+    for key in [
+        "remaining_minutes", "layer", "total_layers", "speed_percent",
+        "part_fan_percent", "aux_fan_percent", "chamber_fan_percent", "heatbreak_fan_percent",
+    ] {
+        if let Some(value) = facts.int("printer3d", key) {
+            p.set(key, value);
+        }
+    }
+    for key in ["nozzle_target_celsius", "bed_target_celsius", "nozzle_diameter_mm"] {
+        if let Some(value) = facts.num("printer3d", key) {
+            p.set(key, value);
+        }
+    }
+    for key in ["speed", "nozzle_type"] {
+        if let Some(value) = facts.str("printer3d", key) {
+            p.set(key, value);
+        }
+    }
+    for key in ["sd_card_present", "timelapse_enabled", "has_print_error"] {
+        if let Some(value) = facts.bool("printer3d", key) {
+            p.set(key, value);
+        }
+    }
+    if let Some(trays) = facts.rows("printer3d", "ams", 16, &[
+        "unit", "slot", "filament", "color", "remaining_percent", "low", "active",
+    ]) {
+        p.set("ams", trays);
+    }
+    if let Some(errors) = facts.rows("printer3d", "hms_errors", 32, &["attr", "code"]) {
+        p.set("hms_errors", errors);
     }
 }
 
@@ -1076,6 +1127,31 @@ fn reports_offline(facts: &mut Facts<'_>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn printer_snapshot_and_live_seed_keep_readings_without_private_metadata() {
+        let kind = DeviceKind::Printer;
+        let report = json!({
+            "state":"printing","progress_percent":1,"remaining_minutes":25,"layer":3,"total_layers":200,
+            "speed":"standard","speed_percent":100,"part_fan_percent":47,"bed_target_celsius":60,
+            "nozzle_diameter_mm":0.4,"sd_card_present":false,"has_print_error":false,
+            "ams":[{"unit":1,"slot":2,"filament":"PLA","active":true,"tag_uid":"private"}],
+            "hms_errors":[],"file":"private"
+        });
+        let raw = BTreeMap::from([("printer3d".into(), report)]);
+        let retained = seed(kind, raw.clone());
+        assert!(!retained["printer3d"].to_string().contains("private"));
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.state, project(kind, Some(&raw), None, false).state);
+        assert_eq!(reading.summary, "Printing, 1%");
+        assert_eq!(Value::Object(reading.state), json!({
+            "state":"printing","progress":0.01,"remaining_minutes":25,"layer":3,"total_layers":200,
+            "speed":"standard","speed_percent":100,"part_fan_percent":47,"bed_target_celsius":60.0,
+            "nozzle_diameter_mm":0.4,"sd_card_present":false,"has_print_error":false,
+            "ams":[{"unit":1,"slot":2,"filament":"PLA","active":true}],
+            "hms_errors":[]
+        }));
+    }
 
     #[test]
     fn thermostat_preserves_observed_keys_and_projects_canonical_setpoints() {
