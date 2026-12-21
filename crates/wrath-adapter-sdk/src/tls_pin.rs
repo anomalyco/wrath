@@ -17,7 +17,10 @@ use std::sync::Arc;
 use ring::signature::{self, UnparsedPublicKey, VerificationAlgorithm};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::crypto::{
+    verify_tls12_signature, verify_tls13_signature, verify_tls13_signature_with_raw_key,
+    CryptoProvider,
+};
 use rustls::{DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
@@ -137,24 +140,9 @@ impl ServerCertVerifier for PinnedBridgeCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        match verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        ) {
-            Ok(ok) => Ok(ok),
-            Err(err) if self.matches_pinned_der(cert.as_ref()) => {
-                // RFC 8446 Section 4.4.3 CertificateVerify signed content.
-                let mut content = Vec::with_capacity(64 + 34 + message.len());
-                content.extend_from_slice(&[0x20u8; 64]);
-                content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-                content.extend_from_slice(message);
-                verify_pinned_spki_signature(cert.as_ref(), dss.scheme, &content, dss.signature())
-                    .map_err(|_| err)
-            }
-            Err(err) => Err(err),
-        }
+        verify_tls13_with_pin(message, cert, dss, &self.provider, || {
+            self.matches_pinned_der(cert.as_ref())
+        })
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -273,23 +261,9 @@ impl ServerCertVerifier for FingerprintPinVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        match verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        ) {
-            Ok(ok) => Ok(ok),
-            Err(err) if self.matches(cert.as_ref()) => {
-                let mut content = Vec::with_capacity(64 + 34 + message.len());
-                content.extend_from_slice(&[0x20u8; 64]);
-                content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-                content.extend_from_slice(message);
-                verify_pinned_spki_signature(cert.as_ref(), dss.scheme, &content, dss.signature())
-                    .map_err(|_| err)
-            }
-            Err(err) => Err(err),
-        }
+        verify_tls13_with_pin(message, cert, dss, &self.provider, || {
+            self.matches(cert.as_ref())
+        })
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -297,6 +271,25 @@ impl ServerCertVerifier for FingerprintPinVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+fn verify_tls13_with_pin(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+    provider: &CryptoProvider,
+    matches_pin: impl FnOnce() -> bool,
+) -> Result<HandshakeSignatureValid, TlsError> {
+    let algorithms = &provider.signature_verification_algorithms;
+    verify_tls13_signature(message, cert, dss, algorithms).or_else(|err| {
+        if !matches_pin() {
+            return Err(err);
+        }
+        // rustls already supplied the full CertificateVerify message. For a pinned
+        // legacy certificate, verify that same message against its public key.
+        let spki = extract_spki(cert.as_ref()).ok_or(err)?;
+        verify_tls13_signature_with_raw_key(message, &spki.into(), dss, algorithms)
+    })
 }
 
 fn verify_pinned_spki_signature(
@@ -347,8 +340,8 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, &rest[..len], &rest[len..]))
 }
 
-/// Extracts the raw `subjectPublicKey` BIT STRING payload bytes from a DER X.509 certificate.
-fn extract_spki_public_key_bytes(cert_der: &[u8]) -> Option<&[u8]> {
+/// Returns the complete DER SubjectPublicKeyInfo, including its tag and length.
+fn extract_spki(cert_der: &[u8]) -> Option<&[u8]> {
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
     let (0x30, cert_body, _) = read_der_tlv(cert_der)? else {
         return None;
@@ -368,7 +361,15 @@ fn extract_spki_public_key_bytes(cert_der: &[u8]) -> Option<&[u8]> {
         tbs = rest;
     }
     // subjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
-    let (0x30, spki_body, _) = read_der_tlv(tbs)? else {
+    let (0x30, _, rest) = read_der_tlv(tbs)? else {
+        return None;
+    };
+    Some(&tbs[..tbs.len() - rest.len()])
+}
+
+/// Extracts the raw `subjectPublicKey` BIT STRING payload bytes from a DER X.509 certificate.
+fn extract_spki_public_key_bytes(cert_der: &[u8]) -> Option<&[u8]> {
+    let (0x30, spki_body, _) = read_der_tlv(extract_spki(cert_der)?)? else {
         return None;
     };
     let (_, _, rest) = read_der_tlv(spki_body)?;
@@ -427,6 +428,52 @@ mod tests {
         let spki = extract_spki_public_key_bytes(cert.der().as_ref())
             .expect("should extract SPKI public key bytes");
         assert!(!spki.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tls13_pinned_legacy_certificate_requires_the_matching_signing_key() {
+        use rustls::sign::{CertifiedKey, SingleCertAndKey};
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["printer.local".into()]).unwrap();
+        let original = params.self_signed(&key).unwrap();
+        let mut der = original.der().to_vec();
+        // Force the legacy certificate path: WebPKI accepts only X.509 v3.
+        let version = der.windows(5).position(|w| w == [0xa0, 3, 2, 1, 2]).unwrap();
+        der[version + 4] = 0;
+        let cert = CertificateDer::from(der);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let fingerprint = FingerprintPinVerifier::new(
+            &certificate_fingerprint(&cert), provider.clone(),
+        ).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(original.der().clone()).unwrap();
+        let bridge = PinnedBridgeCertVerifier::new(
+            roots, vec![cert.clone()], provider.clone(),
+        ).unwrap();
+        let verifiers: [Arc<dyn ServerCertVerifier>; 2] = [Arc::new(fingerprint), Arc::new(bridge)];
+        for verifier in verifiers {
+            for (signer, expected) in [(&key, true), (&other_key, false)] {
+                let key_der = rustls_pki_types::PrivateKeyDer::try_from(signer.serialize_der()).unwrap();
+                let signing_key = provider.key_provider.load_private_key(key_der).unwrap();
+                let certified = CertifiedKey::new(vec![cert.clone()], signing_key);
+                let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+                let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
+                    .dangerous().with_custom_certificate_verifier(verifier.clone())
+                    .with_no_client_auth();
+                let (a, b) = tokio::io::duplex(16384);
+                let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+                let name = ServerName::try_from("printer.local").unwrap();
+                let (connected, _) = tokio::join!(connector.connect(name, a), acceptor.accept(b));
+                assert_eq!(connected.is_ok(), expected, "{:?}", connected.err());
+            }
+        }
     }
 
     #[tokio::test]
