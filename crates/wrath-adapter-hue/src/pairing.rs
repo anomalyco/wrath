@@ -8,7 +8,7 @@
 //! 2. build a hardened local-only HTTPS/HTTP client that enforces [`EgressPolicy::local_only`]
 //!    (pairing must never become an SSRF window) and verifies the bridge's TLS certificate via
 //!    either a pre-configured CA PEM, a pre-configured `sha256/<base64>` SPKI pin, or Hue
-//!    bridge trust-on-first-use verification (checking the 16-hex lowercase bridge ID CN and
+//!    bridge trust-on-first-use verification (checking the 16-hex bridge ID CN and
 //!    Signify/self-signed bridge CA rules while capturing the leaf `sha256/<base64>` SPKI pin),
 //! 3. poll `POST {base_url}/api` with the requested `devicetype` until the bridge returns
 //!    a `success.username`, the deadline expires, the attempt budget runs out, or the
@@ -1025,7 +1025,7 @@ enum PairingTlsMode {
 /// Custom `rustls` certificate verifier for Philips Hue bridge pairing.
 ///
 /// Handles real Philips Hue BSB002 certificates (self-signed or Signify private `root-bridge`
-/// CA, with leaf CN equal to the 16-hex lowercase bridge ID and no LAN IP SAN), verifies the
+/// CA, with leaf CN equal to the 16-hex bridge ID and no LAN IP SAN), verifies the
 /// peer's cryptographic handshake signature, enforces pin stability across retries in the same
 /// pairing session, and captures the leaf `sha256/<base64>` SPKI pin.
 #[derive(Debug)]
@@ -1063,24 +1063,30 @@ impl HuePairingCertVerifier {
                 "Hue bridge certificate is missing a Subject Common Name (CN)".to_string(),
             ));
         };
-        if !is_canonical_hue_bridge_id(cn) {
+        if !is_valid_hue_bridge_id(cn) {
             return Err(TlsError::General(format!(
-                "Hue bridge certificate CN '{cn}' is not a valid 16-hex lowercase bridge ID"
+                "Hue bridge certificate CN '{cn}' is not a valid 16-hex bridge ID"
             )));
         }
+        let normalized = cn.to_ascii_lowercase();
         if let Some(expected) = expected_bridge_id {
-            if cn != expected {
+            if !normalized.eq_ignore_ascii_case(expected.trim()) {
                 return Err(TlsError::General(format!(
                     "Hue bridge certificate CN '{cn}' does not match expected bridge ID '{expected}'"
                 )));
             }
         }
-        Ok(cn.to_string())
+        Ok(normalized)
     }
 
     fn is_hue_bridge_issuer(info: &X509CertInfo, leaf_cn: &str) -> bool {
         // Older BSB002 firmware and test certificates: self-signed with CN == bridge ID.
-        if info.issuer_der == info.subject_der || info.issuer_cn.as_deref() == Some(leaf_cn) {
+        if info.issuer_der == info.subject_der
+            || info
+                .issuer_cn
+                .as_deref()
+                .is_some_and(|issuer| issuer.trim().eq_ignore_ascii_case(leaf_cn))
+        {
             return true;
         }
         // Newer BSB002 firmware: signed by Signify's private Hue Bridge Root CA
@@ -2242,6 +2248,39 @@ mod tests {
         assert!(
             combo_err.to_string().contains("SPKI pin mismatch"),
             "error must report the SPKI pin mismatch, got: {combo_err}"
+        );
+    }
+
+    #[test]
+    fn verify_bridge_cn_accepts_uppercase_hex_for_bridge_pro() {
+        let make = |subject_cn: &str, issuer_cn: &str, issuer_org: Option<&str>| X509CertInfo {
+            subject_der: vec![1],
+            issuer_der: vec![2],
+            subject_cn: Some(subject_cn.to_string()),
+            issuer_cn: Some(issuer_cn.to_string()),
+            issuer_org: issuer_org.map(str::to_string),
+            spki_der: Vec::new(),
+            spki_public_key_bytes: Vec::new(),
+        };
+
+        let upper = make("AABBCCFFFE112233", "root-bridge", Some("Philips Hue"));
+        let normalized =
+            HuePairingCertVerifier::verify_bridge_cn(&upper, Some("aabbccfffe112233")).unwrap();
+        assert_eq!(normalized, "aabbccfffe112233");
+        assert!(HuePairingCertVerifier::is_hue_bridge_issuer(&upper, &normalized));
+        assert!(
+            HuePairingCertVerifier::verify_bridge_cn(&upper, Some("AABBCCFFFE112233")).is_ok()
+        );
+
+        let self_signed = make("AABBCCFFFE112233", "AABBCCFFFE112233", None);
+        assert!(HuePairingCertVerifier::is_hue_bridge_issuer(&self_signed, &normalized));
+
+        let invalid = make("AABBCCFFFE1122ZZ", "root-bridge", None);
+        assert!(HuePairingCertVerifier::verify_bridge_cn(&invalid, None).is_err());
+
+        let mismatch = make("AABBCCFFFE112244", "root-bridge", None);
+        assert!(
+            HuePairingCertVerifier::verify_bridge_cn(&mismatch, Some("aabbccfffe112233")).is_err()
         );
     }
 }
