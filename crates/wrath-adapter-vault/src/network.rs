@@ -360,12 +360,42 @@ pub fn manifest_allows_host(caps: &[SandboxCapability], host: &str) -> bool {
     false
 }
 
+/// Returns `true` if `ip` is a known cloud instance metadata endpoint
+/// (including IPv4-mapped or other embedded-IPv4 IPv6 representations).
+pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    let is_metadata_v4 = |v4: Ipv4Addr| {
+        matches!(
+            v4.octets(),
+            [169, 254, 169, 254]
+                | [169, 254, 170, 2]
+                | [169, 254, 170, 23]
+                | [168, 63, 129, 16]
+                | [100, 100, 100, 200]
+                | [192, 0, 0, 192]
+        )
+    };
+    match ip {
+        IpAddr::V4(v4) => is_metadata_v4(v4),
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || extract_embedded_ipv4(v6).is_some_and(is_metadata_v4)
+        }
+    }
+}
+
 /// Validates a resolved `IpAddr` against SSRF rules AND the manifest's `EgressRule`s.
 pub fn validate_resolved_ip(
     caps: &[SandboxCapability],
     host: &str,
     ip: IpAddr,
 ) -> Result<(), VaultError> {
+    if is_cloud_metadata_ip(ip) {
+        return Err(VaultError::SsrfBlocked {
+            host: host.to_string(),
+            ip: ip.to_string(),
+        });
+    }
+
     let local_cidrs_allow = caps.iter().any(|cap| match cap {
         SandboxCapability::Egress(EgressRule::LocalOnly { cidrs }) => ip_in_cidrs(ip, cidrs),
         _ => false,
@@ -451,5 +481,30 @@ mod tests {
             let next = url.join(raw).unwrap();
             assert!(VerifiedTarget::resolve(&next, &manifest, &Answers(vec![good])).await.is_err());
         }
+    }
+
+    #[test]
+    fn local_only_cidr_still_rejects_cloud_metadata_ips() {
+        let caps = [SandboxCapability::Egress(EgressRule::LocalOnly {
+            cidrs: vec!["169.254.0.0/16".into(), "fd00::/8".into()],
+        })];
+        for raw in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "::ffff:169.254.169.254",
+            "::ffff:169.254.170.2",
+            "fd00:ec2::254",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                matches!(
+                    validate_resolved_ip(&caps, raw, ip),
+                    Err(VaultError::SsrfBlocked { .. })
+                ),
+                "expected {raw} to be rejected even when covered by LocalOnly"
+            );
+        }
+        let non_metadata: IpAddr = "169.254.1.10".parse().unwrap();
+        assert!(validate_resolved_ip(&caps, "169.254.1.10", non_metadata).is_ok());
     }
 }
