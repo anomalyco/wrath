@@ -5203,6 +5203,47 @@ fn unauthorized_response() -> Response {
         .into_response()
 }
 
+#[derive(serde::Deserialize)]
+struct RequestDeadline {
+    deadline_ms: Option<u64>,
+}
+
+fn request_token_ttl_secs(body: &[u8]) -> u64 {
+    let max_secs = wrath_core::MAX_REQUEST_DEADLINE_MS.div_ceil(1_000);
+    let requested = serde_json::from_slice::<RequestDeadline>(body)
+        .ok()
+        .and_then(|parsed| parsed.deadline_ms)
+        .map_or(60, |ms| ms.div_ceil(1_000));
+    requested.clamp(60, max_secs)
+}
+
+fn request_body_error_response(err: &axum::Error) -> Response {
+    let (status, code, message) = if err.to_string().contains("length limit") {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!(
+                "The request body is too large. The limit is {} KiB.",
+                wrath_server::MAX_REQUEST_BODY_BYTES / 1024
+            ),
+        )
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            "The request body is not valid JSON.".to_string(),
+        )
+    };
+    (
+        status,
+        Json(ApiErrorResponse {
+            code: code.to_string(),
+            message,
+        }),
+    )
+        .into_response()
+}
+
 async fn authorize_request(
     AxumState(state): AxumState<HttpAuthState>,
     mut request: Request,
@@ -5254,6 +5295,15 @@ async fn authorize_request(
     };
     let ttl_secs = if request.method() == Method::GET && request.uri().path() == "/v1/events" {
         300
+    } else if request.method() == Method::POST && request.uri().path() == "/v1/requests" {
+        let (parts, body) = request.into_parts();
+        let bytes = match axum::body::to_bytes(body, wrath_server::MAX_REQUEST_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(err) => return request_body_error_response(&err),
+        };
+        let ttl = request_token_ttl_secs(&bytes);
+        request = Request::from_parts(parts, axum::body::Body::from(bytes));
+        ttl
     } else {
         60
     };
@@ -6285,5 +6335,23 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_token_ttl_tracks_deadline_up_to_kernel_cap() {
+        assert_eq!(wrath_core::MAX_REQUEST_DEADLINE_MS.div_ceil(1_000), 300);
+        assert_eq!(request_token_ttl_secs(b"{}"), 60);
+        assert_eq!(request_token_ttl_secs(b"not json"), 60);
+        assert_eq!(request_token_ttl_secs(br#"{"deadline_ms": 0}"#), 60);
+        assert_eq!(request_token_ttl_secs(br#"{"deadline_ms": 5000}"#), 60);
+        assert_eq!(request_token_ttl_secs(br#"{"deadline_ms": 60000}"#), 60);
+        assert_eq!(request_token_ttl_secs(br#"{"deadline_ms": 60001}"#), 61);
+        assert_eq!(request_token_ttl_secs(br#"{"deadline_ms": 180000}"#), 180);
+        assert_eq!(request_token_ttl_secs(br#"{"deadline_ms": 300000}"#), 300);
+        assert_eq!(request_token_ttl_secs(br#"{"deadline_ms": 600000}"#), 300);
+        assert_eq!(
+            request_token_ttl_secs(format!("{{\"deadline_ms\": {}}}", u64::MAX).as_bytes()),
+            300
+        );
     }
 }

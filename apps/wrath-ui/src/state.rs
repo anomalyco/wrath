@@ -5504,6 +5504,9 @@ fn upsert_refused(state: &mut State, id: &str) -> Option<String> {
     let previous = state.flow_rollback.remove(id)?;
     if let Some(flow) = state.flows.iter_mut().find(|f| f.id == id) {
         flow.active = previous;
+        if let Some(obj) = flow.raw_spec.as_mut().and_then(Value::as_object_mut) {
+            obj.insert("enabled".to_owned(), json!(previous));
+        }
     }
     Some(UPSERT_REFUSED.to_owned())
 }
@@ -8322,6 +8325,61 @@ mod tests {
             Some("The hub didn't save that change. The routine is as it was.")
         );
         assert!(s.last_error.is_none());
+    }
+
+    #[test]
+    fn failed_toggle_rollback_restores_raw_spec_enabled() {
+        let mut s = connected_state();
+        install_live_flow(
+            &mut s,
+            "ev-list-toggle-disabled",
+            sample_flow_spec("flow-garage-motion", false),
+        );
+        assert!(!s.flows[0].active);
+        assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(false));
+
+        let _ = update(
+            &mut s,
+            Msg::ToggleFlow {
+                flow_id: "flow-garage-motion".to_owned(),
+            },
+        );
+        assert!(s.flows[0].active);
+        assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+
+        let _ = update(
+            &mut s,
+            Msg::EventReceived(Box::new(management_event(
+                "ev-upsert-reject-disabled",
+                FLOW_UPSERT_RESPONSE_SCHEMA,
+                json!({
+                    "ok": false,
+                    "id": "flow-garage-motion",
+                    "replaced": false,
+                    "active_flows": 0,
+                    "error": "target not permitted"
+                }),
+            ))),
+        );
+        assert!(!s.flows[0].active);
+        assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(false));
+
+        let lost = update(
+            &mut s,
+            Msg::ToggleFlow {
+                flow_id: "flow-garage-motion".to_owned(),
+            },
+        );
+        assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+        let _ = update(&mut s, never_arrived(&lost));
+        assert!(!s.flows[0].active);
+        assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(false));
+
+        let _ = update(&mut s, Msg::EditRoutine("flow-garage-motion".to_owned()));
+        assert_eq!(
+            s.routine_builder.base_raw.as_ref().unwrap()["enabled"],
+            json!(false)
+        );
     }
 
     #[test]

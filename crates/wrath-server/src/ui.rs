@@ -200,13 +200,14 @@ pub fn etag_matches(if_none_match: &str, etag: &str) -> bool {
         .any(|tag| tag == "*" || tag == wanted)
 }
 
-/// One file's validator and, once made, its gzip form, kept until the file changes.
+/// One file's validator, HTML policy and, once made, its gzip form, kept until the file changes.
 #[derive(Clone)]
 struct Cached {
     modified: Option<SystemTime>,
     len: u64,
     digest: String,
     gzip: Option<Bytes>,
+    html_policy: Option<String>,
 }
 
 /// Upper bound on the bytes the in-memory gzip cache holds before it starts over.
@@ -221,6 +222,14 @@ fn cache_lock() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Cached>> {
     cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn cache_lookup(path: &FsPath, modified: Option<SystemTime>, len: u64) -> Option<Cached> {
+    let modified = modified?;
+    cache_lock()
+        .get(path)
+        .filter(|c| c.modified == Some(modified) && c.len == len)
+        .cloned()
 }
 
 fn digest_of(bytes: &[u8]) -> String {
@@ -389,16 +398,23 @@ fn not_found() -> Response {
     )
 }
 
+/// Metadata for a regular file resolved inside the asset folder, before reading its bytes.
+struct AssetMeta {
+    name: String,
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
 /// A file read from the asset folder.
 struct Asset {
     bytes: Vec<u8>,
-    name: String,
     path: PathBuf,
     modified: Option<SystemTime>,
 }
 
-/// Reads `segments` under `root` if it resolves to a regular file inside `root`.
-async fn read_inside(root: &FsPath, segments: &[String]) -> Option<Asset> {
+/// Resolves `segments` under `root` to a regular file inside `root` without reading its bytes.
+async fn stat_inside(root: &FsPath, segments: &[String]) -> Option<AssetMeta> {
     let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
     let mut candidate = canonical_root.clone();
     for segment in segments {
@@ -412,47 +428,51 @@ async fn read_inside(root: &FsPath, segments: &[String]) -> Option<Asset> {
     if !metadata.is_file() || metadata.len() > MAX_ASSET_BYTES {
         return None;
     }
-    let bytes = tokio::fs::read(&resolved).await.ok()?;
     let name = resolved
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Some(Asset {
-        bytes,
+    Some(AssetMeta {
         name,
-        modified: metadata.modified().ok(),
         path: resolved,
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
     })
 }
 
-/// A prebuilt compressed copy next to `asset` (`<name><suffix>`), when it is at least as new.
-async fn sibling(root: &FsPath, segments: &[String], suffix: &str, asset: &Asset) -> Option<Vec<u8>> {
+/// A prebuilt compressed copy next to the asset (`<name><suffix>`), when it is at least as new.
+async fn sibling_meta(
+    root: &FsPath,
+    segments: &[String],
+    suffix: &str,
+    modified: Option<SystemTime>,
+) -> Option<AssetMeta> {
     let mut with_suffix = segments.to_vec();
     let last = with_suffix.last_mut()?;
     last.push_str(suffix);
-    let found = read_inside(root, &with_suffix).await?;
-    match (found.modified, asset.modified) {
+    let found = stat_inside(root, &with_suffix).await?;
+    match (found.modified, modified) {
         (Some(compressed), Some(original)) if compressed < original => None,
-        _ => Some(found.bytes),
+        _ => Some(found),
     }
 }
 
 /// The asset's digest and gzip form, from the cache while the file is unchanged.
-async fn cached(asset: &Asset, want_gzip: bool) -> Cached {
+async fn cached(asset: &Asset, want_gzip: bool, html_policy: Option<String>) -> Cached {
     let len = asset.bytes.len() as u64;
-    let hit = cache_lock()
-        .get(&asset.path)
-        .filter(|c| c.modified == asset.modified && c.len == len)
-        .cloned();
-    let mut entry = match hit {
+    let mut entry = match cache_lookup(&asset.path, asset.modified, len) {
         Some(entry) => entry,
         None => Cached {
             modified: asset.modified,
             len,
             digest: digest_of(&asset.bytes),
             gzip: None,
+            html_policy: None,
         },
     };
+    if entry.html_policy.is_none() {
+        entry.html_policy = html_policy;
+    }
     if want_gzip && entry.gzip.is_none() {
         let bytes = asset.bytes.clone();
         entry.gzip = tokio::task::spawn_blocking(move || gzip(&bytes))
@@ -473,54 +493,97 @@ async fn cached(asset: &Asset, want_gzip: bool) -> Cached {
     entry
 }
 
-/// Answers with `asset`: compressed when accepted, `304` when the client's copy is current.
+/// Answers with `meta`: compressed when accepted, `304` when the client's copy is current.
 async fn file_response(
     root: &FsPath,
     segments: &[String],
-    asset: Asset,
+    meta: AssetMeta,
     content_type: &'static str,
     headers: &HeaderMap,
-) -> Response {
+) -> Option<Response> {
     let accept = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let compressible = is_compressible(content_type);
-    let (mut brotli, mut gzipped) = (None, None);
+    let is_html = content_type.starts_with("text/html");
+    let (mut brotli_meta, mut gzip_meta) = (None, None);
     let mut available = Vec::new();
     if compressible && !accept.is_empty() {
-        brotli = sibling(root, segments, ".br", &asset).await;
-        gzipped = sibling(root, segments, ".gz", &asset).await;
-        if brotli.is_some() {
+        brotli_meta = sibling_meta(root, segments, ".br", meta.modified).await;
+        gzip_meta = sibling_meta(root, segments, ".gz", meta.modified).await;
+        if brotli_meta.is_some() {
             available.push(Encoding::Brotli);
         }
-        if gzipped.is_some() || asset.bytes.len() >= MIN_COMPRESS_BYTES {
+        if gzip_meta.is_some() || meta.len >= MIN_COMPRESS_BYTES as u64 {
             available.push(Encoding::Gzip);
         }
     }
-    let policy = if content_type.starts_with("text/html") {
-        page_policy(&inline_script_hashes(&asset.bytes))
-    } else {
-        page_policy(&[])
-    };
     let chosen = negotiate(accept, &available);
-    let entry = cached(&asset, chosen == Encoding::Gzip && gzipped.is_none()).await;
-    // Whatever cannot be produced (a failed on-the-fly gzip) falls back to the plain file.
-    let (encoding, body) = match (chosen, brotli, gzipped, &entry.gzip) {
-        (Encoding::Brotli, Some(prebuilt), _, _) => (Encoding::Brotli, Bytes::from(prebuilt)),
-        (Encoding::Gzip, _, Some(prebuilt), _) => (Encoding::Gzip, Bytes::from(prebuilt)),
-        (Encoding::Gzip, _, None, Some(made)) => (Encoding::Gzip, made.clone()),
-        _ => (Encoding::Identity, Bytes::from(asset.bytes)),
-    };
-    let etag = format!("\"{}{}\"", entry.digest, encoding.etag_suffix());
-    let not_modified = headers
+    let if_none_match = headers
         .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|value| etag_matches(value, &etag));
-    let mut response = if not_modified {
-        plain_response(StatusCode::NOT_MODIFIED, content_type, Body::empty())
+        .and_then(|v| v.to_str().ok());
+    let cached_hit = cache_lookup(&meta.path, meta.modified, meta.len);
+    let cached_304 = if_none_match.and_then(|value| {
+        let entry = cached_hit.as_ref()?;
+        let encoding_ready =
+            chosen != Encoding::Gzip || gzip_meta.is_some() || entry.gzip.is_some();
+        if !encoding_ready {
+            return None;
+        }
+        let etag = format!("\"{}{}\"", entry.digest, chosen.etag_suffix());
+        if !etag_matches(value, &etag) {
+            return None;
+        }
+        let policy = if is_html {
+            entry.html_policy.clone()?
+        } else {
+            page_policy(&[])
+        };
+        Some((policy, etag, chosen))
+    });
+    let (policy, etag, encoding, body) = if let Some((policy, etag, encoding)) = cached_304 {
+        (policy, etag, encoding, None)
     } else {
-        plain_response(StatusCode::OK, content_type, Body::from(body))
+        let brotli = match &brotli_meta {
+            Some(m) if chosen == Encoding::Brotli => tokio::fs::read(&m.path).await.ok(),
+            _ => None,
+        };
+        let gzipped = match &gzip_meta {
+            Some(m) if chosen == Encoding::Gzip => tokio::fs::read(&m.path).await.ok(),
+            _ => None,
+        };
+        let bytes = tokio::fs::read(&meta.path).await.ok()?;
+        let policy = if is_html {
+            page_policy(&inline_script_hashes(&bytes))
+        } else {
+            page_policy(&[])
+        };
+        let asset = Asset {
+            bytes,
+            path: meta.path,
+            modified: meta.modified,
+        };
+        let entry = cached(
+            &asset,
+            chosen == Encoding::Gzip && gzipped.is_none(),
+            is_html.then(|| policy.clone()),
+        )
+        .await;
+        // Whatever cannot be produced (a failed on-the-fly gzip) falls back to the plain file.
+        let (encoding, body) = match (chosen, brotli, gzipped, &entry.gzip) {
+            (Encoding::Brotli, Some(prebuilt), _, _) => (Encoding::Brotli, Bytes::from(prebuilt)),
+            (Encoding::Gzip, _, Some(prebuilt), _) => (Encoding::Gzip, Bytes::from(prebuilt)),
+            (Encoding::Gzip, _, None, Some(made)) => (Encoding::Gzip, made.clone()),
+            _ => (Encoding::Identity, Bytes::from(asset.bytes)),
+        };
+        let etag = format!("\"{}{}\"", entry.digest, encoding.etag_suffix());
+        let not_modified = if_none_match.is_some_and(|value| etag_matches(value, &etag));
+        (policy, etag, encoding, (!not_modified).then_some(body))
+    };
+    let mut response = match body {
+        None => plain_response(StatusCode::NOT_MODIFIED, content_type, Body::empty()),
+        Some(body) => plain_response(StatusCode::OK, content_type, Body::from(body)),
     };
     set_policy(&mut response, &policy);
     let out = response.headers_mut();
@@ -529,7 +592,7 @@ async fn file_response(
     }
     out.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(cache_control_for(&asset.name)),
+        HeaderValue::from_static(cache_control_for(&meta.name)),
     );
     if compressible {
         out.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
@@ -537,7 +600,7 @@ async fn file_response(
     if let Some(coding) = encoding.header() {
         out.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
     }
-    response
+    Some(response)
 }
 
 /// Answers a non-`/v1` request: a static file, the app's `index.html`, or the
@@ -569,15 +632,19 @@ async fn serve_inner(assets: &UiAssets, request_path: &str, headers: &HeaderMap)
         }
         UiAssets::Dir(root) => root,
     };
-    if let Some(asset) = read_inside(root, &segments).await {
-        let content_type = content_type_for(&asset.name);
-        return file_response(root, &segments, asset, content_type, headers).await;
+    if let Some(meta) = stat_inside(root, &segments).await {
+        let content_type = content_type_for(&meta.name);
+        if let Some(response) = file_response(root, &segments, meta, content_type, headers).await {
+            return response;
+        }
     }
     if is_app_route(&segments) {
         let index = ["index.html".to_owned()];
-        if let Some(asset) = read_inside(root, &index).await {
+        if let Some(meta) = stat_inside(root, &index).await {
             let content_type = "text/html; charset=utf-8";
-            return file_response(root, &index, asset, content_type, headers).await;
+            if let Some(response) = file_response(root, &index, meta, content_type, headers).await {
+                return response;
+            }
         }
         // A folder was configured but holds no app: say so instead of an empty 404.
         return not_installed(StatusCode::OK);
@@ -726,5 +793,78 @@ mod tests {
         assert!(etag_matches("W/\"abc\", \"def\"", "\"abc\""));
         assert!(etag_matches("*", "\"abc\""));
         assert!(!etag_matches("\"abc-gz\"", "\"abc\""));
+    }
+
+    #[tokio::test]
+    async fn not_modified_uses_cached_etag_without_rereading_file() {
+        let dir = std::env::temp_dir().join(format!("wrath-ui-etag-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wasm_path = dir.join("app_bg.wasm");
+        let wasm = vec![b'w'; 4096];
+        std::fs::write(&wasm_path, &wasm).unwrap();
+        let html_path = dir.join("index.html");
+        std::fs::write(&html_path, "<!doctype html><script>ok()</script>").unwrap();
+        let assets = UiAssets::Dir(dir.clone());
+
+        let mut req = HeaderMap::new();
+        req.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let first = serve(&assets, &Method::GET, "/app_bg.wasm", &req).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers().get(header::ETAG).unwrap().clone();
+        assert_eq!(
+            first.headers().get(header::CONTENT_ENCODING),
+            Some(&HeaderValue::from_static("gzip"))
+        );
+
+        let first_html = serve(&assets, &Method::GET, "/index.html", &HeaderMap::new()).await;
+        assert_eq!(first_html.status(), StatusCode::OK);
+        let html_etag = first_html.headers().get(header::ETAG).unwrap().clone();
+        let html_csp = first_html
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .clone();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&wasm_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let mut cond = req.clone();
+        cond.insert(header::IF_NONE_MATCH, etag.clone());
+        let cached_resp = serve(&assets, &Method::GET, "/app_bg.wasm", &cond).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&wasm_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(cached_resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached_resp.headers().get(header::ETAG), Some(&etag));
+        assert_eq!(
+            cached_resp.headers().get(header::CONTENT_ENCODING),
+            Some(&HeaderValue::from_static("gzip"))
+        );
+        assert!(axum::body::to_bytes(cached_resp.into_body(), 16)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let mut html_cond = HeaderMap::new();
+        html_cond.insert(header::IF_NONE_MATCH, html_etag);
+        let html_304 = serve(&assets, &Method::GET, "/index.html", &html_cond).await;
+        assert_eq!(html_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            html_304.headers().get(header::CONTENT_SECURITY_POLICY),
+            Some(&html_csp)
+        );
+
+        let mut updated = wasm;
+        updated.extend_from_slice(b"changed");
+        std::fs::write(&wasm_path, &updated).unwrap();
+        let refreshed = serve(&assets, &Method::GET, "/app_bg.wasm", &cond).await;
+        assert_eq!(refreshed.status(), StatusCode::OK);
+        assert_ne!(refreshed.headers().get(header::ETAG), Some(&etag));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
