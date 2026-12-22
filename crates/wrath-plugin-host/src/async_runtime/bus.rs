@@ -249,6 +249,27 @@ fn fact_payload(value: &V) -> Option<Value> {
     value.to_json()
 }
 
+// Single-segment IDs keep the flat slug rules; nested IDs allow up to 3 segments
+// of at most 81 bytes (calendar event IDs) using ASCII alphanumerics plus `.`, `-`, `_`.
+fn valid_device_id(id: &str) -> bool {
+    if id == "connection" {
+        return false;
+    }
+    for (index, seg) in id.split('/').enumerate() {
+        if index >= 3
+            || seg.is_empty()
+            || seg.len() > 81
+            || matches!(seg, "." | "..")
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return false;
+        }
+    }
+    id.contains('/') || (id.len() <= MAX_SLUG_LEN && !id.contains('.'))
+}
+
 pub(super) struct Devices<'a> {
     ctx: AdapterContext,
     derived: &'a Derived,
@@ -385,56 +406,7 @@ impl<'a> Devices<'a> {
     fn mount(&mut self, record: &V) -> HostResult {
         let id = text(record.get("id"))?;
         let profile = text(record.get("profile"))?;
-        let nested = id.split_once('/').is_some_and(|(group, key)| {
-            if self.derived.id == "ev" && group == "charger" {
-                let (n, reading) = key.split_once('/').unwrap_or((key, ""));
-                return matches!(n.parse::<u8>(), Ok(1..=8))
-                    && matches!(reading, "" | "power" | "energy");
-            }
-            if self.derived.id == "bambu" {
-                let ams_sensor = key.strip_prefix("ams-").and_then(|s| s.split_once('-'))
-                    .is_some_and(|(unit, kind)| {
-                        matches!(unit, "0" | "1" | "2" | "3")
-                            && matches!((kind, profile), ("temperature", "sensor") | ("humidity", "humidity"))
-                    });
-                return !group.is_empty()
-                    && group.len() <= 48
-                    && group
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && (ams_sensor || matches!(
-                        key,
-                        "printer"
-                            | "bed-temperature"
-                            | "nozzle-temperature"
-                            | "chamber-temperature"
-                            | "chamber-light"
-                    ));
-            }
-            matches!(
-                (self.derived.id.as_str(), group),
-                ("unifi" | "frigate", "cameras")
-                    | ("unifi", "presence")
-                    | ("sonos", "speakers" | "groups")
-                    | ("calendar", "events")
-                    | ("media", "players")
-                    | ("tv", "tvs")
-                    | ("notify", "channels")
-            ) && !key.is_empty()
-                && key.len() <= if group == "events" { 81 } else { 64 }
-                && !matches!(key, "." | "..")
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        });
-        if !nested
-            && (id.is_empty()
-                || id == "connection"
-                || id.len() > MAX_SLUG_LEN
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-        {
+        if !valid_device_id(id) {
             return Err(error("invalid device id"));
         }
         let p = self
