@@ -12,7 +12,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
 use reqwest::Method;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::crypto::{verify_tls12_signature, CryptoProvider};
 use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::de::DeserializeOwned;
@@ -31,7 +31,7 @@ use crate::adapter::{HueAdapterConfig, HUE_APP_KEY_HEADER};
 use crate::pairing::{
     build_pinned_bridge_cert_verifier, constant_time_str_eq, format_reqwest_error,
     parse_x509_cert_info, spki_pin_from_spki_der, spki_pin_matches_cert, validate_spki_pin,
-    verify_spki_signature, LocalEgressResolver,
+    verify_spki_signature, verify_tls13_with_spki, LocalEgressResolver,
 };
 
 /// Runtime HTTP/SSE client used by [`crate::HueAdapter`].
@@ -166,24 +166,9 @@ impl ServerCertVerifier for RuntimeSpkiCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        match verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        ) {
-            Ok(ok) => Ok(ok),
-            Err(err) if spki_pin_matches_cert(cert.as_ref(), &self.expected_pin) => {
-                // RFC 8446 Section 4.4.3 CertificateVerify signed content.
-                let mut content = Vec::with_capacity(64 + 34 + message.len());
-                content.extend_from_slice(&[0x20u8; 64]);
-                content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-                content.extend_from_slice(message);
-                verify_spki_signature(cert.as_ref(), dss.scheme, &content, dss.signature())
-                    .map_err(|_| err)
-            }
-            Err(err) => Err(err),
-        }
+        verify_tls13_with_spki(message, cert, dss, &self.provider, || {
+            spki_pin_matches_cert(cert.as_ref(), &self.expected_pin)
+        })
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -646,5 +631,54 @@ mod tests {
             err.to_string().contains("SPKI pin mismatch"),
             "expected SPKI mismatch detail, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn tls13_pinned_legacy_certificate_requires_matching_signing_key() {
+        use rustls::sign::{CertifiedKey, SingleCertAndKey};
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "001788fffe123456");
+        let original = params.self_signed(&key).unwrap();
+        let mut der = original.der().to_vec();
+        // Force the legacy certificate path: WebPKI accepts only X.509 v3.
+        let version = der.windows(5).position(|w| w == [0xa0, 3, 2, 1, 2]).unwrap();
+        der[version + 4] = 0;
+        let expected_pin = spki_pin_from_cert_der(&der).unwrap();
+        let cert = CertificateDer::from(der);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(RuntimeSpkiCertVerifier {
+            expected_pin,
+            pinned_ca: None,
+            provider: Arc::clone(&provider),
+        });
+        for (signer, expected) in [(&key, true), (&other_key, false)] {
+            let key_der =
+                rustls_pki_types::PrivateKeyDer::try_from(signer.serialize_der()).unwrap();
+            let signing_key = provider.key_provider.load_private_key(key_der).unwrap();
+            let certified = CertifiedKey::new(vec![cert.clone()], signing_key);
+            let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+            let client = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::clone(&verifier))
+                .with_no_client_auth();
+            let (a, b) = tokio::io::duplex(16384);
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let name = ServerName::try_from("bridge.local").unwrap();
+            let (connected, _) = tokio::join!(connector.connect(name, a), acceptor.accept(b));
+            assert_eq!(connected.is_ok(), expected, "{:?}", connected.err());
+        }
     }
 }
