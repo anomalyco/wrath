@@ -44,8 +44,7 @@ Linux release archive, extract it and pass its `bin` and `share/wrath/ui` folder
 sudo WRATH_BIN_DIR=<extracted>/bin WRATH_UI_DIR=<extracted>/share/wrath/ui deploy/install.sh
 ```
 
-The script replaces the binaries and web app, keeps `/etc/wrath/wrath.toml` and `/var/lib/wrath`,
-validates the configuration, and restarts the hub.
+The script validates the new `wrathd` binary (shared libraries and `wrathd check`, loading `/etc/wrath/wrath.env` when present) before replacing the installed files, saves the previous binaries, unit file, `vault.bin`, and `state.db` under `/var/backups/wrath/` (keeping the 5 most recent), atomically swaps the binaries and web app, keeps `/etc/wrath/wrath.toml` and `/var/lib/wrath`, and restarts the hub (rolling back automatically if the new binary fails to start).
 
 ## From source
 
@@ -69,3 +68,11 @@ section, key, and fix.
 
 Reinstall the previous release (or `git checkout <previous commit>` and rebuild), then restore
 your backup ([Backup and restore](backup-and-restore.md#restore)).
+
+## Legacy `totem.service`
+
+If an earlier `totem.service` is still enabled on the same host, stop and disable it so it does not compete for port 8787:
+
+```sh
+sudo systemctl disable --now totem.service
+```
