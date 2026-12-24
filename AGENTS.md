@@ -6,7 +6,7 @@ iOS, and web app (`apps/wrath-ui`) stays in Rust/Rune and depends only on
 `crates/wrath-traits` and `crates/wrath-routines`.
 
 Run the mechanical checks before handing work back:
-- Hub (Blood): `blood check --all-errors`, relevant `blood test` suites, `python3 scripts/gen-bundled-js.py --check`, and `bash scripts/file-size.sh`.
+- Hub (Blood): run `scripts/sync-pkg.sh` once to stage `pkg/{psychoscript,regex,verify}`, then `blood check --all-errors`, relevant `blood test` suites, `python3 scripts/gen-bundled-js.py --check`, and `bash scripts/file-size.sh`.
 - Shared UI crates & app (Rust): `cargo test --workspace --locked`, and for `apps/wrath-ui`, `cargo clippy --manifest-path apps/wrath-ui/Cargo.toml --all-targets --locked -- -D warnings` and `cargo test --manifest-path apps/wrath-ui/Cargo.toml --locked`.
 
 Rules no check can catch:

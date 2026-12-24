@@ -12,4 +12,5 @@ BLOOD_PIN="${BLOOD:-$HOME/.local/blood-${VER}/blood}"
 }
 mkdir -p .blood .build out
 ln -sfn "$BLOOD_PIN" .blood/blood
+bash "$ROOT/scripts/sync-pkg.sh"
 printf 'bootstrap: linked .blood/blood -> %s (%s)\n' "$BLOOD_PIN" "$("$BLOOD_PIN" --version)"

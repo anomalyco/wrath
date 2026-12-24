@@ -12,7 +12,7 @@ adapter, security fix, and contract check while slowing CI and local iteration.
 1. **Keep both workspaces in parallel.** Doubles maintenance and risks wire/storage drift.
 2. **Cut over `wrathd`, `wrath`, and `wrath-mcp` to Blood while keeping `apps/wrath-ui` in Rust.**
    Blood (`0.0.21`) now compiles all three binaries with zero `unsafe` in `.blood`, statically
-   linked SQLite/OpenSSL, embedded QuickJS-NG and canonical `integrations/*/index.js`, and
+   linked SQLite/OpenSSL, pure-Blood PsychoScript (zero C JS engine) with canonical `integrations/*/index.js`, and
    drop-in compatibility with existing `wrath.toml`, `state.db`, `recorder.db`, `vault.bin` v2,
    `config/rooms.toml`, and `WRATHBK1` backups (verified 31/31 against the Rust reference and
    running live on real hardware). `apps/wrath-ui` stays on Rune/Rust with only its two pure
@@ -25,7 +25,7 @@ Chosen: **Option 2**.
 - Remove the 59 replaced Rust crates and `examples/simulated-home`; shrink root `Cargo.toml`
   to `crates/wrath-traits` and `crates/wrath-routines`.
 - Vendor the Blood workspace (`workspace.blood`, `libs/`, `apps/{wrathd,wrath,wrath_mcp}`)
-  pinned to `blood-toolchain.txt` (`0.0.21`, SHA-256 verified in `scripts/install-blood.sh`),
+  pinned to `blood-toolchain.txt` (`0.0.21`, SHA-256 verified in `scripts/install-blood.sh`) plus `pkg/{psychoscript,regex,verify}` (commit-pinned in `scripts/sync-pkg.sh`),
   preserving `libs/wrath_plugins/kit.js` with `scripts/gen-bundled-js.py --check`.
 - Update `check-decision-record.sh` to guard `libs/wrath_core/src/{step,grant,delivery,approval}.blood`.
 - Existing installs upgrade in place via `deploy/install.sh` or Docker without migration
