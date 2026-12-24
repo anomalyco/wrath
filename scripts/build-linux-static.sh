@@ -59,15 +59,6 @@ is_compile=0
 for a in "\$@"; do
   case "\$a" in
     -c|-S|-E) is_compile=1 ;;
-    *.ll)
-      if [ -f "\$a" ]; then
-        for intr in "i64:llvm.fshr.i64:i64, i64, i64" "i64:llvm.fshl.i64:i64, i64, i64" "i32:llvm.fshr.i32:i32, i32, i32" "i32:llvm.fshl.i32:i32, i32, i32"; do
-          ty="\${intr%%:*}"; rest="\${intr#*:}"; fn="\${rest%%:*}"; args="\${rest#*:}"
-          if grep -q "@\${fn}(" "\$a" && ! grep -q "declare .*@\${fn}(" "\$a"; then
-            printf "\\ndeclare %s @%s(%s)\\n" "\$ty" "\$fn" "\$args" >> "\$a"
-          fi
-        done
-      fi ;;
   esac
 done
 if [ "\${BLOOD_STATIC_EXT:-0}" = "1" ] && [ "\$is_compile" = "0" ]; then
