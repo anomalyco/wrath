@@ -1017,7 +1017,7 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
         let (heat, cool) = range_keys.keys();
         Some((payload.get(heat)?.as_f64()?, payload.get(cool)?.as_f64()?))
     });
-    let target_c = v.and_then(|p| thermostat::TARGET.read_f64(p).or_else(|| match mode { Some(ThermoMode::Heat) => thermostat::HEAT.read_f64(p), Some(ThermoMode::Cool) => thermostat::COOL.read_f64(p), _ => None }));
+    let target_c = v.and_then(|p| thermostat::TARGET.read_f64(p).or_else(|| range.is_none().then(|| match mode { Some(ThermoMode::Heat) => thermostat::HEAT.read_f64(p), Some(ThermoMode::Cool) => thermostat::COOL.read_f64(p), _ => None }).flatten()));
     ThermostatView {
         eco: bool_at(v, "eco"),
         fan_timer_mode: match str_at(v, "fan_timer_mode") {
