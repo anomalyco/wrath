@@ -1017,7 +1017,7 @@ fn thermostat_view(f: &DeviceFacts<'_>) -> ThermostatView {
         let (heat, cool) = range_keys.keys();
         Some((payload.get(heat)?.as_f64()?, payload.get(cool)?.as_f64()?))
     });
-    let target_c = v.and_then(|payload| thermostat::TARGET.read_f64(payload));
+    let target_c = v.and_then(|p| thermostat::TARGET.read_f64(p).or_else(|| match mode { Some(ThermoMode::Heat) => thermostat::HEAT.read_f64(p), Some(ThermoMode::Cool) => thermostat::COOL.read_f64(p), _ => None }));
     ThermostatView {
         eco: bool_at(v, "eco"),
         fan_timer_mode: match str_at(v, "fan_timer_mode") {
@@ -2119,6 +2119,11 @@ mod tests {
             )
             .view("Hallway");
         assert_eq!(v.subtitle.as_deref(), Some("Now 20.8°C, heating"));
+        // Single-sided heat_setpoint_celsius without target_celsius still populates target_c.
+        let hs = Fixture::new(&["thermostat@1"], &["thermostat@1"])
+            .with("thermostat@1", json!({ "mode": "heat", "heat_setpoint_celsius": 19.5 }))
+            .view("Hallway");
+        assert!(matches!(hs.detail, Detail::Thermostat(ref t) if t.target_c == Some(19.5)));
         let Detail::Thermostat(t) = v.detail else {
             panic!("thermostat detail")
         };

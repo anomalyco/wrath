@@ -570,7 +570,7 @@ impl Kit {
 
     /// Extra bottom padding for scrollable panes so the last item clears the floating iOS tab bar.
     pub(super) fn bottom_scroll_pad(&self) -> f32 {
-        if cfg!(target_os = "ios") { 96.0 } else { 24.0 }
+        if cfg!(target_os = "ios") { 128.0 } else { 24.0 }
     }
 
     /// Soft bottom fade on scrollable panes so items dissolve gently behind the floating iOS bar.
