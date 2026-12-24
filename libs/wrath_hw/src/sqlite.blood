@@ -1,0 +1,263 @@
+namespace wrath_hw
+
+/// Maximum number of concurrently open SQLite3 connection handles in the native table.
+pub const HW_SQL_MAX_SLOTS: u32 = 16u32
+
+/// Initial JSON output buffer size in bytes for `sql_query_json` (64 KiB).
+pub const HW_SQL_QUERY_INIT_BYTES: u64 = 65_536u64
+
+/// Maximum auto-grown JSON output buffer size in bytes for `sql_query_json` (16 MiB).
+pub const HW_SQL_QUERY_MAX_BYTES: u64 = 16_777_216u64
+
+/// Maximum SQLite diagnostic message scratch buffer size in bytes (16 KiB).
+pub const HW_SQL_MAX_ERR_BYTES: u64 = 16_384u64
+
+/// Maximum database path length accepted by `sql_open` (strictly below the 4096-byte C buffer including NUL).
+priv const HW_SQL_MAX_PATH_BYTES: u64 = 4095u64
+
+/// Maximum SQL statement length accepted by `sql_exec`, `sql_exec_params`, and `sql_query_json` (4 MiB).
+priv const HW_SQL_MAX_SQL_BYTES: u64 = 4_194_304u64
+
+/// Maximum JSON parameter array payload size accepted by parameterized SQLite calls (16 MiB).
+priv const HW_SQL_MAX_PARAMS_BYTES: u64 = 16_777_216u64
+
+/// Handle representing an opened SQLite3 database connection (handle is -1 when closed or unattached).
+@derive(Eq, Show, std.Json)
+pub struct SqliteDb {
+    pub handle: i32 = -1i32
+    pub readonly: bool = false
+    pub is_open: bool = false
+}
+
+/// Structured errors returned by native SQLite3 operations.
+@derive(Eq, Show, std.Json)
+pub enum SqliteError {
+    InvalidArg { detail: str }
+    TableFull
+    Busy { detail: str }
+    SqlFailed { detail: str }
+    BufferTooSmall { detail: str }
+    OutOfMemory { detail: str }
+    UnsupportedOnPlatform { detail: str }
+}
+
+/// Decodes the NUL-terminated UTF-8 prefix of a native SQLite error scratch buffer.
+priv fn hw_sql_err_detail(raw: [u8]) -> str {
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != 0u8 {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(raw[0u64..end])?
+    } catch {
+        std.Malformed { .. } => "non-UTF-8 SQLite error detail"
+    }
+}
+
+/// Maps a negative return code from `wrath_hw_sql_*` (or `-ENOSYS` on unsupported targets) into `SqliteError`.
+priv fn hw_sql_map_err(rc: i32, op: str, detail: str) -> SqliteError {
+    let code: i64 = hw_ffi_errno_abs_i64(rc.to_i64())
+    if code == std.os.ENOSYS.to_i64() {
+        return SqliteError.UnsupportedOnPlatform { detail: "SQLite3 shim is unsupported on this platform" }
+    }
+    let msg: str = if detail.len() > 0u64 {
+        detail.clone()
+    } else {
+        "SQLite ${op} failed (code ${rc})"
+    }
+    if rc == HW_SQL_ERR_BAD_ARG {
+        SqliteError.InvalidArg { detail: move msg }
+    } else if rc == HW_SQL_ERR_TABLE_FULL {
+        SqliteError.TableFull
+    } else if rc == HW_SQL_ERR_BUSY {
+        SqliteError.Busy { detail: move msg }
+    } else if rc == HW_SQL_ERR_BUF_TOO_SMALL {
+        SqliteError.BufferTooSmall { detail: move msg }
+    } else if rc == HW_SQL_ERR_OOM {
+        SqliteError.OutOfMemory { detail: move msg }
+    } else {
+        SqliteError.SqlFailed { detail: move msg }
+    }
+}
+
+/// Validates that `s` does not exceed `max_len` bytes and contains no raw NUL byte.
+priv fn hw_sql_validate_str(s: str, max_len: u64, label: str) fails { SqliteError } {
+    if s.len() > max_len {
+        fail SqliteError.InvalidArg { detail: "SQLite ${label} exceeds ${max_len} byte limit" }
+    }
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            fail SqliteError.InvalidArg { detail: "SQLite ${label} must not contain NUL byte" }
+        }
+    }
+}
+
+/// Decodes `len` UTF-8 bytes from `buf` (`len <= cap`) as a JSON string.
+priv fn hw_sql_decode_output(buf: std.bytes.Bytes, len: u64, cap: u64) -> str fails { SqliteError } {
+    if len == 0u64 {
+        return ""
+    }
+    if len > cap {
+        fail SqliteError.BufferTooSmall { detail: "SQLite query output length exceeds buffer capacity" }
+    }
+    let view: [u8] = buf.view_of()
+    try {
+        std.text.from_utf8_slice(view[0u64..len])?
+    } catch {
+        std.Malformed { .. } => fail SqliteError.SqlFailed { detail: "SQLite query JSON output is not valid UTF-8" }
+    }
+}
+
+/// Returns true when the native SQLite3 shim is available on this target.
+pub fn sql_available() -> bool needs { WrathHwSys } {
+    hw_ffi_sql_available() != 0i32
+}
+
+/// Opens a SQLite3 database at `path` (including `":memory:"`) in the bounded 16-slot handle table.
+/// Sets `busy_timeout = 5000` and `foreign_keys = ON`; writable connections also enable
+/// `journal_mode = WAL`, `synchronous = NORMAL`, and `secure_delete = ON`.
+pub fn sql_open(path: str, readonly: bool) -> SqliteDb needs { WrathHwSys } fails { SqliteError } {
+    if path.len() == 0u64 {
+        fail SqliteError.InvalidArg { detail: "SQLite path must not be empty" }
+    }
+    hw_sql_validate_str(path, HW_SQL_MAX_PATH_BYTES, "path")?
+    let ro_flag: u8 = if readonly { 1u8 } else { 0u8 }
+    let handle: i32 = hw_ffi_sql_open(path, ro_flag)
+    if handle < 0i32 {
+        fail hw_sql_map_err(handle, "open", "")
+    }
+    SqliteDb {
+        handle: handle
+        readonly: readonly
+        is_open: true
+    }
+}
+
+/// Executes parameterless DDL or SQL statements on `db`.
+pub fn sql_exec(mut db: SqliteDb, sql: str) needs { WrathHwSys } fails { SqliteError } {
+    if !db.is_open || db.handle < 0i32 {
+        fail SqliteError.InvalidArg { detail: "SQLite handle is closed" }
+    }
+    hw_sql_validate_str(sql, HW_SQL_MAX_SQL_BYTES, "SQL")?
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(HW_SQL_MAX_ERR_BYTES)
+    let rc: i32 = hw_ffi_sql_exec(db.handle, sql, mut err_buf, HW_SQL_MAX_ERR_BYTES)
+    if rc < 0i32 {
+        let err_view: [u8] = err_buf.view_of()
+        let detail: str = hw_sql_err_detail(err_view)
+        fail hw_sql_map_err(rc, "exec", detail)
+    }
+}
+
+/// Prepares, binds positional `?` parameters from JSON array `params_json`, executes a single SQL
+/// statement, and returns the number of rows modified (`sqlite3_changes`).
+/// Supported JSON elements: `null`, booleans (`1`/`0`), int64, finite float, string (with escapes
+/// including `\uXXXX`), and `{"hex":"..."}` raw blobs.
+pub fn sql_exec_params(
+    mut db: SqliteDb,
+    sql: str,
+    params_json: str,
+) -> u64 needs { WrathHwSys } fails { SqliteError } {
+    if !db.is_open || db.handle < 0i32 {
+        fail SqliteError.InvalidArg { detail: "SQLite handle is closed" }
+    }
+    hw_sql_validate_str(sql, HW_SQL_MAX_SQL_BYTES, "SQL")?
+    hw_sql_validate_str(params_json, HW_SQL_MAX_PARAMS_BYTES, "params JSON")?
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(HW_SQL_MAX_ERR_BYTES)
+    let rc: i32 = hw_ffi_sql_exec_params(
+        db.handle,
+        sql,
+        params_json,
+        mut err_buf,
+        HW_SQL_MAX_ERR_BYTES,
+    )
+    if rc < 0i32 {
+        let err_view: [u8] = err_buf.view_of()
+        let detail: str = hw_sql_err_detail(err_view)
+        fail hw_sql_map_err(rc, "exec_params", detail)
+    }
+    rc.to_u64()
+}
+
+/// Prepares, binds positional `?` parameters from JSON array `params_json`, executes a single SQL
+/// query, and returns all rows encoded as a JSON array of objects `[{col: val, ...}, ...]`.
+/// `SQLITE_BLOB` values are encoded as lowercase hex strings. Auto-grows the read buffer from
+/// 64 KiB up to 16 MiB when the shim reports overflow (`-3`).
+pub fn sql_query_json(
+    mut db: SqliteDb,
+    sql: str,
+    params_json: str,
+) -> str needs { WrathHwSys } fails { SqliteError } {
+    if !db.is_open || db.handle < 0i32 {
+        fail SqliteError.InvalidArg { detail: "SQLite handle is closed" }
+    }
+    hw_sql_validate_str(sql, HW_SQL_MAX_SQL_BYTES, "SQL")?
+    hw_sql_validate_str(params_json, HW_SQL_MAX_PARAMS_BYTES, "params JSON")?
+
+    let cap: u64 = HW_SQL_QUERY_INIT_BYTES
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(HW_SQL_MAX_ERR_BYTES)
+    while cap <= HW_SQL_QUERY_MAX_BYTES {
+        let rc: i32 = hw_ffi_sql_query_json(
+            db.handle,
+            sql,
+            params_json,
+            mut out_buf,
+            cap,
+            mut err_buf,
+            HW_SQL_MAX_ERR_BYTES,
+        )
+        if rc >= 0i32 {
+            return hw_sql_decode_output(out_buf, rc.to_u64(), cap)?
+        }
+        if rc == HW_SQL_ERR_BUF_TOO_SMALL && cap < HW_SQL_QUERY_MAX_BYTES {
+            cap = std.num.min<u64>(cap * 2u64, HW_SQL_QUERY_MAX_BYTES)
+            out_buf = std.bytes.Bytes.zeroed(cap)
+            continue
+        }
+        let err_view: [u8] = err_buf.view_of()
+        let detail: str = hw_sql_err_detail(err_view)
+        if rc == HW_SQL_ERR_TABLE_FULL {
+            let msg: str = if detail.len() > 0u64 {
+                move detail
+            } else {
+                "SQLite mutating query output exceeded buffer; retry refused"
+            }
+            fail SqliteError.BufferTooSmall { detail: move msg }
+        }
+        fail hw_sql_map_err(rc, "query_json", detail)
+    }
+    fail SqliteError.BufferTooSmall { detail: "SQLite query JSON output exceeds 16 MiB limit" }
+}
+
+/// Closes a SQLite3 database handle idempotently and marks `db` closed.
+pub fn sql_close(mut db: SqliteDb) needs { WrathHwSys } {
+    if db.handle >= 0i32 {
+        let _ = hw_ffi_sql_close(db.handle)
+        db.handle = -1i32
+    }
+    db.is_open = false
+}
+
+/// Creates a consistent point-in-time snapshot of the SQLite3 database at `src` into `dst`
+/// using SQLite's online backup API (`sqlite3_backup_*`), capturing WAL-resident commits.
+/// Refuses symlinks on `src`/`dst` and sets `dst` permissions to `0600`.
+pub fn sql_backup_to(src: str, dst: str) needs { WrathSqlBackupSys } fails { SqliteError } {
+    if src.len() == 0u64 {
+        fail SqliteError.InvalidArg { detail: "SQLite backup source path must not be empty" }
+    }
+    if dst.len() == 0u64 {
+        fail SqliteError.InvalidArg { detail: "SQLite backup destination path must not be empty" }
+    }
+    hw_sql_validate_str(src, HW_SQL_MAX_PATH_BYTES, "backup source path")?
+    hw_sql_validate_str(dst, HW_SQL_MAX_PATH_BYTES, "backup destination path")?
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(HW_SQL_MAX_ERR_BYTES)
+    let rc: i32 = hw_ffi_sql_backup_to(src, dst, mut err_buf, HW_SQL_MAX_ERR_BYTES)
+    if rc < 0i32 {
+        let err_view: [u8] = err_buf.view_of()
+        let detail: str = hw_sql_err_detail(err_view)
+        fail hw_sql_map_err(rc, "backup_to", detail)
+    }
+}

@@ -1,0 +1,1321 @@
+namespace wrathd
+
+/// Returns true iff outbound actuation must be suppressed (`--shadow` or `side_by_side_readonly`).
+priv fn dm_is_readonly_mode(state: DaemonState) -> bool {
+    state.config.shadow || state.config.safety_profile == "side_by_side_readonly"
+}
+
+/// Extracts a quoted string field under `[daemon]` (or top-level `daemon.<field>`) from raw TOML text.
+priv fn dm_toml_daemon_str_field(text: str, field: str) -> Option<str> {
+    let n: u64 = text.len()
+    let pos: u64 = 0u64
+    let at_root = true
+    let in_daemon = false
+    let dotted = "daemon.${field}"
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1u64
+        }
+        let line = std.text.trim(text[start..pos].clone())
+        if pos < n {
+            pos += 1u64
+        }
+        if line.len() == 0u64 || line.byte(0u64) == '#' {
+            continue
+        }
+        if line.byte(0u64) == '[' {
+            at_root = false
+            if line.len() >= 2u64 && line.byte(1u64) != '[' {
+                let hdr_opt: Option<std.text.Pair> = try {
+                    Option<std.text.Pair>.Some(std.text.split_once(line[1u64..line.len()].clone(), "]")?)
+                } catch {
+                    std.NotFound { .. } => Option<std.text.Pair>.None
+                }
+                in_daemon = match hdr_opt {
+                    .Some(hp) => std.text.trim(hp.before) == "daemon"
+                    .None => false
+                }
+            } else {
+                in_daemon = false
+            }
+            continue
+        }
+        if !in_daemon && !at_root {
+            continue
+        }
+        let pair_opt: Option<std.text.Pair> = try {
+            Option<std.text.Pair>.Some(std.text.split_once(line, "=")?)
+        } catch {
+            std.NotFound { .. } => Option<std.text.Pair>.None
+        }
+        if pair_opt is .Some(pair) {
+            let key = std.text.trim(pair.before)
+            if (in_daemon && key == field) || (at_root && key == dotted) {
+                let raw_val = std.text.trim(pair.after)
+                if raw_val.starts_with("\"") {
+                    let rest = raw_val[1u64..raw_val.len()].clone()
+                    let q_opt: Option<std.text.Pair> = try {
+                        Option<std.text.Pair>.Some(std.text.split_once(rest, "\"")?)
+                    } catch {
+                        std.NotFound { .. } => Option<std.text.Pair>.None
+                    }
+                    if q_opt is .Some(qp) {
+                        return Option<str>.Some(qp.before)
+                    }
+                } else if raw_val.starts_with("'") {
+                    let rest = raw_val[1u64..raw_val.len()].clone()
+                    let q_opt: Option<std.text.Pair> = try {
+                        Option<std.text.Pair>.Some(std.text.split_once(rest, "'")?)
+                    } catch {
+                        std.NotFound { .. } => Option<std.text.Pair>.None
+                    }
+                    if q_opt is .Some(qp) {
+                        return Option<str>.Some(qp.before)
+                    }
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true when TOML text sets `[daemon].safety_profile = "side_by_side_readonly"`.
+priv fn dm_toml_is_side_by_side_readonly(text: str) -> bool {
+    match dm_toml_daemon_str_field(text, "safety_profile") {
+        .Some(v) => v == "side_by_side_readonly"
+        .None => false
+    }
+}
+
+/// Advances the kernel grant epoch for the root bearer principal(s) when the root token rotates or is removed.
+priv fn dm_bump_root_bearer_epochs(mut state: DaemonState) {
+    if state.api.bearer_principal_id.len() > 0u64 {
+        let _ = wrath_core.grant_bump_epoch(mut state.api.kernel.grants, state.api.bearer_principal_id)
+    }
+    if state.api.bearer_principal_id != "/principals/root" {
+        let _ = wrath_core.grant_bump_epoch(mut state.api.kernel.grants, "/principals/root")
+    }
+}
+
+/// Updates `state.api.bearer_token` in constant time, zeroizing replaced copies and bumping root grant
+/// epochs on change. When `file_backed` is true, clears `state.config.bearer_token` so a later removal
+/// of `access-token`/`bearer.token` invalidates the cached root bearer token instead of staying live.
+priv fn dm_set_root_bearer_token(mut state: DaemonState, move next_opt: Option<str>, file_backed: bool) {
+    let same = match state.api.bearer_token {
+        .Some(cur) => match next_opt {
+            .Some(nxt) => cur.len() == nxt.len() && std.crypto.ct_eq(cur, nxt)
+            .None => false
+        }
+        .None => next_opt is Option.None
+    }
+    if file_backed && (state.config.bearer_token is Option.Some(_)) {
+        match move std.Option.take<str>(mut state.config.bearer_token) {
+            Option.Some(old_cfg_raw) => {
+                let old_cfg = old_cfg_raw
+                std.text.zeroize(mut old_cfg)
+            }
+            Option.None => {}
+        }
+    }
+    if same {
+        match move next_opt {
+            Option.Some(dup_raw) => {
+                let dup = dup_raw
+                std.text.zeroize(mut dup)
+            }
+            Option.None => {}
+        }
+        return
+    }
+    match move std.Option.take<str>(mut state.api.bearer_token) {
+        Option.Some(old_raw) => {
+            let old_buf = old_raw
+            std.text.zeroize(mut old_buf)
+        }
+        Option.None => {}
+    }
+    state.api.bearer_token = move next_opt
+    if !file_backed {
+        match move std.Option.take<str>(mut state.config.bearer_token) {
+            Option.Some(old_cfg_raw) => {
+                let old_cfg = old_cfg_raw
+                std.text.zeroize(mut old_cfg)
+            }
+            Option.None => {}
+        }
+        state.config.bearer_token = state.api.bearer_token.clone()
+    }
+    dm_bump_root_bearer_epochs(mut state)
+}
+
+/// Reloads or invalidates the cached root bearer token from its active config/file source
+/// (`[daemon].root_token`, `[daemon].root_token_file`, `access-token`, or `bearer.token`).
+/// Clears the cached token when an inline `root_token` is removed from a readable `wrath.toml`
+/// and no fallback token file exists; preserves purely in-memory tokens when no config/token file exists.
+priv fn dm_reload_root_bearer_token(mut state: DaemonState) needs { std.sys.Fs, std.sys.Env } {
+    let config_read_without_token = false
+    let explicit_empty_inline = false
+    if state.config.config_path is .Some(cpath) {
+        if cpath.len() > 0u64 {
+            match (try dm_read_text_bounded_checked(cpath, DM_MAX_CONFIG_BYTES)) {
+                Result.Ok { value: cfg_text } => {
+                    if dm_toml_daemon_str_field(cfg_text, "root_token") is .Some(raw_inline) {
+                        let inline_buf = std.text.trim(raw_inline)
+                        defer std.text.zeroize(mut inline_buf)
+                        if inline_buf.len() > 0u64 {
+                            if std.text.contains(inline_buf, r"${") {
+                                return
+                            }
+                            match (try dm_validate_token_str(inline_buf, "config")) {
+                                Result.Ok { value: tok } => dm_set_root_bearer_token(mut state, Option<str>.Some(move tok), true)
+                                Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+                            }
+                            return
+                        }
+                        explicit_empty_inline = true
+                    }
+                    if dm_toml_daemon_str_field(cfg_text, "root_token_file") is .Some(raw_rtf) {
+                        let rtf = std.text.trim(raw_rtf)
+                        if rtf.len() > 0u64 {
+                            if std.text.contains(rtf, r"${") {
+                                return
+                            }
+                            let exists = match (try dm_fs_exists(rtf)) {
+                                Result.Ok { value } => value
+                                Result.Err { .. } => false
+                            }
+                            if !exists {
+                                dm_set_root_bearer_token(mut state, Option<str>.None, true)
+                                return
+                            }
+                            match (try dm_read_secret_text_checked(rtf)) {
+                                Result.Ok { value: raw_tok } => {
+                                    let tok_buf = raw_tok
+                                    defer std.text.zeroize(mut tok_buf)
+                                    match (try dm_validate_token_str(tok_buf, rtf)) {
+                                        Result.Ok { value: tok } => dm_set_root_bearer_token(mut state, Option<str>.Some(move tok), true)
+                                        Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+                                    }
+                                }
+                                Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+                            }
+                            return
+                        }
+                    }
+                    config_read_without_token = true
+                }
+                Result.Err { .. } => {}
+            }
+        }
+    }
+    let has_acc = false
+    let has_leg = false
+    let paths_opt: Option<wrath_store.StorePaths> = if state.config.data_dir.len() > 0u64 {
+        let p = wrath_store.store_paths_for(state.config.data_dir)
+        has_acc = match (try dm_fs_exists(p.access_token_file)) {
+            Result.Ok { value } => value
+            Result.Err { .. } => false
+        }
+        if !has_acc {
+            let legacy_path = dm_join_path(p.data_dir, DM_LEGACY_TOKEN_FILENAME)
+            has_leg = match (try dm_fs_exists(legacy_path)) {
+                Result.Ok { value } => value
+                Result.Err { .. } => false
+            }
+        }
+        Option<wrath_store.StorePaths>.Some(move p)
+    } else {
+        Option<wrath_store.StorePaths>.None
+    }
+    if has_acc || has_leg {
+        if paths_opt is .Some(paths) {
+            match (try dm_read_persisted_token(paths)) {
+                Result.Ok { value: tok_opt } => dm_set_root_bearer_token(mut state, move tok_opt, true)
+                Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+            }
+        }
+    } else if !explicit_empty_inline && (dm_env_var_nonempty("WRATH_TOKEN") || dm_env_var_nonempty("WRATH_BEARER_TOKEN")) {
+        let env_name = if dm_env_var_nonempty("WRATH_TOKEN") { "WRATH_TOKEN" } else { "WRATH_BEARER_TOKEN" }
+        if std.sys.Env.var(env_name) is .Some(raw_env) {
+            let env_buf = raw_env
+            defer std.text.zeroize(mut env_buf)
+            match (try dm_validate_token_str(env_buf, env_name)) {
+                Result.Ok { value: tok } => dm_set_root_bearer_token(mut state, Option<str>.Some(move tok), true)
+                Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+            }
+        }
+    } else if (explicit_empty_inline
+        || (config_read_without_token && !state.config.shadow)
+        || (state.config.bearer_token is Option.None))
+        && ((state.api.bearer_token is Option.Some(_)) || (state.config.bearer_token is Option.Some(_)))
+    {
+        dm_set_root_bearer_token(mut state, Option<str>.None, true)
+    }
+}
+
+/// Lazily loads `[daemon].safety_profile` from `state.config.config_path` once so `side_by_side_readonly`
+/// is enforced centrally across `engine.blood` even when boot did not copy it into `DaemonConfig`.
+priv fn dm_sync_safety_profile_from_config(mut state: DaemonState) needs { std.sys.Fs } {
+    if state.safety_profile_checked || state.config.safety_profile == "side_by_side_readonly" {
+        state.safety_profile_checked = true
+        return
+    }
+    state.safety_profile_checked = true
+    if state.config.config_path is .Some(cpath) {
+        if cpath.len() > 0u64 {
+            match (try dm_read_text_bounded_checked(cpath, DM_MAX_CONFIG_BYTES)) {
+                Result.Ok { value } => {
+                    if dm_toml_is_side_by_side_readonly(value) {
+                        state.config.safety_profile = "side_by_side_readonly"
+                    }
+                }
+                Result.Err { .. } => {}
+            }
+        }
+    }
+}
+
+/// Returns true iff `adapter_id` is explicitly disabled in `state.adapters`, `state.js_plugins`,
+/// or `state.api.integrations`.
+priv fn dm_is_adapter_disabled(state: DaemonState, adapter_id: str) -> bool {
+    if adapter_id.len() == 0u64 {
+        return true
+    }
+    if dm_find_adapter_index(state, adapter_id) is .Some(idx) {
+        return !state.adapters[idx].enabled
+    }
+    if dm_js_find_index(state, adapter_id) is .Some(jidx) {
+        return state.js_plugins[jidx].disabled || dm_js_is_disabled_or_removed(state, adapter_id)
+    }
+    if state.api.integrations.get_view(adapter_id) is .Some(entry) {
+        return !entry.enabled
+    }
+    false
+}
+
+/// Closes any open persistent native transport handles and drops scheduled timers owned by `adapter_id`.
+priv fn dm_close_adapter_transports(mut state: DaemonState, adapter_id: str)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys }
+{
+    dm_js_close_plugin_handles(mut state, adapter_id)
+    let empty_mqtt: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
+    let mqtt_old = std.mem.replace<Vec<DmMqttConn>>(mut state.mqtt_clients, move empty_mqtt)
+    let mqtt_kept: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
+    loop {
+        match mqtt_old.try_pop() {
+            Option.Some { value: item } => {
+                let conn = item
+                if conn.adapter_id == adapter_id {
+                    wrath_net.mqtt_close(mut conn.client)
+                } else {
+                    mqtt_kept.push(move conn)
+                }
+            }
+            Option.None => break
+        }
+    }
+    state.mqtt_clients = move mqtt_kept
+    if adapter_id == "lutron" {
+        if std.Option.take<wrath_net.TlsLineStream>(mut state.lutron_stream) is Option.Some(l) {
+            let ls = l
+            wrath_net.tls_line_stream_close(mut ls)
+        }
+    } else if adapter_id == "hue" {
+        if std.Option.take<wrath_net.TlsSseStream>(mut state.hue_sse_stream) is Option.Some(h) {
+            let hs = h
+            wrath_net.tls_sse_stream_close(mut hs)
+        }
+    } else if adapter_id == "insteon" {
+        if std.Option.take<wrath_hw.SerialPort>(mut state.insteon_serial) is Option.Some(p) {
+            let port = p
+            wrath_hw.serial_close(mut port)
+        }
+    }
+    let empty_timers: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
+    let old_timers = std.mem.replace<Vec<DmAdapterTimer>>(mut state.scheduled_timers, move empty_timers)
+    let kept_timers: Vec<DmAdapterTimer> = Vec.with_capacity<DmAdapterTimer>(old_timers.len())
+    for i in 0u64..old_timers.len() {
+        let t = old_timers[i]
+        if t.adapter_id != adapter_id {
+            kept_timers.push(DmAdapterTimer {
+                adapter_id: t.adapter_id.clone()
+                timer_id: t.timer_id.clone()
+                due_ns: t.due_ns
+            })
+        }
+    }
+    state.scheduled_timers = move kept_timers
+}
+
+/// Returns true iff `principal_id` is marked revoked in `api.principal_tokens`.
+priv fn dm_is_principal_token_revoked(api: wrath_api.ApiState, principal_id: str) -> bool {
+    if principal_id.len() == 0u64 {
+        return true
+    }
+    let saw_entry = false
+    let has_active = false
+    for i in 0u64..api.principal_tokens.len() {
+        let pt = api.principal_tokens[i]
+        if pt.principal_id == principal_id {
+            saw_entry = true
+            if !pt.revoked {
+                has_active = true
+            }
+        }
+    }
+    saw_entry && !has_active
+}
+
+/// Returns the trimmed lowercase token role recorded for `principal_id` on an active token entry.
+priv fn dm_principal_token_role_opt(api: wrath_api.ApiState, principal_id: str) -> Option<str> {
+    for i in 0u64..api.principal_tokens.len() {
+        let pt = api.principal_tokens[i]
+        if !pt.revoked && pt.principal_id == principal_id && pt.role.len() > 0u64 {
+            return Option<str>.Some(std.text.ascii_lower_str(std.text.trim(pt.role)))
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true iff `principal_id` is registered with `PrincipalKind.System`.
+priv fn dm_principal_is_system(api: wrath_api.ApiState, principal_id: str) -> bool {
+    if api.kernel.principals.get_view(principal_id) is .Some(p) {
+        return p.kind == wrath_core.PrincipalKind.System
+    }
+    false
+}
+
+/// Returns true iff `principal_id` is registered with `PrincipalKind.Llm`.
+priv fn dm_principal_is_llm(api: wrath_api.ApiState, principal_id: str) -> bool {
+    if api.kernel.principals.get_view(principal_id) is .Some(p) {
+        return p.kind == wrath_core.PrincipalKind.Llm
+    }
+    false
+}
+
+/// Returns true iff `principal_id` (or a downgraded session) acts as an LLM/agent principal.
+priv fn dm_principal_is_agent_or_llm(api: wrath_api.ApiState, principal_id: str, agent_downgraded: bool) -> bool {
+    if agent_downgraded || dm_principal_is_llm(api, principal_id) {
+        return true
+    }
+    for i in 0u64..api.principal_tokens.len() {
+        let pt = api.principal_tokens[i]
+        if !pt.revoked && pt.principal_id == principal_id {
+            let role = std.text.ascii_lower_str(std.text.trim(pt.role))
+            let sub = std.text.ascii_lower_str(std.text.trim(pt.subscriber_class))
+            if role == "agent" || sub == "agent" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true iff `principal_id` holds the `guest` role on its active token entry.
+priv fn dm_principal_is_guest(api: wrath_api.ApiState, principal_id: str) -> bool {
+    dm_principal_token_role_opt(api, principal_id) == Option<str>.Some("guest")
+}
+
+/// Returns true iff `principal_id` is a root/admin or system principal (respecting `agent_downgraded`).
+priv fn dm_is_root_or_admin_actor(api: wrath_api.ApiState, principal_id: str, agent_downgraded: bool) -> bool {
+    if agent_downgraded || principal_id.len() == 0u64 {
+        return false
+    }
+    if dm_principal_is_system(api, principal_id) {
+        return true
+    }
+    wrath_api.ap_is_root_or_admin(api, principal_id)
+}
+
+/// Resolves the effective authorizing principal for a flow rule or scene creator.
+/// Fails closed (returns `""`) when `raw_creator` is empty instead of escalating to root.
+/// Pre-cutover Rust flows without `flow_meta` are explicitly stamped `"/principals/root"` at boot.
+priv fn dm_resolve_legacy_or_creator_actor(api: wrath_api.ApiState, raw_creator: str) -> str {
+    let trimmed = std.text.trim(raw_creator)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    if trimmed == "/principals/root" {
+        if api.kernel.principals.contains("/principals/root") {
+            return "/principals/root"
+        }
+        if api.bearer_principal_id.len() > 0u64 && api.kernel.principals.contains(api.bearer_principal_id) {
+            return api.bearer_principal_id.clone()
+        }
+        return "/principals/root"
+    }
+    trimmed
+}
+
+/// Validates optional `x-wrath-agent-session` header before cloning daemon state or entering admin routes.
+/// Delegates to `wrath_api.ap_check_agent_session_header` so guest tokens cannot select `local-stdio-dev`.
+priv fn dm_check_agent_session_preauth(
+    api: wrath_api.ApiState,
+    req: wrath_api.HttpRequest,
+    principal_id: str,
+) -> Result<bool, wrath_api.HttpResponse> {
+    let seen = false
+    let found: str = ""
+    for i in 0u64..req.headers.len() {
+        let h = req.headers[i]
+        if std.text.eq_ignore_ascii_case(h.name, "x-wrath-agent-session") {
+            if seen {
+                return Result<bool, wrath_api.HttpResponse>.Err {
+                    error: wrath_api.error_response(400u16, "invalid_agent_session", "Send one valid assistant session mode.")
+                }
+            }
+            seen = true
+            found = h.value.clone()
+        }
+    }
+    let hdr_opt: Option<str> = if seen { Option<str>.Some(move found) } else { Option<str>.None }
+    match wrath_api.ap_check_agent_session_header(api, principal_id, req.is_loopback, hdr_opt) {
+        Result.Ok { value } => Result<bool, wrath_api.HttpResponse>.Ok { value: value }
+        Result.Err { error } => {
+            if error == "invalid_agent_session" {
+                Result<bool, wrath_api.HttpResponse>.Err {
+                    error: wrath_api.error_response(400u16, "invalid_agent_session", "Send one valid assistant session mode.")
+                }
+            } else {
+                Result<bool, wrath_api.HttpResponse>.Err {
+                    error: wrath_api.error_response(403u16, "forbidden", error)
+                }
+            }
+        }
+    }
+}
+
+/// Returns true iff an authenticated caller is permitted to mutate routines/flows/scenes
+/// (matching `wrath_api`'s exact `flow.manage@1` rule so `FlowState` is always snapshotted for
+/// authorized writes while avoiding deep clones for unauthorized callers).
+priv fn dm_caller_can_manage_automation_preauth(
+    api: wrath_api.ApiState,
+    principal_id: str,
+    is_loopback: bool,
+    agent_downgraded: bool,
+    now_ns: i64,
+) -> bool {
+    if agent_downgraded || principal_id.len() == 0u64 {
+        return false
+    }
+    if dm_is_root_or_admin_actor(api, principal_id, agent_downgraded) {
+        return true
+    }
+    if dm_principal_is_agent_or_llm(api, principal_id, agent_downgraded) || dm_principal_is_guest(api, principal_id) {
+        return false
+    }
+    let taint = wrath_api.auth_class_taint(wrath_api.ApiAuthClass.Bearer, api.bearer_taint, is_loopback)
+    if api.kernel.principals.get_view(principal_id) is .Some(p) {
+        if p.kind == wrath_core.PrincipalKind.Plugin {
+            taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+        }
+    }
+    let flow_path = wrath_core.ThingPath { raw: "/adapters/flow" }
+    let flow_schema = wrath_core.SchemaName { name: "flow.manage", major: 1u16 }
+    if wrath_core.grant_evaluate(
+        api.kernel.grants,
+        principal_id,
+        wrath_core.BusAction.Request,
+        flow_path.clone(),
+        flow_schema.clone(),
+        taint,
+        now_ns,
+    ) != wrath_core.GrantEffect.Allow {
+        return false
+    }
+    let untrusted = wrath_core.taint_is_untrusted(taint)
+    let has_exact = false
+    api.kernel.grants.by_id.for_each(|_gid: wrath_core.Uuid128, g: wrath_core.Grant| {
+        let expired = match g.expires_at_ns {
+            .Some(exp) => exp <= now_ns
+            .None => false
+        }
+        if !has_exact
+            && g.principal_id == principal_id
+            && g.effect == wrath_core.GrantEffect.Allow
+            && g.action == wrath_core.BusAction.Request
+            && !expired
+            && wrath_core.glob_matches(g.path, flow_path)
+            && !(g.constraints.deny_tainted && untrusted)
+            && !(g.constraints.deny_tainted_llm && taint == wrath_core.Taint.ExternalUntrusted)
+        {
+            match g.schema {
+                wrath_core.SchemaPattern.Exact { schema: gs } => {
+                    if gs == flow_schema {
+                        has_exact = true
+                    }
+                }
+                wrath_core.SchemaPattern.Any
+                | wrath_core.SchemaPattern.Family { .. }
+                | wrath_core.SchemaPattern.Prefix { .. } => {}
+            }
+        }
+    })
+    has_exact
+}
+
+/// Parses an optional `caused_by` UUID field from a JSON request body.
+priv fn dm_extract_caused_by_from_body(body_json: str) -> Option<wrath_core.EventId> {
+    if dm_extract_json_str_field(body_json, "caused_by") is .Some(raw) {
+        let trimmed = std.text.trim(raw)
+        if trimmed.len() > 0u64 {
+            let u_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(trimmed)
+            if u_res is Result.Ok { value: u } {
+                return Option<wrath_core.EventId>.Some(wrath_core.EventId { id: u })
+            }
+            return Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_zero() })
+        }
+    }
+    Option<wrath_core.EventId>.None
+}
+
+/// Resolves taint for an optional `caused_by` event ID (fail-closed to `ExternalUntrusted` when unknown).
+priv fn dm_caused_by_taint_for(api: wrath_api.ApiState, caused_by_opt: Option<wrath_core.EventId>) -> wrath_core.Taint {
+    let .Some(eid) = caused_by_opt else {
+        return wrath_core.Taint.Clean
+    }
+    if api.kernel.causality.taints.get_cloned(eid) is .Some(t) {
+        return t
+    }
+    let found: Option<wrath_core.Taint> = Option<wrath_core.Taint>.None
+    api.kernel.retained.for_each(|_k: wrath_core.RetainedKey, ev: wrath_core.Event| {
+        if found is .None && ev.id == eid {
+            found = Option<wrath_core.Taint>.Some(ev.causality.taint)
+        }
+    })
+    match found {
+        .Some(t) => t
+        .None => wrath_core.Taint.ExternalUntrusted
+    }
+}
+
+/// Resolves the server-authoritative taint for an authenticated bearer caller (matching `wrath_api`).
+priv fn dm_caller_resolve_taint(
+    api: wrath_api.ApiState,
+    principal_id: str,
+    is_loopback: bool,
+    agent_downgraded: bool,
+    caused_by_opt: Option<wrath_core.EventId>,
+) -> wrath_core.Taint {
+    let taint = wrath_api.auth_class_taint(wrath_api.ApiAuthClass.Bearer, api.bearer_taint, is_loopback)
+    if api.kernel.principals.get_view(principal_id) is .Some(p) {
+        if p.kind == wrath_core.PrincipalKind.Llm {
+            taint = wrath_core.merge_taint(taint, wrath_core.Taint.LlmGenerated)
+        } else if p.kind == wrath_core.PrincipalKind.Plugin {
+            taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+        }
+    }
+    if dm_principal_is_agent_or_llm(api, principal_id, agent_downgraded) {
+        taint = wrath_core.merge_taint(taint, wrath_core.Taint.LlmGenerated)
+    }
+    wrath_core.merge_taint(taint, dm_caused_by_taint_for(api, caused_by_opt))
+}
+
+/// Result of daemon-level extra target authorization (canonical power aliases and Hue group membership).
+@derive(Eq, Show)
+priv enum DmExtraAuthzDecision {
+    Allow
+    Ask { message: str }
+    Deny { message: str }
+}
+
+/// Returns true iff `schema_tag` is a canonical binary power-control schema (`switch@1`/`on_off@1`).
+priv fn dm_is_power_control_schema(schema_tag: str) -> bool {
+    schema_tag == "switch@1"
+        || schema_tag == "on_off@1"
+        || schema_tag == "switch.request@1"
+        || schema_tag == "on_off.request@1"
+}
+
+/// Returns true iff a `brightness@1` / `brightness.request@1` payload actuates power (`level == 0` or `> 0`,
+/// or missing/unparseable level failing closed).
+priv fn dm_brightness_payload_changes_power(payload_json: str) -> bool {
+    let trimmed = std.text.trim(payload_json)
+    if trimmed.len() == 0u64 {
+        return true
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(trimmed, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return true }
+    if (dm_json_get_opt(doc, "level") is .Some(_)) || (dm_json_get_opt(doc, "brightness") is .Some(_)) {
+        return true
+    }
+    true
+}
+
+/// Returns true iff `grants` contains an active explicit `Deny` matching `(principal_id, action, path, schema)`.
+priv fn dm_has_explicit_deny_for_schema(
+    grants: wrath_core.GrantState,
+    principal_id: str,
+    action: wrath_core.BusAction,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    now_ns: i64,
+) -> bool {
+    let denied = false
+    grants.by_id.for_each(|_id: wrath_core.Uuid128, g: wrath_core.Grant| {
+        if !denied && g.effect == wrath_core.GrantEffect.Deny && g.principal_id == principal_id && g.action == action {
+            let expired = match g.expires_at_ns {
+                .Some(exp) => exp <= now_ns
+                .None => false
+            }
+            if !expired && wrath_core.glob_matches(g.path, path) && wrath_core.schema_pattern_matches(g.schema, schema) {
+                denied = true
+            }
+        }
+    })
+    denied
+}
+
+/// Returns true iff `schema_tag` is a brightness command whose payload may change power (`level == 0` or `> 0`).
+priv fn dm_is_brightness_power_change(schema_tag: str, payload_json: str) -> bool {
+    (schema_tag == "brightness@1" || schema_tag == "brightness.request@1")
+        && dm_brightness_payload_changes_power(payload_json)
+}
+
+/// Evaluates full `switch@1` `Request` authorization (`Allow`/`Ask`/`Deny`) for a brightness power-change alias.
+priv fn dm_eval_switch_power_alias_authz(
+    grants: wrath_core.GrantState,
+    caller_id: str,
+    path: wrath_core.ThingPath,
+    eff_taint: wrath_core.Taint,
+    now_ns: i64,
+) -> wrath_core.GrantEffect {
+    wrath_core.grant_evaluate(
+        grants,
+        caller_id,
+        wrath_core.BusAction.Request,
+        path,
+        wrath_core.SchemaName { name: "switch", major: 1u16 },
+        eff_taint,
+        now_ns,
+    )
+}
+
+/// Checks explicit `Request` `Deny` grants for `schema`, its canonical `switch@1` <-> `on_off@1` aliases,
+/// and `switch@1` power aliases for `brightness@1` / `brightness.request@1` `level == 0` / `> 0` changes.
+priv fn dm_has_canonical_request_deny_with_payload(
+    grants: wrath_core.GrantState,
+    principal_id: str,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    payload_json: str,
+    now_ns: i64,
+) -> bool {
+    if dm_has_explicit_deny_for_schema(grants, principal_id, wrath_core.BusAction.Request, path.clone(), schema.clone(), now_ns) {
+        return true
+    }
+    let tag = wrath_core.schema_name_text(schema)
+    let check_power_aliases = dm_is_power_control_schema(tag)
+        || dm_is_brightness_power_change(tag, payload_json)
+    if check_power_aliases {
+        let aliases: [str; 4] = ["switch@1", "on_off@1", "switch.request@1", "on_off.request@1"]
+        for i in 0u64..4u64 {
+            let alt_tag = aliases[i]
+            if alt_tag == tag {
+                continue
+            }
+            let alt_res: Result<wrath_core.SchemaName, DaemonError> = try dm_parse_schema(alt_tag)
+            if alt_res is Result.Ok { value: alt_sc } {
+                if dm_has_explicit_deny_for_schema(grants, principal_id, wrath_core.BusAction.Request, path.clone(), alt_sc, now_ns) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks per-member authorization for a Hue room/zone/grouped_light target.
+/// Fails closed when membership is unresolved (`Option.None` or empty), and requires individual
+/// `Allow` (enforcing `Ask`, canonical power `Deny`, and protected-load restrictions) on every member.
+priv fn dm_check_hue_group_member_authz(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    eff_taint: wrath_core.Taint,
+    path_raw: str,
+    tp: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    schema_tag: str,
+    payload_json: str,
+    now_ns: i64,
+) -> DmExtraAuthzDecision {
+    let .Some(hidx) = dm_find_adapter_index(state, "hue") else {
+        return DmExtraAuthzDecision.Allow
+    }
+    let owner_is_other = match wrath_core.path_get(state.api.kernel.paths, tp) {
+        .Some(rec) => rec.owner_id != "hue" && rec.owner_id != "/adapters/hue"
+        .None => false
+    }
+    if owner_is_other {
+        return DmExtraAuthzDecision.Allow
+    }
+    let hue_json = state.adapters[hidx].state_json
+    let bus_path = dm_normalize_bus_path(path_raw)
+    let raw_path = dm_normalize_bus_path(dm_unrewrite_adapter_path(state, "hue", path_raw))
+    if bus_path.len() == 0u64 {
+        return DmExtraAuthzDecision.Allow
+    }
+    let is_group = wrath_adapters.hue_is_group_or_room_path(hue_json, raw_path)
+        || (bus_path != raw_path && wrath_adapters.hue_is_group_or_room_path(hue_json, bus_path))
+    if !is_group {
+        return DmExtraAuthzDecision.Allow
+    }
+    let members_opt: Option<Vec<str>> = match wrath_adapters.hue_room_member_paths(hue_json, raw_path) {
+        .Some(ms) => Option<Vec<str>>.Some(move ms)
+        .None => if bus_path != raw_path {
+            wrath_adapters.hue_room_member_paths(hue_json, bus_path)
+        } else {
+            Option<Vec<str>>.None
+        }
+    }
+    let .Some(members) = members_opt else {
+        return DmExtraAuthzDecision.Deny { message: "Hue group membership is unresolved; refusing group command." }
+    }
+    if members.len() == 0u64 {
+        return DmExtraAuthzDecision.Deny { message: "Hue group membership is unresolved; refusing group command." }
+    }
+    let any_ask = false
+    let is_llm = dm_principal_is_agent_or_llm(state.api, caller_id, agent_downgraded)
+    let is_guest = dm_principal_is_guest(state.api, caller_id)
+    for i in 0u64..members.len() {
+        let m_norm = dm_normalize_bus_path(members[i])
+        if m_norm.len() == 0u64 {
+            return DmExtraAuthzDecision.Deny { message: "Hue group membership contains an invalid member path." }
+        }
+        let m_mapped = dm_normalize_bus_path(dm_rewrite_adapter_path(state, "hue", m_norm))
+        let mp_norm = wrath_core.ThingPath { raw: m_norm.clone() }
+        if dm_has_canonical_request_deny_with_payload(state.api.kernel.grants, caller_id, mp_norm.clone(), schema.clone(), payload_json, now_ns) {
+            return DmExtraAuthzDecision.Deny { message: "Your access explicitly denies one or more devices in that room." }
+        }
+        if m_mapped.len() > 0u64 && m_mapped != m_norm {
+            let mp_mapped = wrath_core.ThingPath { raw: m_mapped.clone() }
+            if dm_has_canonical_request_deny_with_payload(state.api.kernel.grants, caller_id, mp_mapped, schema.clone(), payload_json, now_ns) {
+                return DmExtraAuthzDecision.Deny { message: "Your access explicitly denies one or more devices in that room." }
+            }
+        }
+        let eff_member_path = if m_mapped.len() > 0u64
+            && state.api.kernel.paths.by_path.contains(wrath_core.ThingPath { raw: m_mapped.clone() })
+        {
+            m_mapped.clone()
+        } else if state.api.kernel.paths.by_path.contains(mp_norm) {
+            m_norm.clone()
+        } else if m_mapped.len() > 0u64 {
+            m_mapped.clone()
+        } else {
+            m_norm.clone()
+        }
+        if (is_llm || is_guest)
+            && (dm_is_event_protected(state, eff_member_path, schema.clone(), schema_tag)
+                || (m_norm != eff_member_path && dm_is_event_protected(state, m_norm, schema.clone(), schema_tag)))
+        {
+            return DmExtraAuthzDecision.Deny { message: "Your access does not allow controlling a protected device in that room." }
+        }
+        let member_tp = wrath_core.ThingPath { raw: eff_member_path }
+        let ge = wrath_core.grant_evaluate(
+            state.api.kernel.grants,
+            caller_id,
+            wrath_core.BusAction.Request,
+            member_tp.clone(),
+            schema.clone(),
+            eff_taint,
+            now_ns,
+        )
+        match ge {
+            wrath_core.GrantEffect.Allow => {}
+            wrath_core.GrantEffect.Ask => { any_ask = true }
+            wrath_core.GrantEffect.Deny => {
+                return DmExtraAuthzDecision.Deny { message: "Your access does not allow controlling every device in that room." }
+            }
+        }
+        if dm_is_brightness_power_change(schema_tag, payload_json) {
+            match dm_eval_switch_power_alias_authz(state.api.kernel.grants, caller_id, member_tp, eff_taint, now_ns) {
+                wrath_core.GrantEffect.Allow => {}
+                wrath_core.GrantEffect.Ask => { any_ask = true }
+                wrath_core.GrantEffect.Deny => {
+                    return DmExtraAuthzDecision.Deny { message: "Your access does not allow switching power on every device in that room." }
+                }
+            }
+        }
+    }
+    if any_ask {
+        DmExtraAuthzDecision.Ask { message: "One or more devices in that room require approval." }
+    } else {
+        DmExtraAuthzDecision.Allow
+    }
+}
+
+/// Returns true iff `(path_raw, schema)` targets a `SafetyClass.Critical` schema or mounted device.
+priv fn dm_is_target_critical(
+    state: DaemonState,
+    path_raw: str,
+    schema: wrath_core.SchemaName,
+    schema_tag: str,
+) -> bool {
+    if wrath_core.schema_is_critical(state.api.kernel.schemas, schema) {
+        return true
+    }
+    if state.api.kernel.schemas.entries.get_view(schema) is .Some(entry) {
+        if entry.safety == wrath_traits.SafetyClass.Critical {
+            return true
+        }
+    }
+    if wrath_traits.registry_safety(state.api.registry, schema_tag) is .Some(s) {
+        if s == wrath_traits.SafetyClass.Critical {
+            return true
+        }
+    }
+    if state.api.registry.by_tag.get_view(schema_tag) is .Some(spec) {
+        if spec.control is wrath_traits.TraitControl.Writable { safety, .. } {
+            if safety == wrath_traits.SafetyClass.Critical {
+                return true
+            }
+        }
+    }
+    if path_raw.len() > 0u64 {
+        let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+        if state.api.kernel.paths.by_path.get_cloned(tp) is .Some(tid) {
+            if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+                for i in 0u64..rec.schemas_emitted.len() {
+                    if wrath_core.schema_is_critical(state.api.kernel.schemas, rec.schemas_emitted[i]) {
+                        return true
+                    }
+                    if state.api.kernel.schemas.entries.get_view(rec.schemas_emitted[i]) is .Some(e) {
+                        if e.safety == wrath_traits.SafetyClass.Critical {
+                            return true
+                        }
+                    }
+                }
+                for i in 0u64..rec.schemas_accepted.len() {
+                    if wrath_core.schema_is_critical(state.api.kernel.schemas, rec.schemas_accepted[i]) {
+                        return true
+                    }
+                    if state.api.kernel.schemas.entries.get_view(rec.schemas_accepted[i]) is .Some(e) {
+                        if e.safety == wrath_traits.SafetyClass.Critical {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks extra daemon-level authorization rules (canonical power-control aliases, full `switch@1`
+/// authorization for `brightness@1` power changes, and per-member Hue room/group authorization).
+priv fn dm_check_request_target_extra_authz_full(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    eff_taint: wrath_core.Taint,
+    path_raw: str,
+    schema_tag: str,
+    payload_json: str,
+    now_ns: i64,
+) -> DmExtraAuthzDecision {
+    if caller_id.len() == 0u64 {
+        return DmExtraAuthzDecision.Deny { message: "Caller identity is required." }
+    }
+    if !agent_downgraded && dm_principal_is_system(state.api, caller_id) {
+        return DmExtraAuthzDecision.Allow
+    }
+    let tp_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(path_raw)
+    let sc_res: Result<wrath_core.SchemaName, DaemonError> = try dm_parse_schema(schema_tag)
+    let Result.Ok { value: tp } = tp_res else { return DmExtraAuthzDecision.Allow }
+    let Result.Ok { value: sc } = sc_res else { return DmExtraAuthzDecision.Allow }
+    if dm_has_canonical_request_deny_with_payload(state.api.kernel.grants, caller_id, tp.clone(), sc.clone(), payload_json, now_ns) {
+        return DmExtraAuthzDecision.Deny { message: "Your access explicitly denies controlling that device." }
+    }
+    let switch_ask = false
+    if dm_is_brightness_power_change(schema_tag, payload_json) {
+        match dm_eval_switch_power_alias_authz(state.api.kernel.grants, caller_id, tp.clone(), eff_taint, now_ns) {
+            wrath_core.GrantEffect.Allow => {}
+            wrath_core.GrantEffect.Ask => { switch_ask = true }
+            wrath_core.GrantEffect.Deny => {
+                return DmExtraAuthzDecision.Deny { message: "Your access does not allow switching power on that device." }
+            }
+        }
+    }
+    let group_dec = dm_check_hue_group_member_authz(state, caller_id, agent_downgraded, eff_taint, path_raw, tp, sc, schema_tag, payload_json, now_ns)
+    if switch_ask && (group_dec is DmExtraAuthzDecision.Allow) {
+        DmExtraAuthzDecision.Ask { message: "Switching power on that device requires approval." }
+    } else {
+        move group_dec
+    }
+}
+
+/// Authorizes the resolved `(target_path, target_schema)` of `device.toggle.request@1` against the original caller.
+priv fn dm_authorize_resolved_toggle_target(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    eff_taint: wrath_core.Taint,
+    target_path: str,
+    target_schema: str,
+    now_ns: i64,
+) -> Option<(u16, str, str)> {
+    let tp_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(target_path)
+    let Result.Ok { value: tp } = tp_res else {
+        return Option<(u16, str, str)>.Some((400u16, "bad_request", "Invalid toggle target path."))
+    }
+    let sc_res: Result<wrath_core.SchemaName, DaemonError> = try dm_parse_schema(target_schema)
+    let Result.Ok { value: sc } = sc_res else {
+        return Option<(u16, str, str)>.Some((400u16, "bad_request", "Invalid toggle target schema."))
+    }
+    if !state.api.kernel.paths.by_path.contains(tp.clone()) {
+        return Option<(u16, str, str)>.Some((400u16, "unknown_path", "That device is not known to the hub. It may have been removed or renamed."))
+    }
+    if !agent_downgraded && dm_principal_is_system(state.api, caller_id) {
+        return Option<(u16, str, str)>.None
+    }
+    if caller_id.len() == 0u64 || dm_is_principal_token_revoked(state.api, caller_id) {
+        return Option<(u16, str, str)>.Some((403u16, "not_allowed", "Caller is not allowed to toggle that device."))
+    }
+    match dm_check_request_target_extra_authz_full(state, caller_id, agent_downgraded, eff_taint, target_path, target_schema, "", now_ns) {
+        DmExtraAuthzDecision.Allow => {}
+        DmExtraAuthzDecision.Ask { message } => {
+            return Option<(u16, str, str)>.Some((403u16, "approval_required", message))
+        }
+        DmExtraAuthzDecision.Deny { message } => {
+            return Option<(u16, str, str)>.Some((403u16, "not_allowed", message))
+        }
+    }
+    let is_llm = dm_principal_is_agent_or_llm(state.api, caller_id, agent_downgraded)
+    let is_guest = dm_principal_is_guest(state.api, caller_id)
+    if eff_taint == wrath_core.Taint.ExternalUntrusted && is_llm {
+        return Option<(u16, str, str)>.Some((403u16, "tainted_causal_chain", "This request follows untrusted external input and cannot be executed."))
+    }
+    if dm_is_event_protected(state, target_path, sc.clone(), target_schema) && (is_llm || is_guest) {
+        return Option<(u16, str, str)>.Some((403u16, "not_allowed", "Your access does not allow toggling a protected or critical device."))
+    }
+    let ge = wrath_core.grant_evaluate(
+        state.api.kernel.grants,
+        caller_id,
+        wrath_core.BusAction.Request,
+        tp,
+        sc.clone(),
+        eff_taint,
+        now_ns,
+    )
+    let role_opt = if agent_downgraded {
+        Option<str>.None
+    } else {
+        dm_principal_token_role_opt(state.api, caller_id)
+    }
+    let is_ask_first = !is_llm && !is_guest && role_opt == Option<str>.Some("family")
+    let eff_ge = if is_ask_first
+        && ge == wrath_core.GrantEffect.Allow
+        && dm_is_target_critical(state, target_path, sc, target_schema)
+    {
+        wrath_core.GrantEffect.Ask
+    } else {
+        ge
+    }
+    if eff_ge == wrath_core.GrantEffect.Ask {
+        if eff_taint == wrath_core.Taint.ExternalUntrusted {
+            return Option<(u16, str, str)>.Some((403u16, "tainted_causal_chain", "This request follows untrusted external input and cannot be executed."))
+        }
+        return Option<(u16, str, str)>.Some((403u16, "approval_required", "Toggling that device requires approval."))
+    }
+    if eff_ge != wrath_core.GrantEffect.Allow {
+        return Option<(u16, str, str)>.Some((403u16, "not_allowed", "Your access does not allow toggling that device."))
+    }
+    Option<(u16, str, str)>.None
+}
+
+/// Emits a daemon-internal synthetic `EventKind.System` rejection for a pending request when the daemon
+/// itself cannot deliver it (e.g. adapter disabled/not running, queue overflow, or delivery failure).
+priv fn dm_reject_pending_request_system(
+    mut state: DaemonState,
+    cid_str: str,
+    err_code: str,
+    message: str,
+    now_ns: i64,
+) {
+    if cid_str.len() == 0u64 {
+        return
+    }
+    let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(cid_str)
+    let Result.Ok { value: cid_u } = cid_res else { return }
+    let cid_canon = wrath_core.uuid_to_canonical(cid_u)
+    let cid = wrath_core.CorrelationId { id: cid_u }
+    let .Some(req) = state.api.kernel.pending_requests.get_cloned(cid) else { return }
+    let ew: std.json.Writer = std.json.Writer.new()
+    ew.begin_object()
+    ew.field_bool("ok", false)
+    ew.field_str("error", err_code)
+    ew.field_str("message", message)
+    ew.end_object()
+    let payload = ew.finish()
+    let _ = try dm_ensure_system_principal(mut state, now_ns)
+    let sys_ev = dm_build_response_event(
+        mut state,
+        wrath_core.EventKind.System,
+        req.target_path.raw,
+        "request.rejected@1",
+        payload,
+        Option<wrath_core.CorrelationId>.Some(cid),
+        "wrathd:system",
+        wrath_core.EventOrigin.System,
+        now_ns,
+    )
+    if wrath_core.resolve_pending_request(mut state.api.kernel, cid, move sys_ev) is .Some(eff) {
+        let cid_for_bridge = cid_canon.clone()
+        let payload_for_bridge = payload.clone()
+        dm_store_completed_response(mut state, DmCompletedResponse {
+            correlation_id: move cid_canon
+            ok: false
+            payload_json: move payload
+            schema: "request.rejected@1"
+        })
+        let _ = try dm_dispatch_kernel_effect(mut state, eff, now_ns)
+        dm_propagate_toggle_bridge_response(mut state, cid_for_bridge, false, payload_for_bridge, "request.rejected@1", req.target_path.raw, now_ns)
+    }
+}
+
+/// Parses an optional boolean field from a JSON object payload string.
+priv fn dm_json_payload_opt_bool(payload_json: str, key: str) -> Option<bool> {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return Option<bool>.None }
+    match dm_json_get_opt(doc, key) {
+        .Some(std.json.Value.Bool { value }) => Option<bool>.Some(value)
+        .Some(_) | .None => Option<bool>.None
+    }
+}
+
+/// Propagates a resolved child correlation of a nested `device.toggle.request@1` back to its wrapper
+/// correlation recorded in `state.toggle_corr_bridge` so synchronous and SSE callers never time out.
+priv fn dm_propagate_toggle_bridge_response(
+    mut state: DaemonState,
+    child_cid_key: str,
+    ok: bool,
+    payload_json: str,
+    schema_tag: str,
+    target_path: str,
+    now_ns: i64,
+) {
+    if child_cid_key.len() == 0u64 {
+        return
+    }
+    let .Some(wrapper_raw) = state.toggle_corr_bridge.remove(child_cid_key) else {
+        return
+    }
+    let w_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(wrapper_raw)
+    let Result.Ok { value: wrap_u } = w_res else { return }
+    let wrap_canon = wrath_core.uuid_to_canonical(wrap_u)
+    let wrap_cid = wrath_core.CorrelationId { id: wrap_u }
+    let is_rej = !ok && schema_tag == "request.rejected@1"
+    let wrap_schema: str = if ok {
+        "device.toggle.response@1"
+    } else if is_rej {
+        "request.rejected@1"
+    } else {
+        "adapter.error@1"
+    }
+    let wrap_payload: str = if ok {
+        let on_opt: Option<bool> = match state.last_http_request {
+            .Some(lhr) => if lhr.is_toggle && lhr.correlation_id == wrap_canon {
+                Option<bool>.Some(lhr.toggle_next_on)
+            } else {
+                dm_json_payload_opt_bool(payload_json, "on")
+            }
+            .None => dm_json_payload_opt_bool(payload_json, "on")
+        }
+        let tw: std.json.Writer = std.json.Writer.new()
+        tw.begin_object()
+        tw.field_bool("ok", true)
+        tw.field_str("path", target_path)
+        if on_opt is .Some(on_val) {
+            tw.field_bool("on", on_val)
+        }
+        tw.end_object()
+        tw.finish()
+    } else {
+        payload_json.clone()
+    }
+    dm_store_completed_response(mut state, DmCompletedResponse {
+        correlation_id: wrap_canon.clone()
+        ok: ok
+        payload_json: wrap_payload.clone()
+        schema: wrap_schema.clone()
+    })
+    if state.api.kernel.pending_requests.contains(wrap_cid) {
+        let _ = try dm_ensure_internal_principals(mut state, now_ns)
+        let flow_mounted = state.api.kernel.paths.by_path.contains(wrath_core.ThingPath { raw: "/adapters/flow" })
+        let use_flow_owner = !is_rej && flow_mounted && state.api.kernel.principals.contains("wrathd:flow")
+        let ev_kind = if use_flow_owner { wrath_core.EventKind.Response } else { wrath_core.EventKind.System }
+        let responder_id = if use_flow_owner { "wrathd:flow" } else { "wrathd:system" }
+        let ev_origin = if use_flow_owner { wrath_core.EventOrigin.Local } else { wrath_core.EventOrigin.System }
+        let wrap_ev = dm_build_response_event(
+            mut state,
+            ev_kind,
+            "/adapters/flow",
+            wrap_schema,
+            wrap_payload,
+            Option<wrath_core.CorrelationId>.Some(wrap_cid),
+            responder_id,
+            ev_origin,
+            now_ns,
+        )
+        if wrath_core.resolve_pending_request(mut state.api.kernel, wrap_cid, move wrap_ev) is .Some(wrap_eff) {
+            let _ = try dm_dispatch_kernel_effect(mut state, wrap_eff, now_ns)
+        }
+    }
+}
+
+/// Returns true iff `adapter_id` owns `req.target_path` (mounted at or before `req.created_at_ns`).
+priv fn dm_can_adapter_respond_to_request(
+    state: DaemonState,
+    adapter_id: str,
+    req: wrath_core.PendingRequest,
+) -> bool {
+    if adapter_id.len() == 0u64 {
+        return false
+    }
+    match wrath_core.path_get(state.api.kernel.paths, req.target_path) {
+        .Some(rec) => rec.owner_id == adapter_id && rec.mounted_at_ns <= req.created_at_ns
+        .None => adapter_id == "wrathd:system"
+    }
+}
+
+/// Computes `(tainted_by_external, llm_derived)` recorder provenance flags for a kernel event.
+priv fn dm_event_taint_flags(event: wrath_core.Event, api: wrath_api.ApiState) -> (bool, bool) {
+    let ext = event.causality.taint == wrath_core.Taint.ExternalUntrusted
+        || event.provenance.origin == wrath_core.EventOrigin.ExternalUntrusted
+    let llm = event.causality.taint == wrath_core.Taint.LlmGenerated
+        || dm_principal_is_llm(api, event.provenance.principal_id)
+    (ext, llm)
+}
+
+/// Reads an optional boolean key from a JSON object payload string, returning `fallback` when absent.
+priv fn dm_json_payload_opt_bool_default(payload_json: str, key: str, fallback: bool) -> bool {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    match doc_opt {
+        .Some(doc) => dm_json_opt_bool_default(doc, key, fallback)
+        .None => fallback
+    }
+}
+
+/// Copies any missing `state.protected_loads` entries into `state.api.protected_loads`.
+priv fn dm_sync_protected_loads_to_api(mut state: DaemonState) {
+    if state.protected_loads.len() == 0u64 {
+        return
+    }
+    let items = state.protected_loads.to_vec_cloned()
+    for i in 0u64..items.len() {
+        if !state.api.protected_loads.contains(items[i]) {
+            let _ = state.api.protected_loads.insert(items[i].clone())
+        }
+    }
+}
+
+/// Synchronizes tracked target identity generations between `state.reserved_identities`,
+/// `state.api.thing_generations`, and (when `sync_rec_gen` is true) mounted `ThingRecord.generation`
+/// so newly opened approvals hash and record the actual target generation.
+priv fn dm_sync_thing_generations_to_api(mut state: DaemonState, sync_rec_gen: bool) {
+    let res_paths = state.reserved_identities.keys_cloned()
+    for i in 0u64..res_paths.len() {
+        let p = res_paths[i]
+        if state.reserved_identities.get_cloned(p) is .Some(ri) {
+            if ri.generation > 0u64 {
+                if state.api.kernel.paths.by_path.get_cloned(wrath_core.ThingPath { raw: p.clone() }) is .Some(tid) {
+                    if ri.uuid == tid.id {
+                        state.api.thing_generations.insert(p.clone(), ri.generation)
+                        if sync_rec_gen {
+                            if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+                                if rec.generation != ri.generation {
+                                    let upd = rec
+                                    upd.generation = ri.generation
+                                    state.api.kernel.paths.by_id.insert(tid, move upd)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sync_rec_gen {
+        let api_paths = state.api.thing_generations.keys_cloned()
+        for i in 0u64..api_paths.len() {
+            let p = api_paths[i]
+            if state.api.thing_generations.get_cloned(p) is .Some(g) {
+                if g > 0u64 {
+                    if state.api.kernel.paths.by_path.get_cloned(wrath_core.ThingPath { raw: p.clone() }) is .Some(tid) {
+                        if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+                            if rec.generation != g {
+                                let upd = rec
+                                upd.generation = g
+                                state.api.kernel.paths.by_id.insert(tid, move upd)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rec_updates: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    state.api.kernel.paths.by_id.for_each(|_tid: wrath_core.ThingId, rec: wrath_core.ThingRecord| {
+        if rec.generation > 1u64
+            && !state.reserved_identities.contains(rec.path.raw)
+            && !state.api.thing_generations.contains(rec.path.raw)
+        {
+            rec_updates.push((rec.path.raw.clone(), rec.generation))
+        }
+    })
+    for i in 0u64..rec_updates.len() {
+        state.api.thing_generations.insert(rec_updates[i].0.clone(), rec_updates[i].1)
+    }
+}
+
+/// Returns the actual current target generation for `(path, tid, rec)` (defaulting to `1`).
+priv fn dm_current_target_generation(
+    state: DaemonState,
+    path: wrath_core.ThingPath,
+    tid: wrath_core.ThingId,
+    rec: wrath_core.ThingRecord,
+) -> u64 {
+    if state.reserved_identities.get_cloned(path.raw) is .Some(ri) {
+        if ri.uuid == tid.id && ri.generation > 0u64 {
+            return ri.generation
+        }
+    }
+    if rec.path.raw != path.raw {
+        if state.reserved_identities.get_cloned(rec.path.raw) is .Some(ri) {
+            if ri.uuid == tid.id && ri.generation > 0u64 {
+                return ri.generation
+            }
+        }
+    }
+    if state.api.thing_generations.get_cloned(path.raw) is .Some(g) {
+        if g > 0u64 {
+            return g
+        }
+    }
+    if rec.path.raw != path.raw {
+        if state.api.thing_generations.get_cloned(rec.path.raw) is .Some(g) {
+            if g > 0u64 {
+                return g
+            }
+        }
+    }
+    if rec.generation > 0u64 {
+        return rec.generation
+    }
+    1u64
+}
+

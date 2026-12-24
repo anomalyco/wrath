@@ -1,0 +1,740 @@
+namespace wrath_adapters
+
+/// 2026-12-20T12:00:00Z in epoch nanoseconds.
+priv const ASR_TEST_NOW_NS: i64 = 1_797_768_000_000_000_000i64
+
+/// 2026-01-01T00:00:00Z in epoch nanoseconds.
+priv const ASR_TEST_JAN1_NS: i64 = 1_767_225_600_000_000_000i64
+
+@derive(Show, std.Json)
+priv struct AsrTestEnergyDaily {
+    pub day_utc: str
+    pub solar_kwh: f64
+    pub import_kwh: f64
+    pub export_kwh: f64
+    pub battery_charge_kwh: f64
+    pub battery_discharge_kwh: f64
+}
+
+priv fn asr_test_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = std.Vec.new<u8>()
+    v.push_bytes(s)
+    v
+}
+
+priv fn asr_test_resp(status: u16, body: str) -> AdapterHttpResp {
+    AdapterHttpResp {
+        status: status
+        headers: std.Vec.new<AdapterHeader>()
+        body: asr_test_bytes(body)
+    }
+}
+
+priv fn asr_test_approx(a: f64, b: f64) -> bool {
+    let diff: f64 = a - b
+    let mag: f64 = if diff < 0.0f64 { -diff } else { diff }
+    mag < 0.0005f64
+}
+
+priv fn asr_test_assert_http_secret_only(req: AdapterHttpReq, expected_ref: str) {
+    assert req.scheme == "https"
+    assert req.secret_headers.len() == 1u64
+    assert req.secret_refs.len() == 1u64
+    assert req.secret_headers[0u64] == "Authorization"
+    assert req.secret_refs[0u64] == expected_ref
+    for i in 0u64..req.headers.len() {
+        assert !std.text.eq_ignore_ascii_case(req.headers[i].name, "authorization")
+        assert !std.text.contains(req.headers[i].value, "Bearer ")
+        assert !std.text.contains(req.headers[i].value, "eyJ")
+    }
+    assert req.body.len() == 0u64
+}
+
+test "asr_meta_contract_and_form_fields" {
+    let meta: AdapterMeta = sunrun_meta()
+    assert meta.id == "sunrun"
+    assert meta.display_name == "Sunrun"
+    assert meta.safety == wrath_traits.SafetyClass.Standard
+    assert meta.egress_scope == wrath_sdk.EgressScope.Cloud
+    assert meta.schemas_emitted.len() == 3u64
+    assert meta.schemas_emitted[0u64] == "energy_daily@1"
+    assert meta.schemas_emitted[1u64] == "name@1"
+    assert meta.schemas_emitted[2u64] == "battery@1"
+    assert meta.schemas_accepted.len() == 0u64
+    assert meta.form_fields.len() == 5u64
+    assert meta.form_fields[0u64].key == "prospect_id"
+    assert !meta.form_fields[0u64].required
+    assert meta.form_fields[1u64].key == "api_host"
+    assert !meta.form_fields[1u64].required
+    assert meta.form_fields[2u64].key == "token_url"
+    assert !meta.form_fields[2u64].required
+    assert meta.form_fields[3u64].key == "sunrun_access_token"
+    assert meta.form_fields[3u64].kind == wrath_traits.FormFieldKind.Secret
+    assert meta.form_fields[4u64].key == "sunrun_refresh_token"
+    assert meta.form_fields[4u64].kind == wrath_traits.FormFieldKind.Secret
+}
+
+test "asr_init_defaults_and_initial_effects" {
+    let out: AdapterOutput = sunrun_init("{\"prospect_id\":\"Site_42-A\"}", ASR_TEST_NOW_NS)?
+    let st: SunrunState = std.json.decode<SunrunState>(out.state_json)?
+    assert st.prospect_id == "Site_42-A"
+    assert st.api_host == "gateway.sunrun.com"
+    assert st.token_url == "https://gateway.sunrun.com/portal-auth/get-user"
+    assert st.last_day_utc == ""
+    assert st.token_expires_ns == 0i64
+    assert st.mounted
+    assert out.effects.len() == 4u64
+
+    let mounted_ok: bool = match out.effects[0u64] {
+        AdapterEffect.MountDevice { path, display_name, schemas_emitted, schemas_accepted, safety } => {
+            assert path == "/sunrun/site-site-42-a"
+            assert display_name == "Sunrun Solar"
+            assert schemas_emitted.len() == 2u64
+            assert schemas_emitted[0u64] == "energy_daily@1"
+            assert schemas_emitted[1u64] == "name@1"
+            assert schemas_accepted.len() == 0u64
+            assert safety == wrath_traits.SafetyClass.Standard
+            true
+        }
+        _ => false
+    }
+    assert mounted_ok
+
+    let name_ok: bool = match out.effects[1u64] {
+        AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+            assert path == "/sunrun/site-site-42-a"
+            assert schema == "name@1"
+            assert payload_json == "{\"name\":\"Sunrun Solar\"}"
+            assert !untrusted
+            true
+        }
+        _ => false
+    }
+    assert name_ok
+
+    let refresh_ok: bool = match out.effects[2u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "sunrun_refresh"
+            assert req.method == "GET"
+            assert req.host == "gateway.sunrun.com"
+            assert req.port == 443u16
+            assert req.path_and_query == "/portal-auth/get-user"
+            asr_test_assert_http_secret_only(req, "secret://sunrun_refresh_token")
+            true
+        }
+        _ => false
+    }
+    assert refresh_ok
+
+    let timer_ok: bool = match out.effects[3u64] {
+        AdapterEffect.ScheduleTimer { timer_id, delay_ms } => {
+            assert timer_id == "sunrun_poll"
+            assert delay_ms == 3_600_000u64
+            true
+        }
+        _ => false
+    }
+    assert timer_ok
+}
+
+test "asr_init_custom_host_and_token_url_and_secret_placeholders" {
+    let cfg: str = "{\"prospect_id\":\"p1\",\"api_host\":\"API.Sunrun.COM\",\"token_url\":\"HTTPS://Auth.Sunrun.COM:8443/oauth/token?v=1\",\"sunrun_access_token\":\"secret://sunrun_access_token\",\"sunrun_refresh_token\":\"secret://sunrun_refresh_token\"}"
+    let out: AdapterOutput = sunrun_init(cfg, ASR_TEST_NOW_NS)?
+    let st: SunrunState = std.json.decode<SunrunState>(out.state_json)?
+    assert st.api_host == "api.sunrun.com"
+    assert st.token_url == "https://auth.sunrun.com:8443/oauth/token?v=1"
+    let refresh_ok: bool = match out.effects[2u64] {
+        AdapterEffect.HttpCall { req, .. } => {
+            assert req.host == "auth.sunrun.com"
+            assert req.port == 8443u16
+            assert req.path_and_query == "/oauth/token?v=1"
+            asr_test_assert_http_secret_only(req, "secret://sunrun_refresh_token")
+            true
+        }
+        _ => false
+    }
+    assert refresh_ok
+}
+
+test "asr_init_rejects_invalid_settings_and_raw_secrets" {
+    assert (try sunrun_init("not-json", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("[]", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    // Omitted or blank prospect_id is allowed and defers mounting until get-user discovery.
+    let disc_init: AdapterOutput = sunrun_init("{}", 0i64)?
+    let disc_st: SunrunState = std.json.decode<SunrunState>(disc_init.state_json)?
+    assert disc_st.prospect_id == "" && !disc_st.mounted
+    assert disc_init.effects.len() == 2u64
+    let blank_init: AdapterOutput = sunrun_init("{\"prospect_id\":\"\"}", 0i64)?
+    let blank_st: SunrunState = std.json.decode<SunrunState>(blank_init.state_json)?
+    assert blank_st.prospect_id == "" && !blank_st.mounted
+    assert (try sunrun_init("{\"prospect_id\":\"../etc\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"a/b\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"a?x=1\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":123}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+
+    // Unsafe hosts and URLs
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"api_host\":\"localhost\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"api_host\":\"127.0.0.1\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"api_host\":\"10.0.0.5\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"api_host\":\"192.168.1.1\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"api_host\":\"169.254.169.254\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"api_host\":\"https://gateway.sunrun.com\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"api_host\":\"foo.localhost\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"http://gateway.sunrun.com/token\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"https://user:pass@gateway.sunrun.com/token\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"https://gateway.sunrun.com/../secret\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"https://gateway.sunrun.com/token#frag\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"https://gateway.sunrun.com:0/token\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"https://gateway.sunrun.com:0443/token\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"https://127.0.0.1/token\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+
+    // Raw secrets rejected
+    let raw_tok: str = "eyJhbGciOiJIUzI1NiJ9.supersecret"
+    let raw_cfg: str = "{\"prospect_id\":\"p1\",\"sunrun_access_token\":\"eyJhbGciOiJIUzI1NiJ9.supersecret\"}"
+    let res: Result<AdapterOutput, AdapterError> = try sunrun_init(raw_cfg, 0i64)
+    let leaked: bool = match res {
+        Result.Err { error: AdapterError.InvalidSettings { detail } } => std.text.contains(detail, raw_tok)
+        _ => true
+    }
+    assert !leaked
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"refresh_token\":\"raw-refresh\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+}
+
+test "asr_step_refresh_then_poll_and_emit_facts" {
+    let init_out: AdapterOutput = sunrun_init("{\"prospect_id\":\"98765\"}", ASR_TEST_NOW_NS)?
+
+    // Refresh succeeds with raw tokens in body: adapter must NEVER persist or log them.
+    let refresh_body: str = "{\"access_token\":\"RAW_ACCESS_SECRET\",\"refresh_token\":\"RAW_REFRESH_SECRET\",\"expires_in\":7200}"
+    let ref_reply: AdapterInput = AdapterInput.HttpReply {
+        req_id: "sunrun_refresh"
+        resp: asr_test_resp(200u16, refresh_body)
+    }
+    let after_ref: AdapterOutput = sunrun_step(init_out.state_json, ref_reply, ASR_TEST_NOW_NS)?
+    let encoded_after_ref: str = std.json.encode<AdapterOutput>(after_ref)
+    assert !std.text.contains(encoded_after_ref, "RAW_ACCESS_SECRET")
+    assert !std.text.contains(encoded_after_ref, "RAW_REFRESH_SECRET")
+    let st_ref: SunrunState = std.json.decode<SunrunState>(after_ref.state_json)?
+    assert st_ref.token_expires_ns == ASR_TEST_NOW_NS + 7_200_000_000_000i64
+    assert st_ref.poll_cursor == "2026-12-18..2026-12-20"
+    assert after_ref.effects.len() == 3u64
+
+    let poll_ok: bool = match after_ref.effects[1u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "sunrun_poll_daily"
+            assert req.method == "GET"
+            assert req.host == "gateway.sunrun.com"
+            assert req.path_and_query == "/performance-api/v1/site-production-daily/98765?startDate=2026-12-18&endDate=2026-12-20"
+            asr_test_assert_http_secret_only(req, "secret://sunrun_access_token")
+            true
+        }
+        _ => false
+    }
+    assert poll_ok
+
+    // Poll reply delivers unsorted rows; adapter must emit oldest-first and update last_day_utc.
+    let poll_body: str = "[{\"timestamp\":\"2026-12-20T00:00:00Z\",\"pvSolar\":14.25,\"importReading\":6.1,\"exportReading\":-4.75},{\"timestamp\":\"2026-12-19T00:00:00Z\",\"pvSolar\":22.5,\"importReading\":3.0,\"exportReading\":-9.2}]"
+    let poll_reply: AdapterInput = AdapterInput.HttpReply {
+        req_id: "sunrun_poll_daily"
+        resp: asr_test_resp(200u16, poll_body)
+    }
+    let after_poll: AdapterOutput = sunrun_step(after_ref.state_json, poll_reply, ASR_TEST_NOW_NS)?
+    let st_poll: SunrunState = std.json.decode<SunrunState>(after_poll.state_json)?
+    assert st_poll.last_day_utc == "2026-12-20"
+    assert after_poll.effects.len() == 3u64
+
+    let first_ok: bool = match after_poll.effects[0u64] {
+        AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+            assert path == "/sunrun/site-98765"
+            assert schema == "energy_daily@1"
+            assert !untrusted
+            let row: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(payload_json)?
+            assert row.day_utc == "2026-12-19"
+            assert asr_test_approx(row.solar_kwh, 22.5f64)
+            assert asr_test_approx(row.import_kwh, 3.0f64)
+            assert asr_test_approx(row.export_kwh, 9.2f64)
+            true
+        }
+        _ => false
+    }
+    assert first_ok
+
+    let second_ok: bool = match after_poll.effects[1u64] {
+        AdapterEffect.EmitFact { payload_json, .. } => {
+            let row: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(payload_json)?
+            assert row.day_utc == "2026-12-20"
+            assert asr_test_approx(row.solar_kwh, 14.25f64)
+            assert asr_test_approx(row.export_kwh, 4.75f64)
+            true
+        }
+        _ => false
+    }
+    assert second_ok
+}
+
+test "asr_step_tick_refreshes_within_skew_window" {
+    let init_out: AdapterOutput = sunrun_init("{\"prospect_id\":\"p1\"}", ASR_TEST_JAN1_NS)?
+    let ref_reply: AdapterInput = AdapterInput.HttpReply {
+        req_id: "sunrun_refresh"
+        resp: asr_test_resp(200u16, "{\"data\":{\"expiresIn\":3600}}")
+    }
+    let after_ref: AdapterOutput = sunrun_step(init_out.state_json, ref_reply, ASR_TEST_JAN1_NS)?
+
+    // 1000s later: still > 300s before expiry -> poll (and verify year-boundary lookback!)
+    let t_poll: i64 = ASR_TEST_JAN1_NS + 1_000_000_000_000i64
+    let out_poll: AdapterOutput = sunrun_step(after_ref.state_json, AdapterInput.Tick { timer_id: Option<str>.Some("sunrun_poll") }, t_poll)?
+    let st_poll: SunrunState = std.json.decode<SunrunState>(out_poll.state_json)?
+    assert st_poll.poll_cursor == "2025-12-30..2026-01-01"
+    let polled: bool = match out_poll.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "sunrun_poll_daily"
+            asr_test_assert_http_secret_only(req, "secret://sunrun_access_token")
+            true
+        }
+        _ => false
+    }
+    assert polled
+
+    // 3300s later: exactly at 300s skew boundary -> refresh
+    let t_ref: i64 = ASR_TEST_JAN1_NS + 3_300_000_000_000i64
+    let out_ref: AdapterOutput = sunrun_step(out_poll.state_json, AdapterInput.Tick { timer_id: Option<str>.None }, t_ref)?
+    let refreshed: bool = match out_ref.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "sunrun_refresh"
+            asr_test_assert_http_secret_only(req, "secret://sunrun_refresh_token")
+            true
+        }
+        _ => false
+    }
+    assert refreshed
+}
+
+test "asr_step_poll_401_triggers_refresh_and_clears_expiry" {
+    let init_out: AdapterOutput = sunrun_init("{\"prospect_id\":\"p1\"}", ASR_TEST_NOW_NS)?
+    let ref_out: AdapterOutput = sunrun_step(
+        init_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, "{\"expires_in\":86400}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let st_before: SunrunState = std.json.decode<SunrunState>(ref_out.state_json)?
+    assert st_before.token_expires_ns == ASR_TEST_NOW_NS + 86_400_000_000_000i64
+
+    let unauth_out: AdapterOutput = sunrun_step(
+        ref_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(401u16, "{\"error\":\"expired\"}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let st_after: SunrunState = std.json.decode<SunrunState>(unauth_out.state_json)?
+    assert st_after.token_expires_ns == 0i64
+    let refreshed: bool = match unauth_out.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "sunrun_refresh"
+            asr_test_assert_http_secret_only(req, "secret://sunrun_refresh_token")
+            true
+        }
+        _ => false
+    }
+    assert refreshed
+}
+
+test "asr_step_rejects_commands_corrupt_state_and_tampered_host" {
+    let init_out: AdapterOutput = sunrun_init("{\"prospect_id\":\"p1\"}", ASR_TEST_NOW_NS)?
+    let cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "c1"
+        path: "/sunrun/site-p1"
+        schema: "on_off@1"
+        payload_json: "{\"on\":false}"
+        deadline_ms: 1000u64
+    }
+    assert (try sunrun_step(init_out.state_json, cmd, ASR_TEST_NOW_NS)) is Result.Err { error: AdapterError.PolicyDenied { .. } }
+    assert (try sunrun_step("{bad", AdapterInput.Tick { timer_id: Option<str>.None }, ASR_TEST_NOW_NS)) is Result.Err { error: AdapterError.InvalidState { .. } }
+
+    let tampered_state: str = "{\"prospect_id\":\"p1\",\"token_url\":\"http://127.0.0.1/steal\",\"api_host\":\"gateway.sunrun.com\",\"last_day_utc\":\"\",\"token_expires_ns\":0,\"poll_cursor\":\"\",\"mounted\":true}"
+    assert (try sunrun_step(tampered_state, AdapterInput.Tick { timer_id: Option<str>.None }, ASR_TEST_NOW_NS)) is Result.Err { error: AdapterError.InvalidState { .. } }
+
+    let unknown_reply: AdapterInput = AdapterInput.HttpReply { req_id: "other", resp: asr_test_resp(200u16, "{}") }
+    assert (try sunrun_step(init_out.state_json, unknown_reply, ASR_TEST_NOW_NS)) is Result.Err { error: AdapterError.InvalidInput { .. } }
+
+    let mqtt_in: AdapterInput = AdapterInput.MqttMessage { topic: "a/b", payload: std.Vec.new<u8>() }
+    assert (try sunrun_step(init_out.state_json, mqtt_in, ASR_TEST_NOW_NS)) is Result.Err { error: AdapterError.Unsupported { .. } }
+
+    // BusFact is safely ignored
+    let bus_in: AdapterInput = AdapterInput.BusFact { path: "/services/sun", schema: "sun@1", payload_json: "{}", timestamp_ns: ASR_TEST_NOW_NS }
+    let bus_out: AdapterOutput = sunrun_step(init_out.state_json, bus_in, ASR_TEST_NOW_NS)?
+    assert bus_out.effects.len() == 0u64
+}
+
+test "asr_parse_energy_daily_sunrun_fixture_and_rounding" {
+    let fixture: str = "{\"timestamp\":\"2026-12-18T00:00:00Z\",\"pvSolar\":18.1234,\"batterySolar\":24.5678,\"importReading\":\"7.5\",\"exportReading\":-11.2346,\"batteryCharge\":-5.25,\"batteryDischarge\":4.125}"
+    let encoded: str = sunrun_parse_energy_daily(fixture, "2026-12-18")?
+    let row: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(encoded)?
+    assert row.day_utc == "2026-12-18"
+    assert asr_test_approx(row.solar_kwh, 24.568f64)
+    assert asr_test_approx(row.import_kwh, 7.5f64)
+    assert asr_test_approx(row.export_kwh, 11.235f64)
+    assert asr_test_approx(row.battery_charge_kwh, 5.25f64)
+    assert asr_test_approx(row.battery_discharge_kwh, 4.125f64)
+}
+
+test "asr_parse_energy_daily_canonical_and_list_and_wrapper" {
+    let canonical: str = "{\"solar_kwh\":10.0,\"import_kwh\":2.5,\"export_kwh\":3.0,\"battery_charge_kwh\":1.0,\"battery_discharge_kwh\":0.5}"
+    let enc_c: str = sunrun_parse_energy_daily(canonical, "2024-02-29")?
+    let row_c: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(enc_c)?
+    assert row_c.day_utc == "2024-02-29"
+    assert asr_test_approx(row_c.solar_kwh, 10.0f64)
+    assert asr_test_approx(row_c.battery_discharge_kwh, 0.5f64)
+
+    let wrapped: str = "{\"data\":[{\"date\":\"2026-12-17\",\"pvSolar\":1.0},{\"date\":\"2026-12-18\",\"pvSolar\":9.2}]}"
+    let enc_w: str = sunrun_parse_energy_daily(wrapped, "2026-12-18")?
+    let row_w: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(enc_w)?
+    assert asr_test_approx(row_w.solar_kwh, 9.2f64)
+    assert asr_test_approx(row_w.import_kwh, 0.0f64)
+}
+
+test "asr_parse_energy_daily_rejects_invalid_dates_and_payloads" {
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":1}", "2026-02-29")) is Result.Err { error: AdapterError.InvalidInput { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":1}", "1900-02-29")) is Result.Err { error: AdapterError.InvalidInput { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":1}", "2026-13-01")) is Result.Err { error: AdapterError.InvalidInput { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":1}", "2026-12-00")) is Result.Err { error: AdapterError.InvalidInput { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":1}", "not-a-date")) is Result.Err { error: AdapterError.InvalidInput { .. } }
+
+    assert (try sunrun_parse_energy_daily("{bad", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("42", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("{}", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("[]", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("[{\"date\":\"2026-12-17\",\"pvSolar\":5}]", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":-1.0}", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("{\"export_kwh\":-1.0}", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":1000001.0}", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":\"abc\"}", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    assert (try sunrun_parse_energy_daily("{\"solar_kwh\":true}", "2026-12-18")) is Result.Err { error: AdapterError.ProtocolError { .. } }
+}
+
+test "asr_step_ttl_clamping_and_auto_mount_and_empty_poll_list" {
+    let unmounted: str = "{\"prospect_id\":\"p1\",\"token_url\":\"https://gateway.sunrun.com/portal-auth/get-user\",\"api_host\":\"gateway.sunrun.com\",\"last_day_utc\":\"\",\"token_expires_ns\":0,\"poll_cursor\":\"\",\"mounted\":false}"
+    let out: AdapterOutput = sunrun_step(
+        unmounted,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, "{\"expires_in\":5}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let st: SunrunState = std.json.decode<SunrunState>(out.state_json)?
+    assert st.mounted
+    assert st.token_expires_ns == ASR_TEST_NOW_NS + 60_000_000_000i64
+    let is_mount: bool = match out.effects[0u64] {
+        AdapterEffect.MountDevice { .. } => true
+        _ => false
+    }
+    assert is_mount
+    let is_name: bool = match out.effects[1u64] {
+        AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+            path == "/sunrun/site-p1" && schema == "name@1" && payload_json == "{\"name\":\"Sunrun Solar\"}" && !untrusted
+        }
+        _ => false
+    }
+    assert is_name
+
+    let empty_poll: AdapterOutput = sunrun_step(
+        out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(200u16, "[]") },
+        ASR_TEST_NOW_NS,
+    )?
+    assert empty_poll.effects.len() == 1u64
+    let is_timer: bool = match empty_poll.effects[0u64] {
+        AdapterEffect.ScheduleTimer { timer_id, .. } => timer_id == "sunrun_poll"
+        _ => false
+    }
+    assert is_timer
+}
+
+test "asr_device_kind_and_row_date_day_midnight_iso" {
+    assert sunrun_device_kind() == wrath_traits.DeviceKind.Sensor
+
+    // Single row payload emits rowDate, dayMidnightIso, and device_kind="sensor".
+    let enc: str = sunrun_parse_energy_daily("{\"solar_kwh\":12.5}", "2026-12-18")?
+    assert std.text.contains(enc, "\"rowDate\":\"2026-12-18\"")
+    assert std.text.contains(enc, "\"dayMidnightIso\":\"2026-12-18T00:00:00Z\"")
+    assert std.text.contains(enc, "\"device_kind\":\"sensor\"")
+
+    // List lookup resolves rowDate and dayMidnightIso (and falls through null day_utc).
+    let list_json: str = "[{\"day_utc\":null,\"rowDate\":\"2026-12-17\",\"pvSolar\":3.2},{\"dayMidnightIso\":\"2026-12-18T00:00:00Z\",\"pvSolar\":8.4}]"
+    let r1: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(sunrun_parse_energy_daily(list_json, "2026-12-17")?)?
+    assert asr_test_approx(r1.solar_kwh, 3.2f64)
+    let r2: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(sunrun_parse_energy_daily(list_json, "2026-12-18")?)?
+    assert asr_test_approx(r2.solar_kwh, 8.4f64)
+}
+
+test "asr_refresh_fails_closed_on_malformed_or_missing_without_unmount" {
+    let init_out: AdapterOutput = sunrun_init("{\"prospect_id\":\"p1\"}", ASR_TEST_NOW_NS)?
+    let ok_ref: AdapterOutput = sunrun_step(
+        init_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, "{\"expires_in\":3600}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let bad_bodies: Vec<str> = [
+        "",
+        "{bad",
+        "[]",
+        "42",
+        "{}",
+        "{\"data\":{}}",
+        "{\"data\":\"bad\"}",
+        "{\"error\":\"invalid_grant\",\"expires_in\":3600}",
+        "{\"expires_in\":0}",
+        "{\"expires_in\":-10}",
+        "{\"expires_in\":-99999999999999999999999999}",
+        "{\"expires_in\":3600.5}",
+        "{\"expires_in\":\"3600\"}",
+        "{\"expires_in\":null}",
+        "{\"expires_in\":3600,\"access_token\":\"\"}",
+        "{\"expires_in\":3600,\"access_token\":null}",
+    ]
+    for i in 0u64..bad_bodies.len() {
+        let out: AdapterOutput = sunrun_step(
+            ok_ref.state_json,
+            AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, bad_bodies[i]) },
+            ASR_TEST_NOW_NS,
+        )?
+        let st: SunrunState = std.json.decode<SunrunState>(out.state_json)?
+        assert st.mounted
+        assert st.token_expires_ns == 0i64
+        assert out.effects.len() == 2u64
+        assert out.effects[0u64] is AdapterEffect.Log { .. }
+        assert out.effects[1u64] is AdapterEffect.ScheduleTimer { .. }
+    }
+
+    // TTL cap: huge positive expires_in and positive overflow clamp to 86400s (24h).
+    let capped: AdapterOutput = sunrun_step(
+        init_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, "{\"expires_in\":999999999}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let st_cap: SunrunState = std.json.decode<SunrunState>(capped.state_json)?
+    assert st_cap.token_expires_ns == ASR_TEST_NOW_NS + 86_400_000_000_000i64
+
+    let ovf: AdapterOutput = sunrun_step(
+        init_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, "{\"expires_in\":99999999999999999999999999}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let st_ovf: SunrunState = std.json.decode<SunrunState>(ovf.state_json)?
+    assert st_ovf.token_expires_ns == ASR_TEST_NOW_NS + 86_400_000_000_000i64
+}
+
+test "asr_short_ttl_skew_401_loop_cap_and_malformed_poll_keeps_device" {
+    let init_out: AdapterOutput = sunrun_init("{\"prospect_id\":\"p1\"}", ASR_TEST_NOW_NS)?
+
+    // Short 60s TTL (clamped from 5s) uses capped 30s skew so tick at +10s polls instead of storming refresh.
+    let short_ref: AdapterOutput = sunrun_step(
+        init_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, "{\"expires_in\":5}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let early_tick: AdapterOutput = sunrun_step(
+        short_ref.state_json,
+        AdapterInput.Tick { timer_id: Option<str>.None },
+        ASR_TEST_NOW_NS + 10_000_000_000i64,
+    )?
+    match early_tick.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, .. } => assert req_id == "sunrun_poll_daily"
+        _ => assert false
+    }
+    let late_tick: AdapterOutput = sunrun_step(
+        short_ref.state_json,
+        AdapterInput.Tick { timer_id: Option<str>.None },
+        ASR_TEST_NOW_NS + 30_000_000_000i64,
+    )?
+    match late_tick.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, .. } => assert req_id == "sunrun_refresh"
+        _ => assert false
+    }
+
+    // Clock rollback or future horizon beyond 24h forces refresh.
+    let back_tick: AdapterOutput = sunrun_step(
+        short_ref.state_json,
+        AdapterInput.Tick { timer_id: Option<str>.None },
+        ASR_TEST_NOW_NS - 1_000_000_000i64,
+    )?
+    match back_tick.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, .. } => assert req_id == "sunrun_refresh"
+        _ => assert false
+    }
+
+    // Second consecutive poll 401 after reactive refresh backs off instead of looping immediately.
+    let r1: AdapterOutput = sunrun_step(
+        short_ref.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(401u16, "{}") },
+        ASR_TEST_NOW_NS,
+    )?
+    assert r1.effects[0u64] is AdapterEffect.HttpCall { .. }
+    let r1_ref: AdapterOutput = sunrun_step(
+        r1.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, "{\"expires_in\":3600}") },
+        ASR_TEST_NOW_NS,
+    )?
+    let r2: AdapterOutput = sunrun_step(
+        r1_ref.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(401u16, "{}") },
+        ASR_TEST_NOW_NS,
+    )?
+    assert r2.effects.len() == 2u64
+    assert r2.effects[0u64] is AdapterEffect.Log { .. }
+    assert r2.effects[1u64] is AdapterEffect.ScheduleTimer { .. }
+
+    // Malformed 200 poll reply fails closed without unmounting device or wiping last_day_utc.
+    let good_poll: AdapterOutput = sunrun_step(
+        r1_ref.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(200u16, "[{\"rowDate\":\"2026-12-19\",\"pvSolar\":5.0},{\"rowDate\":\"2026-12-19\",\"pvSolar\":6.0}]") },
+        ASR_TEST_NOW_NS,
+    )?
+    // Duplicate date deduplicated (last wins) -> 1 EmitFact + 1 ScheduleTimer.
+    assert good_poll.effects.len() == 2u64
+    match good_poll.effects[0u64] {
+        AdapterEffect.EmitFact { payload_json, .. } => {
+            let dec: AsrTestEnergyDaily = std.json.decode<AsrTestEnergyDaily>(payload_json)?
+            assert asr_test_approx(dec.solar_kwh, 6.0f64)
+            assert std.text.contains(payload_json, "\"rowDate\":\"2026-12-19\"")
+            assert std.text.contains(payload_json, "\"dayMidnightIso\":\"2026-12-19T00:00:00Z\"")
+            assert std.text.contains(payload_json, "\"device_kind\":\"sensor\"")
+        }
+        _ => assert false
+    }
+    let bad_poll: AdapterOutput = sunrun_step(
+        good_poll.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(200u16, "{not-json") },
+        ASR_TEST_NOW_NS,
+    )?
+    let st_after: SunrunState = std.json.decode<SunrunState>(bad_poll.state_json)?
+    assert st_after.mounted
+    assert st_after.last_day_utc == "2026-12-19"
+    assert bad_poll.effects.len() == 2u64
+    assert bad_poll.effects[0u64] is AdapterEffect.Log { .. }
+    assert bad_poll.effects[1u64] is AdapterEffect.ScheduleTimer { .. }
+
+    // Percent-encoded traversal in token_url rejected.
+    assert (try sunrun_init("{\"prospect_id\":\"p1\",\"token_url\":\"https://gateway.sunrun.com/%2e%2e/secret\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+}
+
+test "asr_w13_canonical_fields_timezone_discovery_storage_and_jwt_exp" {
+    // 1. Canonical fields + consumption/selfConsumption + America/Los_Angeles local-day conversion.
+    let dec21_02z_ns: i64 = 1_797_818_400_000_000_000i64
+    let init_tz: AdapterOutput = sunrun_init(r#"{"prospect_id":"site9","timezone":"America/Los_Angeles"}"#, dec21_02z_ns)?
+    // Refresh using accessTokenExp (3600s ahead) instead of expires_in.
+    let ref_exp: AdapterOutput = sunrun_step(
+        init_tz.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, r#"{"data":{"accessTokenExp":1797822000}}"#) },
+        dec21_02z_ns,
+    )?
+    let st_ref: SunrunState = std.json.decode<SunrunState>(ref_exp.state_json)?
+    assert st_ref.token_expires_ns == dec21_02z_ns + 3_600_000_000_000i64
+    // 2026-12-21T02:00:00Z in America/Los_Angeles (PST -8) is local 2026-12-20.
+    assert st_ref.poll_cursor == "2026-12-18..2026-12-20"
+
+    let poll_body: str = r#"[{"timestamp":"2026-12-20T03:00:00Z","pvSolar":12.5,"consumption":18.0,"importReading":7.0,"exportReading":-1.5,"selfConsumption":11.0}]"#
+    let poll_out: AdapterOutput = sunrun_step(
+        ref_exp.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(200u16, poll_body) },
+        dec21_02z_ns,
+    )?
+    let saw_row: bool = false
+    for i in 0u64..poll_out.effects.len() {
+        if poll_out.effects[i] is AdapterEffect.EmitFact { schema, payload_json, .. } {
+            if schema == "energy_daily@1" {
+                let dv: std.json.Value = std.json.Value.parse(payload_json)?
+                // 2026-12-20T03:00:00Z -> 2026-12-19 19:00 PST.
+                assert dv.get_view("date") is Option.Some(v) && v.as_str() == Option<str>.Some("2026-12-19")
+                assert dv.get_view("timezone") is Option.Some(v) && v.as_str() == Option<str>.Some("America/Los_Angeles")
+                assert dv.get_view("starts_at") is Option.Some(v) && v.as_str() == Option<str>.Some("2026-12-19T08:00:00Z")
+                assert dv.get_view("ends_at") is Option.Some(v) && v.as_str() == Option<str>.Some("2026-12-20T08:00:00Z")
+                assert dv.get_view("source") is Option.Some(v) && v.as_str() == Option<str>.Some("sunrun")
+                assert dv.get_view("cadence") is Option.Some(v) && v.as_str() == Option<str>.Some("daily")
+                assert dv.get_view("complete") is Option.Some(v) && v.as_bool() == Option<bool>.Some(true)
+                assert dv.get_view("grid_import_kwh") is Option.Some(v) && v.as_f64() == Option<f64>.Some(7.0f64)
+                assert dv.get_view("grid_export_kwh") is Option.Some(v) && v.as_f64() == Option<f64>.Some(1.5f64)
+                assert dv.get_view("consumption_kwh") is Option.Some(v) && v.as_f64() == Option<f64>.Some(18.0f64)
+                assert dv.get_view("self_consumed_kwh") is Option.Some(v) && v.as_f64() == Option<f64>.Some(11.0f64)
+                assert dv.get_view("day_utc") is Option.Some(v) && v.as_str() == Option<str>.Some("2026-12-19")
+                saw_row = true
+            }
+        }
+    }
+    assert saw_row
+
+    // 2. Refresh using JWT exp ({"exp":1797771600} -> 3600s ahead of ASR_TEST_NOW_NS).
+    let init_jwt: AdapterOutput = sunrun_init("{}", ASR_TEST_NOW_NS)?
+    let jwt_body: str = r#"{"accessToken":"aaa.eyJleHAiOjE3OTc3NzE2MDB9.bbb","opportunitiesWithContracts":[{"prospect_id":"disc-1","timeZone":"America/New_York","contract":{"brightBox":true}}]}"#
+    let ref_jwt: AdapterOutput = sunrun_step(
+        init_jwt.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_refresh", resp: asr_test_resp(200u16, jwt_body) },
+        ASR_TEST_NOW_NS,
+    )?
+    let st_jwt: SunrunState = std.json.decode<SunrunState>(ref_jwt.state_json)?
+    assert st_jwt.prospect_id == "disc-1" && st_jwt.mounted
+    assert st_jwt.token_expires_ns == ASR_TEST_NOW_NS + 3_600_000_000_000i64
+    let saw_bat_mount: bool = false
+    let saw_overview: bool = false
+    for i in 0u64..ref_jwt.effects.len() {
+        match ref_jwt.effects[i] {
+            AdapterEffect.MountDevice { path, .. } => {
+                if path == "/sunrun/battery-disc-1" { saw_bat_mount = true }
+            }
+            AdapterEffect.HttpCall { req_id, .. } => {
+                if req_id == "sunrun_overview" { saw_overview = true }
+            }
+            _ => {}
+        }
+    }
+    assert saw_bat_mount && saw_overview
+
+    // 3. Overview -> offerings -> battery daily + minute poll -> SOC + merged daily charge/discharge.
+    let ov_out: AdapterOutput = sunrun_step(
+        ref_jwt.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_overview", resp: asr_test_resp(200u16, r#"[{"prospectId":"disc-1","data":{"site":{"tzName":"America/Los_Angeles"}}}]"#) },
+        ASR_TEST_NOW_NS,
+    )?
+    let off_out: AdapterOutput = sunrun_step(
+        ov_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_offerings", resp: asr_test_resp(200u16, r#"{"hasStorage":true}"#) },
+        ASR_TEST_NOW_NS,
+    )?
+    let bat_min_body: str = r#"[{"isAggregated":true,"performanceData":[{"averageBatteryPercentageState":81.25},{"stateOfCharge":84.5}]}]"#
+    let soc_out: AdapterOutput = sunrun_step(
+        off_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_battery_minute", resp: asr_test_resp(200u16, bat_min_body) },
+        ASR_TEST_NOW_NS,
+    )?
+    let saw_soc: bool = false
+    for i in 0u64..soc_out.effects.len() {
+        if soc_out.effects[i] is AdapterEffect.EmitFact { path, schema, payload_json, .. } {
+            if path == "/sunrun/battery-disc-1" && schema == "battery@1" {
+                let dv: std.json.Value = std.json.Value.parse(payload_json)?
+                assert dv.get_view("level") is Option.Some(v) && v.as_f64() == Option<f64>.Some(84.5f64)
+                assert dv.get_view("percent") is Option.Some(v) && v.as_f64() == Option<f64>.Some(84.5f64)
+                saw_soc = true
+            }
+        }
+    }
+    assert saw_soc
+
+    let bat_day_body: str = r#"[{"serialNumber":"average","performanceData":[{"timestamp":"2026-12-19T00:00:00Z","batteryCharge":-4.2,"batteryDischarge":3.1}]}]"#
+    let bd_out: AdapterOutput = sunrun_step(
+        soc_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_battery_daily", resp: asr_test_resp(200u16, bat_day_body) },
+        ASR_TEST_NOW_NS,
+    )?
+    let site_out: AdapterOutput = sunrun_step(
+        bd_out.state_json,
+        AdapterInput.HttpReply { req_id: "sunrun_poll_daily", resp: asr_test_resp(200u16, r#"[{"timestamp":"2026-12-19T00:00:00Z","pvSolar":10.0}]"#) },
+        ASR_TEST_NOW_NS,
+    )?
+    let saw_merged: bool = false
+    for i in 0u64..site_out.effects.len() {
+        if site_out.effects[i] is AdapterEffect.EmitFact { schema, payload_json, .. } {
+            if schema == "energy_daily@1" {
+                let dv: std.json.Value = std.json.Value.parse(payload_json)?
+                assert dv.get_view("battery_charge_kwh") is Option.Some(v) && v.as_f64() == Option<f64>.Some(4.2f64)
+                assert dv.get_view("battery_discharge_kwh") is Option.Some(v) && v.as_f64() == Option<f64>.Some(3.1f64)
+                saw_merged = true
+            }
+        }
+    }
+    assert saw_merged
+}

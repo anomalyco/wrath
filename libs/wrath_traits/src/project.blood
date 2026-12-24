@@ -1,0 +1,431 @@
+namespace wrath_traits
+
+/// Parses a raw JSON payload as a JSON object, returning None on invalid or non-object JSON.
+priv fn tp_parse_json_object(raw: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(val) = parsed else { return Option<std.json.Value>.None }
+    if val.is_object() { .Some(move val) } else { Option<std.json.Value>.None }
+}
+
+/// Returns the index of the latest FactSnapshot matching `tag` (last index breaks timestamp ties).
+priv fn tp_latest_fact_index(facts: Vec<FactSnapshot>, tag: str) -> Option<u64> {
+    let best: Option<u64> = Option<u64>.None
+    let best_ts: i64 = 0i64
+    for i in 0..facts.len() {
+        if facts.get_view(i) is .Some(fact) {
+            if fact.trait_tag == tag {
+                if best is .None || fact.timestamp_ns >= best_ts {
+                    best = .Some(i)
+                    best_ts = fact.timestamp_ns
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Finds the first key present in `obj` matching `field.canonical` or one of `field.aliases`.
+priv fn tp_find_field_key(obj: std.json.Value, field: FieldSpec) -> Option<str> {
+    if obj.get_view(field.canonical) is .Some(_) {
+        return .Some(field.canonical.clone())
+    }
+    for alias in field.aliases {
+        if obj.get_view(alias) is .Some(_) {
+            return .Some(alias.clone())
+        }
+    }
+    Option<str>.None
+}
+
+/// Finds the JSON object key for a summary field name, consulting canonical and aliases on `spec`.
+priv fn tp_lookup_summary_key(obj: std.json.Value, spec: TraitSpec, field_name: str) -> Option<str> {
+    for field in spec.fields {
+        if field.canonical == field_name {
+            return tp_find_field_key(obj, field)
+        }
+    }
+    if obj.get_view(field_name) is .Some(_) {
+        return .Some(field_name.clone())
+    }
+    Option<str>.None
+}
+
+/// Returns the numeric Unit declared on a trait field, if any.
+priv fn tp_field_unit(spec: TraitSpec, field_name: str) -> Option<Unit> {
+    for field in spec.fields {
+        if field.canonical == field_name {
+            return match field.ty {
+                FieldType.Scalar { scalar } => match scalar {
+                    ScalarType.Int { unit, bounds: _ } => .Some(unit)
+                    ScalarType.Number { unit, bounds: _, step: _ } => .Some(unit)
+                    ScalarType.Bool
+                    | ScalarType.Enum { .. }
+                    | ScalarType.Const { .. }
+                    | ScalarType.String { .. } => Option<Unit>.None
+                }
+                FieldType.Array { .. } | FieldType.Object => Option<Unit>.None
+            }
+        }
+    }
+    Option<Unit>.None
+}
+
+/// Returns the short display suffix for a Unit.
+priv fn tp_unit_symbol(unit: Unit) -> str {
+    match unit {
+        Unit.Unitless => ""
+        Unit.Percent => "%"
+        Unit.UnitFloat => ""
+        Unit.Celsius => "°C"
+        Unit.Fahrenheit => "°F"
+        Unit.Kelvin => "K"
+        Unit.Mireds => "mired"
+        Unit.Degrees => "°"
+        Unit.Lux => "lx"
+        Unit.Watts => "W"
+        Unit.KilowattHours => "kWh"
+        Unit.Volts => "V"
+        Unit.Amps => "A"
+        Unit.Hertz => "Hz"
+        Unit.Ppm => "ppm"
+        Unit.Rpm => "rpm"
+        Unit.Seconds => "s"
+        Unit.Millimeters => "mm"
+        Unit.MetersPerSecond => "m/s"
+        Unit.Hectopascals => "hPa"
+        Unit.CurrencyPerKwh => "$/kWh"
+        Unit.Decibels => "dB"
+    }
+}
+
+/// Formats a finite f64 compactly without trailing `.0` for exact safe integers.
+priv fn tp_fmt_f64(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return "null"
+    }
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    if clean == std.f64.trunc(clean) && clean >= -9007199254740991.0f64 && clean <= 9007199254740991.0f64 {
+        return "${clean.to_i64()}"
+    }
+    std.json.encode(clean)
+}
+
+/// Extracts the effective SafetyClass for a TraitControl (Standard for ReadOnly).
+priv fn tp_trait_safety(control: TraitControl) -> SafetyClass {
+    match control {
+        TraitControl.Writable { actuates: _, safety } => safety
+        TraitControl.ReadOnly => SafetyClass.Standard
+    }
+}
+
+/// Checks whether a boolean gate field is `true` in the current trait object or another retained fact.
+priv fn tp_gate_is_on(
+    reg: TraitRegistry,
+    facts: Vec<FactSnapshot>,
+    sorted_tags: Vec<str>,
+    current_obj: std.json.Value,
+    current_spec: TraitSpec,
+    gate_field: str,
+) -> bool {
+    if tp_lookup_summary_key(current_obj, current_spec, gate_field) is .Some(key) {
+        if current_obj.get_view(key) is .Some(val) {
+            if val.as_bool() is .Some(b) { return b }
+            return false
+        }
+    }
+    for tag in sorted_tags {
+        if tp_latest_fact_index(facts, tag) is .Some(idx) {
+            if facts.get_view(idx) is .Some(fact) {
+                if tp_parse_json_object(fact.payload_json) is .Some(other_obj) {
+                    if reg.by_tag.get_view(tag) is .Some(other_spec) {
+                        if tp_lookup_summary_key(other_obj, other_spec, gate_field) is .Some(key) {
+                            if other_obj.get_view(key) is .Some(val) {
+                                if val.as_bool() is .Some(b) { return b }
+                                return false
+                            }
+                        }
+                    } else if other_obj.get_view(gate_field) is .Some(val) {
+                        if val.as_bool() is .Some(b) { return b }
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates a single SummaryRule against a parsed trait fact object.
+priv fn tp_eval_summary_rule(
+    reg: TraitRegistry,
+    facts: Vec<FactSnapshot>,
+    sorted_tags: Vec<str>,
+    spec: TraitSpec,
+    obj: std.json.Value,
+    rule: SummaryRule,
+) -> str {
+    match rule {
+        SummaryRule.OnOff { field } => {
+            if tp_lookup_summary_key(obj, spec, field) is .Some(key) {
+                if obj.get_view(key) is .Some(val) {
+                    if val.as_bool() is .Some(is_on) {
+                        return if is_on { "on" } else { "off" }
+                    }
+                }
+            }
+            ""
+        }
+        SummaryRule.PercentIfOn { field, gate } => {
+            if gate is .Some(gate_field) {
+                if !tp_gate_is_on(reg, facts, sorted_tags, obj, spec, gate_field) {
+                    return ""
+                }
+            }
+            if tp_lookup_summary_key(obj, spec, field) is .Some(key) {
+                if obj.get_view(key) is .Some(val) {
+                    if val.as_f64() is .Some(num) {
+                        if std.f64.is_finite(num) {
+                            let scaled: f64 = match tp_field_unit(spec, field) {
+                                .Some(u) => if u == Unit.UnitFloat { num * 100.0f64 } else { num }
+                                .None => num
+                            }
+                            if scaled >= -1000000.0f64 && scaled <= 1000000.0f64 {
+                                let pct: i64 = std.f64.round(scaled).to_i64()
+                                return "${pct}%"
+                            }
+                        }
+                    }
+                }
+            }
+            ""
+        }
+        SummaryRule.Temperature { field } => {
+            if tp_lookup_summary_key(obj, spec, field) is .Some(key) {
+                if obj.get_view(key) is .Some(val) {
+                    if val.as_f64() is .Some(num) {
+                        if std.f64.is_finite(num) {
+                            let suffix: str = match tp_field_unit(spec, field) {
+                                .Some(u) => if u == Unit.Fahrenheit { "°F" } else { "°C" }
+                                .None => "°C"
+                            }
+                            let text: str = tp_fmt_f64(num)
+                            return "${text}${suffix}"
+                        }
+                    }
+                }
+            }
+            ""
+        }
+        SummaryRule.ValueWithUnit { field, suffix } => {
+            if tp_lookup_summary_key(obj, spec, field) is .Some(key) {
+                if obj.get_view(key) is .Some(val) {
+                    let unit_str: str = match suffix {
+                        .Some(s) => s.clone()
+                        .None => match tp_field_unit(spec, field) {
+                            .Some(u) => tp_unit_symbol(u)
+                            .None => ""
+                        }
+                    }
+                    if val.as_i64() is .Some(n) {
+                        return "${n}${unit_str}"
+                    }
+                    if val.as_f64() is .Some(f) {
+                        if std.f64.is_finite(f) {
+                            let text: str = tp_fmt_f64(f)
+                            return "${text}${unit_str}"
+                        }
+                    }
+                    if val.as_str() is .Some(s) {
+                        if s.len() > 0u64 {
+                            return "${s}${unit_str}"
+                        }
+                    }
+                    if val.as_bool() is .Some(b) {
+                        return if b { "true" } else { "false" }
+                    }
+                }
+            }
+            ""
+        }
+        SummaryRule.EnumLabel { field, omit_if } => {
+            if tp_lookup_summary_key(obj, spec, field) is .Some(key) {
+                if obj.get_view(key) is .Some(val) {
+                    let label: str = if val.as_str() is .Some(s) {
+                        s.clone()
+                    } else if val.as_i64() is .Some(n) {
+                        "${n}"
+                    } else {
+                        ""
+                    }
+                    if label.len() == 0u64 {
+                        return ""
+                    }
+                    if omit_if is .Some(om) {
+                        if std.text.eq_ignore_ascii_case(label, om) {
+                            return ""
+                        }
+                    }
+                    return label
+                }
+            }
+            ""
+        }
+    }
+}
+
+/// Returns the precedence rank for a DeviceKind (lower wins).
+pub fn device_kind_rank(kind: DeviceKind) -> u8 {
+    match kind {
+        DeviceKind.Alarm => 0u8
+        DeviceKind.Camera => 1u8
+        DeviceKind.Vacuum => 2u8
+        DeviceKind.Printer => 3u8
+        DeviceKind.Lock => 4u8
+        DeviceKind.Valve => 5u8
+        DeviceKind.GarageDoor => 6u8
+        DeviceKind.Cover => 7u8
+        DeviceKind.Thermostat => 8u8
+        DeviceKind.MediaPlayer => 9u8
+        DeviceKind.Fan => 10u8
+        DeviceKind.Light => 11u8
+        DeviceKind.Outlet => 12u8
+        DeviceKind.Switch => 13u8
+        DeviceKind.Sensor => 14u8
+        DeviceKind.Energy => 15u8
+        DeviceKind.Weather => 16u8
+        DeviceKind.Helper => 17u8
+        DeviceKind.Generic => 18u8
+    }
+}
+
+/// Determines the primary DeviceKind for a thing path and trait tag set.
+pub fn classify_device_kind(reg: TraitRegistry, path: str, tags: Vec<str>) -> DeviceKind {
+    let lower_path: str = std.text.ascii_lower_str(path)
+    let has_cover: bool = false
+    for tag in tags {
+        if tag == "cover@1" {
+            has_cover = true
+        }
+    }
+    if has_cover && (lower_path.contains("garage") || lower_path.contains("aladdin")) {
+        return DeviceKind.GarageDoor
+    }
+    if lower_path.contains("appletv") {
+        return DeviceKind.MediaPlayer
+    }
+    let best: DeviceKind = DeviceKind.Generic
+    let best_rank: u8 = device_kind_rank(best)
+    for tag in tags {
+        if reg.by_tag.get_view(tag) is .Some(spec) {
+            let rank: u8 = device_kind_rank(spec.device_kind)
+            if rank < best_rank {
+                best_rank = rank
+                best = spec.device_kind
+            }
+        }
+    }
+    best
+}
+
+/// Projects retained trait facts into a single ProjectedDevice snapshot.
+pub fn project_device(
+    reg: TraitRegistry,
+    thing_id: str,
+    path: str,
+    display_name: str,
+    facts: Vec<FactSnapshot>,
+) -> ProjectedDevice {
+    let tag_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let has_fact: bool = false
+    let updated_at_ns: i64 = 0i64
+    for fact in facts {
+        let _ = tag_set.insert(fact.trait_tag.clone())
+        if !has_fact || fact.timestamp_ns > updated_at_ns {
+            updated_at_ns = fact.timestamp_ns
+            has_fact = true
+        }
+    }
+    let traits: Vec<str> = tag_set.to_vec_cloned()
+    let abilities: Vec<str> = emit_abilities(reg, traits)
+    let kind: DeviceKind = classify_device_kind(reg, path, traits)
+    let has_critical: bool = false
+    let state_map: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    for tag in traits {
+        if reg.by_tag.get_view(tag) is .Some(spec) {
+            if tp_trait_safety(spec.control) == SafetyClass.Critical {
+                has_critical = true
+            }
+            if tp_latest_fact_index(facts, tag) is .Some(idx) {
+                if facts.get_view(idx) is .Some(fact) {
+                    if tp_parse_json_object(fact.payload_json) is .Some(obj) {
+                        for field in spec.fields {
+                            if tp_find_field_key(obj, field) is .Some(key) {
+                                if obj.get_view(key) is .Some(val) {
+                                    let sk: str = match field.state_key {
+                                        .Some(k) => k.clone()
+                                        .None => field.canonical.clone()
+                                    }
+                                    let sv: str = val.encode()
+                                    state_map.insert(move sk, move sv)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let state_entries: Vec<KeyValue> = Vec.new<KeyValue>()
+    let state_keys: Vec<str> = state_map.keys_cloned()
+    for k in state_keys {
+        if state_map.get_cloned(k) is .Some(v) {
+            state_entries.push(KeyValue { key: k.clone(), value: move v })
+        }
+    }
+    let summary: str = render_summary(reg, facts)
+    ProjectedDevice {
+        thing_id: thing_id.clone()
+        path: path.clone()
+        display_name: display_name.clone()
+        kind: kind
+        summary: summary
+        traits: traits
+        abilities: abilities
+        state_entries: state_entries
+        has_critical: has_critical
+        updated_at_ns: updated_at_ns
+    }
+}
+
+/// Renders a concise human-readable summary line from retained trait facts.
+pub fn render_summary(reg: TraitRegistry, facts: Vec<FactSnapshot>) -> str {
+    let tag_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for fact in facts {
+        let _ = tag_set.insert(fact.trait_tag.clone())
+    }
+    let sorted_tags: Vec<str> = tag_set.to_vec_cloned()
+    let parts: Vec<str> = Vec.new<str>()
+    for tag in sorted_tags {
+        if reg.by_tag.get_view(tag) is .Some(spec) {
+            if spec.summary.len() > 0u64 {
+                if tp_latest_fact_index(facts, tag) is .Some(idx) {
+                    if facts.get_view(idx) is .Some(fact) {
+                        if tp_parse_json_object(fact.payload_json) is .Some(obj) {
+                            for rule in spec.summary {
+                                let frag: str = tp_eval_summary_rule(reg, facts, sorted_tags, spec, obj, rule)
+                                if frag.len() > 0u64 {
+                                    parts.push(move frag)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.text.join(parts, ", ")
+}

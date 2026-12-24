@@ -1,0 +1,502 @@
+namespace wrath_adapters
+
+/// Converts a str into a Vec<u8> for constructing mock HTTP response bodies.
+priv fn awx_t_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = std.Vec.new<u8>()
+    v.push_bytes(s)
+    v
+}
+
+/// Checks whether two f64 values are within eps.
+priv fn awx_t_near(a: f64, b: f64, eps: f64) -> bool {
+    let diff: f64 = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+/// Builds an AdapterInput.HttpReply with the given request id, status, and body text.
+priv fn awx_t_reply(req_id: str, status: u16, body: str) -> AdapterInput {
+    AdapterInput.HttpReply {
+        req_id: req_id.clone()
+        resp: AdapterHttpResp {
+            status: status
+            headers: []
+            body: awx_t_bytes(body)
+        }
+    }
+}
+
+/// Returns the header value matching name ASCII case-insensitively, if present.
+priv fn awx_t_find_header(headers: Vec<AdapterHeader>, name: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    Option<str>.None
+}
+
+test "awx_test_meta_is_cloud_read_only_with_zero_commands" {
+    let meta: AdapterMeta = weather_meta()
+    assert meta.id == "weather"
+    assert meta.safety == wrath_traits.SafetyClass.Standard
+    assert meta.egress_scope == wrath_sdk.EgressScope.Cloud
+    assert meta.schemas_emitted.len() == 1u64
+    assert meta.schemas_emitted[0u64] == "weather@1"
+    assert meta.schemas_accepted.len() == 0u64
+    assert meta.form_fields.len() == 4u64
+    assert std.json.encode(meta).len() > 0u64
+}
+
+test "awx_test_init_metno_valid_and_default_user_agent" {
+    let out: AdapterOutput = weather_init(
+        "{\"provider\":\"MetNo\",\"latitude\":59.913868,\"longitude\":10.752245}",
+        1000i64,
+    )?
+    let st: WeatherState = std.json.decode<WeatherState>(out.state_json)?
+    assert st.provider == "metno"
+    assert awx_t_near(st.latitude, 59.913868f64, 0.000001f64)
+    assert awx_t_near(st.longitude, 10.752245f64, 0.000001f64)
+    assert st.user_agent == "wrath-weather/0.1"
+    assert st.nws_forecast_path is Option.None
+    assert st.last_fetch_ns == 0i64
+    assert st.mounted
+
+    assert out.effects.len() == 3u64
+    match out.effects[0u64] {
+        AdapterEffect.MountDevice { path, schemas_emitted, schemas_accepted, safety, .. } => {
+            assert path == "/services/weather"
+            assert schemas_emitted.len() == 1u64 && schemas_emitted[0u64] == "weather@1"
+            assert schemas_accepted.len() == 0u64
+            assert safety == wrath_traits.SafetyClass.Standard
+        }
+        _ => assert false
+    }
+    match out.effects[1u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "weather-metno-fetch"
+            assert req.method == "GET"
+            assert req.scheme == "https"
+            assert req.host == "api.met.no"
+            assert req.port == 443u16
+            assert req.path_and_query == "/weatherapi/locationforecast/2.0/compact?lat=59.9139&lon=10.7522"
+            assert req.secret_headers.len() == 0u64
+            assert req.secret_refs.len() == 0u64
+            assert awx_t_find_header(req.headers, "User-Agent") == .Some("wrath-weather/0.1")
+        }
+        _ => assert false
+    }
+    match out.effects[2u64] {
+        AdapterEffect.ScheduleTimer { timer_id, delay_ms } => {
+            assert timer_id == "weather-poll"
+            assert delay_ms == 600000u64
+        }
+        _ => assert false
+    }
+}
+
+test "awx_test_init_nws_two_step_and_boundaries" {
+    let out: AdapterOutput = weather_init(
+        "{\"provider\":\"nws\",\"latitude\":-90.0,\"longitude\":180.0,\"user_agent\":\"my-hub/2.0\"}",
+        0i64,
+    )?
+    let st: WeatherState = std.json.decode<WeatherState>(out.state_json)?
+    assert st.provider == "nws"
+    assert st.user_agent == "my-hub/2.0"
+    assert st.nws_forecast_path is Option.None
+    match out.effects[1u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "weather-nws-points"
+            assert req.host == "api.weather.gov"
+            assert req.path_and_query == "/points/-90.0000,180.0000"
+            assert awx_t_find_header(req.headers, "Accept") == .Some("application/geo+json")
+            assert awx_t_find_header(req.headers, "User-Agent") == .Some("my-hub/2.0")
+        }
+        _ => assert false
+    }
+
+    let neg_zero: AdapterOutput = weather_init(
+        "{\"provider\":\"metno\",\"latitude\":-0.00001,\"longitude\":90.0}",
+        0i64,
+    )?
+    match neg_zero.effects[1u64] {
+        AdapterEffect.HttpCall { req, .. } => {
+            assert req.path_and_query == "/weatherapi/locationforecast/2.0/compact?lat=0.0000&lon=90.0000"
+        }
+        _ => assert false
+    }
+}
+
+test "awx_test_init_rejects_invalid_settings" {
+    let bad: Vec<str> = [
+        "{not json"
+        "[]"
+        "{\"latitude\":10,\"longitude\":20}"
+        "{\"provider\":\"openweather\",\"latitude\":10,\"longitude\":20}"
+        "{\"provider\":\"metno\",\"latitude\":90.1,\"longitude\":0}"
+        "{\"provider\":\"metno\",\"latitude\":-90.1,\"longitude\":0}"
+        "{\"provider\":\"metno\",\"latitude\":0,\"longitude\":180.1}"
+        "{\"provider\":\"metno\",\"latitude\":0,\"longitude\":-180.1}"
+        "{\"provider\":\"metno\",\"latitude\":\"10\",\"longitude\":20}"
+        "{\"provider\":\"metno\",\"latitude\":10,\"longitude\":20,\"user_agent\":\"   \"}"
+        "{\"provider\":\"metno\",\"latitude\":10,\"longitude\":20,\"user_agent\":\"bad\\r\\nX: 1\"}"
+        "{\"provider\":\"metno\",\"latitude\":10,\"longitude\":20,\"user_agent\":42}"
+        "{\"provider\":\"nws\",\"latitude\":47.6,\"longitude\":-122.3,\"nws_forecast_path\":\"http://api.weather.gov/x\"}"
+        "{\"provider\":\"nws\",\"latitude\":47.6,\"longitude\":-122.3,\"nws_forecast_path\":\"https://evil.example/x\"}"
+    ]
+    for i in 0u64..bad.len() {
+        let err: Option<AdapterError> = try {
+            let _ = weather_init(bad[i], 0i64)?
+            Option<AdapterError>.None
+        } catch {
+            e => Option<AdapterError>.Some(e)
+        }
+        assert err is Option.Some(AdapterError.InvalidSettings { .. })
+    }
+}
+
+test "awx_test_validate_nws_forecast_url_accepts_same_origin_and_relative" {
+    assert weather_validate_nws_forecast_url(
+        "https://api.weather.gov/gridpoints/SEW/124,67/forecast",
+    )? == "/gridpoints/SEW/124,67/forecast"
+    assert weather_validate_nws_forecast_url(
+        "HTTPS://API.WEATHER.GOV/gridpoints/SEW/124,67/forecast/hourly",
+    )? == "/gridpoints/SEW/124,67/forecast/hourly"
+    assert weather_validate_nws_forecast_url(
+        "https://api.weather.gov:443/gridpoints/SEW/124,67/forecast?units=si",
+    )? == "/gridpoints/SEW/124,67/forecast?units=si"
+    assert weather_validate_nws_forecast_url(
+        "/gridpoints/LOX/154,44/forecast",
+    )? == "/gridpoints/LOX/154,44/forecast"
+    assert weather_validate_nws_forecast_url(
+        "https://api.weather.gov/gridpoints//SEW/./124,67/forecast",
+    )? == "/gridpoints/SEW/124,67/forecast"
+}
+
+test "awx_test_validate_nws_forecast_url_rejects_unsafe_urls" {
+    let bad: Vec<str> = [
+        ""
+        "http://api.weather.gov/gridpoints/SEW/124,67/forecast"
+        "ftp://api.weather.gov/gridpoints/SEW/124,67/forecast"
+        "javascript:alert(1)"
+        "https://evil.example/gridpoints/SEW/124,67/forecast"
+        "https://api.weather.gov.evil.example/gridpoints/SEW/124,67/forecast"
+        "https://api.weather.gov:8443/gridpoints/SEW/124,67/forecast"
+        "https://user@api.weather.gov/gridpoints/SEW/124,67/forecast"
+        "https://api.weather.gov@evil.example/gridpoints/SEW/124,67/forecast"
+        "https://api.weather.gov/gridpoints/../secret"
+        "/gridpoints/../secret"
+        "https://api.weather.gov/gridpoints/%2e%2e/secret"
+        "https://api.weather.gov/gridpoints/%2fsecret"
+        "https://api.weather.gov/gridpoints/%5csecret"
+        "https://api.weather.gov/gridpoints/%00secret"
+        "//api.weather.gov/gridpoints/SEW/124,67/forecast"
+        "//evil.example/forecast"
+        "https://api.weather.gov//evil.example/forecast"
+        "https://api.weather.gov"
+        "https://api.weather.gov?units=si"
+        "gridpoints/SEW/124,67/forecast"
+        "https://api.weather.gov/gridpoints/SEW/124,67/forecast#frag"
+        "https://api.weather.gov/gridpoints/SEW/124,67/forecast\\x"
+        "https://api.weather.gov/gridpoints/SEW/124,67/forecast\r\nX-Bad: 1"
+        "https://api.weather.gov/gridpoints/SEW/124,67/forecast with space"
+    ]
+    for i in 0u64..bad.len() {
+        let err: Option<AdapterError> = try {
+            let _ = weather_validate_nws_forecast_url(bad[i])?
+            Option<AdapterError>.None
+        } catch {
+            e => Option<AdapterError>.Some(e)
+        }
+        assert err is Option.Some(AdapterError.OriginRejected { .. })
+    }
+}
+
+test "awx_test_command_input_denied" {
+    let init: AdapterOutput = weather_init(
+        "{\"provider\":\"metno\",\"latitude\":59.9,\"longitude\":10.7}",
+        0i64,
+    )?
+    let cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "c1"
+        path: "/services/weather"
+        schema: "weather@1"
+        payload_json: "{\"action\":\"refresh\"}"
+        deadline_ms: 5000u64
+    }
+    let err: Option<AdapterError> = try {
+        let _ = weather_step(init.state_json, cmd, 50i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err is Option.Some(AdapterError.PolicyDenied { .. })
+}
+
+test "awx_test_metno_reply_emits_untrusted_valid_weather_fact" {
+    let init: AdapterOutput = weather_init(
+        "{\"provider\":\"metno\",\"latitude\":59.9,\"longitude\":10.7}",
+        0i64,
+    )?
+    let body: str = "{\"properties\":{\"timeseries\":[{\"time\":\"2026-12-20T12:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":3.5,\"relative_humidity\":81.0,\"wind_speed\":4.2,\"air_pressure_at_sea_level\":1012.5}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"partlycloudy_day\"},\"details\":{\"precipitation_amount\":0.4}}}},{\"time\":\"2026-12-20T13:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":2.9}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"cloudy\"},\"details\":{\"precipitation_amount\":0.0}}}},{\"time\":\"not-a-timestamp\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":1.0}}}},{\"time\":\"9999-01-01T00:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":1.0}}}}]}}"
+    let out: AdapterOutput = weather_step(
+        init.state_json,
+        awx_t_reply("weather-metno-fetch", 200u16, body),
+        99999i64,
+    )?
+    let st: WeatherState = std.json.decode<WeatherState>(out.state_json)?
+    assert st.last_fetch_ns == 99999i64
+    assert out.effects.len() == 1u64
+    match out.effects[0u64] {
+        AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+            assert path == "/services/weather"
+            assert schema == "weather@1"
+            assert untrusted
+            let parsed: std.json.Value = std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+            assert parsed.get("condition")?.as_str() == .Some("partly_cloudy")
+            assert parsed.get("temperature_c")?.as_f64() is .Some(tc) && awx_t_near(tc, 3.5f64, 0.001f64)
+            assert parsed.get("humidity_pct")?.as_f64() is .Some(hp) && awx_t_near(hp, 81.0f64, 0.001f64)
+            assert parsed.get("wind_mps")?.as_f64() is .Some(wm) && awx_t_near(wm, 4.2f64, 0.001f64)
+            assert parsed.get("precip_mm")?.as_f64() is .Some(pm) && awx_t_near(pm, 0.4f64, 0.001f64)
+            assert parsed.get("valid_time")?.as_str() == .Some("2026-12-20T12:00:00Z")
+            assert parsed.get_view("pressure_hpa") is .None
+            let hf: std.json.Value = parsed.get("hourly_forecast")?
+            match hf {
+                std.json.Value.List { items } => {
+                    assert items.len() == 1u64
+                    let e0: std.json.Value = items.get(0u64)
+                    assert e0.get("time")?.as_str() == .Some("2026-12-20T13:00:00Z")
+                    assert e0.get("condition")?.as_str() == .Some("cloudy")
+                    assert e0.get("temperature_c")?.as_f64() is .Some(et) && awx_t_near(et, 2.9f64, 0.001f64)
+                    assert e0.get("precip_mm")?.as_f64() is .Some(ep) && awx_t_near(ep, 0.0f64, 0.001f64)
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "awx_test_metno_clamps_extremes_and_falls_back_to_next_6_hours" {
+    let init: AdapterOutput = weather_init(
+        "{\"provider\":\"metno\",\"latitude\":0,\"longitude\":0}",
+        0i64,
+    )?
+    let body: str = "{\"properties\":{\"timeseries\":[{\"time\":\"bad-instant\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":500.0,\"relative_humidity\":-10.0,\"wind_speed\":999.0,\"air_pressure_at_sea_level\":400.0}},\"next_6_hours\":{\"summary\":{\"symbol_code\":\"heavyrainandthunder\"},\"details\":{\"precipitation_amount\":999.0}}}}]}}"
+    let out: AdapterOutput = weather_step(
+        init.state_json,
+        awx_t_reply("weather-metno-fetch", 200u16, body),
+        10i64,
+    )?
+    match out.effects[0u64] {
+        AdapterEffect.EmitFact { payload_json, untrusted, .. } => {
+            assert untrusted
+            let parsed: std.json.Value = std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+            assert parsed.get("condition")?.as_str() == .Some("thunderstorm")
+            assert parsed.get("temperature_c")?.as_f64() is .Some(tc) && awx_t_near(tc, 80.0f64, 0.001f64)
+            assert parsed.get("humidity_pct")?.as_f64() is .Some(hp) && awx_t_near(hp, 0.0f64, 0.001f64)
+            assert parsed.get("wind_mps")?.as_f64() is .Some(wm) && awx_t_near(wm, 120.0f64, 0.001f64)
+            assert parsed.get("precip_mm")?.as_f64() is .Some(pm) && awx_t_near(pm, 500.0f64, 0.001f64)
+            assert parsed.get_view("valid_time") is .None
+            assert parsed.get_view("pressure_hpa") is .None
+        }
+        _ => assert false
+    }
+}
+
+test "awx_test_nws_two_step_flow_and_cached_tick" {
+    let init: AdapterOutput = weather_init(
+        "{\"provider\":\"nws\",\"latitude\":47.6062,\"longitude\":-122.3321}",
+        0i64,
+    )?
+    let points_body: str = "{\"properties\":{\"forecast\":\"https://api.weather.gov/gridpoints/SEW/124,67/forecast\"}}"
+    let step1: AdapterOutput = weather_step(
+        init.state_json,
+        awx_t_reply("weather-nws-points", 200u16, points_body),
+        100i64,
+    )?
+    let st1: WeatherState = std.json.decode<WeatherState>(step1.state_json)?
+    assert st1.nws_forecast_path == .Some("/gridpoints/SEW/124,67/forecast")
+    assert step1.effects.len() == 1u64
+    match step1.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "weather-nws-forecast"
+            assert req.host == "api.weather.gov"
+            assert req.path_and_query == "/gridpoints/SEW/124,67/forecast"
+        }
+        _ => assert false
+    }
+
+    let forecast_body: str = "{\"properties\":{\"periods\":[{\"startTime\":\"2026-12-20T18:00:00-08:00\",\"temperature\":68,\"temperatureUnit\":\"F\",\"windSpeed\":\"5 to 10 mph\",\"shortForecast\":\"Light Rain Likely\",\"relativeHumidity\":{\"unitCode\":\"wmoUnit:percent\",\"value\":72}},{\"startTime\":\"2026-12-21T06:00:00-08:00\",\"temperature\":50,\"temperatureUnit\":\"F\",\"shortForecast\":\"Mostly Sunny\"}]}}"
+    let step2: AdapterOutput = weather_step(
+        step1.state_json,
+        awx_t_reply("weather-nws-forecast", 200u16, forecast_body),
+        200i64,
+    )?
+    let st2: WeatherState = std.json.decode<WeatherState>(step2.state_json)?
+    assert st2.last_fetch_ns == 200i64
+    assert step2.effects.len() == 1u64
+    match step2.effects[0u64] {
+        AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+            assert path == "/services/weather"
+            assert schema == "weather@1"
+            assert untrusted
+            let parsed: std.json.Value = std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+            assert parsed.get("condition")?.as_str() == .Some("drizzle")
+            assert parsed.get("temperature_c")?.as_f64() is .Some(tc) && awx_t_near(tc, 20.0f64, 0.001f64)
+            assert parsed.get("wind_mps")?.as_f64() is .Some(wm) && awx_t_near(wm, 3.3528f64, 0.001f64)
+            assert parsed.get("humidity_pct")?.as_f64() is .Some(hp) && awx_t_near(hp, 72.0f64, 0.001f64)
+            assert parsed.get("valid_time")?.as_str() == .Some("2026-12-20T18:00:00-08:00")
+            assert parsed.get_view("precip_mm") is .None
+            assert parsed.get_view("pressure_hpa") is .None
+            let hf: std.json.Value = parsed.get("hourly_forecast")?
+            match hf {
+                std.json.Value.List { items } => {
+                    assert items.len() == 1u64
+                    let e0: std.json.Value = items.get(0u64)
+                    assert e0.get("time")?.as_str() == .Some("2026-12-21T06:00:00-08:00")
+                    assert e0.get("condition")?.as_str() == .Some("clear")
+                    assert e0.get("temperature_c")?.as_f64() is .Some(et) && awx_t_near(et, 10.0f64, 0.001f64)
+                    assert e0.get_view("precip_mm") is .None
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // Subsequent Tick reuses the cached forecast path instead of re-querying /points.
+    let tick_out: AdapterOutput = weather_step(
+        step2.state_json,
+        AdapterInput.Tick { timer_id: .Some("weather-poll") },
+        300i64,
+    )?
+    assert tick_out.effects.len() == 2u64
+    match tick_out.effects[0u64] {
+        AdapterEffect.HttpCall { req_id, req } => {
+            assert req_id == "weather-nws-forecast"
+            assert req.path_and_query == "/gridpoints/SEW/124,67/forecast"
+        }
+        _ => assert false
+    }
+    assert tick_out.effects[1u64] is AdapterEffect.ScheduleTimer { .. }
+}
+
+test "awx_test_nws_points_rejects_off_origin_forecast_url" {
+    let init: AdapterOutput = weather_init(
+        "{\"provider\":\"nws\",\"latitude\":47.6,\"longitude\":-122.3}",
+        0i64,
+    )?
+    let evil_points: str = "{\"properties\":{\"forecast\":\"https://evil.example/steal\"}}"
+    let err: Option<AdapterError> = try {
+        let _ = weather_step(
+            init.state_json,
+            awx_t_reply("weather-nws-points", 200u16, evil_points),
+            10i64,
+        )?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err is Option.Some(AdapterError.OriginRejected { .. })
+
+    let http_points: str = "{\"properties\":{\"forecast\":\"http://api.weather.gov/gridpoints/SEW/1,1/forecast\"}}"
+    let err2: Option<AdapterError> = try {
+        let _ = weather_step(
+            init.state_json,
+            awx_t_reply("weather-nws-points", 200u16, http_points),
+            10i64,
+        )?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err2 is Option.Some(AdapterError.OriginRejected { .. })
+}
+
+test "awx_test_nws_calm_wind_celsius_and_unknown_condition" {
+    let init: AdapterOutput = weather_init(
+        "{\"provider\":\"nws\",\"latitude\":40.0,\"longitude\":-105.0,\"nws_forecast_path\":\"/gridpoints/BOU/50,70/forecast\"}",
+        0i64,
+    )?
+    let body: str = "{\"properties\":{\"periods\":[{\"temperature\":-5,\"temperatureUnit\":\"C\",\"windSpeed\":\"Calm\",\"shortForecast\":\"Service Advisory\"}]}}"
+    let out: AdapterOutput = weather_step(
+        init.state_json,
+        awx_t_reply("weather-nws-forecast", 200u16, body),
+        50i64,
+    )?
+    match out.effects[0u64] {
+        AdapterEffect.EmitFact { payload_json, untrusted, .. } => {
+            assert untrusted
+            let parsed: std.json.Value = std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+            // "Service" must not false-match "ice".
+            assert parsed.get("condition")?.as_str() == .Some("unknown")
+            assert parsed.get("temperature_c")?.as_f64() is .Some(tc) && awx_t_near(tc, -5.0f64, 0.001f64)
+            assert parsed.get("wind_mps")?.as_f64() is .Some(wm) && awx_t_near(wm, 0.0f64, 0.001f64)
+        }
+        _ => assert false
+    }
+}
+
+test "awx_test_step_rejects_corrupt_state_and_bad_replies" {
+    let err_state: Option<AdapterError> = try {
+        let _ = weather_step("{bad", AdapterInput.Tick { timer_id: Option<str>.None }, 0i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err_state is Option.Some(AdapterError.InvalidState { .. })
+
+    let tampered_state: str = "{\"provider\":\"nws\",\"latitude\":40.0,\"longitude\":-105.0,\"user_agent\":\"ok/1\",\"nws_forecast_path\":\"https://evil.example/x\",\"last_fetch_ns\":0,\"mounted\":true}"
+    let err_tampered: Option<AdapterError> = try {
+        let _ = weather_step(tampered_state, AdapterInput.Tick { timer_id: Option<str>.None }, 0i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err_tampered is Option.Some(AdapterError.InvalidState { .. })
+
+    let init: AdapterOutput = weather_init(
+        "{\"provider\":\"metno\",\"latitude\":59.9,\"longitude\":10.7}",
+        0i64,
+    )?
+    let err_500: Option<AdapterError> = try {
+        let _ = weather_step(init.state_json, awx_t_reply("weather-metno-fetch", 503u16, "{}"), 1i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err_500 is Option.Some(AdapterError.ProtocolError { .. })
+
+    let err_req: Option<AdapterError> = try {
+        let _ = weather_step(init.state_json, awx_t_reply("wrong-id", 200u16, "{}"), 1i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err_req is Option.Some(AdapterError.InvalidInput { .. })
+
+    let err_empty: Option<AdapterError> = try {
+        let _ = weather_step(
+            init.state_json,
+            awx_t_reply("weather-metno-fetch", 200u16, "{\"properties\":{\"timeseries\":[]}}"),
+            1i64,
+        )?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err_empty is Option.Some(AdapterError.ProtocolError { .. })
+
+    // Unrelated bus/transport inputs are deterministic no-ops.
+    let noop: AdapterOutput = weather_step(
+        init.state_json,
+        AdapterInput.BusFact {
+            path: "/services/sun"
+            schema: "sun@1"
+            payload_json: "{}"
+            timestamp_ns: 1i64
+        },
+        2i64,
+    )?
+    assert noop.effects.len() == 0u64
+}

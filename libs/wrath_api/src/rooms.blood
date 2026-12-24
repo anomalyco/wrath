@@ -1,0 +1,2494 @@
+namespace wrath_api
+
+/// Maximum UTF-8 scalar length allowed for a room name or device display name.
+priv const AP_MAX_LABEL_CHARS: u64 = 40u64
+
+/// Internal projected device view carrying room placement and UI wire fields.
+priv struct ApDeviceView {
+    id: str
+    path: str
+    name: str
+    user_name: Option<str>
+    own_name: str
+    room: Option<str>
+    room_id: Option<str>
+    room_source: Option<str>
+    integration: str
+    kind: str
+    available: bool
+    summary: str
+    state_entries: Vec<wrath_traits.KeyValue>
+    capabilities: Vec<str>
+    requires_confirmation: bool
+}
+
+/// Formats a nanosecond UTC Unix timestamp as an RFC 3339 string.
+priv fn ap_format_rfc3339_ns(ts_ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ts_ns })
+}
+
+/// Builds a JSON error response carrying both flat (code, message) and nested (error) shapes.
+priv fn ap_error_with_field(status: u16, code: str, message: str, field_opt: Option<str>) -> HttpResponse {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.key("error")
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_str("message", message)
+    if field_opt is .Some(f) {
+        w.field_str("field", f)
+    }
+    w.end_object()
+    w.end_object()
+    json_response(status, w.finish())
+}
+
+/// Writes an Option<str> field as either a JSON string or JSON null.
+priv fn ap_write_opt_str(mut w: std.json.Writer, key: str, val: Option<str>) {
+    match val {
+        .Some(s) => w.field_str(key, s)
+        .None => w.field_null(key)
+    }
+}
+
+/// Writes a JSON array of strings under key.
+priv fn ap_write_str_array(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    for item in items {
+        w.str(item)
+    }
+    w.end_array()
+}
+
+/// Writes a raw JSON object string under key, falling back to {} if absent or not a JSON object.
+priv fn ap_write_raw_object_field(mut w: std.json.Writer, key: str, raw: str) {
+    let ok = try {
+        let parsed = std.json.decode_value_bytes(raw, std.json.MAX_VALUE_DEPTH)?
+        parsed is std.json.Value.Object { .. }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok {
+        let wrote = try {
+            w.field_raw(key, raw)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if wrote {
+            return
+        }
+    }
+    w.key(key)
+    w.begin_object()
+    w.end_object()
+}
+
+/// Writes a raw JSON array string under key, falling back to [] if absent or not a JSON array.
+priv fn ap_write_raw_array_field(mut w: std.json.Writer, key: str, raw: str) {
+    let ok = try {
+        let parsed = std.json.decode_value_bytes(raw, std.json.MAX_VALUE_DEPTH)?
+        parsed is std.json.Value.List { .. }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok {
+        let wrote = try {
+            w.field_raw(key, raw)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if wrote {
+            return
+        }
+    }
+    w.key(key)
+    w.begin_array()
+    w.end_array()
+}
+
+/// Parses body as a JSON object root Value, failing with BadRequest on malformed JSON or wrong kind.
+priv fn ap_parse_json_object_root(body: str) -> std.json.Value fails { ApiError } {
+    let root = try {
+        std.json.decode_value_bytes(body, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            fail .BadRequest { detail: "invalid JSON body: expected $expected" }
+        }
+    }
+    if !(root is std.json.Value.Object { .. }) {
+        fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    move root
+}
+
+/// Validates a non-empty single-segment resource identifier (no slashes, controls, or dot-names).
+priv fn ap_is_valid_resource_id(id: str) -> bool {
+    let n = id.len()
+    if n == 0u64 || n > 128u64 || id == "." || id == ".." {
+        return false
+    }
+    for i in 0u64..n {
+        let b = id.byte(i)
+        if b == '/' || b == '\\' || b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Counts UTF-8 scalar values in a valid UTF-8 string.
+priv fn ap_utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Validates and trims a room or device display name (1..=max_chars, single line, no controls).
+priv fn ap_validate_label_name(
+    raw: str,
+    max_chars: u64,
+    forbid_reserved: bool,
+    what: str,
+) -> Result<str, HttpResponse> {
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return Result.Err {
+                error: ap_error_with_field(422u16, "invalid_field", "The $what name must be on one line.", .Some("name")),
+            }
+        }
+    }
+    let trimmed = std.text.trim(raw)
+    let chars = ap_utf8_char_count(trimmed)
+    if chars == 0u64 {
+        return Result.Err {
+            error: ap_error_with_field(422u16, "invalid_field", "Enter a $what name.", .Some("name")),
+        }
+    }
+    if chars > max_chars {
+        return Result.Err {
+            error: ap_error_with_field(422u16, "invalid_field", "The $what name must be at most $max_chars characters.", .Some("name")),
+        }
+    }
+    if forbid_reserved {
+        let folded = std.text.lower(trimmed)
+        if folded == "no room" || folded == "none" {
+            return Result.Err {
+                error: ap_error_with_field(422u16, "invalid_field", "That $what name is reserved.", .Some("name")),
+            }
+        }
+    }
+    Result.Ok { value: move trimmed }
+}
+
+/// Returns true iff two device/room names match after trimming, whitespace normalization, and case-folding.
+priv fn ap_same_name(a: str, b: str) -> bool {
+    let na = std.text.lower(wrath_sdk.sanitize_name(a, 128u64))
+    let nb = std.text.lower(wrath_sdk.sanitize_name(b, 128u64))
+    na.len() > 0u64 && na == nb
+}
+
+/// Converts a kebab/snake-case path segment into spaced Title Case words (e.g. "kitchen-plug" -> "Kitchen Plug").
+priv fn ap_words_from_segment(seg: str) -> str {
+    let n = seg.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let start_word = true
+    let need_space = false
+    for i in 0u64..n {
+        let b = seg.byte(i)
+        if b == '-' || b == '_' || b == ' ' {
+            if out.len() > 0u64 {
+                need_space = true
+            }
+            start_word = true
+        } else {
+            if need_space {
+                out.push_byte(' ')
+                need_space = false
+            }
+            if start_word && b >= 'a' && b <= 'z' {
+                out.push_byte(b - 32u8)
+            } else {
+                out.push_byte(b)
+            }
+            start_word = false
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Maps wrath_traits.DeviceKind into the snake_case wire vocabulary used by wrath-protocol/wrath-ui.
+priv fn ap_device_kind_wire(kind: wrath_traits.DeviceKind) -> str {
+    match kind {
+        wrath_traits.DeviceKind.Alarm => "alarm"
+        wrath_traits.DeviceKind.Camera => "camera"
+        wrath_traits.DeviceKind.Vacuum => "vacuum"
+        wrath_traits.DeviceKind.Printer => "printer"
+        wrath_traits.DeviceKind.Lock => "lock"
+        wrath_traits.DeviceKind.Valve => "valve"
+        wrath_traits.DeviceKind.GarageDoor => "garage_door"
+        wrath_traits.DeviceKind.Cover => "cover"
+        wrath_traits.DeviceKind.Thermostat => "thermostat"
+        wrath_traits.DeviceKind.MediaPlayer => "media_player"
+        wrath_traits.DeviceKind.Fan => "fan"
+        wrath_traits.DeviceKind.Light => "light"
+        wrath_traits.DeviceKind.Outlet => "outlet"
+        wrath_traits.DeviceKind.Switch => "switch"
+        wrath_traits.DeviceKind.Sensor => "sensor"
+        wrath_traits.DeviceKind.Energy => "energy"
+        wrath_traits.DeviceKind.Weather => "sensor"
+        wrath_traits.DeviceKind.Helper => "other"
+        wrath_traits.DeviceKind.Generic => "other"
+    }
+}
+
+/// Returns true iff seg is an integration, root, or container segment that never names a room.
+priv fn ap_is_non_room_segment(seg: str) -> bool {
+    let lo = std.text.ascii_lower_str(seg)
+    lo == "home"
+        || lo == "hue"
+        || lo == "lutron"
+        || lo == "insteon"
+        || lo == "aladdin"
+        || lo == "nest"
+        || lo == "appletv"
+        || lo == "devices"
+        || lo == "services"
+        || lo == "lights"
+        || lo == "rooms"
+        || lo == "switch"
+        || lo == "sunrun"
+        || lo == "weather"
+        || lo == "astronomy"
+        || lo == "adaptive_lighting"
+}
+
+/// Derives (room, room_id, room_source) for a mounted thing path from explicit layout or path hierarchy.
+priv fn ap_resolve_device_room(state: ApiState, path_raw: str) -> (Option<str>, Option<str>, Option<str>) {
+    if state.device_rooms.get_cloned(path_raw) is .Some(assigned_id) {
+        if assigned_id.len() == 0u64 {
+            return (Option<str>.None, Option<str>.None, .Some("assigned"))
+        }
+        if state.rooms.get_cloned(assigned_id) is .Some(room) {
+            return (.Some(room.name.clone()), .Some(room.id.clone()), .Some("assigned"))
+        }
+        return (Option<str>.None, Option<str>.None, .Some("assigned"))
+    }
+    let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+    let segs = wrath_core.path_segments(tp)
+    if segs.len() < 2u64 {
+        return (Option<str>.None, Option<str>.None, Option<str>.None)
+    }
+    let s0 = std.text.ascii_lower_str(segs[0u64])
+    if s0 == "sunrun"
+        || s0 == "weather"
+        || s0 == "astronomy"
+        || s0 == "adaptive_lighting"
+        || s0 == "services"
+    {
+        return (Option<str>.None, Option<str>.None, Option<str>.None)
+    }
+    if std.text.eq_ignore_ascii_case(segs[segs.len() - 2u64], "rooms") {
+        let candidate = segs[segs.len() - 1u64].clone()
+        if !ap_is_non_room_segment(candidate) {
+            let slug = wrath_sdk.slugify_segment(candidate, '-')
+            if slug.len() > 0u64 {
+                let room_name = match state.rooms.get_cloned(slug) {
+                    .Some(rm) => rm.name.clone()
+                    .None => ap_words_from_segment(candidate)
+                }
+                return (.Some(move room_name), .Some(move slug), .Some("suggested"))
+            }
+        }
+    }
+    if segs.len() < 3u64 {
+        return (Option<str>.None, Option<str>.None, Option<str>.None)
+    }
+    let start_idx: Option<u64> = if s0 == "rooms" || s0 == "home" || s0 == "lutron" {
+        .Some(1u64)
+    } else {
+        let found: Option<u64> = Option<u64>.None
+        let r: u64 = 1u64
+        while r + 1u64 < segs.len() {
+            if std.text.eq_ignore_ascii_case(segs[r], "rooms") {
+                found = .Some(r + 1u64)
+                break
+            }
+            r += 1u64
+        }
+        found
+    }
+    let .Some(begin) = start_idx else {
+        return (Option<str>.None, Option<str>.None, Option<str>.None)
+    }
+    let i: u64 = begin
+    while i + 1u64 < segs.len() {
+        let candidate = segs[i].clone()
+        if !ap_is_non_room_segment(candidate) {
+            let slug = wrath_sdk.slugify_segment(candidate, '-')
+            if slug.len() > 0u64 {
+                let room_name = match state.rooms.get_cloned(slug) {
+                    .Some(rm) => rm.name.clone()
+                    .None => ap_words_from_segment(candidate)
+                }
+                return (.Some(move room_name), .Some(move slug), .Some("suggested"))
+            }
+        }
+        i += 1u64
+    }
+    (Option<str>.None, Option<str>.None, Option<str>.None)
+}
+
+/// Returns true iff a device has any critical trait in its projection, registry, or kernel schema table.
+priv fn ap_device_requires_confirmation(
+    state: ApiState,
+    rec: wrath_core.ThingRecord,
+    proj_has_critical: bool,
+) -> bool {
+    if proj_has_critical {
+        return true
+    }
+    for s in rec.schemas_accepted {
+        let tag = wrath_core.schema_name_text(s)
+        if state.registry.by_tag.get_view(tag) is .Some(spec) {
+            match spec.control {
+                wrath_traits.TraitControl.ReadOnly => ()
+                wrath_traits.TraitControl.Writable { safety, .. } => {
+                    if safety == wrath_traits.SafetyClass.Critical {
+                        return true
+                    }
+                }
+            }
+        }
+        if wrath_core.schema_is_critical(state.kernel.schemas, s) {
+            return true
+        }
+    }
+    for s in rec.schemas_emitted {
+        if wrath_core.schema_is_critical(state.kernel.schemas, s) {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a sorted, deduplicated list of emitted, accepted, and retained capability schema tags.
+priv fn ap_collect_capabilities(rec: wrath_core.ThingRecord, proj_traits: Vec<str>) -> Vec<str> {
+    let caps: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for s in rec.schemas_emitted {
+        let _ = caps.insert(wrath_core.schema_name_text(s))
+    }
+    for s in rec.schemas_accepted {
+        let _ = caps.insert(wrath_core.schema_name_text(s))
+    }
+    for t in proj_traits {
+        let _ = caps.insert(t.clone())
+    }
+    caps.to_vec_cloned()
+}
+
+/// Returns true iff path_raw belongs to an internal/system Thing or bare bridge root omitted from /v1/devices.
+priv fn ap_is_internal_thing_path(path_raw: str) -> bool {
+    let lower = std.text.ascii_lower_str(path_raw)
+    if lower == "/adapters" || lower.starts_with("/adapters/") {
+        return true
+    }
+    if lower == "/system" || lower.starts_with("/system/") {
+        return true
+    }
+    if lower == "/services" || lower.starts_with("/services/") {
+        return true
+    }
+    if lower == "/home/hue"
+        || lower == "/home/lutron"
+        || lower == "/home/insteon"
+        || lower == "/home/aladdin"
+        || lower == "/home/nest"
+    {
+        return true
+    }
+    lower.ends_with("/bridge")
+        || lower.ends_with("/plm")
+        || lower.ends_with("/connection")
+        || lower.ends_with("/status")
+        || lower.ends_with("/health")
+}
+
+/// Returns true iff a ThingRecord currently has at least one retained fact in state.kernel.retained.
+priv fn ap_thing_has_retained_fact(
+    state: ApiState,
+    thing_id: wrath_core.ThingId,
+    path_raw: str,
+) -> bool {
+    let found = false
+    state.kernel.retained.for_each(|key: wrath_core.RetainedKey, ev: wrath_core.Event| {
+        if !found && (ev.thing_id == thing_id || key.path.raw == path_raw) {
+            found = true
+        }
+    })
+    found
+}
+
+/// Returns true iff rec is a mounted, non-internal Thing with at least one capability or retained fact.
+priv fn ap_is_visible_device_record(state: ApiState, rec: wrath_core.ThingRecord) -> bool {
+    if ap_is_internal_thing_path(rec.path.raw) {
+        return false
+    }
+    let mounted = match state.kernel.paths.by_path.get_cloned(rec.path) {
+        .Some(mapped) => mapped == rec.thing_id
+        .None => false
+    }
+    if !mounted {
+        return false
+    }
+    if rec.schemas_emitted.len() > 0u64 || rec.schemas_accepted.len() > 0u64 {
+        return true
+    }
+    ap_thing_has_retained_fact(state, rec.thing_id, rec.path.raw)
+}
+
+/// Counts visible user devices mounted in state.kernel.paths (excluding internal and phantom Things).
+priv fn ap_count_visible_devices(state: ApiState) -> u64 {
+    let count: u64 = 0u64
+    state.kernel.paths.by_id.for_each(|_id: wrath_core.ThingId, rec: wrath_core.ThingRecord| {
+        if ap_is_visible_device_record(state, rec) {
+            count += 1u64
+        }
+    })
+    count
+}
+
+/// Extracts the short integration id from a Thing owner principal (e.g. "/adapters/hue" -> "hue").
+priv fn ap_integration_for_owner(owner: str) -> str {
+    if owner.len() == 0u64 {
+        return ""
+    }
+    if owner.starts_with("/adapters/") {
+        let rest = owner[10u64..owner.len()].clone()
+        for i in 0u64..rest.len() {
+            if rest.byte(i) == '/' {
+                return rest[0u64..i].clone()
+            }
+        }
+        return rest
+    }
+    if std.text.contains(owner, "/") {
+        return ap_default_display_name(owner)
+    }
+    owner.clone()
+}
+
+/// Returns the schema family prefix of tag before '@' (e.g. "switch@1" -> "switch").
+priv fn ap_schema_family(tag: str) -> str {
+    for i in 0u64..tag.len() {
+        if tag.byte(i) == '@' {
+            return tag[0u64..i].clone()
+        }
+    }
+    tag.clone()
+}
+
+/// Looks up key inside a JSON object Value, returning None when absent or non-object.
+priv fn ap_obj_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                if keys.get(i) == key {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            Option<std.json.Value>.None
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Parses the latest retained FactSnapshot object matching schema family (last wins on timestamp tie).
+priv fn ap_latest_fact_object(
+    facts: Vec<wrath_traits.FactSnapshot>,
+    family: str,
+) -> Option<std.json.Value> {
+    let best_idx: Option<u64> = Option<u64>.None
+    let best_ts: i64 = 0i64
+    for i in 0u64..facts.len() {
+        if ap_schema_family(facts[i].trait_tag) == family {
+            if best_idx is .None || facts[i].timestamp_ns >= best_ts {
+                best_idx = .Some(i)
+                best_ts = facts[i].timestamp_ns
+            }
+        }
+    }
+    let .Some(idx) = best_idx else { return Option<std.json.Value>.None }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(facts[idx].payload_json, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    match parsed_opt {
+        .Some(val) => if val.is_object() { .Some(move val) } else { Option<std.json.Value>.None }
+        .None => Option<std.json.Value>.None
+    }
+}
+
+/// Reads a boolean field from an optional JSON object.
+priv fn ap_fact_bool(obj_opt: Option<std.json.Value>, key: str) -> Option<bool> {
+    let .Some(obj) = obj_opt else { return Option<bool>.None }
+    let .Some(val) = ap_obj_field(obj, key) else { return Option<bool>.None }
+    val.as_bool()
+}
+
+/// Reads a finite f64 field from an optional JSON object.
+priv fn ap_fact_f64(obj_opt: Option<std.json.Value>, key: str) -> Option<f64> {
+    let .Some(obj) = obj_opt else { return Option<f64>.None }
+    let .Some(val) = ap_obj_field(obj, key) else { return Option<f64>.None }
+    match val.as_f64() {
+        .Some(n) => if std.f64.is_finite(n) { .Some(n) } else { Option<f64>.None }
+        .None => Option<f64>.None
+    }
+}
+
+/// Reads a non-empty trimmed string field from an optional JSON object.
+priv fn ap_fact_str(obj_opt: Option<std.json.Value>, key: str) -> Option<str> {
+    let .Some(obj) = obj_opt else { return Option<str>.None }
+    let .Some(val) = ap_obj_field(obj, key) else { return Option<str>.None }
+    match val.as_str() {
+        .Some(s) => {
+            let trimmed = std.text.trim(s)
+            if trimmed.len() > 0u64 { .Some(move trimmed) } else { Option<str>.None }
+        }
+        .None => Option<str>.None
+    }
+}
+
+/// Reads the first finite f64 field present under key_a or key_b.
+priv fn ap_fact_f64_2(obj_opt: Option<std.json.Value>, key_a: str, key_b: str) -> Option<f64> {
+    match ap_fact_f64(obj_opt, key_a) {
+        .Some(v) => .Some(v)
+        .None => ap_fact_f64(obj_opt, key_b)
+    }
+}
+
+/// Reads the first finite f64 field present under key_a, key_b, or key_c.
+priv fn ap_fact_f64_3(obj_opt: Option<std.json.Value>, key_a: str, key_b: str, key_c: str) -> Option<f64> {
+    match ap_fact_f64_2(obj_opt, key_a, key_b) {
+        .Some(v) => .Some(v)
+        .None => ap_fact_f64(obj_opt, key_c)
+    }
+}
+
+/// Reads an integer field from an optional JSON object (rounding finite numbers in safe i64 range).
+priv fn ap_fact_i64(obj_opt: Option<std.json.Value>, key: str) -> Option<i64> {
+    let .Some(obj) = obj_opt else { return Option<i64>.None }
+    let .Some(val) = ap_obj_field(obj, key) else { return Option<i64>.None }
+    if val.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if val.as_f64() is .Some(fv) {
+        if std.f64.is_finite(fv) && fv >= -9007199254740991.0f64 && fv <= 9007199254740991.0f64 {
+            return .Some(std.f64.round(fv).to_i64())
+        }
+    }
+    Option<i64>.None
+}
+
+/// Normalizes a 0..1 or 0..100 numeric ratio into the clamped range [0.0, 1.0].
+priv fn ap_normalize_unit_ratio(raw: f64) -> f64 {
+    let scaled: f64 = if raw > 1.0f64 { raw / 100.0f64 } else { raw }
+    if scaled <= 0.0f64 {
+        0.0f64
+    } else if scaled >= 1.0f64 {
+        1.0f64
+    } else {
+        scaled
+    }
+}
+
+/// Returns true iff capabilities contains any schema tag whose family prefix equals family.
+priv fn ap_has_cap_family(capabilities: Vec<str>, family: str) -> bool {
+    for tag in capabilities {
+        if ap_schema_family(tag) == family {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff capabilities contains a lighting trait (excluding adaptive_lighting.zone).
+priv fn ap_has_light_family(capabilities: Vec<str>) -> bool {
+    ap_has_cap_family(capabilities, "brightness")
+        || ap_has_cap_family(capabilities, "color")
+        || ap_has_cap_family(capabilities, "color_temp")
+        || ap_has_cap_family(capabilities, "light")
+        || ap_has_cap_family(capabilities, "light.state")
+        || ap_has_cap_family(capabilities, "light.command")
+        || ap_has_cap_family(capabilities, "wled.effect")
+        || ap_has_cap_family(capabilities, "group.light")
+}
+
+/// Returns true iff capabilities contains a concrete sensor trait (excluding sun).
+priv fn ap_has_real_sensor_family(capabilities: Vec<str>) -> bool {
+    for tag in capabilities {
+        let fam = ap_schema_family(tag)
+        if fam == "weather"
+            || fam == "occupancy"
+            || fam == "energy_daily"
+            || fam == "temperature"
+            || fam == "humidity"
+            || fam == "motion"
+            || fam == "contact"
+            || fam == "presence"
+            || fam == "smoke"
+            || fam == "co"
+            || fam == "co2"
+            || fam == "leak"
+            || fam == "illuminance"
+            || fam == "pressure"
+            || fam == "air_quality"
+            || fam == "battery"
+            || fam == "power"
+            || fam == "sensor"
+            || fam == "binary_sensor"
+            || fam == "binary_sensor.state"
+            || fam == "energy.summary"
+            || fam == "energy_price"
+            || fam == "utility.meter"
+            || fam == "derived.aggregate"
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff the lowercase last path segment of path_raw names a lighting fixture switch.
+priv fn ap_is_light_switch_segment(path_raw: str) -> bool {
+    let seg = std.text.ascii_lower_str(ap_default_display_name(path_raw))
+    seg == "light"
+        || seg == "lamp"
+        || seg.ends_with("_light")
+        || seg.ends_with("_lights")
+        || seg.ends_with("_lighting")
+        || seg.ends_with("_lamp")
+        || seg.ends_with("_lamps")
+        || seg.ends_with("_overhead")
+        || seg.ends_with("_overheads")
+        || seg.ends_with("_chandelier")
+        || seg.ends_with("_sconce")
+}
+
+/// Resolves the Rust-compatible wire Device.kind from base classification, path, integration, capabilities, and facts.
+priv fn ap_resolve_device_kind(
+    base_kind: str,
+    path_raw: str,
+    integration: str,
+    capabilities: Vec<str>,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> str {
+    if base_kind == "alarm"
+        || ap_has_cap_family(capabilities, "security_system")
+        || ap_has_cap_family(capabilities, "alarm.control")
+    {
+        return "alarm"
+    }
+    if base_kind == "camera" {
+        return "camera"
+    }
+    if base_kind == "vacuum" || base_kind == "printer" || base_kind == "lock" || base_kind == "valve" {
+        return base_kind.clone()
+    }
+    if ap_has_cap_family(capabilities, "lock") {
+        return "lock"
+    }
+    if ap_has_cap_family(capabilities, "valve") {
+        return "valve"
+    }
+    if base_kind == "cover" || base_kind == "garage_door" || ap_has_cap_family(capabilities, "cover") {
+        let lower_path = std.text.ascii_lower_str(path_raw)
+        let cov_obj = ap_latest_fact_object(facts, "cover")
+        let cover_is_garage = match ap_fact_str(cov_obj, "cover_kind") {
+            .Some(ck) => std.text.eq_ignore_ascii_case(ck, "garage")
+            .None => false
+        }
+        if std.text.contains(lower_path, "garage") || cover_is_garage || integration == "aladdin" {
+            return "garage_door"
+        }
+        return "cover"
+    }
+    if base_kind == "thermostat" || ap_has_cap_family(capabilities, "thermostat") {
+        return "thermostat"
+    }
+    if base_kind == "media_player"
+        || ap_has_cap_family(capabilities, "media_player")
+        || ap_has_cap_family(capabilities, "appletv.status")
+        || ap_has_cap_family(capabilities, "appletv.remote")
+    {
+        return "media_player"
+    }
+    if base_kind == "fan" || ap_has_cap_family(capabilities, "fan") {
+        return "fan"
+    }
+    if ap_has_light_family(capabilities) {
+        return "light"
+    }
+    if base_kind == "light" && !ap_has_cap_family(capabilities, "adaptive_lighting.zone") {
+        return "light"
+    }
+    if base_kind == "outlet" || ap_has_cap_family(capabilities, "outlet") {
+        return "outlet"
+    }
+    if base_kind == "switch" || ap_has_cap_family(capabilities, "switch") || ap_has_cap_family(capabilities, "on_off") {
+        if ap_is_light_switch_segment(path_raw) {
+            return "light"
+        }
+        return "switch"
+    }
+    if ap_has_cap_family(capabilities, "weather")
+        || ap_has_cap_family(capabilities, "occupancy")
+        || ap_has_cap_family(capabilities, "energy_daily")
+    {
+        return "sensor"
+    }
+    if base_kind == "sensor" {
+        if ap_has_cap_family(capabilities, "sun") && !ap_has_real_sensor_family(capabilities) {
+            return "other"
+        }
+        return "sensor"
+    }
+    if ap_has_cap_family(capabilities, "sun") || ap_has_cap_family(capabilities, "adaptive_lighting.zone") {
+        return "other"
+    }
+    base_kind.clone()
+}
+
+/// Inserts a JSON boolean string into state_map under key.
+priv fn ap_state_set_bool(mut m: std.BTreeMap<str, str>, key: str, v: bool) {
+    m.insert(key.clone(), if v { "true" } else { "false" })
+}
+
+/// Inserts a JSON integer string into state_map under key.
+priv fn ap_state_set_i64(mut m: std.BTreeMap<str, str>, key: str, v: i64) {
+    m.insert(key.clone(), "$v")
+}
+
+/// Inserts a finite JSON number string into state_map under key (normalizing -0.0 to 0.0).
+priv fn ap_state_set_f64(mut m: std.BTreeMap<str, str>, key: str, v: f64) {
+    if !std.f64.is_finite(v) {
+        return
+    }
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    m.insert(key.clone(), std.json.encode(clean))
+}
+
+/// Inserts a JSON-encoded string into state_map under key.
+priv fn ap_state_set_str(mut m: std.BTreeMap<str, str>, key: str, v: str) {
+    m.insert(key.clone(), std.json.encode(v))
+}
+
+/// Builds the normalized Rust-compatible Device.state entries by merging base projection with retained facts.
+priv fn ap_project_device_state(
+    base_entries: Vec<wrath_traits.KeyValue>,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> Vec<wrath_traits.KeyValue> {
+    let m: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    for kv in base_entries {
+        m.insert(kv.key.clone(), kv.value.clone())
+    }
+    let on_off_obj = ap_latest_fact_object(facts, "on_off")
+    let sw_obj = ap_latest_fact_object(facts, "switch")
+    let bri_obj = ap_latest_fact_object(facts, "brightness")
+    let ct_obj = ap_latest_fact_object(facts, "color_temp")
+    let th_obj = ap_latest_fact_object(facts, "thermostat")
+    let temp_obj = ap_latest_fact_object(facts, "temperature")
+    let hum_obj = ap_latest_fact_object(facts, "humidity")
+    let wx_obj = ap_latest_fact_object(facts, "weather")
+    let sun_obj = ap_latest_fact_object(facts, "sun")
+    let adl_obj = ap_latest_fact_object(facts, "adaptive_lighting.zone")
+    let occ_obj = ap_latest_fact_object(facts, "occupancy")
+    let cov_obj = ap_latest_fact_object(facts, "cover")
+    let mp_obj = ap_latest_fact_object(facts, "media_player")
+    let pb_obj = ap_latest_fact_object(facts, "playback")
+    let ed_obj = ap_latest_fact_object(facts, "energy_daily")
+    let bat_obj = ap_latest_fact_object(facts, "battery")
+    let vol_obj = ap_latest_fact_object(facts, "volume")
+    let co2_obj = ap_latest_fact_object(facts, "co2")
+
+    let on_opt: Option<bool> = match ap_fact_bool(on_off_obj, "on") {
+        .Some(b) => .Some(b)
+        .None => ap_fact_bool(sw_obj, "on")
+    }
+    if on_opt is .Some(b) {
+        ap_state_set_bool(mut m, "on", b)
+    }
+    if bri_obj is .Some(_) {
+        if ap_fact_f64_2(bri_obj, "level", "brightness") is .Some(raw_b) {
+            ap_state_set_f64(mut m, "brightness", ap_normalize_unit_ratio(raw_b))
+            if bat_obj is .None && vol_obj is .None && co2_obj is .None {
+                let _ = m.remove("level")
+            }
+        }
+    }
+    if ct_obj is .Some(_) {
+        let k_opt: Option<i64> = match ap_fact_i64(ct_obj, "color_temp_kelvin") {
+            .Some(k) => .Some(k)
+            .None => ap_fact_i64(ct_obj, "kelvin")
+        }
+        if k_opt is .Some(k) {
+            ap_state_set_i64(mut m, "color_temp_kelvin", k)
+            let _ = m.remove("kelvin")
+        }
+    }
+    if ap_fact_f64(temp_obj, "celsius") is .Some(tc) {
+        ap_state_set_f64(mut m, "temperature_celsius", tc)
+    }
+    if ap_fact_f64(hum_obj, "percent") is .Some(hp) {
+        ap_state_set_f64(mut m, "humidity_percent", hp)
+    }
+    if wx_obj is .Some(_) {
+        if ap_fact_f64_2(wx_obj, "temperature_c", "temperature_celsius") is .Some(t) {
+            ap_state_set_f64(mut m, "temperature_celsius", t)
+            let _ = m.remove("temperature_c")
+        }
+        if ap_fact_f64_2(wx_obj, "humidity_pct", "humidity_percent") is .Some(h) {
+            ap_state_set_f64(mut m, "humidity_percent", h)
+            let _ = m.remove("humidity_pct")
+        }
+        if ap_fact_str(wx_obj, "condition") is .Some(c) {
+            ap_state_set_str(mut m, "condition", c)
+        }
+    }
+    if sun_obj is .Some(_) {
+        if ap_fact_bool(sun_obj, "above_horizon") is .Some(above) {
+            ap_state_set_bool(mut m, "above_horizon", above)
+        }
+        if ap_fact_f64_3(sun_obj, "elevation_deg", "elevation_degrees", "elevation") is .Some(elev) {
+            if elev >= -9007199254740991.0f64 && elev <= 9007199254740991.0f64 {
+                ap_state_set_i64(mut m, "elevation_degrees", std.f64.round(elev).to_i64())
+                let _ = m.remove("elevation_deg")
+                let _ = m.remove("elevation")
+            }
+        }
+    }
+    if adl_obj is .Some(_) {
+        if ap_fact_bool(adl_obj, "enabled") is .Some(en) {
+            ap_state_set_bool(mut m, "enabled", en)
+        }
+        if ap_fact_i64(adl_obj, "target_kelvin") is .Some(k) {
+            ap_state_set_i64(mut m, "target_kelvin", k)
+        }
+        let sleep_opt: Option<bool> = match ap_fact_bool(adl_obj, "sleep_mode") {
+            .Some(s) => .Some(s)
+            .None => ap_fact_bool(adl_obj, "sleep")
+        }
+        if sleep_opt is .Some(s) {
+            ap_state_set_bool(mut m, "sleep_mode", s)
+        }
+        if ap_fact_i64(adl_obj, "light_count") is .Some(lc) {
+            ap_state_set_i64(mut m, "light_count", lc)
+        }
+        if ap_fact_i64(adl_obj, "active_lights") is .Some(al) {
+            ap_state_set_i64(mut m, "active_lights", al)
+        }
+        let ov_opt: Option<i64> = match ap_fact_i64(adl_obj, "overridden_lights") {
+            .Some(ov) => .Some(ov)
+            .None => ap_fact_i64(adl_obj, "overridden_count")
+        }
+        if ov_opt is .Some(ov) {
+            ap_state_set_i64(mut m, "overridden_lights", ov)
+        }
+    }
+    if th_obj is .Some(_) {
+        let mode_opt: Option<str> = match ap_fact_str(th_obj, "mode") {
+            .Some(md) => .Some(move md)
+            .None => ap_fact_str(th_obj, "hvac_mode")
+        }
+        if mode_opt is .Some(md) {
+            ap_state_set_str(mut m, "mode", std.text.ascii_lower_str(md))
+        }
+        let cur_opt: Option<f64> = match ap_fact_f64_2(th_obj, "current_celsius", "current_c") {
+            .Some(c) => .Some(c)
+            .None => ap_fact_f64(temp_obj, "celsius")
+        }
+        if cur_opt is .Some(c) {
+            ap_state_set_f64(mut m, "current_celsius", c)
+            let _ = m.remove("current_c")
+        }
+        if ap_fact_f64_2(th_obj, "target_celsius", "target_c") is .Some(t) {
+            ap_state_set_f64(mut m, "target_celsius", t)
+            let _ = m.remove("target_c")
+        }
+        if ap_fact_f64_2(th_obj, "cool_setpoint_celsius", "cool_c") is .Some(cs) {
+            ap_state_set_f64(mut m, "cool_setpoint_celsius", cs)
+            let _ = m.remove("cool_c")
+        }
+        if ap_fact_f64_2(th_obj, "heat_setpoint_celsius", "heat_c") is .Some(hs) {
+            ap_state_set_f64(mut m, "heat_setpoint_celsius", hs)
+            let _ = m.remove("heat_c")
+        }
+        let th_hum: Option<f64> = match ap_fact_f64_2(th_obj, "humidity_percent", "humidity") {
+            .Some(h) => .Some(h)
+            .None => ap_fact_f64(hum_obj, "percent")
+        }
+        if th_hum is .Some(h) {
+            ap_state_set_f64(mut m, "humidity_percent", h)
+        }
+        let th_temp: Option<f64> = match ap_fact_f64(th_obj, "temperature_celsius") {
+            .Some(tc) => .Some(tc)
+            .None => match ap_fact_f64(temp_obj, "celsius") {
+                .Some(tc) => .Some(tc)
+                .None => cur_opt
+            }
+        }
+        if th_temp is .Some(tc) {
+            ap_state_set_f64(mut m, "temperature_celsius", tc)
+        }
+        if ap_fact_bool(th_obj, "eco") is .Some(eco) {
+            ap_state_set_bool(mut m, "eco", eco)
+        }
+        if ap_fact_str(th_obj, "fan_timer_mode") is .Some(ftm) {
+            ap_state_set_str(mut m, "fan_timer_mode", std.text.ascii_lower_str(ftm))
+        }
+        let act_opt: Option<str> = match ap_fact_str(th_obj, "action") {
+            .Some(a) => .Some(move a)
+            .None => ap_fact_str(th_obj, "hvac_action")
+        }
+        if act_opt is .Some(a) {
+            ap_state_set_str(mut m, "action", a)
+            let _ = m.remove("hvac_action")
+        }
+    }
+    if ap_fact_bool(occ_obj, "occupied") is .Some(occ) {
+        ap_state_set_bool(mut m, "occupied", occ)
+    }
+    if cov_obj is .Some(_) {
+        if ap_fact_str(cov_obj, "state") is .Some(cs) {
+            let lo = std.text.ascii_lower_str(cs)
+            if lo != "unknown" {
+                ap_state_set_str(mut m, "state", lo)
+            }
+        }
+        if ap_fact_f64(cov_obj, "position") is .Some(pos) {
+            ap_state_set_f64(mut m, "position", ap_normalize_unit_ratio(pos))
+        }
+    }
+    if mp_obj is .Some(_) {
+        let mp_state: Option<str> = match ap_fact_str(mp_obj, "state") {
+            .Some(s) => .Some(move s)
+            .None => ap_fact_str(pb_obj, "state")
+        }
+        if mp_state is .Some(s) {
+            let lo = std.text.ascii_lower_str(s)
+            if lo != "unknown" {
+                ap_state_set_str(mut m, "state", lo)
+            }
+        }
+        if ap_fact_f64(mp_obj, "volume") is .Some(vol) {
+            ap_state_set_f64(mut m, "volume", ap_normalize_unit_ratio(vol))
+        }
+        if ap_fact_bool(mp_obj, "muted") is .Some(muted) {
+            ap_state_set_bool(mut m, "muted", muted)
+        }
+        if ap_fact_str(mp_obj, "title") is .Some(title) {
+            ap_state_set_str(mut m, "title", title)
+        }
+        if ap_fact_str(mp_obj, "artist") is .Some(artist) {
+            ap_state_set_str(mut m, "artist", artist)
+        }
+    }
+    if ed_obj is .Some(_) {
+        if ap_fact_f64(ed_obj, "solar_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "solar_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "import_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "import_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "export_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "export_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "grid_import_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "grid_import_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "grid_export_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "grid_export_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "consumption_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "consumption_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "self_consumed_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "self_consumed_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "battery_charge_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "battery_charge_kwh", v)
+        }
+        if ap_fact_f64(ed_obj, "battery_discharge_kwh") is .Some(v) {
+            ap_state_set_f64(mut m, "battery_discharge_kwh", v)
+        }
+        if ap_fact_bool(ed_obj, "complete") is .Some(b) {
+            ap_state_set_bool(mut m, "complete", b)
+        }
+        if ap_fact_str(ed_obj, "date") is .Some(d) {
+            ap_state_set_str(mut m, "date", d)
+        }
+    }
+    let out: Vec<wrath_traits.KeyValue> = []
+    let keys = m.keys_cloned()
+    for k in keys {
+        if m.get_cloned(k) is .Some(v) {
+            out.push(wrath_traits.KeyValue { key: k.clone(), value: move v })
+        }
+    }
+    out
+}
+
+/// Returns true iff the latest availability fact explicitly reports offline, unavailable, or unreachable.
+priv fn ap_facts_report_offline(facts: Vec<wrath_traits.FactSnapshot>) -> bool {
+    let avail = ap_latest_fact_object(facts, "availability")
+    if ap_fact_bool(avail, "online") == .Some(false) {
+        return true
+    }
+    if ap_fact_bool(avail, "available") == .Some(false) {
+        return true
+    }
+    if ap_fact_str(avail, "status") is .Some(s) {
+        let lo = std.text.ascii_lower_str(s)
+        if lo == "offline" || lo == "unavailable" || lo == "unreachable" || lo == "down" || lo == "stale" {
+            return true
+        }
+    }
+    if ap_fact_str(avail, "state") is .Some(s) {
+        let lo = std.text.ascii_lower_str(s)
+        if lo == "offline" || lo == "unavailable" || lo == "unreachable" || lo == "down" || lo == "stale" {
+            return true
+        }
+    }
+    false
+}
+
+/// Converts a snake/kebab-case enum label into sentence case (e.g. "cool" -> "Cool").
+priv fn ap_sentence_word(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    let n = trimmed.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let first = true
+    let need_space = false
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b == '_' || b == '-' || b == ' ' {
+            if out.len() > 0u64 {
+                need_space = true
+            }
+        } else {
+            if need_space {
+                out.push_byte(' ')
+                need_space = false
+            }
+            if first {
+                if b >= 'a' && b <= 'z' {
+                    out.push_byte(b - 32u8)
+                } else {
+                    out.push_byte(b)
+                }
+                first = false
+            } else if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32u8)
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Formats a finite f64 rounded to at most one decimal place without trailing ".0".
+priv fn ap_fmt_f64_1dec(v: f64) -> str {
+    if !std.f64.is_finite(v) {
+        return ""
+    }
+    if v < -100000000000000.0f64 || v > 100000000000000.0f64 {
+        return std.json.encode(v)
+    }
+    let tenths: i64 = std.f64.round(v * 10.0f64).to_i64()
+    let neg = tenths < 0i64
+    let abs_t: i64 = if neg { 0i64 - tenths } else { tenths }
+    let whole: i64 = abs_t / 10i64
+    let frac: i64 = abs_t % 10i64
+    let sign = if neg && abs_t > 0i64 { "-" } else { "" }
+    if frac == 0i64 {
+        "${sign}${whole}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Normalizes a trait-projected fallback summary (sentence-case first byte, space before °C/°F).
+priv fn ap_normalize_fallback_summary(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let spaced_c = std.text.replace(std.text.replace(trimmed, " °C", "°C"), "°C", " °C")
+    let spaced = std.text.replace(std.text.replace(spaced_c, " °F", "°F"), "°F", " °F")
+    let n = spaced.len()
+    if n > 0u64 && spaced.byte(0u64) >= 'a' && spaced.byte(0u64) <= 'z' {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        out.push_byte(spaced.byte(0u64) - 32u8)
+        for i in 1u64..n {
+            out.push_byte(spaced.byte(i))
+        }
+        return out.into_str_lossy()
+    }
+    spaced
+}
+
+/// Formats a clean Rust-compatible one-line device summary (e.g. "On, 100%", "Off", "Cool, 23.9 °C", "Solar 8.8 kWh").
+priv fn ap_format_device_summary(
+    kind: str,
+    is_offline: bool,
+    facts: Vec<wrath_traits.FactSnapshot>,
+    fallback_summary: str,
+) -> str {
+    if is_offline {
+        return "Offline"
+    }
+    if facts.len() == 0u64 {
+        if kind == "media_player" {
+            return "Idle"
+        }
+        return "No data"
+    }
+    let on_off_obj = ap_latest_fact_object(facts, "on_off")
+    let sw_obj = ap_latest_fact_object(facts, "switch")
+    let bri_obj = ap_latest_fact_object(facts, "brightness")
+    let th_obj = ap_latest_fact_object(facts, "thermostat")
+    let temp_obj = ap_latest_fact_object(facts, "temperature")
+    let hum_obj = ap_latest_fact_object(facts, "humidity")
+    let ed_obj = ap_latest_fact_object(facts, "energy_daily")
+    let en_obj = ap_latest_fact_object(facts, "energy")
+    let pwr_obj = ap_latest_fact_object(facts, "power")
+    let lock_obj = ap_latest_fact_object(facts, "lock")
+    let cov_obj = ap_latest_fact_object(facts, "cover")
+    let fan_obj = ap_latest_fact_object(facts, "fan")
+    let mp_obj = ap_latest_fact_object(facts, "media_player")
+    let pb_obj = ap_latest_fact_object(facts, "playback")
+    let wx_obj = ap_latest_fact_object(facts, "weather")
+    let sun_obj = ap_latest_fact_object(facts, "sun")
+    let adl_obj = ap_latest_fact_object(facts, "adaptive_lighting.zone")
+    let occ_obj = ap_latest_fact_object(facts, "occupancy")
+    let parts: Vec<str> = []
+
+    if kind == "thermostat" || th_obj is .Some(_) {
+        let mode_opt: Option<str> = match ap_fact_str(th_obj, "mode") {
+            .Some(m) => .Some(move m)
+            .None => ap_fact_str(th_obj, "hvac_mode")
+        }
+        let is_heat = false
+        if mode_opt is .Some(m) {
+            if std.text.eq_ignore_ascii_case(m, "heat") {
+                is_heat = true
+            }
+            let label = ap_sentence_word(m)
+            if label.len() > 0u64 {
+                parts.push(move label)
+            }
+        }
+        let cool_sp = ap_fact_f64_2(th_obj, "cool_setpoint_celsius", "cool_c")
+        let heat_sp = ap_fact_f64_2(th_obj, "heat_setpoint_celsius", "heat_c")
+        let setpoint_opt: Option<f64> = if is_heat {
+            match heat_sp {
+                .Some(t) => .Some(t)
+                .None => cool_sp
+            }
+        } else {
+            match cool_sp {
+                .Some(t) => .Some(t)
+                .None => heat_sp
+            }
+        }
+        let temp_opt: Option<f64> = match ap_fact_f64_2(th_obj, "target_celsius", "target_c") {
+            .Some(t) => .Some(t)
+            .None => match setpoint_opt {
+                .Some(t) => .Some(t)
+                .None => match ap_fact_f64_2(th_obj, "current_celsius", "current_c") {
+                    .Some(t) => .Some(t)
+                    .None => ap_fact_f64(temp_obj, "celsius")
+                }
+            }
+        }
+        if temp_opt is .Some(t) {
+            let num = ap_fmt_f64_1dec(t)
+            if num.len() > 0u64 {
+                parts.push("${num} °C")
+            }
+        }
+    } else if kind == "lock" || lock_obj is .Some(_) {
+        if ap_fact_bool(lock_obj, "locked") is .Some(locked) {
+            parts.push(if locked { "Locked" } else { "Unlocked" })
+        } else if ap_fact_str(lock_obj, "state") is .Some(s) {
+            let label = ap_sentence_word(s)
+            if label.len() > 0u64 {
+                parts.push(move label)
+            }
+        }
+    } else if kind == "cover" || kind == "garage_door" || cov_obj is .Some(_) {
+        let state_label: Option<str> = match ap_fact_str(cov_obj, "state") {
+            .Some(s) => {
+                let lo = std.text.ascii_lower_str(s)
+                if lo == "unknown" || lo == "stopped" {
+                    Option<str>.None
+                } else {
+                    .Some(move s)
+                }
+            }
+            .None => Option<str>.None
+        }
+        if state_label is .Some(s) {
+            let label = ap_sentence_word(s)
+            if label.len() > 0u64 {
+                parts.push(move label)
+            }
+        } else if ap_fact_f64(cov_obj, "position") is .Some(pos) {
+            let norm = ap_normalize_unit_ratio(pos)
+            parts.push(if norm <= 0.0f64 { "Closed" } else { "Open" })
+        }
+    } else if kind == "media_player" || mp_obj is .Some(_) {
+        let raw_state: Option<str> = match ap_fact_str(mp_obj, "state") {
+            .Some(s) => .Some(move s)
+            .None => ap_fact_str(pb_obj, "state")
+        }
+        let added = false
+        if raw_state is .Some(s) {
+            if !std.text.eq_ignore_ascii_case(s, "unknown") {
+                let label = ap_sentence_word(s)
+                if label.len() > 0u64 {
+                    parts.push(move label)
+                    added = true
+                }
+            }
+        }
+        if !added {
+            if ap_fact_bool(mp_obj, "power") == .Some(false) {
+                parts.push("Off")
+            } else {
+                parts.push("Idle")
+            }
+        }
+    } else if kind == "fan" || fan_obj is .Some(_) {
+        let fan_on: Option<bool> = match ap_fact_bool(fan_obj, "on") {
+            .Some(b) => .Some(b)
+            .None => match ap_fact_bool(on_off_obj, "on") {
+                .Some(b) => .Some(b)
+                .None => ap_fact_bool(sw_obj, "on")
+            }
+        }
+        if fan_on is .Some(is_on) {
+            if is_on {
+                parts.push("On")
+                if ap_fact_f64(fan_obj, "speed") is .Some(sp) {
+                    let scaled = if sp > 0.0f64 && sp <= 1.0f64 { sp * 100.0f64 } else { sp }
+                    if scaled > 0.0f64 && scaled <= 100.0f64 {
+                        let pct: i64 = std.f64.round(scaled).to_i64()
+                        parts.push("${pct}%")
+                    }
+                }
+            } else {
+                parts.push("Off")
+            }
+        }
+    } else if kind == "light" || bri_obj is .Some(_) {
+        let is_on_opt: Option<bool> = match ap_fact_bool(on_off_obj, "on") {
+            .Some(b) => .Some(b)
+            .None => ap_fact_bool(sw_obj, "on")
+        }
+        let bri_opt: Option<f64> = match ap_fact_f64(bri_obj, "level") {
+            .Some(b) => .Some(b)
+            .None => ap_fact_f64(bri_obj, "brightness")
+        }
+        match is_on_opt {
+            .Some(true) => {
+                parts.push("On")
+                if bri_opt is .Some(b) {
+                    let scaled = if b > 0.0f64 && b <= 1.0f64 { b * 100.0f64 } else { b }
+                    if scaled > 0.0f64 && scaled <= 100.0f64 {
+                        let pct: i64 = std.f64.round(scaled).to_i64()
+                        parts.push("${pct}%")
+                    }
+                }
+            }
+            .Some(false) => parts.push("Off")
+            .None => {
+                if bri_opt is .Some(b) {
+                    let scaled = if b >= 0.0f64 && b <= 1.0f64 { b * 100.0f64 } else { b }
+                    if scaled <= 0.0f64 {
+                        parts.push("Off")
+                    } else if scaled <= 100.0f64 {
+                        let pct: i64 = std.f64.round(scaled).to_i64()
+                        parts.push("On")
+                        parts.push("${pct}%")
+                    }
+                }
+            }
+        }
+    } else if kind == "switch" || kind == "outlet" || sw_obj is .Some(_) || on_off_obj is .Some(_) {
+        let is_on_opt: Option<bool> = match ap_fact_bool(sw_obj, "on") {
+            .Some(b) => .Some(b)
+            .None => ap_fact_bool(on_off_obj, "on")
+        }
+        if is_on_opt is .Some(is_on) {
+            parts.push(if is_on { "On" } else { "Off" })
+        }
+    } else if wx_obj is .Some(_) {
+        if ap_fact_f64_2(wx_obj, "temperature_c", "temperature_celsius") is .Some(t) {
+            let num = ap_fmt_f64_1dec(t)
+            if num.len() > 0u64 {
+                parts.push("${num} °C")
+            }
+        }
+        if ap_fact_f64_2(wx_obj, "humidity_pct", "humidity_percent") is .Some(h) {
+            let num = ap_fmt_f64_1dec(h)
+            if num.len() > 0u64 {
+                parts.push("${num}%")
+            }
+        }
+        if ap_fact_str(wx_obj, "condition") is .Some(c) {
+            let label = ap_sentence_word(c)
+            if label.len() > 0u64 {
+                parts.push(move label)
+            }
+        }
+    } else if sun_obj is .Some(_) {
+        if ap_fact_bool(sun_obj, "above_horizon") is .Some(above) {
+            parts.push(if above { "Above the horizon" } else { "Below the horizon" })
+        }
+        if ap_fact_f64_3(sun_obj, "elevation_deg", "elevation_degrees", "elevation") is .Some(elev) {
+            if elev >= -9007199254740991.0f64 && elev <= 9007199254740991.0f64 {
+                let deg: i64 = std.f64.round(elev).to_i64()
+                parts.push("${deg}°")
+            }
+        }
+    } else if adl_obj is .Some(_) {
+        if ap_fact_bool(adl_obj, "enabled") == .Some(false) {
+            parts.push("Off")
+        } else {
+            if ap_fact_i64(adl_obj, "target_kelvin") is .Some(k) {
+                parts.push("${k} K")
+            }
+            if ap_fact_i64(adl_obj, "light_count") is .Some(total) {
+                if total > 0i64 {
+                    let active: i64 = match ap_fact_i64(adl_obj, "active_lights") {
+                        .Some(a) => a
+                        .None => 0i64
+                    }
+                    if active > 0i64 {
+                        parts.push("${active}/${total} active")
+                    }
+                }
+            }
+        }
+    } else if occ_obj is .Some(_) {
+        if ap_fact_bool(occ_obj, "occupied") is .Some(occ) {
+            parts.push(if occ { "Occupied" } else { "Clear" })
+        }
+    } else if kind == "energy" || ed_obj is .Some(_) || en_obj is .Some(_) {
+        let en_src = if ed_obj is .Some(_) { ed_obj.clone() } else { en_obj.clone() }
+        if ap_fact_f64(en_src, "solar_kwh") is .Some(s) {
+            let num = ap_fmt_f64_1dec(s)
+            if num.len() > 0u64 {
+                parts.push("Solar ${num} kWh")
+            }
+        }
+        let used_opt: Option<f64> = match ap_fact_f64(en_src, "used_kwh") {
+            .Some(u) => .Some(u)
+            .None => ap_fact_f64(en_src, "consumed_kwh")
+        }
+        if used_opt is .Some(u) {
+            if u > 0.0f64 {
+                let num = ap_fmt_f64_1dec(u)
+                if num.len() > 0u64 {
+                    parts.push("used ${num} kWh")
+                }
+            }
+        }
+        if ap_fact_f64(en_src, "import_kwh") is .Some(imp) {
+            if imp > 0.0f64 {
+                let num = ap_fmt_f64_1dec(imp)
+                if num.len() > 0u64 {
+                    parts.push("in ${num} kWh")
+                }
+            }
+        }
+        if ap_fact_f64(en_src, "export_kwh") is .Some(exp) {
+            if exp > 0.0f64 {
+                let num = ap_fmt_f64_1dec(exp)
+                if num.len() > 0u64 {
+                    parts.push("out ${num} kWh")
+                }
+            }
+        }
+        if parts.len() == 0u64 {
+            let kwh_opt: Option<f64> = match ap_fact_f64(en_obj, "kwh") {
+                .Some(k) => .Some(k)
+                .None => ap_fact_f64(ed_obj, "kwh")
+            }
+            if kwh_opt is .Some(k) {
+                let num = ap_fmt_f64_1dec(k)
+                if num.len() > 0u64 {
+                    parts.push("${num} kWh")
+                }
+            }
+        }
+    }
+
+    if parts.len() > 0u64 {
+        return std.text.join(parts, ", ")
+    }
+    if ap_fact_f64(temp_obj, "celsius") is .Some(c) {
+        let num = ap_fmt_f64_1dec(c)
+        if num.len() > 0u64 {
+            parts.push("${num} °C")
+        }
+    }
+    if ap_fact_f64(hum_obj, "percent") is .Some(h) {
+        let num = ap_fmt_f64_1dec(h)
+        if num.len() > 0u64 {
+            parts.push("${num}%")
+        }
+    }
+    if ap_fact_f64(pwr_obj, "watts") is .Some(pw) {
+        let num = ap_fmt_f64_1dec(pw)
+        if num.len() > 0u64 {
+            parts.push("${num} W")
+        }
+    }
+    if parts.len() > 0u64 {
+        return std.text.join(parts, ", ")
+    }
+    let normalized = ap_normalize_fallback_summary(fallback_summary)
+    if normalized.len() > 0u64 {
+        normalized
+    } else {
+        "No data"
+    }
+}
+
+/// Projects one ThingRecord into the full ApDeviceView expected by wrath-ui and API callers.
+priv fn ap_build_device_view(state: ApiState, rec: wrath_core.ThingRecord) -> ApDeviceView {
+    ap_build_device_view_for_caller(state, rec, Option<str>.None, state.kernel.clock.last_ns)
+}
+
+/// Projects one ThingRecord into ApDeviceView, optionally stripping schemas, aliases, and retained
+/// facts denied to `principal_opt` at `now_ns`.
+priv fn ap_build_device_view_for_caller(
+    state: ApiState,
+    rec: wrath_core.ThingRecord,
+    principal_opt: Option<str>,
+    now_ns: i64,
+) -> ApDeviceView {
+    let path_raw = rec.path.raw.clone()
+    let eff_rec = match principal_opt {
+        .Some(pid) => {
+            if ap_is_root_or_admin(state, pid) {
+                rec.clone()
+            } else {
+                let emitted: Vec<wrath_core.SchemaName> = []
+                for s in rec.schemas_emitted {
+                    if ap_caller_can_read_event_at(state, pid, rec.path, s, now_ns) {
+                        emitted.push(s.clone())
+                    }
+                }
+                let accepted: Vec<wrath_core.SchemaName> = []
+                for s in rec.schemas_accepted {
+                    if ap_caller_can_read_event_at(state, pid, rec.path, s, now_ns) {
+                        accepted.push(s.clone())
+                    }
+                }
+                let aliases: Vec<wrath_core.ThingPath> = []
+                for a in rec.aliases {
+                    if ap_caller_can_read_path_at(state, pid, a.raw, now_ns) {
+                        aliases.push(a.clone())
+                    }
+                }
+                wrath_core.ThingRecord {
+                    thing_id: rec.thing_id
+                    owner_id: rec.owner_id.clone()
+                    path: rec.path.clone()
+                    aliases: move aliases
+                    schemas_emitted: move emitted
+                    schemas_accepted: move accepted
+                    mounted_at_ns: rec.mounted_at_ns
+                }
+            }
+        }
+        .None => rec.clone()
+    }
+    let facts = ap_collect_thing_facts_for_caller(state, eff_rec.thing_id, path_raw, principal_opt, now_ns)
+    let id_text = wrath_core.uuid_to_canonical(eff_rec.thing_id.id)
+    let raw_seg = ap_default_display_name(path_raw)
+    let own_name = ap_words_from_segment(raw_seg)
+    let effective_own = if own_name.len() > 0u64 { own_name } else { raw_seg.clone() }
+    let name_obj = ap_latest_fact_object(facts, "name")
+    if ap_fact_str(name_obj, "name") is .Some(fact_name) {
+        effective_own = move fact_name
+    } else if ap_fact_str(name_obj, "value") is .Some(fact_val) {
+        effective_own = move fact_val
+    }
+    let proj = wrath_traits.project_device(state.registry, id_text, path_raw, effective_own, facts)
+    let user_name: Option<str> = match state.device_names.get_cloned(path_raw) {
+        .Some(u) => if std.text.trim(u).len() > 0u64 { Option<str>.Some(move u) } else { Option<str>.None }
+        .None => Option<str>.None
+    }
+    let display_name = match user_name {
+        .Some(u) => u.clone()
+        .None => effective_own.clone()
+    }
+    let (room, room_id, room_source) = ap_resolve_device_room(state, path_raw)
+    let capabilities = ap_collect_capabilities(eff_rec, proj.traits)
+    let kind_enum = if proj.kind == wrath_traits.DeviceKind.Generic && capabilities.len() > 0u64 {
+        wrath_traits.classify_device_kind(state.registry, path_raw, capabilities)
+    } else {
+        proj.kind
+    }
+    let integration = ap_integration_for_owner(eff_rec.owner_id)
+    let base_kind = ap_device_kind_wire(kind_enum)
+    let kind_wire = ap_resolve_device_kind(base_kind, path_raw, integration, capabilities, facts)
+    let is_offline = match state.flow.liveness.get_cloned(path_raw) {
+        .Some(liv) => liv.status == wrath_flow.LivenessStatus.Offline
+        .None => false
+    }
+    if !is_offline && ap_facts_report_offline(facts) {
+        is_offline = true
+    }
+    let available = proj.traits.len() > 0u64 && !is_offline
+    let summary = ap_format_device_summary(kind_wire, is_offline, facts, proj.summary)
+    let state_entries = ap_project_device_state(proj.state_entries, facts)
+    let requires_confirmation = ap_device_requires_confirmation(state, eff_rec, proj.has_critical)
+    ApDeviceView {
+        id: move id_text
+        path: move path_raw
+        name: move display_name
+        user_name: move user_name
+        own_name: move effective_own
+        room: move room
+        room_id: move room_id
+        room_source: move room_source
+        integration: move integration
+        kind: move kind_wire
+        available: available
+        summary: move summary
+        state_entries: move state_entries
+        capabilities: move capabilities
+        requires_confirmation: requires_confirmation
+    }
+}
+
+/// Compares two Option<str> values placing Some before None.
+priv fn ap_cmp_opt_str_none_last(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .Some(sa) => match b {
+            .Some(sb) => std.text.cmp(sa, sb)
+            .None => Ordering.Less
+        }
+        .None => match b {
+            .Some(_) => Ordering.Greater
+            .None => Ordering.Equal
+        }
+    }
+}
+
+/// Returns true iff device a sorts after device b (room none-last, case-folded, then name, then exact, then path).
+priv fn ap_device_comes_after(a: ApDeviceView, b: ApDeviceView) -> bool {
+    let ra_lo: Option<str> = match a.room {
+        .Some(r) => .Some(std.text.lower(r))
+        .None => Option<str>.None
+    }
+    let rb_lo: Option<str> = match b.room {
+        .Some(r) => .Some(std.text.lower(r))
+        .None => Option<str>.None
+    }
+    match ap_cmp_opt_str_none_last(ra_lo, rb_lo) {
+        Ordering.Greater => return true
+        Ordering.Less => return false
+        Ordering.Equal => ()
+    }
+    match std.text.cmp(std.text.lower(a.name), std.text.lower(b.name)) {
+        Ordering.Greater => return true
+        Ordering.Less => return false
+        Ordering.Equal => ()
+    }
+    match ap_cmp_opt_str_none_last(a.room, b.room) {
+        Ordering.Greater => return true
+        Ordering.Less => return false
+        Ordering.Equal => ()
+    }
+    match std.text.cmp(a.name, b.name) {
+        Ordering.Greater => return true
+        Ordering.Less => return false
+        Ordering.Equal => ()
+    }
+    match std.text.cmp(a.path, b.path) {
+        Ordering.Greater => true
+        Ordering.Less | Ordering.Equal => false
+    }
+}
+
+/// Collects visible mounted user devices sorted by room (no-room last), then name, then path.
+priv fn ap_build_all_device_views(state: ApiState) -> Vec<ApDeviceView> {
+    ap_build_all_device_views_inner(state, Option<str>.None, state.kernel.clock.last_ns)
+}
+
+/// Collects visible mounted user devices filtered per `(path, schema)` for `principal_id` at `now_ns`.
+priv fn ap_build_all_device_views_for_caller(
+    state: ApiState,
+    principal_id: str,
+    now_ns: i64,
+) -> Vec<ApDeviceView> {
+    if ap_is_root_or_admin(state, principal_id) {
+        ap_build_all_device_views_inner(state, Option<str>.None, now_ns)
+    } else {
+        ap_build_all_device_views_inner(state, .Some(principal_id.clone()), now_ns)
+    }
+}
+
+/// Shared implementation collecting visible mounted user devices sorted by room, name, then path.
+priv fn ap_build_all_device_views_inner(
+    state: ApiState,
+    principal_opt: Option<str>,
+    now_ns: i64,
+) -> Vec<ApDeviceView> {
+    let devices: Vec<ApDeviceView> = []
+    let tids = state.kernel.paths.by_id.keys_cloned()
+    for tid in tids {
+        let .Some(rec) = state.kernel.paths.by_id.get_cloned(tid) else { continue }
+        if !ap_is_visible_device_record(state, rec) {
+            continue
+        }
+        let readable = match principal_opt {
+            .Some(pid) => ap_caller_can_read_path_at(state, pid, rec.path.raw, now_ns)
+            .None => true
+        }
+        if !readable {
+            continue
+        }
+        let view_dev = ap_build_device_view_for_caller(state, rec, principal_opt, now_ns)
+        devices.push(move view_dev)
+    }
+    let n = devices.len()
+    if n > 1u64 {
+        for i in 1u64..n {
+            let j = i
+            while j > 0u64 {
+                if ap_device_comes_after(devices[j - 1u64], devices[j]) {
+                    devices.swap(j - 1u64, j)
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    devices
+}
+
+/// Serializes one ApDeviceView object directly into w using the exact UI wire shape.
+priv fn ap_write_device_view(mut w: std.json.Writer, dev: ApDeviceView) {
+    w.begin_object()
+    w.field_str("id", dev.id)
+    w.field_str("path", dev.path)
+    w.field_str("name", dev.name)
+    ap_write_opt_str(mut w, "user_name", dev.user_name)
+    w.field_str("own_name", dev.own_name)
+    ap_write_opt_str(mut w, "room", dev.room)
+    ap_write_opt_str(mut w, "room_id", dev.room_id)
+    ap_write_opt_str(mut w, "room_source", dev.room_source)
+    w.field_str("integration", dev.integration)
+    w.field_str("kind", dev.kind)
+    w.field_bool("available", dev.available)
+    w.field_str("summary", dev.summary)
+    w.key("state")
+    w.begin_object()
+    for kv in dev.state_entries {
+        try {
+            w.field_raw(kv.key, kv.value)?
+        } catch {
+            std.json.Bad { .. } => w.field_null(kv.key)
+        }
+    }
+    w.end_object()
+    ap_write_str_array(mut w, "capabilities", dev.capabilities)
+    w.field_bool("requires_confirmation", dev.requires_confirmation)
+    w.end_object()
+}
+
+/// Returns the device list filtered by an optional case-insensitive substring match on path/name/own_name.
+pub fn handle_list_devices_filtered(state: ApiState, filter: str) -> HttpResponse {
+    ap_handle_list_devices_for_caller(state, filter, ap_effective_bearer_principal_id(state), state.kernel.clock.last_ns)
+}
+
+/// Returns the device list filtered by caller read grants and an optional substring match.
+priv fn ap_handle_list_devices_for_caller(
+    state: ApiState,
+    filter: str,
+    principal_id: str,
+    now_ns: i64,
+) -> HttpResponse {
+    let devices = ap_build_all_device_views_for_caller(state, principal_id, now_ns)
+    let needle = std.text.lower(std.text.trim(filter))
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("devices")
+    w.begin_array()
+    for dev in devices {
+        let include = if needle.len() == 0u64 {
+            true
+        } else {
+            std.text.contains(std.text.lower(dev.path), needle)
+                || std.text.contains(std.text.lower(dev.name), needle)
+                || std.text.contains(std.text.lower(dev.own_name), needle)
+        }
+        if include {
+            ap_write_device_view(mut w, dev)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Returns the device list filtered by `filter`, including per-device `policies` for `GET /v1/devices?policy=true`.
+priv fn ap_handle_list_devices_with_policy(
+    state: ApiState,
+    filter: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    let devices = ap_build_all_device_views_for_caller(state, actor_id, now_ns)
+    let needle = std.text.lower(std.text.trim(filter))
+    let matched_paths: Vec<str> = []
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("devices")
+    w.begin_array()
+    for dev in devices {
+        let include = if needle.len() == 0u64 {
+            true
+        } else {
+            std.text.contains(std.text.lower(dev.path), needle)
+                || std.text.contains(std.text.lower(dev.name), needle)
+                || std.text.contains(std.text.lower(dev.own_name), needle)
+        }
+        if include {
+            ap_write_device_view(mut w, dev)
+            matched_paths.push(dev.path.clone())
+        }
+    }
+    w.end_array()
+    ap_write_device_policies(mut w, state, matched_paths, actor_id, taint, now_ns)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Counts how many projected devices currently reside in room_id.
+priv fn ap_count_room_devices(devices: Vec<ApDeviceView>, room_id: str) -> u64 {
+    let count: u64 = 0u64
+    for dev in devices {
+        if dev.room_id is .Some(rid) {
+            if rid == room_id {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Checks whether wanted clashes with another device's display, user, or own_name in target_room.
+priv fn ap_find_name_clash_index(
+    devices: Vec<ApDeviceView>,
+    self_path: str,
+    target_room: Option<str>,
+    wanted: str,
+) -> Option<(u64, bool)> {
+    if std.text.trim(wanted).len() == 0u64 {
+        return Option<(u64, bool)>.None
+    }
+    for i in 0u64..devices.len() {
+        if devices[i].path == self_path || devices[i].room_id != target_room {
+            continue
+        }
+        let user_match = match devices[i].user_name {
+            .Some(u) => ap_same_name(u, wanted)
+            .None => false
+        }
+        if ap_same_name(devices[i].name, wanted) || user_match {
+            return .Some((i, true))
+        }
+    }
+    for i in 0u64..devices.len() {
+        if devices[i].path == self_path || devices[i].room_id != target_room {
+            continue
+        }
+        if ap_same_name(devices[i].own_name, wanted) {
+            return .Some((i, false))
+        }
+    }
+    Option<(u64, bool)>.None
+}
+
+/// Returns Some(409 Conflict) if giving dev name_opt (None = own_name) clashes inside target_room.
+priv fn ap_check_device_name_conflict(
+    devices: Vec<ApDeviceView>,
+    dev: ApDeviceView,
+    target_room: Option<str>,
+    name_opt: Option<str>,
+) -> Option<HttpResponse> {
+    let wanted = match name_opt {
+        .Some(n) => n.clone()
+        .None => dev.own_name.clone()
+    }
+    let .Some((idx, is_visible)) = ap_find_name_clash_index(devices, dev.path, target_room, wanted) else {
+        return Option<HttpResponse>.None
+    }
+    let other_name = devices[idx].name.clone()
+    let other_path = devices[idx].path.clone()
+    let place = match devices[idx].room {
+        .Some(r) => "in $r"
+        .None => "in no room"
+    }
+    let message = if is_visible {
+        "There is already a device called $wanted $place. Choose another name, or move one of them first."
+    } else {
+        "$wanted is the own name of $other_name $place ($other_path). Choose another name."
+    }
+    .Some(ap_error_with_field(409u16, "device_name_taken", message, .Some("name")))
+}
+
+/// Returns Some(409 Conflict) if dev's display name, user_name, or own_name clashes in target_room.
+priv fn ap_check_names_fit_room(
+    devices: Vec<ApDeviceView>,
+    dev: ApDeviceView,
+    target_room: Option<str>,
+) -> Option<HttpResponse> {
+    if ap_check_device_name_conflict(devices, dev, target_room, .Some(dev.name.clone())) is .Some(resp) {
+        return .Some(resp)
+    }
+    if dev.user_name is .Some(u) {
+        if u != dev.name {
+            if ap_check_device_name_conflict(devices, dev, target_room, .Some(u.clone())) is .Some(resp) {
+                return .Some(resp)
+            }
+        }
+    }
+    if dev.own_name != dev.name {
+        if ap_check_device_name_conflict(devices, dev, target_room, Option<str>.None) is .Some(resp) {
+            return .Some(resp)
+        }
+    }
+    Option<HttpResponse>.None
+}
+
+/// Returns Some(409 Conflict) if emptying room_id into no-room would introduce a name/own_name clash.
+priv fn ap_check_room_can_empty(devices: Vec<ApDeviceView>, room_id: str) -> Option<HttpResponse> {
+    let after: Vec<ApDeviceView> = []
+    for dev in devices {
+        let moving = match dev.room_id {
+            .Some(rid) => rid == room_id
+            .None => false
+        }
+        let copy = ApDeviceView {
+            id: dev.id.clone()
+            path: dev.path.clone()
+            name: dev.name.clone()
+            user_name: dev.user_name.clone()
+            own_name: dev.own_name.clone()
+            room: if moving { Option<str>.None } else { dev.room.clone() }
+            room_id: if moving { Option<str>.None } else { dev.room_id.clone() }
+            room_source: dev.room_source.clone()
+            integration: dev.integration.clone()
+            kind: dev.kind.clone()
+            available: dev.available
+            summary: dev.summary.clone()
+            state_entries: dev.state_entries.clone()
+            capabilities: dev.capabilities.clone()
+            requires_confirmation: dev.requires_confirmation
+        }
+        after.push(move copy)
+    }
+    for dev in devices {
+        if dev.room_id is .Some(rid) {
+            if rid == room_id {
+                if ap_check_names_fit_room(after, dev, Option<str>.None) is .Some(resp) {
+                    return .Some(resp)
+                }
+            }
+        }
+    }
+    Option<HttpResponse>.None
+}
+
+/// Writes one room object ({ id, name, device_count }) into w.
+priv fn ap_write_room_obj(mut w: std.json.Writer, id: str, name: str, device_count: u64) {
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("name", name)
+    w.field_u64("device_count", device_count)
+    w.end_object()
+}
+
+/// Parses a strict JSON object carrying a single required string field named key.
+priv fn ap_parse_single_name_body(body: str) -> str fails { ApiError } {
+    let root = ap_parse_json_object_root(body)?
+    let name_opt: Option<str> = Option<str>.None
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "name" {
+                    match val {
+                        std.json.Value.Str { value } => name_opt = .Some(value.clone())
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "name must be a string" }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    let .Some(name) = name_opt else {
+        fail .BadRequest { detail: "missing name in request body" }
+    }
+    name
+}
+
+/// Parses a strict JSON object with a single required nullable string field (returns Some(None) on null, None if absent).
+priv fn ap_parse_nullable_str_field(body: str, field_name: str) -> Option<Option<str>> fails { ApiError } {
+    let root = ap_parse_json_object_root(body)?
+    let result: Option<Option<str>> = Option<Option<str>>.None
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == field_name {
+                    match val {
+                        std.json.Value.Null => result = .Some(Option<str>.None)
+                        std.json.Value.Str { value } => result = .Some(.Some(value.clone()))
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail .BadRequest { detail: "$field_name must be a string or null" }
+                        }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    result
+}
+
+/// Returns true iff slug collides with a hub-reserved configuration room identifier.
+priv fn ap_is_reserved_room_id(slug: str) -> bool {
+    slug == "home" || slug == "rooms" || slug == "flows" || slug == "history" || slug == "meta"
+}
+
+/// Computes Rust wrath-routines' room slug (max 60 ASCII chars, reserved words suffixed with "-room").
+priv fn ap_room_slug(name: str) -> str {
+    let slug = wrath_sdk.slugify_segment(name, '-')
+    if slug.len() > 60u64 {
+        slug = slug[0u64..60u64].clone()
+    }
+    while slug.len() > 0u64 && slug.byte(slug.len() - 1u64) == '-' {
+        slug = slug[0u64..slug.len() - 1u64].clone()
+    }
+    if slug.len() == 0u64 {
+        return "room"
+    }
+    if ap_is_reserved_room_id(slug) {
+        return "${slug}-room"
+    }
+    slug
+}
+
+/// Returns true iff suggested room a sorts after suggested room b (by name, then id).
+priv fn ap_room_comes_after(a: ApiRoom, b: ApiRoom) -> bool {
+    match std.text.cmp(a.name, b.name) {
+        Ordering.Greater => true
+        Ordering.Less => false
+        Ordering.Equal => match std.text.cmp(a.id, b.id) {
+            Ordering.Greater => true
+            Ordering.Less | Ordering.Equal => false
+        }
+    }
+}
+
+/// Collects path-suggested rooms absent from state.rooms, sorted by name then id.
+priv fn ap_collect_suggested_rooms(state: ApiState, devices: Vec<ApDeviceView>) -> Vec<ApiRoom> {
+    let suggested: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    for dev in devices {
+        if dev.room_id is .Some(rid) {
+            if !state.rooms.contains(rid) && !suggested.contains(rid) {
+                let rname = match dev.room {
+                    .Some(rn) => if rn.len() > 0u64 { rn.clone() } else { ap_words_from_segment(rid) }
+                    .None => ap_words_from_segment(rid)
+                }
+                suggested.insert(rid.clone(), move rname)
+            }
+        }
+    }
+    let out: Vec<ApiRoom> = []
+    let keys = suggested.keys_cloned()
+    for rid in keys {
+        if suggested.get_cloned(rid) is .Some(rname) {
+            out.push(ApiRoom { id: rid.clone(), name: rname.clone() })
+        }
+    }
+    let n = out.len()
+    if n > 1u64 {
+        for i in 1u64..n {
+            let j = i
+            while j > 0u64 {
+                if ap_room_comes_after(out[j - 1u64], out[j]) {
+                    out.swap(j - 1u64, j)
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns stored rooms followed by sorted path-suggested rooms (matching wrath-routines list_rooms).
+priv fn ap_list_all_rooms(state: ApiState, devices: Vec<ApDeviceView>) -> Vec<ApiRoom> {
+    let out: Vec<ApiRoom> = []
+    let ids = state.rooms.keys_cloned()
+    for id in ids {
+        if state.rooms.get_cloned(id) is .Some(room) {
+            out.push(ApiRoom { id: room.id.clone(), name: room.name.clone() })
+        }
+    }
+    let suggested = ap_collect_suggested_rooms(state, devices)
+    for room in suggested {
+        out.push(ApiRoom { id: room.id.clone(), name: room.name.clone() })
+    }
+    out
+}
+
+/// Looks up a room by id in a listed room slice (stored or suggested).
+priv fn ap_find_listed_room(listed: Vec<ApiRoom>, id: str) -> Option<ApiRoom> {
+    for room in listed {
+        if room.id == id {
+            return .Some(ApiRoom { id: room.id.clone(), name: room.name.clone() })
+        }
+    }
+    Option<ApiRoom>.None
+}
+
+/// Generates a unique slug ID for a new room, avoiding stored, suggested, and assigned room IDs.
+priv fn ap_allocate_room_id(state: ApiState, listed: Vec<ApiRoom>, name: str) -> str {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let stored_ids = state.rooms.keys_cloned()
+    for sid in stored_ids {
+        let _ = taken.insert(sid.clone())
+    }
+    for room in listed {
+        let _ = taken.insert(room.id.clone())
+    }
+    let dr_keys = state.device_rooms.keys_cloned()
+    for p in dr_keys {
+        if state.device_rooms.get_cloned(p) is .Some(rid) {
+            if rid.len() > 0u64 {
+                let _ = taken.insert(rid.clone())
+            }
+        }
+    }
+    let base = ap_room_slug(name)
+    if !taken.contains(base) {
+        return base
+    }
+    let suffix: u64 = 2u64
+    loop {
+        let cand = "$base-$suffix"
+        if !taken.contains(cand) {
+            return cand
+        }
+        suffix = std.u64.saturating_add(suffix, 1u64)
+    }
+}
+
+/// Handles GET /v1/rooms returning stored and path-suggested rooms with live device counts.
+pub fn handle_list_rooms(state: ApiState) -> HttpResponse {
+    ap_handle_list_rooms_for_caller(state, ap_effective_bearer_principal_id(state), state.kernel.clock.last_ns)
+}
+
+/// Handles GET /v1/rooms requiring root/admin or at least one active Subscribe grant.
+priv fn ap_handle_list_rooms_for_caller(state: ApiState, principal_id: str, now_ns: i64) -> HttpResponse {
+    if !ap_caller_has_any_read_grant(state, principal_id, now_ns) {
+        return ap_forbidden("Caller is not allowed to list rooms.")
+    }
+    let devices = ap_build_all_device_views_for_caller(state, principal_id, now_ns)
+    let is_admin = ap_is_root_or_admin(state, principal_id)
+    let listed = ap_list_all_rooms(state, devices)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("rooms")
+    w.begin_array()
+    for room in listed {
+        let count = ap_count_room_devices(devices, room.id)
+        if !is_admin && count == 0u64 {
+            continue
+        }
+        ap_write_room_obj(mut w, room.id, room.name, count)
+    }
+    w.end_array()
+    w.key("notes")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles POST /v1/rooms, creating a new room and returning 201 { "room": ... }.
+pub fn handle_create_room(mut state: ApiState, body: str) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can change rooms.")
+    }
+    let raw_name = ap_parse_single_name_body(body)?
+    let name = match ap_validate_label_name(raw_name, AP_MAX_LABEL_CHARS, true, "room") {
+        Result.Ok { value } => move value
+        Result.Err { error } => return error
+    }
+    let devices = ap_build_all_device_views(state)
+    let listed = ap_list_all_rooms(state, devices)
+    for existing in listed {
+        if ap_same_name(existing.name, name) {
+            return ap_error_with_field(
+                409u16,
+                "room_exists",
+                "There is already a room called ${existing.name}. Choose another name.",
+                .Some("name"),
+            )
+        }
+    }
+    let id = ap_allocate_room_id(state, listed, name)
+    let room = ApiRoom {
+        id: id.clone()
+        name: name.clone()
+    }
+    state.rooms.insert(id.clone(), move room)
+    ap_publish_home_layout(mut state)
+    let count = ap_count_room_devices(devices, id)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("room")
+    ap_write_room_obj(mut w, id, name, count)
+    w.end_object()
+    json_response(201u16, w.finish())
+}
+
+/// Handles PATCH /v1/rooms/{id}, renaming a stored or suggested room while keeping its stable id.
+pub fn handle_rename_room(mut state: ApiState, raw_id: str, body: str) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can change rooms.")
+    }
+    let id = ap_percent_decode(raw_id, "room id")?
+    if !ap_is_valid_resource_id(id) {
+        fail .NotFound { path: "/v1/rooms/$raw_id" }
+    }
+    let devices = ap_build_all_device_views(state)
+    let listed = ap_list_all_rooms(state, devices)
+    if ap_find_listed_room(listed, id) is .None {
+        fail .NotFound { path: "/v1/rooms/$raw_id" }
+    }
+    let raw_name = ap_parse_single_name_body(body)?
+    let name = match ap_validate_label_name(raw_name, AP_MAX_LABEL_CHARS, true, "room") {
+        Result.Ok { value } => move value
+        Result.Err { error } => return error
+    }
+    for existing in listed {
+        if existing.id != id && ap_same_name(existing.name, name) {
+            return ap_error_with_field(
+                409u16,
+                "room_exists",
+                "There is already a room called ${existing.name}. Choose another name.",
+                .Some("name"),
+            )
+        }
+    }
+    let updated = ApiRoom {
+        id: id.clone()
+        name: name.clone()
+    }
+    state.rooms.insert(id.clone(), move updated)
+    ap_publish_home_layout(mut state)
+    let count = ap_count_room_devices(devices, id)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("room")
+    ap_write_room_obj(mut w, id, name, count)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles DELETE /v1/rooms/{id}, unassigning its devices after verifying no name/own_name clash in no-room.
+pub fn handle_delete_room(mut state: ApiState, raw_id: str) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can change rooms.")
+    }
+    let id = ap_percent_decode(raw_id, "room id")?
+    if !ap_is_valid_resource_id(id) {
+        fail .NotFound { path: "/v1/rooms/$raw_id" }
+    }
+    let devices = ap_build_all_device_views(state)
+    let listed = ap_list_all_rooms(state, devices)
+    if ap_find_listed_room(listed, id) is .None {
+        fail .NotFound { path: "/v1/rooms/$raw_id" }
+    }
+    if ap_check_room_can_empty(devices, id) is .Some(conflict) {
+        return conflict
+    }
+    let moved: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for dev in devices {
+        if dev.room_id is .Some(rid) {
+            if rid == id {
+                let _ = moved.insert(dev.path.clone())
+            }
+        }
+    }
+    let dr_keys = state.device_rooms.keys_cloned()
+    for p in dr_keys {
+        if state.device_rooms.get_cloned(p) is .Some(rid) {
+            if rid == id {
+                let _ = moved.insert(p.clone())
+            }
+        }
+    }
+    let moved_paths = moved.to_vec_cloned()
+    for mp in moved_paths {
+        state.device_rooms.insert(mp.clone(), "")
+    }
+    let unassigned: u64 = moved.len()
+    let _ = state.rooms.remove(id)
+    ap_publish_home_layout(mut state)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_bool("removed", true)
+    w.field_u64("devices_unassigned", unassigned)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles PATCH /v1/devices/{id}, setting a user display name or restoring own_name on null.
+pub fn handle_rename_device(mut state: ApiState, id: str, body: str) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can rename devices.")
+    }
+    let .Some(tid) = ap_find_thing_id(state, id)? else {
+        fail .NotFound { path: "/v1/devices/$id" }
+    }
+    let .Some(rec) = state.kernel.paths.by_id.get_cloned(tid) else {
+        fail .NotFound { path: "/v1/devices/$id" }
+    }
+    let .Some(name_field) = ap_parse_nullable_str_field(body, "name")? else {
+        return ap_error_with_field(422u16, "invalid_field", "Give the device a name, or null for its own name.", .Some("name"))
+    }
+    let desired: Option<str> = match name_field {
+        .None => Option<str>.None
+        .Some(raw) => match ap_validate_label_name(raw, AP_MAX_LABEL_CHARS, false, "device") {
+            Result.Ok { value } => .Some(move value)
+            Result.Err { error } => return error
+        }
+    }
+    let devices = ap_build_all_device_views(state)
+    let dev = ap_build_device_view(state, rec)
+    if ap_check_device_name_conflict(devices, dev, dev.room_id, desired) is .Some(conflict) {
+        return conflict
+    }
+    match desired {
+        .Some(n) => state.device_names.insert(rec.path.raw.clone(), move n)
+        .None => {
+            let _ = state.device_names.remove(rec.path.raw)
+        }
+    }
+    ap_publish_home_layout(mut state)
+    let updated = ap_build_device_view(state, rec)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("device")
+    ap_write_device_view(mut w, updated)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles PUT /v1/devices/{id}/protected-load (owner/admin-only), toggling `protected_loads` (204/403/404).
+pub fn handle_set_device_protected_load(mut state: ApiState, id: str, body: str) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return error_response(403u16, "not_allowed", "Only a household owner can change load protection.")
+    }
+    let .Some(tid) = ap_find_thing_id(state, id)? else {
+        fail .NotFound { path: "/v1/devices/$id/protected-load" }
+    }
+    if state.kernel.paths.by_id.get_view(tid) is .None {
+        fail .NotFound { path: "/v1/devices/$id/protected-load" }
+    }
+    let root = ap_parse_json_object_root(body)?
+    let protected_opt: Option<bool> = Option<bool>.None
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "protected" {
+                    match v {
+                        std.json.Value.Bool { value } => protected_opt = .Some(value)
+                        std.json.Value.Null
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "protected must be a boolean" }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    let .Some(protected) = protected_opt else {
+        fail .BadRequest { detail: "missing protected in request body" }
+    }
+    let (hazard, _already_prot) = ap_resolve_thing_hazard(state, tid)
+    if hazard == "critical" {
+        return ap_error_with_field(
+            422u16,
+            "invalid_field",
+            "Choose a device that is not already critical.",
+            .Some("protected"),
+        )
+    }
+    let uuid_str = wrath_core.uuid_to_canonical(tid.id)
+    let key = "${uuid_str}#1"
+    if protected {
+        let _ = state.protected_loads.insert(move key)
+    } else {
+        let _ = state.protected_loads.remove(key)
+        let _ = state.protected_loads.remove(uuid_str)
+    }
+    text_response(204u16, "application/json", "")
+}
+
+/// Handles PUT /v1/devices/{id}/room, moving a device into a room (or null for no room) with own_name collision check.
+pub fn handle_set_device_room(mut state: ApiState, id: str, body: str) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can change rooms.")
+    }
+    let .Some(tid) = ap_find_thing_id(state, id)? else {
+        fail .NotFound { path: "/v1/devices/$id" }
+    }
+    let .Some(rec) = state.kernel.paths.by_id.get_cloned(tid) else {
+        fail .NotFound { path: "/v1/devices/$id" }
+    }
+    let .Some(room_field) = ap_parse_nullable_str_field(body, "room")? else {
+        return ap_error_with_field(422u16, "invalid_field", "Say which room, or null for no room.", .Some("room"))
+    }
+    let devices = ap_build_all_device_views(state)
+    let listed = ap_list_all_rooms(state, devices)
+    let materialize_room: Option<ApiRoom> = Option<ApiRoom>.None
+    let target_room: Option<str> = match room_field {
+        .None => Option<str>.None
+        .Some(raw) => {
+            let trimmed = std.text.trim(raw)
+            if trimmed.len() == 0u64 {
+                return ap_error_with_field(422u16, "invalid_field", "Say which room, or null for no room.", .Some("room"))
+            }
+            if !state.rooms.contains(trimmed) {
+                let .Some(found_room) = ap_find_listed_room(listed, trimmed) else {
+                    return ap_error_with_field(404u16, "unknown_room", "That room does not exist.", Option<str>.None)
+                }
+                materialize_room = .Some(move found_room)
+            }
+            .Some(move trimmed)
+        }
+    }
+    let dev = ap_build_device_view(state, rec)
+    if target_room != dev.room_id {
+        if ap_check_names_fit_room(devices, dev, target_room) is .Some(conflict) {
+            return conflict
+        }
+    }
+    if materialize_room is .Some(rm) {
+        state.rooms.insert(rm.id.clone(), ApiRoom { id: rm.id.clone(), name: rm.name.clone() })
+    }
+    match target_room {
+        .Some(rid) => state.device_rooms.insert(rec.path.raw.clone(), move rid)
+        .None => state.device_rooms.insert(rec.path.raw.clone(), "")
+    }
+    ap_publish_home_layout(mut state)
+    let updated = ap_build_device_view(state, rec)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("device")
+    ap_write_device_view(mut w, updated)
+    w.end_object()
+    json_response(200u16, w.finish())
+}

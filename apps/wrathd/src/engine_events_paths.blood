@@ -1,0 +1,514 @@
+namespace wrathd
+
+/// Evaluates `Trigger.Sun` rules via `wrath_flow.flow_on_sun_edge_at` when `event` is a trusted
+/// `sun.transition@1` fact, recording explicit per-action owning rule IDs and the root budget.
+priv fn dm_eval_sun_edge_if_trusted(
+    mut state: DaemonState,
+    event: wrath_core.Event,
+    now_ns: i64,
+) -> Option<(wrath_flow.FlowRunResult, Vec<str>, str)> fails { DaemonError } {
+    if event.kind != wrath_core.EventKind.Fact
+        || event.schema.name != "sun.transition"
+        || event.schema.major != 1u16
+    {
+        return Option<(wrath_flow.FlowRunResult, Vec<str>, str)>.None
+    }
+    let producer = event.provenance.principal_id
+    if producer != "sun" && producer != "/adapters/sun" && producer != "wrathd:system" {
+        return Option<(wrath_flow.FlowRunResult, Vec<str>, str)>.None
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(event.payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else {
+        return Option<(wrath_flow.FlowRunResult, Vec<str>, str)>.None
+    }
+    let edge_raw = std.text.ascii_lower_str(std.text.trim(
+        dm_json_opt_str_field(doc, "transition") ?? (dm_json_opt_str_field(doc, "edge") ?? ""),
+    ))
+    let edge = if edge_raw == "sunrise" {
+        wrath_flow.SunEdge.Sunrise
+    } else if edge_raw == "sunset" {
+        wrath_flow.SunEdge.Sunset
+    } else {
+        return Option<(wrath_flow.FlowRunResult, Vec<str>, str)>.None
+    }
+    let offset_min: i32 = match dm_stat_parse_i64_opt(doc, "offset_min") {
+        .Some(v) => if v >= -1440i64 && v <= 1440i64 { v.to_i32() } else { 0i32 }
+        .None => 0i32
+    }
+    let sun_ts_ns: i64 = if event.timestamp_ns > 0i64 { event.timestamp_ns } else { now_ns }
+    let entries = state.api.flow.rules.entries_cloned()
+    let sun_rules: Vec<(str, wrath_flow.FlowRule)> = Vec.new<(str, wrath_flow.FlowRule)>()
+    for i in 0u64..entries.len() {
+        let r = entries[i].1
+        if r.enabled && !r.has_opaque_spec {
+            if r.trigger is wrath_flow.Trigger.Sun { edge: r_edge, offset_min: r_offset } {
+                if r_edge == edge && r_offset == offset_min {
+                    sun_rules.push((entries[i].0.clone(), r.clone()))
+                }
+            }
+        }
+    }
+    if sun_rules.len() == 0u64 {
+        return Option<(wrath_flow.FlowRunResult, Vec<str>, str)>.None
+    }
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<wrath_flow.FlowAction> = Vec.new<wrath_flow.FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let owners: Vec<str> = Vec.new<str>()
+    let out_taint = wrath_core.Taint.Clean
+    let empty_rules: std.BTreeMap<str, wrath_flow.FlowRule> = std.BTreeMap.new<str, wrath_flow.FlowRule>()
+    let saved_rules = std.mem.replace<std.BTreeMap<str, wrath_flow.FlowRule>>(mut state.api.flow.rules, move empty_rules)
+    let err_msg: Option<str> = Option<str>.None
+    for i in 0u64..sun_rules.len() {
+        let rid = sun_rules[i].0.clone()
+        let rule = sun_rules[i].1.clone()
+        let one_map: std.BTreeMap<str, wrath_flow.FlowRule> = std.BTreeMap.new<str, wrath_flow.FlowRule>()
+        one_map.insert(rid.clone(), move rule)
+        state.api.flow.rules = move one_map
+        let one_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_on_sun_edge_at(
+            state.api.flow,
+            edge,
+            offset_min,
+            event.payload_json,
+            sun_ts_ns,
+        )
+        match one_res {
+            Result.Err { error } => {
+                err_msg = Option<str>.Some(std.text.show(error))
+                break
+            }
+            Result.Ok { value: one } => {
+                let rem = std.u64.saturating_sub(wrath_flow.FLOW_MAX_ACTIONS_PER_ROOT, emitted.len())
+                let take_n = if one.emitted_actions.len() < rem { one.emitted_actions.len() } else { rem }
+                for ai in 0u64..take_n {
+                    emitted.push(one.emitted_actions[ai].clone())
+                    let ac = if ai < one.action_causalities.len() {
+                        one.action_causalities[ai].clone()
+                    } else {
+                        one.causality.clone()
+                    }
+                    action_causalities.push(move ac)
+                    owners.push(rid.clone())
+                }
+                if take_n > 0u64 || (one.matched_rule_ids.len() > 0u64 && one.emitted_actions.len() == 0u64) {
+                    out_taint = wrath_core.merge_taint(out_taint, one.causality.taint)
+                    matched.push(rid.clone())
+                }
+            }
+        }
+    }
+    state.api.flow.rules = move saved_rules
+    match move err_msg {
+        Option.Some(detail) => fail DaemonError.CoreFailed { detail: move detail }
+        Option.None => {}
+    }
+    if matched.len() == 0u64 {
+        return Option<(wrath_flow.FlowRunResult, Vec<str>, str)>.None
+    }
+    let sun_min: i64 = std.i64.div_floor(sun_ts_ns, 60_000_000_000i64)
+    let sun_key: str = "sun:${edge_raw}:${offset_min}:${sun_min}"
+    dm_record_sun_root_budget(mut state, sun_key, emitted.len())
+    let sun_run = wrath_flow.FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: Option<wrath_core.CorrelationId>.None
+            hop_count: 0u16
+            taint: out_taint
+        }
+        action_causalities: move action_causalities
+        root_budget_key: sun_key.clone()
+    }
+    Option<(wrath_flow.FlowRunResult, Vec<str>, str)>.Some((move sun_run, move owners, move sun_key))
+}
+
+/// Applies non-flow side effects for a single kernel event (SSE encoding, liveness, HAP fan-out,
+/// daily-energy upsert, recorder sampling, and BusFact queuing).
+priv fn dm_record_kernel_event_side_effects(
+    mut state: DaemonState,
+    event: wrath_core.Event,
+    now_ns: i64,
+) {
+    state.event_seq = std.u64.saturating_add(state.event_seq, 1u64)
+    let ev_schema_tag = wrath_core.schema_name_text(event.schema)
+    let ev_protected = dm_is_event_protected(state, event.path.raw, event.schema, ev_schema_tag)
+    let encoded = wrath_api.sse_encode_event_wrath(event.clone())
+    let rec_ev_json: str = if state.recorder_enabled && event.kind == wrath_core.EventKind.Fact && state.pending_rec_events.len() < DM_MAX_PENDING_HISTORY {
+        wrath_api.sse_encode_event_json_wrath(event.clone())
+    } else {
+        ""
+    }
+    dm_push_sse_frame_with_meta(mut state, move encoded, event.path.raw, ev_schema_tag, ev_protected)
+    wrath_flow.liveness_record_seen(mut state.api.flow, event.path.raw, now_ns)
+    if event.kind == wrath_core.EventKind.Fact {
+        dm_queue_hap_events_for_fact(mut state, event)
+        let tag = wrath_core.schema_name_text(event.schema)
+        let (ext_taint, llm_taint) = dm_event_taint_flags(event, state.api)
+        let eff_ts_ns = if event.timestamp_ns > 0i64 { event.timestamp_ns } else { now_ns }
+        if tag == "energy_daily@1" {
+            dm_upsert_energy_daily_from_fact(mut state, event.path.raw, event.payload_json, ext_taint, llm_taint, eff_ts_ns)
+        }
+        if state.recorder_enabled {
+            if rec_ev_json.len() > 0u64 && state.pending_rec_events.len() < DM_MAX_PENDING_HISTORY {
+                let tid_full = dm_format_thing_id_for_path(state, event.path.raw, event.thing_id)
+                state.pending_rec_events.push(DmPendingRecEvent {
+                    event_id: wrath_core.uuid_to_canonical(event.id.id)
+                    thing_id: move tid_full
+                    path: event.path.raw.clone()
+                    schema_name: tag.clone()
+                    timestamp_ns: eff_ts_ns
+                    event_json: move rec_ev_json
+                })
+            }
+            let is_cum = if tag == "energy@1" {
+                dm_json_payload_opt_bool_default(event.payload_json, "cumulative", true)
+            } else {
+                false
+            }
+            let snap = wrath_traits.FactSnapshot {
+                trait_tag: tag.clone()
+                payload_json: event.payload_json.clone()
+                timestamp_ns: now_ns
+            }
+            let samples = wrath_store.recorder_extract_samples(state.api.registry, event.path.raw, snap)
+            for i in 0u64..samples.len() {
+                if state.pending_history.len() < DM_MAX_PENDING_HISTORY {
+                    while state.pending_history_meta.len() < state.pending_history.len() {
+                        let p_is_energy = state.pending_history[state.pending_history_meta.len()].trait_tag == "energy@1"
+                        state.pending_history_meta.push(DmRecTaintMeta {
+                            cumulative: p_is_energy
+                            tainted_by_external: false
+                            llm_derived: false
+                        })
+                    }
+                    let s = samples[i]
+                    state.pending_history.push(wrath_store.HistorySample {
+                        timestamp_ns: s.timestamp_ns
+                        path: s.path.clone()
+                        trait_tag: s.trait_tag.clone()
+                        field: s.field.clone()
+                        value: s.value
+                    })
+                    state.pending_history_meta.push(DmRecTaintMeta {
+                        cumulative: is_cum
+                        tainted_by_external: ext_taint
+                        llm_derived: llm_taint
+                    })
+                }
+            }
+        }
+        if state.pending_bus_facts.len() < DM_MAX_PENDING_BUS_FACTS {
+            state.pending_bus_facts.push(DmPendingBusFact {
+                source_id: event.provenance.principal_id.clone()
+                path: event.path.raw.clone()
+                schema: tag
+                payload_json: event.payload_json.clone()
+                timestamp_ns: now_ns
+            })
+        }
+    }
+}
+
+/// Records event sequence, encodes SSE frame, updates liveness, evaluates flow and Sun-edge rules,
+/// extracts recorder history samples, and queues HomeKit EVENT/1.0 and BusFact fan-out (pure variant).
+priv fn dm_handle_kernel_event(
+    mut state: DaemonState,
+    event: wrath_core.Event,
+    now_ns: i64,
+) fails { DaemonError } {
+    dm_record_kernel_event_side_effects(mut state, event, now_ns)
+    if state.api.flow.rules.len() > 0u64 && state.flow_exec_depth < DM_MAX_FLOW_EXEC_DEPTH {
+        let (run_res, run_owners) = try {
+            dm_eval_event_with_owners(mut state.api.flow, event, DM_MAX_FLOW_HOPS)?
+        } catch {
+            err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+        }
+        if run_res.matched_rule_ids.len() > 0u64 {
+            let matched = std.text.join(run_res.matched_rule_ids, ",")
+            dm_push_log(mut state, "info", "flow", "matched rules: $matched")
+            dm_execute_flow_run_with_owners(mut state, run_res, run_owners, Vec.new<str>(), "", now_ns)
+        }
+        if dm_eval_sun_edge_if_trusted(mut state, event, now_ns)? is .Some((sun_run, sun_owners, sun_key)) {
+            let matched = std.text.join(sun_run.matched_rule_ids, ",")
+            dm_push_log(mut state, "info", "flow", "matched sun rules: $matched")
+            dm_execute_flow_run_with_owners(mut state, sun_run, sun_owners, Vec.new<str>(), sun_key, now_ns)
+        }
+    }
+}
+
+/// CSPRNG-backed variant of `dm_handle_kernel_event` (for callers holding `std.sys.Random`).
+priv fn dm_handle_kernel_event_csprng(
+    mut state: DaemonState,
+    event: wrath_core.Event,
+    now_ns: i64,
+) needs { std.sys.Random } fails { DaemonError } {
+    dm_record_kernel_event_side_effects(mut state, event, now_ns)
+    if state.api.flow.rules.len() > 0u64 && state.flow_exec_depth < DM_MAX_FLOW_EXEC_DEPTH {
+        let (run_res, run_owners) = try {
+            dm_eval_event_with_owners(mut state.api.flow, event, DM_MAX_FLOW_HOPS)?
+        } catch {
+            err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+        }
+        if run_res.matched_rule_ids.len() > 0u64 {
+            let matched = std.text.join(run_res.matched_rule_ids, ",")
+            dm_push_log(mut state, "info", "flow", "matched rules: $matched")
+            dm_execute_flow_run_csprng_with_owners(mut state, run_res, run_owners, Vec.new<str>(), "", now_ns)
+        }
+        if dm_eval_sun_edge_if_trusted(mut state, event, now_ns)? is .Some((sun_run, sun_owners, sun_key)) {
+            let matched = std.text.join(sun_run.matched_rule_ids, ",")
+            dm_push_log(mut state, "info", "flow", "matched sun rules: $matched")
+            dm_execute_flow_run_csprng_with_owners(mut state, sun_run, sun_owners, Vec.new<str>(), sun_key, now_ns)
+        }
+    }
+}
+
+/// Emits due `clock.tick@1` events for configured `state.clock_schedules`, evaluates `flow_on_tick`
+/// on each fired schedule, and evaluates `flow_tick_holds` at least once per second so `hold`
+/// transforms fire promptly. Returns the count of emitted clock ticks.
+priv fn dm_tick_clock_and_flows(mut state: DaemonState, now_ns: i64) -> u64 needs { std.sys.Random } {
+    dm_flush_deferred_flow_requests(mut state, now_ns)
+    if state.api.homekit_pairing_window_open || !state.homekit.pairings.is_empty() {
+        dm_sync_homekit_api_state_at(mut state, now_ns)
+    }
+    let emitted: u64 = 0u64
+    let cron_min: i64 = std.i64.div_floor(now_ns, 60_000_000_000i64)
+    let cron_fallback_key: str = "cron:${cron_min}"
+    let empty_sched: Vec<DmClockSchedule> = Vec.new<DmClockSchedule>()
+    let scheds = std.mem.replace<Vec<DmClockSchedule>>(mut state.clock_schedules, move empty_sched)
+    let updated: Vec<DmClockSchedule> = Vec.with_capacity<DmClockSchedule>(scheds.len())
+    for i in 0u64..scheds.len() {
+        let sc = scheds[i]
+        let next_seq = sc.sequence
+        let next_due = sc.next_due_ns
+        if sc.interval_ms > 0u64 && next_due <= now_ns {
+            next_seq = std.u64.saturating_add(next_seq, 1u64)
+            next_due = std.i64.saturating_add(now_ns, dm_ms_to_ns(sc.interval_ms))
+            let _ = try dm_ensure_system_principal(mut state, now_ns)
+            let _ = try dm_ensure_transient_schema_registered(mut state, "clock.tick@1", now_ns)
+            let emitted_at = dm_format_rfc3339_ns(now_ns)
+            let pw: std.json.Writer = std.json.Writer.new()
+            pw.begin_object()
+            pw.field_str("name", sc.name)
+            pw.field_str("schedule", sc.name)
+            pw.field_u64("interval_ms", sc.interval_ms)
+            pw.field_u64("sequence", next_seq)
+            pw.field_str("emitted_at", emitted_at)
+            pw.end_object()
+            let payload_json = pw.finish()
+            let digest: [u8; 32] = std.crypto.sha256(payload_json)
+            let tick_path_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path("/adapters/clock/${sc.name}")
+            if tick_path_res is Result.Ok { value: tick_path } {
+                let emit_in = wrath_core.KernelInput.Emit {
+                    actor_id: "wrathd:system"
+                    path: tick_path.clone()
+                    schema: wrath_core.SchemaName { name: "clock.tick", major: 1u16 }
+                    payload_json: move payload_json
+                    payload_hash_hex: std.enc.hex_32(digest)
+                    causality: wrath_core.Causality {
+                        caused_by: Option<wrath_core.EventId>.None
+                        correlation_id: Option<wrath_core.CorrelationId>.None
+                        hop_count: 0u16
+                        taint: wrath_core.Taint.Clean
+                    }
+                }
+                let _ = try dm_step_kernel_csprng(mut state, emit_in, now_ns)
+            }
+            let (cron_run, cron_owners, cron_rkeys) = dm_tick_cron_with_owners(
+                mut state.api.flow,
+                dm_clock_tick_from_ns(now_ns),
+                cron_fallback_key,
+            )
+            if cron_run.emitted_actions.len() > 0u64 {
+                dm_execute_flow_run_csprng_with_owners(
+                    mut state,
+                    cron_run,
+                    cron_owners,
+                    cron_rkeys,
+                    cron_fallback_key,
+                    now_ns,
+                )
+            }
+            if state.api.flow.pending_holds.len() > 0u64 {
+                let (th_run, th_owners, th_rkeys) = dm_tick_holds_with_owners(mut state.api.flow, now_ns)
+                if th_run.emitted_actions.len() > 0u64 {
+                    dm_execute_flow_run_csprng_with_owners(mut state, th_run, th_owners, th_rkeys, "", now_ns)
+                }
+            }
+            emitted += 1u64
+        }
+        updated.push(DmClockSchedule {
+            name: sc.name.clone()
+            interval_ms: sc.interval_ms
+            next_due_ns: next_due
+            sequence: next_seq
+        })
+    }
+    state.clock_schedules = move updated
+    if now_ns >= state.next_flow_hold_tick_ns {
+        state.next_flow_hold_tick_ns = std.i64.saturating_add(now_ns, DM_FLOW_HOLD_TICK_NS)
+        if state.api.flow.pending_holds.len() > 0u64 {
+            let (hold_run, hold_owners, hold_rkeys) = dm_tick_holds_with_owners(mut state.api.flow, now_ns)
+            if hold_run.emitted_actions.len() > 0u64 {
+                dm_execute_flow_run_csprng_with_owners(mut state, hold_run, hold_owners, hold_rkeys, "", now_ns)
+            }
+        }
+    }
+    emitted
+}
+
+/// Normalizes a bus path by trimming whitespace, ensuring a leading '/', and stripping trailing '/'.
+priv fn dm_normalize_bus_path(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let rooted = if trimmed.byte(0u64) == '/' { trimmed } else { "/$trimmed" }
+    dm_trim_dir_slashes(rooted)
+}
+
+/// Returns a normalized configured `owned_prefix`, falling back to `fallback` when empty or `"/"`.
+priv fn dm_effective_prefix(configured: str, fallback: str) -> str {
+    let norm = dm_normalize_bus_path(configured)
+    if norm.len() == 0u64 || norm == "/" {
+        dm_normalize_bus_path(fallback)
+    } else {
+        norm
+    }
+}
+
+/// Replaces `old_prefix` at a path-segment boundary with `new_prefix`, returning None when unmatched.
+priv fn dm_swap_path_prefix(path: str, old_prefix: str, new_prefix: str) -> Option<str> {
+    if path == old_prefix {
+        return Option<str>.Some(new_prefix.clone())
+    }
+    let olen = old_prefix.len()
+    if path.len() > olen && path.starts_with(old_prefix) && path.byte(olen) == '/' {
+        let rest = path[olen..path.len()].clone()
+        return Option<str>.Some("${new_prefix}${rest}")
+    }
+    Option<str>.None
+}
+
+/// Builds a collision-free map key pairing an adapter ID with a normalized path.
+priv fn dm_override_key(adapter_id: str, path: str) -> str {
+    "${adapter_id}\n${path}"
+}
+
+/// Registers an exact bidirectional raw-to-bus path override for `adapter_id`.
+priv fn dm_register_adapter_friendly_path(
+    mut state: DaemonState,
+    adapter_id: str,
+    raw_path: str,
+    mapped_path: str,
+) {
+    let r = dm_normalize_bus_path(raw_path)
+    let m = dm_normalize_bus_path(mapped_path)
+    if r.len() > 0u64 && m.len() > 0u64 {
+        state.adapter_friendly_paths.insert(dm_override_key(adapter_id, r), m.clone())
+        state.adapter_raw_paths.insert(dm_override_key(adapter_id, m), r)
+    }
+}
+
+/// Rewrites an adapter-emitted path using its configured `owned_prefix` and exact friendly-path overrides.
+priv fn dm_rewrite_adapter_path(state: DaemonState, adapter_id: str, raw_path: str) -> str {
+    let norm = dm_normalize_bus_path(raw_path)
+    if norm.len() == 0u64 {
+        return raw_path.clone()
+    }
+    if state.adapter_friendly_paths.get_cloned(dm_override_key(adapter_id, norm)) is .Some(mapped) {
+        return mapped
+    }
+    let .Some(prefix) = state.adapter_prefixes.get_cloned(adapter_id) else {
+        return raw_path.clone()
+    }
+    if prefix.len() == 0u64 || prefix == "/" {
+        return raw_path.clone()
+    }
+    if adapter_id == "nest" {
+        if dm_swap_path_prefix(norm, "/devices/nest", prefix) is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/nest", prefix) is .Some(p) { return p }
+    } else if adapter_id == "appletv" {
+        if dm_swap_path_prefix(norm, "/devices/appletv", "${prefix}/devices") is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/services/appletv", "${prefix}/services") is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/appletv", prefix) is .Some(p) { return p }
+    } else if adapter_id == "weather" {
+        if dm_swap_path_prefix(norm, "/services/weather", prefix) is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/weather", prefix) is .Some(p) { return p }
+    } else if adapter_id == "sun" {
+        if dm_swap_path_prefix(norm, "/services/sun", prefix) is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/sun", prefix) is .Some(p) { return p }
+    } else if adapter_id == "aladdin" {
+        if dm_swap_path_prefix(norm, "/doors", "${prefix}/doors") is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/devices/aladdin", prefix) is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/aladdin", prefix) is .Some(p) { return p }
+    } else if adapter_id == "hue" {
+        if dm_swap_path_prefix(norm, "/hue", prefix) is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/devices/hue", prefix) is .Some(p) { return p }
+    } else if adapter_id == "lutron" {
+        if dm_swap_path_prefix(norm, "/lutron", prefix) is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "/devices/lutron", prefix) is .Some(p) { return p }
+    } else if adapter_id == "insteon" {
+        if dm_swap_path_prefix(norm, "/insteon", prefix) is .Some(p) { return p }
+    } else if adapter_id == "sunrun" {
+        if dm_swap_path_prefix(norm, "/sunrun", prefix) is .Some(p) { return p }
+    } else if adapter_id == "adaptive_lighting" {
+        if dm_swap_path_prefix(norm, "/adaptive_lighting", prefix) is .Some(p) { return p }
+    } else if adapter_id == "cast" {
+        if dm_swap_path_prefix(norm, "/cast", prefix) is .Some(p) { return p }
+    } else if adapter_id == "zwave" {
+        if dm_swap_path_prefix(norm, "/zwave", prefix) is .Some(p) { return p }
+    }
+    raw_path.clone()
+}
+
+/// Reverses a rewritten bus path back to the adapter's internal canonical path for outbound commands.
+priv fn dm_unrewrite_adapter_path(state: DaemonState, adapter_id: str, bus_path: str) -> str {
+    let norm = dm_normalize_bus_path(bus_path)
+    if norm.len() == 0u64 {
+        return bus_path.clone()
+    }
+    if state.adapter_raw_paths.get_cloned(dm_override_key(adapter_id, norm)) is .Some(raw) {
+        return raw
+    }
+    let .Some(prefix) = state.adapter_prefixes.get_cloned(adapter_id) else {
+        return bus_path.clone()
+    }
+    if prefix.len() == 0u64 || prefix == "/" {
+        return bus_path.clone()
+    }
+    if adapter_id == "nest" {
+        if dm_swap_path_prefix(norm, prefix, "/devices/nest") is .Some(p) { return p }
+    } else if adapter_id == "appletv" {
+        if dm_swap_path_prefix(norm, "${prefix}/devices", "/devices/appletv") is .Some(p) { return p }
+        if dm_swap_path_prefix(norm, "${prefix}/services", "/services/appletv") is .Some(p) { return p }
+    } else if adapter_id == "aladdin" {
+        if dm_swap_path_prefix(norm, "${prefix}/doors", "/doors") is .Some(p) { return p }
+    } else if adapter_id == "hue" {
+        if dm_swap_path_prefix(norm, prefix, "/hue") is .Some(p) { return p }
+    } else if adapter_id == "lutron" {
+        if dm_swap_path_prefix(norm, prefix, "/lutron") is .Some(p) { return p }
+    } else if adapter_id == "insteon" {
+        if prefix != "/insteon" {
+            if dm_swap_path_prefix(norm, prefix, "/insteon") is .Some(p) { return p }
+        }
+    } else if adapter_id == "sun" {
+        if dm_swap_path_prefix(norm, prefix, "/services/sun") is .Some(p) { return p }
+    } else if adapter_id == "weather" {
+        if dm_swap_path_prefix(norm, prefix, "/services/weather") is .Some(p) { return p }
+    } else if adapter_id == "sunrun" {
+        if dm_swap_path_prefix(norm, prefix, "/sunrun") is .Some(p) { return p }
+    } else if adapter_id == "adaptive_lighting" {
+        if dm_swap_path_prefix(norm, prefix, "/adaptive_lighting") is .Some(p) { return p }
+    } else if adapter_id == "cast" {
+        if dm_swap_path_prefix(norm, prefix, "/cast") is .Some(p) { return p }
+    } else if adapter_id == "zwave" {
+        if dm_swap_path_prefix(norm, prefix, "/zwave") is .Some(p) { return p }
+    }
+    bus_path.clone()
+}
+

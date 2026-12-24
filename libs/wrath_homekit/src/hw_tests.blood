@@ -1,0 +1,1136 @@
+namespace wrath_homekit
+
+/// Returns true iff `s` strictly matches `TTM-XXXXX-XXXXX` with uppercase hex `[0-9A-F]` payload.
+priv fn hw_is_valid_serial(s: str) -> bool {
+    if s.len() != 15u64 {
+        return false
+    }
+    if !std.text.starts_with(s, "TTM-") || std.text.byte(s, 9u64) != '-' {
+        return false
+    }
+    for i in 4u64..15u64 {
+        if i == 9u64 {
+            continue
+        }
+        let b: u8 = std.text.byte(s, i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether a HapHttpResp includes a header matching `key` and `val` (case-insensitive key/val).
+priv fn hw_resp_has_header(resp: HapHttpResp, key: str, val: str) -> bool {
+    for i in 0u64..resp.headers.len() {
+        if std.text.eq_ignore_ascii_case(resp.headers[i].key, key)
+            && std.text.eq_ignore_ascii_case(resp.headers[i].value, val)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds a service by normalized short UUID inside `services`.
+priv fn hw_find_service_iid(acc: HapAccessory, stype: str) -> Option<u64> {
+    let want: str = hm_norm_short_uuid(stype)
+    for svc in acc.services {
+        if hm_norm_short_uuid(svc.service_type) == want {
+            return .Some(svc.iid)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds a characteristic IID by normalized short service and characteristic UUID inside `acc`.
+priv fn hw_find_char_iid(acc: HapAccessory, stype: str, ctype: str) -> Option<u64> {
+    let want_s: str = hm_norm_short_uuid(stype)
+    let want_c: str = hm_norm_short_uuid(ctype)
+    for svc in acc.services {
+        if hm_norm_short_uuid(svc.service_type) == want_s {
+            for ch in svc.characteristics {
+                if hm_norm_short_uuid(ch.char_type) == want_c {
+                    return .Some(ch.iid)
+                }
+            }
+        }
+    }
+    Option<u64>.None
+}
+
+/// Builds a writable HapCharacteristic with explicit format and numeric/enum constraints.
+priv fn hw_make_test_char(
+    iid: u64,
+    char_type: str,
+    fmt: str,
+    move perms: Vec<str>,
+    min_v: Option<f64>,
+    max_v: Option<f64>,
+    step_v: Option<f64>,
+    move valid_vals: Vec<i32>,
+) -> HapCharacteristic {
+    HapCharacteristic {
+        iid: iid
+        char_type: char_type.clone()
+        format: fmt.clone()
+        perms: move perms
+        value_json: Option<str>.None
+        unit: Option<str>.None
+        description: Option<str>.None
+        min_value: min_v
+        max_value: max_v
+        min_step: step_v
+        valid_values: move valid_vals
+        ev: false
+        response_policy: wrath_traits.ResponsePolicy.Allow
+        write_order: 10u8
+        trait_tag: "test@1"
+        field: "v"
+    }
+}
+
+/// Builds a single-entry PUT /characteristics request body string.
+priv fn hw_put_one(aid: u64, iid: u64, val_raw: str) -> str {
+    "{\"characteristics\":[{\"aid\":${aid},\"iid\":${iid},\"value\":${val_raw}}]}"
+}
+
+/// Removes a TraitSpec from `reg.by_tag`, upgrades it to SafetyClass.Critical, and reinserts it.
+priv fn hw_set_trait_critical(mut reg: wrath_traits.TraitRegistry, tag: str) {
+    let removed: Option<wrath_traits.TraitSpec> = reg.by_tag.remove(tag)
+    if removed is .Some(spec) {
+        let updated: wrath_traits.TraitSpec = move spec
+        updated.control = wrath_traits.TraitControl.Writable {
+            actuates: true
+            safety: wrath_traits.SafetyClass.Critical
+        }
+        let k: str = tag.clone()
+        reg.by_tag.insert(move k, move updated)
+    }
+}
+
+/// Calls pairings_handle with encoded TLV items and returns the decoded response error byte (tag 0x07).
+priv fn hw_pairings_err_code(
+    mut bridge: HapBridgeState,
+    session: HapSession,
+    items: Vec<TlvItem>,
+) -> Option<u8> fails { HapError } {
+    let req_wire: Vec<u8> = tlv8_encode(items)
+    let resp_wire: Vec<u8> = pairings_handle(mut bridge, session, req_wire.view_of())?
+    let resp_tlv: Vec<TlvItem> = tlv8_decode(resp_wire.view_of())?
+    tlv8_find_u8(resp_tlv, 0x07u8)
+}
+
+/// Returns the HAP error byte (tag 0x07) from a HapPairReply's response_tlv.
+priv fn hw_pair_reply_err(reply: HapPairReply) -> Option<u8> fails { HapError } {
+    let dec: Vec<TlvItem> = tlv8_decode(reply.response_tlv.view_of())?
+    tlv8_find_u8(dec, 0x07u8)
+}
+
+test "hw_test_put_dispatch_ordering_and_drain" {
+    let bridge = hs_test_bridge_with_devices()
+    let ps = hs_test_pair_state()
+    let sess = hs_test_session(true, true)
+    let entropy: Vec<u8> = []
+
+    // Level (order 2) submitted before mode/On (order 1): must dispatch ordered [2.10, 2.11].
+    let body = "{\"characteristics\":[{\"aid\":2,\"iid\":11,\"value\":80},{\"aid\":2,\"iid\":10,\"value\":true}]}"
+    let resp = hap_handle_request(mut bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", body), entropy, 1234u64)?
+    assert resp.status == 204u16
+    assert bridge.pending_writes.len() == 2u64
+    assert bridge.pending_writes[0].iid == 10u64
+    assert bridge.pending_writes[0].value_json == "true"
+    assert bridge.pending_writes[0].write_order == 1u8
+    assert bridge.pending_writes[0].owner_deadline_ms == 6250u64
+    assert bridge.pending_writes[0].dispatched_at_ms == 1234u64
+    assert bridge.pending_writes[1].iid == 11u64
+    assert bridge.pending_writes[1].value_json == "80"
+    assert bridge.pending_writes[1].write_order == 2u8
+    assert bridge.pending_writes[1].owner_deadline_ms == 6250u64
+    assert bridge.last_write_plan is .Some(_)
+    if bridge.last_write_plan is .Some(lp) {
+        assert lp.ordered.len() == 2u64
+        assert lp.total_deadline_ms == 6250u64
+        assert lp.door_window_ms == 0u64
+    }
+
+    let drained = hap_drain_pending_writes(mut bridge)
+    assert drained.len() == 2u64
+    assert drained[0].iid == 10u64
+    assert drained[1].iid == 11u64
+    assert bridge.pending_writes.is_empty()
+
+    // Direct dispatch helper returns writes without double-queuing into pending_writes.
+    let direct = hap_handle_request_with_writes(
+        mut bridge, mut ps, mut sess,
+        hs_test_req("PUT", "/characteristics", hw_put_one(2u64, 10u64, "false")),
+        entropy, 1235u64,
+    )?
+    assert direct.response.status == 204u16
+    assert direct.writes.len() == 1u64
+    assert direct.writes[0].value_json == "false"
+    assert bridge.pending_writes.is_empty()
+
+    // Subscription-only PUT does not enqueue a device write.
+    let ev_only = hap_handle_request(
+        mut bridge, mut ps, mut sess,
+        hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":2,\"iid\":10,\"ev\":true}]}"),
+        entropy, 1236u64,
+    )?
+    assert ev_only.status == 204u16
+    assert bridge.pending_writes.is_empty()
+    assert bridge.last_write_plan is .None
+
+    // Rejected write with ev:true must not dispatch or add subscription.
+    sess.subscriptions = []
+    let bad_ev = hap_handle_request(
+        mut bridge, mut ps, mut sess,
+        hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":2,\"iid\":10,\"value\":99,\"ev\":true}]}"),
+        entropy, 1237u64,
+    )?
+    assert bad_ev.status == 207u16
+    assert bridge.pending_writes.is_empty()
+    assert sess.subscriptions.is_empty()
+
+    // Critical write when allow_critical_control = true IS dispatched (while suppressing cached state).
+    bridge.allow_critical_control = true
+    let crit = hap_handle_request(
+        mut bridge, mut ps, mut sess,
+        hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":3,\"iid\":20,\"value\":0,\"r\":true}]}"),
+        entropy, 2000u64,
+    )?
+    assert crit.status == 204u16
+    let crit_writes = hap_drain_pending_writes(mut bridge)
+    assert crit_writes.len() == 1u64
+    assert crit_writes[0].aid == 3u64
+    assert crit_writes[0].iid == 20u64
+    assert crit_writes[0].is_critical
+    assert crit_writes[0].value_json == "0"
+    assert crit_writes[0].response_policy == wrath_traits.ResponsePolicy.SuppressIfCritical
+}
+
+test "hw_test_put_validation_types_bounds_step_enum_pw" {
+    let bridge = hap_bridge_state_empty(hs_test_config(), "", "")
+    let c_bool = hw_make_test_char(1u64, "25", "bool", ["pr", "pw"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let c_u8 = hw_make_test_char(2u64, "8", "uint8", ["pr", "pw"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let c_u16 = hw_make_test_char(3u64, "8", "uint16", ["pr", "pw"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let c_int = hw_make_test_char(4u64, "8", "int", ["pr", "pw"], .Some(0.0f64), .Some(100.0f64), .Some(5.0f64), [])
+    let c_flt = hw_make_test_char(5u64, "35", "float", ["pr", "pw"], .Some(10.0f64), .Some(35.0f64), .Some(0.1f64), [])
+    let c_enum = hw_make_test_char(6u64, "33", "uint8", ["pr", "pw"], .Some(0.0f64), .Some(5.0f64), .Some(1.0f64), [0i32, 2i32, 5i32])
+    let c_str = hw_make_test_char(7u64, "23", "string", ["pr", "pw"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let c_data = hw_make_test_char(8u64, "A5", "data", ["pr", "pw"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let c_tlv = hw_make_test_char(9u64, "A6", "tlv8", ["pr", "pw"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let c_ro = hw_make_test_char(10u64, "11", "float", ["pr"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let c_unk = hw_make_test_char(11u64, "A7", "bogus_fmt", ["pr", "pw"], Option<f64>.None, Option<f64>.None, Option<f64>.None, [])
+    let svc = HapService {
+        iid: 100u64
+        service_type: "49"
+        primary: true
+        hidden: false
+        linked: []
+        characteristics: [move c_bool, move c_u8, move c_u16, move c_int, move c_flt, move c_enum, move c_str, move c_data, move c_tlv, move c_ro, move c_unk]
+    }
+    let acc = HapAccessory {
+        aid: 2u64
+        thing_id: .Some("val-dev")
+        path: "/val"
+        display_name: "Val"
+        serial_number: hap_serial_number("val-dev")
+        manufacturer: "Wrath"
+        model: "Val"
+        firmware_revision: "1.0"
+        services: [move svc]
+    }
+    bridge.accessories.push(move acc)
+
+    let ps = hs_test_pair_state()
+    let sess = hs_test_session(true, true)
+    let ent: Vec<u8> = []
+
+    // Valid values across formats (including iOS numeric 0/1 for bool).
+    let valid_cases: Vec<(u64, str)> = [
+        (1u64, "true"),
+        (1u64, "false"),
+        (1u64, "0"),
+        (1u64, "1"),
+        (2u64, "255"),
+        (3u64, "65535"),
+        (4u64, "25"),
+        (5u64, "21.3"),
+        (5u64, "22"),
+        (6u64, "2"),
+        (7u64, "\"ok\""),
+        (8u64, "\"AQID\""),
+        (9u64, "\"BgEB\""),
+    ]
+    for i in 0u64..valid_cases.len() {
+        let r = hap_handle_request(mut bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", hw_put_one(2u64, valid_cases[i].0, valid_cases[i].1)), ent, 10u64)?
+        assert r.status == 204u16
+    }
+    let _ = hap_drain_pending_writes(mut bridge)
+
+    // Numeric 0/1 for bool normalize to JSON false/true in both readback and dispatched writes.
+    let r_b0 = hap_handle_request(mut bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":2,\"iid\":1,\"value\":0,\"r\":true}]}"), ent, 10u64)?
+    assert r_b0.status == 200u16
+    let b0_jv: std.json.Value = std.json.decode_bytes<std.json.Value>(r_b0.body)?
+    assert b0_jv.get("characteristics")?.at(0u64)?.get("value")?.as_bool() == .Some(false)
+    let r_b1 = hap_handle_request(mut bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":2,\"iid\":1,\"value\":1,\"r\":true}]}"), ent, 10u64)?
+    assert r_b1.status == 200u16
+    let b1_jv: std.json.Value = std.json.decode_bytes<std.json.Value>(r_b1.body)?
+    assert b1_jv.get("characteristics")?.at(0u64)?.get("value")?.as_bool() == .Some(true)
+    let b_writes = hap_drain_pending_writes(mut bridge)
+    assert b_writes.len() == 2u64
+    assert b_writes[0u64].value_json == "false"
+    assert b_writes[1u64].value_json == "true"
+
+    // Invalid values -> -70410 and zero dispatched writes.
+    let invalid_cases: Vec<(u64, str)> = [
+        (1u64, "2"),
+        (1u64, "-1"),
+        (1u64, "1.0"),
+        (1u64, "-0"),
+        (1u64, "\"true\""),
+        (1u64, "null"),
+        (2u64, "-1"),
+        (2u64, "256"),
+        (2u64, "1.5"),
+        (3u64, "65536"),
+        (4u64, "-5"),
+        (4u64, "105"),
+        (4u64, "12"),
+        (4u64, "10.0"),
+        (5u64, "9.9"),
+        (5u64, "35.1"),
+        (5u64, "21.35"),
+        (5u64, "\"20\""),
+        (6u64, "1"),
+        (6u64, "4"),
+        (7u64, "123"),
+        (8u64, "\"not-b64!!!\""),
+        (9u64, "\"Bg==\""),
+        (11u64, "1"),
+    ]
+    for i in 0u64..invalid_cases.len() {
+        let r = hap_handle_request(mut bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", hw_put_one(2u64, invalid_cases[i].0, invalid_cases[i].1)), ent, 11u64)?
+        assert r.status == 207u16
+        let jv: std.json.Value = std.json.decode_bytes<std.json.Value>(r.body)?
+        assert jv.get("characteristics")?.at(0u64)?.get("status")?.as_i64() == .Some(-70410i64)
+    }
+    assert bridge.pending_writes.is_empty()
+
+    // Read-only returns -70404 even when value has wrong type.
+    let r_ro = hap_handle_request(mut bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", hw_put_one(2u64, 10u64, "\"bad\"")), ent, 12u64)?
+    assert r_ro.status == 207u16
+    let ro_jv: std.json.Value = std.json.decode_bytes<std.json.Value>(r_ro.body)?
+    assert ro_jv.get("characteristics")?.at(0u64)?.get("status")?.as_i64() == .Some(-70404i64)
+    assert bridge.pending_writes.is_empty()
+
+    // Entry with neither value nor ev -> -70410.
+    let r_empty = hap_handle_request(mut bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":2,\"iid\":1}]}"), ent, 13u64)?
+    assert r_empty.status == 207u16
+    let em_jv: std.json.Value = std.json.decode_bytes<std.json.Value>(r_empty.body)?
+    assert em_jv.get("characteristics")?.at(0u64)?.get("status")?.as_i64() == .Some(-70410i64)
+}
+
+test "hw_test_stable_iids_across_syncs" {
+    let reg = wrath_traits.registry_default()
+    let bridge = hap_bridge_state_empty(hm_test_cfg(true), "", "")
+
+    // Sync 1: switch + battery.
+    let d_s1 = hm_test_device("t-multi", "/multi", "Multi", wrath_traits.DeviceKind.Switch, ["on_off@1", "battery@1"])
+    let _ = hap_sync_accessories(mut bridge, reg, [move d_s1], [])?
+    let aid: u64 = bridge.aid_by_thing.get_cloned("t-multi") ?? 0u64
+    assert aid == 2u64
+    let sw_iid_1 = hw_find_service_iid(bridge.accessories[1], "49") ?? 0u64
+    let on_iid_1 = hw_find_char_iid(bridge.accessories[1], "49", "25") ?? 0u64
+    let bat_iid_1 = hw_find_service_iid(bridge.accessories[1], "96") ?? 0u64
+    let bat_lvl_1 = hw_find_char_iid(bridge.accessories[1], "96", "68") ?? 0u64
+    assert sw_iid_1 > 0u64
+    assert bat_iid_1 > on_iid_1
+
+    // Sync 2: add temperature@1 ("8A", sorts before "96") -> existing IIDs MUST stay identical.
+    let d_s2 = hm_test_device("t-multi", "/multi", "Multi", wrath_traits.DeviceKind.Switch, ["on_off@1", "temperature@1", "battery@1"])
+    let _ = hap_sync_accessories(mut bridge, reg, [move d_s2], [])?
+    assert (hw_find_service_iid(bridge.accessories[1], "49") ?? 0u64) == sw_iid_1
+    assert (hw_find_char_iid(bridge.accessories[1], "49", "25") ?? 0u64) == on_iid_1
+    assert (hw_find_service_iid(bridge.accessories[1], "96") ?? 0u64) == bat_iid_1
+    assert (hw_find_char_iid(bridge.accessories[1], "96", "68") ?? 0u64) == bat_lvl_1
+    let tmp_iid_2 = hw_find_service_iid(bridge.accessories[1], "8A") ?? 0u64
+    let tmp_ch_2 = hw_find_char_iid(bridge.accessories[1], "8A", "11") ?? 0u64
+    assert tmp_iid_2 > bat_lvl_1
+    assert tmp_ch_2 > tmp_iid_2
+
+    // Lookup normalizes short and full UUID forms.
+    assert hap_lookup_iid(bridge, aid, "96", 0u64, Option<str>.None) == .Some(bat_iid_1)
+    assert hap_lookup_iid(bridge, aid, "00000096-0000-1000-8000-0026bb765291", 0u64, .Some("68")) == .Some(bat_lvl_1)
+
+    // Sync 3: remove temperature@1, add motion@1 ("85") -> motion gets fresh IID, never reusing "8A".
+    let d_s3 = hm_test_device("t-multi", "/multi", "Multi", wrath_traits.DeviceKind.Switch, ["on_off@1", "motion@1", "battery@1"])
+    let _ = hap_sync_accessories(mut bridge, reg, [move d_s3], [])?
+    let mot_iid_3 = hw_find_service_iid(bridge.accessories[1], "85") ?? 0u64
+    assert mot_iid_3 != tmp_iid_2
+    assert mot_iid_3 > tmp_ch_2
+
+    // Sync 4: remove entire device then re-add with temperature@1 -> original AID and IIDs preserved.
+    let _ = hap_sync_accessories(mut bridge, reg, [], [])?
+    let d_s4 = hm_test_device("t-multi", "/multi", "Multi", wrath_traits.DeviceKind.Switch, ["on_off@1", "temperature@1", "battery@1"])
+    let _ = hap_sync_accessories(mut bridge, reg, [move d_s4], [])?
+    assert bridge.accessories[1].aid == aid
+    assert (hw_find_service_iid(bridge.accessories[1], "8A") ?? 0u64) == tmp_iid_2
+    assert (hw_find_char_iid(bridge.accessories[1], "8A", "11") ?? 0u64) == tmp_ch_2
+    assert (hw_find_service_iid(bridge.accessories[1], "96") ?? 0u64) == bat_iid_1
+
+    // Scene IIDs also stay stable across remove/re-add.
+    let sc1 = wrath_flow.Scene { id: "sleep", name: "Sleep", members: [] }
+    let sc2 = wrath_flow.Scene { id: "sleep", name: "Sleep", members: [] }
+    let _ = hap_sync_scenes(mut bridge, [move sc1])
+    let sc_aid: u64 = bridge.aid_by_thing.get_cloned("scene:sleep") ?? 0u64
+    let sc_on_iid: u64 = hap_lookup_iid(bridge, sc_aid, "49", 0u64, .Some("25")) ?? 0u64
+    assert sc_on_iid > 0u64
+    let _ = hap_sync_scenes(mut bridge, [])
+    let _ = hap_sync_scenes(mut bridge, [move sc2])
+    assert hap_lookup_iid(bridge, sc_aid, "49", 0u64, .Some("25")) == .Some(sc_on_iid)
+}
+
+test "hw_test_shared_bridge_bruteforce_counter_lockout" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", HAP_DEFAULT_MAX_PAIRINGS)
+    let ent48: Vec<u8> = hc_t_fill_bytes(48u64, 0x21u8)
+    let ent32: [u8; 32] = [0x33u8; 32]
+
+    let m1: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m1, 0x00u8, 0x00u8)
+    hc_tlv_push_u8(mut m1, 0x06u8, 0x01u8)
+    let m1_wire = tlv8_encode(m1)
+
+    let zero_a: [u8; 384] = [0u8; 384]
+    let proof: [u8; 64] = [0xAAu8; 64]
+    let m3: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m3, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut m3, 0x03u8, zero_a)
+    hc_tlv_push_bytes(mut m3, 0x04u8, proof)
+    let m3_wire = tlv8_encode(m3)
+
+    // Pre-open a concurrent Pair-Setup handshake before lockout.
+    let stale_ps = pair_state_idle()
+    let _ = pair_setup_step(mut stale_ps, mut bridge, m1_wire.view_of(), ent48.view_of())?
+
+    // Two failed attempts across two brand-new PairState connections accumulate on bridge.
+    let ps1 = pair_state_idle()
+    let _ = pair_setup_step(mut ps1, mut bridge, m1_wire.view_of(), ent48.view_of())?
+    let _ = pair_setup_step(mut ps1, mut bridge, m3_wire.view_of(), "")?
+    assert bridge.failed_pair_attempts == 1u32
+    assert bridge.failed_setup_attempts == 1u32
+
+    let ps2 = pair_state_idle()
+    let _ = pair_setup_step(mut ps2, mut bridge, m1_wire.view_of(), ent48.view_of())?
+    let _ = pair_setup_step(mut ps2, mut bridge, m3_wire.view_of(), "")?
+    assert bridge.failed_pair_attempts == 2u32
+    assert bridge.failed_setup_attempts == 2u32
+
+    // Pair-Verify bad public key length increments only per-connection state, not shared bridge counter.
+    let short_pk: [u8; 3] = [1u8, 2u8, 3u8]
+    let pv_bad_m1: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_bad_m1, 0x06u8, 0x01u8)
+    hc_tlv_push_bytes(mut pv_bad_m1, 0x03u8, short_pk)
+    let pv_bad_wire: Vec<u8> = tlv8_encode(pv_bad_m1)
+    let pv_ps = pair_state_idle()
+    let pv_sess = hap_session_new(1u64, "", false, "", "")?
+    let _ = pair_verify_step(mut pv_ps, mut bridge, mut pv_sess, pv_bad_wire.view_of(), ent32)?
+    assert bridge.failed_pair_attempts == 2u32
+    assert bridge.failed_setup_attempts == 2u32
+    assert pv_ps.failed_attempts == 1u32
+
+    // Reaching 100 locks out fresh Pair-Setup and stale pre-opened M3 with 0x05, while fresh Pair-Verify stays open.
+    bridge.failed_pair_attempts = 99u32
+    let ps_last = pair_state_idle()
+    let _ = pair_setup_step(mut ps_last, mut bridge, m1_wire.view_of(), ent48.view_of())?
+    let r_100 = pair_setup_step(mut ps_last, mut bridge, m3_wire.view_of(), "")?
+    assert hw_pair_reply_err(r_100)? is Option.Some { value: 0x02u8 }
+    assert bridge.failed_pair_attempts == 100u32
+    assert bridge.failed_setup_attempts == 100u32
+    assert hap_failed_setup_attempts(bridge) == 100u32
+
+    let ps_fresh = pair_state_idle()
+    let r_lock_ps = pair_setup_step(mut ps_fresh, mut bridge, m1_wire.view_of(), ent48.view_of())?
+    assert hw_pair_reply_err(r_lock_ps)? is Option.Some { value: 0x05u8 }
+
+    let r_lock_stale = pair_setup_step(mut stale_ps, mut bridge, m3_wire.view_of(), "")?
+    assert hw_pair_reply_err(r_lock_stale)? is Option.Some { value: 0x05u8 }
+
+    let pv_fresh = pair_state_idle()
+    let pv_m1_ok: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_m1_ok, 0x06u8, 0x01u8)
+    let c_xsk_tmp: [u8; 32] = [0x44u8; 32]
+    let c_xpk: [u8; 32] = std.crypto.x25519_public(c_xsk_tmp)
+    hc_tlv_push_bytes(mut pv_m1_ok, 0x03u8, c_xpk)
+    let pv_ok_wire: Vec<u8> = tlv8_encode(pv_m1_ok)
+    let r_lock_pv = pair_verify_step(mut pv_fresh, mut bridge, mut pv_sess, pv_ok_wire.view_of(), ent32)?
+    assert hw_pair_reply_err(r_lock_pv)? is Option.None
+    assert r_lock_pv.stage is PairStage.VerifyM3
+
+    // Restoring failed_setup_attempts via helper or direct field also locks out Pair-Setup.
+    let (bridge2, _acc_pk2): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", HAP_DEFAULT_MAX_PAIRINGS)
+    assert bridge2.failed_setup_attempts == 0u32
+    hap_set_failed_setup_attempts(mut bridge2, 100u32)
+    assert bridge2.failed_pair_attempts == 100u32
+    assert bridge2.failed_setup_attempts == 100u32
+    let ps_b2 = pair_state_idle()
+    let r_b2 = pair_setup_step(mut ps_b2, mut bridge2, m1_wire.view_of(), ent48.view_of())?
+    assert hw_pair_reply_err(r_b2)? is Option.Some { value: 0x05u8 }
+}
+
+test "hw_test_pair_verify_failures_do_not_lock_out_bridge" {
+    let pin: str = "031-45-154"
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge(pin, HAP_DEFAULT_MAX_PAIRINGS)
+    let ent48: Vec<u8> = hc_t_fill_bytes(48u64, 0x21u8)
+    let ent32: [u8; 32] = [0x33u8; 32]
+
+    // 150 unauthenticated Pair-Verify State=1 requests with no PublicKey across fresh connections.
+    let pv_no_pk: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_no_pk, 0x06u8, 0x01u8)
+    let pv_no_pk_wire: Vec<u8> = tlv8_encode(pv_no_pk)
+    for _ in 0u64..150u64 {
+        let pv_ps = pair_state_idle()
+        let pv_sess = hap_session_new(1u64, "", false, "", "")?
+        let r = pair_verify_step(mut pv_ps, mut bridge, mut pv_sess, pv_no_pk_wire.view_of(), ent32)?
+        assert hw_pair_reply_err(r)? is Option.Some { value: 0x02u8 }
+        assert pv_ps.failed_attempts == 1u32
+    }
+    assert bridge.failed_pair_attempts == 0u32
+
+    // Low-order X25519 key in Pair-Verify State=1 also leaves bridge counter at 0.
+    let zero_pk: [u8; 32] = [0u8; 32]
+    let pv_zero: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_zero, 0x06u8, 0x01u8)
+    hc_tlv_push_bytes(mut pv_zero, 0x03u8, zero_pk)
+    let pv_zero_wire: Vec<u8> = tlv8_encode(pv_zero)
+    let pv_zero_ps = pair_state_idle()
+    let pv_zero_sess = hap_session_new(1u64, "", false, "", "")?
+    let r_zero_pv = pair_verify_step(mut pv_zero_ps, mut bridge, mut pv_zero_sess, pv_zero_wire.view_of(), ent32)?
+    assert hw_pair_reply_err(r_zero_pv)? is Option.Some { value: 0x02u8 }
+    assert bridge.failed_pair_attempts == 0u32
+
+    // Valid full Pair-Setup (M1->M6) still succeeds after 150+ bad Pair-Verify State=1 requests.
+    let setup_ps = pair_state_idle()
+    let m1_items: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m1_items, 0x00u8, 0x00u8)
+    hc_tlv_push_u8(mut m1_items, 0x06u8, 0x01u8)
+    let m1_wire: Vec<u8> = tlv8_encode(m1_items)
+    let m2_reply = pair_setup_step(mut setup_ps, mut bridge, m1_wire.view_of(), ent48.view_of())?
+    assert !m2_reply.completed
+    assert m2_reply.stage is PairStage.SetupM3
+    let m2_tlv: Vec<TlvItem> = tlv8_decode(m2_reply.response_tlv.view_of())?
+    let salt: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m2_tlv, 0x02u8))
+    let b_pub_bytes: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m2_tlv, 0x03u8))
+    let b_pub_hex: str = std.enc.hex_str(b_pub_bytes.view_of())
+
+    let a_priv_hex: str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    let a_pub_hex: str = srp6a_modpow_hex("5", a_priv_hex, srp6a_prime_n_hex())?
+    let a_pub_bytes: Vec<u8> = hc_hex_to_padded_bytes(a_pub_hex, hc_SRP_N_LEN)?
+    let k_client: Vec<u8> = hc_t_client_srp_k("Pair-Setup", pin, salt.view_of(), a_priv_hex, a_pub_hex, b_pub_hex)?
+    let m1_proof: Vec<u8> = srp6a_compute_m1("Pair-Setup", salt.view_of(), a_pub_hex, b_pub_hex, k_client.view_of())?
+    let m3_ok_items: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m3_ok_items, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut m3_ok_items, 0x03u8, a_pub_bytes.view_of())
+    hc_tlv_push_bytes(mut m3_ok_items, 0x04u8, m1_proof.view_of())
+    let m3_ok_wire: Vec<u8> = tlv8_encode(m3_ok_items)
+    let m4_reply = pair_setup_step(mut setup_ps, mut bridge, m3_ok_wire.view_of(), "")?
+    assert m4_reply.stage is PairStage.SetupM5
+
+    let ctrl_seed: [u8; 32] = [0x44u8; 32]
+    let ctrl_pk: [u8; 32] = std.crypto.ed25519_public(ctrl_seed)
+    let ctrl_id: str = "CTRL-M2"
+    let enc_key: [u8; 32] = hc_hkdf_sha512_32(k_client.view_of(), "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")?
+    let ctrl_x: [u8; 32] = hc_hkdf_sha512_32(k_client.view_of(), "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info")?
+    let ctrl_info: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctrl_info.push_bytes(ctrl_x)
+    ctrl_info.push_str(ctrl_id)
+    ctrl_info.push_bytes(ctrl_pk)
+    let ctrl_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(ctrl_seed, ctrl_info.view_of())
+    let m5_sub: Vec<TlvItem> = []
+    hc_tlv_push_bytes(mut m5_sub, 0x01u8, ctrl_id)
+    hc_tlv_push_bytes(mut m5_sub, 0x03u8, ctrl_pk)
+    hc_tlv_push_bytes(mut m5_sub, 0x0Au8, ctrl_sig)
+    let m5_sub_wire: Vec<u8> = tlv8_encode(m5_sub)
+    let m5_enc: Vec<u8> = hc_aead_seal(enc_key, hc_label_nonce("PS-Msg05"), "", m5_sub_wire.view_of())?
+    let m5_ok_items: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m5_ok_items, 0x06u8, 0x05u8)
+    hc_tlv_push_bytes(mut m5_ok_items, 0x05u8, m5_enc.view_of())
+    let m5_ok_wire: Vec<u8> = tlv8_encode(m5_ok_items)
+    let m6_reply = pair_setup_step(mut setup_ps, mut bridge, m5_ok_wire.view_of(), "")?
+    assert m6_reply.completed
+    assert bridge.pairings.len() == 1u64
+
+    // Once paired, 150 bad Pair-Verify State=1 on fresh connections and 150 on one connection still do not lock out the bridge.
+    for _ in 0u64..150u64 {
+        let pv_ps = pair_state_idle()
+        let pv_sess = hap_session_new(1u64, "", false, "", "")?
+        let r = pair_verify_step(mut pv_ps, mut bridge, mut pv_sess, pv_no_pk_wire.view_of(), ent32)?
+        assert hw_pair_reply_err(r)? is Option.Some { value: 0x02u8 }
+    }
+    let short_pk: [u8; 3] = [1u8, 2u8, 3u8]
+    let pv_short: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_short, 0x06u8, 0x01u8)
+    hc_tlv_push_bytes(mut pv_short, 0x03u8, short_pk)
+    let pv_short_wire: Vec<u8> = tlv8_encode(pv_short)
+    let abusive_ps = pair_state_idle()
+    let abusive_sess = hap_session_new(2u64, "", false, "", "")?
+    for i in 0u64..150u64 {
+        let r = pair_verify_step(mut abusive_ps, mut bridge, mut abusive_sess, pv_short_wire.view_of(), ent32)?
+        let expected: u8 = if i < 100u64 { 0x02u8 } else { 0x05u8 }
+        assert hw_pair_reply_err(r)? == .Some(expected)
+    }
+    assert abusive_ps.failed_attempts == 100u32
+    assert bridge.failed_pair_attempts == 0u32
+
+    // Tampered Pair-Verify State=3 AEAD failure also leaves bridge counter at 0.
+    let c_xsk: [u8; 32] = [0x55u8; 32]
+    let c_xpk: [u8; 32] = std.crypto.x25519_public(c_xsk)
+    let pv_m1_ok: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_m1_ok, 0x06u8, 0x01u8)
+    hc_tlv_push_bytes(mut pv_m1_ok, 0x03u8, c_xpk)
+    let pv_m1_wire: Vec<u8> = tlv8_encode(pv_m1_ok)
+    let bad_m3_ps = pair_state_idle()
+    let bad_m3_sess = hap_session_new(3u64, "", false, "", "")?
+    let _ = pair_verify_step(mut bad_m3_ps, mut bridge, mut bad_m3_sess, pv_m1_wire.view_of(), ent32)?
+    let bad_ct: Vec<u8> = hc_t_fill_bytes(32u64, 0xEEu8)
+    let pv_bad_m3: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_bad_m3, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut pv_bad_m3, 0x05u8, bad_ct.view_of())
+    let pv_bad_m3_wire: Vec<u8> = tlv8_encode(pv_bad_m3)
+    let r_bad_pvm3 = pair_verify_step(mut bad_m3_ps, mut bridge, mut bad_m3_sess, pv_bad_m3_wire.view_of(), "")?
+    assert hw_pair_reply_err(r_bad_pvm3)? is Option.Some { value: 0x02u8 }
+    assert bridge.failed_pair_attempts == 0u32
+
+    // Valid full Pair-Verify (M1->M4) for the paired controller still succeeds on a fresh connection.
+    let good_ps = pair_state_idle()
+    let good_sess = hap_session_new(4u64, "", false, "", "")?
+    let pv_m2 = pair_verify_step(mut good_ps, mut bridge, mut good_sess, pv_m1_wire.view_of(), ent32)?
+    let pv_m2_tlv: Vec<TlvItem> = tlv8_decode(pv_m2.response_tlv.view_of())?
+    let s_xpk_vec: Vec<u8> = hc_t_unwrap_vec(tlv8_find(pv_m2_tlv, 0x03u8))
+    let s_xpk: [u8; 32] = hc_slice_to_array32(s_xpk_vec.view_of(), "s_xpk")?
+    let shared: [u8; 32] = hc_t_x25519_shared(c_xsk, s_xpk)?
+    let pv_key: [u8; 32] = hc_hkdf_sha512_32(shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")?
+    let pv_info: std.bytes.Bytes = std.bytes.Bytes.new()
+    pv_info.push_bytes(c_xpk)
+    pv_info.push_str(ctrl_id)
+    pv_info.push_bytes(s_xpk)
+    let pv_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(ctrl_seed, pv_info.view_of())
+    let pv_m3_sub: Vec<TlvItem> = []
+    hc_tlv_push_bytes(mut pv_m3_sub, 0x01u8, ctrl_id)
+    hc_tlv_push_bytes(mut pv_m3_sub, 0x0Au8, pv_sig)
+    let pv_m3_sub_wire: Vec<u8> = tlv8_encode(pv_m3_sub)
+    let pv_m3_enc: Vec<u8> = hc_aead_seal(pv_key, hc_label_nonce("PV-Msg03"), "", pv_m3_sub_wire.view_of())?
+    let pv_m3_ok: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_m3_ok, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut pv_m3_ok, 0x05u8, pv_m3_enc.view_of())
+    let pv_m3_wire: Vec<u8> = tlv8_encode(pv_m3_ok)
+    let pv_m4 = pair_verify_step(mut good_ps, mut bridge, mut good_sess, pv_m3_wire.view_of(), "")?
+    assert pv_m4.completed
+    assert good_sess.verified
+    assert good_sess.is_admin
+    assert good_sess.controller_id == ctrl_id
+
+    // 100 bad Pair-Setup M3/M5 verification attempts (50 M3 + 50 M5) lock out with TLVError_MaxTries (0x05).
+    let (b_lock, _lock_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge(pin, HAP_DEFAULT_MAX_PAIRINGS)
+    let stale_ps = pair_state_idle()
+    let _ = pair_setup_step(mut stale_ps, mut b_lock, m1_wire.view_of(), ent48.view_of())?
+
+    let zero_a: [u8; 384] = [0u8; 384]
+    let bad_proof: [u8; 64] = [0xAAu8; 64]
+    let m3_bad: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m3_bad, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut m3_bad, 0x03u8, zero_a)
+    hc_tlv_push_bytes(mut m3_bad, 0x04u8, bad_proof)
+    let m3_bad_wire: Vec<u8> = tlv8_encode(m3_bad)
+    for _ in 0u64..50u64 {
+        let ps = pair_state_idle()
+        ps.stage = PairStage.SetupM3
+        ps.is_setup = true
+        ps.verifier_hex = "02"
+        ps.server_priv_hex = "02"
+        ps.server_pub_hex = "02"
+        let r = pair_setup_step(mut ps, mut b_lock, m3_bad_wire.view_of(), "")?
+        assert hw_pair_reply_err(r)? is Option.Some { value: 0x02u8 }
+    }
+    assert b_lock.failed_pair_attempts == 50u32
+
+    let m5_bad: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m5_bad, 0x06u8, 0x05u8)
+    hc_tlv_push_bytes(mut m5_bad, 0x05u8, bad_ct.view_of())
+    let m5_bad_wire: Vec<u8> = tlv8_encode(m5_bad)
+    for _ in 0u64..50u64 {
+        let ps = pair_state_idle()
+        ps.stage = PairStage.SetupM5
+        ps.is_setup = true
+        ps.session_key = hc_t_fill_bytes(64u64, 0x10u8)
+        let r = pair_setup_step(mut ps, mut b_lock, m5_bad_wire.view_of(), "")?
+        assert hw_pair_reply_err(r)? is Option.Some { value: 0x02u8 }
+    }
+    assert b_lock.failed_pair_attempts == 100u32
+
+    let ps_fresh = pair_state_idle()
+    let r_lock_m1 = pair_setup_step(mut ps_fresh, mut b_lock, m1_wire.view_of(), ent48.view_of())?
+    assert hw_pair_reply_err(r_lock_m1)? is Option.Some { value: 0x05u8 }
+    let r_lock_m3 = pair_setup_step(mut stale_ps, mut b_lock, m3_bad_wire.view_of(), "")?
+    assert hw_pair_reply_err(r_lock_m3)? is Option.Some { value: 0x05u8 }
+    let ps_m5_fresh = pair_state_idle()
+    ps_m5_fresh.stage = PairStage.SetupM5
+    ps_m5_fresh.is_setup = true
+    ps_m5_fresh.session_key = hc_t_fill_bytes(64u64, 0x10u8)
+    let r_lock_m5 = pair_setup_step(mut ps_m5_fresh, mut b_lock, m5_bad_wire.view_of(), "")?
+    assert hw_pair_reply_err(r_lock_m5)? is Option.Some { value: 0x05u8 }
+
+    // Pair-Verify on a fresh connection remains unaffected by Pair-Setup lockout.
+    let pv_after_ps = pair_state_idle()
+    let pv_after_sess = hap_session_new(5u64, "", false, "", "")?
+    let r_pv_after = pair_verify_step(mut pv_after_ps, mut b_lock, mut pv_after_sess, pv_m1_wire.view_of(), ent32)?
+    assert hw_pair_reply_err(r_pv_after)? is Option.None
+    assert r_pv_after.stage is PairStage.VerifyM3
+}
+
+test "hw_test_add_pairing_permission_change_revokes_session" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", 16u32)
+    let a1_seed: [u8; 32] = [0xB1u8; 32]
+    let a2_seed: [u8; 32] = [0xB2u8; 32]
+    let a1_pk = std.crypto.ed25519_public(a1_seed)
+    let a2_pk = std.crypto.ed25519_public(a2_seed)
+    bridge.pairings.push(HapPairing { controller_id: "ADMIN1", ltpk_hex: std.enc.hex_str(a1_pk), permissions: HAP_PERM_ADMIN })
+    bridge.pairings.push(HapPairing { controller_id: "ADMIN2", ltpk_hex: std.enc.hex_str(a2_pk), permissions: HAP_PERM_ADMIN })
+
+    let k1: [u8; 32] = [0x11u8; 32]
+    let k2: [u8; 32] = [0x22u8; 32]
+    let s1 = hap_session_new(1u64, "ADMIN1", true, k1, k2)?
+    let s2 = hap_session_new(2u64, "ADMIN2", true, k1, k2)?
+    let ps = pair_state_idle()
+    let ent: [u8; 32] = [0x55u8; 32]
+
+    // Re-adding ADMIN2 with unchanged permissions leaves its session active.
+    let same_tlv: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut same_tlv, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut same_tlv, 0x00u8, 0x03u8)
+    hc_tlv_push_bytes(mut same_tlv, 0x01u8, "ADMIN2")
+    hc_tlv_push_bytes(mut same_tlv, 0x03u8, a2_pk)
+    hc_tlv_push_u8(mut same_tlv, 0x0Bu8, HAP_PERM_ADMIN)
+    let same_req = HapHttpReq { method: "POST", path: "/pairings", headers: [], body: tlv8_encode(same_tlv) }
+    let same_resp = hap_handle_request(mut bridge, mut ps, mut s1, same_req, ent, 1u64)?
+    assert same_resp.status == 200u16
+    assert !hap_session_is_revoked(bridge, s2)
+    assert bridge.revocation_epoch == 0u64
+
+    // Downgrading ADMIN2 to non-admin revokes its live admin session while keeping ADMIN1 active.
+    let dn_tlv: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut dn_tlv, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut dn_tlv, 0x00u8, 0x03u8)
+    hc_tlv_push_bytes(mut dn_tlv, 0x01u8, "ADMIN2")
+    hc_tlv_push_bytes(mut dn_tlv, 0x03u8, a2_pk)
+    hc_tlv_push_u8(mut dn_tlv, 0x0Bu8, 0x00u8)
+    let dn_req = HapHttpReq { method: "POST", path: "/pairings", headers: [], body: tlv8_encode(dn_tlv) }
+    let dn_resp = hap_handle_request(mut bridge, mut ps, mut s1, dn_req, ent, 2u64)?
+    assert dn_resp.status == 200u16
+    assert !hw_resp_has_header(dn_resp, "Connection", "close")
+    assert bridge.pairings[1u64].permissions == 0x00u8
+    assert !hap_session_is_revoked(bridge, s1)
+    assert hap_session_is_revoked(bridge, s2)
+
+    let s2_resp = hap_handle_request(mut bridge, mut ps, mut s2, hs_test_req("GET", "/accessories", ""), ent, 3u64)?
+    assert s2_resp.status == 470u16
+    assert hw_resp_has_header(s2_resp, "Connection", "close")
+    assert !s2.verified
+
+    // Self-downgrade of the sole remaining admin (ADMIN1) is rejected without revoking s1.
+    let self_tlv: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut self_tlv, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut self_tlv, 0x00u8, 0x03u8)
+    hc_tlv_push_bytes(mut self_tlv, 0x01u8, "ADMIN1")
+    hc_tlv_push_bytes(mut self_tlv, 0x03u8, a1_pk)
+    hc_tlv_push_u8(mut self_tlv, 0x0Bu8, 0x00u8)
+    let self_req = HapHttpReq { method: "POST", path: "/pairings", headers: [], body: tlv8_encode(self_tlv) }
+    let self_resp = hap_handle_request(mut bridge, mut ps, mut s1, self_req, ent, 4u64)?
+    assert self_resp.status == 200u16
+    let self_dec: Vec<TlvItem> = tlv8_decode(self_resp.body.view_of())?
+    assert tlv8_find_u8(self_dec, 0x07u8) is Option.Some { value: 0x01u8 }
+    assert bridge.pairings[0u64].permissions == HAP_PERM_ADMIN
+    assert s1.verified
+    assert !hap_session_is_revoked(bridge, s1)
+
+    // Once another admin exists, self-downgrade succeeds and closes ADMIN1's session.
+    let a3_pk = std.crypto.ed25519_public([0xB3u8; 32])
+    bridge.pairings.push(HapPairing { controller_id: "ADMIN3", ltpk_hex: std.enc.hex_str(a3_pk), permissions: HAP_PERM_ADMIN })
+    let self_req2 = HapHttpReq { method: "POST", path: "/pairings", headers: [], body: tlv8_encode(self_tlv) }
+    let self_resp2 = hap_handle_request(mut bridge, mut ps, mut s1, self_req2, ent, 5u64)?
+    assert self_resp2.status == 200u16
+    assert hw_resp_has_header(self_resp2, "Connection", "close")
+    assert !s1.verified
+}
+
+test "hw_test_restore_id_state_clamps_counters_and_preserves_ids" {
+    let bridge = hap_bridge_state_empty(hm_test_cfg(false), "", "")
+    let reg = wrath_traits.registry_default()
+
+    let aid_map: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let k_t1: str = "t-1"
+    aid_map.insert(move k_t1, 5u64)
+
+    let iid_map: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let svc_key: str = hap_iid_key(5u64, "49", 0u64, Option<str>.None)
+    let on_key: str = hap_iid_key(5u64, "49", 0u64, .Some("25"))
+    iid_map.insert(move svc_key, 11u64)
+    iid_map.insert(move on_key, 12u64)
+    let next_iid: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+
+    hap_restore_id_state(mut bridge, move aid_map, 2u64, move iid_map, move next_iid, "digest-v1")
+    assert bridge.next_aid == 6u64
+    assert bridge.next_iid_by_aid.get_cloned(5u64) == .Some(13u64)
+    assert bridge.last_accessories_hash == "digest-v1"
+
+    let d1 = hm_test_device("t-1", "/sw/1", "Switch 1", wrath_traits.DeviceKind.Switch, ["on_off@1"])
+    let d2 = hm_test_device("t-2", "/sw/2", "Switch 2", wrath_traits.DeviceKind.Switch, ["on_off@1"])
+    let _ = hap_sync_accessories(mut bridge, reg, [move d2, move d1], [])?
+    assert bridge.aid_by_thing.get_cloned("t-1") == .Some(5u64)
+    assert bridge.aid_by_thing.get_cloned("t-2") == .Some(6u64)
+    assert bridge.next_aid == 7u64
+    assert hap_lookup_iid(bridge, 5u64, "49", 0u64, .Some("25")) == .Some(12u64)
+}
+
+test "hw_test_remove_pairing_revokes_active_sessions" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", 16u32)
+    let admin_seed: [u8; 32] = [0xA1u8; 32]
+    let user_seed: [u8; 32] = [0xA2u8; 32]
+    let admin_pk = std.crypto.ed25519_public(admin_seed)
+    let user_pk = std.crypto.ed25519_public(user_seed)
+    bridge.pairings.push(HapPairing { controller_id: "ADMIN", ltpk_hex: std.enc.hex_str(admin_pk), permissions: HAP_PERM_ADMIN })
+    bridge.pairings.push(HapPairing { controller_id: "USER", ltpk_hex: std.enc.hex_str(user_pk), permissions: 0x00u8 })
+
+    let k1: [u8; 32] = [0x11u8; 32]
+    let k2: [u8; 32] = [0x22u8; 32]
+    let admin_sess = hap_session_new(1u64, "ADMIN", true, k1, k2)?
+    let user_sess = hap_session_new(2u64, "USER", false, k1, k2)?
+    let ps = pair_state_idle()
+    let ent: [u8; 32] = [0x55u8; 32]
+
+    // Remove USER via POST /pairings.
+    let rem_user: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut rem_user, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut rem_user, 0x00u8, 0x04u8)
+    hc_tlv_push_bytes(mut rem_user, 0x01u8, "USER")
+    let rem_req = HapHttpReq { method: "POST", path: "/pairings", headers: [], body: tlv8_encode(rem_user) }
+    let rem_resp = hap_handle_request(mut bridge, mut ps, mut admin_sess, rem_req, ent, 1u64)?
+    assert rem_resp.status == 200u16
+    assert !hw_resp_has_header(rem_resp, "Connection", "close")
+    assert admin_sess.verified
+    assert hap_session_is_revoked(bridge, user_sess)
+    assert !hap_session_is_revoked(bridge, admin_sess)
+
+    // USER's active session is immediately rejected (470 + Connection: close) and closed/zeroized.
+    let u_resp = hap_handle_request(mut bridge, mut ps, mut user_sess, hs_test_req("GET", "/accessories", ""), ent, 2u64)?
+    assert u_resp.status == 470u16
+    assert hw_resp_has_header(u_resp, "Connection", "close")
+    assert !user_sess.verified
+    assert user_sess.c2a_key.is_empty()
+    assert user_sess.a2c_key.is_empty()
+    assert (try hap_session_encrypt(mut user_sess, "hi")) is Result.Err { error: HapError.InvalidState { .. } }
+
+    // Re-add USER: old auth_generation=0 session stays revoked, fresh Pair-Verify session works.
+    let old_user_sess = hap_session_new(3u64, "USER", false, k1, k2)?
+    bridge.pairings.push(HapPairing { controller_id: "USER", ltpk_hex: std.enc.hex_str(user_pk), permissions: 0x00u8 })
+    assert hap_session_is_revoked(bridge, old_user_sess)
+
+    let c_xsk: [u8; 32] = [0x61u8; 32]
+    let c_xpk = std.crypto.x25519_public(c_xsk)
+    let pv_m1: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_m1, 0x06u8, 0x01u8)
+    hc_tlv_push_bytes(mut pv_m1, 0x03u8, c_xpk)
+    let pv_m1_wire: Vec<u8> = tlv8_encode(pv_m1)
+    let new_user_sess = hap_session_new(4u64, "", false, "", "")?
+    let pv_ps = pair_state_idle()
+    let pv_m2 = pair_verify_step(mut pv_ps, mut bridge, mut new_user_sess, pv_m1_wire.view_of(), ent)?
+    let pv_m2_tlv = tlv8_decode(pv_m2.response_tlv.view_of())?
+    let s_xpk_vec: Vec<u8> = hc_t_unwrap_vec(tlv8_find(pv_m2_tlv, 0x03u8))
+    let s_xpk = hc_slice_to_array32(s_xpk_vec.view_of(), "s_xpk")?
+    let shared = hc_t_x25519_shared(c_xsk, s_xpk)?
+    let pv_key = hc_hkdf_sha512_32(shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")?
+    let info: std.bytes.Bytes = std.bytes.Bytes.new()
+    info.push_bytes(c_xpk)
+    info.push_str("USER")
+    info.push_bytes(s_xpk)
+    let sig = std.crypto.ed25519_sign_bytes(user_seed, info.view_of())
+    let sub: Vec<TlvItem> = []
+    hc_tlv_push_bytes(mut sub, 0x01u8, "USER")
+    hc_tlv_push_bytes(mut sub, 0x0Au8, sig)
+    let sub_wire: Vec<u8> = tlv8_encode(sub)
+    let enc = hc_aead_seal(pv_key, hc_label_nonce("PV-Msg03"), "", sub_wire.view_of())?
+    let pv_m3: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut pv_m3, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut pv_m3, 0x05u8, enc.view_of())
+    let pv_m3_wire: Vec<u8> = tlv8_encode(pv_m3)
+    let pv_m4 = pair_verify_step(mut pv_ps, mut bridge, mut new_user_sess, pv_m3_wire.view_of(), "")?
+    assert pv_m4.completed
+    assert new_user_sess.auth_generation == bridge.revocation_epoch
+    assert !hap_session_is_revoked(bridge, new_user_sess)
+    let ok_resp = hap_handle_request(mut bridge, mut ps, mut new_user_sess, hs_test_req("GET", "/accessories", ""), ent, 3u64)?
+    assert ok_resp.status == 200u16
+
+    // Removing the last ADMIN closes admin_sess (Connection: close on 200) and revokes USER too.
+    let rem_admin: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut rem_admin, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut rem_admin, 0x00u8, 0x04u8)
+    hc_tlv_push_bytes(mut rem_admin, 0x01u8, "ADMIN")
+    let ra_req = HapHttpReq { method: "POST", path: "/pairings", headers: [], body: tlv8_encode(rem_admin) }
+    let ra_resp = hap_handle_request(mut bridge, mut ps, mut admin_sess, ra_req, ent, 4u64)?
+    assert ra_resp.status == 200u16
+    assert hw_resp_has_header(ra_resp, "Connection", "close")
+    assert !admin_sess.verified
+    assert bridge.pairings.is_empty()
+    assert hap_session_is_revoked(bridge, new_user_sess)
+
+    let pool: Vec<HapSession> = [move new_user_sess, move old_user_sess]
+    let closed_n = hap_revoke_sessions(bridge, mut pool)
+    assert closed_n == 2u64
+    assert !pool[0].verified
+    assert !pool[1].verified
+}
+
+test "hw_test_custom_fsms_enforce_critical_guard" {
+    let base_bridge = hs_test_bridge_with_devices()
+    assert !base_bridge.allow_critical_control
+    let ps = hs_test_pair_state()
+    let sess = hs_test_session(true, true)
+    let ent: Vec<u8> = []
+
+    // P0-14: Lock and garage door are NOT rejected with -70401 when allow_critical_control == false;
+    // they emit is_critical HapDispatchedWrite entries for Wrath approval routing while suppressing
+    // cached state, readback (r:true), and the DirectDoor early-ack window.
+    let r_lk = hap_handle_request(mut base_bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":3,\"iid\":20,\"value\":0,\"r\":true}]}"), ent, 100u64)?
+    assert r_lk.status == 204u16
+    let r_lk_get = hap_handle_request(mut base_bridge, mut ps, mut sess, hs_test_req("GET", "/characteristics?id=3.20", ""), ent, 100u64)?
+    assert std.json.decode_bytes<std.json.Value>(r_lk_get.body)?.get("characteristics")?.at(0u64)?.get("value")?.as_u64() == .Some(1u64)
+
+    let r_dr = hap_handle_request(mut base_bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", hw_put_one(4u64, 30u64, "0")), ent, 100u64)?
+    assert r_dr.status == 204u16
+    let r_dr_get = hap_handle_request(mut base_bridge, mut ps, mut sess, hs_test_req("GET", "/characteristics?id=4.30", ""), ent, 100u64)?
+    assert std.json.decode_bytes<std.json.Value>(r_dr_get.body)?.get("characteristics")?.at(0u64)?.get("value")?.as_u64() == .Some(1u64)
+    assert !hap_door_ack_window_active(base_bridge, 4u64, 101u64)
+
+    let crit_pending = hap_drain_pending_writes(mut base_bridge)
+    assert crit_pending.len() == 2u64
+    assert crit_pending[0].aid == 3u64
+    assert crit_pending[0].iid == 20u64
+    assert crit_pending[0].is_critical
+    assert crit_pending[0].response_policy == wrath_traits.ResponsePolicy.SuppressIfCritical
+    assert !crit_pending[0].early_ack
+    assert crit_pending[1].aid == 4u64
+    assert crit_pending[1].iid == 30u64
+    assert crit_pending[1].is_critical
+    assert !crit_pending[1].is_direct_door
+    assert !crit_pending[1].early_ack
+    assert crit_pending[1].response_policy == wrath_traits.ResponsePolicy.SuppressIfCritical
+
+    // Event subscription-only on critical char still allowed when allow_critical_control == false.
+    let r_ev = hap_handle_request(mut base_bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", "{\"characteristics\":[{\"aid\":3,\"iid\":20,\"ev\":true}]}"), ent, 101u64)?
+    assert r_ev.status == 204u16
+    assert base_bridge.pending_writes.is_empty()
+
+    // All 5 custom FSMs: garage door, lock, thermostat, color/CT, bridge root.
+    let reg = wrath_traits.registry_default()
+    hw_set_trait_critical(mut reg, "thermostat@1")
+    hw_set_trait_critical(mut reg, "color@1")
+    hw_set_trait_critical(mut reg, "color_temp@1")
+    hw_set_trait_critical(mut reg, "identify@1")
+
+    let d_th = hm_test_device("d-th", "/th", "T", wrath_traits.DeviceKind.Thermostat, ["thermostat@1"])
+    let d_lb = hm_test_device("d-lb", "/lb", "L", wrath_traits.DeviceKind.Light, ["on_off@1", "color@1", "color_temp@1"])
+    let d_gd = hm_test_device("d-gd", "/gd", "G", wrath_traits.DeviceKind.GarageDoor, ["cover@1"])
+    let d_lk = hm_test_device("d-lk", "/lk", "K", wrath_traits.DeviceKind.Lock, ["lock@1"])
+    let s_bridge = hap_bridge_state_empty(hm_test_cfg(true), "", "")
+    let _ = hap_sync_accessories(mut s_bridge, reg, [move d_th, move d_lb, move d_gd, move d_lk], [])?
+
+    // Bridge root identify@1 upgraded to SuppressIfCritical and dispatched as critical when allow_critical_control == false.
+    assert hm_find_char_policy(s_bridge.accessories[0].services[0], "14") == .Some(wrath_traits.ResponsePolicy.SuppressIfCritical)
+    let r_id = hap_handle_request(mut s_bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", hw_put_one(1u64, 2u64, "true")), ent, 200u64)?
+    assert r_id.status == 204u16
+    // Every synced accessory passes hap_check_service_critical_policies, and thermostat/color/CT dispatch as critical.
+    for acc in s_bridge.accessories {
+        hap_check_service_critical_policies(reg, acc.services)?
+    }
+    let th_aid = s_bridge.aid_by_thing.get_cloned("d-th") ?? 0u64
+    let th_mode_iid = hap_lookup_iid(s_bridge, th_aid, "4A", 0u64, .Some("33")) ?? 0u64
+    let r_th = hap_handle_request(mut s_bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", hw_put_one(th_aid, th_mode_iid, "1")), ent, 201u64)?
+    assert r_th.status == 204u16
+    let lb_aid = s_bridge.aid_by_thing.get_cloned("d-lb") ?? 0u64
+    let lb_ct_iid = hap_lookup_iid(s_bridge, lb_aid, "43", 0u64, .Some("CE")) ?? 0u64
+    let r_ct = hap_handle_request(mut s_bridge, mut ps, mut sess, hs_test_req("PUT", "/characteristics", hw_put_one(lb_aid, lb_ct_iid, "300")), ent, 202u64)?
+    assert r_ct.status == 204u16
+    let s_writes = hap_drain_pending_writes(mut s_bridge)
+    assert s_writes.len() == 3u64
+    assert s_writes[0].is_critical && s_writes[1].is_critical && s_writes[2].is_critical
+
+    // Scene containing a critical lock member gets SuppressIfCritical; non-critical scene stays Allow.
+    let crit_member = wrath_flow.SceneMember {
+        path: wrath_core.ThingPath { raw: "/lk" }
+        schema: wrath_core.SchemaName { name: "lock", major: 1u16 }
+        payload_json: "{\"state\":\"unlocked\"}"
+    }
+    let sc_crit = wrath_flow.Scene { id: "unlock_all", name: "Unlock", members: [move crit_member] }
+    let sc_safe = wrath_flow.Scene { id: "movie", name: "Movie", members: [] }
+    let _ = hap_sync_scenes(mut s_bridge, [move sc_crit, move sc_safe])
+    let saw_crit = false
+    let saw_safe = false
+    for acc in s_bridge.accessories {
+        if acc.thing_id == .Some("scene:unlock_all") {
+            assert hm_find_char_policy(acc.services[1], "25") == .Some(wrath_traits.ResponsePolicy.SuppressIfCritical)
+            saw_crit = true
+        }
+        if acc.thing_id == .Some("scene:movie") {
+            assert hm_find_char_policy(acc.services[1], "25") == .Some(wrath_traits.ResponsePolicy.Allow)
+            saw_safe = true
+        }
+    }
+    assert saw_crit && saw_safe
+
+    // Hand-crafted writable lock@1 with Allow is rejected by hap_check_service_critical_policies.
+    let bad_ch = HapCharacteristic {
+        iid: 2u64, char_type: "1E", format: "uint8", perms: ["pr", "pw"],
+        value_json: .Some("1"), unit: Option<str>.None, description: Option<str>.None,
+        min_value: .Some(0.0f64), max_value: .Some(1.0f64), min_step: .Some(1.0f64), valid_values: [0i32, 1i32],
+        ev: false, response_policy: wrath_traits.ResponsePolicy.Allow, write_order: 1u8,
+        trait_tag: "lock@1", field: "target_state",
+    }
+    let bad_svc = HapService { iid: 1u64, service_type: "45", primary: true, hidden: false, linked: [], characteristics: [move bad_ch] }
+    assert (try hap_check_service_critical_policies(reg, [move bad_svc])) is Result.Err { error: HapError.PermissionDenied { .. } }
+}
+
+test "hw_test_serials_humidifier_tlv_state_and_lock_states" {
+    // 1. TTM-XXXXX-XXXXX uppercase hex serials matching Rust labels::serial_number,
+    //    root serial matching pairing_id (server.rs:659), and Wrath-Bridge / TOTM defaults.
+    assert hw_is_valid_serial(hap_serial_number(""))
+    assert hw_is_valid_serial(hap_serial_number("thing-1"))
+    assert hw_is_valid_serial(hap_serial_number("AA:BB:CC:DD:EE:FF"))
+    assert hap_serial_number("") == "TTM-E3B0C-44298"
+    assert hap_serial_number("thing-1") == "TTM-E6814-5E516"
+    assert hap_serial_number("00000000-0000-0000-0000-000000000000") == "TTM-37470-8FFF7"
+    assert hap_serial_number("0195a3b2-c4d5-7687-8899-aabbccddeeff") == "TTM-ADDB5-73F7B"
+    assert hap_build_bridge_root(hm_test_cfg(false)).serial_number == "AA:BB:CC:DD:EE:FF"
+
+    let def_cfg: HapBridgeConfig = hap_bridge_config_default(51827u16)
+    assert def_cfg.model == "Wrath-Bridge"
+    assert def_cfg.setup_id == "TOTM"
+    let empty_cfg: HapBridgeConfig = HapBridgeConfig {
+        name: "Wrath Bridge"
+        device_id: ""
+        pin_code: "031-45-154"
+        setup_id: ""
+        model: ""
+        manufacturer: "Wrath"
+        firmware_revision: "0.2.0"
+        category_id: HAP_BRIDGE_CATEGORY_ID
+        port: 51827u16
+        config_number: 1u32
+        expose_scenes: false
+        max_pairings: HAP_DEFAULT_MAX_PAIRINGS
+    }
+    let empty_root: HapAccessory = hap_build_bridge_root(empty_cfg)
+    assert empty_root.serial_number == "WRATH-BRIDGE-0001"
+    assert empty_root.model == "Wrath-Bridge"
+    assert hap_setup_uri(empty_cfg)? == "X-HM://0023ISYWYTOTM"
+    let mdns_cfg: HapBridgeConfig = HapBridgeConfig {
+        name: "Wrath Bridge"
+        device_id: "11:22:33:44:55:66"
+        pin_code: "031-45-154"
+        setup_id: ""
+        model: ""
+        manufacturer: "Wrath"
+        firmware_revision: "0.2.0"
+        category_id: HAP_BRIDGE_CATEGORY_ID
+        port: 51827u16
+        config_number: 1u32
+        expose_scenes: false
+        max_pairings: HAP_DEFAULT_MAX_PAIRINGS
+    }
+    let mdns_bridge: HapBridgeState = hap_bridge_state_empty(move mdns_cfg, "", "")
+    assert !mdns_bridge.allow_critical_control
+    assert mdns_bridge.failed_setup_attempts == 0u32
+    let mdns_txt: Vec<str> = hap_mdns_txt_records(mdns_bridge)?
+    assert mdns_txt[4u64] == "md=Wrath-Bridge"
+    let expected_sh: str = hap_setup_hash("TOTM", "11:22:33:44:55:66")?
+    assert mdns_txt[8u64] == "sh=$expected_sh"
+
+    // 2. HumidifierMode: 0=auto, 1=humidifier, 2=dehumidifier.
+    let reg = wrath_traits.registry_default()
+    let hd_auto = hap_map_device_to_services(
+        reg, hm_test_device("h1", "/h1", "H", wrath_traits.DeviceKind.Generic, ["humidifier@1"]),
+        [hm_test_fact("humidifier@1", "{\"mode\":\"auto\",\"on\":true}", 1i64)],
+    )?
+    assert hm_find_char_val(hd_auto[1], "B4") == .Some("0")
+    let hd_hum = hap_map_device_to_services(
+        reg, hm_test_device("h1", "/h1", "H", wrath_traits.DeviceKind.Generic, ["humidifier@1"]),
+        [hm_test_fact("humidifier@1", "{\"mode\":\"humidifier\"}", 1i64)],
+    )?
+    assert hm_find_char_val(hd_hum[1], "B4") == .Some("1")
+    let hd_deh = hap_map_device_to_services(
+        reg, hm_test_device("h1", "/h1", "H", wrath_traits.DeviceKind.Generic, ["humidifier@1"]),
+        [hm_test_fact("humidifier@1", "{\"mode\":\"dehumidifier\"}", 1i64)],
+    )?
+    assert hm_find_char_val(hd_deh[1], "B4") == .Some("2")
+    let hd_int = hap_map_device_to_services(
+        reg, hm_test_device("h1", "/h1", "H", wrath_traits.DeviceKind.Generic, ["humidifier@1"]),
+        [hm_test_fact("humidifier@1", "{\"mode\":2}", 1i64)],
+    )?
+    assert hm_find_char_val(hd_int[1], "B4") == .Some("2")
+    let hd_bad = hap_map_device_to_services(
+        reg, hm_test_device("h1", "/h1", "H", wrath_traits.DeviceKind.Generic, ["humidifier@1"]),
+        [hm_test_fact("humidifier@1", "{\"mode\":3}", 1i64)],
+    )?
+    assert hm_find_char_val(hd_bad[1], "B4") is .None
+
+    // 3. RemovePairing / ListPairings require kTLVType_State (0x06) == 0x01.
+    let (bridge, _pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", 16u32)
+    let admin_seed: [u8; 32] = [0xA1u8; 32]
+    let admin_pk = std.crypto.ed25519_public(admin_seed)
+    bridge.pairings.push(HapPairing { controller_id: "ADMIN", ltpk_hex: std.enc.hex_str(admin_pk), permissions: HAP_PERM_ADMIN })
+    let sk1: [u8; 32] = [1u8; 32]
+    let sk2: [u8; 32] = [2u8; 32]
+    let admin_sess = hap_session_new(1u64, "ADMIN", true, sk1, sk2)?
+
+    let list_no_state: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut list_no_state, 0x00u8, 0x05u8)
+    assert hw_pairings_err_code(mut bridge, admin_sess, list_no_state)? is Option.Some { value: 0x01u8 }
+
+    let list_bad_state: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut list_bad_state, 0x00u8, 0x05u8)
+    hc_tlv_push_u8(mut list_bad_state, 0x06u8, 0x02u8)
+    assert hw_pairings_err_code(mut bridge, admin_sess, list_bad_state)? is Option.Some { value: 0x01u8 }
+
+    let rem_no_state: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut rem_no_state, 0x00u8, 0x04u8)
+    hc_tlv_push_bytes(mut rem_no_state, 0x01u8, "ADMIN")
+    assert hw_pairings_err_code(mut bridge, admin_sess, rem_no_state)? is Option.Some { value: 0x01u8 }
+    assert bridge.pairings.len() == 1u64
+
+    let wide_state: [u8; 2] = [0x01u8, 0x01u8]
+    let rem_wide_state: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut rem_wide_state, 0x00u8, 0x04u8)
+    hc_tlv_push_bytes(mut rem_wide_state, 0x06u8, wide_state)
+    hc_tlv_push_bytes(mut rem_wide_state, 0x01u8, "ADMIN")
+    assert hw_pairings_err_code(mut bridge, admin_sess, rem_wide_state)? is Option.Some { value: 0x01u8 }
+    assert bridge.pairings.len() == 1u64
+
+    // 4. Jammed/unknown locks never emit locked:false or 0.
+    let lk_bridge = hap_bridge_state_empty(hm_test_cfg(false), "", "")
+    let _ = hap_sync_accessories(
+        mut lk_bridge, reg,
+        [hm_test_device("lk1", "/lk1", "Lock", wrath_traits.DeviceKind.Lock, ["lock@1"])],
+        [hm_test_fact("lock@1", "{\"state\":\"jammed\",\"locked\":false}", 1i64)],
+    )?
+    let lk_json = hap_accessories_json(lk_bridge)
+    assert !std.text.contains(lk_json, "\"locked\":false")
+    assert !std.text.contains(lk_json, "\"value\":false")
+    assert !std.text.contains(lk_json, "\"value\":0")
+    assert hm_find_char_val(lk_bridge.accessories[1].services[1], "1D") == .Some("2")
+    assert hm_find_char_val(lk_bridge.accessories[1].services[1], "1E") is .None
+
+    let lk_unk = hap_map_lock(10u64, [hm_test_fact("lock@1", "{\"state\":\"unknown\",\"locked\":false,\"target_state\":\"unknown\"}", 1i64)])?
+    assert hm_find_char_val(lk_unk, "1D") == .Some("3")
+    assert hm_find_char_val(lk_unk, "1E") is .None
+}

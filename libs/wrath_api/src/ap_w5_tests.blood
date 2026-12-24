@@ -1,0 +1,2950 @@
+namespace wrath_api
+
+/// Builds an ApiState with a mounted device, bearer token, and on_off@1 trait.
+priv fn ap_w5_test_state() -> ApiState {
+    let state = ap_test_state(.Some("w5-secret"))
+    state.hub_host = "wrath.local"
+    state.hub_time_zone = "America/Los_Angeles"
+    state.started_at_ns = 1_000_000_000i64
+    let spec = ap_test_on_off_spec()
+    state.registry.by_tag.insert("on_off@1", move spec)
+    state
+}
+
+/// Inserts a named principal with a single Allow grant for action on /**.
+priv fn ap_w5_grant_action(
+    mut state: ApiState,
+    principal_id: str,
+    kind: wrath_core.PrincipalKind,
+    action: wrath_core.BusAction,
+    grant_lo: u64,
+    now_ns: i64,
+) fails { wrath_core.CoreError } {
+    if !state.kernel.principals.contains(principal_id) {
+        let p = wrath_core.make_principal(principal_id, kind, wrath_core.SubscriberClass.Standard)?
+        let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move p }, now_ns)?
+    }
+    let g = wrath_core.Grant {
+        id: wrath_core.uuid_new(0u64, grant_lo)
+        principal_id: principal_id.clone()
+        issued_by: "sys"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Allow
+        action: action
+        path: wrath_core.PathGlob { raw: "/**" }
+        schema: wrath_core.SchemaPattern.Any
+        expires_at_ns: Option<i64>.None
+        constraints: wrath_core.GrantConstraints {
+            max_per_window: Option<u32>.None
+            window_ns: Option<i64>.None
+            deny_tainted: false
+            payload_hash_hex: Option<str>.None
+            max_hops: Option<u16>.None
+        }
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.AddGrant { grant: move g }, now_ns + 1i64)?
+}
+
+test "ap_w5_health_and_hub_wire_fields" {
+    let state = ap_w5_test_state()
+    state.integrations.insert("hue", ApiIntegration {
+        id: "hue"
+        name: "Philips Hue"
+        status: "running"
+        detail: ""
+        enabled: true
+    })
+    let h_resp = route_request(mut state, ap_test_req_with_loopback(HttpMethod.Get, "/v1/health", Option<str>.None, "", false), 43_000_000_000i64)?
+    assert h_resp.status == 200u16
+    let h = std.json.decode<HealthResponse>(h_resp.body)?
+    assert h.status == "ok"
+    assert h.ok
+    assert h.version == "0.2.0-test"
+    assert h.schema_version == 1u32
+    assert h.integrations.running == 1u64
+    assert h.integrations.failed == 0u64
+    assert h.adapters_running == 1u64
+
+    // Failed integration switches health status to degraded.
+    state.integrations.insert("nest", ApiIntegration {
+        id: "nest"
+        name: "Nest"
+        status: "failed"
+        detail: "token expired"
+        enabled: true
+    })
+    let h_deg = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/health", Option<str>.None, ""), 43_000_000_000i64)?
+    let hd = std.json.decode<HealthResponse>(h_deg.body)?
+    assert hd.status == "degraded"
+    assert hd.integrations.failed == 1u64
+
+    // GET /v1/hub is auth-exempt and exposes all UI metadata fields.
+    let hub_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/hub", .Some("Bearer w5-secret"), ""), 43_000_000_000i64)?
+    assert hub_resp.status == 200u16
+    let info = std.json.decode<HubInfoResponse>(hub_resp.body)?
+    assert info.name == "Wrath"
+    assert info.hub_id == "home"
+    assert info.api == "v1"
+    assert info.version == "0.2.0-test"
+    assert info.host == "wrath.local"
+    assert info.time_zone == "America/Los_Angeles"
+    assert info.uptime_secs == 42u64
+    assert info.integration_count == 2u64
+    assert info.rooms_supported
+}
+
+test "ap_w5_auth_exempts_non_v1_gets_and_blocks_all_v1_routes" {
+    let state = ap_test_state(.Some("tok"))
+    // Non-/v1/ GET and HEAD bypass auth and return NotFound (not Unauthorized).
+    let root_nf = try {
+        let _ = route_request(mut state, ap_test_req_with_loopback(HttpMethod.Get, "/", Option<str>.None, "", false), 10i64)?
+        false
+    } catch {
+        ApiError.NotFound { path } => path == "/"
+        _ => ?
+    }
+    assert root_nf
+
+    let asset_nf = try {
+        let _ = route_request(mut state, ap_test_req_with_loopback(HttpMethod.Head, "/app.js", Option<str>.None, "", false), 10i64)?
+        false
+    } catch {
+        ApiError.NotFound { path } => path == "/app.js"
+        _ => ?
+    }
+    assert asset_nf
+
+    // Non-/v1/ POST remains protected.
+    let post_unauth = try {
+        let _ = route_request(mut state, ap_test_req(HttpMethod.Post, "/app.js", Option<str>.None, "{}"), 10i64)?
+        false
+    } catch {
+        ApiError.Unauthorized => true
+        _ => ?
+    }
+    assert post_unauth
+
+    // All new /v1/* routes fail closed without bearer token (and ignore ?token= or Cookie).
+    let protected: Vec<str> = [
+        "/v1",
+        "/v1/rooms",
+        "/v1/scenes",
+        "/v1/routines",
+        "/v1/flows",
+        "/v1/integrations",
+        "/v1/integrations/catalog",
+        "/v1/integrations/found",
+        "/v1/integrations/hue/settings",
+        "/v1/paths",
+        "/v1/grants",
+        "/v1/approvals",
+        "/v1/energy/daily",
+    ]
+    for p in protected {
+        let req = HttpRequest {
+            method: HttpMethod.Get
+            path: p.clone()
+            query: [QueryParam { key: "token", value: "tok" }]
+            headers: [HttpHeader { name: "Cookie", value: "token=tok" }]
+            body: ""
+            is_loopback: true
+        }
+        let denied = try {
+            let _ = route_request(mut state, req, 10i64)?
+            false
+        } catch {
+            ApiError.Unauthorized => true
+            _ => ?
+        }
+        assert denied
+    }
+
+    // Empty token fails closed even with Bearer header.
+    let empty_st = ap_test_state(.Some(""))
+    let empty_denied = try {
+        let _ = route_request(mut empty_st, ap_test_req(HttpMethod.Get, "/v1/rooms", .Some("Bearer "), ""), 10i64)?
+        false
+    } catch {
+        ApiError.Unauthorized => true
+        _ => ?
+    }
+    assert empty_denied
+}
+
+test "ap_w5_static_ui_path_resolver_security_and_mimes" {
+    let root = resolve_static_ui_path("/")
+    assert root == .Some(StaticFilePlan {
+        rel_path: "index.html"
+        content_type: "text/html; charset=utf-8"
+        cache_control: "no-cache"
+    })
+
+    let js = resolve_static_ui_path("/app.js")
+    assert js == .Some(StaticFilePlan {
+        rel_path: "app.js"
+        content_type: "text/javascript; charset=utf-8"
+        cache_control: "no-cache"
+    })
+
+    let mjs = resolve_static_ui_path("/snippets/wrath-ui-1234/inline.mjs")
+    assert mjs == .Some(StaticFilePlan {
+        rel_path: "snippets/wrath-ui-1234/inline.mjs"
+        content_type: "text/javascript; charset=utf-8"
+        cache_control: "no-cache"
+    })
+
+    let hashed = resolve_static_ui_path("/wrath_ui-3f9a1c2b7d_bg.wasm")
+    assert hashed == .Some(StaticFilePlan {
+        rel_path: "wrath_ui-3f9a1c2b7d_bg.wasm"
+        content_type: "application/wasm"
+        cache_control: "public, max-age=31536000, immutable"
+    })
+
+    assert resolve_static_ui_path("/style.CSS") == .Some(StaticFilePlan { rel_path: "style.CSS", content_type: "text/css; charset=utf-8", cache_control: "no-cache" })
+    assert resolve_static_ui_path("/a.png") == .Some(StaticFilePlan { rel_path: "a.png", content_type: "image/png", cache_control: "no-cache" })
+    assert resolve_static_ui_path("/a.svg") == .Some(StaticFilePlan { rel_path: "a.svg", content_type: "image/svg+xml", cache_control: "no-cache" })
+    assert resolve_static_ui_path("/favicon.ico") == .Some(StaticFilePlan { rel_path: "favicon.ico", content_type: "image/x-icon", cache_control: "no-cache" })
+    assert resolve_static_ui_path("/font.ttf") == .Some(StaticFilePlan { rel_path: "font.ttf", content_type: "font/ttf", cache_control: "no-cache" })
+    assert resolve_static_ui_path("/font.woff2") == .Some(StaticFilePlan { rel_path: "font.woff2", content_type: "font/woff2", cache_control: "no-cache" })
+    assert resolve_static_ui_path("/data.json") == .Some(StaticFilePlan { rel_path: "data.json", content_type: "application/json", cache_control: "no-cache" })
+    assert resolve_static_ui_path("/site.webmanifest") == .Some(StaticFilePlan { rel_path: "site.webmanifest", content_type: "application/manifest+json", cache_control: "no-cache" })
+
+    // Safe URL decoding and query stripping work.
+    let spaced = resolve_static_ui_path("/my%20file.svg?v=2#top")
+    assert spaced == .Some(StaticFilePlan { rel_path: "my file.svg", content_type: "image/svg+xml", cache_control: "no-cache" })
+
+    // Unsafe and /v1 paths are rejected.
+    let bad_paths: Vec<str> = [
+        "",
+        "index.html",
+        "/v1",
+        "/v1/",
+        "/v1/health",
+        "/v1?x=1",
+        "/%76%31/health",
+        "/..",
+        "/../etc/passwd",
+        "/a/../b",
+        "/%2e%2e/secret",
+        "/%2E%2E/secret",
+        "/a/%2e%2e/b",
+        "/a\\b",
+        "/a%5cb",
+        "/a%2fb",
+        "/a//b",
+        "//etc/passwd",
+        "/a/",
+        "/.env",
+        "/sub/.hidden",
+        "/a%00.js",
+        "/a\u{0}.js",
+        "/bad%ZZ.js",
+        "/a..b.js",
+    ]
+    for bp in bad_paths {
+        assert resolve_static_ui_path(bp) is .None
+    }
+
+    // SPA route fallback rules.
+    assert static_ui_is_spa_route("rooms")
+    assert static_ui_is_spa_route("devices/123")
+    assert !static_ui_is_spa_route("app.js")
+    assert !static_ui_is_spa_route("health")
+    assert !static_ui_is_spa_route("healthz")
+    assert !static_ui_is_spa_route("metrics")
+}
+
+test "ap_w5_rooms_crud_device_rename_and_own_name_collision" {
+    let state = ap_w5_test_state()
+    let auth = Option<str>.Some("Bearer w5-secret")
+
+    let id_a = wrath_core.uuid_new(0u64, 101u64)
+    let id_b = wrath_core.uuid_new(0u64, 102u64)
+    ap_test_mount_thing_with_schemas(mut state, id_a, "/hue/desk-lamp", [wrath_core.SchemaName { name: "on_off", major: 1u16 }], [])
+    ap_test_mount_thing_with_schemas(mut state, id_b, "/lutron/desk-lamp", [wrath_core.SchemaName { name: "on_off", major: 1u16 }], [])
+    ap_test_put_retained(mut state, "/hue/desk-lamp", "on_off", "{\"on\":true}", 1u64)
+
+    // Create two rooms.
+    let c1 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/rooms", auth, "{\"name\":\"Living Room\"}"), 100i64)?
+    assert c1.status == 201u16
+    let c1_val = std.json.decode_value_bytes(c1.body, std.json.MAX_VALUE_DEPTH)?
+    assert c1_val.get("room")?.get("id")?.as_str() == .Some("living-room")
+
+    let c2 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/rooms", auth, "{\"name\":\"Office\"}"), 101i64)?
+    assert c2.status == 201u16
+
+    // Duplicate room name (case-insensitive) -> 409; reserved name -> 422.
+    let dup = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/rooms", auth, "{\"name\":\"living room\"}"), 102i64)?
+    assert dup.status == 409u16
+    let resv = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/rooms", auth, "{\"name\":\"No Room\"}"), 103i64)?
+    assert resv.status == 422u16
+
+    // Move device A into living-room and rename it to "Reading".
+    let uuid_a = wrath_core.uuid_to_canonical(id_a)
+    let uuid_b = wrath_core.uuid_to_canonical(id_b)
+    let mv_a = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$uuid_a/room", auth, "{\"room\":\"living-room\"}"), 104i64)?
+    assert mv_a.status == 200u16
+    let rn_a = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/devices/$uuid_a", auth, "{\"name\":\"Reading\"}"), 105i64)?
+    assert rn_a.status == 200u16
+    let rn_val = std.json.decode_value_bytes(rn_a.body, std.json.MAX_VALUE_DEPTH)?
+    assert rn_val.get("device")?.get("name")?.as_str() == .Some("Reading")
+    assert rn_val.get("device")?.get("user_name")?.as_str() == .Some("Reading")
+    assert rn_val.get("device")?.get("own_name")?.as_str() == .Some("Desk Lamp")
+    assert rn_val.get("device")?.get("available")?.as_bool() == .Some(true)
+    assert rn_val.get("device")?.get("kind")?.as_str() == .Some("switch")
+    assert rn_val.get("device")?.get("state")?.get("on")?.as_bool() == .Some(true)
+
+    // Move device B (same own_name "Desk Lamp") into living-room -> 409 own_name collision!
+    let mv_b_clash = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$uuid_b/room", auth, "{\"room\":\"living-room\"}"), 106i64)?
+    assert mv_b_clash.status == 409u16
+    assert std.text.contains(mv_b_clash.body, "device_name_taken")
+
+    // Move device B into office succeeds; missing room field -> 422; unknown room -> 404.
+    let mv_b_ok = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$uuid_b/room", auth, "{\"room\":\"office\"}"), 107i64)?
+    assert mv_b_ok.status == 200u16
+    let mv_missing = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$uuid_b/room", auth, "{}"), 108i64)?
+    assert mv_missing.status == 422u16
+    let mv_unknown = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$uuid_b/room", auth, "{\"room\":\"attic\"}"), 109i64)?
+    assert mv_unknown.status == 404u16
+
+    // Rename room keeps id.
+    let ren_room = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/rooms/living-room", auth, "{\"name\":\"Lounge\"}"), 110i64)?
+    assert ren_room.status == 200u16
+    let rr_val = std.json.decode_value_bytes(ren_room.body, std.json.MAX_VALUE_DEPTH)?
+    assert rr_val.get("room")?.get("id")?.as_str() == .Some("living-room")
+    assert rr_val.get("room")?.get("name")?.as_str() == .Some("Lounge")
+    assert rr_val.get("room")?.get("device_count")?.as_u64() == .Some(1u64)
+
+    // Delete living-room puts device A in no-room (devices_unassigned == 1).
+    let del_1 = route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/rooms/living-room", auth, ""), 111i64)?
+    assert del_1.status == 200u16
+    let d1_val = std.json.decode_value_bytes(del_1.body, std.json.MAX_VALUE_DEPTH)?
+    assert d1_val.get("removed")?.as_bool() == .Some(true)
+    assert d1_val.get("devices_unassigned")?.as_u64() == .Some(1u64)
+
+    // Deleting office now fails 409 because device B's own_name clashes with device A in no-room.
+    let del_2_clash = route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/rooms/office", auth, ""), 112i64)?
+    assert del_2_clash.status == 409u16
+
+    // Restore device A's own name with null.
+    let rest_a = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/devices/$uuid_a", auth, "{\"name\":null}"), 113i64)?
+    assert rest_a.status == 200u16
+    let ra_val = std.json.decode_value_bytes(rest_a.body, std.json.MAX_VALUE_DEPTH)?
+    assert ra_val.get("device")?.get("user_name")?.is_null()
+    assert ra_val.get("device")?.get("name")?.as_str() == .Some("Desk Lamp")
+}
+
+test "ap_w5_scenes_and_routines_crud" {
+    let state = ap_test_command_state(.Some("w5-secret"))?
+    let auth = Option<str>.Some("Bearer w5-secret")
+    ap_test_grant_request(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Human, 50u64, false, 1050i64)?
+
+    // Scene create, list, duplicate 409, activate, delete.
+    let sc_body = "{\"name\":\"Movie Night\",\"members\":[{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":false}}]}"
+    let sc_cr = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes", auth, sc_body), 2000i64)?
+    assert sc_cr.status == 201u16
+    assert std.text.contains(sc_cr.body, "movie-night")
+    let sc_dup = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes", auth, sc_body), 2001i64)?
+    assert sc_dup.status == 409u16
+
+    let sc_list = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/scenes", auth, ""), 2002i64)?
+    assert sc_list.status == 200u16
+    assert std.text.contains(sc_list.body, "movie-night")
+
+    let sc_act = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes/movie-night/activate", auth, ""), 2003i64)?
+    assert sc_act.status == 200u16
+    let act_val = std.json.decode_value_bytes(sc_act.body, std.json.MAX_VALUE_DEPTH)?
+    assert act_val.get("activated")?.as_bool() == .Some(true)
+    assert act_val.get("dispatched")?.as_u64() == .Some(1u64)
+
+    let sc_del = route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/scenes/movie-night", auth, ""), 2004i64)?
+    assert sc_del.status == 200u16
+
+    // Routine create, /v1/flows alias, patch, invalid cron rollback, delete.
+    let rt_body = "{\"id\":\"morning\",\"name\":\"Morning\",\"trigger\":{\"Cron\":{\"expr\":\"0 7 * * *\"}}}"
+    let rt_cr = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/routines", auth, rt_body), 2010i64)?
+    assert rt_cr.status == 201u16
+
+    let flows = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/flows", auth, ""), 2011i64)?
+    assert flows.status == 200u16
+    assert std.text.contains(flows.body, "morning")
+
+    let rt_patch = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/routines/morning", auth, "{\"enabled\":false,\"name\":\"Weekday Morning\"}"), 2012i64)?
+    assert rt_patch.status == 200u16
+    let rp_val = std.json.decode_value_bytes(rt_patch.body, std.json.MAX_VALUE_DEPTH)?
+    assert rp_val.get("routine")?.get("enabled")?.as_bool() == .Some(false)
+    assert rp_val.get("routine")?.get("name")?.as_str() == .Some("Weekday Morning")
+
+    let rt_bad = try {
+        let _ = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/routines/morning", auth, "{\"trigger\":{\"Cron\":{\"expr\":\"not a cron\"}}}"), 2013i64)?
+        false
+    } catch {
+        ApiError.BadRequest { .. } => true
+        _ => ?
+    }
+    assert rt_bad
+    assert state.flow.rules.contains("morning")
+
+    let rt_del = route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/flows/morning", auth, ""), 2014i64)?
+    assert rt_del.status == 200u16
+    assert !state.flow.rules.contains("morning")
+}
+
+test "ap_w5_integrations_paths_grants_approvals_events_and_stats" {
+    let state = ap_test_command_state(.Some("w5-secret"))?
+    let auth = Option<str>.Some("Bearer w5-secret")
+    ap_w5_grant_action(mut state, "api:bearer", wrath_core.PrincipalKind.Human, wrath_core.BusAction.Emit, 60u64, 1060i64)?
+    ap_w5_grant_action(mut state, "api:bearer", wrath_core.PrincipalKind.Human, wrath_core.BusAction.Request, 61u64, 1062i64)?
+
+    // Integrations list, catalog (with redacted plugin_errors & plugins_needing_restart), found, settings.
+    state.integrations.insert("hue", ApiIntegration {
+        id: "hue"
+        name: "Philips Hue"
+        status: "running"
+        detail: "Bridge connected"
+        enabled: true
+        source: "app"
+        settings_json: "{\"host\":\"192.168.1.10\"}"
+        saved_secret_keys: ["api_key"]
+        since_ms: 1700000000000i64
+    })
+    state.integration_catalog.push(ApiCatalogIntegration {
+        id: "hue"
+        name: "Philips Hue"
+        category: "lights"
+        summary: "Smart bulbs"
+    })
+    state.found_integrations.push(ApiFoundIntegration {
+        found_id: "f-1"
+        integration: "hue"
+        name: "Hue Bridge"
+        address: "192.168.1.10"
+    })
+    record_plugin_error(mut state, "bad_plug", "missing /Users/alice/secret with w5-secret")
+    state.plugins_needing_restart.push("hue")
+
+    let ints = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations", auth, ""), 2000i64)?
+    assert ints.status == 200u16
+    assert std.text.contains(ints.body, "\"integrations\"")
+    assert std.text.contains(ints.body, "\"enabled\":true")
+
+    let cat = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/catalog", auth, ""), 2000i64)?
+    assert cat.status == 200u16
+    assert std.text.contains(cat.body, "\"plugin_errors\"")
+    assert std.text.contains(cat.body, "\"plugins_needing_restart\":[\"hue\"]")
+    assert !std.text.contains(cat.body, "/Users/alice")
+    assert !std.text.contains(cat.body, "w5-secret")
+
+    let found = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/found", auth, ""), 2000i64)?
+    assert found.status == 200u16
+    assert std.text.contains(found.body, "f-1")
+
+    let settings = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/hue/settings", auth, ""), 2000i64)?
+    assert settings.status == 200u16
+    assert std.text.contains(settings.body, "192.168.1.10")
+    assert std.text.contains(settings.body, "\"api_key\":{\"saved\":true}")
+
+    // Paths, schemas, grants.
+    let paths = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/paths", auth, ""), 2000i64)?
+    assert paths.status == 200u16
+    assert std.text.contains(paths.body, "\"primary_path\":\"/lights/desk\"")
+
+    let schemas = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/schemas", auth, ""), 2000i64)?
+    let sc_val = std.json.decode_value_bytes(schemas.body, std.json.MAX_VALUE_DEPTH)?
+    assert sc_val.get("schemas")?.is_array()
+
+    let grants = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", auth, ""), 2000i64)?
+    let gr_val = std.json.decode_value_bytes(grants.body, std.json.MAX_VALUE_DEPTH)?
+    assert gr_val.get("principal")?.as_str() == .Some("/principals/root")
+    assert gr_val.get("grants")?.len() == 2u64
+
+    // Grant Approve to api:bearer so the approval submission check below passes under kernel non-System enforcement.
+    ap_w5_grant_action(mut state, "api:bearer", wrath_core.PrincipalKind.Human, wrath_core.BusAction.Approve, 62u64, 2001i64)?
+
+    // POST /v1/events and SSE schema=* wildcard.
+    let em = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/events", auth, "{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":true}}"), 2500i64)?
+    assert em.status == 201u16
+    assert std.text.contains(em.body, "\"event_id\"")
+
+    let sse_req = HttpRequest {
+        method: HttpMethod.Get
+        path: "/v1/events"
+        query: [
+            QueryParam { key: "path_glob", value: "%2F**" },
+            QueryParam { key: "schema", value: "*" },
+            QueryParam { key: "include_retained", value: "true" },
+        ]
+        headers: [HttpHeader { name: "Authorization", value: "Bearer w5-secret" }]
+        body: ""
+        is_loopback: true
+    }
+    let sse_resp = route_request(mut state, sse_req, 2600i64)?
+    assert sse_resp.status == 200u16
+    assert std.text.contains(sse_resp.body, "/lights/desk")
+
+    // Approvals: list with parsed payload + canonical hash + correlation_id, require binding fields on POST.
+    let ask_id = wrath_core.uuid_new(0u64, 777u64)
+    let ask_cid = wrath_core.uuid_new(0u64, 778u64)
+    let ask_canon = wrath_core.uuid_to_canonical(ask_id)
+    let ask_cid_canon = wrath_core.uuid_to_canonical(ask_cid)
+    let desk_tid = wrath_core.ThingId { id: wrath_core.uuid_new(0u64, 99u64) }
+    let ask_schema = wrath_core.SchemaName { name: "on_off", major: 1u16 }
+    let ask_hash = wrath_core.canonical_request_payload_hash(desk_tid, ask_schema, "{\"on\":false}")
+    let ask_exp = ap_format_rfc3339_ns(60_000_000_000i64)
+    wrath_core.open_approval(mut state.kernel, wrath_core.PendingApproval {
+        approval_id: ask_id
+        requester_id: "llm:agent"
+        path: wrath_core.ThingPath { raw: "/lights/desk" }
+        schema: ask_schema
+        payload_json: "{\"on\":false}"
+        reason: "Night routine"
+        created_at_ns: 2000_000_000i64
+        deadline_ns: 60_000_000_000i64
+        correlation_id: .Some(wrath_core.CorrelationId { id: ask_cid })
+        payload_hash: ask_hash.clone()
+    })?
+    let ap_list = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/approvals", auth, ""), 3000i64)?
+    assert ap_list.status == 200u16
+    assert std.text.contains(ap_list.body, ask_canon)
+    let ap_item = std.json.decode_value_bytes(ap_list.body, std.json.MAX_VALUE_DEPTH)?.get("approvals")?.at(0u64)?
+    assert ap_item.get("change")?.as_str() == .Some("Turn off")
+    assert ap_item.get("payload")?.get("on")?.as_bool() == .Some(false)
+    assert ap_item.get("action")?.as_str() == .Some("Change on off")
+    assert ap_item.get("requested_by")?.as_str() == .Some("Llm:agent")
+    assert ap_item.get("reason")?.as_str() == .Some("Your access rules ask for approval before this change.")
+    assert ap_item.get("correlation_id")?.as_str() == .Some(ask_cid_canon.clone())
+    assert ap_item.get("payload_hash")?.as_str() == .Some(ask_hash.clone())
+    let ap_missing = try {
+        let _ = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon", auth, "{\"approved\":true}"), 3000_000_000i64)?
+        false
+    } catch {
+        ApiError.BadRequest { .. } => true
+        _ => ?
+    }
+    assert ap_missing
+    let ap_bad_hash = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon", auth, "{\"approved\":true,\"correlation_id\":\"$ask_cid_canon\",\"payload_hash\":\"0000\",\"expires_at\":\"$ask_exp\"}"), 3000_000_000i64)?
+    assert ap_bad_hash.status == 409u16
+    let wrong_cid = wrath_core.uuid_to_canonical(wrath_core.uuid_new(0u64, 779u64))
+    let ap_bad_cid = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon", auth, "{\"approved\":true,\"correlation_id\":\"$wrong_cid\",\"payload_hash\":\"$ask_hash\",\"expires_at\":\"$ask_exp\"}"), 3000_000_000i64)?
+    assert ap_bad_cid.status == 409u16
+    let wrong_exp = ap_format_rfc3339_ns(61_000_000_000i64)
+    let ap_bad_exp = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon", auth, "{\"approved\":true,\"correlation_id\":\"$ask_cid_canon\",\"payload_hash\":\"$ask_hash\",\"expires_at\":\"$wrong_exp\"}"), 3000_000_000i64)?
+    assert ap_bad_exp.status == 409u16
+    let ap_ok = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon", auth, "{\"approved\":true,\"correlation_id\":\"$ask_cid_canon\",\"payload_hash\":\"$ask_hash\",\"expires_at\":\"$ask_exp\",\"reason\":\"ok\"}"), 3000_000_000i64)?
+    assert ap_ok.status == 200u16
+    assert std.text.contains(ap_ok.body, "\"approved\":true")
+
+    // POST /v1/requests accepts deadline_ms from wrath-ui and returns RequestResponse JSON with change receipt.
+    let req_dl = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", auth, "{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":true},\"deadline_ms\":5000}"), 4000_000_000i64)?
+    assert req_dl.status == 200u16
+    let req_dl_val = std.json.decode_value_bytes(req_dl.body, std.json.MAX_VALUE_DEPTH)?
+    assert req_dl_val.get("correlation_id")?.as_str() is .Some(_)
+    assert req_dl_val.get("outcome")?.get("schema")?.as_str() == .Some("on_off@1")
+    assert req_dl_val.get("change")?.get("state")?.as_str() == .Some("confirmed")
+
+    // Statistics and daily energy.
+    state.history.push(ApiHistorySample { timestamp_ns: 3_600_000_000_000i64, path: "/lights/desk", trait_tag: "energy@1", field: "kwh", value: 2.0 })
+    state.history.push(ApiHistorySample { timestamp_ns: 3_900_000_000_000i64, path: "/lights/desk", trait_tag: "energy@1", field: "kwh", value: 4.0 })
+    let st_resp = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/statistics", auth, "{\"path\":\"/lights/desk\",\"bucket\":\"1h\",\"from\":\"1970-01-01T00:00:00Z\",\"to\":\"1970-01-01T03:00:00Z\"}"), 7_200_000_000_000i64)?
+    assert st_resp.status == 200u16
+    let st_val = std.json.decode_value_bytes(st_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert st_val.get("series")?.len() == 1u64
+
+    state.energy_daily.push(ApiEnergyDailyRow { path: "/meter/main", day_utc: "2026-12-20", import_kwh: 12.5, export_kwh: 1.0, solar_kwh: 8.0, battery_charge_kwh: 3.0, battery_discharge_kwh: 2.0 })
+    state.energy_daily.push(ApiEnergyDailyRow { path: "/meter/main", day_utc: "2026-12-19", import_kwh: 10.0, export_kwh: 0.0, solar_kwh: 5.0, battery_charge_kwh: 1.0, battery_discharge_kwh: 1.0 })
+    let ed_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/energy/daily", auth, ""), 5000_000_000i64)?
+    assert ed_resp.status == 200u16
+    assert std.text.contains(ed_resp.body, "\"energy_daily\"")
+    let ed_val = std.json.decode_value_bytes(ed_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert ed_val.get("energy_daily")?.len() == 2u64
+
+    // OpenAPI includes new routes.
+    let oa = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/openapi.json", auth, ""), 5000_000_000i64)?
+    assert std.text.contains(oa.body, "/v1/rooms")
+    assert std.text.contains(oa.body, "/v1/devices/{id}/room")
+    assert std.text.contains(oa.body, "/v1/scenes/{id}/activate")
+    assert std.text.contains(oa.body, "/v1/routines")
+    assert std.text.contains(oa.body, "/v1/flows")
+    assert std.text.contains(oa.body, "/v1/integrations/catalog")
+    assert std.text.contains(oa.body, "/v1/statistics")
+    assert std.text.contains(oa.body, "/v1/energy/daily")
+}
+
+test "ap_w8_hub_identity_internal_filtering_and_flat_uuids" {
+    let state = ap_w5_test_state()
+    state.hub_name = "custom-bus-name"
+    let auth = Option<str>.Some("Bearer w5-secret")
+    let sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+    let av = wrath_core.SchemaName { name: "availability", major: 1u16 }
+
+    // One visible user device in Master room.
+    let vis_id = wrath_core.uuid_new(0x0123_4567_89ab_4defu64, 0x8edc_ba98_7654_3210u64)
+    let vis_uuid = wrath_core.uuid_to_canonical(vis_id)
+    ap_test_mount_thing_with_schemas(mut state, vis_id, "/home/master/lamp", [av.clone(), sw.clone()], [sw.clone()])
+
+    // Internal, system, status/connection/health, phantom, and unmounted Things must be skipped.
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 201u64), "/adapters/hue/bridge", [sw.clone()], [])
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 202u64), "/system/bus", [sw.clone()], [])
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 203u64), "/lutron/bridge/connection", [sw.clone()], [])
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 204u64), "/appletv/status", [sw.clone()], [])
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 205u64), "/hue/health", [sw.clone()], [])
+    ap_test_mount_thing(mut state, wrath_core.uuid_new(0u64, 206u64), "/home/master/phantom")
+    let unm_id = wrath_core.ThingId { id: wrath_core.uuid_new(0u64, 207u64) }
+    state.kernel.paths.by_id.insert(unm_id, wrath_core.ThingRecord {
+        thing_id: unm_id
+        owner_id: "/adapters/hue"
+        path: wrath_core.ThingPath { raw: "/home/master/unmounted" }
+        aliases: []
+        schemas_emitted: [sw.clone()]
+        schemas_accepted: []
+        mounted_at_ns: 1000i64
+    })
+
+    // GET /v1/hub reports name "Wrath", hub_id from state.hub_name (fallback "home" when empty), and visible device_count == 1.
+    let hub_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/hub", auth, ""), 5_000_000_000i64)?
+    let hub = std.json.decode<HubInfoResponse>(hub_resp.body)?
+    assert hub.name == "Wrath"
+    assert hub.hub_id == "custom-bus-name"
+    assert hub.api == "v1"
+    assert hub.device_count == 1u64
+    state.hub_name = ""
+    let hub_fb_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/hub", auth, ""), 5_000_000_000i64)?
+    let hub_fb = std.json.decode<HubInfoResponse>(hub_fb_resp.body)?
+    assert hub_fb.name == "Wrath"
+    assert hub_fb.hub_id == "home"
+
+    // GET /v1/devices omits internal/phantom/unmounted Things and emits flat UUID/path/capabilities.
+    let dev_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices", auth, ""), 5_000_000_000i64)?
+    assert !std.text.contains(dev_resp.body, "\"hi\":")
+    let dev_root = std.json.decode_value_bytes(dev_resp.body, std.json.MAX_VALUE_DEPTH)?
+    let devs = dev_root.get("devices")?
+    assert devs.len() == 1u64
+    let d0 = devs.at(0u64)?
+    assert d0.get("id")?.as_str() == .Some(vis_uuid.clone())
+    assert d0.get("path")?.as_str() == .Some("/home/master/lamp")
+    assert d0.get("name")?.as_str() == .Some("Lamp")
+    assert d0.get("room")?.as_str() == .Some("Master")
+    assert d0.get("room_id")?.as_str() == .Some("master")
+    assert d0.get("room_source")?.as_str() == .Some("suggested")
+    assert d0.get("available")?.as_bool() == .Some(false)
+    assert d0.get("summary")?.as_str() == .Some("No data")
+    let caps = d0.get("capabilities")?
+    assert caps.len() == 2u64
+    assert caps.at(0u64)?.as_str() == .Some("availability@1")
+    assert caps.at(1u64)?.as_str() == .Some("switch@1")
+
+    // GET /v1/rooms counts only visible user devices in Master.
+    state.rooms.insert("master", ApiRoom { id: "master", name: "Master" })
+    state.device_rooms.insert("/adapters/hue/bridge", "master")
+    state.device_rooms.insert("/home/master/phantom", "master")
+    let rooms_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/rooms", auth, ""), 5_000_000_000i64)?
+    let rooms_root = std.json.decode_value_bytes(rooms_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert rooms_root.get("rooms")?.at(0u64)?.get("id")?.as_str() == .Some("master")
+    assert rooms_root.get("rooms")?.at(0u64)?.get("device_count")?.as_u64() == .Some(1u64)
+
+    // Once the phantom Thing gains a retained fact, it becomes visible.
+    ap_test_put_retained(mut state, "/home/master/phantom", "switch", "{\"on\":true}", 50u64)
+    let dev_resp2 = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices", auth, ""), 5_000_000_000i64)?
+    let devs2 = std.json.decode_value_bytes(dev_resp2.body, std.json.MAX_VALUE_DEPTH)?.get("devices")?
+    assert devs2.len() == 2u64
+}
+
+test "ap_w8_devices_order_and_clean_summaries" {
+    let state = ap_w5_test_state()
+    let auth = Option<str>.Some("Bearer w5-secret")
+    let sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+    let bri = wrath_core.SchemaName { name: "brightness", major: 1u16 }
+    let th = wrath_core.SchemaName { name: "thermostat", major: 1u16 }
+    let ed = wrath_core.SchemaName { name: "energy_daily", major: 1u16 }
+
+    // Unassigned device should sort last even though its path starts with "/aaa".
+    let id_nr = wrath_core.uuid_new(0u64, 301u64)
+    ap_test_mount_thing_with_schemas(mut state, id_nr, "/aaa/solar", [move ed], [])
+    ap_test_put_retained(mut state, "/aaa/solar", "energy_daily", "{\"solar_kwh\":8.8,\"import_kwh\":0.0}", 1u64)
+
+    // Master thermostat (with /adapters/nest owner normalization).
+    let id_th = wrath_core.uuid_new(0u64, 302u64)
+    let tid_th = wrath_core.ThingId { id: id_th }
+    state.kernel.paths.by_id.insert(tid_th, wrath_core.ThingRecord {
+        thing_id: tid_th
+        owner_id: "/adapters/nest/home-1"
+        path: wrath_core.ThingPath { raw: "/home/master/thermostat" }
+        aliases: []
+        schemas_emitted: [move th]
+        schemas_accepted: []
+        mounted_at_ns: 1000i64
+    })
+    state.kernel.paths.by_path.insert(wrath_core.ThingPath { raw: "/home/master/thermostat" }, tid_th)
+    ap_test_put_retained(mut state, "/home/master/thermostat", "thermostat", "{\"mode\":\"cool\",\"current_c\":23.9}", 2u64)
+
+    // Kitchen Beta (off light) and Kitchen Alpha (on 100% light).
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 303u64), "/home/kitchen/beta", [sw.clone(), bri.clone()], [])
+    ap_test_put_retained(mut state, "/home/kitchen/beta", "on_off", "{\"on\":false}", 3u64)
+    ap_test_put_retained(mut state, "/home/kitchen/beta", "brightness", "{\"level\":0.8}", 4u64)
+
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 304u64), "/home/kitchen/alpha", [sw.clone(), move bri], [])
+    ap_test_put_retained(mut state, "/home/kitchen/alpha", "on_off", "{\"on\":true}", 5u64)
+    ap_test_put_retained(mut state, "/home/kitchen/alpha", "brightness", "{\"level\":1.0}", 6u64)
+
+    // Kitchen Gamma (offline via availability@1).
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 305u64), "/home/kitchen/gamma", [move sw], [])
+    ap_test_put_retained(mut state, "/home/kitchen/gamma", "switch", "{\"on\":true}", 7u64)
+    ap_test_put_retained(mut state, "/home/kitchen/gamma", "availability", "{\"online\":false}", 8u64)
+
+    let resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices", auth, ""), 5_000_000_000i64)?
+    let devs = std.json.decode_value_bytes(resp.body, std.json.MAX_VALUE_DEPTH)?.get("devices")?
+    assert devs.len() == 5u64
+    assert devs.at(0u64)?.get("path")?.as_str() == .Some("/home/kitchen/alpha")
+    assert devs.at(0u64)?.get("summary")?.as_str() == .Some("On, 100%")
+    assert devs.at(1u64)?.get("path")?.as_str() == .Some("/home/kitchen/beta")
+    assert devs.at(1u64)?.get("summary")?.as_str() == .Some("Off")
+    assert devs.at(2u64)?.get("path")?.as_str() == .Some("/home/kitchen/gamma")
+    assert devs.at(2u64)?.get("available")?.as_bool() == .Some(false)
+    assert devs.at(2u64)?.get("summary")?.as_str() == .Some("Offline")
+    assert devs.at(3u64)?.get("path")?.as_str() == .Some("/home/master/thermostat")
+    assert devs.at(3u64)?.get("integration")?.as_str() == .Some("nest")
+    assert devs.at(3u64)?.get("summary")?.as_str() == .Some("Cool, 23.9 °C")
+    assert devs.at(4u64)?.get("path")?.as_str() == .Some("/aaa/solar")
+    assert devs.at(4u64)?.get("room")?.is_null()
+    assert devs.at(4u64)?.get("summary")?.as_str() == .Some("Solar 8.8 kWh")
+}
+
+test "ap_w8_integrations_state_paths_and_schemas" {
+    let state = ap_w5_test_state()
+    let auth = Option<str>.Some("Bearer w5-secret")
+    state.integrations.insert("hue", ApiIntegration {
+        id: "hue"
+        name: "Philips Hue"
+        status: "Running"
+        detail: ""
+        enabled: true
+        since_ms: 1700000000000i64
+    })
+    state.integrations.insert("nest", ApiIntegration {
+        id: "nest"
+        name: "Nest"
+        status: "Error"
+        detail: "token expired"
+        enabled: true
+        since_ms: 1700000001000i64
+    })
+    state.integrations.insert("mqtt", ApiIntegration {
+        id: "mqtt"
+        name: "MQTT"
+        status: "Stopped"
+        detail: ""
+        enabled: false
+        since_ms: 1700000002000i64
+    })
+
+    let resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations", auth, ""), 5_000_000_000i64)?
+    let root = std.json.decode_value_bytes(resp.body, std.json.MAX_VALUE_DEPTH)?
+    let items = root.get("integrations")?
+    assert items.len() == 3u64
+    // Sorted by id: hue, mqtt, nest.
+    let i_hue = items.at(0u64)?
+    assert i_hue.get("state")?.as_str() == .Some("running")
+    assert ap_obj_field(i_hue, "status") is .None
+    assert ap_obj_field(i_hue, "message") is .None
+    assert i_hue.get("since_ms")?.as_u64() == .Some(1700000000000u64)
+
+    let i_mqtt = items.at(1u64)?
+    assert i_mqtt.get("state")?.as_str() == .Some("stopped")
+    assert ap_obj_field(i_mqtt, "status") is .None
+
+    let i_nest = items.at(2u64)?
+    assert i_nest.get("state")?.as_str() == .Some("failed")
+    assert i_nest.get("detail")?.as_str() == .Some("token expired")
+    assert i_nest.get("message")?.as_str() == .Some("token expired")
+
+    // "Error" state is reflected in /v1/health degraded status and failed count.
+    let h_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/health", Option<str>.None, ""), 5_000_000_000i64)?
+    let h = std.json.decode<HealthResponse>(h_resp.body)?
+    assert h.status == "degraded"
+    assert h.integrations.running == 1u64
+    assert h.integrations.failed == 1u64
+
+    // GET /v1/paths includes thing_id {id, generation}, aliases, schemas, and mount_timestamps.
+    let tid = wrath_core.ThingId { id: wrath_core.uuid_new(0x1111_2222_3333_4444u64, 0x8555_6666_7777_8888u64) }
+    state.kernel.paths.by_id.insert(tid, wrath_core.ThingRecord {
+        thing_id: tid
+        owner_id: "/adapters/hue"
+        path: wrath_core.ThingPath { raw: "/home/lamp" }
+        aliases: [wrath_core.ThingPath { raw: "/hue/lamp" }]
+        schemas_emitted: [wrath_core.SchemaName { name: "on_off", major: 1u16 }]
+        schemas_accepted: [wrath_core.SchemaName { name: "on_off", major: 1u16 }]
+        mounted_at_ns: 0i64
+    })
+    state.kernel.paths.by_path.insert(wrath_core.ThingPath { raw: "/home/lamp" }, tid)
+    let p_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/paths", auth, ""), 5_000_000_000i64)?
+    let p0 = std.json.decode_value_bytes(p_resp.body, std.json.MAX_VALUE_DEPTH)?.get("paths")?.at(0u64)?
+    assert p0.get("thing_id")?.get("id")?.as_str() == .Some("11112222-3333-4444-8555-666677778888")
+    assert p0.get("thing_id")?.get("generation")?.as_u64() == .Some(1u64)
+    assert p0.get("mount_timestamps")?.get("/home/lamp")?.as_str() is .Some(_)
+    assert p0.get("mount_timestamps")?.get("/hue/lamp")?.as_str() is .Some(_)
+
+    // GET /v1/schemas includes retained, ephemeral, safety, json_schema, description.
+    let s_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/schemas", auth, ""), 5_000_000_000i64)?
+    let s0 = std.json.decode_value_bytes(s_resp.body, std.json.MAX_VALUE_DEPTH)?.get("schemas")?.at(0u64)?
+    assert s0.get("name")?.as_str() == .Some("on_off@1")
+    assert s0.get("retained")?.as_bool() == .Some(true)
+    assert s0.get("ephemeral")?.as_bool() == .Some(false)
+    assert s0.get("safety")?.as_str() == .Some("standard")
+    assert s0.get("json_schema")?.is_object()
+    assert s0.get("description")?.as_str() == .Some("Binary switch")
+}
+
+test "ap_w8_sse_connected_wrath_and_home_layout_frames" {
+    assert sse_connected_frame("/principals/root", 1u64)
+        == "event: control\ndata: {\"type\":\"connected\",\"principal\":\"/principals/root\",\"grant_epoch\":1}\n\n"
+
+    let ev_uuid = wrath_core.uuid_new(0x0123_4567_89ab_4defu64, 0x8edc_ba98_7654_3210u64)
+    let th_uuid = wrath_core.uuid_new(0x1111_2222_3333_4444u64, 0x8555_6666_7777_8888u64)
+    let cb_uuid = wrath_core.uuid_new(0x2222_3333_4444_4555u64, 0x8666_7777_8888_9999u64)
+    let ev = wrath_core.Event {
+        id: wrath_core.EventId { id: ev_uuid }
+        bus_id: wrath_core.BusId { id: wrath_core.uuid_new(0u64, 1u64) }
+        kind: wrath_core.EventKind.Fact
+        path: wrath_core.ThingPath { raw: "/home/master/lamp" }
+        thing_id: wrath_core.ThingId { id: th_uuid }
+        schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+        payload_json: "{\"on\":true}"
+        payload_hash_hex: "00"
+        timestamp_ns: 0i64
+        causality: wrath_core.Causality {
+            caused_by: .Some(wrath_core.EventId { id: cb_uuid })
+            correlation_id: Option<wrath_core.CorrelationId>.None
+            hop_count: 2u16
+            taint: wrath_core.Taint.Clean
+        }
+        provenance: wrath_core.Provenance {
+            principal_id: "/adapters/hue"
+            origin: wrath_core.EventOrigin.Local
+            physical_control: false
+        }
+    }
+    let wire = sse_encode_event_wrath(ev)
+    assert wire.starts_with("id: 01234567-89ab-4def-8edc-ba9876543210\nevent: wrath\ndata: ")
+    assert wire.ends_with("\n\n")
+    let lines = std.text.split(wire, "\n")
+    let data_str = lines[2u64][6u64..lines[2u64].len()].clone()
+    let parsed = std.json.decode_value_bytes(data_str, std.json.MAX_VALUE_DEPTH)?
+    assert parsed.get("id")?.as_str() == .Some("01234567-89ab-4def-8edc-ba9876543210")
+    let inner = parsed.get("event")?
+    assert inner.get("thing_id")?.get("id")?.as_str() == .Some("11112222-3333-4444-8555-666677778888")
+    assert inner.get("thing_id")?.get("generation")?.as_u64() == .Some(1u64)
+    assert inner.get("path")?.as_str() == .Some("/home/master/lamp")
+    assert inner.get("schema")?.as_str() == .Some("switch@1")
+    assert inner.get("payload")?.get("on")?.as_bool() == .Some(true)
+    assert inner.get("kind")?.get("type")?.as_str() == .Some("fact")
+    assert inner.get("causality")?.get("trace_id")?.as_str() == .Some("22223333-4444-4555-8666-777788889999")
+    assert inner.get("causality")?.get("caused_by")?.as_str() == .Some("22223333-4444-4555-8666-777788889999")
+    assert inner.get("causality")?.get("hop_count")?.as_u64() == .Some(2u64)
+    assert inner.get("provenance")?.get("origin")?.as_str() == .Some("adapter")
+    assert inner.get("provenance")?.get("tainted_by_external")?.as_bool() == .Some(false)
+    assert inner.get("provenance")?.get("llm_derived")?.as_bool() == .Some(false)
+    assert inner.get("emitter")?.as_str() == .Some("/adapters/hue")
+
+    // Verify Request / Response / System kinds and provenance origin mappings.
+    let req_ev = ap_test_make_event("/home/lamp", "switch", "{\"on\":false}", 9u64, 0i64)
+    req_ev.kind = wrath_core.EventKind.Request
+    req_ev.provenance.physical_control = true
+    let req_frame = sse_frame_from_event_wrath(req_ev)
+    let req_inner = std.json.decode_value_bytes(req_frame.data, std.json.MAX_VALUE_DEPTH)?.get("event")?
+    assert req_inner.get("kind")?.get("type")?.as_str() == .Some("request")
+    assert req_inner.get("kind")?.get("correlation_id")?.as_str() is .Some(_)
+    assert req_inner.get("kind")?.get("deadline_ms")?.as_u64() == .Some(0u64)
+    assert req_inner.get("provenance")?.get("origin")?.as_str() == .Some("human")
+
+    let sys_ev = ap_test_make_event("/system/bus", "state", "{}", 10u64, 0i64)
+    sys_ev.kind = wrath_core.EventKind.System
+    sys_ev.provenance.origin = wrath_core.EventOrigin.System
+    sys_ev.causality.taint = wrath_core.Taint.LlmGenerated
+    let sys_inner = std.json.decode_value_bytes(sse_frame_from_event_wrath(sys_ev).data, std.json.MAX_VALUE_DEPTH)?.get("event")?
+    assert sys_inner.get("kind")?.get("type")?.as_str() == .Some("fact")
+    assert sys_inner.get("provenance")?.get("origin")?.as_str() == .Some("llm_derived")
+    assert sys_inner.get("provenance")?.get("llm_derived")?.as_bool() == .Some(true)
+
+    let ext_ev = ap_test_make_event("/home/lamp", "switch", "{}", 11u64, 0i64)
+    ext_ev.kind = wrath_core.EventKind.Response
+    ext_ev.provenance.origin = wrath_core.EventOrigin.ExternalUntrusted
+    let ext_inner = std.json.decode_value_bytes(sse_frame_from_event_wrath(ext_ev).data, std.json.MAX_VALUE_DEPTH)?.get("event")?
+    assert ext_inner.get("kind")?.get("type")?.as_str() == .Some("response")
+    assert ext_inner.get("provenance")?.get("origin")?.as_str() == .Some("external_untrusted")
+    assert ext_inner.get("provenance")?.get("tainted_by_external")?.as_bool() == .Some(true)
+
+    // Verify sse_home_layout_frame and GET /v1/events layout emission.
+    let state = ap_w5_test_state()
+    state.rooms.insert("master", ApiRoom { id: "master", name: "Master" })
+    state.device_rooms.insert("/home/lamp", "master")
+    state.device_rooms.insert("/home/orphan", "")
+    state.device_names.insert("/home/lamp", "Bedside")
+    let layout_wire = sse_home_layout_frame(state.rooms, state.device_rooms, state.device_names)
+    assert std.text.contains(layout_wire, "event: wrath\n")
+    let l_lines = std.text.split(layout_wire, "\n")
+    let l_inner = std.json.decode_value_bytes(l_lines[2u64][6u64..l_lines[2u64].len()].clone(), std.json.MAX_VALUE_DEPTH)?.get("event")?
+    assert l_inner.get("path")?.as_str() == .Some("/system/home/layout")
+    assert l_inner.get("schema")?.as_str() == .Some("home.layout@1")
+    let l_payload = l_inner.get("payload")?
+    assert l_payload.get("rooms")?.at(0u64)?.get("id")?.as_str() == .Some("master")
+    assert l_payload.get("device_rooms")?.get("/home/lamp")?.as_str() == .Some("master")
+    assert l_payload.get("device_rooms")?.get("/home/orphan")?.is_null()
+    assert l_payload.get("device_names")?.get("/home/lamp")?.as_str() == .Some("Bedside")
+
+    let sse_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/events", .Some("Bearer w5-secret"), ""), 1000i64)?
+    assert sse_resp.body.starts_with("event: control\ndata: {\"type\":\"connected\",")
+    assert std.text.contains(sse_resp.body, "\"schema\":\"home.layout@1\"")
+    assert std.text.contains(sse_resp.body, "\"Bedside\"")
+}
+
+/// Returns true iff opt holds a finite f64 within 0.001 of expected.
+priv fn ap_w9_near(opt: Option<f64>, expected: f64) -> bool {
+    match opt {
+        .Some(v) => std.f64.is_finite(v) && std.f64.abs(v - expected) < 0.001f64
+        .None => false
+    }
+}
+
+/// Builds an ApiState populated with wrath_traits.registry_default() and bearer token "w9-secret".
+priv fn ap_w9_state() -> ApiState {
+    let state = ap_test_state(.Some("w9-secret"))
+    state.registry = wrath_traits.registry_default()
+    state
+}
+
+/// Decodes GET /v1/devices/{path} for a mounted thing into a JSON Value.
+priv fn ap_w9_get_dev(state: ApiState, path_raw: str) -> std.json.Value fails { ApiError, std.json.Bad } {
+    let resp = handle_get_device(state, path_raw)?
+    assert resp.status == 200u16
+    std.json.decode_value_bytes(resp.body, std.json.MAX_VALUE_DEPTH)?
+}
+
+test "ap_w9_internal_and_bridge_root_filtering" {
+    let state = ap_w9_state()
+    let auth = Option<str>.Some("Bearer w9-secret")
+    let sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+
+    let hidden: Vec<str> = [
+        "/services",
+        "/services/discovery",
+        "/home/hue",
+        "/home/lutron",
+        "/home/insteon",
+        "/home/aladdin",
+        "/home/nest",
+        "/hue/bridge",
+        "/lutron/bridge",
+        "/insteon/plm",
+        "/home/hue/bridge",
+        "/home/lutron/bridge",
+        "/custom/zigbee/bridge",
+        "/home/insteon/plm",
+    ]
+    let next_id: u64 = 900u64
+    for p in hidden {
+        assert ap_is_internal_thing_path(p)
+        ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, next_id), p, [sw.clone()], [])
+        next_id += 1u64
+    }
+
+    let kept: Vec<str> = [
+        "/home/hue/rooms/kitchen",
+        "/home/hue/lights/1",
+        "/weather/forecast",
+        "/astronomy/sun",
+        "/adaptive_lighting/master",
+        "/sunrun/site-1",
+        "/appletv/devices/living",
+        "/home/nest/thermostat/0",
+        "/home/aladdin/garage/1",
+        "/home/lutron/kitchen/dimmer",
+        "/home/insteon/den/lamp",
+    ]
+    for p in kept {
+        assert !ap_is_internal_thing_path(p)
+        ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, next_id), p, [sw.clone()], [])
+        next_id += 1u64
+    }
+
+    let hub_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/hub", auth, ""), 1000i64)?
+    let hub = std.json.decode<HubInfoResponse>(hub_resp.body)?
+    assert hub.device_count == kept.len()
+
+    let dev_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices", auth, ""), 1000i64)?
+    let devs = std.json.decode_value_bytes(dev_resp.body, std.json.MAX_VALUE_DEPTH)?.get("devices")?
+    assert devs.len() == kept.len()
+}
+
+test "ap_w9_device_kind_summary_and_state_parity" {
+    let state = ap_w9_state()
+    let s_wx = wrath_core.SchemaName { name: "weather", major: 1u16 }
+    let s_sun = wrath_core.SchemaName { name: "sun", major: 1u16 }
+    let s_adl = wrath_core.SchemaName { name: "adaptive_lighting.zone", major: 1u16 }
+    let s_th = wrath_core.SchemaName { name: "thermostat", major: 1u16 }
+    let s_sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+    let s_oo = wrath_core.SchemaName { name: "on_off", major: 1u16 }
+    let s_bri = wrath_core.SchemaName { name: "brightness", major: 1u16 }
+    let s_ct = wrath_core.SchemaName { name: "color_temp", major: 1u16 }
+    let s_occ = wrath_core.SchemaName { name: "occupancy", major: 1u16 }
+    let s_cov = wrath_core.SchemaName { name: "cover", major: 1u16 }
+    let s_mp = wrath_core.SchemaName { name: "media_player", major: 1u16 }
+    let s_ed = wrath_core.SchemaName { name: "energy_daily", major: 1u16 }
+    let s_av = wrath_core.SchemaName { name: "availability", major: 1u16 }
+
+    // Weather (full + partial).
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 950u64), "/weather/forecast", [s_wx.clone()], [])
+    ap_test_put_retained(mut state, "/weather/forecast", "weather", "{\"temperature_c\":17.3,\"humidity_pct\":80.4,\"condition\":\"partly_cloudy\"}", 1u64)
+    let wx = ap_w9_get_dev(state, "/weather/forecast")?
+    assert wx.get("kind")?.as_str() == .Some("sensor")
+    assert wx.get("summary")?.as_str() == .Some("17.3 °C, 80.4%, Partly cloudy")
+    let wxs = wx.get("state")?
+    assert ap_w9_near(wxs.get("temperature_celsius")?.as_f64(), 17.3f64)
+    assert ap_w9_near(wxs.get("humidity_percent")?.as_f64(), 80.4f64)
+    assert wxs.get("condition")?.as_str() == .Some("partly_cloudy")
+
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 951u64), "/weather/partial", [move s_wx], [])
+    ap_test_put_retained(mut state, "/weather/partial", "weather", "{\"temperature_celsius\":12.0}", 2u64)
+    assert ap_w9_get_dev(state, "/weather/partial")?.get("summary")?.as_str() == .Some("12 °C")
+
+    // Sun (below and above horizon).
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 952u64), "/astronomy/sun", [move s_sun], [])
+    ap_test_put_retained(mut state, "/astronomy/sun", "sun", "{\"above_horizon\":false,\"elevation_deg\":-49.2}", 3u64)
+    let sun_d = ap_w9_get_dev(state, "/astronomy/sun")?
+    assert sun_d.get("kind")?.as_str() == .Some("other")
+    assert sun_d.get("summary")?.as_str() == .Some("Below the horizon, -49°")
+    assert sun_d.get("state")?.get("above_horizon")?.as_bool() == .Some(false)
+    assert ap_w9_near(sun_d.get("state")?.get("elevation_degrees")?.as_f64(), -49.0f64)
+
+    ap_test_put_retained(mut state, "/astronomy/sun", "sun", "{\"above_horizon\":true,\"elevation_degrees\":34.27}", 4u64)
+    assert ap_w9_get_dev(state, "/astronomy/sun")?.get("summary")?.as_str() == .Some("Above the horizon, 34°")
+
+    // Adaptive lighting zone (active, zero-light, disabled).
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 953u64), "/adaptive_lighting/master", [move s_adl], [])
+    ap_test_put_retained(mut state, "/adaptive_lighting/master", "adaptive_lighting.zone", "{\"enabled\":true,\"target_kelvin\":2200,\"sleep_mode\":false,\"light_count\":2,\"active_lights\":2,\"overridden_lights\":1}", 5u64)
+    let adl = ap_w9_get_dev(state, "/adaptive_lighting/master")?
+    assert adl.get("kind")?.as_str() == .Some("other")
+    assert adl.get("summary")?.as_str() == .Some("2200 K, 2/2 active")
+    let adls = adl.get("state")?
+    assert adls.get("enabled")?.as_bool() == .Some(true)
+    assert adls.get("target_kelvin")?.as_i64() == .Some(2200i64)
+    assert adls.get("sleep_mode")?.as_bool() == .Some(false)
+    assert adls.get("light_count")?.as_i64() == .Some(2i64)
+    assert adls.get("active_lights")?.as_i64() == .Some(2i64)
+    assert adls.get("overridden_lights")?.as_i64() == .Some(1i64)
+
+    ap_test_put_retained(mut state, "/adaptive_lighting/master", "adaptive_lighting.zone", "{\"enabled\":true,\"target_kelvin\":2700,\"light_count\":0}", 6u64)
+    assert ap_w9_get_dev(state, "/adaptive_lighting/master")?.get("summary")?.as_str() == .Some("2700 K")
+
+    ap_test_put_retained(mut state, "/adaptive_lighting/master", "adaptive_lighting.zone", "{\"enabled\":false,\"target_kelvin\":2700}", 7u64)
+    assert ap_w9_get_dev(state, "/adaptive_lighting/master")?.get("summary")?.as_str() == .Some("Off")
+
+    // Thermostat (prefers target over current, and projects full canonical state keys).
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 954u64), "/home/nest/thermostat/0", [move s_th], [])
+    ap_test_put_retained(mut state, "/home/nest/thermostat/0", "thermostat", "{\"mode\":\"cool\",\"current_c\":25.2,\"target_celsius\":23.9,\"cool_setpoint_celsius\":24.0,\"heat_setpoint_celsius\":19.5,\"humidity\":48.0,\"eco\":false,\"fan_timer_mode\":\"OFF\",\"hvac_action\":\"cooling\"}", 8u64)
+    let th = ap_w9_get_dev(state, "/home/nest/thermostat/0")?
+    assert th.get("kind")?.as_str() == .Some("thermostat")
+    assert th.get("summary")?.as_str() == .Some("Cool, 23.9 °C")
+    let ths = th.get("state")?
+    assert ths.get("mode")?.as_str() == .Some("cool")
+    assert ap_w9_near(ths.get("current_celsius")?.as_f64(), 25.2f64)
+    assert ap_w9_near(ths.get("target_celsius")?.as_f64(), 23.9f64)
+    assert ap_w9_near(ths.get("cool_setpoint_celsius")?.as_f64(), 24.0f64)
+    assert ap_w9_near(ths.get("heat_setpoint_celsius")?.as_f64(), 19.5f64)
+    assert ap_w9_near(ths.get("humidity_percent")?.as_f64(), 48.0f64)
+    assert ap_w9_near(ths.get("temperature_celsius")?.as_f64(), 25.2f64)
+    assert ths.get("eco")?.as_bool() == .Some(false)
+    assert ths.get("fan_timer_mode")?.as_str() == .Some("off")
+    assert ths.get("action")?.as_str() == .Some("cooling")
+
+    ap_test_put_retained(mut state, "/home/nest/thermostat/0", "thermostat", "{\"mode\":\"heat\",\"heat_setpoint_celsius\":20.5,\"cool_setpoint_celsius\":25.0,\"current_c\":18.0}", 9u64)
+    assert ap_w9_get_dev(state, "/home/nest/thermostat/0")?.get("summary")?.as_str() == .Some("Heat, 20.5 °C")
+
+    // Light brightness/color_temp normalization + availability offline/unreachable + plain switch.
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 955u64), "/home/hue/lights/1", [move s_oo, move s_bri, move s_ct, s_av.clone()], [])
+    ap_test_put_retained(mut state, "/home/hue/lights/1", "on_off", "{\"on\":true}", 10u64)
+    ap_test_put_retained(mut state, "/home/hue/lights/1", "brightness", "{\"level\":75}", 11u64)
+    ap_test_put_retained(mut state, "/home/hue/lights/1", "color_temp", "{\"kelvin\":2700}", 12u64)
+    ap_test_put_retained(mut state, "/home/hue/lights/1", "availability", "{\"available\":false}", 13u64)
+    let lt = ap_w9_get_dev(state, "/home/hue/lights/1")?
+    assert lt.get("kind")?.as_str() == .Some("light")
+    assert lt.get("available")?.as_bool() == .Some(false)
+    assert lt.get("summary")?.as_str() == .Some("Offline")
+    assert lt.get("state")?.get("on")?.as_bool() == .Some(true)
+    assert ap_w9_near(lt.get("state")?.get("brightness")?.as_f64(), 0.75f64)
+    assert lt.get("state")?.get("color_temp_kelvin")?.as_i64() == .Some(2700i64)
+
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 956u64), "/home/lutron/kitchen/relay", [move s_sw, move s_av], [])
+    ap_test_put_retained(mut state, "/home/lutron/kitchen/relay", "switch", "{\"on\":true}", 14u64)
+    let sw_on = ap_w9_get_dev(state, "/home/lutron/kitchen/relay")?
+    assert sw_on.get("kind")?.as_str() == .Some("switch")
+    assert sw_on.get("summary")?.as_str() == .Some("On")
+    ap_test_put_retained(mut state, "/home/lutron/kitchen/relay", "availability", "{\"status\":\"unreachable\"}", 15u64)
+    let sw_off = ap_w9_get_dev(state, "/home/lutron/kitchen/relay")?
+    assert sw_off.get("available")?.as_bool() == .Some(false)
+    assert sw_off.get("summary")?.as_str() == .Some("Offline")
+
+    // Occupancy.
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 957u64), "/home/hall/sensor", [move s_occ], [])
+    ap_test_put_retained(mut state, "/home/hall/sensor", "occupancy", "{\"occupied\":true}", 16u64)
+    let occ1 = ap_w9_get_dev(state, "/home/hall/sensor")?
+    assert occ1.get("kind")?.as_str() == .Some("sensor")
+    assert occ1.get("summary")?.as_str() == .Some("Occupied")
+    ap_test_put_retained(mut state, "/home/hall/sensor", "occupancy", "{\"occupied\":false}", 17u64)
+    assert ap_w9_get_dev(state, "/home/hall/sensor")?.get("summary")?.as_str() == .Some("Clear")
+
+    // Cover / garage_door + position normalization.
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 958u64), "/home/aladdin/garage/1", [s_cov.clone()], [])
+    ap_test_put_retained(mut state, "/home/aladdin/garage/1", "cover", "{\"state\":\"closed\",\"position\":0}", 18u64)
+    let g1 = ap_w9_get_dev(state, "/home/aladdin/garage/1")?
+    assert g1.get("kind")?.as_str() == .Some("garage_door")
+    assert g1.get("summary")?.as_str() == .Some("Closed")
+    assert ap_w9_near(g1.get("state")?.get("position")?.as_f64(), 0.0f64)
+
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 959u64), "/home/living/blinds", [s_cov.clone()], [])
+    ap_test_put_retained(mut state, "/home/living/blinds", "cover", "{\"state\":\"open\",\"position\":50}", 19u64)
+    let c1 = ap_w9_get_dev(state, "/home/living/blinds")?
+    assert c1.get("kind")?.as_str() == .Some("cover")
+    assert c1.get("summary")?.as_str() == .Some("Open")
+    assert ap_w9_near(c1.get("state")?.get("position")?.as_f64(), 0.5f64)
+
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 960u64), "/home/entry/bay", [move s_cov], [])
+    ap_test_put_retained(mut state, "/home/entry/bay", "cover", "{\"state\":\"opening\",\"cover_kind\":\"garage\",\"position\":100}", 20u64)
+    let c2 = ap_w9_get_dev(state, "/home/entry/bay")?
+    assert c2.get("kind")?.as_str() == .Some("garage_door")
+    assert c2.get("summary")?.as_str() == .Some("Opening")
+    assert ap_w9_near(c2.get("state")?.get("position")?.as_f64(), 1.0f64)
+
+    // Media player (playing, paused, off, idle default when state absent).
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 961u64), "/appletv/devices/living", [move s_mp], [])
+    ap_test_put_retained(mut state, "/appletv/devices/living", "media_player", "{}", 21u64)
+    let mp0 = ap_w9_get_dev(state, "/appletv/devices/living")?
+    assert mp0.get("kind")?.as_str() == .Some("media_player")
+    assert mp0.get("summary")?.as_str() == .Some("Idle")
+    ap_test_put_retained(mut state, "/appletv/devices/living", "media_player", "{\"state\":\"playing\"}", 22u64)
+    assert ap_w9_get_dev(state, "/appletv/devices/living")?.get("summary")?.as_str() == .Some("Playing")
+    ap_test_put_retained(mut state, "/appletv/devices/living", "media_player", "{\"state\":\"paused\"}", 23u64)
+    assert ap_w9_get_dev(state, "/appletv/devices/living")?.get("summary")?.as_str() == .Some("Paused")
+    ap_test_put_retained(mut state, "/appletv/devices/living", "media_player", "{\"state\":\"off\"}", 24u64)
+    assert ap_w9_get_dev(state, "/appletv/devices/living")?.get("summary")?.as_str() == .Some("Off")
+
+    // Energy daily (kind == "sensor", summary == "Solar 8.8 kWh").
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, 962u64), "/sunrun/site-1", [move s_ed], [])
+    ap_test_put_retained(mut state, "/sunrun/site-1", "energy_daily", "{\"solar_kwh\":8.8}", 25u64)
+    let ed = ap_w9_get_dev(state, "/sunrun/site-1")?
+    assert ed.get("kind")?.as_str() == .Some("sensor")
+    assert ed.get("summary")?.as_str() == .Some("Solar 8.8 kWh")
+    assert ap_w9_near(ed.get("state")?.get("solar_kwh")?.as_f64(), 8.8f64)
+
+    // Adaptive lighting zone enabled with light_count > 0 but active_lights == 0 omits "0/N active".
+    ap_test_put_retained(mut state, "/adaptive_lighting/master", "adaptive_lighting.zone", "{\"enabled\":true,\"target_kelvin\":2200,\"sleep_mode\":false,\"light_count\":2,\"active_lights\":0}", 26u64)
+    assert ap_w9_get_dev(state, "/adaptive_lighting/master")?.get("summary")?.as_str() == .Some("2200 K")
+    ap_test_put_retained(mut state, "/adaptive_lighting/master", "adaptive_lighting.zone", "{\"enabled\":true,\"target_kelvin\":2200,\"sleep_mode\":false,\"light_count\":2}", 27u64)
+    assert ap_w9_get_dev(state, "/adaptive_lighting/master")?.get("summary")?.as_str() == .Some("2200 K")
+}
+
+test "ap_w9_names_and_suggested_rooms" {
+    let state = ap_w9_state()
+    let sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+    let paths: Vec<str> = [
+        "/home/nest/thermostat/0",
+        "/home/hue/lights/desk-lamp",
+        "/home/hue/rooms/kitchen/pendant",
+        "/weather/forecast",
+        "/astronomy/sun",
+        "/adaptive_lighting/master",
+        "/sunrun/site-1",
+        "/sunrun/site-1/inverter",
+        "/appletv/devices/living",
+    ]
+    let id: u64 = 970u64
+    for p in paths {
+        ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, id), p, [sw.clone()], [])
+        id += 1u64
+    }
+
+    // own_name from name@1 "name", fallback to "value", fallback to title-cased last segment; user_name overrides name.
+    ap_test_put_retained(mut state, "/home/nest/thermostat/0", "name", "{\"name\":\"Hallway Nest\"}", 30u64)
+    let n1 = ap_w9_get_dev(state, "/home/nest/thermostat/0")?
+    assert n1.get("own_name")?.as_str() == .Some("Hallway Nest")
+    assert n1.get("name")?.as_str() == .Some("Hallway Nest")
+    assert n1.get("user_name")?.is_null()
+    assert n1.get("room")?.as_str() == .Some("Thermostat")
+    assert n1.get("room_source")?.as_str() == .Some("suggested")
+
+    state.device_names.insert("/home/nest/thermostat/0", "Main Tstat")
+    state.device_rooms.insert("/home/nest/thermostat/0", "")
+    let n1_ov = ap_w9_get_dev(state, "/home/nest/thermostat/0")?
+    assert n1_ov.get("name")?.as_str() == .Some("Main Tstat")
+    assert n1_ov.get("user_name")?.as_str() == .Some("Main Tstat")
+    assert n1_ov.get("own_name")?.as_str() == .Some("Hallway Nest")
+    assert n1_ov.get("room")?.is_null()
+    assert n1_ov.get("room_source")?.as_str() == .Some("assigned")
+
+    ap_test_put_retained(mut state, "/home/hue/lights/desk-lamp", "name", "{\"value\":\"Studio Lamp\"}", 31u64)
+    let n2 = ap_w9_get_dev(state, "/home/hue/lights/desk-lamp")?
+    assert n2.get("own_name")?.as_str() == .Some("Studio Lamp")
+    assert n2.get("room")?.is_null()
+
+    let n3 = ap_w9_get_dev(state, "/home/hue/rooms/kitchen/pendant")?
+    assert n3.get("own_name")?.as_str() == .Some("Pendant")
+    assert n3.get("room")?.as_str() == .Some("Kitchen")
+
+    let no_room_paths: Vec<str> = [
+        "/weather/forecast",
+        "/astronomy/sun",
+        "/adaptive_lighting/master",
+        "/sunrun/site-1",
+        "/sunrun/site-1/inverter",
+        "/appletv/devices/living",
+    ]
+    for p in no_room_paths {
+        assert ap_w9_get_dev(state, p)?.get("room")?.is_null()
+    }
+}
+
+test "ap_w9_missing_openapi_routes" {
+    let state = ap_w9_state()
+    let auth = Option<str>.Some("Bearer w9-secret")
+    let dev_id = wrath_core.uuid_new(0u64, 990u64)
+    let dev_uuid = wrath_core.uuid_to_canonical(dev_id)
+    ap_test_mount_thing_with_schemas(mut state, dev_id, "/home/office/lamp", [wrath_core.SchemaName { name: "switch", major: 1u16 }], [])
+    ap_test_put_retained(mut state, "/home/office/lamp", "switch", "{\"on\":true}", 40u64)
+
+    // All new routes require bearer auth.
+    let unauth_paths: Vec<str> = [
+        "/v1/admin/error-logs",
+        "/v1/admin/error-logs/settings",
+        "/v1/integrations/homekit/pairing",
+        "/v1/devices/$dev_uuid/snapshot",
+    ]
+    for p in unauth_paths {
+        let denied = try {
+            let _ = route_request(mut state, ap_test_req(HttpMethod.Get, p, Option<str>.None, ""), 100i64)?
+            false
+        } catch {
+            ApiError.Unauthorized => true
+            _ => ?
+        }
+        assert denied
+    }
+
+    // Error logs: empty default, record + redaction + limit, PATCH settings 200 {}, DELETE clear.
+    let el0 = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/admin/error-logs", auth, ""), 100i64)?
+    assert el0.status == 200u16
+    let el0_v = std.json.decode_value_bytes(el0.body, std.json.MAX_VALUE_DEPTH)?
+    assert el0_v.get("entries")?.len() == 0u64
+    assert el0_v.get("enabled")?.as_bool() == .Some(false)
+
+    record_error_log(mut state, "first error at /Users/alice/x with w9-secret")
+    record_error_log(mut state, "second error")
+    let el_req = HttpRequest {
+        method: HttpMethod.Get
+        path: "/v1/admin/error-logs"
+        query: [QueryParam { key: "limit", value: "1" }]
+        headers: [HttpHeader { name: "Authorization", value: "Bearer w9-secret" }]
+        body: ""
+        is_loopback: true
+    }
+    let el1 = route_request(mut state, el_req, 100i64)?
+    let el1_v = std.json.decode_value_bytes(el1.body, std.json.MAX_VALUE_DEPTH)?
+    assert el1_v.get("entries")?.len() == 1u64
+    assert el1_v.get("entries")?.at(0u64)?.get("message")?.as_str() == .Some("second error")
+    let el_all = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/admin/error-logs", auth, ""), 100i64)?
+    assert !std.text.contains(el_all.body, "/Users/alice")
+    assert !std.text.contains(el_all.body, "w9-secret")
+
+    let set_resp = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/admin/error-logs/settings", auth, "{\"enabled\":true}"), 100i64)?
+    assert set_resp.status == 200u16
+    assert set_resp.body == "{}"
+    assert state.error_logs_enabled
+
+    let clr_resp = route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/admin/error-logs", auth, ""), 100i64)?
+    assert clr_resp.status == 200u16
+    assert state.error_logs.len() == 0u64
+
+    // HomeKit pairing: 404 unknown_integration when unconfigured, 200 when populated.
+    let hk0 = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/homekit/pairing", auth, ""), 100i64)?
+    assert hk0.status == 404u16
+    let hk0_v = std.json.decode_value_bytes(hk0.body, std.json.MAX_VALUE_DEPTH)?
+    assert hk0_v.get("error")?.get("code")?.as_str() == .Some("unknown_integration")
+
+    state.homekit_setup_uri = .Some("X-HM://0023ISYWYWRTH")
+    state.homekit_pin_code = .Some("482-91-375")
+    state.homekit_paired = false
+    let hk_unpaired = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/homekit/pairing", auth, ""), 100i64)?
+    assert hk_unpaired.status == 200u16
+    let hk_u_v = std.json.decode_value_bytes(hk_unpaired.body, std.json.MAX_VALUE_DEPTH)?
+    assert hk_u_v.get("setup_uri")?.as_str() == .Some("X-HM://0023ISYWYWRTH")
+    assert hk_u_v.get("pin_code")?.as_str() == .Some("482-91-375")
+    assert hk_u_v.get("setup_code")?.as_str() == .Some("482-91-375")
+    assert hk_u_v.get("paired")?.as_bool() == .Some(false)
+    assert hk_u_v.get("locked")?.as_bool() == .Some(false)
+
+    // Paired without an open pairing window omits setup_uri, pin_code, and setup_code (H-3).
+    state.homekit_paired = true
+    let hk1 = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/homekit/pairing", auth, ""), 101i64)?
+    assert hk1.status == 200u16
+    assert !std.text.contains(hk1.body, "setup_uri")
+    assert !std.text.contains(hk1.body, "pin_code")
+    assert !std.text.contains(hk1.body, "setup_code")
+    assert !std.text.contains(hk1.body, "482-91-375")
+    let hk1_v = std.json.decode_value_bytes(hk1.body, std.json.MAX_VALUE_DEPTH)?
+    assert hk1_v.get("paired")?.as_bool() == .Some(true)
+    assert hk1_v.get("locked")?.as_bool() == .Some(false)
+
+    // Even with a stale open pairing window, paired == true never exposes pairing codes (H-3).
+    state.homekit_pairing_window_open = true
+    let hk_open = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/homekit/pairing", auth, ""), 102i64)?
+    assert hk_open.status == 200u16
+    assert !std.text.contains(hk_open.body, "setup_uri")
+    assert !std.text.contains(hk_open.body, "pin_code")
+    assert !std.text.contains(hk_open.body, "setup_code")
+    assert !std.text.contains(hk_open.body, "482-91-375")
+    let hk_o_v = std.json.decode_value_bytes(hk_open.body, std.json.MAX_VALUE_DEPTH)?
+    assert hk_o_v.get("paired")?.as_bool() == .Some(true)
+    assert hk_o_v.get("locked")?.as_bool() == .Some(false)
+    state.homekit_pairing_window_open = false
+
+    // Device snapshot returns 404 for non-camera / unavailable snapshot (never device JSON).
+    let dev_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices/$dev_uuid", auth, ""), 100i64)?
+    let snap_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices/$dev_uuid/snapshot", auth, ""), 100i64)?
+    assert snap_resp.status == 404u16
+    assert snap_resp.body != dev_resp.body
+
+    // OpenAPI exposes the added routes.
+    let oa = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/openapi.json", auth, ""), 100i64)?
+    assert std.text.contains(oa.body, "/v1/admin/error-logs")
+    assert std.text.contains(oa.body, "/v1/admin/error-logs/settings")
+    assert std.text.contains(oa.body, "/v1/integrations/homekit/pairing")
+    assert std.text.contains(oa.body, "/v1/devices/{id}/snapshot")
+}
+
+test "ap_w10_light_named_switches_and_media_player_idle" {
+    let state = ap_w9_state()
+    let s_sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+    let s_mp = wrath_core.SchemaName { name: "media_player", major: 1u16 }
+    let s_av = wrath_core.SchemaName { name: "availability", major: 1u16 }
+    let s_nm = wrath_core.SchemaName { name: "name", major: 1u16 }
+
+    let light_paths: Vec<str> = [
+        "/home/insteon/garage/garage_overheads",
+        "/home/insteon/yard/landscape_lighting",
+        "/home/insteon/yard/side_yard_light",
+        "/home/insteon/kitchen/sink_light",
+        "/home/insteon/kitchen/island_lights",
+        "/home/insteon/bedroom/reading_lamp",
+        "/home/insteon/living/floor_lamps",
+        "/home/insteon/hall/hall_overhead",
+        "/home/insteon/dining/dining_chandelier",
+        "/home/insteon/foyer/entry_sconce",
+        "/home/insteon/closet/Light",
+        "/home/insteon/den/lamp",
+    ]
+    let next_id: u64 = 1000u64
+    for p in light_paths {
+        ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, next_id), p, [s_sw.clone()], [])
+        next_id += 1u64
+        assert ap_w9_get_dev(state, p)?.get("kind")?.as_str() == .Some("light")
+    }
+
+    let switch_paths: Vec<str> = [
+        "/home/insteon/patio/rear_patio_dining",
+        "/home/insteon/patio/rear_patio_family_room",
+        "/home/insteon/47.ad.8c",
+    ]
+    for p in switch_paths {
+        ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, next_id), p, [s_sw.clone()], [])
+        next_id += 1u64
+        assert ap_w9_get_dev(state, p)?.get("kind")?.as_str() == .Some("switch")
+    }
+
+    let atv_path = "/appletv/devices/theater"
+    ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, next_id), atv_path, [move s_mp, move s_av, move s_nm], [])
+    let atv_empty = ap_w9_get_dev(state, atv_path)?
+    assert atv_empty.get("kind")?.as_str() == .Some("media_player")
+    assert atv_empty.get("summary")?.as_str() == .Some("Idle")
+
+    ap_test_put_retained(mut state, atv_path, "name", "{\"name\":\"Theater Apple TV\"}", 50u64)
+    assert ap_w9_get_dev(state, atv_path)?.get("summary")?.as_str() == .Some("Idle")
+
+    ap_test_put_retained(mut state, atv_path, "availability", "{\"available\":false}", 51u64)
+    assert ap_w9_get_dev(state, atv_path)?.get("summary")?.as_str() == .Some("Offline")
+}
+
+test "ap_w13_request_response_change_text_approvals_and_layout" {
+    // 1. ap_change_text formatting and fallback.
+    assert ap_change_text("on_off@1", "{\"on\":true}") == "Turn on"
+    assert ap_change_text("on_off@1", "{\"on\":false}") == "Turn off"
+    assert ap_change_text("brightness@1", "{\"level\":50}") == "Set brightness to 50%"
+    assert ap_change_text("brightness@1", "{\"level\":0.5}") == "Set brightness to 50%"
+    assert ap_change_text("brightness.request@1", "{\"level\":50}") == "Set brightness to 50%"
+    assert ap_change_text("cover.request@1", "{\"action\":\"open\"}") == "Open"
+    assert ap_change_text("cover.request@1", "{\"action\":\"close\"}") == "Close"
+    assert ap_change_text("lock.request@1", "{\"locked\":true}") == "Lock"
+    assert ap_change_text("lock.request@1", "{\"locked\":false}") == "Unlock"
+    assert ap_change_text("thermostat.request@1", "{\"mode\":\"cool\"}") == "Set thermostat to cool"
+    assert ap_change_text("custom.op@1", "{}") == "Send custom.op@1"
+    assert ap_change_text("custom.op@1", "not-json") == "Send custom.op@1"
+
+    // 2. ap_encode_request_response encodes Response, change_json, and request.rejected@1 rejection.
+    let cid = wrath_core.uuid_new(0x0102_0304_0506_4708u64, 0x890a_0b0c_0d0e_0f10u64)
+    let cid_str = wrath_core.uuid_to_canonical(cid)
+    let resp_ev = ap_test_make_event("/lights/desk", "on_off", "{\"ok\":true}", 20u64, 1_700_000_000_000_000_000i64)
+    resp_ev.kind = wrath_core.EventKind.Response
+    let rr_null = std.json.decode_value_bytes(
+        ap_encode_request_response(cid, resp_ev, Option<str>.None),
+        std.json.MAX_VALUE_DEPTH,
+    )?
+    assert rr_null.get("correlation_id")?.as_str() == .Some(cid_str.clone())
+    assert rr_null.get("change")?.is_null()
+    let rr_out = rr_null.get("outcome")?
+    assert rr_out.get("kind")?.get("type")?.as_str() == .Some("response")
+    assert rr_out.get("kind")?.get("correlation_id")?.as_str() == .Some(cid_str.clone())
+    assert rr_out.get("schema")?.as_str() == .Some("on_off@1")
+    assert rr_out.get("thing_id")?.get("generation")?.as_u64() == .Some(1u64)
+    assert rr_out.get("emitter")?.as_str() == .Some("/adapters/adapter-1")
+
+    let rr_chg = std.json.decode_value_bytes(
+        ap_encode_request_response(cid, resp_ev, .Some("{\"undo_token\":\"u1\"}")),
+        std.json.MAX_VALUE_DEPTH,
+    )?
+    assert rr_chg.get("change")?.get("undo_token")?.as_str() == .Some("u1")
+
+    let rej_payload = "{\"correlation_id\":\"${cid_str}\",\"reason\":{\"code\":\"timeout\"}}"
+    let rej_ev = ap_test_make_event("/lights/desk", "request.rejected", rej_payload, 21u64, 1_700_000_000_000_000_000i64)
+    rej_ev.kind = wrath_core.EventKind.System
+    let rr_rej = std.json.decode_value_bytes(
+        ap_encode_request_response(cid, rej_ev, Option<str>.None),
+        std.json.MAX_VALUE_DEPTH,
+    )?
+    assert rr_rej.get("outcome")?.get("kind")?.get("type")?.as_str() == .Some("rejection")
+    assert rr_rej.get("outcome")?.get("kind")?.get("correlation_id")?.as_str() == .Some(cid_str.clone())
+    assert rr_rej.get("outcome")?.get("kind")?.get("reason")?.get("code")?.as_str() == .Some("timeout")
+
+    // 3. POST /v1/requests without any subscriber route still returns RequestResponse + 5000ms deadline.
+    let state = ap_test_command_state(.Some("w13-tok"))?
+    let auth = Option<str>.Some("Bearer w13-tok")
+    ap_w5_grant_action(mut state, "api:bearer", wrath_core.PrincipalKind.Human, wrath_core.BusAction.Request, 90u64, 1010i64)?
+    ap_w5_grant_action(mut state, "api:bearer", wrath_core.PrincipalKind.Human, wrath_core.BusAction.Emit, 91u64, 1012i64)?
+    state.kernel.routes = std.BTreeMap.new<wrath_core.RouteId, wrath_core.Route>()
+    let req_resp = route_request(
+        mut state,
+        ap_test_req(
+            HttpMethod.Post,
+            "/v1/requests",
+            auth,
+            "{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":true},\"deadline_ms\":5000}",
+        ),
+        10_000_000_000i64,
+    )?
+    assert req_resp.status == 200u16
+    let req_val = std.json.decode_value_bytes(req_resp.body, std.json.MAX_VALUE_DEPTH)?
+    let req_cid_ok = match req_val.get("correlation_id")?.as_str() {
+        .Some(cs) => {
+            let cid_match = req_val.get("outcome")?.get("kind")?.get("correlation_id")?.as_str() == .Some(cs.clone())
+            let deadline_ok = match ap_try_parse_uuid(cs)? {
+                .Some(u) => match state.kernel.pending_requests.get_cloned(wrath_core.CorrelationId { id: u }) {
+                    .Some(pr) => pr.deadline_ns == 15_000_000_000i64
+                    .None => false
+                }
+                .None => false
+            }
+            cid_match && deadline_ok
+        }
+        .None => false
+    }
+    assert req_cid_ok
+
+    // 4. POST /v1/events returns flat event_id + event object and publishes to SSE subscriber.
+    let sub_cfg = sse_subscribe_config_default()
+    sub_cfg.include_retained = false
+    state.auth_principal_id = AP_DEFAULT_BEARER_PRINCIPAL_ID
+    let sub = sse_subscribe(mut state, sub_cfg)?
+    state.auth_principal_id = ""
+    let em_resp = route_request(
+        mut state,
+        ap_test_req(HttpMethod.Post, "/v1/events", auth, "{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":true}}"),
+        11_000_000_000i64,
+    )?
+    assert em_resp.status == 201u16
+    let em_val = std.json.decode_value_bytes(em_resp.body, std.json.MAX_VALUE_DEPTH)?
+    let em_id = em_val.get("event_id")?.as_str()
+    assert em_id is .Some(_)
+    assert em_val.get("event")?.get("id")?.as_str() == em_id
+    assert em_val.get("event")?.get("path")?.as_str() == .Some("/lights/desk")
+    let drained = sse_drain_frames(mut state, sub.id, 10u64)?
+    assert drained.len() == 1u64
+    assert std.text.contains(drained[0u64].data, "/lights/desk")
+
+    // 5. GET /v1/approvals emits change and parsed payload; expired POST leaves entry intact and returns 409.
+    let exp_id = wrath_core.uuid_new(0u64, 888u64)
+    let exp_cid = wrath_core.uuid_new(0u64, 889u64)
+    let exp_canon = wrath_core.uuid_to_canonical(exp_id)
+    let exp_cid_canon = wrath_core.uuid_to_canonical(exp_cid)
+    let exp_schema = wrath_core.SchemaName { name: "brightness", major: 1u16 }
+    let exp_tid = wrath_core.ThingId { id: wrath_core.uuid_new(0u64, 99u64) }
+    let exp_hash = wrath_core.canonical_request_payload_hash(exp_tid, exp_schema, "{\"level\":50}")
+    let exp_at = ap_format_rfc3339_ns(5_000_000_000i64)
+    wrath_core.open_approval(mut state.kernel, wrath_core.PendingApproval {
+        approval_id: exp_id
+        requester_id: "llm:agent"
+        path: wrath_core.ThingPath { raw: "/lights/desk" }
+        schema: exp_schema
+        payload_json: "{\"level\":50}"
+        reason: "Dim lamp"
+        created_at_ns: 1_000_000_000i64
+        deadline_ns: 5_000_000_000i64
+        correlation_id: .Some(wrath_core.CorrelationId { id: exp_cid })
+        payload_hash: exp_hash.clone()
+    })?
+    let al = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/approvals", auth, ""), 12_000_000_000i64)?
+    let a0 = std.json.decode_value_bytes(al.body, std.json.MAX_VALUE_DEPTH)?.get("approvals")?.at(0u64)?
+    assert a0.get("change")?.as_str() == .Some("Set brightness to 50%")
+    assert a0.get("payload")?.get("level")?.as_i64() == .Some(50i64)
+    let exp_post = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$exp_canon", auth, "{\"approved\":true,\"correlation_id\":\"$exp_cid_canon\",\"payload_hash\":\"$exp_hash\",\"expires_at\":\"$exp_at\"}"), 12_000_000_000i64)?
+    assert exp_post.status == 409u16
+    assert state.kernel.pending_approvals.contains(exp_id)
+
+    // 6. Integration settings maps source "config" -> "config_file".
+    state.integrations.insert("lutron", ApiIntegration {
+        id: "lutron"
+        name: "Lutron"
+        status: "running"
+        source: "config"
+        settings_json: "{\"host\":\"10.0.0.2\"}"
+    })
+    let set_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/lutron/settings", auth, ""), 12_000_000_000i64)?
+    assert set_resp.status == 200u16
+    assert std.json.decode_value_bytes(set_resp.body, std.json.MAX_VALUE_DEPTH)?.get("source")?.as_str() == .Some("config_file")
+
+    // 7. Fallback SSE layout frame uses fresh UUID (not fixed epoch-0 placeholder).
+    let rstate = ap_w5_test_state()
+    rstate.kernel.clock.last_ns = 1_700_000_000_000_000_000i64
+    let rauth = Option<str>.Some("Bearer w5-secret")
+    let kit_id = wrath_core.uuid_new(0u64, 501u64)
+    let den_id = wrath_core.uuid_new(0u64, 502u64)
+    let sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+    ap_test_mount_thing_with_schemas(mut rstate, kit_id, "/home/kitchen/pendant", [sw.clone()], [])
+    ap_test_mount_thing_with_schemas(mut rstate, den_id, "/home/den/floor", [move sw], [])
+    ap_test_put_retained(mut rstate, "/home/kitchen/pendant", "switch", "{\"on\":true}", 1u64)
+    ap_test_put_retained(mut rstate, "/home/den/floor", "switch", "{\"on\":false}", 2u64)
+    rstate.device_names.insert("/home/den/floor", "Floor Lamp")
+    let fb_req = HttpRequest {
+        method: HttpMethod.Get
+        path: "/v1/events"
+        query: [QueryParam { key: "schema", value: "home.layout%401" }]
+        headers: [HttpHeader { name: "Authorization", value: "Bearer w5-secret" }]
+        body: ""
+        is_loopback: true
+    }
+    let fb_sse = route_request(mut rstate, fb_req, 1_700_000_000_000_000_000i64)?
+    assert std.text.contains(fb_sse.body, "\"schema\":\"home.layout@1\"")
+    assert !std.text.contains(fb_sse.body, "00000000-0000-4000-8000-000000000001")
+    assert !std.text.contains(fb_sse.body, "1970-01-01T00:00:00")
+
+    // 8. Suggested rooms appear in GET /v1/rooms, reserved slug gets "-room", rename/move/delete publish home.layout@1.
+    let rsub_cfg = sse_subscribe_config_default()
+    rsub_cfg.include_retained = false
+    rstate.auth_principal_id = AP_DEFAULT_BEARER_PRINCIPAL_ID
+    let rsub = sse_subscribe(mut rstate, rsub_cfg)?
+    rstate.auth_principal_id = ""
+    let rl = route_request(mut rstate, ap_test_req(HttpMethod.Get, "/v1/rooms", rauth, ""), 1_700_000_000_000_000_000i64)?
+    let rarr = std.json.decode_value_bytes(rl.body, std.json.MAX_VALUE_DEPTH)?.get("rooms")?
+    assert rarr.len() == 2u64
+    assert rarr.at(0u64)?.get("id")?.as_str() == .Some("den")
+    assert rarr.at(1u64)?.get("id")?.as_str() == .Some("kitchen")
+
+    let ch = route_request(mut rstate, ap_test_req(HttpMethod.Post, "/v1/rooms", rauth, "{\"name\":\"Home\"}"), 1_700_000_000_000_000_000i64)?
+    assert ch.status == 201u16
+    assert std.json.decode_value_bytes(ch.body, std.json.MAX_VALUE_DEPTH)?.get("room")?.get("id")?.as_str() == .Some("home-room")
+
+    let rk = route_request(mut rstate, ap_test_req(HttpMethod.Patch, "/v1/rooms/kitchen", rauth, "{\"name\":\"Galley\"}"), 1_700_000_000_000_000_000i64)?
+    assert rk.status == 200u16
+    assert std.json.decode_value_bytes(rk.body, std.json.MAX_VALUE_DEPTH)?.get("room")?.get("name")?.as_str() == .Some("Galley")
+
+    let kit_uuid = wrath_core.uuid_to_canonical(kit_id)
+    let den_uuid = wrath_core.uuid_to_canonical(den_id)
+    let mv_kit = route_request(mut rstate, ap_test_req(HttpMethod.Put, "/v1/devices/$kit_uuid/room", rauth, "{\"room\":\"den\"}"), 1_700_000_000_000_000_000i64)?
+    assert mv_kit.status == 200u16
+    let rn_den = route_request(mut rstate, ap_test_req(HttpMethod.Patch, "/v1/devices/$den_uuid", rauth, "{\"name\":\"Reading Lamp\"}"), 1_700_000_000_000_000_000i64)?
+    assert rn_den.status == 200u16
+
+    let dd = route_request(mut rstate, ap_test_req(HttpMethod.Delete, "/v1/rooms/den", rauth, ""), 1_700_000_000_000_000_000i64)?
+    assert dd.status == 200u16
+    assert std.json.decode_value_bytes(dd.body, std.json.MAX_VALUE_DEPTH)?.get("devices_unassigned")?.as_u64() == .Some(2u64)
+    let rl2 = route_request(mut rstate, ap_test_req(HttpMethod.Get, "/v1/rooms", rauth, ""), 1_700_000_000_000_000_000i64)?
+    let rarr2 = std.json.decode_value_bytes(rl2.body, std.json.MAX_VALUE_DEPTH)?.get("rooms")?
+    assert rarr2.len() == 2u64
+    assert rarr2.at(0u64)?.get("id")?.as_str() == .Some("home-room")
+    assert rarr2.at(1u64)?.get("id")?.as_str() == .Some("kitchen")
+
+    let lkey = wrath_core.RetainedKey {
+        path: wrath_core.ThingPath { raw: "/system/home/layout" }
+        schema: wrath_core.SchemaName { name: "home.layout", major: 1u16 }
+    }
+    assert rstate.kernel.retained.contains(lkey)
+    let rframes = sse_drain_frames(mut rstate, rsub.id, 10u64)?
+    assert rframes.len() == 5u64
+    assert std.text.contains(rframes[4u64].data, "\"schema\":\"home.layout@1\"")
+    assert std.text.contains(rframes[4u64].data, "Reading Lamp")
+}
+
+test "ap_w14_rooms_suffix_and_lutron_suggested_rooms" {
+    let state = ap_w9_state()
+    let auth = Option<str>.Some("Bearer w9-secret")
+    let sw = wrath_core.SchemaName { name: "switch", major: 1u16 }
+    let paths: Vec<str> = [
+        "/hue/rooms/living-room",
+        "/hue/rooms/living-room/desk-lamp",
+        "/home/hue/rooms/office",
+        "/lutron/garage/garage_occupancy",
+        "/home/lutron/garage/garage_door",
+        "/lutron/attic/fan",
+        "/home/insteon/switch/47.ad.8c",
+        "/home/nest/thermostat/0",
+        "/weather/forecast",
+        "/astronomy/sun",
+        "/adaptive_lighting/master",
+        "/sunrun/site-1",
+        "/sunrun/site-1/inverter",
+    ]
+    let next_id: u64 = 1400u64
+    for p in paths {
+        ap_test_mount_thing_with_schemas(mut state, wrath_core.uuid_new(0u64, next_id), p, [sw.clone()], [])
+        next_id += 1u64
+    }
+    state.rooms.insert("living-room", ApiRoom { id: "living-room", name: "Living Room" })
+    state.device_rooms.insert("/hue/rooms/living-room/desk-lamp", "living-room")
+    state.device_rooms.insert("/lutron/attic/fan", "")
+
+    let lr = ap_w9_get_dev(state, "/hue/rooms/living-room")?
+    assert lr.get("room")?.as_str() == .Some("Living Room")
+    assert lr.get("room_id")?.as_str() == .Some("living-room")
+    assert lr.get("room_source")?.as_str() == .Some("suggested")
+
+    let off = ap_w9_get_dev(state, "/home/hue/rooms/office")?
+    assert off.get("room")?.as_str() == .Some("Office")
+    assert off.get("room_id")?.as_str() == .Some("office")
+
+    let g1 = ap_w9_get_dev(state, "/lutron/garage/garage_occupancy")?
+    assert g1.get("room")?.as_str() == .Some("Garage")
+    assert g1.get("room_id")?.as_str() == .Some("garage")
+    assert g1.get("room_source")?.as_str() == .Some("suggested")
+
+    let g2 = ap_w9_get_dev(state, "/home/lutron/garage/garage_door")?
+    assert g2.get("room")?.as_str() == .Some("Garage")
+    assert g2.get("room_id")?.as_str() == .Some("garage")
+
+    let attic = ap_w9_get_dev(state, "/lutron/attic/fan")?
+    assert attic.get("room")?.is_null()
+    assert attic.get("room_source")?.as_str() == .Some("assigned")
+
+    assert ap_w9_get_dev(state, "/home/insteon/switch/47.ad.8c")?.get("room")?.is_null()
+    assert ap_w9_get_dev(state, "/home/nest/thermostat/0")?.get("room")?.as_str() == .Some("Thermostat")
+    assert ap_w9_get_dev(state, "/weather/forecast")?.get("room")?.is_null()
+    assert ap_w9_get_dev(state, "/astronomy/sun")?.get("room")?.is_null()
+    assert ap_w9_get_dev(state, "/adaptive_lighting/master")?.get("room")?.is_null()
+    assert ap_w9_get_dev(state, "/sunrun/site-1")?.get("room")?.is_null()
+    assert ap_w9_get_dev(state, "/sunrun/site-1/inverter")?.get("room")?.is_null()
+
+    let r_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/rooms", auth, ""), 1000i64)?
+    assert r_resp.status == 200u16
+    let rooms = std.json.decode_value_bytes(r_resp.body, std.json.MAX_VALUE_DEPTH)?.get("rooms")?
+    assert rooms.len() == 4u64
+    assert rooms.at(0u64)?.get("id")?.as_str() == .Some("living-room")
+    assert rooms.at(0u64)?.get("device_count")?.as_u64() == .Some(2u64)
+    assert rooms.at(1u64)?.get("id")?.as_str() == .Some("garage")
+    assert rooms.at(1u64)?.get("device_count")?.as_u64() == .Some(2u64)
+    assert rooms.at(2u64)?.get("id")?.as_str() == .Some("office")
+    assert rooms.at(2u64)?.get("device_count")?.as_u64() == .Some(1u64)
+    assert rooms.at(3u64)?.get("id")?.as_str() == .Some("thermostat")
+    assert rooms.at(3u64)?.get("device_count")?.as_u64() == .Some(1u64)
+}
+
+test "ap_w17_approvals_integration_admin_and_snapshot" {
+    let state = ap_test_command_state(.Some("w17-s"))?
+    let auth = Option<str>.Some("Bearer w17-s")
+    let desk_id = wrath_core.uuid_new(0u64, 99u64)
+    let desk_uuid = wrath_core.uuid_to_canonical(desk_id)
+
+    // Grant Ask to api:bearer (Client) so POST /v1/requests opens an approval + emits grant.ask@1.
+    let cli_p = wrath_core.make_principal(AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Client, wrath_core.SubscriberClass.Standard)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move cli_p }, 1010i64)?
+    let ask_grant = wrath_core.Grant {
+        id: wrath_core.uuid_new(0u64, 701u64)
+        principal_id: AP_DEFAULT_BEARER_PRINCIPAL_ID
+        issued_by: "sys"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Ask
+        action: wrath_core.BusAction.Request
+        path: wrath_core.PathGlob { raw: "/**" }
+        schema: wrath_core.SchemaPattern.Any
+        expires_at_ns: Option<i64>.None
+        constraints: wrath_core.GrantConstraints {
+            max_per_window: Option<u32>.None
+            window_ns: Option<i64>.None
+            deny_tainted: false
+            payload_hash_hex: Option<str>.None
+            max_hops: Option<u16>.None
+        }
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.AddGrant { grant: move ask_grant }, 1011i64)?
+
+    // Subscribe to SSE before sending the Ask-gated request (grant Subscribe so requester can observe its own grant.ask@1).
+    ap_w5_grant_action(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Client, wrath_core.BusAction.Subscribe, 702u64, 1012i64)?
+    let sub_cfg = sse_subscribe_config_default()
+    sub_cfg.include_retained = false
+    state.auth_principal_id = AP_DEFAULT_BEARER_PRINCIPAL_ID
+    let sub = sse_subscribe(mut state, sub_cfg)?
+    state.auth_principal_id = ""
+
+    let pending_resp = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", auth, "{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":true}}"), 2_000_000_000i64)?
+    assert pending_resp.status == 202u16
+    let pv = std.json.decode_value_bytes(pending_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert pv.get("status")?.as_str() == .Some("pending_approval")
+    assert pv.get("approval_id")?.as_str() is .Some(_)
+    assert pv.get("correlation_id")?.as_str() is .Some(_)
+    assert state.kernel.pending_approvals.len() == 1u64
+    let drained = sse_drain_frames(mut state, sub.id, 10u64)?
+    assert drained.len() == 1u64
+    assert std.text.contains(drained[0u64].data, "grant.ask@1")
+
+    // POST /v1/approvals returns 202 ApprovalTicket.
+    let req_app_body = "{\"device_id\":\"$desk_uuid\",\"request\":{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":false}},\"reason\":\"Save power\"}"
+    let ticket_resp = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals", auth, req_app_body), 3_000_000_000i64)?
+    assert ticket_resp.status == 202u16
+    let tv = std.json.decode_value_bytes(ticket_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert tv.get("device_id")?.as_str() == .Some(desk_uuid.clone())
+    assert tv.get("reason")?.as_str() == .Some("Save power")
+    assert tv.get("hazard")?.as_str() == .Some("normal")
+    assert tv.get("requested_change")?.as_str() == .Some("Turn off")
+
+    // Non-admin Client gets 403 root_only on integration admin routes (never 404/405).
+    let r_forb = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/integrations/hue", auth, "{}"), 3_000_000_000i64)?
+    assert r_forb.status == 403u16
+    assert std.json.decode_value_bytes(r_forb.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("root_only")
+
+    // Admin Human gets 501 not_available (never 404/405) on all 8 mounted integration admin/pairing routes.
+    let admin_state = ap_w5_test_state()
+    let admin_auth = Option<str>.Some("Bearer w5-secret")
+    let a1 = route_request(mut admin_state, ap_test_req(HttpMethod.Post, "/v1/integrations/hue", admin_auth, "{}"), 100i64)?
+    let a2 = route_request(mut admin_state, ap_test_req(HttpMethod.Patch, "/v1/integrations/hue", admin_auth, "{}"), 100i64)?
+    let a3 = route_request(mut admin_state, ap_test_req(HttpMethod.Delete, "/v1/integrations/hue", admin_auth, ""), 100i64)?
+    let a4 = route_request(mut admin_state, ap_test_req(HttpMethod.Post, "/v1/integrations/hue/pairing", admin_auth, "{}"), 100i64)?
+    let a5 = route_request(mut admin_state, ap_test_req(HttpMethod.Get, "/v1/integrations/pairing/p1", admin_auth, ""), 100i64)?
+    let a6 = route_request(mut admin_state, ap_test_req(HttpMethod.Post, "/v1/integrations/pairing/p1", admin_auth, "{}"), 100i64)?
+    let a7 = route_request(mut admin_state, ap_test_req(HttpMethod.Delete, "/v1/integrations/pairing/p1", admin_auth, ""), 100i64)?
+    let a8 = route_request(mut admin_state, ap_test_req(HttpMethod.Post, "/v1/integrations/homekit/pairing", admin_auth, "{}"), 100i64)?
+    assert a1.status == 501u16 && a2.status == 501u16 && a3.status == 501u16 && a4.status == 501u16
+    assert a5.status == 501u16 && a6.status == 501u16 && a7.status == 501u16 && a8.status == 501u16
+    assert std.json.decode_value_bytes(a1.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("not_available")
+    assert parse_integration_admin_route(HttpMethod.Post, "/v1/integrations/homekit/pairing") == .Some(IntegrationAdminRoute.StartHomekitPairing)
+    assert parse_integration_admin_route(HttpMethod.Get, "/v1/integrations/pairing/abc") == .Some(IntegrationAdminRoute.GetPairing { pairing_id: "abc" })
+
+    // Camera snapshot: inline valid JPEG returns 200 image/jpeg + raw JPEG magic bytes; invalid/missing returns 404.
+    let cam_id = wrath_core.uuid_new(0u64, 555u64)
+    let cam_uuid = wrath_core.uuid_to_canonical(cam_id)
+    let cam_sc = wrath_core.SchemaName { name: "camera.snapshot", major: 1u16 }
+    ap_test_mount_thing_with_schemas(mut admin_state, cam_id, "/cameras/front", [cam_sc.clone()], [])
+    let jpeg_bytes: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 0x00u8, 0x02u8, 0xffu8, 0xd9u8]
+    let jpeg_b64 = std.enc.base64_str(jpeg_bytes, std.enc.Base64.Standard)
+    let snap_ev = wrath_core.Event {
+        id: wrath_core.EventId { id: wrath_core.uuid_new(0u64, 556u64) }
+        bus_id: admin_state.kernel.bus_id
+        kind: wrath_core.EventKind.Fact
+        path: wrath_core.ThingPath { raw: "/cameras/front" }
+        thing_id: wrath_core.ThingId { id: cam_id }
+        schema: cam_sc.clone()
+        payload_json: "{\"camera\":\"front\",\"path\":\"/snap\",\"kind\":\"jpeg\",\"requires_auth\":false,\"observed_at\":\"2026-01-01T00:00:00Z\",\"jpeg_b64\":\"$jpeg_b64\"}"
+        payload_hash_hex: "00"
+        timestamp_ns: 1000i64
+        causality: wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: Option<wrath_core.CorrelationId>.None
+            hop_count: 0u16
+            taint: wrath_core.Taint.Clean
+        }
+        provenance: wrath_core.Provenance {
+            principal_id: "adapter-1"
+            origin: wrath_core.EventOrigin.Local
+            physical_control: false
+        }
+    }
+    admin_state.kernel.retained.insert(wrath_core.RetainedKey {
+        path: wrath_core.ThingPath { raw: "/cameras/front" }
+        schema: cam_sc
+    }, move snap_ev)
+    let bin_snap = handle_get_device_snapshot_bytes(admin_state, cam_uuid)?
+    assert bin_snap.status == 200u16
+    assert bin_snap.content_type == "image/jpeg"
+    assert bin_snap.body.len() == 8u64
+    assert bin_snap.body[0u64] == 0xffu8 && bin_snap.body[1u64] == 0xd8u8 && bin_snap.body[2u64] == 0xffu8
+    let http_snap = route_request(mut admin_state, ap_test_req(HttpMethod.Get, "/v1/devices/$cam_uuid/snapshot", admin_auth, ""), 100i64)?
+    assert http_snap.status == 200u16
+    assert http_snap.content_type == "image/jpeg"
+    let miss_snap = route_request(mut admin_state, ap_test_req(HttpMethod.Get, "/v1/devices/does-not-exist/snapshot", admin_auth, ""), 100i64)?
+    assert miss_snap.status == 404u16
+
+    // Approval text helpers match Rust approvals.rs.
+    assert ap_approval_action_text("lock.request@1") == "Change lock"
+    assert ap_approval_requester_text("/principals/root") == "Hub owner"
+    assert ap_approval_requester_text("/adapters/flow") == "A routine"
+    assert ap_approval_requester_text("/principals/my-agent") == "My Agent"
+    assert ap_approval_reason_text("newly mounted device") == "This device was added recently, so changes to it need your approval first."
+    assert normalize_integration_state("Error", true) == "failed"
+}
+
+test "ap_w19_grants_and_admin_follow_authenticated_principal" {
+    let state = ap_test_command_state(.Some("w19-root"))?
+    ap_w5_grant_action(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Request, 910u64, 1010i64)?
+
+    let agent_id = "/principals/opencode-mac"
+    let agent_p = wrath_core.make_principal(agent_id, wrath_core.PrincipalKind.Llm, wrath_core.SubscriberClass.Restricted)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move agent_p }, 1012i64)?
+    ap_test_w19_add_grant(mut state, agent_id, 911u64, wrath_core.GrantEffect.Allow, "switch", 1013i64)?
+    ap_test_w19_add_grant(mut state, agent_id, 912u64, wrath_core.GrantEffect.Deny, "cover", 1014i64)?
+
+    let agent_tok = "wrath_p_w19_grants_agent"
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: agent_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex(agent_tok)
+        revoked: false
+        role: "agent"
+    })
+
+    let root_auth = Option<str>.Some("Bearer w19-root")
+    let agent_auth = Option<str>.Some("Bearer $agent_tok")
+
+    // GET /v1/grants returns the authenticated agent's own principal, role, kind, and 2 grants.
+    let ag_grants = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", agent_auth.clone(), ""), 2000i64)?
+    assert ag_grants.status == 200u16
+    let ag_val = std.json.decode_value_bytes(ag_grants.body, std.json.MAX_VALUE_DEPTH)?
+    assert ag_val.get("principal")?.as_str() == .Some(agent_id.clone())
+    assert ag_val.get("role")?.as_str() == .Some("agent")
+    assert ag_val.get("kind")?.as_str() == .Some("llm_agent")
+    assert ag_val.get("subscriber_class")?.as_str() == .Some("agent")
+    assert ag_val.get("critical_rule")?.as_str() == .Some("never")
+    assert ag_val.get("grants")?.len() == 2u64
+    assert state.auth_principal_id == ""
+
+    // Subsequent GET /v1/grants with root bearer returns api:bearer's 1 grant (no identity bleed).
+    let root_grants = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", root_auth.clone(), ""), 2001i64)?
+    assert root_grants.status == 200u16
+    let root_val = std.json.decode_value_bytes(root_grants.body, std.json.MAX_VALUE_DEPTH)?
+    assert root_val.get("principal")?.as_str() == .Some("/principals/root")
+    assert root_val.get("role")? is std.json.Value.Null
+    assert root_val.get("critical_rule")? is std.json.Value.Null
+    assert root_val.get("grants")?.len() == 1u64
+    assert state.auth_principal_id == ""
+
+    // GET /v1/events SSE connected frame reports the authenticated agent principal.
+    let sse_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/events", agent_auth.clone(), ""), 2002i64)?
+    assert sse_resp.status == 200u16
+    assert std.text.contains(sse_resp.body, "\"principal\":\"/principals/opencode-mac\"")
+    assert state.auth_principal_id == ""
+
+    // Integration admin route rejects the agent token (403 root_only) while root reaches 501 not_available.
+    let ag_admin = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/integrations/hue", agent_auth.clone(), "{}"), 2003i64)?
+    assert ag_admin.status == 403u16
+    assert std.json.decode_value_bytes(ag_admin.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("root_only")
+    let root_admin = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/integrations/hue", root_auth, "{}"), 2004i64)?
+    assert root_admin.status == 501u16
+    assert state.auth_principal_id == ""
+
+    // Error exit (404 NotFound) also restores auth_principal_id to "".
+    let nf_res: Result<HttpResponse, ApiError> = try route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/does-not-exist", agent_auth, ""), 2005i64)
+    assert nf_res is Result.Err { error: ApiError.NotFound { .. } }
+    assert state.auth_principal_id == ""
+}
+
+test "ap_w20_grants_rust_wire_parity" {
+    let state = ap_test_command_state(.Some("w20-root"))?
+    let agent_id = "/principals/opencode-mac"
+    let agent_p = wrath_core.make_principal(agent_id, wrath_core.PrincipalKind.Llm, wrath_core.SubscriberClass.Standard)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move agent_p }, 1010i64)?
+    let g_recv = wrath_core.Grant {
+        id: wrath_core.uuid_new(0u64, 930u64)
+        principal_id: agent_id.clone()
+        issued_by: "sys"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Allow
+        action: wrath_core.BusAction.Subscribe
+        path: wrath_core.PathGlob { raw: "/**" }
+        schema: wrath_core.SchemaPattern.Any
+        expires_at_ns: Option<i64>.None
+        constraints: wrath_core.GrantConstraints {
+            max_per_window: Option<u32>.None
+            window_ns: Option<i64>.None
+            deny_tainted: false
+            payload_hash_hex: Option<str>.None
+            max_hops: .Some(4u16)
+            deny_tainted_llm: true
+        }
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.AddGrant { grant: move g_recv }, 1011i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: agent_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-agent")
+        revoked: false
+        role: "agent"
+        subscriber_class: "agent"
+    })
+
+    let resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", .Some("Bearer tok-agent"), ""), 2000i64)?
+    assert resp.status == 200u16
+    let val = std.json.decode_value_bytes(resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert val.get("role")?.as_str() == .Some("agent")
+    assert val.get("kind")?.as_str() == .Some("llm_agent")
+    assert val.get("subscriber_class")?.as_str() == .Some("agent")
+    assert val.get("critical_rule")?.as_str() == .Some("never")
+    assert val.get("principal")?.as_str() == .Some(agent_id)
+    let g0 = val.get("grants")?.at(0u64)?
+    assert g0.get("action")?.as_str() == .Some("receive")
+    assert g0.get("created_at")?.as_str() == .Some("1970-01-01T00:00:00Z")
+    assert g0.get("issued_by")?.as_str() == .Some("/principals/root")
+    assert ap_grant_issued_by_wire("wrathd:system") == "/principals/root"
+    assert g0.get("constraints")?.get("deny_tainted_llm")?.as_bool() == .Some(true)
+    assert g0.get("constraints")?.get("max_hops")?.as_u64() == .Some(4u64)
+
+    // Verify critical_rule mapping for admin, family, guest.
+    let roles: Vec<str> = ["admin", "family", "guest"]
+    let expected: Vec<str> = ["owner", "ask_first", "never"]
+    for i in 0u64..roles.len() {
+        let r = roles[i]
+        let pid = "/principals/u-$r"
+        let hp = wrath_core.make_principal(pid, wrath_core.PrincipalKind.Human, wrath_core.SubscriberClass.Standard)?
+        let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move hp }, 2010i64 + i.to_i64())?
+        let rtok = "tok-$r"
+        state.principal_tokens.push(ApiPrincipalToken {
+            principal_id: pid
+            token_sha256_hex: ap_test_w19_sha256_hex(rtok)
+            revoked: false
+            role: r.clone()
+            subscriber_class: "standard"
+        })
+        let rr = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", .Some("Bearer $rtok"), ""), 2020i64 + i.to_i64())?
+        assert rr.status == 200u16
+        let rv = std.json.decode_value_bytes(rr.body, std.json.MAX_VALUE_DEPTH)?
+        assert rv.get("critical_rule")?.as_str() == .Some(expected[i].clone())
+        assert rv.get("subscriber_class")?.as_str() == .Some("standard")
+    }
+
+    // Verify ap_principal_wire formats bare/colon internal IDs as valid Rust PrincipalId paths.
+    assert ap_principal_wire("/adapters/hue") == "/adapters/hue"
+    assert ap_principal_wire("hue") == "/adapters/hue"
+    assert ap_principal_wire("wrathd:system") == "/system/bus"
+    assert ap_principal_wire("sys") == "/system/bus"
+    assert ap_principal_wire("wrathd:flow") == "/adapters/flow"
+    assert ap_principal_wire("wrathd:homekit") == "/adapters/homekit"
+    assert ap_principal_wire("api:bearer") == "/principals/root"
+    assert ap_principal_wire("api:loopback") == "/principals/root"
+    assert ap_principal_wire("root") == "/principals/root"
+    assert ap_principal_wire("llm:agent") == "/principals/llm-agent"
+    assert ap_principal_wire("human:adam") == "/principals/adam"
+    assert ap_principal_wire("plugin:ext") == "/plugins/ext"
+}
+
+test "ap_w22_api_wire_parity" {
+    // 1. SSE Connected frame and Event.emitter normalize bare/colon PrincipalIds to leading '/'.
+    assert sse_connected_frame("api:bearer", 1u64)
+        == "event: control\ndata: {\"type\":\"connected\",\"principal\":\"/principals/root\",\"grant_epoch\":1}\n\n"
+    assert sse_connected_frame("api:loopback", 2u64)
+        == "event: control\ndata: {\"type\":\"connected\",\"principal\":\"/principals/root\",\"grant_epoch\":2}\n\n"
+    assert sse_connected_frame("wrathd:system", 3u64)
+        == "event: control\ndata: {\"type\":\"connected\",\"principal\":\"/system/bus\",\"grant_epoch\":3}\n\n"
+    assert sse_connected_frame("", 4u64)
+        == "event: control\ndata: {\"type\":\"connected\",\"principal\":\"/principals/root\",\"grant_epoch\":4}\n\n"
+    assert sse_connected_frame("/principals/alice", 5u64)
+        == "event: control\ndata: {\"type\":\"connected\",\"principal\":\"/principals/alice\",\"grant_epoch\":5}\n\n"
+
+    let em_ev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":true}", 950u64, 1000i64)
+    em_ev.provenance.principal_id = "api:bearer"
+    let em_frame = sse_frame_from_event_wrath(em_ev)
+    let em_inner = std.json.decode_value_bytes(em_frame.data, std.json.MAX_VALUE_DEPTH)?.get("event")?
+    assert em_inner.get("emitter")?.as_str() == .Some("/principals/root")
+
+    // 2. Strict RejectionReason serialization (never {"code":"rejected"}).
+    let cid = wrath_core.uuid_new(0x0102_0304_0506_4708u64, 0x890a_0b0c_0d0e_2200u64)
+    let cases_in: Vec<str> = [
+        "{\"reason\":{\"code\":\"no_route\"}}",
+        "{\"reason\":{\"code\":\"timeout\"}}",
+        "{\"reason\":{\"code\":\"denied\"}}",
+        "{\"reason\":{\"code\":\"denied\",\"detail\":\"policy blocked\"}}",
+        "{\"reason\":{\"code\":\"loop_detected\"}}",
+        "{\"reason\":{\"code\":\"rate_limited\",\"retry_after_ms\":250}}",
+        "{\"reason\":{\"code\":\"rate_limited\",\"retry_after_ms\":0}}",
+        "{\"reason\":{\"code\":\"rate_limited\"}}",
+        "{\"reason\":{\"code\":\"rejected\"}}",
+        "{}",
+        "not-json",
+        "{\"reason\":\"timeout\"}",
+    ]
+    let reasons: Vec<std.json.Value> = []
+    for i in 0u64..cases_in.len() {
+        let rev = ap_test_make_event("/lights/desk", "request.rejected", cases_in[i], 960u64 + i, 2000i64)
+        rev.kind = wrath_core.EventKind.System
+        let dec = std.json.decode_value_bytes(ap_encode_request_response(cid, rev, Option<str>.None), std.json.MAX_VALUE_DEPTH)?
+        let r_val = dec.get("outcome")?.get("kind")?.get("reason")?
+        reasons.push(r_val.clone())
+    }
+    assert reasons[0u64].get("code")?.as_str() == .Some("no_route")
+    assert reasons[1u64].get("code")?.as_str() == .Some("timeout")
+    assert reasons[2u64].get("code")?.as_str() == .Some("denied")
+    assert reasons[2u64].get("detail")?.as_str() is .Some(_)
+    assert reasons[3u64].get("code")?.as_str() == .Some("denied")
+    assert reasons[3u64].get("detail")?.as_str() == .Some("policy blocked")
+    assert reasons[4u64].get("code")?.as_str() == .Some("loop_detected")
+    assert reasons[4u64].get("detail")?.as_str() is .Some(_)
+    assert reasons[5u64].get("code")?.as_str() == .Some("rate_limited")
+    assert reasons[5u64].get("retry_after_ms")?.as_u64() == .Some(250u64)
+    assert reasons[6u64].get("code")?.as_str() == .Some("rate_limited")
+    assert reasons[6u64].get("retry_after_ms")?.as_u64() == .Some(0u64)
+    assert reasons[7u64].get("code")?.as_str() == .Some("rate_limited")
+    assert reasons[7u64].get("retry_after_ms")?.as_u64() is .Some(_)
+    assert reasons[8u64].get("code")?.as_str() == .Some("denied")
+    assert reasons[8u64].get("detail")?.as_str() is .Some(_)
+    assert reasons[9u64].get("code")?.as_str() == .Some("denied")
+    assert reasons[9u64].get("detail")?.as_str() is .Some(_)
+    assert reasons[10u64].get("code")?.as_str() == .Some("denied")
+    assert reasons[10u64].get("detail")?.as_str() is .Some(_)
+    assert reasons[11u64].get("code")?.as_str() == .Some("timeout")
+
+    // 3. GET /v1/grants normalizes principal, omits BusAction.Admin, and maps enums strictly.
+    let state = ap_test_command_state(.Some("w22-tok"))?
+    let root_p = wrath_core.make_principal("api:bearer", wrath_core.PrincipalKind.Human, wrath_core.SubscriberClass.Trusted)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move root_p }, 1010i64)?
+    ap_w5_grant_action(mut state, "api:bearer", wrath_core.PrincipalKind.Human, wrath_core.BusAction.Emit, 980u64, 1012i64)?
+    ap_w5_grant_action(mut state, "api:bearer", wrath_core.PrincipalKind.Human, wrath_core.BusAction.Admin, 981u64, 1014i64)?
+    let root_auth = Option<str>.Some("Bearer w22-tok")
+    let gr_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", root_auth.clone(), ""), 2000i64)?
+    assert gr_resp.status == 200u16
+    let gr_v = std.json.decode_value_bytes(gr_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert gr_v.get("principal")?.as_str() == .Some("/principals/root")
+    assert gr_v.get("kind")?.as_str() == .Some("human")
+    assert gr_v.get("subscriber_class")?.as_str() == .Some("standard")
+    assert gr_v.get("grants")?.len() == 1u64
+    let g0 = gr_v.get("grants")?.at(0u64)?
+    assert g0.get("principal")?.as_str() == .Some("/principals/root")
+    assert g0.get("action")?.as_str() == .Some("emit")
+
+    assert ap_bus_action_wire(wrath_core.BusAction.Subscribe) == .Some("receive")
+    assert ap_bus_action_wire(wrath_core.BusAction.RegisterSchema) == .Some("register_schema")
+    assert ap_bus_action_wire(wrath_core.BusAction.Admin) is .None
+    assert ap_principal_kind_wire(wrath_core.PrincipalKind.Human) == "human"
+    assert ap_principal_kind_wire(wrath_core.PrincipalKind.Llm) == "llm_agent"
+    assert ap_principal_kind_wire(wrath_core.PrincipalKind.Plugin) == "external_untrusted"
+    assert ap_principal_kind_wire(wrath_core.PrincipalKind.System) == "adapter"
+    assert ap_principal_kind_wire(wrath_core.PrincipalKind.Policy) == "adapter"
+    assert ap_principal_kind_wire(wrath_core.PrincipalKind.Adapter) == "adapter"
+    assert ap_principal_kind_wire(wrath_core.PrincipalKind.Client) == "adapter"
+    assert ap_subscriber_class_wire(wrath_core.SubscriberClass.Trusted) == "standard"
+    assert ap_subscriber_class_wire(wrath_core.SubscriberClass.Restricted) == "standard"
+    assert ap_subscriber_class_wire(wrath_core.SubscriberClass.Untrusted) == "standard"
+
+    let rec_p = wrath_core.make_principal("/adapters/recorder", wrath_core.PrincipalKind.Adapter, wrath_core.SubscriberClass.Trusted)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move rec_p }, 1016i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: "/adapters/recorder"
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-rec")
+        revoked: false
+        role: "superuser"
+        subscriber_class: "storage"
+    })
+    let rec_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", .Some("Bearer tok-rec"), ""), 2001i64)?
+    let rec_v = std.json.decode_value_bytes(rec_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert rec_v.get("role")? is std.json.Value.Null
+    assert rec_v.get("critical_rule")? is std.json.Value.Null
+    assert rec_v.get("subscriber_class")?.as_str() == .Some("storage")
+
+    let cli_p = wrath_core.make_principal("client:ui", wrath_core.PrincipalKind.Client, wrath_core.SubscriberClass.Untrusted)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move cli_p }, 1017i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: "client:ui"
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-cli")
+        revoked: false
+        role: "ADMIN"
+        subscriber_class: "trusted"
+    })
+    let cli_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/grants", .Some("Bearer tok-cli"), ""), 2002i64)?
+    let cli_v = std.json.decode_value_bytes(cli_resp.body, std.json.MAX_VALUE_DEPTH)?
+    assert cli_v.get("principal")?.as_str() == .Some("/adapters/client-ui")
+    assert cli_v.get("kind")?.as_str() == .Some("adapter")
+    assert cli_v.get("role")?.as_str() == .Some("admin")
+    assert cli_v.get("subscriber_class")?.as_str() == .Some("standard")
+
+    // 4. GET /v1/approvals and grant.ask@1 normalize principal to leading '/'.
+    let ask = wrath_core.PendingApproval {
+        approval_id: wrath_core.uuid_new(0u64, 990u64)
+        requester_id: "api:bearer"
+        path: wrath_core.ThingPath { raw: "/lights/desk" }
+        schema: wrath_core.SchemaName { name: "on_off", major: 1u16 }
+        payload_json: "{\"on\":false}"
+        reason: "Confirm"
+        created_at_ns: 1_000_000_000i64
+        deadline_ns: 60_000_000_000i64
+        correlation_id: .Some(wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 991u64) })
+        payload_hash: "abcd"
+    }
+    wrath_core.open_approval(mut state.kernel, ask.clone())?
+    let al_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/approvals", root_auth.clone(), ""), 2003i64)?
+    let a0 = std.json.decode_value_bytes(al_resp.body, std.json.MAX_VALUE_DEPTH)?.get("approvals")?.at(0u64)?
+    assert a0.get("principal")?.as_str() == .Some("/principals/root")
+    let ask_ev = build_grant_ask_event(
+        state.kernel.bus_id,
+        state.kernel.system_thing_id,
+        ask,
+        wrath_core.ThingId { id: wrath_core.uuid_new(0u64, 99u64) },
+        wrath_core.EventId { id: wrath_core.uuid_new(0u64, 992u64) },
+        wrath_core.EventId { id: wrath_core.uuid_new(0u64, 993u64) },
+        false,
+    )
+    assert std.json.decode_value_bytes(ask_ev.payload_json, std.json.MAX_VALUE_DEPTH)?.get("principal")?.as_str() == .Some("/principals/root")
+
+    // 5. GET /v1/integrations preserves retrying state and retry_at_ms (omits when None).
+    assert normalize_integration_state("retrying", true) == "retrying"
+    state.integrations.insert("hue", ApiIntegration {
+        id: "hue"
+        name: "Hue"
+        status: "running"
+        enabled: true
+        retry_at_ms: Option<i64>.None
+    })
+    state.integrations.insert("insteon", ApiIntegration {
+        id: "insteon"
+        name: "Insteon"
+        status: "retrying"
+        detail: "Bridge offline"
+        enabled: true
+        retry_at_ms: .Some(1700000030000i64)
+    })
+    let int_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations", root_auth.clone(), ""), 2004i64)?
+    let ints = std.json.decode_value_bytes(int_resp.body, std.json.MAX_VALUE_DEPTH)?.get("integrations")?
+    let ih = ints.at(0u64)?
+    let ii = ints.at(1u64)?
+    assert ih.get("state")?.as_str() == .Some("running")
+    assert ap_obj_field(ih, "retry_at_ms") is .None
+    assert ii.get("state")?.as_str() == .Some("retrying")
+    assert ii.get("retry_at_ms")?.as_i64() == .Some(1700000030000i64)
+
+    // 6. Structured error logs: auto-parsing flat lines, record_error_log_structured, redaction, clear.
+    record_error_log(mut state, "[warn] insteon: foo")
+    record_error_log(mut state, "[PATH] /Users/alice/x: boom")
+    record_error_log_structured(mut state, "2026-12-22T12:34:56.789Z", "error", "hue", "bridge 401 w22-tok")
+    let el_resp = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/admin/error-logs", root_auth.clone(), ""), 2005i64)?
+    assert el_resp.status == 200u16
+    assert !std.text.contains(el_resp.body, "w22-tok")
+    assert !std.text.contains(el_resp.body, "/Users/alice")
+    let el_v = std.json.decode_value_bytes(el_resp.body, std.json.MAX_VALUE_DEPTH)?
+    let ents = el_v.get("entries")?
+    assert ents.len() == 3u64
+    let e0 = ents.at(0u64)?
+    assert e0.get("timestamp")?.as_str() == .Some("")
+    assert e0.get("level")?.as_str() == .Some("WARN")
+    assert e0.get("target")?.as_str() == .Some("insteon")
+    assert e0.get("message")?.as_str() == .Some("foo")
+    let e1 = ents.at(1u64)?
+    assert e1.get("level")?.as_str() == .Some("ERROR")
+    assert e1.get("target")?.as_str() == .Some("wrath")
+    let e2 = ents.at(2u64)?
+    assert e2.get("timestamp")?.as_str() == .Some("2026-12-22T12:34:56.789Z")
+    assert e2.get("level")?.as_str() == .Some("ERROR")
+    assert e2.get("target")?.as_str() == .Some("hue")
+    let e2_msg_ok = match e2.get("message")?.as_str() {
+        .Some(m) => std.text.contains(m, "bridge 401") && !std.text.contains(m, "w22-tok")
+        .None => false
+    }
+    assert e2_msg_ok
+    let has_warn_text = match el_v.get("text")?.as_str() {
+        .Some(txt) => std.text.contains(txt, "[warn] insteon: foo")
+        .None => false
+    }
+    assert has_warn_text
+
+    let _ = route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/admin/error-logs", root_auth, ""), 2006i64)?
+    assert state.error_logs.len() == 0u64
+    assert state.error_log_entries.len() == 0u64
+}
+
+test "ap_w23_role_authz_automation_mixed_scene_and_protected_load" {
+    let state = ap_test_command_state(.Some("w23-root-secret"))?
+    state.registry = wrath_traits.registry_default()
+    state.hub_name = "home w23-root-secret"
+    state.homekit_setup_uri = .Some("X-HM://0023PAIR")
+    state.homekit_pin_code = .Some("999-11-222")
+    state.integrations.insert("hue", ApiIntegration {
+        id: "hue"
+        name: "Philips Hue"
+        status: "running"
+        enabled: true
+        settings_json: "{\"host\":\"192.168.1.10\",\"password\":\"shelly-pw\",\"api_key\":\"hue-secret\",\"token_ref\":\"secret://hue_app_key\"}"
+        saved_secret_keys: ["existing_tok"]
+    })
+    record_error_log(mut state, "internal warn")
+
+    let sw_sc = wrath_core.parse_schema_name("switch@1")?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema {
+        actor_id: "sys"
+        entry: wrath_core.SchemaEntry {
+            schema: sw_sc.clone()
+            retention: wrath_traits.Retention.Retained
+            safety: wrath_traits.SafetyClass.Standard
+            untrusted_origin: false
+        }
+    }, 1004i64)?
+    let cov_sc = wrath_core.parse_schema_name("cover@1")?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema {
+        actor_id: "sys"
+        entry: wrath_core.SchemaEntry {
+            schema: cov_sc.clone()
+            retention: wrath_traits.Retention.Retained
+            safety: wrath_traits.SafetyClass.Critical
+            untrusted_origin: false
+        }
+    }, 1005i64)?
+    let desk_id = wrath_core.uuid_new(0u64, 99u64)
+    let desk_uuid = wrath_core.uuid_to_canonical(desk_id)
+    ap_test_mount_thing_with_schemas(mut state, desk_id, "/lights/desk", [sw_sc.clone()], [sw_sc.clone()])
+    ap_test_put_retained(mut state, "/lights/desk", "switch", "{\"on\":true}", 70u64)
+    let gar_id = wrath_core.uuid_new(0u64, 140u64)
+    ap_test_mount_thing_with_schemas(mut state, gar_id, "/covers/garage", [cov_sc.clone()], [cov_sc.clone()])
+    let cam_id = wrath_core.uuid_new(0u64, 141u64)
+    let cam_uuid = wrath_core.uuid_to_canonical(cam_id)
+    let cam_sc = wrath_core.SchemaName { name: "camera.snapshot", major: 1u16 }
+    ap_test_mount_thing_with_schemas(mut state, cam_id, "/cameras/front", [move cam_sc], [])
+
+    // Principals: root (api:bearer), admin, family, guest, grantless, and reader-agent.
+    let root_auth = Option<str>.Some("Bearer w23-root-secret")
+    ap_w5_grant_action(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Request, 950u64, 1010i64)?
+    ap_w5_grant_action(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Subscribe, 951u64, 1012i64)?
+
+    let admin_id = "/principals/w23-admin"
+    let admin_p = wrath_core.make_principal(admin_id, wrath_core.PrincipalKind.Human, wrath_core.SubscriberClass.Standard)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move admin_p }, 1014i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: admin_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-admin")
+        role: "admin"
+    })
+    let admin_auth = Option<str>.Some("Bearer tok-admin")
+
+    let fam_id = "/principals/w23-family"
+    let fam_p = wrath_core.make_principal(fam_id, wrath_core.PrincipalKind.Human, wrath_core.SubscriberClass.Standard)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move fam_p }, 1015i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: fam_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-family")
+        role: "family"
+    })
+    let fam_auth = Option<str>.Some("Bearer tok-family")
+
+    let guest_id = "/principals/w23-guest"
+    let guest_p = wrath_core.make_principal(guest_id, wrath_core.PrincipalKind.Human, wrath_core.SubscriberClass.Standard)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move guest_p }, 1016i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: guest_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-guest")
+        role: "guest"
+    })
+    let guest_auth = Option<str>.Some("Bearer tok-guest")
+
+    let bare_id = "/principals/w23-bare"
+    let bare_p = wrath_core.make_principal(bare_id, wrath_core.PrincipalKind.Client, wrath_core.SubscriberClass.Standard)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move bare_p }, 1017i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: bare_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-bare")
+    })
+    let bare_auth = Option<str>.Some("Bearer tok-bare")
+
+    let agent_id = "/principals/opencode-mac"
+    ap_w5_grant_action(mut state, agent_id, wrath_core.PrincipalKind.Llm, wrath_core.BusAction.Subscribe, 952u64, 1018i64)?
+    ap_test_w19_add_grant(mut state, agent_id, 953u64, wrath_core.GrantEffect.Allow, "switch", 1020i64)?
+    ap_test_w19_add_grant(mut state, agent_id, 954u64, wrath_core.GrantEffect.Deny, "cover", 1021i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: agent_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-agent")
+        role: "agent"
+        subscriber_class: "agent"
+    })
+    let agent_auth = Option<str>.Some("Bearer tok-agent")
+
+    // Seed one room and one pending approval requested by root.
+    let cr_rm = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/rooms", root_auth.clone(), "{\"name\":\"Office\"}"), 1100i64)?
+    assert cr_rm.status == 201u16
+    let ask_id = wrath_core.uuid_new(0u64, 960u64)
+    let ask_cid = wrath_core.uuid_new(0u64, 961u64)
+    let ask_canon = wrath_core.uuid_to_canonical(ask_id)
+    let ask_cid_canon = wrath_core.uuid_to_canonical(ask_cid)
+    let ask_hash = wrath_core.canonical_request_payload_hash(wrath_core.ThingId { id: desk_id }, sw_sc, "{\"on\":false}")
+    let ask_exp = ap_format_rfc3339_ns(90_000_000_000i64)
+    wrath_core.open_approval(mut state.kernel, wrath_core.PendingApproval {
+        approval_id: ask_id
+        requester_id: AP_DEFAULT_BEARER_PRINCIPAL_ID
+        path: wrath_core.ThingPath { raw: "/lights/desk" }
+        schema: sw_sc.clone()
+        payload_json: "{\"on\":false}"
+        reason: "Check"
+        created_at_ns: 1_000_000_000i64
+        deadline_ns: 90_000_000_000i64
+        correlation_id: .Some(wrath_core.CorrelationId { id: ask_cid })
+        payload_hash: ask_hash.clone()
+    })?
+
+    // Guest (Human, role=guest) is denied 403 on admin, HomeKit PIN, approvals, error-logs, rooms, snapshot, stats, schemas, automations.
+    let decide_body = "{\"approved\":true,\"correlation_id\":\"$ask_cid_canon\",\"payload_hash\":\"$ask_hash\",\"expires_at\":\"$ask_exp\"}"
+    let rt_body = "{\"id\":\"r-w23\",\"name\":\"R\",\"trigger\":{\"Cron\":{\"expr\":\"* * * * *\"}}}"
+    let sc_body = "{\"id\":\"s-w23\",\"name\":\"S\",\"members\":[{\"path\":\"/lights/desk\",\"schema\":\"switch@1\",\"payload\":{\"on\":true}},{\"path\":\"/covers/garage\",\"schema\":\"cover@1\",\"payload\":{\"action\":\"open\"}}]}"
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/integrations/hue", guest_auth.clone(), "{}"), 2000i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/integrations/hue", guest_auth.clone(), "{}"), 2001i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/integrations/hue", guest_auth.clone(), ""), 2002i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/hue/settings", guest_auth.clone(), ""), 2003i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/homekit/pairing", guest_auth.clone(), ""), 2004i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/approvals", guest_auth.clone(), ""), 2005i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon", guest_auth.clone(), decide_body), 2006i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon/decide", guest_auth.clone(), decide_body), 2007i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/admin/error-logs", guest_auth.clone(), ""), 2008i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/admin/error-logs", guest_auth.clone(), ""), 2009i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/admin/error-logs/settings", guest_auth.clone(), "{\"enabled\":true}"), 2010i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/rooms", guest_auth.clone(), "{\"name\":\"Den\"}"), 2011i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/rooms/office", guest_auth.clone(), "{\"name\":\"X\"}"), 2012i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Delete, "/v1/rooms/office", guest_auth.clone(), ""), 2013i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$desk_uuid/room", guest_auth.clone(), "{\"room\":\"office\"}"), 2014i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/devices/$desk_uuid", guest_auth.clone(), "{\"name\":\"X\"}"), 2015i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/rooms", guest_auth.clone(), ""), 2016i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/schemas", guest_auth.clone(), ""), 2017i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices/$cam_uuid/snapshot", guest_auth.clone(), ""), 2018i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/statistics", guest_auth.clone(), "{\"path\":\"/lights/desk\",\"bucket\":\"1h\"}"), 2019i64)?).status == 403u16
+    let g_devs = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices", guest_auth.clone(), ""), 2020i64)?
+    assert std.json.decode_value_bytes(g_devs.body, std.json.MAX_VALUE_DEPTH)?.get("devices")?.len() == 0u64
+    let g_paths = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/paths", guest_auth.clone(), ""), 2021i64)?
+    assert std.json.decode_value_bytes(g_paths.body, std.json.MAX_VALUE_DEPTH)?.get("paths")?.len() == 0u64
+    let g_sse = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/events", guest_auth.clone(), ""), 2022i64)?
+    assert !std.text.contains(g_sse.body, "/lights/desk")
+    let g_req_app = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals", guest_auth.clone(), "{\"device_id\":\"$desk_uuid\",\"request\":{\"path\":\"/lights/desk\",\"schema\":\"switch@1\",\"payload\":{\"on\":false}},\"reason\":\"x\"}"), 2023i64)?
+    assert g_req_app.status == 403u16
+
+    // Grantless bearer & guest & agent are denied routine/scene/flow creation (C-1).
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/routines", bare_auth.clone(), rt_body), 2030i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/flows", bare_auth.clone(), rt_body), 2031i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes", bare_auth.clone(), sc_body), 2032i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes", guest_auth.clone(), sc_body), 2033i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/routines", agent_auth.clone(), rt_body), 2034i64)?).status == 403u16
+
+    // Family is NOT admin, and cannot approve without an explicit Approve grant.
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/homekit/pairing", fam_auth.clone(), ""), 2040i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/admin/error-logs", fam_auth.clone(), ""), 2041i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/rooms", fam_auth.clone(), "{\"name\":\"X\"}"), 2042i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon/decide", fam_auth.clone(), decide_body), 2043i64)?).status == 403u16
+
+    // Admin token succeeds on admin routes; settings strip raw secrets into secrets.<k>.saved = true.
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/homekit/pairing", admin_auth.clone(), ""), 2050i64)?).status == 200u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/admin/error-logs", admin_auth.clone(), ""), 2051i64)?).status == 200u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/integrations/hue", admin_auth.clone(), "{}"), 2052i64)?).status == 501u16
+    let hue_set = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations/hue/settings", admin_auth.clone(), ""), 2053i64)?
+    assert hue_set.status == 200u16
+    assert !std.text.contains(hue_set.body, "shelly-pw")
+    assert !std.text.contains(hue_set.body, "hue-secret")
+    assert !std.text.contains(hue_set.body, "secret://hue_app_key")
+    let hs_v = std.json.decode_value_bytes(hue_set.body, std.json.MAX_VALUE_DEPTH)?
+    assert hs_v.get("values")?.get("host")?.as_str() == .Some("192.168.1.10")
+    assert hs_v.get("secrets")?.get("password")?.get("saved")?.as_bool() == .Some(true)
+    assert hs_v.get("secrets")?.get("api_key")?.get("saved")?.as_bool() == .Some(true)
+    assert hs_v.get("secrets")?.get("existing_tok")?.get("saved")?.as_bool() == .Some(true)
+
+    // C-1 metadata recorded on create scene & routine, and updated on patch.
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes", root_auth.clone(), sc_body), 2060i64)?).status == 201u16
+    let saved_sc = match state.flow.scenes.get_cloned("s-w23") {
+        .Some(s) => s.created_by == AP_DEFAULT_BEARER_PRINCIPAL_ID && s.creator_epoch >= 1u64
+        .None => false
+    }
+    assert saved_sc
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/routines", root_auth.clone(), rt_body), 2061i64)?).status == 201u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/routines/r-w23", admin_auth.clone(), "{\"enabled\":false}"), 2062i64)?).status == 200u16
+    let saved_rt = match state.flow.rules.get_cloned("r-w23") {
+        .Some(r) => r.created_by == admin_id
+        .None => false
+    }
+    assert saved_rt
+
+    // C-2: mixed scene activation records ONLY the approved member; all-denied scene returns 403.
+    let mix_act = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes/s-w23/activate", agent_auth.clone(), ""), 2070i64)?
+    assert mix_act.status == 200u16
+    assert state.approved_scene_members.len() == 1u64
+    assert state.approved_scene_members[0u64].member_index == 0u64
+    assert state.approved_scene_members[0u64].path == "/lights/desk"
+    assert state.approved_scene_members[0u64].correlation_id.len() > 0u64
+    let deny_act = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/scenes/s-w23/activate", guest_auth.clone(), ""), 2071i64)?
+    assert deny_act.status == 403u16
+    assert state.approved_scene_members.is_empty()
+
+    // K3 P1 #22: PUT /v1/devices/{id}/protected-load (204/403/404) and hazard propagation.
+    assert (route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$desk_uuid/protected-load", guest_auth.clone(), "{\"protected\":true}"), 2080i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$desk_uuid/protected-load", agent_auth.clone(), "{\"protected\":true}"), 2081i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$desk_uuid/protected-load", fam_auth.clone(), "{\"protected\":true}"), 2082i64)?).status == 403u16
+    let pl_on = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$desk_uuid/protected-load", root_auth.clone(), "{\"protected\":true}"), 2083i64)?
+    assert pl_on.status == 204u16
+    let pv_on = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/preview", root_auth.clone(), "{\"path\":\"/lights/desk\",\"schema\":\"switch@1\",\"payload\":{\"on\":false}}"), 2084i64)?
+    let pv_on_v = std.json.decode_value_bytes(pv_on.body, std.json.MAX_VALUE_DEPTH)?
+    assert pv_on_v.get("hazard")?.as_str() == .Some("protected_load")
+    assert pv_on_v.get("protected")?.as_bool() == .Some(true)
+    let pl_off = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/$desk_uuid/protected-load", root_auth.clone(), "{\"protected\":false}"), 2085i64)?
+    assert pl_off.status == 204u16
+    let pv_off = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/preview", root_auth.clone(), "{\"path\":\"/lights/desk\",\"schema\":\"switch@1\",\"payload\":{\"on\":false}}"), 2086i64)?
+    assert std.json.decode_value_bytes(pv_off.body, std.json.MAX_VALUE_DEPTH)?.get("hazard")?.as_str() == .Some("normal")
+    let pl_nf = try {
+        let _ = route_request(mut state, ap_test_req(HttpMethod.Put, "/v1/devices/00000000-0000-0000-0000-000000000000/protected-load", root_auth.clone(), "{\"protected\":true}"), 2087i64)?
+        false
+    } catch {
+        ApiError.NotFound { .. } => true
+        _ => ?
+    }
+    assert pl_nf
+
+    // Agent with Subscribe /** works on MCP read endpoints and cannot see other principals' approvals or decide any approval.
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices", agent_auth.clone(), ""), 2090i64)?).status == 200u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/rooms", agent_auth.clone(), ""), 2091i64)?).status == 200u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/integrations", agent_auth.clone(), ""), 2092i64)?).status == 200u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/paths", agent_auth.clone(), ""), 2093i64)?).status == 200u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/schemas", agent_auth.clone(), ""), 2094i64)?).status == 200u16
+    let ag_apps = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/approvals", agent_auth.clone(), ""), 2095i64)?
+    assert ag_apps.status == 200u16
+    assert std.json.decode_value_bytes(ag_apps.body, std.json.MAX_VALUE_DEPTH)?.get("approvals")?.len() == 0u64
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon", agent_auth.clone(), decide_body), 2096i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon/decide", agent_auth.clone(), decide_body), 2097i64)?).status == 403u16
+
+    // Family with an explicit Approve grant can see and decide another principal's pending approval.
+    ap_w5_grant_action(mut state, fam_id, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Approve, 955u64, 2098i64)?
+    let fam_apps = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/approvals", fam_auth.clone(), ""), 2099i64)?
+    assert fam_apps.status == 200u16
+    assert std.json.decode_value_bytes(fam_apps.body, std.json.MAX_VALUE_DEPTH)?.get("approvals")?.len() == 1u64
+    let fam_dec = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$ask_canon/decide", fam_auth.clone(), decide_body), 2099i64)?
+    assert fam_dec.status == 200u16
+
+    // H-9: handle_events_sse fails closed when auth_principal_id is empty.
+    let sse_unauth = try {
+        let _ = handle_events_sse(mut state, ap_test_req(HttpMethod.Get, "/v1/events", Option<str>.None, ""))?
+        false
+    } catch {
+        ApiError.Unauthorized => true
+        _ => ?
+    }
+    assert sse_unauth
+
+    // A4 #16: /v1/health and /v1/hub remain public and redact secrets from hub_id.
+    let pub_hub = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/hub", Option<str>.None, ""), 2100i64)?
+    assert pub_hub.status == 200u16
+    assert !std.text.contains(pub_hub.body, "w23-root-secret")
+    let pub_health = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/health", Option<str>.None, ""), 2101i64)?
+    assert pub_health.status == 200u16
+}
+test "ap_w23c_automation_approvals_and_schema_filter" {
+    let state = ap_test_command_state(.Some("w23c-w5-root"))?
+    state.registry = wrath_traits.registry_default()
+    let root_auth = Option<str>.Some("Bearer w23c-w5-root")
+
+    let sw_sc = wrath_core.parse_schema_name("switch@1")?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema {
+        actor_id: "sys"
+        entry: wrath_core.SchemaEntry {
+            schema: sw_sc.clone()
+            retention: wrath_traits.Retention.Retained
+            safety: wrath_traits.SafetyClass.Standard
+            untrusted_origin: false
+        }
+    }, 1004i64)?
+    let lock_sc = wrath_core.parse_schema_name("lock@1")?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema {
+        actor_id: "sys"
+        entry: wrath_core.SchemaEntry {
+            schema: lock_sc.clone()
+            retention: wrath_traits.Retention.Retained
+            safety: wrath_traits.SafetyClass.Critical
+            untrusted_origin: false
+        }
+    }, 1005i64)?
+    let cov_sc = wrath_core.parse_schema_name("cover@1")?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema {
+        actor_id: "sys"
+        entry: wrath_core.SchemaEntry {
+            schema: cov_sc.clone()
+            retention: wrath_traits.Retention.Retained
+            safety: wrath_traits.SafetyClass.Critical
+            untrusted_origin: false
+        }
+    }, 1006i64)?
+
+    // Combo device with switch@1 + lock@1, plus lock-only device in a hidden room.
+    let combo_id = wrath_core.uuid_new(0u64, 99u64)
+    let combo_uuid = wrath_core.uuid_to_canonical(combo_id)
+    ap_test_mount_thing_with_schemas(mut state, combo_id, "/lights/desk", [sw_sc.clone(), lock_sc.clone()], [sw_sc.clone(), lock_sc.clone()])
+    ap_test_put_retained(mut state, "/lights/desk", "switch", "{\"on\":true}", 71u64)
+    ap_test_put_retained(mut state, "/lights/desk", "lock", "{\"locked\":false}", 72u64)
+
+    let lock_id = wrath_core.uuid_new(0u64, 150u64)
+    ap_test_mount_thing_with_schemas(mut state, lock_id, "/locks/front", [lock_sc.clone()], [lock_sc.clone()])
+    ap_test_put_retained(mut state, "/locks/front", "lock", "{\"locked\":true}", 73u64)
+
+    let cov_id = wrath_core.uuid_new(0u64, 151u64)
+    let cov_uuid = wrath_core.uuid_to_canonical(cov_id)
+    ap_test_mount_thing_with_schemas(mut state, cov_id, "/covers/garage", [cov_sc.clone()], [cov_sc.clone()])
+
+    state.rooms.insert("vault", ApiRoom { id: "vault", name: "Secret Vault" })
+    state.device_rooms.insert("/locks/front", "vault")
+    state.history.push(ApiHistorySample { timestamp_ns: 3_600_000_000_000i64, path: "/lights/desk", trait_tag: "switch@1", field: "on", value: 1.0 })
+    state.history.push(ApiHistorySample { timestamp_ns: 3_600_000_000_000i64, path: "/lights/desk", trait_tag: "lock@1", field: "locked", value: 0.0 })
+
+    // K3 P0 #1: agent with Subscribe /** Any + Deny Subscribe /** lock@1 cannot see lock@1 anywhere.
+    let agent_id = "/principals/opencode-mac"
+    ap_w5_grant_action(mut state, agent_id, wrath_core.PrincipalKind.Llm, wrath_core.BusAction.Subscribe, 990u64, 1010i64)?
+    let deny_lock = wrath_core.Grant {
+        id: wrath_core.uuid_new(0u64, 991u64)
+        principal_id: agent_id.clone()
+        issued_by: "sys"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Deny
+        action: wrath_core.BusAction.Subscribe
+        path: wrath_core.PathGlob { raw: "/**" }
+        schema: wrath_core.SchemaPattern.Exact { schema: lock_sc.clone() }
+        expires_at_ns: Option<i64>.None
+        constraints: wrath_core.GrantConstraints {
+            max_per_window: Option<u32>.None
+            window_ns: Option<i64>.None
+            deny_tainted: false
+            payload_hash_hex: Option<str>.None
+            max_hops: Option<u16>.None
+        }
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.AddGrant { grant: move deny_lock }, 1012i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: agent_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-w23c-ag")
+        role: "agent"
+    })
+    let ag_auth = Option<str>.Some("Bearer tok-w23c-ag")
+
+    assert ap_caller_can_read_schema(state, agent_id, "/lights/desk", "switch@1")
+    assert !ap_caller_can_read_schema(state, agent_id, "/lights/desk", "lock@1")
+    assert ap_caller_can_read_path(state, agent_id, "/lights/desk")
+    assert !ap_caller_can_read_path(state, agent_id, "/locks/front")
+
+    let ag_dev = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices/$combo_uuid", ag_auth.clone(), ""), 2000i64)?
+    assert ag_dev.status == 200u16
+    assert std.text.contains(ag_dev.body, "switch@1")
+    assert !std.text.contains(ag_dev.body, "lock@1")
+    let ag_devs = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/devices", ag_auth.clone(), ""), 2001i64)?
+    assert !std.text.contains(ag_devs.body, "/locks/front")
+    assert !std.text.contains(ag_devs.body, "lock@1")
+    let ag_paths = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/paths", ag_auth.clone(), ""), 2002i64)?
+    assert !std.text.contains(ag_paths.body, "/locks/front")
+    assert !std.text.contains(ag_paths.body, "lock@1")
+    let ag_schemas = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/schemas", ag_auth.clone(), ""), 2003i64)?
+    assert std.text.contains(ag_schemas.body, "\"switch@1\"")
+    assert !std.text.contains(ag_schemas.body, "\"lock@1\"")
+    let ag_rooms = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/rooms", ag_auth.clone(), ""), 2004i64)?
+    assert !std.text.contains(ag_rooms.body, "Secret Vault")
+    let ag_stats = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/statistics", ag_auth.clone(), "{\"path\":\"/lights/desk\",\"bucket\":\"1h\",\"from\":0,\"to\":7200000000000}"), 2005i64)?
+    assert ag_stats.status == 200u16
+    assert std.text.contains(ag_stats.body, "switch@1")
+    assert !std.text.contains(ag_stats.body, "lock@1")
+
+    // Narrow reader (Subscribe /lights/desk switch@1 only) gets 403 on /v1/routines and /v1/scenes.
+    let narrow_id = "/principals/w23c-narrow"
+    let narrow_p = wrath_core.make_principal(narrow_id, wrath_core.PrincipalKind.Client, wrath_core.SubscriberClass.Standard)?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterPrincipal { principal: move narrow_p }, 2006i64)?
+    let g_narrow = wrath_core.Grant {
+        id: wrath_core.uuid_new(0u64, 992u64)
+        principal_id: narrow_id.clone()
+        issued_by: "sys"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Allow
+        action: wrath_core.BusAction.Subscribe
+        path: wrath_core.PathGlob { raw: "/lights/desk" }
+        schema: wrath_core.SchemaPattern.Exact { schema: sw_sc.clone() }
+        expires_at_ns: Option<i64>.None
+        constraints: wrath_core.GrantConstraints {
+            max_per_window: Option<u32>.None
+            window_ns: Option<i64>.None
+            deny_tainted: false
+            payload_hash_hex: Option<str>.None
+            max_hops: Option<u16>.None
+        }
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.AddGrant { grant: move g_narrow }, 2007i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: narrow_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-w23c-narrow")
+    })
+    let nar_auth = Option<str>.Some("Bearer tok-w23c-narrow")
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/routines", nar_auth.clone(), ""), 2008i64)?).status == 403u16
+    assert (route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/scenes", nar_auth, ""), 2009i64)?).status == 403u16
+
+    // C-1 + H-10: wildcard Request /** Any does NOT satisfy flow.manage@1; exact SchemaPattern.Exact does.
+    let fam_id = "/principals/w23c-fam"
+    ap_w5_grant_action(mut state, fam_id, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Request, 993u64, 2010i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: fam_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-w23c-fam")
+        role: "family"
+    })
+    let fam_auth = Option<str>.Some("Bearer tok-w23c-fam")
+    let rt_body = "{\"id\":\"r-w23c\",\"name\":\"Orig\",\"trigger\":{\"Cron\":{\"expr\":\"0 * * * *\"}}}"
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/routines", fam_auth.clone(), rt_body), 2012i64)?).status == 403u16
+    let g_fm = wrath_core.Grant {
+        id: wrath_core.uuid_new(0u64, 994u64)
+        principal_id: fam_id.clone()
+        issued_by: "sys"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Allow
+        action: wrath_core.BusAction.Request
+        path: wrath_core.PathGlob { raw: "/adapters/flow" }
+        schema: wrath_core.SchemaPattern.Exact { schema: wrath_core.SchemaName { name: "flow.manage", major: 1u16 } }
+        expires_at_ns: Option<i64>.None
+        constraints: wrath_core.GrantConstraints {
+            max_per_window: Option<u32>.None
+            window_ns: Option<i64>.None
+            deny_tainted: false
+            payload_hash_hex: Option<str>.None
+            max_hops: Option<u16>.None
+        }
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.AddGrant { grant: move g_fm }, 2013i64)?
+    assert (route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/routines", fam_auth.clone(), rt_body), 2014i64)?).status == 201u16
+
+    // Name-only PATCH by root preserves family's created_by, creator_taint, creator_epoch.
+    assert (route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/routines/r-w23c", root_auth.clone(), "{\"name\":\"Renamed\"}"), 2015i64)?).status == 200u16
+    let preserved = match state.flow.rules.get_cloned("r-w23c") {
+        .Some(r) => r.name == "Renamed" && r.created_by == fam_id && r.creator_epoch == 1u64
+        .None => false
+    }
+    assert preserved
+
+    // Opaque rule rejects actions-only PATCH (422) and patches raw_spec_json on name-only PATCH.
+    let opaque_rule = wrath_flow.FlowRule {
+        id: "r-opaque"
+        name: "Opaque Old"
+        enabled: true
+        trigger: wrath_flow.Trigger.Cron { expr: "0 * * * *" }
+        conditions: []
+        actions: []
+        has_opaque_spec: true
+        raw_spec_json: "{\"id\":\"r-opaque\",\"name\":\"Opaque Old\",\"enabled\":true,\"extra_guard\":42}"
+        created_by: fam_id.clone()
+        creator_taint: wrath_core.Taint.UserPrompted
+        creator_epoch: 1u64
+    }
+    wrath_flow.flow_add_rule(mut state.flow, move opaque_rule)?
+    let bad_op = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/routines/r-opaque", root_auth.clone(), "{\"actions\":[]}"), 2016i64)?
+    assert bad_op.status == 422u16
+    let ok_op = route_request(mut state, ap_test_req(HttpMethod.Patch, "/v1/routines/r-opaque", root_auth.clone(), "{\"name\":\"Opaque New\"}"), 2017i64)?
+    assert ok_op.status == 200u16
+    let op_ok = match state.flow.rules.get_cloned("r-opaque") {
+        .Some(r) => r.has_opaque_spec
+            && r.created_by == fam_id
+            && std.text.contains(r.raw_spec_json, "Opaque New")
+            && std.text.contains(r.raw_spec_json, "extra_guard")
+        .None => false
+    }
+    assert op_ok
+
+    // C-4 + H-8: family role with broad Allow Request /** Any gets Ask (preview) and 202 (execute) on critical cover@1,
+    // and stores original requester_epoch, requester_taint, target_generation.
+    let cov_req_body = "{\"path\":\"/covers/garage\",\"schema\":\"cover@1\",\"payload\":{\"action\":\"open\"}}"
+    let fam_pv = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/preview", fam_auth.clone(), cov_req_body), 2020i64)?
+    assert fam_pv.status == 200u16
+    assert std.json.decode_value_bytes(fam_pv.body, std.json.MAX_VALUE_DEPTH)?.get("gate")?.get("gate")?.as_str() == .Some("ask")
+
+    let pending_before = state.kernel.pending_requests.len()
+    let fam_rq = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", fam_auth.clone(), cov_req_body), 2021i64)?
+    assert fam_rq.status == 202u16
+    assert state.kernel.pending_requests.len() == pending_before
+    let fam_rq_v = std.json.decode_value_bytes(fam_rq.body, std.json.MAX_VALUE_DEPTH)?
+    let fam_aid_str = match fam_rq_v.get("approval_id")?.as_str() {
+        .Some(s) => s
+        .None => ""
+    }
+    let .Some(fam_aid) = ap_try_parse_uuid(fam_aid_str)? else { fail ApiError.BadRequest { detail: "missing approval_id" } }
+    let ask_meta_ok = match state.kernel.pending_approvals.get_cloned(fam_aid) {
+        .Some(pa) => pa.requester_epoch == 1u64
+            && pa.requester_taint == wrath_core.Taint.UserPrompted
+            && pa.target_generation == 1u64
+        .None => false
+    }
+    assert ask_meta_ok
+
+    // Explicit POST /v1/approvals refuses externally tainted request with 403 even under unconstrained Request Allow.
+    let ext_cause = wrath_core.uuid_to_canonical(wrath_core.uuid_new(0u64, 995u64))
+    let tainted_app = "{\"device_id\":\"$cov_uuid\",\"request\":{\"path\":\"/covers/garage\",\"schema\":\"cover@1\",\"payload\":{\"action\":\"open\"},\"caused_by\":\"$ext_cause\"},\"reason\":\"Open\"}"
+    let ta_resp = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals", fam_auth, tainted_app), 2022i64)?
+    assert ta_resp.status == 403u16
+    assert std.json.decode_value_bytes(ta_resp.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("tainted_causal_chain")
+    let _ = ag_auth
+}
+
+test "ap_w23d_api_hardening" {
+    let state = ap_test_command_state(.Some("w23d-root"))?
+    state.registry = wrath_traits.registry_default()
+    let root_auth = Option<str>.Some("Bearer w23d-root")
+
+    let sw_sc = wrath_core.parse_schema_name("switch@1")?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema {
+        actor_id: "sys"
+        entry: wrath_core.SchemaEntry {
+            schema: sw_sc.clone()
+            retention: wrath_traits.Retention.Retained
+            safety: wrath_traits.SafetyClass.Standard
+            untrusted_origin: false
+        }
+    }, 1004i64)?
+    let lock_sc = wrath_core.parse_schema_name("lock@1")?
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema {
+        actor_id: "sys"
+        entry: wrath_core.SchemaEntry {
+            schema: lock_sc.clone()
+            retention: wrath_traits.Retention.Retained
+            safety: wrath_traits.SafetyClass.Critical
+            untrusted_origin: false
+        }
+    }, 1005i64)?
+    let act_sc = wrath_core.SchemaName { name: "scene.activate.request", major: 1u16 }
+    let desk_id = wrath_core.uuid_new(0u64, 99u64)
+    ap_test_mount_thing_with_schemas(mut state, desk_id, "/lights/desk", [sw_sc.clone()], [sw_sc.clone()])
+    let lock_id = wrath_core.uuid_new(0u64, 150u64)
+    let lock_uuid = wrath_core.uuid_to_canonical(lock_id)
+    ap_test_mount_thing_with_schemas(mut state, lock_id, "/locks/front", [lock_sc.clone()], [lock_sc.clone()])
+
+    // A4 #16: GET /v1/hub scrubs secret refs, placeholders, invalid zones, and non-standard Etc/* to "UTC".
+    let bad_tzs: Vec<str> = [
+        r"${WRATH_VAULT_PASSPHRASE}",
+        r"Etc/X${WRATH_VAULT_PASSPHRASE}",
+        "Etc/XMySecretPass123",
+        "secret://vault/tz",
+        "SECRET://upper",
+        "America/New_York/w23d-root",
+        "America/wrath_p_leaked",
+        "Fake/Zone",
+        "Etc/GMT+15",
+        "invalid",
+    ]
+    for i in 0u64..bad_tzs.len() {
+        state.hub_time_zone = bad_tzs[i].clone()
+        let hr = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/hub", Option<str>.None, ""), 2000i64 + i.to_i64())?
+        assert hr.status == 200u16
+        assert std.json.decode_value_bytes(hr.body, std.json.MAX_VALUE_DEPTH)?.get("time_zone")?.as_str() == .Some("UTC")
+    }
+    let good_tzs: Vec<str> = [
+        "UTC",
+        "GMT",
+        "Etc/UTC",
+        "Etc/GMT+5",
+        "America/Los_Angeles",
+        "America/Argentina/Buenos_Aires",
+    ]
+    for i in 0u64..good_tzs.len() {
+        state.hub_time_zone = good_tzs[i].clone()
+        let hr = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/hub", Option<str>.None, ""), 2020i64 + i.to_i64())?
+        assert hr.status == 200u16
+        assert std.json.decode_value_bytes(hr.body, std.json.MAX_VALUE_DEPTH)?.get("time_zone")?.as_str() == .Some(good_tzs[i].clone())
+    }
+
+    // H-9: downgraded System subscriber (even Trusted + allow_new_critical) does not bypass grants or protection checks.
+    let sys_id = "/principals/w23d-sys"
+    let sys_p = wrath_core.make_principal(sys_id, wrath_core.PrincipalKind.System, wrath_core.SubscriberClass.Trusted)?
+    sys_p.allow_new_critical = true
+    state.kernel.principals.insert(sys_id.clone(), move sys_p)
+    let scfg = sse_subscribe_config_default()
+    scfg.include_retained = false
+    state.auth_principal_id = sys_id.clone()
+    state.auth_agent_downgraded = true
+    let sys_dg_sub = sse_subscribe(mut state, scfg.clone())?
+    state.auth_principal_id = ""
+    state.auth_agent_downgraded = false
+
+    let std_ev = ap_test_make_event("/lights/desk", "switch", "{\"on\":true}", 1201u64, 2035i64)
+    let _ = sse_publish_event(mut state, std_ev)
+    assert (sse_drain_frames(mut state, sys_dg_sub.id, 10u64)?).len() == 0u64
+
+    ap_w5_grant_action(mut state, sys_id, wrath_core.PrincipalKind.System, wrath_core.BusAction.Subscribe, 1202u64, 2036i64)?
+    let _ = sse_publish_event(mut state, std_ev)
+    assert (sse_drain_frames(mut state, sys_dg_sub.id, 10u64)?).len() == 1u64
+
+    let desk_canon = wrath_core.uuid_to_canonical(desk_id)
+    let _ = state.protected_loads.insert("${desk_canon}#1")
+    let prot_ev = ap_test_make_event("/lights/desk", "switch", "{\"on\":false}", 1203u64, 2038i64)
+    prot_ev.thing_id = wrath_core.ThingId { id: desk_id }
+    let _ = sse_publish_event(mut state, prot_ev)
+    assert (sse_drain_frames(mut state, sys_dg_sub.id, 10u64)?).len() == 0u64
+    let _ = state.protected_loads.remove("${desk_canon}#1")
+
+    let crit_ev = ap_test_make_event("/locks/front", "lock", "{\"locked\":true}", 1204u64, 2039i64)
+    crit_ev.thing_id = wrath_core.ThingId { id: lock_id }
+    let _ = sse_publish_event(mut state, crit_ev)
+    assert (sse_drain_frames(mut state, sys_dg_sub.id, 10u64)?).len() == 0u64
+
+    // H-9: grant.ask@1 whose pending approval is missing/unknown fails closed (dropped for requester & approver).
+    let app_id = "/principals/w23d-app"
+    ap_w5_grant_action(mut state, app_id, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Subscribe, 1205u64, 2040i64)?
+    ap_w5_grant_action(mut state, app_id, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Approve, 1207u64, 2042i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: app_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-w23d-app")
+        role: "family"
+    })
+    state.auth_principal_id = app_id.clone()
+    let app_sub = sse_subscribe(mut state, scfg)?
+    state.auth_principal_id = ""
+    let ghost_ask = wrath_core.PendingApproval {
+        approval_id: wrath_core.uuid_new(0u64, 1209u64)
+        requester_id: app_id.clone()
+        path: wrath_core.ThingPath { raw: "/lights/desk" }
+        schema: sw_sc.clone()
+        payload_json: "{\"on\":true}"
+        reason: "ghost"
+        created_at_ns: 2045i64
+        deadline_ns: 60_000_000_000i64
+        correlation_id: .Some(wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 1210u64) })
+        payload_hash: "abcd"
+    }
+    let ghost_ev = build_grant_ask_event(
+        state.kernel.bus_id,
+        state.kernel.system_thing_id,
+        ghost_ask,
+        wrath_core.ThingId { id: desk_id },
+        wrath_core.EventId { id: wrath_core.uuid_new(0u64, 1211u64) },
+        wrath_core.EventId { id: wrath_core.uuid_new(0u64, 1212u64) },
+        false,
+    )
+    let _ = sse_publish_event(mut state, ghost_ev)
+    assert (sse_drain_frames(mut state, app_sub.id, 10u64)?).len() == 0u64
+
+    // K3 P0 #1 + R2-NB-4: automation filtering hides wildcard triggers & nested scenes referencing denied/missing targets;
+    // unauthorized /v1/routines & /v1/scenes rejections return "not_allowed".
+    let ag_id = "/principals/w23d-ag"
+    ap_w5_grant_action(mut state, ag_id, wrath_core.PrincipalKind.Llm, wrath_core.BusAction.Subscribe, 1213u64, 2050i64)?
+    let deny_lock = wrath_core.Grant {
+        id: wrath_core.uuid_new(0u64, 1215u64)
+        principal_id: ag_id.clone()
+        issued_by: "sys"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Deny
+        action: wrath_core.BusAction.Subscribe
+        path: wrath_core.PathGlob { raw: "/**" }
+        schema: wrath_core.SchemaPattern.Exact { schema: lock_sc.clone() }
+        expires_at_ns: Option<i64>.None
+        constraints: wrath_core.GrantConstraints {
+            max_per_window: Option<u32>.None
+            window_ns: Option<i64>.None
+            deny_tainted: false
+            payload_hash_hex: Option<str>.None
+            max_hops: Option<u16>.None
+        }
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.AddGrant { grant: move deny_lock }, 2052i64)?
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: ag_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex("tok-w23d-ag")
+        role: "agent"
+    })
+    let ag_auth = Option<str>.Some("Bearer tok-w23d-ag")
+
+    let post_denied = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/routines", ag_auth.clone(), "{\"id\":\"r-no\",\"name\":\"No\",\"trigger\":{\"Cron\":{\"expr\":\"0 * * * *\"}}}"), 2053i64)?
+    assert post_denied.status == 403u16
+    assert std.json.decode_value_bytes(post_denied.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("not_allowed")
+
+    wrath_flow.flow_add_scene(mut state.flow, wrath_flow.Scene {
+        id: "sc-ok"
+        name: "OK"
+        members: [wrath_flow.SceneMember { path: wrath_core.ThingPath { raw: "/lights/desk" }, schema: sw_sc.clone(), payload_json: "{\"on\":true}" }]
+    })?
+    wrath_flow.flow_add_scene(mut state.flow, wrath_flow.Scene {
+        id: "sc-secret"
+        name: "Secret"
+        members: [wrath_flow.SceneMember { path: wrath_core.ThingPath { raw: "/locks/front" }, schema: lock_sc.clone(), payload_json: "{\"locked\":false}" }]
+    })?
+    wrath_flow.flow_add_scene(mut state.flow, wrath_flow.Scene {
+        id: "sc-outer"
+        name: "Outer"
+        members: [wrath_flow.SceneMember { path: wrath_core.ThingPath { raw: "/adapters/flow" }, schema: act_sc, payload_json: "{\"id\":\"sc-secret\"}" }]
+    })?
+    wrath_flow.flow_add_rule(mut state.flow, wrath_flow.FlowRule {
+        id: "r-wild-any"
+        name: "WildAny"
+        enabled: true
+        trigger: wrath_flow.Trigger.Event { path_glob: wrath_core.PathGlob { raw: "/**" }, schema: wrath_core.SchemaPattern.Any }
+        conditions: []
+        actions: []
+    })?
+    wrath_flow.flow_add_rule(mut state.flow, wrath_flow.FlowRule {
+        id: "r-wild-sw"
+        name: "WildSw"
+        enabled: true
+        trigger: wrath_flow.Trigger.Event { path_glob: wrath_core.PathGlob { raw: "/lights/*" }, schema: wrath_core.SchemaPattern.Exact { schema: sw_sc.clone() } }
+        conditions: []
+        actions: []
+    })?
+    wrath_flow.flow_add_rule(mut state.flow, wrath_flow.FlowRule {
+        id: "r-scene-ok"
+        name: "SceneOk"
+        enabled: true
+        trigger: wrath_flow.Trigger.Cron { expr: "0 * * * *" }
+        conditions: []
+        actions: [wrath_flow.FlowAction.ActivateScene { scene_id: "sc-ok" }]
+    })?
+    wrath_flow.flow_add_rule(mut state.flow, wrath_flow.FlowRule {
+        id: "r-scene-nested"
+        name: "SceneNested"
+        enabled: true
+        trigger: wrath_flow.Trigger.Cron { expr: "0 * * * *" }
+        conditions: []
+        actions: [wrath_flow.FlowAction.ActivateScene { scene_id: "sc-outer" }]
+    })?
+    wrath_flow.flow_add_rule(mut state.flow, wrath_flow.FlowRule {
+        id: "r-scene-missing"
+        name: "SceneMissing"
+        enabled: true
+        trigger: wrath_flow.Trigger.Cron { expr: "0 * * * *" }
+        conditions: []
+        actions: [wrath_flow.FlowAction.ActivateScene { scene_id: "no-such-scene" }]
+    })?
+
+    let r_list = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/routines", ag_auth.clone(), ""), 2054i64)?
+    assert r_list.status == 200u16
+    assert !std.text.contains(r_list.body, "r-wild-any")
+    assert std.text.contains(r_list.body, "r-wild-sw")
+    assert std.text.contains(r_list.body, "r-scene-ok")
+    assert !std.text.contains(r_list.body, "r-scene-nested")
+    assert !std.text.contains(r_list.body, "r-scene-missing")
+    let r_get_hidden = route_request(mut state, ap_test_req(HttpMethod.Get, "/v1/routines/r-scene-nested", ag_auth, ""), 2055i64)?
+    assert r_get_hidden.status == 403u16
+    assert std.json.decode_value_bytes(r_get_hidden.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("not_allowed")
+
+    // C-4: PendingApproval records and verifies tracked target generation (not hardcoded 1).
+    state.thing_generations.insert("/locks/front", 3u64)
+    ap_w5_grant_action(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Approve, 1218u64, 2059i64)?
+    ap_w5_grant_action(mut state, app_id, wrath_core.PrincipalKind.Human, wrath_core.BusAction.Request, 1216u64, 2060i64)?
+    let app_auth = Option<str>.Some("Bearer tok-w23d-app")
+    let req_app_body = "{\"device_id\":\"$lock_uuid\",\"request\":{\"path\":\"/locks/front\",\"schema\":\"lock@1\",\"payload\":{\"locked\":false}},\"reason\":\"gen\"}"
+    let t_resp = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals", app_auth, req_app_body), 2062i64)?
+    assert t_resp.status == 202u16
+    let aid_s = match std.json.decode_value_bytes(t_resp.body, std.json.MAX_VALUE_DEPTH)?.get("approval_id")?.as_str() {
+        .Some(s) => s
+        .None => ""
+    }
+    let .Some(aid) = ap_try_parse_uuid(aid_s)? else { fail ApiError.BadRequest { detail: "missing approval_id" } }
+    let .Some(saved_ask) = state.kernel.pending_approvals.get_cloned(aid) else { fail ApiError.BadRequest { detail: "missing pending approval" } }
+    assert saved_ask.target_generation == 3u64
+    let cid_s = match saved_ask.correlation_id {
+        .Some(c) => wrath_core.uuid_to_canonical(c.id)
+        .None => aid_s.clone()
+    }
+    let ph_s = ap_approval_canonical_hash(state, saved_ask)
+    let exp_s = ap_format_rfc3339_ns(saved_ask.deadline_ns)
+    let decide_body = "{\"approved\":true,\"correlation_id\":\"$cid_s\",\"payload_hash\":\"$ph_s\",\"expires_at\":\"$exp_s\"}"
+
+    // Bumping generation to 4 rejects the gen-3 approval; restoring to 3 allows it.
+    state.thing_generations.insert("/locks/front", 4u64)
+    let dec_stale = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$aid_s", root_auth.clone(), decide_body.clone()), 2063i64)?
+    assert dec_stale.status == 403u16
+    state.thing_generations.insert("/locks/front", 3u64)
+    let dec_ok = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/approvals/$aid_s", root_auth, decide_body), 2064i64)?
+    assert dec_ok.status == 200u16
+}

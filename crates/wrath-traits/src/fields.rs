@@ -3,7 +3,6 @@ use serde_json::Value;
 
 /// What kind of device a Thing is, derived from the schemas it emits and accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Light,

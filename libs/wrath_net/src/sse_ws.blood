@@ -1,0 +1,330 @@
+namespace wrath_net
+
+/// Finds the first occurrence of LF (10) in raw starting at from.
+priv fn nt_sse_find_lf(raw: str, from: u64, end: u64) -> Option<u64> {
+    for i in from..end {
+        if raw.byte(i) == 10u8 {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds the first occurrence of ':' (58) in raw[from..end].
+priv fn nt_sse_find_colon(raw: str, from: u64, end: u64) -> Option<u64> {
+    for i in from..end {
+        if raw.byte(i) == 58u8 {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Parses a single complete SSE frame body (raw[start..end]) into an optional SseMessage.
+priv fn nt_sse_parse_frame(raw: str, start: u64, end: u64) -> Option<SseMessage> {
+    let id: Option<str> = Option<str>.None
+    let event_name: str = "message"
+    let data: str = ""
+    let has_data: bool = false
+    let retry_ms: Option<u64> = Option<u64>.None
+    let pos: u64 = start
+    while pos < end {
+        let nl: u64 = match nt_sse_find_lf(raw, pos, end) {
+            Option.Some(idx) => idx
+            Option.None => end
+        }
+        let line_end: u64 = if nl > pos && raw.byte(nl - 1u64) == 13u8 {
+            nl - 1u64
+        } else {
+            nl
+        }
+        let next_pos: u64 = if nl < end { nl + 1u64 } else { end }
+        if line_end > pos && raw.byte(pos) != 58u8 {
+            let field_end: u64 = line_end
+            let val_start: u64 = line_end
+            if nt_sse_find_colon(raw, pos, line_end) is .Some(colon) {
+                field_end = colon
+                val_start = colon + 1u64
+                if val_start < line_end && raw.byte(val_start) == 32u8 {
+                    val_start += 1u64
+                }
+            }
+            let field: str = raw[pos..field_end].clone()
+            let val: str = raw[val_start..line_end].clone()
+            if field == "data" {
+                if has_data {
+                    data.push("\n")
+                }
+                data.push(val)
+                has_data = true
+            } else if field == "event" {
+                if val.len() > 0u64 {
+                    event_name = val
+                } else {
+                    event_name = "message"
+                }
+            } else if field == "id" {
+                if !nt_str_has_byte(val, 0u8) {
+                    id = Option<str>.Some(val)
+                }
+            } else if field == "retry" {
+                let parsed: Result<u64, NetError> = try nt_parse_dec_u64(val)
+                if parsed is Result.Ok { value: ms } {
+                    retry_ms = Option<u64>.Some(ms)
+                }
+            }
+        }
+        pos = next_pos
+    }
+    if !has_data {
+        return Option<SseMessage>.None
+    }
+    Option<SseMessage>.Some(SseMessage {
+        id: id
+        event_name: event_name
+        data: data
+        retry_ms: retry_ms
+    })
+}
+
+/// Parses complete Server-Sent Events frames separated by blank lines up to max_frame_bytes (clamped to 64 KiB).
+pub fn sse_parse_messages(raw: str, max_frame_bytes: u64) -> SseParseResult fails { NetError } {
+    let limit: u64 = std.num.min<u64>(max_frame_bytes, NET_MAX_SSE_FRAME_BYTES)
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let messages: Vec<SseMessage> = Vec.new<SseMessage>()
+    while pos < n {
+        let frame_start: u64 = pos
+        let scan: u64 = pos
+        let found_end: bool = false
+        let frame_end: u64 = pos
+        let next_pos: u64 = pos
+        loop {
+            let nl: u64 = match nt_sse_find_lf(raw, scan, n) {
+                Option.Some(idx) => idx
+                Option.None => {
+                    let tail_len: u64 = n - frame_start
+                    if tail_len > limit {
+                        fail NetError.BodyTooLarge { len: tail_len, limit: limit }
+                    }
+                    break
+                }
+            }
+            let line_end: u64 = if nl > scan && raw.byte(nl - 1u64) == 13u8 {
+                nl - 1u64
+            } else {
+                nl
+            }
+            if line_end == scan {
+                frame_end = scan
+                next_pos = nl + 1u64
+                found_end = true
+                break
+            }
+            scan = nl + 1u64
+            let so_far: u64 = scan - frame_start
+            if so_far > limit {
+                fail NetError.BodyTooLarge { len: so_far, limit: limit }
+            }
+        }
+        if !found_end {
+            break
+        }
+        let frame_len: u64 = frame_end - frame_start
+        if frame_len > limit {
+            fail NetError.BodyTooLarge { len: frame_len, limit: limit }
+        }
+        if nt_sse_parse_frame(raw, frame_start, frame_end) is .Some(msg) {
+            messages.push(move msg)
+        }
+        pos = next_pos
+    }
+    SseParseResult {
+        messages: messages
+        consumed: pos
+    }
+}
+
+/// Returns true if opcode is an RFC 6455 control frame (Close, Ping, Pong).
+priv fn nt_ws_is_control(opcode: WsOpcode) -> bool {
+    match opcode {
+        WsOpcode.Close | WsOpcode.Ping | WsOpcode.Pong => true
+        WsOpcode.Continuation | WsOpcode.Text | WsOpcode.Binary => false
+    }
+}
+
+/// Encodes a single RFC 6455 WebSocket frame to wire bytes.
+pub fn ws_encode_frame(frame: WsFrame) -> Vec<u8> fails { NetError } {
+    if frame.masked {
+        if frame.mask_key.len() != 4u64 {
+            fail NetError.Malformed { detail: "masked WebSocket frame requires 4-byte mask key" }
+        }
+    } else if frame.mask_key.len() != 0u64 {
+        fail NetError.Malformed { detail: "unmasked WebSocket frame must have empty mask key" }
+    }
+    let plen: u64 = frame.payload.len()
+    if nt_ws_is_control(frame.opcode) && (!frame.fin || plen > 125u64) {
+        fail NetError.Malformed { detail: "WebSocket control frame must be final and <= 125 bytes" }
+    }
+    if plen > NET_MAX_WS_FRAME_BYTES {
+        fail NetError.BodyTooLarge { len: plen, limit: NET_MAX_WS_FRAME_BYTES }
+    }
+    let fin_bit: u8 = if frame.fin { 0x80u8 } else { 0x00u8 }
+    let b0: u8 = fin_bit | ws_opcode_to_u8(frame.opcode)
+    let mask_bit: u8 = if frame.masked { 0x80u8 } else { 0x00u8 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte(b0)
+    if plen <= 125u64 {
+        buf.push_byte(mask_bit | plen.to_u8())
+    } else if plen <= 65535u64 {
+        buf.push_byte(mask_bit | 126u8)
+        buf.push_u16_be(plen.to_u16())
+    } else {
+        if (plen >> 63u64) != 0u64 {
+            fail NetError.Malformed { detail: "WebSocket payload length exceeds 63 bits" }
+        }
+        buf.push_byte(mask_bit | 127u8)
+        buf.push_u64_be(plen)
+    }
+    if frame.masked {
+        let key_slice: [u8] = frame.mask_key.view_of()
+        let pay_slice: [u8] = frame.payload.view_of()
+        buf.push_bytes(key_slice)
+        let masked: Vec<u8> = ws_apply_mask(pay_slice, key_slice)?
+        let masked_slice: [u8] = masked.view_of()
+        buf.push_bytes(masked_slice)
+    } else {
+        let pay_slice: [u8] = frame.payload.view_of()
+        buf.push_bytes(pay_slice)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes one RFC 6455 WebSocket frame from wire bytes, enforcing max_payload_bytes (clamped to 1 MiB).
+pub fn ws_decode_frame(raw: [u8], max_payload_bytes: u64) -> WsDecodedFrame fails { NetError } {
+    let limit: u64 = std.num.min<u64>(max_payload_bytes, NET_MAX_WS_FRAME_BYTES)
+    let n: u64 = raw.len()
+    if n < 2u64 {
+        fail NetError.Malformed { detail: "truncated WebSocket frame header" }
+    }
+    let b0: u8 = raw[0u64]
+    let b1: u8 = raw[1u64]
+    if (b0 & 0x70u8) != 0u8 {
+        fail NetError.Malformed { detail: "non-zero WebSocket RSV bits" }
+    }
+    let fin: bool = (b0 & 0x80u8) != 0u8
+    let opcode: WsOpcode = ws_opcode_from_u8(b0 & 0x0Fu8)?
+    let masked: bool = (b1 & 0x80u8) != 0u8
+    let len7: u8 = b1 & 0x7Fu8
+    let pos: u64 = 2u64
+    let plen: u64 = 0u64
+    if len7 <= 125u8 {
+        plen = len7.to_u64()
+    } else if len7 == 126u8 {
+        if n < 4u64 {
+            fail NetError.Malformed { detail: "truncated WebSocket 16-bit payload length" }
+        }
+        plen = (raw[2u64].to_u64() << 8u64) | raw[3u64].to_u64()
+        if plen <= 125u64 {
+            fail NetError.Malformed { detail: "non-canonical WebSocket 16-bit payload length" }
+        }
+        pos = 4u64
+    } else {
+        if n < 10u64 {
+            fail NetError.Malformed { detail: "truncated WebSocket 64-bit payload length" }
+        }
+        plen = (raw[2u64].to_u64() << 56u64)
+            | (raw[3u64].to_u64() << 48u64)
+            | (raw[4u64].to_u64() << 40u64)
+            | (raw[5u64].to_u64() << 32u64)
+            | (raw[6u64].to_u64() << 24u64)
+            | (raw[7u64].to_u64() << 16u64)
+            | (raw[8u64].to_u64() << 8u64)
+            | raw[9u64].to_u64()
+        if (plen >> 63u64) != 0u64 {
+            fail NetError.Malformed { detail: "WebSocket 64-bit payload length has MSB set" }
+        }
+        if plen <= 65535u64 {
+            fail NetError.Malformed { detail: "non-canonical WebSocket 64-bit payload length" }
+        }
+        pos = 10u64
+    }
+    if nt_ws_is_control(opcode) && (!fin || plen > 125u64) {
+        fail NetError.Malformed { detail: "WebSocket control frame must be final and <= 125 bytes" }
+    }
+    if plen > limit {
+        fail NetError.BodyTooLarge { len: plen, limit: limit }
+    }
+    let mask_key: Vec<u8> = Vec.new<u8>()
+    if masked {
+        if n - pos < 4u64 {
+            fail NetError.Malformed { detail: "truncated WebSocket mask key" }
+        }
+        mask_key.push_bytes(raw[pos..(pos + 4u64)])
+        pos += 4u64
+    }
+    if n - pos < plen {
+        fail NetError.Malformed { detail: "truncated WebSocket frame payload" }
+    }
+    let payload_slice: [u8] = raw[pos..(pos + plen)]
+    let payload: Vec<u8> = if masked {
+        let key_slice: [u8] = mask_key.view_of()
+        ws_apply_mask(payload_slice, key_slice)?
+    } else {
+        nt_slice_to_vec(payload_slice)
+    }
+    WsDecodedFrame {
+        frame: WsFrame {
+            fin: fin
+            opcode: opcode
+            masked: masked
+            mask_key: mask_key
+            payload: payload
+        }
+        consumed: pos + plen
+    }
+}
+
+/// Applies the 4-byte RFC 6455 XOR masking key to payload bytes.
+pub fn ws_apply_mask(payload: [u8], mask_key: [u8]) -> Vec<u8> fails { NetError } {
+    if mask_key.len() != 4u64 {
+        fail NetError.Malformed { detail: "WebSocket mask key must be 4 bytes" }
+    }
+    let n: u64 = payload.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(payload[i] ^ mask_key[i & 3u64])
+    }
+    out
+}
+
+/// Converts a 4-bit opcode nibble to WsOpcode.
+pub fn ws_opcode_from_u8(code: u8) -> WsOpcode fails { NetError } {
+    if code == 0x0u8 {
+        WsOpcode.Continuation
+    } else if code == 0x1u8 {
+        WsOpcode.Text
+    } else if code == 0x2u8 {
+        WsOpcode.Binary
+    } else if code == 0x8u8 {
+        WsOpcode.Close
+    } else if code == 0x9u8 {
+        WsOpcode.Ping
+    } else if code == 0xAu8 {
+        WsOpcode.Pong
+    } else {
+        fail NetError.Malformed { detail: "invalid WebSocket opcode" }
+    }
+}
+
+/// Converts a WsOpcode to its 4-bit wire nibble.
+pub fn ws_opcode_to_u8(opcode: WsOpcode) -> u8 {
+    match opcode {
+        WsOpcode.Continuation => 0x0u8
+        WsOpcode.Text => 0x1u8
+        WsOpcode.Binary => 0x2u8
+        WsOpcode.Close => 0x8u8
+        WsOpcode.Ping => 0x9u8
+        WsOpcode.Pong => 0xAu8
+    }
+}

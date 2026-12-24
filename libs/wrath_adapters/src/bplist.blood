@@ -1,0 +1,914 @@
+namespace wrath_adapters
+
+priv const AATV_BP_HEADER_LEN: u64 = 8u64
+priv const AATV_BP_TRAILER_LEN: u64 = 32u64
+priv const AATV_BP_MAX_DOC_BYTES: u64 = 1_048_576u64
+priv const AATV_BP_MAX_OBJECTS: u64 = 4096u64
+priv const AATV_BP_MAX_DEPTH: u64 = 32u64
+priv const AATV_BP_MAX_CONTAINER_ITEMS: u64 = 1024u64
+priv const AATV_BP_MAX_BLOB_BYTES: u64 = 65_536u64
+priv const AATV_BP_MAX_VISITED_NODES: u64 = 16_384u64
+priv const AATV_BP_MAX_DECODED_BYTES: u64 = 2_097_152u64
+
+/// Decoded 32-byte trailer of a bplist00 document.
+@derive(Copy, Eq)
+priv struct AatvBpTrailer {
+    offset_size: u8
+    ref_size: u8
+    num_objects: u64
+    top_object: u64
+    offset_table_offset: u64
+}
+
+/// Decoded extended count paired with the byte offset immediately following it.
+@derive(Copy, Eq)
+priv struct AatvBpCount {
+    count: u64
+    next_pos: u64
+}
+
+/// Key and original member index used to canonicalize dict key order with last-wins semantics.
+priv struct AatvBpKeyIdx {
+    key: str
+    idx: u64
+}
+
+/// Flattened, post-order node in the bplist00 encoder table.
+priv enum AatvBpNode {
+    Null
+    Bool { val: bool }
+    IntSigned { val: i64 }
+    IntUnsigned { val: u64 }
+    Real { bits: u64 }
+    Str { val: str }
+    Array { refs: Vec<u64> }
+    Dict { key_refs: Vec<u64>, val_refs: Vec<u64> }
+}
+
+/// Constructs a ProtocolError with the given message.
+priv fn aatv_bp_err(msg: str) -> AdapterError {
+    AdapterError.ProtocolError { detail: msg.clone() }
+}
+
+/// Charges expanded byte budget to prevent DAG / shared-reference memory amplification.
+priv fn aatv_bp_charge_bytes(mut decoded_bytes: u64, add: u64) fails { AdapterError } {
+    if add > AATV_BP_MAX_DECODED_BYTES || decoded_bytes > AATV_BP_MAX_DECODED_BYTES - add {
+        fail aatv_bp_err("bplist00 expanded output size limit exceeded")
+    }
+    decoded_bytes += add
+}
+
+/// Parses a JSON string into a std.json.Value, failing ProtocolError on invalid syntax.
+priv fn aatv_bp_parse_json(raw: str, max_depth: u64) -> std.json.Value fails { AdapterError } {
+    try {
+        std.json.decode_value_bytes(raw, max_depth)?
+    } catch {
+        std.json.Bad { .. } => fail aatv_bp_err("invalid JSON input")
+    }
+}
+
+/// Returns true iff size is a valid bplist00 integer/reference width (1, 2, 4, or 8 bytes).
+priv fn aatv_bp_valid_int_size(size: u8) -> bool {
+    size == 1u8 || size == 2u8 || size == 4u8 || size == 8u8
+}
+
+/// Reads a big-endian unsigned integer of width 1..=8 bytes starting at raw[pos].
+priv fn aatv_bp_read_be_u64(raw: [u8], pos: u64, width: u8) -> u64 {
+    let acc: u64 = 0u64
+    let w: u64 = width.to_u64()
+    for i in 0u64..w {
+        acc = (acc << 8u64) | raw[pos + i].to_u64()
+    }
+    acc
+}
+
+/// Parses and strictly validates the 32-byte bplist00 trailer.
+priv fn aatv_bp_parse_trailer(raw: [u8]) -> AatvBpTrailer fails { AdapterError } {
+    let total: u64 = raw.len()
+    if total > AATV_BP_MAX_DOC_BYTES {
+        fail aatv_bp_err("bplist00 document exceeds maximum size")
+    }
+    if total < AATV_BP_HEADER_LEN + AATV_BP_TRAILER_LEN {
+        fail aatv_bp_err("bplist00 document is truncated")
+    }
+    if !bplist_is_header(raw) {
+        fail aatv_bp_err("missing bplist00 header")
+    }
+    let t: u64 = total - AATV_BP_TRAILER_LEN
+    let offset_size: u8 = raw[t + 6u64]
+    let ref_size: u8 = raw[t + 7u64]
+    if !aatv_bp_valid_int_size(offset_size) {
+        fail aatv_bp_err("invalid bplist00 offset integer size")
+    }
+    if !aatv_bp_valid_int_size(ref_size) {
+        fail aatv_bp_err("invalid bplist00 object reference size")
+    }
+    let num_objects: u64 = aatv_bp_read_be_u64(raw, t + 8u64, 8u8)
+    let top_object: u64 = aatv_bp_read_be_u64(raw, t + 16u64, 8u8)
+    let offset_table_offset: u64 = aatv_bp_read_be_u64(raw, t + 24u64, 8u8)
+    if num_objects == 0u64 || num_objects > AATV_BP_MAX_OBJECTS {
+        fail aatv_bp_err("bplist00 object count out of range")
+    }
+    if top_object >= num_objects {
+        fail aatv_bp_err("bplist00 top object index out of range")
+    }
+    if offset_table_offset < AATV_BP_HEADER_LEN + 1u64 || offset_table_offset >= t {
+        fail aatv_bp_err("bplist00 offset table offset out of range")
+    }
+    let table_bytes: u64 = num_objects * offset_size.to_u64()
+    if t - offset_table_offset != table_bytes {
+        fail aatv_bp_err("bplist00 offset table size mismatch")
+    }
+    AatvBpTrailer {
+        offset_size: offset_size
+        ref_size: ref_size
+        num_objects: num_objects
+        top_object: top_object
+        offset_table_offset: offset_table_offset
+    }
+}
+
+/// Reads a bplist00 object count (inline nibble or extended 0x1n integer).
+priv fn aatv_bp_read_count(
+    raw: [u8],
+    lo: u8,
+    pos: u64,
+    limit: u64,
+) -> AatvBpCount fails { AdapterError } {
+    if lo < 0x0Fu8 {
+        return AatvBpCount { count: lo.to_u64(), next_pos: pos }
+    }
+    if pos >= limit {
+        fail aatv_bp_err("truncated bplist00 extended length marker")
+    }
+    let marker: u8 = raw[pos]
+    if (marker >> 4u8) != 0x01u8 {
+        fail aatv_bp_err("invalid bplist00 extended length marker")
+    }
+    let exp: u8 = marker & 0x0Fu8
+    if exp > 3u8 {
+        fail aatv_bp_err("bplist00 extended length width unsupported")
+    }
+    let width_u64: u64 = 1u64 << exp.to_u64()
+    let data_pos: u64 = pos + 1u64
+    if limit - data_pos < width_u64 {
+        fail aatv_bp_err("truncated bplist00 extended length value")
+    }
+    let val: u64 = aatv_bp_read_be_u64(raw, data_pos, width_u64.to_u8())
+    if exp == 3u8 && (val >> 63u64) != 0u64 {
+        fail aatv_bp_err("negative bplist00 extended length")
+    }
+    AatvBpCount { count: val, next_pos: data_pos + width_u64 }
+}
+
+/// Appends a single Unicode scalar value as UTF-8 bytes into out.
+priv fn aatv_bp_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes count big-endian UTF-16 code units starting at raw[pos] into strict UTF-8.
+priv fn aatv_bp_decode_utf16be(raw: [u8], pos: u64, count: u64) -> str fails { AdapterError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 2u64)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = pos + i * 2u64
+        let unit: u32 = (raw[off].to_u32() << 8u32) | raw[off + 1u64].to_u32()
+        if unit >= 0xD800u32 && unit <= 0xDBFFu32 {
+            if i + 1u64 >= count {
+                fail aatv_bp_err("unpaired UTF-16 high surrogate")
+            }
+            let lo_off: u64 = off + 2u64
+            let lo: u32 = (raw[lo_off].to_u32() << 8u32) | raw[lo_off + 1u64].to_u32()
+            if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                fail aatv_bp_err("invalid UTF-16 surrogate pair")
+            }
+            let cp: u32 = 0x10000u32 + ((unit - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+            aatv_bp_push_utf8_scalar(mut out, cp)
+            i += 2u64
+        } else if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
+            fail aatv_bp_err("unpaired UTF-16 low surrogate")
+        } else {
+            aatv_bp_push_utf8_scalar(mut out, unit)
+            i += 1u64
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => fail aatv_bp_err("invalid UTF-8 from UTF-16BE string")
+    }
+}
+
+/// Copies a byte range from raw into a fresh std.bytes.Bytes buffer.
+priv fn aatv_bp_copy_bytes(raw: [u8], pos: u64, count: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    for i in 0u64..count {
+        out.push_byte(raw[pos + i])
+    }
+    out
+}
+
+/// Formats a signed i64 as a JSON Number value.
+priv fn aatv_bp_json_i64(v: i64) -> std.json.Value {
+    let s: str = ""
+    std.text.push_i64(mut s, v)
+    std.json.Value.Number { value: std.json.Number { text: s } }
+}
+
+/// Formats an unsigned u64 as a JSON Number value.
+priv fn aatv_bp_json_u64(v: u64) -> std.json.Value {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    std.json.Value.Number { value: std.json.Number { text: s } }
+}
+
+/// Formats a finite f64 as a JSON Number value, rejecting NaN and infinity.
+priv fn aatv_bp_json_f64(v: f64) -> std.json.Value fails { AdapterError } {
+    if !std.f64.is_finite(v) {
+        fail aatv_bp_err("non-finite bplist00 real number")
+    }
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    std.json.Value.Number { value: std.json.Number { text: std.json.encode(clean) } }
+}
+
+/// Compares two key/index pairs by key byte order, breaking ties by original index.
+priv fn aatv_bp_cmp_key_idx(a: AatvBpKeyIdx, b: AatvBpKeyIdx) -> std.Ordering {
+    match std.text.cmp(a.key, b.key) {
+        std.Ordering.Less => std.Ordering.Less
+        std.Ordering.Greater => std.Ordering.Greater
+        std.Ordering.Equal => {
+            if a.idx < b.idx {
+                std.Ordering.Less
+            } else if a.idx > b.idx {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        }
+    }
+}
+
+/// Deduplicates a sorted Vec<AatvBpKeyIdx> in place, keeping the last entry per key.
+priv fn aatv_bp_dedup_last_wins(sorted: Vec<AatvBpKeyIdx>) -> Vec<AatvBpKeyIdx> {
+    let out: Vec<AatvBpKeyIdx> = Vec.with_capacity<AatvBpKeyIdx>(sorted.len())
+    let n: u64 = sorted.len()
+    for i in 0u64..n {
+        let keep: bool = if i + 1u64 >= n {
+            true
+        } else {
+            sorted[i].key != sorted[i + 1u64].key
+        }
+        if keep {
+            out.push(AatvBpKeyIdx { key: sorted[i].key.clone(), idx: sorted[i].idx })
+        }
+    }
+    out
+}
+
+/// Recursively decodes a single bplist00 object into a std.json.Value with cycle and bomb guards.
+priv fn aatv_bp_decode_obj(
+    raw: [u8],
+    offsets: Vec<u64>,
+    trailer: AatvBpTrailer,
+    obj_idx: u64,
+    depth: u64,
+    mut visiting: Vec<bool>,
+    mut visited_count: u64,
+    mut decoded_bytes: u64,
+) -> std.json.Value fails { AdapterError } {
+    if depth > AATV_BP_MAX_DEPTH {
+        fail aatv_bp_err("bplist00 nesting depth exceeded")
+    }
+    if obj_idx >= trailer.num_objects {
+        fail aatv_bp_err("bplist00 object reference out of range")
+    }
+    if visiting[obj_idx] {
+        fail aatv_bp_err("bplist00 cyclic object reference")
+    }
+    if visited_count >= AATV_BP_MAX_VISITED_NODES {
+        fail aatv_bp_err("bplist00 expanded node limit exceeded")
+    }
+    visited_count += 1u64
+    aatv_bp_charge_bytes(mut decoded_bytes, 8u64)?
+    visiting[obj_idx] = true
+
+    let off: u64 = offsets[obj_idx]
+    let limit: u64 = trailer.offset_table_offset
+    let marker: u8 = raw[off]
+    let hi: u8 = marker >> 4u8
+    let lo: u8 = marker & 0x0Fu8
+    let pos: u64 = off + 1u64
+
+    let decoded: std.json.Value = if hi == 0x00u8 {
+        if marker == 0x00u8 {
+            std.json.Value.Null
+        } else if marker == 0x08u8 {
+            std.json.Value.Bool { value: false }
+        } else if marker == 0x09u8 {
+            std.json.Value.Bool { value: true }
+        } else {
+            fail aatv_bp_err("unsupported bplist00 singleton marker")
+        }
+    } else if hi == 0x01u8 {
+        if lo == 0u8 || lo == 1u8 || lo == 2u8 {
+            let w: u64 = 1u64 << lo.to_u64()
+            if limit - pos < w {
+                fail aatv_bp_err("truncated bplist00 integer")
+            }
+            aatv_bp_json_u64(aatv_bp_read_be_u64(raw, pos, w.to_u8()))
+        } else if lo == 3u8 {
+            if limit - pos < 8u64 {
+                fail aatv_bp_err("truncated bplist00 64-bit integer")
+            }
+            let bits: u64 = aatv_bp_read_be_u64(raw, pos, 8u8)
+            aatv_bp_json_i64(bits.to_i64())
+        } else if lo == 4u8 {
+            if limit - pos < 16u64 {
+                fail aatv_bp_err("truncated bplist00 128-bit integer")
+            }
+            let hi_word: u64 = aatv_bp_read_be_u64(raw, pos, 8u8)
+            let lo_word: u64 = aatv_bp_read_be_u64(raw, pos + 8u64, 8u8)
+            if hi_word == 0u64 {
+                aatv_bp_json_u64(lo_word)
+            } else if hi_word == std.u64.MAX && (lo_word >> 63u64) != 0u64 {
+                aatv_bp_json_i64(lo_word.to_i64())
+            } else {
+                fail aatv_bp_err("bplist00 128-bit integer out of range")
+            }
+        } else {
+            fail aatv_bp_err("unsupported bplist00 integer width")
+        }
+    } else if hi == 0x02u8 {
+        if lo == 2u8 {
+            if limit - pos < 4u64 {
+                fail aatv_bp_err("truncated bplist00 float32")
+            }
+            let bits32: u32 = aatv_bp_read_be_u64(raw, pos, 4u8).to_u32()
+            aatv_bp_json_f64(std.f32.from_bits(bits32).to_f64())?
+        } else if lo == 3u8 {
+            if limit - pos < 8u64 {
+                fail aatv_bp_err("truncated bplist00 float64")
+            }
+            let bits64: u64 = aatv_bp_read_be_u64(raw, pos, 8u8)
+            aatv_bp_json_f64(std.f64.from_bits(bits64))?
+        } else {
+            fail aatv_bp_err("unsupported bplist00 real width")
+        }
+    } else if hi == 0x04u8 {
+        let cnt: AatvBpCount = aatv_bp_read_count(raw, lo, pos, limit)?
+        if cnt.count > AATV_BP_MAX_BLOB_BYTES {
+            fail aatv_bp_err("bplist00 data blob exceeds maximum size")
+        }
+        if limit - cnt.next_pos < cnt.count {
+            fail aatv_bp_err("truncated bplist00 data blob")
+        }
+        let b64_len: u64 = ((cnt.count + 2u64) / 3u64) * 4u64
+        aatv_bp_charge_bytes(mut decoded_bytes, b64_len)?
+        let tmp_bytes: std.bytes.Bytes = aatv_bp_copy_bytes(raw, cnt.next_pos, cnt.count)
+        let tmp_slice: [u8] = tmp_bytes.view_of()
+        std.json.Value.Str { value: std.enc.base64_str(tmp_slice, std.enc.Base64.Standard) }
+    } else if hi == 0x05u8 {
+        let cnt: AatvBpCount = aatv_bp_read_count(raw, lo, pos, limit)?
+        if cnt.count > AATV_BP_MAX_BLOB_BYTES {
+            fail aatv_bp_err("bplist00 ASCII string exceeds maximum size")
+        }
+        if limit - cnt.next_pos < cnt.count {
+            fail aatv_bp_err("truncated bplist00 ASCII string")
+        }
+        aatv_bp_charge_bytes(mut decoded_bytes, cnt.count)?
+        for i in 0u64..cnt.count {
+            if raw[cnt.next_pos + i] >= 0x80u8 {
+                fail aatv_bp_err("non-ASCII byte in bplist00 ASCII string")
+            }
+        }
+        let tmp_bytes: std.bytes.Bytes = aatv_bp_copy_bytes(raw, cnt.next_pos, cnt.count)
+        let s: str = try {
+            std.bytes.Bytes.into_str(move tmp_bytes)?
+        } catch {
+            std.Malformed { .. } => fail aatv_bp_err("invalid ASCII string")
+        }
+        std.json.Value.Str { value: s }
+    } else if hi == 0x06u8 {
+        let cnt: AatvBpCount = aatv_bp_read_count(raw, lo, pos, limit)?
+        if cnt.count > AATV_BP_MAX_BLOB_BYTES / 2u64 {
+            fail aatv_bp_err("bplist00 UTF-16 string exceeds maximum size")
+        }
+        let byte_len: u64 = cnt.count * 2u64
+        if limit - cnt.next_pos < byte_len {
+            fail aatv_bp_err("truncated bplist00 UTF-16 string")
+        }
+        let s: str = aatv_bp_decode_utf16be(raw, cnt.next_pos, cnt.count)?
+        aatv_bp_charge_bytes(mut decoded_bytes, s.len())?
+        std.json.Value.Str { value: s }
+    } else if hi == 0x07u8 {
+        let cnt: AatvBpCount = aatv_bp_read_count(raw, lo, pos, limit)?
+        if cnt.count > AATV_BP_MAX_BLOB_BYTES {
+            fail aatv_bp_err("bplist00 UTF-8 string exceeds maximum size")
+        }
+        if limit - cnt.next_pos < cnt.count {
+            fail aatv_bp_err("truncated bplist00 UTF-8 string")
+        }
+        aatv_bp_charge_bytes(mut decoded_bytes, cnt.count)?
+        let tmp_bytes: std.bytes.Bytes = aatv_bp_copy_bytes(raw, cnt.next_pos, cnt.count)
+        let s: str = try {
+            std.bytes.Bytes.into_str(move tmp_bytes)?
+        } catch {
+            std.Malformed { .. } => fail aatv_bp_err("invalid UTF-8 string in bplist00")
+        }
+        std.json.Value.Str { value: s }
+    } else if hi == 0x0Au8 {
+        let cnt: AatvBpCount = aatv_bp_read_count(raw, lo, pos, limit)?
+        if cnt.count > AATV_BP_MAX_CONTAINER_ITEMS {
+            fail aatv_bp_err("bplist00 array exceeds maximum length")
+        }
+        let rs: u64 = trailer.ref_size.to_u64()
+        let need: u64 = cnt.count * rs
+        if limit - cnt.next_pos < need {
+            fail aatv_bp_err("truncated bplist00 array")
+        }
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0u64..cnt.count {
+            let child_ref: u64 = aatv_bp_read_be_u64(raw, cnt.next_pos + i * rs, trailer.ref_size)
+            let child: std.json.Value = aatv_bp_decode_obj(
+                raw, offsets, trailer, child_ref, depth + 1u64, mut visiting, mut visited_count, mut decoded_bytes,
+            )?
+            items.push(move child)
+        }
+        std.json.Value.List { items: items }
+    } else if hi == 0x0Du8 {
+        let cnt: AatvBpCount = aatv_bp_read_count(raw, lo, pos, limit)?
+        if cnt.count > AATV_BP_MAX_CONTAINER_ITEMS {
+            fail aatv_bp_err("bplist00 dict exceeds maximum length")
+        }
+        let rs: u64 = trailer.ref_size.to_u64()
+        let need: u64 = cnt.count * rs * 2u64
+        if limit - cnt.next_pos < need {
+            fail aatv_bp_err("truncated bplist00 dict")
+        }
+        let val_base: u64 = cnt.next_pos + cnt.count * rs
+        let raw_vals: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(cnt.count)
+        let key_idx: Vec<AatvBpKeyIdx> = Vec.with_capacity<AatvBpKeyIdx>(cnt.count)
+        for i in 0u64..cnt.count {
+            let kref: u64 = aatv_bp_read_be_u64(raw, cnt.next_pos + i * rs, trailer.ref_size)
+            let vref: u64 = aatv_bp_read_be_u64(raw, val_base + i * rs, trailer.ref_size)
+            let kval: std.json.Value = aatv_bp_decode_obj(
+                raw, offsets, trailer, kref, depth + 1u64, mut visiting, mut visited_count, mut decoded_bytes,
+            )?
+            let key_str: str = match kval {
+                std.json.Value.Str { value } => value.clone()
+                _ => fail aatv_bp_err("bplist00 dict key must be a string")
+            }
+            let vval: std.json.Value = aatv_bp_decode_obj(
+                raw, offsets, trailer, vref, depth + 1u64, mut visiting, mut visited_count, mut decoded_bytes,
+            )?
+            key_idx.push(AatvBpKeyIdx { key: key_str, idx: i })
+            raw_vals.push(move vval)
+        }
+        key_idx.sort_by(|a: AatvBpKeyIdx, b: AatvBpKeyIdx| -> std.Ordering {
+            aatv_bp_cmp_key_idx(a, b)
+        })
+        let unique: Vec<AatvBpKeyIdx> = aatv_bp_dedup_last_wins(key_idx)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        for i in 0u64..unique.len() {
+            ob.push(unique[i].key, raw_vals[unique[i].idx])
+        }
+        ob.finish()
+    } else {
+        fail aatv_bp_err("unsupported bplist00 object marker")
+    }
+
+    visiting[obj_idx] = false
+    decoded
+}
+
+/// Returns true iff every byte in s is 7-bit ASCII.
+priv fn aatv_bp_is_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes a valid UTF-8 string into UTF-16 code units.
+priv fn aatv_bp_utf8_to_utf16(s: str) -> Vec<u16> fails { AdapterError } {
+    let units: Vec<u16> = Vec.with_capacity<u16>(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = s.byte(i)
+        if b0 < 0x80u8 {
+            units.push(b0.to_u16())
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1: u8 = s.byte(i + 1u64)
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail aatv_bp_err("invalid UTF-8 continuation byte")
+            }
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp < 0x80u32 {
+                fail aatv_bp_err("overlong UTF-8 sequence in string")
+            }
+            units.push(cp.to_u16())
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1: u8 = s.byte(i + 1u64)
+            let b2: u8 = s.byte(i + 2u64)
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                fail aatv_bp_err("invalid UTF-8 continuation byte")
+            }
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                fail aatv_bp_err("invalid UTF-8 scalar value in string")
+            }
+            units.push(cp.to_u16())
+            i += 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1: u8 = s.byte(i + 1u64)
+            let b2: u8 = s.byte(i + 2u64)
+            let b3: u8 = s.byte(i + 3u64)
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                fail aatv_bp_err("invalid UTF-8 continuation byte")
+            }
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp < 0x10000u32 || cp > 0x10FFFFu32 {
+                fail aatv_bp_err("UTF-8 scalar value out of range")
+            }
+            let adj: u32 = cp - 0x10000u32
+            let hi: u16 = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo: u16 = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            units.push(hi)
+            units.push(lo)
+            i += 4u64
+        } else {
+            fail aatv_bp_err("invalid UTF-8 sequence in string")
+        }
+    }
+    units
+}
+
+/// Returns true iff JSON number text contains a decimal point or exponent marker.
+priv fn aatv_bp_has_float_syntax(text: str) -> bool {
+    for i in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a JSON number text into the narrowest faithful AatvBpNode.
+priv fn aatv_bp_number_node(text: str) -> AatvBpNode fails { AdapterError } {
+    if !aatv_bp_has_float_syntax(text) {
+        let as_i: Option<i64> = try {
+            Option<i64>.Some(std.num.parse_i64(text)?)
+        } catch {
+            std.Malformed { .. } => Option<i64>.None
+            std.Overflow {} => Option<i64>.None
+        }
+        if as_i is Option.Some(iv) {
+            return AatvBpNode.IntSigned { val: iv }
+        }
+        let as_u: Option<u64> = try {
+            Option<u64>.Some(std.num.parse_u64(text)?)
+        } catch {
+            std.Malformed { .. } => Option<u64>.None
+            std.Overflow {} => Option<u64>.None
+        }
+        if as_u is Option.Some(uv) {
+            return AatvBpNode.IntUnsigned { val: uv }
+        }
+    }
+    let fv: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fail aatv_bp_err("invalid JSON number")
+    }
+    if !std.f64.is_finite(fv) {
+        fail aatv_bp_err("non-finite JSON number cannot be encoded")
+    }
+    let clean: f64 = if fv == 0.0f64 { 0.0f64 } else { fv }
+    AatvBpNode.Real { bits: std.f64.to_bits(clean) }
+}
+
+/// Pushes a node into the encoder table, enforcing AATV_BP_MAX_OBJECTS.
+priv fn aatv_bp_push_node(mut nodes: Vec<AatvBpNode>, move node: AatvBpNode) -> u64 fails { AdapterError } {
+    if nodes.len() >= AATV_BP_MAX_OBJECTS {
+        fail aatv_bp_err("bplist00 object count exceeds maximum")
+    }
+    let idx: u64 = nodes.len()
+    nodes.push(move node)
+    idx
+}
+
+/// Flattens a std.json.Value into nodes in deterministic post-order, returning its index.
+priv fn aatv_bp_flatten(
+    val: std.json.Value,
+    depth: u64,
+    mut nodes: Vec<AatvBpNode>,
+) -> u64 fails { AdapterError } {
+    if depth > AATV_BP_MAX_DEPTH {
+        fail aatv_bp_err("JSON nesting depth exceeds bplist00 maximum")
+    }
+    match val {
+        std.json.Value.Null => {
+            let node: AatvBpNode = AatvBpNode.Null
+            aatv_bp_push_node(mut nodes, move node)?
+        }
+        std.json.Value.Bool { value } => {
+            let node: AatvBpNode = AatvBpNode.Bool { val: value }
+            aatv_bp_push_node(mut nodes, move node)?
+        }
+        std.json.Value.Number { value } => {
+            let node: AatvBpNode = aatv_bp_number_node(value.text)?
+            aatv_bp_push_node(mut nodes, move node)?
+        }
+        std.json.Value.Str { value } => {
+            if value.len() > AATV_BP_MAX_BLOB_BYTES {
+                fail aatv_bp_err("string exceeds bplist00 maximum size")
+            }
+            let node: AatvBpNode = AatvBpNode.Str { val: value.clone() }
+            aatv_bp_push_node(mut nodes, move node)?
+        }
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            if n > AATV_BP_MAX_CONTAINER_ITEMS {
+                fail aatv_bp_err("array exceeds bplist00 maximum length")
+            }
+            let refs: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0u64..n {
+                let child: std.json.Value = items.get(i)
+                let cref: u64 = aatv_bp_flatten(child, depth + 1u64, mut nodes)?
+                refs.push(cref)
+            }
+            let node: AatvBpNode = AatvBpNode.Array { refs: refs }
+            aatv_bp_push_node(mut nodes, move node)?
+        }
+        std.json.Value.Object { keys, values } => {
+            let count: u64 = std.num.min<u64>(keys.len(), values.len())
+            if count > AATV_BP_MAX_CONTAINER_ITEMS {
+                fail aatv_bp_err("dict exceeds bplist00 maximum length")
+            }
+            let key_idx: Vec<AatvBpKeyIdx> = Vec.with_capacity<AatvBpKeyIdx>(count)
+            for i in 0u64..count {
+                let k: str = keys.get(i)
+                key_idx.push(AatvBpKeyIdx { key: k.clone(), idx: i })
+            }
+            key_idx.sort_by(|a: AatvBpKeyIdx, b: AatvBpKeyIdx| -> std.Ordering {
+                aatv_bp_cmp_key_idx(a, b)
+            })
+            let unique: Vec<AatvBpKeyIdx> = aatv_bp_dedup_last_wins(key_idx)
+            if unique.len() > AATV_BP_MAX_CONTAINER_ITEMS {
+                fail aatv_bp_err("dict exceeds bplist00 maximum length")
+            }
+            let key_refs: Vec<u64> = Vec.with_capacity<u64>(unique.len())
+            let val_refs: Vec<u64> = Vec.with_capacity<u64>(unique.len())
+            for i in 0u64..unique.len() {
+                if unique[i].key.len() > AATV_BP_MAX_BLOB_BYTES {
+                    fail aatv_bp_err("dict key exceeds bplist00 maximum size")
+                }
+                let knode: AatvBpNode = AatvBpNode.Str { val: unique[i].key.clone() }
+                let kref: u64 = aatv_bp_push_node(mut nodes, move knode)?
+                key_refs.push(kref)
+            }
+            for i in 0u64..unique.len() {
+                let v: std.json.Value = values.get(unique[i].idx)
+                let vref: u64 = aatv_bp_flatten(v, depth + 1u64, mut nodes)?
+                val_refs.push(vref)
+            }
+            let dnode: AatvBpNode = AatvBpNode.Dict { key_refs: key_refs, val_refs: val_refs }
+            aatv_bp_push_node(mut nodes, move dnode)?
+        }
+    }
+}
+
+/// Returns the narrowest bplist00 integer width (1, 2, 4, or 8 bytes) able to encode max_val.
+priv fn aatv_bp_width_for(max_val: u64) -> u8 {
+    if max_val <= 0xFFu64 {
+        1u8
+    } else if max_val <= 0xFFFFu64 {
+        2u8
+    } else if max_val <= 0xFFFF_FFFFu64 {
+        4u8
+    } else {
+        8u8
+    }
+}
+
+/// Writes val as a big-endian unsigned integer of width 1, 2, 4, or 8 bytes.
+priv fn aatv_bp_write_be(mut out: std.bytes.Bytes, val: u64, width: u8) {
+    if width == 1u8 {
+        out.push_byte((val & 0xFFu64).to_u8())
+    } else if width == 2u8 {
+        out.push_u16_be((val & 0xFFFFu64).to_u16())
+    } else if width == 4u8 {
+        out.push_u32_be((val & 0xFFFF_FFFFu64).to_u32())
+    } else {
+        out.push_u64_be(val)
+    }
+}
+
+/// Writes a bplist00 marker byte and optional extended 0x1n count integer.
+priv fn aatv_bp_write_marker_count(mut out: std.bytes.Bytes, hi_nibble: u8, count: u64) {
+    if count < 0x0Fu64 {
+        out.push_byte(hi_nibble | count.to_u8())
+    } else {
+        out.push_byte(hi_nibble | 0x0Fu8)
+        if count <= 0xFFu64 {
+            out.push_byte(0x10u8)
+            out.push_byte(count.to_u8())
+        } else if count <= 0xFFFFu64 {
+            out.push_byte(0x11u8)
+            out.push_u16_be(count.to_u16())
+        } else if count <= 0xFFFF_FFFFu64 {
+            out.push_byte(0x12u8)
+            out.push_u32_be(count.to_u32())
+        } else {
+            out.push_byte(0x13u8)
+            out.push_u64_be(count)
+        }
+    }
+}
+
+/// Decodes a binary property list ("bplist00") byte slice into a canonical JSON string.
+pub fn bplist_decode_json(raw: [u8]) -> str fails { AdapterError } {
+    let trailer: AatvBpTrailer = aatv_bp_parse_trailer(raw)?
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(trailer.num_objects)
+    let os: u64 = trailer.offset_size.to_u64()
+    for i in 0u64..trailer.num_objects {
+        let off: u64 = aatv_bp_read_be_u64(
+            raw,
+            trailer.offset_table_offset + i * os,
+            trailer.offset_size,
+        )
+        if off < AATV_BP_HEADER_LEN || off >= trailer.offset_table_offset {
+            fail aatv_bp_err("bplist00 offset table entry out of range")
+        }
+        offsets.push(off)
+    }
+    let visiting: Vec<bool> = Vec.filled<bool>(trailer.num_objects, false)
+    let visited_count: u64 = 0u64
+    let decoded_bytes: u64 = 0u64
+    let root: std.json.Value = aatv_bp_decode_obj(
+        raw, offsets, trailer, trailer.top_object, 0u64, mut visiting, mut visited_count, mut decoded_bytes,
+    )?
+    std.json.encode(root)
+}
+
+/// Encodes a JSON document into a valid binary property list ("bplist00") byte vector.
+pub fn bplist_encode_json(json_str: str) -> Vec<u8> fails { AdapterError } {
+    if json_str.len() > AATV_BP_MAX_DOC_BYTES {
+        fail aatv_bp_err("JSON input exceeds bplist00 maximum size")
+    }
+    let root_val: std.json.Value = aatv_bp_parse_json(json_str, AATV_BP_MAX_DEPTH)?
+    let nodes: Vec<AatvBpNode> = Vec.new<AatvBpNode>()
+    let top_object: u64 = aatv_bp_flatten(root_val, 0u64, mut nodes)?
+    let num_objects: u64 = nodes.len()
+    let ref_size: u8 = aatv_bp_width_for(num_objects - 1u64)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(AATV_BP_HEADER_LEN + num_objects * 8u64 + AATV_BP_TRAILER_LEN)
+    out.push_str("bplist00")
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(num_objects)
+
+    for i in 0u64..num_objects {
+        offsets.push(out.len())
+        match nodes[i] {
+            AatvBpNode.Null => out.push_byte(0x00u8)
+            AatvBpNode.Bool { val } => {
+                if val {
+                    out.push_byte(0x09u8)
+                } else {
+                    out.push_byte(0x08u8)
+                }
+            }
+            AatvBpNode.IntSigned { val } => {
+                if val >= 0i64 && val <= 0xFFi64 {
+                    out.push_byte(0x10u8)
+                    out.push_byte(val.to_u8())
+                } else if val >= 0i64 && val <= 0xFFFFi64 {
+                    out.push_byte(0x11u8)
+                    out.push_u16_be(val.to_u16())
+                } else if val >= 0i64 && val <= 0xFFFF_FFFFi64 {
+                    out.push_byte(0x12u8)
+                    out.push_u32_be(val.to_u32())
+                } else {
+                    out.push_byte(0x13u8)
+                    out.push_u64_be(val.to_u64())
+                }
+            }
+            AatvBpNode.IntUnsigned { val } => {
+                if val <= 0xFFu64 {
+                    out.push_byte(0x10u8)
+                    out.push_byte(val.to_u8())
+                } else if val <= 0xFFFFu64 {
+                    out.push_byte(0x11u8)
+                    out.push_u16_be(val.to_u16())
+                } else if val <= 0xFFFF_FFFFu64 {
+                    out.push_byte(0x12u8)
+                    out.push_u32_be(val.to_u32())
+                } else if val <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+                    out.push_byte(0x13u8)
+                    out.push_u64_be(val)
+                } else {
+                    out.push_byte(0x14u8)
+                    out.push_u64_be(0u64)
+                    out.push_u64_be(val)
+                }
+            }
+            AatvBpNode.Real { bits } => {
+                out.push_byte(0x23u8)
+                out.push_u64_be(bits)
+            }
+            AatvBpNode.Str { val } => {
+                if aatv_bp_is_ascii(val) {
+                    aatv_bp_write_marker_count(mut out, 0x50u8, val.len())
+                    out.push_str(val)
+                } else {
+                    let units: Vec<u16> = aatv_bp_utf8_to_utf16(val)?
+                    if units.len() > AATV_BP_MAX_BLOB_BYTES / 2u64 {
+                        fail aatv_bp_err("UTF-16 string exceeds bplist00 maximum size")
+                    }
+                    aatv_bp_write_marker_count(mut out, 0x60u8, units.len())
+                    for j in 0u64..units.len() {
+                        out.push_u16_be(units[j])
+                    }
+                }
+            }
+            AatvBpNode.Array { refs } => {
+                aatv_bp_write_marker_count(mut out, 0xA0u8, refs.len())
+                for j in 0u64..refs.len() {
+                    aatv_bp_write_be(mut out, refs[j], ref_size)
+                }
+            }
+            AatvBpNode.Dict { key_refs, val_refs } => {
+                let n: u64 = key_refs.len()
+                aatv_bp_write_marker_count(mut out, 0xD0u8, n)
+                for j in 0u64..n {
+                    aatv_bp_write_be(mut out, key_refs[j], ref_size)
+                }
+                for j in 0u64..n {
+                    aatv_bp_write_be(mut out, val_refs[j], ref_size)
+                }
+            }
+        }
+        if out.len() > AATV_BP_MAX_DOC_BYTES {
+            fail aatv_bp_err("encoded bplist00 exceeds maximum size")
+        }
+    }
+
+    let offset_table_offset: u64 = out.len()
+    let offset_size: u8 = aatv_bp_width_for(offset_table_offset)
+    let table_bytes: u64 = num_objects * offset_size.to_u64()
+    if offset_table_offset + table_bytes + AATV_BP_TRAILER_LEN > AATV_BP_MAX_DOC_BYTES {
+        fail aatv_bp_err("encoded bplist00 exceeds maximum size")
+    }
+    for i in 0u64..num_objects {
+        aatv_bp_write_be(mut out, offsets[i], offset_size)
+    }
+
+    // 32-byte trailer: 6 unused zero bytes, offset_size, ref_size, num_objects, top_object, offset_table_offset.
+    for _ in 0u64..6u64 {
+        out.push_byte(0u8)
+    }
+    out.push_byte(offset_size)
+    out.push_byte(ref_size)
+    out.push_u64_be(num_objects)
+    out.push_u64_be(top_object)
+    out.push_u64_be(offset_table_offset)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns true iff raw starts with the 8-byte ASCII header "bplist00".
+pub fn bplist_is_header(raw: [u8]) -> bool {
+    raw.len() >= 8u64
+        && raw[0u64] == 0x62u8
+        && raw[1u64] == 0x70u8
+        && raw[2u64] == 0x6Cu8
+        && raw[3u64] == 0x69u8
+        && raw[4u64] == 0x73u8
+        && raw[5u64] == 0x74u8
+        && raw[6u64] == 0x30u8
+        && raw[7u64] == 0x30u8
+}

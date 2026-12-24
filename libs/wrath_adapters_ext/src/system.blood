@@ -1,0 +1,1092 @@
+namespace wrath_adapters_ext
+
+priv const ES_HELPERS_PFX: str = "/helpers/"
+priv const ES_T_EXIT: str = "alarm_exit_delay"
+priv const ES_T_ENTRY: str = "alarm_entry_delay"
+priv const ES_T_PRES: str = "presence_debounce"
+priv const ES_T_PRES_PFX: str = "presence_debounce:"
+priv const ES_T_HLP_PFX: str = "helper_timer:"
+/// Home time zone (fixed UTC offset in minutes within [-720, 840]) for local midnight rollover.
+@derive(Eq, Show, std.Json) pub struct EsHomeZone { pub name: str, pub utc_offset_min: i32 }
+/// Local calendar day ("YYYY-MM-DD") and month ("YYYY-MM") bucket keys.
+@derive(Eq, Show, std.Json) pub struct EsDateKeys { pub day: str, pub month: str }
+/// Persisted state for the Critical security alarm panel FSM (stores SHA-256 PIN digest only).
+@derive(Eq, Show, std.Json) pub struct EsAlarmState {
+    pub path: str, pub mode: str, pub target_mode: str, pub pin_sha256_hex: str,
+    pub require_pin_arm: bool, pub require_pin_disarm: bool,
+    pub exit_delay_ms: u64, pub entry_delay_ms: u64, pub sensor_paths: Vec<str>, pub mounted: bool,
+}
+/// Persisted state for the rollover- and reset-safe utility meter energy tracker.
+@derive(Show, std.Json) pub struct EsEnergyState {
+    pub path: str, pub source_path: str, pub zone_name: str, pub utc_offset_min: i32,
+    pub has_prev: bool, pub last_raw_kwh: f64, pub total_kwh: f64, pub daily_kwh: f64, pub monthly_kwh: f64,
+    pub current_day: str, pub current_month: str, pub prev_daily_kwh: f64, pub prev_monthly_kwh: f64,
+    pub rollover_max_kwh: f64, pub allow_reset: bool, pub rollover_count: u64, pub reset_count: u64,
+    pub daily_rollovers: u64, pub monthly_rollovers: u64, pub last_ts_ns: i64, pub mounted: bool,
+}
+/// Outcome of applying one cumulative energy@1 sample to EsEnergyState.
+@derive(Copy, Show, std.Json) pub struct EsEnergySampleResult {
+    pub delta_kwh: f64, pub total_kwh: f64, pub daily_kwh: f64, pub monthly_kwh: f64,
+    pub rolled_over: bool, pub reset_detected: bool, pub day_rolled: bool, pub month_rolled: bool,
+}
+/// One device tracker observation stored by the presence aggregator.
+@derive(Show, std.Json) pub struct EsTrackerState {
+    pub tracker_id: str, pub person: str, pub home: bool,
+    pub prob_given_true: f64, pub prob_given_false: f64, pub last_seen_ns: i64,
+}
+/// Aggregated debounced presence state for a single person.
+@derive(Show, std.Json) pub struct EsPersonState {
+    pub person: str, pub home: bool, pub probability: f64, pub pending_home: bool,
+    pub has_pending: bool, pub pending_since_ns: i64, pub last_seen_ns: i64,
+    pub last_changed_ns: i64, pub initialized: bool,
+}
+/// Persisted state for the multi-tracker Bayesian/OR home-presence aggregator.
+@derive(Show, std.Json) pub struct EsPresenceState {
+    pub path: str, pub mode: str, pub prior: f64, pub threshold: f64, pub debounce_ns: i64,
+    pub trackers: Vec<EsTrackerState>, pub people: Vec<EsPersonState>,
+    pub anyone_home: bool, pub last_ts_ns: i64, pub mounted: bool,
+}
+/// Persisted virtual helper or light/switch group entity.
+@derive(Show, std.Json) pub struct EsHelperEntity {
+    pub id: str, pub kind: str, pub name: str, pub bool_val: bool,
+    pub num_val: f64, pub min_val: f64, pub max_val: f64, pub step_val: f64, pub has_bounds: bool,
+    pub str_val: str, pub options: Vec<str>, pub max_len: u64,
+    pub int_val: i64, pub initial_int: i64, pub step_int: i64, pub min_int: i64, pub max_int: i64, pub has_int_bounds: bool,
+    pub timer_state: str, pub duration_ms: u64, pub remaining_ms: u64, pub members: Vec<str>, pub group_all: bool,
+}
+/// Cached switch and brightness state for a group member device.
+@derive(Show, std.Json) pub struct EsMemberState { pub path: str, pub on: bool, pub has_brightness: bool, pub brightness: f64 }
+/// Persisted state for virtual helpers (boolean/number/select/text/counter/timer) and groups.
+@derive(Show, std.Json) pub struct EsHelpersState { pub entities: Vec<EsHelperEntity>, pub member_states: Vec<EsMemberState>, pub mounted: bool }
+@derive(std.Json) priv struct EsAlarmEvent { from_mode: str, to_mode: str, target_mode: str, reason: str }
+@derive(std.Json) priv struct EsDailyFact { day_utc: str, kwh: f64 }
+@derive(std.Json) priv struct EsMonthlyFact { month: str, kwh: f64 }
+@derive(std.Json) priv struct EsPresenceFact { person: str, state: str, home: bool, probability: f64, last_seen_ns: i64 }
+@derive(std.Json) priv struct EsHelperFact { kind: str, value_json: str }
+@derive(std.Json) priv struct EsSelectFact { option: str, options: Vec<str> }
+@derive(std.Json) priv struct EsTimerVal { state: str, duration_ms: u64, remaining_ms: u64 }
+@derive(std.Json) priv struct EsGroupVal { on: bool, all: bool, brightness: f64, has_brightness: bool }
+@derive(std.Json) priv struct EsOkResp { ok: bool, detail: str }
+priv fn es_alarm_blank() -> EsAlarmState { EsAlarmState { path: "/system/alarm", mode: "disarmed", target_mode: "", pin_sha256_hex: "", require_pin_arm: false, require_pin_disarm: true, exit_delay_ms: 30000u64, entry_delay_ms: 15000u64, sensor_paths: Vec.new<str>(), mounted: false } }
+priv fn es_energy_blank() -> EsEnergyState { EsEnergyState { path: "/system/energy", source_path: "", zone_name: "UTC", utc_offset_min: 0i32, has_prev: false, last_raw_kwh: 0.0f64, total_kwh: 0.0f64, daily_kwh: 0.0f64, monthly_kwh: 0.0f64, current_day: "", current_month: "", prev_daily_kwh: 0.0f64, prev_monthly_kwh: 0.0f64, rollover_max_kwh: 0.0f64, allow_reset: false, rollover_count: 0u64, reset_count: 0u64, daily_rollovers: 0u64, monthly_rollovers: 0u64, last_ts_ns: 0i64, mounted: false } }
+priv fn es_presence_blank() -> EsPresenceState { EsPresenceState { path: "/system/presence", mode: "or", prior: 0.5f64, threshold: 0.5f64, debounce_ns: 0i64, trackers: Vec.new<EsTrackerState>(), people: Vec.new<EsPersonState>(), anyone_home: false, last_ts_ns: 0i64, mounted: false } }
+priv fn es_helper_blank(id: str, kind: str) -> EsHelperEntity { EsHelperEntity { id: id.clone(), kind: kind.clone(), name: "", bool_val: false, num_val: 0.0f64, min_val: 0.0f64, max_val: 100.0f64, step_val: 1.0f64, has_bounds: false, str_val: "", options: Vec.new<str>(), max_len: 255u64, int_val: 0i64, initial_int: 0i64, step_int: 1i64, min_int: 0i64, max_int: 0i64, has_int_bounds: false, timer_state: "idle", duration_ms: 0u64, remaining_ms: 0u64, members: Vec.new<str>(), group_all: false } }
+priv fn es_norm(raw: str) -> str {
+    let t: str = std.text.trim(raw)
+    if t.len() == 0u64 { "{}" } else { t }
+}
+// ek: 0 = InvalidInput, 1 = InvalidSettings, 2 = InvalidCommand, 3 = InvalidState.
+priv fn es_err(ek: u8, detail: str) -> wrath_adapters.AdapterError {
+    if ek == 1u8 { wrath_adapters.AdapterError.InvalidSettings { detail: detail.clone() } }
+    else if ek == 2u8 { wrath_adapters.AdapterError.InvalidCommand { detail: detail.clone() } }
+    else if ek == 3u8 { wrath_adapters.AdapterError.InvalidState { detail: detail.clone() } }
+    else { wrath_adapters.AdapterError.InvalidInput { detail: detail.clone() } }
+}
+priv fn es_parse_obj(raw: str, ek: u8) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = try { std.json.decode_value_bytes(es_norm(raw), std.json.MAX_DEPTH)? }
+    catch { std.json.Bad { expected, .. } => fail es_err(ek, "invalid JSON: expected ${expected}") }
+    if !(doc is std.json.Value.Object { .. }) { fail es_err(ek, "expected JSON object") }
+    doc
+}
+priv fn es_opt_str(d: std.json.Value, k: str, ek: u8) -> Option<str> fails { wrath_adapters.AdapterError } {
+    let .Some(v) = d.get_view(k) else { return Option<str>.None }
+    if v.as_str() is .Some(s) { .Some(s.clone()) } else { fail es_err(ek, "${k} must be string") }
+}
+priv fn es_opt_nonempty(d: std.json.Value, k: str, ek: u8) -> Option<str> fails { wrath_adapters.AdapterError } {
+    let .Some(s) = es_opt_str(d, k, ek)? else { return Option<str>.None }
+    if s.len() == 0u64 { fail es_err(ek, "${k} must be non-empty") }
+    .Some(s.clone())
+}
+priv fn es_opt_bool(d: std.json.Value, k: str, ek: u8) -> Option<bool> fails { wrath_adapters.AdapterError } {
+    let .Some(v) = d.get_view(k) else { return Option<bool>.None }
+    if v.as_bool() is .Some(b) { .Some(b) } else { fail es_err(ek, "${k} must be bool") }
+}
+priv fn es_opt_u64(d: std.json.Value, k: str, ek: u8) -> Option<u64> fails { wrath_adapters.AdapterError } {
+    let .Some(v) = d.get_view(k) else { return Option<u64>.None }
+    if v.as_u64() is .Some(n) { .Some(n) } else { fail es_err(ek, "${k} must be u64") }
+}
+priv fn es_opt_i64(d: std.json.Value, k: str, ek: u8) -> Option<i64> fails { wrath_adapters.AdapterError } {
+    let .Some(v) = d.get_view(k) else { return Option<i64>.None }
+    if v.as_i64() is .Some(n) { .Some(n) } else { fail es_err(ek, "${k} must be i64") }
+}
+priv fn es_opt_f64(d: std.json.Value, k: str, ek: u8) -> Option<f64> fails { wrath_adapters.AdapterError } {
+    let .Some(v) = d.get_view(k) else { return Option<f64>.None }
+    if v is std.json.Value.Number { .. } { if v.as_f64() is .Some(fv) { if std.f64.is_finite(fv) { return .Some(fv) } } }
+    fail es_err(ek, "${k} must be finite number")
+}
+priv fn es_opt_strs(d: std.json.Value, k: str, ek: u8) -> Option<Vec<str>> fails { wrath_adapters.AdapterError } {
+    let .Some(v) = d.get_view(k) else { return Option<Vec<str>>.None }
+    if v is std.json.Value.List { items } {
+        let out: Vec<str> = Vec.new<str>()
+        for i in 0u64..items.len() {
+            let .Some(s) = items.get(i).as_str() else { fail es_err(ek, "${k} items must be strings") }
+            out.push(s.clone())
+        }
+        return .Some(move out)
+    }
+    fail es_err(ek, "${k} must be string array")
+}
+priv fn es_str2(d: std.json.Value, k1: str, k2: str, ek: u8) -> Option<str> fails { wrath_adapters.AdapterError } { if es_opt_str(d, k1, ek)? is .Some(s) { .Some(s.clone()) } else { es_opt_str(d, k2, ek)? } }
+priv fn es_bool2(d: std.json.Value, k1: str, k2: str, ek: u8) -> Option<bool> fails { wrath_adapters.AdapterError } { if es_opt_bool(d, k1, ek)? is .Some(b) { .Some(b) } else { es_opt_bool(d, k2, ek)? } }
+priv fn es_strip_pfx(s: str, pfx: str) -> Option<str> { try { .Some(std.text.strip_prefix(s, pfx)?) } catch { std.NotFound { .. } => Option<str>.None } }
+priv fn es_has(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+priv fn es_push_all(mut dst: Vec<str>, src: Vec<str>) { for i in 0u64..src.len() { dst.push(src[i].clone()) } }
+priv fn es_is_hex(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() { if !std.text.is_ascii_hexdigit(bs[i]) { return false } }
+    true
+}
+priv fn es_clock_ns(payload: str, fallback: i64) -> i64 {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.decode_value_bytes(payload, std.json.MAX_DEPTH)?) }
+    catch { std.json.Bad { .. } => Option<std.json.Value>.None }
+    if parsed is .Some(doc) { if doc.get_view("epoch_ns") is .Some(v) { if v.as_i64() is .Some(ep) { return ep } } }
+    fallback
+}
+priv fn es_kv_s(k: str, v: str) -> str { "{\"${k}\":${std.json.encode(v)}}" }
+priv fn es_kv_b(k: str, v: bool) -> str { if v { "{\"${k}\":true}" } else { "{\"${k}\":false}" } }
+priv fn es_kv_f(k: str, v: f64) -> str { "{\"${k}\":${std.json.encode(v)}}" }
+priv fn es_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, path: str, schema: str, payload: str) { fx.push(wrath_adapters.AdapterEffect.EmitFact { path: path.clone(), schema: schema.clone(), payload_json: payload.clone(), untrusted: false }) }
+priv fn es_ok(mut fx: Vec<wrath_adapters.AdapterEffect>, cid: str, detail: str) { fx.push(wrath_adapters.AdapterEffect.Respond { correlation_id: cid.clone(), ok: true, payload_json: std.json.encode(EsOkResp { ok: true, detail: detail.clone() }) }) }
+priv fn es_mount(path: str, name: str, em: Vec<str>, ac: Vec<str>, safety: wrath_traits.SafetyClass) -> wrath_adapters.AdapterEffect { wrath_adapters.AdapterEffect.MountDevice { path: path.clone(), display_name: name.clone(), schemas_emitted: em.clone(), schemas_accepted: ac.clone(), safety: safety } }
+priv fn es_mk_meta(id: str, name: str, safety: wrath_traits.SafetyClass, em: Vec<str>, ac: Vec<str>) -> wrath_adapters.AdapterMeta { wrath_adapters.AdapterMeta { id: id.clone(), display_name: name.clone(), safety: safety, egress_scope: wrath_sdk.EgressScope.None, schemas_emitted: em.clone(), schemas_accepted: ac.clone(), form_fields: [] } }
+priv fn es_div_floor(a: i64, b: i64) -> i64 { if (a % b) < 0i64 { a / b - 1i64 } else { a / b } }
+priv fn es_pad2(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+priv fn es_pad4(n: i64) -> str { if n < 10i64 { "000${n}" } else if n < 100i64 { "00${n}" } else if n < 1000i64 { "0${n}" } else { "${n}" } }
+/// Computes local YYYY-MM-DD and YYYY-MM bucket keys for at_ns in the given HomeZone.
+pub fn es_local_date_keys(at_ns: i64, zone: EsHomeZone) -> EsDateKeys fails { wrath_adapters.AdapterError } {
+    if zone.utc_offset_min < -720i32 || zone.utc_offset_min > 840i32 { fail es_err(1u8, "utc_offset_min out of [-720, 840]") }
+    let z: i64 = es_div_floor(std.i64.saturating_add(es_div_floor(at_ns, 1000000000i64), zone.utc_offset_min.to_i64() * 60i64), 86400i64) + 719468i64
+    let era: i64 = es_div_floor(z, 146097i64)
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y: i64 = yoe + era * 400i64 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    EsDateKeys { day: "${es_pad4(y)}-${es_pad2(m)}-${es_pad2(d)}", month: "${es_pad4(y)}-${es_pad2(m)}" }
+}
+
+// --- 1. Alarm Panel (SafetyClass.Critical, alarm@1 FSM, std.crypto.ct_eq PIN) ---
+/// Computes the canonical 64-char lowercase SHA-256 hex digest of an alarm PIN.
+pub fn es_alarm_hash_pin(pin: str) -> str { std.enc.hex_32(std.crypto.sha256(pin)) }
+/// Verifies a candidate PIN against a 64-char SHA-256 hex digest in constant time via std.crypto.ct_eq.
+pub fn es_alarm_verify_pin(candidate: str, expected_hex: str) -> bool {
+    if candidate.len() == 0u64 || candidate.len() > 64u64 || expected_hex.len() != 64u64 || !es_is_hex(expected_hex) { return false }
+    std.crypto.ct_eq(es_alarm_hash_pin(candidate), std.text.ascii_lower_str(expected_hex))
+}
+/// Returns declarative metadata for the Critical alarm panel adapter.
+pub fn es_alarm_meta() -> wrath_adapters.AdapterMeta { es_mk_meta("alarm", "Alarm panel", wrath_traits.SafetyClass.Critical, ["alarm@1", "alarm.event@1"], ["alarm@1"]) }
+priv fn es_alarm_armed(m: str) -> bool { m == "armed_home" || m == "armed_away" || m == "armed_night" }
+priv fn es_alarm_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, st: EsAlarmState, prev: str, reason: str) {
+    es_emit(mut fx, st.path, "alarm@1", es_kv_s("mode", st.mode))
+    if prev != st.mode { es_emit(mut fx, st.path, "alarm.event@1", std.json.encode(EsAlarmEvent { from_mode: prev.clone(), to_mode: st.mode.clone(), target_mode: st.target_mode.clone(), reason: reason.clone() })) }
+}
+/// Initializes an alarm panel from JSON settings, hashing any plaintext PIN immediately.
+pub fn es_alarm_init(settings_json: str) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = es_parse_obj(settings_json, 1u8)?
+    let st: EsAlarmState = es_alarm_blank()
+    if es_opt_nonempty(doc, "path", 1u8)? is .Some(p) { st.path = p.clone() }
+    if es_opt_str(doc, "pin", 1u8)? is .Some(pin) {
+        if pin.len() == 0u64 || pin.len() > 64u64 { fail es_err(1u8, "pin length must be 1..=64") }
+        st.pin_sha256_hex = es_alarm_hash_pin(pin)
+    } else if es_opt_str(doc, "pin_sha256_hex", 1u8)? is .Some(h) {
+        if h.len() != 64u64 || !es_is_hex(h) { fail es_err(1u8, "pin_sha256_hex must be 64 hex chars") }
+        st.pin_sha256_hex = std.text.ascii_lower_str(h)
+    }
+    if es_opt_bool(doc, "require_pin_arm", 1u8)? is .Some(b) { st.require_pin_arm = b }
+    if es_opt_bool(doc, "require_pin_disarm", 1u8)? is .Some(b) { st.require_pin_disarm = b }
+    if es_opt_u64(doc, "exit_delay_ms", 1u8)? is .Some(n) { st.exit_delay_ms = n }
+    if es_opt_u64(doc, "entry_delay_ms", 1u8)? is .Some(n) { st.entry_delay_ms = n }
+    if es_opt_strs(doc, "sensor_paths", 1u8)? is .Some(sp) { st.sensor_paths = sp.clone() }
+    st.mounted = true
+    let fx: Vec<wrath_adapters.AdapterEffect> = [es_mount(st.path, "Alarm panel", ["alarm@1", "alarm.event@1"], ["alarm@1"], wrath_traits.SafetyClass.Critical)]
+    es_emit(mut fx, st.path, "alarm@1", es_kv_s("mode", st.mode))
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+priv fn es_alarm_trip(mut st: EsAlarmState, skip: bool, reason: str, mut fx: Vec<wrath_adapters.AdapterEffect>) -> bool {
+    if !es_alarm_armed(st.mode) { return false }
+    let prev: str = st.mode.clone()
+    if st.entry_delay_ms > 0u64 && !skip {
+        st.mode = "pending"
+        fx.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: ES_T_ENTRY, delay_ms: st.entry_delay_ms })
+    } else { st.mode = "triggered" }
+    es_alarm_emit(mut fx, st, prev, reason)
+    true
+}
+priv fn es_alarm_check_pin(doc: std.json.Value, st: EsAlarmState) fails { wrath_adapters.AdapterError } {
+    let cand: str = if es_str2(doc, "pin", "code", 2u8)? is .Some(p) { p.clone() } else { "" }
+    if !es_alarm_verify_pin(cand, st.pin_sha256_hex) { fail wrath_adapters.AdapterError.PolicyDenied { detail: "invalid alarm PIN" } }
+}
+priv fn es_alarm_cmd(mut st: EsAlarmState, cid: str, schema: str, payload: str, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    if schema != "alarm@1" && schema != "alarm.command@1" { fail es_err(2u8, "unsupported alarm schema") }
+    let doc: std.json.Value = es_parse_obj(payload, 2u8)?
+    let .Some(verb) = es_str2(doc, "action", "mode", 2u8)? else { fail es_err(2u8, "missing alarm action") }
+    let skip: bool = if es_opt_bool(doc, "skip_delay", 2u8)? is .Some(b) { b } else { false }
+    let prev: str = st.mode.clone()
+    let reason: str = verb.clone()
+    if verb == "disarm" || verb == "disarmed" {
+        if st.require_pin_disarm || st.pin_sha256_hex.len() > 0u64 { es_alarm_check_pin(doc, st)? }
+        st.mode = "disarmed"
+        st.target_mode = ""
+        reason = "disarm"
+    } else if verb == "trigger" || verb == "triggered" {
+        st.mode = "triggered"
+        st.target_mode = ""
+        reason = "panic_trigger"
+    } else if verb == "trip" {
+        if !es_alarm_trip(mut st, skip, "command_trip", mut fx) { fail es_err(2u8, "alarm can only trip while armed") }
+        es_ok(mut fx, cid, st.mode)
+        return
+    } else {
+        let (target, delay) = if verb == "arm_home" || verb == "armed_home" { ("armed_home", 0u64) }
+            else if verb == "arm_away" || verb == "armed_away" { ("armed_away", st.exit_delay_ms) }
+            else if verb == "arm_night" || verb == "armed_night" { ("armed_night", 0u64) }
+            else { fail es_err(2u8, "unknown alarm action ${verb}") }
+        if st.mode == target {
+            es_ok(mut fx, cid, target)
+            return
+        }
+        if st.mode != "disarmed" { fail es_err(2u8, "disarm before changing alarm mode") }
+        if st.require_pin_arm { es_alarm_check_pin(doc, st)? }
+        if delay > 0u64 && !skip {
+            st.mode = "arming"
+            st.target_mode = target.clone()
+            fx.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: ES_T_EXIT, delay_ms: delay })
+        } else {
+            st.mode = target.clone()
+            st.target_mode = ""
+        }
+    }
+    es_alarm_emit(mut fx, st, prev, reason)
+    es_ok(mut fx, cid, st.mode)
+}
+/// Advances the alarm panel FSM on commands, delay-timer ticks, and sensor bus facts.
+pub fn es_alarm_step(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let src: str = es_norm(state_json)
+    let st: EsAlarmState = if src == "{}" { es_alarm_blank() } else {
+        try { std.json.decode<EsAlarmState>(src)? } catch { std.json.Bad { expected, .. } => fail es_err(3u8, "alarm state: ${expected}") }
+    }
+    let m_ok: bool = st.mode == "disarmed" || st.mode == "arming" || es_alarm_armed(st.mode) || st.mode == "pending" || st.mode == "triggered"
+    if !m_ok || (st.pin_sha256_hex.len() > 0u64 && (st.pin_sha256_hex.len() != 64u64 || !es_is_hex(st.pin_sha256_hex))) { fail es_err(3u8, "invalid alarm state") }
+    let fx: Vec<wrath_adapters.AdapterEffect> = if st.mounted { [] } else { [es_mount(st.path, "Alarm panel", ["alarm@1", "alarm.event@1"], ["alarm@1"], wrath_traits.SafetyClass.Critical)] }
+    st.mounted = true
+    match input {
+        wrath_adapters.AdapterInput.Command { correlation_id, schema, payload_json, .. } => es_alarm_cmd(mut st, correlation_id, schema, payload_json, mut fx)?
+        wrath_adapters.AdapterInput.Tick { timer_id } => {
+            let tid: str = if timer_id is .Some(t) { t.clone() } else { "" }
+            if st.mode == "arming" && (tid == ES_T_EXIT || tid.len() == 0u64) && es_alarm_armed(st.target_mode) {
+                st.mode = st.target_mode.clone()
+                st.target_mode = ""
+                es_alarm_emit(mut fx, st, "arming", "exit_delay_expired")
+            } else if st.mode == "pending" && (tid == ES_T_ENTRY || tid.len() == 0u64) {
+                st.mode = "triggered"
+                es_alarm_emit(mut fx, st, "pending", "entry_delay_expired")
+            }
+        }
+        wrath_adapters.AdapterInput.BusFact { path, schema, payload_json, .. } => {
+            if (st.sensor_paths.len() == 0u64 || es_has(st.sensor_paths, path)) && es_alarm_armed(st.mode) {
+                let opt: Option<std.json.Value> = try { .Some(std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?) }
+                catch { std.json.Bad { .. } => Option<std.json.Value>.None }
+                if opt is .Some(doc) {
+                    let fkey: str = if schema == "contact@1" { "open" }
+                        else if schema == "motion@1" && st.mode == "armed_away" { "detected" }
+                        else if schema == "occupancy@1" && st.mode == "armed_away" { "occupied" }
+                        else { "" }
+                    if fkey.len() > 0u64 && es_opt_bool(doc, fkey, 0u8)? == .Some(true) { let _ = es_alarm_trip(mut st, false, "sensor:${path}", mut fx) }
+                }
+            }
+        }
+        _ => fail wrath_adapters.AdapterError.Unsupported { detail: "alarm rejects transport inputs" }
+    }
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+
+// --- 2. Energy Utility Meter (rollover/reset-safe, NaN/neg guard, HomeZone) ---
+/// Returns declarative metadata for the utility meter energy tracker adapter.
+pub fn es_energy_meta() -> wrath_adapters.AdapterMeta { es_mk_meta("energy", "Energy meter", wrath_traits.SafetyClass.Standard, ["energy@1", "energy_daily@1", "energy.monthly@1"], ["energy@1"]) }
+priv fn es_read_off(doc: std.json.Value) -> Option<i32> fails { wrath_adapters.AdapterError } {
+    let .Some(iv) = es_opt_i64(doc, "utc_offset_min", 1u8)? else { return Option<i32>.None }
+    if iv < -720i64 || iv > 840i64 { fail es_err(1u8, "utc_offset_min out of [-720, 840]") }
+    .Some(iv.to_i32())
+}
+/// Initializes an energy meter tracker from JSON settings (utc_offset_min or zone object).
+pub fn es_energy_init(settings_json: str) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = es_parse_obj(settings_json, 1u8)?
+    let st: EsEnergyState = es_energy_blank()
+    if es_opt_nonempty(doc, "path", 1u8)? is .Some(p) { st.path = p.clone() }
+    if es_opt_str(doc, "source_path", 1u8)? is .Some(sp) { st.source_path = sp.clone() }
+    if es_opt_str(doc, "zone_name", 1u8)? is .Some(zn) { st.zone_name = zn.clone() }
+    if es_read_off(doc)? is .Some(off) { st.utc_offset_min = off }
+    if doc.get_view("zone") is .Some(zv) {
+        if !(zv is std.json.Value.Object { .. }) { fail es_err(1u8, "zone must be object") }
+        if es_opt_str(zv, "name", 1u8)? is .Some(zn) { st.zone_name = zn.clone() }
+        if es_read_off(zv)? is .Some(off) { st.utc_offset_min = off }
+    }
+    if es_opt_f64(doc, "rollover_max_kwh", 1u8)? is .Some(rm) { st.rollover_max_kwh = if rm < 0.0f64 { fail es_err(1u8, "rollover_max_kwh < 0") } else { rm } }
+    if es_opt_bool(doc, "allow_reset", 1u8)? is .Some(ar) { st.allow_reset = ar }
+    st.mounted = true
+    let fx: Vec<wrath_adapters.AdapterEffect> = [es_mount(st.path, "Energy meter", ["energy@1", "energy_daily@1", "energy.monthly@1"], ["energy@1"], wrath_traits.SafetyClass.Standard)]
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+priv fn es_energy_roll(mut st: EsEnergyState, at_ns: i64) -> (bool, bool) fails { wrath_adapters.AdapterError } {
+    let keys: EsDateKeys = es_local_date_keys(at_ns, EsHomeZone { name: st.zone_name.clone(), utc_offset_min: st.utc_offset_min })?
+    if st.current_day.len() == 0u64 {
+        st.current_day = keys.day.clone()
+        st.current_month = keys.month.clone()
+        return (false, false)
+    }
+    let dr: bool = std.text.cmp(keys.day, st.current_day) == std.Ordering.Greater
+    if dr {
+        st.prev_daily_kwh = st.daily_kwh
+        st.daily_kwh = 0.0f64
+        st.current_day = keys.day.clone()
+        st.daily_rollovers += 1u64
+    }
+    let mr: bool = std.text.cmp(keys.month, st.current_month) == std.Ordering.Greater
+    if mr {
+        st.prev_monthly_kwh = st.monthly_kwh
+        st.monthly_kwh = 0.0f64
+        st.current_month = keys.month.clone()
+        st.monthly_rollovers += 1u64
+    }
+    (dr, mr)
+}
+/// Applies one cumulative kWh sample atomically with NaN/Inf, negative-delta, rollover, reset, and HomeZone checks.
+pub fn es_energy_apply_sample(mut st: EsEnergyState, kwh: f64, at_ns: i64) -> EsEnergySampleResult fails { wrath_adapters.AdapterError } {
+    if std.f64.is_nan(kwh) || !std.f64.is_finite(kwh) { fail es_err(0u8, "energy reading must be finite") }
+    if kwh < 0.0f64 { fail es_err(0u8, "energy reading must be non-negative") }
+    if st.rollover_max_kwh > 0.0f64 && kwh > st.rollover_max_kwh { fail es_err(0u8, "energy exceeds rollover_max_kwh") }
+    let delta: f64 = 0.0f64
+    let rolled: bool = false
+    let reset: bool = false
+    if st.has_prev {
+        if kwh >= st.last_raw_kwh { delta = kwh - st.last_raw_kwh }
+        else if st.rollover_max_kwh > 0.0f64 && st.last_raw_kwh >= st.rollover_max_kwh * 0.5f64 && kwh < st.rollover_max_kwh * 0.5f64 {
+            delta = (st.rollover_max_kwh - st.last_raw_kwh) + kwh
+            rolled = true
+        } else if st.allow_reset {
+            delta = kwh
+            reset = true
+        } else { fail es_err(0u8, "negative energy delta rejected") }
+    }
+    if !std.f64.is_finite(delta) || delta < 0.0f64 || !std.f64.is_finite(st.total_kwh + delta) { fail es_err(0u8, "energy delta overflow") }
+    let (dr, mr) = es_energy_roll(mut st, at_ns)?
+    st.has_prev = true
+    st.last_raw_kwh = kwh
+    st.total_kwh = st.total_kwh + delta
+    st.daily_kwh = st.daily_kwh + delta
+    st.monthly_kwh = st.monthly_kwh + delta
+    if rolled { st.rollover_count += 1u64 }
+    if reset { st.reset_count += 1u64 }
+    if at_ns > st.last_ts_ns { st.last_ts_ns = at_ns }
+    EsEnergySampleResult { delta_kwh: delta, total_kwh: st.total_kwh, daily_kwh: st.daily_kwh, monthly_kwh: st.monthly_kwh, rolled_over: rolled, reset_detected: reset, day_rolled: dr, month_rolled: mr }
+}
+priv fn es_energy_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, st: EsEnergyState) {
+    es_emit(mut fx, st.path, "energy@1", es_kv_f("kwh", st.total_kwh))
+    if st.current_day.len() > 0u64 { es_emit(mut fx, st.path, "energy_daily@1", std.json.encode(EsDailyFact { day_utc: st.current_day.clone(), kwh: st.daily_kwh })) }
+    if st.current_month.len() > 0u64 { es_emit(mut fx, st.path, "energy.monthly@1", std.json.encode(EsMonthlyFact { month: st.current_month.clone(), kwh: st.monthly_kwh })) }
+}
+/// Advances the utility meter tracker on energy@1 facts, clock ticks, and reset/record commands.
+pub fn es_energy_step(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let src: str = es_norm(state_json)
+    let st: EsEnergyState = if src == "{}" { es_energy_blank() } else {
+        try { std.json.decode<EsEnergyState>(src)? } catch { std.json.Bad { expected, .. } => fail es_err(3u8, "energy state: ${expected}") }
+    }
+    if st.utc_offset_min < -720i32 || st.utc_offset_min > 840i32 || !std.f64.is_finite(st.last_raw_kwh) || !std.f64.is_finite(st.total_kwh) || !std.f64.is_finite(st.daily_kwh) || !std.f64.is_finite(st.monthly_kwh) || !std.f64.is_finite(st.rollover_max_kwh) || st.rollover_max_kwh < 0.0f64 { fail es_err(3u8, "invalid energy state") }
+    let fx: Vec<wrath_adapters.AdapterEffect> = if st.mounted { [] } else { [es_mount(st.path, "Energy meter", ["energy@1", "energy_daily@1", "energy.monthly@1"], ["energy@1"], wrath_traits.SafetyClass.Standard)] }
+    st.mounted = true
+    match input {
+        wrath_adapters.AdapterInput.BusFact { path, schema, payload_json, timestamp_ns } => {
+            if schema == "energy@1" && path != st.path && (st.source_path.len() == 0u64 || path == st.source_path) {
+                let .Some(kwh) = es_opt_f64(es_parse_obj(payload_json, 0u8)?, "kwh", 0u8)? else { fail es_err(0u8, "missing kwh") }
+                let _ = es_energy_apply_sample(mut st, kwh, timestamp_ns)?
+                es_energy_emit(mut fx, st)
+            } else if schema == "clock_tick@1" || schema == "clock.tick@1" {
+                let at_ns: i64 = es_clock_ns(payload_json, timestamp_ns)
+                let (dr, mr) = es_energy_roll(mut st, at_ns)?
+                if at_ns > st.last_ts_ns { st.last_ts_ns = at_ns }
+                if dr || mr { es_energy_emit(mut fx, st) }
+            }
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, payload_json, .. } => {
+            let doc: std.json.Value = es_parse_obj(payload_json, 2u8)?
+            let .Some(act) = es_opt_str(doc, "action", 2u8)? else { fail es_err(2u8, "missing energy action") }
+            if act == "reset" {
+                st.has_prev = false
+                st.last_raw_kwh = 0.0f64
+                st.total_kwh = 0.0f64
+                st.daily_kwh = 0.0f64
+                st.monthly_kwh = 0.0f64
+                st.reset_count += 1u64
+                es_energy_emit(mut fx, st)
+                es_ok(mut fx, correlation_id, "reset")
+            } else if act == "record" {
+                let .Some(kwh) = es_opt_f64(doc, "kwh", 2u8)? else { fail es_err(2u8, "missing kwh") }
+                let at_ns: i64 = if es_opt_i64(doc, "timestamp_ns", 2u8)? is .Some(ts) { ts } else { st.last_ts_ns }
+                let _ = es_energy_apply_sample(mut st, kwh, at_ns)?
+                es_energy_emit(mut fx, st)
+                es_ok(mut fx, correlation_id, "recorded")
+            } else { fail es_err(2u8, "unknown energy action ${act}") }
+        }
+        wrath_adapters.AdapterInput.Tick { .. } => {}
+        _ => fail wrath_adapters.AdapterError.Unsupported { detail: "energy rejects transport inputs" }
+    }
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+
+// --- 3. Presence Aggregator (Bayesian / OR, last-seen, debounce) ---
+/// Returns declarative metadata for the multi-tracker presence aggregator.
+pub fn es_presence_meta() -> wrath_adapters.AdapterMeta { es_mk_meta("presence", "Home presence", wrath_traits.SafetyClass.Standard, ["occupancy@1", "presence@1"], ["presence.tracker@1"]) }
+priv fn es_prob_open(p: f64) -> bool { std.f64.is_finite(p) && p > 0.0f64 && p < 1.0f64 }
+priv fn es_presence_valid(st: EsPresenceState, ek: u8) fails { wrath_adapters.AdapterError } {
+    if (st.mode != "or" && st.mode != "bayesian") || !es_prob_open(st.prior) || !std.f64.is_finite(st.threshold) || st.threshold <= 0.0f64 || st.threshold > 1.0f64 || st.debounce_ns < 0i64 { fail es_err(ek, "invalid presence params") }
+}
+/// Initializes the presence aggregator from JSON settings (mode, prior, threshold, debounce_ms).
+pub fn es_presence_init(settings_json: str) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = es_parse_obj(settings_json, 1u8)?
+    let st: EsPresenceState = es_presence_blank()
+    if es_opt_nonempty(doc, "path", 1u8)? is .Some(p) { st.path = p.clone() }
+    if es_opt_str(doc, "mode", 1u8)? is .Some(m) { st.mode = m.clone() }
+    if es_opt_f64(doc, "prior", 1u8)? is .Some(pr) { st.prior = pr }
+    if es_opt_f64(doc, "threshold", 1u8)? is .Some(th) { st.threshold = th }
+    if es_opt_u64(doc, "debounce_ms", 1u8)? is .Some(ms) { st.debounce_ns = std.i64.saturating_mul(ms.to_i64(), 1000000i64) }
+    es_presence_valid(st, 1u8)?
+    st.mounted = true
+    let fx: Vec<wrath_adapters.AdapterEffect> = [es_mount(st.path, "Home presence", ["occupancy@1", "presence@1"], ["presence.tracker@1"], wrath_traits.SafetyClass.Standard)]
+    es_emit(mut fx, st.path, "occupancy@1", es_kv_b("occupied", false))
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+priv fn es_presence_recompute(mut st: EsPresenceState, at_ns: i64, has_at: bool, commit: str, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0u64..st.people.len() { if !es_has(names, st.people[i].person) { names.push(st.people[i].person.clone()) } }
+    for i in 0u64..st.trackers.len() { if !es_has(names, st.trackers[i].person) { names.push(st.trackers[i].person.clone()) } }
+    names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    let prev_any: bool = st.anyone_home
+    let next_people: Vec<EsPersonState> = Vec.new<EsPersonState>()
+    let any_home: bool = false
+    for i in 0u64..names.len() {
+        let pname: str = names[i].clone()
+        let ps = EsPersonState { person: pname.clone(), home: false, probability: 0.0f64, pending_home: false, has_pending: false, pending_since_ns: 0i64, last_seen_ns: 0i64, last_changed_ns: 0i64, initialized: false }
+        for k in 0u64..st.people.len() { if st.people[k].person == pname { ps = st.people[k].clone() } }
+        let prob: f64 = if st.mode == "bayesian" { st.prior } else { 0.0f64 }
+        let any_tr: bool = false
+        for j in 0u64..st.trackers.len() {
+            if st.trackers[j].person == pname {
+                let th: bool = st.trackers[j].home
+                if th && st.trackers[j].last_seen_ns > ps.last_seen_ns { ps.last_seen_ns = st.trackers[j].last_seen_ns }
+                if st.mode == "bayesian" {
+                    let pt: f64 = st.trackers[j].prob_given_true
+                    let pf: f64 = st.trackers[j].prob_given_false
+                    let num: f64 = if th { prob * pt } else { prob * (1.0f64 - pt) }
+                    let den: f64 = num + (if th { (1.0f64 - prob) * pf } else { (1.0f64 - prob) * (1.0f64 - pf) })
+                    if den > 0.0f64 { prob = num / den }
+                } else if th { any_tr = true }
+            }
+        }
+        ps.probability = if st.mode == "bayesian" { std.f64.clamp(prob, 0.0f64, 1.0f64) } else if any_tr { 1.0f64 } else { 0.0f64 }
+        let raw_home: bool = if st.mode == "bayesian" { ps.probability >= st.threshold } else { any_tr }
+        let changed: bool = false
+        let eff_ns: i64 = if has_at { at_ns } else { st.last_ts_ns }
+        let due: bool = ps.has_pending && ps.pending_home == raw_home && (commit == "*" || commit == pname || (has_at && at_ns >= ps.pending_since_ns && std.i64.saturating_sub(at_ns, ps.pending_since_ns) >= st.debounce_ns))
+        if !ps.initialized || (raw_home != ps.home && (st.debounce_ns <= 0i64 || due)) {
+            ps.home = raw_home
+            ps.initialized = true
+            ps.has_pending = false
+            ps.last_changed_ns = eff_ns
+            changed = true
+        } else if raw_home == ps.home {
+            ps.has_pending = false
+        } else if !ps.has_pending || ps.pending_home != raw_home {
+            ps.has_pending = true
+            ps.pending_home = raw_home
+            ps.pending_since_ns = eff_ns
+            let rms: i64 = st.debounce_ns / 1000000i64
+            fx.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: "${ES_T_PRES_PFX}${pname}", delay_ms: if rms <= 0i64 { 1u64 } else { rms.to_u64() } })
+        }
+        if ps.home { any_home = true }
+        if changed {
+            let pf = EsPresenceFact { person: pname.clone(), state: if ps.home { "home" } else { "away" }, home: ps.home, probability: ps.probability, last_seen_ns: ps.last_seen_ns }
+            es_emit(mut fx, "${st.path}/${pname}", "presence@1", std.json.encode(pf))
+        }
+        next_people.push(move ps)
+    }
+    st.people = move next_people
+    st.anyone_home = any_home
+    if any_home != prev_any { es_emit(mut fx, st.path, "occupancy@1", es_kv_b("occupied", any_home)) }
+}
+priv fn es_presence_update(mut st: EsPresenceState, doc: std.json.Value, def_id: str, at_ns: i64, ek: u8) fails { wrath_adapters.AdapterError } {
+    let tid: str = if es_opt_str(doc, "tracker_id", ek)? is .Some(s) { s.clone() } else { def_id.clone() }
+    if tid.len() == 0u64 { fail es_err(ek, "missing tracker_id") }
+    let prev = EsTrackerState { tracker_id: tid.clone(), person: "home", home: false, prob_given_true: 0.85f64, prob_given_false: 0.10f64, last_seen_ns: 0i64 }
+    let idx: u64 = 0u64
+    while idx < st.trackers.len() {
+        if st.trackers[idx].tracker_id == tid {
+            prev = st.trackers[idx].clone()
+            let _ = st.trackers.try_remove(idx)
+        } else { idx += 1u64 }
+    }
+    let person: str = if es_opt_nonempty(doc, "person", ek)? is .Some(p) { p.clone() } else { prev.person.clone() }
+    let home: bool = if es_opt_bool(doc, "home", ek)? is .Some(b) { b }
+        else if es_opt_str(doc, "state", ek)? is .Some(sv) {
+            let low: str = std.text.ascii_lower_str(sv)
+            if low == "home" { true } else if low == "away" || low == "not_home" { false } else { fail es_err(ek, "bad presence state") }
+        } else { fail es_err(ek, "missing home or state") }
+    let pt: f64 = if es_opt_f64(doc, "prob_given_true", ek)? is .Some(v) { v } else { prev.prob_given_true }
+    let pf: f64 = if es_opt_f64(doc, "prob_given_false", ek)? is .Some(v) { v } else { prev.prob_given_false }
+    if !es_prob_open(pt) || !es_prob_open(pf) { fail es_err(ek, "tracker probs must be in (0, 1)") }
+    st.trackers.push(EsTrackerState { tracker_id: tid, person: person, home: home, prob_given_true: pt, prob_given_false: pf, last_seen_ns: if home && at_ns > prev.last_seen_ns { at_ns } else { prev.last_seen_ns } })
+    if at_ns > st.last_ts_ns { st.last_ts_ns = at_ns }
+}
+/// Advances the presence aggregator on tracker facts, clock ticks, debounce ticks, and commands.
+pub fn es_presence_step(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let src: str = es_norm(state_json)
+    let st: EsPresenceState = if src == "{}" { es_presence_blank() } else {
+        try { std.json.decode<EsPresenceState>(src)? } catch { std.json.Bad { expected, .. } => fail es_err(3u8, "presence state: ${expected}") }
+    }
+    es_presence_valid(st, 3u8)?
+    let fx: Vec<wrath_adapters.AdapterEffect> = if st.mounted { [] } else { [es_mount(st.path, "Home presence", ["occupancy@1", "presence@1"], ["presence.tracker@1"], wrath_traits.SafetyClass.Standard)] }
+    st.mounted = true
+    match input {
+        wrath_adapters.AdapterInput.BusFact { path, schema, payload_json, timestamp_ns } => {
+            if (schema == "presence.tracker@1" || schema == "device_tracker@1" || schema == "presence@1") && !std.text.starts_with(path, st.path) {
+                es_presence_update(mut st, es_parse_obj(payload_json, 0u8)?, path, timestamp_ns, 0u8)?
+                es_presence_recompute(mut st, timestamp_ns, true, "", mut fx)
+            } else if schema == "clock_tick@1" || schema == "clock.tick@1" {
+                let at_ns: i64 = es_clock_ns(payload_json, timestamp_ns)
+                if at_ns > st.last_ts_ns { st.last_ts_ns = at_ns }
+                es_presence_recompute(mut st, at_ns, true, "", mut fx)
+            }
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, path, payload_json, .. } => {
+            let doc: std.json.Value = es_parse_obj(payload_json, 2u8)?
+            let act: str = if es_opt_str(doc, "action", 2u8)? is .Some(a) { a.clone() } else { "update" }
+            if act != "update" { fail es_err(2u8, "unknown presence action") }
+            let at_ns: i64 = if es_opt_i64(doc, "timestamp_ns", 2u8)? is .Some(ts) { ts } else { st.last_ts_ns }
+            es_presence_update(mut st, doc, path, at_ns, 2u8)?
+            es_presence_recompute(mut st, at_ns, true, "", mut fx)
+            es_ok(mut fx, correlation_id, "updated")
+        }
+        wrath_adapters.AdapterInput.Tick { timer_id } => {
+            let target: str = if timer_id is .Some(tid) {
+                if tid == ES_T_PRES { "*" } else if es_strip_pfx(tid, ES_T_PRES_PFX) is .Some(p) { p.clone() } else { "" }
+            } else { "*" }
+            if target.len() > 0u64 { es_presence_recompute(mut st, st.last_ts_ns, false, target, mut fx) }
+        }
+        _ => fail wrath_adapters.AdapterError.Unsupported { detail: "presence rejects transport inputs" }
+    }
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+
+// --- 4. Virtual Helpers & Light/Switch Group Aggregation ---
+priv fn es_hpath(id: str) -> str { "${ES_HELPERS_PFX}${id}" }
+priv fn es_h_kind_ok(k: str) -> bool { k == "input_boolean" || k == "input_number" || k == "input_select" || k == "input_text" || k == "counter" || k == "timer" || k == "group" }
+priv fn es_h_member(states: Vec<EsMemberState>, path: str) -> EsMemberState {
+    for i in 0u64..states.len() { if states[i].path == path { return states[i].clone() } }
+    EsMemberState { path: path.clone(), on: false, has_brightness: false, brightness: 0.0f64 }
+}
+priv fn es_h_set_member(mut st: EsHelpersState, m: EsMemberState) {
+    let i: u64 = 0u64
+    while i < st.member_states.len() { if st.member_states[i].path == m.path { let _ = st.member_states.try_remove(i) } else { i += 1u64 } }
+    st.member_states.push(m.clone())
+}
+priv fn es_h_rm(mut st: EsHelpersState, id: str) -> bool {
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < st.entities.len() {
+        if st.entities[i].id == id {
+            let _ = st.entities.try_remove(i)
+            found = true
+        } else { i += 1u64 }
+    }
+    found
+}
+priv fn es_h_set(mut st: EsHelpersState, ent: EsHelperEntity) {
+    let _ = es_h_rm(mut st, ent.id)
+    st.entities.push(ent.clone())
+}
+priv fn es_h_find(st: EsHelpersState, id: str) -> Option<EsHelperEntity> {
+    for i in 0u64..st.entities.len() { if st.entities[i].id == id { return .Some(st.entities[i].clone()) } }
+    Option<EsHelperEntity>.None
+}
+priv fn es_h_group_on(e: EsHelperEntity, states: Vec<EsMemberState>) -> bool {
+    if e.members.len() == 0u64 { return false }
+    for i in 0u64..e.members.len() {
+        let on: bool = es_h_member(states, e.members[i]).on
+        if e.group_all && !on { return false }
+        if !e.group_all && on { return true }
+    }
+    e.group_all
+}
+priv fn es_h_group_bri(e: EsHelperEntity, states: Vec<EsMemberState>) -> (bool, f64) {
+    let any_b: bool = false
+    let sum: f64 = 0.0f64
+    let cnt: u64 = 0u64
+    for i in 0u64..e.members.len() {
+        let m: EsMemberState = es_h_member(states, e.members[i])
+        if m.has_brightness {
+            any_b = true
+            if m.on {
+                sum = sum + m.brightness
+                cnt += 1u64
+            }
+        }
+    }
+    if !any_b { (false, 0.0f64) } else if cnt == 0u64 { (true, 0.0f64) } else { (true, sum / cnt.to_f64()) }
+}
+priv fn es_h_mount(e: EsHelperEntity) -> wrath_adapters.AdapterEffect {
+    let p: str = es_hpath(e.id)
+    let lbl: str = if e.name.len() > 0u64 { e.name.clone() } else { e.id.clone() }
+    let sc = wrath_traits.SafetyClass.Standard
+    if e.kind == "input_boolean" { es_mount(p, lbl, ["helper@1", "switch@1"], ["helper@1", "switch@1"], sc) }
+    else if e.kind == "input_number" || e.kind == "counter" { es_mount(p, lbl, ["helper@1", "number@1"], ["helper@1", "number@1"], sc) }
+    else if e.kind == "input_select" { es_mount(p, lbl, ["helper@1", "select@1"], ["helper@1", "select@1"], sc) }
+    else if e.kind == "timer" { es_mount(p, lbl, ["helper@1", "helper.timer.finished@1"], ["helper@1"], sc) }
+    else if e.kind == "group" { es_mount(p, lbl, ["helper@1", "switch@1", "brightness@1"], ["helper@1", "switch@1", "brightness@1"], sc) }
+    else { es_mount(p, lbl, ["helper@1"], ["helper@1"], sc) }
+}
+priv fn es_h_emit(e: EsHelperEntity, states: Vec<EsMemberState>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let p: str = es_hpath(e.id)
+    let (hb, avg) = if e.kind == "group" { es_h_group_bri(e, states) } else { (false, 0.0f64) }
+    let vj: str = if e.kind == "input_boolean" { std.json.encode(e.bool_val) }
+        else if e.kind == "input_number" { std.json.encode(e.num_val) }
+        else if e.kind == "input_select" || e.kind == "input_text" { std.json.encode(e.str_val) }
+        else if e.kind == "counter" { std.json.encode(e.int_val) }
+        else if e.kind == "timer" { std.json.encode(EsTimerVal { state: e.timer_state.clone(), duration_ms: e.duration_ms, remaining_ms: e.remaining_ms }) }
+        else { std.json.encode(EsGroupVal { on: e.bool_val, all: e.group_all, brightness: avg, has_brightness: hb }) }
+    es_emit(mut fx, p, "helper@1", std.json.encode(EsHelperFact { kind: e.kind.clone(), value_json: vj }))
+    if e.kind == "input_boolean" { es_emit(mut fx, p, "switch@1", es_kv_b("on", e.bool_val)) }
+    else if e.kind == "input_number" { es_emit(mut fx, p, "number@1", es_kv_f("value", e.num_val)) }
+    else if e.kind == "counter" { es_emit(mut fx, p, "number@1", es_kv_f("value", e.int_val.to_f64())) }
+    else if e.kind == "input_select" { es_emit(mut fx, p, "select@1", std.json.encode(EsSelectFact { option: e.str_val.clone(), options: e.options.clone() })) }
+    else if e.kind == "group" {
+        es_emit(mut fx, p, "switch@1", es_kv_b("on", e.bool_val))
+        if hb { es_emit(mut fx, p, "brightness@1", es_kv_f("level", avg)) }
+    }
+}
+priv fn es_h_build(doc: std.json.Value, ek: u8) -> EsHelperEntity fails { wrath_adapters.AdapterError } {
+    let .Some(id) = es_opt_str(doc, "id", ek)? else { fail es_err(ek, "missing helper id") }
+    let .Some(kind) = es_opt_str(doc, "kind", ek)? else { fail es_err(ek, "missing helper kind") }
+    if id.len() == 0u64 || !es_h_kind_ok(kind) { fail es_err(ek, "invalid helper id or kind") }
+    let e: EsHelperEntity = es_helper_blank(id, kind)
+    if es_opt_str(doc, "name", ek)? is .Some(n) { e.name = n.clone() }
+    if kind == "input_boolean" {
+        if es_bool2(doc, "value", "on", ek)? is .Some(b) { e.bool_val = b }
+    } else if kind == "input_number" {
+        let (mn_o, mx_o) = (es_opt_f64(doc, "min", ek)?, es_opt_f64(doc, "max", ek)?)
+        if mn_o is .Some(mn) && mx_o is .Some(mx) {
+            if mn > mx { fail es_err(ek, "min > max") }
+            e.min_val = mn
+            e.max_val = mx
+            e.has_bounds = true
+        }
+        if es_opt_f64(doc, "step", ek)? is .Some(s) { e.step_val = if s <= 0.0f64 { fail es_err(ek, "step <= 0") } else { s } }
+        e.num_val = if es_opt_f64(doc, "value", ek)? is .Some(x) { x } else if e.has_bounds { e.min_val } else { 0.0f64 }
+        if e.has_bounds && (e.num_val < e.min_val || e.num_val > e.max_val) { fail es_err(ek, "value out of bounds") }
+    } else if kind == "input_select" {
+        let .Some(opts) = es_opt_strs(doc, "options", ek)? else { fail es_err(ek, "input_select requires options") }
+        if opts.len() == 0u64 { fail es_err(ek, "options must be non-empty") }
+        let cur: str = if es_str2(doc, "option", "value", ek)? is .Some(o) { o.clone() } else { opts[0u64].clone() }
+        if !es_has(opts, cur) { fail es_err(ek, "initial option not in options") }
+        e.options = opts.clone()
+        e.str_val = cur
+    } else if kind == "input_text" {
+        if es_opt_u64(doc, "max_len", ek)? is .Some(ml) { e.max_len = ml }
+        if es_opt_str(doc, "value", ek)? is .Some(v) {
+            if v.len() > e.max_len { fail es_err(ek, "text exceeds max_len") }
+            e.str_val = v.clone()
+        }
+    } else if kind == "counter" {
+        if es_opt_i64(doc, "initial", ek)? is .Some(v) { e.initial_int = v }
+        if es_opt_i64(doc, "step", ek)? is .Some(s) { e.step_int = if s <= 0i64 { fail es_err(ek, "step <= 0") } else { s } }
+        let (mn_o, mx_o) = (es_opt_i64(doc, "min", ek)?, es_opt_i64(doc, "max", ek)?)
+        if mn_o is .Some(mn) && mx_o is .Some(mx) {
+            if mn > mx { fail es_err(ek, "min > max") }
+            e.min_int = mn
+            e.max_int = mx
+            e.has_int_bounds = true
+        }
+        e.int_val = if es_opt_i64(doc, "value", ek)? is .Some(v) { v } else { e.initial_int }
+    } else if kind == "timer" {
+        if es_opt_u64(doc, "duration_ms", ek)? is .Some(d) { e.duration_ms = d }
+    } else {
+        if es_opt_strs(doc, "members", ek)? is .Some(ms) { e.members = ms.clone() }
+        if es_opt_bool(doc, "all", ek)? is .Some(a) { e.group_all = a }
+    }
+    e
+}
+/// Returns declarative metadata for the virtual helpers and group aggregation adapter.
+pub fn es_helpers_meta() -> wrath_adapters.AdapterMeta {
+    let s: Vec<str> = ["helper@1", "switch@1", "number@1", "select@1", "brightness@1"]
+    es_mk_meta("helpers", "Virtual helpers", wrath_traits.SafetyClass.Standard, s.clone(), s)
+}
+/// Initializes the virtual helpers adapter, optionally pre-registering an "entities" array.
+pub fn es_helpers_init(settings_json: str) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = es_parse_obj(settings_json, 1u8)?
+    let st = EsHelpersState { entities: Vec.new<EsHelperEntity>(), member_states: Vec.new<EsMemberState>(), mounted: true }
+    let fx: Vec<wrath_adapters.AdapterEffect> = [es_mount("/system/helpers", "Virtual helpers", ["helper@1"], ["helper@1"], wrath_traits.SafetyClass.Standard)]
+    if doc.get_view("entities") is .Some(ev) {
+        if ev is std.json.Value.List { items } {
+            for i in 0u64..items.len() {
+                let ent: EsHelperEntity = es_h_build(items.get(i), 1u8)?
+                fx.push(es_h_mount(ent))
+                es_h_emit(ent, st.member_states, mut fx)
+                es_h_set(mut st, ent)
+            }
+        } else { fail es_err(1u8, "entities must be array") }
+    }
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+priv fn es_h_cmd(mut st: EsHelpersState, cid: str, path: str, payload: str, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = es_parse_obj(payload, 2u8)?
+    let act: str = if es_opt_str(doc, "action", 2u8)? is .Some(a) { a.clone() } else if doc.get_view("option") is .Some(_) { "select" } else { "set" }
+    if act == "create" || act == "upsert" {
+        let ent: EsHelperEntity = es_h_build(doc, 2u8)?
+        if ent.kind == "group" { ent.bool_val = es_h_group_on(ent, st.member_states) }
+        fx.push(es_h_mount(ent))
+        es_h_emit(ent, st.member_states, mut fx)
+        let eid: str = ent.id.clone()
+        es_h_set(mut st, ent)
+        es_ok(mut fx, cid, "created:${eid}")
+        return
+    }
+    let id: str = if es_opt_str(doc, "id", 2u8)? is .Some(s) { s.clone() } else if es_strip_pfx(path, ES_HELPERS_PFX) is .Some(s) { s.clone() } else { fail es_err(2u8, "missing helper id") }
+    if act == "delete" || act == "remove" {
+        if !es_h_rm(mut st, id) { fail es_err(2u8, "unknown helper") }
+        fx.push(wrath_adapters.AdapterEffect.UnmountDevice { path: es_hpath(id) })
+        es_ok(mut fx, cid, "deleted:${id}")
+        return
+    }
+    let .Some(found_ent) = es_h_find(st, id) else { fail es_err(2u8, "unknown helper") }
+    let e: EsHelperEntity = found_ent.clone()
+    if e.kind == "input_boolean" {
+        if act == "turn_on" { e.bool_val = true } else if act == "turn_off" { e.bool_val = false }
+        else if act == "toggle" { e.bool_val = !e.bool_val } else if act == "set" {
+            let .Some(b) = es_bool2(doc, "value", "on", 2u8)? else { fail es_err(2u8, "missing bool") }
+            e.bool_val = b
+        } else { fail es_err(2u8, "bad action") }
+    } else if e.kind == "input_number" {
+        let nx: f64 = if act == "set" {
+            let .Some(v) = es_opt_f64(doc, "value", 2u8)? else { fail es_err(2u8, "missing value") }
+            v
+        } else if act == "increment" { e.num_val + e.step_val } else if act == "decrement" { e.num_val - e.step_val } else { fail es_err(2u8, "bad action") }
+        if !std.f64.is_finite(nx) || (e.has_bounds && (nx < e.min_val || nx > e.max_val)) { fail es_err(2u8, "out of bounds") }
+        e.num_val = nx
+    } else if e.kind == "input_select" {
+        if act == "select" || act == "set" {
+            let .Some(opt) = es_str2(doc, "option", "value", 2u8)? else { fail es_err(2u8, "missing option") }
+            if !es_has(e.options, opt) { fail es_err(2u8, "option not allowed") }
+            e.str_val = opt.clone()
+        } else if act == "select_next" || act == "select_previous" {
+            let cur: u64 = 0u64
+            for i in 0u64..e.options.len() { if e.options[i] == e.str_val { cur = i } }
+            let n: u64 = e.options.len()
+            let idx: u64 = if act == "select_next" { if cur + 1u64 >= n { 0u64 } else { cur + 1u64 } } else { if cur == 0u64 { n - 1u64 } else { cur - 1u64 } }
+            e.str_val = e.options[idx].clone()
+        } else { fail es_err(2u8, "bad action") }
+    } else if e.kind == "input_text" {
+        if act != "set" { fail es_err(2u8, "bad action") }
+        let .Some(v) = es_opt_str(doc, "value", 2u8)? else { fail es_err(2u8, "missing value") }
+        if v.len() > e.max_len { fail es_err(2u8, "text exceeds max_len") }
+        e.str_val = v.clone()
+    } else if e.kind == "counter" {
+        if act == "increment" {
+            let nx: i64 = std.i64.saturating_add(e.int_val, e.step_int)
+            e.int_val = if e.has_int_bounds && nx > e.max_int { e.max_int } else { nx }
+        } else if act == "decrement" {
+            let nx: i64 = std.i64.saturating_sub(e.int_val, e.step_int)
+            e.int_val = if e.has_int_bounds && nx < e.min_int { e.min_int } else { nx }
+        } else if act == "reset" { e.int_val = e.initial_int }
+        else if act == "set" {
+            let .Some(v) = es_opt_i64(doc, "value", 2u8)? else { fail es_err(2u8, "missing value") }
+            if e.has_int_bounds && (v < e.min_int || v > e.max_int) { fail es_err(2u8, "out of bounds") }
+            e.int_val = v
+        } else { fail es_err(2u8, "bad action") }
+    } else if e.kind == "timer" {
+        if act == "start" {
+            let ov: Option<u64> = es_opt_u64(doc, "duration_ms", 2u8)?
+            let dur: u64 = if ov is .Some(d) { d } else if e.timer_state == "paused" && e.remaining_ms > 0u64 { e.remaining_ms } else { e.duration_ms }
+            if dur == 0u64 { fail es_err(2u8, "duration_ms must be > 0") }
+            if ov is .Some(d) { e.duration_ms = d }
+            e.remaining_ms = dur
+            e.timer_state = "active"
+            fx.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: "${ES_T_HLP_PFX}${e.id}", delay_ms: dur })
+        } else if act == "pause" {
+            if e.timer_state != "active" { fail es_err(2u8, "timer not active") }
+            let el: u64 = if es_opt_u64(doc, "elapsed_ms", 2u8)? is .Some(v) { v } else { 0u64 }
+            e.remaining_ms = std.u64.saturating_sub(e.remaining_ms, el)
+            e.timer_state = "paused"
+        } else if act == "cancel" || act == "finish" {
+            e.timer_state = "idle"
+            e.remaining_ms = 0u64
+            if act == "finish" { es_emit(mut fx, es_hpath(e.id), "helper.timer.finished@1", "{\"finished\":true}") }
+        } else { fail es_err(2u8, "bad action") }
+    } else if act == "turn_on" || act == "turn_off" || act == "toggle" || act == "set" || act == "set_brightness" {
+        let is_bri: bool = act == "set_brightness"
+        let lvl: f64 = if is_bri {
+            let .Some(v) = es_opt_f64(doc, "level", 2u8)? else { fail es_err(2u8, "missing level") }
+            if v < 0.0f64 || v > 1.0f64 { fail es_err(2u8, "level out of [0, 1]") }
+            v
+        } else { 0.0f64 }
+        let ton: bool = if is_bri { lvl > 0.0f64 } else if act == "turn_on" { true } else if act == "turn_off" { false } else if act == "toggle" { !e.bool_val } else {
+            let .Some(b) = es_bool2(doc, "on", "value", 2u8)? else { fail es_err(2u8, "missing on") }
+            b
+        }
+        for i in 0u64..e.members.len() {
+            let m: EsMemberState = es_h_member(st.member_states, e.members[i])
+            m.on = ton
+            if is_bri {
+                m.has_brightness = true
+                m.brightness = lvl
+            }
+            es_h_set_member(mut st, m)
+        }
+        e.bool_val = es_h_group_on(e, st.member_states)
+    } else { fail es_err(2u8, "bad action") }
+    es_h_emit(e, st.member_states, mut fx)
+    es_h_set(mut st, e)
+    es_ok(mut fx, cid, id)
+}
+priv fn es_h_tick(mut st: EsHelpersState, timer_id: Option<str>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let .Some(tid) = timer_id else { return }
+    let .Some(eid) = es_strip_pfx(tid, ES_T_HLP_PFX) else { return }
+    let .Some(ent) = es_h_find(st, eid) else { return }
+    if ent.kind != "timer" || ent.timer_state != "active" { return }
+    let e: EsHelperEntity = ent.clone()
+    e.timer_state = "idle"
+    e.remaining_ms = 0u64
+    es_h_emit(e, st.member_states, mut fx)
+    es_emit(mut fx, es_hpath(e.id), "helper.timer.finished@1", "{\"finished\":true}")
+    es_h_set(mut st, e)
+}
+priv fn es_h_fact(mut st: EsHelpersState, path: str, schema: str, payload: str, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    if std.text.starts_with(path, ES_HELPERS_PFX) || (schema != "switch@1" && schema != "on_off@1" && schema != "brightness@1") { return }
+    let doc: std.json.Value = es_parse_obj(payload, 0u8)?
+    let m: EsMemberState = es_h_member(st.member_states, path)
+    let touched: bool = false
+    if schema == "switch@1" || schema == "on_off@1" {
+        if es_opt_bool(doc, "on", 0u8)? is .Some(b) {
+            m.on = b
+            touched = true
+        }
+    } else if es_opt_f64(doc, "level", 0u8)? is .Some(lvl) {
+        if lvl >= 0.0f64 && lvl <= 1.0f64 {
+            m.has_brightness = true
+            m.brightness = lvl
+            touched = true
+        }
+    }
+    if !touched { return }
+    es_h_set_member(mut st, m)
+    let updated: Vec<EsHelperEntity> = Vec.new<EsHelperEntity>()
+    for i in 0u64..st.entities.len() {
+        let e: EsHelperEntity = st.entities[i].clone()
+        if e.kind == "group" && es_has(e.members, path) {
+            e.bool_val = es_h_group_on(e, st.member_states)
+            es_h_emit(e, st.member_states, mut fx)
+        }
+        updated.push(move e)
+    }
+    st.entities = move updated
+}
+/// Advances the virtual helpers adapter on commands, group member bus facts, and timer ticks.
+pub fn es_helpers_step(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let src: str = es_norm(state_json)
+    let st: EsHelpersState = if src == "{}" { EsHelpersState { entities: Vec.new<EsHelperEntity>(), member_states: Vec.new<EsMemberState>(), mounted: false } } else {
+        try { std.json.decode<EsHelpersState>(src)? } catch { std.json.Bad { expected, .. } => fail es_err(3u8, "helpers state: ${expected}") }
+    }
+    let fx: Vec<wrath_adapters.AdapterEffect> = if st.mounted { [] } else { [es_mount("/system/helpers", "Virtual helpers", ["helper@1"], ["helper@1"], wrath_traits.SafetyClass.Standard)] }
+    st.mounted = true
+    match input {
+        wrath_adapters.AdapterInput.Command { correlation_id, path, payload_json, .. } => es_h_cmd(mut st, correlation_id, path, payload_json, mut fx)?
+        wrath_adapters.AdapterInput.Tick { timer_id } => es_h_tick(mut st, timer_id, mut fx)
+        wrath_adapters.AdapterInput.BusFact { path, schema, payload_json, .. } => es_h_fact(mut st, path, schema, payload_json, mut fx)?
+        _ => fail wrath_adapters.AdapterError.Unsupported { detail: "helpers rejects transport inputs" }
+    }
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+
+// --- Packet & Unified Extended-Adapter Dispatchers ---
+/// Returns the 4 virtual/system adapter IDs provided by system.blood.
+pub fn es_ids() -> Vec<str> { ["alarm", "energy", "presence", "helpers"] }
+/// Returns declarative metadata for a virtual/system adapter ID, or None if unknown.
+pub fn es_meta(id: str) -> Option<wrath_adapters.AdapterMeta> {
+    if id == "alarm" { .Some(es_alarm_meta()) } else if id == "energy" { .Some(es_energy_meta()) }
+    else if id == "presence" { .Some(es_presence_meta()) } else if id == "helpers" { .Some(es_helpers_meta()) }
+    else { Option<wrath_adapters.AdapterMeta>.None }
+}
+/// Initializes a virtual/system adapter by ID, or returns None if unknown.
+pub fn es_init(id: str, settings_json: str) -> Option<wrath_adapters.AdapterOutput> fails { wrath_adapters.AdapterError } {
+    if id == "alarm" { .Some(es_alarm_init(settings_json)?) } else if id == "energy" { .Some(es_energy_init(settings_json)?) }
+    else if id == "presence" { .Some(es_presence_init(settings_json)?) } else if id == "helpers" { .Some(es_helpers_init(settings_json)?) }
+    else { Option<wrath_adapters.AdapterOutput>.None }
+}
+/// Steps a virtual/system adapter by ID, or returns None if unknown.
+pub fn es_step(id: str, state_json: str, input: wrath_adapters.AdapterInput) -> Option<wrath_adapters.AdapterOutput> fails { wrath_adapters.AdapterError } {
+    if id == "alarm" { .Some(es_alarm_step(state_json, input)?) } else if id == "energy" { .Some(es_energy_step(state_json, input)?) }
+    else if id == "presence" { .Some(es_presence_step(state_json, input)?) } else if id == "helpers" { .Some(es_helpers_step(state_json, input)?) }
+    else { Option<wrath_adapters.AdapterOutput>.None }
+}
+priv fn es_ff(
+    key: str,
+    label: str,
+    kind: wrath_traits.FormFieldKind,
+    required: bool,
+    def_json: Option<str>,
+    bounds: Option<wrath_traits.Bounds>,
+    cred: Option<wrath_traits.CredentialScope>,
+    help: str,
+) -> wrath_traits.FormField {
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: kind
+        required: required
+        default_json: match def_json { .Some(s) => .Some(s.clone()), .None => Option<str>.None }
+        bounds: bounds
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: match cred { .Some(c) => .Some(c.clone()), .None => Option<wrath_traits.CredentialScope>.None }
+        help: help.clone()
+    }
+}
+priv fn es_mesh_meta(id: str) -> Option<wrath_adapters.AdapterMeta> {
+    let pb = wrath_traits.Bounds { min: 1.0f64, max: 65535.0f64 }
+    let no_b: Option<wrath_traits.Bounds> = Option<wrath_traits.Bounds>.None
+    let no_c: Option<wrath_traits.CredentialScope> = Option<wrath_traits.CredentialScope>.None
+    let sec = Option<wrath_traits.CredentialScope>.Some(wrath_traits.CredentialScope.TopLevel)
+    if id == "zigbee2mqtt" {
+        let fields: Vec<wrath_traits.FormField> = [
+            es_ff("topic_prefix", "Base topic", wrath_traits.FormFieldKind.Text, true, .Some("\"zigbee2mqtt\""), no_b, no_c, "Zigbee2MQTT base MQTT topic prefix"),
+            es_ff("broker_host", "MQTT broker host", wrath_traits.FormFieldKind.Host, false, .Some("\"127.0.0.1\""), no_b, no_c, "LAN hostname or IP of the MQTT broker"),
+            es_ff("broker_port", "MQTT broker port", wrath_traits.FormFieldKind.Port, false, .Some("1883"), .Some(pb), no_c, "TCP port of the MQTT broker"),
+        ]
+        return .Some(wrath_adapters.AdapterMeta {
+            id: "zigbee2mqtt"
+            display_name: "Zigbee2MQTT"
+            safety: wrath_traits.SafetyClass.Standard
+            egress_scope: wrath_sdk.EgressScope.LocalLan
+            schemas_emitted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1", "lock@1", "cover@1", "thermostat@1", "fan@1", "temperature@1", "humidity@1", "battery@1", "contact@1", "motion@1", "occupancy@1", "power@1", "energy@1", "name@1"]
+            schemas_accepted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1", "lock@1", "cover@1", "thermostat@1", "thermostat.request@1", "fan@1"]
+            form_fields: move fields
+        })
+    }
+    if id == "esphome" {
+        let fields: Vec<wrath_traits.FormField> = [
+            es_ff("host", "Node host", wrath_traits.FormFieldKind.Host, true, Option<str>.None, no_b, no_c, "LAN hostname or IP of the ESPHome node"),
+            es_ff("port", "API port", wrath_traits.FormFieldKind.Port, false, .Some("6053"), .Some(pb), no_c, "ESPHome Native API TCP port (default 6053)"),
+            es_ff("node_name", "Node name", wrath_traits.FormFieldKind.Text, false, Option<str>.None, no_b, no_c, "Optional expected ESPHome node name"),
+            es_ff("encryption_key", "Noise PSK", wrath_traits.FormFieldKind.Secret, false, Option<str>.None, no_b, sec, "Optional base64 Noise encryption key"),
+        ]
+        return .Some(wrath_adapters.AdapterMeta {
+            id: "esphome"
+            display_name: "ESPHome"
+            safety: wrath_traits.SafetyClass.Standard
+            egress_scope: wrath_sdk.EgressScope.LocalLan
+            schemas_emitted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1", "lock@1", "cover@1", "thermostat@1", "fan@1", "temperature@1", "humidity@1", "contact@1", "motion@1", "occupancy@1", "number@1", "name@1"]
+            schemas_accepted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1", "lock@1", "cover@1", "thermostat@1", "thermostat.request@1", "fan@1"]
+            form_fields: move fields
+        })
+    }
+    if id == "ble" {
+        let fields: Vec<wrath_traits.FormField> = [
+            es_ff("owned_prefix", "Path prefix", wrath_traits.FormFieldKind.Path, false, .Some("\"/ble\""), no_b, no_c, "Base device path prefix for BLE sensors"),
+            es_ff("adapter_name", "Bluetooth adapter", wrath_traits.FormFieldKind.Text, false, Option<str>.None, no_b, no_c, "Optional HCI adapter identifier"),
+            es_ff("active_scan", "Active scan", wrath_traits.FormFieldKind.Toggle, false, .Some("false"), no_b, no_c, "Send active scan requests for extended advertisements"),
+        ]
+        return .Some(wrath_adapters.AdapterMeta {
+            id: "ble"
+            display_name: "Bluetooth LE Sensors"
+            safety: wrath_traits.SafetyClass.Standard
+            egress_scope: wrath_sdk.EgressScope.LocalLan
+            schemas_emitted: ["temperature@1", "humidity@1", "battery@1", "illuminance@1", "motion@1", "contact@1", "occupancy@1", "leak@1", "name@1"]
+            schemas_accepted: ["ble.advertisement@1"]
+            form_fields: move fields
+        })
+    }
+    if id == "tuya" {
+        let fields: Vec<wrath_traits.FormField> = [
+            es_ff("device_id", "Device ID", wrath_traits.FormFieldKind.Text, true, Option<str>.None, no_b, no_c, "Tuya local device identifier"),
+            es_ff("host", "Device host", wrath_traits.FormFieldKind.Host, true, Option<str>.None, no_b, no_c, "LAN IP address of the Tuya device"),
+            es_ff("port", "TCP port", wrath_traits.FormFieldKind.Port, false, .Some("6668"), .Some(pb), no_c, "Tuya local protocol TCP port (default 6668)"),
+            es_ff("local_key", "Local key", wrath_traits.FormFieldKind.Secret, false, Option<str>.None, no_b, sec, "16-byte Tuya local encryption key"),
+            es_ff("name", "Display name", wrath_traits.FormFieldKind.Text, false, Option<str>.None, no_b, no_c, "Optional friendly device name"),
+            es_ff("kind", "Device kind", wrath_traits.FormFieldKind.Text, false, .Some("\"switch\""), no_b, no_c, "Device kind (switch, light, cover, fan)"),
+        ]
+        return .Some(wrath_adapters.AdapterMeta {
+            id: "tuya"
+            display_name: "Tuya Local"
+            safety: wrath_traits.SafetyClass.Standard
+            egress_scope: wrath_sdk.EgressScope.LocalLan
+            schemas_emitted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1", "power@1", "name@1"]
+            schemas_accepted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1"]
+            form_fields: move fields
+        })
+    }
+    if id == "ha_bridge" {
+        let fields: Vec<wrath_traits.FormField> = [
+            es_ff("host", "Home Assistant host", wrath_traits.FormFieldKind.Host, true, Option<str>.None, no_b, no_c, "LAN hostname or IP of the Home Assistant instance"),
+            es_ff("port", "HTTP/WS port", wrath_traits.FormFieldKind.Port, false, .Some("8123"), .Some(pb), no_c, "Home Assistant WebSocket API port (default 8123)"),
+            es_ff("token_ref", "Access token", wrath_traits.FormFieldKind.Secret, true, Option<str>.None, no_b, sec, "secret:// reference to a Home Assistant long-lived access token"),
+            es_ff("use_tls", "Use TLS (wss://)", wrath_traits.FormFieldKind.Toggle, false, .Some("false"), no_b, no_c, "Connect to Home Assistant over wss://"),
+        ]
+        return .Some(wrath_adapters.AdapterMeta {
+            id: "ha_bridge"
+            display_name: "Home Assistant Bridge"
+            safety: wrath_traits.SafetyClass.Standard
+            egress_scope: wrath_sdk.EgressScope.LocalLan
+            schemas_emitted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1", "lock@1", "cover@1", "thermostat@1", "fan@1", "temperature@1", "humidity@1", "contact@1", "motion@1", "occupancy@1", "name@1"]
+            schemas_accepted: ["on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1", "lock@1", "cover@1", "thermostat@1", "thermostat.request@1", "fan@1"]
+            form_fields: move fields
+        })
+    }
+    Option<wrath_adapters.AdapterMeta>.None
+}
+/// Returns declarative AdapterMeta for an extended adapter ID, or None if no explicit metadata exists.
+pub fn ext_meta(id: str) -> Option<wrath_adapters.AdapterMeta> {
+    if id == "mqtt" { return .Some(emqt_meta()) }
+    if id == "matter" { return .Some(emat_meta()) }
+    if id == "cast" { return .Some(ecst_meta()) }
+    if id == "homekit_controller" { return .Some(ehkc_meta()) }
+    if es_mesh_meta(id) is .Some(m) { return .Some(m) }
+    es_meta(id)
+}
+/// Initializes an extended adapter by ID, or returns None if unknown.
+pub fn ext_init(id: str, settings_json: str) -> Option<wrath_adapters.AdapterOutput> fails { wrath_adapters.AdapterError } {
+    if id == "mqtt" { return .Some(emqt_init(settings_json)?) }
+    if id == "matter" { return .Some(emat_init(settings_json)?) }
+    if id == "cast" { return .Some(ecst_init(settings_json)?) }
+    if id == "homekit_controller" { return .Some(ehkc_init(settings_json)?) }
+    if es_init(id, settings_json)? is .Some(out) { return .Some(out) }
+    ext_step(id, settings_json, wrath_adapters.AdapterInput.Tick { timer_id: Option<str>.None })?
+}
+/// Unified top-level dispatcher chaining the protocol adapters and el/em/ec/eml/es_step.
+pub fn ext_step(id: str, state_json: str, input: wrath_adapters.AdapterInput) -> Option<wrath_adapters.AdapterOutput> fails { wrath_adapters.AdapterError } {
+    if id == "mqtt" { return .Some(emqt_step(state_json, input)?) }
+    if id == "matter" { return .Some(emat_step(state_json, input)?) }
+    if id == "cast" { return .Some(ecst_step(state_json, input)?) }
+    if id == "homekit_controller" { return .Some(ehkc_step(state_json, input)?) }
+    if el_step(id, state_json, input)? is .Some(out) { return .Some(out) }
+    if em_step(id, state_json, input)? is .Some(out) { return .Some(out) }
+    if ec_step(id, state_json, input)? is .Some(out) { return .Some(out) }
+    if eml_step(id, state_json, input)? is .Some(out) { return .Some(out) }
+    es_step(id, state_json, input)?
+}
+/// Returns all 46 extended adapter IDs across el/em/ec/eml/es and Wave 18b protocol adapters.
+pub fn ext_all_ids() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    es_push_all(mut out, el_ids())
+    es_push_all(mut out, em_ids())
+    es_push_all(mut out, ec_ids())
+    es_push_all(mut out, eml_ids())
+    es_push_all(mut out, es_ids())
+    out.push("mqtt")
+    out.push("matter")
+    out.push("cast")
+    out.push("homekit_controller")
+    out
+}

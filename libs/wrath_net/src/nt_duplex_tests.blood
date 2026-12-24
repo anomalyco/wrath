@@ -1,0 +1,270 @@
+namespace wrath_net
+
+/// Helper executing the loopback peer side of a duplex TCP exchange, closing the accepted socket on return.
+priv fn nt_dp_t_loopback_peer(
+    listener: std.os.Fd,
+    mut client: DuplexTcpStream,
+) needs { std.sys.Net, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError, std.sys.IoError, std.Malformed } {
+    let srv: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move srv)
+    std.sys.Net.set_nonblocking(srv, true)?
+
+    // Client -> server.
+    duplex_tcp_write_all(mut client, "ping", 1000u64)?
+    let srv_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dl: u64 = nt_deadline_ns(1000u64)
+    while srv_rx.len() < 4u64 {
+        let got: u64 = nt_recv_some_nb(srv, mut srv_rx, 4u64 - srv_rx.len(), dl, 1000u64)?
+        if got == 0u64 { fail NetError.Io { detail: "expected loopback client bytes" } }
+    }
+    let srv_slice: [u8] = srv_rx.view_of()
+    let srv_text: str = std.text.from_utf8_slice(srv_slice)?
+    if srv_text != "ping" { fail NetError.Io { detail: "expected ping from loopback client" } }
+
+    // Non-blocking poll on client before reply returns empty without setting EOF.
+    let none_yet: Vec<u8> = duplex_tcp_read(mut client, 64u64, 0u64)?
+    if !none_yet.is_empty() || client.eof {
+        fail NetError.Io { detail: "expected empty poll before loopback reply" }
+    }
+
+    // Server -> client.
+    std.sys.Net.send(srv, "pong")?
+    let reply: Vec<u8> = Vec.new<u8>()
+    let rd_dl: u64 = nt_deadline_ns(1000u64)
+    while reply.len() < 4u64 && std.sys.Clock.now() < rd_dl {
+        let part: Vec<u8> = duplex_tcp_read(mut client, 4u64 - reply.len(), 200u64)?
+        let ps: [u8] = part.view_of()
+        reply.push_bytes(ps)
+    }
+    let reply_slice: [u8] = reply.view_of()
+    let reply_text: str = std.text.from_utf8_slice(reply_slice)?
+    if reply_text != "pong" { fail NetError.Io { detail: "expected pong from loopback server" } }
+    if client.eof { fail NetError.Io { detail: "unexpected client EOF before peer close" } }
+}
+
+test "nt_dp_test_connect_policy_and_validation" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        std.sys.DnsTable.set("lan.local", ["192.168.1.50"])
+        std.sys.DnsTable.set("rebind.example", ["93.184.216.34", "::ffff:127.0.0.1"])
+        std.sys.DnsTable.set("evil.example", ["93.184.216.34"])
+
+        let opts: TlsRequestOpts = tls_request_opts_default()
+        let lo_tcp = nt_test_policy([nt_rule_ip("127.0.0.1", 9000u16, "tcp")], true, false)
+        let lo_denied = nt_test_policy([nt_rule_ip("127.0.0.1", 9000u16, "tcp")], false, false)
+        let empty_pol = nt_test_policy(Vec.new<wrath_core.EgressRule>(), true, false)
+        let https_only = nt_test_policy([nt_rule_ip("192.168.1.50", 6053u16, "https")], false, false)
+        let wildcard_pol = nt_test_policy([nt_rule_cidr("0.0.0.0", 0u8, 6053u16, "tcp")], false, false)
+        let rebind_pol = nt_test_policy(
+            [
+                nt_rule_exact("rebind.example", 6053u16, "tcp"),
+                nt_rule_ip("93.184.216.34", 6053u16, "tcp"),
+            ],
+            false,
+            false,
+        )
+
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+
+        // Port 0 and malformed hosts are rejected without dialing.
+        assert (try duplex_tcp_connect("127.0.0.1", 0u16, false, lo_tcp, opts, 100u64)) is Result.Err { error: NetError.Malformed { .. } }
+        assert (try duplex_tcp_connect("", 9000u16, false, lo_tcp, opts, 100u64)) is Result.Err { error: NetError.Malformed { .. } }
+        assert (try duplex_tcp_connect("http://127.0.0.1", 9000u16, false, lo_tcp, opts, 100u64)) is Result.Err { error: NetError.Malformed { .. } }
+        assert (try duplex_tcp_connect("127.0.0.1:9000", 9000u16, false, lo_tcp, opts, 100u64)) is Result.Err { error: NetError.Malformed { .. } }
+
+        // Policy denials: disallowed loopback, default-deny, wrong scheme, wildcard CIDR, unpermitted host, DNS rebinding.
+        assert (try duplex_tcp_connect("127.0.0.1", 9000u16, false, lo_denied, opts, 100u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try duplex_tcp_connect("127.0.0.1", 9000u16, false, empty_pol, opts, 100u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try duplex_tcp_connect("192.168.1.50", 6053u16, false, https_only, opts, 100u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try duplex_tcp_connect("192.168.1.50", 6053u16, false, wildcard_pol, opts, 100u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try duplex_tcp_connect("evil.example", 6053u16, false, lo_tcp, opts, 100u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try duplex_tcp_connect("rebind.example", 6053u16, false, rebind_pol, opts, 100u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try duplex_tcp_connect("lan.local", 6053u16, true, https_only, opts, 100u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+
+        assert NtFakeCtrl.connect_count() == 0u32
+        assert NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+test "nt_dp_test_plain_write_read_wouldblock_eof_and_close" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Live,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 9100u16, "tcp")], true, false)
+        let opts: TlsRequestOpts = tls_request_opts_default()
+
+        NtFakeCtrl.reset_reply(nt_str_vec("hello-world"), 5u64)
+        let s: DuplexTcpStream = duplex_tcp_connect("127.0.0.1", 9100u16, false, pol, opts, 500u64)?
+        defer duplex_tcp_close(mut s)
+        assert s.is_open && !s.eof && !s.use_tls
+        assert s.host == "127.0.0.1" && s.pinned_ip == "127.0.0.1" && s.port == 9100u16
+        assert NtFakeCtrl.open_count() == 1i32
+        assert NtFakeCtrl.connect_timeout_ms() == 500u64
+
+        // Empty write is a no-op; transient WouldBlock + partial writes (chunk_limit=5) complete all bytes.
+        duplex_tcp_write_all(mut s, "", 100u64)?
+        NtFakeCtrl.arm_send_would_block()
+        duplex_tcp_write_all(mut s, "ping-12345", 500u64)?
+        assert NtFakeCtrl.sent_bytes() == nt_str_vec("ping-12345")
+
+        // Non-blocking WouldBlock read returns empty without marking EOF.
+        NtFakeCtrl.arm_would_block()
+        let wb: Vec<u8> = duplex_tcp_read(mut s, 16u64, 0u64)?
+        assert wb.is_empty() && !s.eof
+
+        // Zero max_bytes returns empty immediately without consuming data.
+        let z: Vec<u8> = duplex_tcp_read(mut s, 0u64, 50u64)?
+        assert z.is_empty() && !s.eof
+
+        // Chunked reads return each chunk in order.
+        let c1: Vec<u8> = duplex_tcp_read(mut s, 16u64, 100u64)?
+        assert c1 == nt_str_vec("hello") && !s.eof
+        let c2: Vec<u8> = duplex_tcp_read(mut s, 16u64, 100u64)?
+        assert c2 == nt_str_vec("-worl") && !s.eof
+        let c3: Vec<u8> = duplex_tcp_read(mut s, 16u64, 100u64)?
+        assert c3 == nt_str_vec("d") && !s.eof
+
+        // Bounded timeout on recv stall returns empty and leaves EOF false.
+        NtFakeCtrl.arm_recv_stall()
+        let stalled: Vec<u8> = duplex_tcp_read(mut s, 16u64, 5u64)?
+        assert stalled.is_empty() && !s.eof
+
+        // Write stall times out with operation "send" while leaving stream open for caller cleanup.
+        NtFakeCtrl.arm_send_stall()
+        let w_res: Result<(), NetError> = try duplex_tcp_write_all(mut s, "x", 5u64)
+        match w_res {
+            Result.Err { error: NetError.Timeout { operation, .. } } => assert operation == "send"
+            _ => assert false
+        }
+
+        // Clean EOF sets s.eof = true and returns empty; subsequent write fails Io.
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        let eof_b: Vec<u8> = duplex_tcp_read(mut s, 16u64, 0u64)?
+        assert eof_b.is_empty() && s.eof
+        assert (try duplex_tcp_write_all(mut s, "after-eof", 100u64)) is Result.Err { error: NetError.Io { .. } }
+
+        // Close releases the fake fd exactly once (second call is idempotent).
+        duplex_tcp_close(mut s)
+        assert !s.is_open && s.eof && s.plain_fd == -1i32
+        assert NtFakeCtrl.open_count() == 0i32
+        duplex_tcp_close(mut s)
+        assert NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+test "nt_dp_test_real_loopback_tcp_roundtrip" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Live,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", port, "tcp")], true, false)
+        let opts: TlsRequestOpts = tls_request_opts_default()
+        let client: DuplexTcpStream = duplex_tcp_connect("127.0.0.1", port, false, pol, opts, 2000u64)?
+        defer duplex_tcp_close(mut client)
+        assert client.is_open && !client.eof && client.port == port
+
+        nt_dp_t_loopback_peer(listener, mut client)?
+
+        // Peer socket closed inside helper; next read observes clean EOF.
+        let eof_data: Vec<u8> = duplex_tcp_read(mut client, 64u64, 1000u64)?
+        assert eof_data.is_empty() && client.eof
+
+        duplex_tcp_close(mut client)
+        assert !client.is_open && client.plain_fd == -1i32
+    }
+}
+
+test "nt_dp_test_tls_validation_and_platform_contract" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 8443u16, "tcp")], true, false)
+
+        // Invalid TLS options (insecure_pin_only with no pins, mismatched cert/key) fail before dialing.
+        let bad_pin_opts = TlsRequestOpts {
+            ca_pem_path: ""
+            cert_pem_path: ""
+            key_pem_path: ""
+            spki_pins: Vec.new<wrath_hw.SpkiPin>()
+            insecure_pin_only: true
+            timeout_ms: 100u32
+        }
+        assert (try duplex_tcp_connect("127.0.0.1", 8443u16, true, pol, bad_pin_opts, 100u64)) is Result.Err {
+            error: NetError.Malformed { .. }
+        }
+
+        let bad_mtls_opts = TlsRequestOpts {
+            ca_pem_path: ""
+            cert_pem_path: "/etc/wrath/client.pem"
+            key_pem_path: ""
+            spki_pins: Vec.new<wrath_hw.SpkiPin>()
+            insecure_pin_only: false
+            timeout_ms: 100u32
+        }
+        assert (try duplex_tcp_connect("127.0.0.1", 8443u16, true, pol, bad_mtls_opts, 100u64)) is Result.Err {
+            error: NetError.Malformed { .. }
+        }
+
+        // Valid TLS options with nonexistent CA fail cleanly (TlsUnsupported on macOS, Io/Malformed on Linux).
+        let bad_ca_opts = TlsRequestOpts {
+            ca_pem_path: "/nonexistent/wrath_net_dp_ca.pem"
+            cert_pem_path: ""
+            key_pem_path: ""
+            spki_pins: Vec.new<wrath_hw.SpkiPin>()
+            insecure_pin_only: false
+            timeout_ms: 100u32
+        }
+        let tls_res: Result<DuplexTcpStream, NetError> = try duplex_tcp_connect(
+            "127.0.0.1",
+            8443u16,
+            true,
+            pol,
+            bad_ca_opts,
+            100u64,
+        )
+        assert if wrath_hw.tls_compat_available() {
+            tls_res is Result.Err { error: NetError.Io { .. } }
+                || tls_res is Result.Err { error: NetError.Malformed { .. } }
+        } else {
+            tls_res is Result.Err { error: NetError.TlsUnsupported { .. } }
+        }
+
+        // Closed TLS stream reads empty/EOF, rejects writes, and closes idempotently.
+        let closed_tls = DuplexTcpStream {
+            host: "127.0.0.1"
+            port: 8443u16
+            pinned_ip: "127.0.0.1"
+            use_tls: true
+            tls_conn: Option<wrath_hw.TlsCompatConn>.Some(nt_w5_closed_conn("127.0.0.1", 8443u16))
+            is_open: false
+        }
+        assert duplex_tcp_read(mut closed_tls, 32u64, 0u64)?.is_empty()
+        assert closed_tls.eof
+        assert (try duplex_tcp_write_all(mut closed_tls, "x", 50u64)) is Result.Err { error: NetError.Io { .. } }
+        duplex_tcp_close(mut closed_tls)
+        assert closed_tls.tls_conn is Option.None
+    }
+}

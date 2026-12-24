@@ -1,0 +1,3548 @@
+namespace wrath_plugins
+
+/// Restrictive POSIX directory mode (0700) used when creating plugin directories.
+priv const pl_DIR_MODE: u32 = 448u32
+
+/// Replacement marker inserted when scrubbing absolute host paths from refusal messages.
+priv const pl_REDACTED_PATH: str = "<path>"
+
+/// Formats an IoKind and path into a single diagnostic string.
+priv fn pl_format_io(kind: std.sys.IoKind, path: str) -> str {
+    let msg: str = std.sys.IoKind.message(kind)
+    if path.len() == 0u64 { msg } else { "$path: $msg" }
+}
+
+/// Returns true iff byte is an ASCII lowercase letter or digit.
+priv fn pl_is_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Returns true iff id is a hub-reserved path prefix, built-in namespace, or special directory name
+/// (treating `_` and `-` as equivalent separators).
+pub fn pl_is_reserved_id(id: str) -> bool {
+    let norm: str = pl_normalize_bundled_id(id)
+    norm == ".prev"
+        || norm == "node-modules"
+        || norm == "adapters"
+        || norm == "approvals"
+        || norm == "astronomy"
+        || norm == "bus"
+        || norm == "clock"
+        || norm == "flows"
+        || norm == "home"
+        || norm == "hub"
+        || norm == "integrations"
+        || norm == "plugins"
+        || norm == "principals"
+        || norm == "rooms"
+        || norm == "scenes"
+        || norm == "services"
+        || norm == "system"
+        || norm == "wrath"
+        || norm == "zigbee2mqtt"
+}
+
+/// Returns true iff `id` collides with any reserved hub namespace or bundled integration ID.
+pub fn pl_is_reserved_namespace(id: str) -> bool {
+    pl_is_reserved_id(id) || pl_is_bundled_id(id)
+}
+
+/// Validates a plugin identifier against `[a-z0-9][a-z0-9_-]{0,63}` and rejects reserved names.
+pub fn pl_validate_id(id: str) fails { PluginError } {
+    let n: u64 = id.len()
+    if n == 0u64 {
+        fail .InvalidId { id: "", detail: "id must not be empty" }
+    }
+    if n > PL_MAX_ID_LEN {
+        fail .InvalidId { id: id.clone(), detail: "id exceeds 64 bytes" }
+    }
+    if id == "." || id == ".." {
+        fail .InvalidId { id: id.clone(), detail: "path traversal is forbidden" }
+    }
+    if pl_is_reserved_id(id) {
+        fail .ReservedId { id: id.clone() }
+    }
+    for i in 0u64..n {
+        let b: u8 = id.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 {
+            fail .InvalidId { id: id.clone(), detail: "path separator or NUL byte is forbidden" }
+        }
+    }
+    if !pl_is_lower_alnum(id.byte(0u64)) {
+        fail .InvalidId { id: id.clone(), detail: "id must start with a lowercase letter or digit" }
+    }
+    for i in 1u64..n {
+        let b: u8 = id.byte(i)
+        if !pl_is_lower_alnum(b) && b != '-' && b != '_' {
+            fail .InvalidId { id: id.clone(), detail: "id must match [a-z0-9][a-z0-9_-]{0,63}" }
+        }
+    }
+}
+
+/// Returns the sorted list of all built-in and bundled integration IDs that a user plugin
+/// may never shadow (all 35 bundled integrations, all 36 native built-ins, and mqtt_dsmr).
+pub fn pl_bundled_ids() -> Vec<str> {
+    [
+        "adaptive_lighting",
+        "aladdin",
+        "alarm",
+        "appletv",
+        "august-yale",
+        "backup",
+        "bambu",
+        "ble",
+        "calendar",
+        "came-connect",
+        "camera",
+        "cast",
+        "config",
+        "diagnostics",
+        "discovery",
+        "ecobee",
+        "energy",
+        "esphome",
+        "ev",
+        "federation",
+        "frigate",
+        "govee",
+        "govee-cloud",
+        "ha_bridge",
+        "health",
+        "helpers",
+        "homekit",
+        "homekit_controller",
+        "http",
+        "hue",
+        "hvac",
+        "insteon",
+        "irrigation",
+        "kasa",
+        "lifx",
+        "lutron",
+        "matter",
+        "media",
+        "meross",
+        "mqtt",
+        "mqtt_dsmr",
+        "nest",
+        "notify",
+        "nuki",
+        "powercalc",
+        "presence",
+        "rachio",
+        "ring",
+        "room_presence",
+        "scheduler",
+        "schlage",
+        "setup",
+        "shelly",
+        "solar",
+        "somfy-tahoma",
+        "sonoff",
+        "sonos",
+        "sun",
+        "sunrun",
+        "tesla",
+        "tuya",
+        "tv",
+        "unifi",
+        "ups",
+        "vacuum",
+        "voice",
+        "weather",
+        "wiz",
+        "wled",
+        "yeelight",
+        "zigbee",
+        "zwave",
+    ]
+}
+
+/// Normalizes `_` to `-` so separator spelling variants map to the same bundled ID.
+priv fn pl_normalize_bundled_id(id: str) -> str {
+    std.text.replace(id, "_", "-")
+}
+
+/// Returns true iff `reg.bundled` contains `id`, treating `-` and `_` as equivalent.
+priv fn pl_has_bundled_entry(reg: PluginRegistry, id: str) -> bool {
+    if reg.bundled.contains(id) {
+        return true
+    }
+    let norm_id: str = pl_normalize_bundled_id(id)
+    let keys: Vec<str> = reg.bundled.keys_cloned()
+    for i in 0u64..keys.len() {
+        if pl_normalize_bundled_id(keys[i]) == norm_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `id` belongs to a bundled or built-in Wrath integration
+/// (treating `-` and `_` as equivalent separators).
+pub fn pl_is_bundled_id(id: str) -> bool {
+    let norm_id: str = pl_normalize_bundled_id(id)
+    let ids: Vec<str> = pl_bundled_ids()
+    for i in 0u64..ids.len() {
+        if pl_normalize_bundled_id(ids[i]) == norm_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a concrete MQTT topic (non-empty, bounded, no `#`/`+` wildcards, no NUL/whitespace).
+pub fn pl_validate_mqtt_topic(topic: str) fails { PluginError } {
+    let n: u64 = topic.len()
+    if n == 0u64 {
+        fail .InvalidMqttTopic { detail: "MQTT topic must not be empty" }
+    }
+    if n > PL_MAX_MQTT_TOPIC_BYTES {
+        fail .InvalidMqttTopic { detail: "MQTT topic exceeds 1024 bytes" }
+    }
+    for i in 0u64..n {
+        let b: u8 = topic.byte(i)
+        if b == '#' || b == '+' {
+            fail .InvalidMqttTopic { detail: "MQTT topic '$topic' must be concrete (wildcards '#' and '+' are forbidden)" }
+        }
+        if b == 0u8 || b == '\r' || b == '\n' {
+            fail .InvalidMqttTopic { detail: "MQTT topic contains forbidden control byte" }
+        }
+    }
+}
+
+/// Returns true iff every byte in `s[from..to]` is an ASCII digit.
+priv fn pl_is_all_digits_range(s: str, from: u64, to: u64) -> bool {
+    if from >= to {
+        return false
+    }
+    for i in from..to {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a single `CloudHttp` egress host as an exact, lowercase, public DNS hostname.
+/// Rejects wildcards, CIDRs (`0.0.0.0/0`, `::/0`), IP literals, ports, paths, and local suffixes.
+pub fn pl_validate_egress_host(host: str) fails { PluginError } {
+    let n: u64 = host.len()
+    if n == 0u64 || n > PL_MAX_DNS_LEN {
+        fail .ExfiltrationViolation { detail: "egress host must be 1..=253 bytes" }
+    }
+    if host == "0.0.0.0/0" || host == "::/0" || host == "*" || host == "local-lan" {
+        fail .ExfiltrationViolation { detail: "wildcard or broad egress host '$host' is forbidden" }
+    }
+    for i in 0u64..n {
+        let b: u8 = host.byte(i)
+        if b == '/' || b == ':' || b == '*' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            fail .ExfiltrationViolation { detail: "egress host '$host' must be an exact DNS hostname without CIDR, port, path, or wildcard" }
+        }
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '.') {
+            fail .ExfiltrationViolation { detail: "egress host '$host' must be a lowercase ASCII DNS hostname" }
+        }
+    }
+    if !std.text.contains(host, ".") {
+        fail .ExfiltrationViolation { detail: "egress host '$host' must be a fully-qualified DNS hostname" }
+    }
+    if host.byte(0u64) == '.' || host.byte(n - 1u64) == '.' {
+        fail .ExfiltrationViolation { detail: "egress host '$host' must not start or end with '.'" }
+    }
+    let label_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end: bool = i == n
+        let is_dot: bool = !at_end && host.byte(i) == '.'
+        if at_end || is_dot {
+            let label_len: u64 = i - label_start
+            if label_len == 0u64 || label_len > PL_MAX_DNS_LABEL_LEN {
+                fail .ExfiltrationViolation { detail: "egress host '$host' has an invalid DNS label length" }
+            }
+            if host.byte(label_start) == '-' || host.byte(i - 1u64) == '-' {
+                fail .ExfiltrationViolation { detail: "egress host '$host' label must not start or end with '-'" }
+            }
+            if at_end && pl_is_all_digits_range(host, label_start, i) {
+                fail .ExfiltrationViolation { detail: "egress host '$host' must not be an IP literal or numeric TLD" }
+            }
+            label_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if host == "localhost"
+        || std.text.ends_with(host, ".localhost")
+        || std.text.ends_with(host, ".local")
+        || std.text.ends_with(host, ".internal")
+        || std.text.ends_with(host, ".home.arpa")
+    {
+        fail .ExfiltrationViolation { detail: "egress host '$host' targets a local or reserved domain" }
+    }
+    if wrath_sdk.is_non_public_host(host) || wrath_sdk.is_loopback_host(host, true) {
+        fail .ExfiltrationViolation { detail: "egress host '$host' targets a non-public or loopback address" }
+    }
+    let pattern: wrath_core.HostPattern = try {
+        wrath_core.parse_host_pattern(host)?
+    } catch {
+        err => fail .ExfiltrationViolation { detail: "egress host '$host' rejected: ${std.text.show(err)}" }
+    }
+    match pattern {
+        wrath_core.HostPattern.Exact { .. } => {}
+        wrath_core.HostPattern.WildcardSubdomain { .. }
+        | wrath_core.HostPattern.Ip { .. }
+        | wrath_core.HostPattern.Cidr { .. }
+        | wrath_core.HostPattern.LocalLan => {
+            fail .ExfiltrationViolation { detail: "egress host '$host' must be an exact DNS hostname" }
+        }
+    }
+}
+
+/// Returns true iff `raw` names a host-reserved clock tick schema (`clock_tick@*` or `clock.tick@*`).
+pub fn pl_is_forbidden_plugin_schema(raw: str) -> bool {
+    let norm: str = std.text.ascii_lower_str(std.text.trim(raw))
+    norm == "clock_tick"
+        || norm == "clock.tick"
+        || std.text.starts_with(norm, "clock_tick@")
+        || std.text.starts_with(norm, "clock.tick@")
+}
+
+/// Validates a custom trait declared inside a plugin manifest, forbidding SafetyClass.Critical
+/// and host-reserved clock tick schema names.
+priv fn pl_validate_plugin_custom_trait(plugin_id: str, trait_spec: wrath_traits.TraitSpec) fails { PluginError } {
+    let tag: str = "${trait_spec.name}@${trait_spec.version}"
+    if pl_is_forbidden_plugin_schema(trait_spec.name) {
+        fail .InvalidCustomTrait { detail: "custom trait '$tag' cannot use reserved clock tick schema name" }
+    }
+    if trait_spec.request_schema is .Some(rs) {
+        if pl_is_forbidden_plugin_schema(rs) {
+            fail .InvalidCustomTrait { detail: "custom trait '$tag' cannot use reserved clock tick request_schema '$rs'" }
+        }
+    }
+    if trait_spec.control is wrath_traits.TraitControl.Writable { safety, .. } {
+        if safety == wrath_traits.SafetyClass.Critical {
+            fail .CriticalCustomTrait { tag: move tag }
+        }
+    }
+    try {
+        wrath_traits.validate_trait_spec(trait_spec)?
+    } catch {
+        err => fail .InvalidCustomTrait { detail: std.text.show(err) }
+    }
+    let normalized_id: str = std.text.replace(plugin_id, "-", "_")
+    let expected_owner: str = match trait_spec.category {
+        wrath_traits.TraitCategory.Custom { plugin } => {
+            if plugin != plugin_id && plugin != normalized_id {
+                fail .InvalidCustomTrait { detail: "custom trait '$tag' category plugin '$plugin' does not match '$plugin_id'" }
+            }
+            plugin.clone()
+        }
+        wrath_traits.TraitCategory.Standard
+        | wrath_traits.TraitCategory.Extended
+        | wrath_traits.TraitCategory.Service
+        | wrath_traits.TraitCategory.Internal => {
+            fail .InvalidCustomTrait { detail: "custom trait '$tag' must use TraitCategory.Custom" }
+        }
+    }
+    match (try wrath_traits.validate_custom_trait(expected_owner, trait_spec)) {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            match error {
+                wrath_traits.TraitError.CriticalCustomForbidden { tag: ctag } => {
+                    fail .CriticalCustomTrait { tag: ctag }
+                }
+                other => fail .InvalidCustomTrait { detail: std.text.show(other) }
+            }
+        }
+    }
+}
+
+/// Validates a single local CIDR string (strictly inside RFC1918 or IPv6 ULA; rejects wildcards,
+/// loopback, link-local/metadata, and public ranges).
+pub fn pl_validate_local_cidr(raw: str) fails { PluginError } {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail .ExfiltrationViolation { detail: "allowed_cidrs entry must not be empty" }
+    }
+    let pat: wrath_core.HostPattern = try {
+        wrath_core.parse_host_pattern(trimmed)?
+    } catch {
+        err => fail .ExfiltrationViolation { detail: "invalid CIDR '$trimmed': ${std.text.show(err)}" }
+    }
+    match pat {
+        wrath_core.HostPattern.Cidr { addr, prefix_len } => {
+            if !wrath_sdk.is_local_cidr(addr, prefix_len) {
+                fail .ExfiltrationViolation { detail: "CIDR '$trimmed' is not a private local network range" }
+            }
+        }
+        wrath_core.HostPattern.Exact { .. }
+        | wrath_core.HostPattern.WildcardSubdomain { .. }
+        | wrath_core.HostPattern.Ip { .. }
+        | wrath_core.HostPattern.LocalLan => {
+            fail .ExfiltrationViolation { detail: "allowed_cidrs entry '$trimmed' must be a CIDR prefix" }
+        }
+    }
+}
+
+/// Validates a PluginSpec: ID shape, Exfiltration Triangle, allowed_cidrs, MQTT topic_field,
+/// fields, profiles, polling options, and custom traits (forbidding SafetyClass.Critical).
+pub fn pl_validate_spec(spec: PluginSpec) fails { PluginError } {
+    pl_validate_id(spec.id)?
+    if std.text.trim(spec.name).len() == 0u64 {
+        fail .InvalidSpec { detail: "name must not be empty" }
+    }
+    if spec.tls && spec.cleartext {
+        fail .InvalidSpec { detail: "tls and cleartext cannot both be true" }
+    }
+    if spec.port is .Some(p) {
+        if p == 0u16 {
+            fail .InvalidSpec { detail: "port must be in 1..=65535" }
+        }
+    }
+    if spec.poll_secs is .Some(secs) {
+        if secs == 0u32 || secs > PL_MAX_POLL_SECS {
+            fail .InvalidSpec { detail: "poll_secs must be in 1..=86400" }
+        }
+    }
+    if spec.poll_path is .Some(pp) {
+        if pp.len() == 0u64 || pp.byte(0u64) != '/' {
+            fail .InvalidSpec { detail: "poll_path must start with '/'" }
+        }
+        for i in 0u64..pp.len() {
+            let b: u8 = pp.byte(i)
+            if b <= 32u8 || b == 127u8 {
+                fail .InvalidSpec { detail: "poll_path must not contain whitespace or control bytes" }
+            }
+        }
+    }
+    if spec.fields.len() > PL_MAX_FIELDS {
+        fail .InvalidSpec { detail: "fields exceeds maximum of 32" }
+    }
+    let seen_fields: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let has_secrets: bool = false
+    for i in 0u64..spec.fields.len() {
+        let f: wrath_traits.FormField = spec.fields[i].clone()
+        if f.key.len() == 0u64 {
+            fail .InvalidSpec { detail: "field key must not be empty" }
+        }
+        if !seen_fields.insert(f.key.clone()) {
+            fail .InvalidSpec { detail: "duplicate field key '${f.key}'" }
+        }
+        if f.kind == wrath_traits.FormFieldKind.Secret {
+            has_secrets = true
+        }
+    }
+    if spec.profiles.len() > PL_MAX_PROFILES {
+        fail .InvalidSpec { detail: "profiles exceeds maximum of 32" }
+    }
+    let seen_profiles: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..spec.profiles.len() {
+        let pname: str = spec.profiles[i].name.clone()
+        if pname.len() == 0u64 {
+            fail .InvalidSpec { detail: "profile name must not be empty" }
+        }
+        if !seen_profiles.insert(pname.clone()) {
+            fail .InvalidSpec { detail: "duplicate profile '$pname'" }
+        }
+        if spec.profiles[i].traits.len() == 0u64 {
+            fail .InvalidSpec { detail: "profile '$pname' must declare at least one trait" }
+        }
+        for j in 0u64..spec.profiles[i].traits.len() {
+            let tname: str = spec.profiles[i].traits[j]
+            if pl_is_forbidden_plugin_schema(tname) {
+                fail .InvalidSpec { detail: "profile '$pname' cannot declare reserved schema '$tname'" }
+            }
+        }
+    }
+    // Exfiltration Triangle: cloud and local transports cannot mix; validate allowed_cidrs and per-transport rules.
+    let is_cloud: bool = spec.transport == PluginTransport.CloudHttp
+    let is_none: bool = spec.transport == PluginTransport.None
+    if is_none && spec.extra_transports.len() > 0u64 {
+        fail .ExfiltrationViolation { detail: "transport None cannot combine with network transports" }
+    }
+    if is_none && spec.stream_json is .Some(_) {
+        fail .ExfiltrationViolation { detail: "stream requires a declared network transport" }
+    }
+    for i in 0u64..spec.extra_transports.len() {
+        let et: PluginTransport = spec.extra_transports[i]
+        if et == PluginTransport.None {
+            fail .ExfiltrationViolation { detail: "extra_transports cannot contain None" }
+        }
+        if is_cloud && et != PluginTransport.CloudHttp {
+            fail .ExfiltrationViolation { detail: "local and internet access cannot mix" }
+        }
+        if !is_cloud && et == PluginTransport.CloudHttp {
+            fail .ExfiltrationViolation { detail: "local and internet access cannot mix" }
+        }
+    }
+    if spec.allowed_cidrs.len() > PL_MAX_EGRESS_HOSTS {
+        fail .ExfiltrationViolation { detail: "allowed_cidrs exceeds maximum of 32" }
+    }
+    if (is_cloud || is_none) && spec.allowed_cidrs.len() > 0u64 {
+        fail .ExfiltrationViolation { detail: "allowed_cidrs is only permitted with local transports" }
+    }
+    let seen_cidrs: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..spec.allowed_cidrs.len() {
+        let c: str = std.text.trim(spec.allowed_cidrs[i])
+        pl_validate_local_cidr(c)?
+        if !seen_cidrs.insert(c.clone()) {
+            fail .ExfiltrationViolation { detail: "duplicate allowed_cidrs entry '$c'" }
+        }
+    }
+    for i in 0u64..spec.transport_rules.len() {
+        let tr: PluginTransportRule = spec.transport_rules[i].clone()
+        if is_none || tr.transport == PluginTransport.None {
+            fail .ExfiltrationViolation { detail: "transport_rules cannot be used with transport None" }
+        }
+        if (is_cloud && tr.transport != PluginTransport.CloudHttp)
+            || (!is_cloud && tr.transport == PluginTransport.CloudHttp)
+        {
+            fail .ExfiltrationViolation { detail: "local and internet access cannot mix" }
+        }
+        if (tr.tls || tr.require_tls) && tr.cleartext {
+            fail .InvalidSpec { detail: "tls and cleartext cannot both be true" }
+        }
+        if tr.port is .Some(rp) {
+            if rp == 0u16 {
+                fail .InvalidSpec { detail: "port must be in 1..=65535" }
+            }
+        }
+        if tr.transport == PluginTransport.CloudHttp {
+            if tr.cleartext {
+                fail .ExfiltrationViolation { detail: "cloud-http cannot use cleartext; TLS is required" }
+            }
+            if tr.allowed_cidrs.len() > 0u64 {
+                fail .ExfiltrationViolation { detail: "allowed_cidrs is only permitted with local transports" }
+            }
+            if tr.egress_hosts.len() > PL_MAX_EGRESS_HOSTS {
+                fail .ExfiltrationViolation { detail: "cloud-http requires 1 to 32 exact egress_hosts" }
+            }
+            let r_hosts: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            for j in 0u64..tr.egress_hosts.len() {
+                let rh: str = tr.egress_hosts[j].clone()
+                pl_validate_egress_host(rh)?
+                if !r_hosts.insert(move rh) {
+                    fail .ExfiltrationViolation { detail: "duplicate egress host in transport rule" }
+                }
+            }
+        } else {
+            if tr.egress_hosts.len() > 0u64 {
+                fail .ExfiltrationViolation { detail: "egress_hosts is only permitted with cloud-http; local and internet access cannot mix" }
+            }
+            if tr.allowed_cidrs.len() > PL_MAX_EGRESS_HOSTS {
+                fail .ExfiltrationViolation { detail: "allowed_cidrs exceeds maximum of 32" }
+            }
+            let r_cidrs: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            for j in 0u64..tr.allowed_cidrs.len() {
+                let rc: str = std.text.trim(tr.allowed_cidrs[j])
+                pl_validate_local_cidr(rc)?
+                if !r_cidrs.insert(rc.clone()) {
+                    fail .ExfiltrationViolation { detail: "duplicate allowed_cidrs entry '$rc'" }
+                }
+            }
+        }
+    }
+    let rules: Vec<wrath_core.EgressRule> = []
+    match spec.transport {
+        PluginTransport.None => {
+            if spec.egress_hosts.len() > 0u64 {
+                fail .ExfiltrationViolation { detail: "egress_hosts is only permitted with cloud-http; local and internet access cannot mix" }
+            }
+        }
+        PluginTransport.CloudHttp => {
+            if spec.cleartext {
+                fail .ExfiltrationViolation { detail: "cloud-http cannot use cleartext; TLS is required" }
+            }
+            if spec.egress_hosts.len() == 0u64 || spec.egress_hosts.len() > PL_MAX_EGRESS_HOSTS {
+                fail .ExfiltrationViolation { detail: "cloud-http requires 1 to 32 exact egress_hosts" }
+            }
+            let seen_hosts: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            let eff_port: u16 = match spec.port {
+                Option.Some(p) => p
+                Option.None => 443u16
+            }
+            for i in 0u64..spec.egress_hosts.len() {
+                let h: str = spec.egress_hosts[i].clone()
+                pl_validate_egress_host(h)?
+                if !seen_hosts.insert(h.clone()) {
+                    fail .ExfiltrationViolation { detail: "duplicate egress host '$h'" }
+                }
+                let rule: wrath_core.EgressRule = wrath_core.EgressRule {
+                    host: wrath_core.HostPattern.Exact { host: move h }
+                    port: eff_port
+                    scheme: "https"
+                }
+                rules.push(move rule)
+            }
+        }
+        PluginTransport.LanHttp | PluginTransport.Tcp | PluginTransport.Udp | PluginTransport.Mqtt => {
+            if spec.egress_hosts.len() > 0u64 {
+                fail .ExfiltrationViolation { detail: "egress_hosts is only permitted with cloud-http; local and internet access cannot mix" }
+            }
+            let scheme: str = match spec.transport {
+                PluginTransport.LanHttp => if spec.tls { "https" } else { "http" }
+                PluginTransport.Tcp => "tcp"
+                PluginTransport.Udp => "udp"
+                PluginTransport.Mqtt => "mqtt"
+                PluginTransport.CloudHttp => "https"
+                PluginTransport.None => "none"
+            }
+            let rule: wrath_core.EgressRule = wrath_core.EgressRule {
+                host: wrath_core.HostPattern.LocalLan
+                port: match spec.port {
+                    Option.Some(p) => p
+                    Option.None => 0u16
+                }
+                scheme: scheme
+            }
+            rules.push(move rule)
+        }
+    }
+    let policy: wrath_sdk.EgressPolicy = wrath_sdk.EgressPolicy {
+        rules: move rules
+        allow_localhost_name: false
+        allow_loopback: false
+        max_hosts: PL_MAX_EGRESS_HOSTS.to_u32()
+        connect_timeout_ms: wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+        request_timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    }
+    try {
+        wrath_sdk.egress_policy_check_triangle(policy, has_secrets, false, false)?
+    } catch {
+        err => fail .ExfiltrationViolation { detail: std.text.show(err) }
+    }
+    // MQTT requires a non-secret Text topic_field and concrete default topic (if provided).
+    let has_mqtt: bool = spec.transport == PluginTransport.Mqtt
+        || pl_transports_contains(spec.extra_transports, PluginTransport.Mqtt)
+    if has_mqtt {
+        let .Some(tf) = spec.topic_field else {
+            fail .InvalidMqttTopic { detail: "mqtt requires topic_field naming a top-level text field" }
+        }
+        if tf.len() == 0u64 || std.text.contains(tf, "#") || std.text.contains(tf, "+") {
+            fail .InvalidMqttTopic { detail: "mqtt topic_field '$tf' must be a valid non-empty field key" }
+        }
+        let found_field: Option<wrath_traits.FormField> = Option<wrath_traits.FormField>.None
+        for i in 0u64..spec.fields.len() {
+            if spec.fields[i].key == tf {
+                found_field = Option<wrath_traits.FormField>.Some(spec.fields[i].clone())
+                break
+            }
+        }
+        let .Some(field_spec) = found_field else {
+            fail .InvalidMqttTopic { detail: "mqtt topic_field '$tf' must name a declared field" }
+        }
+        if field_spec.kind == wrath_traits.FormFieldKind.Secret {
+            fail .InvalidMqttTopic { detail: "mqtt topic_field '$tf' must not be a secret field" }
+        }
+        if field_spec.kind != wrath_traits.FormFieldKind.Text {
+            fail .InvalidMqttTopic { detail: "mqtt topic_field '$tf' must have kind Text" }
+        }
+        if field_spec.default_json is .Some(dj) {
+            let dval: std.json.Value = try {
+                std.json.decode_value_bytes(dj, std.json.MAX_DEPTH)?
+            } catch {
+                std.json.Bad { .. } => fail .InvalidMqttTopic { detail: "mqtt topic_field '$tf' default_json is invalid JSON" }
+            }
+            if !dval.is_null() {
+                let .Some(topic_str) = dval.as_str() else {
+                    fail .InvalidMqttTopic { detail: "mqtt topic_field '$tf' default_json must be a string" }
+                }
+                pl_validate_mqtt_topic(topic_str)?
+            }
+        }
+    } else if spec.topic_field is .Some(_) {
+        fail .InvalidSpec { detail: "topic_field is only allowed with mqtt transport" }
+    }
+    for i in 0u64..spec.custom_traits.len() {
+        pl_validate_plugin_custom_trait(spec.id, spec.custom_traits[i])?
+    }
+    for i in 0u64..spec.allowed_emitted_schemas.len() {
+        let s: str = spec.allowed_emitted_schemas[i]
+        if pl_is_forbidden_plugin_schema(s) {
+            fail .InvalidSpec { detail: "plugin cannot declare reserved schema '$s' in allowed_emitted_schemas" }
+        }
+    }
+    for i in 0u64..spec.allowed_accepted_schemas.len() {
+        let s: str = spec.allowed_accepted_schemas[i]
+        if pl_is_forbidden_plugin_schema(s) {
+            fail .InvalidSpec { detail: "plugin cannot declare reserved schema '$s' in allowed_accepted_schemas" }
+        }
+    }
+    for i in 0u64..spec.poll_map.len() {
+        let s: str = spec.poll_map[i].schema
+        if pl_is_forbidden_plugin_schema(s) {
+            fail .InvalidSpec { detail: "poll_map cannot declare reserved schema '$s'" }
+        }
+    }
+}
+
+/// Checks raw `plugin.json` / JS spec JSON for Exfiltration Triangle violations (mixing local
+/// and internet/cloud transports) while permitting multiple local transports together.
+priv fn pl_reject_multi_transport_json(root: std.json.Value) fails { PluginError } {
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let has_local: bool = false
+            let has_cloud: bool = false
+            for i in 0u64..n {
+                if ks[i] == "transports" {
+                    if vs[i] is std.json.Value.List { items } {
+                        if items.len() == 0u64 {
+                            fail .ExfiltrationViolation { detail: "transports must declare at least one transport" }
+                        }
+                        let elems: [std.json.Value] = items.slice(0u64, items.len())
+                        for j in 0u64..elems.len() {
+                            let .Some(ts) = elems[j].as_str() else {
+                                fail .ExfiltrationViolation { detail: "transports entries must be strings" }
+                            }
+                            let .Some(tk) = pl_parse_transport_token(ts) else {
+                                fail .InvalidSpec { detail: "unsupported transport '$ts'" }
+                            }
+                            if tk == PluginTransport.CloudHttp {
+                                has_cloud = true
+                            } else if tk != PluginTransport.None {
+                                has_local = true
+                            }
+                        }
+                    } else {
+                        fail .ExfiltrationViolation { detail: "transports must be an array of transports" }
+                    }
+                } else if ks[i] == "capabilities" {
+                    if vs[i] is std.json.Value.Object { keys: ckeys, values: cvals } {
+                        let cn: u64 = std.num.min<u64>(ckeys.len(), cvals.len())
+                        let cks: [str] = ckeys.slice(0u64, cn)
+                        let cvs: [std.json.Value] = cvals.slice(0u64, cn)
+                        for j in 0u64..cn {
+                            let ck: str = cks[j]
+                            if ck == "cloudHttp" || ck == "cloud_http" {
+                                has_cloud = true
+                            } else if ck == "lanHttp" || ck == "lan_http" || ck == "tcp" || ck == "udp" || ck == "mqtt" {
+                                has_local = true
+                            } else if ck == "http" {
+                                let bu: str = pl_js_obj_str(cvs[j], "baseUrl", "")
+                                let bu2: str = if bu.len() > 0u64 { move bu } else { pl_js_obj_str(cvs[j], "base_url", "") }
+                                if std.text.starts_with(bu2, "https://") {
+                                    has_cloud = true
+                                } else {
+                                    has_local = true
+                                }
+                            } else if ck == "egressHosts" || ck == "egress_hosts" {
+                                if cvs[j] is std.json.Value.List { items } {
+                                    if items.len() > 0u64 {
+                                        has_cloud = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if ks[i] == "transport" {
+                    if vs[i].as_str() is .Some(ts) {
+                        if pl_parse_transport_token(ts) is .Some(tk) {
+                            if tk == PluginTransport.CloudHttp {
+                                has_cloud = true
+                            } else if tk != PluginTransport.None {
+                                has_local = true
+                            }
+                        }
+                    }
+                }
+            }
+            if has_local && has_cloud {
+                fail .ExfiltrationViolation { detail: "local and internet access cannot mix" }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .InvalidJson { detail: "plugin.json must be a JSON object" }
+        }
+    }
+}
+
+/// Strictly parses a `plugin.json` string into a PluginSpec, enforcing the Exfiltration Triangle.
+pub fn pl_parse_spec_json(text: str) -> PluginSpec fails { PluginError } {
+    if text.len() > PL_MAX_FILE_BYTES {
+        fail .FileTooLarge { path: PL_MANIFEST_FILE, limit: PL_MAX_FILE_BYTES }
+    }
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(text, std.json.MAX_DEPTH)?
+    } catch {
+        err => fail .InvalidJson { detail: err.format() }
+    }
+    pl_reject_multi_transport_json(val)?
+    if pl_js_obj_get(val, "transport") is .None {
+        if pl_js_obj_get(val, "transports") is .Some(_) || pl_js_obj_get(val, "capabilities") is .Some(_) {
+            return pl_js_spec_to_plugin_spec(text)?
+        }
+    }
+    let spec: PluginSpec = try {
+        std.json.decode<PluginSpec>(text)?
+    } catch {
+        err => fail .InvalidJson { detail: err.format() }
+    }
+    if spec.raw_spec_json.len() == 0u64 {
+        spec.raw_spec_json = text.clone()
+    }
+    for i in 0u64..spec.transport_rules.len() {
+        let needs_tls: bool = spec.transport_rules[i].transport == PluginTransport.CloudHttp
+            || (spec.transport_rules[i].tls && !spec.transport_rules[i].cleartext)
+        if needs_tls && !spec.transport_rules[i].require_tls {
+            spec.transport_rules[i].require_tls = true
+        }
+    }
+    pl_populate_allowed_schemas(mut spec)
+    spec
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, symlink-safe filesystem helpers
+// ---------------------------------------------------------------------------
+
+/// Strips redundant trailing '/' bytes while preserving root "/".
+priv fn pl_normalize_dir(dir: str) -> str {
+    let end: u64 = dir.len()
+    while end > 1u64 && dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    dir[0u64..end].clone()
+}
+
+/// Joins a normalized directory path with a single leaf component.
+priv fn pl_join_path(dir: str, leaf: str) -> str {
+    if dir.len() == 0u64 {
+        leaf.clone()
+    } else if dir == "/" {
+        "/$leaf"
+    } else {
+        "$dir/$leaf"
+    }
+}
+
+/// Returns the parent directory of a normalized path, or None at root/relative leaf.
+priv fn pl_parent_dir(path: str) -> Option<str> {
+    let n: u64 = path.len()
+    if n <= 1u64 {
+        return Option<str>.None
+    }
+    let i: u64 = n
+    while i > 0u64 {
+        if path.byte(i - 1u64) == '/' {
+            if i == 1u64 {
+                return Option<str>.Some("/")
+            }
+            return Option<str>.Some(path[0u64..(i - 1u64)].clone())
+        }
+        i -= 1u64
+    }
+    Option<str>.None
+}
+
+/// Calls lstat on path, returning None on NotFound.
+priv fn pl_lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { PluginError } {
+    try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is std.sys.IoKind.NotFound {
+                Option<std.sys.Stat>.None
+            } else {
+                fail .IoFailed { detail: pl_format_io(kind, ep) }
+            }
+        }
+    }
+}
+
+/// Returns true iff path currently resolves via lstat to a symbolic link.
+priv fn pl_lstat_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Returns true iff path exists via lstat (including symlinks).
+priv fn pl_lstat_exists(path: str) -> bool needs { std.sys.Fs } fails { PluginError } {
+    pl_lstat_optional(path)? is .Some(_)
+}
+
+/// Returns true iff path exists as a regular file strictly larger than limit bytes.
+priv fn pl_lstat_exceeds(path: str, limit: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        st.kind is std.sys.FileKind.File && st.len > limit
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Ensures path exists and is a plain non-symlink directory, creating parents as needed.
+priv fn pl_ensure_dir(dir: str) needs { std.sys.Fs } fails { PluginError } {
+    let norm: str = pl_normalize_dir(dir)
+    if norm.len() == 0u64 {
+        fail .IoFailed { detail: "directory path must not be empty" }
+    }
+    if pl_lstat_optional(norm)? is .Some(st) {
+        match st.kind {
+            std.sys.FileKind.Dir => return
+            std.sys.FileKind.Symlink => fail .SymlinkRefused { path: norm.clone() }
+            std.sys.FileKind.File | std.sys.FileKind.Other => {
+                fail .IoFailed { detail: "$norm: exists and is not a directory" }
+            }
+        }
+    }
+    let needs_parent: bool = try {
+        std.sys.Fs.create_dir_mode(norm, pl_DIR_MODE)?
+        false
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is std.sys.IoKind.Exists {
+                if pl_lstat_optional(norm)? is .Some(st) {
+                    if st.kind is std.sys.FileKind.Dir {
+                        return
+                    }
+                    if st.kind is std.sys.FileKind.Symlink {
+                        fail .SymlinkRefused { path: norm.clone() }
+                    }
+                }
+                fail .IoFailed { detail: pl_format_io(kind, ep) }
+            }
+            if kind is std.sys.IoKind.NotFound {
+                true
+            } else {
+                fail .IoFailed { detail: pl_format_io(kind, ep) }
+            }
+        }
+    }
+    if needs_parent {
+        let .Some(parent) = pl_parent_dir(norm) else {
+            fail .IoFailed { detail: "$norm: missing parent directory" }
+        }
+        pl_ensure_dir(parent)?
+        try {
+            std.sys.Fs.create_dir_mode(norm, pl_DIR_MODE)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is std.sys.IoKind.Exists {
+                    if pl_lstat_optional(norm)? is .Some(st) {
+                        if st.kind is std.sys.FileKind.Dir {
+                            return
+                        }
+                        if st.kind is std.sys.FileKind.Symlink {
+                            fail .SymlinkRefused { path: norm.clone() }
+                        }
+                    }
+                }
+                fail .IoFailed { detail: pl_format_io(kind, ep) }
+            }
+        }
+    }
+}
+
+/// Reads a regular non-symlink file bounded to limit bytes, or returns None when absent.
+priv fn pl_read_regular_optional(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { PluginError } {
+    let .Some(st) = pl_lstat_optional(path)? else {
+        return Option<std.bytes.Bytes>.None
+    }
+    match st.kind {
+        std.sys.FileKind.Symlink => fail .SymlinkRefused { path: path.clone() }
+        std.sys.FileKind.File => {}
+        std.sys.FileKind.Dir | std.sys.FileKind.Other => {
+            fail .IoFailed { detail: "$path: not a regular file" }
+        }
+    }
+    if st.len > limit {
+        fail .FileTooLarge { path: path.clone(), limit: limit }
+    }
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if pl_lstat_is_symlink(path) {
+                fail .SymlinkRefused { path: path.clone() }
+            }
+            if pl_lstat_exceeds(path, limit) {
+                fail .FileTooLarge { path: path.clone(), limit: limit }
+            }
+            fail .IoFailed { detail: pl_format_io(kind, ep) }
+        }
+    }
+    if data.len() > limit {
+        fail .FileTooLarge { path: path.clone(), limit: limit }
+    }
+    Option<std.bytes.Bytes>.Some(move data)
+}
+
+/// Computes the deterministic lowercase SHA-256 hex digest over ONLY the expected files
+/// (`plugin.json`, `index.js`, `index.blood`), rejecting symlinks and files over 256 KiB.
+pub fn pl_folder_digest(dir: str) -> str needs { std.sys.Fs } fails { PluginError } {
+    let norm: str = pl_normalize_dir(dir)
+    let .Some(st) = pl_lstat_optional(norm)? else {
+        fail .IoFailed { detail: "$norm: folder does not exist" }
+    }
+    match st.kind {
+        std.sys.FileKind.Symlink => fail .SymlinkRefused { path: norm.clone() }
+        std.sys.FileKind.Dir => {}
+        std.sys.FileKind.File | std.sys.FileKind.Other => {
+            fail .IoFailed { detail: "$norm: not a directory" }
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("wrath-plugin-digest-v1")
+    buf.push_byte(0u8)
+    let expected: Vec<str> = [PL_MANIFEST_FILE, PL_SCRIPT_FILE, PL_BLOOD_FILE]
+    let saw_new: bool = false
+    for i in 0u64..expected.len() {
+        let name: str = expected[i].clone()
+        buf.push_str(name)
+        buf.push_byte(0u8)
+        let full: str = pl_join_path(norm, name)
+        match pl_read_regular_optional(full, PL_MAX_FILE_BYTES)? {
+            Option.None => {
+                buf.push_byte(0u8)
+            }
+            Option.Some(data) => {
+                saw_new = true
+                buf.push_byte(1u8)
+                buf.push_u64_le(data.len())
+                let dv: [u8] = data.view_of()
+                buf.push_bytes(dv)
+            }
+        }
+    }
+    if !saw_new {
+        let toml_opt: Option<std.bytes.Bytes> = pl_read_regular_optional(pl_join_path(norm, PL_LEGACY_MANIFEST_FILE), PL_MAX_FILE_BYTES)?
+        let codec_opt: Option<std.bytes.Bytes> = pl_read_regular_optional(pl_join_path(norm, PL_LEGACY_CODEC_FILE), PL_MAX_FILE_BYTES)?
+        if toml_opt is .Some(_) || codec_opt is .Some(_) {
+            buf.push_str(PL_LEGACY_MANIFEST_FILE)
+            buf.push_byte(0u8)
+            match move toml_opt {
+                Option.None => buf.push_byte(0u8)
+                Option.Some(td) => {
+                    buf.push_byte(1u8)
+                    buf.push_u64_le(td.len())
+                    buf.push_bytes(td.view_of())
+                }
+            }
+            buf.push_str(PL_LEGACY_CODEC_FILE)
+            buf.push_byte(0u8)
+            match move codec_opt {
+                Option.None => buf.push_byte(0u8)
+                Option.Some(cd) => {
+                    buf.push_byte(1u8)
+                    buf.push_u64_le(cd.len())
+                    buf.push_bytes(cd.view_of())
+                }
+            }
+        }
+    }
+    let view_bytes: [u8] = buf.view_of()
+    let digest: [u8; 32] = std.crypto.sha256(view_bytes)
+    std.enc.hex_32(digest)
+}
+
+// ---------------------------------------------------------------------------
+// Host-path scrubbing & secret redaction for refusals
+// ---------------------------------------------------------------------------
+
+/// Returns true iff byte can immediately precede an embedded host path token.
+priv fn pl_is_path_boundary(b: u8) -> bool {
+    std.text.is_ascii_space(b)
+        || b == '"'
+        || b == '\''
+        || b == '('
+        || b == '['
+        || b == '{'
+        || b == ':'
+        || b == '='
+        || b == ','
+        || b == ';'
+}
+
+/// Returns true iff byte terminates an embedded host path token.
+priv fn pl_is_path_stop(b: u8) -> bool {
+    std.text.is_ascii_space(b)
+        || b == '"'
+        || b == '\''
+        || b == ')'
+        || b == ']'
+        || b == '}'
+        || b == ','
+        || b == ';'
+}
+
+/// Returns the prefix byte length of a recognizable host path starting at `pos`, or 0.
+priv fn pl_match_host_path_prefix(text: str, pos: u64) -> u64 {
+    if std.text.matches_at(text, pos, "file://") { return 7u64 }
+    if std.text.matches_at(text, pos, "~/") { return 2u64 }
+    if std.text.matches_at(text, pos, "/Users/") { return 7u64 }
+    if std.text.matches_at(text, pos, "/home/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/private/") { return 9u64 }
+    if std.text.matches_at(text, pos, "/var/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/tmp/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/etc/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/opt/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/root/") { return 6u64 }
+    let n: u64 = text.len()
+    if pos + 2u64 < n
+        && std.text.is_ascii_alpha(text.byte(pos))
+        && text.byte(pos + 1u64) == ':'
+        && (text.byte(pos + 2u64) == '\\' || text.byte(pos + 2u64) == '/')
+    {
+        return 3u64
+    }
+    0u64
+}
+
+/// Strips `plugins_dir`, its parent `data_dir`, generic absolute host paths, control newlines,
+/// and embedded credentials via `wrath_sdk.redact_text`, truncating on a UTF-8 boundary.
+priv fn pl_redact_message(text: str, plugins_dir: str) -> str {
+    let s: str = std.text.replace(text, "\r", " ")
+    s = std.text.replace(s, "\n", " ")
+    let norm_plugins: str = pl_normalize_dir(plugins_dir)
+    if norm_plugins.len() > 1u64 {
+        s = std.text.replace(s, norm_plugins, "<plugins>")
+    }
+    if pl_parent_dir(norm_plugins) is .Some(parent) {
+        if parent.len() > 1u64 {
+            s = std.text.replace(s, parent, "<data>")
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = s.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let at_boundary: bool = pos == 0u64 || pl_is_path_boundary(s.byte(pos - 1u64))
+        let plen: u64 = if at_boundary { pl_match_host_path_prefix(s, pos) } else { 0u64 }
+        if plen > 0u64 {
+            let end: u64 = pos + plen
+            while end < n && !pl_is_path_stop(s.byte(end)) {
+                end += 1u64
+            }
+            // Keep a trailing ':' when it was the delimiter after a path (e.g. "/tmp/x: err").
+            while end > pos + plen && s.byte(end - 1u64) == ':' {
+                end -= 1u64
+            }
+            out.push_str(pl_REDACTED_PATH)
+            pos = end
+        } else {
+            out.push_byte(s.byte(pos))
+            pos += 1u64
+        }
+    }
+    let scrubbed: str = out.into_str_lossy()
+    let empty_secrets: Vec<str> = []
+    let redacted: str = wrath_sdk.redact_text(scrubbed, empty_secrets)
+    if redacted.len() <= PL_MAX_REFUSAL_MSG_BYTES {
+        redacted
+    } else {
+        let cut: u64 = std.text.floor_char_boundary(redacted, PL_MAX_REFUSAL_MSG_BYTES)
+        redacted[0u64..cut].clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal legacy v1 `plugin.toml` parser (zero external deps, bounded)
+// ---------------------------------------------------------------------------
+
+/// Maximum logical lines accepted in a legacy `plugin.toml`.
+priv const PL_TOML_MAX_LINES: u64 = 4096u64
+
+/// Draft state for a `[[fields]]` table entry while scanning legacy `plugin.toml`.
+priv struct PlTomlFieldDraft {
+    active: bool
+    key: str
+    label: str
+    kind: str
+    required: bool
+    help: str
+    default_json: Option<str>
+    ip_only: bool
+    options: Vec<str>
+    has_min: bool
+    min_val: f64
+    has_max: bool
+    max_val: f64
+}
+
+/// Returns an empty inactive `PlTomlFieldDraft`.
+priv fn pl_toml_empty_field_draft() -> PlTomlFieldDraft {
+    PlTomlFieldDraft {
+        active: false
+        key: ""
+        label: ""
+        kind: "text"
+        required: false
+        help: ""
+        default_json: Option<str>.None
+        ip_only: false
+        options: []
+        has_min: false
+        min_val: 0.0f64
+        has_max: false
+        max_val: 0.0f64
+    }
+}
+
+/// Flushes an active `PlTomlFieldDraft` into `fields` and resets the draft.
+priv fn pl_toml_flush_field(mut draft: PlTomlFieldDraft, mut fields: Vec<wrath_traits.FormField>) {
+    if !draft.active {
+        return
+    }
+    if draft.key.len() > 0u64 && fields.len() < PL_MAX_FIELDS {
+        let lbl: str = if draft.label.len() > 0u64 { draft.label.clone() } else { draft.key.clone() }
+        let f: wrath_traits.FormField = pl_form_field(
+            draft.key,
+            lbl,
+            pl_js_parse_field_kind(draft.kind),
+            draft.required,
+            draft.default_json,
+            draft.help,
+        )
+        f.ip_only = draft.ip_only
+        for i in 0u64..draft.options.len() {
+            let ov: str = draft.options[i].clone()
+            let ol: str = ov.clone()
+            f.options.push(wrath_traits.SelectOption { value: move ov, label: move ol })
+        }
+        if draft.has_min && draft.has_max {
+            f.bounds = Option<wrath_traits.Bounds>.Some(
+                wrath_traits.Bounds { min: draft.min_val, max: draft.max_val }
+            )
+        }
+        fields.push(move f)
+    }
+    draft = pl_toml_empty_field_draft()
+}
+
+/// Strips a trailing `# ...` comment outside quotes and trims ASCII whitespace.
+priv fn pl_toml_strip_comment(line: str) -> str {
+    let n: u64 = line.len()
+    let quote: u8 = 0u8
+    let escaped: bool = false
+    let end: u64 = n
+    for i in 0u64..n {
+        let b: u8 = line.byte(i)
+        if quote != 0u8 {
+            if quote == '"' && escaped {
+                escaped = false
+            } else if quote == '"' && b == '\\' {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '#' {
+            end = i
+            break
+        }
+    }
+    std.text.trim(line[0u64..end].clone())
+}
+
+/// Returns net `[` minus `]` depth delta outside quotes for `line`.
+priv fn pl_toml_bracket_delta(line: str) -> i64 {
+    let quote: u8 = 0u8
+    let escaped: bool = false
+    let delta: i64 = 0i64
+    for i in 0u64..line.len() {
+        let b: u8 = line.byte(i)
+        if quote != 0u8 {
+            if quote == '"' && escaped {
+                escaped = false
+            } else if quote == '"' && b == '\\' {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' {
+            delta += 1i64
+        } else if b == ']' {
+            delta -= 1i64
+        }
+    }
+    delta
+}
+
+/// Splits `text` into trimmed, comment-free logical lines, joining multiline `[...]` arrays.
+priv fn pl_toml_logical_lines(text: str) -> Vec<str> fails { PluginError } {
+    let raw_lines: Vec<str> = std.text.split(text, "\n")
+    let out: Vec<str> = []
+    let acc: str = ""
+    let depth: i64 = 0i64
+    for i in 0u64..raw_lines.len() {
+        let line: str = pl_toml_strip_comment(raw_lines[i])
+        if line.len() == 0u64 {
+            continue
+        }
+        if depth > 0i64 {
+            acc.push(" ")
+            acc.push(line)
+            depth += pl_toml_bracket_delta(line)
+            if depth <= 0i64 {
+                depth = 0i64
+                out.push(acc.clone())
+                acc = ""
+            }
+        } else {
+            let d: i64 = pl_toml_bracket_delta(line)
+            if d > 0i64 {
+                acc = move line
+                depth = d
+            } else {
+                out.push(move line)
+            }
+        }
+        if out.len() > PL_TOML_MAX_LINES {
+            fail .InvalidSpec { detail: "plugin.toml exceeds maximum of 4096 lines" }
+        }
+    }
+    if acc.len() > 0u64 {
+        out.push(move acc)
+    }
+    out
+}
+
+/// Decodes a single-line TOML basic (`"..."`) or literal (`'...'`) string.
+priv fn pl_toml_parse_str(raw: str) -> str fails { PluginError } {
+    let s: str = std.text.trim(raw)
+    let n: u64 = s.len()
+    if n < 2u64 {
+        fail .InvalidSpec { detail: "plugin.toml expected quoted string, got '$s'" }
+    }
+    let q: u8 = s.byte(0u64)
+    if q != s.byte(n - 1u64) || (q != '"' && q != '\'') {
+        fail .InvalidSpec { detail: "plugin.toml expected quoted string, got '$s'" }
+    }
+    if q == '\'' {
+        return s[1u64..(n - 1u64)].clone()
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    let end: u64 = n - 1u64
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == '\\' && i + 1u64 < end {
+            let nb: u8 = s.byte(i + 1u64)
+            if nb == '"' {
+                buf.push_byte('"')
+            } else if nb == '\\' {
+                buf.push_byte('\\')
+            } else if nb == 'n' {
+                buf.push_byte('\n')
+            } else if nb == 'r' {
+                buf.push_byte('\r')
+            } else if nb == 't' {
+                buf.push_byte('\t')
+            } else {
+                buf.push_byte(nb)
+            }
+            i += 2u64
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .InvalidSpec { detail: "plugin.toml string is not valid UTF-8" }
+    }
+}
+
+/// Unquotes a TOML key when wrapped in matching `"` or `'`, else returns it trimmed.
+priv fn pl_toml_unquote_key(raw: str) -> str {
+    let s: str = std.text.trim(raw)
+    if s.len() >= 2u64 && ((s.byte(0u64) == '"' && s.byte(s.len() - 1u64) == '"') || (s.byte(0u64) == '\'' && s.byte(s.len() - 1u64) == '\'')) {
+        match (try pl_toml_parse_str(s)) {
+            Result.Ok { value } => value
+            Result.Err { .. } => s
+        }
+    } else {
+        s
+    }
+}
+
+/// Parses a TOML boolean literal (`true` or `false`).
+priv fn pl_toml_parse_bool(raw: str) -> bool fails { PluginError } {
+    let s: str = std.text.trim(raw)
+    if s == "true" {
+        true
+    } else if s == "false" {
+        false
+    } else {
+        fail .InvalidSpec { detail: "plugin.toml expected boolean, got '$s'" }
+    }
+}
+
+/// Parses a non-negative TOML integer literal (allowing `_` digit separators).
+priv fn pl_toml_parse_u64(raw: str) -> u64 fails { PluginError } {
+    let s: str = std.text.replace(std.text.trim(raw), "_", "")
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidSpec { detail: "plugin.toml expected unsigned integer, got '$raw'" }
+        std.Overflow { .. } => fail .InvalidSpec { detail: "plugin.toml integer overflow: '$raw'" }
+    }
+}
+
+/// Parses a TOML numeric literal as `Option<f64>` using `std.json.decode_value_bytes`.
+priv fn pl_toml_parse_f64_opt(raw: str) -> Option<f64> {
+    let s: str = std.text.replace(std.text.trim(raw), "_", "")
+    match (try std.json.decode_value_bytes(s, 4u64)) {
+        Result.Ok { value } => value.as_f64()
+        Result.Err { .. } => Option<f64>.None
+    }
+}
+
+/// Splits a delimited TOML list (`[...]` or `{...}`) on top-level commas outside quotes/brackets.
+priv fn pl_toml_split_delimited(raw: str, open_b: u8, close_b: u8) -> Vec<str> fails { PluginError } {
+    let s: str = std.text.trim(raw)
+    let n: u64 = s.len()
+    if n < 2u64 || s.byte(0u64) != open_b || s.byte(n - 1u64) != close_b {
+        fail .InvalidSpec { detail: "plugin.toml expected delimited list, got '$s'" }
+    }
+    let out: Vec<str> = []
+    let quote: u8 = 0u8
+    let escaped: bool = false
+    let depth: u64 = 0u64
+    let start: u64 = 1u64
+    let end: u64 = n - 1u64
+    for i in 1u64..end {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 {
+            if quote == '"' && escaped {
+                escaped = false
+            } else if quote == '"' && b == '\\' {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' || b == '{' {
+            depth += 1u64
+        } else if (b == ']' || b == '}') && depth > 0u64 {
+            depth -= 1u64
+        } else if b == ',' && depth == 0u64 {
+            let item: str = std.text.trim(s[start..i].clone())
+            if item.len() > 0u64 {
+                out.push(move item)
+            }
+            start = i + 1u64
+        }
+    }
+    let tail: str = std.text.trim(s[start..end].clone())
+    if tail.len() > 0u64 {
+        out.push(move tail)
+    }
+    out
+}
+
+/// One parsed `key = value` pair from a legacy `plugin.toml` line.
+priv struct PlTomlKv {
+    key: str
+    val: str
+}
+
+/// Splits a TOML `key = value` line on the first `=` outside quotes.
+priv fn pl_toml_split_kv(line: str) -> Option<PlTomlKv> {
+    let quote: u8 = 0u8
+    let escaped: bool = false
+    for i in 0u64..line.len() {
+        let b: u8 = line.byte(i)
+        if quote != 0u8 {
+            if quote == '"' && escaped {
+                escaped = false
+            } else if quote == '"' && b == '\\' {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '=' {
+            let k: str = pl_toml_unquote_key(line[0u64..i].clone())
+            let v: str = std.text.trim(line[(i + 1u64)..line.len()].clone())
+            if k.len() > 0u64 {
+                return Option<PlTomlKv>.Some(PlTomlKv { key: move k, val: move v })
+            }
+            return Option<PlTomlKv>.None
+        }
+    }
+    Option<PlTomlKv>.None
+}
+
+/// Parses a TOML string array `["a", "b"]` up to `limit` items.
+priv fn pl_toml_parse_str_array(raw: str, limit: u64) -> Vec<str> fails { PluginError } {
+    let items: Vec<str> = pl_toml_split_delimited(raw, '[', ']')?
+    if items.len() > limit {
+        fail .InvalidSpec { detail: "plugin.toml array exceeds maximum of $limit items" }
+    }
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        out.push(pl_toml_parse_str(items[i])?)
+    }
+    out
+}
+
+/// Parses a TOML inline table `{ k = "v", ... }` into `dst` (storing string values).
+priv fn pl_toml_parse_inline_table(raw: str, mut dst: std.BTreeMap<str, str>) fails { PluginError } {
+    let items: Vec<str> = pl_toml_split_delimited(raw, '{', '}')?
+    for i in 0u64..items.len() {
+        if pl_toml_split_kv(items[i]) is .Some(pair) {
+            let ik: str = pair.key.clone()
+            let iv: str = pair.val.clone()
+            let val: str = match (try pl_toml_parse_str(iv)) {
+                Result.Ok { value } => value
+                Result.Err { .. } => iv
+            }
+            dst.insert(move ik, move val)
+        }
+    }
+}
+
+/// Encodes a string `BTreeMap` as a canonical JSON object string.
+priv fn pl_toml_encode_map(m: std.BTreeMap<str, str>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    let keys: Vec<str> = m.keys_cloned()
+    for i in 0u64..keys.len() {
+        if m.get_cloned(keys[i]) is .Some(v) {
+            w.field_str(keys[i], v)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Appends unique strings from `src` into `dst`.
+priv fn pl_append_unique_strs(src: Vec<str>, mut dst: Vec<str>) {
+    for i in 0u64..src.len() {
+        if !dst.contains(src[i]) {
+            dst.push(src[i].clone())
+        }
+    }
+}
+
+/// Parses a legacy v1 `plugin.toml` document into a `PluginSpec` (with Exfiltration Triangle checks).
+pub fn pl_parse_legacy_toml(text: str, fallback_id: str) -> PluginSpec fails { PluginError } {
+    let lines: Vec<str> = pl_toml_logical_lines(text)?
+    let spec: PluginSpec = pl_empty_spec(fallback_id, fallback_id, PluginTransport.None)
+    let seen_id: bool = false
+    let seen_name: bool = false
+    let section: str = ""
+    let has_primary: bool = false
+    let has_local: bool = false
+    let has_cloud: bool = false
+    let saw_http: bool = false
+    let http_base_url: str = ""
+    let http_port: Option<u16> = Option<u16>.None
+    let http_tls: bool = false
+    let http_cleartext: bool = false
+    let hdr_map: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let qry_map: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let auth_map: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let stream_map: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let draft: PlTomlFieldDraft = pl_toml_empty_field_draft()
+    let max_poll: u32 = PL_MAX_POLL_SECS
+
+    for i in 0u64..lines.len() {
+        let line: str = lines[i]
+        if std.text.starts_with(line, "[[") && std.text.ends_with(line, "]]") && line.len() > 4u64 {
+            pl_toml_flush_field(mut draft, mut spec.fields)
+            let tbl: str = std.text.trim(line[2u64..(line.len() - 2u64)].clone())
+            section = tbl.clone()
+            if tbl == "fields" {
+                draft.active = true
+            }
+            continue
+        }
+        if std.text.starts_with(line, "[") && std.text.ends_with(line, "]") && line.len() > 2u64 {
+            pl_toml_flush_field(mut draft, mut spec.fields)
+            section = std.text.trim(line[1u64..(line.len() - 1u64)].clone())
+            if section == "udp" {
+                let _ = pl_spec_record_transport(mut spec, PluginTransport.Udp, mut has_primary, mut has_local, mut has_cloud)
+            } else if section == "tcp" {
+                let _ = pl_spec_record_transport(mut spec, PluginTransport.Tcp, mut has_primary, mut has_local, mut has_cloud)
+            } else if section == "mqtt" {
+                let _ = pl_spec_record_transport(mut spec, PluginTransport.Mqtt, mut has_primary, mut has_local, mut has_cloud)
+            } else if section == "lan_http" {
+                let _ = pl_spec_record_transport(mut spec, PluginTransport.LanHttp, mut has_primary, mut has_local, mut has_cloud)
+            } else if section == "cloud_http" {
+                let _ = pl_spec_record_transport(mut spec, PluginTransport.CloudHttp, mut has_primary, mut has_local, mut has_cloud)
+                spec.tls = true
+            } else if section == "http" {
+                saw_http = true
+            }
+            continue
+        }
+        let .Some(kv_pair) = pl_toml_split_kv(line) else {
+            continue
+        }
+        let k: str = kv_pair.key.clone()
+        let v: str = kv_pair.val.clone()
+        if section.len() == 0u64 {
+            if k == "id" {
+                spec.id = pl_toml_parse_str(v)?
+                seen_id = true
+            } else if k == "name" {
+                spec.name = pl_toml_parse_str(v)?
+                seen_name = true
+            } else if k == "version" {
+                spec.version = pl_toml_parse_str(v)?
+            } else if k == "summary" {
+                spec.summary = pl_toml_parse_str(v)?
+            } else if k == "description" {
+                let desc: str = pl_toml_parse_str(v)?
+                if spec.summary.len() == 0u64 {
+                    spec.summary = move desc
+                }
+            } else if k == "category" {
+                spec.category = pl_toml_parse_str(v)?
+            } else if k == "transport" {
+                let ts: str = pl_toml_parse_str(v)?
+                let .Some(tk) = pl_parse_transport_token(ts) else {
+                    fail .InvalidSpec { detail: "plugin.toml unsupported transport '$ts'" }
+                }
+                let _ = pl_spec_record_transport(mut spec, tk, mut has_primary, mut has_local, mut has_cloud)
+            } else if k == "transports" {
+                let arr: Vec<str> = pl_toml_parse_str_array(v, 8u64)?
+                for ti in 0u64..arr.len() {
+                    let .Some(tk) = pl_parse_transport_token(arr[ti]) else {
+                        fail .InvalidSpec { detail: "plugin.toml unsupported transport '${arr[ti]}'" }
+                    }
+                    let _ = pl_spec_record_transport(mut spec, tk, mut has_primary, mut has_local, mut has_cloud)
+                }
+            } else if k == "cidrs" || k == "allowed_cidrs" {
+                pl_append_unique_strs(pl_toml_parse_str_array(v, PL_MAX_EGRESS_HOSTS)?, mut spec.allowed_cidrs)
+            } else if k == "egress_hosts" {
+                pl_append_unique_strs(pl_toml_parse_str_array(v, PL_MAX_EGRESS_HOSTS)?, mut spec.egress_hosts)
+            }
+        } else if section == "udp" {
+            if k == "port" {
+                let p: u64 = pl_toml_parse_u64(v)?
+                if p == 0u64 || p > 65535u64 {
+                    fail .InvalidSpec { detail: "plugin.toml udp.port must be in 1..=65535" }
+                }
+                if spec.port is .None {
+                    spec.port = Option<u16>.Some(p.to_u16())
+                }
+            } else if k == "cidrs" {
+                pl_append_unique_strs(pl_toml_parse_str_array(v, PL_MAX_EGRESS_HOSTS)?, mut spec.allowed_cidrs)
+            }
+        } else if section == "tcp" {
+            if k == "port" {
+                let p: u64 = pl_toml_parse_u64(v)?
+                if p == 0u64 || p > 65535u64 {
+                    fail .InvalidSpec { detail: "plugin.toml tcp.port must be in 1..=65535" }
+                }
+                if spec.port is .None {
+                    spec.port = Option<u16>.Some(p.to_u16())
+                }
+            } else if k == "raw" {
+                spec.tcp_raw = pl_toml_parse_bool(v)?
+            } else if k == "secret" {
+                spec.tcp_secret = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "framing" {
+                spec.tcp_framing = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "cidrs" {
+                pl_append_unique_strs(pl_toml_parse_str_array(v, PL_MAX_EGRESS_HOSTS)?, mut spec.allowed_cidrs)
+            }
+        } else if section == "mqtt" {
+            if k == "topic_field" {
+                spec.topic_field = Option<str>.Some(pl_toml_parse_str(v)?)
+            }
+        } else if section == "http" || section == "lan_http" || section == "cloud_http" {
+            if k == "base_url" {
+                let bu: str = pl_toml_parse_str(v)?
+                spec.http_base_url = Option<str>.Some(bu.clone())
+                http_base_url = move bu
+            } else if k == "port" {
+                let p: u64 = pl_toml_parse_u64(v)?
+                if p == 0u64 || p > 65535u64 {
+                    fail .InvalidSpec { detail: "plugin.toml http.port must be in 1..=65535" }
+                }
+                http_port = Option<u16>.Some(p.to_u16())
+            } else if k == "tls" {
+                http_tls = pl_toml_parse_bool(v)?
+            } else if k == "cleartext" {
+                http_cleartext = pl_toml_parse_bool(v)?
+            } else if k == "cidrs" {
+                pl_append_unique_strs(pl_toml_parse_str_array(v, PL_MAX_EGRESS_HOSTS)?, mut spec.allowed_cidrs)
+            } else if k == "egress_hosts" {
+                pl_append_unique_strs(pl_toml_parse_str_array(v, PL_MAX_EGRESS_HOSTS)?, mut spec.egress_hosts)
+            } else if k == "headers" && std.text.starts_with(v, "{") {
+                pl_toml_parse_inline_table(v, mut hdr_map)?
+            } else if k == "query" && std.text.starts_with(v, "{") {
+                pl_toml_parse_inline_table(v, mut qry_map)?
+            } else if k == "auth" && std.text.starts_with(v, "{") {
+                pl_toml_parse_inline_table(v, mut auth_map)?
+            } else if k == "stream" && std.text.starts_with(v, "{") {
+                pl_toml_parse_inline_table(v, mut stream_map)?
+            }
+        } else if section == "http.headers" {
+            hdr_map.insert(move k, pl_toml_parse_str(v)?)
+        } else if section == "http.query" {
+            qry_map.insert(move k, pl_toml_parse_str(v)?)
+        } else if section == "http.auth" {
+            let av: str = match (try pl_toml_parse_str(v)) {
+                Result.Ok { value } => value
+                Result.Err { .. } => v
+            }
+            auth_map.insert(move k, move av)
+        } else if section == "http.stream" || section == "stream" {
+            stream_map.insert(move k, pl_toml_parse_str(v)?)
+        } else if section == "discovery" {
+            if k == "probe" {
+                spec.discovery_probe = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "broadcast" {
+                spec.discovery_broadcast = pl_toml_parse_bool(v)?
+            } else if k == "targets" {
+                spec.discovery_targets = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "mdns" {
+                spec.discovery_mdns = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "ssdp_st" {
+                spec.discovery_ssdp_st = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "every_secs" || k == "every" {
+                let s: u64 = pl_toml_parse_u64(v)?
+                if s > 0u64 && s <= max_poll.to_u64() {
+                    spec.discovery_every_secs = Option<u32>.Some(s.to_u32())
+                }
+            }
+        } else if section == "poll" {
+            if k == "request" {
+                spec.poll_request = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "path" {
+                spec.poll_path = Option<str>.Some(pl_toml_parse_str(v)?)
+            } else if k == "confirm" {
+                spec.poll_confirm = pl_toml_parse_bool(v)?
+            } else if k == "stale_after" {
+                let sa: u64 = pl_toml_parse_u64(v)?
+                if sa <= 10_000u64 {
+                    spec.poll_stale_after = Option<u32>.Some(sa.to_u32())
+                }
+            } else if k == "every_secs" || k == "every" {
+                let s: u64 = pl_toml_parse_u64(v)?
+                if s > 0u64 && s <= max_poll.to_u64() {
+                    spec.poll_secs = Option<u32>.Some(s.to_u32())
+                }
+            }
+        } else if section == "profiles" {
+            let traits: Vec<str> = pl_toml_parse_str_array(v, PL_MAX_PROFILES)?
+            if spec.profiles.len() < PL_MAX_PROFILES {
+                spec.profiles.push(PluginProfile { name: move k, traits: move traits })
+            }
+        } else if section == "ranges" {
+            if k == "kelvin" {
+                let items: Vec<str> = pl_toml_split_delimited(v, '[', ']')?
+                let kn: u64 = std.num.min<u64>(items.len(), 2u64)
+                for ki in 0u64..kn {
+                    let kv_num: u64 = pl_toml_parse_u64(items[ki])?
+                    if kv_num <= 100_000u64 {
+                        spec.kelvin_range.push(kv_num.to_u32())
+                    }
+                }
+            }
+        } else if section == "fields" && draft.active {
+            if k == "key" {
+                draft.key = pl_toml_parse_str(v)?
+            } else if k == "label" {
+                draft.label = pl_toml_parse_str(v)?
+            } else if k == "kind" {
+                draft.kind = pl_toml_parse_str(v)?
+            } else if k == "required" {
+                draft.required = pl_toml_parse_bool(v)?
+            } else if k == "help" {
+                draft.help = pl_toml_parse_str(v)?
+            } else if k == "ip_only" {
+                draft.ip_only = pl_toml_parse_bool(v)?
+            } else if k == "options" {
+                draft.options = pl_toml_parse_str_array(v, 64u64)?
+            } else if k == "default" {
+                let dj: str = match (try pl_toml_parse_str(v)) {
+                    Result.Ok { value } => std.json.encode<str>(value)
+                    Result.Err { .. } => v
+                }
+                draft.default_json = Option<str>.Some(move dj)
+            } else if k == "min" {
+                if pl_toml_parse_f64_opt(v) is .Some(mv) {
+                    draft.has_min = true
+                    draft.min_val = mv
+                }
+            } else if k == "max" {
+                if pl_toml_parse_f64_opt(v) is .Some(mv) {
+                    draft.has_max = true
+                    draft.max_val = mv
+                }
+            }
+        }
+    }
+    pl_toml_flush_field(mut draft, mut spec.fields)
+
+    if saw_http {
+        if std.text.starts_with(http_base_url, "https://") {
+            let _ = pl_spec_record_transport(mut spec, PluginTransport.CloudHttp, mut has_primary, mut has_local, mut has_cloud)
+            spec.tls = true
+        } else {
+            let _ = pl_spec_record_transport(mut spec, PluginTransport.LanHttp, mut has_primary, mut has_local, mut has_cloud)
+        }
+    }
+    if http_port is .Some(hp) {
+        if spec.port is .None {
+            spec.port = Option<u16>.Some(hp)
+        }
+    }
+    if http_tls && !spec.cleartext {
+        spec.tls = true
+    }
+    if http_cleartext && !spec.tls {
+        spec.cleartext = true
+    }
+    if std.text.starts_with(http_base_url, "https://") && spec.egress_hosts.len() == 0u64 {
+        if pl_js_https_url_host_port(http_base_url) is .Some(hp) {
+            let PlJsUrlHostPort { host: hp_host, port: hp_port } = move hp
+            spec.egress_hosts.push(move hp_host)
+            if spec.port is .None {
+                spec.port = hp_port
+            }
+        }
+    }
+    if hdr_map.len() > 0u64 {
+        spec.http_headers_json = pl_toml_encode_map(hdr_map)
+    }
+    if qry_map.len() > 0u64 {
+        spec.http_query_json = pl_toml_encode_map(qry_map)
+    }
+    if auth_map.len() > 0u64 {
+        spec.http_auth_json = Option<str>.Some(pl_toml_encode_map(auth_map))
+    }
+    if stream_map.len() > 0u64 {
+        spec.stream_json = Option<str>.Some(pl_toml_encode_map(stream_map))
+    }
+    if !seen_id {
+        fail .InvalidSpec { detail: "plugin.toml must declare an id field" }
+    }
+    if !seen_name || std.text.trim(spec.name).len() == 0u64 {
+        spec.name = pl_display_name_from_id(spec.id)
+    }
+    if !has_primary && spec.egress_hosts.len() > 0u64 {
+        let _ = pl_spec_record_transport(mut spec, PluginTransport.CloudHttp, mut has_primary, mut has_local, mut has_cloud)
+        spec.tls = true
+    }
+    if has_local && (has_cloud || spec.egress_hosts.len() > 0u64) {
+        fail .ExfiltrationViolation { detail: "local and internet access cannot mix" }
+    }
+    pl_populate_allowed_schemas(mut spec)
+    spec
+}
+
+// ---------------------------------------------------------------------------
+// Loading, scanning, restart detection, install & rollback
+// ---------------------------------------------------------------------------
+
+/// Inspects a plugin folder on disk without executing code, returning format flags and
+/// an explicit `unsupported_runtime` notice for `index.js` only when QuickJS-NG is unavailable.
+pub fn pl_detect_folder(dir: str) -> PluginFolderInfo needs { std.sys.Fs, wrath_hw.WrathHwSys } fails { PluginError } {
+    let norm: str = pl_normalize_dir(dir)
+    let .Some(st) = pl_lstat_optional(norm)? else {
+        fail .IoFailed { detail: "$norm: folder does not exist" }
+    }
+    match st.kind {
+        std.sys.FileKind.Symlink => fail .SymlinkRefused { path: norm.clone() }
+        std.sys.FileKind.Dir => {}
+        std.sys.FileKind.File | std.sys.FileKind.Other => {
+            fail .IoFailed { detail: "$norm: not a directory" }
+        }
+    }
+    let has_json: bool = pl_lstat_exists(pl_join_path(norm, PL_MANIFEST_FILE))?
+    let has_js: bool = pl_lstat_exists(pl_join_path(norm, PL_SCRIPT_FILE))?
+    let has_blood: bool = pl_lstat_exists(pl_join_path(norm, PL_BLOOD_FILE))?
+    let has_toml: bool = pl_lstat_exists(pl_join_path(norm, PL_LEGACY_MANIFEST_FILE))?
+    let has_codec: bool = pl_lstat_exists(pl_join_path(norm, PL_LEGACY_CODEC_FILE))?
+    let has_old: bool = has_toml || has_codec
+    let has_new: bool = has_json || has_js || has_blood
+    let format: PluginFolderFormat = if (has_old && has_new) || (has_js && has_blood) {
+        PluginFolderFormat.Mixed
+    } else if has_old {
+        PluginFolderFormat.Legacy
+    } else if has_json && has_js {
+        PluginFolderFormat.ManifestWithScript
+    } else if has_json && has_blood {
+        PluginFolderFormat.ManifestWithBlood
+    } else if has_json {
+        PluginFolderFormat.Manifest
+    } else if has_js {
+        PluginFolderFormat.ScriptOnly
+    } else if has_blood {
+        PluginFolderFormat.BloodOnly
+    } else {
+        PluginFolderFormat.Empty
+    }
+    let js_ok: bool = wrath_hw.js_available()
+    let runtime_notice: Option<str> = match format {
+        PluginFolderFormat.ScriptOnly => {
+            if js_ok {
+                Option<str>.None
+            } else {
+                Option<str>.Some("${PL_UNSUPPORTED_RUNTIME_PREFIX}: index.js detected without plugin.json; JavaScript plugin runtime is unavailable on this platform")
+            }
+        }
+        PluginFolderFormat.ManifestWithScript => {
+            if js_ok {
+                Option<str>.None
+            } else {
+                Option<str>.Some("${PL_UNSUPPORTED_RUNTIME_PREFIX}: index.js detected alongside plugin.json; JavaScript execution is unavailable on this platform, only declarative plugin.json is active")
+            }
+        }
+        PluginFolderFormat.Manifest
+        | PluginFolderFormat.BloodOnly
+        | PluginFolderFormat.ManifestWithBlood
+        | PluginFolderFormat.Legacy
+        | PluginFolderFormat.Mixed
+        | PluginFolderFormat.Empty => Option<str>.None
+    }
+    let unsupported_runtime: bool = runtime_notice is .Some(_)
+    PluginFolderInfo {
+        folder: norm
+        format: format
+        has_manifest: has_json
+        has_script: has_js
+        has_blood: has_blood
+        has_legacy_manifest: has_toml
+        has_legacy_codec: has_codec
+        unsupported_runtime: unsupported_runtime
+        runtime_notice: move runtime_notice
+    }
+}
+
+/// Reads, verifies (non-symlink, non-mixed, bounded digest, valid spec), and returns one folder's record.
+pub fn pl_load_folder(
+    dir: str,
+    expected_id: Option<str>,
+    reject_bundled: bool,
+) -> PluginRecord needs { std.sys.Fs, wrath_hw.WrathHwSys } fails { PluginError } {
+    let norm: str = pl_normalize_dir(dir)
+    if expected_id is .Some(fid) {
+        if reject_bundled && pl_is_bundled_id(fid) {
+            fail .BundledIdConflict { id: fid.clone() }
+        }
+        if pl_is_reserved_id(fid) {
+            fail .ReservedId { id: fid.clone() }
+        }
+    }
+    let info: PluginFolderInfo = pl_detect_folder(norm)?
+    let label: str = match expected_id {
+        Option.Some(fid) => fid.clone()
+        Option.None => norm.clone()
+    }
+    let has_old: bool = info.has_legacy_manifest || info.has_legacy_codec
+    let has_new: bool = info.has_manifest || info.has_script || info.has_blood
+    if has_old && has_new {
+        fail .MixedFolder {
+            id: label.clone()
+            detail: "folder mixes legacy (plugin.toml/codec.js) and new (plugin.json/index.js/index.blood) files; keep only one format"
+        }
+    }
+    if info.has_script && info.has_blood {
+        fail .MixedFolder {
+            id: label.clone()
+            detail: "folder contains both index.js and index.blood; keep only one format"
+        }
+    }
+    // Hash expected files before parsing so symlinks, non-regular files, and >256 KiB are rejected.
+    let digest: str = pl_folder_digest(norm)?
+    let spec: PluginSpec = if !info.has_manifest && info.has_script {
+        if !wrath_hw.js_available() {
+            fail .UnsupportedRuntime {
+                id: label.clone()
+                detail: "index.js detected without plugin.json; JavaScript plugin runtime is unavailable on this platform"
+            }
+        }
+        let script_path: str = pl_join_path(norm, PL_SCRIPT_FILE)
+        let .Some(script_bytes) = pl_read_regular_optional(script_path, PL_MAX_FILE_BYTES)? else {
+            fail .MissingManifest { detail: "missing index.js" }
+        }
+        let script_text: str = try {
+            script_bytes.to_str()?
+        } catch {
+            std.Malformed { .. } => fail .InvalidSpec { detail: "index.js is not valid UTF-8" }
+        }
+        let kit_src: str = pl_bundled_kit_js()
+        if std.text.trim(kit_src).len() == 0u64 {
+            kit_src = pl_js_read_kit_optional()
+        }
+        let spec_json: str = pl_js_extract_spec(kit_src, script_text, label)?
+        pl_js_spec_to_plugin_spec(spec_json)?
+    } else if info.has_legacy_manifest && info.has_legacy_codec {
+        fail .UnsupportedRuntime {
+            id: label.clone()
+            detail: "legacy v1 plugin format (plugin.toml + codec.js) is unsupported; migrate to index.js or plugin.json"
+        }
+    } else if has_old {
+        fail .MissingManifest { detail: "legacy plugin requires both plugin.toml and codec.js" }
+    } else {
+        let manifest_path: str = pl_join_path(norm, PL_MANIFEST_FILE)
+        let .Some(manifest_bytes) = pl_read_regular_optional(manifest_path, PL_MAX_FILE_BYTES)? else {
+            fail .MissingManifest { detail: "missing plugin.json" }
+        }
+        let manifest_text: str = try {
+            manifest_bytes.to_str()?
+        } catch {
+            std.Malformed { .. } => fail .InvalidJson { detail: "plugin.json is not valid UTF-8" }
+        }
+        pl_parse_spec_json(manifest_text)?
+    }
+    pl_validate_spec(spec)?
+    if expected_id is .Some(fid) {
+        if spec.id != fid {
+            fail .IdFolderMismatch { folder: fid.clone(), spec_id: spec.id.clone() }
+        }
+    }
+    if reject_bundled && pl_is_bundled_id(spec.id) {
+        fail .BundledIdConflict { id: spec.id.clone() }
+    }
+    PluginRecord {
+        id: spec.id.clone()
+        spec: spec
+        bundled: false
+        digest_sha256: digest
+        folder: norm
+        codec_js: Option<str>.None
+        is_legacy_v1: false
+    }
+}
+
+/// Scans `<plugins_dir>/<id>/`, loading valid plugins, rejecting mixed old+new folders,
+/// refusing bundled IDs without shadowing or breaking valid bundled entries, and recording
+/// redacted refusals (host paths stripped + `wrath_sdk.redact_text`).
+pub fn pl_registry_scan(mut reg: PluginRegistry, plugins_dir: str) needs { std.sys.Fs, wrath_hw.WrathHwSys } {
+    let norm: str = pl_normalize_dir(plugins_dir)
+    let dir_stat: Option<std.sys.Stat> = try {
+        pl_lstat_optional(norm)?
+    } catch {
+        err => {
+            let msg: str = pl_redact_message(pl_error_message(err), norm)
+            reg.refused.insert("plugins", PluginRefusal { id: "plugins", message: move msg })
+            return
+        }
+    }
+    let .Some(st) = dir_stat else {
+        reg.refused.clear()
+        return
+    }
+    match st.kind {
+        std.sys.FileKind.Dir => {}
+        std.sys.FileKind.Symlink => {
+            let msg: str = pl_redact_message("plugins folder is a symbolic link; no plugins were loaded", norm)
+            reg.refused.insert("plugins", PluginRefusal { id: "plugins", message: move msg })
+            return
+        }
+        std.sys.FileKind.File | std.sys.FileKind.Other => {
+            let msg: str = pl_redact_message("plugins path is not a directory; no plugins were loaded", norm)
+            reg.refused.insert("plugins", PluginRefusal { id: "plugins", message: move msg })
+            return
+        }
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(norm)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let msg: str = pl_redact_message(pl_format_io(kind, ep), norm)
+            reg.refused.insert("plugins", PluginRefusal { id: "plugins", message: move msg })
+            return
+        }
+    }
+    let names: Vec<str> = []
+    let present: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        if name.len() == 0u64 || name.byte(0u64) == '.' {
+            continue
+        }
+        let _ = present.insert(name.clone())
+        names.push(move name)
+    }
+    names.sort()
+    // Forget refusals for folders that were removed from disk.
+    let old_refused: Vec<str> = reg.refused.keys_cloned()
+    for i in 0u64..old_refused.len() {
+        if !present.contains(old_refused[i]) {
+            let _ = reg.refused.remove(old_refused[i])
+        }
+    }
+    for i in 0u64..names.len() {
+        let name: str = names[i].clone()
+        if reg.installed.contains(name) {
+            let _ = reg.refused.remove(name)
+            continue
+        }
+        if pl_is_bundled_id(name) || pl_has_bundled_entry(reg, name) {
+            let clean_id: str = pl_redact_message(name, norm)
+            let raw_msg: str = "'$name' is the id of a bundled integration and cannot be overridden"
+            let clean_msg: str = pl_redact_message(raw_msg, norm)
+            reg.refused.insert(move name, PluginRefusal { id: move clean_id, message: move clean_msg })
+            continue
+        }
+        let folder: str = pl_join_path(norm, name)
+        match (try pl_load_folder(folder, Option<str>.Some(name.clone()), true)) {
+            Result.Ok { value: rec } => {
+                let key: str = rec.id.clone()
+                reg.installed.insert(move key, move rec)
+                let _ = reg.refused.remove(name)
+            }
+            Result.Err { error: err } => {
+                let clean_id: str = pl_redact_message(name, norm)
+                let clean_msg: str = pl_redact_message(pl_error_message(err), norm)
+                reg.refused.insert(move name, PluginRefusal { id: move clean_id, message: move clean_msg })
+            }
+        }
+    }
+}
+
+/// Recomputes `pl_folder_digest` for every installed disk plugin and returns sorted IDs
+/// whose expected files changed, disappeared, or became unreadable.
+pub fn pl_needing_restart(reg: PluginRegistry) -> Vec<str> needs { std.sys.Fs } {
+    let keys: Vec<str> = reg.installed.keys_cloned()
+    let out: Vec<str> = []
+    for i in 0u64..keys.len() {
+        let id: str = keys[i].clone()
+        if reg.installed.get_view(id) is .Some(rec) {
+            if rec.bundled {
+                continue
+            }
+            let changed: bool = match (try pl_folder_digest(rec.folder)) {
+                Result.Ok { value: hex } => hex != rec.digest_sha256
+                Result.Err { .. } => true
+            }
+            if changed {
+                out.push(move id)
+            }
+        }
+    }
+    out
+}
+
+/// In-memory staged copy of one validated expected plugin file.
+priv struct PlStagedFile {
+    name: str
+    data: std.bytes.Bytes
+}
+
+/// Reads all present expected files from `dir` into memory after full validation.
+priv fn pl_read_expected_files(dir: str) -> Vec<PlStagedFile> needs { std.sys.Fs } fails { PluginError } {
+    let expected: Vec<str> = [PL_MANIFEST_FILE, PL_SCRIPT_FILE, PL_BLOOD_FILE]
+    let out: Vec<PlStagedFile> = []
+    for i in 0u64..expected.len() {
+        let name: str = expected[i].clone()
+        let full: str = pl_join_path(dir, name)
+        if pl_read_regular_optional(full, PL_MAX_FILE_BYTES)? is .Some(data) {
+            out.push(PlStagedFile { name: move name, data: move data })
+        }
+    }
+    if out.len() == 0u64 {
+        let legacy: Vec<str> = [PL_LEGACY_MANIFEST_FILE, PL_LEGACY_CODEC_FILE]
+        for i in 0u64..legacy.len() {
+            let name: str = legacy[i].clone()
+            let full: str = pl_join_path(dir, name)
+            if pl_read_regular_optional(full, PL_MAX_FILE_BYTES)? is .Some(data) {
+                out.push(PlStagedFile { name: move name, data: move data })
+            }
+        }
+    }
+    out
+}
+
+/// Validates a plugin folder at `src_dir`, stages its expected files atomically, backs up any
+/// existing `<plugins_dir>/<id>` to `<plugins_dir>/.prev/<id>`, and swaps the new copy in.
+pub fn pl_install_with_rollback(
+    src_dir: str,
+    plugins_dir: str,
+) -> PluginRecord needs { std.sys.Fs, wrath_hw.WrathHwSys } fails { PluginError } {
+    let norm_src: str = pl_normalize_dir(src_dir)
+    let norm_plugins: str = pl_normalize_dir(plugins_dir)
+    let validated: PluginRecord = pl_load_folder(norm_src, Option<str>.None, true)?
+    let files: Vec<PlStagedFile> = pl_read_expected_files(norm_src)?
+    let id: str = validated.id.clone()
+    pl_ensure_dir(norm_plugins)?
+    let prev_root: str = pl_join_path(norm_plugins, PL_PREV_DIR)
+    if pl_lstat_optional(prev_root)? is .Some(pst) {
+        if pst.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: prev_root }
+        }
+        if !(pst.kind is std.sys.FileKind.Dir) {
+            fail .IoFailed { detail: "$prev_root: exists and is not a directory" }
+        }
+    }
+    let target: str = pl_join_path(norm_plugins, id)
+    let has_existing: bool = match pl_lstat_optional(target)? {
+        Option.None => false
+        Option.Some(tst) => {
+            if tst.kind is std.sys.FileKind.Symlink {
+                fail .SymlinkRefused { path: target }
+            }
+            if !(tst.kind is std.sys.FileKind.Dir) {
+                fail .IoFailed { detail: "$target: exists and is not a directory" }
+            }
+            true
+        }
+    }
+    let stage: str = pl_join_path(norm_plugins, ".stage-$id")
+    if pl_lstat_optional(stage)? is .Some(sst) {
+        if sst.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: stage }
+        }
+        try {
+            std.sys.Fs.remove_tree(stage)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: pl_format_io(kind, ep) }
+        }
+    }
+    try {
+        std.sys.Fs.create_dir_mode(stage, pl_DIR_MODE)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: pl_format_io(kind, ep) }
+    }
+    for i in 0u64..files.len() {
+        let dest: str = pl_join_path(stage, files[i].name)
+        let fv: [u8] = files[i].data.view_of()
+        let write_err: Option<PluginError> = try {
+            std.sys.Fs.write_atomic(dest, fv)?
+            Option<PluginError>.None
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                Option<PluginError>.Some(.IoFailed { detail: pl_format_io(kind, ep) })
+            }
+        }
+        if write_err is .Some(e) {
+            let _ = try std.sys.Fs.remove_tree(stage)
+            fail e
+        }
+    }
+    // Re-validate the staged copy directly to close the TOCTOU window between
+    // initial source validation and re-reading files from src_dir.
+    let staged: PluginRecord = try {
+        pl_load_folder(stage, Option<str>.Some(id.clone()), true)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove_tree(stage)
+            fail e
+        }
+    }
+    if staged.digest_sha256 != validated.digest_sha256 {
+        let _ = try std.sys.Fs.remove_tree(stage)
+        fail .IoFailed { detail: "$norm_src: plugin source changed while staging" }
+    }
+    let staged_digest: str = staged.digest_sha256.clone()
+    if has_existing {
+        let ensure_err: Option<PluginError> = try {
+            pl_ensure_dir(prev_root)?
+            Option<PluginError>.None
+        } catch {
+            e => Option<PluginError>.Some(e)
+        }
+        if ensure_err is .Some(e) {
+            let _ = try std.sys.Fs.remove_tree(stage)
+            fail e
+        }
+        let prev_target: str = pl_join_path(prev_root, id)
+        if pl_lstat_is_symlink(prev_target) {
+            let _ = try std.sys.Fs.remove_tree(stage)
+            fail .SymlinkRefused { path: prev_target }
+        }
+        let prev_exists: bool = match (try pl_lstat_exists(prev_target)) {
+            Result.Ok { value: ex } => ex
+            Result.Err { error: e } => {
+                let _ = try std.sys.Fs.remove_tree(stage)
+                fail e
+            }
+        }
+        if prev_exists {
+            let rm_err: Option<PluginError> = try {
+                std.sys.Fs.remove_tree(prev_target)?
+                Option<PluginError>.None
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    Option<PluginError>.Some(.IoFailed { detail: pl_format_io(kind, ep) })
+                }
+            }
+            if rm_err is .Some(e) {
+                let _ = try std.sys.Fs.remove_tree(stage)
+                fail e
+            }
+        }
+        let bak_err: Option<PluginError> = try {
+            std.sys.Fs.rename(target, prev_target)?
+            Option<PluginError>.None
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                Option<PluginError>.Some(.IoFailed { detail: pl_format_io(kind, ep) })
+            }
+        }
+        if bak_err is .Some(e) {
+            let _ = try std.sys.Fs.remove_tree(stage)
+            fail e
+        }
+        let swap_err: Option<PluginError> = try {
+            std.sys.Fs.rename(stage, target)?
+            Option<PluginError>.None
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                Option<PluginError>.Some(.IoFailed { detail: pl_format_io(kind, ep) })
+            }
+        }
+        if swap_err is .Some(e) {
+            let _ = try std.sys.Fs.rename(prev_target, target)
+            let _ = try std.sys.Fs.remove_tree(stage)
+            fail e
+        }
+    } else {
+        let swap_err: Option<PluginError> = try {
+            std.sys.Fs.rename(stage, target)?
+            Option<PluginError>.None
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                Option<PluginError>.Some(.IoFailed { detail: pl_format_io(kind, ep) })
+            }
+        }
+        if swap_err is .Some(e) {
+            let _ = try std.sys.Fs.remove_tree(stage)
+            fail e
+        }
+    }
+    PluginRecord {
+        id: id
+        spec: staged.spec
+        bundled: false
+        digest_sha256: staged_digest
+        folder: target
+        codec_js: staged.codec_js
+        is_legacy_v1: staged.is_legacy_v1
+    }
+}
+
+/// Atomically restores `<plugins_dir>/.prev/<id>` back to `<plugins_dir>/<id>`.
+pub fn pl_rollback(plugins_dir: str, id: str) needs { std.sys.Fs } fails { PluginError } {
+    pl_validate_id(id)?
+    let norm_plugins: str = pl_normalize_dir(plugins_dir)
+    if pl_lstat_is_symlink(norm_plugins) {
+        fail .SymlinkRefused { path: norm_plugins }
+    }
+    let prev_root: str = pl_join_path(norm_plugins, PL_PREV_DIR)
+    if pl_lstat_is_symlink(prev_root) {
+        fail .SymlinkRefused { path: prev_root }
+    }
+    let prev_target: str = pl_join_path(prev_root, id)
+    let .Some(pst) = pl_lstat_optional(prev_target)? else {
+        fail .RollbackUnavailable { id: id.clone() }
+    }
+    match pst.kind {
+        std.sys.FileKind.Symlink => fail .SymlinkRefused { path: prev_target }
+        std.sys.FileKind.Dir => {}
+        std.sys.FileKind.File | std.sys.FileKind.Other => {
+            fail .RollbackUnavailable { id: id.clone() }
+        }
+    }
+    let target: str = pl_join_path(norm_plugins, id)
+    let tmp_old: str = pl_join_path(norm_plugins, ".rollback-$id")
+    if pl_lstat_is_symlink(tmp_old) {
+        fail .SymlinkRefused { path: tmp_old }
+    }
+    if pl_lstat_exists(tmp_old)? {
+        let _ = try std.sys.Fs.remove_tree(tmp_old)
+    }
+    let moved_current: bool = match pl_lstat_optional(target)? {
+        Option.None => false
+        Option.Some(tst) => {
+            if tst.kind is std.sys.FileKind.Symlink {
+                fail .SymlinkRefused { path: target }
+            }
+            try {
+                std.sys.Fs.rename(target, tmp_old)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: pl_format_io(kind, ep) }
+            }
+            true
+        }
+    }
+    let restore_err: Option<PluginError> = try {
+        std.sys.Fs.rename(prev_target, target)?
+        Option<PluginError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<PluginError>.Some(.IoFailed { detail: pl_format_io(kind, ep) })
+        }
+    }
+    if restore_err is .Some(e) {
+        if moved_current {
+            let _ = try std.sys.Fs.rename(tmp_old, target)
+        }
+        fail e
+    }
+    if moved_current {
+        let _ = try std.sys.Fs.remove_tree(tmp_old)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Starter scaffold generation
+// ---------------------------------------------------------------------------
+
+/// Turns a slug like `"my-sensor"` into a readable title `"My sensor"`.
+priv fn pl_display_name_from_id(id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id.len())
+    for i in 0u64..id.len() {
+        let b: u8 = id.byte(i)
+        if b == '-' || b == '_' {
+            out.push_byte(' ')
+        } else if i == 0u64 {
+            out.push_byte(std.text.ascii_upper(b))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Generates starter `(plugin_json, fixture_json)` for `lan-http`, `cloud-http`, `tcp`, `udp`,
+/// or `mqtt`. Rejects invalid, reserved, and bundled integration IDs.
+pub fn pl_scaffold_json(id: str, kind: str) -> (str, str) fails { PluginError } {
+    pl_validate_id(id)?
+    if pl_is_bundled_id(id) {
+        fail .BundledIdConflict { id: id.clone() }
+    }
+    let display: str = pl_display_name_from_id(id)
+    if kind == "lan-http" {
+        let spec: PluginSpec = pl_empty_spec(id, display, PluginTransport.LanHttp)
+        spec.category = "sensors"
+        spec.summary = "Reads temperature from HTTP sensors on your local network."
+        spec.port = Option<u16>.Some(80u16)
+        spec.poll_secs = Option<u32>.Some(30u32)
+        spec.poll_path = Option<str>.Some("/status")
+        spec.fields = [
+            pl_form_field("devices", "Devices", wrath_traits.FormFieldKind.Group, true, Option<str>.None, "Local sensor devices."),
+        ]
+        spec.profiles = [
+            PluginProfile { name: "sensor", traits: ["temperature"] },
+        ]
+        spec.poll_map = [
+            PluginPollMapping { source_field: "temperature_c", schema: "temperature@1", target_field: "celsius", device: "" },
+        ]
+        let fixture: str = r#"{"settings":{"devices":[{"name":"Porch","host":"10.0.0.40"}]},"httpReplies":[{"method":"GET","pathContains":"/status","status":200,"body":{"temperature_c":21.5}}],"expectMounts":["porch"],"expectFacts":[{"device":"porch","schema":"temperature@1","contains":{"celsius":21.5}}]}"#
+        return (std.json.encode<PluginSpec>(spec), fixture)
+    }
+    if kind == "cloud-http" {
+        let spec: PluginSpec = pl_empty_spec(id, display, PluginTransport.CloudHttp)
+        spec.category = "energy"
+        spec.summary = "Reads power from a cloud API over HTTPS."
+        spec.egress_hosts = ["api.example.com"]
+        spec.port = Option<u16>.Some(443u16)
+        spec.tls = true
+        spec.poll_secs = Option<u32>.Some(60u32)
+        spec.poll_path = Option<str>.Some("/v1/meter")
+        spec.fields = [
+            pl_form_field("api_key", "API key", wrath_traits.FormFieldKind.Secret, true, Option<str>.None, "API key sealed in the hub vault."),
+        ]
+        spec.profiles = [
+            PluginProfile { name: "meter", traits: ["power"] },
+        ]
+        spec.poll_map = [
+            PluginPollMapping { source_field: "watts", schema: "power@1", target_field: "watts", device: "meter" },
+        ]
+        let fixture: str = r#"{"settings":{"api_key":"test-key"},"httpReplies":[{"method":"GET","pathContains":"/v1/meter","status":200,"body":{"watts":420}}],"expectMounts":["meter"],"expectFacts":[{"device":"meter","schema":"power@1","contains":{"watts":420}}]}"#
+        return (std.json.encode<PluginSpec>(spec), fixture)
+    }
+    if kind == "tcp" {
+        let spec: PluginSpec = pl_empty_spec(id, display, PluginTransport.Tcp)
+        spec.category = "sensors"
+        spec.summary = "Reads newline-delimited JSON temperature frames over TCP."
+        spec.port = Option<u16>.Some(7000u16)
+        spec.fields = [
+            pl_form_field("devices", "Devices", wrath_traits.FormFieldKind.Group, true, Option<str>.None, "Local TCP sensor devices."),
+        ]
+        spec.profiles = [
+            PluginProfile { name: "sensor", traits: ["temperature"] },
+        ]
+        spec.poll_map = [
+            PluginPollMapping { source_field: "celsius", schema: "temperature@1", target_field: "celsius", device: "" },
+        ]
+        let fixture: str = r#"{"settings":{"devices":[{"name":"Boiler","host":"10.0.0.30"}]},"tcpFrames":["{\"celsius\":48.5}"],"expectMounts":["boiler"],"expectFacts":[{"device":"boiler","schema":"temperature@1","contains":{"celsius":48.5}}]}"#
+        return (std.json.encode<PluginSpec>(spec), fixture)
+    }
+    if kind == "udp" {
+        let spec: PluginSpec = pl_empty_spec(id, display, PluginTransport.Udp)
+        spec.category = "sensors"
+        spec.summary = "Reads temperature datagrams from UDP sensors on your local network."
+        spec.port = Option<u16>.Some(4210u16)
+        spec.fields = [
+            pl_form_field("devices", "Devices", wrath_traits.FormFieldKind.Group, true, Option<str>.None, "Local UDP sensor devices."),
+        ]
+        spec.profiles = [
+            PluginProfile { name: "sensor", traits: ["temperature"] },
+        ]
+        let fixture: str = r#"{"settings":{"devices":[{"name":"Probe","host":"10.0.0.50"}]}}"#
+        return (std.json.encode<PluginSpec>(spec), fixture)
+    }
+    if kind == "mqtt" {
+        let spec: PluginSpec = pl_empty_spec(id, display, PluginTransport.Mqtt)
+        spec.category = "energy"
+        spec.summary = "Reads power from JSON messages on one concrete MQTT topic."
+        spec.topic_field = Option<str>.Some("topic")
+        spec.fields = [
+            pl_form_field("topic", "MQTT topic", wrath_traits.FormFieldKind.Text, true, Option<str>.Some("\"home/meter/power\""), "One exact topic without # or + wildcards."),
+        ]
+        spec.profiles = [
+            PluginProfile { name: "meter", traits: ["power"] },
+        ]
+        spec.poll_map = [
+            PluginPollMapping { source_field: "watts", schema: "power@1", target_field: "watts", device: "meter" },
+        ]
+        let fixture: str = r#"{"settings":{"topic":"home/meter/power"},"mqttFrames":["{\"watts\":120}"],"expectMounts":["meter"],"expectFacts":[{"device":"meter","schema":"power@1","contains":{"watts":120}}]}"#
+        return (std.json.encode<PluginSpec>(spec), fixture)
+    }
+    fail .UnsupportedKind { kind: kind.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Offline declarative fixture execution
+// ---------------------------------------------------------------------------
+
+/// Normalizes a schema name (`"power"` -> `"power@1"`).
+priv fn pl_normalize_schema(name: str) -> str {
+    if std.text.contains(name, "@") {
+        name.clone()
+    } else {
+        "$name@1"
+    }
+}
+
+/// Populates `spec.allowed_emitted_schemas` and `spec.allowed_accepted_schemas` (when empty)
+/// from declared `profiles`, `custom_traits`, and `poll_map` entries.
+pub fn pl_populate_allowed_schemas(mut spec: PluginSpec) {
+    let fill_emit: bool = spec.allowed_emitted_schemas.len() == 0u64
+    let fill_accept: bool = spec.allowed_accepted_schemas.len() == 0u64
+    if !fill_emit && !fill_accept {
+        return
+    }
+    if spec.profiles.len() == 0u64 && spec.custom_traits.len() == 0u64 && spec.poll_map.len() == 0u64 {
+        return
+    }
+    let emitted: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let accepted: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    if spec.profiles.len() > 0u64 {
+        let reg: wrath_traits.TraitRegistry = wrath_traits.registry_default()
+        for i in 0u64..spec.profiles.len() {
+            for j in 0u64..spec.profiles[i].traits.len() {
+                let raw_t: str = std.text.trim(spec.profiles[i].traits[j])
+                if raw_t.len() == 0u64 {
+                    continue
+                }
+                let norm_t: str = pl_normalize_schema(raw_t)
+                let _ = emitted.insert(norm_t.clone())
+                let resolved: str = match wrath_traits.registry_resolve_family(reg, raw_t) {
+                    Option.Some(rt) => rt
+                    Option.None => norm_t.clone()
+                }
+                let _ = emitted.insert(resolved.clone())
+                if wrath_traits.registry_get(reg, resolved) is Option.Some(ts) {
+                    if ts.control is wrath_traits.TraitControl.Writable { .. } {
+                        match ts.request_schema {
+                            Option.Some(rs) => {
+                                let rs_owned: str = rs.clone()
+                                let _ = accepted.insert(pl_normalize_schema(rs_owned))
+                            }
+                            Option.None => {
+                                let _ = accepted.insert(resolved.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..spec.custom_traits.len() {
+        let ctag: str = "${spec.custom_traits[i].name}@${spec.custom_traits[i].version}"
+        let _ = emitted.insert(ctag.clone())
+        if spec.custom_traits[i].control is wrath_traits.TraitControl.Writable { .. } {
+            match spec.custom_traits[i].request_schema {
+                Option.Some(rs) => {
+                    let _ = accepted.insert(pl_normalize_schema(rs))
+                }
+                Option.None => {
+                    let _ = accepted.insert(move ctag)
+                }
+            }
+        }
+    }
+    for i in 0u64..spec.poll_map.len() {
+        let pm_s: str = std.text.trim(spec.poll_map[i].schema)
+        if pm_s.len() > 0u64 {
+            let _ = emitted.insert(pl_normalize_schema(pm_s))
+        }
+    }
+    if fill_emit {
+        spec.allowed_emitted_schemas = emitted.to_vec_cloned()
+    }
+    if fill_accept {
+        spec.allowed_accepted_schemas = accepted.to_vec_cloned()
+    }
+}
+
+/// Parses a single JSON frame entry (string or `{"base64": "..."}`).
+priv fn pl_parse_fixture_frame(val: std.json.Value, label: str) -> PluginFixtureFrame fails { PluginError } {
+    if val.as_str() is .Some(text) {
+        return PluginFixtureFrame.Text { text: text }
+    }
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n != 1u64 {
+                fail .InvalidJson { detail: "$label frame object must contain only 'base64'" }
+            }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            if ks[0u64] != "base64" {
+                fail .InvalidJson { detail: "$label frame object must contain only 'base64'" }
+            }
+            let .Some(b64) = vs[0u64].as_str() else {
+                fail .InvalidJson { detail: "$label base64 must be a string" }
+            }
+            PluginFixtureFrame.Base64 { base64: b64 }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .InvalidJson { detail: "$label entry must be a string or {base64}" }
+        }
+    }
+}
+
+/// Parses a JSON array of frames with a cap of PL_MAX_FIXTURE_ITEMS.
+priv fn pl_parse_frame_list(val: std.json.Value, field: str) -> Vec<PluginFixtureFrame> fails { PluginError } {
+    match val {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            if n > PL_MAX_FIXTURE_ITEMS {
+                fail .InvalidJson { detail: "$field has more than 1024 entries" }
+            }
+            let elems: [std.json.Value] = items.slice(0u64, n)
+            let out: Vec<PluginFixtureFrame> = Vec.with_capacity<PluginFixtureFrame>(n)
+            for i in 0u64..n {
+                let frame: PluginFixtureFrame = pl_parse_fixture_frame(elems[i], "$field[$i]")?
+                out.push(move frame)
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail .InvalidJson { detail: "$field must be an array" }
+        }
+    }
+}
+
+/// Parses a JSON `httpReplies` array.
+priv fn pl_parse_http_replies(val: std.json.Value) -> Vec<PluginFixtureHttpReply> fails { PluginError } {
+    match val {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            if n > PL_MAX_FIXTURE_ITEMS {
+                fail .InvalidJson { detail: "httpReplies has more than 1024 entries" }
+            }
+            let elems: [std.json.Value] = items.slice(0u64, n)
+            let out: Vec<PluginFixtureHttpReply> = Vec.with_capacity<PluginFixtureHttpReply>(n)
+            for i in 0u64..n {
+                match elems[i] {
+                    std.json.Value.Object { keys, values } => {
+                        let kn: u64 = std.num.min<u64>(keys.len(), values.len())
+                        let ks: [str] = keys.slice(0u64, kn)
+                        let vs: [std.json.Value] = values.slice(0u64, kn)
+                        let reply: PluginFixtureHttpReply = PluginFixtureHttpReply {
+                            method: Option<str>.None
+                            path_contains: Option<str>.None
+                            status: 200u16
+                            body_json: "null"
+                        }
+                        for j in 0u64..kn {
+                            let k: str = ks[j]
+                            if k == "method" {
+                                if !vs[j].is_null() {
+                                    let .Some(m) = vs[j].as_str() else {
+                                        fail .InvalidJson { detail: "httpReplies[$i].method must be a string" }
+                                    }
+                                    reply.method = Option<str>.Some(move m)
+                                }
+                            } else if k == "pathContains" {
+                                if !vs[j].is_null() {
+                                    let .Some(pc) = vs[j].as_str() else {
+                                        fail .InvalidJson { detail: "httpReplies[$i].pathContains must be a string" }
+                                    }
+                                    reply.path_contains = Option<str>.Some(move pc)
+                                }
+                            } else if k == "status" {
+                                let .Some(sc) = vs[j].as_u64() else {
+                                    fail .InvalidJson { detail: "httpReplies[$i].status must be a positive integer" }
+                                }
+                                if sc > 65535u64 {
+                                    fail .InvalidJson { detail: "httpReplies[$i].status out of range" }
+                                }
+                                reply.status = sc.to_u16()
+                            } else if k == "body" {
+                                reply.body_json = std.json.encode<std.json.Value>(vs[j])
+                            } else if k == "headers" {
+                                // Accepted for parity with fixture schema; unused offline.
+                            } else {
+                                fail .InvalidJson { detail: "unknown field '$k' in httpReplies[$i]" }
+                            }
+                        }
+                        out.push(move reply)
+                    }
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.Str { .. }
+                    | std.json.Value.List { .. } => {
+                        fail .InvalidJson { detail: "httpReplies[$i] must be an object" }
+                    }
+                }
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail .InvalidJson { detail: "httpReplies must be an array" }
+        }
+    }
+}
+
+/// Parses a JSON `expectFacts` array.
+priv fn pl_parse_expect_facts(val: std.json.Value) -> Vec<PluginFixtureExpectFact> fails { PluginError } {
+    match val {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            if n > PL_MAX_FIXTURE_ITEMS {
+                fail .InvalidJson { detail: "expectFacts has more than 1024 entries" }
+            }
+            let elems: [std.json.Value] = items.slice(0u64, n)
+            let out: Vec<PluginFixtureExpectFact> = Vec.with_capacity<PluginFixtureExpectFact>(n)
+            for i in 0u64..n {
+                match elems[i] {
+                    std.json.Value.Object { keys, values } => {
+                        let kn: u64 = std.num.min<u64>(keys.len(), values.len())
+                        let ks: [str] = keys.slice(0u64, kn)
+                        let vs: [std.json.Value] = values.slice(0u64, kn)
+                        let device: str = ""
+                        let schema: str = ""
+                        let has_device: bool = false
+                        let has_schema: bool = false
+                        let contains_json: str = "null"
+                        let has_contains: bool = false
+                        for j in 0u64..kn {
+                            let k: str = ks[j]
+                            if k == "device" {
+                                let .Some(d) = vs[j].as_str() else {
+                                    fail .InvalidJson { detail: "expectFacts[$i].device must be a string" }
+                                }
+                                device = d
+                                has_device = true
+                            } else if k == "schema" {
+                                let .Some(sc) = vs[j].as_str() else {
+                                    fail .InvalidJson { detail: "expectFacts[$i].schema must be a string" }
+                                }
+                                schema = sc
+                                has_schema = true
+                            } else if k == "contains" {
+                                if !vs[j].is_null() {
+                                    contains_json = std.json.encode<std.json.Value>(vs[j])
+                                    has_contains = true
+                                }
+                            } else {
+                                fail .InvalidJson { detail: "unknown field '$k' in expectFacts[$i]" }
+                            }
+                        }
+                        if !has_device || !has_schema {
+                            fail .InvalidJson { detail: "expectFacts[$i] requires 'device' and 'schema'" }
+                        }
+                        let ef: PluginFixtureExpectFact = PluginFixtureExpectFact {
+                            device: move device
+                            schema: move schema
+                            contains_json: move contains_json
+                            has_contains: has_contains
+                        }
+                        out.push(move ef)
+                    }
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.Str { .. }
+                    | std.json.Value.List { .. } => {
+                        fail .InvalidJson { detail: "expectFacts[$i] must be an object" }
+                    }
+                }
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail .InvalidJson { detail: "expectFacts must be an array" }
+        }
+    }
+}
+
+/// Parses a camelCase offline fixture JSON string, rejecting unknown keys and oversized lists.
+pub fn pl_parse_fixture_json(fixture_json: str) -> PluginFixture fails { PluginError } {
+    if fixture_json.len() > PL_MAX_FIXTURE_BYTES {
+        fail .FileTooLarge { path: "fixture.json", limit: PL_MAX_FIXTURE_BYTES }
+    }
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(fixture_json, std.json.MAX_DEPTH)?
+    } catch {
+        err => fail .InvalidJson { detail: err.format() }
+    }
+    let fx: PluginFixture = PluginFixture {
+        settings_json: "{}"
+        mqtt_frames: []
+        http_replies: []
+        tcp_frames: []
+        udp_frames: []
+        expect_mounts: []
+        expect_facts: []
+    }
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "settings" {
+                    if vs[i].is_null() {
+                        fx.settings_json = "{}"
+                    } else if vs[i].is_object() {
+                        fx.settings_json = std.json.encode<std.json.Value>(vs[i])
+                    } else {
+                        fail .InvalidJson { detail: "settings must be an object" }
+                    }
+                } else if k == "mqttFrames" {
+                    fx.mqtt_frames = pl_parse_frame_list(vs[i], "mqttFrames")?
+                } else if k == "tcpFrames" {
+                    fx.tcp_frames = pl_parse_frame_list(vs[i], "tcpFrames")?
+                } else if k == "udpFrames" {
+                    fx.udp_frames = pl_parse_frame_list(vs[i], "udpFrames")?
+                } else if k == "httpReplies" {
+                    fx.http_replies = pl_parse_http_replies(vs[i])?
+                } else if k == "expectMounts" {
+                    match vs[i] {
+                        std.json.Value.List { items } => {
+                            let mn: u64 = items.len()
+                            if mn > PL_MAX_FIXTURE_ITEMS {
+                                fail .InvalidJson { detail: "expectMounts has more than 1024 entries" }
+                            }
+                            let elems: [std.json.Value] = items.slice(0u64, mn)
+                            let mounts: Vec<str> = Vec.with_capacity<str>(mn)
+                            for j in 0u64..mn {
+                                let .Some(m) = elems[j].as_str() else {
+                                    fail .InvalidJson { detail: "expectMounts[$j] must be a string" }
+                                }
+                                mounts.push(move m)
+                            }
+                            fx.expect_mounts = move mounts
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail .InvalidJson { detail: "expectMounts must be an array" }
+                        }
+                    }
+                } else if k == "expectFacts" {
+                    fx.expect_facts = pl_parse_expect_facts(vs[i])?
+                } else if k == "deadlineMs" || k == "commands" {
+                    // Accepted for parity with fixture schema; offline runner is instantaneous.
+                } else {
+                    fail .InvalidJson { detail: "unknown fixture field '$k'" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .InvalidJson { detail: "fixture must be a JSON object" }
+        }
+    }
+    fx
+}
+
+/// Decodes a fixture frame into raw bytes.
+priv fn pl_decode_frame_bytes(frame: PluginFixtureFrame) -> Vec<u8> fails { PluginError } {
+    match frame {
+        PluginFixtureFrame.Text { text } => {
+            let out: Vec<u8> = Vec.with_capacity<u8>(text.len())
+            out.push_bytes(text)
+            out
+        }
+        PluginFixtureFrame.Base64 { base64 } => {
+            let trimmed: str = std.text.trim(base64)
+            try {
+                std.enc.base64_decode_vec(trimmed, std.enc.Base64.Standard)?
+            } catch {
+                std.Malformed { .. } => fail .InvalidJson { detail: "invalid base64 frame" }
+            }
+        }
+    }
+}
+
+/// Looks up a dotted field path (e.g. `"sensor.temp"`) inside a JSON value.
+priv fn pl_json_lookup_path(root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let parts: Vec<str> = std.text.split(path, ".")
+    let cur: std.json.Value = root.clone()
+    for i in 0u64..parts.len() {
+        let seg: str = parts[i].clone()
+        let next: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(cur.get(seg)?)
+        } catch {
+            std.NotFound { .. } => Option<std.json.Value>.None
+        }
+        match next {
+            Option.Some(v) => { cur = v }
+            Option.None => return Option<std.json.Value>.None
+        }
+    }
+    Option<std.json.Value>.Some(move cur)
+}
+
+/// Returns true iff `actual` satisfies recursive subset matching against `expected`.
+/// Objects match key-by-key, arrays match element-by-element with equal length, and numbers
+/// compare by f64 value within 1e-9 relative tolerance.
+priv fn pl_json_contains(actual: std.json.Value, expected: std.json.Value) -> bool {
+    match expected {
+        std.json.Value.Null => actual.is_null()
+        std.json.Value.Bool { value: eb } => {
+            match actual.as_bool() {
+                Option.Some(ab) => ab == eb
+                Option.None => false
+            }
+        }
+        std.json.Value.Str { value: es } => {
+            match actual.as_str() {
+                Option.Some(as_) => as_ == es
+                Option.None => false
+            }
+        }
+        std.json.Value.Number { value: en } => {
+            match actual {
+                std.json.Value.Number { value: an } => {
+                    if actual.as_f64() is .Some(av) {
+                        if expected.as_f64() is .Some(ev) {
+                            if std.f64.is_finite(av) && std.f64.is_finite(ev) {
+                                let scale: f64 = std.f64.max(std.f64.abs(ev), 1.0f64)
+                                return std.f64.abs(av - ev) <= 0.000000001f64 * scale
+                            }
+                        }
+                    }
+                    an.text == en.text
+                }
+                std.json.Value.Null
+                | std.json.Value.Bool { .. }
+                | std.json.Value.Str { .. }
+                | std.json.Value.List { .. }
+                | std.json.Value.Object { .. } => false
+            }
+        }
+        std.json.Value.List { items: eitems } => {
+            match actual {
+                std.json.Value.List { items: aitems } => {
+                    if aitems.len() != eitems.len() {
+                        return false
+                    }
+                    let n: u64 = aitems.len()
+                    let a_sl: [std.json.Value] = aitems.slice(0u64, n)
+                    let e_sl: [std.json.Value] = eitems.slice(0u64, n)
+                    for i in 0u64..n {
+                        if !pl_json_contains(a_sl[i], e_sl[i]) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                std.json.Value.Null
+                | std.json.Value.Bool { .. }
+                | std.json.Value.Number { .. }
+                | std.json.Value.Str { .. }
+                | std.json.Value.Object { .. } => false
+            }
+        }
+        std.json.Value.Object { keys: ekeys, values: evalues } => {
+            if !actual.is_object() {
+                return false
+            }
+            let n: u64 = std.num.min<u64>(ekeys.len(), evalues.len())
+            let eks: [str] = ekeys.slice(0u64, n)
+            let evs: [std.json.Value] = evalues.slice(0u64, n)
+            for i in 0u64..n {
+                let got: Option<std.json.Value> = try {
+                    Option<std.json.Value>.Some(actual.get(eks[i])?)
+                } catch {
+                    std.NotFound { .. } => Option<std.json.Value>.None
+                }
+                match got {
+                    Option.Some(av) => {
+                        if !pl_json_contains(av, evs[i]) {
+                            return false
+                        }
+                    }
+                    Option.None => return false
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Applies `poll_map` to a decoded JSON payload and appends grouped `PluginRecordedFact`s.
+priv fn pl_apply_poll_map(
+    spec: PluginSpec,
+    payload: std.json.Value,
+    default_device: str,
+    mut facts: Vec<PluginRecordedFact>,
+) {
+    // Group extracted fields by "<device>\0<schema>" for deterministic ordering and merging.
+    let grouped: std.BTreeMap<str, Vec<wrath_traits.KeyValue>> = std.BTreeMap.new<str, Vec<wrath_traits.KeyValue>>()
+    for i in 0u64..spec.poll_map.len() {
+        let m: PluginPollMapping = spec.poll_map[i].clone()
+        if pl_json_lookup_path(payload, m.source_field) is .Some(val) {
+            let dev: str = if m.device.len() > 0u64 { m.device } else { default_device.clone() }
+            let schema: str = pl_normalize_schema(m.schema)
+            let gkey: str = "$dev\u{0}$schema"
+            let raw_val: str = std.json.encode<std.json.Value>(val)
+            let kv: wrath_traits.KeyValue = wrath_traits.KeyValue { key: m.target_field, value: move raw_val }
+            let list: Vec<wrath_traits.KeyValue> = match grouped.get_cloned(gkey) {
+                Option.Some(prev) => prev
+                Option.None => []
+            }
+            list.push(move kv)
+            grouped.insert(move gkey, move list)
+        }
+    }
+    let gkeys: Vec<str> = grouped.keys_cloned()
+    for i in 0u64..gkeys.len() {
+        let gk: str = gkeys[i].clone()
+        let sep: u64 = 0u64
+        while sep < gk.len() && gk.byte(sep) != 0u8 {
+            sep += 1u64
+        }
+        let dev: str = gk[0u64..sep].clone()
+        let schema: str = if sep + 1u64 <= gk.len() { gk[(sep + 1u64)..gk.len()].clone() } else { "" }
+        if grouped.get_cloned(gk) is .Some(kvs) {
+            let builder: std.json.ObjectBuilder = std.json.object()
+            for j in 0u64..kvs.len() {
+                let parsed_v: Option<std.json.Value> = try {
+                    Option<std.json.Value>.Some(std.json.decode_value_bytes(kvs[j].value, std.json.MAX_DEPTH)?)
+                } catch {
+                    std.json.Bad { .. } => Option<std.json.Value>.None
+                }
+                if parsed_v is .Some(pv) {
+                    builder.push(kvs[j].key, pv)
+                }
+            }
+            let obj: std.json.Value = std.json.ObjectBuilder.finish(move builder)
+            let pjson: str = std.json.encode<std.json.Value>(obj)
+            let rec: PluginRecordedFact = PluginRecordedFact {
+                device: move dev
+                schema: move schema
+                payload_json: move pjson
+            }
+            facts.push(move rec)
+        }
+    }
+}
+
+/// Derives sorted, deduplicated mount names from fixture settings, poll_map, profiles, or spec.id.
+priv fn pl_derive_fixture_mounts(spec: PluginSpec, settings: std.json.Value) -> Vec<str> {
+    let mounts: Vec<str> = []
+    let devices_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(settings.get("devices")?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+    if devices_opt is .Some(std.json.Value.List { items }) {
+        let n: u64 = items.len()
+        let elems: [std.json.Value] = items.slice(0u64, n)
+        for i in 0u64..n {
+            let raw_name: Option<str> = try {
+                elems[i].get("name")?.as_str()
+            } catch {
+                std.NotFound { .. } => Option<str>.None
+            }
+            let raw: Option<str> = if raw_name is .Some(rn) {
+                if rn.len() > 0u64 {
+                    Option<str>.Some(rn.clone())
+                } else {
+                    try { elems[i].get("host")?.as_str() } catch { std.NotFound { .. } => Option<str>.None }
+                }
+            } else {
+                try { elems[i].get("host")?.as_str() } catch { std.NotFound { .. } => Option<str>.None }
+            }
+            if raw is .Some(r) {
+                let slug: str = wrath_sdk.slugify_segment(r, 45u8)
+                if slug.len() > 0u64 {
+                    mounts.push(move slug)
+                }
+            }
+        }
+    }
+    for i in 0u64..spec.poll_map.len() {
+        let dev: str = spec.poll_map[i].device.clone()
+        if dev.len() > 0u64 {
+            let slug: str = wrath_sdk.slugify_segment(dev, 45u8)
+            if slug.len() > 0u64 {
+                mounts.push(move slug)
+            }
+        }
+    }
+    if mounts.len() == 0u64 {
+        if spec.profiles.len() > 0u64 {
+            let slug: str = wrath_sdk.slugify_segment(spec.profiles[0u64].name, 45u8)
+            if slug.len() > 0u64 {
+                mounts.push(move slug)
+            }
+        }
+    }
+    if mounts.len() == 0u64 {
+        mounts.push(spec.id.clone())
+    }
+    mounts.sort()
+    mounts.dedup()
+    mounts
+}
+
+/// Runs an offline declarative fixture against `spec`. Checks `expectMounts`, `expectFacts`,
+/// the 8192-byte MQTT frame cap, and keeps `Udp` compile-only (`executed: false`).
+pub fn pl_run_fixture(spec: PluginSpec, fixture_json: str) -> PluginFixtureReport {
+    let spec_err: Option<PluginError> = try {
+        pl_validate_spec(spec)?
+        Option<PluginError>.None
+    } catch {
+        err => Option<PluginError>.Some(err)
+    }
+    if spec_err is .Some(err) {
+        return PluginFixtureReport {
+            compiled: false
+            executed: false
+            passed: false
+            mounts: []
+            facts: []
+            failures: [pl_error_message(err)]
+            logs: []
+        }
+    }
+    let fixture: PluginFixture = match (try pl_parse_fixture_json(fixture_json)) {
+        Result.Ok { value: fx } => fx
+        Result.Err { error: err } => {
+            return PluginFixtureReport {
+                compiled: true
+                executed: false
+                passed: false
+                mounts: []
+                facts: []
+                failures: [pl_error_message(err)]
+                logs: []
+            }
+        }
+    }
+    let failures: Vec<str> = []
+    let logs: Vec<str> = []
+    let is_mqtt: bool = spec.transport == PluginTransport.Mqtt
+    let is_tcp: bool = spec.transport == PluginTransport.Tcp
+    let is_udp: bool = spec.transport == PluginTransport.Udp
+    let is_http: bool = spec.transport == PluginTransport.LanHttp || spec.transport == PluginTransport.CloudHttp
+    if fixture.mqtt_frames.len() > 0u64 && !is_mqtt {
+        failures.push("mqttFrames is set, but the plugin does not use mqtt transport")
+    }
+    if fixture.tcp_frames.len() > 0u64 && !is_tcp {
+        failures.push("tcpFrames is set, but the plugin does not use tcp transport")
+    }
+    if fixture.http_replies.len() > 0u64 && !is_http {
+        failures.push("httpReplies is set, but the plugin does not use an HTTP transport")
+    }
+    if fixture.udp_frames.len() > 0u64 && !is_udp {
+        failures.push("udpFrames is set, but the plugin does not use udp transport")
+    }
+    if is_udp {
+        failures.push("UDP plugins cannot run offline yet: compile-only check completed")
+        logs.push("udp: compile-only")
+        return PluginFixtureReport {
+            compiled: true
+            executed: false
+            passed: false
+            mounts: []
+            facts: []
+            failures: move failures
+            logs: move logs
+        }
+    }
+    let settings: std.json.Value = try {
+        std.json.decode_value_bytes(fixture.settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => std.json.ObjectBuilder.finish(std.json.object())
+    }
+    let secrets: Vec<str> = []
+    for i in 0u64..spec.fields.len() {
+        if spec.fields[i].kind == wrath_traits.FormFieldKind.Secret {
+            let sv_opt: Option<str> = try {
+                settings.get(spec.fields[i].key)?.as_str()
+            } catch {
+                std.NotFound { .. } => Option<str>.None
+            }
+            if sv_opt is .Some(sv) {
+                if sv.len() > 0u64 {
+                    secrets.push(move sv)
+                }
+            }
+        }
+    }
+    if is_mqtt {
+        if spec.topic_field is .Some(tf) {
+            let tval: Option<str> = try {
+                settings.get(tf)?.as_str()
+            } catch {
+                std.NotFound { .. } => Option<str>.None
+            }
+            let effective_topic: Option<str> = if tval is .Some(tv) {
+                Option<str>.Some(tv.clone())
+            } else {
+                let fallback: Option<str> = Option<str>.None
+                for i in 0u64..spec.fields.len() {
+                    if spec.fields[i].key == tf {
+                        if spec.fields[i].default_json is .Some(dj) {
+                            fallback = try {
+                                std.json.decode_value_bytes(dj, std.json.MAX_DEPTH)?.as_str()
+                            } catch {
+                                std.json.Bad { .. } => Option<str>.None
+                            }
+                        }
+                        break
+                    }
+                }
+                fallback
+            }
+            match effective_topic {
+                Option.Some(topic) => {
+                    let terr: Option<PluginError> = try {
+                        pl_validate_mqtt_topic(topic)?
+                        Option<PluginError>.None
+                    } catch {
+                        err => Option<PluginError>.Some(err)
+                    }
+                    if terr is .Some(err) {
+                        failures.push(pl_error_message(err))
+                    }
+                }
+                Option.None => {
+                    failures.push("mqtt topic_field '$tf' is missing in fixture settings")
+                }
+            }
+        }
+    }
+    let mounts: Vec<str> = pl_derive_fixture_mounts(spec, settings)
+    let default_device: str = if mounts.len() > 0u64 { mounts[0u64].clone() } else { spec.id.clone() }
+    let facts: Vec<PluginRecordedFact> = []
+    if is_http {
+        let poll_path: str = match spec.poll_path {
+            Option.Some(p) => p.clone()
+            Option.None => "/"
+        }
+        let matched: Option<PluginFixtureHttpReply> = Option<PluginFixtureHttpReply>.None
+        for i in 0u64..fixture.http_replies.len() {
+            let rep: PluginFixtureHttpReply = fixture.http_replies[i].clone()
+            let method_ok: bool = match rep.method {
+                Option.None => true
+                Option.Some(m) => std.text.eq_ignore_ascii_case(m, "GET")
+            }
+            let path_ok: bool = match rep.path_contains {
+                Option.None => true
+                Option.Some(pc) => std.text.contains(poll_path, pc)
+            }
+            if method_ok && path_ok {
+                matched = Option<PluginFixtureHttpReply>.Some(move rep)
+                break
+            }
+        }
+        match matched {
+            Option.Some(rep) => {
+                if rep.status >= 200u16 && rep.status < 300u16 {
+                    let body_val: Option<std.json.Value> = try {
+                        Option<std.json.Value>.Some(std.json.decode_value_bytes(rep.body_json, std.json.MAX_DEPTH)?)
+                    } catch {
+                        std.json.Bad { .. } => Option<std.json.Value>.None
+                    }
+                    if body_val is .Some(bv) {
+                        let effective_body: std.json.Value = if bv.as_str() is .Some(bs) {
+                            try {
+                                std.json.decode_value_bytes(bs, std.json.MAX_DEPTH)?
+                            } catch {
+                                std.json.Bad { .. } => bv.clone()
+                            }
+                        } else {
+                            bv
+                        }
+                        pl_apply_poll_map(spec, effective_body, default_device, mut facts)
+                    }
+                } else {
+                    failures.push("HTTP reply returned status ${rep.status}")
+                }
+            }
+            Option.None => {
+                if fixture.http_replies.len() > 0u64 || fixture.expect_facts.len() > 0u64 {
+                    failures.push("HTTP GET $poll_path had no matching entry in httpReplies")
+                }
+            }
+        }
+    } else if is_mqtt {
+        for i in 0u64..fixture.mqtt_frames.len() {
+            let decoded: Option<Vec<u8>> = match (try pl_decode_frame_bytes(fixture.mqtt_frames[i])) {
+                Result.Ok { value: bs } => Option<Vec<u8>>.Some(move bs)
+                Result.Err { error: err } => {
+                    failures.push("mqttFrames[$i]: ${pl_error_message(err)}")
+                    Option<Vec<u8>>.None
+                }
+            }
+            if decoded is .Some(bytes) {
+                if bytes.len() > PL_MAX_MQTT_BYTES {
+                    failures.push("mqttFrames[$i]: ${bytes.len()} bytes exceeds MQTT limit of 8192")
+                    continue
+                }
+                let bv: [u8] = bytes.view_of()
+                let parsed: Option<std.json.Value> = try {
+                    Option<std.json.Value>.Some(std.json.decode_value_bytes(bv, std.json.MAX_DEPTH)?)
+                } catch {
+                    std.json.Bad { .. } => Option<std.json.Value>.None
+                }
+                match parsed {
+                    Option.Some(pv) => pl_apply_poll_map(spec, pv, default_device, mut facts)
+                    Option.None => logs.push("mqtt: skipped non-JSON frame $i")
+                }
+            }
+        }
+    } else if is_tcp {
+        for i in 0u64..fixture.tcp_frames.len() {
+            let decoded: Option<Vec<u8>> = match (try pl_decode_frame_bytes(fixture.tcp_frames[i])) {
+                Result.Ok { value: bs } => Option<Vec<u8>>.Some(move bs)
+                Result.Err { error: err } => {
+                    failures.push("tcpFrames[$i]: ${pl_error_message(err)}")
+                    Option<Vec<u8>>.None
+                }
+            }
+            if decoded is .Some(bytes) {
+                let bv: [u8] = bytes.view_of()
+                let parsed: Option<std.json.Value> = try {
+                    Option<std.json.Value>.Some(std.json.decode_value_bytes(bv, std.json.MAX_DEPTH)?)
+                } catch {
+                    std.json.Bad { .. } => Option<std.json.Value>.None
+                }
+                match parsed {
+                    Option.Some(pv) => pl_apply_poll_map(spec, pv, default_device, mut facts)
+                    Option.None => logs.push("tcp: skipped non-JSON frame $i")
+                }
+            }
+        }
+    }
+    for i in 0u64..fixture.expect_mounts.len() {
+        let want_m: str = fixture.expect_mounts[i].clone()
+        if !mounts.contains(want_m) {
+            failures.push("expected device '$want_m' to be mounted")
+        }
+    }
+    for i in 0u64..fixture.expect_facts.len() {
+        let ef: PluginFixtureExpectFact = fixture.expect_facts[i].clone()
+        let want_schema: str = pl_normalize_schema(ef.schema)
+        let want_val: Option<std.json.Value> = if ef.has_contains {
+            try {
+                Option<std.json.Value>.Some(std.json.decode_value_bytes(ef.contains_json, std.json.MAX_DEPTH)?)
+            } catch {
+                std.json.Bad { .. } => Option<std.json.Value>.None
+            }
+        } else {
+            Option<std.json.Value>.None
+        }
+        let found: bool = false
+        for j in 0u64..facts.len() {
+            if facts[j].device == ef.device && facts[j].schema == want_schema {
+                if !ef.has_contains {
+                    found = true
+                    break
+                }
+                if want_val is .Some(ev) {
+                    let av_opt: Option<std.json.Value> = try {
+                        Option<std.json.Value>.Some(std.json.decode_value_bytes(facts[j].payload_json, std.json.MAX_DEPTH)?)
+                    } catch {
+                        std.json.Bad { .. } => Option<std.json.Value>.None
+                    }
+                    if av_opt is .Some(av) {
+                        if pl_json_contains(av, ev) {
+                            found = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            failures.push("expected $want_schema fact on '${ef.device}' containing ${ef.contains_json}")
+        }
+    }
+    let clean_failures: Vec<str> = Vec.with_capacity<str>(failures.len())
+    for i in 0u64..failures.len() {
+        clean_failures.push(wrath_sdk.redact_text(failures[i], secrets))
+    }
+    let clean_logs: Vec<str> = Vec.with_capacity<str>(logs.len())
+    for i in 0u64..logs.len() {
+        clean_logs.push(wrath_sdk.redact_text(logs[i], secrets))
+    }
+    let passed: bool = clean_failures.len() == 0u64
+    PluginFixtureReport {
+        compiled: true
+        executed: true
+        passed: passed
+        mounts: move mounts
+        facts: move facts
+        failures: move clean_failures
+        logs: move clean_logs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic capability diff
+// ---------------------------------------------------------------------------
+
+/// Formats an optional u16 port for capability diff output.
+priv fn pl_fmt_opt_port(port: Option<u16>) -> str {
+    match port {
+        Option.Some(p) => "$p"
+        Option.None => "default"
+    }
+}
+
+/// Formats a bool as `"true"` or `"false"`.
+priv fn pl_fmt_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Compares two PluginSpecs and returns deterministic descriptions of added, removed, or
+/// changed transports, ports, TLS/cleartext flags, egress hosts, topic fields, secrets, and
+/// custom traits.
+pub fn pl_capability_diff(old_spec: PluginSpec, new_spec: PluginSpec) -> Vec<str> {
+    let changes: Vec<str> = []
+    if old_spec.transport != new_spec.transport {
+        changes.push("transport changed: ${pl_transport_name(old_spec.transport)} -> ${pl_transport_name(new_spec.transport)}")
+    }
+    if old_spec.port != new_spec.port {
+        changes.push("port changed: ${pl_fmt_opt_port(old_spec.port)} -> ${pl_fmt_opt_port(new_spec.port)}")
+    }
+    if old_spec.tls != new_spec.tls {
+        changes.push("tls changed: ${pl_fmt_bool(old_spec.tls)} -> ${pl_fmt_bool(new_spec.tls)}")
+    }
+    if old_spec.cleartext != new_spec.cleartext {
+        changes.push("cleartext changed: ${pl_fmt_bool(old_spec.cleartext)} -> ${pl_fmt_bool(new_spec.cleartext)}")
+    }
+    let old_hosts: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..old_spec.egress_hosts.len() {
+        let _ = old_hosts.insert(old_spec.egress_hosts[i].clone())
+    }
+    let new_hosts: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..new_spec.egress_hosts.len() {
+        let _ = new_hosts.insert(new_spec.egress_hosts[i].clone())
+    }
+    let new_h_vec: Vec<str> = new_hosts.to_vec_cloned()
+    for i in 0u64..new_h_vec.len() {
+        if !old_hosts.contains(new_h_vec[i]) {
+            changes.push("host added: ${new_h_vec[i]}")
+        }
+    }
+    let old_h_vec: Vec<str> = old_hosts.to_vec_cloned()
+    for i in 0u64..old_h_vec.len() {
+        if !new_hosts.contains(old_h_vec[i]) {
+            changes.push("host removed: ${old_h_vec[i]}")
+        }
+    }
+    match old_spec.topic_field {
+        Option.None => {
+            if new_spec.topic_field is .Some(nt) {
+                changes.push("topic_field added: $nt")
+            }
+        }
+        Option.Some(ot) => {
+            match new_spec.topic_field {
+                Option.None => changes.push("topic_field removed: $ot")
+                Option.Some(nt) => {
+                    if ot != nt {
+                        changes.push("topic_field changed: $ot -> $nt")
+                    }
+                }
+            }
+        }
+    }
+    let old_secrets: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..old_spec.fields.len() {
+        if old_spec.fields[i].kind == wrath_traits.FormFieldKind.Secret {
+            let _ = old_secrets.insert(old_spec.fields[i].key.clone())
+        }
+    }
+    let new_secrets: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..new_spec.fields.len() {
+        if new_spec.fields[i].kind == wrath_traits.FormFieldKind.Secret {
+            let _ = new_secrets.insert(new_spec.fields[i].key.clone())
+        }
+    }
+    let new_s_vec: Vec<str> = new_secrets.to_vec_cloned()
+    for i in 0u64..new_s_vec.len() {
+        if !old_secrets.contains(new_s_vec[i]) {
+            changes.push("secret field added: ${new_s_vec[i]}")
+        }
+    }
+    let old_s_vec: Vec<str> = old_secrets.to_vec_cloned()
+    for i in 0u64..old_s_vec.len() {
+        if !new_secrets.contains(old_s_vec[i]) {
+            changes.push("secret field removed: ${old_s_vec[i]}")
+        }
+    }
+    let old_traits: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..old_spec.custom_traits.len() {
+        let _ = old_traits.insert("${old_spec.custom_traits[i].name}@${old_spec.custom_traits[i].version}")
+    }
+    let new_traits: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..new_spec.custom_traits.len() {
+        let _ = new_traits.insert("${new_spec.custom_traits[i].name}@${new_spec.custom_traits[i].version}")
+    }
+    let new_t_vec: Vec<str> = new_traits.to_vec_cloned()
+    for i in 0u64..new_t_vec.len() {
+        if !old_traits.contains(new_t_vec[i]) {
+            changes.push("custom trait added: ${new_t_vec[i]}")
+        }
+    }
+    let old_t_vec: Vec<str> = old_traits.to_vec_cloned()
+    for i in 0u64..old_t_vec.len() {
+        if !new_traits.contains(old_t_vec[i]) {
+            changes.push("custom trait removed: ${old_t_vec[i]}")
+        }
+    }
+    changes
+}

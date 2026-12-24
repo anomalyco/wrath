@@ -1,0 +1,821 @@
+namespace wrath
+
+priv const cl_BEARER_LEN: u64 = 7u64
+
+/// Parses raw UTF-8 JSON into a std.json.Value, failing with CliError.InvalidArgs on syntax error.
+priv fn cl_parse_json_value(raw: str, label: str) -> std.json.Value fails { CliError } {
+    try {
+        std.json.decode_value_bytes(raw, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail CliError.InvalidArgs { detail: "invalid JSON in $label" }
+    }
+}
+
+/// Looks up the first matching key in a JSON object value.
+priv fn cl_json_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                if keys.get(i) == key {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            Option<std.json.Value>.None
+        }
+        _ => Option<std.json.Value>.None
+    }
+}
+
+/// Extracts a string field from a JSON object, returning fallback when missing or not a string.
+priv fn cl_json_str_field(v: std.json.Value, key: str, fallback: str) -> str {
+    match cl_json_obj_get(v, key) {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        _ => fallback.clone()
+    }
+}
+
+/// Returns the first non-empty string field among primary and secondary, else fallback.
+priv fn cl_json_first_str(v: std.json.Value, primary: str, secondary: str, fallback: str) -> str {
+    let first = cl_json_str_field(v, primary, "")
+    if first.len() > 0u64 {
+        return first
+    }
+    let second = cl_json_str_field(v, secondary, "")
+    if second.len() > 0u64 {
+        return second
+    }
+    fallback.clone()
+}
+
+/// Extracts a boolean field from a JSON object, returning fallback when missing or not a bool.
+priv fn cl_json_bool_field(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match cl_json_obj_get(v, key) {
+        .Some(std.json.Value.Bool { value }) => value
+        _ => fallback
+    }
+}
+
+/// Extracts a JSON number's exact text from an object field, returning fallback when absent.
+priv fn cl_json_num_text(v: std.json.Value, key: str, fallback: str) -> str {
+    match cl_json_obj_get(v, key) {
+        .Some(std.json.Value.Number { value }) => value.text.clone()
+        _ => fallback.clone()
+    }
+}
+
+/// Extracts a DeviceKind label from either a JSON string or a single-key tagged object.
+priv fn cl_json_kind_field(v: std.json.Value) -> str {
+    match cl_json_obj_get(v, "kind") {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        .Some(std.json.Value.Object { keys, .. }) => {
+            if keys.len() > 0u64 {
+                keys.get(0u64).clone()
+            } else {
+                ""
+            }
+        }
+        _ => ""
+    }
+}
+
+/// Replaces tabs and line breaks inside a TSV cell with single spaces.
+priv fn cl_sanitize_tsv_cell(s: str) -> str {
+    let a = std.text.replace(s, "\r", " ")
+    let b = std.text.replace(a, "\n", " ")
+    std.text.replace(b, "\t", " ")
+}
+
+/// Returns true if s starts with ASCII case-insensitive "bearer " at byte offset pos.
+priv fn cl_is_bearer_prefix_at(s: str, pos: u64) -> bool {
+    if pos + cl_BEARER_LEN > s.len() {
+        return false
+    }
+    std.text.ascii_lower(s.byte(pos)) == 98u8
+        && std.text.ascii_lower(s.byte(pos + 1u64)) == 101u8
+        && std.text.ascii_lower(s.byte(pos + 2u64)) == 97u8
+        && std.text.ascii_lower(s.byte(pos + 3u64)) == 114u8
+        && std.text.ascii_lower(s.byte(pos + 4u64)) == 101u8
+        && std.text.ascii_lower(s.byte(pos + 5u64)) == 114u8
+        && s.byte(pos + 6u64) == 32u8
+}
+
+/// Replaces "Bearer <token>" segments (ASCII case-insensitive) with "Bearer [REDACTED]".
+priv fn cl_redact_bearer_tokens(s: str) -> str {
+    let n = s.len()
+    if n < cl_BEARER_LEN {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if cl_is_bearer_prefix_at(s, i) {
+            out.push_str("Bearer [REDACTED]")
+            i += cl_BEARER_LEN
+            while i < n && s.byte(i) == 32u8 {
+                i += 1u64
+            }
+            while i < n {
+                let b = s.byte(i)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8 {
+                    break
+                }
+                i += 1u64
+            }
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Sanitizes an error message into a single trimmed line with bearer tokens and URL secrets redacted.
+priv fn cl_sanitize_error_detail(s: str) -> str {
+    let no_crlf = std.text.replace(s, "\r\n", " ")
+    let no_cr = std.text.replace(no_crlf, "\r", " ")
+    let no_lf = std.text.replace(no_cr, "\n", " ")
+    let no_bearer = cl_redact_bearer_tokens(no_lf)
+    let cleaned = if std.text.contains(no_bearer, "://") {
+        wrath_sdk.redact_url(no_bearer)
+    } else {
+        no_bearer
+    }
+    std.text.trim(cleaned)
+}
+
+/// Formats the wrath CLI version string as plain text or a JSON object.
+priv fn cl_format_version(version: str, as_json: bool) -> str {
+    if !as_json {
+        return "wrath $version\n"
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", "wrath")
+    w.field_str("version", version)
+    w.end_object()
+    w.finish()
+}
+
+/// Formats the wrath CLI usage text as plain text or a JSON object.
+priv fn cl_format_help(usage: str, version: str, as_json: bool) -> str {
+    if !as_json {
+        return usage.clone()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", "wrath")
+    w.field_str("version", version)
+    w.field_str("usage", usage)
+    w.end_object()
+    w.finish()
+}
+
+/// Formats one std.json.Value.List of device JSON objects as TSV rows.
+priv fn cl_format_device_items_tsv(list_val: std.json.Value) -> str fails { CliError } {
+    let out: str = ""
+    match list_val {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                let is_obj = match item {
+                    std.json.Value.Object { .. } => true
+                    _ => false
+                }
+                if !is_obj {
+                    fail CliError.InvalidArgs { detail: "expected JSON object for device entry" }
+                }
+                let path = cl_sanitize_tsv_cell(cl_json_first_str(item, "path", "id", ""))
+                let kind = cl_sanitize_tsv_cell(cl_json_kind_field(item))
+                let name_primary = cl_json_first_str(item, "name", "display_name", "")
+                let name_raw = if name_primary.len() > 0u64 {
+                    move name_primary
+                } else {
+                    cl_json_str_field(item, "own_name", "")
+                }
+                let name = cl_sanitize_tsv_cell(name_raw)
+                let summary = cl_sanitize_tsv_cell(cl_json_str_field(item, "summary", ""))
+                out.push("$path\t$kind\t$name\t$summary\n")
+            }
+        }
+        _ => fail CliError.InvalidArgs { detail: "expected JSON array in devices response" }
+    }
+    out
+}
+
+/// Formats a /v1/devices JSON payload (either array or {"devices":[...]}) as raw JSON or TSV.
+priv fn cl_format_devices(body_json: str, as_json: bool) -> str fails { CliError } {
+    if as_json {
+        let _ = cl_parse_json_value(body_json, "devices response")?
+        return body_json.clone()
+    }
+    let parsed = cl_parse_json_value(body_json, "devices response")?
+    match parsed {
+        std.json.Value.List { .. } => cl_format_device_items_tsv(parsed)?
+        std.json.Value.Object { .. } => match cl_json_obj_get(parsed, "devices") {
+            .Some(inner) => cl_format_device_items_tsv(inner)?
+            .None => fail CliError.InvalidArgs { detail: "expected JSON array in devices response" }
+        }
+        _ => fail CliError.InvalidArgs { detail: "expected JSON array in devices response" }
+    }
+}
+
+/// Formats a single /v1/devices/{id} object (or {"device":{...}}) as validated JSON or key/value lines.
+priv fn cl_format_device_show(body_json: str, as_json: bool) -> str fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "device response")?
+    if as_json {
+        return body_json.clone()
+    }
+    let item = match cl_json_obj_get(parsed, "device") {
+        .Some(v) => if v.is_object() { v.clone() } else { parsed.clone() }
+        .None => parsed.clone()
+    }
+    let path = cl_sanitize_tsv_cell(cl_json_str_field(item, "path", ""))
+    let id = cl_sanitize_tsv_cell(cl_json_first_str(item, "id", "thing_id", ""))
+    let name_primary = cl_json_first_str(item, "name", "display_name", "")
+    let name = cl_sanitize_tsv_cell(if name_primary.len() > 0u64 {
+        move name_primary
+    } else {
+        cl_json_str_field(item, "own_name", "")
+    })
+    let kind = cl_sanitize_tsv_cell(cl_json_kind_field(item))
+    let room_raw = cl_json_str_field(item, "room", "")
+    let room = cl_sanitize_tsv_cell(if room_raw.len() > 0u64 { move room_raw } else { "-" })
+    let summary = cl_sanitize_tsv_cell(cl_json_str_field(item, "summary", ""))
+    let out: str = ""
+    out.push("path: $path\n")
+    out.push("id: $id\n")
+    out.push("name: $name\n")
+    out.push("kind: $kind\n")
+    out.push("room: $room\n")
+    out.push("summary: $summary\n")
+    out
+}
+
+/// Formats /v1/rooms JSON as validated raw JSON or TSV lines.
+priv fn cl_format_rooms(body_json: str, as_json: bool) -> str fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "rooms response")?
+    if as_json {
+        return body_json.clone()
+    }
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "rooms")
+        _ => Option<std.json.Value>.None
+    }
+    let out: str = ""
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let id = cl_sanitize_tsv_cell(cl_json_str_field(it, "id", ""))
+                let name = cl_sanitize_tsv_cell(cl_json_str_field(it, "name", ""))
+                let count = cl_json_num_text(it, "device_count", "0")
+                out.push("$id\t$name\t$count\n")
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    out
+}
+
+/// Formats /v1/scenes JSON as validated raw JSON or TSV lines.
+priv fn cl_format_scenes(body_json: str, as_json: bool) -> str fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "scenes response")?
+    if as_json {
+        return body_json.clone()
+    }
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "scenes")
+        _ => Option<std.json.Value>.None
+    }
+    let out: str = ""
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let id = cl_sanitize_tsv_cell(cl_json_str_field(it, "id", ""))
+                let name = cl_sanitize_tsv_cell(cl_json_str_field(it, "name", ""))
+                out.push("$id\t$name\n")
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    out
+}
+
+/// Formats /v1/routines JSON as validated raw JSON or TSV lines.
+priv fn cl_format_routines(body_json: str, as_json: bool) -> str fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "routines response")?
+    if as_json {
+        return body_json.clone()
+    }
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "routines")
+        _ => Option<std.json.Value>.None
+    }
+    let out: str = ""
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let id = cl_sanitize_tsv_cell(cl_json_str_field(it, "id", ""))
+                let name = cl_sanitize_tsv_cell(cl_json_str_field(it, "name", ""))
+                let enabled = if cl_json_bool_field(it, "enabled", false) { "enabled" } else { "disabled" }
+                out.push("$id\t$enabled\t$name\n")
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    out
+}
+
+/// Formats /v1/integrations JSON as validated raw JSON or TSV lines.
+priv fn cl_format_integrations(body_json: str, as_json: bool) -> str fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "integrations response")?
+    if as_json {
+        return body_json.clone()
+    }
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "integrations")
+        _ => Option<std.json.Value>.None
+    }
+    let out: str = ""
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let id = cl_sanitize_tsv_cell(cl_json_str_field(it, "id", ""))
+                let state = cl_sanitize_tsv_cell(cl_json_first_str(it, "state", "status", ""))
+                let name = cl_sanitize_tsv_cell(cl_json_str_field(it, "name", ""))
+                let detail = cl_sanitize_tsv_cell(cl_json_first_str(it, "detail", "message", ""))
+                out.push("$id\t$state\t$name\t$detail\n")
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    out
+}
+
+/// Formats /v1/approvals JSON as validated raw JSON or TSV lines.
+priv fn cl_format_approvals(body_json: str, as_json: bool) -> str fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "approvals response")?
+    if as_json {
+        return body_json.clone()
+    }
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "approvals")
+        _ => Option<std.json.Value>.None
+    }
+    let out: str = ""
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let id = cl_sanitize_tsv_cell(cl_json_str_field(it, "id", ""))
+                let device = cl_sanitize_tsv_cell(cl_json_first_str(it, "device_name", "device_path", ""))
+                let action = cl_sanitize_tsv_cell(cl_json_first_str(it, "action", "schema", ""))
+                let change = cl_sanitize_tsv_cell(cl_json_str_field(it, "change", ""))
+                let requester = cl_sanitize_tsv_cell(cl_json_first_str(it, "requested_by", "principal", ""))
+                out.push("$id\t$device\t$action\t$change\t$requester\n")
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    out
+}
+
+/// Formats /v1/admin/error-logs JSON as validated raw JSON or TSV lines.
+priv fn cl_format_logs(body_json: str, as_json: bool) -> str fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "error logs response")?
+    if as_json {
+        return body_json.clone()
+    }
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "entries")
+        _ => Option<std.json.Value>.None
+    }
+    let out: str = ""
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let ts = cl_sanitize_tsv_cell(cl_json_str_field(it, "timestamp", ""))
+                let level = cl_sanitize_tsv_cell(cl_json_str_field(it, "level", ""))
+                let target = cl_sanitize_tsv_cell(cl_json_str_field(it, "target", ""))
+                let msg = cl_sanitize_tsv_cell(cl_json_str_field(it, "message", ""))
+                out.push("$ts\t$level\t$target\t$msg\n")
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    out
+}
+
+/// Formats /v1/hub + /v1/health status JSON into a compact summary line or raw JSON.
+priv fn cl_format_status(hub_json: str, health_json: str, as_json: bool) -> str fails { CliError } {
+    let hub_val = cl_parse_json_value(hub_json, "hub status")?
+    let health_val = cl_parse_json_value(health_json, "health status")?
+    if as_json {
+        let ob = std.json.object()
+        ob.push("hub", hub_val)
+        ob.push("health", health_val)
+        return std.json.encode(ob.finish())
+    }
+    let ok = cl_json_bool_field(health_val, "ok", false)
+    let ok_str = if ok { "true" } else { "false" }
+    let hub_ver = cl_json_str_field(hub_val, "version", "")
+    let ver_raw = if hub_ver.len() > 0u64 {
+        hub_ver
+    } else {
+        cl_json_str_field(health_val, "version", "unknown")
+    }
+    let version = cl_sanitize_tsv_cell(ver_raw)
+    let devices = cl_json_num_text(hub_val, "device_count", "0")
+    let traits = cl_json_num_text(hub_val, "trait_count", "0")
+    let rules = cl_json_num_text(hub_val, "rule_count", "0")
+    "ok=$ok_str version=$version devices=$devices traits=$traits rules=$rules\n"
+}
+
+/// Formats one parsed SSE message from /v1/events for wrath watch output.
+priv fn cl_format_sse_event(msg: wrath_net.SseMessage, as_json: bool) -> str {
+    if as_json {
+        return std.json.encode(msg)
+    }
+    let name = if msg.event_name.len() > 0u64 {
+        msg.event_name.clone()
+    } else {
+        "message"
+    }
+    "[$name] ${msg.data}\n"
+}
+
+/// Extracts error.code from Rust's nested API error envelope, if present and non-empty.
+priv fn cl_extract_nested_error_code(body_json: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(body_json, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(root) = parsed else { return Option<str>.None }
+    let .Some(err_obj) = cl_json_obj_get(root, "error") else { return Option<str>.None }
+    let code = cl_json_str_field(err_obj, "code", "")
+    if code.len() > 0u64 {
+        return .Some(move code)
+    }
+    Option<str>.None
+}
+
+/// Extracts error.message or error.code from Rust's nested API error envelope, if present.
+priv fn cl_extract_nested_error_message(body_json: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(body_json, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(root) = parsed else { return Option<str>.None }
+    let .Some(err_obj) = cl_json_obj_get(root, "error") else { return Option<str>.None }
+    let msg = cl_json_str_field(err_obj, "message", "")
+    if msg.len() > 0u64 {
+        return .Some(move msg)
+    }
+    let code = cl_json_str_field(err_obj, "code", "")
+    if code.len() > 0u64 {
+        return .Some(move code)
+    }
+    Option<str>.None
+}
+
+/// Decoded POST /v1/requests response (Rust RequestResponse or legacy KernelEffect array).
+@derive(Eq, Show)
+priv enum ClRequestReply {
+    Outcome {
+        correlation_id: str
+        outcome_kind: str
+        rejection_reason: Option<str>
+        payload_json: Option<str>
+        change_state: Option<str>
+        undo_token: Option<str>
+    }
+    LegacyEffects { count: u64 }
+}
+
+/// Extracts a normalized rejection reason label from a JSON string or tagged object.
+priv fn cl_extract_rejection_reason(rv: std.json.Value) -> str {
+    let tagged = cl_json_str_field(rv, "type", "")
+    if tagged.len() > 0u64 {
+        return std.text.ascii_lower_str(tagged)
+    }
+    match rv {
+        std.json.Value.Str { value } => {
+            if value.len() > 0u64 { std.text.ascii_lower_str(value) } else { "rejected" }
+        }
+        std.json.Value.Object { keys, .. } => {
+            if keys.len() > 0u64 {
+                std.text.ascii_lower_str(keys.get(0u64).clone())
+            } else {
+                "rejected"
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.List { .. } => "rejected"
+    }
+}
+
+/// Parses outcome.kind from either Rust internally tagged EventKind or Blood string/tagged EventKind.
+priv fn cl_parse_outcome_kind(out_v: std.json.Value) -> (str, Option<str>) {
+    let .Some(kv) = cl_json_obj_get(out_v, "kind") else {
+        return ("unknown", Option<str>.None)
+    }
+    match kv {
+        std.json.Value.Str { value } => {
+            let lo = std.text.ascii_lower_str(value)
+            if lo == "rejection" {
+                ("rejection", .Some("rejected"))
+            } else if lo.len() > 0u64 {
+                (move lo, Option<str>.None)
+            } else {
+                ("unknown", Option<str>.None)
+            }
+        }
+        std.json.Value.Object { .. } => {
+            let tagged = std.text.ascii_lower_str(cl_json_str_field(kv, "type", ""))
+            if tagged == "rejection" {
+                let reason = match cl_json_obj_get(kv, "reason") {
+                    .Some(rv) => cl_extract_rejection_reason(rv)
+                    .None => "rejected"
+                }
+                return ("rejection", .Some(move reason))
+            }
+            if tagged.len() > 0u64 {
+                return (move tagged, Option<str>.None)
+            }
+            let first_key: str = match kv {
+                std.json.Value.Object { keys, .. } => {
+                    if keys.len() > 0u64 { keys.get(0u64).clone() } else { "" }
+                }
+                _ => ""
+            }
+            let lo = std.text.ascii_lower_str(first_key)
+            if lo == "rejection" {
+                let reason = match cl_json_obj_get(kv, first_key) {
+                    .Some(inner) => match cl_json_obj_get(inner, "reason") {
+                        .Some(rv) => cl_extract_rejection_reason(rv)
+                        .None => cl_extract_rejection_reason(inner)
+                    }
+                    .None => "rejected"
+                }
+                return ("rejection", .Some(move reason))
+            }
+            if lo.len() > 0u64 {
+                (move lo, Option<str>.None)
+            } else {
+                ("unknown", Option<str>.None)
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.List { .. } => ("unknown", Option<str>.None)
+    }
+}
+
+/// Decodes a POST /v1/requests response into RequestResponse (Outcome) or legacy array (LegacyEffects).
+priv fn cl_decode_request_response(body_json: str) -> ClRequestReply fails { CliError } {
+    let parsed = cl_parse_json_value(body_json, "request response")?
+    match parsed {
+        std.json.Value.List { items } => ClRequestReply.LegacyEffects { count: items.len() }
+        std.json.Value.Object { .. } => {
+            let .Some(cid_v) = cl_json_obj_get(parsed, "correlation_id") else {
+                fail CliError.HttpFailed { detail: "unexpected JSON object in request response: missing correlation_id" }
+            }
+            let .Some(out_v) = cl_json_obj_get(parsed, "outcome") else {
+                fail CliError.HttpFailed { detail: "unexpected JSON object in request response: missing outcome" }
+            }
+            if !(out_v is std.json.Value.Object { .. }) {
+                fail CliError.HttpFailed { detail: "invalid request response outcome: expected JSON object" }
+            }
+            let correlation_id: str = match cid_v {
+                std.json.Value.Str { value } => value.clone()
+                std.json.Value.Null => ""
+                std.json.Value.Object { .. } => cl_json_str_field(cid_v, "id", "")
+                std.json.Value.Bool { .. }
+                | std.json.Value.Number { .. }
+                | std.json.Value.List { .. } => std.json.encode(cid_v)
+            }
+            let (outcome_kind, rejection_reason) = cl_parse_outcome_kind(out_v)
+            let payload_json: Option<str> = match cl_json_obj_get(out_v, "payload") {
+                .Some(std.json.Value.Null) | .None => match cl_json_obj_get(out_v, "payload_json") {
+                    .Some(std.json.Value.Str { value }) => .Some(value.clone())
+                    .Some(_) | .None => Option<str>.None
+                }
+                .Some(pv) => .Some(std.json.encode(pv))
+            }
+            let change_state: Option<str> = Option<str>.None
+            let undo_token: Option<str> = Option<str>.None
+            if cl_json_obj_get(parsed, "change") is .Some(cv) {
+                match cv {
+                    std.json.Value.Str { value } => {
+                        if value.len() > 0u64 {
+                            change_state = .Some(value.clone())
+                        }
+                    }
+                    std.json.Value.Object { .. } => {
+                        let st = cl_json_str_field(cv, "state", "")
+                        if st.len() > 0u64 {
+                            change_state = .Some(move st)
+                        }
+                        let ut = cl_json_str_field(cv, "undo_token", "")
+                        if ut.len() > 0u64 {
+                            undo_token = .Some(move ut)
+                        }
+                    }
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.List { .. } => ()
+                }
+            }
+            ClRequestReply.Outcome {
+                correlation_id: move correlation_id
+                outcome_kind: move outcome_kind
+                rejection_reason: move rejection_reason
+                payload_json: move payload_json
+                change_state: move change_state
+                undo_token: move undo_token
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } => {
+            fail CliError.HttpFailed { detail: "expected JSON object or array in request response" }
+        }
+    }
+}
+
+/// Formats a POST /v1/requests response as validated JSON or a concise status line; fails on Rejection.
+priv fn cl_format_request_response(body_json: str, as_json: bool) -> str fails { CliError } {
+    let reply = cl_decode_request_response(body_json)?
+    match reply {
+        ClRequestReply.Outcome {
+            correlation_id,
+            outcome_kind,
+            rejection_reason,
+            payload_json,
+            change_state,
+            undo_token,
+        } => {
+            if rejection_reason is .Some(reason) {
+                let status: u16 = if reason == "denied" {
+                    403u16
+                } else if reason == "rate_limited" {
+                    429u16
+                } else if reason == "timeout" {
+                    504u16
+                } else {
+                    422u16
+                }
+                let rej_code = if reason.len() > 0u64 { reason.clone() } else { "rejected" }
+                fail CliError.ApiFailed { status: status, code: move rej_code, message: "request rejected: $reason" }
+            }
+            if as_json {
+                return body_json.clone()
+            }
+            let out: str = "ok"
+            if outcome_kind.len() > 0u64 && outcome_kind != "unknown" {
+                out.push(" outcome=${cl_sanitize_tsv_cell(outcome_kind)}")
+            }
+            if correlation_id.len() > 0u64 {
+                out.push(" correlation_id=${cl_sanitize_tsv_cell(correlation_id)}")
+            }
+            if change_state is .Some(cs) {
+                out.push(" change=${cl_sanitize_tsv_cell(cs)}")
+            }
+            if undo_token is .Some(ut) {
+                out.push(" undo_token=${cl_sanitize_tsv_cell(ut)}")
+            }
+            if payload_json is .Some(pj) {
+                out.push(" payload=${cl_sanitize_tsv_cell(pj)}")
+            }
+            out.push("\n")
+            out
+        }
+        ClRequestReply.LegacyEffects { count } => {
+            if as_json {
+                return body_json.clone()
+            }
+            "ok effects=$count\n"
+        }
+    }
+}
+
+/// Maps a CliError to Rust wrath's documented exit codes (0 ok, 1 failed, 2 usage,
+/// 3 can't reach hub, 4 not signed in or not allowed, 5 not found).
+priv fn cl_exit_code_for_error(err: CliError) -> u8 {
+    match err {
+        CliError.InvalidArgs { .. } => 2u8
+        CliError.Unreachable { .. } => 3u8
+        CliError.ApiFailed { status, code, .. } => {
+            if status == 401u16 || status == 403u16 {
+                4u8
+            } else if status == 404u16 || std.text.starts_with(code, "unknown_") {
+                5u8
+            } else {
+                1u8
+            }
+        }
+        CliError.Unwired
+        | CliError.HttpFailed { .. }
+        | CliError.IoFailed { .. } => 1u8
+    }
+}
+
+/// Returns the stable snake_case problem code for a CliError (matching Rust wrath-cli).
+priv fn cl_error_code(err: CliError) -> str {
+    match err {
+        CliError.Unwired => "unwired"
+        CliError.InvalidArgs { .. } => "usage"
+        CliError.Unreachable { timeout, .. } => if timeout { "hub_timeout" } else { "hub_unreachable" }
+        CliError.HttpFailed { .. } => "unexpected_answer"
+        CliError.ApiFailed { status, code, .. } => {
+            let clean = cl_sanitize_error_detail(code)
+            if clean.len() > 0u64 {
+                clean
+            } else if status == 401u16 {
+                "invalid_token"
+            } else if status == 403u16 {
+                "not_allowed"
+            } else if status == 404u16 {
+                "not_found"
+            } else if status >= 500u16 {
+                "internal"
+            } else {
+                "api_error"
+            }
+        }
+        CliError.IoFailed { .. } => "io_error"
+    }
+}
+
+/// Returns the sanitized single-line problem message for a CliError (without bearer/URL secrets).
+priv fn cl_error_message(err: CliError) -> str {
+    match err {
+        CliError.Unwired => "command is not wired"
+        CliError.InvalidArgs { detail } => cl_sanitize_error_detail(detail)
+        CliError.Unreachable { detail, .. } => cl_sanitize_error_detail(detail)
+        CliError.HttpFailed { detail } => cl_sanitize_error_detail(detail)
+        CliError.ApiFailed { status, code, message } => {
+            let clean = cl_sanitize_error_detail(message)
+            if clean.len() > 0u64 {
+                clean
+            } else {
+                let c = cl_sanitize_error_detail(code)
+                if c.len() > 0u64 { c } else { "api error ($status)" }
+            }
+        }
+        CliError.IoFailed { detail } => cl_sanitize_error_detail(detail)
+    }
+}
+
+/// Formats a CliError into a concise single-line stderr message.
+priv fn cl_format_error(err: CliError) -> str {
+    match err {
+        CliError.Unwired => "wrath: command is not wired\n"
+        CliError.InvalidArgs { detail } => "wrath: ${cl_sanitize_error_detail(detail)}\n"
+        CliError.Unreachable { timeout, detail } => {
+            if timeout {
+                "wrath: hub timeout: ${cl_sanitize_error_detail(detail)}\n"
+            } else {
+                "wrath: cannot reach hub: ${cl_sanitize_error_detail(detail)}\n"
+            }
+        }
+        CliError.HttpFailed { detail } => "wrath: http error: ${cl_sanitize_error_detail(detail)}\n"
+        CliError.ApiFailed { status, message, .. } => {
+            "wrath: api error ($status): ${cl_sanitize_error_detail(message)}\n"
+        }
+        CliError.IoFailed { detail } => "wrath: io error: ${cl_sanitize_error_detail(detail)}\n"
+    }
+}
+
+/// Formats a CliError as Rust wrath's JSON problem object: {"error":{"code":"...","message":"..."}}.
+priv fn cl_format_error_json(err: CliError) -> str {
+    let code = cl_error_code(err)
+    let message = cl_error_message(err)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

@@ -1,0 +1,2146 @@
+namespace wrath_adapters
+
+priv const AATV_DEFAULT_PORT: u16 = 7000u16
+priv const AATV_DEFAULT_COMPANION_PORT: u16 = 49_152u16
+priv const AATV_POLL_INTERVAL_MS: u64 = 15_000u64
+priv const AATV_UNPAIRED_POLL_MS: u64 = 30_000u64
+priv const AATV_KEEPALIVE_MS: u64 = 60_000u64
+priv const AATV_MAX_HOST_BYTES: u64 = 253u64
+priv const AATV_MAX_LABEL_BYTES: u64 = 63u64
+priv const AATV_MAX_ID_BYTES: u64 = 64u64
+priv const AATV_MAX_BUNDLE_ID_BYTES: u64 = 128u64
+priv const AATV_MAX_URI_BYTES: u64 = 2048u64
+priv const AATV_MAX_TEXT_BYTES: u64 = 256u64
+priv const AATV_MAX_FRAME_PAYLOAD: u64 = 65_536u64
+priv const AATV_MAX_FRAMES_PER_CHUNK: u64 = 64u64
+priv const AATV_MAX_INFO_BYTES: u64 = 262_144u64
+priv const AATV_MAX_POSITION_SECS: f64 = 31_536_000.0f64
+priv const AATV_FRAME_CONTROL: u8 = 1u8
+priv const AATV_FRAME_EVENT: u8 = 2u8
+priv const AATV_FRAME_KEEPALIVE: u8 = 3u8
+priv const AATV_PAIR_STAGE_PAIRED: u8 = 4u8
+priv const AATV_USER_AGENT: str = "Wrath-AirPlay/1.0"
+priv const AATV_CT_BPLIST: str = "application/x-apple-binary-plist"
+priv const AATV_CT_PARAMS: str = "text/parameters"
+priv const AATV_CONN_ID: str = "companion"
+priv const AATV_TIMER_POLL: str = "poll"
+priv const AATV_TIMER_KEEPALIVE: str = "keepalive"
+priv const AATV_SECRET_PREFIX: str = "secret://"
+priv const AATV_MAX_SECRET_NAME_BYTES: u64 = 128u64
+priv const AATV_MAX_KEY_TEXT_BYTES: u64 = 4096u64
+priv const AATV_MIN_KEY_BYTES: u64 = 16u64
+priv const AATV_MIN_SALT_BYTES: u64 = 8u64
+priv const AATV_DEFAULT_PAIRING_KEY_REF: str = "secret://appletv_pairing_key"
+priv const AATV_DEFAULT_CREDENTIAL_REF: str = "secret://appletv_credentials"
+
+/// Resolved legacy, AirPlay HTTP, and Companion Link TCP ports.
+@derive(Copy, Eq)
+priv struct AatvPorts {
+    port: u16
+    airplay_port: u16
+    companion_port: u16
+}
+
+/// Wire-serialized Apple TV adapter state (strict superset of AppleTvState).
+@derive(Eq, Show, std.Json)
+priv struct AatvWireState {
+    host: str
+    port: u16
+    airplay_port: u16
+    companion_port: u16
+    identifier: str
+    paired: bool
+    pair_stage: u8
+    next_xid: u32
+    playback_state: str
+    mounted: bool
+    credential_ref: str
+    client_key_id: str
+    server_key_id: str
+    handshake_verified: bool
+    pending_pair_req: str
+    pending_pair_xid: u32
+    last_info_mp_json: str = ""
+}
+
+/// Looks up key in a JSON object value, returning None if absent.
+priv fn aatv_obj_get(doc: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(doc.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Parses a JSON string as an object, returning None if malformed or not an object.
+priv fn aatv_parse_json_obj(raw: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(raw, 32u64)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if parsed is Option.Some(v) && v is std.json.Value.Object { .. } {
+        return Option<std.json.Value>.Some(v.clone())
+    }
+    Option<std.json.Value>.None
+}
+
+/// Reads an optional string field from a JSON object.
+priv fn aatv_opt_str(doc: std.json.Value, key: str) -> Option<str> {
+    if aatv_obj_get(doc, key) is Option.Some(v) { v.as_str() } else { Option<str>.None }
+}
+
+/// Reads a required, trimmed, lowercased string field for a command payload.
+priv fn aatv_req_cmd_word(doc: std.json.Value, key: str, msg: str) -> str fails { AdapterError } {
+    match aatv_opt_str(doc, key) {
+        Option.Some(s) => std.text.ascii_lower_str(std.text.trim(s))
+        Option.None => fail AdapterError.InvalidCommand { detail: msg.clone() }
+    }
+}
+
+/// Returns true iff doc contains key with a non-null JSON value.
+priv fn aatv_has_non_null(doc: std.json.Value, key: str) -> bool {
+    match aatv_obj_get(doc, key) {
+        Option.Some(v) => !(v is std.json.Value.Null)
+        Option.None => false
+    }
+}
+
+/// Reads an optional non-null string field, failing when present with a non-string type.
+priv fn aatv_opt_str_strict(doc: std.json.Value, key: str, as_proto: bool) -> Option<str> fails { AdapterError } {
+    match aatv_obj_get(doc, key) {
+        Option.None => Option<str>.None
+        Option.Some(v) => {
+            if v is std.json.Value.Null {
+                Option<str>.None
+            } else {
+                match v.as_str() {
+                    Option.Some(s) => Option<str>.Some(s)
+                    Option.None => {
+                        if as_proto {
+                            fail AdapterError.ProtocolError { detail: "field $key must be a string" }
+                        }
+                        fail AdapterError.InvalidCommand { detail: "field $key must be a string" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Strips ASCII/C1 controls, bidirectional overrides, collapses whitespace, and bounds UTF-8 length.
+priv fn aatv_sanitize_text(raw: str, max_bytes: u64) -> str {
+    wrath_sdk.sanitize_name(ains_strip_bidi_and_c1(raw), max_bytes)
+}
+
+/// Validates a vault secret name (1..=128 ASCII [A-Za-z0-9._-], excluding "." and "..").
+priv fn aatv_is_valid_secret_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > AATV_MAX_SECRET_NAME_BYTES || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = std.text.is_ascii_alnum(b) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a "secret://<name>" vault reference and returns its canonical trimmed form.
+priv fn aatv_validate_secret_ref(raw: str) -> Option<str> {
+    let trimmed: str = std.text.trim(raw)
+    if !std.text.starts_with(trimmed, AATV_SECRET_PREFIX) {
+        return Option<str>.None
+    }
+    let tail: str = trimmed[AATV_SECRET_PREFIX.len()..trimmed.len()].clone()
+    if !aatv_is_valid_secret_name(tail) {
+        return Option<str>.None
+    }
+    Option<str>.Some(std.text.concat(AATV_SECRET_PREFIX, tail))
+}
+
+/// Returns true iff id has the exact canonical form "sha256:<64 lowercase hex digits>".
+priv fn aatv_is_valid_sha256_id(id: str) -> bool {
+    if id.len() != 71u64 || !std.text.starts_with(id, "sha256:") {
+        return false
+    }
+    for i in 7u64..71u64 {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff id is a valid stored key identifier (vault ref or SHA-256 fingerprint).
+priv fn aatv_is_valid_key_id(id: str) -> bool {
+    if id.len() == 0u64 || std.text.trim(id) != id {
+        return false
+    }
+    if aatv_validate_secret_ref(id) is Option.Some(_) {
+        return true
+    }
+    aatv_is_valid_sha256_id(id)
+}
+
+/// Returns true iff at least one byte in bytes is non-zero.
+priv fn aatv_has_nonzero_byte(bytes: Vec<u8>) -> bool {
+    for i in 0u64..bytes.len() {
+        if bytes[i] != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff s is non-empty, even-length, and exclusively ASCII hexadecimal digits.
+priv fn aatv_is_all_hex(s: str) -> bool {
+    if s.len() == 0u64 || (s.len() & 1u64) != 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes hex or standard base64 key/proof bytes, requiring at least min_len and a non-zero byte.
+priv fn aatv_decode_key_bytes(raw: str, min_len: u64) -> Option<Vec<u8>> {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() == 0u64 || trimmed.len() > AATV_MAX_KEY_TEXT_BYTES {
+        return Option<Vec<u8>>.None
+    }
+    let decoded: Option<Vec<u8>> = if aatv_is_all_hex(trimmed) {
+        try {
+            Option<Vec<u8>>.Some(std.enc.hex_decode_vec(trimmed)?)
+        } catch {
+            std.Malformed { .. } => Option<Vec<u8>>.None
+        }
+    } else {
+        try {
+            Option<Vec<u8>>.Some(std.enc.base64_decode_vec(trimmed, std.enc.Base64.Standard)?)
+        } catch {
+            std.Malformed { .. } => Option<Vec<u8>>.None
+        }
+    }
+    match decoded {
+        Option.Some(bytes) => {
+            if bytes.len() >= min_len && aatv_has_nonzero_byte(bytes) {
+                Option<Vec<u8>>.Some(move bytes)
+            } else {
+                Option<Vec<u8>>.None
+            }
+        }
+        Option.None => Option<Vec<u8>>.None
+    }
+}
+
+/// Parses a key field into a safe non-secret identifier (vault ref or SHA-256 fingerprint).
+priv fn aatv_parse_key_id(raw: str, allow_public_bytes: bool) -> Option<str> {
+    if aatv_validate_secret_ref(raw) is Option.Some(sref) {
+        return Option<str>.Some(move sref)
+    }
+    if !allow_public_bytes {
+        return Option<str>.None
+    }
+    match aatv_decode_key_bytes(raw, AATV_MIN_KEY_BYTES) {
+        Option.Some(bytes) => {
+            let sl: [u8] = bytes.view_of()
+            let digest: [u8; 32] = std.crypto.sha256(sl)
+            Option<str>.Some(std.text.concat("sha256:", std.enc.hex_32(digest)))
+        }
+        Option.None => Option<str>.None
+    }
+}
+
+/// Constant-time equality comparison for two strings of equal length.
+priv fn aatv_ct_eq_str(a: str, b: str) -> bool {
+    a.len() == b.len() && std.crypto.ct_eq(a, b)
+}
+
+/// Returns true iff state holds distinct valid client/server key identifiers and a verified handshake.
+priv fn aatv_has_usable_credentials(state: AatvWireState) -> bool {
+    state.handshake_verified
+        && aatv_is_valid_key_id(state.client_key_id)
+        && aatv_is_valid_key_id(state.server_key_id)
+        && state.client_key_id != state.server_key_id
+}
+
+/// Clears pairing state, handshake verification, key identifiers, and in-flight pairing request.
+priv fn aatv_reset_pairing(mut state: AatvWireState) {
+    state.paired = false
+    state.pair_stage = 0u8
+    state.handshake_verified = false
+    state.client_key_id = ""
+    state.server_key_id = ""
+    state.pending_pair_req = ""
+    state.pending_pair_xid = 0u32
+}
+
+/// Returns the active vault secret reference to attach to authenticated AirPlay HTTP requests.
+priv fn aatv_active_secret_ref(state: AatvWireState) -> Option<str> {
+    if !state.paired || !aatv_has_usable_credentials(state) {
+        return Option<str>.None
+    }
+    if state.credential_ref.len() > 0u64 {
+        return Option<str>.Some(state.credential_ref.clone())
+    }
+    if std.text.starts_with(state.client_key_id, AATV_SECRET_PREFIX) {
+        return Option<str>.Some(state.client_key_id.clone())
+    }
+    Option<str>.Some(AATV_DEFAULT_CREDENTIAL_REF)
+}
+
+/// Reads the first present key from keys in doc as a string; fails if present with a non-string value.
+priv fn aatv_pick_first_str(
+    doc: std.json.Value,
+    keys: Vec<str>,
+    as_settings: bool,
+) -> Option<str> fails { AdapterError } {
+    for i in 0u64..keys.len() {
+        let k: str = keys[i].clone()
+        match aatv_obj_get(doc, k) {
+            Option.None => {}
+            Option.Some(v) => {
+                if v is std.json.Value.Null {
+                    // Treat explicit null as absent.
+                } else {
+                    match v.as_str() {
+                        Option.Some(s) => return Option<str>.Some(s)
+                        Option.None => {
+                            if as_settings {
+                                fail AdapterError.InvalidSettings { detail: "setting $k must be a string" }
+                            }
+                            fail AdapterError.ProtocolError { detail: "field $k must be a string" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true iff a decoded pairing reply dict carries a non-zero / non-empty error indicator.
+priv fn aatv_reply_has_error(obj: std.json.Value) -> bool {
+    match aatv_obj_get(obj, "error") {
+        Option.None => false
+        Option.Some(ev) => {
+            if ev is std.json.Value.Null {
+                false
+            } else if ev.as_i64() is Option.Some(code) {
+                code != 0i64
+            } else if ev.as_str() is Option.Some(msg) {
+                std.text.trim(msg).len() > 0u64
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Returns true iff s is one of the canonical playback_state strings.
+priv fn aatv_is_valid_playback_state(s: str) -> bool {
+    s == "idle" || s == "playing" || s == "paused" || s == "stopped" || s == "buffering"
+}
+
+/// Builds a canonical path prefixed by base using the slugified device identifier.
+priv fn aatv_slug_path(base: str, identifier: str) -> str {
+    let slug: str = wrath_sdk.slugify_segment(identifier, 95u8)
+    let out: str = std.text.with_capacity(base.len() + slug.len() + 8u64)
+    out.push(base)
+    out.push(if slug.len() > 0u64 { slug } else { "default" })
+    out
+}
+
+priv fn aatv_status_path(identifier: str) -> str { aatv_slug_path("/services/appletv/", identifier) }
+priv fn aatv_device_path(identifier: str) -> str { aatv_slug_path("/devices/appletv/", identifier) }
+
+priv fn aatv_schemas_emitted() -> Vec<str> {
+    ["media_player@1", "playback@1", "volume@1", "media@1", "appletv.status@1"]
+}
+
+priv fn aatv_schemas_accepted() -> Vec<str> {
+    ["media_player@1", "playback@1", "volume@1", "appletv.remote@1", "appletv.pair@1"]
+}
+
+/// Returns true iff raw parses as a valid IPv4 literal.
+priv fn aatv_try_parse_ip4(raw: str) -> Option<wrath_sdk.Ip4> {
+    let res: Result<wrath_sdk.Ip4, wrath_sdk.SdkError> = try wrath_sdk.parse_ip4(raw)
+    match res {
+        Result.Ok { value } => Option<wrath_sdk.Ip4>.Some(value)
+        Result.Err { error: _ } => Option<wrath_sdk.Ip4>.None
+    }
+}
+
+/// Returns true iff lower names a cloud metadata endpoint.
+priv fn aatv_is_metadata_host(lower: str) -> bool {
+    lower == "metadata"
+        || lower == "metadata.google.internal"
+        || lower == "instance-data"
+        || lower == "instance-data.ec2.internal"
+        || std.text.starts_with(lower, "metadata.")
+        || std.text.starts_with(lower, "instance-data.")
+}
+
+/// Returns true iff ip is loopback (127.0.0.0/8) or RFC1918 private (excludes 169.254/16).
+priv fn aatv_is_allowed_ip4(ip: wrath_sdk.Ip4) -> bool {
+    let a: u32 = (ip.bits >> 24u32) & 0xFFu32
+    let b: u32 = (ip.bits >> 16u32) & 0xFFu32
+    a == 10u32 || a == 127u32 || (a == 172u32 && b >= 16u32 && b <= 31u32) || (a == 192u32 && b == 168u32)
+}
+
+/// Validates syntactic structure of a lowercase IPv6 literal without embedded IPv4.
+priv fn aatv_is_valid_ip6_groups(lower: str) -> bool {
+    let n: u64 = lower.len()
+    if n < 2u64 || n > 39u64 { return false }
+    if lower == "::" { return true }
+    let saw_double: bool = false
+    let groups: u64 = 0u64
+    let i: u64 = 0u64
+    if lower.byte(0u64) == 58u8 {
+        if lower.byte(1u64) != 58u8 { return false }
+        saw_double = true
+        i = 2u64
+    }
+    while i < n {
+        if lower.byte(i) == 58u8 { return false }
+        let digits: u64 = 0u64
+        while i < n && lower.byte(i) != 58u8 {
+            if !std.text.is_ascii_hexdigit(lower.byte(i)) { return false }
+            digits += 1u64
+            if digits > 4u64 { return false }
+            i += 1u64
+        }
+        groups += 1u64
+        if groups > 8u64 { return false }
+        if i == n { break }
+        i += 1u64
+        if i == n { return false }
+        if lower.byte(i) == 58u8 {
+            if saw_double { return false }
+            saw_double = true
+            i += 1u64
+            if i == n { break }
+        }
+    }
+    if saw_double { groups < 8u64 } else { groups == 8u64 }
+}
+
+/// Returns true iff lower is a single-label all-decimal or 0x-hex numeric alias (SSRF risk).
+priv fn aatv_is_numeric_single_label(lower: str) -> bool {
+    let n: u64 = lower.len()
+    if n == 0u64 { return false }
+    if n >= 3u64 && lower.byte(0u64) == 48u8 && lower.byte(1u64) == 120u8 {
+        let all_hex: bool = true
+        for i in 2u64..n {
+            if !std.text.is_ascii_hexdigit(lower.byte(i)) {
+                all_hex = false
+                break
+            }
+        }
+        if all_hex { return true }
+    }
+    for i in 0u64..n {
+        if !std.text.is_ascii_digit(lower.byte(i)) { return false }
+    }
+    true
+}
+
+/// Returns true iff lower is ::1, fc00::/7 (excluding fe80::/10), or ::ffff:<allowed-ip4>.
+priv fn aatv_is_allowed_ip6(lower: str) -> bool {
+    if lower == "::1" { return true }
+    if lower.len() > 7u64 && std.text.starts_with(lower, "::ffff:") {
+        return match aatv_try_parse_ip4(lower[7u64..lower.len()].clone()) {
+            Option.Some(ip) => aatv_is_allowed_ip4(ip)
+            Option.None => false
+        }
+    }
+    if !aatv_is_valid_ip6_groups(lower) { return false }
+    if lower.len() >= 5u64 && (std.text.starts_with(lower, "fc") || std.text.starts_with(lower, "fd")) {
+        return lower.byte(4u64) == 58u8
+    }
+    false
+}
+
+/// Validates DNS label syntax; returns Some(has_dot) or None.
+priv fn aatv_validate_dns_labels(lower: str) -> Option<bool> {
+    let n: u64 = lower.len()
+    if n == 0u64 || lower.byte(0u64) == 46u8 || lower.byte(n - 1u64) == 46u8 {
+        return Option<bool>.None
+    }
+    let has_dot: bool = false
+    let label_len: u64 = 0u64
+    let prev: u8 = 46u8
+    for i in 0u64..n {
+        let b: u8 = lower.byte(i)
+        if b == 46u8 {
+            if label_len == 0u64 || label_len > AATV_MAX_LABEL_BYTES || prev == 45u8 { return Option<bool>.None }
+            has_dot = true
+            label_len = 0u64
+        } else if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == 45u8 {
+            if label_len == 0u64 && b == 45u8 { return Option<bool>.None }
+            label_len += 1u64
+        } else {
+            return Option<bool>.None
+        }
+        prev = b
+    }
+    if label_len == 0u64 || label_len > AATV_MAX_LABEL_BYTES || prev == 45u8 { return Option<bool>.None }
+    Option<bool>.Some(has_dot)
+}
+
+/// Validates a strictly local LAN / loopback host, returning the normalized host or an error message.
+priv fn aatv_check_local_host(raw: str) -> Result<str, str> {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() == 0u64 || trimmed.len() > AATV_MAX_HOST_BYTES {
+        return Result.Err { error: "host must be 1..=253 bytes" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == 47u8 || b == 92u8 || b == 64u8 || b == 63u8 || b == 35u8 || b == 37u8 {
+            return Result.Err { error: "host contains forbidden character" }
+        }
+    }
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    let unwrapped: str = if lower.len() >= 2u64 && lower.byte(0u64) == 91u8 && lower.byte(lower.len() - 1u64) == 93u8 {
+        lower[1u64..lower.len() - 1u64].clone()
+    } else {
+        lower.clone()
+    }
+    if aatv_is_metadata_host(unwrapped) {
+        return Result.Err { error: "metadata hostnames are forbidden" }
+    }
+    if std.text.contains(unwrapped, ":") {
+        if aatv_is_allowed_ip6(unwrapped) { return Result.Ok { value: unwrapped } }
+        return Result.Err { error: "IPv6 host must be loopback or unique-local" }
+    }
+    if aatv_try_parse_ip4(unwrapped) is Option.Some(ip) {
+        if aatv_is_allowed_ip4(ip) { return Result.Ok { value: unwrapped } }
+        return Result.Err { error: "IPv4 host must be loopback or RFC1918 private" }
+    }
+    let has_dot: bool = match aatv_validate_dns_labels(unwrapped) {
+        Option.Some(d) => d
+        Option.None => return Result.Err { error: "invalid hostname syntax" }
+    }
+    if !has_dot {
+        if aatv_is_numeric_single_label(unwrapped) {
+            return Result.Err { error: "numeric-only hostname is forbidden" }
+        }
+        return Result.Ok { value: unwrapped }
+    }
+    if std.text.ends_with(unwrapped, ".local")
+        || std.text.ends_with(unwrapped, ".lan")
+        || std.text.ends_with(unwrapped, ".home.arpa")
+        || std.text.ends_with(unwrapped, ".localdomain")
+    {
+        return Result.Ok { value: unwrapped }
+    }
+    Result.Err { error: "hostname must be single-label or use a local suffix" }
+}
+
+/// Validates a non-zero decimal port string.
+priv fn aatv_is_valid_port_str(port_str: str) -> bool {
+    try {
+        std.num.parse_u16(port_str)? > 0u16
+    } catch {
+        std.Malformed { .. } => false
+        std.Overflow {} => false
+    }
+}
+
+/// Validates a device identifier (safe single path segment, 1..=64 ASCII bytes).
+priv fn aatv_validate_identifier(raw: str) -> str fails { AdapterError } {
+    let trimmed: str = std.text.trim(raw)
+    let n: u64 = trimmed.len()
+    if n == 0u64 || n > AATV_MAX_ID_BYTES || trimmed == "." || trimmed == ".." {
+        fail AdapterError.InvalidSettings { detail: "identifier must be 1..=64 safe characters" }
+    }
+    if trimmed.byte(0u64) == 46u8 || trimmed.byte(n - 1u64) == 46u8 {
+        fail AdapterError.InvalidSettings { detail: "identifier cannot start or end with '.'" }
+    }
+    for i in 0u64..n {
+        let b: u8 = trimmed.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 58u8) {
+            fail AdapterError.InvalidSettings { detail: "identifier contains forbidden character" }
+        }
+    }
+    trimmed
+}
+
+/// Validates an AirPlay content URI: http/https scheme, no userinfo, local LAN host only.
+priv fn aatv_validate_media_uri(raw: str) -> str fails { AdapterError } {
+    let trimmed: str = std.text.trim(raw)
+    let n: u64 = trimmed.len()
+    if n == 0u64 || n > AATV_MAX_URI_BYTES {
+        fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "media URL length invalid" }
+    }
+    for i in 0u64..n {
+        let b: u8 = trimmed.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == 64u8 {
+            fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "media URL contains forbidden character" }
+        }
+    }
+    let rest_start: u64 = if std.text.starts_with(trimmed, "http://") {
+        7u64
+    } else if std.text.starts_with(trimmed, "https://") {
+        8u64
+    } else {
+        fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "media URL must use http or https" }
+    }
+    let auth_end: u64 = n
+    for i in rest_start..n {
+        let b: u8 = trimmed.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let auth: str = trimmed[rest_start..auth_end].clone()
+    if auth.len() == 0u64 {
+        fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "media URL missing host" }
+    }
+    let host_part: str = auth.clone()
+    if auth.byte(0u64) == 91u8 {
+        let close_idx: u64 = auth.len()
+        for i in 1u64..auth.len() {
+            if auth.byte(i) == 93u8 {
+                close_idx = i
+                break
+            }
+        }
+        if close_idx >= auth.len() {
+            fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "unclosed IPv6 bracket" }
+        }
+        host_part = auth[0u64..close_idx + 1u64].clone()
+        if close_idx + 1u64 < auth.len() {
+            if auth.byte(close_idx + 1u64) != 58u8 || !aatv_is_valid_port_str(auth[close_idx + 2u64..auth.len()].clone()) {
+                fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "invalid media URL port" }
+            }
+        }
+    } else {
+        for i in 0u64..auth.len() {
+            if auth.byte(i) == 58u8 {
+                host_part = auth[0u64..i].clone()
+                if !aatv_is_valid_port_str(auth[i + 1u64..auth.len()].clone()) {
+                    fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "invalid media URL port" }
+                }
+                break
+            }
+        }
+    }
+    match aatv_check_local_host(host_part) {
+        Result.Ok { value: _ } => trimmed
+        Result.Err { error: _ } => fail AdapterError.OriginRejected { url: trimmed.clone(), detail: "media URL host must be local LAN" }
+    }
+}
+
+/// Validates a reverse-DNS application bundle identifier.
+priv fn aatv_is_valid_bundle_id(raw: str) -> bool {
+    let n: u64 = raw.len()
+    if n < 3u64 || n > AATV_MAX_BUNDLE_ID_BYTES || raw.byte(0u64) == 46u8 || raw.byte(n - 1u64) == 46u8 {
+        return false
+    }
+    let has_dot: bool = false
+    let prev: u8 = 0u8
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        if b == 46u8 {
+            if prev == 46u8 { return false }
+            has_dot = true
+        } else if !(std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8) {
+            return false
+        }
+        prev = b
+    }
+    has_dot
+}
+
+priv fn aatv_is_valid_remote_key(key: str) -> bool {
+    key == "up" || key == "down" || key == "left" || key == "right" || key == "select"
+        || key == "menu" || key == "home" || key == "play_pause" || key == "volume_up" || key == "volume_down"
+}
+
+priv fn aatv_normalize_playback_state(raw: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "playing" || lower == "play" { Option<str>.Some("playing") }
+    else if lower == "paused" || lower == "pause" { Option<str>.Some("paused") }
+    else if lower == "stopped" || lower == "stop" { Option<str>.Some("stopped") }
+    else if lower == "buffering" || lower == "loading" { Option<str>.Some("buffering") }
+    else if lower == "idle" { Option<str>.Some("idle") }
+    else { Option<str>.None }
+}
+
+priv fn aatv_is_four_digits(s: str) -> bool {
+    s.len() == 4u64
+        && std.text.is_ascii_digit(s.byte(0u64))
+        && std.text.is_ascii_digit(s.byte(1u64))
+        && std.text.is_ascii_digit(s.byte(2u64))
+        && std.text.is_ascii_digit(s.byte(3u64))
+}
+
+/// Allocates the next non-zero Companion Link transaction identifier (wrapping u32).
+priv fn aatv_next_xid(mut state: AatvWireState) -> u32 {
+    let current: u32 = if state.next_xid == 0u32 { 1u32 } else { state.next_xid }
+    let next: u32 = std.u32.wrapping_add(current, 1u32)
+    state.next_xid = if next == 0u32 { 1u32 } else { next }
+    current
+}
+
+/// Encodes a single Companion Link 4-byte-framed bplist00 message.
+priv fn aatv_encode_companion_frame(
+    frame_type: u8,
+    msg_id: str,
+    xid: u32,
+    payload: std.json.Value,
+) -> Vec<u8> fails { AdapterError } {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("_i", std.json.Value.Str { value: msg_id.clone() })
+    ob.push("_x", aatv_bp_json_u64(xid.to_u64()))
+    ob.push("_p", payload)
+    let bp: Vec<u8> = bplist_encode_json(std.json.encode(ob.finish()))?
+    let n: u64 = bp.len()
+    if n > AATV_MAX_FRAME_PAYLOAD {
+        fail AdapterError.ProtocolError { detail: "companion frame payload exceeds maximum" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
+    out.push_byte(frame_type)
+    out.push_byte(((n >> 16u64) & 0xFFu64).to_u8())
+    out.push_byte(((n >> 8u64) & 0xFFu64).to_u8())
+    out.push_byte((n & 0xFFu64).to_u8())
+    let bp_slice: [u8] = bp.view_of()
+    out.push_bytes(bp_slice)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pushes a TcpSend effect carrying an encoded Companion Link frame.
+priv fn aatv_push_frame(
+    state: AatvWireState,
+    conn_id: str,
+    frame_type: u8,
+    msg_id: str,
+    xid: u32,
+    payload: std.json.Value,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    let frame: Vec<u8> = aatv_encode_companion_frame(frame_type, msg_id, xid, payload)?
+    effects.push(AdapterEffect.TcpSend {
+        conn_id: conn_id.clone()
+        host: state.host.clone()
+        port: state.companion_port
+        data: frame
+    })
+}
+
+priv fn aatv_push_remote_key(mut state: AatvWireState, key: str, mut effects: Vec<AdapterEffect>) fails { AdapterError } {
+    let xid: u32 = aatv_next_xid(mut state)
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("key", std.json.Value.Str { value: key.clone() })
+    aatv_push_frame(state, AATV_CONN_ID, AATV_FRAME_CONTROL, "appletv.remote_key", xid, ob.finish(), mut effects)?
+}
+
+priv fn aatv_push_respond(correlation_id: str, ok: bool, payload_json: str, mut effects: Vec<AdapterEffect>) {
+    effects.push(AdapterEffect.Respond {
+        correlation_id: correlation_id.clone()
+        ok: ok
+        payload_json: payload_json.clone()
+    })
+}
+
+priv fn aatv_mount_effect(state: AatvWireState) -> AdapterEffect {
+    let name: str = std.text.with_capacity(12u64 + state.identifier.len())
+    name.push("Apple TV (")
+    name.push(state.identifier)
+    name.push(")")
+    AdapterEffect.MountDevice {
+        path: aatv_device_path(state.identifier)
+        display_name: name
+        schemas_emitted: aatv_schemas_emitted()
+        schemas_accepted: aatv_schemas_accepted()
+        safety: wrath_traits.SafetyClass.Standard
+    }
+}
+
+priv fn aatv_status_effect(state: AatvWireState, now_ns: i64) -> AdapterEffect {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("identifier", std.json.Value.Str { value: state.identifier.clone() })
+    ob.push("paired", std.json.Value.Bool { value: state.paired })
+    ob.push("pair_stage", aatv_bp_json_u64(state.pair_stage.to_u64()))
+    ob.push("has_credentials", std.json.Value.Bool { value: aatv_has_usable_credentials(state) })
+    ob.push("handshake_verified", std.json.Value.Bool { value: state.handshake_verified })
+    ob.push("playback_state", std.json.Value.Str { value: state.playback_state.clone() })
+    ob.push("mounted", std.json.Value.Bool { value: state.mounted })
+    ob.push("updated_ns", aatv_bp_json_i64(now_ns))
+    AdapterEffect.EmitFact {
+        path: aatv_status_path(state.identifier)
+        schema: "appletv.status@1"
+        payload_json: std.json.encode(ob.finish())
+        untrusted: false
+    }
+}
+
+priv fn aatv_playback_effect(state: AatvWireState, untrusted: bool) -> AdapterEffect {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("state", std.json.Value.Str { value: state.playback_state.clone() })
+    AdapterEffect.EmitFact {
+        path: aatv_device_path(state.identifier)
+        schema: "playback@1"
+        payload_json: std.json.encode(ob.finish())
+        untrusted: untrusted
+    }
+}
+
+/// Pushes an AirPlay 2 HTTP call effect with optional secret placeholder reference.
+priv fn aatv_push_http(
+    state: AatvWireState,
+    req_id: str,
+    method: str,
+    path_and_query: str,
+    content_type: Option<str>,
+    secret_ref: Option<str>,
+    move body: Vec<u8>,
+    timeout_ms: u64,
+    mut effects: Vec<AdapterEffect>,
+) {
+    let headers: Vec<AdapterHeader> = Vec.with_capacity<AdapterHeader>(4u64)
+    headers.push(AdapterHeader { name: "X-Apple-Session-ID", value: state.identifier.clone() })
+    headers.push(AdapterHeader { name: "User-Agent", value: AATV_USER_AGENT })
+    headers.push(AdapterHeader { name: "Accept", value: AATV_CT_BPLIST })
+    if content_type is Option.Some(ct) {
+        headers.push(AdapterHeader { name: "Content-Type", value: ct.clone() })
+    }
+    let sh: Vec<str> = Vec.new<str>()
+    let sr: Vec<str> = Vec.new<str>()
+    if secret_ref is Option.Some(sref) {
+        sh.push("X-Apple-Pairing-Auth")
+        sr.push(sref.clone())
+    }
+    let req: AdapterHttpReq = AdapterHttpReq {
+        method: method.clone()
+        scheme: "http"
+        host: state.host.clone()
+        port: state.airplay_port
+        path_and_query: path_and_query.clone()
+        headers: headers
+        secret_headers: sh
+        secret_refs: sr
+        body: body
+        timeout_ms: timeout_ms
+    }
+    effects.push(AdapterEffect.HttpCall { req_id: req_id.clone(), req: move req })
+}
+
+priv fn aatv_form_field(
+    key: str,
+    label: str,
+    kind: wrath_traits.FormFieldKind,
+    required: bool,
+    default_json: Option<str>,
+    bounds: Option<wrath_traits.Bounds>,
+    help: str,
+) -> wrath_traits.FormField {
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: kind
+        required: required
+        default_json: default_json.clone()
+        bounds: bounds
+        ip_only: false
+        options: Vec.new<wrath_traits.SelectOption>()
+        only_when: Vec.new<wrath_traits.OnlyWhen>()
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: help.clone()
+    }
+}
+
+/// Converts a reported volume (0.0..=1.0 or 0..=100) into an integer percentage 0..=100.
+priv fn aatv_volume_to_pct(vf: f64) -> Option<i64> {
+    if !std.f64.is_finite(vf) || vf < 0.0f64 || vf > 100.0f64 {
+        return Option<i64>.None
+    }
+    let pct_f: f64 = if vf <= 1.0f64 { vf * 100.0f64 } else { vf }
+    Option<i64>.Some(std.f64.round(pct_f).to_i64())
+}
+
+/// Converts a reported volume (0.0..=1.0 or 0..=100) into a normalized 0.0..=1.0 fraction.
+priv fn aatv_volume_to_fraction(vf: f64) -> Option<f64> {
+    if !std.f64.is_finite(vf) || vf < 0.0f64 || vf > 100.0f64 {
+        return Option<f64>.None
+    }
+    let raw: f64 = if vf <= 1.0f64 { vf } else { vf / 100.0f64 }
+    let rounded: f64 = std.f64.round(raw * 10000.0f64) / 10000.0f64
+    let clean: f64 = if rounded == 0.0f64 {
+        0.0f64
+    } else if rounded > 1.0f64 {
+        1.0f64
+    } else {
+        rounded
+    }
+    Option<f64>.Some(clean)
+}
+
+/// Handles a single decoded Companion Link message envelope.
+priv fn aatv_handle_companion_msg(
+    mut state: AatvWireState,
+    env: std.json.Value,
+    conn_id: str,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    let msg_id: str = match aatv_opt_str(env, "_i") {
+        Option.Some(s) => s
+        Option.None => fail AdapterError.ProtocolError { detail: "companion envelope missing string _i" }
+    }
+    let env_xid: Option<u32> = match aatv_obj_get(env, "_x") {
+        Option.None => Option<u32>.None
+        Option.Some(xv) => {
+            match xv.as_i64() {
+                Option.Some(n) => {
+                    if n < 0i64 || n > 0xFFFF_FFFFi64 {
+                        fail AdapterError.ProtocolError { detail: "companion _x transaction id out of range" }
+                    }
+                    Option<u32>.Some(n.to_u32())
+                }
+                Option.None => fail AdapterError.ProtocolError { detail: "companion _x must be an integer" }
+            }
+        }
+    }
+    let payload: std.json.Value = match aatv_obj_get(env, "_p") {
+        Option.Some(v) => {
+            if v is std.json.Value.Object { .. } { v.clone() }
+            else { fail AdapterError.ProtocolError { detail: "companion _p must be an object" } }
+        }
+        Option.None => std.json.object().finish()
+    }
+
+    if msg_id == "appletv.pair_setup" || msg_id == "appletv.pair_verify" {
+        fail AdapterError.ProtocolError { detail: "unauthenticated companion pairing message rejected" }
+    } else if msg_id == "appletv.pairing_state" {
+        let is_paired: bool = match aatv_obj_get(payload, "paired") {
+            Option.Some(pv) => match pv.as_bool() {
+                Option.Some(b) => b
+                Option.None => fail AdapterError.ProtocolError { detail: "pairing_state paired must be a boolean" }
+            }
+            Option.None => fail AdapterError.ProtocolError { detail: "pairing_state missing boolean paired" }
+        }
+        if !is_paired {
+            aatv_reset_pairing(mut state)
+        } else if !aatv_has_usable_credentials(state) {
+            state.paired = false
+            effects.push(AdapterEffect.Log {
+                level: "warn"
+                message: "ignoring pairing_state=true without usable credentials and verified handshake"
+            })
+        } else {
+            state.paired = true
+            state.pair_stage = AATV_PAIR_STAGE_PAIRED
+        }
+        effects.push(aatv_status_effect(state, now_ns))
+    } else if msg_id == "appletv.now_playing" {
+        let dev_path: str = aatv_device_path(state.identifier)
+        if aatv_opt_str_strict(payload, "state", true)? is Option.Some(raw_st) {
+            if aatv_normalize_playback_state(raw_st) is Option.Some(norm) {
+                state.playback_state = norm
+            }
+        }
+        let media_ob: std.json.ObjectBuilder = std.json.object()
+        let mp_ob: std.json.ObjectBuilder = std.json.object()
+        mp_ob.push("state", std.json.Value.Str { value: state.playback_state.clone() })
+        let text_keys: Vec<str> = ["title", "artist", "app"]
+        for i in 0u64..3u64 {
+            let tk: str = text_keys[i].clone()
+            if aatv_opt_str_strict(payload, tk, true)? is Option.Some(raw_txt) {
+                let clean: str = aatv_sanitize_text(raw_txt, AATV_MAX_TEXT_BYTES)
+                media_ob.push(tk, std.json.Value.Str { value: clean.clone() })
+                mp_ob.push(tk, std.json.Value.Str { value: clean })
+            }
+        }
+        let muted_opt: Option<bool> = match aatv_obj_get(payload, "muted") {
+            Option.None => Option<bool>.None
+            Option.Some(mv) => {
+                if mv is std.json.Value.Null {
+                    Option<bool>.None
+                } else {
+                    match mv.as_bool() {
+                        Option.Some(mb) => Option<bool>.Some(mb)
+                        Option.None => fail AdapterError.ProtocolError { detail: "now_playing muted must be a boolean" }
+                    }
+                }
+            }
+        }
+        let pct_opt: Option<i64> = Option<i64>.None
+        let frac_opt: Option<f64> = Option<f64>.None
+        if aatv_obj_get(payload, "volume") is Option.Some(vv) {
+            if !(vv is std.json.Value.Null) {
+                let vf: f64 = match vv.as_f64() {
+                    Option.Some(f) => f
+                    Option.None => fail AdapterError.ProtocolError { detail: "now_playing volume must be numeric" }
+                }
+                match aatv_volume_to_pct(vf) {
+                    Option.Some(pct) => { pct_opt = Option<i64>.Some(pct) }
+                    Option.None => fail AdapterError.ProtocolError { detail: "now_playing volume out of range" }
+                }
+                match aatv_volume_to_fraction(vf) {
+                    Option.Some(fr) => { frac_opt = Option<f64>.Some(fr) }
+                    Option.None => fail AdapterError.ProtocolError { detail: "now_playing volume out of range" }
+                }
+            }
+        }
+        effects.push(aatv_playback_effect(state, true))
+        effects.push(AdapterEffect.EmitFact {
+            path: dev_path.clone()
+            schema: "media@1"
+            payload_json: std.json.encode(media_ob.finish())
+            untrusted: true
+        })
+        if pct_opt is Option.Some(pct) {
+            let vol_ob: std.json.ObjectBuilder = std.json.object()
+            vol_ob.push("level", aatv_bp_json_i64(pct))
+            if frac_opt is Option.Some(fr) {
+                mp_ob.push("volume", aatv_bp_json_f64(fr)?)
+            }
+            if muted_opt is Option.Some(mb) {
+                vol_ob.push("muted", std.json.Value.Bool { value: mb })
+                mp_ob.push("muted", std.json.Value.Bool { value: mb })
+            }
+            effects.push(AdapterEffect.EmitFact {
+                path: dev_path.clone()
+                schema: "volume@1"
+                payload_json: std.json.encode(vol_ob.finish())
+                untrusted: true
+            })
+        } else if muted_opt is Option.Some(mb) {
+            mp_ob.push("muted", std.json.Value.Bool { value: mb })
+            let vol_ob: std.json.ObjectBuilder = std.json.object()
+            vol_ob.push("muted", std.json.Value.Bool { value: mb })
+            effects.push(AdapterEffect.EmitFact {
+                path: dev_path.clone()
+                schema: "volume@1"
+                payload_json: std.json.encode(vol_ob.finish())
+                untrusted: true
+            })
+        }
+        effects.push(AdapterEffect.EmitFact {
+            path: dev_path
+            schema: "media_player@1"
+            payload_json: std.json.encode(mp_ob.finish())
+            untrusted: true
+        })
+    } else if msg_id == "appletv.power" {
+        let is_on: bool = match aatv_obj_get(payload, "on") {
+            Option.Some(v) => match v.as_bool() {
+                Option.Some(b) => b
+                Option.None => fail AdapterError.ProtocolError { detail: "power on must be a boolean" }
+            }
+            Option.None => fail AdapterError.ProtocolError { detail: "power message missing boolean on" }
+        }
+        if !is_on {
+            state.playback_state = "idle"
+            effects.push(aatv_playback_effect(state, true))
+        }
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("power", std.json.Value.Bool { value: is_on })
+        ob.push("state", std.json.Value.Str { value: state.playback_state.clone() })
+        effects.push(AdapterEffect.EmitFact {
+            path: aatv_device_path(state.identifier)
+            schema: "media_player@1"
+            payload_json: std.json.encode(ob.finish())
+            untrusted: true
+        })
+    } else if msg_id == "appletv.ping" {
+        let xid: u32 = match env_xid {
+            Option.Some(n) => n
+            Option.None => aatv_next_xid(mut state)
+        }
+        aatv_push_frame(state, conn_id, AATV_FRAME_KEEPALIVE, "appletv.pong", xid, std.json.object().finish(), mut effects)?
+    } else if msg_id == "appletv.pong" {
+        effects.push(AdapterEffect.Log { level: "debug", message: "appletv companion pong received" })
+    } else if msg_id == "appletv.error" {
+        effects.push(AdapterEffect.Log { level: "warn", message: "appletv companion reported an error" })
+    } else {
+        fail AdapterError.ProtocolError { detail: "unknown companion message identifier" }
+    }
+}
+
+/// Handles inbound Companion Link TCP framed bplist00 messages.
+priv fn aatv_handle_tcp(
+    mut state: AatvWireState,
+    conn_id: str,
+    data: Vec<u8>,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    let total: u64 = data.len()
+    let data_slice: [u8] = data.view_of()
+    let pos: u64 = 0u64
+    let frame_count: u64 = 0u64
+    while pos < total {
+        if frame_count >= AATV_MAX_FRAMES_PER_CHUNK {
+            fail AdapterError.ProtocolError { detail: "too many companion frames in one chunk" }
+        }
+        if total - pos < 4u64 {
+            fail AdapterError.ProtocolError { detail: "truncated companion frame header" }
+        }
+        let ftype: u8 = data_slice[pos]
+        if ftype != AATV_FRAME_CONTROL && ftype != AATV_FRAME_EVENT && ftype != AATV_FRAME_KEEPALIVE {
+            fail AdapterError.ProtocolError { detail: "unknown companion frame type" }
+        }
+        let declared: u64 = (data_slice[pos + 1u64].to_u64() << 16u64)
+            | (data_slice[pos + 2u64].to_u64() << 8u64)
+            | data_slice[pos + 3u64].to_u64()
+        let body_start: u64 = pos + 4u64
+        if declared > AATV_MAX_FRAME_PAYLOAD || total - body_start < declared {
+            fail AdapterError.ProtocolError { detail: "invalid companion frame payload length" }
+        }
+        let frame_bytes: std.bytes.Bytes = aatv_bp_copy_bytes(data_slice, body_start, declared)
+        let frame_slice: [u8] = frame_bytes.view_of()
+        let decoded_json: str = bplist_decode_json(frame_slice)?
+        let env: std.json.Value = match aatv_parse_json_obj(decoded_json) {
+            Option.Some(v) => v.clone()
+            Option.None => fail AdapterError.ProtocolError { detail: "companion frame payload must be a dict" }
+        }
+        aatv_handle_companion_msg(mut state, env, conn_id, now_ns, mut effects)?
+        pos = body_start + declared
+        frame_count += 1u64
+    }
+}
+
+/// Parses a non-empty bplist00 dictionary HTTP reply body within AATV_MAX_INFO_BYTES.
+priv fn aatv_decode_bplist_dict_body(body: Vec<u8>, label: str) -> std.json.Value fails { AdapterError } {
+    if body.len() == 0u64 {
+        fail AdapterError.ProtocolError { detail: "$label reply body is empty" }
+    }
+    if body.len() > AATV_MAX_INFO_BYTES {
+        fail AdapterError.ProtocolError { detail: "$label reply exceeds maximum size" }
+    }
+    let body_slice: [u8] = body.view_of()
+    if !bplist_is_header(body_slice) {
+        fail AdapterError.ProtocolError { detail: "$label reply is not bplist00" }
+    }
+    match aatv_parse_json_obj(bplist_decode_json(body_slice)?) {
+        Option.Some(v) => v.clone()
+        Option.None => fail AdapterError.ProtocolError { detail: "$label reply root must be a dict" }
+    }
+}
+
+/// Validates an optional xid field in a pairing reply against the pending transaction identifier.
+priv fn aatv_check_pair_reply_xid(obj: std.json.Value, expected_xid: u32) fails { AdapterError } {
+    if aatv_obj_get(obj, "xid") is Option.Some(xv) {
+        if !(xv is std.json.Value.Null) {
+            let got: i64 = match xv.as_i64() {
+                Option.Some(n) => n
+                Option.None => fail AdapterError.ProtocolError { detail: "pairing reply xid must be an integer" }
+            }
+            if got != expected_xid.to_i64() {
+                fail AdapterError.ProtocolError { detail: "pairing reply xid mismatch" }
+            }
+        }
+    }
+}
+
+/// Validates an optional stage field in a pairing reply against expected_stage.
+priv fn aatv_check_pair_reply_stage(obj: std.json.Value, expected_stage: i64) fails { AdapterError } {
+    if aatv_obj_get(obj, "stage") is Option.Some(sv) {
+        if !(sv is std.json.Value.Null) {
+            let got: i64 = match sv.as_i64() {
+                Option.Some(n) => n
+                Option.None => fail AdapterError.ProtocolError { detail: "pairing reply stage must be an integer" }
+            }
+            if got != expected_stage {
+                fail AdapterError.ProtocolError { detail: "pairing reply stage mismatch" }
+            }
+        }
+    }
+}
+
+/// Parses an optional non-negative finite scrub numeric field in 0.0..=AATV_MAX_POSITION_SECS.
+priv fn aatv_parse_scrub_num(obj: std.json.Value, key: str) -> Option<f64> fails { AdapterError } {
+    match aatv_obj_get(obj, key) {
+        Option.None => Option<f64>.None
+        Option.Some(v) => {
+            if v is std.json.Value.Null {
+                Option<f64>.None
+            } else {
+                let f: f64 = match v.as_f64() {
+                    Option.Some(n) => n
+                    Option.None => fail AdapterError.ProtocolError { detail: "scrub $key must be numeric" }
+                }
+                if !std.f64.is_finite(f) || f < 0.0f64 || f > AATV_MAX_POSITION_SECS {
+                    fail AdapterError.ProtocolError { detail: "scrub $key out of range" }
+                }
+                Option<f64>.Some(if f == 0.0f64 { 0.0f64 } else { f })
+            }
+        }
+    }
+}
+
+/// Parses an AirPlay /scrub reply (bplist00 dict or text/parameters lines) and emits media_player@1.
+priv fn aatv_handle_scrub_reply(
+    mut state: AatvWireState,
+    resp: AdapterHttpResp,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    if resp.status == 401u16 || resp.status == 403u16 {
+        aatv_reset_pairing(mut state)
+        effects.push(aatv_status_effect(state, now_ns))
+        effects.push(AdapterEffect.Log { level: "warn", message: "appletv rejected credentials on /scrub" })
+        return
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        effects.push(AdapterEffect.Log { level: "warn", message: "appletv /scrub returned non-2xx status" })
+        return
+    }
+    if resp.body.len() == 0u64 || resp.body.len() > AATV_MAX_INFO_BYTES {
+        fail AdapterError.ProtocolError { detail: "airplay /scrub reply length invalid" }
+    }
+    let body_slice: [u8] = resp.body.view_of()
+    let pos_opt: Option<f64> = Option<f64>.None
+    let dur_opt: Option<f64> = Option<f64>.None
+    if bplist_is_header(body_slice) {
+        let obj: std.json.Value = match aatv_parse_json_obj(bplist_decode_json(body_slice)?) {
+            Option.Some(v) => v.clone()
+            Option.None => fail AdapterError.ProtocolError { detail: "airplay /scrub root must be a dict" }
+        }
+        pos_opt = aatv_parse_scrub_num(obj, "position")?
+        dur_opt = aatv_parse_scrub_num(obj, "duration")?
+    } else {
+        let text_bytes: std.bytes.Bytes = aatv_bp_copy_bytes(body_slice, 0u64, body_slice.len())
+        let text: str = try {
+            std.bytes.Bytes.into_str(move text_bytes)?
+        } catch {
+            std.Malformed { .. } => fail AdapterError.ProtocolError { detail: "airplay /scrub reply is not valid UTF-8" }
+        }
+        let lines: Vec<str> = std.text.split(text, "\n")
+        for i in 0u64..lines.len() {
+            let line: str = std.text.trim(lines[i])
+            if line.len() == 0u64 { continue }
+            let pair_opt: Option<std.text.Pair> = try {
+                Option<std.text.Pair>.Some(std.text.split_once(line, ":")?)
+            } catch {
+                std.NotFound { .. } => Option<std.text.Pair>.None
+            }
+            if pair_opt is Option.Some(pr) {
+                let k: str = std.text.trim(pr.before)
+                let v_str: str = std.text.trim(pr.after)
+                let parsed_opt: Option<f64> = try {
+                    Option<f64>.Some(std.num.parse_f64(v_str)?)
+                } catch {
+                    std.Malformed { .. } => Option<f64>.None
+                }
+                if parsed_opt is Option.Some(num) {
+                    if std.f64.is_finite(num) && num >= 0.0f64 && num <= AATV_MAX_POSITION_SECS {
+                        let clean: f64 = if num == 0.0f64 { 0.0f64 } else { num }
+                        if k == "position" { pos_opt = Option<f64>.Some(clean) }
+                        else if k == "duration" { dur_opt = Option<f64>.Some(clean) }
+                    }
+                }
+            }
+        }
+    }
+    let pos_val: f64 = match pos_opt {
+        Option.Some(v) => v
+        Option.None => fail AdapterError.ProtocolError { detail: "airplay /scrub reply missing valid position" }
+    }
+    let mp_ob: std.json.ObjectBuilder = std.json.object()
+    mp_ob.push("state", std.json.Value.Str { value: state.playback_state.clone() })
+    mp_ob.push("position", aatv_bp_json_f64(pos_val)?)
+    if dur_opt is Option.Some(dv) {
+        mp_ob.push("duration", aatv_bp_json_f64(dv)?)
+    }
+    effects.push(AdapterEffect.EmitFact {
+        path: aatv_device_path(state.identifier)
+        schema: "media_player@1"
+        payload_json: std.json.encode(mp_ob.finish())
+        untrusted: true
+    })
+    effects.push(aatv_status_effect(state, now_ns))
+}
+
+/// Handles an inbound AirPlay 2 HTTP reply (pairing stages, /info poll, /scrub, or command ack).
+priv fn aatv_handle_http_reply(
+    mut state: AatvWireState,
+    req_id: str,
+    resp: AdapterHttpResp,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    if std.text.starts_with(req_id, "pair_") {
+        if state.pending_pair_req.len() == 0u64 || req_id != state.pending_pair_req {
+            effects.push(AdapterEffect.Log {
+                level: "warn"
+                message: "ignoring unexpected or stale appletv pairing reply"
+            })
+            effects.push(aatv_status_effect(state, now_ns))
+            return
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            aatv_reset_pairing(mut state)
+            effects.push(AdapterEffect.Log { level: "warn", message: "appletv pairing HTTP request failed" })
+            effects.push(aatv_status_effect(state, now_ns))
+            return
+        }
+        // In-band SRP pair-setup/pair-verify is not implemented; never trust peer-asserted `verified`.
+        aatv_reset_pairing(mut state)
+        fail AdapterError.Unsupported {
+            detail: "in-band Apple TV SRP pairing/pair-verify is not supported; configure a vault credential_ref (secret://...) out of band"
+        }
+    }
+    if req_id == "info" || std.text.starts_with(req_id, "info_") {
+        if resp.status == 401u16 || resp.status == 403u16 {
+            aatv_reset_pairing(mut state)
+            effects.push(aatv_status_effect(state, now_ns))
+            effects.push(AdapterEffect.Log { level: "warn", message: "appletv rejected credentials on /info" })
+            return
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            effects.push(AdapterEffect.Log { level: "warn", message: "appletv /info returned non-2xx status" })
+            return
+        }
+        if resp.body.len() == 0u64 {
+            effects.push(aatv_status_effect(state, now_ns))
+            return
+        }
+        let info_obj: std.json.Value = aatv_decode_bplist_dict_body(resp.body, "airplay /info")?
+        let dev_path: str = aatv_device_path(state.identifier)
+        let mp_ob: std.json.ObjectBuilder = std.json.object()
+        mp_ob.push("state", std.json.Value.Str { value: state.playback_state.clone() })
+        if aatv_opt_str(info_obj, "name") is Option.Some(s) {
+            mp_ob.push("name", std.json.Value.Str { value: aatv_sanitize_text(s, AATV_MAX_TEXT_BYTES) })
+        }
+        if aatv_opt_str(info_obj, "model") is Option.Some(s) {
+            mp_ob.push("model", std.json.Value.Str { value: aatv_sanitize_text(s, AATV_MAX_TEXT_BYTES) })
+        }
+        if aatv_opt_str(info_obj, "deviceID") is Option.Some(s) {
+            mp_ob.push("device_id", std.json.Value.Str { value: aatv_sanitize_text(s, AATV_MAX_ID_BYTES) })
+        }
+        if aatv_opt_str(info_obj, "sourceVersion") is Option.Some(s) {
+            mp_ob.push("source_version", std.json.Value.Str { value: aatv_sanitize_text(s, AATV_MAX_ID_BYTES) })
+        }
+        if aatv_obj_get(info_obj, "features") is Option.Some(fv) {
+            if fv.as_i64() is Option.Some(fi) {
+                mp_ob.push("features", aatv_bp_json_i64(fi))
+            }
+        }
+        if aatv_obj_get(info_obj, "statusFlags") is Option.Some(sfv) {
+            if sfv.as_i64() is Option.Some(sfi) {
+                mp_ob.push("status_flags", aatv_bp_json_i64(sfi))
+            }
+        }
+        let vol_pct: Option<i64> = Option<i64>.None
+        if aatv_obj_get(info_obj, "volume") is Option.Some(vv) {
+            if !(vv is std.json.Value.Null) {
+                let vf: f64 = match vv.as_f64() {
+                    Option.Some(f) => f
+                    Option.None => fail AdapterError.ProtocolError { detail: "airplay /info volume must be numeric" }
+                }
+                let pct: i64 = match aatv_volume_to_pct(vf) {
+                    Option.Some(p) => p
+                    Option.None => fail AdapterError.ProtocolError { detail: "airplay /info volume out of range" }
+                }
+                let frac: f64 = match aatv_volume_to_fraction(vf) {
+                    Option.Some(fr) => fr
+                    Option.None => fail AdapterError.ProtocolError { detail: "airplay /info volume out of range" }
+                }
+                mp_ob.push("volume", aatv_bp_json_f64(frac)?)
+                vol_pct = Option<i64>.Some(pct)
+            }
+        }
+        let mp_json: str = std.json.encode(mp_ob.finish())
+        if mp_json != state.last_info_mp_json {
+            state.last_info_mp_json = mp_json.clone()
+            if vol_pct is Option.Some(pct) {
+                let vol_ob: std.json.ObjectBuilder = std.json.object()
+                vol_ob.push("level", aatv_bp_json_i64(pct))
+                effects.push(AdapterEffect.EmitFact {
+                    path: dev_path.clone()
+                    schema: "volume@1"
+                    payload_json: std.json.encode(vol_ob.finish())
+                    untrusted: true
+                })
+            }
+            effects.push(AdapterEffect.EmitFact {
+                path: dev_path
+                schema: "media_player@1"
+                payload_json: move mp_json
+                untrusted: true
+            })
+            effects.push(aatv_status_effect(state, now_ns))
+        }
+        return
+    }
+    if req_id == "scrub" || std.text.starts_with(req_id, "scrub_") {
+        aatv_handle_scrub_reply(mut state, resp, now_ns, mut effects)?
+        return
+    }
+    if std.text.starts_with(req_id, "cmd_") {
+        if resp.status == 401u16 || resp.status == 403u16 {
+            aatv_reset_pairing(mut state)
+            effects.push(aatv_status_effect(state, now_ns))
+        }
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("status", aatv_bp_json_u64(resp.status.to_u64()))
+        aatv_push_respond(
+            req_id[4u64..req_id.len()].clone(),
+            resp.status >= 200u16 && resp.status < 300u16,
+            std.json.encode(ob.finish()),
+            mut effects,
+        )
+    }
+}
+
+/// Handles an appletv.pair@1 command without ever storing or logging raw PINs or keys.
+priv fn aatv_handle_pair_cmd(
+    mut state: AatvWireState,
+    correlation_id: str,
+    doc: std.json.Value,
+    timeout_ms: u64,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    let _ = timeout_ms
+    let action: str = aatv_req_cmd_word(doc, "action", "pair command missing string action")?
+    if action == "start"
+        || action == "begin"
+        || action == "pin"
+        || action == "submit_pin"
+        || action == "challenge"
+    {
+        aatv_reset_pairing(mut state)
+        fail AdapterError.Unsupported {
+            detail: "in-band Apple TV SRP pairing is not supported; pair out of band and configure credential_ref (secret://...) in the vault"
+        }
+    } else if action == "verify" {
+        fail AdapterError.Unsupported {
+            detail: "in-band Apple TV pair-verify is not supported; pair out of band and configure credential_ref (secret://...) in the vault"
+        }
+    } else if action == "complete" || action == "confirm" {
+        if !state.paired || state.pair_stage != AATV_PAIR_STAGE_PAIRED || !aatv_has_usable_credentials(state) {
+            fail AdapterError.PolicyDenied {
+                detail: "cannot complete pairing without usable client/server keys and a verified handshake"
+            }
+        }
+        effects.push(aatv_status_effect(state, now_ns))
+        aatv_push_respond(correlation_id, true, "{\"pair_stage\":4,\"paired\":true}", mut effects)
+    } else if action == "reset" || action == "unpair" || action == "cancel" {
+        aatv_reset_pairing(mut state)
+        effects.push(aatv_status_effect(state, now_ns))
+        aatv_push_respond(correlation_id, true, "{\"pair_stage\":0,\"paired\":false}", mut effects)
+    } else {
+        fail AdapterError.InvalidCommand { detail: "unknown pairing action" }
+    }
+}
+
+priv fn aatv_emit_rate_cmd(
+    mut state: AatvWireState,
+    correlation_id: str,
+    target_state: str,
+    rate_str: str,
+    timeout_ms: u64,
+    mut effects: Vec<AdapterEffect>,
+) {
+    state.playback_state = target_state.clone()
+    let empty: Vec<u8> = Vec.new<u8>()
+    aatv_push_http(
+        state, std.text.concat("cmd_", correlation_id), "POST", std.text.concat("/rate?value=", rate_str),
+        Option<str>.None, aatv_active_secret_ref(state), move empty, timeout_ms, mut effects,
+    )
+    effects.push(aatv_playback_effect(state, false))
+}
+
+/// Handles a volume@1 command (relative step, absolute level 0..=100, or mute flag).
+priv fn aatv_handle_volume_cmd(
+    mut state: AatvWireState,
+    correlation_id: str,
+    doc: std.json.Value,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    if aatv_obj_get(doc, "action") is Option.Some(av) {
+        let act: str = match av.as_str() {
+            Option.Some(s) => std.text.ascii_lower_str(std.text.trim(s))
+            Option.None => fail AdapterError.InvalidCommand { detail: "volume action must be a string" }
+        }
+        if act == "up" || act == "volume_up" {
+            aatv_push_remote_key(mut state, "volume_up", mut effects)?
+            aatv_push_respond(correlation_id, true, "{\"action\":\"volume_up\"}", mut effects)
+            return
+        }
+        if act == "down" || act == "volume_down" {
+            aatv_push_remote_key(mut state, "volume_down", mut effects)?
+            aatv_push_respond(correlation_id, true, "{\"action\":\"volume_down\"}", mut effects)
+            return
+        }
+        if act == "mute" || act == "unmute" {
+            let muted: bool = act == "mute"
+            let xid: u32 = aatv_next_xid(mut state)
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("muted", std.json.Value.Bool { value: muted })
+            aatv_push_frame(state, AATV_CONN_ID, AATV_FRAME_CONTROL, "appletv.volume", xid, ob.finish(), mut effects)?
+            aatv_push_respond(correlation_id, true, if muted { "{\"muted\":true}" } else { "{\"muted\":false}" }, mut effects)
+            return
+        }
+        fail AdapterError.InvalidCommand { detail: "unknown volume action" }
+    }
+
+    let p_ob: std.json.ObjectBuilder = std.json.object()
+    let has_field: bool = false
+    let level_opt: Option<std.json.Value> = match aatv_obj_get(doc, "level") {
+        Option.Some(v) => Option<std.json.Value>.Some(v.clone())
+        Option.None => aatv_obj_get(doc, "volume")
+    }
+    if level_opt is Option.Some(lv) {
+        let lvl: i64 = match lv.as_i64() {
+            Option.Some(n) => n
+            Option.None => match lv.as_f64() {
+                Option.Some(f) => {
+                    if !std.f64.is_finite(f) || f < 0.0f64 || f > 100.0f64 {
+                        fail AdapterError.InvalidCommand { detail: "volume level must be in 0..=100" }
+                    }
+                    std.f64.round(f).to_i64()
+                }
+                Option.None => fail AdapterError.InvalidCommand { detail: "volume level must be numeric" }
+            }
+        }
+        if lvl < 0i64 || lvl > 100i64 {
+            fail AdapterError.InvalidCommand { detail: "volume level must be in 0..=100" }
+        }
+        p_ob.push("level", aatv_bp_json_i64(lvl))
+        has_field = true
+    }
+    if aatv_obj_get(doc, "muted") is Option.Some(mv) {
+        let muted: bool = match mv.as_bool() {
+            Option.Some(b) => b
+            Option.None => fail AdapterError.InvalidCommand { detail: "muted must be a boolean" }
+        }
+        p_ob.push("muted", std.json.Value.Bool { value: muted })
+        has_field = true
+    }
+    if !has_field {
+        fail AdapterError.InvalidCommand { detail: "volume command requires level, muted, or action" }
+    }
+    let payload_val: std.json.Value = p_ob.finish()
+    let payload_str: str = std.json.encode(payload_val)
+    let xid: u32 = aatv_next_xid(mut state)
+    aatv_push_frame(state, AATV_CONN_ID, AATV_FRAME_CONTROL, "appletv.volume", xid, payload_val, mut effects)?
+    aatv_push_respond(correlation_id, true, payload_str, mut effects)
+}
+
+/// Handles playback@1 and media_player@1 transport commands.
+priv fn aatv_handle_playback_cmd(
+    mut state: AatvWireState,
+    correlation_id: str,
+    doc: std.json.Value,
+    timeout_ms: u64,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    let raw_verb: Option<str> = match aatv_opt_str_strict(doc, "action", false)? {
+        Option.Some(s) => Option<str>.Some(s)
+        Option.None => match aatv_opt_str_strict(doc, "state", false)? {
+            Option.Some(s) => Option<str>.Some(s)
+            Option.None => aatv_opt_str_strict(doc, "command", false)?
+        }
+    }
+    let verb: str = match raw_verb {
+        Option.Some(s) => std.text.ascii_lower_str(std.text.trim(s))
+        Option.None => fail AdapterError.InvalidCommand { detail: "playback command missing action or state" }
+    }
+    if verb == "play" || verb == "playing" {
+        let url_opt: Option<str> = match aatv_opt_str_strict(doc, "url", false)? {
+            Option.Some(s) => Option<str>.Some(s)
+            Option.None => aatv_opt_str_strict(doc, "content_location", false)?
+        }
+        if url_opt is Option.Some(raw_url) {
+            let safe_url: str = aatv_validate_media_uri(raw_url)?
+            let start_pos: f64 = match aatv_obj_get(doc, "position") {
+                Option.Some(pv) => match pv.as_f64() {
+                    Option.Some(f) => {
+                        if !std.f64.is_finite(f) || f < 0.0f64 || f > AATV_MAX_POSITION_SECS {
+                            fail AdapterError.InvalidCommand { detail: "start position out of range" }
+                        }
+                        if f == 0.0f64 { 0.0f64 } else { f }
+                    }
+                    Option.None => fail AdapterError.InvalidCommand { detail: "position must be numeric" }
+                }
+                Option.None => 0.0f64
+            }
+            let params: str = std.text.with_capacity(48u64 + safe_url.len())
+            params.push("Content-Location: ")
+            params.push(safe_url)
+            params.push("\nStart-Position: ")
+            params.push(std.json.encode(start_pos))
+            params.push("\n")
+            let body_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(params.len())
+            body_bytes.push_str(params)
+            let body: Vec<u8> = std.bytes.Bytes.into_vec(move body_bytes)
+            state.playback_state = "playing"
+            aatv_push_http(
+                state, std.text.concat("cmd_", correlation_id), "POST", "/play",
+                Option<str>.Some(AATV_CT_PARAMS), aatv_active_secret_ref(state), move body, timeout_ms, mut effects,
+            )
+            effects.push(aatv_playback_effect(state, false))
+        } else {
+            aatv_emit_rate_cmd(mut state, correlation_id, "playing", "1", timeout_ms, mut effects)
+        }
+    } else if verb == "pause" || verb == "paused" {
+        aatv_emit_rate_cmd(mut state, correlation_id, "paused", "0", timeout_ms, mut effects)
+    } else if verb == "stop" || verb == "stopped" {
+        state.playback_state = "stopped"
+        let empty: Vec<u8> = Vec.new<u8>()
+        aatv_push_http(
+            state, std.text.concat("cmd_", correlation_id), "POST", "/stop",
+            Option<str>.None, aatv_active_secret_ref(state), move empty, timeout_ms, mut effects,
+        )
+        effects.push(aatv_playback_effect(state, false))
+    } else if verb == "toggle" || verb == "play_pause" {
+        if state.playback_state == "playing" {
+            aatv_emit_rate_cmd(mut state, correlation_id, "paused", "0", timeout_ms, mut effects)
+        } else {
+            aatv_emit_rate_cmd(mut state, correlation_id, "playing", "1", timeout_ms, mut effects)
+        }
+    } else if verb == "scrub" || verb == "seek" {
+        let pos: f64 = match aatv_obj_get(doc, "position") {
+            Option.Some(pv) => match pv.as_f64() {
+                Option.Some(f) => f
+                Option.None => fail AdapterError.InvalidCommand { detail: "scrub position must be numeric" }
+            }
+            Option.None => fail AdapterError.InvalidCommand { detail: "scrub command missing position" }
+        }
+        if !std.f64.is_finite(pos) || pos < 0.0f64 || pos > AATV_MAX_POSITION_SECS {
+            fail AdapterError.InvalidCommand { detail: "scrub position out of range" }
+        }
+        let clean_pos: f64 = if pos == 0.0f64 { 0.0f64 } else { pos }
+        let empty: Vec<u8> = Vec.new<u8>()
+        aatv_push_http(
+            state, std.text.concat("cmd_", correlation_id), "POST",
+            std.text.concat("/scrub?position=", std.json.encode(clean_pos)),
+            Option<str>.None, aatv_active_secret_ref(state), move empty, timeout_ms, mut effects,
+        )
+    } else if verb == "volume_up" || verb == "volume_down" {
+        aatv_push_remote_key(mut state, verb, mut effects)?
+    } else if verb == "set_volume" || verb == "mute" || verb == "unmute" {
+        if verb == "set_volume" {
+            let v_ob: std.json.ObjectBuilder = std.json.object()
+            if aatv_obj_get(doc, "level") is Option.Some(lv) { v_ob.push("level", lv) }
+            else if aatv_obj_get(doc, "volume") is Option.Some(vv) { v_ob.push("volume", vv) }
+            aatv_handle_volume_cmd(mut state, correlation_id, v_ob.finish(), mut effects)?
+        } else {
+            aatv_handle_volume_cmd(mut state, correlation_id, doc, mut effects)?
+        }
+        return
+    } else {
+        fail AdapterError.InvalidCommand { detail: "unsupported playback verb" }
+    }
+    let r_ob: std.json.ObjectBuilder = std.json.object()
+    r_ob.push("state", std.json.Value.Str { value: state.playback_state.clone() })
+    aatv_push_respond(correlation_id, true, std.json.encode(r_ob.finish()), mut effects)
+}
+
+/// Handles appletv.remote@1 commands (press, launch_app, wake, sleep).
+priv fn aatv_handle_remote_cmd(
+    mut state: AatvWireState,
+    correlation_id: str,
+    doc: std.json.Value,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    let action: str = aatv_req_cmd_word(doc, "action", "remote command missing string action")?
+    if action == "press" {
+        if aatv_has_non_null(doc, "bundle_id") {
+            fail AdapterError.InvalidCommand { detail: "remote press does not accept bundle_id" }
+        }
+        let key: str = aatv_req_cmd_word(doc, "key", "remote press missing string key")?
+        if !aatv_is_valid_remote_key(key) {
+            fail AdapterError.InvalidCommand { detail: "unknown remote key" }
+        }
+        aatv_push_remote_key(mut state, key, mut effects)?
+    } else if action == "launch_app" {
+        if aatv_has_non_null(doc, "key") {
+            fail AdapterError.InvalidCommand { detail: "launch_app does not accept key" }
+        }
+        let bundle: str = match aatv_opt_str_strict(doc, "bundle_id", false)? {
+            Option.Some(s) => std.text.trim(s)
+            Option.None => fail AdapterError.InvalidCommand { detail: "launch_app missing bundle_id" }
+        }
+        if !aatv_is_valid_bundle_id(bundle) {
+            fail AdapterError.InvalidCommand { detail: "invalid bundle_id" }
+        }
+        let xid: u32 = aatv_next_xid(mut state)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("bundleId", std.json.Value.Str { value: bundle })
+        aatv_push_frame(state, AATV_CONN_ID, AATV_FRAME_CONTROL, "appletv.launch_app", xid, ob.finish(), mut effects)?
+    } else if action == "wake" || action == "sleep" {
+        if aatv_has_non_null(doc, "key") || aatv_has_non_null(doc, "bundle_id") {
+            fail AdapterError.InvalidCommand { detail: "wake/sleep does not accept key or bundle_id" }
+        }
+        let power_on: bool = action == "wake"
+        if !power_on {
+            state.playback_state = "idle"
+            effects.push(aatv_playback_effect(state, false))
+        }
+        let xid: u32 = aatv_next_xid(mut state)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("on", std.json.Value.Bool { value: power_on })
+        aatv_push_frame(state, AATV_CONN_ID, AATV_FRAME_CONTROL, "appletv.power", xid, ob.finish(), mut effects)?
+    } else {
+        fail AdapterError.InvalidCommand { detail: "unknown remote action" }
+    }
+    aatv_push_respond(correlation_id, true, "{\"ok\":true}", mut effects)
+}
+
+/// Resolves separate AirPlay HTTP (default 7000) and Companion Link TCP (default 49152) ports with legacy `port` compatibility.
+priv fn aatv_resolve_ports(
+    port_opt: Option<u16>,
+    airplay_opt: Option<u16>,
+    comp_opt: Option<u16>,
+) -> AatvPorts {
+    let companion_port: u16 = match comp_opt {
+        Option.Some(p) => p
+        Option.None => AATV_DEFAULT_COMPANION_PORT
+    }
+    let airplay_port: u16 = match airplay_opt {
+        Option.Some(p) => p
+        Option.None => match port_opt {
+            Option.Some(p) => {
+                if p == AATV_DEFAULT_COMPANION_PORT && (comp_opt is Option.None) {
+                    AATV_DEFAULT_PORT
+                } else {
+                    p
+                }
+            }
+            Option.None => AATV_DEFAULT_PORT
+        }
+    }
+    let legacy_port: u16 = match port_opt {
+        Option.Some(p) => p
+        Option.None => airplay_port
+    }
+    AatvPorts {
+        port: legacy_port
+        airplay_port: airplay_port
+        companion_port: companion_port
+    }
+}
+
+/// Reads an optional non-zero u16 port field from settings JSON (absent or null -> None).
+priv fn aatv_opt_port_setting(doc: std.json.Value, key: str) -> Option<u16> fails { AdapterError } {
+    match aatv_obj_get(doc, key) {
+        Option.None => Option<u16>.None
+        Option.Some(v) => {
+            if v is std.json.Value.Null {
+                Option<u16>.None
+            } else {
+                match v.as_i64() {
+                    Option.Some(p) => {
+                        if p < 1i64 || p > 65535i64 {
+                            fail AdapterError.InvalidSettings { detail: "$key must be in 1..=65535" }
+                        }
+                        Option<u16>.Some(p.to_u16())
+                    }
+                    Option.None => fail AdapterError.InvalidSettings { detail: "$key must be an integer" }
+                }
+            }
+        }
+    }
+}
+
+/// Reads persisted AatvWireState (accepting legacy 8-field AppleTvState JSON for unpaired states).
+priv fn aatv_read_wire_state(state_json: str) -> AatvWireState fails { std.json.Bad } {
+    let base: AppleTvState = std.json.decode<AppleTvState>(state_json)?
+    let AppleTvState {
+        host,
+        port,
+        identifier,
+        paired,
+        pair_stage,
+        next_xid,
+        playback_state,
+        mounted,
+    } = move base
+    let c: std.json.Cursor = std.json.Cursor.new(state_json)
+    let airplay_opt: Option<u16> = match c.opt_u64("airplay_port")? {
+        Option.Some(v) => {
+            if v > 65535u64 {
+                fail std.json.Bad {
+                    at: 0u64
+                    field: Option<str>.Some("airplay_port")
+                    expected: "u16"
+                    found: std.json.Token.Number
+                }
+            }
+            Option<u16>.Some(v.to_u16())
+        }
+        Option.None => Option<u16>.None
+    }
+    let comp_opt: Option<u16> = match c.opt_u64("companion_port")? {
+        Option.Some(v) => {
+            if v > 65535u64 {
+                fail std.json.Bad {
+                    at: 0u64
+                    field: Option<str>.Some("companion_port")
+                    expected: "u16"
+                    found: std.json.Token.Number
+                }
+            }
+            Option<u16>.Some(v.to_u16())
+        }
+        Option.None => Option<u16>.None
+    }
+    let ports: AatvPorts = aatv_resolve_ports(Option<u16>.Some(port), airplay_opt, comp_opt)
+    let credential_ref: str = match c.opt_str("credential_ref")? {
+        Option.Some(s) => s
+        Option.None => ""
+    }
+    let client_key_id: str = match c.opt_str("client_key_id")? {
+        Option.Some(s) => s
+        Option.None => ""
+    }
+    let server_key_id: str = match c.opt_str("server_key_id")? {
+        Option.Some(s) => s
+        Option.None => ""
+    }
+    let handshake_verified: bool = match c.opt_bool("handshake_verified")? {
+        Option.Some(b) => b
+        Option.None => false
+    }
+    let pending_pair_req: str = match c.opt_str("pending_pair_req")? {
+        Option.Some(s) => s
+        Option.None => ""
+    }
+    let pending_pair_xid_u64: u64 = match c.opt_u64("pending_pair_xid")? {
+        Option.Some(v) => v
+        Option.None => 0u64
+    }
+    if pending_pair_xid_u64 > 0xFFFF_FFFFu64 {
+        fail std.json.Bad {
+            at: 0u64
+            field: Option<str>.Some("pending_pair_xid")
+            expected: "u32"
+            found: std.json.Token.Number
+        }
+    }
+    let last_info_mp_json: str = match c.opt_str("last_info_mp_json")? {
+        Option.Some(s) => s
+        Option.None => ""
+    }
+    AatvWireState {
+        host: move host
+        port: ports.port
+        airplay_port: ports.airplay_port
+        companion_port: ports.companion_port
+        identifier: move identifier
+        paired: paired
+        pair_stage: pair_stage
+        next_xid: next_xid
+        playback_state: move playback_state
+        mounted: mounted
+        credential_ref: move credential_ref
+        client_key_id: move client_key_id
+        server_key_id: move server_key_id
+        handshake_verified: handshake_verified
+        pending_pair_req: move pending_pair_req
+        pending_pair_xid: pending_pair_xid_u64.to_u32()
+        last_info_mp_json: move last_info_mp_json
+    }
+}
+
+/// Decodes and validates AatvWireState, enforcing credential and verified-handshake invariants.
+priv fn aatv_decode_state(state_json: str) -> AatvWireState fails { AdapterError } {
+    let state: AatvWireState = try {
+        aatv_read_wire_state(state_json)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidState { detail: "corrupt AppleTvState JSON" }
+    }
+    let host_ok: bool = match aatv_check_local_host(state.host) {
+        Result.Ok { value: _ } => true
+        Result.Err { error: _ } => false
+    }
+    let id_res: Result<str, AdapterError> = try aatv_validate_identifier(state.identifier)
+    let id_ok: bool = match id_res {
+        Result.Ok { value: _ } => true
+        Result.Err { error: _ } => false
+    }
+    if !host_ok || state.port == 0u16 || state.airplay_port == 0u16 || state.companion_port == 0u16 || !id_ok {
+        fail AdapterError.InvalidState { detail: "invalid host, port, or identifier in AppleTvState" }
+    }
+    if state.pair_stage > AATV_PAIR_STAGE_PAIRED || !aatv_is_valid_playback_state(state.playback_state) {
+        fail AdapterError.InvalidState { detail: "invalid pair_stage or playback_state in AppleTvState" }
+    }
+    if state.credential_ref.len() > 0u64 {
+        if !(aatv_validate_secret_ref(state.credential_ref) is Option.Some(_)) {
+            fail AdapterError.InvalidState { detail: "invalid credential_ref in AppleTvState" }
+        }
+    }
+    if state.client_key_id.len() > 0u64 && !aatv_is_valid_key_id(state.client_key_id) {
+        fail AdapterError.InvalidState { detail: "invalid client_key_id in AppleTvState" }
+    }
+    if state.server_key_id.len() > 0u64 && !aatv_is_valid_key_id(state.server_key_id) {
+        fail AdapterError.InvalidState { detail: "invalid server_key_id in AppleTvState" }
+    }
+    if state.client_key_id.len() > 0u64 && state.client_key_id == state.server_key_id {
+        fail AdapterError.InvalidState { detail: "client_key_id and server_key_id must differ in AppleTvState" }
+    }
+    if state.paired {
+        if state.pair_stage != AATV_PAIR_STAGE_PAIRED || !aatv_has_usable_credentials(state) {
+            fail AdapterError.InvalidState {
+                detail: "AppleTvState claims paired=true without usable credentials and verified handshake"
+            }
+        }
+    } else if state.handshake_verified {
+        fail AdapterError.InvalidState { detail: "AppleTvState cannot have handshake_verified=true while unpaired" }
+    }
+    state
+}
+
+/// Returns declarative metadata for the Apple TV Companion / AirPlay 2 adapter.
+pub fn appletv_meta() -> AdapterMeta {
+    let fields: Vec<wrath_traits.FormField> = [
+        aatv_form_field(
+            "host", "Host", wrath_traits.FormFieldKind.Host, true,
+            Option<str>.None, Option<wrath_traits.Bounds>.None,
+            "Local LAN IPv4/IPv6 address or .local hostname of the Apple TV",
+        ),
+        aatv_form_field(
+            "port", "Port", wrath_traits.FormFieldKind.Port, false,
+            Option<str>.Some("7000"),
+            Option<wrath_traits.Bounds>.Some(wrath_traits.Bounds { min: 1.0f64, max: 65535.0f64 }),
+            "AirPlay 2 HTTP port (default 7000) or Companion Link TCP port (49152)",
+        ),
+        aatv_form_field(
+            "identifier", "Device Identifier", wrath_traits.FormFieldKind.Text, true,
+            Option<str>.None, Option<wrath_traits.Bounds>.None,
+            "Unique device identifier (for example AABBCCDDEEFF)",
+        ),
+        aatv_form_field(
+            "paired", "Already Paired", wrath_traits.FormFieldKind.Toggle, false,
+            Option<str>.Some("false"), Option<wrath_traits.Bounds>.None,
+            "Set true only with valid client_key_ref, server_key_ref, and verified=true from a completed handshake",
+        ),
+    ]
+    AdapterMeta {
+        id: "appletv"
+        display_name: "Apple TV"
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.LocalLan
+        schemas_emitted: aatv_schemas_emitted()
+        schemas_accepted: aatv_schemas_accepted()
+        form_fields: fields
+    }
+}
+
+/// Validates Apple TV host, port, identifier, and optional pairing credentials; returns initial AppleTvState.
+pub fn appletv_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let doc: std.json.Value = match aatv_parse_json_obj(settings_json) {
+        Option.Some(v) => v.clone()
+        Option.None => fail AdapterError.InvalidSettings { detail: "settings must be a JSON object" }
+    }
+    let raw_host: str = match aatv_opt_str(doc, "host") {
+        Option.Some(s) => s
+        Option.None => fail AdapterError.InvalidSettings { detail: "missing required string host setting" }
+    }
+    let host: str = match aatv_check_local_host(raw_host) {
+        Result.Ok { value } => value
+        Result.Err { error } => fail AdapterError.InvalidSettings { detail: error }
+    }
+    let port_opt: Option<u16> = aatv_opt_port_setting(doc, "port")?
+    let airplay_opt: Option<u16> = aatv_opt_port_setting(doc, "airplay_port")?
+    let comp_opt: Option<u16> = aatv_opt_port_setting(doc, "companion_port")?
+    let ports: AatvPorts = aatv_resolve_ports(port_opt, airplay_opt, comp_opt)
+    let raw_id: str = match aatv_opt_str(doc, "identifier") {
+        Option.Some(s) => s
+        Option.None => fail AdapterError.InvalidSettings { detail: "missing required string identifier setting" }
+    }
+    let identifier: str = aatv_validate_identifier(raw_id)?
+    let paired: bool = match aatv_obj_get(doc, "paired") {
+        Option.Some(v) => match v.as_bool() {
+            Option.Some(b) => b
+            Option.None => fail AdapterError.InvalidSettings { detail: "paired must be a boolean" }
+        }
+        Option.None => false
+    }
+    let credential_ref: str = match aatv_pick_first_str(doc, ["credential_ref", "credential"], true)? {
+        Option.None => ""
+        Option.Some(raw_cred) => match aatv_validate_secret_ref(raw_cred) {
+            Option.Some(valid) => valid
+            Option.None => fail AdapterError.InvalidSettings { detail: "credential_ref must be a valid secret:// reference" }
+        }
+    }
+    let client_key_id: str = match aatv_pick_first_str(doc, ["client_key_ref", "client_key"], true)? {
+        Option.None => ""
+        Option.Some(raw_cli) => match aatv_parse_key_id(raw_cli, false) {
+            Option.Some(valid) => valid
+            Option.None => fail AdapterError.InvalidSettings { detail: "client_key must be a valid secret:// reference (raw keys are forbidden)" }
+        }
+    }
+    let server_key_id: str = match aatv_pick_first_str(doc, ["server_key_ref", "server_key", "server_public_key"], true)? {
+        Option.None => ""
+        Option.Some(raw_srv) => match aatv_parse_key_id(raw_srv, true) {
+            Option.Some(valid) => valid
+            Option.None => fail AdapterError.InvalidSettings { detail: "server_key must be a valid secret:// reference or non-empty public key" }
+        }
+    }
+    if client_key_id.len() > 0u64 && server_key_id.len() > 0u64 && client_key_id == server_key_id {
+        fail AdapterError.InvalidSettings { detail: "client_key and server_key must be distinct" }
+    }
+    let v_opt: Option<bool> = match aatv_obj_get(doc, "verified") {
+        Option.None => Option<bool>.None
+        Option.Some(v) => match v.as_bool() {
+            Option.Some(b) => Option<bool>.Some(b)
+            Option.None => fail AdapterError.InvalidSettings { detail: "verified must be a boolean" }
+        }
+    }
+    let hv_opt: Option<bool> = match aatv_obj_get(doc, "handshake_verified") {
+        Option.None => Option<bool>.None
+        Option.Some(v) => match v.as_bool() {
+            Option.Some(b) => Option<bool>.Some(b)
+            Option.None => fail AdapterError.InvalidSettings { detail: "handshake_verified must be a boolean" }
+        }
+    }
+    let verified: bool = match v_opt {
+        Option.Some(vb) => match hv_opt {
+            Option.Some(hvb) => {
+                if vb != hvb {
+                    fail AdapterError.InvalidSettings { detail: "conflicting verified and handshake_verified settings" }
+                }
+                vb
+            }
+            Option.None => vb
+        }
+        Option.None => match hv_opt {
+            Option.Some(hvb) => hvb
+            Option.None => false
+        }
+    }
+    let explicit_unverified: bool = (v_opt == Option<bool>.Some(false)) || (hv_opt == Option<bool>.Some(false))
+    let paired_via_cred: bool = paired
+        && credential_ref.len() > 0u64
+        && client_key_id.len() == 0u64
+        && server_key_id.len() == 0u64
+        && !explicit_unverified
+    if paired {
+        if paired_via_cred {
+            let peer_tag: str = std.text.concat("appletv-peer:", credential_ref)
+            let peer_digest: [u8; 32] = std.crypto.sha256(peer_tag)
+            client_key_id = credential_ref.clone()
+            server_key_id = std.text.concat("sha256:", std.enc.hex_32(peer_digest))
+        } else if client_key_id.len() == 0u64 || server_key_id.len() == 0u64 || !verified {
+            fail AdapterError.InvalidSettings {
+                detail: "paired=true requires credential_ref or non-empty client_key_ref, server_key_ref, and verified=true"
+            }
+        } else if credential_ref.len() == 0u64 {
+            credential_ref = if std.text.starts_with(client_key_id, AATV_SECRET_PREFIX) {
+                client_key_id.clone()
+            } else {
+                AATV_DEFAULT_CREDENTIAL_REF
+            }
+        }
+    }
+    let state: AatvWireState = AatvWireState {
+        host: host
+        port: ports.port
+        airplay_port: ports.airplay_port
+        companion_port: ports.companion_port
+        identifier: identifier
+        paired: paired
+        pair_stage: if paired { AATV_PAIR_STAGE_PAIRED } else { 0u8 }
+        next_xid: 1u32
+        playback_state: "idle"
+        mounted: true
+        credential_ref: move credential_ref
+        client_key_id: move client_key_id
+        server_key_id: move server_key_id
+        handshake_verified: paired
+        pending_pair_req: ""
+        pending_pair_xid: 0u32
+    }
+    let delay: u64 = if paired { AATV_POLL_INTERVAL_MS } else { AATV_UNPAIRED_POLL_MS }
+    let effects: Vec<AdapterEffect> = [
+        aatv_mount_effect(state),
+        aatv_status_effect(state, now_ns),
+        AdapterEffect.ScheduleTimer { timer_id: AATV_TIMER_POLL, delay_ms: delay },
+    ]
+    if paired {
+        effects.push(AdapterEffect.ScheduleTimer { timer_id: AATV_TIMER_KEEPALIVE, delay_ms: AATV_KEEPALIVE_MS })
+    }
+    AdapterOutput { state_json: std.json.encode(state), effects: effects }
+}
+
+/// Advances Apple TV Companion/AirPlay 2 OPACK/bplist framing, pairing stages, and playback/volume commands.
+pub fn appletv_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: AatvWireState = aatv_decode_state(state_json)?
+    let effects: Vec<AdapterEffect> = Vec.new<AdapterEffect>()
+    match input {
+        AdapterInput.Tick { timer_id } => {
+            if !state.mounted {
+                state.mounted = true
+                effects.push(aatv_mount_effect(state))
+            }
+            let is_keepalive: bool = timer_id == Option<str>.Some(AATV_TIMER_KEEPALIVE)
+            if is_keepalive {
+                if state.paired && aatv_has_usable_credentials(state) {
+                    let xid: u32 = aatv_next_xid(mut state)
+                    aatv_push_frame(state, AATV_CONN_ID, AATV_FRAME_KEEPALIVE, "appletv.ping", xid, std.json.object().finish(), mut effects)?
+                }
+                effects.push(AdapterEffect.ScheduleTimer { timer_id: AATV_TIMER_KEEPALIVE, delay_ms: AATV_KEEPALIVE_MS })
+            } else if state.paired && aatv_has_usable_credentials(state) {
+                let empty: Vec<u8> = Vec.new<u8>()
+                aatv_push_http(
+                    state, "info", "GET", "/info", Option<str>.None, aatv_active_secret_ref(state),
+                    move empty, wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS, mut effects,
+                )
+                effects.push(AdapterEffect.ScheduleTimer { timer_id: AATV_TIMER_POLL, delay_ms: AATV_POLL_INTERVAL_MS })
+            } else {
+                let empty: Vec<u8> = Vec.new<u8>()
+                aatv_push_http(
+                    state, "info", "GET", "/info", Option<str>.None, Option<str>.None,
+                    move empty, wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS, mut effects,
+                )
+                effects.push(AdapterEffect.ScheduleTimer { timer_id: AATV_TIMER_POLL, delay_ms: AATV_UNPAIRED_POLL_MS })
+            }
+        }
+        AdapterInput.HttpReply { req_id, resp } => {
+            aatv_handle_http_reply(mut state, req_id, resp, now_ns, mut effects)?
+        }
+        AdapterInput.TcpData { conn_id, data } => {
+            aatv_handle_tcp(mut state, conn_id, data, now_ns, mut effects)?
+        }
+        AdapterInput.Command { correlation_id, path, schema, payload_json, deadline_ms } => {
+            let expected_dev: str = aatv_device_path(state.identifier)
+            let expected_status: str = aatv_status_path(state.identifier)
+            if path != expected_dev && path != expected_status {
+                fail AdapterError.InvalidCommand { detail: "command path does not match this Apple TV device" }
+            }
+            let doc: std.json.Value = match aatv_parse_json_obj(payload_json) {
+                Option.Some(v) => v.clone()
+                Option.None => fail AdapterError.InvalidCommand { detail: "command payload must be a JSON object" }
+            }
+            let timeout_ms: u64 = wrath_sdk.effective_deadline_ms(deadline_ms, wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS)
+            if schema == "appletv.pair@1" {
+                aatv_handle_pair_cmd(mut state, correlation_id, doc, timeout_ms, now_ns, mut effects)?
+            } else if !state.paired || state.pair_stage != AATV_PAIR_STAGE_PAIRED || !aatv_has_usable_credentials(state) {
+                fail AdapterError.PolicyDenied { detail: "appletv is not paired with verified credentials; actuation denied" }
+            } else if schema == "playback@1" || schema == "media_player@1" {
+                aatv_handle_playback_cmd(mut state, correlation_id, doc, timeout_ms, mut effects)?
+            } else if schema == "volume@1" {
+                aatv_handle_volume_cmd(mut state, correlation_id, doc, mut effects)?
+            } else if schema == "appletv.remote@1" {
+                aatv_handle_remote_cmd(mut state, correlation_id, doc, mut effects)?
+            } else {
+                fail AdapterError.Unsupported { detail: "unsupported Apple TV command schema" }
+            }
+        }
+        AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.UdpDatagram { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.MqttMessage { .. }
+        | AdapterInput.BusFact { .. } => {}
+    }
+    AdapterOutput { state_json: std.json.encode(state), effects: effects }
+}

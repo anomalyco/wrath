@@ -1,0 +1,1753 @@
+namespace wrath_adapters
+
+/// Default plain TCP MQTT broker port.
+priv const AMQT_DEFAULT_PORT: u16 = 1883u16
+
+/// Maximum number of configured outbound MQTT publish prefixes (matches wrath_net).
+priv const AMQT_MAX_PUBLISH_PREFIXES: u64 = 16u64
+
+/// Maximum number of configured inbound MQTT subscribe topic filters.
+priv const AMQT_MAX_SUBSCRIBE_TOPICS: u64 = 128u64
+
+/// Maximum UTF-8 byte length of a single MQTT topic or prefix.
+priv const AMQT_MAX_TOPIC_BYTES: u64 = 1024u64
+
+/// Maximum byte length of a configured MQTT broker hostname or IP literal.
+priv const AMQT_MAX_HOST_BYTES: u64 = 253u64
+
+/// Maximum byte length of a configured MQTT client identifier.
+priv const AMQT_MAX_CLIENT_ID_BYTES: u64 = 128u64
+
+/// Maximum byte length of a single generic MQTT message or publish payload.
+priv const AMQT_MAX_PAYLOAD_BYTES: u64 = 8192u64
+
+/// Maximum byte length of a raw DSMR P1 telegram (matches AMQT_MAX_PAYLOAD_BYTES / Rust cap).
+priv const AMQT_MAX_TELEGRAM_BYTES: u64 = 8192u64
+
+/// Maximum line count of a raw DSMR P1 telegram.
+priv const AMQT_MAX_TELEGRAM_LINES: u64 = 1024u64
+
+/// Maximum buffered inbound TCP bytes for MQTT 3.1.1 packet framing.
+priv const AMQT_MAX_RX_BUF: u64 = 32768u64
+
+/// Reflected CRC16-IBM (ARC) generator polynomial used by DSMR P1 telegrams.
+priv const AMQT_CRC16_POLY: u32 = 0xA001u32
+
+/// Periodic keepalive and resubscribe timer interval in milliseconds.
+priv const AMQT_KEEPALIVE_MS: u64 = 30000u64
+
+/// MQTT 3.1.1 CONNECT keep-alive interval in seconds (matches AMQT_KEEPALIVE_MS).
+priv const AMQT_KEEPALIVE_SECS: u16 = 30u16
+
+/// Canonical TCP connection identifier emitted for MQTT broker transport effects.
+priv const AMQT_CONN_ID: str = "mqtt"
+
+/// Default QoS used for MQTT subscription requests.
+priv const AMQT_SUB_QOS: u8 = 1u8
+
+/// Canonical mounted path for the MQTT bridge endpoint.
+priv const AMQT_BRIDGE_PATH: str = "/adapters/mqtt_dsmr"
+
+/// Canonical mounted path for the optional DSMR P1 smart-meter endpoint.
+priv const AMQT_METER_PATH: str = "/adapters/mqtt_dsmr/meter"
+
+/// Canonical power@1 fact payload (net watts: positive importing, negative exporting).
+@derive(std.Json)
+priv struct AmqtPowerPayload {
+    watts: f64
+}
+
+/// Canonical energy@1 fact payload (cumulative imported kWh across tariffs).
+@derive(std.Json)
+priv struct AmqtEnergyPayload {
+    kwh: f64
+}
+
+/// Canonical mqtt.message@1 fact payload.
+@derive(Eq, Show, std.Json)
+priv struct AmqtMessagePayload {
+    topic: str
+    payload: str
+    encoding: str
+}
+
+/// Canonical mqtt.publish@1 command acknowledgement payload.
+@derive(Eq, Show, std.Json)
+priv struct AmqtPublishAck {
+    published: bool
+    topic: str
+}
+
+/// Internal outcome wrapper for DSMR telegram parsing inside step.
+priv enum AmqtDsmrParse {
+    Parsed { reading: DsmrReading }
+    Failed { err: AdapterError }
+}
+
+/// Extended persisted state for MQTT + DSMR (JSON-compatible superset of MqttDsmrState).
+@derive(Eq, Show, std.Json)
+priv struct AmqtState {
+    pub broker_host: str
+    pub broker_port: u16
+    pub client_id: str
+    pub subscribe_topics: Vec<str>
+    pub publish_prefixes: Vec<str>
+    pub dsmr_topic: Option<str>
+    pub connected: bool
+    pub mounted: bool
+    pub subscribed: bool = false
+    pub awaiting_connack: bool = false
+    pub ping_outstanding: bool = false
+    pub next_packet_id: u16 = 1u16
+    pub pending_sub_packet_id: u16 = 0u16
+    pub rx_buf: Vec<u8> = []
+}
+
+/// Decoded MQTT 3.1.1 control packet for the pure TCP packet driver.
+@derive(Eq, Show)
+priv enum AmqtPacket {
+    Connect { client_id: str, keep_alive_s: u16, clean_session: bool }
+    ConnAck { session_present: bool, return_code: u8 }
+    Publish { dup: bool, qos: u8, retain: bool, topic: str, packet_id: u16, payload: Vec<u8> }
+    PubAck { packet_id: u16 }
+    Subscribe { packet_id: u16, topics: Vec<str>, qos_list: Vec<u8> }
+    SubAck { packet_id: u16, return_codes: Vec<u8> }
+    PingReq
+    PingResp
+    Disconnect
+}
+
+/// Result of attempting to decode one MQTT 3.1.1 packet from a TCP receive buffer.
+priv enum AmqtDecodeOutcome {
+    Incomplete
+    Packet { packet: AmqtPacket, consumed: u64 }
+}
+
+/// Decoded MQTT 3.1.1 UTF-8 string paired with the next byte offset.
+priv struct AmqtStrRead {
+    pub value: str
+    pub next_pos: u64
+}
+
+/// Constructs a FormField with empty select options and visibility guards.
+priv fn amqt_form_field(
+    key: str,
+    label: str,
+    kind: wrath_traits.FormFieldKind,
+    required: bool,
+    default_json: Option<str>,
+    bounds: Option<wrath_traits.Bounds>,
+    help: str,
+) -> wrath_traits.FormField {
+    let def_copy: Option<str> = match default_json {
+        .Some(s) => Option<str>.Some(s.clone())
+        .None => Option<str>.None
+    }
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: kind
+        required: required
+        default_json: move def_copy
+        bounds: bounds
+        ip_only: false
+        options: std.Vec.new<wrath_traits.SelectOption>()
+        only_when: std.Vec.new<wrath_traits.OnlyWhen>()
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: help.clone()
+    }
+}
+
+/// Decodes a Vec<u8> as UTF-8, returning None when invalid.
+priv fn amqt_try_utf8(bytes: Vec<u8>) -> Option<str> {
+    try {
+        Option<str>.Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+}
+
+/// Returns true iff b is ASCII space, tab, CR, or LF.
+priv fn amqt_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Returns true iff b is a disallowed ASCII control byte (< 0x20 or 0x7F).
+priv fn amqt_is_ctrl(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7Fu8
+}
+
+/// Parses a non-empty string of pure ASCII decimal digits into u64 without overflow.
+priv fn amqt_parse_u64_digits(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return Option<u64>.None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option<u64>.None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return Option<u64>.None
+        }
+        acc = acc * 10u64 + d
+    }
+    Option<u64>.Some(acc)
+}
+
+/// Validates an MQTT broker hostname or IP literal (no whitespace, control, or URI delimiters).
+priv fn amqt_is_valid_host(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 || n > AMQT_MAX_HOST_BYTES {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = host.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == 47u8 || b == 63u8 || b == 35u8 || b == 64u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an MQTT client identifier (non-empty, bounded, no ASCII control bytes).
+priv fn amqt_is_valid_client_id(client_id: str) -> bool {
+    let n: u64 = client_id.len()
+    if n == 0u64 || n > AMQT_MAX_CLIENT_ID_BYTES {
+        return false
+    }
+    for i in 0u64..n {
+        if amqt_is_ctrl(client_id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an exact MQTT topic or publish prefix (non-empty, bounded, no wildcards or controls).
+priv fn amqt_is_valid_exact_topic(topic: str) -> bool {
+    let n: u64 = topic.len()
+    if n == 0u64 || n > AMQT_MAX_TOPIC_BYTES {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = topic.byte(i)
+        if amqt_is_ctrl(b) || b == 35u8 || b == 43u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an MQTT subscribe topic filter per MQTT wildcard placement rules.
+priv fn amqt_is_valid_subscribe_filter(filter: str) -> bool {
+    let n: u64 = filter.len()
+    if n == 0u64 || n > AMQT_MAX_TOPIC_BYTES {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = filter.byte(i)
+        if amqt_is_ctrl(b) {
+            return false
+        }
+        if b == 35u8 {
+            // '#' must be the final byte and occupy an entire topic level.
+            if i + 1u64 != n {
+                return false
+            }
+            if i > 0u64 && filter.byte(i - 1u64) != 47u8 {
+                return false
+            }
+        } else if b == 43u8 {
+            // '+' must occupy an entire topic level.
+            if i > 0u64 && filter.byte(i - 1u64) != 47u8 {
+                return false
+            }
+            if i + 1u64 < n && filter.byte(i + 1u64) != 47u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns true iff list contains an exact match for target.
+priv fn amqt_vec_contains(list: Vec<str>, target: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a JSON array of strings, failing with InvalidSettings on non-list or non-string entries.
+priv fn amqt_parse_str_list(val: std.json.Value, field_name: str) -> Vec<str> fails { AdapterError } {
+    match val {
+        std.json.Value.List { items } => {
+            let out: Vec<str> = std.Vec.with_capacity<str>(items.len())
+            for i in 0u64..items.len() {
+                let elem: std.json.Value = items.get(i)
+                match elem {
+                    std.json.Value.Str { value } => out.push(value.clone())
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.List { .. }
+                    | std.json.Value.Object { .. } => {
+                        fail AdapterError.InvalidSettings {
+                            detail: "${field_name} entries must be strings"
+                        }
+                    }
+                }
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail AdapterError.InvalidSettings {
+                detail: "${field_name} must be an array of strings"
+            }
+        }
+    }
+}
+
+/// Emits MountDevice effects for the MQTT bridge and optional DSMR smart meter.
+priv fn amqt_push_mount_effects(mut effects: Vec<AdapterEffect>, dsmr_topic: Option<str>) {
+    effects.push(AdapterEffect.MountDevice {
+        path: AMQT_BRIDGE_PATH
+        display_name: "MQTT & DSMR Bridge"
+        schemas_emitted: ["mqtt.message@1"]
+        schemas_accepted: ["mqtt.publish@1"]
+        safety: wrath_traits.SafetyClass.Standard
+    })
+    if dsmr_topic is .Some(_) {
+        effects.push(AdapterEffect.MountDevice {
+            path: AMQT_METER_PATH
+            display_name: "DSMR P1 Smart Meter"
+            schemas_emitted: ["dsmr.reading@1", "power@1", "energy@1"]
+            schemas_accepted: []
+            safety: wrath_traits.SafetyClass.Standard
+        })
+    }
+}
+
+/// Returns deduplicated effective subscribe topic filters (subscribe_topics plus optional dsmr_topic).
+priv fn amqt_effective_topics(subscribe_topics: Vec<str>, dsmr_topic: Option<str>) -> Vec<str> {
+    let out: Vec<str> = std.Vec.new<str>()
+    for i in 0u64..subscribe_topics.len() {
+        let t: str = subscribe_topics[i].clone()
+        if !amqt_vec_contains(out, t) {
+            out.push(move t)
+        }
+    }
+    if dsmr_topic is .Some(dt) {
+        if !amqt_vec_contains(out, dt) {
+            out.push(dt.clone())
+        }
+    }
+    out
+}
+
+/// Allocates the next non-zero MQTT 3.1.1 packet identifier (wrapping 1..=65535).
+priv fn amqt_alloc_packet_id(mut state: AmqtState) -> u16 {
+    let pid: u16 = if state.next_packet_id == 0u16 { 1u16 } else { state.next_packet_id }
+    state.next_packet_id = if pid == 65535u16 { 1u16 } else { pid + 1u16 }
+    pid
+}
+
+/// Encodes an MQTT 3.1.1 variable-byte Remaining Length field (1..=4 bytes, <= 268,435,455).
+priv fn amqt_push_remaining_len(mut b: std.bytes.Bytes, len: u64) fails { AdapterError } {
+    if len > 268_435_455u64 {
+        fail AdapterError.ProtocolError { detail: "MQTT remaining length exceeds protocol maximum" }
+    }
+    let x: u64 = len
+    let done: bool = false
+    while !done {
+        let enc: u8 = (x % 128u64).to_u8()
+        x = x / 128u64
+        if x > 0u64 {
+            b.push_byte(enc | 0x80u8)
+        } else {
+            b.push_byte(enc)
+            done = true
+        }
+    }
+}
+
+/// Encodes an MQTT 3.1.1 2-byte length-prefixed UTF-8 string.
+priv fn amqt_push_mqtt_str(mut b: std.bytes.Bytes, s: str) fails { AdapterError } {
+    if s.len() > 65535u64 {
+        fail AdapterError.ProtocolError { detail: "MQTT string exceeds 65535 bytes" }
+    }
+    b.push_u16_be(s.len().to_u16())
+    b.push_str(s)
+}
+
+/// Encodes an MQTT 3.1.1 CONNECT control packet.
+priv fn amqt_encode_connect(client_id: str, keep_alive_s: u16, clean_session: bool) -> Vec<u8> fails { AdapterError } {
+    if !amqt_is_valid_client_id(client_id) {
+        fail AdapterError.ProtocolError { detail: "invalid MQTT client identifier" }
+    }
+    let remaining: u64 = 10u64 + 2u64 + client_id.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + remaining)
+    b.push_byte(0x10u8)
+    amqt_push_remaining_len(mut b, remaining)?
+    // Protocol Name "MQTT", Protocol Level 4 (3.1.1).
+    amqt_push_mqtt_str(mut b, "MQTT")?
+    b.push_byte(4u8)
+    let cflags: u8 = if clean_session { 0x02u8 } else { 0x00u8 }
+    b.push_byte(cflags)
+    b.push_u16_be(keep_alive_s)
+    amqt_push_mqtt_str(mut b, client_id)?
+    b.into_vec()
+}
+
+/// Encodes an MQTT 3.1.1 SUBSCRIBE control packet (fixed header 0x82 per §3.8.1).
+priv fn amqt_encode_subscribe(packet_id: u16, topics: Vec<str>, qos: u8) -> Vec<u8> fails { AdapterError } {
+    if packet_id == 0u16 {
+        fail AdapterError.ProtocolError { detail: "MQTT SUBSCRIBE packet id must be non-zero" }
+    }
+    if topics.len() == 0u64 {
+        fail AdapterError.ProtocolError { detail: "MQTT SUBSCRIBE requires at least one topic filter" }
+    }
+    if qos > 2u8 {
+        fail AdapterError.ProtocolError { detail: "MQTT SUBSCRIBE QoS must be 0, 1, or 2" }
+    }
+    let remaining: u64 = 2u64
+    for i in 0u64..topics.len() {
+        let tlen: u64 = topics[i].len()
+        if tlen == 0u64 || tlen > AMQT_MAX_TOPIC_BYTES {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT SUBSCRIBE topic filter length" }
+        }
+        remaining += 2u64 + tlen + 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + remaining)
+    b.push_byte(0x82u8)
+    amqt_push_remaining_len(mut b, remaining)?
+    b.push_u16_be(packet_id)
+    for i in 0u64..topics.len() {
+        amqt_push_mqtt_str(mut b, topics[i])?
+        b.push_byte(qos)
+    }
+    b.into_vec()
+}
+
+/// Encodes an MQTT 3.1.1 PUBLISH control packet enforcing concrete topic and 8192-byte payload cap.
+priv fn amqt_encode_publish(
+    topic: str,
+    qos: u8,
+    retain: bool,
+    packet_id: u16,
+    payload: [u8],
+) -> Vec<u8> fails { AdapterError } {
+    if !amqt_is_valid_exact_topic(topic) {
+        fail AdapterError.ProtocolError { detail: "MQTT PUBLISH topic must be non-empty without wildcards" }
+    }
+    if qos > 2u8 {
+        fail AdapterError.ProtocolError { detail: "MQTT PUBLISH QoS must be 0, 1, or 2" }
+    }
+    if qos > 0u8 && packet_id == 0u16 {
+        fail AdapterError.ProtocolError { detail: "MQTT PUBLISH QoS > 0 requires non-zero packet id" }
+    }
+    if payload.len() > AMQT_MAX_PAYLOAD_BYTES {
+        fail AdapterError.ProtocolError { detail: "MQTT PUBLISH payload exceeds 8192-byte limit" }
+    }
+    let pid_bytes: u64 = if qos > 0u8 { 2u64 } else { 0u64 }
+    let remaining: u64 = 2u64 + topic.len() + pid_bytes + payload.len()
+    let header: u8 = 0x30u8 | (qos << 1u8) | (if retain { 1u8 } else { 0u8 })
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + remaining)
+    b.push_byte(header)
+    amqt_push_remaining_len(mut b, remaining)?
+    amqt_push_mqtt_str(mut b, topic)?
+    if qos > 0u8 {
+        b.push_u16_be(packet_id)
+    }
+    if payload.len() > 0u64 {
+        b.push_bytes(payload)
+    }
+    b.into_vec()
+}
+
+/// Encodes an MQTT 3.1.1 PUBACK control packet.
+priv fn amqt_encode_puback(packet_id: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(0x40u8)
+    b.push_byte(0x02u8)
+    b.push_u16_be(packet_id)
+    b.into_vec()
+}
+
+/// Encodes an MQTT 3.1.1 PINGREQ control packet.
+priv fn amqt_encode_pingreq() -> Vec<u8> {
+    [0xC0u8, 0x00u8]
+}
+
+/// Encodes an MQTT 3.1.1 PINGRESP control packet.
+priv fn amqt_encode_pingresp() -> Vec<u8> {
+    [0xD0u8, 0x00u8]
+}
+
+/// Reads a bounded MQTT 3.1.1 UTF-8 string (rejecting NUL bytes and invalid UTF-8) within [pos, end).
+priv fn amqt_read_mqtt_str(data: [u8], pos: u64, end: u64) -> AmqtStrRead fails { AdapterError } {
+    if pos > end || 2u64 > end - pos {
+        fail AdapterError.ProtocolError { detail: "truncated MQTT UTF-8 string length" }
+    }
+    let slen: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+    let body_start: u64 = pos + 2u64
+    if slen > end - body_start {
+        fail AdapterError.ProtocolError { detail: "truncated MQTT UTF-8 string body" }
+    }
+    let body_end: u64 = body_start + slen
+    let text: str = try {
+        std.text.from_utf8_slice(data[body_start..body_end])?
+    } catch {
+        std.Malformed { .. } => {
+            fail AdapterError.ProtocolError { detail: "invalid UTF-8 in MQTT string" }
+        }
+    }
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 {
+            fail AdapterError.ProtocolError { detail: "MQTT UTF-8 string contains NUL byte" }
+        }
+    }
+    AmqtStrRead { value: move text, next_pos: body_end }
+}
+
+/// Decodes one MQTT 3.1.1 control packet from `data`, returning Incomplete when more bytes are required.
+priv fn amqt_decode_packet(data: [u8]) -> AmqtDecodeOutcome fails { AdapterError } {
+    let n: u64 = data.len()
+    if n < 2u64 {
+        return AmqtDecodeOutcome.Incomplete
+    }
+    let header: u8 = data[0u64]
+    let ptype: u8 = header >> 4u8
+    let flags: u8 = header & 0x0Fu8
+
+    let idx: u64 = 1u64
+    let multiplier: u64 = 1u64
+    let remaining: u64 = 0u64
+    let rl_done: bool = false
+    while !rl_done {
+        if idx >= n {
+            return AmqtDecodeOutcome.Incomplete
+        }
+        let enc: u8 = data[idx]
+        idx += 1u64
+        remaining += (enc & 0x7Fu8).to_u64() * multiplier
+        if (enc & 0x80u8) == 0u8 {
+            rl_done = true
+        } else {
+            if idx >= 5u64 {
+                fail AdapterError.ProtocolError { detail: "malformed MQTT remaining length exceeds 4 bytes" }
+            }
+            multiplier = multiplier * 128u64
+        }
+    }
+    if remaining > AMQT_MAX_RX_BUF - idx {
+        fail AdapterError.ProtocolError { detail: "MQTT packet remaining length exceeds receive limit" }
+    }
+    if remaining > n - idx {
+        return AmqtDecodeOutcome.Incomplete
+    }
+    let consumed: u64 = idx + remaining
+
+    if ptype == 1u8 {
+        // CONNECT
+        if flags != 0u8 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT CONNECT fixed header flags" }
+        }
+        let proto: AmqtStrRead = amqt_read_mqtt_str(data, idx, consumed)?
+        if proto.value != "MQTT" {
+            fail AdapterError.ProtocolError { detail: "unsupported MQTT protocol name" }
+        }
+        let p: u64 = proto.next_pos
+        if 4u64 > consumed - p {
+            fail AdapterError.ProtocolError { detail: "truncated MQTT CONNECT variable header" }
+        }
+        let level: u8 = data[p]
+        if level != 4u8 {
+            fail AdapterError.ProtocolError { detail: "unsupported MQTT protocol level" }
+        }
+        let cflags: u8 = data[p + 1u64]
+        if (cflags & 0x01u8) != 0u8 || (cflags & 0xFCu8) != 0u8 {
+            fail AdapterError.ProtocolError { detail: "unsupported MQTT CONNECT flags" }
+        }
+        let clean_session: bool = (cflags & 0x02u8) != 0u8
+        let keep_alive_s: u16 = std.bytes.load_u16_be(data, p + 2u64)
+        let cid: AmqtStrRead = amqt_read_mqtt_str(data, p + 4u64, consumed)?
+        if cid.next_pos != consumed {
+            fail AdapterError.ProtocolError { detail: "trailing bytes in MQTT CONNECT packet" }
+        }
+        AmqtDecodeOutcome.Packet {
+            packet: AmqtPacket.Connect {
+                client_id: cid.value.clone()
+                keep_alive_s: keep_alive_s
+                clean_session: clean_session
+            }
+            consumed: consumed
+        }
+    } else if ptype == 2u8 {
+        // CONNACK
+        if flags != 0u8 || remaining != 2u64 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT CONNACK header or length" }
+        }
+        let ack_flags: u8 = data[idx]
+        if (ack_flags & 0xFEu8) != 0u8 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT CONNACK reserved acknowledge flags" }
+        }
+        let session_present: bool = (ack_flags & 0x01u8) != 0u8
+        let return_code: u8 = data[idx + 1u64]
+        if return_code != 0u8 && session_present {
+            fail AdapterError.ProtocolError { detail: "MQTT CONNACK session_present must be 0 on refusal" }
+        }
+        AmqtDecodeOutcome.Packet {
+            packet: AmqtPacket.ConnAck {
+                session_present: session_present
+                return_code: return_code
+            }
+            consumed: consumed
+        }
+    } else if ptype == 3u8 {
+        // PUBLISH
+        let dup: bool = (flags & 0x08u8) != 0u8
+        let qos: u8 = (flags & 0x06u8) >> 1u8
+        let retain: bool = (flags & 0x01u8) != 0u8
+        if qos == 3u8 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT PUBLISH QoS 3" }
+        }
+        if qos == 0u8 && dup {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT PUBLISH DUP flag with QoS 0" }
+        }
+        let tr: AmqtStrRead = amqt_read_mqtt_str(data, idx, consumed)?
+        let pstart: u64 = tr.next_pos
+        let packet_id: u16 = 0u16
+        if qos > 0u8 {
+            if 2u64 > consumed - pstart {
+                fail AdapterError.ProtocolError { detail: "truncated MQTT PUBLISH packet id" }
+            }
+            packet_id = std.bytes.load_u16_be(data, pstart)
+            if packet_id == 0u16 {
+                fail AdapterError.ProtocolError { detail: "MQTT PUBLISH QoS > 0 packet id must be non-zero" }
+            }
+            pstart += 2u64
+        }
+        let plen: u64 = consumed - pstart
+        let payload: Vec<u8> = std.Vec.with_capacity_u8(plen)
+        if plen > 0u64 {
+            payload.push_bytes(data[pstart..consumed])
+        }
+        AmqtDecodeOutcome.Packet {
+            packet: AmqtPacket.Publish {
+                dup: dup
+                qos: qos
+                retain: retain
+                topic: tr.value.clone()
+                packet_id: packet_id
+                payload: move payload
+            }
+            consumed: consumed
+        }
+    } else if ptype == 4u8 {
+        // PUBACK
+        if flags != 0u8 || remaining != 2u64 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT PUBACK header or length" }
+        }
+        let packet_id: u16 = std.bytes.load_u16_be(data, idx)
+        if packet_id == 0u16 {
+            fail AdapterError.ProtocolError { detail: "MQTT PUBACK packet id must be non-zero" }
+        }
+        AmqtDecodeOutcome.Packet {
+            packet: AmqtPacket.PubAck { packet_id: packet_id }
+            consumed: consumed
+        }
+    } else if ptype == 8u8 {
+        // SUBSCRIBE
+        if flags != 0x02u8 || remaining < 3u64 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT SUBSCRIBE header or length" }
+        }
+        let packet_id: u16 = std.bytes.load_u16_be(data, idx)
+        if packet_id == 0u16 {
+            fail AdapterError.ProtocolError { detail: "MQTT SUBSCRIBE packet id must be non-zero" }
+        }
+        let topics: Vec<str> = std.Vec.new<str>()
+        let qos_list: Vec<u8> = std.Vec.new<u8>()
+        let cur: u64 = idx + 2u64
+        while cur < consumed {
+            let tf: AmqtStrRead = amqt_read_mqtt_str(data, cur, consumed)?
+            cur = tf.next_pos
+            if cur >= consumed {
+                fail AdapterError.ProtocolError { detail: "truncated MQTT SUBSCRIBE QoS byte" }
+            }
+            let rq: u8 = data[cur]
+            cur += 1u64
+            if rq > 2u8 {
+                fail AdapterError.ProtocolError { detail: "invalid MQTT SUBSCRIBE requested QoS" }
+            }
+            if !amqt_is_valid_subscribe_filter(tf.value) {
+                fail AdapterError.ProtocolError { detail: "invalid MQTT SUBSCRIBE topic filter" }
+            }
+            topics.push(tf.value.clone())
+            qos_list.push(rq)
+        }
+        if topics.len() == 0u64 {
+            fail AdapterError.ProtocolError { detail: "MQTT SUBSCRIBE contains no topic filters" }
+        }
+        AmqtDecodeOutcome.Packet {
+            packet: AmqtPacket.Subscribe {
+                packet_id: packet_id
+                topics: move topics
+                qos_list: move qos_list
+            }
+            consumed: consumed
+        }
+    } else if ptype == 9u8 {
+        // SUBACK
+        if flags != 0u8 || remaining < 3u64 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT SUBACK header or length" }
+        }
+        let packet_id: u16 = std.bytes.load_u16_be(data, idx)
+        if packet_id == 0u16 {
+            fail AdapterError.ProtocolError { detail: "MQTT SUBACK packet id must be non-zero" }
+        }
+        let codes_len: u64 = remaining - 2u64
+        let codes: Vec<u8> = std.Vec.with_capacity_u8(codes_len)
+        for i in 0u64..codes_len {
+            let rc: u8 = data[idx + 2u64 + i]
+            if rc != 0x00u8 && rc != 0x01u8 && rc != 0x02u8 && rc != 0x80u8 {
+                fail AdapterError.ProtocolError { detail: "invalid MQTT SUBACK return code" }
+            }
+            codes.push(rc)
+        }
+        AmqtDecodeOutcome.Packet {
+            packet: AmqtPacket.SubAck {
+                packet_id: packet_id
+                return_codes: move codes
+            }
+            consumed: consumed
+        }
+    } else if ptype == 12u8 {
+        // PINGREQ
+        if flags != 0u8 || remaining != 0u64 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT PINGREQ header or length" }
+        }
+        AmqtDecodeOutcome.Packet { packet: AmqtPacket.PingReq, consumed: consumed }
+    } else if ptype == 13u8 {
+        // PINGRESP
+        if flags != 0u8 || remaining != 0u64 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT PINGRESP header or length" }
+        }
+        AmqtDecodeOutcome.Packet { packet: AmqtPacket.PingResp, consumed: consumed }
+    } else if ptype == 14u8 {
+        // DISCONNECT
+        if flags != 0u8 || remaining != 0u64 {
+            fail AdapterError.ProtocolError { detail: "invalid MQTT DISCONNECT header or length" }
+        }
+        AmqtDecodeOutcome.Packet { packet: AmqtPacket.Disconnect, consumed: consumed }
+    } else {
+        fail AdapterError.ProtocolError { detail: "unsupported MQTT control packet type" }
+    }
+}
+
+/// Decodes one MQTT 3.1.1 packet from an owned receive buffer without keeping a slice borrow live.
+priv fn amqt_decode_buf(buf: Vec<u8>) -> AmqtDecodeOutcome fails { AdapterError } {
+    let view: [u8] = buf.view_of()
+    amqt_decode_packet(view)?
+}
+
+/// Appends a TcpSend effect targeting the configured MQTT broker.
+priv fn amqt_push_tcp(state: AmqtState, mut effects: Vec<AdapterEffect>, move data: Vec<u8>) {
+    effects.push(AdapterEffect.TcpSend {
+        conn_id: AMQT_CONN_ID
+        host: state.broker_host.clone()
+        port: state.broker_port
+        data: move data
+    })
+}
+
+/// Resets transient session state and emits an MQTT 3.1.1 CONNECT packet (clean_session = true).
+priv fn amqt_start_connect(mut state: AmqtState, mut effects: Vec<AdapterEffect>) fails { AdapterError } {
+    state.connected = false
+    state.subscribed = false
+    state.ping_outstanding = false
+    state.pending_sub_packet_id = 0u16
+    state.awaiting_connack = true
+    state.rx_buf = std.Vec.new<u8>()
+    let pkt: Vec<u8> = amqt_encode_connect(state.client_id, AMQT_KEEPALIVE_SECS, true)?
+    amqt_push_tcp(state, mut effects, move pkt)
+}
+
+/// Emits an MQTT 3.1.1 SUBSCRIBE packet for all effective topics (or marks subscribed if none).
+priv fn amqt_send_subscribe_if_needed(mut state: AmqtState, mut effects: Vec<AdapterEffect>) fails { AdapterError } {
+    let topics: Vec<str> = amqt_effective_topics(state.subscribe_topics, state.dsmr_topic)
+    if topics.len() == 0u64 {
+        state.subscribed = true
+        state.pending_sub_packet_id = 0u16
+        return ()
+    }
+    let pid: u16 = amqt_alloc_packet_id(mut state)
+    let pkt: Vec<u8> = amqt_encode_subscribe(pid, topics, AMQT_SUB_QOS)?
+    state.subscribed = false
+    state.pending_sub_packet_id = pid
+    amqt_push_tcp(state, mut effects, move pkt)
+}
+
+/// Converts a single ASCII hex digit byte into 0..=15, or None if invalid.
+priv fn amqt_hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        Option<u32>.Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        Option<u32>.Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        Option<u32>.Some((b - 87u8).to_u32())
+    } else {
+        Option<u32>.None
+    }
+}
+
+/// Parses exactly 4 ASCII hex digits starting at offset into a u16.
+priv fn amqt_parse_hex_u16(raw: str, offset: u64) -> Option<u16> {
+    if offset + 4u64 > raw.len() {
+        return Option<u16>.None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let nib: u32 = match amqt_hex_nibble(raw.byte(offset + i)) {
+            .Some(v) => v
+            .None => return Option<u16>.None
+        }
+        acc = (acc << 4u32) | nib
+    }
+    Option<u16>.Some(acc.to_u16())
+}
+
+/// Computes reflected CRC16-IBM (poly 0xA001, init 0x0000) over raw[start..end_excl].
+priv fn amqt_crc16_ibm(raw: str, start: u64, end_excl: u64) -> u16 {
+    let crc: u32 = 0x0000u32
+    for i in start..end_excl {
+        crc = crc ^ raw.byte(i).to_u32()
+        for _bit in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ AMQT_CRC16_POLY
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    (crc & 0xFFFFu32).to_u16()
+}
+
+/// Returns true iff s is a non-empty unsigned decimal literal (digits with at most one interior '.').
+priv fn amqt_is_unsigned_decimal(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let seen_dot: bool = false
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 46u8 {
+            if seen_dot || i == 0u64 || i + 1u64 == n {
+                return false
+            }
+            seen_dot = true
+        } else if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts the inner text of a single trailing `(...)` group starting at open_idx.
+priv fn amqt_extract_single_paren(line: str, open_idx: u64) -> str fails { AdapterError } {
+    let n: u64 = line.len()
+    if open_idx + 2u64 > n || line.byte(open_idx) != 40u8 || line.byte(n - 1u64) != 41u8 {
+        fail AdapterError.ProtocolError { detail: "malformed OBIS parenthesized value" }
+    }
+    for i in (open_idx + 1u64)..(n - 1u64) {
+        let b: u8 = line.byte(i)
+        if b == 40u8 || b == 41u8 {
+            fail AdapterError.ProtocolError { detail: "unexpected nested or extra parentheses in OBIS line" }
+        }
+    }
+    line[(open_idx + 1u64)..(n - 1u64)].clone()
+}
+
+/// Parses an inner `number*unit` OBIS payload against expected_unit and returns a finite f64.
+priv fn amqt_parse_qty_inner(inner: str, expected_unit: str) -> f64 fails { AdapterError } {
+    let star_opt: Option<u64> = Option<u64>.None
+    for i in 0u64..inner.len() {
+        if inner.byte(i) == 42u8 {
+            if star_opt is .Some(_) {
+                fail AdapterError.ProtocolError { detail: "multiple '*' separators in OBIS value" }
+            }
+            star_opt = Option<u64>.Some(i)
+        }
+    }
+    let star_idx: u64 = match star_opt {
+        .Some(idx) => idx
+        .None => fail AdapterError.ProtocolError { detail: "missing unit separator '*' in OBIS value" }
+    }
+    let num_str: str = inner[0u64..star_idx].clone()
+    let unit_str: str = inner[(star_idx + 1u64)..inner.len()].clone()
+    if unit_str != expected_unit {
+        fail AdapterError.ProtocolError {
+            detail: "unexpected OBIS unit '${unit_str}', expected '${expected_unit}'"
+        }
+    }
+    if !amqt_is_unsigned_decimal(num_str) {
+        fail AdapterError.ProtocolError { detail: "invalid numeric OBIS value '${num_str}'" }
+    }
+    let val: f64 = try {
+        std.num.parse_f64(num_str)?
+    } catch {
+        std.Malformed { .. } => {
+            fail AdapterError.ProtocolError { detail: "unparseable numeric OBIS value '${num_str}'" }
+        }
+    }
+    if !std.f64.is_finite(val) {
+        fail AdapterError.ProtocolError { detail: "non-finite numeric OBIS value '${num_str}'" }
+    }
+    val
+}
+
+/// Parses a single-group numeric OBIS line `code(value*unit)` starting at open_idx.
+priv fn amqt_parse_obis_qty(line: str, open_idx: u64, expected_unit: str) -> f64 fails { AdapterError } {
+    let inner: str = amqt_extract_single_paren(line, open_idx)?
+    amqt_parse_qty_inner(inner, expected_unit)?
+}
+
+/// Parses a DSMR gas OBIS line supporting both `(timestamp)(value*m3)` and `(value*m3)` forms.
+priv fn amqt_parse_obis_gas(line: str, open_idx: u64) -> f64 fails { AdapterError } {
+    let n: u64 = line.len()
+    if open_idx + 2u64 > n || line.byte(open_idx) != 40u8 || line.byte(n - 1u64) != 41u8 {
+        fail AdapterError.ProtocolError { detail: "malformed OBIS gas line" }
+    }
+    let close1_opt: Option<u64> = Option<u64>.None
+    for i in (open_idx + 1u64)..n {
+        let b: u8 = line.byte(i)
+        if b == 40u8 {
+            fail AdapterError.ProtocolError { detail: "unexpected nested '(' in OBIS gas line" }
+        }
+        if b == 41u8 {
+            close1_opt = Option<u64>.Some(i)
+            break
+        }
+    }
+    let close1: u64 = match close1_opt {
+        .Some(idx) => idx
+        .None => fail AdapterError.ProtocolError { detail: "unterminated OBIS gas group" }
+    }
+    if close1 == n - 1u64 {
+        let inner: str = line[(open_idx + 1u64)..close1].clone()
+        return amqt_parse_qty_inner(inner, "m3")?
+    }
+    let open2: u64 = close1 + 1u64
+    let inner2: str = amqt_extract_single_paren(line, open2)?
+    amqt_parse_qty_inner(inner2, "m3")?
+}
+
+/// Handles an inbound MQTT message on the configured DSMR topic.
+priv fn amqt_handle_dsmr_message(mut effects: Vec<AdapterEffect>, payload: Vec<u8>) fails { AdapterError } {
+    if payload.len() > AMQT_MAX_TELEGRAM_BYTES {
+        effects.push(AdapterEffect.Log {
+            level: "warn"
+            message: "DSMR telegram payload exceeded limit; dropped"
+        })
+        return ()
+    }
+    let raw: str = match amqt_try_utf8(payload) {
+        .Some(s) => move s
+        .None => {
+            effects.push(AdapterEffect.Log {
+                level: "warn"
+                message: "invalid UTF-8 in DSMR telegram; dropped"
+            })
+            return ()
+        }
+    }
+    let outcome: AmqtDsmrParse = try {
+        AmqtDsmrParse.Parsed { reading: mqtt_dsmr_parse_telegram(raw)? }
+    } catch {
+        e => AmqtDsmrParse.Failed { err: e }
+    }
+    match outcome {
+        AmqtDsmrParse.Parsed { reading } => {
+            if !reading.crc_valid {
+                effects.push(AdapterEffect.Log {
+                    level: "warn"
+                    message: "DSMR telegram CRC mismatch; dropped"
+                })
+                return ()
+            }
+            let net_watts: f64 = reading.power_import_w - reading.power_export_w
+            let total_import_kwh: f64 = reading.import_t1_kwh + reading.import_t2_kwh
+            if !std.f64.is_finite(net_watts) || !std.f64.is_finite(total_import_kwh) {
+                effects.push(AdapterEffect.Log {
+                    level: "warn"
+                    message: "DSMR telegram produced non-finite total; dropped"
+                })
+                return ()
+            }
+            effects.push(AdapterEffect.EmitFact {
+                path: AMQT_METER_PATH
+                schema: "dsmr.reading@1"
+                payload_json: std.json.encode(reading)
+                untrusted: true
+            })
+            effects.push(AdapterEffect.EmitFact {
+                path: AMQT_METER_PATH
+                schema: "power@1"
+                payload_json: std.json.encode(AmqtPowerPayload { watts: net_watts })
+                untrusted: true
+            })
+            effects.push(AdapterEffect.EmitFact {
+                path: AMQT_METER_PATH
+                schema: "energy@1"
+                payload_json: std.json.encode(AmqtEnergyPayload { kwh: total_import_kwh })
+                untrusted: true
+            })
+        }
+        AmqtDsmrParse.Failed { err } => {
+            match err {
+                AdapterError.ProtocolError { detail } => {
+                    effects.push(AdapterEffect.Log {
+                        level: "warn"
+                        message: "malformed DSMR telegram: ${detail}"
+                    })
+                }
+                other => fail other
+            }
+        }
+    }
+}
+
+/// Handles an inbound generic MQTT message (non-DSMR topic).
+priv fn amqt_handle_generic_message(mut effects: Vec<AdapterEffect>, topic: str, payload: Vec<u8>) {
+    if !amqt_is_valid_exact_topic(topic) {
+        effects.push(AdapterEffect.Log {
+            level: "warn"
+            message: "MQTT message with invalid concrete topic; dropped"
+        })
+        return ()
+    }
+    if payload.len() > AMQT_MAX_PAYLOAD_BYTES {
+        effects.push(AdapterEffect.Log {
+            level: "warn"
+            message: "MQTT message payload exceeded limit; dropped"
+        })
+        return ()
+    }
+    let body: AmqtMessagePayload = match amqt_try_utf8(payload) {
+        .Some(text) => AmqtMessagePayload {
+            topic: topic.clone()
+            payload: move text
+            encoding: "utf8"
+        }
+        .None => AmqtMessagePayload {
+            topic: topic.clone()
+            payload: std.text.to_hex(payload)
+            encoding: "hex"
+        }
+    }
+    effects.push(AdapterEffect.EmitFact {
+        path: AMQT_BRIDGE_PATH
+        schema: "mqtt.message@1"
+        payload_json: std.json.encode(body)
+        untrusted: true
+    })
+}
+
+/// Validates concrete topic and 8192-byte payload cap, then routes to DSMR or generic MQTT handler.
+/// Returns true iff the message passed topic and payload size checks and was dispatched.
+priv fn amqt_dispatch_inbound_message(
+    mut effects: Vec<AdapterEffect>,
+    dsmr_topic: Option<str>,
+    topic: str,
+    payload: Vec<u8>,
+) -> bool fails { AdapterError } {
+    if !amqt_is_valid_exact_topic(topic) {
+        effects.push(AdapterEffect.Log {
+            level: "warn"
+            message: "MQTT message with invalid concrete topic; dropped"
+        })
+        return false
+    }
+    if payload.len() > AMQT_MAX_PAYLOAD_BYTES {
+        effects.push(AdapterEffect.Log {
+            level: "warn"
+            message: "MQTT payload exceeded 8192-byte limit; dropped"
+        })
+        return false
+    }
+    let is_dsmr: bool = match dsmr_topic {
+        .Some(dt) => dt == topic
+        .None => false
+    }
+    if is_dsmr {
+        amqt_handle_dsmr_message(mut effects, payload)?
+    } else {
+        amqt_handle_generic_message(mut effects, topic, payload)
+    }
+    true
+}
+
+/// Processes a single decoded inbound MQTT 3.1.1 control packet from the broker.
+priv fn amqt_handle_packet(
+    mut state: AmqtState,
+    mut effects: Vec<AdapterEffect>,
+    move packet: AmqtPacket,
+) fails { AdapterError } {
+    match packet {
+        AmqtPacket.ConnAck { session_present, return_code } => {
+            let _ = session_present
+            state.awaiting_connack = false
+            if return_code == 0u8 {
+                state.connected = true
+                state.ping_outstanding = false
+                amqt_send_subscribe_if_needed(mut state, mut effects)?
+            } else {
+                state.connected = false
+                state.subscribed = false
+                state.pending_sub_packet_id = 0u16
+                effects.push(AdapterEffect.Log {
+                    level: "error"
+                    message: "MQTT CONNACK refused connection"
+                })
+                effects.push(AdapterEffect.ScheduleTimer {
+                    timer_id: "mqtt_keepalive"
+                    delay_ms: AMQT_KEEPALIVE_MS
+                })
+            }
+        }
+        AmqtPacket.SubAck { packet_id, return_codes } => {
+            if packet_id == 0u16 || packet_id != state.pending_sub_packet_id {
+                effects.push(AdapterEffect.Log {
+                    level: "warn"
+                    message: "MQTT SUBACK packet id mismatch; ignored"
+                })
+                return ()
+            }
+            state.pending_sub_packet_id = 0u16
+            let any_failed: bool = false
+            for i in 0u64..return_codes.len() {
+                if return_codes[i] == 0x80u8 {
+                    any_failed = true
+                }
+            }
+            if any_failed {
+                state.subscribed = false
+                effects.push(AdapterEffect.Log {
+                    level: "warn"
+                    message: "MQTT broker rejected one or more topic subscriptions"
+                })
+            } else {
+                state.subscribed = true
+            }
+        }
+        AmqtPacket.Publish { qos, topic, packet_id, payload, .. } => {
+            let accepted: bool = amqt_dispatch_inbound_message(
+                mut effects,
+                state.dsmr_topic,
+                topic,
+                payload,
+            )?
+            if accepted {
+                state.connected = true
+                if qos == 1u8 {
+                    let ack: Vec<u8> = amqt_encode_puback(packet_id)
+                    amqt_push_tcp(state, mut effects, move ack)
+                }
+            }
+        }
+        AmqtPacket.PubAck { .. } => ()
+        AmqtPacket.PingReq => {
+            let resp: Vec<u8> = amqt_encode_pingresp()
+            amqt_push_tcp(state, mut effects, move resp)
+        }
+        AmqtPacket.PingResp => {
+            state.ping_outstanding = false
+        }
+        AmqtPacket.Disconnect => {
+            effects.push(AdapterEffect.Log {
+                level: "warn"
+                message: "MQTT broker sent DISCONNECT; reconnecting"
+            })
+            amqt_start_connect(mut state, mut effects)?
+        }
+        AmqtPacket.Connect { .. } | AmqtPacket.Subscribe { .. } => {
+            fail AdapterError.ProtocolError { detail: "unexpected client-to-server MQTT packet" }
+        }
+    }
+}
+
+/// Decodes and validates persisted AmqtState JSON (compatible with MqttDsmrState JSON).
+priv fn amqt_decode_state(state_json: str) -> AmqtState fails { AdapterError } {
+    let state: AmqtState = try {
+        std.json.decode<AmqtState>(state_json)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            fail AdapterError.InvalidState {
+                detail: "invalid mqtt_dsmr state JSON: expected ${expected}"
+            }
+        }
+    }
+    if !amqt_is_valid_host(state.broker_host) {
+        fail AdapterError.InvalidState { detail: "invalid broker_host in mqtt_dsmr state" }
+    }
+    if state.broker_port == 0u16 {
+        fail AdapterError.InvalidState { detail: "invalid broker_port in mqtt_dsmr state" }
+    }
+    if !amqt_is_valid_client_id(state.client_id) {
+        fail AdapterError.InvalidState { detail: "invalid client_id in mqtt_dsmr state" }
+    }
+    if state.rx_buf.len() > AMQT_MAX_RX_BUF {
+        fail AdapterError.InvalidState { detail: "mqtt_dsmr rx_buf exceeds maximum limit" }
+    }
+    if state.subscribe_topics.len() > AMQT_MAX_SUBSCRIBE_TOPICS {
+        fail AdapterError.InvalidState { detail: "mqtt_dsmr subscribe_topics exceeds maximum count" }
+    }
+    for i in 0u64..state.subscribe_topics.len() {
+        if !amqt_is_valid_subscribe_filter(state.subscribe_topics[i]) {
+            fail AdapterError.InvalidState { detail: "invalid subscribe topic filter in mqtt_dsmr state" }
+        }
+    }
+    if state.publish_prefixes.len() > AMQT_MAX_PUBLISH_PREFIXES {
+        fail AdapterError.InvalidState { detail: "mqtt_dsmr publish_prefixes exceeds maximum count" }
+    }
+    for i in 0u64..state.publish_prefixes.len() {
+        if !amqt_is_valid_exact_topic(state.publish_prefixes[i]) {
+            fail AdapterError.InvalidState { detail: "invalid publish prefix in mqtt_dsmr state" }
+        }
+    }
+    if state.dsmr_topic is .Some(dt) {
+        if !amqt_is_valid_exact_topic(dt) {
+            fail AdapterError.InvalidState { detail: "invalid dsmr_topic in mqtt_dsmr state" }
+        }
+    }
+    state
+}
+
+/// Handles an outbound mqtt.publish@1 command after verifying scoped publish prefixes.
+priv fn amqt_handle_publish_command(
+    mut state: AmqtState,
+    mut effects: Vec<AdapterEffect>,
+    correlation_id: str,
+    schema: str,
+    payload_json: str,
+) fails { AdapterError } {
+    if schema != "mqtt.publish@1" {
+        fail AdapterError.InvalidCommand { detail: "unsupported command schema '${schema}'" }
+    }
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            fail AdapterError.InvalidCommand {
+                detail: "invalid command JSON: expected ${expected}"
+            }
+        }
+    }
+    let topic_opt: Option<str> = Option<str>.None
+    let payload_str: str = ""
+    let qos: u8 = 0u8
+    let retain: bool = false
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            let count: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k: str = keys.get(i)
+                let v: std.json.Value = values.get(i)
+                if k == "topic" {
+                    if v is std.json.Value.Str { value } {
+                        topic_opt = Option<str>.Some(value.clone())
+                    } else {
+                        fail AdapterError.InvalidCommand { detail: "command field 'topic' must be a string" }
+                    }
+                } else if k == "payload" {
+                    if v is std.json.Value.Str { value } {
+                        payload_str = value.clone()
+                    } else {
+                        fail AdapterError.InvalidCommand { detail: "command field 'payload' must be a string" }
+                    }
+                } else if k == "qos" {
+                    if v is std.json.Value.Number { value } {
+                        let parsed: u64 = match amqt_parse_u64_digits(value.text) {
+                            .Some(n) => n
+                            .None => fail AdapterError.InvalidCommand { detail: "command field 'qos' must be 0, 1, or 2" }
+                        }
+                        if parsed > 2u64 {
+                            fail AdapterError.InvalidCommand { detail: "command field 'qos' must be 0, 1, or 2" }
+                        }
+                        qos = parsed.to_u8()
+                    } else {
+                        fail AdapterError.InvalidCommand { detail: "command field 'qos' must be 0, 1, or 2" }
+                    }
+                } else if k == "retain" {
+                    if v is std.json.Value.Bool { value } {
+                        retain = value
+                    } else {
+                        fail AdapterError.InvalidCommand { detail: "command field 'retain' must be a boolean" }
+                    }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail AdapterError.InvalidCommand { detail: "command payload must be a JSON object" }
+        }
+    }
+    let topic: str = match topic_opt {
+        .Some(t) => move t
+        .None => fail AdapterError.InvalidCommand { detail: "command missing required 'topic' field" }
+    }
+    if payload_str.len() > AMQT_MAX_PAYLOAD_BYTES {
+        fail AdapterError.InvalidCommand { detail: "command payload exceeds maximum MQTT size" }
+    }
+    if !mqtt_dsmr_topic_allowed(state.publish_prefixes, topic) {
+        fail AdapterError.PolicyDenied { detail: "MQTT publish topic not allowed by publish_prefixes" }
+    }
+    let pid: u16 = if qos > 0u8 { amqt_alloc_packet_id(mut state) } else { 0u16 }
+    let pkt: Vec<u8> = amqt_encode_publish(topic, qos, retain, pid, payload_str)?
+    amqt_push_tcp(state, mut effects, move pkt)
+    effects.push(AdapterEffect.Respond {
+        correlation_id: correlation_id.clone()
+        ok: true
+        payload_json: std.json.encode(AmqtPublishAck { published: true, topic: topic.clone() })
+    })
+}
+
+/// Returns declarative metadata for the MQTT + DSMR P1 smart-meter adapter.
+pub fn mqtt_dsmr_meta() -> AdapterMeta {
+    let port_bounds: wrath_traits.Bounds = wrath_traits.Bounds { min: 1.0f64, max: 65535.0f64 }
+    let fields: Vec<wrath_traits.FormField> = [
+        amqt_form_field(
+            "broker_host",
+            "Broker host",
+            wrath_traits.FormFieldKind.Host,
+            true,
+            Option<str>.None,
+            Option<wrath_traits.Bounds>.None,
+            "LAN hostname or IP address of the MQTT broker",
+        ),
+        amqt_form_field(
+            "broker_port",
+            "Broker port",
+            wrath_traits.FormFieldKind.Port,
+            false,
+            Option<str>.Some("1883"),
+            Option<wrath_traits.Bounds>.Some(port_bounds),
+            "TCP port of the MQTT broker (default 1883)",
+        ),
+        amqt_form_field(
+            "client_id",
+            "Client ID",
+            wrath_traits.FormFieldKind.Text,
+            true,
+            Option<str>.Some("\"wrath-mqtt\""),
+            Option<wrath_traits.Bounds>.None,
+            "Unique MQTT client identifier for this adapter instance",
+        ),
+        amqt_form_field(
+            "dsmr_topic",
+            "DSMR P1 topic",
+            wrath_traits.FormFieldKind.Text,
+            false,
+            Option<str>.None,
+            Option<wrath_traits.Bounds>.None,
+            "Optional exact MQTT topic carrying raw DSMR P1 smart-meter telegrams",
+        ),
+    ]
+    AdapterMeta {
+        id: "mqtt_dsmr"
+        display_name: "MQTT & DSMR P1 Smart Meter"
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.LocalLan
+        schemas_emitted: ["mqtt.message@1", "dsmr.reading@1", "power@1", "energy@1"]
+        schemas_accepted: ["mqtt.publish@1"]
+        form_fields: move fields
+    }
+}
+
+/// Validates broker_host, client_id, subscribe_topics, and scoped publish_prefixes (no wildcards, <=16).
+pub fn mqtt_dsmr_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let _ = now_ns
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            fail AdapterError.InvalidSettings {
+                detail: "invalid settings JSON: expected ${expected}"
+            }
+        }
+    }
+    let host_opt: Option<str> = Option<str>.None
+    let broker_port: u16 = AMQT_DEFAULT_PORT
+    let client_id_opt: Option<str> = Option<str>.None
+    let subscribe_topics: Vec<str> = std.Vec.new<str>()
+    let publish_prefixes: Vec<str> = std.Vec.new<str>()
+    let dsmr_topic: Option<str> = Option<str>.None
+
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            let count: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k: str = keys.get(i)
+                let v: std.json.Value = values.get(i)
+                if k == "broker_host" {
+                    if v is std.json.Value.Str { value } {
+                        host_opt = Option<str>.Some(value.clone())
+                    } else {
+                        fail AdapterError.InvalidSettings { detail: "broker_host must be a string" }
+                    }
+                } else if k == "broker_port" {
+                    if v is std.json.Value.Number { value } {
+                        let parsed: u64 = match amqt_parse_u64_digits(value.text) {
+                            .Some(n) => n
+                            .None => fail AdapterError.InvalidSettings { detail: "broker_port must be an integer in 1..=65535" }
+                        }
+                        if parsed == 0u64 || parsed > 65535u64 {
+                            fail AdapterError.InvalidSettings { detail: "broker_port must be an integer in 1..=65535" }
+                        }
+                        broker_port = parsed.to_u16()
+                    } else {
+                        fail AdapterError.InvalidSettings { detail: "broker_port must be an integer in 1..=65535" }
+                    }
+                } else if k == "client_id" {
+                    if v is std.json.Value.Str { value } {
+                        client_id_opt = Option<str>.Some(value.clone())
+                    } else {
+                        fail AdapterError.InvalidSettings { detail: "client_id must be a string" }
+                    }
+                } else if k == "subscribe_topics" {
+                    subscribe_topics = amqt_parse_str_list(v, "subscribe_topics")?
+                } else if k == "publish_prefixes" {
+                    publish_prefixes = amqt_parse_str_list(v, "publish_prefixes")?
+                } else if k == "dsmr_topic" {
+                    match v {
+                        std.json.Value.Null => dsmr_topic = Option<str>.None
+                        std.json.Value.Str { value } => dsmr_topic = Option<str>.Some(value.clone())
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail AdapterError.InvalidSettings { detail: "dsmr_topic must be a string or null" }
+                        }
+                    }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail AdapterError.InvalidSettings { detail: "settings must be a JSON object" }
+        }
+    }
+
+    let broker_host: str = match host_opt {
+        .Some(h) => move h
+        .None => fail AdapterError.InvalidSettings { detail: "missing required broker_host" }
+    }
+    if !amqt_is_valid_host(broker_host) {
+        fail AdapterError.InvalidSettings { detail: "invalid broker_host" }
+    }
+    let client_id: str = match client_id_opt {
+        .Some(c) => move c
+        .None => fail AdapterError.InvalidSettings { detail: "missing required client_id" }
+    }
+    if !amqt_is_valid_client_id(client_id) {
+        fail AdapterError.InvalidSettings { detail: "invalid client_id" }
+    }
+    if subscribe_topics.len() > AMQT_MAX_SUBSCRIBE_TOPICS {
+        fail AdapterError.InvalidSettings { detail: "subscribe_topics exceeds maximum count" }
+    }
+    for i in 0u64..subscribe_topics.len() {
+        if !amqt_is_valid_subscribe_filter(subscribe_topics[i]) {
+            fail AdapterError.InvalidSettings { detail: "invalid MQTT subscribe topic filter" }
+        }
+    }
+    if publish_prefixes.len() > AMQT_MAX_PUBLISH_PREFIXES {
+        fail AdapterError.InvalidSettings { detail: "publish_prefixes exceeds maximum of 16" }
+    }
+    for i in 0u64..publish_prefixes.len() {
+        if !amqt_is_valid_exact_topic(publish_prefixes[i]) {
+            fail AdapterError.InvalidSettings { detail: "publish_prefixes must be non-empty and contain no wildcards" }
+        }
+    }
+    if dsmr_topic is .Some(dt) {
+        if !amqt_is_valid_exact_topic(dt) {
+            fail AdapterError.InvalidSettings { detail: "dsmr_topic must be a non-empty exact topic without wildcards" }
+        }
+    }
+
+    let state: AmqtState = AmqtState {
+        broker_host: move broker_host
+        broker_port: broker_port
+        client_id: move client_id
+        subscribe_topics: move subscribe_topics
+        publish_prefixes: move publish_prefixes
+        dsmr_topic: move dsmr_topic
+        connected: false
+        mounted: true
+        subscribed: false
+        awaiting_connack: false
+        ping_outstanding: false
+        next_packet_id: 1u16
+        pending_sub_packet_id: 0u16
+        rx_buf: std.Vec.new<u8>()
+    }
+    let effects: Vec<AdapterEffect> = std.Vec.new<AdapterEffect>()
+    amqt_push_mount_effects(mut effects, state.dsmr_topic)
+    amqt_start_connect(mut state, mut effects)?
+    effects.push(AdapterEffect.ScheduleTimer {
+        timer_id: "mqtt_keepalive"
+        delay_ms: AMQT_KEEPALIVE_MS
+    })
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: move effects
+    }
+}
+
+/// Advances MQTT 3.1.1 packet driver, DSMR telegram parsing, and scoped command publishing.
+pub fn mqtt_dsmr_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let _ = now_ns
+    let state: AmqtState = amqt_decode_state(state_json)?
+    let effects: Vec<AdapterEffect> = std.Vec.new<AdapterEffect>()
+    match input {
+        AdapterInput.Tick { timer_id } => {
+            let _ = timer_id
+            if !state.mounted {
+                amqt_push_mount_effects(mut effects, state.dsmr_topic)
+                state.mounted = true
+            }
+            if state.connected {
+                if state.ping_outstanding {
+                    effects.push(AdapterEffect.Log {
+                        level: "warn"
+                        message: "MQTT keepalive timed out; reconnecting"
+                    })
+                    amqt_start_connect(mut state, mut effects)?
+                } else if !state.subscribed && state.pending_sub_packet_id == 0u16 {
+                    let topics: Vec<str> = amqt_effective_topics(state.subscribe_topics, state.dsmr_topic)
+                    if topics.len() > 0u64 {
+                        amqt_send_subscribe_if_needed(mut state, mut effects)?
+                    } else {
+                        state.subscribed = true
+                        let ping: Vec<u8> = amqt_encode_pingreq()
+                        amqt_push_tcp(state, mut effects, move ping)
+                        state.ping_outstanding = true
+                    }
+                } else {
+                    let ping: Vec<u8> = amqt_encode_pingreq()
+                    amqt_push_tcp(state, mut effects, move ping)
+                    state.ping_outstanding = true
+                }
+            } else {
+                amqt_start_connect(mut state, mut effects)?
+            }
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: "mqtt_keepalive"
+                delay_ms: AMQT_KEEPALIVE_MS
+            })
+        }
+        AdapterInput.TcpData { data, .. } => {
+            if data.len() == 0u64 {
+                effects.push(AdapterEffect.Log {
+                    level: "warn"
+                    message: "MQTT connection closed; reconnecting"
+                })
+                amqt_start_connect(mut state, mut effects)?
+                effects.push(AdapterEffect.ScheduleTimer {
+                    timer_id: "mqtt_keepalive"
+                    delay_ms: AMQT_KEEPALIVE_MS
+                })
+            } else {
+                let dlen: u64 = data.len()
+                if dlen > AMQT_MAX_RX_BUF || state.rx_buf.len() > AMQT_MAX_RX_BUF - dlen {
+                    fail AdapterError.ProtocolError { detail: "MQTT TCP receive buffer exceeded limit" }
+                }
+                let chunk: [u8] = data.view_of()
+                state.rx_buf.push_bytes(chunk)
+                while state.rx_buf.len() > 0u64 {
+                    match amqt_decode_buf(state.rx_buf)? {
+                        AmqtDecodeOutcome.Incomplete => break
+                        AmqtDecodeOutcome.Packet { packet, consumed } => {
+                            state.rx_buf.drop_front(consumed)
+                            amqt_handle_packet(mut state, mut effects, move packet)?
+                        }
+                    }
+                }
+            }
+        }
+        AdapterInput.MqttMessage { topic, payload } => {
+            if amqt_dispatch_inbound_message(mut effects, state.dsmr_topic, topic, payload)? {
+                state.connected = true
+            }
+        }
+        AdapterInput.Command { correlation_id, path, schema, payload_json, deadline_ms } => {
+            let _ = path
+            let _ = deadline_ms
+            amqt_handle_publish_command(
+                mut state,
+                mut effects,
+                correlation_id,
+                schema,
+                payload_json,
+            )?
+        }
+        AdapterInput.HttpReply { .. }
+        | AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.UdpDatagram { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.BusFact { .. } => ()
+    }
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: move effects
+    }
+}
+
+/// Returns true iff topic matches at least one configured publish prefix and contains no '#' or '+' wildcards.
+pub fn mqtt_dsmr_topic_allowed(prefixes: Vec<str>, topic: str) -> bool {
+    if !amqt_is_valid_exact_topic(topic) {
+        return false
+    }
+    let count: u64 = prefixes.len()
+    if count == 0u64 || count > AMQT_MAX_PUBLISH_PREFIXES {
+        return false
+    }
+    let matched: bool = false
+    for i in 0u64..count {
+        let prefix: str = prefixes[i].clone()
+        if !amqt_is_valid_exact_topic(prefix) {
+            return false
+        }
+        if std.text.starts_with(topic, prefix) {
+            matched = true
+        }
+    }
+    matched
+}
+
+/// Parses a DSMR P1 telegram (OBIS codes and trailing CRC16-IBM check) into a DsmrReading.
+pub fn mqtt_dsmr_parse_telegram(raw: str) -> DsmrReading fails { AdapterError } {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > AMQT_MAX_TELEGRAM_BYTES {
+        fail AdapterError.ProtocolError { detail: "DSMR telegram empty or exceeds size limit" }
+    }
+    let slash_idx: u64 = 0u64
+    while slash_idx < n && amqt_is_ws(raw.byte(slash_idx)) {
+        slash_idx += 1u64
+    }
+    if slash_idx >= n || raw.byte(slash_idx) != 47u8 {
+        fail AdapterError.ProtocolError { detail: "DSMR telegram must start with '/'" }
+    }
+    let bang_opt: Option<u64> = Option<u64>.None
+    for i in (slash_idx + 1u64)..n {
+        if raw.byte(i) == 33u8 {
+            bang_opt = Option<u64>.Some(i)
+        }
+    }
+    let bang_idx: u64 = match bang_opt {
+        .Some(idx) => idx
+        .None => fail AdapterError.ProtocolError { detail: "DSMR telegram missing trailing '!' marker" }
+    }
+    let crc_start: u64 = bang_idx + 1u64
+    let crc_end: u64 = n
+    while crc_end > crc_start && amqt_is_ws(raw.byte(crc_end - 1u64)) {
+        crc_end -= 1u64
+    }
+    if crc_end - crc_start != 4u64 {
+        fail AdapterError.ProtocolError { detail: "DSMR telegram must end with '!' and 4 hex digits" }
+    }
+    let expected_crc: u16 = match amqt_parse_hex_u16(raw, crc_start) {
+        .Some(v) => v
+        .None => fail AdapterError.ProtocolError { detail: "DSMR telegram CRC contains invalid hex digits" }
+    }
+    let computed_crc: u16 = amqt_crc16_ibm(raw, slash_idx, bang_idx + 1u64)
+    let crc_valid: bool = computed_crc == expected_crc
+
+    let meter_id: str = ""
+    let version: str = ""
+    let import_t1_kwh: f64 = 0.0f64
+    let import_t2_kwh: f64 = 0.0f64
+    let export_t1_kwh: f64 = 0.0f64
+    let export_t2_kwh: f64 = 0.0f64
+    let power_import_w: f64 = 0.0f64
+    let power_export_w: f64 = 0.0f64
+    let gas_m3: Option<f64> = Option<f64>.None
+
+    let pos: u64 = slash_idx
+    let line_num: u64 = 0u64
+    while pos < bang_idx {
+        let line_start: u64 = pos
+        while pos < bang_idx && raw.byte(pos) != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < bang_idx && raw.byte(pos) == 10u8 {
+            pos += 1u64
+        }
+        if line_end > line_start && raw.byte(line_end - 1u64) == 13u8 {
+            line_end -= 1u64
+        }
+        line_num += 1u64
+        if line_num > AMQT_MAX_TELEGRAM_LINES {
+            fail AdapterError.ProtocolError { detail: "DSMR telegram exceeds maximum line count" }
+        }
+        if line_num == 1u64 {
+            meter_id = raw[(line_start + 1u64)..line_end].clone()
+        } else if line_end > line_start {
+            let line: str = raw[line_start..line_end].clone()
+            if std.text.starts_with(line, "1-3:0.2.8(") {
+                version = amqt_extract_single_paren(line, 9u64)?
+            } else if std.text.starts_with(line, "1-0:1.8.1(") {
+                import_t1_kwh = amqt_parse_obis_qty(line, 9u64, "kWh")?
+            } else if std.text.starts_with(line, "1-0:1.8.2(") {
+                import_t2_kwh = amqt_parse_obis_qty(line, 9u64, "kWh")?
+            } else if std.text.starts_with(line, "1-0:2.8.1(") {
+                export_t1_kwh = amqt_parse_obis_qty(line, 9u64, "kWh")?
+            } else if std.text.starts_with(line, "1-0:2.8.2(") {
+                export_t2_kwh = amqt_parse_obis_qty(line, 9u64, "kWh")?
+            } else if std.text.starts_with(line, "1-0:1.7.0(") {
+                power_import_w = amqt_parse_obis_qty(line, 9u64, "kW")? * 1000.0f64
+                if !std.f64.is_finite(power_import_w) {
+                    fail AdapterError.ProtocolError { detail: "non-finite OBIS import power" }
+                }
+            } else if std.text.starts_with(line, "1-0:2.7.0(") {
+                power_export_w = amqt_parse_obis_qty(line, 9u64, "kW")? * 1000.0f64
+                if !std.f64.is_finite(power_export_w) {
+                    fail AdapterError.ProtocolError { detail: "non-finite OBIS export power" }
+                }
+            } else if std.text.starts_with(line, "0-1:24.2.1(") {
+                gas_m3 = Option<f64>.Some(amqt_parse_obis_gas(line, 10u64)?)
+            }
+        }
+    }
+
+    DsmrReading {
+        meter_id: move meter_id
+        version: move version
+        import_t1_kwh: import_t1_kwh
+        import_t2_kwh: import_t2_kwh
+        export_t1_kwh: export_t1_kwh
+        export_t2_kwh: export_t2_kwh
+        power_import_w: power_import_w
+        power_export_w: power_export_w
+        gas_m3: gas_m3
+        crc_valid: crc_valid
+    }
+}

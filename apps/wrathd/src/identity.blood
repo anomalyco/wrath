@@ -1,0 +1,3165 @@
+namespace wrathd
+
+/// Restrictive POSIX file mode (0600) for tokens, HomeKit PIN/LTSK, and pairings.
+priv const DM_SECRET_FILE_MODE: u32 = 384u32
+
+/// Maximum size accepted when reading a single daemon secret or metadata file (64 KiB).
+priv const DM_MAX_SECRET_FILE_BYTES: u64 = 65_536u64
+
+/// Random byte length for generated bearer tokens (256 bits -> 64 hex chars).
+priv const DM_TOKEN_BYTES: u64 = 32u64
+
+/// Minimum accepted bearer token length in ASCII characters (128-bit floor for user-supplied tokens).
+priv const DM_MIN_TOKEN_LEN: u64 = 16u64
+
+/// Maximum attempts when generating a random valid HomeKit PIN or setup ID.
+priv const DM_PIN_GEN_MAX_ATTEMPTS: u64 = 64u64
+
+/// Uppercase alphanumeric alphabet used to generate 4-character HAP setup IDs.
+priv const DM_SETUP_ID_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// Legacy bearer token filename checked when `<data_dir>/access-token` is absent.
+priv const DM_LEGACY_TOKEN_FILENAME: str = "bearer.token"
+
+/// HomeKit bridge persistence filenames inside `<data_dir>`.
+priv const DM_HAP_CONFIG_FILENAME: str = "homekit.json"
+priv const DM_HAP_LTSK_FILENAME: str = "homekit.ltsk"
+priv const DM_HAP_PAIRINGS_FILENAME: str = "homekit-pairings.json"
+
+/// Atomically writes sensitive bytes to path with POSIX mode 0600, refusing symlinks.
+priv fn dm_write_secret_file_checked(path: str, data: [u8]) needs { std.sys.Fs } fails { DaemonError } {
+    dm_reject_symlink(path)?
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, DM_SECRET_FILE_MODE)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    let (tmp, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move af)
+    let notsup_kind: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+    let mode_err: Option<DaemonError> = try {
+        std.sys.set_file_mode(fd, DM_SECRET_FILE_MODE)?
+        Option<DaemonError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == notsup_kind {
+                Option<DaemonError>.None
+            } else {
+                Option<DaemonError>.Some(DaemonError.IoFailed { detail: "$ep: ${kind.message()}" })
+            }
+        }
+    }
+    if mode_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let write_err: Option<DaemonError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        Option<DaemonError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<DaemonError>.Some(DaemonError.IoFailed { detail: "$ep: ${kind.message()}" })
+        }
+    }
+    if write_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let close_err: Option<DaemonError> = try {
+        std.sys.Fs.close(move fd)?
+        Option<DaemonError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<DaemonError>.Some(DaemonError.IoFailed { detail: "$ep: ${kind.message()}" })
+        }
+    }
+    if close_err is .Some(e) {
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let pre_err: Option<DaemonError> = try {
+        dm_reject_symlink(path)?
+        Option<DaemonError>.None
+    } catch {
+        e => Option<DaemonError>.Some(move e)
+    }
+    if pre_err is .Some(e) {
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let target_os = std.path.OsPath.from_str(path)
+    try {
+        std.sys.Fs.rename_os(tmp.clone(), target_os)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+}
+
+/// Atomically creates a new private file at `path` (mode 0600, O_CREAT | O_EXCL via `CreateNew`),
+/// refusing symlinks, directories, and pre-existing files (failing `VaultFailed` with `exists_msg`).
+priv fn dm_write_secret_file_new_checked(
+    path: str,
+    data: [u8],
+    exists_msg: str,
+) needs { std.sys.Fs } fails { DaemonError } {
+    let st_opt: Option<std.sys.Stat> = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == std.sys.IoKind.NotFound {
+                Option<std.sys.Stat>.None
+            } else {
+                fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+            }
+        }
+    }
+    if st_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail DaemonError.IoFailed { detail: "symlink refused: $path" }
+        }
+        if st.kind is std.sys.FileKind.Dir {
+            fail DaemonError.IoFailed { detail: "$path: is a directory" }
+        }
+        fail DaemonError.VaultFailed { detail: exists_msg.clone() }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is std.sys.IoKind.Exists {
+                fail DaemonError.VaultFailed { detail: exists_msg.clone() }
+            }
+            fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    let notsup_kind: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+    let mode_err: Option<DaemonError> = try {
+        std.sys.set_file_mode(fd, DM_SECRET_FILE_MODE)?
+        Option<DaemonError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == notsup_kind {
+                Option<DaemonError>.None
+            } else {
+                Option<DaemonError>.Some(DaemonError.IoFailed { detail: "$ep: ${kind.message()}" })
+            }
+        }
+    }
+    if mode_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(path)
+        fail e
+    }
+    let write_err: Option<DaemonError> = try {
+        std.sys.Fs.write_all(fd, data)?
+        Option<DaemonError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<DaemonError>.Some(DaemonError.IoFailed { detail: "$ep: ${kind.message()}" })
+        }
+    }
+    if write_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(path)
+        fail e
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let _ = try std.sys.Fs.remove(path)
+            fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+}
+
+/// Reads bounded UTF-8 text from a regular non-symlink file (up to 64 KiB).
+priv fn dm_read_secret_text_checked(path: str) -> str needs { std.sys.Fs } fails { DaemonError } {
+    dm_reject_symlink(path)?
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, DM_MAX_SECRET_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    if raw.len() > DM_MAX_SECRET_FILE_BYTES {
+        fail DaemonError.IoFailed { detail: "$path: exceeds $DM_MAX_SECRET_FILE_BYTES byte limit" }
+    }
+    let vec = std.bytes.Bytes.into_vec(move raw)
+    try {
+        std.text.from_utf8(vec)?
+    } catch {
+        std.Malformed { at } => {
+            fail DaemonError.IoFailed { detail: "$path: invalid UTF-8 at byte $at" }
+        }
+    }
+}
+
+/// Removes path if it exists after refusing symlinks.
+priv fn dm_remove_file_checked(path: str) needs { std.sys.Fs } fails { DaemonError } {
+    if dm_fs_exists(path)? {
+        dm_reject_symlink(path)?
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if !(kind is std.sys.IoKind.NotFound) {
+                    fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+                }
+            }
+        }
+    }
+}
+
+/// Generates a fresh 32-byte cryptographically random bearer token encoded as lowercase hex.
+priv fn dm_generate_bearer_token() -> str needs { std.sys.Random } fails { DaemonError } {
+    let raw = dm_random_bytes(DM_TOKEN_BYTES)?
+    defer std.Vec.zeroize(mut raw)
+    let raw_view = raw.view_of()
+    let token = std.enc.hex_str(raw_view)
+    if token.len() == 0u64 {
+        fail DaemonError.ConfigFailed { detail: "generated bearer token was empty" }
+    }
+    token
+}
+
+/// Validates and trims a bearer token string, rejecting empty, too-short, and control/whitespace bytes.
+priv fn dm_validate_token_str(tok: str, source: str) -> str fails { DaemonError } {
+    let trimmed = std.text.trim(tok)
+    if trimmed.len() == 0u64 {
+        fail DaemonError.ConfigFailed { detail: "bearer token from $source must not be empty" }
+    }
+    if trimmed.len() < DM_MIN_TOKEN_LEN {
+        fail DaemonError.ConfigFailed { detail: "bearer token from $source must be at least $DM_MIN_TOKEN_LEN characters" }
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            fail DaemonError.ConfigFailed { detail: "bearer token from $source contains invalid characters" }
+        }
+    }
+    trimmed
+}
+
+/// Reads the persisted bearer token from access-token (falling back to legacy bearer.token).
+priv fn dm_read_persisted_token(paths: wrath_store.StorePaths) -> Option<str>
+    needs { std.sys.Fs }
+    fails { DaemonError }
+{
+    if dm_fs_exists(paths.access_token_file)? {
+        let raw = dm_read_secret_text_checked(paths.access_token_file)?
+        defer std.text.zeroize(mut raw)
+        return Option<str>.Some(dm_validate_token_str(raw, "access-token")?)
+    }
+    let legacy_path = dm_join_path(paths.data_dir, DM_LEGACY_TOKEN_FILENAME)
+    if dm_fs_exists(legacy_path)? {
+        let raw = dm_read_secret_text_checked(legacy_path)?
+        defer std.text.zeroize(mut raw)
+        return Option<str>.Some(dm_validate_token_str(raw, "bearer.token")?)
+    }
+    Option<str>.None
+}
+
+/// Returns the persisted bearer token or generates and persists a new 0600 access-token on demand.
+priv fn dm_show_or_create_token(paths: wrath_store.StorePaths) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { DaemonError }
+{
+    if dm_read_persisted_token(paths)? is .Some(tok) {
+        return tok
+    }
+    dm_ensure_dirs(paths)?
+    let fresh = dm_generate_bearer_token()?
+    dm_write_secret_file_checked(paths.access_token_file, fresh)?
+    fresh
+}
+
+/// Active root bearer token source in daemon startup precedence order.
+@derive(Eq)
+priv enum DmTokenSource {
+    InlineConfig
+    RootTokenFile { path: str, exists: bool }
+    AccessTokenFile { path: str }
+    LegacyTokenFile { path: str }
+    EnvVar { name: str }
+    Unconfigured
+}
+
+/// Returns true when environment variable `name` is set and non-empty, zeroizing the read copy.
+priv fn dm_env_var_nonempty(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        Option.Some(raw) => {
+            let buf = raw
+            let nonempty = buf.len() > 0u64
+            std.text.zeroize(mut buf)
+            nonempty
+        }
+        Option.None => false
+    }
+}
+
+/// Resolves the active root bearer token source matching daemon startup precedence:
+/// inline config -> `root_token_file` -> `access-token` -> `bearer.token` ->
+/// `WRATH_TOKEN` -> `WRATH_BEARER_TOKEN`.
+priv fn dm_detect_token_source(
+    paths: wrath_store.StorePaths,
+    existing: Option<str>,
+    root_token_file_opt: Option<str>,
+) -> DmTokenSource needs { std.sys.Fs, std.sys.Env } fails { DaemonError } {
+    if existing is .Some(tok) {
+        let trimmed_tok = std.text.trim(tok)
+        let has_tok = trimmed_tok.len() > 0u64
+        std.text.zeroize(mut trimmed_tok)
+        if has_tok {
+            return DmTokenSource.InlineConfig
+        }
+    }
+    if root_token_file_opt is .Some(rtf) {
+        let trimmed_path = std.text.trim(rtf)
+        if trimmed_path.len() > 0u64 {
+            let exists = dm_fs_exists(trimmed_path)?
+            return DmTokenSource.RootTokenFile {
+                path: move trimmed_path
+                exists: exists
+            }
+        }
+    }
+    if dm_fs_exists(paths.access_token_file)? {
+        return DmTokenSource.AccessTokenFile { path: paths.access_token_file.clone() }
+    }
+    let legacy_path = dm_join_path(paths.data_dir, DM_LEGACY_TOKEN_FILENAME)
+    if dm_fs_exists(legacy_path)? {
+        return DmTokenSource.LegacyTokenFile { path: move legacy_path }
+    }
+    if dm_env_var_nonempty("WRATH_TOKEN") {
+        return DmTokenSource.EnvVar { name: "WRATH_TOKEN" }
+    }
+    if dm_env_var_nonempty("WRATH_BEARER_TOKEN") {
+        return DmTokenSource.EnvVar { name: "WRATH_BEARER_TOKEN" }
+    }
+    DmTokenSource.Unconfigured
+}
+
+/// Resolves an existing daemon bearer token without creating or writing any file on disk.
+/// Returns `Option.None` when no inline, file, or environment token is configured.
+priv fn dm_resolve_existing_token_with_file(
+    paths: wrath_store.StorePaths,
+    existing: Option<str>,
+    root_token_file_opt: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { DaemonError } {
+    if existing is .Some(tok) {
+        return Option<str>.Some(dm_validate_token_str(tok, "config")?)
+    }
+    if root_token_file_opt is .Some(rtf) {
+        let trimmed_path = std.text.trim(rtf)
+        if trimmed_path.len() > 0u64 {
+            if !dm_fs_exists(trimmed_path)? {
+                fail DaemonError.ConfigFailed {
+                    detail: "configured daemon.root_token_file '$trimmed_path' not found"
+                }
+            }
+            let raw = dm_read_secret_text_checked(trimmed_path)?
+            defer std.text.zeroize(mut raw)
+            return Option<str>.Some(dm_validate_token_str(raw, trimmed_path)?)
+        }
+    }
+    match dm_read_persisted_token(paths)? {
+        Option.Some(tok) => return Option<str>.Some(move tok)
+        Option.None => {}
+    }
+    if std.sys.Env.var("WRATH_TOKEN") is .Some(raw_env) {
+        let env_tok = raw_env
+        defer std.text.zeroize(mut env_tok)
+        if env_tok.len() > 0u64 {
+            return Option<str>.Some(dm_validate_token_str(env_tok, "WRATH_TOKEN")?)
+        }
+    }
+    if std.sys.Env.var("WRATH_BEARER_TOKEN") is .Some(raw_legacy) {
+        let legacy_env = raw_legacy
+        defer std.text.zeroize(mut legacy_env)
+        if legacy_env.len() > 0u64 {
+            return Option<str>.Some(dm_validate_token_str(legacy_env, "WRATH_BEARER_TOKEN")?)
+        }
+    }
+    Option<str>.None
+}
+
+/// Resolves the daemon bearer token (existing config -> access-token -> bearer.token -> WRATH_TOKEN
+/// -> WRATH_BEARER_TOKEN -> newly generated 0600 access-token). Never returns an empty token.
+priv fn dm_resolve_or_create_token(
+    paths: wrath_store.StorePaths,
+    existing: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { DaemonError } {
+    match dm_resolve_existing_token_with_file(paths, existing, Option<str>.None)? {
+        Option.Some(tok) => tok
+        Option.None => dm_show_or_create_token(paths)?
+    }
+}
+
+/// Returns true iff the HAP-IP listener should be bound (explicitly enabled and non-zero port).
+priv fn dm_should_bind_homekit(enable_homekit: bool, port: u16) -> bool {
+    enable_homekit && port != 0u16
+}
+
+/// Formats 6 bytes as an uppercase colon-separated MAC device ID ("XX:XX:XX:XX:XX:XX").
+priv fn dm_format_mac(bytes: Vec<u8>) -> str fails { DaemonError } {
+    if bytes.len() < 6u64 {
+        fail DaemonError.HomekitFailed { detail: "insufficient bytes for HomeKit device_id" }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(17u64)
+    for i in 0u64..6u64 {
+        if i > 0u64 {
+            out.push(':')
+        }
+        let b = bytes[i].to_u64()
+        out.push(std.enc.hex_digit_upper((b >> 4u64) & 0x0Fu64))
+        out.push(std.enc.hex_digit_upper(b & 0x0Fu64))
+    }
+    try {
+        std.text.from_utf8(out)?
+    } catch {
+        std.Malformed { .. } => fail DaemonError.HomekitFailed { detail: "failed to encode HomeKit device_id" }
+    }
+}
+
+/// Generates a random 4-character uppercase alphanumeric HAP setup ID without modulo bias.
+priv fn dm_generate_setup_id() -> str needs { std.sys.Random } fails { DaemonError } {
+    for _attempt in 0u64..DM_PIN_GEN_MAX_ATTEMPTS {
+        let raw = dm_random_bytes(32u64)?
+        let out: Vec<u8> = Vec.with_capacity_u8(4u64)
+        for i in 0u64..raw.len() {
+            if out.len() >= 4u64 {
+                break
+            }
+            let b = raw[i]
+            if b < 252u8 {
+                let idx = (b.to_u64()) % 36u64
+                out.push(DM_SETUP_ID_ALPHABET.byte(idx))
+            }
+        }
+        std.Vec.zeroize(mut raw)
+        if out.len() == 4u64 {
+            return try {
+                std.text.from_utf8(out)?
+            } catch {
+                std.Malformed { .. } => fail DaemonError.HomekitFailed { detail: "failed to encode HomeKit setup_id" }
+            }
+        }
+    }
+    fail DaemonError.HomekitFailed { detail: "failed to generate random HomeKit setup_id" }
+}
+
+/// Generates a random valid HAP setup PIN (DDD-DD-DDD), failing closed instead of using a fallback.
+priv fn dm_generate_homekit_pin() -> str needs { std.sys.Random } fails { DaemonError } {
+    for _attempt in 0u64..DM_PIN_GEN_MAX_ATTEMPTS {
+        let pb = dm_random_bytes(32u64)?
+        let digits: [u8; 8] = [0u8; 8]
+        let count: u64 = 0u64
+        for i in 0u64..pb.len() {
+            if count >= 8u64 {
+                break
+            }
+            let b = pb[i]
+            if b < 250u8 {
+                digits[count] = b % 10u8
+                count += 1u64
+            }
+        }
+        std.Vec.zeroize(mut pb)
+        if count < 8u64 {
+            std.mem.volatile_zero(mut digits)
+            continue
+        }
+        let d0 = digits[0u64]
+        let d1 = digits[1u64]
+        let d2 = digits[2u64]
+        let d3 = digits[3u64]
+        let d4 = digits[4u64]
+        let d5 = digits[5u64]
+        let d6 = digits[6u64]
+        let d7 = digits[7u64]
+        std.mem.volatile_zero(mut digits)
+        let cand = "${d0}${d1}${d2}-${d3}${d4}-${d5}${d6}${d7}"
+        let ok: bool = try {
+            wrath_homekit.hap_validate_pin(cand)?
+            true
+        } catch {
+            wrath_homekit.HapError.InvalidPin { .. } => false
+            err => fail DaemonError.HomekitFailed { detail: std.text.show(err) }
+        }
+        if ok {
+            return cand
+        }
+    }
+    fail DaemonError.HomekitFailed { detail: "failed to generate a valid HomeKit setup PIN" }
+}
+
+/// Generates a fresh HapBridgeConfig with random locally-administered MAC, setup ID, and valid PIN.
+priv fn dm_generate_homekit_config(port: u16) -> wrath_homekit.HapBridgeConfig
+    needs { std.sys.Random }
+    fails { DaemonError }
+{
+    let raw_mac = dm_random_bytes(6u64)?
+    let b0: u8 = (raw_mac[0u64] & 0xFEu8) | 0x02u8
+    let mac_vec: Vec<u8> = Vec.with_capacity_u8(6u64)
+    mac_vec.push(b0)
+    for i in 1u64..6u64 {
+        mac_vec.push(raw_mac[i])
+    }
+    std.Vec.zeroize(mut raw_mac)
+    let device_id = dm_format_mac(mac_vec)?
+    let setup_id = DM_HAP_RUST_DEFAULT_SETUP_ID.clone()
+    let pin_code = dm_generate_homekit_pin()?
+
+    let hk = dm_default_homekit_config(port)
+    wrath_homekit.HapBridgeConfig {
+        name: hk.name
+        device_id: move device_id
+        pin_code: move pin_code
+        setup_id: move setup_id
+        model: hk.model
+        manufacturer: hk.manufacturer
+        firmware_revision: hk.firmware_revision
+        category_id: hk.category_id
+        port: port
+        config_number: 1u32
+        expose_scenes: hk.expose_scenes
+        max_pairings: hk.max_pairings
+    }
+}
+
+/// Generates a random Ed25519 LTSK/LTPK pair returned as (ltsk_hex, ltpk_hex).
+priv fn dm_generate_homekit_ltsk() -> (str, str)
+    needs { std.sys.Random }
+    fails { DaemonError }
+{
+    let seed: [u8; 32] = try {
+        std.crypto.ed25519_keygen()?
+    } catch {
+        std.os.Errno { code } => fail DaemonError.HomekitFailed { detail: "ed25519 keygen failed: errno $code" }
+    }
+    defer std.mem.volatile_zero(mut seed)
+    let pubkey: [u8; 32] = std.crypto.ed25519_public(seed)
+    let ltsk_hex = std.enc.hex_32(seed)
+    let ltpk_hex = std.enc.hex_32(pubkey)
+    (ltsk_hex, ltpk_hex)
+}
+
+/// Loads the persisted Ed25519 LTSK from homekit.ltsk or generates and persists one with mode 0600.
+priv fn dm_load_or_create_homekit_ltsk(paths: wrath_store.StorePaths) -> (str, str)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { DaemonError }
+{
+    let ltsk_path = dm_join_path(paths.data_dir, DM_HAP_LTSK_FILENAME)
+    if dm_fs_exists(ltsk_path)? {
+        let raw_text = dm_read_secret_text_checked(ltsk_path)?
+        defer std.text.zeroize(mut raw_text)
+        let trimmed = std.text.trim(raw_text)
+        defer std.text.zeroize(mut trimmed)
+        if trimmed.len() != 64u64 {
+            fail DaemonError.HomekitFailed { detail: "homekit.ltsk must contain 64 hex characters" }
+        }
+        let seed: [u8; 32] = [0u8; 32]
+        defer std.mem.volatile_zero(mut seed)
+        let n: u64 = try {
+            std.enc.hex_decode(trimmed, mut seed)?
+        } catch {
+            std.Malformed { .. } => fail DaemonError.HomekitFailed { detail: "homekit.ltsk contains invalid hex" }
+        }
+        if n != 32u64 {
+            fail DaemonError.HomekitFailed { detail: "homekit.ltsk decoded to unexpected length" }
+        }
+        let pubkey: [u8; 32] = std.crypto.ed25519_public(seed)
+        let ltsk_hex = std.enc.hex_32(seed)
+        let ltpk_hex = std.enc.hex_32(pubkey)
+        return (ltsk_hex, ltpk_hex)
+    }
+    dm_ensure_dirs(paths)?
+    let (ltsk_raw, ltpk_hex) = dm_generate_homekit_ltsk()?
+    let ltsk_hex = ltsk_raw
+    let write_err: Option<DaemonError> = try {
+        dm_write_secret_file_checked(ltsk_path, ltsk_hex)?
+        Option<DaemonError>.None
+    } catch {
+        e => Option<DaemonError>.Some(move e)
+    }
+    if write_err is .Some(e) {
+        std.text.zeroize(mut ltsk_hex)
+        fail e
+    }
+    (ltsk_hex, ltpk_hex)
+}
+
+/// Persists HapBridgeConfig (including PIN) to homekit.json atomically with mode 0600.
+priv fn dm_save_homekit_config(
+    paths: wrath_store.StorePaths,
+    hk_cfg: wrath_homekit.HapBridgeConfig,
+) needs { std.sys.Fs } fails { DaemonError } {
+    let hk_path = dm_join_path(paths.data_dir, DM_HAP_CONFIG_FILENAME)
+    let encoded = std.json.encode(hk_cfg)
+    defer std.text.zeroize(mut encoded)
+    dm_write_secret_file_checked(hk_path, encoded)?
+}
+
+/// Loads and validates persisted HapBridgeConfig from homekit.json, failing if uninitialized.
+priv fn dm_load_homekit_config_required(
+    paths: wrath_store.StorePaths,
+) -> wrath_homekit.HapBridgeConfig needs { std.sys.Fs } fails { DaemonError } {
+    let hk_path = dm_join_path(paths.data_dir, DM_HAP_CONFIG_FILENAME)
+    if !dm_fs_exists(hk_path)? {
+        fail DaemonError.HomekitFailed { detail: "homekit not initialized; run 'wrathd homekit init'" }
+    }
+    let text = dm_read_secret_text_checked(hk_path)?
+    defer std.text.zeroize(mut text)
+    let hk_cfg = try {
+        std.json.decode<wrath_homekit.HapBridgeConfig>(text)?
+    } catch {
+        bad => fail DaemonError.HomekitFailed { detail: "invalid homekit.json: ${bad.format()}" }
+    }
+    try {
+        wrath_homekit.hap_validate_pin(hk_cfg.pin_code)?
+    } catch {
+        err => fail DaemonError.HomekitFailed { detail: "invalid persisted HomeKit PIN: ${std.text.show(err)}" }
+    }
+    hk_cfg
+}
+
+/// Loads persisted HomeKit controller pairings when present, or returns an empty list.
+priv fn dm_load_homekit_pairings(
+    paths: wrath_store.StorePaths,
+) -> Vec<wrath_homekit.HapPairing> needs { std.sys.Fs } fails { DaemonError } {
+    let p_path = dm_join_path(paths.data_dir, DM_HAP_PAIRINGS_FILENAME)
+    if !dm_fs_exists(p_path)? {
+        return Vec.new<wrath_homekit.HapPairing>()
+    }
+    let text = dm_read_secret_text_checked(p_path)?
+    let pairings = try {
+        std.json.decode<Vec<wrath_homekit.HapPairing>>(text)?
+    } catch {
+        bad => fail DaemonError.HomekitFailed { detail: "invalid homekit-pairings.json: ${bad.format()}" }
+    }
+    for i in 0u64..pairings.len() {
+        if pairings[i].controller_id.len() == 0u64 || (dm_decode_hex_32_opt(pairings[i].ltpk_hex) is Option.None) {
+            fail DaemonError.HomekitFailed {
+                detail: "invalid homekit-pairings.json: missing controller_id or invalid ltpk_hex"
+            }
+        }
+        if !wrath_homekit.hap_permissions_valid(pairings[i].permissions) {
+            fail DaemonError.HomekitFailed {
+                detail: "invalid homekit-pairings.json: unsupported controller permissions"
+            }
+        }
+    }
+    pairings
+}
+
+/// Persists HomeKit controller pairings atomically with mode 0600.
+priv fn dm_save_homekit_pairings(
+    paths: wrath_store.StorePaths,
+    pairings: Vec<wrath_homekit.HapPairing>,
+) needs { std.sys.Fs } fails { DaemonError } {
+    let p_path = dm_join_path(paths.data_dir, DM_HAP_PAIRINGS_FILENAME)
+    let encoded = std.json.encode(pairings)
+    dm_write_secret_file_checked(p_path, encoded)?
+}
+
+/// Loads or initializes the HomeKit bridge config, random Ed25519 LTSK, root accessory, and pairings.
+/// Refuses partial loose state (missing config or LTSK, or orphaned non-empty pairings without identity).
+priv fn dm_load_or_create_homekit_bridge(
+    paths: wrath_store.StorePaths,
+    port: u16,
+) -> wrath_homekit.HapBridgeState needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    let hk_path = dm_join_path(paths.data_dir, DM_HAP_CONFIG_FILENAME)
+    let ltsk_path = dm_join_path(paths.data_dir, DM_HAP_LTSK_FILENAME)
+    let pairings_path = dm_join_path(paths.data_dir, DM_HAP_PAIRINGS_FILENAME)
+    dm_reject_symlink(hk_path)?
+    dm_reject_symlink(ltsk_path)?
+    dm_reject_symlink(pairings_path)?
+    let has_cfg = dm_fs_exists(hk_path)?
+    let has_ltsk = dm_fs_exists(ltsk_path)?
+    if has_cfg != has_ltsk {
+        fail DaemonError.HomekitFailed {
+            detail: "incomplete HomeKit identity in '${paths.data_dir}': $DM_HAP_CONFIG_FILENAME and $DM_HAP_LTSK_FILENAME must both exist or both be absent (restore both files or run 'wrathd homekit reset')"
+        }
+    }
+    let pairings = dm_load_homekit_pairings(paths)?
+    if !has_cfg && pairings.len() > 0u64 {
+        fail DaemonError.HomekitFailed {
+            detail: "found orphaned $DM_HAP_PAIRINGS_FILENAME without $DM_HAP_CONFIG_FILENAME and $DM_HAP_LTSK_FILENAME in '${paths.data_dir}' (restore the complete identity or run 'wrathd homekit reset')"
+        }
+    }
+    if has_cfg {
+        let hk_cfg = dm_load_homekit_config_required(paths)?
+        if port != 0u16 {
+            hk_cfg.port = port
+        }
+        let (ltsk_raw, ltpk_hex) = dm_load_or_create_homekit_ltsk(paths)?
+        let ltsk_hex = ltsk_raw
+        defer std.text.zeroize(mut ltsk_hex)
+        let bridge = wrath_homekit.hap_bridge_state_empty(move hk_cfg, ltsk_hex, ltpk_hex)
+        let root_acc = wrath_homekit.hap_build_bridge_root(bridge.config)
+        bridge.accessories.push(move root_acc)
+        bridge.pairings = move pairings
+        return bridge
+    }
+    dm_ensure_dirs(paths)?
+    let generated = dm_generate_homekit_config(port)?
+    let (ltsk_raw, ltpk_hex) = dm_generate_homekit_ltsk()?
+    let ltsk_hex = ltsk_raw
+    defer std.text.zeroize(mut ltsk_hex)
+    dm_save_homekit_config(paths, generated)?
+    let ltsk_err: Option<DaemonError> = try {
+        dm_write_secret_file_checked(ltsk_path, ltsk_hex)?
+        Option<DaemonError>.None
+    } catch {
+        e => Option<DaemonError>.Some(move e)
+    }
+    if ltsk_err is .Some(e) {
+        let _ = try dm_remove_file_checked(hk_path)
+        fail e
+    }
+    let bridge = wrath_homekit.hap_bridge_state_empty(move generated, ltsk_hex, ltpk_hex)
+    let root_acc = wrath_homekit.hap_build_bridge_root(bridge.config)
+    bridge.accessories.push(move root_acc)
+    bridge.pairings = move pairings
+    bridge
+}
+
+/// Extracts an optional TCP port (0..=65535) from a HomeKit integration settings JSON object.
+priv fn dm_extract_homekit_port_opt(settings_json: str) -> Option<u16> fails { DaemonError } {
+    let doc = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        bad => fail DaemonError.ConfigFailed { detail: "invalid homekit settings JSON: ${bad.format()}" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail DaemonError.ConfigFailed { detail: "homekit settings must be a JSON object" }
+    }
+    let port_val_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(doc.get("port")?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+    let .Some(port_val) = port_val_opt else {
+        return Option<u16>.None
+    }
+    match port_val {
+        std.json.Value.Null => Option<u16>.None
+        std.json.Value.Number { value } => {
+            let p = try {
+                std.num.parse_u16(value.text)?
+            } catch {
+                std.Malformed { .. } => {
+                    fail DaemonError.ConfigFailed { detail: "homekit.port must be an integer in 0..=65535" }
+                }
+                std.Overflow { .. } => {
+                    fail DaemonError.ConfigFailed { detail: "homekit.port out of range (0..=65535)" }
+                }
+            }
+            Option<u16>.Some(p)
+        }
+        std.json.Value.Bool { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => {
+            fail DaemonError.ConfigFailed { detail: "homekit.port must be an integer in 0..=65535" }
+        }
+    }
+}
+
+/// Classification tag for IPv6 bind hosts mapped onto IPv4 listeners.
+priv const DM_IPV6_MAP_NONE: u8 = 0u8
+priv const DM_IPV6_MAP_UNSPEC: u8 = 1u8
+priv const DM_IPV6_MAP_LOOPBACK: u8 = 2u8
+
+/// Parses a bare IPv6 literal (without brackets) and classifies `::` or `::1` for IPv4 mapping.
+/// Returns None if `inner` is not a valid IPv6 literal.
+priv fn dm_parse_ipv6_map_kind(inner: str) -> Option<u8> {
+    let ip_opt: Option<std.sys.Ipv6Addr> = try {
+        Option<std.sys.Ipv6Addr>.Some(std.sys.Ipv6Addr.parse_bytes(inner)?)
+    } catch {
+        std.Malformed { .. } => Option<std.sys.Ipv6Addr>.None
+    }
+    let .Some(ip) = ip_opt else {
+        return Option<u8>.None
+    }
+    let o: [u8; 16] = ip.octets()
+    let hi_zero = true
+    for i in 0u64..15u64 {
+        if o[i] != 0u8 {
+            hi_zero = false
+            break
+        }
+    }
+    if hi_zero && o[15u64] == 0u8 {
+        Option<u8>.Some(DM_IPV6_MAP_UNSPEC)
+    } else if hi_zero && o[15u64] == 1u8 {
+        Option<u8>.Some(DM_IPV6_MAP_LOOPBACK)
+    } else {
+        Option<u8>.Some(DM_IPV6_MAP_NONE)
+    }
+}
+
+/// Maps an IPv6 wildcard/loopback classification code to its IPv4 bind address string.
+priv fn dm_ipv6_map_host(kind: u8) -> str {
+    if kind == DM_IPV6_MAP_UNSPEC {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+}
+
+/// Returns true iff `s` is non-empty and consists solely of ASCII decimal digits.
+priv fn dm_is_all_ascii_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits a bind string ("host", "host:port", "[::]", "[::]:port", "[::1]", "[::1]:port", "::",
+/// "::1", or bare "<port>") into `(mapped_host, port_opt, ipv6_map_kind)`.
+/// Maps IPv6 wildcard `::` to `0.0.0.0` and loopback `::1` to `127.0.0.1` because
+/// `std.sys.Net.listen_v6` leaves kernel `IPV6_V6ONLY` unchanged; bare `<port>` returns an empty
+/// host so the caller keeps the default or configured host.
+priv fn dm_split_host_port_with_kind(
+    raw: str,
+    label: str,
+) -> (str, Option<u16>, u8) fails { DaemonError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail DaemonError.InvalidArgs { detail: "$label must not be empty" }
+    }
+    if trimmed.starts_with("[") {
+        let close_opt: Option<u64> = std.text.find_byte_from(trimmed, 1u64, |b: u8| -> bool { b == ']' })
+        let .Some(close_idx) = close_opt else {
+            fail DaemonError.InvalidArgs { detail: "invalid IPv6 bind address '$trimmed' for $label: missing closing ']'" }
+        }
+        let inner = trimmed[1u64..close_idx].clone()
+        let .Some(kind) = dm_parse_ipv6_map_kind(inner) else {
+            fail DaemonError.InvalidArgs { detail: "invalid IPv6 bind address '$trimmed' for $label" }
+        }
+        if kind == DM_IPV6_MAP_NONE {
+            fail DaemonError.InvalidArgs {
+                detail: "IPv6 bind address '$trimmed' is not supported for $label (use [::], [::1], or an IPv4 address)"
+            }
+        }
+        let port_opt: Option<u16> = if close_idx + 1u64 == trimmed.len() {
+            Option<u16>.None
+        } else if trimmed.byte(close_idx + 1u64) != ':' || close_idx + 2u64 >= trimmed.len() {
+            fail DaemonError.InvalidArgs { detail: "invalid host:port '$trimmed' for $label" }
+        } else {
+            let port_str = trimmed[(close_idx + 2u64)..trimmed.len()].clone()
+            Option<u16>.Some(dm_parse_port(label, port_str)?)
+        }
+        return (dm_ipv6_map_host(kind), port_opt, kind)
+    }
+    let colon_opt: Option<u64> = try {
+        Option<u64>.Some(std.text.rfind(trimmed, ":")?)
+    } catch {
+        std.NotFound { .. } => Option<u64>.None
+    }
+    let .Some(colon) = colon_opt else {
+        if dm_is_all_ascii_digits(trimmed) {
+            let port = dm_parse_port(label, trimmed)?
+            return ("", Option<u16>.Some(port), DM_IPV6_MAP_NONE)
+        }
+        return (trimmed, Option<u16>.None, DM_IPV6_MAP_NONE)
+    }
+    if trimmed == "::" {
+        return ("0.0.0.0", Option<u16>.None, DM_IPV6_MAP_UNSPEC)
+    }
+    if trimmed == "::1" {
+        return ("127.0.0.1", Option<u16>.None, DM_IPV6_MAP_LOOPBACK)
+    }
+    if colon == 0u64 || colon + 1u64 >= trimmed.len() {
+        fail DaemonError.InvalidArgs { detail: "invalid host:port '$trimmed' for $label" }
+    }
+    let host = trimmed[0u64..colon].clone()
+    let port_str = trimmed[(colon + 1u64)..trimmed.len()].clone()
+    if host.contains(":") {
+        fail DaemonError.InvalidArgs { detail: "invalid IPv4 bind address '$trimmed' for $label (bracket IPv6 as [::]:port)" }
+    }
+    let port = dm_parse_port(label, port_str)?
+    (host, Option<u16>.Some(port), DM_IPV6_MAP_NONE)
+}
+
+/// Splits a bind string ("host", "host:port", "[::]:port", "[::1]:port", or "<port>") into (host, port_opt).
+priv fn dm_split_host_port(raw: str, label: str) -> (str, Option<u16>) fails { DaemonError } {
+    let (host, port_opt, _kind) = dm_split_host_port_with_kind(raw, label)?
+    (host, port_opt)
+}
+
+/// Returns the IPv6 mapping classification (`DM_IPV6_MAP_*`) for a raw bind string, or NONE on failure.
+priv fn dm_classify_bind_ipv6(raw: str) -> u8 {
+    match (try dm_split_host_port_with_kind(raw, "bind_addr")) {
+        Result.Ok { value } => {
+            let (_h, _p, kind) = value
+            kind
+        }
+        Result.Err { .. } => DM_IPV6_MAP_NONE
+    }
+}
+
+/// Loads HubConfig from config.json or wrath.toml when either exists, else returns defaults.
+priv fn dm_load_hub_config_optional(
+    paths: wrath_store.StorePaths,
+) -> (bool, wrath_store.HubConfig) needs { std.sys.Fs, std.sys.Env } fails { DaemonError } {
+    let has_cfg = dm_fs_exists(paths.config_file)? || dm_fs_exists(paths.toml_config_file)?
+    if !has_cfg {
+        return (false, wrath_store.hub_config_default())
+    }
+    let hub_cfg = try {
+        wrath_store.config_load(paths)?
+    } catch {
+        err => fail DaemonError.StoreFailed { detail: std.text.show(err) }
+    }
+    (true, hub_cfg)
+}
+
+/// Applies HubConfig bind_addr and optional HomeKit integration settings unless overridden by CLI.
+priv fn dm_apply_hub_config(
+    mut cfg: DaemonConfig,
+    flags: DmCliFlags,
+    hub_cfg: wrath_store.HubConfig,
+) fails { DaemonError } {
+    if !flags.has_bind || !flags.has_port {
+        let (host, port_opt) = dm_split_host_port(hub_cfg.bind_addr, "bind_addr")?
+        if !flags.has_bind && host.len() > 0u64 {
+            cfg.bind_addr = host
+        }
+        if !flags.has_port {
+            if port_opt is .Some(p) {
+                cfg.http_port = p
+            }
+        }
+    }
+    for i in 0u64..hub_cfg.integrations.len() {
+        let norm_id = std.text.ascii_lower_str(hub_cfg.integrations[i].id)
+        if norm_id == "homekit" {
+            if !flags.has_homekit_flag {
+                cfg.enable_homekit = hub_cfg.integrations[i].enabled
+            }
+            if !flags.has_homekit_port {
+                if dm_extract_homekit_port_opt(hub_cfg.integrations[i].settings_json)? is .Some(hp) {
+                    cfg.homekit_port = hp
+                }
+            }
+        }
+    }
+}
+
+/// Maximum config/TOML file size read from disk (32 MiB).
+priv const DM_MAX_CONFIG_BYTES: u64 = 33_554_432u64
+
+/// Maximum static UI asset file size read from disk (32 MiB).
+priv const DM_MAX_STATIC_UI_BYTES: u64 = 33_554_432u64
+
+/// Default Rust-compatible vault v2 filename under data_dir.
+priv const DM_VAULT_BIN_FILENAME: str = "vault.bin"
+
+/// Default data_dir and vault path populated by `wrath_store.hub_toml_parse` when omitted.
+priv const DM_STORE_DEFAULT_DATA_DIR: str = "/var/lib/wrath"
+priv const DM_STORE_DEFAULT_VAULT_PATH: str = "/var/lib/wrath/vault.db"
+
+/// Rust vault v2 key-check plaintext matching `wrath_vault/src/rust_v2.blood`.
+priv const DM_RV2_KEY_CHECK_TEXT: str = "wrath vault key check v1"
+
+/// Default Argon2id parameters used when initializing a brand-new `vault.bin` v2 file.
+priv const DM_RV2_INIT_MEM_KIB: u32 = 19_456u32
+priv const DM_RV2_INIT_ITERATIONS: u32 = 2u32
+priv const DM_RV2_INIT_PARALLELISM: u32 = 1u32
+
+/// Vault v2 adapter, record name, and tagged SecretKind for persisted HomeKit bridge identity and pairings.
+priv const DM_HAP_VAULT_ADAPTER: str = "/adapters/homekit"
+priv const DM_HAP_VAULT_NAME: str = "homekit-bridge-pairings"
+priv const DM_HAP_VAULT_KIND_JSON: str = "{\"kind\":\"radio_key\",\"protocol\":\"homekit\"}"
+
+/// Default HAP Setup ID used by Rust wrathd when PersistedState omits setup_id (homekit_setup.rs).
+priv const DM_HAP_RUST_DEFAULT_SETUP_ID: str = "TOTM"
+
+/// Reads bounded raw bytes from a regular non-symlink file, returning IoFailed on error.
+priv fn dm_read_file_bounded_checked(path: str, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { DaemonError }
+{
+    dm_reject_symlink(path)?
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    if raw.len() > max_bytes {
+        fail DaemonError.IoFailed { detail: "$path: exceeds $max_bytes byte limit" }
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+/// Reads bounded UTF-8 text from a regular non-symlink file.
+priv fn dm_read_text_bounded_checked(path: str, max_bytes: u64) -> str
+    needs { std.sys.Fs }
+    fails { DaemonError }
+{
+    let vec = dm_read_file_bounded_checked(path, max_bytes)?
+    try {
+        std.text.from_utf8(vec)?
+    } catch {
+        std.Malformed { at } => {
+            fail DaemonError.IoFailed { detail: "$path: invalid UTF-8 at byte $at" }
+        }
+    }
+}
+
+/// Splits a HomeKit bind address and reports whether an IPv6 wildcard/loopback host was mapped.
+priv fn dm_split_homekit_bind_with_kind(raw: str) -> (str, u16, u8) fails { DaemonError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return ("0.0.0.0", DM_HOMEKIT_CONFIG_DEFAULT_PORT, DM_IPV6_MAP_NONE)
+    }
+    if trimmed.starts_with(":") && trimmed != "::" && trimmed != "::1" {
+        let port_str = trimmed[1u64..trimmed.len()].clone()
+        let port = dm_parse_port("homekit.bind_addr", port_str)?
+        return ("0.0.0.0", port, DM_IPV6_MAP_NONE)
+    }
+    let (host_raw, port_opt, kind) = dm_split_host_port_with_kind(trimmed, "homekit.bind_addr")?
+    let host = if host_raw.len() > 0u64 { host_raw } else { "0.0.0.0" }
+    let port = match port_opt {
+        .Some(p) => p
+        .None => DM_HOMEKIT_CONFIG_DEFAULT_PORT
+    }
+    (host, port, kind)
+}
+
+/// Splits a HomeKit bind address such as ":51826", "[::]:51826", "0.0.0.0:51826", "51826", or "127.0.0.1".
+priv fn dm_split_homekit_bind(raw: str) -> (str, u16) fails { DaemonError } {
+    let (host, port, _kind) = dm_split_homekit_bind_with_kind(raw)?
+    (host, port)
+}
+
+/// Scans TOML text for `${ENV_VAR}` and `${ENV_VAR:-fallback}` placeholders via
+/// `wrath_store.hub_toml_collect_env_names` and resolves each unique name via `std.sys.Env`.
+priv fn dm_collect_env_for_toml(text: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let names = wrath_store.hub_toml_collect_env_names(text)
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(names.len())
+    for i in 0u64..names.len() {
+        let name = names[i]
+        match std.sys.Env.var(name) {
+            Option.Some(val) => {
+                let k = name.clone()
+                out.push((move k, move val))
+            }
+            Option.None => {}
+        }
+    }
+    out
+}
+
+/// Loads and parses a full Rust-wrathd-compatible wrath.toml with `${ENV_VAR}` expansion.
+priv fn dm_load_full_hub_config(path: str) -> wrath_store.FullHubConfig
+    needs { std.sys.Fs, std.sys.Env }
+    fails { DaemonError }
+{
+    let text = dm_read_text_bounded_checked(path, DM_MAX_CONFIG_BYTES)?
+    let env = dm_collect_env_for_toml(text)
+    let res = try {
+        wrath_store.hub_toml_parse(text, env)?
+    } catch {
+        err => fail DaemonError.StoreFailed { detail: "failed to parse config '$path': ${std.text.show(err)}" }
+    }
+    res
+}
+
+/// Applies FullHubConfig `[daemon]` and `[homekit]` fields to cfg unless overridden by CLI flags.
+priv fn dm_apply_full_hub_config(
+    mut cfg: DaemonConfig,
+    flags: DmCliFlags,
+    full_cfg: wrath_store.FullHubConfig,
+) fails { DaemonError } {
+    if !flags.has_data_dir && full_cfg.daemon.data_dir.len() > 0u64 {
+        cfg.data_dir = full_cfg.daemon.data_dir.clone()
+    }
+    if !flags.has_ui_dir {
+        let cfg_ui = std.text.trim(full_cfg.daemon.ui_dir)
+        if cfg_ui.len() > 0u64 {
+            cfg.ui_dir = move cfg_ui
+        }
+    }
+    if !flags.has_bind || !flags.has_port {
+        let (host, port_opt) = dm_split_host_port(full_cfg.daemon.bind_addr, "daemon.bind_addr")?
+        if !flags.has_bind && host.len() > 0u64 {
+            cfg.bind_addr = host
+        }
+        if !flags.has_port {
+            if port_opt is .Some(p) {
+                cfg.http_port = p
+            }
+        }
+    }
+    if full_cfg.daemon.root_token is .Some(rt) {
+        let trimmed = std.text.trim(rt)
+        if trimmed.len() > 0u64 {
+            cfg.bearer_token = Option<str>.Some(move trimmed)
+        }
+    }
+    if full_cfg.homekit is .Some(hk) {
+        if !flags.has_homekit_flag {
+            cfg.enable_homekit = hk.enabled
+        }
+        cfg.homekit_advertise_mdns = hk.advertise_mdns
+        if cfg.enable_homekit {
+            let (hk_host, hk_port) = dm_split_homekit_bind(hk.bind_addr)?
+            cfg.homekit_bind_addr = hk_host
+            if !flags.has_homekit_port {
+                cfg.homekit_port = hk_port
+            }
+        }
+    }
+}
+
+/// Resolves the effective static UI directory, falling back to DM_DEFAULT_UI_DIR then /usr/share/wrath/ui.
+priv fn dm_resolve_ui_dir(current_ui_dir: str, has_cli_ui_dir: bool) -> str needs { std.sys.Fs } {
+    let trimmed = std.text.trim(current_ui_dir)
+    if trimmed.len() > 0u64 {
+        return trimmed
+    }
+    if !has_cli_ui_dir {
+        let cands: [str; 2] = [DM_DEFAULT_UI_DIR, "/usr/share/wrath/ui"]
+        for i in 0u64..2u64 {
+            let dir = cands[i]
+            let idx = dm_join_path(dir, "index.html")
+            let st_opt: Option<std.sys.Stat> = try {
+                Option<std.sys.Stat>.Some(std.sys.Fs.lstat(idx)?)
+            } catch {
+                std.sys.IoError { .. } => Option<std.sys.Stat>.None
+            }
+            if st_opt is .Some(st) {
+                if st.kind is std.sys.FileKind.File {
+                    return dir.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Trims trailing '/' bytes from `dir` while preserving root "/".
+priv fn dm_trim_dir_slashes(dir: str) -> str {
+    let end: u64 = dir.len()
+    while end > 1u64 && dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    dir[0u64..end].clone()
+}
+
+/// Ensures the parent directory of `path` exists (when `path` contains a non-root directory segment).
+priv fn dm_ensure_parent_dir(path: str) needs { std.sys.Fs } fails { DaemonError } {
+    let slash_opt: Option<u64> = try {
+        Option<u64>.Some(std.text.rfind(path, "/")?)
+    } catch {
+        std.NotFound { .. } => Option<u64>.None
+    }
+    if slash_opt is .Some(idx) {
+        if idx > 0u64 {
+            let parent = path[0u64..idx].clone()
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+                }
+            }
+        }
+    }
+}
+
+/// Generates a fresh random 32-byte hex vault passphrase and persists it to `vault.key` (mode 0600).
+priv fn dm_generate_and_write_vault_key(
+    paths: wrath_store.StorePaths,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    dm_ensure_dirs(paths)?
+    let fresh = dm_generate_bearer_token()?
+    let write_err: Option<DaemonError> = try {
+        dm_write_secret_file_checked(paths.vault_key_file, fresh)?
+        Option<DaemonError>.None
+    } catch {
+        e => Option<DaemonError>.Some(move e)
+    }
+    if write_err is .Some(e) {
+        std.text.zeroize(mut fresh)
+        fail e
+    }
+    fresh
+}
+
+/// Resolves the vault.bin path from `[vault].path` or `<data_dir>/vault.bin`.
+/// Rebases the unset `hub_toml` default (`/var/lib/wrath/vault.db`) when `data_dir` differs, and
+/// rebases paths inside `config_data_dir` when `--data-dir` overrides it.
+priv fn dm_resolve_vault_path_with_override(
+    paths: wrath_store.StorePaths,
+    vault_cfg_opt: Option<wrath_store.VaultCfg>,
+    config_data_dir: str,
+    data_dir_overridden: bool,
+) -> str {
+    let default_path = dm_join_path(paths.data_dir, DM_VAULT_BIN_FILENAME)
+    let .Some(vc) = vault_cfg_opt else {
+        return default_path
+    }
+    let trimmed = std.text.trim(vc.path)
+    if trimmed.len() == 0u64 {
+        return default_path
+    }
+    let eff_dir = dm_trim_dir_slashes(paths.data_dir)
+    if trimmed == DM_STORE_DEFAULT_VAULT_PATH && eff_dir != DM_STORE_DEFAULT_DATA_DIR {
+        return default_path
+    }
+    if data_dir_overridden && config_data_dir.len() > 0u64 {
+        let cfg_dir = dm_trim_dir_slashes(std.text.trim(config_data_dir))
+        if cfg_dir.len() > 0u64 && cfg_dir != eff_dir {
+            let prefix = if cfg_dir == "/" { "/" } else { "$cfg_dir/" }
+            if trimmed.starts_with(prefix) && trimmed.len() > prefix.len() {
+                let rel = trimmed[prefix.len()..trimmed.len()].clone()
+                return dm_join_path(eff_dir, rel)
+            }
+        }
+    }
+    trimmed
+}
+
+/// Resolves the vault passphrase from `[vault].passphrase`, `<data_dir>/vault.key`, or WRATH_VAULT_PASSPHRASE.
+/// Never logs the returned value.
+priv fn dm_resolve_vault_passphrase_opt(
+    paths: wrath_store.StorePaths,
+    vault_cfg_opt: Option<wrath_store.VaultCfg>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { DaemonError } {
+    if vault_cfg_opt is .Some(vc) {
+        if vc.passphrase is .Some(p) {
+            let trimmed = std.text.trim(p)
+            if trimmed.len() > 0u64 {
+                return Option<str>.Some(move trimmed)
+            }
+        }
+    }
+    if dm_fs_exists(paths.vault_key_file)? {
+        let raw = dm_read_secret_text_checked(paths.vault_key_file)?
+        let trimmed = std.text.trim(raw)
+        std.text.zeroize(mut raw)
+        if trimmed.len() > 0u64 {
+            return Option<str>.Some(move trimmed)
+        }
+    }
+    if std.sys.Env.var("WRATH_VAULT_PASSPHRASE") is .Some(env_p) {
+        let trimmed = std.text.trim(env_p)
+        if trimmed.len() > 0u64 {
+            return Option<str>.Some(move trimmed)
+        }
+    }
+    Option<str>.None
+}
+
+/// Default environment variable carrying the backup passphrase (never shared with vault secrets).
+priv const DM_DEFAULT_BACKUP_PASSPHRASE_ENV: str = "WRATH_BACKUP_PASSPHRASE"
+
+/// Maximum backup passphrase line length accepted via `--passphrase-stdin` (16 KiB).
+priv const DM_MAX_BACKUP_PASSPHRASE_STDIN_BYTES: u64 = 16_384u64
+
+/// Default `daemon.state_db` and `homekit.pairing_store_path` populated by `hub_toml_parse` when omitted.
+priv const DM_STORE_DEFAULT_STATE_DB: str = "/var/lib/wrath/state.db"
+priv const DM_STORE_DEFAULT_HOMEKIT_PAIRINGS: str = "/var/lib/wrath/homekit-pairings.json"
+
+/// Reads a single backup passphrase line from stdin, stripping only trailing CR/LF bytes.
+priv fn dm_read_backup_passphrase_stdin() -> str needs { std.sys.Stdio } fails { DaemonError } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(DM_MAX_BACKUP_PASSPHRASE_STDIN_BYTES))
+    let line_opt: Option<str> = try {
+        reader.next_line()?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            fail DaemonError.IoFailed { detail: "stdin error on $path: ${kind.message()}" }
+        }
+        std.Malformed { at } => {
+            fail DaemonError.VaultFailed { detail: "backup passphrase on stdin is not valid UTF-8 at byte $at" }
+        }
+        std.io.TooLong { .. } => {
+            fail DaemonError.VaultFailed { detail: "backup passphrase on stdin exceeds $DM_MAX_BACKUP_PASSPHRASE_STDIN_BYTES byte limit" }
+        }
+    }
+    let .Some(raw) = move line_opt else {
+        fail DaemonError.VaultFailed { detail: "the backup passphrase from stdin was empty" }
+    }
+    defer std.text.zeroize(mut raw)
+    let end: u64 = raw.len()
+    while end > 0u64 {
+        let b: u8 = raw.byte(end - 1u64)
+        if b == '\n' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        fail DaemonError.VaultFailed { detail: "the backup passphrase from stdin was empty" }
+    }
+    if end < wrath_store.BACKUP_MIN_PASSPHRASE_LEN {
+        fail DaemonError.VaultFailed { detail: "backup passphrase must be at least 12 bytes" }
+    }
+    raw[0u64..end].clone()
+}
+
+/// Resolves the backup passphrase from `WRATH_BACKUP_PASSPHRASE`, `--passphrase-env`, or `--passphrase-stdin`.
+/// Never falls back to `[vault].passphrase`, `vault.key`, or `WRATH_VAULT_PASSPHRASE`.
+priv fn dm_resolve_backup_passphrase(
+    env_name_opt: Option<str>,
+    from_stdin: bool,
+) -> str needs { std.sys.Env, std.sys.Stdio } fails { DaemonError } {
+    if from_stdin {
+        if env_name_opt is .Some(_) {
+            fail DaemonError.InvalidArgs { detail: "cannot combine --passphrase-stdin with --passphrase-env" }
+        }
+        return dm_read_backup_passphrase_stdin()?
+    }
+    let env_name: str = match env_name_opt {
+        .Some(name) => {
+            if name.len() == 0u64 {
+                fail DaemonError.InvalidArgs { detail: "--passphrase-env must not be empty" }
+            }
+            name.clone()
+        }
+        .None => DM_DEFAULT_BACKUP_PASSPHRASE_ENV
+    }
+    let val_opt: Option<str> = std.sys.Env.var(env_name)
+    let .Some(val) = move val_opt else {
+        fail DaemonError.VaultFailed {
+            detail: "environment variable $env_name is not set (set it to the backup passphrase, or pass --passphrase-stdin)"
+        }
+    }
+    if val.len() == 0u64 {
+        fail DaemonError.VaultFailed { detail: "environment variable $env_name must not be empty" }
+    }
+    if val.len() < wrath_store.BACKUP_MIN_PASSPHRASE_LEN {
+        std.text.zeroize(mut val)
+        fail DaemonError.VaultFailed { detail: "backup passphrase must be at least 12 bytes" }
+    }
+    val
+}
+
+/// Resolves an optional backup source path under `data_dir`, relocating paths under `config_data_dir` on override.
+priv fn dm_resolve_backup_source_path(
+    data_dir: str,
+    configured: str,
+    store_default: str,
+    default_leaf: str,
+    config_data_dir: str,
+    data_dir_overridden: bool,
+) -> str {
+    let default_path = dm_join_path(data_dir, default_leaf)
+    let trimmed = std.text.trim(configured)
+    if trimmed.len() == 0u64 {
+        return default_path
+    }
+    let eff_dir = dm_trim_dir_slashes(data_dir)
+    if trimmed == store_default && eff_dir != DM_STORE_DEFAULT_DATA_DIR {
+        return default_path
+    }
+    if data_dir_overridden && config_data_dir.len() > 0u64 {
+        let cfg_dir = dm_trim_dir_slashes(std.text.trim(config_data_dir))
+        if cfg_dir.len() > 0u64 && cfg_dir != eff_dir {
+            let prefix = if cfg_dir == "/" { "/" } else { "$cfg_dir/" }
+            if trimmed.starts_with(prefix) && trimmed.len() > prefix.len() {
+                let rel = trimmed[prefix.len()..trimmed.len()].clone()
+                return dm_join_path(eff_dir, rel)
+            }
+        }
+    }
+    trimmed
+}
+
+/// Acquires the exclusive non-blocking advisory `hub.lock` inside `data_dir` for a live `wrathd run`.
+priv fn dm_acquire_hub_lock(data_dir: str) -> std.os.Fd needs { std.sys.Fs } fails { DaemonError } {
+    let lock_path = dm_join_path(data_dir, wrath_store.BACKUP_HUB_LOCK_FILE)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail DaemonError.IoFailed { detail: "could not open hub lock $ep: ${kind.message()}" }
+        }
+    }
+    let lock_err: Option<DaemonError> = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        Option<DaemonError>.None
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.WouldBlock {
+                Option<DaemonError>.Some(DaemonError.IoFailed {
+                    detail: "another wrathd instance is already running with data in $data_dir"
+                })
+            } else {
+                Option<DaemonError>.Some(DaemonError.IoFailed {
+                    detail: "could not lock $lock_path: ${kind.message()}"
+                })
+            }
+        }
+    }
+    if lock_err is .Some(err) {
+        std.sys.close_quiet(move fd)
+        fail err
+    }
+    fd
+}
+
+/// Releases and closes an optional linear `hub.lock` file descriptor.
+priv fn dm_release_hub_lock_opt(move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd_opt {
+        Option.Some(fd) => {
+            let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+            std.sys.close_quiet(move fd)
+        }
+        Option.None => {}
+    }
+}
+
+/// Initializes a new empty Rust `vault.bin` v2 file on disk with a random salt and key_check.
+/// When `overwrite` is false, uses atomic create-only (`CreateNew`) initialization so an existing
+/// vault is never overwritten without explicit `--force`.
+priv fn dm_create_empty_vault_v2_with_overwrite(
+    path: str,
+    passphrase: str,
+    overwrite: bool,
+) -> wrath_vault.RustVaultV2 needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    let salt_vec = dm_random_bytes(32u64)?
+    defer std.Vec.zeroize(mut salt_vec)
+    let salt_view = salt_vec.view_of()
+    let salt_b64 = std.enc.base64_str(salt_view, std.enc.Base64.Standard)
+
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    try {
+        std.crypto.argon2id_into(
+            passphrase,
+            salt_view,
+            DM_RV2_INIT_MEM_KIB,
+            DM_RV2_INIT_ITERATIONS,
+            DM_RV2_INIT_PARALLELISM,
+            mut key,
+        )?
+    } catch {
+        _err => fail DaemonError.VaultFailed { detail: "failed to derive vault key" }
+    }
+
+    let nonce_vec = dm_random_bytes(12u64)?
+    defer std.Vec.zeroize(mut nonce_vec)
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 {
+        nonce[i] = nonce_vec[i]
+    }
+    let ct_buf = std.bytes.Bytes.new()
+    try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, salt_view, DM_RV2_KEY_CHECK_TEXT, mut ct_buf)?
+    } catch {
+        _err => fail DaemonError.VaultFailed { detail: "failed to seal vault key_check" }
+    }
+    let ct_view = ct_buf.view_of()
+    let nonce_b64 = std.enc.base64_str(nonce, std.enc.Base64.Standard)
+    let ct_b64 = std.enc.base64_str(ct_view, std.enc.Base64.Standard)
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 2u64)
+    w.field_str("kdf", "argon2id")
+    w.key("kdf_params")
+    w.begin_object()
+    w.field_u64("memory_kib", DM_RV2_INIT_MEM_KIB.to_u64())
+    w.field_u64("iterations", DM_RV2_INIT_ITERATIONS.to_u64())
+    w.field_u64("parallelism", DM_RV2_INIT_PARALLELISM.to_u64())
+    w.end_object()
+    w.field_str("salt_b64", salt_b64)
+    w.key("key_check")
+    w.begin_object()
+    w.field_str("nonce_b64", nonce_b64)
+    w.field_str("ciphertext_b64", ct_b64)
+    w.end_object()
+    w.key("records")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    let payload = w.finish()
+    dm_ensure_parent_dir(path)?
+    if overwrite {
+        dm_write_secret_file_checked(path, payload)?
+    } else {
+        dm_write_secret_file_new_checked(
+            path,
+            payload,
+            "vault file '$path' already exists (pass --force to overwrite)",
+        )?
+    }
+    try {
+        wrath_vault.rust_vault_open_bytes(payload, passphrase)?
+    } catch {
+        err => fail DaemonError.VaultFailed { detail: "failed to open initialized vault: ${std.text.show(err)}" }
+    }
+}
+
+/// Initializes a new empty Rust `vault.bin` v2 file on disk without overwriting an existing file.
+priv fn dm_create_empty_vault_v2(
+    path: str,
+    passphrase: str,
+) -> wrath_vault.RustVaultV2 needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    dm_create_empty_vault_v2_with_overwrite(path, passphrase, false)?
+}
+
+/// Associated data matching `wrath_vault` (`VT_VAULT_AAD`) for legacy `vault.json` envelopes.
+priv const DM_VAULT_V1_AAD: str = "wrath-vault-v1"
+
+/// Creates a new empty legacy `vault.json` file using atomic exclusive creation
+/// (`O_CREAT | O_EXCL` via `CreateNew`, mode 0600) so an existing file is never overwritten
+/// without explicit `--force`.
+priv fn dm_create_empty_vault_v1_new(
+    path: str,
+    passphrase: str,
+) needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    if path.len() == 0u64 {
+        fail DaemonError.VaultFailed { detail: "vault path must not be empty" }
+    }
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 {
+            fail DaemonError.VaultFailed { detail: "vault path must not contain NUL byte" }
+        }
+    }
+    let snap = wrath_vault.vault_empty()
+    let snap_json: str = std.json.encode<wrath_vault.VaultSnapshot>(snap)
+    defer std.text.zeroize(mut snap_json)
+    let envelope: wrath_vault.SealedEnvelope = try {
+        wrath_vault.seal_envelope(passphrase, snap_json, DM_VAULT_V1_AAD, wrath_vault.kdf_params_interactive())?
+    } catch {
+        err => fail DaemonError.VaultFailed { detail: std.text.show(err) }
+    }
+    let env_json: str = std.json.encode<wrath_vault.SealedEnvelope>(envelope)
+    dm_ensure_parent_dir(path)?
+    dm_write_secret_file_new_checked(
+        path,
+        env_json,
+        "vault file '$path' already exists (pass --force to overwrite)",
+    )?
+}
+
+/// Opens an existing Rust `vault.bin` v2 file (failing with a clear plain-English error if the
+/// passphrase is missing or wrong), or initializes cleanly when the file does not exist yet.
+priv fn dm_open_or_init_vault_v2(
+    paths: wrath_store.StorePaths,
+    vault_path: str,
+    move passphrase_opt: Option<str>,
+    create_if_missing: bool,
+) -> Option<wrath_vault.RustVaultV2>
+    needs { std.sys.Fs, std.sys.Random }
+    fails { DaemonError }
+{
+    match move passphrase_opt {
+        Option.None => {
+            if dm_fs_exists(vault_path)? {
+                fail DaemonError.VaultFailed {
+                    detail: "vault file '$vault_path' exists, but no passphrase was provided (set [vault].passphrase, create '${paths.vault_key_file}', or set WRATH_VAULT_PASSPHRASE)"
+                }
+            }
+            Option<wrath_vault.RustVaultV2>.None
+        }
+        Option.Some(pass) => {
+            let pass_buf = pass
+            defer std.text.zeroize(mut pass_buf)
+            if dm_fs_exists(vault_path)? {
+                let opened = try {
+                    wrath_vault.rust_vault_open(vault_path, pass_buf)?
+                } catch {
+                    wrath_vault.VaultError.AuthenticationFailed | wrath_vault.VaultError.InvalidPassphrase => {
+                        fail DaemonError.VaultFailed {
+                            detail: "could not unlock vault '$vault_path': wrong passphrase"
+                        }
+                    }
+                    err => fail DaemonError.VaultFailed {
+                        detail: "could not open vault '$vault_path': ${std.text.show(err)}"
+                    }
+                }
+                return Option<wrath_vault.RustVaultV2>.Some(move opened)
+            }
+            if create_if_missing {
+                dm_ensure_dirs(paths)?
+                let created = dm_create_empty_vault_v2(vault_path, pass_buf)?
+                return Option<wrath_vault.RustVaultV2>.Some(move created)
+            }
+            Option<wrath_vault.RustVaultV2>.None
+        }
+    }
+}
+
+/// Resolves the daemon bearer token, optionally checking an explicit `root_token_file` path first.
+priv fn dm_resolve_or_create_token_with_file(
+    paths: wrath_store.StorePaths,
+    existing: Option<str>,
+    root_token_file_opt: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { DaemonError } {
+    match dm_resolve_existing_token_with_file(paths, existing, root_token_file_opt)? {
+        Option.Some(tok) => tok
+        Option.None => dm_show_or_create_token(paths)?
+    }
+}
+
+/// Parses an unsigned 64-bit decimal integer string, returning None on invalid input or overflow.
+priv fn dm_parse_u64_opt(raw: str) -> Option<u64> {
+    try {
+        Option<u64>.Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None
+        std.Overflow { .. } => Option<u64>.None
+    }
+}
+
+/// Returns the value of `key` in a JSON object, or None when absent.
+priv fn dm_json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(obj.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Extracts a non-negative 64-bit integer from a JSON number value.
+priv fn dm_json_value_u64(v: std.json.Value) -> Option<u64> {
+    if v is std.json.Value.Number { value } {
+        return dm_parse_u64_opt(value.text)
+    }
+    Option<u64>.None
+}
+
+/// Extracts the decimal AID prefix from a canonical HAP IID key (`s|<aid>|...` or `c|<aid>|...`).
+priv fn dm_hap_iid_key_aid(key: str) -> Option<u64> {
+    if !key.starts_with("s|") && !key.starts_with("c|") {
+        return Option<u64>.None
+    }
+    let sep: u64 = 2u64
+    while sep < key.len() && key.byte(sep) != '|' {
+        sep += 1u64
+    }
+    if sep <= 2u64 || sep >= key.len() {
+        return Option<u64>.None
+    }
+    dm_parse_u64_opt(key[2u64..sep].clone())
+}
+
+/// First non-reserved HAP IID on a bridged accessory (IIDs 1..=7 belong to Accessory Information).
+priv const DM_HAP_MIN_DYNAMIC_IID: u64 = 8u64
+
+/// Returns true when `s` is non-empty and free of HAP IID delimiters (`:`, `|`, `#`) or whitespace/controls.
+priv fn dm_hap_iid_part_clean(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == ':' || b == '|' || b == '#' || b <= 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalizes a HAP service or characteristic UUID to Rust's canonical uppercase short hex form
+/// (preserving non-Apple 128-bit UUIDs uppercased).
+priv fn dm_hap_norm_short_uuid(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let full_res: Result<str, wrath_homekit.HapError> = try wrath_homekit.hap_full_uuid(trimmed)
+    let full: str = match move full_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => trimmed.clone()
+    }
+    wrath_homekit.hap_short_uuid(full)
+}
+
+/// Translates a Rust `PersistedAidEntry.iid_map` key (`svc:<T>` or `ch:<T>:<C>`) into Blood's
+/// canonical per-AID `hap_iid_key` (`s|<aid>|<full>|0` or `c|<aid>|<full>|0|<full>`).
+/// Returns `None` for already-Blood or unmapped extra keys.
+priv fn dm_hap_iid_key_from_rust_opt(aid: u64, raw_key: str) -> Option<str> {
+    if raw_key.starts_with("svc:") {
+        let svc: str = raw_key[4u64..raw_key.len()].clone()
+        if dm_hap_iid_part_clean(svc) {
+            return Option<str>.Some(wrath_homekit.hap_iid_key(aid, svc, 0u64, Option<str>.None))
+        }
+        return Option<str>.None
+    }
+    if raw_key.starts_with("ch:") {
+        let rest: str = raw_key[3u64..raw_key.len()].clone()
+        let svc: str = ""
+        let ch: str = ""
+        let has_sep = false
+        try {
+            let pair = std.text.split_once(rest, ":")?
+            svc = pair.before
+            ch = pair.after
+            has_sep = true
+        } catch {
+            std.NotFound { .. } => {}
+        }
+        if has_sep && dm_hap_iid_part_clean(svc) && dm_hap_iid_part_clean(ch) {
+            return Option<str>.Some(wrath_homekit.hap_iid_key(aid, svc, 0u64, Option<str>.Some(move ch)))
+        }
+        return Option<str>.None
+    }
+    Option<str>.None
+}
+
+/// Translates a Blood instance-0 `hap_iid_key` (`s|<aid>|<T>|0` or `c|<aid>|<T>|0|<C>`) for `aid`
+/// into Rust's `svc:<short>` or `ch:<short>:<short>` key.
+/// Returns `None` for non-zero instances, other AIDs, or unmapped extra keys.
+priv fn dm_hap_iid_key_to_rust_opt(key: str, aid: u64) -> Option<str> {
+    let parts: Vec<str> = std.text.split(key, "|")
+    if parts.len() == 4u64 && parts[0u64] == "s" {
+        if dm_parse_u64_opt(parts[1u64]) == Option<u64>.Some(aid) && parts[3u64] == "0" {
+            let svc_raw: str = parts[2u64]
+            if dm_hap_iid_part_clean(svc_raw) {
+                let svc_short: str = dm_hap_norm_short_uuid(svc_raw)
+                if dm_hap_iid_part_clean(svc_short) {
+                    return Option<str>.Some("svc:${svc_short}")
+                }
+            }
+        }
+        return Option<str>.None
+    }
+    if parts.len() == 5u64 && parts[0u64] == "c" {
+        if dm_parse_u64_opt(parts[1u64]) == Option<u64>.Some(aid) && parts[3u64] == "0" {
+            let svc_raw: str = parts[2u64]
+            let ch_raw: str = parts[4u64]
+            if dm_hap_iid_part_clean(svc_raw) && dm_hap_iid_part_clean(ch_raw) {
+                let svc_short: str = dm_hap_norm_short_uuid(svc_raw)
+                let ch_short: str = dm_hap_norm_short_uuid(ch_raw)
+                if dm_hap_iid_part_clean(svc_short) && dm_hap_iid_part_clean(ch_short) {
+                    return Option<str>.Some("ch:${svc_short}:${ch_short}")
+                }
+            }
+        }
+        return Option<str>.None
+    }
+    Option<str>.None
+}
+
+/// Returns the fixed reserved IID (1..=7) owned by Rust's Accessory Information (`3E`) service
+/// and its 6 static characteristics, or `None` for any other key.
+priv fn dm_hap_reserved_info_iid_for_rust_key(rust_key: str) -> Option<u64> {
+    if rust_key == "svc:3E" {
+        Option<u64>.Some(1u64)
+    } else if rust_key == "ch:3E:14" {
+        Option<u64>.Some(2u64)
+    } else if rust_key == "ch:3E:20" {
+        Option<u64>.Some(3u64)
+    } else if rust_key == "ch:3E:21" {
+        Option<u64>.Some(4u64)
+    } else if rust_key == "ch:3E:23" {
+        Option<u64>.Some(5u64)
+    } else if rust_key == "ch:3E:30" {
+        Option<u64>.Some(6u64)
+    } else if rust_key == "ch:3E:52" {
+        Option<u64>.Some(7u64)
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Seeds one canonical Accessory Information reserved IID on `aid` when neither key nor IID is taken.
+priv fn dm_hap_seed_reserved_info_slot(
+    mut bridge: wrath_homekit.HapBridgeState,
+    aid: u64,
+    key: str,
+    iid: u64,
+) {
+    if bridge.iid_by_key.contains(key) {
+        return
+    }
+    let taken = false
+    bridge.iid_by_key.for_each(|k: str, v: u64| {
+        if v == iid && dm_hap_iid_key_aid(k) == Option<u64>.Some(aid) {
+            taken = true
+        }
+    })
+    if !taken {
+        let k_copy: str = key.clone()
+        bridge.iid_by_key.insert(move k_copy, iid)
+    }
+}
+
+/// Reserves Rust's implicit Accessory Information IIDs 1..=7 on `aid` and keeps `next_iid_by_aid` >= 8.
+priv fn dm_hap_seed_reserved_info_iids(mut bridge: wrath_homekit.HapBridgeState, aid: u64) {
+    dm_hap_seed_reserved_info_slot(mut bridge, aid, wrath_homekit.hap_iid_key(aid, "3E", 0u64, Option<str>.None), 1u64)
+    dm_hap_seed_reserved_info_slot(mut bridge, aid, wrath_homekit.hap_iid_key(aid, "3E", 0u64, Option<str>.Some("14")), 2u64)
+    dm_hap_seed_reserved_info_slot(mut bridge, aid, wrath_homekit.hap_iid_key(aid, "3E", 0u64, Option<str>.Some("20")), 3u64)
+    dm_hap_seed_reserved_info_slot(mut bridge, aid, wrath_homekit.hap_iid_key(aid, "3E", 0u64, Option<str>.Some("21")), 4u64)
+    dm_hap_seed_reserved_info_slot(mut bridge, aid, wrath_homekit.hap_iid_key(aid, "3E", 0u64, Option<str>.Some("23")), 5u64)
+    dm_hap_seed_reserved_info_slot(mut bridge, aid, wrath_homekit.hap_iid_key(aid, "3E", 0u64, Option<str>.Some("30")), 6u64)
+    dm_hap_seed_reserved_info_slot(mut bridge, aid, wrath_homekit.hap_iid_key(aid, "3E", 0u64, Option<str>.Some("52")), 7u64)
+    let cur_next: u64 = bridge.next_iid_by_aid.get_cloned(aid) ?? 0u64
+    if cur_next < DM_HAP_MIN_DYNAMIC_IID {
+        bridge.next_iid_by_aid.insert(aid, DM_HAP_MIN_DYNAMIC_IID)
+    }
+}
+
+/// Returns the first non-empty string field matching any candidate key in a JSON object value.
+priv fn dm_json_pick_str(obj: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for i in 0u64..keys.len() {
+        let found: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(obj.get(keys[i])?)
+        } catch {
+            std.NotFound { .. } => Option<std.json.Value>.None
+        }
+        if found is .Some(v) {
+            if v is std.json.Value.Str { value } {
+                if value.len() > 0u64 {
+                    return Option<str>.Some(value.clone())
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Decodes a JSON array of exactly 32 integers in 0..=255 into a fixed [u8; 32] array.
+priv fn dm_json_value_u8_32(v: std.json.Value) -> Option<[u8; 32]> {
+    if v is std.json.Value.List { items } {
+        if items.len() != 32u64 {
+            return Option<[u8; 32]>.None
+        }
+        let sl = items.slice(0u64, 32u64)
+        let out: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            let .Some(n) = dm_json_value_u64(sl[i]) else {
+                std.mem.volatile_zero(mut out)
+                return Option<[u8; 32]>.None
+            }
+            if n > 255u64 {
+                std.mem.volatile_zero(mut out)
+                return Option<[u8; 32]>.None
+            }
+            out[i] = n.to_u8()
+        }
+        return Option<[u8; 32]>.Some(out)
+    }
+    Option<[u8; 32]>.None
+}
+
+/// Decodes a bounded JSON array of integers in 0..=255 into Vec<u8>.
+priv fn dm_json_value_u8_vec(v: std.json.Value, max_len: u64) -> Option<Vec<u8>> {
+    if v is std.json.Value.List { items } {
+        let n = items.len()
+        if n > max_len {
+            return Option<Vec<u8>>.None
+        }
+        let sl = items.slice(0u64, n)
+        let out: Vec<u8> = Vec.with_capacity_u8(n)
+        for i in 0u64..n {
+            let .Some(b) = dm_json_value_u64(sl[i]) else {
+                return Option<Vec<u8>>.None
+            }
+            if b > 255u64 {
+                return Option<Vec<u8>>.None
+            }
+            out.push(b.to_u8())
+        }
+        return Option<Vec<u8>>.Some(move out)
+    }
+    Option<Vec<u8>>.None
+}
+
+/// Decodes a controller identifier field encoded as a string or Rust Vec<u8> byte array.
+priv fn dm_json_pick_controller_id(obj: std.json.Value, fallback_id: str) -> Option<str> {
+    let keys: Vec<str> = ["controller_id", "id", "pairing_id"]
+    for i in 0u64..keys.len() {
+        let .Some(v) = dm_json_get_opt(obj, keys[i]) else { continue }
+        match v {
+            std.json.Value.Str { value } => {
+                if value.len() > 0u64 {
+                    return Option<str>.Some(value.clone())
+                }
+            }
+            std.json.Value.List { .. } => {
+                if dm_json_value_u8_vec(v, 256u64) is .Some(bytes) {
+                    if bytes.len() > 0u64 {
+                        let bv = bytes.view_of()
+                        let utf8_opt: Option<str> = try {
+                            Option<str>.Some(std.text.from_utf8_slice(bv)?)
+                        } catch {
+                            std.Malformed { .. } => Option<str>.None
+                        }
+                        match utf8_opt {
+                            .Some(s) => return Option<str>.Some(move s)
+                            .None => return Option<str>.Some(std.enc.hex_str(bv))
+                        }
+                    }
+                }
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.Object { .. } => {}
+        }
+    }
+    if fallback_id.len() > 0u64 {
+        Option<str>.Some(fallback_id.clone())
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Decodes a 32-byte Ed25519 public key field encoded as hex string or Rust [u8; 32] byte array.
+priv fn dm_json_pick_ltpk_hex(obj: std.json.Value) -> Option<str> {
+    let keys: Vec<str> = ["ltpk_hex", "public_key_hex", "ltpk", "public_key", "ltpk_bytes"]
+    for i in 0u64..keys.len() {
+        let .Some(v) = dm_json_get_opt(obj, keys[i]) else { continue }
+        match v {
+            std.json.Value.Str { value } => {
+                let .Some(arr) = dm_decode_hex_32_opt(value) else {
+                    return Option<str>.None
+                }
+                return Option<str>.Some(std.enc.hex_32(arr))
+            }
+            std.json.Value.List { .. } => {
+                let .Some(arr) = dm_json_value_u8_32(v) else {
+                    return Option<str>.None
+                }
+                return Option<str>.Some(std.enc.hex_32(arr))
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.Object { .. } => {
+                return Option<str>.None
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Appends `pairing` to `pairings` unless a pairing with the same controller_id is already present.
+priv fn dm_push_unique_hap_pairing(mut pairings: Vec<wrath_homekit.HapPairing>, move pairing: wrath_homekit.HapPairing) {
+    for i in 0u64..pairings.len() {
+        if pairings[i].controller_id == pairing.controller_id {
+            return
+        }
+    }
+    pairings.push(move pairing)
+}
+
+/// Decodes a JSON object into a single HapPairing, accepting Rust (PairedController) and Blood formats.
+/// Returns `None` (failing closed) when `controller_id`, `ltpk`, or `permissions` is missing or malformed.
+priv fn dm_decode_hap_pairing_obj_with_fallback(
+    obj: std.json.Value,
+    fallback_id: str,
+) -> Option<wrath_homekit.HapPairing> {
+    if !(obj is std.json.Value.Object { .. }) {
+        return Option<wrath_homekit.HapPairing>.None
+    }
+    let .Some(cid) = dm_json_pick_controller_id(obj, fallback_id) else {
+        return Option<wrath_homekit.HapPairing>.None
+    }
+    let .Some(ltpk) = dm_json_pick_ltpk_hex(obj) else {
+        return Option<wrath_homekit.HapPairing>.None
+    }
+    let perms_opt: Option<u8> = if dm_json_get_opt(obj, "permissions") is .Some(pv) {
+        match pv {
+            std.json.Value.Number { value } => {
+                if dm_parse_u64_opt(value.text) is .Some(n) {
+                    if n == 0u64 {
+                        Option<u8>.Some(0u8)
+                    } else if n == 1u64 {
+                        Option<u8>.Some(wrath_homekit.HAP_PERM_ADMIN)
+                    } else {
+                        Option<u8>.None
+                    }
+                } else {
+                    Option<u8>.None
+                }
+            }
+            std.json.Value.Str { value } => {
+                let lo = std.text.ascii_lower_str(std.text.trim(value))
+                if lo == "admin" {
+                    Option<u8>.Some(wrath_homekit.HAP_PERM_ADMIN)
+                } else if lo == "regularuser" || lo == "regular_user" || lo == "regular" {
+                    Option<u8>.Some(0u8)
+                } else {
+                    Option<u8>.None
+                }
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => Option<u8>.None
+        }
+    } else if dm_json_get_opt(obj, "is_admin") is .Some(av) {
+        match av {
+            std.json.Value.Bool { value } => {
+                Option<u8>.Some(if value { wrath_homekit.HAP_PERM_ADMIN } else { 0u8 })
+            }
+            std.json.Value.Null
+            | std.json.Value.Number { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => Option<u8>.None
+        }
+    } else {
+        Option<u8>.None
+    }
+    let .Some(perms) = perms_opt else {
+        return Option<wrath_homekit.HapPairing>.None
+    }
+    Option<wrath_homekit.HapPairing>.Some(wrath_homekit.HapPairing {
+        controller_id: move cid
+        ltpk_hex: move ltpk
+        permissions: perms
+    })
+}
+
+/// Derives (ltsk_hex_lower, ltpk_hex_lower) from a 64-hex Ed25519 seed string.
+priv fn dm_ed25519_pair_from_hex(raw_hex: str) -> (str, str) fails { DaemonError } {
+    let trimmed = std.text.trim(raw_hex)
+    defer std.text.zeroize(mut trimmed)
+    if trimmed.len() != 64u64 {
+        fail DaemonError.HomekitFailed { detail: "HomeKit LTSK must be 64 hex characters" }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let n: u64 = try {
+        std.enc.hex_decode(trimmed, mut seed)?
+    } catch {
+        std.Malformed { .. } => fail DaemonError.HomekitFailed { detail: "HomeKit LTSK contains invalid hex" }
+    }
+    if n != 32u64 {
+        fail DaemonError.HomekitFailed { detail: "HomeKit LTSK decoded to unexpected length" }
+    }
+    let pubkey: [u8; 32] = std.crypto.ed25519_public(seed)
+    (std.enc.hex_32(seed), std.enc.hex_32(pubkey))
+}
+
+/// Extracts and derives (ltsk_hex_lower, ltpk_hex_lower) from a Rust or Blood HomeKit vault record.
+priv fn dm_ed25519_pair_from_json(doc: std.json.Value) -> Option<(str, str)> fails { DaemonError } {
+    let keys: Vec<str> = [
+        "ltsk_hex",
+        "accessory_ltsk_hex",
+        "ed25519_secret_hex",
+        "secret_key_hex",
+        "ltsk",
+        "secret_key",
+        "secret_key_bytes",
+    ]
+    for i in 0u64..keys.len() {
+        let .Some(v) = dm_json_get_opt(doc, keys[i]) else { continue }
+        match v {
+            std.json.Value.Str { value } => {
+                if value.len() > 0u64 {
+                    return Option<(str, str)>.Some(dm_ed25519_pair_from_hex(value)?)
+                }
+            }
+            std.json.Value.List { .. } => {
+                let .Some(raw_seed) = dm_json_value_u8_32(v) else {
+                    fail DaemonError.HomekitFailed { detail: "HomeKit LTSK byte array must contain exactly 32 bytes" }
+                }
+                let seed: [u8; 32] = raw_seed
+                defer std.mem.volatile_zero(mut seed)
+                let pubkey: [u8; 32] = std.crypto.ed25519_public(seed)
+                return Option<(str, str)>.Some((std.enc.hex_32(seed), std.enc.hex_32(pubkey)))
+            }
+            std.json.Value.Null => {}
+            std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.Object { .. } => {
+                fail DaemonError.HomekitFailed { detail: "HomeKit LTSK must be a 64-hex string or 32-byte array" }
+            }
+        }
+    }
+    Option<(str, str)>.None
+}
+
+/// Attempts to load HomeKit bridge identity, PIN, LTSK, and pairings from vault.bin v2 (read-only).
+/// Supports both Blood native JSON and Rust wrath-adapter-homekit PersistedState JSON.
+priv fn dm_load_homekit_from_vault(
+    v2: wrath_vault.RustVaultV2,
+    port: u16,
+    bridge_name: str,
+    setup_code_override: str,
+) -> Option<wrath_homekit.HapBridgeState> needs { std.sys.Random } fails { DaemonError } {
+    let .Some(rec) = wrath_vault.rust_vault_get(v2, DM_HAP_VAULT_ADAPTER, DM_HAP_VAULT_NAME) else {
+        if wrath_vault.rust_vault_get_record_meta(v2, DM_HAP_VAULT_ADAPTER, DM_HAP_VAULT_NAME) is .Some(_) {
+            fail DaemonError.HomekitFailed { detail: "vault HomeKit record is unreadable" }
+        }
+        return Option<wrath_homekit.HapBridgeState>.None
+    }
+    if rec.value_str.len() == 0u64 && rec.value_json.len() == 0u64 && rec.value_bytes.len() == 0u64 {
+        fail DaemonError.HomekitFailed { detail: "vault HomeKit record is empty" }
+    }
+    let text = if rec.value_str.len() > 0u64 { rec.value_str.clone() } else { rec.value_json.clone() }
+    defer std.text.zeroize(mut text)
+    if text.len() == 0u64 {
+        fail DaemonError.HomekitFailed { detail: "vault HomeKit record is not valid UTF-8 JSON" }
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(text, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else {
+        fail DaemonError.HomekitFailed { detail: "invalid JSON in vault HomeKit record" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail DaemonError.HomekitFailed { detail: "vault HomeKit record must be a JSON object" }
+    }
+    let base = dm_default_homekit_config(port)
+    let is_rust_persisted = dm_json_get_opt(doc, "pairing_id") is .Some(_)
+        || dm_json_get_opt(doc, "secret_key_bytes") is .Some(_)
+        || dm_json_get_opt(doc, "controllers") is .Some(_)
+    let device_id = match dm_json_pick_str(doc, ["device_id", "pairing_id", "bridge_id", "id"]) {
+        .Some(v) => v
+        .None => dm_generate_homekit_config(port)?.device_id
+    }
+    let setup_id = match dm_json_pick_str(doc, ["setup_id"]) {
+        .Some(v) => v
+        .None => if is_rust_persisted { DM_HAP_RUST_DEFAULT_SETUP_ID } else { dm_generate_setup_id()? }
+    }
+    let pin_code = if setup_code_override.len() > 0u64 {
+        setup_code_override.clone()
+    } else {
+        match dm_json_pick_str(doc, ["pin_code", "pin", "setup_code"]) {
+            .Some(v) => v
+            .None => dm_generate_homekit_pin()?
+        }
+    }
+    try {
+        wrath_homekit.hap_validate_pin(pin_code)?
+    } catch {
+        err => fail DaemonError.HomekitFailed { detail: "invalid vault HomeKit PIN: ${std.text.show(err)}" }
+    }
+    let (ltsk_raw, ltpk_hex) = match dm_ed25519_pair_from_json(doc)? {
+        .Some(pair) => pair
+        .None => dm_generate_homekit_ltsk()?
+    }
+    let ltsk_hex = ltsk_raw
+    defer std.text.zeroize(mut ltsk_hex)
+
+    let config_number: u32 = 1u32
+    if dm_json_get_opt(doc, "config_number") is .Some(cnv) {
+        if dm_json_value_u64(cnv) is .Some(cn) {
+            if cn >= 1u64 && cn <= 65535u64 {
+                config_number = cn.to_u32()
+            }
+        }
+    }
+
+    let pairings: Vec<wrath_homekit.HapPairing> = Vec.new<wrath_homekit.HapPairing>()
+    if dm_json_get_opt(doc, "pairings") is .Some(plv) {
+        match plv {
+            std.json.Value.List { items } => {
+                let sl = items.slice(0u64, items.len())
+                for i in 0u64..sl.len() {
+                    let .Some(p) = dm_decode_hap_pairing_obj_with_fallback(sl[i], "") else {
+                        fail DaemonError.HomekitFailed {
+                            detail: "invalid vault HomeKit pairings entry: missing or malformed controller_id, ltpk, or permissions"
+                        }
+                    }
+                    dm_push_unique_hap_pairing(mut pairings, move p)
+                }
+            }
+            std.json.Value.Object { keys, values } => {
+                if keys.len() != values.len() {
+                    fail DaemonError.HomekitFailed { detail: "malformed vault HomeKit pairings object" }
+                }
+                let n: u64 = keys.len()
+                let ks: [str] = keys.slice(0u64, n)
+                let vs: [std.json.Value] = values.slice(0u64, n)
+                for i in 0u64..n {
+                    let .Some(p) = dm_decode_hap_pairing_obj_with_fallback(vs[i], ks[i]) else {
+                        fail DaemonError.HomekitFailed {
+                            detail: "invalid vault HomeKit pairings entry: missing or malformed controller_id, ltpk, or permissions"
+                        }
+                    }
+                    dm_push_unique_hap_pairing(mut pairings, move p)
+                }
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.Str { .. } => {
+                fail DaemonError.HomekitFailed { detail: "vault HomeKit pairings must be a JSON array or object" }
+            }
+        }
+    }
+    if dm_json_get_opt(doc, "controllers") is .Some(cv) {
+        match cv {
+            std.json.Value.Object { keys, values } => {
+                if keys.len() != values.len() {
+                    fail DaemonError.HomekitFailed { detail: "malformed vault HomeKit controllers object" }
+                }
+                let n: u64 = keys.len()
+                let ks: [str] = keys.slice(0u64, n)
+                let vs: [std.json.Value] = values.slice(0u64, n)
+                for i in 0u64..n {
+                    let .Some(p) = dm_decode_hap_pairing_obj_with_fallback(vs[i], ks[i]) else {
+                        fail DaemonError.HomekitFailed {
+                            detail: "invalid vault HomeKit controllers entry: missing or malformed controller_id, ltpk, or permissions"
+                        }
+                    }
+                    dm_push_unique_hap_pairing(mut pairings, move p)
+                }
+            }
+            std.json.Value.List { items } => {
+                let sl = items.slice(0u64, items.len())
+                for i in 0u64..sl.len() {
+                    let .Some(p) = dm_decode_hap_pairing_obj_with_fallback(sl[i], "") else {
+                        fail DaemonError.HomekitFailed {
+                            detail: "invalid vault HomeKit controllers entry: missing or malformed controller_id, ltpk, or permissions"
+                        }
+                    }
+                    dm_push_unique_hap_pairing(mut pairings, move p)
+                }
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.Str { .. } => {
+                fail DaemonError.HomekitFailed { detail: "vault HomeKit controllers must be a JSON array or object" }
+            }
+        }
+    }
+
+    let hk_name = if bridge_name.len() > 0u64 { bridge_name.clone() } else { base.name }
+    let hk_cfg = wrath_homekit.HapBridgeConfig {
+        name: move hk_name
+        device_id: move device_id
+        pin_code: move pin_code
+        setup_id: move setup_id
+        model: base.model
+        manufacturer: base.manufacturer
+        firmware_revision: base.firmware_revision
+        category_id: base.category_id
+        port: port
+        config_number: config_number
+        expose_scenes: base.expose_scenes
+        max_pairings: base.max_pairings
+    }
+    let bridge = wrath_homekit.hap_bridge_state_empty(move hk_cfg, ltsk_hex, ltpk_hex)
+    bridge.accessories.push(wrath_homekit.hap_build_bridge_root(bridge.config))
+    bridge.pairings = move pairings
+    let min_bridged_aid: u64 = wrath_homekit.HAP_BRIDGE_AID + 1u64
+    if dm_json_get_opt(doc, "next_aid") is .Some(nav) {
+        if dm_json_value_u64(nav) is .Some(na) {
+            if na >= min_bridged_aid {
+                bridge.next_aid = na
+            }
+        }
+    }
+    if dm_json_get_opt(doc, "aid_by_thing") is .Some(av) {
+        if av is std.json.Value.Object { keys, values } {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k.len() > 0u64 {
+                    if dm_json_value_u64(vs[i]) is .Some(aid) {
+                        if aid >= min_bridged_aid {
+                            let k_copy: str = k.clone()
+                            bridge.aid_by_thing.insert(move k_copy, aid)
+                            if k.len() > 6u64 && k.starts_with("scene:") {
+                                let sid: str = k[6u64..k.len()].clone()
+                                if !bridge.scene_aid_by_id.contains(sid) {
+                                    bridge.scene_aid_by_id.insert(move sid, aid)
+                                }
+                            }
+                            if aid >= bridge.next_aid {
+                                bridge.next_aid = std.u64.saturating_add(aid, 1u64)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if dm_json_get_opt(doc, "next_iid_by_aid") is .Some(niv) {
+        if niv is std.json.Value.Object { keys, values } {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                if dm_parse_u64_opt(ks[i]) is .Some(aid) {
+                    if aid >= 1u64 {
+                        if dm_json_value_u64(vs[i]) is .Some(next_iid) {
+                            if next_iid >= 1u64 {
+                                bridge.next_iid_by_aid.insert(aid, next_iid)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if dm_json_get_opt(doc, "iid_by_key") is .Some(iv) {
+        if iv is std.json.Value.Object { keys, values } {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k.len() > 0u64 {
+                    if dm_json_value_u64(vs[i]) is .Some(iid) {
+                        if iid >= 1u64 {
+                            let k_copy: str = k.clone()
+                            bridge.iid_by_key.insert(move k_copy, iid)
+                            if dm_hap_iid_key_aid(k) is .Some(aid) {
+                                if aid >= 1u64 {
+                                    let cur_next: u64 = bridge.next_iid_by_aid.get_cloned(aid) ?? 1u64
+                                    if iid >= cur_next {
+                                        bridge.next_iid_by_aid.insert(aid, std.u64.saturating_add(iid, 1u64))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if dm_json_get_opt(doc, "aid_assignments") is .Some(aav) {
+        if aav is std.json.Value.List { items } {
+            let sl = items.slice(0u64, items.len())
+            for i in 0u64..sl.len() {
+                let entry = sl[i]
+                if !(entry is std.json.Value.Object { .. }) {
+                    continue
+                }
+                let tid_str: str = match dm_json_get_opt(entry, "thing_id") {
+                    .Some(tv) => match tv {
+                        std.json.Value.Str { value } => value.clone()
+                        std.json.Value.Object { .. } => dm_json_pick_str(tv, ["id"]) ?? ""
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. } => ""
+                    }
+                    .None => ""
+                }
+                if tid_str.len() == 0u64 {
+                    continue
+                }
+                let aid: u64 = match dm_json_get_opt(entry, "aid") {
+                    .Some(av2) => dm_json_value_u64(av2) ?? 0u64
+                    .None => 0u64
+                }
+                if aid < min_bridged_aid {
+                    continue
+                }
+                let entry_key: str = tid_str.clone()
+                if dm_json_pick_str(entry, ["primary_path"]) is .Some(pp) {
+                    if pp.len() > 6u64 && pp.starts_with("scene:") {
+                        entry_key = pp.clone()
+                    }
+                }
+                if !bridge.aid_by_thing.contains(entry_key) {
+                    bridge.aid_by_thing.insert(entry_key.clone(), aid)
+                }
+                if entry_key.len() > 6u64 && entry_key.starts_with("scene:") {
+                    let sid: str = entry_key[6u64..entry_key.len()].clone()
+                    if !bridge.scene_aid_by_id.contains(sid) {
+                        bridge.scene_aid_by_id.insert(move sid, aid)
+                    }
+                }
+                if dm_json_get_opt(entry, "label") is .Some(lv) {
+                    if lv is std.json.Value.Object { .. } {
+                        let lbl_key: str = if entry_key.starts_with("scene:") {
+                            entry_key.clone()
+                        } else {
+                            match (try dm_parse_uuid(entry_key)) {
+                                Result.Ok { value: u } => wrath_core.uuid_to_canonical(u)
+                                Result.Err { .. } => entry_key.clone()
+                            }
+                        }
+                        if !bridge.label_by_key.contains(lbl_key) {
+                            bridge.label_by_key.insert(move lbl_key, std.json.encode<std.json.Value>(lv))
+                        }
+                    }
+                }
+                if aid >= bridge.next_aid {
+                    bridge.next_aid = std.u64.saturating_add(aid, 1u64)
+                }
+                if dm_json_get_opt(entry, "next_iid") is .Some(niv2) {
+                    if dm_json_value_u64(niv2) is .Some(ni) {
+                        if ni >= 1u64 {
+                            let cur_next: u64 = bridge.next_iid_by_aid.get_cloned(aid) ?? 1u64
+                            if ni > cur_next {
+                                bridge.next_iid_by_aid.insert(aid, ni)
+                            }
+                        }
+                    }
+                }
+                if dm_json_get_opt(entry, "iid_map") is .Some(imv) {
+                    if imv is std.json.Value.Object { keys, values } {
+                        let mn: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+                        let mks: [str] = keys.slice(0u64, mn)
+                        let mvs: [std.json.Value] = values.slice(0u64, mn)
+                        for j in 0u64..mn {
+                            let mk: str = mks[j]
+                            if mk.len() > 0u64 {
+                                if dm_json_value_u64(mvs[j]) is .Some(iid) {
+                                    if iid >= 1u64 {
+                                        let store_key: str = match dm_hap_iid_key_from_rust_opt(aid, mk) {
+                                            .Some(bk) => bk.clone()
+                                            .None => mk.clone()
+                                        }
+                                        if !bridge.iid_by_key.contains(store_key) {
+                                            bridge.iid_by_key.insert(move store_key, iid)
+                                        }
+                                        let cur_next: u64 = bridge.next_iid_by_aid.get_cloned(aid) ?? 1u64
+                                        if iid >= cur_next {
+                                            bridge.next_iid_by_aid.insert(aid, std.u64.saturating_add(iid, 1u64))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                dm_hap_seed_reserved_info_iids(mut bridge, aid)
+            }
+        }
+    }
+    if is_rust_persisted && (bridge.pairings.len() > 0u64 || bridge.aid_by_thing.len() > 0u64) {
+        bridge.config.serial_prefix = "TTM-"
+    }
+    if dm_json_pick_str(doc, ["last_accessories_hash", "topology_hash"]) is .Some(h) {
+        bridge.last_accessories_hash = move h
+    } else if dm_json_get_opt(doc, "topology_hash") is .Some(thv) {
+        if dm_json_value_u8_32(thv) is .Some(th_arr) {
+            bridge.last_accessories_hash = std.enc.hex_32(th_arr)
+        }
+    }
+    let fa_opt: Option<u64> = match dm_json_get_opt(doc, "failed_setup_attempts") {
+        .Some(v) => dm_json_value_u64(v)
+        .None => match dm_json_get_opt(doc, "failed_pair_attempts") {
+            .Some(v) => dm_json_value_u64(v)
+            .None => Option<u64>.None
+        }
+    }
+    if fa_opt is .Some(fa) {
+        let capped: u64 = if fa > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { fa }
+        wrath_homekit.hap_set_failed_setup_attempts(mut bridge, capped.to_u32())
+    }
+    Option<wrath_homekit.HapBridgeState>.Some(move bridge)
+}
+
+/// Loads an existing HomeKit bridge read-only (for --shadow mode) without creating or modifying files or vault.
+priv fn dm_load_homekit_bridge_readonly(
+    paths: wrath_store.StorePaths,
+    v2_opt: Option<wrath_vault.RustVaultV2>,
+    port: u16,
+    bridge_name: str,
+    setup_code_override: str,
+    allow_critical: bool,
+    expose_scenes: bool,
+) -> Option<wrath_homekit.HapBridgeState> needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    let loaded_opt: Option<wrath_homekit.HapBridgeState> = if v2_opt is .Some(v2) {
+        dm_load_homekit_from_vault(v2, port, bridge_name, setup_code_override)?
+    } else {
+        Option<wrath_homekit.HapBridgeState>.None
+    }
+    let bridge_opt: Option<wrath_homekit.HapBridgeState> = match move loaded_opt {
+        Option.Some(b) => Option<wrath_homekit.HapBridgeState>.Some(move b)
+        Option.None => {
+            let cfg_file = dm_join_path(paths.data_dir, DM_HAP_CONFIG_FILENAME)
+            if dm_fs_exists(cfg_file)? {
+                let hk_cfg = dm_load_homekit_config_required(paths)?
+                hk_cfg.port = port
+                if bridge_name.len() > 0u64 {
+                    hk_cfg.name = bridge_name.clone()
+                }
+                if setup_code_override.len() > 0u64 {
+                    try {
+                        wrath_homekit.hap_validate_pin(setup_code_override)?
+                    } catch {
+                        err => fail DaemonError.HomekitFailed { detail: "invalid homekit.setup_code: ${std.text.show(err)}" }
+                    }
+                    hk_cfg.pin_code = setup_code_override.clone()
+                }
+                let b = wrath_homekit.hap_bridge_state_empty(move hk_cfg, "", "")
+                b.accessories.push(wrath_homekit.hap_build_bridge_root(b.config))
+                b.pairings = dm_load_homekit_pairings(paths)?
+                Option<wrath_homekit.HapBridgeState>.Some(move b)
+            } else {
+                Option<wrath_homekit.HapBridgeState>.None
+            }
+        }
+    }
+    match move bridge_opt {
+        Option.Some(b_raw) => {
+            let b = b_raw
+            b.allow_critical_control = allow_critical
+            b.config.expose_scenes = expose_scenes
+            Option<wrath_homekit.HapBridgeState>.Some(move b)
+        }
+        Option.None => Option<wrath_homekit.HapBridgeState>.None
+    }
+}
+
+/// Formats a `u64` as a base-10 ASCII string.
+priv fn dm_u64_to_dec(v: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, v)
+    out
+}
+
+/// Writes `bytes` as a JSON array of unsigned integers (`0..=255`).
+priv fn dm_write_u8_array_json(mut w: std.json.Writer, bytes: [u8]) {
+    w.begin_array()
+    for i in 0u64..bytes.len() {
+        w.u64(bytes[i].to_u64())
+    }
+    w.end_array()
+}
+
+/// Decodes a 64-character hex string into `[u8; 32]`, returning `None` if absent or malformed.
+priv fn dm_decode_hex_32_opt(raw_hex: str) -> Option<[u8; 32]> {
+    let trimmed = std.text.trim(raw_hex)
+    defer std.text.zeroize(mut trimmed)
+    if trimmed.len() != 64u64 {
+        return Option<[u8; 32]>.None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let n_opt: Option<u64> = try {
+        Option<u64>.Some(std.enc.hex_decode(trimmed, mut out)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None
+    }
+    if n_opt == Option<u64>.Some(32u64) {
+        Option<[u8; 32]>.Some(out)
+    } else {
+        std.mem.volatile_zero(mut out)
+        Option<[u8; 32]>.None
+    }
+}
+
+/// Writes a pre-serialized JSON field value under `key`, falling back to `null` if invalid JSON.
+priv fn dm_write_field_raw_or_null(mut w: std.json.Writer, key: str, raw: str) {
+    let ok: bool = try {
+        w.field_raw(key, raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        w.field_null(key)
+    }
+}
+
+/// Writes an optional `std.json.Value` field under `key`, or `null` when absent.
+priv fn dm_write_field_val_opt_or_null(mut w: std.json.Writer, key: str, val_opt: Option<std.json.Value>) {
+    match val_opt {
+        .Some(v) => dm_write_field_raw_or_null(mut w, key, std.json.encode<std.json.Value>(v))
+        .None => w.field_null(key)
+    }
+}
+
+/// Writes an optional JSON array field under `key`, or `[]` when absent or non-array.
+priv fn dm_write_field_list_opt_or_empty(mut w: std.json.Writer, key: str, val_opt: Option<std.json.Value>) {
+    if val_opt is .Some(v) {
+        if v is std.json.Value.List { .. } {
+            let ok: bool = try {
+                w.field_raw(key, std.json.encode<std.json.Value>(v))?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if ok {
+                return
+            }
+        }
+    }
+    w.key(key)
+    w.begin_array()
+    w.end_array()
+}
+
+/// Derives a deterministic canonical RFC 4122 v5-shaped UUID for a non-UUID HomeKit scene id
+/// so `aid_assignments[].thing_id` stays valid for Rust `ThingId` deserialization on rollback.
+priv fn dm_hap_scene_uuid(scene_id: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256("wrath:homekit:scene:${scene_id}")
+    let b6: u8 = (digest[6u64] & 0x0Fu8) | 0x50u8
+    let b8: u8 = (digest[8u64] & 0x3Fu8) | 0x80u8
+    let raw_bytes: Vec<u8> = [
+        digest[0u64], digest[1u64], digest[2u64], digest[3u64],
+        digest[4u64], digest[5u64], b6, digest[7u64],
+        b8, digest[9u64], digest[10u64], digest[11u64],
+        digest[12u64], digest[13u64], digest[14u64], digest[15u64],
+    ]
+    let raw_view: [u8] = raw_bytes.view_of()
+    let hex32: str = std.enc.hex_str(raw_view)
+    match (try wrath_core.uuid_from_hex(hex32)) {
+        Result.Ok { value: u } => wrath_core.uuid_to_canonical(u)
+        Result.Err { .. } => {
+            let a = hex32[0u64..8u64].clone()
+            let b = hex32[8u64..12u64].clone()
+            let c = hex32[12u64..16u64].clone()
+            let d = hex32[16u64..20u64].clone()
+            let e = hex32[20u64..32u64].clone()
+            "${a}-${b}-${c}-${d}-${e}"
+        }
+    }
+}
+
+/// Returns true when `key` is a reserved HomeKit `PersistedState` or legacy vault field.
+priv fn dm_is_reserved_hk_vault_key(key: str) -> bool {
+    key == "pairing_id"
+        || key == "secret_key_bytes"
+        || key == "setup_code"
+        || key == "config_number"
+        || key == "topology_hash"
+        || key == "controllers"
+        || key == "aid_assignments"
+        || key == "failed_setup_attempts"
+        || key == "failed_pair_attempts"
+        || key == "setup_id"
+        || key == "next_aid"
+        || key == "aid_by_thing"
+        || key == "iid_by_key"
+        || key == "next_iid_by_aid"
+        || key == "device_id"
+        || key == "pin_code"
+        || key == "pin"
+        || key == "ltsk_hex"
+        || key == "pairings"
+        || key == "last_accessories_hash"
+}
+
+/// Persists HomeKit bridge state in Rust `wrath-adapter-homekit` `PersistedState` JSON format
+/// into `/adapters/homekit::homekit-bridge-pairings`, preserving prior Rust metadata fields
+/// (`generation`, `primary_path`, `schemas_*`, `pinned_service`, `label`, raw controller IDs,
+/// and non-UUID/root-bridge IID bookkeeping ignored by Rust serde).
+priv fn dm_save_homekit_to_vault(
+    mut v2: wrath_vault.RustVaultV2,
+    vault_path: str,
+    bridge: wrath_homekit.HapBridgeState,
+) needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    if vault_path.len() == 0u64 || v2.wiped {
+        return
+    }
+    let prev_doc_opt: Option<std.json.Value> = if wrath_vault.rust_vault_get(v2, DM_HAP_VAULT_ADAPTER, DM_HAP_VAULT_NAME) is .Some(rec) {
+        let txt = if rec.value_str.len() > 0u64 { rec.value_str.clone() } else { rec.value_json.clone() }
+        defer std.text.zeroize(mut txt)
+        if txt.len() > 0u64 {
+            try {
+                Option<std.json.Value>.Some(std.json.decode_value_bytes(txt, std.json.MAX_DEPTH)?)
+            } catch {
+                std.json.Bad { .. } => Option<std.json.Value>.None
+            }
+        } else {
+            Option<std.json.Value>.None
+        }
+    } else {
+        Option<std.json.Value>.None
+    }
+
+    let sk_opt: Option<[u8; 32]> = match dm_decode_hex_32_opt(bridge.accessory_ltsk_hex) {
+        .Some(arr) => Option<[u8; 32]>.Some(arr)
+        .None => match prev_doc_opt {
+            .Some(pd) => match dm_json_get_opt(pd, "secret_key_bytes") {
+                .Some(skv) => dm_json_value_u8_32(skv)
+                .None => Option<[u8; 32]>.None
+            }
+            .None => Option<[u8; 32]>.None
+        }
+    }
+    let .Some(sk_bytes) = sk_opt else {
+        fail DaemonError.HomekitFailed { detail: "HomeKit secret key must be 32 bytes (64 hex chars)" }
+    }
+    defer std.mem.volatile_zero(mut sk_bytes)
+
+    let prev_ctrl_ids: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>()
+    let prev_aid_entries: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    if prev_doc_opt is .Some(pd) {
+        if dm_json_get_opt(pd, "controllers") is .Some(cv) {
+            if cv is std.json.Value.Object { keys, values } {
+                let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+                let ks: [str] = keys.slice(0u64, n)
+                let vs: [std.json.Value] = values.slice(0u64, n)
+                for i in 0u64..n {
+                    if dm_json_pick_controller_id(vs[i], ks[i]) is .Some(cid_str) {
+                        if dm_json_get_opt(vs[i], "id") is .Some(idv) {
+                            if dm_json_value_u8_vec(idv, 256u64) is .Some(raw_id) {
+                                prev_ctrl_ids.insert(move cid_str, move raw_id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dm_json_get_opt(pd, "aid_assignments") is .Some(aav) {
+            if aav is std.json.Value.List { items } {
+                let sl = items.slice(0u64, items.len())
+                for i in 0u64..sl.len() {
+                    let entry = sl[i]
+                    if !(entry is std.json.Value.Object { .. }) {
+                        continue
+                    }
+                    let raw_tid: str = match dm_json_get_opt(entry, "thing_id") {
+                        .Some(tv) => match tv {
+                            std.json.Value.Str { value } => value.clone()
+                            std.json.Value.Object { .. } => dm_json_pick_str(tv, ["id"]) ?? ""
+                            std.json.Value.Null
+                            | std.json.Value.Bool { .. }
+                            | std.json.Value.Number { .. }
+                            | std.json.Value.List { .. } => ""
+                        }
+                        .None => ""
+                    }
+                    if raw_tid.len() > 0u64 {
+                        let key_tid: str = match (try dm_parse_uuid(raw_tid)) {
+                            Result.Ok { value: u } => wrath_core.uuid_to_canonical(u)
+                            Result.Err { .. } => raw_tid
+                        }
+                        prev_aid_entries.insert(move key_tid, entry.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_cn: u64 = bridge.config.config_number.to_u64()
+    let cfg_num: u64 = if raw_cn < 1u64 {
+        1u64
+    } else if raw_cn > 65535u64 {
+        65535u64
+    } else {
+        raw_cn
+    }
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("pairing_id", bridge.config.device_id)
+    w.key("secret_key_bytes")
+    dm_write_u8_array_json(mut w, sk_bytes)
+    w.field_str("setup_code", bridge.config.pin_code)
+    w.field_u64("config_number", cfg_num)
+    match dm_decode_hex_32_opt(bridge.last_accessories_hash) {
+        .Some(th_arr) => {
+            w.key("topology_hash")
+            dm_write_u8_array_json(mut w, th_arr)
+        }
+        .None => w.field_null("topology_hash")
+    }
+
+    w.key("controllers")
+    w.begin_object()
+    for i in 0u64..bridge.pairings.len() {
+        let p = bridge.pairings[i]
+        let .Some(ltpk_arr) = dm_decode_hex_32_opt(p.ltpk_hex) else {
+            fail DaemonError.HomekitFailed { detail: "paired controller LTPK must be 32 bytes (64 hex chars)" }
+        }
+        let id_bytes: Vec<u8> = match move prev_ctrl_ids.get_cloned(p.controller_id) {
+            .Some(orig) => orig
+            .None => std.bytes.of_str(p.controller_id)
+        }
+        let id_view: [u8] = id_bytes.view_of()
+        let map_key: str = std.enc.hex_str(id_view)
+        let perm_str: str = if p.permissions == wrath_homekit.HAP_PERM_ADMIN {
+            "Admin"
+        } else {
+            "RegularUser"
+        }
+        w.key(map_key)
+        w.begin_object()
+        w.key("id")
+        dm_write_u8_array_json(mut w, id_view)
+        w.key("ltpk")
+        dm_write_u8_array_json(mut w, ltpk_arr)
+        w.field_str("permissions", perm_str)
+        w.end_object()
+    }
+    w.end_object()
+
+    let aid_entries: Vec<(str, u64)> = bridge.aid_by_thing.entries_cloned()
+    let seen_aid_keys: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..aid_entries.len() {
+        let _ = seen_aid_keys.insert(aid_entries[i].0.clone())
+    }
+    let scene_aid_entries: Vec<(str, u64)> = bridge.scene_aid_by_id.entries_cloned()
+    for i in 0u64..scene_aid_entries.len() {
+        let (sid, said) = scene_aid_entries[i]
+        if sid.len() > 0u64 {
+            let skey: str = "scene:${sid}"
+            if !seen_aid_keys.contains(skey) {
+                let _ = seen_aid_keys.insert(skey.clone())
+                let spair: (str, u64) = (move skey, said)
+                aid_entries.push(move spair)
+            }
+        }
+    }
+    let iid_entries: Vec<(str, u64)> = bridge.iid_by_key.entries_cloned()
+    let next_iid_entries: Vec<(u64, u64)> = bridge.next_iid_by_aid.entries_cloned()
+    let written_iid_keys: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let written_aids: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    let written_uuids: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let non_uuid_aids: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    let max_written_aid: u64 = wrath_homekit.HAP_BRIDGE_AID
+
+    w.key("aid_assignments")
+    w.begin_array()
+    for i in 0u64..aid_entries.len() {
+        let (tid_str, aid) = aid_entries[i]
+        let is_scene_entry: bool = tid_str.len() > 6u64 && tid_str.starts_with("scene:")
+        let parsed_u: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(tid_str)
+        if aid <= wrath_homekit.HAP_BRIDGE_AID || (!is_scene_entry && !(parsed_u is Result.Ok { .. })) {
+            let pair: (str, u64) = (tid_str.clone(), aid)
+            non_uuid_aids.push(move pair)
+            continue
+        }
+        let canon_uuid: str = if is_scene_entry {
+            dm_hap_scene_uuid(tid_str[6u64..tid_str.len()].clone())
+        } else {
+            match parsed_u {
+                Result.Ok { value: u } => wrath_core.uuid_to_canonical(u)
+                Result.Err { .. } => tid_str.clone()
+            }
+        }
+        if written_uuids.contains(canon_uuid) {
+            continue
+        }
+        let _ = written_uuids.insert(canon_uuid.clone())
+        let _ = written_aids.insert(aid)
+        if aid > max_written_aid {
+            max_written_aid = aid
+        }
+        let prev_entry_opt: Option<std.json.Value> = match prev_aid_entries.get_cloned(canon_uuid) {
+            .Some(pe) => Option<std.json.Value>.Some(move pe)
+            .None => prev_aid_entries.get_cloned(tid_str)
+        }
+        let gen: u64 = 1u64
+        if prev_entry_opt is .Some(pe) {
+            if dm_json_get_opt(pe, "thing_id") is .Some(tv) {
+                if dm_json_get_opt(tv, "generation") is .Some(gv) {
+                    if dm_json_value_u64(gv) is .Some(g) {
+                        if g >= 1u64 {
+                            gen = g
+                        }
+                    }
+                }
+            }
+        }
+        w.begin_object()
+        w.key("thing_id")
+        w.begin_object()
+        w.field_str("id", canon_uuid)
+        w.field_u64("generation", gen)
+        w.end_object()
+        w.field_u64("aid", aid)
+        match prev_entry_opt {
+            .Some(pe) => {
+                if is_scene_entry {
+                    w.field_str("primary_path", tid_str)
+                } else {
+                    dm_write_field_val_opt_or_null(mut w, "primary_path", dm_json_get_opt(pe, "primary_path"))
+                }
+                dm_write_field_list_opt_or_empty(mut w, "schemas_emitted", dm_json_get_opt(pe, "schemas_emitted"))
+                dm_write_field_list_opt_or_empty(mut w, "schemas_accepted", dm_json_get_opt(pe, "schemas_accepted"))
+                dm_write_field_val_opt_or_null(mut w, "pinned_service", dm_json_get_opt(pe, "pinned_service"))
+            }
+            .None => {
+                if is_scene_entry {
+                    w.field_str("primary_path", tid_str)
+                } else {
+                    w.field_null("primary_path")
+                }
+                w.key("schemas_emitted")
+                w.begin_array()
+                w.end_array()
+                w.key("schemas_accepted")
+                w.begin_array()
+                w.end_array()
+                w.field_null("pinned_service")
+            }
+        }
+        w.key("iid_map")
+        w.begin_object()
+        let seen_local: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        let max_iid: u64 = 0u64
+        for j in 0u64..iid_entries.len() {
+            let (ik, iv) = iid_entries[j]
+            if dm_hap_iid_key_aid(ik) == Option<u64>.Some(aid) {
+                let rust_opt: Option<str> = dm_hap_iid_key_to_rust_opt(ik, aid)
+                let _ = written_iid_keys.insert(ik.clone())
+                let is_reserved_info: bool = match rust_opt {
+                    .Some(rk) => dm_hap_reserved_info_iid_for_rust_key(rk) == Option<u64>.Some(iv)
+                    .None => false
+                }
+                if is_reserved_info {
+                    if rust_opt is .Some(rk) {
+                        let _ = seen_local.insert(rk.clone())
+                    }
+                } else {
+                    let out_key: str = match rust_opt {
+                        .Some(rk) => rk.clone()
+                        .None => ik.clone()
+                    }
+                    if !seen_local.contains(out_key) {
+                        w.field_u64(out_key, iv)
+                        let _ = seen_local.insert(move out_key)
+                    }
+                }
+                if iv > max_iid {
+                    max_iid = iv
+                }
+            }
+        }
+        if prev_entry_opt is .Some(pe) {
+            if dm_json_get_opt(pe, "iid_map") is .Some(imv) {
+                if imv is std.json.Value.Object { keys, values } {
+                    let mn: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+                    let mks: [str] = keys.slice(0u64, mn)
+                    let mvs: [std.json.Value] = values.slice(0u64, mn)
+                    for j in 0u64..mn {
+                        let mk: str = mks[j]
+                        if dm_json_value_u64(mvs[j]) is .Some(iv) {
+                            let mk_canon: str = match dm_hap_iid_key_to_rust_opt(mk, aid) {
+                                .Some(rk) => rk.clone()
+                                .None => match dm_hap_iid_key_from_rust_opt(aid, mk) {
+                                    .Some(bk) => match dm_hap_iid_key_to_rust_opt(bk, aid) {
+                                        .Some(rk2) => rk2.clone()
+                                        .None => mk.clone()
+                                    }
+                                    .None => mk.clone()
+                                }
+                            }
+                            let _ = written_iid_keys.insert(mk.clone())
+                            let is_reserved_info: bool = dm_hap_reserved_info_iid_for_rust_key(mk_canon) == Option<u64>.Some(iv)
+                            if is_reserved_info {
+                                let _ = seen_local.insert(move mk_canon)
+                            } else if !seen_local.contains(mk) && !seen_local.contains(mk_canon) {
+                                w.field_u64(mk_canon, iv)
+                                let _ = seen_local.insert(mk.clone())
+                                let _ = seen_local.insert(move mk_canon)
+                            }
+                            if iv > max_iid {
+                                max_iid = iv
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        w.end_object()
+        let eff_next_iid: u64 = bridge.next_iid_by_aid.get_cloned(aid) ?? 0u64
+        if max_iid > 0u64 && max_iid >= eff_next_iid {
+            eff_next_iid = std.u64.saturating_add(max_iid, 1u64)
+        }
+        if eff_next_iid < DM_HAP_MIN_DYNAMIC_IID {
+            eff_next_iid = DM_HAP_MIN_DYNAMIC_IID
+        }
+        w.field_u64("next_iid", eff_next_iid)
+        let lbl_opt: Option<str> = match bridge.label_by_key.get_cloned(tid_str) {
+            .Some(lj) => Option<str>.Some(move lj)
+            .None => bridge.label_by_key.get_cloned(canon_uuid)
+        }
+        match move lbl_opt {
+            .Some(lj) => dm_write_field_raw_or_null(mut w, "label", lj)
+            .None => match prev_entry_opt {
+                .Some(pe) => dm_write_field_val_opt_or_null(mut w, "label", dm_json_get_opt(pe, "label"))
+                .None => w.field_null("label")
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    w.field_u64("failed_setup_attempts", wrath_homekit.hap_failed_setup_attempts(bridge).to_u64())
+
+    if bridge.config.setup_id.len() > 0u64 && bridge.config.setup_id != DM_HAP_RUST_DEFAULT_SETUP_ID {
+        w.field_str("setup_id", bridge.config.setup_id)
+    }
+    if bridge.next_aid > std.u64.saturating_add(max_written_aid, 1u64) {
+        w.field_u64("next_aid", bridge.next_aid)
+    }
+    if non_uuid_aids.len() > 0u64 {
+        w.key("aid_by_thing")
+        w.begin_object()
+        for i in 0u64..non_uuid_aids.len() {
+            let (k, v) = non_uuid_aids[i]
+            w.field_u64(k, v)
+        }
+        w.end_object()
+    }
+    let extra_iids: Vec<(str, u64)> = Vec.new<(str, u64)>()
+    for i in 0u64..iid_entries.len() {
+        let (ik, iv) = iid_entries[i]
+        if !written_iid_keys.contains(ik) {
+            let pair: (str, u64) = (ik.clone(), iv)
+            extra_iids.push(move pair)
+        }
+    }
+    if extra_iids.len() > 0u64 {
+        w.key("iid_by_key")
+        w.begin_object()
+        for i in 0u64..extra_iids.len() {
+            let (ik, iv) = extra_iids[i]
+            w.field_u64(ik, iv)
+        }
+        w.end_object()
+    }
+    let extra_next_iids: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for i in 0u64..next_iid_entries.len() {
+        let (aid, ni) = next_iid_entries[i]
+        if !written_aids.contains(aid) {
+            let pair: (u64, u64) = (aid, ni)
+            extra_next_iids.push(move pair)
+        }
+    }
+    if extra_next_iids.len() > 0u64 {
+        w.key("next_iid_by_aid")
+        w.begin_object()
+        for i in 0u64..extra_next_iids.len() {
+            let (aid, ni) = extra_next_iids[i]
+            w.field_u64(dm_u64_to_dec(aid), ni)
+        }
+        w.end_object()
+    }
+    if prev_doc_opt is .Some(pd) {
+        if pd is std.json.Value.Object { keys, values } {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if !dm_is_reserved_hk_vault_key(k) {
+                    dm_write_field_raw_or_null(mut w, k, std.json.encode<std.json.Value>(vs[i]))
+                }
+            }
+        }
+    }
+    w.end_object()
+    let payload = w.finish()
+    defer std.text.zeroize(mut payload)
+    let empty_hosts: Vec<str> = Vec.new<str>()
+    try {
+        wrath_vault.rust_vault_put(
+            mut v2,
+            DM_HAP_VAULT_ADAPTER,
+            DM_HAP_VAULT_NAME,
+            DM_HAP_VAULT_KIND_JSON,
+            empty_hosts,
+            payload,
+            vault_path,
+        )?
+    } catch {
+        err => fail DaemonError.HomekitFailed {
+            detail: "failed to persist HomeKit record to vault: ${std.text.show(err)}"
+        }
+    }
+}
+
+/// Overwrites the vault v2 HomeKit bridge record with a fresh unpaired Rust-compatible identity,
+/// discarding all previously paired controllers, AID assignments, topology hash, and extra fields.
+priv fn dm_reset_homekit_in_vault(
+    mut v2: wrath_vault.RustVaultV2,
+    vault_path: str,
+    hk_cfg: wrath_homekit.HapBridgeConfig,
+    ltsk_hex: str,
+) needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    if vault_path.len() == 0u64 || v2.wiped {
+        return
+    }
+    let .Some(sk_bytes) = dm_decode_hex_32_opt(ltsk_hex) else {
+        fail DaemonError.HomekitFailed { detail: "HomeKit secret key must be 32 bytes (64 hex chars)" }
+    }
+    defer std.mem.volatile_zero(mut sk_bytes)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("pairing_id", hk_cfg.device_id)
+    w.key("secret_key_bytes")
+    dm_write_u8_array_json(mut w, sk_bytes)
+    w.field_str("setup_code", hk_cfg.pin_code)
+    w.field_u64("config_number", 1u64)
+    w.field_null("topology_hash")
+    w.key("controllers")
+    w.begin_object()
+    w.end_object()
+    w.key("aid_assignments")
+    w.begin_array()
+    w.end_array()
+    w.field_u64("failed_setup_attempts", 0u64)
+    if hk_cfg.setup_id.len() > 0u64 && hk_cfg.setup_id != DM_HAP_RUST_DEFAULT_SETUP_ID {
+        w.field_str("setup_id", hk_cfg.setup_id)
+    }
+    w.end_object()
+    let payload = w.finish()
+    defer std.text.zeroize(mut payload)
+    let empty_hosts: Vec<str> = Vec.new<str>()
+    try {
+        wrath_vault.rust_vault_put(
+            mut v2,
+            DM_HAP_VAULT_ADAPTER,
+            DM_HAP_VAULT_NAME,
+            DM_HAP_VAULT_KIND_JSON,
+            empty_hosts,
+            payload,
+            vault_path,
+        )?
+    } catch {
+        err => fail DaemonError.HomekitFailed {
+            detail: "failed to reset HomeKit record in vault: ${std.text.show(err)}"
+        }
+    }
+}
+
+/// Loads HomeKit bridge from vault.bin v2 when present, else from disk (or generates and persists).
+/// Returns `(bridge, needs_vault_persist)` so the caller can persist into an owned `RustVaultV2`.
+priv fn dm_load_or_create_homekit_bridge_full(
+    paths: wrath_store.StorePaths,
+    v2_opt: Option<wrath_vault.RustVaultV2>,
+    port: u16,
+    bridge_name: str,
+    setup_code_override: str,
+    allow_critical: bool,
+    expose_scenes: bool,
+) -> (wrath_homekit.HapBridgeState, bool) needs { std.sys.Fs, std.sys.Random } fails { DaemonError } {
+    let loaded_opt: Option<wrath_homekit.HapBridgeState> = if v2_opt is .Some(v2) {
+        dm_load_homekit_from_vault(v2, port, bridge_name, setup_code_override)?
+    } else {
+        Option<wrath_homekit.HapBridgeState>.None
+    }
+    let from_vault = loaded_opt is .Some(_)
+    let bridge = match move loaded_opt {
+        Option.Some(b) => b
+        Option.None => {
+            let b = dm_load_or_create_homekit_bridge(paths, port)?
+            if bridge_name.len() > 0u64 {
+                b.config.name = bridge_name.clone()
+            }
+            if setup_code_override.len() > 0u64 {
+                try {
+                    wrath_homekit.hap_validate_pin(setup_code_override)?
+                } catch {
+                    err => fail DaemonError.HomekitFailed { detail: "invalid homekit.setup_code: ${std.text.show(err)}" }
+                }
+                b.config.pin_code = setup_code_override.clone()
+                dm_save_homekit_config(paths, b.config)?
+            }
+            b
+        }
+    }
+    bridge.allow_critical_control = allow_critical
+    bridge.config.expose_scenes = expose_scenes
+    (bridge, !from_vault)
+}

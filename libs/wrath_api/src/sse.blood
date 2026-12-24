@@ -1,0 +1,1656 @@
+namespace wrath_api
+
+/// Expected byte length of an HMAC-SHA256 digest.
+priv const AP_HMAC_SHA256_BYTES: u64 = 32u64
+
+/// Expected hex character length of an HMAC-SHA256 digest.
+priv const AP_HMAC_SHA256_HEX_LEN: u64 = 64u64
+
+/// Length in bytes of the optional "sha256=" webhook signature prefix.
+priv const AP_SHA256_PREFIX_LEN: u64 = 7u64
+
+/// Maximum allowed byte length of a webhook nonce.
+priv const AP_MAX_WEBHOOK_NONCE_LEN: u64 = 256u64
+
+/// Allowed webhook timestamp skew window in seconds (±5 minutes).
+pub const AP_WEBHOOK_WINDOW_SECS: i64 = 300i64
+
+/// Nanoseconds per second.
+priv const AP_NS_PER_SEC: i64 = 1_000_000_000i64
+
+/// Retention lifetime for a recorded webhook nonce (10 minutes, spanning the full ±5 min skew window).
+pub const AP_WEBHOOK_NONCE_TTL_NS: i64 = 600_000_000_000i64
+
+/// Maximum number of active webhook nonces retained in memory before evicting the earliest-expiring entry.
+pub const AP_MAX_WEBHOOK_NONCES: u64 = 4096u64
+
+/// Default maximum retained events replayed per canonical path for an SSE subscription.
+pub const AP_SSE_DEFAULT_MAX_RETAINED_PER_PATH: u64 = 16u64
+
+/// Default maximum total retained replay frames emitted for one SSE subscription.
+pub const AP_SSE_DEFAULT_MAX_RETAINED_TOTAL: u64 = 256u64
+
+/// Default maximum encoded byte budget for retained SSE replay (256 KiB).
+pub const AP_SSE_DEFAULT_MAX_RETAINED_BYTES: u64 = 262_144u64
+
+/// Default maximum queued live SSE frames per subscriber before dropping oldest.
+pub const AP_SSE_DEFAULT_LIVE_QUEUE_CAP: u64 = 256u64
+
+/// Maximum concurrent in-memory SSE subscribers held in ApiState.
+pub const AP_SSE_MAX_SUBSCRIBERS: u64 = 256u64
+
+/// Hard upper bound for client-requested SSE replay or live queue frame limits.
+pub const AP_SSE_HARD_MAX_FRAMES: u64 = 1024u64
+
+/// Hard upper bound for client-requested SSE replay byte budget (1 MiB).
+pub const AP_SSE_HARD_MAX_BYTES: u64 = 1_048_576u64
+
+/// Per-client live SSE event filter consumed by the daemon SSE fan-out loop.
+@derive(Eq, Show, std.Json)
+pub struct SseClientFilter {
+    pub path_glob: str
+    pub schema: Option<str>
+    pub allow_protected: bool
+}
+
+/// Returns true iff an event is an internal hub bookkeeping record excluded from SSE streams.
+pub fn sse_is_internal_event(path_raw: str, schema_tag: str) -> bool {
+    path_raw.starts_with("/system/undo/") || schema_tag == "system.undo_receipt@1"
+}
+
+/// Builds an SSE `control` frame reporting `dropped` skipped events (`{"type":"lagged","dropped":N}`).
+priv fn ap_sse_lagged_sse_frame(dropped: u64) -> SseFrame {
+    let cw: std.json.Writer = std.json.Writer.new()
+    cw.begin_object()
+    cw.field_str("type", "lagged")
+    cw.field_u64("dropped", dropped)
+    cw.end_object()
+    SseFrame {
+        id: Option<str>.None
+        event_name: "control"
+        data: cw.finish()
+    }
+}
+
+/// Formats a Rust-compatible SSE lagged control frame (`{"type":"lagged","dropped":N}`).
+pub fn sse_lagged_frame(dropped: u64) -> str {
+    sse_encode_frame(ap_sse_lagged_sse_frame(dropped))
+}
+
+/// Returns true iff a candidate event matches a client's SSE filter and visibility policy.
+pub fn sse_filter_matches(
+    filter: SseClientFilter,
+    path_raw: str,
+    schema_tag: str,
+    is_protected: bool,
+) -> bool {
+    if sse_is_internal_event(path_raw, schema_tag) {
+        return false
+    }
+    if is_protected && !filter.allow_protected {
+        return false
+    }
+    let glob_raw = if filter.path_glob.len() == 0u64 {
+        "/**"
+    } else {
+        filter.path_glob.clone()
+    }
+    let glob = wrath_core.PathGlob { raw: move glob_raw }
+    let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+    if !wrath_core.glob_matches(glob, tp) {
+        return false
+    }
+    match filter.schema {
+        .None => true
+        .Some(want) => {
+            if want.len() == 0u64 || want == "*" {
+                true
+            } else {
+                want == schema_tag || ap_schema_family(schema_tag) == want
+            }
+        }
+    }
+}
+
+/// Internal result of collecting bounded retained replay frames.
+priv struct ApReplayBatch {
+    frames: Vec<SseFrame>
+    next_seq: u64
+    truncated: bool
+    dropped: u64
+}
+
+/// Strips CR, LF, and NUL bytes from single-line SSE header fields to prevent injection.
+priv fn ap_sanitize_sse_field(value: str) -> str {
+    let n = value.len()
+    let has_bad = false
+    for i in 0u64..n {
+        let b = value.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            has_bad = true
+            break
+        }
+    }
+    if !has_bad {
+        return value.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = value.byte(i)
+        if b != '\r' && b != '\n' && b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Advances a monotonic non-zero SSE sequence counter using wrapping arithmetic.
+priv fn ap_next_sse_seq(cur: u64) -> u64 {
+    let next = std.u64.wrapping_add(cur, 1u64)
+    if next == 0u64 { 1u64 } else { next }
+}
+
+/// Formats an SseFrame according to the text/event-stream wire grammar (ending in "\n\n").
+pub fn sse_encode_frame(frame: SseFrame) -> str {
+    let out: str = ""
+    if frame.id is .Some(raw_id) {
+        let clean_id = ap_sanitize_sse_field(raw_id)
+        out.push("id: ")
+        out.push(clean_id)
+        out.push("\n")
+    }
+    if frame.event_name.len() > 0u64 {
+        let clean_event = ap_sanitize_sse_field(frame.event_name)
+        if clean_event.len() > 0u64 {
+            out.push("event: ")
+            out.push(clean_event)
+            out.push("\n")
+        }
+    }
+    let norm_crlf = std.text.replace(frame.data, "\r\n", "\n")
+    let norm = std.text.replace(norm_crlf, "\r", "\n")
+    let parts = std.text.split(norm, "\n")
+    for i in 0u64..parts.len() {
+        out.push("data: ")
+        out.push(parts[i])
+        out.push("\n")
+    }
+    out.push("\n")
+    out
+}
+
+/// Writes a raw JSON value string under key (compacting newlines for single-line SSE), falling back to {}.
+priv fn ap_write_raw_json_field(mut w: std.json.Writer, key: str, raw: str) {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() > 0u64 {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.decode_value_bytes(trimmed, std.json.MAX_VALUE_DEPTH)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Value>.None
+        }
+        if parsed_opt is .Some(parsed) {
+            let candidate = if !std.text.contains(trimmed, "\n") && !std.text.contains(trimmed, "\r") {
+                trimmed.clone()
+            } else {
+                std.json.encode(parsed)
+            }
+            let wrote = try {
+                w.field_raw(key, candidate)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if wrote {
+                return
+            }
+        }
+    }
+    w.key(key)
+    w.begin_object()
+    w.end_object()
+}
+
+/// Maps kernel provenance and causality taint into Rust wrath-core's snake_case Origin wire label.
+priv fn ap_event_origin_wire(prov: wrath_core.Provenance, taint: wrath_core.Taint) -> str {
+    if prov.physical_control
+        || prov.origin == wrath_core.EventOrigin.Physical
+        || taint == wrath_core.Taint.UserPrompted
+    {
+        "human"
+    } else if prov.origin == wrath_core.EventOrigin.ExternalUntrusted {
+        "external_untrusted"
+    } else if taint == wrath_core.Taint.LlmGenerated {
+        "llm_derived"
+    } else {
+        "adapter"
+    }
+}
+
+/// Writes a raw JSON value string under key (or JSON null if empty, "null", or invalid JSON).
+priv fn ap_write_raw_nullable_json_field(mut w: std.json.Writer, key: str, raw: str) {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() > 0u64 && trimmed != "null" {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.decode_value_bytes(trimmed, std.json.MAX_VALUE_DEPTH)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Value>.None
+        }
+        if parsed_opt is .Some(parsed) {
+            let candidate = if !std.text.contains(trimmed, "\n") && !std.text.contains(trimmed, "\r") {
+                trimmed.clone()
+            } else {
+                std.json.encode(parsed)
+            }
+            let wrote = try {
+                w.field_raw(key, candidate)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if wrote {
+                return
+            }
+        }
+    }
+    w.field_null(key)
+}
+
+/// Reads an unsigned integer JSON field from `obj`, returning None when absent or non-u64.
+priv fn ap_json_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(mv) = ap_obj_field(obj, key) else {
+        return Option<u64>.None
+    }
+    if mv.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if mv is std.json.Value.Number { value } {
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(value.text)?)
+        } catch {
+            std.Malformed { .. } => Option<u64>.None
+            std.Overflow { .. } => Option<u64>.None
+        }
+        return parsed
+    }
+    Option<u64>.None
+}
+
+/// Encodes a `request.rejected@1` reason strictly matching Rust `wrath_core::RejectionReason`
+/// (`#[serde(tag = "code", rename_all = "snake_case")]`), never emitting `{"code":"rejected"}`.
+priv fn ap_normalize_rejection_reason_json(parsed_opt: Option<std.json.Value>) -> str {
+    let code: str = ""
+    let detail: str = ""
+    let retry_after_ms: u64 = 1000u64
+    let has_retry_ms = false
+    if parsed_opt is .Some(obj) {
+        if ap_obj_field(obj, "reason") is .Some(rv) {
+            if rv is std.json.Value.Str { value } {
+                code = std.text.ascii_lower_str(std.text.trim(value))
+            } else if rv.is_object() {
+                let rv_opt: Option<std.json.Value> = .Some(rv.clone())
+                if ap_fact_str(rv_opt, "code") is .Some(c) {
+                    code = std.text.ascii_lower_str(c)
+                }
+                if ap_fact_str(rv_opt, "detail") is .Some(d) {
+                    detail = d.clone()
+                } else if ap_fact_str(rv_opt, "message") is .Some(m) {
+                    detail = m.clone()
+                }
+                if ap_json_u64_field(rv, "retry_after_ms") is .Some(n) {
+                    retry_after_ms = n
+                    has_retry_ms = true
+                }
+            }
+        }
+        if !has_retry_ms {
+            if ap_json_u64_field(obj, "retry_after_ms") is .Some(n) {
+                retry_after_ms = n
+            }
+        }
+    }
+    if code.len() == 0u64 {
+        if ap_fact_str(parsed_opt, "code") is .Some(c) {
+            code = std.text.ascii_lower_str(c)
+        }
+    }
+    if detail.len() == 0u64 {
+        if ap_fact_str(parsed_opt, "detail") is .Some(d) {
+            detail = d.clone()
+        } else if ap_fact_str(parsed_opt, "message") is .Some(m) {
+            detail = m.clone()
+        }
+    }
+    let rw: std.json.Writer = std.json.Writer.new()
+    rw.begin_object()
+    if code == "no_route" {
+        rw.field_str("code", "no_route")
+    } else if code == "timeout" {
+        rw.field_str("code", "timeout")
+    } else if code == "loop_detected" {
+        rw.field_str("code", "loop_detected")
+        rw.field_str("detail", if detail.len() > 0u64 { detail.clone() } else { "loop detected" })
+    } else if code == "rate_limited" {
+        rw.field_str("code", "rate_limited")
+        rw.field_u64("retry_after_ms", retry_after_ms)
+    } else if code == "denied" {
+        rw.field_str("code", "denied")
+        rw.field_str("detail", if detail.len() > 0u64 { detail.clone() } else { "request denied" })
+    } else {
+        rw.field_str("code", "denied")
+        let fallback = if detail.len() > 0u64 {
+            detail.clone()
+        } else if code.len() > 0u64 && code != "rejected" {
+            code.clone()
+        } else {
+            "request rejected"
+        }
+        rw.field_str("detail", fallback)
+    }
+    rw.end_object()
+    rw.finish()
+}
+
+/// Extracts (correlation_id, reason_raw_json) for a `request.rejected@1` system event payload.
+priv fn ap_rejection_fields(payload_json: str, has_ev_corr: bool, corr_str: str) -> (str, str) {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(payload_json, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let out_corr = if has_ev_corr {
+        corr_str.clone()
+    } else {
+        match ap_fact_str(parsed_opt, "correlation_id") {
+            .Some(pc) => pc.clone()
+            .None => corr_str.clone()
+        }
+    }
+    let reason_raw = ap_normalize_rejection_reason_json(parsed_opt)
+    (move out_corr, move reason_raw)
+}
+
+/// Writes a kernel Event as Rust wrath-core's flat-UUID Event JSON object into w.
+priv fn ap_write_event_wrath(mut w: std.json.Writer, ev: wrath_core.Event) {
+    let ev_id = wrath_core.uuid_to_canonical(ev.id.id)
+    let thing_id_str = wrath_core.uuid_to_canonical(ev.thing_id.id)
+    let schema_str = wrath_core.schema_name_text(ev.schema)
+    let ts_str = ap_format_rfc3339_ns(ev.timestamp_ns)
+    let has_ev_corr = ev.causality.correlation_id.is_some()
+    let corr_str = match ev.causality.correlation_id {
+        .Some(cid) => wrath_core.uuid_to_canonical(cid.id)
+        .None => ev_id.clone()
+    }
+    let trace_id = match ev.causality.correlation_id {
+        .Some(cid) => wrath_core.uuid_to_canonical(cid.id)
+        .None => match ev.causality.caused_by {
+            .Some(cb) => wrath_core.uuid_to_canonical(cb.id)
+            .None => ev_id.clone()
+        }
+    }
+    let hop_count: u64 = if ev.causality.hop_count > 255u16 {
+        255u64
+    } else {
+        ev.causality.hop_count.to_u64()
+    }
+    let tainted_by_external = ev.causality.taint == wrath_core.Taint.ExternalUntrusted
+        || ev.provenance.origin == wrath_core.EventOrigin.ExternalUntrusted
+    let llm_derived = ev.causality.taint == wrath_core.Taint.LlmGenerated
+    let origin_str = ap_event_origin_wire(ev.provenance, ev.causality.taint)
+
+    w.begin_object()
+    w.field_str("id", ev_id)
+    w.key("thing_id")
+    w.begin_object()
+    w.field_str("id", thing_id_str)
+    w.field_u64("generation", 1u64)
+    w.end_object()
+    w.field_str("path", ev.path.raw)
+    w.field_str("schema", schema_str)
+    w.field_str("timestamp", ts_str)
+    ap_write_raw_json_field(mut w, "payload", ev.payload_json)
+    w.key("kind")
+    w.begin_object()
+    match ev.kind {
+        wrath_core.EventKind.Fact => {
+            w.field_str("type", "fact")
+        }
+        wrath_core.EventKind.System => {
+            if ev.schema.name == "request.rejected" {
+                let (rej_corr, rej_reason) = ap_rejection_fields(ev.payload_json, has_ev_corr, corr_str)
+                w.field_str("type", "rejection")
+                w.field_str("correlation_id", rej_corr)
+                ap_write_raw_json_field(mut w, "reason", rej_reason)
+            } else {
+                w.field_str("type", "fact")
+            }
+        }
+        wrath_core.EventKind.Request => {
+            w.field_str("type", "request")
+            w.field_str("correlation_id", corr_str)
+            w.field_u64("deadline_ms", 0u64)
+        }
+        wrath_core.EventKind.Response => {
+            w.field_str("type", "response")
+            w.field_str("correlation_id", corr_str)
+        }
+    }
+    w.end_object()
+    w.key("causality")
+    w.begin_object()
+    w.field_str("trace_id", trace_id)
+    match ev.causality.caused_by {
+        .Some(cb) => w.field_str("caused_by", wrath_core.uuid_to_canonical(cb.id))
+        .None => w.field_null("caused_by")
+    }
+    w.field_u64("hop_count", hop_count)
+    w.key("visited_buses")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.key("provenance")
+    w.begin_object()
+    w.field_str("origin", origin_str)
+    w.field_bool("tainted_by_external", tainted_by_external)
+    w.field_bool("llm_derived", llm_derived)
+    w.end_object()
+    w.field_str("emitter", ap_principal_wire(ev.provenance.principal_id))
+    w.end_object()
+}
+
+/// Encodes Rust wrath-protocol's `RequestResponse` JSON: `{"correlation_id":"...","outcome":{...},"change":null|...}`.
+pub fn ap_encode_request_response(
+    correlation_id: wrath_core.Uuid128,
+    outcome: wrath_core.Event,
+    change_json: Option<str>,
+) -> str {
+    let ev = outcome.clone()
+    let needs_cid = match ev.kind {
+        wrath_core.EventKind.Request | wrath_core.EventKind.Response => true
+        wrath_core.EventKind.System => ev.schema.name == "request.rejected"
+        wrath_core.EventKind.Fact => false
+    }
+    if needs_cid && ev.causality.correlation_id is .None {
+        ev.causality.correlation_id = .Some(wrath_core.CorrelationId { id: correlation_id })
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("correlation_id", wrath_core.uuid_to_canonical(correlation_id))
+    w.key("outcome")
+    ap_write_event_wrath(mut w, ev)
+    match change_json {
+        .Some(raw) => ap_write_raw_nullable_json_field(mut w, "change", raw)
+        .None => w.field_null("change")
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Formats the initial SSE control frame emitted when a client connects to GET /v1/events.
+pub fn sse_connected_frame(principal: str, grant_epoch: u64) -> str {
+    let wire_principal = if std.text.trim(principal).len() > 0u64 {
+        ap_principal_wire(principal)
+    } else {
+        "/principals/root"
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "connected")
+    w.field_str("principal", wire_principal)
+    w.field_u64("grant_epoch", grant_epoch)
+    w.end_object()
+    let frame = SseFrame {
+        id: Option<str>.None
+        event_name: "control"
+        data: w.finish()
+    }
+    sse_encode_frame(frame)
+}
+
+/// Converts a kernel Event into a Rust wrath-server compatible SSE frame (event: wrath).
+pub fn sse_frame_from_event_wrath(ev: wrath_core.Event) -> SseFrame {
+    let ev_id = wrath_core.uuid_to_canonical(ev.id.id)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", ev_id)
+    w.key("event")
+    ap_write_event_wrath(mut w, ev)
+    w.end_object()
+    SseFrame {
+        id: .Some(move ev_id)
+        event_name: "wrath"
+        data: w.finish()
+    }
+}
+
+/// Encodes a kernel Event directly as a Rust wrath-server SSE frame (`id: <uuid>\nevent: wrath\ndata: ...\n\n`).
+pub fn sse_encode_event_wrath(ev: wrath_core.Event) -> str {
+    sse_encode_frame(sse_frame_from_event_wrath(ev))
+}
+
+/// Encodes a kernel Event as bare Rust `Event` JSON (without the SSE `{id, event}` envelope).
+pub fn sse_encode_event_json_wrath(ev: wrath_core.Event) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    ap_write_event_wrath(mut w, ev)
+    w.finish()
+}
+
+/// Builds a retained `/system/home/layout` `home.layout@1` kernel Event with the given event ID and timestamp.
+pub fn sse_home_layout_event(
+    rooms: std.BTreeMap<str, ApiRoom>,
+    device_rooms: std.BTreeMap<str, str>,
+    device_names: std.BTreeMap<str, str>,
+    event_id: wrath_core.Uuid128,
+    timestamp_ns: i64,
+) -> wrath_core.Event {
+    let pw: std.json.Writer = std.json.Writer.new()
+    pw.begin_object()
+    pw.key("rooms")
+    pw.begin_array()
+    let room_ids = rooms.keys_cloned()
+    for rid in room_ids {
+        if rooms.get_cloned(rid) is .Some(room) {
+            pw.begin_object()
+            pw.field_str("id", room.id)
+            pw.field_str("name", room.name)
+            pw.end_object()
+        }
+    }
+    pw.end_array()
+    pw.key("device_rooms")
+    pw.begin_object()
+    let dr_keys = device_rooms.keys_cloned()
+    for p in dr_keys {
+        if device_rooms.get_cloned(p) is .Some(rid) {
+            if rid.len() == 0u64 {
+                pw.field_null(p)
+            } else {
+                pw.field_str(p, rid)
+            }
+        }
+    }
+    pw.end_object()
+    pw.key("device_names")
+    pw.begin_object()
+    let dn_keys = device_names.keys_cloned()
+    for p in dn_keys {
+        if device_names.get_cloned(p) is .Some(name) {
+            if name.len() > 0u64 {
+                pw.field_str(p, name)
+            }
+        }
+    }
+    pw.end_object()
+    pw.end_object()
+    let payload_json = pw.finish()
+    let digest: [u8; 32] = std.crypto.sha256(payload_json)
+    let payload_hash_hex = std.enc.hex_32(digest)
+
+    wrath_core.Event {
+        id: wrath_core.EventId { id: event_id }
+        bus_id: wrath_core.BusId { id: wrath_core.uuid_zero() }
+        kind: wrath_core.EventKind.Fact
+        path: wrath_core.ThingPath { raw: "/system/home/layout" }
+        thing_id: wrath_core.ThingId { id: wrath_core.uuid_new(0x0000_0000_0000_4000u64, 0x8000_0000_0000_0002u64) }
+        schema: wrath_core.SchemaName { name: "home.layout", major: 1u16 }
+        payload_json: move payload_json
+        payload_hash_hex: move payload_hash_hex
+        timestamp_ns: timestamp_ns
+        causality: wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: Option<wrath_core.CorrelationId>.None
+            hop_count: 0u16
+            taint: wrath_core.Taint.Clean
+        }
+        provenance: wrath_core.Provenance {
+            principal_id: "/adapters/home-layout"
+            origin: wrath_core.EventOrigin.Local
+            physical_control: false
+        }
+    }
+}
+
+/// Encodes a retained `/system/home/layout` `home.layout@1` SSE frame using an explicit event ID and timestamp.
+pub fn sse_home_layout_frame_at(
+    rooms: std.BTreeMap<str, ApiRoom>,
+    device_rooms: std.BTreeMap<str, str>,
+    device_names: std.BTreeMap<str, str>,
+    event_id: wrath_core.Uuid128,
+    timestamp_ns: i64,
+) -> str {
+    let ev = sse_home_layout_event(rooms, device_rooms, device_names, event_id, timestamp_ns)
+    sse_encode_event_wrath(ev)
+}
+
+/// Encodes a retained `/system/home/layout` `home.layout@1` SSE frame for wrath-ui rooms and friendly names.
+pub fn sse_home_layout_frame(
+    rooms: std.BTreeMap<str, ApiRoom>,
+    device_rooms: std.BTreeMap<str, str>,
+    device_names: std.BTreeMap<str, str>,
+) -> str {
+    let fixed_id = wrath_core.uuid_new(0x0000_0000_0000_4000u64, 0x8000_0000_0000_0001u64)
+    sse_home_layout_frame_at(rooms, device_rooms, device_names, fixed_id, 0i64)
+}
+
+/// Stores the current `/system/home/layout` `home.layout@1` fact in retained kernel state and publishes it live.
+priv fn ap_publish_home_layout(mut state: ApiState) {
+    let ev_id = wrath_core.idgen_next(mut state.kernel.ids)
+    let ev = sse_home_layout_event(
+        state.rooms,
+        state.device_rooms,
+        state.device_names,
+        ev_id,
+        state.kernel.clock.last_ns,
+    )
+    ev.bus_id = state.kernel.bus_id
+    let key = wrath_core.RetainedKey {
+        path: wrath_core.ThingPath { raw: "/system/home/layout" }
+        schema: wrath_core.SchemaName { name: "home.layout", major: 1u16 }
+    }
+    state.kernel.retained.insert(move key, ev.clone())
+    let _ = sse_publish_event(mut state, ev)
+}
+
+/// Converts a kernel Event into a legacy sequenced SseFrame with raw JSON data.
+pub fn sse_frame_from_event(event: wrath_core.Event, seq: u64) -> SseFrame {
+    SseFrame {
+        id: .Some("$seq")
+        event_name: "event"
+        data: std.json.encode(event)
+    }
+}
+
+/// Returns a standard SSE keepalive comment line (": keepalive\n\n").
+pub fn sse_keepalive_frame() -> str {
+    ": keepalive\n\n"
+}
+
+/// Returns the default bounded SSE subscription configuration.
+pub fn sse_subscribe_config_default() -> SseSubscribeConfig {
+    SseSubscribeConfig {
+        path_glob: "/**"
+        schema: Option<str>.None
+        include_retained: true
+        max_retained_per_path: AP_SSE_DEFAULT_MAX_RETAINED_PER_PATH
+        max_retained_total: AP_SSE_DEFAULT_MAX_RETAINED_TOTAL
+        max_retained_bytes: AP_SSE_DEFAULT_MAX_RETAINED_BYTES
+        live_queue_cap: AP_SSE_DEFAULT_LIVE_QUEUE_CAP
+    }
+}
+
+/// Clamps an optional positive u64 limit (0 selects default_val) into [1, hard_max].
+priv fn ap_clamp_sse_limit(raw: u64, default_val: u64, hard_max: u64) -> u64 {
+    if raw == 0u64 {
+        default_val
+    } else if raw > hard_max {
+        hard_max
+    } else {
+        raw
+    }
+}
+
+/// Clamps an explicit non-negative HTTP query limit into [0, hard_max] (preserving 0).
+priv fn ap_clamp_sse_query_limit(raw: u64, hard_max: u64) -> u64 {
+    if raw > hard_max {
+        hard_max
+    } else {
+        raw
+    }
+}
+
+/// Parses a strictly unsigned decimal integer query parameter.
+priv fn ap_parse_u64_strict(raw: str, label: str) -> u64 fails { ApiError } {
+    if raw.len() == 0u64 {
+        fail .BadRequest { detail: "missing integer value for $label" }
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) {
+            fail .BadRequest { detail: "invalid integer value for $label" }
+        }
+    }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail .BadRequest { detail: "invalid integer value for $label" }
+        std.Overflow { .. } => fail .BadRequest { detail: "integer value out of range for $label" }
+    }
+}
+
+/// Parses and validates an SSE path glob filter (empty defaults to "/**").
+priv fn ap_parse_sse_glob(raw: str) -> wrath_core.PathGlob fails { ApiError } {
+    if raw.len() == 0u64 {
+        return wrath_core.PathGlob { raw: "/**" }
+    }
+    try {
+        wrath_core.parse_path_glob(raw)?
+    } catch {
+        err => fail .BadRequest { detail: "invalid SSE path_glob: ${std.text.show(err)}" }
+    }
+}
+
+/// Parses an optional SSE schema filter string into Option<SchemaName>.
+priv fn ap_parse_sse_schema(raw: Option<str>) -> Option<wrath_core.SchemaName> fails { ApiError } {
+    match raw {
+        .None => Option<wrath_core.SchemaName>.None
+        .Some(s) => {
+            if s.len() == 0u64 || s == "*" {
+                Option<wrath_core.SchemaName>.None
+            } else {
+                let parsed = try {
+                    wrath_core.parse_schema_name(s)?
+                } catch {
+                    err => fail .BadRequest { detail: "invalid SSE schema filter: ${std.text.show(err)}" }
+                }
+                .Some(move parsed)
+            }
+        }
+    }
+}
+
+/// Returns true iff `principal_id` (non-root) may receive a `grant.ask@1` SSE event carrying
+/// `payload_json`: strictly the approval's requester or an eligible approver holding an active
+/// `Approve` `Allow` grant covering the ask's `(path, schema)` at `ask.requester_taint`.
+/// Fails closed when the pending approval is missing or unknown.
+priv fn ap_sse_can_see_grant_ask(
+    state: ApiState,
+    principal_id: str,
+    downgraded: bool,
+    payload_json: str,
+    now_ns: i64,
+) -> bool {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(payload_json, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = parsed_opt else {
+        return false
+    }
+    if ap_obj_field(doc, "approval_id") is .Some(aid_val) {
+        if aid_val is std.json.Value.Str { value: aid_str } {
+            let aid_res: Result<Option<wrath_core.Uuid128>, ApiError> = try ap_try_parse_uuid(aid_str)
+            let aid_opt: Option<wrath_core.Uuid128> = match aid_res {
+                Result.Ok { value } => value
+                Result.Err { .. } => Option<wrath_core.Uuid128>.None
+            }
+            if aid_opt is .Some(aid) {
+                if state.kernel.pending_approvals.get_cloned(aid) is .Some(ask) {
+                    if ask.requester_id == principal_id {
+                        return true
+                    }
+                    if !ap_is_eligible_approver_for(state, principal_id, downgraded, Option<str>.None) {
+                        return false
+                    }
+                    return wrath_core.grant_evaluate(
+                        state.kernel.grants,
+                        principal_id,
+                        wrath_core.BusAction.Approve,
+                        ask.path,
+                        ask.schema,
+                        ask.requester_taint,
+                        now_ns,
+                    ) == wrath_core.GrantEffect.Allow
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Authorizes delivery of one SSE event to `(principal_id, downgraded)` at `now_ns`:
+/// rejects empty or revoked subscribers, restricts `grant.ask@1` to requester / eligible approver /
+/// root/admin, enforces `Subscribe` `Allow`, subscriber class, and protected-load/critical rules.
+priv fn ap_sse_principal_can_see_fields(
+    state: ApiState,
+    principal_id: str,
+    downgraded: bool,
+    path_raw: str,
+    schema_tag: str,
+    thing_id_opt: Option<wrath_core.ThingId>,
+    is_external: bool,
+    is_system: bool,
+    is_physical: bool,
+    payload_json: str,
+    now_ns: i64,
+) -> bool {
+    if principal_id.len() == 0u64 || path_raw.len() == 0u64 || schema_tag.len() == 0u64 {
+        return false
+    }
+    if ap_is_principal_token_revoked(state, principal_id) {
+        return false
+    }
+    if ap_is_root_or_admin_for(state, principal_id, downgraded) {
+        return true
+    }
+    if schema_tag == "grant.ask@1" {
+        if !ap_sse_can_see_grant_ask(state, principal_id, downgraded, payload_json, now_ns) {
+            return false
+        }
+    }
+    let sc_res: Result<wrath_core.SchemaName, wrath_core.CoreError> = try wrath_core.parse_schema_name(schema_tag)
+    let schema = match sc_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return false
+    }
+    let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+    if !ap_caller_can_read_event_for(state, principal_id, downgraded, tp.clone(), schema.clone(), now_ns) {
+        return false
+    }
+    let .Some(sub) = state.kernel.principals.get_view(principal_id) else {
+        return false
+    }
+    if !downgraded && sub.kind == wrath_core.PrincipalKind.System {
+        return true
+    }
+    let schema_rank = ap_schema_safety_rank(state, schema)
+    let is_critical = schema_rank >= 2u8
+    let is_protected = schema_rank >= 1u8
+    if state.kernel.paths.by_path.get_cloned(tp) is .Some(tid) {
+        let (hz, prot) = ap_resolve_thing_hazard(state, tid)
+        if hz == "critical" {
+            is_critical = true
+            is_protected = true
+        } else if prot {
+            is_protected = true
+        }
+    }
+    if !is_protected {
+        if thing_id_opt is .Some(tid) {
+            if ap_is_protected_load(state, wrath_core.uuid_to_canonical(tid.id)) {
+                is_protected = true
+            }
+        }
+    }
+    let eff_class = if downgraded {
+        match sub.subscriber_class {
+            wrath_core.SubscriberClass.Trusted => wrath_core.SubscriberClass.Standard
+            wrath_core.SubscriberClass.Standard => wrath_core.SubscriberClass.Standard
+            wrath_core.SubscriberClass.Restricted => wrath_core.SubscriberClass.Restricted
+            wrath_core.SubscriberClass.Untrusted => wrath_core.SubscriberClass.Untrusted
+        }
+    } else {
+        sub.subscriber_class
+    }
+    let eff_allow_crit = !downgraded && sub.allow_new_critical
+    let class_ok = match eff_class {
+        wrath_core.SubscriberClass.Trusted => true
+        wrath_core.SubscriberClass.Standard => !is_critical || eff_allow_crit
+        wrath_core.SubscriberClass.Restricted => !is_critical && !is_external
+        wrath_core.SubscriberClass.Untrusted => !is_critical && !is_system && !is_physical
+    }
+    if !class_ok {
+        return false
+    }
+    if is_protected {
+        let prot_ok = match eff_class {
+            wrath_core.SubscriberClass.Trusted => true
+            wrath_core.SubscriberClass.Standard => eff_allow_crit
+            wrath_core.SubscriberClass.Restricted | wrath_core.SubscriberClass.Untrusted => false
+        }
+        if !prot_ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Authorizes delivery of a live or retained kernel `Event` to `(principal_id, downgraded)` at `now_ns`.
+priv fn ap_sse_principal_can_see_event(
+    state: ApiState,
+    principal_id: str,
+    downgraded: bool,
+    ev: wrath_core.Event,
+    now_ns: i64,
+) -> bool {
+    let schema_tag = wrath_core.schema_name_text(ev.schema)
+    let is_external = ev.provenance.origin == wrath_core.EventOrigin.ExternalUntrusted
+    let is_system = ev.kind == wrath_core.EventKind.System || ev.provenance.origin == wrath_core.EventOrigin.System
+    let is_physical = ev.provenance.origin == wrath_core.EventOrigin.Physical || ev.provenance.physical_control
+    ap_sse_principal_can_see_fields(
+        state,
+        principal_id,
+        downgraded,
+        ev.path.raw,
+        schema_tag,
+        .Some(ev.thing_id),
+        is_external,
+        is_system,
+        is_physical,
+        ev.payload_json,
+        now_ns,
+    )
+}
+
+/// Re-authorizes a queued `SseFrame` against current grants, subscriber class, protected loads,
+/// and `grant.ask@1` audience rules during `sse_drain_frames` (fails closed on malformed frames).
+priv fn ap_sse_principal_can_see_frame(
+    state: ApiState,
+    principal_id: str,
+    downgraded: bool,
+    frame: SseFrame,
+    now_ns: i64,
+) -> bool {
+    if frame.event_name == "control" {
+        return true
+    }
+    if frame.event_name != "wrath" {
+        return false
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(frame.data, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else {
+        return false
+    }
+    let .Some(ev_val) = ap_obj_field(doc, "event") else {
+        return false
+    }
+    let path_raw = match ap_fact_str(.Some(ev_val.clone()), "path") {
+        .Some(p) => p
+        .None => return false
+    }
+    let schema_tag = match ap_fact_str(.Some(ev_val.clone()), "schema") {
+        .Some(s) => s
+        .None => return false
+    }
+    let tid_opt: Option<wrath_core.ThingId> = Option<wrath_core.ThingId>.None
+    if ap_obj_field(ev_val.clone(), "thing_id") is .Some(tid_obj) {
+        if ap_fact_str(.Some(tid_obj), "id") is .Some(id_s) {
+            let u_res: Result<Option<wrath_core.Uuid128>, ApiError> = try ap_try_parse_uuid(id_s)
+            if u_res is Result.Ok { value: opt_u } {
+                if opt_u is .Some(u) {
+                    tid_opt = .Some(wrath_core.ThingId { id: u })
+                }
+            }
+        }
+    }
+    let origin = match ap_obj_field(ev_val.clone(), "provenance") {
+        .Some(prov_obj) => match ap_fact_str(.Some(prov_obj), "origin") {
+            .Some(o) => o
+            .None => ""
+        }
+        .None => ""
+    }
+    let kind_type = match ap_obj_field(ev_val.clone(), "kind") {
+        .Some(k_obj) => match ap_fact_str(.Some(k_obj), "type") {
+            .Some(kt) => kt
+            .None => ""
+        }
+        .None => ""
+    }
+    let emitter = match ap_fact_str(.Some(ev_val.clone()), "emitter") {
+        .Some(e) => e
+        .None => ""
+    }
+    let payload_json = match ap_obj_field(ev_val, "payload") {
+        .Some(pv) => std.json.encode<std.json.Value>(pv)
+        .None => "{}"
+    }
+    let is_external = origin == "external_untrusted"
+    let is_system = origin == "system"
+        || kind_type == "system"
+        || kind_type == "rejection"
+        || emitter == "/system/bus"
+        || emitter == "/system"
+        || path_raw.starts_with("/system/")
+    let is_physical = origin == "physical" || origin == "human"
+    ap_sse_principal_can_see_fields(
+        state,
+        principal_id,
+        downgraded,
+        path_raw,
+        schema_tag,
+        tid_opt,
+        is_external,
+        is_system,
+        is_physical,
+        payload_json,
+        now_ns,
+    )
+}
+
+/// Collects retained kernel events bounded by per-path count, total count, and encoded byte budget,
+/// enforcing subscriber identity, grants, subscriber class, protected loads, and `grant.ask@1` scope.
+priv fn ap_collect_retained_replay(
+    state: ApiState,
+    glob: wrath_core.PathGlob,
+    schema_filter: Option<wrath_core.SchemaName>,
+    include_retained: bool,
+    max_per_path: u64,
+    max_total: u64,
+    max_bytes: u64,
+    start_seq: u64,
+    principal_id: str,
+    downgraded: bool,
+    now_ns: i64,
+) -> ApReplayBatch {
+    let frames: Vec<SseFrame> = []
+    if !include_retained || std.text.trim(principal_id).len() == 0u64 {
+        return ApReplayBatch {
+            frames: move frames
+            next_seq: start_seq
+            truncated: false
+            dropped: 0u64
+        }
+    }
+    let per_path: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let used_bytes: u64 = 0u64
+    let seq_cursor: u64 = start_seq
+    let truncated = false
+    let dropped: u64 = 0u64
+    let ret_keys = state.kernel.retained.keys_cloned()
+    for key in ret_keys {
+        let .Some(ev) = state.kernel.retained.get_cloned(key.clone()) else { continue }
+        let schema_tag = wrath_core.schema_name_text(key.schema)
+        let is_internal = sse_is_internal_event(key.path.raw, schema_tag)
+        let matches_glob = wrath_core.glob_matches(glob, key.path)
+        let matches_schema = match schema_filter {
+            .Some(sf) => key.schema == sf
+            .None => true
+        }
+        if is_internal || !matches_glob || !matches_schema {
+            continue
+        }
+        if !ap_sse_principal_can_see_event(state, principal_id, downgraded, ev, now_ns) {
+            continue
+        }
+        let path_count = match per_path.get_cloned(key.path.raw) {
+            .Some(c) => c
+            .None => 0u64
+        }
+        if path_count >= max_per_path || frames.len() >= max_total {
+            truncated = true
+            dropped = std.u64.saturating_add(dropped, 1u64)
+        } else {
+            let frame = sse_frame_from_event_wrath(ev)
+            let encoded_len = sse_encode_frame(frame).len()
+            if used_bytes > max_bytes || encoded_len > max_bytes - used_bytes {
+                truncated = true
+                dropped = std.u64.saturating_add(dropped, 1u64)
+            } else {
+                used_bytes += encoded_len
+                seq_cursor = ap_next_sse_seq(seq_cursor)
+                per_path.insert(key.path.raw.clone(), path_count + 1u64)
+                frames.push(move frame)
+            }
+        }
+    }
+    ApReplayBatch {
+        frames: move frames
+        next_seq: seq_cursor
+        truncated: truncated
+        dropped: dropped
+    }
+}
+
+/// Registers a bounded SSE subscriber, snapshotting retained replay ahead of its live queue.
+pub fn sse_subscribe(mut state: ApiState, cfg: SseSubscribeConfig) -> SseSubscriber fails { ApiError } {
+    if state.sse_subscribers.len() >= AP_SSE_MAX_SUBSCRIBERS {
+        fail .BadRequest { detail: "SSE subscriber limit reached" }
+    }
+    let glob = ap_parse_sse_glob(cfg.path_glob)?
+    let schema_filter = ap_parse_sse_schema(cfg.schema)?
+    let max_per_path = ap_clamp_sse_limit(
+        cfg.max_retained_per_path,
+        AP_SSE_DEFAULT_MAX_RETAINED_PER_PATH,
+        AP_SSE_HARD_MAX_FRAMES,
+    )
+    let max_total = ap_clamp_sse_limit(
+        cfg.max_retained_total,
+        AP_SSE_DEFAULT_MAX_RETAINED_TOTAL,
+        AP_SSE_HARD_MAX_FRAMES,
+    )
+    let max_bytes = ap_clamp_sse_limit(
+        cfg.max_retained_bytes,
+        AP_SSE_DEFAULT_MAX_RETAINED_BYTES,
+        AP_SSE_HARD_MAX_BYTES,
+    )
+    let live_cap = ap_clamp_sse_limit(
+        cfg.live_queue_cap,
+        AP_SSE_DEFAULT_LIVE_QUEUE_CAP,
+        AP_SSE_HARD_MAX_FRAMES,
+    )
+    let auth_pid = std.text.trim(state.auth_principal_id)
+    if auth_pid.len() == 0u64 || ap_is_principal_token_revoked(state, auth_pid) {
+        fail .Unauthorized
+    }
+    let sub_downgraded = state.auth_agent_downgraded
+    let start_seq = if state.sse_next_seq == 0u64 { 1u64 } else { state.sse_next_seq }
+    let replay = ap_collect_retained_replay(
+        state,
+        glob,
+        schema_filter,
+        cfg.include_retained,
+        max_per_path,
+        max_total,
+        max_bytes,
+        start_seq,
+        auth_pid,
+        sub_downgraded,
+        state.kernel.clock.last_ns,
+    )
+    let sub_id = state.sse_next_sub_id
+    while sub_id == 0u64 || state.sse_subscribers.contains(sub_id) {
+        sub_id = ap_next_sse_seq(sub_id)
+    }
+    state.sse_next_sub_id = ap_next_sse_seq(sub_id)
+    state.sse_next_seq = replay.next_seq
+    let replay_done = replay.frames.len() == 0u64
+    let replay_frames = replay.frames.clone()
+    let sub = SseSubscriber {
+        id: sub_id
+        path_glob: glob.raw.clone()
+        schema: match schema_filter {
+            .Some(sf) => .Some(wrath_core.schema_name_text(sf))
+            .None => Option<str>.None
+        }
+        max_retained_per_path: max_per_path
+        max_retained_total: max_total
+        max_retained_bytes: max_bytes
+        live_queue_cap: live_cap
+        replay_complete: replay_done
+        replay_truncated: replay.truncated
+        dropped_live: 0u64
+        dropped_live_reported: 0u64
+        principal_id: move auth_pid
+        downgraded: sub_downgraded
+        replay_queue: move replay_frames
+        live_queue: []
+    }
+    let snapshot = sub.clone()
+    state.sse_subscribers.insert(sub_id, move sub)
+    snapshot
+}
+
+/// Removes an SSE subscriber by id, returning true if it existed.
+pub fn sse_unsubscribe(mut state: ApiState, subscriber_id: u64) -> bool {
+    state.sse_subscribers.remove(subscriber_id).is_some()
+}
+
+/// Enqueues a live event onto every matching SSE subscriber's bounded live queue (dropping oldest on overflow).
+pub fn sse_publish_event(mut state: ApiState, event: wrath_core.Event) -> u64 {
+    let seq = if state.sse_next_seq == 0u64 { 1u64 } else { state.sse_next_seq }
+    state.sse_next_seq = ap_next_sse_seq(seq)
+    let ev_schema_text = wrath_core.schema_name_text(event.schema)
+    if sse_is_internal_event(event.path.raw, ev_schema_text) {
+        return seq
+    }
+    let frame = sse_frame_from_event_wrath(event)
+    let sub_ids = state.sse_subscribers.keys_cloned()
+    for sub_id in sub_ids {
+        let .Some(sub) = state.sse_subscribers.remove(sub_id) else {
+            continue
+        }
+        let cur = move sub
+        let glob = wrath_core.PathGlob { raw: cur.path_glob.clone() }
+        let matches_glob = wrath_core.glob_matches(glob, event.path)
+        let matches_schema = match cur.schema {
+            .Some(ref_schema) => ref_schema == ev_schema_text
+            .None => true
+        }
+        let sub_permitted = ap_sse_principal_can_see_event(
+            state,
+            cur.principal_id,
+            cur.downgraded,
+            event,
+            state.kernel.clock.last_ns,
+        )
+        if matches_glob && matches_schema && sub_permitted {
+            if cur.live_queue_cap == 0u64 {
+                cur.dropped_live = std.u64.saturating_add(cur.dropped_live, 1u64)
+            } else {
+                while cur.live_queue.len() >= cur.live_queue_cap {
+                    cur.live_queue.drop_front(1u64)
+                    cur.dropped_live = std.u64.saturating_add(cur.dropped_live, 1u64)
+                }
+                cur.live_queue.push(frame.clone())
+            }
+        }
+        state.sse_subscribers.insert(sub_id, move cur)
+    }
+    seq
+}
+
+/// Drains up to max_frames from a subscriber, always emitting retained replay frames before live frames.
+/// Rejects empty or revoked subscriber identities and re-authorizes every queued frame against current
+/// grants, subscriber class, protected loads, and `grant.ask@1` audience rules.
+pub fn sse_drain_frames(
+    mut state: ApiState,
+    subscriber_id: u64,
+    max_frames: u64,
+) -> Vec<SseFrame> fails { ApiError } {
+    let .Some(sub) = state.sse_subscribers.remove(subscriber_id) else {
+        fail .NotFound { path: "/v1/events/$subscriber_id" }
+    }
+    let cur = move sub
+    if std.text.trim(cur.principal_id).len() == 0u64 {
+        state.sse_subscribers.insert(subscriber_id, move cur)
+        fail .Unauthorized
+    }
+    if ap_is_principal_token_revoked(state, cur.principal_id) {
+        cur.replay_queue = []
+        cur.live_queue = []
+        state.sse_subscribers.insert(subscriber_id, move cur)
+        fail .Unauthorized
+    }
+    let now_ns = state.kernel.clock.last_ns
+    let out: Vec<SseFrame> = []
+    let replay_consumed: u64 = 0u64
+    while replay_consumed < cur.replay_queue.len() && out.len() < max_frames {
+        let frame = cur.replay_queue[replay_consumed].clone()
+        replay_consumed += 1u64
+        if ap_sse_principal_can_see_frame(state, cur.principal_id, cur.downgraded, frame, now_ns) {
+            out.push(move frame)
+        }
+    }
+    if replay_consumed > 0u64 {
+        cur.replay_queue.drop_front(replay_consumed)
+    }
+    if cur.replay_queue.len() == 0u64 {
+        cur.replay_complete = true
+    }
+    if out.len() < max_frames && cur.replay_complete {
+        if cur.dropped_live > cur.dropped_live_reported {
+            let dropped_now = cur.dropped_live - cur.dropped_live_reported
+            out.push(ap_sse_lagged_sse_frame(dropped_now))
+            cur.dropped_live_reported = cur.dropped_live
+        }
+        let live_consumed: u64 = 0u64
+        while live_consumed < cur.live_queue.len() && out.len() < max_frames {
+            let frame = cur.live_queue[live_consumed].clone()
+            live_consumed += 1u64
+            if ap_sse_principal_can_see_frame(state, cur.principal_id, cur.downgraded, frame, now_ns) {
+                out.push(move frame)
+            }
+        }
+        if live_consumed > 0u64 {
+            cur.live_queue.drop_front(live_consumed)
+        }
+    }
+    state.sse_subscribers.insert(subscriber_id, move cur)
+    out
+}
+
+/// Handles GET /v1/events by returning a bounded retained-replay SSE stream snapshot (text/event-stream).
+pub fn handle_events_sse(mut state: ApiState, req: HttpRequest) -> HttpResponse fails { ApiError } {
+    ap_handle_events_sse_at(mut state, req, state.kernel.clock.last_ns)?
+}
+
+/// Handles GET /v1/events at `now_ns`, filtering retained replay against the authenticated caller's grants
+/// and failing closed when the caller principal is missing or empty.
+priv fn ap_handle_events_sse_at(mut state: ApiState, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let eff_principal = std.text.trim(state.auth_principal_id)
+    if eff_principal.len() == 0u64 {
+        fail .Unauthorized
+    }
+    let path_glob_raw: str = ""
+    let has_path_glob = false
+    let pattern_raw: str = ""
+    let schema_raw: Option<str> = Option<str>.None
+    let include_retained = true
+    let max_per_path = AP_SSE_DEFAULT_MAX_RETAINED_PER_PATH
+    let max_total = AP_SSE_DEFAULT_MAX_RETAINED_TOTAL
+    let max_bytes = AP_SSE_DEFAULT_MAX_RETAINED_BYTES
+
+    for q in req.query {
+        if q.key == "path_glob" {
+            path_glob_raw = ap_percent_decode(q.value, "path_glob")?
+            has_path_glob = true
+        } else if q.key == "pattern" {
+            pattern_raw = ap_percent_decode(q.value, "pattern")?
+        } else if q.key == "schema" {
+            schema_raw = .Some(ap_percent_decode(q.value, "schema")?)
+        } else if q.key == "include_retained" {
+            if q.value == "true" {
+                include_retained = true
+            } else if q.value == "false" {
+                include_retained = false
+            } else {
+                fail .BadRequest { detail: "include_retained must be true or false" }
+            }
+        } else if q.key == "max_retained_per_path" || q.key == "per_path" {
+            let parsed = ap_parse_u64_strict(q.value, q.key)?
+            max_per_path = ap_clamp_sse_query_limit(parsed, AP_SSE_HARD_MAX_FRAMES)
+        } else if q.key == "limit" || q.key == "max_retained" {
+            let parsed = ap_parse_u64_strict(q.value, q.key)?
+            max_total = ap_clamp_sse_query_limit(parsed, AP_SSE_HARD_MAX_FRAMES)
+        } else if q.key == "max_bytes" {
+            let parsed = ap_parse_u64_strict(q.value, q.key)?
+            max_bytes = ap_clamp_sse_query_limit(parsed, AP_SSE_HARD_MAX_BYTES)
+        }
+    }
+
+    let effective_glob = if has_path_glob { path_glob_raw } else { pattern_raw }
+    let glob = ap_parse_sse_glob(effective_glob)?
+    let schema_filter = ap_parse_sse_schema(schema_raw)?
+    let start_seq = if state.sse_next_seq == 0u64 { 1u64 } else { state.sse_next_seq }
+    let replay = ap_collect_retained_replay(
+        state,
+        glob,
+        schema_filter,
+        include_retained,
+        max_per_path,
+        max_total,
+        max_bytes,
+        start_seq,
+        eff_principal,
+        state.auth_agent_downgraded,
+        now_ns,
+    )
+    state.sse_next_seq = replay.next_seq
+
+    let principal = ap_principal_wire(eff_principal)
+    let grant_epoch = wrath_core.grant_current_epoch(state.kernel.grants, eff_principal)
+    let body: str = sse_connected_frame(principal, grant_epoch)
+    let has_layout = !state.rooms.is_empty()
+        || !state.device_rooms.is_empty()
+        || !state.device_names.is_empty()
+    if include_retained && has_layout && max_total > 0u64 {
+        let layout_path = wrath_core.ThingPath { raw: "/system/home/layout" }
+        let layout_schema = wrath_core.SchemaName { name: "home.layout", major: 1u16 }
+        let layout_glob_ok = wrath_core.glob_matches(glob, layout_path)
+        let layout_schema_ok = match schema_filter {
+            .Some(sf) => sf == layout_schema
+            .None => true
+        }
+        let layout_permitted = ap_sse_principal_can_see_fields(
+            state,
+            eff_principal,
+            state.auth_agent_downgraded,
+            "/system/home/layout",
+            "home.layout@1",
+            .Some(state.kernel.system_thing_id),
+            false,
+            true,
+            false,
+            "{}",
+            now_ns,
+        )
+        let layout_key = wrath_core.RetainedKey {
+            path: move layout_path
+            schema: move layout_schema
+        }
+        if layout_glob_ok && layout_schema_ok && layout_permitted && !state.kernel.retained.contains(layout_key) {
+            let layout_id = wrath_core.idgen_next(mut state.kernel.ids)
+            let layout_frame = sse_home_layout_frame_at(
+                state.rooms,
+                state.device_rooms,
+                state.device_names,
+                layout_id,
+                state.kernel.clock.last_ns,
+            )
+            if layout_frame.len() <= max_bytes {
+                body.push(layout_frame)
+            }
+        }
+    }
+    for frame in replay.frames {
+        body.push(sse_encode_frame(frame))
+    }
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Cache-Control", value: "no-cache" },
+    ]
+    if replay.truncated {
+        body.push(sse_lagged_frame(replay.dropped))
+        let hdr = HttpHeader { name: "X-Wrath-Replay-Truncated", value: "true" }
+        headers.push(move hdr)
+    }
+    HttpResponse {
+        status: 200u16
+        content_type: "text/event-stream"
+        headers: move headers
+        body: move body
+    }
+}
+
+/// Returns the canonical uppercase HTTP method string used in webhook HMAC signing.
+priv fn ap_method_name(method: HttpMethod) -> str {
+    match method {
+        HttpMethod.Get => "GET"
+        HttpMethod.Post => "POST"
+        HttpMethod.Put => "PUT"
+        HttpMethod.Patch => "PATCH"
+        HttpMethod.Delete => "DELETE"
+        HttpMethod.Options => "OPTIONS"
+        HttpMethod.Head => "HEAD"
+    }
+}
+
+/// Returns true iff a webhook nonce is printable ASCII without whitespace or '.' delimiters.
+priv fn ap_is_valid_webhook_nonce(nonce: str) -> bool {
+    let n = nonce.len()
+    if n == 0u64 || n > AP_MAX_WEBHOOK_NONCE_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b = nonce.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 || b == '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes a 64-char hex HMAC-SHA256 signature (optionally prefixed with "sha256=").
+priv fn ap_decode_hmac_sig(signature_hex: str, allow_prefix: bool) -> [u8; 32] fails { ApiError } {
+    let raw_hex = if allow_prefix
+        && signature_hex.len() == AP_SHA256_PREFIX_LEN + AP_HMAC_SHA256_HEX_LEN
+        && signature_hex.starts_with("sha256=")
+    {
+        signature_hex[AP_SHA256_PREFIX_LEN..signature_hex.len()].clone()
+    } else {
+        signature_hex.clone()
+    }
+    if raw_hex.len() != AP_HMAC_SHA256_HEX_LEN {
+        fail .InvalidWebhookSignature
+    }
+    let sig_bytes: [u8; 32] = [0u8; 32]
+    let decoded_len = try {
+        std.enc.hex_decode(raw_hex, mut sig_bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidWebhookSignature
+    }
+    if decoded_len != AP_HMAC_SHA256_BYTES {
+        fail .InvalidWebhookSignature
+    }
+    sig_bytes
+}
+
+/// Evicts all webhook nonces whose expiry timestamp is at or before now_ns.
+pub fn prune_webhook_nonces(mut state: ApiState, now_ns: i64) {
+    loop {
+        let .Some(oldest) = state.webhook_nonce_order.first_cloned() else { break }
+        if oldest.expires_at_ns > now_ns {
+            break
+        }
+        let _ = state.webhook_nonce_order.remove(oldest)
+        let _ = state.seen_webhook_nonces.remove(oldest.nonce)
+    }
+}
+
+/// Records a verified webhook nonce while enforcing the configured maximum nonce cache capacity.
+priv fn ap_record_webhook_nonce(mut state: ApiState, nonce: str, expires_at_ns: i64) {
+    let cap = if state.webhook_nonce_cap == 0u64 {
+        AP_MAX_WEBHOOK_NONCES
+    } else {
+        state.webhook_nonce_cap
+    }
+    while state.webhook_nonce_order.len() >= cap {
+        let .Some(oldest) = state.webhook_nonce_order.first_cloned() else { break }
+        let _ = state.webhook_nonce_order.remove(oldest)
+        let _ = state.seen_webhook_nonces.remove(oldest.nonce)
+    }
+    while state.seen_webhook_nonces.len() >= cap {
+        let .Some(oldest_key) = state.seen_webhook_nonces.first_cloned() else { break }
+        let _ = state.seen_webhook_nonces.remove(oldest_key)
+    }
+    let seq = state.webhook_nonce_seq
+    state.webhook_nonce_seq = std.u64.wrapping_add(seq, 1u64)
+    let entry = WebhookNonceEntry {
+        expires_at_ns: expires_at_ns
+        seq: seq
+        nonce: nonce.clone()
+    }
+    let _ = state.webhook_nonce_order.insert(move entry)
+    let _ = state.seen_webhook_nonces.insert(nonce.clone())
+}
+
+/// Returns the single header value matching name (ASCII case-insensitive), failing on duplicates.
+priv fn ap_get_unique_header(headers: Vec<HttpHeader>, name: str) -> Option<str> fails { ApiError } {
+    let found: Option<str> = Option<str>.None
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            if found is .Some(_) {
+                fail .InvalidWebhookSignature
+            }
+            found = .Some(h.value.clone())
+        }
+    }
+    found
+}
+
+/// Parses a canonical unsigned decimal Unix timestamp (seconds) from X-Wrath-Timestamp.
+priv fn ap_parse_webhook_timestamp(raw: str) -> i64 fails { ApiError } {
+    let n = raw.len()
+    if n == 0u64 || (n > 1u64 && raw.byte(0u64) == '0') {
+        fail .InvalidWebhookSignature
+    }
+    for i in 0u64..n {
+        if !std.text.is_ascii_digit(raw.byte(i)) {
+            fail .InvalidWebhookSignature
+        }
+    }
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidWebhookSignature
+        std.Overflow { .. } => fail .InvalidWebhookSignature
+    }
+}
+
+/// Verifies a timestamped, method/path-bound HMAC-SHA256 webhook signature within ±5 min and records nonce.
+pub fn verify_webhook_hmac_at(
+    mut state: ApiState,
+    secret: [u8],
+    timestamp_secs: i64,
+    nonce: str,
+    method: HttpMethod,
+    path: str,
+    body: [u8],
+    signature_hex: str,
+    now_ns: i64,
+) fails { ApiError } {
+    if secret.len() == 0u64 || now_ns < 0i64 || timestamp_secs < 0i64 {
+        fail .InvalidWebhookSignature
+    }
+    if nonce.len() == 0u64 {
+        fail .WebhookReplay { nonce: "" }
+    }
+    if !ap_is_valid_webhook_nonce(nonce) {
+        fail .InvalidWebhookSignature
+    }
+    prune_webhook_nonces(mut state, now_ns)
+    let now_secs = now_ns / AP_NS_PER_SEC
+    let diff = if timestamp_secs >= now_secs {
+        std.i64.saturating_sub(timestamp_secs, now_secs)
+    } else {
+        std.i64.saturating_sub(now_secs, timestamp_secs)
+    }
+    if diff > AP_WEBHOOK_WINDOW_SECS {
+        fail .InvalidWebhookSignature
+    }
+    let sig_bytes = ap_decode_hmac_sig(signature_hex, true)?
+    let mac = std.crypto.HmacSha256.new(secret)
+    let ts_text = "$timestamp_secs"
+    mac.update(ts_text)
+    mac.update(".")
+    mac.update(ap_method_name(method))
+    mac.update(".")
+    mac.update(path)
+    mac.update(".")
+    mac.update(nonce)
+    mac.update(".")
+    mac.update(body)
+    let expected: [u8; 32] = mac.finish()
+    if !std.crypto.ct_eq(expected, sig_bytes) {
+        fail .InvalidWebhookSignature
+    }
+    if state.seen_webhook_nonces.contains(nonce) {
+        fail .WebhookReplay { nonce: nonce.clone() }
+    }
+    let expires_at_ns = std.i64.saturating_add(now_ns, AP_WEBHOOK_NONCE_TTL_NS)
+    ap_record_webhook_nonce(mut state, nonce, expires_at_ns)
+}
+
+/// Verifies an inbound HMAC-SHA256 webhook signature (hex) and records nonce against bounded replay.
+pub fn verify_webhook_hmac(
+    mut state: ApiState,
+    secret: [u8],
+    nonce: str,
+    body: [u8],
+    signature_hex: str,
+) fails { ApiError } {
+    if nonce.len() == 0u64 {
+        fail .WebhookReplay { nonce: "" }
+    }
+    if secret.len() == 0u64 || !ap_is_valid_webhook_nonce(nonce) {
+        fail .InvalidWebhookSignature
+    }
+    let now_ns = state.kernel.clock.last_ns
+    prune_webhook_nonces(mut state, now_ns)
+    let sig_bytes = ap_decode_hmac_sig(signature_hex, false)?
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(nonce)
+    mac.update(".")
+    mac.update(body)
+    let expected: [u8; 32] = mac.finish()
+    if !std.crypto.ct_eq(expected, sig_bytes) {
+        fail .InvalidWebhookSignature
+    }
+    if state.seen_webhook_nonces.contains(nonce) {
+        fail .WebhookReplay { nonce: nonce.clone() }
+    }
+    let expires_at_ns = std.i64.saturating_add(now_ns, AP_WEBHOOK_NONCE_TTL_NS)
+    ap_record_webhook_nonce(mut state, nonce, expires_at_ns)
+}
+
+/// Handles POST /v1/webhooks and POST /v1/webhooks/{id} authenticated via HMAC-SHA256 + timestamp + nonce.
+pub fn handle_webhook_request(
+    mut state: ApiState,
+    req: HttpRequest,
+    webhook_id: str,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let secret = match state.webhook_secret {
+        .Some(s) => s.clone()
+        .None => fail .Unauthorized
+    }
+    if secret.len() == 0u64 {
+        fail .Unauthorized
+    }
+    let .Some(ts_raw) = ap_get_unique_header(req.headers, "x-wrath-timestamp")? else {
+        fail .InvalidWebhookSignature
+    }
+    let .Some(nonce) = ap_get_unique_header(req.headers, "x-wrath-nonce")? else {
+        fail .InvalidWebhookSignature
+    }
+    let .Some(sig) = ap_get_unique_header(req.headers, "x-wrath-signature")? else {
+        fail .InvalidWebhookSignature
+    }
+    let ts_secs = ap_parse_webhook_timestamp(ts_raw)?
+    verify_webhook_hmac_at(mut state, secret, ts_secs, nonce, req.method, req.path, req.body, sig, now_ns)?
+    if webhook_id.len() > 0u64 {
+        try {
+            validate_plugin_folder_id(webhook_id)?
+        } catch {
+            err => fail .InvalidPluginFolder { err: move err }
+        }
+    }
+    let ack = WebhookAckResponse {
+        accepted: true
+        webhook_id: webhook_id.clone()
+        nonce: nonce.clone()
+    }
+    json_response(202u16, std.json.encode(ack))
+}

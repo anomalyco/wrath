@@ -1,0 +1,2969 @@
+namespace wrath_store
+
+/// Current WRATHBK1 binary archive format version (matches Rust `BACKUP_ARCHIVE_VERSION`).
+pub const BACKUP_ARCHIVE_VERSION: u32 = 1u32
+
+/// Minimum accepted backup passphrase length in bytes (matches Rust `MIN_BACKUP_PASSPHRASE_LEN`).
+pub const BACKUP_MIN_PASSPHRASE_LEN: u64 = 12u64
+
+/// Advisory lock filename held by a running Wrath hub (matches Rust `HUB_LOCK_FILE`).
+pub const BACKUP_HUB_LOCK_FILE: str = "hub.lock"
+
+/// Canonical archive filename suffix for backup files.
+pub const BACKUP_ARCHIVE_EXT: str = ".wrathbak"
+
+priv const ST_BK_MAGIC_LEN: u64 = 8u64
+priv const ST_BK_PREFIX_LEN: u64 = 12u64
+priv const ST_BK_SALT_LEN: u64 = 32u64
+priv const ST_BK_NONCE_LEN: u64 = 12u64
+priv const ST_BK_TAG_LEN: u64 = 16u64
+priv const ST_BK_KDF_ARGON2ID: str = "argon2id"
+
+priv const ST_BK_MAX_HEADER_BYTES: u64 = 65_536u64
+priv const ST_BK_MAX_PLAINTEXT_BYTES: u64 = 67_108_864u64
+priv const ST_BK_MAX_ARCHIVE_BYTES: u64 = 83_886_080u64
+priv const ST_BK_MAX_SOURCE_BYTES: u64 = 33_554_432u64
+priv const ST_BK_MAX_ENTRY_NAME_LEN: u64 = 128u64
+priv const ST_BK_MAX_JSON_DEPTH: u64 = 128u64
+
+priv const ST_BK_MIN_MEM_KIB: u32 = 1_024u32
+priv const ST_BK_MAX_MEM_KIB: u32 = 524_288u32
+priv const ST_BK_MIN_ITERATIONS: u32 = 1u32
+priv const ST_BK_MAX_ITERATIONS: u32 = 64u32
+priv const ST_BK_MIN_PARALLELISM: u32 = 1u32
+priv const ST_BK_MAX_PARALLELISM: u32 = 16u32
+
+priv const ST_BK_DEFAULT_MEM_KIB: u32 = 19_456u32
+priv const ST_BK_DEFAULT_ITERATIONS: u32 = 2u32
+priv const ST_BK_DEFAULT_PARALLELISM: u32 = 1u32
+
+priv const ST_BK_ENTRY_CONFIG: str = "config/wrath.toml"
+priv const ST_BK_ENTRY_ROOMS: str = "config/rooms.toml"
+priv const ST_BK_ENTRY_STATE_DB: str = "state/state.db"
+priv const ST_BK_ENTRY_FLOWS: str = "flows/flows.json"
+priv const ST_BK_ENTRY_VAULT: str = "vault/vault.bin"
+priv const ST_BK_ENTRY_HOMEKIT: str = "homekit/pairings.bin"
+priv const ST_BK_EXTRA_PREFIX: str = "keys/"
+
+/// Explicit extra key file (`NAME=PATH`) bundled under `keys/<name>`.
+@derive(Eq, Show, std.Json)
+pub struct BackupExtraKey {
+    pub name: str
+    pub path: str
+}
+
+/// Source paths and overwrite options for creating a Rust-compatible WRATHBK1 archive.
+@derive(Eq, Show, std.Json)
+pub struct BackupCreateOptions {
+    pub data_dir: str
+    pub config_path: Option<str>
+    pub rooms_path: Option<str>
+    pub state_db_path: Option<str>
+    pub vault_path: Option<str>
+    pub homekit_pairing_path: Option<str>
+    pub flows_path: Option<str>
+    pub extra_keys: Vec<BackupExtraKey>
+    pub replace: bool
+}
+
+/// Target paths and overwrite options for restoring a Rust-compatible WRATHBK1 archive.
+@derive(Eq, Show, std.Json)
+pub struct BackupRestoreOptions {
+    pub target_dir: str
+    pub config_out: Option<str>
+    pub replace: bool
+}
+
+/// Single `(entry, sha256)` checksum entry inside `BackupArchiveManifest`.
+@derive(Eq, Show, std.Json)
+pub struct BackupEntryDigest {
+    pub entry: str
+    pub sha256: str
+}
+
+/// Authenticated Rust-compatible WRATHBK1 manifest metadata.
+@derive(Eq, Show, std.Json)
+pub struct BackupArchiveManifest {
+    pub version: u32
+    pub created_at: str
+    pub has_config: bool
+    pub has_rooms: bool
+    pub has_state_db: bool
+    pub flow_count: u64
+    pub scene_count: u64
+    pub access_count: u64
+    pub has_vault: bool
+    pub has_homekit_pairings: bool
+    pub extra_key_files: Vec<str>
+    pub entries_sha256: Vec<BackupEntryDigest>
+}
+
+/// Outcome returned by `backup_restore_archive`.
+@derive(Eq, Show, std.Json)
+pub struct BackupRestoreReport {
+    pub manifest: BackupArchiveManifest
+    pub restored_files: Vec<str>
+    pub restored_flows_json: str
+}
+
+/// Non-secret summary of one `.wrathbak` file returned by `backup_list_archives`.
+@derive(Eq, Show, std.Json)
+pub struct BackupListEntry {
+    pub name: str
+    pub path: str
+    pub size_bytes: u64
+    pub modified_at_ns: i64
+    pub modified_at: str
+}
+
+/// Named raw binary blob inside an in-memory backup bundle.
+priv struct StBkNamedBlob {
+    name: str
+    bytes: Vec<u8>
+}
+
+/// Parsed and validated unencrypted WRATHBK1 archive header.
+priv struct StBkHeader {
+    kdf: wrath_vault.KdfParams
+    salt: [u8; 32]
+    nonce: [u8; 12]
+    created_at_ns: i64
+}
+
+/// Decrypted and verified WRATHBK1 archive contents.
+priv struct StBkOpened {
+    manifest: BackupArchiveManifest
+    created_at_ns: i64
+    config_toml: Option<str>
+    rooms_toml: Option<str>
+    state_db: Option<Vec<u8>>
+    flows_json: str
+    vault: Option<Vec<u8>>
+    homekit_pairings: Option<Vec<u8>>
+    extra_keys: Vec<StBkNamedBlob>
+}
+
+/// Single planned output file write during staged restore.
+priv struct StBkWritePlan {
+    entry_key: str
+    final_path: str
+    rel_in_stage: Option<str>
+    bytes: Vec<u8>
+    sha256_hex: str
+}
+
+/// Returns the OWASP Argon2id baseline parameters matching Rust `BackupKdfParams::default()`.
+pub fn backup_kdf_default() -> wrath_vault.KdfParams {
+    wrath_vault.KdfParams {
+        mem_kib: ST_BK_DEFAULT_MEM_KIB
+        iterations: ST_BK_DEFAULT_ITERATIONS
+        parallelism: ST_BK_DEFAULT_PARALLELISM
+    }
+}
+
+/// Returns true iff `name` is a safe extra-key filename (`[A-Za-z0-9._-]{1,128}`, not `.` or `..`).
+pub fn backup_is_valid_entry_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > ST_BK_MAX_ENTRY_NAME_LEN || name == "." || name == ".." {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn st_bk_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if std.text.starts_with(s, prefix) {
+        Option<str>.Some(s[prefix.len()..s.len()].clone())
+    } else {
+        Option<str>.None
+    }
+}
+
+priv fn st_bk_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if std.text.ends_with(s, suffix) && s.len() >= suffix.len() {
+        Option<str>.Some(s[0u64..(s.len() - suffix.len())].clone())
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Returns true iff `comp` is a single safe path component (1..=255 bytes, not `.` or `..`, no `/`, `\`, or NUL).
+priv fn st_is_safe_path_component(comp: str) -> bool {
+    let n: u64 = comp.len()
+    if n == 0u64 || n > 255u64 || comp == "." || comp == ".." {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = comp.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn st_bk_is_safe_rel_path(rel_path: str) -> bool {
+    let n: u64 = rel_path.len()
+    if n == 0u64 || rel_path.byte(0u64) == '/' || rel_path.byte(n - 1u64) == '/' {
+        return false
+    }
+    let start: u64 = 0u64
+    let depth: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = rel_path.byte(i)
+        if b == '\\' || b == 0u8 {
+            return false
+        }
+        if b == '/' {
+            let comp: str = rel_path[start..i].clone()
+            if comp.len() == 0u64 || comp.len() > 255u64 || comp == "." || comp == ".." {
+                return false
+            }
+            depth += 1u64
+            if depth > 16u64 {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    let last: str = rel_path[start..n].clone()
+    last.len() > 0u64 && last.len() <= 255u64 && last != "." && last != ".."
+}
+
+/// Computes the lowercase 64-char hex SHA-256 digest of bytes.
+priv fn st_sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+priv fn st_bk_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn st_bk_push_digits(mut out: str, val: u64, width: u64) {
+    let div: u64 = 1u64
+    let k: u64 = 1u64
+    while k < width {
+        div = div * 10u64
+        k += 1u64
+    }
+    let rem: u64 = val
+    let i: u64 = 0u64
+    while i < width {
+        let d: u64 = (rem / div) % 10u64
+        out.push_byte('0' + d.to_u8())
+        rem = rem % div
+        if div > 1u64 {
+            div = div / 10u64
+        }
+        i += 1u64
+    }
+}
+
+/// Formats UTC nanoseconds since Unix epoch as RFC 3339 (`AutoSi`, matching `chrono::DateTime<Utc>`).
+pub fn backup_format_rfc3339_utc(now_ns: i64) -> str {
+    let secs: i64 = st_bk_floor_div(now_ns, 1_000_000_000i64)
+    let nanos: u64 = (now_ns - secs * 1_000_000_000i64).to_u64()
+    let days: i64 = st_bk_floor_div(secs, 86_400i64)
+    let sod: u64 = (secs - days * 86_400i64).to_u64()
+    let hour: u64 = sod / 3_600u64
+    let min: u64 = (sod % 3_600u64) / 60u64
+    let sec: u64 = sod % 60u64
+
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: u64 = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u64()
+    let m: u64 = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u64()
+    let year_i: i64 = if m <= 2u64 { y + 1i64 } else { y }
+    let year: u64 = if year_i >= 0i64 { year_i.to_u64() } else { 0u64 }
+
+    let out: str = std.text.with_capacity(30u64)
+    st_bk_push_digits(mut out, year, 4u64)
+    out.push_byte('-')
+    st_bk_push_digits(mut out, m, 2u64)
+    out.push_byte('-')
+    st_bk_push_digits(mut out, d, 2u64)
+    out.push_byte('T')
+    st_bk_push_digits(mut out, hour, 2u64)
+    out.push_byte(':')
+    st_bk_push_digits(mut out, min, 2u64)
+    out.push_byte(':')
+    st_bk_push_digits(mut out, sec, 2u64)
+    if nanos > 0u64 {
+        out.push_byte('.')
+        if nanos % 1_000_000u64 == 0u64 {
+            st_bk_push_digits(mut out, nanos / 1_000_000u64, 3u64)
+        } else if nanos % 1_000u64 == 0u64 {
+            st_bk_push_digits(mut out, nanos / 1_000u64, 6u64)
+        } else {
+            st_bk_push_digits(mut out, nanos, 9u64)
+        }
+    }
+    out.push_byte('Z')
+    out
+}
+
+priv fn st_bk_days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2u32 => {
+            if (year % 4u32 == 0u32 && year % 100u32 != 0u32) || (year % 400u32 == 0u32) {
+                29u32
+            } else {
+                28u32
+            }
+        }
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32
+        _ => 31u32
+    }
+}
+
+priv fn st_bk_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+priv fn st_bk_parse_digits(s: str, start: u64, count: u64) -> Option<u64> {
+    if start + count > s.len() {
+        return Option<u64>.None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let b: u8 = s.byte(start + i)
+        if !std.text.is_ascii_digit(b) {
+            return Option<u64>.None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    Option<u64>.Some(acc)
+}
+
+/// Parses an RFC 3339 timestamp string into UTC nanoseconds since Unix epoch.
+priv fn st_bk_parse_rfc3339_ns(s: str) -> Option<i64> {
+    let n: u64 = s.len()
+    if n < 20u64 {
+        return Option<i64>.None
+    }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' || s.byte(13u64) != ':' || s.byte(16u64) != ':' {
+        return Option<i64>.None
+    }
+    let sep: u8 = s.byte(10u64)
+    if sep != 'T' && sep != 't' && sep != ' ' {
+        return Option<i64>.None
+    }
+    let .Some(year) = st_bk_parse_digits(s, 0u64, 4u64) else { return Option<i64>.None }
+    let .Some(month) = st_bk_parse_digits(s, 5u64, 2u64) else { return Option<i64>.None }
+    let .Some(day) = st_bk_parse_digits(s, 8u64, 2u64) else { return Option<i64>.None }
+    let .Some(hour) = st_bk_parse_digits(s, 11u64, 2u64) else { return Option<i64>.None }
+    let .Some(min) = st_bk_parse_digits(s, 14u64, 2u64) else { return Option<i64>.None }
+    let .Some(raw_sec) = st_bk_parse_digits(s, 17u64, 2u64) else { return Option<i64>.None }
+    if year < 1678u64 || year > 2261u64 || month < 1u64 || month > 12u64 {
+        return Option<i64>.None
+    }
+    let max_d: u64 = st_bk_days_in_month(year.to_u32(), month.to_u32()).to_u64()
+    if day < 1u64 || day > max_d || hour > 23u64 || min > 59u64 || raw_sec > 60u64 {
+        return Option<i64>.None
+    }
+    let sec: u64 = if raw_sec == 60u64 { 59u64 } else { raw_sec }
+    let pos: u64 = 19u64
+    let nanos: u64 = 0u64
+    if pos < n && s.byte(pos) == '.' {
+        pos += 1u64
+        let frac_start: u64 = pos
+        let digits_used: u64 = 0u64
+        while pos < n && std.text.is_ascii_digit(s.byte(pos)) {
+            if digits_used < 9u64 {
+                nanos = nanos * 10u64 + (s.byte(pos) - '0').to_u64()
+                digits_used += 1u64
+            }
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return Option<i64>.None
+        }
+        while digits_used < 9u64 {
+            nanos = nanos * 10u64
+            digits_used += 1u64
+        }
+    }
+    if pos >= n {
+        return Option<i64>.None
+    }
+    let tz_offset: i64 = 0i64
+    let tb: u8 = s.byte(pos)
+    if tb == 'Z' || tb == 'z' {
+        if pos + 1u64 != n {
+            return Option<i64>.None
+        }
+    } else if tb == '+' || tb == '-' {
+        if pos + 6u64 != n || s.byte(pos + 3u64) != ':' {
+            return Option<i64>.None
+        }
+        let .Some(th) = st_bk_parse_digits(s, pos + 1u64, 2u64) else { return Option<i64>.None }
+        let .Some(tm) = st_bk_parse_digits(s, pos + 4u64, 2u64) else { return Option<i64>.None }
+        if th > 23u64 || tm > 59u64 {
+            return Option<i64>.None
+        }
+        let off: i64 = (th * 3_600u64 + tm * 60u64).to_i64()
+        tz_offset = if tb == '+' { off } else { 0i64 - off }
+    } else {
+        return Option<i64>.None
+    }
+    let days: i64 = st_bk_days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    let total_secs: i64 = days * 86_400i64
+        + hour.to_i64() * 3_600i64
+        + min.to_i64() * 60i64
+        + sec.to_i64()
+        - tz_offset
+    Option<i64>.Some(total_secs * 1_000_000_000i64 + nanos.to_i64())
+}
+
+/// Validates passphrase length (>= 12 bytes, matching Rust `MIN_BACKUP_PASSPHRASE_LEN`).
+priv fn st_bk_check_passphrase(passphrase: [u8]) fails { StoreError } {
+    if passphrase.len() < BACKUP_MIN_PASSPHRASE_LEN {
+        fail .VaultFailed { detail: "backup passphrase must be at least 12 bytes" }
+    }
+}
+
+/// Validates Argon2id parameters against Rust `BackupKdfParams::validate()` bounds.
+priv fn st_bk_validate_kdf(kdf: wrath_vault.KdfParams) fails { StoreError } {
+    if kdf.mem_kib < ST_BK_MIN_MEM_KIB || kdf.mem_kib > ST_BK_MAX_MEM_KIB {
+        fail .VaultFailed {
+            detail: "invalid Argon2id memory_kib ${kdf.mem_kib} (expected $ST_BK_MIN_MEM_KIB..=$ST_BK_MAX_MEM_KIB)"
+        }
+    }
+    if kdf.iterations < ST_BK_MIN_ITERATIONS || kdf.iterations > ST_BK_MAX_ITERATIONS {
+        fail .VaultFailed {
+            detail: "invalid Argon2id iterations ${kdf.iterations} (expected $ST_BK_MIN_ITERATIONS..=$ST_BK_MAX_ITERATIONS)"
+        }
+    }
+    if kdf.parallelism < ST_BK_MIN_PARALLELISM || kdf.parallelism > ST_BK_MAX_PARALLELISM {
+        fail .VaultFailed {
+            detail: "invalid Argon2id parallelism ${kdf.parallelism} (expected $ST_BK_MIN_PARALLELISM..=$ST_BK_MAX_PARALLELISM)"
+        }
+    }
+}
+
+priv fn st_bk_derive_key(passphrase: [u8], salt: [u8; 32], kdf: wrath_vault.KdfParams) -> [u8; 32] fails { StoreError } {
+    st_bk_validate_kdf(kdf)?
+    let key: [u8; 32] = [0u8; 32]
+    let res: Result<(), std.crypto.Argon2Error> = try std.crypto.argon2id_into(
+        passphrase,
+        salt,
+        kdf.mem_kib,
+        kdf.iterations,
+        kdf.parallelism,
+        mut key,
+    )
+    match res {
+        Result.Ok { .. } => key
+        Result.Err { error } => {
+            std.mem.volatile_zero(mut key)
+            fail .VaultFailed { detail: "Argon2id derivation failed: $error" }
+        }
+    }
+}
+
+priv fn st_bk_build_aad(header_len: u32, header_json: [u8]) -> std.bytes.Bytes {
+    let aad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ST_BK_PREFIX_LEN + header_json.len())
+    aad.push_str(BACKUP_MAGIC)
+    aad.push_u32_be(header_len)
+    aad.push_bytes(header_json)
+    aad
+}
+
+priv fn st_bk_read_u32_be(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24u32)
+        | (bytes[offset + 1u64].to_u32() << 16u32)
+        | (bytes[offset + 2u64].to_u32() << 8u32)
+        | bytes[offset + 3u64].to_u32()
+}
+
+priv fn st_bk_decode_b64(encoded: str, label: str) -> Vec<u8> fails { StoreError } {
+    if encoded.len() > ST_BK_MAX_PLAINTEXT_BYTES {
+        fail .BackupCorrupt { detail: "$label exceeds payload cap" }
+    }
+    try {
+        std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail .BackupCorrupt { detail: "$label has invalid base64" }
+    }
+}
+
+priv fn st_bk_utf8(bytes: Vec<u8>, label: str) -> str fails { StoreError } {
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .BackupCorrupt { detail: "$label is not valid UTF-8" }
+    }
+}
+
+priv fn st_bk_write_manifest_fields(mut w: std.json.Writer, m: BackupArchiveManifest) {
+    w.begin_object()
+    w.field_u64("version", m.version.to_u64())
+    w.field_str("created_at", m.created_at)
+    w.field_bool("has_config", m.has_config)
+    if m.has_rooms {
+        w.field_bool("has_rooms", true)
+    }
+    w.field_bool("has_state_db", m.has_state_db)
+    w.field_u64("flow_count", m.flow_count)
+    if m.scene_count > 0u64 {
+        w.field_u64("scene_count", m.scene_count)
+    }
+    if m.access_count > 0u64 {
+        w.field_u64("access_count", m.access_count)
+    }
+    w.field_bool("has_vault", m.has_vault)
+    w.field_bool("has_homekit_pairings", m.has_homekit_pairings)
+    w.key("extra_key_files")
+    w.begin_array()
+    for i in 0u64..m.extra_key_files.len() {
+        w.str(m.extra_key_files[i])
+    }
+    w.end_array()
+    w.key("entries_sha256")
+    w.begin_object()
+    for i in 0u64..m.entries_sha256.len() {
+        w.field_str(m.entries_sha256[i].entry, m.entries_sha256[i].sha256)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn st_bk_encode_header(
+    kdf: wrath_vault.KdfParams,
+    salt: [u8; 32],
+    nonce: [u8; 12],
+    created_at: str,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", BACKUP_ARCHIVE_VERSION.to_u64())
+    w.field_str("kdf", ST_BK_KDF_ARGON2ID)
+    w.key("kdf_params")
+    w.begin_object()
+    w.field_u64("memory_kib", kdf.mem_kib.to_u64())
+    w.field_u64("iterations", kdf.iterations.to_u64())
+    w.field_u64("parallelism", kdf.parallelism.to_u64())
+    w.end_object()
+    w.field_str("salt_b64", std.enc.base64_str(salt, std.enc.Base64.Standard))
+    w.field_str("nonce_b64", std.enc.base64_str(nonce, std.enc.Base64.Standard))
+    w.field_str("created_at", created_at)
+    w.end_object()
+    w.finish()
+}
+
+/// Serializes `manifest` into Rust-compatible JSON.
+priv fn st_bk_write_manifest_full(mut w: std.json.Writer, manifest: BackupArchiveManifest) {
+    w.begin_object()
+    w.field_u64("version", manifest.version.to_u64())
+    w.field_str("created_at", manifest.created_at)
+    w.field_bool("has_config", manifest.has_config)
+    w.field_bool("has_rooms", manifest.has_rooms)
+    w.field_bool("has_state_db", manifest.has_state_db)
+    w.field_u64("flow_count", manifest.flow_count)
+    w.field_u64("scene_count", manifest.scene_count)
+    w.field_u64("access_count", manifest.access_count)
+    w.field_bool("has_vault", manifest.has_vault)
+    w.field_bool("has_homekit_pairings", manifest.has_homekit_pairings)
+    w.key("extra_key_files")
+    w.begin_array()
+    for i in 0u64..manifest.extra_key_files.len() {
+        w.str(manifest.extra_key_files[i])
+    }
+    w.end_array()
+    w.key("entries_sha256")
+    w.begin_object()
+    for i in 0u64..manifest.entries_sha256.len() {
+        w.field_str(manifest.entries_sha256[i].entry, manifest.entries_sha256[i].sha256)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+/// Serializes `manifest` into Rust-compatible JSON.
+pub fn backup_manifest_json(manifest: BackupArchiveManifest) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    st_bk_write_manifest_full(mut w, manifest)
+    w.finish()
+}
+
+/// Serializes `report` into Rust-compatible JSON.
+pub fn backup_restore_report_json(report: BackupRestoreReport) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("manifest")
+    st_bk_write_manifest_full(mut w, report.manifest)
+    w.key("restored_files")
+    w.begin_array()
+    for i in 0u64..report.restored_files.len() {
+        w.str(report.restored_files[i])
+    }
+    w.end_array()
+    let raw_flows = if report.restored_flows_json.len() > 0u64 { report.restored_flows_json } else { "[]" }
+    let flows_ok: bool = try {
+        w.field_raw("restored_flows", raw_flows)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !flows_ok {
+        w.key("restored_flows")
+        w.begin_array()
+        w.end_array()
+    }
+    w.key("removed_leftovers")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn st_bk_count_word(n: u64, one: str, many: str) -> str {
+    if n == 1u64 { "1 $one" } else { "$n $many" }
+}
+
+/// Returns a plain-English summary of what `manifest` contains (matches Rust `describe_contents`).
+pub fn backup_describe_contents(manifest: BackupArchiveManifest) -> str {
+    let parts: Vec<str> = Vec.new<str>()
+    if manifest.has_config {
+        parts.push("configuration")
+    }
+    if manifest.has_rooms {
+        parts.push("rooms")
+    }
+    if manifest.has_state_db {
+        parts.push("devices")
+    }
+    parts.push(st_bk_count_word(manifest.flow_count, "routine", "routines"))
+    if manifest.scene_count > 0u64 {
+        parts.push(st_bk_count_word(manifest.scene_count, "scene", "scenes"))
+    }
+    if manifest.access_count > 0u64 {
+        parts.push(st_bk_count_word(manifest.access_count, "access token", "access tokens"))
+    }
+    if manifest.has_vault {
+        parts.push("vault")
+    }
+    if manifest.has_homekit_pairings {
+        parts.push("Apple Home pairing")
+    }
+    for i in 0u64..manifest.extra_key_files.len() {
+        parts.push(manifest.extra_key_files[i].clone())
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Seals raw plaintext bundle bytes into a binary `WRATHBK1` frame.
+priv fn st_bk_seal_frame(
+    plaintext: [u8],
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    salt: [u8; 32],
+    nonce: [u8; 12],
+    created_at: str,
+) -> std.bytes.Bytes fails { StoreError } {
+    st_bk_check_passphrase(passphrase)?
+    if plaintext.len() > ST_BK_MAX_PLAINTEXT_BYTES {
+        fail .BackupCorrupt { detail: "backup payload exceeds $ST_BK_MAX_PLAINTEXT_BYTES bytes" }
+    }
+    let header_json: str = st_bk_encode_header(kdf, salt, nonce, created_at)
+    if header_json.len() == 0u64 || header_json.len() > ST_BK_MAX_HEADER_BYTES {
+        fail .BackupCorrupt { detail: "backup header length out of bounds" }
+    }
+    let header_len: u32 = header_json.len().to_u32()
+    let aad: std.bytes.Bytes = st_bk_build_aad(header_len, header_json)
+    let aad_view: [u8] = aad.view_of()
+    let key: [u8; 32] = st_bk_derive_key(passphrase, salt, kdf)?
+    defer std.mem.volatile_zero(mut key)
+
+    let ct: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plaintext.len() + ST_BK_TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, aad_view, plaintext, mut ct)?
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => {
+            fail .VaultFailed { detail: "backup AEAD input too long" }
+        }
+    }
+    let archive_len: u64 = ST_BK_PREFIX_LEN + header_json.len() + ct.len()
+    if archive_len > ST_BK_MAX_ARCHIVE_BYTES {
+        fail .BackupCorrupt { detail: "backup archive exceeds $ST_BK_MAX_ARCHIVE_BYTES bytes" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(archive_len)
+    out.push_str(BACKUP_MAGIC)
+    out.push_u32_be(header_len)
+    out.push_str(header_json)
+    let ct_view: [u8] = ct.view_of()
+    out.push_bytes(ct_view)
+    out
+}
+
+/// Writes `bytes` to a brand-new file at `path` with mode `mode`, refusing existing paths and symlinks.
+priv fn st_bk_write_new_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { StoreError } {
+    if st_lstat_optional(path)? is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: path.clone() }
+        }
+        if st.kind is std.sys.FileKind.Dir {
+            fail .IoFailed { detail: "$path: is a directory" }
+        }
+        fail .IoFailed { detail: "$path: already exists (pass --replace to overwrite)" }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is std.sys.IoKind.Exists {
+                fail .IoFailed { detail: "$path: already exists (pass --replace to overwrite)" }
+            }
+            fail .IoFailed { detail: st_format_io(kind, ep) }
+        }
+    }
+    let notsup_kind: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+    let mode_err: Option<StoreError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        Option<StoreError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == notsup_kind {
+                Option<StoreError>.None
+            } else {
+                Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+            }
+        }
+    }
+    if mode_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(path)
+        fail e
+    }
+    let write_err: Option<StoreError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        Option<StoreError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+        }
+    }
+    if write_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(path)
+        fail e
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let _ = try std.sys.Fs.remove(path)
+            fail .IoFailed { detail: st_format_io(kind, ep) }
+        }
+    }
+}
+
+priv fn st_bk_write_dest(dest_path: str, bytes: [u8], replace: bool) needs { std.sys.Fs } fails { StoreError } {
+    if st_parent_dir(dest_path) is .Some(parent) {
+        if parent.len() > 0u64 {
+            st_ensure_dir(parent)?
+        }
+    }
+    if replace {
+        if st_lstat_optional(dest_path)? is .Some(st) {
+            if st.kind is std.sys.FileKind.Dir {
+                fail .IoFailed { detail: "$dest_path: is a directory" }
+            }
+        }
+        st_write_atomic_mode(dest_path, bytes, ST_SECRET_FILE_MODE)?
+    } else {
+        st_bk_write_new_mode(dest_path, bytes, ST_SECRET_FILE_MODE)?
+    }
+}
+
+priv fn st_bk_expect_u32(v: std.json.Value, label: str) -> u32 fails { StoreError } {
+    let .Some(n) = v.as_u64() else {
+        fail .BackupCorrupt { detail: "$label must be an unsigned integer" }
+    }
+    if n > 0xFFFF_FFFFu64 {
+        fail .BackupCorrupt { detail: "$label exceeds u32 range" }
+    }
+    n.to_u32()
+}
+
+priv fn st_bk_expect_u64(v: std.json.Value, label: str) -> u64 fails { StoreError } {
+    let .Some(n) = v.as_u64() else {
+        fail .BackupCorrupt { detail: "$label must be an unsigned integer" }
+    }
+    n
+}
+
+priv fn st_bk_expect_str(v: std.json.Value, label: str) -> str fails { StoreError } {
+    let .Some(s) = v.as_str() else {
+        fail .BackupCorrupt { detail: "$label must be a string" }
+    }
+    s.clone()
+}
+
+priv fn st_bk_expect_opt_str(v: std.json.Value, label: str) -> Option<str> fails { StoreError } {
+    if v is std.json.Value.Null {
+        return Option<str>.None
+    }
+    Option<str>.Some(st_bk_expect_str(v, label)?)
+}
+
+priv fn st_bk_expect_bool(v: std.json.Value, label: str) -> bool fails { StoreError } {
+    let .Some(b) = v.as_bool() else {
+        fail .BackupCorrupt { detail: "$label must be a boolean" }
+    }
+    b
+}
+
+priv fn st_bk_parse_str_map(v: std.json.Value, label: str) -> Vec<(str, str)> fails { StoreError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let seen: Vec<str> = Vec.with_capacity<str>(n)
+            let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(n)
+            for i in 0u64..n {
+                let k: str = ks[i].clone()
+                if st_contains_str(seen, k) {
+                    fail .BackupCorrupt { detail: "duplicate key '$k' in $label" }
+                }
+                let val: str = st_bk_expect_str(vs[i], "$label.$k")?
+                seen.push(k.clone())
+                out.push((move k, move val))
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .BackupCorrupt { detail: "$label must be a JSON object" }
+        }
+    }
+}
+
+priv fn st_bk_parse_kdf_params(v: std.json.Value) -> wrath_vault.KdfParams fails { StoreError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let mem_opt: Option<u32> = Option<u32>.None
+            let iter_opt: Option<u32> = Option<u32>.None
+            let par_opt: Option<u32> = Option<u32>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "memory_kib" {
+                    if mem_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate kdf_params.memory_kib" } }
+                    mem_opt = Option<u32>.Some(st_bk_expect_u32(vs[i], "kdf_params.memory_kib")?)
+                } else if k == "iterations" {
+                    if iter_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate kdf_params.iterations" } }
+                    iter_opt = Option<u32>.Some(st_bk_expect_u32(vs[i], "kdf_params.iterations")?)
+                } else if k == "parallelism" {
+                    if par_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate kdf_params.parallelism" } }
+                    par_opt = Option<u32>.Some(st_bk_expect_u32(vs[i], "kdf_params.parallelism")?)
+                } else {
+                    fail .BackupCorrupt { detail: "unknown field '$k' in kdf_params" }
+                }
+            }
+            let .Some(mem_kib) = mem_opt else { fail .BackupCorrupt { detail: "missing kdf_params.memory_kib" } }
+            let .Some(iterations) = iter_opt else { fail .BackupCorrupt { detail: "missing kdf_params.iterations" } }
+            let .Some(parallelism) = par_opt else { fail .BackupCorrupt { detail: "missing kdf_params.parallelism" } }
+            let params = wrath_vault.KdfParams { mem_kib, iterations, parallelism }
+            st_bk_validate_kdf(params)?
+            params
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .BackupCorrupt { detail: "header.kdf_params must be a JSON object" }
+        }
+    }
+}
+
+priv fn st_bk_parse_header(header_bytes: [u8]) -> StBkHeader fails { StoreError } {
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(header_bytes, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .BackupCorrupt { detail: "corrupt archive header: ${st_format_json_bad(at, field, expected, found)}" }
+        }
+    }
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let ver_opt: Option<u32> = Option<u32>.None
+            let kdf_name_opt: Option<str> = Option<str>.None
+            let kdf_opt: Option<wrath_vault.KdfParams> = Option<wrath_vault.KdfParams>.None
+            let salt_opt: Option<str> = Option<str>.None
+            let nonce_opt: Option<str> = Option<str>.None
+            let created_opt: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "version" {
+                    if ver_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate header.version" } }
+                    ver_opt = Option<u32>.Some(st_bk_expect_u32(vs[i], "header.version")?)
+                } else if k == "kdf" {
+                    if kdf_name_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate header.kdf" } }
+                    kdf_name_opt = Option<str>.Some(st_bk_expect_str(vs[i], "header.kdf")?)
+                } else if k == "kdf_params" {
+                    if kdf_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate header.kdf_params" } }
+                    kdf_opt = Option<wrath_vault.KdfParams>.Some(st_bk_parse_kdf_params(vs[i])?)
+                } else if k == "salt_b64" {
+                    if salt_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate header.salt_b64" } }
+                    salt_opt = Option<str>.Some(st_bk_expect_str(vs[i], "header.salt_b64")?)
+                } else if k == "nonce_b64" {
+                    if nonce_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate header.nonce_b64" } }
+                    nonce_opt = Option<str>.Some(st_bk_expect_str(vs[i], "header.nonce_b64")?)
+                } else if k == "created_at" {
+                    if created_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate header.created_at" } }
+                    created_opt = Option<str>.Some(st_bk_expect_str(vs[i], "header.created_at")?)
+                } else {
+                    fail .BackupCorrupt { detail: "unknown field '$k' in archive header" }
+                }
+            }
+            let .Some(version) = ver_opt else { fail .BackupCorrupt { detail: "missing header.version" } }
+            if version != BACKUP_ARCHIVE_VERSION {
+                fail .UnsupportedSchemaVersion { version }
+            }
+            let .Some(kdf_name) = kdf_name_opt else { fail .BackupCorrupt { detail: "missing header.kdf" } }
+            if kdf_name != ST_BK_KDF_ARGON2ID {
+                fail .BackupCorrupt { detail: "unsupported KDF '$kdf_name'" }
+            }
+            let .Some(kdf) = kdf_opt else { fail .BackupCorrupt { detail: "missing header.kdf_params" } }
+            let .Some(salt_b64) = salt_opt else { fail .BackupCorrupt { detail: "missing header.salt_b64" } }
+            let .Some(nonce_b64) = nonce_opt else { fail .BackupCorrupt { detail: "missing header.nonce_b64" } }
+            let .Some(created_at) = created_opt else { fail .BackupCorrupt { detail: "missing header.created_at" } }
+            let .Some(created_at_ns) = st_bk_parse_rfc3339_ns(created_at) else {
+                fail .BackupCorrupt { detail: "invalid header.created_at timestamp" }
+            }
+            let salt_vec: Vec<u8> = st_bk_decode_b64(salt_b64, "header.salt_b64")?
+            if salt_vec.len() != ST_BK_SALT_LEN {
+                fail .BackupCorrupt { detail: "invalid salt length ${salt_vec.len()} (expected 32)" }
+            }
+            let nonce_vec: Vec<u8> = st_bk_decode_b64(nonce_b64, "header.nonce_b64")?
+            if nonce_vec.len() != ST_BK_NONCE_LEN {
+                fail .BackupCorrupt { detail: "invalid nonce length ${nonce_vec.len()} (expected 12)" }
+            }
+            let salt: [u8; 32] = [0u8; 32]
+            let nonce: [u8; 12] = [0u8; 12]
+            let sv: [u8] = salt_vec.view_of()
+            let nv: [u8] = nonce_vec.view_of()
+            let _ = std.slice.copy_bytes(mut salt, sv)
+            let _ = std.slice.copy_bytes(mut nonce, nv)
+            StBkHeader { kdf, salt, nonce, created_at_ns }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .BackupCorrupt { detail: "archive header must be a JSON object" }
+        }
+    }
+}
+
+priv fn st_bk_skip_ws(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    let cur: u64 = pos
+    while cur < n {
+        let b: u8 = s.byte(cur)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            cur += 1u64
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn st_bk_skip_json_str(s: str, start: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    if start >= n || s.byte(start) != '"' {
+        return Option<u64>.None
+    }
+    let pos: u64 = start + 1u64
+    let esc: bool = false
+    while pos < n {
+        let b: u8 = s.byte(pos)
+        if esc {
+            esc = false
+            pos += 1u64
+        } else if b == '\\' {
+            esc = true
+            pos += 1u64
+        } else if b == '"' {
+            return Option<u64>.Some(pos + 1u64)
+        } else {
+            pos += 1u64
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn st_bk_skip_json_value(s: str, start: u64, depth: u64) -> Option<u64> {
+    if depth > ST_BK_MAX_JSON_DEPTH {
+        return Option<u64>.None
+    }
+    let n: u64 = s.len()
+    let pos: u64 = st_bk_skip_ws(s, start)
+    if pos >= n {
+        return Option<u64>.None
+    }
+    let b: u8 = s.byte(pos)
+    if b == '"' {
+        return st_bk_skip_json_str(s, pos)
+    }
+    if b == '[' {
+        pos = st_bk_skip_ws(s, pos + 1u64)
+        if pos < n && s.byte(pos) == ']' {
+            return Option<u64>.Some(pos + 1u64)
+        }
+        loop {
+            let .Some(next) = st_bk_skip_json_value(s, pos, depth + 1u64) else { return Option<u64>.None }
+            pos = st_bk_skip_ws(s, next)
+            if pos >= n { return Option<u64>.None }
+            let sep: u8 = s.byte(pos)
+            if sep == ']' { return Option<u64>.Some(pos + 1u64) }
+            if sep != ',' { return Option<u64>.None }
+            pos += 1u64
+        }
+    }
+    if b == '{' {
+        pos = st_bk_skip_ws(s, pos + 1u64)
+        if pos < n && s.byte(pos) == '}' {
+            return Option<u64>.Some(pos + 1u64)
+        }
+        loop {
+            pos = st_bk_skip_ws(s, pos)
+            let .Some(kend) = st_bk_skip_json_str(s, pos) else { return Option<u64>.None }
+            pos = st_bk_skip_ws(s, kend)
+            if pos >= n || s.byte(pos) != ':' { return Option<u64>.None }
+            let .Some(vend) = st_bk_skip_json_value(s, pos + 1u64, depth + 1u64) else { return Option<u64>.None }
+            pos = st_bk_skip_ws(s, vend)
+            if pos >= n { return Option<u64>.None }
+            let sep: u8 = s.byte(pos)
+            if sep == '}' { return Option<u64>.Some(pos + 1u64) }
+            if sep != ',' { return Option<u64>.None }
+            pos += 1u64
+        }
+    }
+    while pos < n {
+        let c: u8 = s.byte(pos)
+        if c == ',' || c == ']' || c == '}' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            break
+        }
+        pos += 1u64
+    }
+    Option<u64>.Some(pos)
+}
+
+/// Extracts the exact raw JSON slice of an unescaped top-level object field (for exact `active_flows` SHA-256).
+priv fn st_bk_extract_top_field_raw(s: str, target_key: str) -> Option<str> {
+    let n: u64 = s.len()
+    let pos: u64 = st_bk_skip_ws(s, 0u64)
+    if pos >= n || s.byte(pos) != '{' {
+        return Option<str>.None
+    }
+    pos = st_bk_skip_ws(s, pos + 1u64)
+    if pos < n && s.byte(pos) == '}' {
+        return Option<str>.None
+    }
+    loop {
+        pos = st_bk_skip_ws(s, pos)
+        let kstart: u64 = pos
+        let .Some(kend) = st_bk_skip_json_str(s, pos) else { return Option<str>.None }
+        let raw_key: str = s[(kstart + 1u64)..(kend - 1u64)].clone()
+        pos = st_bk_skip_ws(s, kend)
+        if pos >= n || s.byte(pos) != ':' { return Option<str>.None }
+        let vstart: u64 = st_bk_skip_ws(s, pos + 1u64)
+        let .Some(vend) = st_bk_skip_json_value(s, vstart, 0u64) else { return Option<str>.None }
+        if raw_key == target_key {
+            return Option<str>.Some(s[vstart..vend].clone())
+        }
+        pos = st_bk_skip_ws(s, vend)
+        if pos >= n { return Option<str>.None }
+        let sep: u8 = s.byte(pos)
+        if sep == '}' { return Option<str>.None }
+        if sep != ',' { return Option<str>.None }
+        pos += 1u64
+    }
+}
+
+priv fn st_bk_parse_manifest(v: std.json.Value) -> BackupArchiveManifest fails { StoreError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let ver_opt: Option<u32> = Option<u32>.None
+            let created_opt: Option<str> = Option<str>.None
+            let has_cfg_opt: Option<bool> = Option<bool>.None
+            let has_rooms_opt: Option<bool> = Option<bool>.None
+            let has_state_opt: Option<bool> = Option<bool>.None
+            let flow_cnt_opt: Option<u64> = Option<u64>.None
+            let scene_cnt_opt: Option<u64> = Option<u64>.None
+            let access_cnt_opt: Option<u64> = Option<u64>.None
+            let has_vault_opt: Option<bool> = Option<bool>.None
+            let has_hk_opt: Option<bool> = Option<bool>.None
+            let extra_opt: Option<Vec<str>> = Option<Vec<str>>.None
+            let digests_opt: Option<Vec<(str, str)>> = Option<Vec<(str, str)>>.None
+
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "version" {
+                    if ver_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.version" } }
+                    ver_opt = Option<u32>.Some(st_bk_expect_u32(vs[i], "manifest.version")?)
+                } else if k == "created_at" {
+                    if created_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.created_at" } }
+                    created_opt = Option<str>.Some(st_bk_expect_str(vs[i], "manifest.created_at")?)
+                } else if k == "has_config" {
+                    if has_cfg_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.has_config" } }
+                    has_cfg_opt = Option<bool>.Some(st_bk_expect_bool(vs[i], "manifest.has_config")?)
+                } else if k == "has_rooms" {
+                    if has_rooms_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.has_rooms" } }
+                    has_rooms_opt = Option<bool>.Some(st_bk_expect_bool(vs[i], "manifest.has_rooms")?)
+                } else if k == "has_state_db" {
+                    if has_state_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.has_state_db" } }
+                    has_state_opt = Option<bool>.Some(st_bk_expect_bool(vs[i], "manifest.has_state_db")?)
+                } else if k == "flow_count" {
+                    if flow_cnt_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.flow_count" } }
+                    flow_cnt_opt = Option<u64>.Some(st_bk_expect_u64(vs[i], "manifest.flow_count")?)
+                } else if k == "scene_count" {
+                    if scene_cnt_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.scene_count" } }
+                    scene_cnt_opt = Option<u64>.Some(st_bk_expect_u64(vs[i], "manifest.scene_count")?)
+                } else if k == "access_count" {
+                    if access_cnt_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.access_count" } }
+                    access_cnt_opt = Option<u64>.Some(st_bk_expect_u64(vs[i], "manifest.access_count")?)
+                } else if k == "has_vault" {
+                    if has_vault_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.has_vault" } }
+                    has_vault_opt = Option<bool>.Some(st_bk_expect_bool(vs[i], "manifest.has_vault")?)
+                } else if k == "has_homekit_pairings" {
+                    if has_hk_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.has_homekit_pairings" } }
+                    has_hk_opt = Option<bool>.Some(st_bk_expect_bool(vs[i], "manifest.has_homekit_pairings")?)
+                } else if k == "extra_key_files" {
+                    if extra_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.extra_key_files" } }
+                    let list: Vec<str> = match vs[i] {
+                        std.json.Value.List { items } => {
+                            let ln: u64 = items.len()
+                            let elems: [std.json.Value] = items.slice(0u64, ln)
+                            let xs: Vec<str> = Vec.with_capacity<str>(ln)
+                            for j in 0u64..ln {
+                                xs.push(st_bk_expect_str(elems[j], "manifest.extra_key_files")?)
+                            }
+                            xs
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail .BackupCorrupt { detail: "manifest.extra_key_files must be a JSON array" }
+                        }
+                    }
+                    extra_opt = Option<Vec<str>>.Some(move list)
+                } else if k == "entries_sha256" {
+                    if digests_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate manifest.entries_sha256" } }
+                    digests_opt = Option<Vec<(str, str)>>.Some(st_bk_parse_str_map(vs[i], "manifest.entries_sha256")?)
+                } else {
+                    fail .BackupCorrupt { detail: "unknown field '$k' in manifest" }
+                }
+            }
+            let .Some(version) = ver_opt else { fail .BackupCorrupt { detail: "missing manifest.version" } }
+            let .Some(created_at) = move created_opt else { fail .BackupCorrupt { detail: "missing manifest.created_at" } }
+            let .Some(has_config) = has_cfg_opt else { fail .BackupCorrupt { detail: "missing manifest.has_config" } }
+            let has_rooms: bool = match has_rooms_opt {
+                .Some(b) => b
+                .None => false
+            }
+            let .Some(has_state_db) = has_state_opt else { fail .BackupCorrupt { detail: "missing manifest.has_state_db" } }
+            let .Some(flow_count) = flow_cnt_opt else { fail .BackupCorrupt { detail: "missing manifest.flow_count" } }
+            let scene_count: u64 = match scene_cnt_opt {
+                .Some(c) => c
+                .None => 0u64
+            }
+            let access_count: u64 = match access_cnt_opt {
+                .Some(c) => c
+                .None => 0u64
+            }
+            let .Some(has_vault) = has_vault_opt else { fail .BackupCorrupt { detail: "missing manifest.has_vault" } }
+            let .Some(has_homekit_pairings) = has_hk_opt else { fail .BackupCorrupt { detail: "missing manifest.has_homekit_pairings" } }
+            let .Some(extra_key_files) = move extra_opt else { fail .BackupCorrupt { detail: "missing manifest.extra_key_files" } }
+            let .Some(raw_digests) = move digests_opt else { fail .BackupCorrupt { detail: "missing manifest.entries_sha256" } }
+            let entries: Vec<BackupEntryDigest> = Vec.with_capacity<BackupEntryDigest>(raw_digests.len())
+            for i in 0u64..raw_digests.len() {
+                entries.push(BackupEntryDigest {
+                    entry: raw_digests[i].0.clone()
+                    sha256: raw_digests[i].1.clone()
+                })
+            }
+            entries.sort_by(|a: BackupEntryDigest, b: BackupEntryDigest| -> std.Ordering {
+                std.text.cmp(a.entry, b.entry)
+            })
+            BackupArchiveManifest {
+                version
+                created_at
+                has_config
+                has_rooms
+                has_state_db
+                flow_count
+                scene_count
+                access_count
+                has_vault
+                has_homekit_pairings
+                extra_key_files: move extra_key_files
+                entries_sha256: move entries
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .BackupCorrupt { detail: "bundle.manifest must be a JSON object" }
+        }
+    }
+}
+
+priv fn st_bk_find_digest(digests: Vec<BackupEntryDigest>, entry: str) -> Option<str> {
+    for i in 0u64..digests.len() {
+        if digests[i].entry == entry {
+            return Option<str>.Some(digests[i].sha256.clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn st_bk_find_blob(blobs: Vec<StBkNamedBlob>, name: str) -> bool {
+    for i in 0u64..blobs.len() {
+        if blobs[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Opens, authenticates, parses, and checksum-verifies a binary `WRATHBK1` archive.
+priv fn st_bk_open_archive(
+    archive_path: str,
+    passphrase: [u8],
+) -> StBkOpened needs { std.sys.Fs } fails { StoreError } {
+    st_bk_check_passphrase(passphrase)?
+    let raw: Vec<u8> = st_read_file_required(archive_path, ST_BK_MAX_ARCHIVE_BYTES)?
+    if raw.len() < ST_BK_PREFIX_LEN {
+        fail .BackupCorrupt { detail: "archive is shorter than the 12-byte WRATHBK1 header" }
+    }
+    let raw_view: [u8] = raw.view_of()
+    let magic_slice: [u8] = raw_view[0u64..ST_BK_MAGIC_LEN]
+    if !std.crypto.ct_eq(magic_slice, BACKUP_MAGIC) {
+        fail .BackupCorrupt { detail: "archive magic does not match WRATHBK1" }
+    }
+    let header_len_u32: u32 = st_bk_read_u32_be(raw_view, ST_BK_MAGIC_LEN)
+    let header_len: u64 = header_len_u32.to_u64()
+    if header_len == 0u64 || header_len > ST_BK_MAX_HEADER_BYTES {
+        fail .BackupCorrupt { detail: "archive header length $header_len is out of bounds" }
+    }
+    let header_end: u64 = ST_BK_PREFIX_LEN + header_len
+    if header_end >= raw.len() {
+        fail .BackupCorrupt { detail: "archive is truncated inside the header" }
+    }
+    let header_slice: [u8] = raw_view[ST_BK_PREFIX_LEN..header_end]
+    let header: StBkHeader = st_bk_parse_header(header_slice)?
+
+    let ct_slice: [u8] = raw_view[header_end..raw.len()]
+    if ct_slice.len() < ST_BK_TAG_LEN {
+        fail .BackupCorrupt { detail: "archive ciphertext is too short" }
+    }
+    if ct_slice.len() > ST_BK_MAX_PLAINTEXT_BYTES + ST_BK_TAG_LEN {
+        fail .BackupCorrupt { detail: "archive ciphertext exceeds payload limit" }
+    }
+
+    let aad: std.bytes.Bytes = st_bk_build_aad(header_len_u32, header_slice)
+    let aad_view: [u8] = aad.view_of()
+    let key: [u8; 32] = st_bk_derive_key(passphrase, header.salt, header.kdf)?
+    defer std.mem.volatile_zero(mut key)
+
+    let plain_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ct_slice.len() - ST_BK_TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_open(key, header.nonce, aad_view, ct_slice, mut plain_buf)?
+    } catch {
+        std.crypto.AeadOpenError.BadTag => {
+            std.bytes.Bytes.zeroize(mut plain_buf)
+            fail .VaultFailed { detail: "backup authentication failed (wrong passphrase or tampered archive)" }
+        }
+        std.crypto.AeadOpenError.InputTooLong => {
+            std.bytes.Bytes.zeroize(mut plain_buf)
+            fail .VaultFailed { detail: "backup authentication failed (ciphertext too long)" }
+        }
+    }
+    let plaintext: Vec<u8> = std.bytes.Bytes.into_vec(move plain_buf)
+    defer std.Vec.zeroize(mut plaintext)
+    if plaintext.len() > ST_BK_MAX_PLAINTEXT_BYTES {
+        fail .BackupCorrupt { detail: "decrypted backup payload exceeds limit" }
+    }
+    let bundle_text: str = st_bk_utf8(plaintext, "backup payload")?
+    defer std.text.zeroize(mut bundle_text)
+    let bundle_val: std.json.Value = try {
+        std.json.decode_value_bytes(bundle_text, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .BackupCorrupt { detail: "corrupt backup payload: ${st_format_json_bad(at, field, expected, found)}" }
+        }
+    }
+    let raw_flows_opt: Option<str> = st_bk_extract_top_field_raw(bundle_text, "active_flows")
+    st_bk_verify_bundle(bundle_val, raw_flows_opt, header.created_at_ns)?
+}
+
+priv fn st_bk_verify_bundle(
+    bundle_val: std.json.Value,
+    raw_flows_opt: Option<str>,
+    header_created_ns: i64,
+) -> StBkOpened fails { StoreError } {
+    match bundle_val {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let has_manifest: bool = false
+            let manifest_opt: Option<BackupArchiveManifest> = Option<BackupArchiveManifest>.None
+            let has_config_key: bool = false
+            let config_toml: Option<str> = Option<str>.None
+            let has_rooms_key: bool = false
+            let rooms_toml: Option<str> = Option<str>.None
+            let has_state_key: bool = false
+            let state_b64: Option<str> = Option<str>.None
+            let has_flows_key: bool = false
+            let flows_len: u64 = 0u64
+            let flows_encoded: str = "[]"
+            let has_vault_key: bool = false
+            let vault_b64: Option<str> = Option<str>.None
+            let has_hk_key: bool = false
+            let hk_b64: Option<str> = Option<str>.None
+            let extra_raw_opt: Option<Vec<(str, str)>> = Option<Vec<(str, str)>>.None
+
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "manifest" {
+                    if has_manifest { fail .BackupCorrupt { detail: "duplicate bundle.manifest" } }
+                    has_manifest = true
+                    manifest_opt = Option<BackupArchiveManifest>.Some(st_bk_parse_manifest(vs[i])?)
+                } else if k == "config_toml" {
+                    if has_config_key { fail .BackupCorrupt { detail: "duplicate bundle.config_toml" } }
+                    has_config_key = true
+                    config_toml = st_bk_expect_opt_str(vs[i], "bundle.config_toml")?
+                } else if k == "rooms_toml" {
+                    if has_rooms_key { fail .BackupCorrupt { detail: "duplicate bundle.rooms_toml" } }
+                    has_rooms_key = true
+                    rooms_toml = st_bk_expect_opt_str(vs[i], "bundle.rooms_toml")?
+                } else if k == "state_db_b64" {
+                    if has_state_key { fail .BackupCorrupt { detail: "duplicate bundle.state_db_b64" } }
+                    has_state_key = true
+                    state_b64 = st_bk_expect_opt_str(vs[i], "bundle.state_db_b64")?
+                } else if k == "active_flows" {
+                    if has_flows_key { fail .BackupCorrupt { detail: "duplicate bundle.active_flows" } }
+                    has_flows_key = true
+                    flows_len = st_bk_validate_active_flows(vs[i], true)?
+                    flows_encoded = vs[i].encode()
+                } else if k == "vault_b64" {
+                    if has_vault_key { fail .BackupCorrupt { detail: "duplicate bundle.vault_b64" } }
+                    has_vault_key = true
+                    vault_b64 = st_bk_expect_opt_str(vs[i], "bundle.vault_b64")?
+                } else if k == "homekit_pairings_b64" {
+                    if has_hk_key { fail .BackupCorrupt { detail: "duplicate bundle.homekit_pairings_b64" } }
+                    has_hk_key = true
+                    hk_b64 = st_bk_expect_opt_str(vs[i], "bundle.homekit_pairings_b64")?
+                } else if k == "extra_key_files" {
+                    if extra_raw_opt is .Some(_) { fail .BackupCorrupt { detail: "duplicate bundle.extra_key_files" } }
+                    extra_raw_opt = Option<Vec<(str, str)>>.Some(st_bk_parse_str_map(vs[i], "bundle.extra_key_files")?)
+                } else {
+                    fail .BackupCorrupt { detail: "unknown field '$k' in backup bundle" }
+                }
+            }
+            let .Some(manifest) = move manifest_opt else { fail .BackupCorrupt { detail: "missing bundle.manifest" } }
+            if !has_config_key || !has_state_key || !has_flows_key || !has_vault_key || !has_hk_key {
+                fail .BackupCorrupt { detail: "bundle is missing required fields" }
+            }
+            let .Some(extra_raw) = move extra_raw_opt else { fail .BackupCorrupt { detail: "missing bundle.extra_key_files" } }
+            if manifest.version != BACKUP_ARCHIVE_VERSION {
+                fail .UnsupportedSchemaVersion { version: manifest.version }
+            }
+            let .Some(manifest_ns) = st_bk_parse_rfc3339_ns(manifest.created_at) else {
+                fail .BackupCorrupt { detail: "invalid manifest.created_at timestamp" }
+            }
+            if manifest_ns != header_created_ns {
+                fail .BackupCorrupt { detail: "manifest timestamp does not match authenticated header" }
+            }
+            if manifest.has_config != (config_toml is .Some(_))
+                || manifest.has_rooms != (rooms_toml is .Some(_))
+                || manifest.has_state_db != (state_b64 is .Some(_))
+                || manifest.has_vault != (vault_b64 is .Some(_))
+                || manifest.has_homekit_pairings != (hk_b64 is .Some(_))
+                || manifest.flow_count != flows_len
+            {
+                fail .BackupCorrupt { detail: "manifest flags do not match bundled entries" }
+            }
+
+            let computed: Vec<BackupEntryDigest> = Vec.new<BackupEntryDigest>()
+            if config_toml is .Some(text) {
+                computed.push(BackupEntryDigest { entry: ST_BK_ENTRY_CONFIG, sha256: st_sha256_hex(text) })
+            }
+            if rooms_toml is .Some(text) {
+                computed.push(BackupEntryDigest { entry: ST_BK_ENTRY_ROOMS, sha256: st_sha256_hex(text) })
+            }
+            let state_db: Option<Vec<u8>> = match state_b64 {
+                .Some(enc) => {
+                    let b: Vec<u8> = st_bk_decode_b64(enc, ST_BK_ENTRY_STATE_DB)?
+                    let bv: [u8] = b.view_of()
+                    computed.push(BackupEntryDigest { entry: ST_BK_ENTRY_STATE_DB, sha256: st_sha256_hex(bv) })
+                    Option<Vec<u8>>.Some(move b)
+                }
+                .None => Option<Vec<u8>>.None
+            }
+            let flows_raw: str = match raw_flows_opt {
+                .Some(rf) => rf.clone()
+                .None => flows_encoded.clone()
+            }
+            let flows_hash_raw: str = st_sha256_hex(flows_raw)
+            let flows_hash_enc: str = st_sha256_hex(flows_encoded)
+            let chosen_flows_hash: str = match st_bk_find_digest(manifest.entries_sha256, ST_BK_ENTRY_FLOWS) {
+                .Some(exp) => {
+                    if std.crypto.ct_eq(exp, flows_hash_raw) {
+                        flows_hash_raw
+                    } else if std.crypto.ct_eq(exp, flows_hash_enc) {
+                        flows_hash_enc
+                    } else {
+                        flows_hash_raw
+                    }
+                }
+                .None => flows_hash_raw
+            }
+            computed.push(BackupEntryDigest { entry: ST_BK_ENTRY_FLOWS, sha256: chosen_flows_hash })
+
+            let vault: Option<Vec<u8>> = match vault_b64 {
+                .Some(enc) => {
+                    let b: Vec<u8> = st_bk_decode_b64(enc, ST_BK_ENTRY_VAULT)?
+                    let bv: [u8] = b.view_of()
+                    computed.push(BackupEntryDigest { entry: ST_BK_ENTRY_VAULT, sha256: st_sha256_hex(bv) })
+                    Option<Vec<u8>>.Some(move b)
+                }
+                .None => Option<Vec<u8>>.None
+            }
+            let homekit_pairings: Option<Vec<u8>> = match hk_b64 {
+                .Some(enc) => {
+                    let b: Vec<u8> = st_bk_decode_b64(enc, ST_BK_ENTRY_HOMEKIT)?
+                    let bv: [u8] = b.view_of()
+                    computed.push(BackupEntryDigest { entry: ST_BK_ENTRY_HOMEKIT, sha256: st_sha256_hex(bv) })
+                    Option<Vec<u8>>.Some(move b)
+                }
+                .None => Option<Vec<u8>>.None
+            }
+
+            let extra_keys: Vec<StBkNamedBlob> = Vec.with_capacity<StBkNamedBlob>(extra_raw.len())
+            for i in 0u64..extra_raw.len() {
+                let name: str = extra_raw[i].0.clone()
+                if !backup_is_valid_entry_name(name) {
+                    fail .UnsafePath { rel_path: name }
+                }
+                let entry_key: str = "$ST_BK_EXTRA_PREFIX$name"
+                let b: Vec<u8> = st_bk_decode_b64(extra_raw[i].1, entry_key)?
+                let bv: [u8] = b.view_of()
+                computed.push(BackupEntryDigest { entry: entry_key, sha256: st_sha256_hex(bv) })
+                extra_keys.push(StBkNamedBlob { name: move name, bytes: move b })
+            }
+            extra_keys.sort_by(|a: StBkNamedBlob, b: StBkNamedBlob| -> std.Ordering {
+                std.text.cmp(a.name, b.name)
+            })
+
+            if manifest.extra_key_files.len() != extra_keys.len() {
+                fail .BackupCorrupt { detail: "manifest.extra_key_files does not match bundled extra keys" }
+            }
+            for i in 0u64..manifest.extra_key_files.len() {
+                let mn: str = manifest.extra_key_files[i]
+                if !backup_is_valid_entry_name(mn) {
+                    fail .UnsafePath { rel_path: mn.clone() }
+                }
+                if !st_bk_find_blob(extra_keys, mn) {
+                    fail .BackupCorrupt { detail: "manifest.extra_key_files lists missing key '$mn'" }
+                }
+            }
+
+            if manifest.entries_sha256.len() != computed.len() {
+                fail .BackupCorrupt { detail: "manifest entry list does not match bundled payload" }
+            }
+            for i in 0u64..computed.len() {
+                let ek: str = computed[i].entry
+                let .Some(expected) = st_bk_find_digest(manifest.entries_sha256, ek) else {
+                    fail .BackupCorrupt { detail: "manifest is missing entry '$ek'" }
+                }
+                if !std.crypto.ct_eq(expected, computed[i].sha256) {
+                    fail .BackupChecksumMismatch { rel_path: ek.clone() }
+                }
+            }
+
+            StBkOpened {
+                manifest: move manifest
+                created_at_ns: header_created_ns
+                config_toml: move config_toml
+                rooms_toml: move rooms_toml
+                state_db: move state_db
+                flows_json: move flows_raw
+                vault: move vault
+                homekit_pairings: move homekit_pairings
+                extra_keys: move extra_keys
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .BackupCorrupt { detail: "backup payload must be a JSON object" }
+        }
+    }
+}
+
+priv fn st_bk_read_budgeted_required(path: str, mut budget: u64) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let bytes: Vec<u8> = st_read_file_required(path, ST_BK_MAX_SOURCE_BYTES)?
+    if bytes.len() > budget {
+        fail .FileTooLarge { path: path.clone(), limit: ST_BK_MAX_SOURCE_BYTES }
+    }
+    budget -= bytes.len()
+    bytes
+}
+
+priv fn st_bk_read_budgeted_optional(path: str, mut budget: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(bytes) = st_read_file_optional(path, ST_BK_MAX_SOURCE_BYTES)? else {
+        return Option<Vec<u8>>.None
+    }
+    if bytes.len() > budget {
+        fail .FileTooLarge { path: path.clone(), limit: ST_BK_MAX_SOURCE_BYTES }
+    }
+    budget -= bytes.len()
+    Option<Vec<u8>>.Some(move bytes)
+}
+
+priv fn st_bk_read_first_existing(candidates: Vec<str>, mut budget: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    for i in 0u64..candidates.len() {
+        let p: str = candidates[i]
+        if p.len() == 0u64 {
+            continue
+        }
+        let .Some(st) = st_lstat_optional(p)? else {
+            continue
+        }
+        if st.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: p.clone() }
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail .IoFailed { detail: "$p: not a regular file" }
+        }
+        return Option<Vec<u8>>.Some(st_bk_read_budgeted_required(p, mut budget)?)
+    }
+    Option<Vec<u8>>.None
+}
+
+priv fn st_bk_collect_dir_keys(
+    dir_path: str,
+    prefix: str,
+    suffix: str,
+    mut budget: u64,
+    mut out: Vec<StBkNamedBlob>,
+) needs { std.sys.Fs } fails { StoreError } {
+    let .Some(st) = st_lstat_optional(dir_path)? else {
+        return
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail .SymlinkRefused { path: dir_path.clone() }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: st_format_io(kind, ep) }
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
+    for i in 0u64..entries.len() {
+        let leaf: str = entries[i].name
+        if leaf == "." || leaf == ".." {
+            continue
+        }
+        let full: str = st_join_path(dir_path, leaf)
+        let .Some(cst) = st_lstat_optional(full)? else {
+            continue
+        }
+        if cst.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: full }
+        }
+        if !(cst.kind is std.sys.FileKind.File) {
+            continue
+        }
+        if suffix.len() > 0u64 && !std.text.ends_with(leaf, suffix) {
+            continue
+        }
+        if suffix.len() > 0u64 && leaf.len() <= suffix.len() {
+            continue
+        }
+        let key_name: str = "$prefix$leaf"
+        if !backup_is_valid_entry_name(key_name) {
+            continue
+        }
+        if st_bk_find_blob(out, key_name) {
+            continue
+        }
+        let bytes: Vec<u8> = st_bk_read_budgeted_required(full, mut budget)?
+        out.push(StBkNamedBlob { name: move key_name, bytes: move bytes })
+    }
+}
+
+priv fn st_bk_maybe_add_extra_file(
+    key_name: str,
+    full_path: str,
+    mut budget: u64,
+    mut out: Vec<StBkNamedBlob>,
+) needs { std.sys.Fs } fails { StoreError } {
+    if st_bk_find_blob(out, key_name) {
+        return
+    }
+    match st_bk_read_budgeted_optional(full_path, mut budget)? {
+        .Some(bytes) => out.push(StBkNamedBlob { name: key_name.clone(), bytes: move bytes })
+        .None => {}
+    }
+}
+
+priv fn st_bk_flow_err(for_verify: bool, detail: str) -> StoreError {
+    if for_verify {
+        StoreError.BackupCorrupt { detail: detail.clone() }
+    } else {
+        StoreError.InvalidJson { detail: detail.clone() }
+    }
+}
+
+/// Validates that `val` is a JSON array where every element is a `FlowSpec`-shaped object
+/// with a non-empty string `id` and an object `trigger_route`, returning the element count.
+priv fn st_bk_validate_active_flows(val: std.json.Value, for_verify: bool) -> u64 fails { StoreError } {
+    match val {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                let elem: std.json.Value = items.get(i)
+                if !(elem is std.json.Value.Object { .. }) {
+                    fail st_bk_flow_err(for_verify, "each active_flows entry must be a JSON object")
+                }
+                match im_json_get(elem, "id") {
+                    Option.Some(std.json.Value.Str { value }) => {
+                        if value.len() == 0u64 {
+                            fail st_bk_flow_err(for_verify, "active_flows entry 'id' must not be empty")
+                        }
+                    }
+                    _ => {
+                        fail st_bk_flow_err(for_verify, "active_flows entry must have string 'id'")
+                    }
+                }
+                match im_json_get(elem, "trigger_route") {
+                    Option.Some(std.json.Value.Object { .. }) => {}
+                    _ => {
+                        fail st_bk_flow_err(for_verify, "active_flows entry must have object 'trigger_route'")
+                    }
+                }
+            }
+            n
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            let msg: str = if for_verify {
+                "bundle.active_flows must be a JSON array"
+            } else {
+                "flows.json must be a JSON array"
+            }
+            fail st_bk_flow_err(for_verify, msg)
+        }
+    }
+}
+
+priv enum StBkStateSource {
+    RawFs
+    Snapshot { bytes: Vec<u8> }
+    Absent
+}
+
+priv fn st_bk_check_dest_available(dest_path: str, replace: bool) needs { std.sys.Fs } fails { StoreError } {
+    if st_lstat_optional(dest_path)? is .Some(dst_st) {
+        if dst_st.kind is std.sys.FileKind.Dir {
+            fail .IoFailed { detail: "$dest_path: is a directory" }
+        }
+        if !replace {
+            fail .IoFailed { detail: "$dest_path: already exists (pass --replace to overwrite)" }
+        }
+        if dst_st.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: dest_path.clone() }
+        }
+    }
+}
+
+/// Returns true when `path` is backed by a native OS filesystem descriptor (false under `MemFs`).
+priv fn st_bk_is_real_fs_file(path: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if st_lstat_is_symlink(path) {
+                fail .SymlinkRefused { path: path.clone() }
+            }
+            fail .IoFailed { detail: st_format_io(kind, ep) }
+        }
+    }
+    let is_real: bool = std.sys.Fs.native_fd(fd) is .Some(_)
+    std.sys.close_quiet(move fd)
+    is_real
+}
+
+/// Snapshots `state.db` via SQLite's online backup API into a temporary sibling file when backed
+/// by a real OS filesystem. Fails closed if SQLite online backup is unavailable or the file is not
+/// on a native filesystem (only allowing `RawFs` under `MemFs` on non-Linux/macOS targets where
+/// SQLite is unavailable).
+priv fn st_bk_snapshot_state_db_sql(
+    opts: BackupCreateOptions,
+    dest_path: str,
+) -> StBkStateSource needs { std.sys.Fs, wrath_hw.WrathHwSys, wrath_hw.WrathSqlBackupSys } fails { StoreError } {
+    let data_dir: str = st_normalize_dir(opts.data_dir)
+    if data_dir.len() > 0u64 {
+        st_reject_symlink_if_exists(data_dir)?
+    }
+    let (src_path, required): (str, bool) = match opts.state_db_path {
+        .Some(sp) => (sp.clone(), true)
+        .None => {
+            if data_dir.len() > 0u64 {
+                (st_join_path(data_dir, "state.db"), false)
+            } else {
+                return StBkStateSource.Absent
+            }
+        }
+    }
+    let .Some(st) = st_lstat_optional(src_path)? else {
+        if required {
+            fail .IoFailed { detail: "$src_path: No such file or directory" }
+        }
+        return StBkStateSource.Absent
+    }
+    match st.kind {
+        std.sys.FileKind.Symlink => fail .SymlinkRefused { path: src_path.clone() }
+        std.sys.FileKind.File => {}
+        std.sys.FileKind.Dir => fail .IoFailed { detail: "$src_path: is a directory" }
+        std.sys.FileKind.Other => fail .IoFailed { detail: "$src_path: not a regular file" }
+    }
+    let is_real_fs: bool = st_bk_is_real_fs_file(src_path)?
+    if !wrath_hw.sql_available() {
+        if !is_real_fs && !(std.os.target() is .Linux | .MacOs) {
+            return StBkStateSource.RawFs
+        }
+        fail .IoFailed { detail: "backup state.db: SQLite online backup is unavailable" }
+    }
+    if !is_real_fs {
+        fail .IoFailed { detail: "backup state.db: SQLite online backup requires a native filesystem" }
+    }
+    let snap_dir: str = match st_parent_dir(dest_path) {
+        .Some(p) => if p.len() > 0u64 { p } else { "." }
+        .None => "."
+    }
+    st_reject_symlink_ancestors(snap_dir)?
+    st_ensure_dir(snap_dir)?
+    let tmp_snap: str = st_pick_unused_sibling(snap_dir, "state.db", "bk-snap")?
+    defer {
+        let _ = try std.sys.Fs.remove(tmp_snap)
+        st_bk_remove_sqlite_sidecars(tmp_snap)
+    }
+    try {
+        wrath_hw.sql_backup_to(src_path, tmp_snap)?
+    } catch {
+        err => fail st_sql_map_err(err, "backup state.db")
+    }
+    let bytes: Vec<u8> = st_read_file_required(tmp_snap, ST_BK_MAX_SOURCE_BYTES)?
+    StBkStateSource.Snapshot { bytes: move bytes }
+}
+
+priv fn st_bk_parse_flows_file(
+    raw_bytes: Vec<u8>,
+) -> (str, u64) fails { StoreError } {
+    let text: str = st_bk_utf8(raw_bytes, ST_BK_ENTRY_FLOWS)?
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(text, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .InvalidJson { detail: st_format_json_bad(at, field, expected, found) }
+        }
+    }
+    let count: u64 = st_bk_validate_active_flows(val, false)?
+    (val.encode(), count)
+}
+
+/// Deterministic helper creating a binary `WRATHBK1` archive with caller-supplied 32B salt,
+/// 12B nonce, and optional pre-captured `state.db` online snapshot.
+priv fn st_bk_create_archive_with_nonce_src(
+    opts: BackupCreateOptions,
+    dest_path: str,
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    salt: [u8; 32],
+    nonce: [u8; 12],
+    now_ns: i64,
+    move state_src: StBkStateSource,
+) -> BackupArchiveManifest needs { std.sys.Fs } fails { StoreError } {
+    st_bk_check_dest_available(dest_path, opts.replace)?
+    st_bk_check_passphrase(passphrase)?
+    st_bk_validate_kdf(kdf)?
+
+    let data_dir: str = st_normalize_dir(opts.data_dir)
+    if data_dir.len() > 0u64 {
+        st_reject_symlink_if_exists(data_dir)?
+    }
+    let budget: u64 = ST_BK_MAX_SOURCE_BYTES
+    let digests: Vec<BackupEntryDigest> = Vec.new<BackupEntryDigest>()
+
+    let config_toml: Option<str> = match opts.config_path {
+        .Some(cp) => {
+            let b: Vec<u8> = st_bk_read_budgeted_required(cp, mut budget)?
+            let t: str = st_bk_utf8(b, ST_BK_ENTRY_CONFIG)?
+            digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_CONFIG, sha256: st_sha256_hex(t) })
+            Option<str>.Some(move t)
+        }
+        .None => {
+            if data_dir.len() > 0u64 {
+                match st_bk_read_budgeted_optional(st_join_path(data_dir, "wrath.toml"), mut budget)? {
+                    .Some(b) => {
+                        let t: str = st_bk_utf8(b, ST_BK_ENTRY_CONFIG)?
+                        digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_CONFIG, sha256: st_sha256_hex(t) })
+                        Option<str>.Some(move t)
+                    }
+                    .None => Option<str>.None
+                }
+            } else {
+                Option<str>.None
+            }
+        }
+    }
+
+    let rooms_toml: Option<str> = match opts.rooms_path {
+        .Some(rp) => {
+            let b: Vec<u8> = st_bk_read_budgeted_required(rp, mut budget)?
+            let t: str = st_bk_utf8(b, ST_BK_ENTRY_ROOMS)?
+            digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_ROOMS, sha256: st_sha256_hex(t) })
+            Option<str>.Some(move t)
+        }
+        .None => {
+            let cands: Vec<str> = Vec.new<str>()
+            if data_dir.len() > 0u64 {
+                cands.push(st_join_path(st_join_path(data_dir, "config"), "rooms.toml"))
+                cands.push(st_join_path(data_dir, "rooms.toml"))
+            }
+            if opts.config_path is .Some(cp) {
+                if st_parent_dir(cp) is .Some(pdir) {
+                    let sib: str = st_join_path(pdir, "rooms.toml")
+                    if !st_contains_str(cands, sib) {
+                        cands.push(move sib)
+                    }
+                }
+            }
+            match st_bk_read_first_existing(cands, mut budget)? {
+                .Some(b) => {
+                    let t: str = st_bk_utf8(b, ST_BK_ENTRY_ROOMS)?
+                    digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_ROOMS, sha256: st_sha256_hex(t) })
+                    Option<str>.Some(move t)
+                }
+                .None => Option<str>.None
+            }
+        }
+    }
+
+    let state_db_opt: Option<Vec<u8>> = match move state_src {
+        StBkStateSource.RawFs => match opts.state_db_path {
+            .Some(sp) => Option<Vec<u8>>.Some(st_bk_read_budgeted_required(sp, mut budget)?)
+            .None => {
+                if data_dir.len() > 0u64 {
+                    st_bk_read_budgeted_optional(st_join_path(data_dir, "state.db"), mut budget)?
+                } else {
+                    Option<Vec<u8>>.None
+                }
+            }
+        }
+        StBkStateSource.Snapshot { bytes } => {
+            if bytes.len() > budget {
+                fail .FileTooLarge { path: ST_BK_ENTRY_STATE_DB, limit: ST_BK_MAX_SOURCE_BYTES }
+            }
+            budget -= bytes.len()
+            Option<Vec<u8>>.Some(move bytes)
+        }
+        StBkStateSource.Absent => Option<Vec<u8>>.None
+    }
+    if state_db_opt is .Some(ref_b) {
+        let bv: [u8] = ref_b.view_of()
+        digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_STATE_DB, sha256: st_sha256_hex(bv) })
+    }
+
+    let flows_raw_opt: Option<Vec<u8>> = match opts.flows_path {
+        .Some(fp) => Option<Vec<u8>>.Some(st_bk_read_budgeted_required(fp, mut budget)?)
+        .None => {
+            if data_dir.len() > 0u64 {
+                st_bk_read_budgeted_optional(st_join_path(data_dir, "flows.json"), mut budget)?
+            } else {
+                Option<Vec<u8>>.None
+            }
+        }
+    }
+    let (flows_json, flow_count): (str, u64) = match flows_raw_opt {
+        .Some(fb) => st_bk_parse_flows_file(fb)?
+        .None => ("[]", 0u64)
+    }
+    digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_FLOWS, sha256: st_sha256_hex(flows_json) })
+
+    let vault_opt: Option<Vec<u8>> = match opts.vault_path {
+        .Some(vp) => Option<Vec<u8>>.Some(st_bk_read_budgeted_required(vp, mut budget)?)
+        .None => {
+            if data_dir.len() > 0u64 {
+                st_bk_read_budgeted_optional(st_join_path(data_dir, "vault.bin"), mut budget)?
+            } else {
+                Option<Vec<u8>>.None
+            }
+        }
+    }
+    if vault_opt is .Some(ref_b) {
+        let bv: [u8] = ref_b.view_of()
+        digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_VAULT, sha256: st_sha256_hex(bv) })
+    }
+
+    let homekit_opt: Option<Vec<u8>> = match opts.homekit_pairing_path {
+        .Some(hp) => Option<Vec<u8>>.Some(st_bk_read_budgeted_required(hp, mut budget)?)
+        .None => {
+            if data_dir.len() > 0u64 {
+                let hk_cands: Vec<str> = [
+                    st_join_path(data_dir, "homekit-pairings.json"),
+                    st_join_path(st_join_path(data_dir, "homekit"), "pairings.bin"),
+                ]
+                st_bk_read_first_existing(hk_cands, mut budget)?
+            } else {
+                Option<Vec<u8>>.None
+            }
+        }
+    }
+    if homekit_opt is .Some(ref_b) {
+        let bv: [u8] = ref_b.view_of()
+        digests.push(BackupEntryDigest { entry: ST_BK_ENTRY_HOMEKIT, sha256: st_sha256_hex(bv) })
+    }
+
+    let extra_keys: Vec<StBkNamedBlob> = Vec.new<StBkNamedBlob>()
+    for i in 0u64..opts.extra_keys.len() {
+        let ek_name: str = opts.extra_keys[i].name.clone()
+        let ek_path: str = opts.extra_keys[i].path.clone()
+        if !backup_is_valid_entry_name(ek_name) {
+            fail .UnsafePath { rel_path: ek_name }
+        }
+        if st_bk_find_blob(extra_keys, ek_name) {
+            fail .InvalidConfig { detail: "duplicate extra key file name '$ek_name'" }
+        }
+        let b: Vec<u8> = st_bk_read_budgeted_required(ek_path, mut budget)?
+        extra_keys.push(StBkNamedBlob { name: move ek_name, bytes: move b })
+    }
+    if data_dir.len() > 0u64 {
+        st_bk_maybe_add_extra_file("vault.key", st_join_path(data_dir, "vault.key"), mut budget, mut extra_keys)?
+        st_bk_maybe_add_extra_file("access-token", st_join_path(data_dir, "access-token"), mut budget, mut extra_keys)?
+        st_bk_maybe_add_extra_file("config-home.toml", st_join_path(st_join_path(data_dir, "config"), "home.toml"), mut budget, mut extra_keys)?
+        st_bk_collect_dir_keys(st_join_path(data_dir, "integrations"), "integration-", ".toml", mut budget, mut extra_keys)?
+        st_bk_collect_dir_keys(st_join_path(data_dir, "plugin-state"), "plugin-state-", ".json", mut budget, mut extra_keys)?
+        st_bk_collect_dir_keys(st_join_path(data_dir, "plugin-settings"), "plugin-settings-", ".json", mut budget, mut extra_keys)?
+        st_bk_collect_dir_keys(st_join_path(st_join_path(data_dir, "config"), "flows"), "config-flow-", "", mut budget, mut extra_keys)?
+        st_bk_collect_dir_keys(st_join_path(data_dir, "keys"), "", "", mut budget, mut extra_keys)?
+    }
+    extra_keys.sort_by(|a: StBkNamedBlob, b: StBkNamedBlob| -> std.Ordering {
+        std.text.cmp(a.name, b.name)
+    })
+
+    let extra_names: Vec<str> = Vec.with_capacity<str>(extra_keys.len())
+    for i in 0u64..extra_keys.len() {
+        let nm: str = extra_keys[i].name.clone()
+        let bv: [u8] = extra_keys[i].bytes.view_of()
+        digests.push(BackupEntryDigest { entry: "$ST_BK_EXTRA_PREFIX$nm", sha256: st_sha256_hex(bv) })
+        extra_names.push(move nm)
+    }
+    digests.sort_by(|a: BackupEntryDigest, b: BackupEntryDigest| -> std.Ordering {
+        std.text.cmp(a.entry, b.entry)
+    })
+
+    let created_at: str = backup_format_rfc3339_utc(now_ns)
+    let manifest = BackupArchiveManifest {
+        version: BACKUP_ARCHIVE_VERSION
+        created_at: created_at.clone()
+        has_config: config_toml is .Some(_)
+        has_rooms: rooms_toml is .Some(_)
+        has_state_db: state_db_opt is .Some(_)
+        flow_count
+        scene_count: 0u64
+        access_count: 0u64
+        has_vault: vault_opt is .Some(_)
+        has_homekit_pairings: homekit_opt is .Some(_)
+        extra_key_files: move extra_names
+        entries_sha256: move digests
+    }
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("manifest")
+    st_bk_write_manifest_fields(mut w, manifest)
+    match config_toml {
+        .Some(t) => w.field_str("config_toml", t)
+        .None => w.field_null("config_toml")
+    }
+    if rooms_toml is .Some(t) {
+        w.field_str("rooms_toml", t)
+    }
+    match state_db_opt {
+        .Some(b) => {
+            let bv: [u8] = b.view_of()
+            w.field_str("state_db_b64", std.enc.base64_str(bv, std.enc.Base64.Standard))
+        }
+        .None => w.field_null("state_db_b64")
+    }
+    try {
+        w.field_raw("active_flows", flows_json)?
+    } catch {
+        std.json.Bad { .. } => fail .BackupCorrupt { detail: "failed to encode active_flows" }
+    }
+    match vault_opt {
+        .Some(b) => {
+            let bv: [u8] = b.view_of()
+            w.field_str("vault_b64", std.enc.base64_str(bv, std.enc.Base64.Standard))
+        }
+        .None => w.field_null("vault_b64")
+    }
+    match homekit_opt {
+        .Some(b) => {
+            let bv: [u8] = b.view_of()
+            w.field_str("homekit_pairings_b64", std.enc.base64_str(bv, std.enc.Base64.Standard))
+        }
+        .None => w.field_null("homekit_pairings_b64")
+    }
+    w.key("extra_key_files")
+    w.begin_object()
+    for i in 0u64..extra_keys.len() {
+        let bv: [u8] = extra_keys[i].bytes.view_of()
+        w.field_str(extra_keys[i].name, std.enc.base64_str(bv, std.enc.Base64.Standard))
+    }
+    w.end_object()
+    w.end_object()
+    let bundle_json: str = w.finish()
+    defer std.text.zeroize(mut bundle_json)
+
+    let frame: std.bytes.Bytes = st_bk_seal_frame(bundle_json, passphrase, kdf, salt, nonce, created_at)?
+    let frame_view: [u8] = frame.view_of()
+    st_bk_write_dest(dest_path, frame_view, opts.replace)?
+    manifest
+}
+
+/// Deterministic helper creating a binary `WRATHBK1` archive with caller-supplied 32B salt and 12B nonce.
+priv fn st_bk_create_archive_with_nonce(
+    opts: BackupCreateOptions,
+    dest_path: str,
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    salt: [u8; 32],
+    nonce: [u8; 12],
+    now_ns: i64,
+) -> BackupArchiveManifest needs { std.sys.Fs } fails { StoreError } {
+    st_bk_create_archive_with_nonce_src(
+        opts,
+        dest_path,
+        passphrase,
+        kdf,
+        salt,
+        nonce,
+        now_ns,
+        move StBkStateSource.RawFs,
+    )?
+}
+
+priv fn st_bk_gen_salt_nonce() -> ([u8; 32], [u8; 12]) needs { std.sys.Random } fails { StoreError } {
+    let salt_vec: Vec<u8> = try {
+        std.sys.Random.bytes(ST_BK_SALT_LEN)?
+    } catch {
+        std.os.Errno { code } => fail .VaultFailed { detail: "random salt failed: errno $code" }
+    }
+    if salt_vec.len() != ST_BK_SALT_LEN {
+        fail .VaultFailed { detail: "random salt returned unexpected length" }
+    }
+    let nonce_vec: Vec<u8> = try {
+        std.sys.Random.bytes(ST_BK_NONCE_LEN)?
+    } catch {
+        std.os.Errno { code } => fail .VaultFailed { detail: "random nonce failed: errno $code" }
+    }
+    if nonce_vec.len() != ST_BK_NONCE_LEN {
+        fail .VaultFailed { detail: "random nonce returned unexpected length" }
+    }
+    let salt: [u8; 32] = [0u8; 32]
+    let nonce: [u8; 12] = [0u8; 12]
+    let sv: [u8] = salt_vec.view_of()
+    let nv: [u8] = nonce_vec.view_of()
+    let _ = std.slice.copy_bytes(mut salt, sv)
+    let _ = std.slice.copy_bytes(mut nonce, nv)
+    (salt, nonce)
+}
+
+/// Creates a Rust-compatible binary `WRATHBK1` archive using fresh CSPRNG 32B salt and 12B nonce.
+/// Reads `state.db` directly from `std.sys.Fs`; for live WAL-mode databases on a real filesystem,
+/// prefer `backup_create_archive_sql`.
+pub fn backup_create_archive(
+    opts: BackupCreateOptions,
+    dest_path: str,
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    now_ns: i64,
+) -> BackupArchiveManifest needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    st_bk_check_passphrase(passphrase)?
+    st_bk_validate_kdf(kdf)?
+    let (salt, nonce): ([u8; 32], [u8; 12]) = st_bk_gen_salt_nonce()?
+    st_bk_create_archive_with_nonce(opts, dest_path, passphrase, kdf, salt, nonce, now_ns)?
+}
+
+/// Creates a Rust-compatible binary `WRATHBK1` archive using fresh CSPRNG 32B salt and 12B nonce,
+/// snapshotting `state.db` via SQLite's online backup API (`wrath_hw.sql_backup_to`) into a
+/// temporary file and failing closed if online backup fails or is unavailable on a native filesystem.
+pub fn backup_create_archive_sql(
+    opts: BackupCreateOptions,
+    dest_path: str,
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    now_ns: i64,
+) -> BackupArchiveManifest
+    needs { std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys, wrath_hw.WrathSqlBackupSys }
+    fails { StoreError }
+{
+    st_bk_check_dest_available(dest_path, opts.replace)?
+    st_bk_check_passphrase(passphrase)?
+    st_bk_validate_kdf(kdf)?
+    let (salt, nonce): ([u8; 32], [u8; 12]) = st_bk_gen_salt_nonce()?
+    let state_src: StBkStateSource = st_bk_snapshot_state_db_sql(opts, dest_path)?
+    st_bk_create_archive_with_nonce_src(
+        opts,
+        dest_path,
+        passphrase,
+        kdf,
+        salt,
+        nonce,
+        now_ns,
+        move state_src,
+    )?
+}
+
+/// Verifies a Rust-compatible binary `WRATHBK1` archive and returns its authenticated manifest.
+pub fn backup_verify_archive(
+    archive_path: str,
+    passphrase: [u8],
+) -> BackupArchiveManifest needs { std.sys.Fs } fails { StoreError } {
+    st_bk_open_archive(archive_path, passphrase)?.manifest
+}
+
+priv enum StBkLockStat {
+    Missing
+    File
+    FailClosed
+}
+
+priv fn st_bk_is_file_locked(lock_path: str) -> bool needs { std.sys.Fs } {
+    let lstat_state: StBkLockStat = try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(lock_path)?
+        if st.kind is std.sys.FileKind.File {
+            StBkLockStat.File
+        } else {
+            StBkLockStat.FailClosed
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                StBkLockStat.Missing
+            } else {
+                StBkLockStat.FailClosed
+            }
+        }
+    }
+    match lstat_state {
+        StBkLockStat.Missing => return false
+        StBkLockStat.FailClosed => return true
+        StBkLockStat.File => {}
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result<std.os.Fd, std.sys.IoError>.Ok {
+            value: std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteNoFollow)?
+        }
+    } catch {
+        err => Result<std.os.Fd, std.sys.IoError>.Err { error: err }
+    }
+    match move fd_res {
+        Result.Err { error } => !(error.kind is std.sys.IoKind.NotFound)
+        Result.Ok { value: fd } => {
+            let busy: bool = try {
+                std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+                let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            std.sys.close_quiet(move fd)
+            busy
+        }
+    }
+}
+
+/// Returns true iff a Wrath hub currently holds the advisory lock in `data_dir`.
+pub fn backup_is_hub_running(data_dir: str) -> bool needs { std.sys.Fs } {
+    let base: str = st_normalize_dir(data_dir)
+    if base.len() == 0u64 {
+        return false
+    }
+    if st_bk_is_file_locked(st_join_path(base, BACKUP_HUB_LOCK_FILE)) {
+        return true
+    }
+    st_bk_is_file_locked(st_join_path(base, ".lock"))
+}
+
+/// Returns sorted entry names already inside `target_dir` (empty if absent or empty; dirs end with `/`).
+pub fn backup_target_contents(target_dir: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(st) = st_lstat_optional(target_dir)? else {
+        return Vec.new<str>()
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail .SymlinkRefused { path: target_dir.clone() }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail .IoFailed { detail: "$target_dir: exists and is not a directory" }
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(target_dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: st_format_io(kind, ep) }
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for i in 0u64..entries.len() {
+        let nm: str = entries[i].name
+        if nm == "." || nm == ".." {
+            continue
+        }
+        if entries[i].kind is std.sys.FileKind.Dir {
+            names.push("$nm/")
+        } else {
+            names.push(nm.clone())
+        }
+    }
+    names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    names
+}
+
+/// Lists `.wrathbak` archive files in `dir`, newest first (empty if `dir` does not exist).
+pub fn backup_list_archives(dir: str) -> Vec<BackupListEntry> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(st) = st_lstat_optional(dir)? else {
+        return Vec.new<BackupListEntry>()
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail .SymlinkRefused { path: dir.clone() }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail .IoFailed { detail: "$dir: exists and is not a directory" }
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: st_format_io(kind, ep) }
+    }
+    let out: Vec<BackupListEntry> = Vec.new<BackupListEntry>()
+    for i in 0u64..entries.len() {
+        let nm: str = entries[i].name
+        if nm == "." || nm == ".." || !std.text.ends_with(nm, BACKUP_ARCHIVE_EXT) {
+            continue
+        }
+        let full: str = st_join_path(dir, nm)
+        let .Some(cst) = st_lstat_optional(full)? else {
+            continue
+        }
+        if !(cst.kind is std.sys.FileKind.File) {
+            continue
+        }
+        let mns: i64 = cst.modified.ns
+        out.push(BackupListEntry {
+            name: nm.clone()
+            path: move full
+            size_bytes: cst.len
+            modified_at_ns: mns
+            modified_at: backup_format_rfc3339_utc(mns)
+        })
+    }
+    out.sort_by(|a: BackupListEntry, b: BackupListEntry| -> std.Ordering {
+        if a.modified_at_ns > b.modified_at_ns {
+            std.Ordering.Less
+        } else if a.modified_at_ns < b.modified_at_ns {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(b.name, a.name)
+        }
+    })
+    out
+}
+
+priv fn st_bk_str_to_vec(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push_bytes(s)
+    v
+}
+
+priv fn st_bk_extra_key_rel_paths(name: str) -> Vec<str> {
+    if name == "vault.key" {
+        return ["vault.key", "keys/vault.key"]
+    }
+    if name == "access-token" {
+        return ["access-token"]
+    }
+    if name == "config-home.toml" {
+        return ["config/home.toml"]
+    }
+    if st_bk_strip_prefix(name, "integration-") is .Some(rest) {
+        if st_bk_strip_suffix(rest, ".toml") is .Some(id) {
+            if id.len() > 0u64 && st_is_valid_integration_id(id) {
+                return ["integrations/$id.toml"]
+            }
+        }
+    }
+    if st_bk_strip_prefix(name, "plugin-state-") is .Some(rest) {
+        if st_bk_strip_suffix(rest, ".json") is .Some(id) {
+            if id.len() > 0u64 && st_is_valid_integration_id(id) {
+                return ["plugin-state/$id.json"]
+            }
+        }
+    }
+    if st_bk_strip_prefix(name, "plugin-settings-") is .Some(rest) {
+        if st_bk_strip_suffix(rest, ".json") is .Some(id) {
+            if id.len() > 0u64 && st_is_valid_integration_id(id) {
+                return ["plugin-settings/$id.json"]
+            }
+        }
+    }
+    if st_bk_strip_prefix(name, "config-flow-") is .Some(file) {
+        if file.len() > 0u64 && backup_is_valid_entry_name(file) {
+            return ["config/flows/$file"]
+        }
+    }
+    ["keys/$name"]
+}
+
+/// Walks every existing prefix of `path` (from outermost component through `path` itself)
+/// and fails with `StoreError.SymlinkRefused` if any component is a symbolic link.
+priv fn st_reject_symlink_ancestors(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let norm: str = st_normalize_dir(path)
+    let n: u64 = norm.len()
+    if n == 0u64 || norm == "/" {
+        return
+    }
+    let start: u64 = if norm.byte(0u64) == '/' { 1u64 } else { 0u64 }
+    for i in start..n {
+        if norm.byte(i) == '/' && i > start && norm.byte(i - 1u64) != '/' {
+            let prefix: str = norm[0u64..i].clone()
+            if prefix != "/" {
+                st_reject_symlink_if_exists(prefix)?
+            }
+        }
+    }
+    st_reject_symlink_if_exists(norm)?
+}
+
+priv fn st_reject_existing_symlink_chain(base: str, rel_path: str) needs { std.sys.Fs } fails { StoreError } {
+    let n: u64 = rel_path.len()
+    for i in 0u64..n {
+        if rel_path.byte(i) == '/' {
+            let prefix: str = rel_path[0u64..i].clone()
+            st_reject_symlink_if_exists(st_join_path(base, prefix))?
+        }
+    }
+    st_reject_symlink_if_exists(st_join_path(base, rel_path))?
+}
+
+priv fn st_create_stage_dir(parent_dir: str, leaf: str, tag: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0u64..64u64 {
+        let nonce: u64 = std.u64.wrapping_add(seed, attempt)
+        let cand: str = st_join_path(parent_dir, ".$leaf.$tag-$pid-$nonce")
+        let created: bool = try {
+            std.sys.Fs.create_dir_mode(cand, ST_DIR_MODE)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is std.sys.IoKind.Exists {
+                    false
+                } else {
+                    fail .IoFailed { detail: st_format_io(kind, ep) }
+                }
+            }
+        }
+        if created {
+            return cand
+        }
+    }
+    fail .IoFailed { detail: "$parent_dir: failed to allocate unique staging directory" }
+}
+
+priv fn st_pick_unused_sibling(parent_dir: str, leaf: str, tag: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0u64..64u64 {
+        let nonce: u64 = std.u64.wrapping_add(seed, attempt)
+        let cand: str = st_join_path(parent_dir, ".$leaf.$tag-$pid-$nonce")
+        if st_lstat_optional(cand)? is .None {
+            return cand
+        }
+    }
+    fail .IoFailed { detail: "$parent_dir: failed to allocate backup swap path" }
+}
+
+priv fn st_bk_push_plan_unique(
+    mut plans: Vec<StBkWritePlan>,
+    mut seen_final: Vec<str>,
+    entry_key: str,
+    final_path: str,
+    move rel_in_stage: Option<str>,
+    move bytes: Vec<u8>,
+) fails { StoreError } {
+    if st_contains_str(seen_final, final_path) {
+        fail .BackupCorrupt { detail: "duplicate restore target for $entry_key: $final_path" }
+    }
+    seen_final.push(final_path.clone())
+    let bv: [u8] = bytes.view_of()
+    let sha: str = st_sha256_hex(bv)
+    plans.push(StBkWritePlan {
+        entry_key: entry_key.clone()
+        final_path: final_path.clone()
+        rel_in_stage: move rel_in_stage
+        bytes: move bytes
+        sha256_hex: move sha
+    })
+}
+
+priv fn st_bk_remove_sqlite_sidecars(db_path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("$db_path-wal")
+    let _ = try std.sys.Fs.remove("$db_path-shm")
+}
+
+/// Verifies, stages, read-back checks, and atomically swaps a `WRATHBK1` backup into `opts.target_dir`.
+/// Refuses if a hub lock is held in `target_dir`, or if `target_dir` is non-empty without `opts.replace`.
+pub fn backup_restore_archive(
+    archive_path: str,
+    opts: BackupRestoreOptions,
+    passphrase: [u8],
+) -> BackupRestoreReport needs { std.sys.Fs } fails { StoreError } {
+    let base: str = st_normalize_dir(opts.target_dir)
+    if base.len() == 0u64 || base == "/" {
+        fail .InvalidConfig { detail: "restore target_dir must be a non-root path" }
+    }
+    st_reject_symlink_ancestors(base)?
+    if backup_is_hub_running(base) {
+        fail .IoFailed { detail: "the hub is running with data in $base. Stop the hub first, then restore" }
+    }
+    let existing_check: Option<std.sys.Stat> = st_lstat_optional(base)?
+    if existing_check is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: base.clone() }
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail .IoFailed { detail: "$base: exists and is not a directory" }
+        }
+    }
+    let outside_config_path: Option<str> = Option<str>.None
+    let config_rel_in_stage: str = "wrath.toml"
+    if opts.config_out is .Some(cp) {
+        if cp.len() == 0u64 || cp == "/" || std.text.ends_with(cp, "/") || cp == base {
+            fail .InvalidConfig { detail: "config_out must be a file path" }
+        }
+        if st_lstat_optional(cp)? is .Some(cst) {
+            if cst.kind is std.sys.FileKind.Symlink {
+                fail .SymlinkRefused { path: cp.clone() }
+            }
+            if cst.kind is std.sys.FileKind.Dir {
+                fail .IoFailed { detail: "$cp: is a directory" }
+            }
+        }
+        let base_prefix: str = "$base/"
+        if st_bk_strip_prefix(cp, base_prefix) is .Some(rel) {
+            if !st_bk_is_safe_rel_path(rel) {
+                fail .UnsafePath { rel_path: rel.clone() }
+            }
+            config_rel_in_stage = rel.clone()
+        } else {
+            st_reject_symlink_ancestors(cp)?
+            outside_config_path = Option<str>.Some(cp.clone())
+        }
+    }
+    if !opts.replace {
+        let present: Vec<str> = backup_target_contents(base)?
+        if present.len() > 0u64 {
+            fail .IoFailed { detail: "$base: is not empty (pass --replace to overwrite)" }
+        }
+        if outside_config_path is .Some(ocp) {
+            if st_lstat_optional(ocp)? is .Some(_) {
+                fail .IoFailed { detail: "$ocp: already exists (pass --replace to overwrite)" }
+            }
+        }
+    }
+
+    let opened: StBkOpened = st_bk_open_archive(archive_path, passphrase)?
+    let StBkOpened {
+        manifest,
+        created_at_ns: _,
+        config_toml,
+        rooms_toml,
+        state_db,
+        flows_json,
+        vault,
+        homekit_pairings,
+        extra_keys,
+    } = move opened
+
+    let plans: Vec<StBkWritePlan> = Vec.new<StBkWritePlan>()
+    let seen_final: Vec<str> = Vec.new<str>()
+    if config_toml is .Some(t) {
+        let cfg_bytes: Vec<u8> = st_bk_str_to_vec(t)
+        match outside_config_path {
+            .Some(ocp) => {
+                let no_rel: Option<str> = Option<str>.None
+                st_bk_push_plan_unique(mut plans, mut seen_final, ST_BK_ENTRY_CONFIG, ocp, move no_rel, move cfg_bytes)?
+            }
+            .None => {
+                let rel_opt: Option<str> = Option<str>.Some(config_rel_in_stage.clone())
+                st_bk_push_plan_unique(mut plans, mut seen_final, ST_BK_ENTRY_CONFIG, st_join_path(base, config_rel_in_stage), move rel_opt, move cfg_bytes)?
+            }
+        }
+    }
+    if rooms_toml is .Some(t) {
+        let rm_bytes: Vec<u8> = st_bk_str_to_vec(t)
+        let rel_opt: Option<str> = Option<str>.Some("config/rooms.toml")
+        st_bk_push_plan_unique(mut plans, mut seen_final, ST_BK_ENTRY_ROOMS, st_join_path(base, "config/rooms.toml"), move rel_opt, move rm_bytes)?
+    }
+    match move state_db {
+        .Some(b) => {
+            let rel_opt: Option<str> = Option<str>.Some("state.db")
+            st_bk_push_plan_unique(mut plans, mut seen_final, ST_BK_ENTRY_STATE_DB, st_join_path(base, "state.db"), move rel_opt, move b)?
+        }
+        .None => {}
+    }
+    if manifest.flow_count > 0u64 {
+        let fl_bytes: Vec<u8> = st_bk_str_to_vec(flows_json)
+        let rel_opt: Option<str> = Option<str>.Some("flows.json")
+        st_bk_push_plan_unique(mut plans, mut seen_final, ST_BK_ENTRY_FLOWS, st_join_path(base, "flows.json"), move rel_opt, move fl_bytes)?
+    }
+    match move vault {
+        .Some(b) => {
+            let rel_opt: Option<str> = Option<str>.Some("vault.bin")
+            st_bk_push_plan_unique(mut plans, mut seen_final, ST_BK_ENTRY_VAULT, st_join_path(base, "vault.bin"), move rel_opt, move b)?
+        }
+        .None => {}
+    }
+    match move homekit_pairings {
+        .Some(b) => {
+            let rel_opt: Option<str> = Option<str>.Some("homekit-pairings.json")
+            st_bk_push_plan_unique(mut plans, mut seen_final, ST_BK_ENTRY_HOMEKIT, st_join_path(base, "homekit-pairings.json"), move rel_opt, move b)?
+        }
+        .None => {}
+    }
+    for i in 0u64..extra_keys.len() {
+        let nm: str = extra_keys[i].name
+        let rels: Vec<str> = st_bk_extra_key_rel_paths(nm)
+        for j in 0u64..rels.len() {
+            let rel: str = rels[j]
+            let copy: Vec<u8> = extra_keys[i].bytes.clone()
+            let rel_opt: Option<str> = Option<str>.Some(rel.clone())
+            st_bk_push_plan_unique(mut plans, mut seen_final, "$ST_BK_EXTRA_PREFIX$nm", st_join_path(base, rel), move rel_opt, move copy)?
+        }
+    }
+
+    if existing_check is .Some(_) {
+        for i in 0u64..plans.len() {
+            if plans[i].rel_in_stage is .Some(rel) {
+                st_reject_existing_symlink_chain(base, rel)?
+            }
+        }
+    }
+
+    let parent_dir: str = match st_parent_dir(base) {
+        Option.Some { value: p } => {
+            st_reject_symlink_ancestors(p)?
+            st_ensure_dir(p)?
+            p
+        }
+        Option.None => "."
+    }
+    let leaf: str = st_leaf_name(base)
+    let stage_dir: str = st_create_stage_dir(parent_dir, leaf, "restore-stage")?
+    let cfg_temp_opt: Option<str> = Option<str>.None
+    if outside_config_path is .Some(ocp) && manifest.has_config {
+        let cfg_parent: str = match st_parent_dir(ocp) {
+            .Some(p) => {
+                let pe: Option<StoreError> = try {
+                    st_reject_symlink_ancestors(p)?
+                    st_ensure_dir(p)?
+                    Option<StoreError>.None
+                } catch { e => Option<StoreError>.Some(e) }
+                if pe is .Some(e) {
+                    let _ = try std.sys.Fs.remove_tree(stage_dir)
+                    fail e
+                }
+                p
+            }
+            .None => "."
+        }
+        let cfg_leaf: str = st_leaf_name(ocp)
+        let picked: str = try {
+            st_pick_unused_sibling(cfg_parent, cfg_leaf, "restore-cfg")?
+        } catch {
+            e => {
+                let _ = try std.sys.Fs.remove_tree(stage_dir)
+                fail e
+            }
+        }
+        cfg_temp_opt = Option<str>.Some(move picked)
+    }
+
+    let stage_err: Option<StoreError> = try {
+        ensure_data_dirs(store_paths_for(stage_dir))?
+        for i in 0u64..plans.len() {
+            let target: str = match plans[i].rel_in_stage {
+                .Some(rel) => st_join_path(stage_dir, rel)
+                .None => {
+                    let .Some(ct) = cfg_temp_opt else {
+                        fail .InvalidConfig { detail: "missing staged config_out path" }
+                    }
+                    ct.clone()
+                }
+            }
+            if st_parent_dir(target) is .Some(sp) {
+                st_ensure_dir(sp)?
+            }
+            if plans[i].entry_key == ST_BK_ENTRY_STATE_DB {
+                st_bk_remove_sqlite_sidecars(target)
+            }
+            let bv: [u8] = plans[i].bytes.view_of()
+            st_write_atomic_mode(target, bv, ST_SECRET_FILE_MODE)?
+            let readback: Vec<u8> = st_read_file_required(target, ST_BK_MAX_SOURCE_BYTES)?
+            let rbv: [u8] = readback.view_of()
+            if !std.crypto.ct_eq(st_sha256_hex(rbv), plans[i].sha256_hex) {
+                fail .BackupChecksumMismatch { rel_path: plans[i].entry_key.clone() }
+            }
+        }
+        Option<StoreError>.None
+    } catch {
+        e => Option<StoreError>.Some(e)
+    }
+    if stage_err is .Some(e) {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+        fail e
+    }
+
+    let precommit_err: Option<StoreError> = try {
+        st_reject_symlink_ancestors(base)?
+        st_reject_symlink_ancestors(stage_dir)?
+        if outside_config_path is .Some(ocp) {
+            st_reject_symlink_ancestors(ocp)?
+        }
+        if backup_is_hub_running(base) {
+            fail .IoFailed { detail: "the hub is running with data in $base. Stop the hub first, then restore" }
+        }
+        if !opts.replace {
+            let present: Vec<str> = backup_target_contents(base)?
+            if present.len() > 0u64 {
+                fail .IoFailed { detail: "$base: is not empty (pass --replace to overwrite)" }
+            }
+            if outside_config_path is .Some(ocp) {
+                if st_lstat_optional(ocp)? is .Some(_) {
+                    fail .IoFailed { detail: "$ocp: already exists (pass --replace to overwrite)" }
+                }
+            }
+        }
+        Option<StoreError>.None
+    } catch {
+        e => Option<StoreError>.Some(e)
+    }
+    if precommit_err is .Some(e) {
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+        fail e
+    }
+
+    let existing_opt: Option<std.sys.Stat> = try {
+        st_lstat_optional(base)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+            fail e
+        }
+    }
+    let prev_dir_opt: Option<str> = Option<str>.None
+    if existing_opt is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+            fail .SymlinkRefused { path: base }
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+            fail .IoFailed { detail: "$base: exists and is not a directory" }
+        }
+        let prev_dir: str = try {
+            st_pick_unused_sibling(parent_dir, leaf, "restore-prev")?
+        } catch {
+            e => {
+                let _ = try std.sys.Fs.remove_tree(stage_dir)
+                if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+                fail e
+            }
+        }
+        try {
+            std.sys.Fs.rename(base, prev_dir)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                let _ = try std.sys.Fs.remove_tree(stage_dir)
+                if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+                fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+        }
+        let swap_err: Option<StoreError> = try {
+            std.sys.Fs.rename(stage_dir, base)?
+            Option<StoreError>.None
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+            }
+        }
+        if swap_err is .Some(e) {
+            let _ = try std.sys.Fs.rename(prev_dir, base)
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+            fail e
+        }
+        prev_dir_opt = Option<str>.Some(move prev_dir)
+    } else {
+        try {
+            std.sys.Fs.rename(stage_dir, base)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                let _ = try std.sys.Fs.remove_tree(stage_dir)
+                if cfg_temp_opt is .Some(ct) { let _ = try std.sys.Fs.remove(ct) }
+                fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+        }
+    }
+
+    if cfg_temp_opt is .Some(ct) {
+        if outside_config_path is .Some(ocp) {
+            let sym_err: Option<StoreError> = try {
+                st_reject_symlink_ancestors(ocp)?
+                Option<StoreError>.None
+            } catch {
+                e => Option<StoreError>.Some(e)
+            }
+            let cfg_err: Option<StoreError> = match move sym_err {
+                .Some(se) => Option<StoreError>.Some(move se)
+                .None => {
+                try {
+                    std.sys.Fs.rename(ct, ocp)?
+                    Option<StoreError>.None
+                } catch {
+                    std.sys.IoError { kind, path: ep } => {
+                        Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+                    }
+                }
+                }
+            }
+            if cfg_err is .Some(e) {
+                let _ = try std.sys.Fs.rename(base, stage_dir)
+                let _ = try std.sys.Fs.remove_tree(stage_dir)
+                let _ = try std.sys.Fs.remove(ct)
+                if prev_dir_opt is .Some(prev_dir) {
+                    let _ = try std.sys.Fs.rename(prev_dir, base)
+                }
+                fail e
+            }
+        }
+    }
+    if prev_dir_opt is .Some(prev_dir) {
+        let _ = try std.sys.Fs.remove_tree(prev_dir)
+    }
+
+    let restored_files: Vec<str> = Vec.with_capacity<str>(plans.len())
+    for i in 0u64..plans.len() {
+        restored_files.push(plans[i].final_path.clone())
+    }
+    BackupRestoreReport {
+        manifest: move manifest
+        restored_files: move restored_files
+        restored_flows_json: move flows_json
+    }
+}
+
+priv fn st_bk_opts_from_paths(paths: StorePaths, replace: bool) -> BackupCreateOptions {
+    BackupCreateOptions {
+        data_dir: paths.data_dir.clone()
+        config_path: Option<str>.None
+        rooms_path: Option<str>.None
+        state_db_path: Option<str>.None
+        vault_path: Option<str>.None
+        homekit_pairing_path: Option<str>.None
+        flows_path: Option<str>.None
+        extra_keys: Vec.new<BackupExtraKey>()
+        replace: replace
+    }
+}
+
+priv fn st_bk_manifest_to_legacy(m: BackupArchiveManifest, created_at_ns: i64, hub_name: str) -> BackupManifest {
+    let files: Vec<BackupFileEntry> = Vec.with_capacity<BackupFileEntry>(m.entries_sha256.len())
+    for i in 0u64..m.entries_sha256.len() {
+        files.push(BackupFileEntry {
+            rel_path: m.entries_sha256[i].entry.clone()
+            sha256_hex: m.entries_sha256[i].sha256.clone()
+            size_bytes: 0u64
+            content_b64: ""
+        })
+    }
+    BackupManifest {
+        magic: BACKUP_MAGIC
+        schema_version: m.version
+        created_at_ns: created_at_ns
+        hub_name: hub_name.clone()
+        files: move files
+    }
+}
+
+priv fn st_bk_hub_name_from_config(config_toml: Option<str>) -> str {
+    if config_toml is .Some(text) {
+        if st_toml_extract_hub_name(text) is .Some(name) {
+            return name
+        }
+    }
+    ""
+}
+
+/// Deterministic backup creation helper for unit tests (32-byte salt, 12-byte nonce).
+priv fn st_bk_read_hub_name(toml_path: str) -> str needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try {
+        let data: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(toml_path, ST_MAX_FILE_BYTES)?
+        Option<Vec<u8>>.Some(std.bytes.Bytes.into_vec(move data))
+    } catch {
+        std.sys.IoError { .. } => Option<Vec<u8>>.None
+    }
+    let .Some(raw) = raw_opt else { return "" }
+    let text_opt: Option<str> = try {
+        Option<str>.Some(std.text.from_utf8(raw)?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+    st_bk_hub_name_from_config(text_opt)
+}
+
+priv fn backup_create_with_nonce(
+    paths: StorePaths,
+    dest_path: str,
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    salt: [u8; 32],
+    nonce: [u8; 12],
+    now_ns: i64,
+) -> BackupManifest needs { std.sys.Fs } fails { StoreError } {
+    let opts: BackupCreateOptions = st_bk_opts_from_paths(paths, false)
+    let m: BackupArchiveManifest = st_bk_create_archive_with_nonce(opts, dest_path, passphrase, kdf, salt, nonce, now_ns)?
+    let hub_name: str = if m.has_config { st_bk_read_hub_name(paths.toml_config_file) } else { "" }
+    st_bk_manifest_to_legacy(m, now_ns, hub_name)
+}
+
+/// Creates a Rust-compatible binary `WRATHBK1` backup at `dest_path` using fresh CSPRNG salt and nonce.
+/// Refuses to overwrite an existing `dest_path`.
+pub fn backup_create(
+    paths: StorePaths,
+    dest_path: str,
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    now_ns: i64,
+) -> BackupManifest needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    let opts: BackupCreateOptions = st_bk_opts_from_paths(paths, false)
+    let m: BackupArchiveManifest = backup_create_archive(opts, dest_path, passphrase, kdf, now_ns)?
+    let hub_name: str = if m.has_config { st_bk_read_hub_name(paths.toml_config_file) } else { "" }
+    st_bk_manifest_to_legacy(m, now_ns, hub_name)
+}
+
+/// Creates a Rust-compatible binary `WRATHBK1` backup at `dest_path` using fresh CSPRNG salt and nonce,
+/// snapshotting `state.db` via SQLite's online backup API (`wrath_hw.sql_backup_to`) on real OS filesystems.
+/// Refuses to overwrite an existing `dest_path`.
+pub fn backup_create_sql(
+    paths: StorePaths,
+    dest_path: str,
+    passphrase: [u8],
+    kdf: wrath_vault.KdfParams,
+    now_ns: i64,
+) -> BackupManifest
+    needs { std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys, wrath_hw.WrathSqlBackupSys }
+    fails { StoreError }
+{
+    let opts: BackupCreateOptions = st_bk_opts_from_paths(paths, false)
+    let m: BackupArchiveManifest = backup_create_archive_sql(opts, dest_path, passphrase, kdf, now_ns)?
+    let hub_name: str = if m.has_config { st_bk_read_hub_name(paths.toml_config_file) } else { "" }
+    st_bk_manifest_to_legacy(m, now_ns, hub_name)
+}
+
+/// Decrypts and verifies a Rust-compatible binary `WRATHBK1` archive and returns its manifest summary.
+pub fn backup_verify(archive_path: str, passphrase: [u8]) -> BackupManifest needs { std.sys.Fs } fails { StoreError } {
+    let opened: StBkOpened = st_bk_open_archive(archive_path, passphrase)?
+    st_bk_manifest_to_legacy(opened.manifest, opened.created_at_ns, st_bk_hub_name_from_config(opened.config_toml))
+}
+
+/// Verifies and atomically restores a Rust-compatible `WRATHBK1` backup into `paths.data_dir`.
+/// Refuses if a hub lock is held or if `paths.data_dir` is non-empty.
+pub fn backup_restore(
+    archive_path: str,
+    paths: StorePaths,
+    passphrase: [u8],
+) -> BackupManifest needs { std.sys.Fs } fails { StoreError } {
+    let opts = BackupRestoreOptions {
+        target_dir: paths.data_dir.clone()
+        config_out: Option<str>.None
+        replace: false
+    }
+    let report: BackupRestoreReport = backup_restore_archive(archive_path, opts, passphrase)?
+    let created_ns: i64 = match st_bk_parse_rfc3339_ns(report.manifest.created_at) {
+        .Some(ns) => ns
+        .None => 0i64
+    }
+    let hub_name: str = if report.manifest.has_config { st_bk_read_hub_name(paths.toml_config_file) } else { "" }
+    st_bk_manifest_to_legacy(report.manifest, created_ns, hub_name)
+}

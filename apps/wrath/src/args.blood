@@ -1,0 +1,840 @@
+namespace wrath
+
+priv const cl_DEFAULT_HOST: str = "127.0.0.1"
+priv const cl_DEFAULT_PORT: u16 = 8787u16
+priv const cl_HTTP_DEFAULT_PORT: u16 = 80u16
+priv const cl_HTTP_SCHEME_LEN: u64 = 7u64
+priv const cl_DEFAULT_TIMEOUT_MS: u64 = 15000u64
+priv const cl_MAX_PORT: u64 = 65535u64
+priv const cl_PREFIX_URL_LEN: u64 = 6u64
+priv const cl_PREFIX_HOST_LEN: u64 = 7u64
+priv const cl_PREFIX_PORT_LEN: u64 = 7u64
+priv const cl_PREFIX_TOKEN_LEN: u64 = 8u64
+priv const cl_PREFIX_CONFIG_LEN: u64 = 9u64
+priv const cl_PREFIX_TIMEOUT_LEN: u64 = 13u64
+priv const cl_PREFIX_LIMIT_LEN: u64 = 8u64
+priv const cl_PREFIX_TO_LEN: u64 = 5u64
+priv const cl_PREFIX_BUCKET_LEN: u64 = 9u64
+priv const cl_PREFIX_KIND_LEN: u64 = 7u64
+priv const cl_PREFIX_OUT_LEN: u64 = 6u64
+priv const cl_PREFIX_FIXTURE_LEN: u64 = 10u64
+priv const cl_PREFIX_DATA_DIR_LEN: u64 = 11u64
+
+/// Global CLI connection and output options.
+@derive(Eq, Show, std.Json)
+pub struct CliOptions {
+    pub host: str
+    pub port: u16
+    pub url: Option<str>
+    pub token: Option<str>
+    pub config_path: Option<str>
+    pub has_url: bool
+    pub has_host: bool
+    pub has_port: bool
+    pub json_output: bool
+    pub dry_run: bool
+    pub timeout_ms: u64
+}
+
+/// Parsed wrath CLI subcommand (covers Wave 0 kernel-step plus everyday and plugin commands).
+@derive(Eq, Show, std.Json)
+pub enum CliCommand {
+    Version
+    Help
+    KernelStep
+    Spec
+    Send { path: str, schema: str, payload_json: str }
+    Set { device: str, field: str, value: str }
+    On { device: str }
+    Off { device: str }
+    Toggle { device: str }
+    Open { device: str }
+    Close { device: str }
+    Lock { device: str }
+    Unlock { device: str }
+    Devices { schema: bool, filter: Option<str> }
+    DeviceShow { device: str }
+    DeviceMove { device: str, room: str }
+    DeviceRename { device: str, new_name: str }
+    Rooms
+    Scenes
+    Routines
+    Integrations
+    Approvals
+    Logs { limit: Option<u64> }
+    History { device: str, bucket: str }
+    Status
+    Watch { pattern: Option<str>, limit: Option<u64> }
+    PluginsSpec
+    PluginsList { data_dir: Option<str> }
+    PluginsNew { id: str, kind: str, out: Option<str> }
+    PluginsTest { path: str, fixture: Option<str> }
+    PluginsInstall { source: str, data_dir: Option<str>, yes: bool }
+    PluginsRemove { id: str, data_dir: Option<str>, yes: bool }
+    PluginsRollback { id: str, data_dir: Option<str> }
+}
+
+/// Structured errors returned by the wrath CLI parser and command runner.
+@derive(Eq, Show, std.Json)
+pub enum CliError {
+    Unwired
+    InvalidArgs { detail: str }
+    Unreachable { timeout: bool, detail: str }
+    HttpFailed { detail: str }
+    ApiFailed { status: u16, code: str, message: str }
+    IoFailed { detail: str }
+}
+
+/// Result of parsing CLI argv into CliOptions and CliCommand.
+@derive(Eq, Show, std.Json)
+pub struct ParsedCli {
+    pub options: CliOptions
+    pub command: CliCommand
+}
+
+/// Returns default CLI connection and output options.
+priv fn cl_default_options() -> CliOptions {
+    CliOptions {
+        host: cl_DEFAULT_HOST
+        port: cl_DEFAULT_PORT
+        url: Option<str>.None
+        token: Option<str>.None
+        config_path: Option<str>.None
+        has_url: false
+        has_host: false
+        has_port: false
+        json_output: false
+        dry_run: false
+        timeout_ms: cl_DEFAULT_TIMEOUT_MS
+    }
+}
+
+/// Returns true if s contains CR, LF, or NUL control bytes.
+priv fn cl_contains_ctl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if s contains ASCII whitespace bytes.
+priv fn cl_contains_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 || b == 32u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a non-empty unsigned base-10 integer without whitespace or sign.
+priv fn cl_parse_u64_strict(raw: str, flag_name: str) -> u64 fails { CliError } {
+    let n = raw.len()
+    if n == 0u64 {
+        fail CliError.InvalidArgs { detail: "empty value for $flag_name" }
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail CliError.InvalidArgs { detail: "invalid integer for $flag_name: $raw" }
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail CliError.InvalidArgs { detail: "integer overflow for $flag_name: $raw" }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Validates and stores a host flag value.
+priv fn cl_set_host(mut opts: CliOptions, val: str) fails { CliError } {
+    if val.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "host must not be empty" }
+    }
+    if cl_contains_ctl(val) || cl_contains_ws(val) {
+        fail CliError.InvalidArgs { detail: "host contains invalid whitespace or control characters" }
+    }
+    opts.host = val.clone()
+}
+
+/// Returns the first byte index equal to target in s, or None.
+priv fn cl_find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Returns true if s starts with ASCII case-insensitive "http://".
+priv fn cl_starts_with_http_scheme(s: str) -> bool {
+    if s.len() < cl_HTTP_SCHEME_LEN {
+        return false
+    }
+    for i in 0u64..cl_HTTP_SCHEME_LEN {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    let prefix = s[0u64..cl_HTTP_SCHEME_LEN].clone()
+    std.text.eq_ignore_ascii_case(prefix, "http://")
+}
+
+/// Parses a strict 1..=65535 port string for a CLI flag.
+priv fn cl_parse_port_value(raw: str, flag_name: str) -> u16 fails { CliError } {
+    let p = cl_parse_u64_strict(raw, flag_name)?
+    if p == 0u64 || p > cl_MAX_PORT {
+        fail CliError.InvalidArgs { detail: "port must be between 1 and 65535" }
+    }
+    p.to_u16()
+}
+
+/// Validates and stores a port flag value in 1..=65535.
+priv fn cl_set_port(mut opts: CliOptions, val: str) fails { CliError } {
+    opts.port = cl_parse_port_value(val, "--port")?
+}
+
+/// Validates an http:// origin URL (optional port and trailing slash) and stores url, host, and port.
+priv fn cl_set_url(mut opts: CliOptions, val: str) fails { CliError } {
+    if val.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "url must not be empty" }
+    }
+    if cl_contains_ctl(val) || cl_contains_ws(val) {
+        fail CliError.InvalidArgs { detail: "url contains invalid whitespace or control characters" }
+    }
+    if !cl_starts_with_http_scheme(val) {
+        fail CliError.InvalidArgs { detail: "url must start with http://" }
+    }
+    let rest = val[cl_HTTP_SCHEME_LEN..val.len()].clone()
+    if cl_find_byte(rest, 63u8) is .Some(_)
+        || cl_find_byte(rest, 35u8) is .Some(_)
+        || cl_find_byte(rest, 92u8) is .Some(_)
+    {
+        fail CliError.InvalidArgs { detail: "url must be an origin without query, fragment, or backslash" }
+    }
+    let auth = match cl_find_byte(rest, 47u8) {
+        .Some(slash) => {
+            if slash + 1u64 != rest.len() {
+                fail CliError.InvalidArgs { detail: "url must not include a path" }
+            }
+            rest[0u64..slash].clone()
+        }
+        .None => rest.clone()
+    }
+    if cl_find_byte(auth, 64u8) is .Some(_) {
+        fail CliError.InvalidArgs { detail: "url must not contain embedded credentials; use --token" }
+    }
+    if auth.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "url must include a host" }
+    }
+    let host_raw: str = ""
+    let port_val: u16 = cl_HTTP_DEFAULT_PORT
+    if auth.byte(0u64) == 91u8 {
+        let .Some(close) = cl_find_byte(auth, 93u8) else {
+            fail CliError.InvalidArgs { detail: "url IPv6 host is missing closing bracket" }
+        }
+        host_raw = auth[1u64..close].clone()
+        if cl_find_byte(host_raw, 91u8) is .Some(_) {
+            fail CliError.InvalidArgs { detail: "url host contains unexpected bracket" }
+        }
+        if close + 1u64 < auth.len() {
+            if auth.byte(close + 1u64) != 58u8 {
+                fail CliError.InvalidArgs { detail: "invalid port delimiter in url" }
+            }
+            port_val = cl_parse_port_value(auth[close + 2u64..auth.len()].clone(), "--url")?
+        }
+    } else {
+        if cl_find_byte(auth, 91u8) is .Some(_) || cl_find_byte(auth, 93u8) is .Some(_) {
+            fail CliError.InvalidArgs { detail: "url host contains unexpected bracket" }
+        }
+        match cl_find_byte(auth, 58u8) {
+            .Some(colon) => {
+                host_raw = auth[0u64..colon].clone()
+                port_val = cl_parse_port_value(auth[colon + 1u64..auth.len()].clone(), "--url")?
+            }
+            .None => {
+                host_raw = auth.clone()
+            }
+        }
+    }
+    cl_set_host(mut opts, host_raw)?
+    opts.port = port_val
+    opts.url = .Some(val.clone())
+}
+
+/// Validates and stores a bearer token value without echoing it in error messages.
+priv fn cl_set_token(mut opts: CliOptions, val: str) fails { CliError } {
+    if val.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "token must not be empty" }
+    }
+    if cl_contains_ctl(val) {
+        fail CliError.InvalidArgs { detail: "token contains invalid control characters" }
+    }
+    opts.token = .Some(val.clone())
+}
+
+/// Validates and stores a --config file path.
+priv fn cl_set_config_path(mut opts: CliOptions, val: str) fails { CliError } {
+    if val.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "config path must not be empty" }
+    }
+    if cl_contains_ctl(val) {
+        fail CliError.InvalidArgs { detail: "config path contains invalid control characters" }
+    }
+    opts.config_path = .Some(val.clone())
+}
+
+/// Validates a history --bucket flag value (5m, 1h, or 1d).
+priv fn cl_parse_bucket(val: str) -> str fails { CliError } {
+    if val == "5m" || val == "1h" || val == "1d" {
+        val.clone()
+    } else {
+        fail CliError.InvalidArgs { detail: "--bucket must be one of 5m, 1h, or 1d" }
+    }
+}
+
+/// Validates a non-empty filesystem path flag value containing no control bytes.
+priv fn cl_parse_path_flag(val: str, flag_name: str) -> str fails { CliError } {
+    if val.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "$flag_name must not be empty" }
+    }
+    if cl_contains_ctl(val) {
+        fail CliError.InvalidArgs { detail: "$flag_name contains invalid control characters" }
+    }
+    val.clone()
+}
+
+/// Validates a `plugins new --kind` transport scaffold value.
+priv fn cl_parse_plugin_kind(val: str) -> str fails { CliError } {
+    if val == "lan-http" || val == "cloud-http" || val == "tcp" || val == "udp" || val == "mqtt" {
+        val.clone()
+    } else {
+        fail CliError.InvalidArgs { detail: "--kind must be one of lan-http, cloud-http, tcp, udp, or mqtt" }
+    }
+}
+
+/// Collected optional flags scoped to `wrath plugins` subcommands.
+priv struct ClPluginFlags {
+    kind: Option<str>
+    out: Option<str>
+    fixture: Option<str>
+    data_dir: Option<str>
+    yes: bool
+}
+
+/// Reads the next argv token for a value-taking flag, failing if absent.
+priv fn cl_next_flag_value(args: Vec<str>, idx: u64, flag_name: str) -> str fails { CliError } {
+    if idx + 1u64 >= args.len() {
+        fail CliError.InvalidArgs { detail: "missing value for $flag_name" }
+    }
+    args[idx + 1u64].clone()
+}
+
+/// Verifies a required positional argument is non-empty.
+priv fn cl_require_non_empty(val: str, label: str) -> str fails { CliError } {
+    if val.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "$label must not be empty" }
+    }
+    val.clone()
+}
+
+/// Returns true when tok looks like a negative numeric literal for `set` value or `send` payload.
+priv fn cl_is_negative_value_arg(tok: str, pos: Vec<str>) -> bool {
+    if pos.len() != 3u64 || (pos[0u64] != "set" && pos[0u64] != "send") {
+        return false
+    }
+    tok.len() >= 2u64 && tok.byte(0u64) == 45u8 && tok.byte(1u64) >= 48u8 && tok.byte(1u64) <= 57u8
+}
+
+/// Returns true when tok starts with '{' (after trimming) or equals '-', for 2-arg `send <name> <json|->`.
+priv fn cl_looks_like_send_payload(tok: str) -> bool {
+    if tok == "-" {
+        return true
+    }
+    let trimmed = std.text.trim_start(tok)
+    trimmed.len() > 0u64 && trimmed.byte(0u64) == '{'
+}
+
+/// Checks exact positional argument count for a subcommand.
+priv fn cl_expect_arity(pos: Vec<str>, expected: u64, usage: str) fails { CliError } {
+    if pos.len() != expected {
+        fail CliError.InvalidArgs { detail: "usage: wrath $usage" }
+    }
+}
+
+/// Parses `wrath devices ...` positional tokens and optional --to flag.
+priv fn cl_parse_devices_cmd(pos: Vec<str>, move_to: Option<str>) -> CliCommand fails { CliError } {
+    let is_move = pos.len() >= 2u64 && pos[1u64] == "move"
+    if move_to is .Some(_) && !is_move {
+        fail CliError.InvalidArgs { detail: "--to is only supported for 'devices move'" }
+    }
+    if pos.len() == 1u64 {
+        return CliCommand.Devices { schema: false, filter: Option<str>.None }
+    }
+    let action = pos[1u64].clone()
+    if action == "show" {
+        cl_expect_arity(pos, 3u64, "devices show <name>")?
+        let device = cl_require_non_empty(pos[2u64], "device")?
+        return CliCommand.DeviceShow { device: move device }
+    }
+    if action == "schema" {
+        if pos.len() == 2u64 {
+            return CliCommand.Devices { schema: true, filter: Option<str>.None }
+        }
+        if pos.len() == 3u64 {
+            let name = cl_require_non_empty(pos[2u64], "device")?
+            return CliCommand.Devices { schema: true, filter: .Some(move name) }
+        }
+        fail CliError.InvalidArgs { detail: "usage: wrath devices schema [name]" }
+    }
+    if action == "move" {
+        cl_expect_arity(pos, 3u64, "devices move <name> --to <room>")?
+        let device = cl_require_non_empty(pos[2u64], "device")?
+        let .Some(room) = move_to else {
+            fail CliError.InvalidArgs { detail: "usage: wrath devices move <name> --to <room>" }
+        }
+        if cl_contains_ctl(room) {
+            fail CliError.InvalidArgs { detail: "room name contains invalid control characters" }
+        }
+        return CliCommand.DeviceMove { device: move device, room: room.clone() }
+    }
+    if action == "rename" {
+        cl_expect_arity(pos, 4u64, "devices rename <name> <new>")?
+        let device = cl_require_non_empty(pos[2u64], "device")?
+        let new_name = pos[3u64].clone()
+        if cl_contains_ctl(new_name) {
+            fail CliError.InvalidArgs { detail: "new name contains invalid control characters" }
+        }
+        return CliCommand.DeviceRename { device: move device, new_name: move new_name }
+    }
+    if pos.len() == 2u64 {
+        return CliCommand.Devices { schema: false, filter: .Some(move action) }
+    }
+    fail CliError.InvalidArgs { detail: "usage: wrath devices [schema] [filter]" }
+}
+
+/// Parses `wrath plugins ...` positional tokens and scoped plugin flags.
+priv fn cl_parse_plugins_cmd(pos: Vec<str>, pflags: ClPluginFlags) -> CliCommand fails { CliError } {
+    if pos.len() < 2u64 {
+        fail CliError.InvalidArgs { detail: "usage: wrath plugins <spec|list|new|test|install|remove|rollback> [args]" }
+    }
+    let action = pos[1u64].clone()
+    let known = action == "spec"
+        || action == "list"
+        || action == "new"
+        || action == "test"
+        || action == "install"
+        || action == "remove"
+        || action == "rollback"
+    if !known {
+        fail CliError.InvalidArgs { detail: "unknown plugins subcommand: $action" }
+    }
+    if pflags.kind is .Some(_) && action != "new" {
+        fail CliError.InvalidArgs { detail: "--kind is only supported for 'plugins new'" }
+    }
+    if pflags.out is .Some(_) && action != "new" {
+        fail CliError.InvalidArgs { detail: "--out is only supported for 'plugins new'" }
+    }
+    if pflags.fixture is .Some(_) && action != "test" {
+        fail CliError.InvalidArgs { detail: "--fixture is only supported for 'plugins test'" }
+    }
+    if pflags.yes && action != "install" && action != "remove" {
+        fail CliError.InvalidArgs { detail: "--yes is only supported for 'plugins install' and 'plugins remove'" }
+    }
+    let takes_data_dir = action == "list" || action == "install" || action == "remove" || action == "rollback"
+    if pflags.data_dir is .Some(_) && !takes_data_dir {
+        fail CliError.InvalidArgs { detail: "--data-dir is only supported for 'plugins list', 'install', 'remove', and 'rollback'" }
+    }
+    if action == "spec" {
+        cl_expect_arity(pos, 2u64, "plugins spec")?
+        CliCommand.PluginsSpec
+    } else if action == "list" {
+        cl_expect_arity(pos, 2u64, "plugins list [--data-dir <dir>]")?
+        CliCommand.PluginsList { data_dir: pflags.data_dir.clone() }
+    } else if action == "new" {
+        cl_expect_arity(pos, 3u64, "plugins new <id> --kind <lan-http|cloud-http|tcp|udp|mqtt> [--out <dir>]")?
+        let id = cl_require_non_empty(pos[2u64], "id")?
+        let .Some(kind) = pflags.kind else {
+            fail CliError.InvalidArgs { detail: "usage: wrath plugins new <id> --kind <lan-http|cloud-http|tcp|udp|mqtt> [--out <dir>]" }
+        }
+        CliCommand.PluginsNew { id: move id, kind: kind.clone(), out: pflags.out.clone() }
+    } else if action == "test" {
+        let path: str = if pos.len() == 2u64 {
+            "."
+        } else if pos.len() == 3u64 {
+            cl_require_non_empty(pos[2u64], "dir")?
+        } else {
+            fail CliError.InvalidArgs { detail: "usage: wrath plugins test [dir] [--fixture <file>]" }
+        }
+        CliCommand.PluginsTest { path: move path, fixture: pflags.fixture.clone() }
+    } else if action == "install" {
+        cl_expect_arity(pos, 3u64, "plugins install <src> [--data-dir <dir>] [--yes]")?
+        let source = cl_require_non_empty(pos[2u64], "src")?
+        CliCommand.PluginsInstall { source: move source, data_dir: pflags.data_dir.clone(), yes: pflags.yes }
+    } else if action == "remove" {
+        cl_expect_arity(pos, 3u64, "plugins remove <id> [--data-dir <dir>] [--yes]")?
+        let id = cl_require_non_empty(pos[2u64], "id")?
+        CliCommand.PluginsRemove { id: move id, data_dir: pflags.data_dir.clone(), yes: pflags.yes }
+    } else {
+        cl_expect_arity(pos, 3u64, "plugins rollback <id> [--data-dir <dir>]")?
+        let id = cl_require_non_empty(pos[2u64], "id")?
+        CliCommand.PluginsRollback { id: move id, data_dir: pflags.data_dir.clone() }
+    }
+}
+
+/// Parses raw argv tokens (excluding argv[0]) into ParsedCli.
+priv fn cl_parse_args(args: Vec<str>) -> ParsedCli fails { CliError } {
+    let opts = cl_default_options()
+    let pos: Vec<str> = []
+    let after_ddash = false
+    let want_help = false
+    let want_version = false
+    let watch_limit: Option<u64> = Option<u64>.None
+    let move_to: Option<str> = Option<str>.None
+    let hist_bucket: Option<str> = Option<str>.None
+    let pflags = ClPluginFlags {
+        kind: Option<str>.None
+        out: Option<str>.None
+        fixture: Option<str>.None
+        data_dir: Option<str>.None
+        yes: false
+    }
+    let n = args.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let tok = args[i].clone()
+        if after_ddash {
+            pos.push(move tok)
+            i += 1u64
+        } else if tok == "--" {
+            after_ddash = true
+            i += 1u64
+        } else if tok == "--help" || tok == "-h" {
+            want_help = true
+            i += 1u64
+        } else if tok == "--version" || tok == "-V" {
+            want_version = true
+            i += 1u64
+        } else if tok == "--json" {
+            opts.json_output = true
+            i += 1u64
+        } else if tok == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+        } else if tok == "--url" {
+            let val = cl_next_flag_value(args, i, "--url")?
+            cl_set_url(mut opts, val)?
+            opts.has_url = true
+            i += 2u64
+        } else if std.text.starts_with(tok, "--url=") {
+            cl_set_url(mut opts, tok[cl_PREFIX_URL_LEN..tok.len()].clone())?
+            opts.has_url = true
+            i += 1u64
+        } else if tok == "--host" {
+            let val = cl_next_flag_value(args, i, "--host")?
+            cl_set_host(mut opts, val)?
+            opts.has_host = true
+            i += 2u64
+        } else if std.text.starts_with(tok, "--host=") {
+            cl_set_host(mut opts, tok[cl_PREFIX_HOST_LEN..tok.len()].clone())?
+            opts.has_host = true
+            i += 1u64
+        } else if tok == "--port" {
+            let val = cl_next_flag_value(args, i, "--port")?
+            cl_set_port(mut opts, val)?
+            opts.has_port = true
+            i += 2u64
+        } else if std.text.starts_with(tok, "--port=") {
+            cl_set_port(mut opts, tok[cl_PREFIX_PORT_LEN..tok.len()].clone())?
+            opts.has_port = true
+            i += 1u64
+        } else if tok == "--token" {
+            let val = cl_next_flag_value(args, i, "--token")?
+            cl_set_token(mut opts, val)?
+            i += 2u64
+        } else if std.text.starts_with(tok, "--token=") {
+            cl_set_token(mut opts, tok[cl_PREFIX_TOKEN_LEN..tok.len()].clone())?
+            i += 1u64
+        } else if tok == "--config" {
+            let val = cl_next_flag_value(args, i, "--config")?
+            cl_set_config_path(mut opts, val)?
+            i += 2u64
+        } else if std.text.starts_with(tok, "--config=") {
+            cl_set_config_path(mut opts, tok[cl_PREFIX_CONFIG_LEN..tok.len()].clone())?
+            i += 1u64
+        } else if tok == "--timeout-ms" {
+            let val = cl_next_flag_value(args, i, "--timeout-ms")?
+            opts.timeout_ms = cl_parse_u64_strict(val, "--timeout-ms")?
+            i += 2u64
+        } else if std.text.starts_with(tok, "--timeout-ms=") {
+            let val = tok[cl_PREFIX_TIMEOUT_LEN..tok.len()].clone()
+            opts.timeout_ms = cl_parse_u64_strict(val, "--timeout-ms")?
+            i += 1u64
+        } else if tok == "--limit" {
+            let val = cl_next_flag_value(args, i, "--limit")?
+            watch_limit = .Some(cl_parse_u64_strict(val, "--limit")?)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--limit=") {
+            let val = tok[cl_PREFIX_LIMIT_LEN..tok.len()].clone()
+            watch_limit = .Some(cl_parse_u64_strict(val, "--limit")?)
+            i += 1u64
+        } else if tok == "--to" {
+            let val = cl_next_flag_value(args, i, "--to")?
+            move_to = .Some(move val)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--to=") {
+            move_to = .Some(tok[cl_PREFIX_TO_LEN..tok.len()].clone())
+            i += 1u64
+        } else if tok == "--bucket" {
+            let val = cl_next_flag_value(args, i, "--bucket")?
+            hist_bucket = .Some(cl_parse_bucket(val)?)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--bucket=") {
+            hist_bucket = .Some(cl_parse_bucket(tok[cl_PREFIX_BUCKET_LEN..tok.len()].clone())?)
+            i += 1u64
+        } else if tok == "--kind" {
+            let val = cl_next_flag_value(args, i, "--kind")?
+            pflags.kind = .Some(cl_parse_plugin_kind(val)?)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--kind=") {
+            pflags.kind = .Some(cl_parse_plugin_kind(tok[cl_PREFIX_KIND_LEN..tok.len()].clone())?)
+            i += 1u64
+        } else if tok == "--out" {
+            let val = cl_next_flag_value(args, i, "--out")?
+            pflags.out = .Some(cl_parse_path_flag(val, "--out")?)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--out=") {
+            pflags.out = .Some(cl_parse_path_flag(tok[cl_PREFIX_OUT_LEN..tok.len()].clone(), "--out")?)
+            i += 1u64
+        } else if tok == "--fixture" {
+            let val = cl_next_flag_value(args, i, "--fixture")?
+            pflags.fixture = .Some(cl_parse_path_flag(val, "--fixture")?)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--fixture=") {
+            pflags.fixture = .Some(cl_parse_path_flag(tok[cl_PREFIX_FIXTURE_LEN..tok.len()].clone(), "--fixture")?)
+            i += 1u64
+        } else if tok == "--data-dir" {
+            let val = cl_next_flag_value(args, i, "--data-dir")?
+            pflags.data_dir = .Some(cl_parse_path_flag(val, "--data-dir")?)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--data-dir=") {
+            pflags.data_dir = .Some(cl_parse_path_flag(tok[cl_PREFIX_DATA_DIR_LEN..tok.len()].clone(), "--data-dir")?)
+            i += 1u64
+        } else if tok == "--yes" {
+            pflags.yes = true
+            i += 1u64
+        } else if std.text.starts_with(tok, "-") && tok.len() > 1u64 && !cl_is_negative_value_arg(tok, pos) {
+            fail CliError.InvalidArgs { detail: "unknown flag: $tok" }
+        } else {
+            pos.push(move tok)
+            i += 1u64
+        }
+    }
+
+    if want_help {
+        return ParsedCli { options: move opts, command: CliCommand.Help }
+    }
+    if want_version {
+        if pos.len() > 0u64 {
+            fail CliError.InvalidArgs { detail: "unexpected argument with --version: ${pos[0u64]}" }
+        }
+        return ParsedCli { options: move opts, command: CliCommand.Version }
+    }
+    if pos.len() == 0u64 {
+        return ParsedCli { options: move opts, command: CliCommand.Help }
+    }
+
+    let sub = pos[0u64].clone()
+    if watch_limit is .Some(_) && sub != "watch" && sub != "logs" {
+        fail CliError.InvalidArgs { detail: "--limit is only supported for the watch and logs commands" }
+    }
+    if move_to is .Some(_) && sub != "devices" {
+        fail CliError.InvalidArgs { detail: "--to is only supported for 'devices move'" }
+    }
+    if hist_bucket is .Some(_) && sub != "history" {
+        fail CliError.InvalidArgs { detail: "--bucket is only supported for the history command" }
+    }
+    if sub != "plugins" {
+        if pflags.kind is .Some(_) {
+            fail CliError.InvalidArgs { detail: "--kind is only supported for the plugins command" }
+        }
+        if pflags.out is .Some(_) {
+            fail CliError.InvalidArgs { detail: "--out is only supported for the plugins command" }
+        }
+        if pflags.fixture is .Some(_) {
+            fail CliError.InvalidArgs { detail: "--fixture is only supported for the plugins command" }
+        }
+        if pflags.data_dir is .Some(_) {
+            fail CliError.InvalidArgs { detail: "--data-dir is only supported for the plugins command" }
+        }
+        if pflags.yes {
+            fail CliError.InvalidArgs { detail: "--yes is only supported for the plugins command" }
+        }
+    }
+
+    let cmd = if sub == "kernel-step" {
+        cl_expect_arity(pos, 1u64, "kernel-step")?
+        CliCommand.KernelStep
+    } else if sub == "spec" {
+        cl_expect_arity(pos, 1u64, "spec")?
+        CliCommand.Spec
+    } else if sub == "rooms" {
+        cl_expect_arity(pos, 1u64, "rooms")?
+        CliCommand.Rooms
+    } else if sub == "scenes" {
+        cl_expect_arity(pos, 1u64, "scenes")?
+        CliCommand.Scenes
+    } else if sub == "routines" {
+        cl_expect_arity(pos, 1u64, "routines")?
+        CliCommand.Routines
+    } else if sub == "integrations" {
+        cl_expect_arity(pos, 1u64, "integrations")?
+        CliCommand.Integrations
+    } else if sub == "approvals" {
+        cl_expect_arity(pos, 1u64, "approvals")?
+        CliCommand.Approvals
+    } else if sub == "logs" {
+        cl_expect_arity(pos, 1u64, "logs [--limit <n>]")?
+        CliCommand.Logs { limit: watch_limit }
+    } else if sub == "status" {
+        cl_expect_arity(pos, 1u64, "status")?
+        CliCommand.Status
+    } else if sub == "history" {
+        cl_expect_arity(pos, 2u64, "history <name> [--bucket 5m|1h|1d]")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        let bucket = match hist_bucket {
+            .Some(b) => b.clone()
+            .None => "1h"
+        }
+        CliCommand.History { device: move device, bucket: move bucket }
+    } else if sub == "send" {
+        if pos.len() == 4u64 {
+            let path = cl_require_non_empty(pos[1u64], "path")?
+            let schema = cl_require_non_empty(pos[2u64], "schema")?
+            let payload_json = cl_require_non_empty(pos[3u64], "payload_json")?
+            CliCommand.Send { path: move path, schema: move schema, payload_json: move payload_json }
+        } else if pos.len() == 3u64 {
+            let path = cl_require_non_empty(pos[1u64], "path")?
+            let payload_json = cl_require_non_empty(pos[2u64], "payload_json")?
+            if !cl_looks_like_send_payload(payload_json) {
+                fail CliError.InvalidArgs { detail: "usage: wrath send <name> [schema] <payload_json|->" }
+            }
+            CliCommand.Send { path: move path, schema: "", payload_json: move payload_json }
+        } else {
+            fail CliError.InvalidArgs { detail: "usage: wrath send <name> [schema] <payload_json|->" }
+        }
+    } else if sub == "set" {
+        cl_expect_arity(pos, 4u64, "set <device> <field> <value>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        let field = cl_require_non_empty(pos[2u64], "field")?
+        let value = pos[3u64].clone()
+        CliCommand.Set { device: move device, field: move field, value: move value }
+    } else if sub == "on" {
+        cl_expect_arity(pos, 2u64, "on <device>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        CliCommand.On { device: move device }
+    } else if sub == "off" {
+        cl_expect_arity(pos, 2u64, "off <device>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        CliCommand.Off { device: move device }
+    } else if sub == "toggle" {
+        cl_expect_arity(pos, 2u64, "toggle <device>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        CliCommand.Toggle { device: move device }
+    } else if sub == "open" {
+        cl_expect_arity(pos, 2u64, "open <device>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        CliCommand.Open { device: move device }
+    } else if sub == "close" {
+        cl_expect_arity(pos, 2u64, "close <device>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        CliCommand.Close { device: move device }
+    } else if sub == "lock" {
+        cl_expect_arity(pos, 2u64, "lock <device>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        CliCommand.Lock { device: move device }
+    } else if sub == "unlock" {
+        cl_expect_arity(pos, 2u64, "unlock <device>")?
+        let device = cl_require_non_empty(pos[1u64], "device")?
+        CliCommand.Unlock { device: move device }
+    } else if sub == "devices" {
+        cl_parse_devices_cmd(pos, move_to)?
+    } else if sub == "plugins" {
+        cl_parse_plugins_cmd(pos, pflags)?
+    } else if sub == "watch" {
+        if pos.len() == 1u64 {
+            CliCommand.Watch { pattern: Option<str>.None, limit: watch_limit }
+        } else if pos.len() == 2u64 {
+            CliCommand.Watch { pattern: .Some(pos[1u64].clone()), limit: watch_limit }
+        } else {
+            fail CliError.InvalidArgs { detail: "usage: wrath watch [--limit <n>] [pattern]" }
+        }
+    } else {
+        fail CliError.InvalidArgs { detail: "unknown command: $sub" }
+    }
+
+    ParsedCli { options: move opts, command: move cmd }
+}
+
+/// Returns the formatted wrath CLI help text.
+priv fn cl_usage_text() -> str {
+    let out: str = ""
+    out.push("Usage: wrath [OPTIONS] <COMMAND> [ARGS]\n")
+    out.push("\n")
+    out.push("Options:\n")
+    out.push("  --config <path>        Path to wrath.toml (auto-discovers bind_addr, data_dir, access-token)\n")
+    out.push("  --url <url>            Hub base URL (e.g. http://127.0.0.1:8787)\n")
+    out.push("  --host <host>          Hub host (default: 127.0.0.1)\n")
+    out.push("  --port <port>          Hub port (default: 8787)\n")
+    out.push("  --token <token>        Bearer token (or WRATH_TOKEN)\n")
+    out.push("  --json                 Emit strictly valid JSON output\n")
+    out.push("  --dry-run              Preview requests via /v1/requests/preview\n")
+    out.push("  --timeout-ms <ms>      Request timeout in ms (default: 15000)\n")
+    out.push("  -V, --version          Print version and exit\n")
+    out.push("  -h, --help             Print this help text and exit\n")
+    out.push("\n")
+    out.push("Commands:\n")
+    out.push("  kernel-step            Run NDJSON kernel step loop on stdin/stdout\n")
+    out.push("  spec                   Print trait spec offline (or fetch when --url is set)\n")
+    out.push("  status                 Show hub and health status\n")
+    out.push("  devices [schema] [filter]\n")
+    out.push("                         List devices or trait schemas\n")
+    out.push("  devices show <name>    Show full details for a device\n")
+    out.push("  devices schema <name>  Show JSON Schemas for a device\n")
+    out.push("  devices move <name> --to <room>\n")
+    out.push("                         Move a device into a room (or empty string to unassign)\n")
+    out.push("  devices rename <name> <new>\n")
+    out.push("                         Rename a device (or empty string to restore own name)\n")
+    out.push("  on <name>              Turn a device on\n")
+    out.push("  off <name>             Turn a device off\n")
+    out.push("  toggle <name>          Toggle a device\n")
+    out.push("  open <name>            Open a cover or door\n")
+    out.push("  close <name>           Close a cover or door\n")
+    out.push("  lock <name>            Lock a lock\n")
+    out.push("  unlock <name>          Unlock a lock\n")
+    out.push("  set <name> <field> <value>\n")
+    out.push("                         Set a field on a device (e.g. fan 30m on thermostats)\n")
+    out.push("  send <name> [schema] <payload_json|->\n")
+    out.push("                         Submit a JSON object payload (or - for stdin, max 64 KiB)\n")
+    out.push("  rooms                  List rooms\n")
+    out.push("  scenes                 List scenes\n")
+    out.push("  routines               List automation routines\n")
+    out.push("  integrations           List integrations\n")
+    out.push("  approvals              List pending approvals\n")
+    out.push("  logs [--limit <n>]     Show redacted local error logs\n")
+    out.push("  history <name> [--bucket 5m|1h|1d]\n")
+    out.push("                         Query numeric statistics history for a device\n")
+    out.push("  watch [--limit <n>] [pattern]\n")
+    out.push("                         Stream events from /v1/events (at most n events)\n")
+    out.push("  plugins <spec|list|new|test|install|remove|rollback>\n")
+    out.push("                         Inspect, scaffold, test, install, remove, or roll back local plugins\n")
+    out
+}

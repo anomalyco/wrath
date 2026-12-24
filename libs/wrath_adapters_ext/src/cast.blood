@@ -1,0 +1,896 @@
+namespace wrath_adapters_ext
+
+priv const ECST_MAX_FRAME: u64 = 65536u64
+priv const ECST_MAX_RX: u64 = 262144u64
+priv const ECST_PING_TIMER: str = "cast_ping"
+priv const ECST_PING_INTERVAL_MS: u64 = 5000u64
+priv const ECST_DEFAULT_SENDER: str = "sender-0"
+priv const ECST_DEFAULT_RECEIVER: str = "receiver-0"
+
+/// Cast connection control namespace.
+pub const ECST_NS_CONN: str = "urn:x-cast:com.google.cast.tp.connection"
+/// Cast heartbeat namespace.
+pub const ECST_NS_HEARTBEAT: str = "urn:x-cast:com.google.cast.tp.heartbeat"
+/// Cast receiver status and volume namespace.
+pub const ECST_NS_RECEIVER: str = "urn:x-cast:com.google.cast.receiver"
+/// Cast media playback namespace.
+pub const ECST_NS_MEDIA: str = "urn:x-cast:com.google.cast.media"
+
+/// Minimal CASTV2 protobuf envelope (CastMessage).
+@derive(Eq, Show, std.Json)
+pub struct EcstMessage {
+    pub protocol_version: u32
+    pub source_id: str
+    pub destination_id: str
+    pub namespace_id: str
+    pub payload_type: u32
+    pub payload_utf8: str
+    pub payload_binary: Vec<u8>
+}
+
+/// Decoded length-prefixed CASTV2 frame plus total bytes consumed.
+@derive(Eq, Show, std.Json)
+pub struct EcstDecoded {
+    pub message: EcstMessage
+    pub consumed: u64
+}
+
+@derive(Copy, Eq)
+priv struct EcstVarint {
+    value: u64
+    consumed: u64
+}
+
+@derive(std.Json)
+priv struct EcstState {
+    host: str = "127.0.0.1"
+    port: u16 = 8009u16
+    use_tls: bool = true
+    name: str = ""
+    path: str = ""
+    sender_id: str = "sender-0"
+    mounted: bool = false
+    connected: bool = false
+    available: bool = false
+    missed_pongs: u8 = 0u8
+    next_req_id: u64 = 1u64
+    transport_id: str = ""
+    app_name: str = ""
+    has_media_session: bool = false
+    media_session_id: i64 = 0i64
+    playback_state: str = "idle"
+    title: str = ""
+    artist: str = ""
+    volume: f64 = 0.0f64
+    muted: bool = false
+    has_volume: bool = false
+    rx_buf: Vec<u8> = []
+}
+
+priv fn ecst_blank() -> EcstState {
+    EcstState {
+        host: "127.0.0.1"
+        port: 8009u16
+        use_tls: true
+        name: ""
+        path: ""
+        sender_id: ECST_DEFAULT_SENDER
+        mounted: false
+        connected: false
+        available: false
+        missed_pongs: 0u8
+        next_req_id: 1u64
+        transport_id: ""
+        app_name: ""
+        has_media_session: false
+        media_session_id: 0i64
+        playback_state: "idle"
+        title: ""
+        artist: ""
+        volume: 0.0f64
+        muted: false
+        has_volume: false
+        rx_buf: []
+    }
+}
+
+priv fn ecst_push_varint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 0x80u64 {
+        out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push(v.to_u8())
+}
+
+priv fn ecst_read_varint(buf: [u8], at: u64) -> EcstVarint fails { wrath_adapters.AdapterError } {
+    let acc: u64 = 0u64
+    let sh: u64 = 0u64
+    let i: u64 = at
+    while i < buf.len() {
+        let b: u8 = buf[i]
+        let part: u64 = (b & 0x7Fu8).to_u64()
+        if sh == 63u64 && part > 1u64 {
+            fail .ProtocolError { detail: "cast protobuf varint overflow" }
+        }
+        acc = acc | (part << sh)
+        i += 1u64
+        if (b & 0x80u8) == 0u8 {
+            return EcstVarint { value: acc, consumed: i - at }
+        }
+        sh += 7u64
+        if sh >= 70u64 {
+            fail .ProtocolError { detail: "cast protobuf varint too long" }
+        }
+    }
+    fail .ProtocolError { detail: "truncated cast protobuf varint" }
+}
+
+priv fn ecst_push_tag(mut out: Vec<u8>, field_num: u64, wire_type: u64) {
+    ecst_push_varint(mut out, (field_num << 3u64) | wire_type)
+}
+
+priv fn ecst_push_bytes_field(mut out: Vec<u8>, field_num: u64, data: [u8]) {
+    ecst_push_tag(mut out, field_num, 2u64)
+    ecst_push_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn ecst_push_varint_field(mut out: Vec<u8>, field_num: u64, val: u64) {
+    ecst_push_tag(mut out, field_num, 0u64)
+    ecst_push_varint(mut out, val)
+}
+
+/// Encodes a CastMessage protobuf with a 4-byte big-endian u32 length prefix.
+pub fn ecst_encode_message(msg: EcstMessage) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity_u8(64u64 + msg.payload_utf8.len() + msg.payload_binary.len())
+    ecst_push_varint_field(mut body, 1u64, msg.protocol_version.to_u64())
+    ecst_push_bytes_field(mut body, 2u64, msg.source_id)
+    ecst_push_bytes_field(mut body, 3u64, msg.destination_id)
+    ecst_push_bytes_field(mut body, 4u64, msg.namespace_id)
+    ecst_push_varint_field(mut body, 5u64, msg.payload_type.to_u64())
+    if msg.payload_type == 0u32 {
+        ecst_push_bytes_field(mut body, 6u64, msg.payload_utf8)
+    } else {
+        let bv: [u8] = msg.payload_binary.view_of()
+        ecst_push_bytes_field(mut body, 7u64, bv)
+    }
+    let blen: u64 = body.len()
+    let framed: Vec<u8> = Vec.with_capacity_u8(4u64 + blen)
+    framed.push(((blen >> 24u64) & 0xFFu64).to_u8())
+    framed.push(((blen >> 16u64) & 0xFFu64).to_u8())
+    framed.push(((blen >> 8u64) & 0xFFu64).to_u8())
+    framed.push((blen & 0xFFu64).to_u8())
+    let body_view: [u8] = body.view_of()
+    framed.push_bytes(body_view)
+    framed
+}
+
+priv fn ecst_decode_utf8_slice(sl: [u8], field: str) -> str fails { wrath_adapters.AdapterError } {
+    try {
+        std.text.from_utf8_slice(sl)?
+    } catch {
+        std.Malformed { .. } => fail .ProtocolError { detail: "cast field $field is not valid UTF-8" }
+    }
+}
+
+priv fn ecst_slice_to_vec(sl: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(sl.len())
+    v.push_bytes(sl)
+    v
+}
+
+/// Decodes one big-endian u32 length-prefixed CastMessage from buf; returns None if incomplete.
+pub fn ecst_decode_frame(buf: [u8]) -> Option<EcstDecoded> fails { wrath_adapters.AdapterError } {
+    if buf.len() < 4u64 {
+        return Option<EcstDecoded>.None
+    }
+    let frame_len: u64 = (buf[0u64].to_u64() << 24u64)
+        | (buf[1u64].to_u64() << 16u64)
+        | (buf[2u64].to_u64() << 8u64)
+        | buf[3u64].to_u64()
+    if frame_len == 0u64 || frame_len > ECST_MAX_FRAME {
+        fail .ProtocolError { detail: "cast frame length out of bounds: $frame_len" }
+    }
+    if buf.len() - 4u64 < frame_len {
+        return Option<EcstDecoded>.None
+    }
+    let body: [u8] = buf[4u64..4u64 + frame_len]
+    let pos: u64 = 0u64
+    let proto_ver: u32 = 0u32
+    let src: str = ""
+    let dst: str = ""
+    let ns_id: str = ""
+    let p_type: u32 = 0u32
+    let p_utf8: str = ""
+    let p_bin: Vec<u8> = []
+    let has_src: bool = false
+    let has_dst: bool = false
+    let has_ns: bool = false
+
+    while pos < body.len() {
+        let tag_v: EcstVarint = ecst_read_varint(body, pos)?
+        pos += tag_v.consumed
+        let field_num: u64 = tag_v.value >> 3u64
+        let wire: u64 = tag_v.value & 7u64
+        if field_num == 0u64 {
+            fail .ProtocolError { detail: "cast protobuf field number 0" }
+        }
+        if wire == 0u64 {
+            let vv: EcstVarint = ecst_read_varint(body, pos)?
+            pos += vv.consumed
+            if field_num == 1u64 {
+                proto_ver = vv.value.to_u32()
+            } else if field_num == 5u64 {
+                p_type = vv.value.to_u32()
+            }
+        } else if wire == 1u64 {
+            if body.len() - pos < 8u64 {
+                fail .ProtocolError { detail: "truncated cast fixed64 field" }
+            }
+            pos += 8u64
+        } else if wire == 2u64 {
+            let lv: EcstVarint = ecst_read_varint(body, pos)?
+            pos += lv.consumed
+            if body.len() - pos < lv.value {
+                fail .ProtocolError { detail: "truncated cast length-delimited field" }
+            }
+            let seg: [u8] = body[pos..pos + lv.value]
+            pos += lv.value
+            if field_num == 2u64 {
+                src = ecst_decode_utf8_slice(seg, "source_id")?
+                has_src = true
+            } else if field_num == 3u64 {
+                dst = ecst_decode_utf8_slice(seg, "destination_id")?
+                has_dst = true
+            } else if field_num == 4u64 {
+                ns_id = ecst_decode_utf8_slice(seg, "namespace")?
+                has_ns = true
+            } else if field_num == 6u64 {
+                p_utf8 = ecst_decode_utf8_slice(seg, "payload_utf8")?
+            } else if field_num == 7u64 {
+                p_bin = ecst_slice_to_vec(seg)
+            }
+        } else if wire == 5u64 {
+            if body.len() - pos < 4u64 {
+                fail .ProtocolError { detail: "truncated cast fixed32 field" }
+            }
+            pos += 4u64
+        } else {
+            fail .ProtocolError { detail: "unsupported cast protobuf wire type $wire" }
+        }
+    }
+    if !has_src || !has_dst || !has_ns {
+        fail .ProtocolError { detail: "cast message missing required header field" }
+    }
+    let msg = EcstMessage {
+        protocol_version: proto_ver
+        source_id: move src
+        destination_id: move dst
+        namespace_id: move ns_id
+        payload_type: p_type
+        payload_utf8: move p_utf8
+        payload_binary: move p_bin
+    }
+    .Some(EcstDecoded { message: move msg, consumed: 4u64 + frame_len })
+}
+
+priv fn ecst_decode_state(raw: str) -> EcstState fails { wrath_adapters.AdapterError } {
+    let t: str = std.text.trim(raw)
+    if t.len() == 0u64 || t == "{}" {
+        return ecst_blank()
+    }
+    try {
+        std.json.decode<EcstState>(t)?
+    } catch {
+        std.json.Bad { expected, .. } => fail .InvalidState { detail: "cast state JSON: expected ${expected}" }
+    }
+}
+
+priv fn ecst_parse_json(raw: str, is_cmd: bool) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    try {
+        std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            if is_cmd {
+                fail .InvalidCommand { detail: "invalid JSON: expected ${expected}" }
+            }
+            fail .ProtocolError { detail: "invalid JSON: expected ${expected}" }
+        }
+    }
+}
+
+priv fn ecst_get(o: std.json.Value, k: str) -> Option<std.json.Value> {
+    try {
+        .Some(o.get(k)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+priv fn ecst_vs(o: std.json.Value, k: str) -> Option<str> {
+    if ecst_get(o, k) is .Some(v) {
+        if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    Option<str>.None
+}
+
+priv fn ecst_vb(o: std.json.Value, k: str) -> Option<bool> {
+    if ecst_get(o, k) is .Some(v) { return v.as_bool() }
+    Option<bool>.None
+}
+
+priv fn ecst_vf(o: std.json.Value, k: str) -> Option<f64> {
+    if ecst_get(o, k) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            if std.f64.is_finite(f) { return .Some(f) }
+        }
+    }
+    Option<f64>.None
+}
+
+priv fn ecst_vi(o: std.json.Value, k: str) -> Option<i64> {
+    if ecst_get(o, k) is .Some(v) {
+        if v.as_i64() is .Some(iv) { return .Some(iv) }
+        if v.as_u64() is .Some(uv) {
+            if uv <= std.i64.MAX.to_u64() { return .Some(uv.to_i64()) }
+        }
+    }
+    Option<i64>.None
+}
+
+priv fn ecst_vu(o: std.json.Value, k: str) -> Option<u64> {
+    if ecst_get(o, k) is .Some(v) {
+        if v.as_u64() is .Some(uv) { return .Some(uv) }
+        if v.as_i64() is .Some(iv) {
+            if iv >= 0i64 { return .Some(iv.to_u64()) }
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn ecst_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn ecst_js(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn ecst_jb(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn ecst_ju(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn ecst_ji(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn ecst_jf(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+priv fn ecst_jdone(move ob: std.json.ObjectBuilder) -> str { std.json.encode(std.json.ObjectBuilder.finish(move ob)) }
+
+priv fn ecst_conn_id(st: EcstState) -> str {
+    if st.use_tls { "tls:cast" } else { "duplex:cast" }
+}
+
+priv fn ecst_dev_path(st: EcstState) -> str {
+    if std.text.trim(st.path).len() > 0u64 {
+        return std.text.trim(st.path)
+    }
+    let seed: str = if std.text.trim(st.name).len() > 0u64 { st.name.clone() } else { st.host.clone() }
+    let sl: str = wrath_sdk.slugify_segment(seed, '_')
+    let seg: str = if sl.len() > 0u64 { sl } else { "device" }
+    "/cast/$seg"
+}
+
+priv fn ecst_disp_name(st: EcstState) -> str {
+    let raw: str = if std.text.trim(st.name).len() > 0u64 { st.name.clone() } else { "Cast ${st.host}" }
+    let clean: str = wrath_sdk.sanitize_name(raw, wrath_sdk.MAX_NAME_BYTES)
+    if clean.len() > 0u64 { clean } else { "Cast Device" }
+}
+
+priv fn ecst_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, path: str, schema: str, payload: str, untrusted: bool) {
+    fx.push(wrath_adapters.AdapterEffect.EmitFact {
+        path: path.clone()
+        schema: schema.clone()
+        payload_json: payload.clone()
+        untrusted: untrusted
+    })
+}
+
+priv fn ecst_send_json(
+    st: EcstState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    dst: str,
+    ns_id: str,
+    payload: str,
+) {
+    let msg = EcstMessage {
+        protocol_version: 0u32
+        source_id: st.sender_id.clone()
+        destination_id: dst.clone()
+        namespace_id: ns_id.clone()
+        payload_type: 0u32
+        payload_utf8: payload.clone()
+        payload_binary: []
+    }
+    fx.push(wrath_adapters.AdapterEffect.TcpSend {
+        conn_id: ecst_conn_id(st)
+        host: st.host.clone()
+        port: st.port
+        data: ecst_encode_message(msg)
+    })
+}
+
+priv fn ecst_emit_media_player(st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let p: str = ecst_dev_path(st)
+    let mp_state: str = if st.playback_state == "playing" || st.playback_state == "buffering" {
+        "playing"
+    } else if st.playback_state == "paused" {
+        "paused"
+    } else {
+        "idle"
+    }
+    let ob = std.json.object()
+    ob.push("state", ecst_js(mp_state))
+    if st.has_volume {
+        ob.push("volume", ecst_jf(ecst_clamp(st.volume, 0.0f64, 1.0f64)))
+        ob.push("muted", ecst_jb(st.muted))
+    }
+    if st.title.len() > 0u64 {
+        let t: str = wrath_sdk.sanitize_name(st.title, 256u64)
+        if t.len() > 0u64 { ob.push("title", ecst_js(t)) }
+    }
+    if st.artist.len() > 0u64 {
+        let a: str = wrath_sdk.sanitize_name(st.artist, 256u64)
+        if a.len() > 0u64 { ob.push("artist", ecst_js(a)) }
+    }
+    if st.app_name.len() > 0u64 {
+        let ap: str = wrath_sdk.sanitize_name(st.app_name, 256u64)
+        if ap.len() > 0u64 { ob.push("app", ecst_js(ap)) }
+    }
+    ecst_emit(mut fx, p, "media_player@1", ecst_jdone(move ob), false)
+}
+
+priv fn ecst_emit_volume(st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let p: str = ecst_dev_path(st)
+    let lvl_pct: u64 = std.f64.round(ecst_clamp(st.volume, 0.0f64, 1.0f64) * 100.0f64).to_u64()
+    let ob = std.json.object()
+    ob.push("level", ecst_ju(lvl_pct))
+    ob.push("muted", ecst_jb(st.muted))
+    ecst_emit(mut fx, p, "volume@1", ecst_jdone(move ob), false)
+}
+
+priv fn ecst_emit_playback(st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let p: str = ecst_dev_path(st)
+    let ob = std.json.object()
+    ob.push("state", ecst_js(st.playback_state))
+    ecst_emit(mut fx, p, "playback@1", ecst_jdone(move ob), false)
+}
+
+priv fn ecst_emit_avail(st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>, status: str) {
+    let p: str = ecst_dev_path(st)
+    let ob = std.json.object()
+    ob.push("status", ecst_js(status))
+    ecst_emit(mut fx, p, "availability@1", ecst_jdone(move ob), false)
+}
+
+priv fn ecst_next_req(mut st: EcstState) -> u64 {
+    let r: u64 = st.next_req_id
+    st.next_req_id += 1u64
+    r
+}
+
+priv fn ecst_connect_and_mount(mut st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let host: str = if std.text.trim(st.host).len() > 0u64 { std.text.trim(st.host) } else { "127.0.0.1" }
+    st.host = move host
+    if std.text.trim(st.sender_id).len() == 0u64 {
+        st.sender_id = ECST_DEFAULT_SENDER
+    }
+    let p: str = ecst_dev_path(st)
+    let disp: str = ecst_disp_name(st)
+    st.path = p.clone()
+    if !st.mounted {
+        fx.push(wrath_adapters.AdapterEffect.MountDevice {
+            path: p.clone()
+            display_name: disp.clone()
+            schemas_emitted: ["media_player@1", "playback@1", "volume@1", "availability@1", "name@1"]
+            schemas_accepted: ["media_player@1", "playback@1", "volume@1", "cast.control@1"]
+            safety: wrath_traits.SafetyClass.Standard
+        })
+        let nb = std.json.object()
+        nb.push("value", ecst_js(disp))
+        ecst_emit(mut fx, p, "name@1", ecst_jdone(move nb), false)
+        st.mounted = true
+    }
+    if !st.connected {
+        let cb = std.json.object()
+        cb.push("type", ecst_js("CONNECT"))
+        ecst_send_json(st, mut fx, ECST_DEFAULT_RECEIVER, ECST_NS_CONN, ecst_jdone(move cb))
+        let rid: u64 = ecst_next_req(mut st)
+        let gb = std.json.object()
+        gb.push("type", ecst_js("GET_STATUS"))
+        gb.push("requestId", ecst_ju(rid))
+        ecst_send_json(st, mut fx, ECST_DEFAULT_RECEIVER, ECST_NS_RECEIVER, ecst_jdone(move gb))
+        fx.push(wrath_adapters.AdapterEffect.ScheduleTimer {
+            timer_id: ECST_PING_TIMER
+            delay_ms: ECST_PING_INTERVAL_MS
+        })
+        st.connected = true
+    }
+}
+
+priv fn ecst_handle_message(mut st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>, msg: EcstMessage) fails { wrath_adapters.AdapterError } {
+    if msg.payload_type != 0u32 {
+        return
+    }
+    let doc: std.json.Value = ecst_parse_json(msg.payload_utf8, false)?
+    if !(doc is std.json.Value.Object { .. }) {
+        return
+    }
+    let .Some(mtype) = ecst_vs(doc, "type") else { return }
+    if msg.namespace_id == ECST_NS_HEARTBEAT {
+        if mtype == "PING" {
+            let pb = std.json.object()
+            pb.push("type", ecst_js("PONG"))
+            let target: str = if msg.source_id.len() > 0u64 { msg.source_id.clone() } else { ECST_DEFAULT_RECEIVER }
+            ecst_send_json(st, mut fx, target, ECST_NS_HEARTBEAT, ecst_jdone(move pb))
+        } else if mtype == "PONG" {
+            st.missed_pongs = 0u8
+            if !st.available {
+                st.available = true
+                ecst_emit_avail(st, mut fx, "up")
+            }
+        }
+        return
+    }
+    if msg.namespace_id == ECST_NS_CONN {
+        if mtype == "CLOSE" && st.transport_id.len() > 0u64 && msg.source_id == st.transport_id {
+            st.transport_id = ""
+            st.app_name = ""
+            st.has_media_session = false
+            st.media_session_id = 0i64
+            st.playback_state = "idle"
+            st.title = ""
+            st.artist = ""
+            ecst_emit_playback(st, mut fx)
+            ecst_emit_media_player(st, mut fx)
+        }
+        return
+    }
+    if msg.namespace_id == ECST_NS_RECEIVER {
+        if mtype == "RECEIVER_STATUS" {
+            st.missed_pongs = 0u8
+            st.available = true
+            ecst_emit_avail(st, mut fx, "up")
+            if ecst_get(doc, "status") is .Some(status) {
+                if ecst_get(status, "volume") is .Some(vol) {
+                    if ecst_vf(vol, "level") is .Some(lvl) {
+                        st.volume = ecst_clamp(lvl, 0.0f64, 1.0f64)
+                        st.has_volume = true
+                    }
+                    if ecst_vb(vol, "muted") is .Some(m) {
+                        st.muted = m
+                        st.has_volume = true
+                    }
+                    if st.has_volume {
+                        ecst_emit_volume(st, mut fx)
+                    }
+                }
+                let new_tid: str = ""
+                let new_app: str = ""
+                if ecst_get(status, "applications") is .Some(apps) {
+                    if apps is std.json.Value.List { items } {
+                        if items.len() > 0u64 {
+                            let app0: std.json.Value = items.get(0u64)
+                            if ecst_vs(app0, "transportId") is .Some(tid) { new_tid = move tid }
+                            if ecst_vs(app0, "displayName") is .Some(dn) { new_app = move dn }
+                        }
+                    }
+                }
+                let prev_tid: str = st.transport_id.clone()
+                st.transport_id = new_tid.clone()
+                st.app_name = move new_app
+                if new_tid.len() > 0u64 && new_tid != prev_tid {
+                    let cb = std.json.object()
+                    cb.push("type", ecst_js("CONNECT"))
+                    ecst_send_json(st, mut fx, new_tid, ECST_NS_CONN, ecst_jdone(move cb))
+                    let rid: u64 = ecst_next_req(mut st)
+                    let gb = std.json.object()
+                    gb.push("type", ecst_js("GET_STATUS"))
+                    gb.push("requestId", ecst_ju(rid))
+                    ecst_send_json(st, mut fx, new_tid, ECST_NS_MEDIA, ecst_jdone(move gb))
+                } else if new_tid.len() == 0u64 && prev_tid.len() > 0u64 {
+                    st.has_media_session = false
+                    st.media_session_id = 0i64
+                    st.playback_state = "idle"
+                    st.title = ""
+                    st.artist = ""
+                }
+                ecst_emit_media_player(st, mut fx)
+            }
+        }
+        return
+    }
+    if msg.namespace_id == ECST_NS_MEDIA {
+        if mtype == "MEDIA_STATUS" {
+            if ecst_get(doc, "status") is .Some(st_val) {
+                if st_val is std.json.Value.List { items } {
+                    if items.len() == 0u64 {
+                        st.has_media_session = false
+                        st.playback_state = "idle"
+                        st.title = ""
+                        st.artist = ""
+                        ecst_emit_playback(st, mut fx)
+                        ecst_emit_media_player(st, mut fx)
+                        return
+                    }
+                    let ms: std.json.Value = items.get(0u64)
+                    if ecst_vi(ms, "mediaSessionId") is .Some(msid) {
+                        st.media_session_id = msid
+                        st.has_media_session = true
+                    }
+                    if ecst_vs(ms, "playerState") is .Some(ps) {
+                        let lc: str = std.text.ascii_lower_str(ps)
+                        st.playback_state = if lc == "playing" {
+                            "playing"
+                        } else if lc == "paused" {
+                            "paused"
+                        } else if lc == "buffering" {
+                            "buffering"
+                        } else {
+                            "idle"
+                        }
+                    }
+                    if ecst_get(ms, "media") is .Some(media) {
+                        if ecst_get(media, "metadata") is .Some(meta) {
+                            if ecst_vs(meta, "title") is .Some(t) { st.title = move t }
+                            if ecst_vs(meta, "artist") is .Some(a) { st.artist = move a }
+                        }
+                    }
+                    ecst_emit_playback(st, mut fx)
+                    ecst_emit_media_player(st, mut fx)
+                }
+            }
+        }
+    }
+}
+
+priv fn ecst_send_media_cmd(mut st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>, verb: str) fails { wrath_adapters.AdapterError } {
+    if st.transport_id.len() == 0u64 || !st.has_media_session {
+        fail .InvalidState { detail: "no active cast media session for $verb" }
+    }
+    let rid: u64 = ecst_next_req(mut st)
+    let ob = std.json.object()
+    ob.push("type", ecst_js(verb))
+    ob.push("requestId", ecst_ju(rid))
+    ob.push("mediaSessionId", ecst_ji(st.media_session_id))
+    let tid: str = st.transport_id.clone()
+    ecst_send_json(st, mut fx, tid, ECST_NS_MEDIA, ecst_jdone(move ob))
+}
+
+priv fn ecst_send_set_volume(mut st: EcstState, mut fx: Vec<wrath_adapters.AdapterEffect>, lvl: Option<f64>, muted: Option<bool>) {
+    let rid: u64 = ecst_next_req(mut st)
+    let vb = std.json.object()
+    if lvl is .Some(v) {
+        vb.push("level", ecst_jf(ecst_clamp(v, 0.0f64, 1.0f64)))
+    }
+    if muted is .Some(m) {
+        vb.push("muted", ecst_jb(m))
+    }
+    let ob = std.json.object()
+    ob.push("type", ecst_js("SET_VOLUME"))
+    ob.push("requestId", ecst_ju(rid))
+    ob.push("volume", std.json.ObjectBuilder.finish(move vb))
+    ecst_send_json(st, mut fx, ECST_DEFAULT_RECEIVER, ECST_NS_RECEIVER, ecst_jdone(move ob))
+}
+
+priv fn ecst_ok(mut fx: Vec<wrath_adapters.AdapterEffect>, corr: str) {
+    fx.push(wrath_adapters.AdapterEffect.Respond {
+        correlation_id: corr.clone()
+        ok: true
+        payload_json: "{\"sent\":true}"
+    })
+}
+
+priv fn ecst_handle_command(
+    mut st: EcstState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    corr: str,
+    schema: str,
+    payload: str,
+) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ecst_parse_json(payload, true)?
+    if !(doc is std.json.Value.Object { .. }) {
+        fail .InvalidCommand { detail: "cast command must be a JSON object" }
+    }
+    if schema == "playback@1" {
+        let raw: Option<str> = if ecst_vs(doc, "state") is .Some(s) { .Some(s) } else { ecst_vs(doc, "action") }
+        let .Some(v) = raw else { fail .InvalidCommand { detail: "playback@1 requires state or action" } }
+        let lc: str = std.text.ascii_lower_str(std.text.trim(v))
+        if lc == "playing" || lc == "play" {
+            ecst_send_media_cmd(mut st, mut fx, "PLAY")?
+        } else if lc == "paused" || lc == "pause" {
+            ecst_send_media_cmd(mut st, mut fx, "PAUSE")?
+        } else if lc == "stopped" || lc == "stop" {
+            ecst_send_media_cmd(mut st, mut fx, "STOP")?
+        } else {
+            fail .InvalidCommand { detail: "unsupported playback@1 state $v" }
+        }
+        ecst_ok(mut fx, corr)
+        return
+    }
+    if schema == "volume@1" {
+        let lvl_opt: Option<f64> = if ecst_vu(doc, "level") is .Some(pct) {
+            if pct > 100u64 { fail .InvalidCommand { detail: "volume level must be 0..=100" } }
+            .Some(pct.to_f64() / 100.0f64)
+        } else {
+            Option<f64>.None
+        }
+        let muted_opt: Option<bool> = ecst_vb(doc, "muted")
+        if (lvl_opt is .None) && (muted_opt is .None) {
+            fail .InvalidCommand { detail: "volume@1 requires level or muted" }
+        }
+        ecst_send_set_volume(mut st, mut fx, lvl_opt, muted_opt)
+        ecst_ok(mut fx, corr)
+        return
+    }
+    if schema == "media_player@1" || schema == "cast.control@1" {
+        let .Some(act) = ecst_vs(doc, "action") else {
+            fail .InvalidCommand { detail: "$schema requires 'action'" }
+        }
+        let lc: str = std.text.ascii_lower_str(std.text.trim(act))
+        if lc == "play" {
+            ecst_send_media_cmd(mut st, mut fx, "PLAY")?
+        } else if lc == "pause" {
+            ecst_send_media_cmd(mut st, mut fx, "PAUSE")?
+        } else if lc == "stop" {
+            ecst_send_media_cmd(mut st, mut fx, "STOP")?
+        } else if lc == "set_volume" {
+            let v_opt: Option<f64> = if ecst_vf(doc, "volume") is .Some(v) { .Some(v) } else { ecst_vf(doc, "level") }
+            let .Some(v) = v_opt else { fail .InvalidCommand { detail: "set_volume requires volume or level" } }
+            if v < 0.0f64 || v > 1.0f64 { fail .InvalidCommand { detail: "volume must be in [0, 1]" } }
+            ecst_send_set_volume(mut st, mut fx, .Some(v), Option<bool>.None)
+        } else if lc == "set_muted" {
+            let .Some(m) = ecst_vb(doc, "muted") else { fail .InvalidCommand { detail: "set_muted requires bool 'muted'" } }
+            ecst_send_set_volume(mut st, mut fx, Option<f64>.None, .Some(m))
+        } else if lc == "mute" {
+            ecst_send_set_volume(mut st, mut fx, Option<f64>.None, .Some(true))
+        } else if lc == "unmute" {
+            ecst_send_set_volume(mut st, mut fx, Option<f64>.None, .Some(false))
+        } else if lc == "get_status" {
+            let rid: u64 = ecst_next_req(mut st)
+            let gb = std.json.object()
+            gb.push("type", ecst_js("GET_STATUS"))
+            gb.push("requestId", ecst_ju(rid))
+            ecst_send_json(st, mut fx, ECST_DEFAULT_RECEIVER, ECST_NS_RECEIVER, ecst_jdone(move gb))
+        } else {
+            fail .InvalidCommand { detail: "unsupported cast action $act" }
+        }
+        ecst_ok(mut fx, corr)
+        return
+    }
+    fail .PolicyDenied { detail: "cast does not accept schema $schema" }
+}
+
+priv fn ecst_ff(
+    key: str,
+    label: str,
+    kind: wrath_traits.FormFieldKind,
+    required: bool,
+    def_json: Option<str>,
+    bounds: Option<wrath_traits.Bounds>,
+    help: str,
+) -> wrath_traits.FormField {
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: kind
+        required: required
+        default_json: match def_json { .Some(s) => .Some(s.clone()), .None => Option<str>.None }
+        bounds: bounds
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: help.clone()
+    }
+}
+
+/// Returns declarative metadata for the Google Cast (CASTV2) adapter.
+pub fn ecst_meta() -> wrath_adapters.AdapterMeta {
+    let pb = wrath_traits.Bounds { min: 1.0f64, max: 65535.0f64 }
+    let no_b: Option<wrath_traits.Bounds> = Option<wrath_traits.Bounds>.None
+    let fields: Vec<wrath_traits.FormField> = [
+        ecst_ff("host", "Cast device host", wrath_traits.FormFieldKind.Host, true, Option<str>.None, no_b, "LAN hostname or IP address of the Chromecast or speaker"),
+        ecst_ff("port", "CASTV2 TLS port", wrath_traits.FormFieldKind.Port, false, .Some("8009"), .Some(pb), "CASTV2 port (default 8009)"),
+        ecst_ff("name", "Display name", wrath_traits.FormFieldKind.Text, false, Option<str>.None, no_b, "Optional friendly name for the Cast device"),
+        ecst_ff("use_tls", "Use TLS", wrath_traits.FormFieldKind.Toggle, false, .Some("true"), no_b, "Wrap CASTV2 in TLS (required by real Cast devices)"),
+    ]
+    wrath_adapters.AdapterMeta {
+        id: "cast"
+        display_name: "Google Cast"
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.LocalLan
+        schemas_emitted: ["media_player@1", "playback@1", "volume@1", "availability@1", "name@1"]
+        schemas_accepted: ["media_player@1", "playback@1", "volume@1", "cast.control@1"]
+        form_fields: move fields
+    }
+}
+
+/// Initializes the Google Cast adapter, mounting the device and sending CONNECT and GET_STATUS.
+pub fn ecst_init(settings_json: str) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let t: str = std.text.trim(settings_json)
+    let st: EcstState = if t.len() == 0u64 || t == "{}" {
+        ecst_blank()
+    } else {
+        try {
+            std.json.decode<EcstState>(t)?
+        } catch {
+            std.json.Bad { expected, .. } => fail .InvalidSettings { detail: "cast settings JSON: expected ${expected}" }
+        }
+    }
+    if st.port == 0u16 {
+        fail .InvalidSettings { detail: "cast port must be 1..=65535" }
+    }
+    st.mounted = false
+    st.connected = false
+    st.rx_buf = []
+    let fx: Vec<wrath_adapters.AdapterEffect> = []
+    ecst_connect_and_mount(mut st, mut fx)
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+
+/// Advances the Google Cast adapter on ticks, duplex TLS TCP frames, and commands.
+pub fn ecst_step(
+    state_json: str,
+    input: wrath_adapters.AdapterInput,
+) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let st: EcstState = ecst_decode_state(state_json)?
+    let fx: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { timer_id } => {
+            if !st.connected || !st.mounted {
+                ecst_connect_and_mount(mut st, mut fx)
+            } else if timer_id is .Some(tid) {
+                if tid == ECST_PING_TIMER {
+                    if st.missed_pongs < 255u8 {
+                        st.missed_pongs += 1u8
+                    }
+                    if st.missed_pongs >= 3u8 && st.available {
+                        st.available = false
+                        ecst_emit_avail(st, mut fx, "down")
+                    }
+                    let pb = std.json.object()
+                    pb.push("type", ecst_js("PING"))
+                    ecst_send_json(st, mut fx, ECST_DEFAULT_RECEIVER, ECST_NS_HEARTBEAT, ecst_jdone(move pb))
+                    fx.push(wrath_adapters.AdapterEffect.ScheduleTimer {
+                        timer_id: ECST_PING_TIMER
+                        delay_ms: ECST_PING_INTERVAL_MS
+                    })
+                }
+            }
+        }
+        wrath_adapters.AdapterInput.TcpData { data, .. } => {
+            if !st.mounted {
+                ecst_connect_and_mount(mut st, mut fx)
+            }
+            let dv: [u8] = data.view_of()
+            if st.rx_buf.len() + dv.len() > ECST_MAX_RX {
+                fail .ProtocolError { detail: "cast receive buffer overflow" }
+            }
+            st.rx_buf.push_bytes(dv)
+            let offset: u64 = 0u64
+            let total: u64 = st.rx_buf.len()
+            let cur: Vec<u8> = st.rx_buf.clone()
+            let cv: [u8] = cur.view_of()
+            while offset < total {
+                let rem: [u8] = cv[offset..total]
+                let .Some(dec) = ecst_decode_frame(rem)? else {
+                    break
+                }
+                offset += dec.consumed
+                ecst_handle_message(mut st, mut fx, dec.message)?
+            }
+            if offset > 0u64 {
+                st.rx_buf = if offset < total { ecst_slice_to_vec(cv[offset..total]) } else { [] }
+            }
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, schema, payload_json, .. } => {
+            ecst_handle_command(mut st, mut fx, correlation_id, schema, payload_json)?
+        }
+        _ => fail .Unsupported { detail: "cast rejects non-TCP transport input" }
+    }
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}

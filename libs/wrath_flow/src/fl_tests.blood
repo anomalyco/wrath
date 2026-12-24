@@ -1,0 +1,2169 @@
+namespace wrath_flow
+
+priv fn fl_test_causality(hop: u16, taint: wrath_core.Taint) -> wrath_core.Causality {
+    wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.None
+        hop_count: hop
+        taint: taint
+    }
+}
+
+priv fn fl_test_path(raw: str) -> wrath_core.ThingPath {
+    wrath_core.ThingPath { raw: raw.clone() }
+}
+
+priv fn fl_test_glob(raw: str) -> wrath_core.PathGlob {
+    wrath_core.PathGlob { raw: raw.clone() }
+}
+
+priv fn fl_test_schema(name: str, major: u16) -> wrath_core.SchemaName {
+    wrath_core.SchemaName { name: name.clone(), major: major }
+}
+
+priv fn fl_test_req_action(path: str, schema: str, payload: str) -> FlowAction {
+    FlowAction.Request {
+        path: fl_test_path(path)
+        schema: fl_test_schema(schema, 1u16)
+        payload_json: payload.clone()
+    }
+}
+
+priv fn fl_test_event(
+    id_lo: u64,
+    path: str,
+    schema_name: str,
+    payload: str,
+    causality: wrath_core.Causality,
+) -> wrath_core.Event {
+    wrath_core.Event {
+        id: wrath_core.EventId { id: wrath_core.uuid_new(0u64, id_lo) }
+        bus_id: wrath_core.BusId { id: wrath_core.uuid_new(0u64, 1u64) }
+        kind: wrath_core.EventKind.Fact
+        path: fl_test_path(path)
+        thing_id: wrath_core.ThingId { id: wrath_core.uuid_new(0u64, 2u64) }
+        schema: fl_test_schema(schema_name, 1u16)
+        payload_json: payload.clone()
+        payload_hash_hex: "00"
+        timestamp_ns: 1000i64
+        causality: causality.clone()
+        provenance: wrath_core.Provenance {
+            principal_id: "adapter/test"
+            origin: wrath_core.EventOrigin.Local
+            physical_control: false
+        }
+    }
+}
+
+priv fn fl_test_tick(min: u8, hour: u8, dom: u8, mon: u8, dow: u8) -> ClockTick {
+    ClockTick {
+        epoch_ns: 1_700_000_000_000_000_000i64
+        minute: min
+        hour: hour
+        day_of_month: dom
+        month: mon
+        day_of_week: dow
+    }
+}
+
+priv fn fl_test_cron_err(expr: str, tick: ClockTick) -> Option<FlowError> {
+    try {
+        let _: bool = cron_matches_minute(expr, tick)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+}
+
+test "fl_state_new_and_rule_crud" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    assert st.rules.is_empty()
+    assert st.scenes.is_empty()
+    assert st.liveness.is_empty()
+    assert st.stale_after_ns == 100i64
+    assert st.offline_after_ns == 300i64
+
+    let r1: FlowRule = FlowRule {
+        id: "r1"
+        name: "Rule 1"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunset, offset_min: 0i32 }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let r1_dup: FlowRule = r1.clone()
+    let r1_copy: FlowRule = r1.clone()
+    flow_add_rule(mut st, move r1)?
+    assert st.rules.len() == 1u64
+
+    let dup_err: Option<FlowError> = try {
+        flow_add_rule(mut st, move r1_dup)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert dup_err == Option<FlowError>.Some(FlowError.DuplicateRule { id: "r1" })
+
+    let removed: FlowRule = flow_remove_rule(mut st, "r1")?
+    assert removed == r1_copy
+    assert st.rules.is_empty()
+
+    let missing_err: Option<FlowError> = try {
+        let _: FlowRule = flow_remove_rule(mut st, "r1")?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert missing_err == Option<FlowError>.Some(FlowError.RuleNotFound { id: "r1" })
+}
+
+test "fl_add_rule_rejects_invalid_cron" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    let bad: FlowRule = FlowRule {
+        id: "bad-cron"
+        name: "Bad"
+        enabled: false
+        trigger: Trigger.Cron { expr: "*/0 * * * *" }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let err: Option<FlowError> = try {
+        flow_add_rule(mut st, move bad)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err == Option<FlowError>.Some(FlowError.InvalidCron { expr: "*/0 * * * *" })
+    assert st.rules.is_empty()
+
+    let good: FlowRule = FlowRule {
+        id: "good-cron"
+        name: "Good"
+        enabled: true
+        trigger: Trigger.Cron { expr: "*/15 8-18 * * 1-5" }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    flow_add_rule(mut st, move good)?
+    assert st.rules.len() == 1u64
+}
+
+test "fl_eval_event_sorted_order_and_filtering" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+
+    let rc: FlowRule = FlowRule {
+        id: "r_c"
+        name: "C"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/lights/**")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/out/c", "on_off", "{\"on\":true}")]
+    }
+    let ra: FlowRule = FlowRule {
+        id: "r_a"
+        name: "A"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/lights/*")
+            schema: wrath_core.SchemaPattern.Family { name: "on_off" }
+        }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/out/a", "on_off", "{\"on\":false}")]
+    }
+    let rb: FlowRule = FlowRule {
+        id: "r_b"
+        name: "B"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/lights/kitchen")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("on_off", 1u16) }
+        }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/out/b", "on_off", "{\"on\":true}")]
+    }
+    let disabled: FlowRule = FlowRule {
+        id: "r_0_disabled"
+        name: "Off"
+        enabled: false
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/**")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/out/x", "on_off", "{}")]
+    }
+    let wrong_path: FlowRule = FlowRule {
+        id: "r_wrong_path"
+        name: "WP"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/sensors/*")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let wrong_schema: FlowRule = FlowRule {
+        id: "r_wrong_schema"
+        name: "WS"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/lights/*")
+            schema: wrath_core.SchemaPattern.Family { name: "temperature" }
+        }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let cron_rule: FlowRule = FlowRule {
+        id: "r_cron"
+        name: "Cron"
+        enabled: true
+        trigger: Trigger.Cron { expr: "* * * * *" }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let sun_rule: FlowRule = FlowRule {
+        id: "r_sun"
+        name: "Sun"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunrise, offset_min: 0i32 }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+
+    flow_add_rule(mut st, move rc)?
+    flow_add_rule(mut st, move ra)?
+    flow_add_rule(mut st, move rb)?
+    flow_add_rule(mut st, move disabled)?
+    flow_add_rule(mut st, move wrong_path)?
+    flow_add_rule(mut st, move wrong_schema)?
+    flow_add_rule(mut st, move cron_rule)?
+    flow_add_rule(mut st, move sun_rule)?
+
+    let ev: wrath_core.Event = fl_test_event(
+        42u64,
+        "/lights/kitchen",
+        "on_off",
+        "{\"on\":true}",
+        fl_test_causality(0u16, wrath_core.Taint.Clean),
+    )
+    let res: FlowRunResult = flow_eval_event(st, ev, 4u16)?
+    assert res.matched_rule_ids.len() == 3u64
+    assert res.matched_rule_ids[0] == "r_a"
+    assert res.matched_rule_ids[1] == "r_b"
+    assert res.matched_rule_ids[2] == "r_c"
+    assert res.emitted_actions.len() == 3u64
+    assert res.emitted_actions[0] == fl_test_req_action("/out/a", "on_off", "{\"on\":false}")
+    assert res.emitted_actions[1] == fl_test_req_action("/out/b", "on_off", "{\"on\":true}")
+    assert res.emitted_actions[2] == fl_test_req_action("/out/c", "on_off", "{\"on\":true}")
+}
+
+test "fl_eval_event_causality_and_taint_propagation" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    let clean_only: FlowRule = FlowRule {
+        id: "clean_only"
+        name: "Clean"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: [Condition.RequireCleanTaint]
+        actions: Vec.new<FlowAction>()
+    }
+    let any_rule: FlowRule = FlowRule {
+        id: "any"
+        name: "Any"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    flow_add_rule(mut st, move clean_only)?
+    flow_add_rule(mut st, move any_rule)?
+
+    let corr: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(9u64, 10u64) }
+    let parent: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_new(0u64, 1u64) })
+        correlation_id: Option<wrath_core.CorrelationId>.Some(corr)
+        hop_count: 2u16
+        taint: wrath_core.Taint.ExternalUntrusted
+    }
+    let ev: wrath_core.Event = fl_test_event(77u64, "/a", "on_off", "{}", parent)
+    let res: FlowRunResult = flow_eval_event(st, ev, 5u16)?
+    assert res.matched_rule_ids.len() == 1u64
+    assert res.matched_rule_ids[0] == "any"
+    assert res.causality.hop_count == 3u16
+    assert res.causality.taint == wrath_core.Taint.ExternalUntrusted
+    assert res.causality.caused_by == Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_new(0u64, 77u64) })
+    assert res.causality.correlation_id == Option<wrath_core.CorrelationId>.Some(corr)
+
+    let ev_llm: wrath_core.Event = fl_test_event(78u64, "/a", "on_off", "{}", fl_test_causality(0u16, wrath_core.Taint.LlmGenerated))
+    let res_llm: FlowRunResult = flow_eval_event(st, ev_llm, 2u16)?
+    assert res_llm.causality.taint == wrath_core.Taint.LlmGenerated
+    assert res_llm.causality.hop_count == 1u16
+    assert res_llm.matched_rule_ids.len() == 1u64
+
+    let ev_clean: wrath_core.Event = fl_test_event(79u64, "/a", "on_off", "{}", fl_test_causality(0u16, wrath_core.Taint.Clean))
+    let res_clean: FlowRunResult = flow_eval_event(st, ev_clean, 2u16)?
+    assert res_clean.causality.taint == wrath_core.Taint.Clean
+    assert res_clean.matched_rule_ids.len() == 2u64
+}
+
+test "fl_eval_event_hop_limit_exceeded" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    let ev_below: wrath_core.Event = fl_test_event(1u64, "/a", "on_off", "{}", fl_test_causality(2u16, wrath_core.Taint.Clean))
+    let ok_res: FlowRunResult = flow_eval_event(st, ev_below, 3u16)?
+    assert ok_res.causality.hop_count == 3u16
+
+    let ev_at: wrath_core.Event = fl_test_event(2u64, "/a", "on_off", "{}", fl_test_causality(3u16, wrath_core.Taint.Clean))
+    let err_at: Option<FlowError> = try {
+        let _: FlowRunResult = flow_eval_event(st, ev_at, 3u16)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_at == Option<FlowError>.Some(FlowError.HopLimitExceeded { hops: 3u16, max_hops: 3u16 })
+
+    let ev_over: wrath_core.Event = fl_test_event(3u64, "/a", "on_off", "{}", fl_test_causality(4u16, wrath_core.Taint.Clean))
+    let err_over: Option<FlowError> = try {
+        let _: FlowRunResult = flow_eval_event(st, ev_over, 3u16)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_over == Option<FlowError>.Some(FlowError.HopLimitExceeded { hops: 4u16, max_hops: 3u16 })
+
+    let ev_zero: wrath_core.Event = fl_test_event(4u64, "/a", "on_off", "{}", fl_test_causality(0u16, wrath_core.Taint.Clean))
+    let err_zero: Option<FlowError> = try {
+        let _: FlowRunResult = flow_eval_event(st, ev_zero, 0u16)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_zero == Option<FlowError>.Some(FlowError.HopLimitExceeded { hops: 0u16, max_hops: 0u16 })
+
+    let ev_max: wrath_core.Event = fl_test_event(5u64, "/a", "on_off", "{}", fl_test_causality(65535u16, wrath_core.Taint.Clean))
+    let err_max: Option<FlowError> = try {
+        let _: FlowRunResult = flow_eval_event(st, ev_max, 65535u16)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_max == Option<FlowError>.Some(FlowError.HopLimitExceeded { hops: 65535u16, max_hops: 65535u16 })
+}
+
+test "fl_eval_conditions_empty_and_causality" {
+    let clean: wrath_core.Causality = fl_test_causality(2u16, wrath_core.Taint.Clean)
+    assert flow_eval_conditions(Vec.new<Condition>(), "not-json", clean)?
+    assert flow_eval_conditions([Condition.RequireCleanTaint], "not-json", clean)?
+    assert flow_eval_conditions([Condition.MaxHops { limit: 2u16 }], "{}", clean)?
+    assert !flow_eval_conditions([Condition.MaxHops { limit: 1u16 }], "{}", clean)?
+
+    let user_t: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.UserPrompted)
+    let llm_t: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.LlmGenerated)
+    let ext_t: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.ExternalUntrusted)
+    assert !flow_eval_conditions([Condition.RequireCleanTaint], "{}", user_t)?
+    assert !flow_eval_conditions([Condition.RequireCleanTaint], "{}", llm_t)?
+    assert !flow_eval_conditions([Condition.RequireCleanTaint], "{}", ext_t)?
+}
+
+test "fl_eval_conditions_field_equals_and_compare" {
+    let c: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let payload: str = "{\"temp\":22.5,\"count\":20,\"neg\":-5,\"mode\":\"heat\",\"on\":true,\"empty\":null,\"big\":9007199254740993}"
+
+    assert flow_eval_conditions([Condition.FieldEquals { field: "on", value_json: "true" }], payload, c)?
+    assert !flow_eval_conditions([Condition.FieldEquals { field: "on", value_json: "false" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldEquals { field: "mode", value_json: "\"heat\"" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldEquals { field: "empty", value_json: "null" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldEquals { field: "count", value_json: "20.0" }], payload, c)?
+    assert !flow_eval_conditions([Condition.FieldEquals { field: "missing", value_json: "null" }], payload, c)?
+
+    // Exact i64 comparison beyond f64 53-bit precision
+    assert flow_eval_conditions([Condition.FieldCompare { field: "big", op: CompareOp.Gt, value_json: "9007199254740992" }], payload, c)?
+    assert !flow_eval_conditions([Condition.FieldEquals { field: "big", value_json: "9007199254740992" }], payload, c)?
+
+    // Numeric comparisons
+    assert flow_eval_conditions([Condition.FieldCompare { field: "temp", op: CompareOp.Eq, value_json: "22.5" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "temp", op: CompareOp.Ne, value_json: "23" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "temp", op: CompareOp.Gt, value_json: "22" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "temp", op: CompareOp.Ge, value_json: "22.5" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "temp", op: CompareOp.Lt, value_json: "23" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "temp", op: CompareOp.Le, value_json: "22.5" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "neg", op: CompareOp.Lt, value_json: "-4" }], payload, c)?
+    assert !flow_eval_conditions([Condition.FieldCompare { field: "temp", op: CompareOp.Gt, value_json: "22.5" }], payload, c)?
+
+    // String comparisons
+    assert flow_eval_conditions([Condition.FieldCompare { field: "mode", op: CompareOp.Gt, value_json: "\"cool\"" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "mode", op: CompareOp.Lt, value_json: "\"off\"" }], payload, c)?
+
+    // Missing field and mismatched/null ordered comparisons
+    assert !flow_eval_conditions([Condition.FieldCompare { field: "missing", op: CompareOp.Ne, value_json: "1" }], payload, c)?
+    assert !flow_eval_conditions([Condition.FieldCompare { field: "mode", op: CompareOp.Lt, value_json: "10" }], payload, c)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "mode", op: CompareOp.Ne, value_json: "10" }], payload, c)?
+    assert !flow_eval_conditions([Condition.FieldCompare { field: "empty", op: CompareOp.Gt, value_json: "0" }], payload, c)?
+
+    // Logical AND
+    assert flow_eval_conditions([
+        Condition.FieldCompare { field: "temp", op: CompareOp.Gt, value_json: "20" },
+        Condition.FieldEquals { field: "on", value_json: "true" },
+    ], payload, c)?
+    assert !flow_eval_conditions([
+        Condition.FieldCompare { field: "temp", op: CompareOp.Gt, value_json: "20" },
+        Condition.FieldEquals { field: "on", value_json: "false" },
+    ], payload, c)?
+}
+
+test "fl_eval_conditions_invalid_json" {
+    let c: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let cond: Vec<Condition> = [Condition.FieldEquals { field: "x", value_json: "1" }]
+
+    let e1: Option<FlowError> = try {
+        let _: bool = flow_eval_conditions(cond, "{bad", c)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert e1 is Option.Some(FlowError.InvalidCondition { .. })
+
+    let e2: Option<FlowError> = try {
+        let _: bool = flow_eval_conditions(cond, "[1,2]", c)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert e2 is Option.Some(FlowError.InvalidCondition { .. })
+
+    let e3: Option<FlowError> = try {
+        let _: bool = flow_eval_conditions([Condition.FieldEquals { field: "x", value_json: "nope" }], "{}", c)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert e3 is Option.Some(FlowError.InvalidCondition { .. })
+
+    let e4: Option<FlowError> = try {
+        let _: bool = flow_eval_conditions([Condition.FieldCompare { field: "x", op: CompareOp.Gt, value_json: "{" }], "{\"x\":1}", c)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert e4 is Option.Some(FlowError.InvalidCondition { .. })
+}
+
+test "fl_scene_crud_and_activation" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    let sc: Scene = Scene {
+        id: "movie"
+        name: "Movie Night"
+        members: [
+            SceneMember { path: fl_test_path("/lights/main"), schema: fl_test_schema("on_off", 1u16), payload_json: "{\"on\":false}" },
+            SceneMember { path: fl_test_path("/lights/lamp"), schema: fl_test_schema("brightness", 1u16), payload_json: "{\"level\":0.2}" },
+        ]
+    }
+    let sc_dup: Scene = sc.clone()
+    let sc_copy: Scene = sc.clone()
+    flow_add_scene(mut st, move sc)?
+
+    let dup_err: Option<FlowError> = try {
+        flow_add_scene(mut st, move sc_dup)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert dup_err == Option<FlowError>.Some(FlowError.DuplicateScene { id: "movie" })
+
+    let empty_sc: Scene = Scene { id: "empty", name: "Empty", members: Vec.new<SceneMember>() }
+    flow_add_scene(mut st, move empty_sc)?
+
+    let caus: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_new(1u64, 2u64) })
+        correlation_id: Option<wrath_core.CorrelationId>.Some(wrath_core.CorrelationId { id: wrath_core.uuid_new(3u64, 4u64) })
+        hop_count: 5u16
+        taint: wrath_core.Taint.UserPrompted
+    }
+    let act: FlowRunResult = flow_activate_scene(mut st, "movie", caus)?
+    assert act.matched_rule_ids.is_empty()
+    assert act.emitted_actions.len() == 2u64
+    assert act.emitted_actions[0] == fl_test_req_action("/lights/main", "on_off", "{\"on\":false}")
+    assert act.emitted_actions[1] == fl_test_req_action("/lights/lamp", "brightness", "{\"level\":0.2}")
+    assert act.causality.hop_count == 6u16
+    assert act.causality.taint == wrath_core.Taint.UserPrompted
+    assert act.causality.correlation_id == caus.correlation_id
+    assert act.causality.caused_by is Option.Some(_)
+    assert act.causality.caused_by != caus.caused_by
+
+    let empty_act: FlowRunResult = flow_activate_scene(mut st, "empty", caus)?
+    assert empty_act.emitted_actions.is_empty()
+    assert empty_act.causality.hop_count == 6u16
+    assert empty_act.causality.taint == wrath_core.Taint.UserPrompted
+    assert empty_act.causality.correlation_id == caus.correlation_id
+    assert empty_act.causality.caused_by is Option.Some(_)
+    assert empty_act.causality.caused_by != act.causality.caused_by
+
+    let miss_act: Option<FlowError> = try {
+        let _: FlowRunResult = flow_activate_scene(mut st, "unknown", caus)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert miss_act == Option<FlowError>.Some(FlowError.SceneNotFound { id: "unknown" })
+
+    let removed: Scene = flow_remove_scene(mut st, "movie")?
+    assert removed == sc_copy
+
+    let miss_rm: Option<FlowError> = try {
+        let _: Scene = flow_remove_scene(mut st, "movie")?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert miss_rm == Option<FlowError>.Some(FlowError.SceneNotFound { id: "movie" })
+}
+
+test "fl_cron_matches_valid_expressions" {
+    let t0: ClockTick = fl_test_tick(0u8, 9u8, 1u8, 1u8, 1u8)
+    assert cron_matches_minute("* * * * *", t0)?
+    assert cron_matches_minute("0 9 * * 1-5", t0)?
+    assert !cron_matches_minute("0 9 * * 1-5", fl_test_tick(0u8, 9u8, 1u8, 1u8, 0u8))?
+    assert !cron_matches_minute("0 9 * * 1-5", fl_test_tick(0u8, 9u8, 1u8, 1u8, 6u8))?
+
+    assert cron_matches_minute("*/15 * * * *", fl_test_tick(0u8, 0u8, 1u8, 1u8, 0u8))?
+    assert cron_matches_minute("*/15 * * * *", fl_test_tick(45u8, 23u8, 31u8, 12u8, 6u8))?
+    assert !cron_matches_minute("*/15 * * * *", fl_test_tick(14u8, 0u8, 1u8, 1u8, 0u8))?
+
+    assert cron_matches_minute("05 09 * * *", fl_test_tick(5u8, 9u8, 10u8, 6u8, 3u8))?
+    assert cron_matches_minute("  5,15,25  0-23/2  1-10/3  1,6,12  0,6  ", fl_test_tick(15u8, 4u8, 7u8, 6u8, 6u8))?
+    assert !cron_matches_minute("5,15,25 0-23/2 1-10/3 1,6,12 0,6", fl_test_tick(15u8, 5u8, 7u8, 6u8, 6u8))?
+    // Both DOM and DOW restricted: Vixie OR matches when DOW=6 matches even if DOM=8 misses
+    assert cron_matches_minute("5,15,25 0-23/2 1-10/3 1,6,12 0,6", fl_test_tick(15u8, 4u8, 8u8, 6u8, 6u8))?
+    assert !cron_matches_minute("5,15,25 0-23/2 1-10/3 1,6,12 0,6", fl_test_tick(15u8, 4u8, 8u8, 6u8, 3u8))?
+
+    // dom step anchors at 1 (1, 3, 5, ...)
+    assert cron_matches_minute("* * */2 * *", fl_test_tick(0u8, 0u8, 1u8, 1u8, 0u8))?
+    assert !cron_matches_minute("* * */2 * *", fl_test_tick(0u8, 0u8, 2u8, 1u8, 0u8))?
+    assert cron_matches_minute("* * */2 * *", fl_test_tick(0u8, 0u8, 3u8, 1u8, 0u8))?
+
+    // Out-of-range tick does not match even wildcard
+    assert !cron_matches_minute("* * * * *", fl_test_tick(60u8, 0u8, 1u8, 1u8, 0u8))?
+}
+
+test "fl_cron_rejects_malformed_expressions" {
+    let t: ClockTick = fl_test_tick(0u8, 0u8, 1u8, 1u8, 0u8)
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "* * * *",
+        "* * * * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 0 * *",
+        "* * 32 * *",
+        "* * * 0 *",
+        "* * * 13 *",
+        "* * * * 8",
+        "* * * * 0-8",
+        "* * * * 7-1",
+        "*/0 * * * *",
+        "*/ * * * *",
+        "/5 * * * *",
+        "*/2/3 * * * *",
+        "5/2 * * * *",
+        "10-5 * * * *",
+        "1-2-3 * * * *",
+        "-1 * * * *",
+        "1- * * * *",
+        ",1 * * * *",
+        "1, * * * *",
+        "1,,2 * * * *",
+        "abc * * * *",
+        "9999999 * * * *",
+        "59 * * * 8",
+        "0,bad * * * *",
+    ]
+    let rejected: u64 = 0u64
+    for expr in bad {
+        let got: Option<FlowError> = fl_test_cron_err(expr, t)
+        if got == Option<FlowError>.Some(FlowError.InvalidCron { expr: expr.clone() }) {
+            rejected += 1u64
+        }
+    }
+    assert rejected == bad.len()
+}
+
+test "fl_on_tick_and_on_sun_edge" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    let cb: FlowRule = FlowRule {
+        id: "c_b"
+        name: "CB"
+        enabled: true
+        trigger: Trigger.Cron { expr: "30 * * * *" }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/cb", "on_off", "{}")]
+    }
+    let ca: FlowRule = FlowRule {
+        id: "c_a"
+        name: "CA"
+        enabled: true
+        trigger: Trigger.Cron { expr: "*/15 * * * *" }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/ca", "on_off", "{}")]
+    }
+    let c_off: FlowRule = FlowRule {
+        id: "c_0"
+        name: "C0"
+        enabled: false
+        trigger: Trigger.Cron { expr: "* * * * *" }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let sb: FlowRule = FlowRule {
+        id: "s_b"
+        name: "SB"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunset, offset_min: -15i32 }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/sb", "on_off", "{}")]
+    }
+    let sa: FlowRule = FlowRule {
+        id: "s_a"
+        name: "SA"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunset, offset_min: -15i32 }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/sa", "on_off", "{}")]
+    }
+    let s_wrong: FlowRule = FlowRule {
+        id: "s_w"
+        name: "SW"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunrise, offset_min: -15i32 }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let s_off: FlowRule = FlowRule {
+        id: "s_0"
+        name: "S0"
+        enabled: false
+        trigger: Trigger.Sun { edge: SunEdge.Sunset, offset_min: -15i32 }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    flow_add_rule(mut st, move cb)?
+    flow_add_rule(mut st, move ca)?
+    flow_add_rule(mut st, move c_off)?
+    flow_add_rule(mut st, move sb)?
+    flow_add_rule(mut st, move sa)?
+    flow_add_rule(mut st, move s_wrong)?
+    flow_add_rule(mut st, move s_off)?
+
+    let tres: FlowRunResult = flow_on_tick(mut st, fl_test_tick(30u8, 12u8, 5u8, 5u8, 2u8))?
+    assert tres.matched_rule_ids.len() == 2u64
+    assert tres.matched_rule_ids[0] == "c_a"
+    assert tres.matched_rule_ids[1] == "c_b"
+    assert tres.emitted_actions.len() == 2u64
+    assert tres.causality.hop_count == 0u16
+    assert tres.causality.taint == wrath_core.Taint.Clean
+    assert tres.causality.caused_by is Option.None
+    assert tres.causality.correlation_id is Option.None
+
+    let sres: FlowRunResult = flow_on_sun_edge(st, SunEdge.Sunset, -15i32)?
+    assert sres.matched_rule_ids.len() == 2u64
+    assert sres.matched_rule_ids[0] == "s_a"
+    assert sres.matched_rule_ids[1] == "s_b"
+    assert sres.emitted_actions.len() == 2u64
+    assert sres.causality.hop_count == 0u16
+    assert sres.causality.taint == wrath_core.Taint.Clean
+}
+
+test "fl_liveness_transitions_and_sorting" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    liveness_record_seen(mut st, "/z", 1000i64)
+    liveness_record_seen(mut st, "/a", 1000i64)
+
+    let r_online: Vec<ThingLiveness> = liveness_classify(mut st, 1099i64)
+    assert r_online.len() == 2u64
+    assert r_online[0].path == "/a" && r_online[0].status == LivenessStatus.Online
+    assert r_online[1].path == "/z" && r_online[1].status == LivenessStatus.Online
+
+    let r_stale_lo: Vec<ThingLiveness> = liveness_classify(mut st, 1100i64)
+    assert r_stale_lo[0].status == LivenessStatus.Stale
+
+    let r_stale_hi: Vec<ThingLiveness> = liveness_classify(mut st, 1299i64)
+    assert r_stale_hi[0].status == LivenessStatus.Stale
+
+    let r_offline: Vec<ThingLiveness> = liveness_classify(mut st, 1300i64)
+    assert r_offline[0].status == LivenessStatus.Offline
+    assert r_offline[1].status == LivenessStatus.Offline
+
+    // Re-seeing "/z" restores Online while "/a" stays Offline
+    liveness_record_seen(mut st, "/z", 1300i64)
+    let r_mixed: Vec<ThingLiveness> = liveness_classify(mut st, 1350i64)
+    assert r_mixed[0].path == "/a" && r_mixed[0].status == LivenessStatus.Offline
+    assert r_mixed[1].path == "/z" && r_mixed[1].status == LivenessStatus.Online
+
+    // Backward clock relative to "/z" (1300) remains Online without trapping
+    let r_back: Vec<ThingLiveness> = liveness_classify(mut st, 1250i64)
+    assert r_back[1].status == LivenessStatus.Online
+}
+
+test "fl_diagnostics_redaction_and_snapshot" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let r: FlowRule = FlowRule {
+        id: "r1"
+        name: "R1"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunrise, offset_min: 0i32 }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    }
+    let sc: Scene = Scene { id: "s1", name: "S1", members: Vec.new<SceneMember>() }
+    flow_add_rule(mut st, move r)?
+    flow_add_scene(mut st, move sc)?
+    liveness_record_seen(mut st, "/b", 1000i64)
+    liveness_record_seen(mut st, "/a", 850i64)
+
+    let entries: Vec<DiagEntry> = [
+        DiagEntry { key: "auth_token", value: "Bearer s3cr3t and again s3cr3t" },
+        DiagEntry { key: "overlap", value: "key=abcdef&short=abc" },
+        DiagEntry { key: "plain", value: "nothing sensitive here" },
+    ]
+    let secrets: Vec<str> = ["", "abc", "s3cr3t", "abcdef", ""]
+    let bundle: DiagBundle = build_diagnostics(st, 1000i64, entries, secrets)
+
+    assert bundle.generated_at_ns == 1000i64
+    assert bundle.rule_count == 1u64
+    assert bundle.scene_count == 1u64
+    assert bundle.liveness.len() == 2u64
+    assert bundle.liveness[0].path == "/a" && bundle.liveness[0].status == LivenessStatus.Stale
+    assert bundle.liveness[1].path == "/b" && bundle.liveness[1].status == LivenessStatus.Online
+
+    assert bundle.entries.len() == 3u64
+    assert bundle.entries[0].key == "auth_token"
+    assert bundle.entries[0].value == "Bearer [REDACTED] and again [REDACTED]"
+    assert bundle.entries[1].key == "overlap"
+    assert bundle.entries[1].value == "key=[REDACTED]&short=[REDACTED]"
+    assert bundle.entries[2].key == "plain"
+    assert bundle.entries[2].value == "nothing sensitive here"
+}
+
+test "fl_add_rule_rejects_invalid_condition_json" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    let bad_eq: FlowRule = FlowRule {
+        id: "bad_eq"
+        name: "Bad Eq"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: [Condition.FieldEquals { field: "x", value_json: "{nope" }]
+        actions: Vec.new<FlowAction>()
+    }
+    let err_eq: Option<FlowError> = try {
+        flow_add_rule(mut st, move bad_eq)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_eq is Option.Some(FlowError.InvalidCondition { .. })
+    assert st.rules.is_empty()
+
+    let bad_cmp: FlowRule = FlowRule {
+        id: "bad_cmp"
+        name: "Bad Cmp"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: [Condition.FieldCompare { field: "x", op: CompareOp.Gt, value_json: "" }]
+        actions: Vec.new<FlowAction>()
+    }
+    let err_cmp: Option<FlowError> = try {
+        flow_add_rule(mut st, move bad_cmp)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_cmp is Option.Some(FlowError.InvalidCondition { .. })
+    assert st.rules.is_empty()
+
+    let good: FlowRule = FlowRule {
+        id: "good"
+        name: "Good"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: [Condition.FieldEquals { field: "x", value_json: "42" }]
+        actions: Vec.new<FlowAction>()
+    }
+    flow_add_rule(mut st, move good)?
+    assert st.rules.len() == 1u64
+}
+
+test "fl_eval_event_isolates_bad_condition_and_non_object_payload" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    // Bypass flow_add_rule directly to simulate a pre-existing malformed condition rule.
+    let bad_rule: FlowRule = FlowRule {
+        id: "r_a_bad"
+        name: "Bad"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: [Condition.FieldEquals { field: "on", value_json: "{broken" }]
+        actions: [fl_test_req_action("/out/bad", "on_off", "{}")]
+    }
+    st.rules.insert("r_a_bad", move bad_rule)
+
+    let good_field: FlowRule = FlowRule {
+        id: "r_b_field"
+        name: "Field"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: [Condition.FieldEquals { field: "on", value_json: "true" }]
+        actions: [fl_test_req_action("/out/field", "on_off", "{}")]
+    }
+    let good_any: FlowRule = FlowRule {
+        id: "r_c_any"
+        name: "Any"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/a")
+            schema: wrath_core.SchemaPattern.Any
+        }
+        conditions: Vec.new<Condition>()
+        actions: [fl_test_req_action("/out/any", "on_off", "{}")]
+    }
+    flow_add_rule(mut st, move good_field)?
+    flow_add_rule(mut st, move good_any)?
+
+    // Valid object payload: r_a_bad records a diagnostic without blocking r_b_field or r_c_any.
+    let ev_obj: wrath_core.Event = fl_test_event(1u64, "/a", "on_off", "{\"on\":true}", fl_test_causality(0u16, wrath_core.Taint.Clean))
+    let res_obj: FlowRunResult = flow_eval_event(st, ev_obj, 4u16)?
+    assert res_obj.matched_rule_ids.len() == 2u64
+    assert res_obj.matched_rule_ids[0] == "r_b_field"
+    assert res_obj.matched_rule_ids[1] == "r_c_any"
+    assert res_obj.diagnostics.len() == 1u64
+    assert res_obj.diagnostics[0].key == "rule_condition_error:r_a_bad"
+
+    // Non-object payload: both field-condition rules record diagnostics; r_c_any still fires.
+    let ev_arr: wrath_core.Event = fl_test_event(2u64, "/a", "on_off", "[1,2]", fl_test_causality(0u16, wrath_core.Taint.Clean))
+    let res_arr: FlowRunResult = flow_eval_event(st, ev_arr, 4u16)?
+    assert res_arr.matched_rule_ids.len() == 1u64
+    assert res_arr.matched_rule_ids[0] == "r_c_any"
+    assert res_arr.diagnostics.len() == 2u64
+    assert res_arr.diagnostics[0].key == "rule_condition_error:r_a_bad"
+    assert res_arr.diagnostics[1].key == "rule_condition_error:r_b_field"
+}
+
+test "fl_scene_cycle_rejection_and_causality_isolation" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    flow_add_scene(mut st, Scene { id: "a", name: "A", members: Vec.new<SceneMember>() })?
+    flow_add_scene(mut st, Scene { id: "b", name: "B", members: Vec.new<SceneMember>() })?
+
+    let corr1: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 100u64) }
+    let corr2: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 200u64) }
+    let c1: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(corr1)
+        hop_count: 1u16
+        taint: wrath_core.Taint.LlmGenerated
+    }
+
+    // A -> B succeeds under corr1, advancing hop_count and preserving taint.
+    let ra: FlowRunResult = flow_activate_scene(mut st, "a", c1)?
+    assert ra.causality.hop_count == 2u16
+    assert ra.causality.taint == wrath_core.Taint.LlmGenerated
+    let rb: FlowRunResult = flow_activate_scene(mut st, "b", ra.causality)?
+    assert rb.causality.hop_count == 3u16
+
+    // Re-entering A in the same correlation fails with SceneCycle.
+    let cyc_err: Option<FlowError> = try {
+        let _: FlowRunResult = flow_activate_scene(mut st, "a", rb.causality)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert cyc_err == Option<FlowError>.Some(FlowError.SceneCycle { scene_id: "a" })
+
+    // Different correlation can activate A again.
+    let c2: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(corr2)
+        hop_count: 0u16
+        taint: wrath_core.Taint.Clean
+    }
+    let ra2: FlowRunResult = flow_activate_scene(mut st, "a", c2)?
+    assert ra2.causality.hop_count == 1u16
+
+    // Root causality without correlation_id mints a fresh correlation per independent activation,
+    // while still rejecting a re-entrant call carrying the returned causality.
+    let root: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let r_none_1: FlowRunResult = flow_activate_scene(mut st, "a", root)?
+    let r_none_2: FlowRunResult = flow_activate_scene(mut st, "a", root)?
+    assert r_none_1.causality.correlation_id is Option.Some(_)
+    assert r_none_2.causality.correlation_id is Option.Some(_)
+    assert r_none_1.causality.correlation_id != r_none_2.causality.correlation_id
+    let cyc_minted: Option<FlowError> = try {
+        let _: FlowRunResult = flow_activate_scene(mut st, "a", r_none_1.causality)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert cyc_minted == Option<FlowError>.Some(FlowError.SceneCycle { scene_id: "a" })
+}
+
+test "fl_scene_hop_overflow_and_bounded_activation_ring" {
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    st.max_active_scenes = 2u64
+    flow_add_scene(mut st, Scene { id: "s", name: "S", members: Vec.new<SceneMember>() })?
+
+    // Hop overflow fails without recording an activation or advancing sequence.
+    let c_over: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 9u64) })
+        hop_count: 65535u16
+        taint: wrath_core.Taint.Clean
+    }
+    let err_over: Option<FlowError> = try {
+        let _: FlowRunResult = flow_activate_scene(mut st, "s", c_over)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_over == Option<FlowError>.Some(FlowError.HopLimitExceeded { hops: 65535u16, max_hops: 65535u16 })
+    assert st.active_scenes.is_empty()
+    assert st.scene_activation_seq == 0u64
+
+    // FIFO eviction keeps active_scenes bounded at max_active_scenes.
+    let k1: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 1u64) }
+    let k2: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 2u64) }
+    let k3: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(0u64, 3u64) }
+    let _ = flow_activate_scene(mut st, "s", wrath_core.Causality { caused_by: Option<wrath_core.EventId>.None, correlation_id: Option<wrath_core.CorrelationId>.Some(k1), hop_count: 0u16, taint: wrath_core.Taint.Clean })?
+    let _ = flow_activate_scene(mut st, "s", wrath_core.Causality { caused_by: Option<wrath_core.EventId>.None, correlation_id: Option<wrath_core.CorrelationId>.Some(k2), hop_count: 0u16, taint: wrath_core.Taint.Clean })?
+    let _ = flow_activate_scene(mut st, "s", wrath_core.Causality { caused_by: Option<wrath_core.EventId>.None, correlation_id: Option<wrath_core.CorrelationId>.Some(k3), hop_count: 0u16, taint: wrath_core.Taint.Clean })?
+    assert st.active_scenes.len() == 2u64
+    // k1 was evicted so it can run again; k3 is still retained.
+    let _ = flow_activate_scene(mut st, "s", wrath_core.Causality { caused_by: Option<wrath_core.EventId>.None, correlation_id: Option<wrath_core.CorrelationId>.Some(k1), hop_count: 0u16, taint: wrath_core.Taint.Clean })?
+    let err_k3: Option<FlowError> = try {
+        let _: FlowRunResult = flow_activate_scene(mut st, "s", wrath_core.Causality { caused_by: Option<wrath_core.EventId>.None, correlation_id: Option<wrath_core.CorrelationId>.Some(k3), hop_count: 0u16, taint: wrath_core.Taint.Clean })?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert err_k3 == Option<FlowError>.Some(FlowError.SceneCycle { scene_id: "s" })
+}
+
+test "fl_cron_vixie_dom_dow_or_and_sunday_7" {
+    // Both DOM and DOW restricted -> OR semantics (15th OR Monday).
+    assert cron_matches_minute("0 9 15 * 1", fl_test_tick(0u8, 9u8, 15u8, 3u8, 3u8))?
+    assert cron_matches_minute("0 9 15 * 1", fl_test_tick(0u8, 9u8, 10u8, 3u8, 1u8))?
+    assert cron_matches_minute("0 9 15 * 1", fl_test_tick(0u8, 9u8, 15u8, 3u8, 1u8))?
+    assert !cron_matches_minute("0 9 15 * 1", fl_test_tick(0u8, 9u8, 10u8, 3u8, 3u8))?
+
+    // One wildcard (including stepped '*/2') -> AND semantics.
+    assert cron_matches_minute("0 9 15 * *", fl_test_tick(0u8, 9u8, 15u8, 3u8, 3u8))?
+    assert !cron_matches_minute("0 9 15 * *", fl_test_tick(0u8, 9u8, 10u8, 3u8, 1u8))?
+    assert cron_matches_minute("0 9 * * 1", fl_test_tick(0u8, 9u8, 10u8, 3u8, 1u8))?
+    assert !cron_matches_minute("0 9 * * 1", fl_test_tick(0u8, 9u8, 15u8, 3u8, 3u8))?
+    assert cron_matches_minute("0 9 */2 * 1", fl_test_tick(0u8, 9u8, 1u8, 3u8, 1u8))?
+    assert !cron_matches_minute("0 9 */2 * 1", fl_test_tick(0u8, 9u8, 2u8, 3u8, 1u8))?
+    assert !cron_matches_minute("0 9 */2 * 1", fl_test_tick(0u8, 9u8, 1u8, 3u8, 3u8))?
+
+    // DOW 7 denotes Sunday (equivalent to 0), including ranges and steps.
+    assert cron_matches_minute("* * * * 7", fl_test_tick(0u8, 0u8, 1u8, 1u8, 0u8))?
+    assert cron_matches_minute("* * * * 7", fl_test_tick(0u8, 0u8, 1u8, 1u8, 7u8))?
+    assert cron_matches_minute("* * * * 0", fl_test_tick(0u8, 0u8, 1u8, 1u8, 7u8))?
+    assert !cron_matches_minute("* * * * 7", fl_test_tick(0u8, 0u8, 1u8, 1u8, 1u8))?
+    assert cron_matches_minute("* * * * 5-7", fl_test_tick(0u8, 0u8, 1u8, 1u8, 5u8))?
+    assert cron_matches_minute("* * * * 5-7", fl_test_tick(0u8, 0u8, 1u8, 1u8, 6u8))?
+    assert cron_matches_minute("* * * * 5-7", fl_test_tick(0u8, 0u8, 1u8, 1u8, 0u8))?
+    assert !cron_matches_minute("* * * * 5-7", fl_test_tick(0u8, 0u8, 1u8, 1u8, 4u8))?
+    assert cron_matches_minute("* * * * 1-7/2", fl_test_tick(0u8, 0u8, 1u8, 1u8, 0u8))?
+    assert !cron_matches_minute("* * * * 2-7/2", fl_test_tick(0u8, 0u8, 1u8, 1u8, 0u8))?
+
+    // Combined OR with DOW 7, and out-of-range tick fields still rejected.
+    assert cron_matches_minute("0 9 15 * 7", fl_test_tick(0u8, 9u8, 10u8, 3u8, 0u8))?
+    assert !cron_matches_minute("0 9 15 * 1", fl_test_tick(0u8, 9u8, 0u8, 3u8, 1u8))?
+    assert !cron_matches_minute("0 9 15 * 1", fl_test_tick(0u8, 9u8, 15u8, 3u8, 8u8))?
+
+    // flow_add_rule accepts DOW 7 and rejects DOW 8.
+    let st: FlowState = flow_state_new(10i64, 20i64)
+    flow_add_rule(mut st, FlowRule {
+        id: "sun7"
+        name: "Sun7"
+        enabled: true
+        trigger: Trigger.Cron { expr: "0 9 * * 7" }
+        conditions: Vec.new<Condition>()
+        actions: Vec.new<FlowAction>()
+    })?
+    let bad8: Option<FlowError> = try {
+        flow_add_rule(mut st, FlowRule {
+            id: "bad8"
+            name: "Bad8"
+            enabled: true
+            trigger: Trigger.Cron { expr: "0 9 * * 8" }
+            conditions: Vec.new<Condition>()
+            actions: Vec.new<FlowAction>()
+        })?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+    assert bad8 == Option<FlowError>.Some(FlowError.InvalidCron { expr: "0 9 * * 8" })
+}
+
+test "fl_diagnostics_pattern_url_json_encoded_and_key_redaction" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let entries: Vec<DiagEntry> = [
+        DiagEntry { key: "hdr", value: "Authorization: bearer eyJ.tok-1_2 ok" },
+        DiagEntry { key: "kv", value: "token=t1&PASSWORD=p2;api_key=k3 access_token=\"a 4\" ok=yes" },
+        DiagEntry { key: "url", value: "see https://admin:pw@hub.local/api?token=xyz&ok=1 and a@b.com" },
+        DiagEntry { key: "json", value: "{\"password\":\"hunter2\",\"note\":\"ok\"}" },
+        DiagEntry { key: "enc", value: "raw=a\"b esc=a\\\"b pct=a%22b slash=a%2fb" },
+        DiagEntry { key: "leak_mysec_token=t9", value: "cupbearer stayed" },
+    ]
+    let secrets: Vec<str> = ["a\"b", "a/b", "mysec"]
+    let bundle: DiagBundle = build_diagnostics(st, 500i64, entries, secrets)
+
+    assert bundle.entries[0].value == "Authorization: Bearer [REDACTED] ok"
+    assert bundle.entries[1].value == "token=[REDACTED]&PASSWORD=[REDACTED];api_key=[REDACTED] access_token=\"[REDACTED]\" ok=yes"
+    assert bundle.entries[2].value == "see https://[REDACTED]@hub.local/api?token=[REDACTED]&ok=1 and a@b.com"
+    assert bundle.entries[3].value == "{\"password\":\"[REDACTED]\",\"note\":\"ok\"}"
+    assert bundle.entries[4].value == "raw=[REDACTED] esc=[REDACTED] pct=[REDACTED] slash=[REDACTED]"
+    assert bundle.entries[5].key == "leak_[REDACTED]_token=[REDACTED]"
+    assert bundle.entries[5].value == "cupbearer stayed"
+}
+
+test "fl_liveness_bounded_eviction_and_zero_cap" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    assert st.max_liveness == DEFAULT_MAX_LIVENESS
+    st.max_liveness = 2u64
+
+    liveness_record_seen(mut st, "/b", 100i64)
+    liveness_record_seen(mut st, "/a", 100i64)
+    // Refreshing an existing path does not evict anything.
+    liveness_record_seen(mut st, "/b", 150i64)
+    assert st.liveness.len() == 2u64
+    assert st.liveness.contains("/a")
+    assert st.liveness.contains("/b")
+
+    // Inserting /c evicts oldest (/a at 100).
+    liveness_record_seen(mut st, "/c", 150i64)
+    assert st.liveness.len() == 2u64
+    assert !st.liveness.contains("/a")
+    assert st.liveness.contains("/b")
+    assert st.liveness.contains("/c")
+
+    // Tie on timestamp (150 vs 150) evicts lexicographically smallest (/b).
+    liveness_record_seen(mut st, "/d", 200i64)
+    assert st.liveness.len() == 2u64
+    assert !st.liveness.contains("/b")
+    assert st.liveness.contains("/c")
+    assert st.liveness.contains("/d")
+
+    // Zero cap clears and keeps liveness empty.
+    st.max_liveness = 0u64
+    liveness_record_seen(mut st, "/e", 300i64)
+    assert st.liveness.is_empty()
+}
+
+priv fn fl_test_import_flow_err(raw: str) -> Option<FlowError> {
+    try {
+        let _: FlowRule = fl_import_rust_flow_json(raw)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+}
+
+priv fn fl_test_import_scene_err(raw: str) -> Option<FlowError> {
+    try {
+        let _: Scene = fl_import_rust_scene_json(raw)?
+        Option<FlowError>.None
+    } catch {
+        e => Option<FlowError>.Some(e)
+    }
+}
+
+test "fl_import_rust_flows_and_scene" {
+    let sunset_raw: str = r#"{"id":"flow-exterior-lights-on-at-sunset","name":"Exterior lights - On at sunset","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/astronomy/sun"},"schema":{"kind":"exact","value":"sun.transition@1"}}},"filter_predicates":[{"op":"field_equals","pointer":"transition","value":"sunset"}],"transform":{"kind":"identity"},"conditions":[{"kind":"time","predicate":{"op":"time_of_day","hour":0,"minute":0,"end_hour":22,"end_minute":0,"timezone":{"kind":"local"}}}],"emit_actions":[{"kind":"emit_request","target_path":"/home/insteon/outside/front_lights","schema":"brightness@1","deadline_ms":5000,"payload_override":{"level":1.0}}]}"#
+    let off_10pm_raw: str = r#"{"id":"flow-exterior-lights-off-at-10pm","name":"Exterior lights - Off at 10 PM","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/system/clock"},"schema":{"kind":"exact","value":"clock.tick@1"}}},"filter_predicates":[{"op":"time_of_day","hour":22,"minute":0,"timezone":{"kind":"local"}}],"transform":{"kind":"identity"},"conditions":[],"emit_actions":[{"kind":"emit_request","target_path":"/home/insteon/outside/front_lights","schema":"switch@1","deadline_ms":5000,"payload_override":{"on":false}}]}"#
+    let garage_hold_raw: str = r#"{"id":"flow-garage-lights-off-unoccupied","name":"Garage lights - Off after 5 min unoccupied","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/home/insteon/garage/motion_sensor"},"schema":{"kind":"exact","value":"occupancy@1"}}},"filter_predicates":[],"transform":{"kind":"hold","predicate":{"op":"field_equals","pointer":"occupied","value":false},"duration_ms":300000,"retrigger":false},"conditions":[],"emit_actions":[{"kind":"emit_request","target_path":"/home/insteon/garage/garage_lights","schema":"switch@1","deadline_ms":5000,"payload_override":{"on":false}}]}"#
+    let garage_on_raw: str = r#"{"id":"flow-garage-lights-on-occupancy","name":"Garage lights - On on occupancy","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/home/insteon/garage/motion_sensor"},"schema":{"kind":"exact","value":"occupancy@1"}}},"filter_predicates":[{"op":"field_equals","pointer":"occupied","value":true}],"transform":{"kind":"identity"},"conditions":[],"emit_actions":[{"kind":"emit_request","target_path":"/home/insteon/garage/garage_lights","schema":"switch@1","deadline_ms":5000,"payload_override":{"on":true}}]}"#
+    let scene_raw: str = r#"{"id":"scene-1","name":"Movie Time","entries":[{"target_path":"/home/insteon/kitchen/kitchen_overhead_lights","schema":"switch@1","payload":{"on":false}},{"target_path":"/home/hue/lights/dimmable-light-1","schema":"brightness@1","payload":{"level":0.5}}]}"#
+
+    let r_sunset: FlowRule = fl_import_rust_flow_json(sunset_raw)?
+    assert r_sunset.id == "flow-exterior-lights-on-at-sunset"
+    assert r_sunset.name == "Exterior lights - On at sunset"
+    assert r_sunset.enabled
+    assert r_sunset.hold_duration_ms == 0u64
+    assert !r_sunset.hold_retrigger
+    assert r_sunset.trigger == Trigger.Event {
+        path_glob: fl_test_glob("/astronomy/sun")
+        schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("sun.transition", 1u16) }
+    }
+    assert r_sunset.filter_predicates.len() == 1u64
+    assert r_sunset.filter_predicates[0] == Condition.FieldEquals { field: "transition", value_json: "\"sunset\"" }
+    assert r_sunset.conditions.len() == 1u64
+    assert r_sunset.conditions[0] == Condition.TimeOfDay {
+        hour: 0u8
+        minute: 0u8
+        end_hour: Option<u8>.Some(22u8)
+        end_minute: Option<u8>.Some(0u8)
+        timezone: "local"
+    }
+    assert r_sunset.actions.len() == 1u64
+    assert r_sunset.actions[0] == FlowAction.Request {
+        path: fl_test_path("/home/insteon/outside/front_lights")
+        schema: fl_test_schema("brightness", 1u16)
+        payload_json: "{\"level\":1.0}"
+        deadline_ms: 5000u64
+    }
+
+    let r_10pm: FlowRule = fl_import_rust_flow_json(off_10pm_raw)?
+    assert r_10pm.id == "flow-exterior-lights-off-at-10pm"
+    assert r_10pm.name == "Exterior lights - Off at 10 PM"
+    assert r_10pm.enabled
+    assert r_10pm.hold_duration_ms == 0u64
+    assert r_10pm.trigger == Trigger.Event {
+        path_glob: fl_test_glob("/system/clock")
+        schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("clock.tick", 1u16) }
+    }
+    assert r_10pm.filter_predicates.len() == 1u64
+    assert r_10pm.filter_predicates[0] == Condition.TimeOfDay {
+        hour: 22u8
+        minute: 0u8
+        end_hour: Option<u8>.None
+        end_minute: Option<u8>.None
+        timezone: "local"
+    }
+    assert r_10pm.conditions.is_empty()
+    assert r_10pm.actions.len() == 1u64
+    assert r_10pm.actions[0] == FlowAction.Request {
+        path: fl_test_path("/home/insteon/outside/front_lights")
+        schema: fl_test_schema("switch", 1u16)
+        payload_json: "{\"on\":false}"
+        deadline_ms: 5000u64
+    }
+
+    let r_hold: FlowRule = fl_import_rust_flow_json(garage_hold_raw)?
+    assert r_hold.id == "flow-garage-lights-off-unoccupied"
+    assert r_hold.name == "Garage lights - Off after 5 min unoccupied"
+    assert r_hold.enabled
+    assert r_hold.hold_duration_ms == 300000u64
+    assert !r_hold.hold_retrigger
+    assert r_hold.trigger == Trigger.Event {
+        path_glob: fl_test_glob("/home/insteon/garage/motion_sensor")
+        schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("occupancy", 1u16) }
+    }
+    assert r_hold.conditions.is_empty()
+    assert r_hold.hold_predicates.len() == 1u64
+    assert r_hold.hold_predicates[0] == Condition.FieldEquals { field: "occupied", value_json: "false" }
+    assert r_hold.actions.len() == 1u64
+    assert r_hold.actions[0] == FlowAction.Request {
+        path: fl_test_path("/home/insteon/garage/garage_lights")
+        schema: fl_test_schema("switch", 1u16)
+        payload_json: "{\"on\":false}"
+        deadline_ms: 5000u64
+    }
+
+    let r_occ: FlowRule = fl_import_rust_flow_json(garage_on_raw)?
+    assert r_occ.id == "flow-garage-lights-on-occupancy"
+    assert r_occ.name == "Garage lights - On on occupancy"
+    assert r_occ.enabled
+    assert r_occ.hold_duration_ms == 0u64
+    assert r_occ.trigger == Trigger.Event {
+        path_glob: fl_test_glob("/home/insteon/garage/motion_sensor")
+        schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("occupancy", 1u16) }
+    }
+    assert r_occ.filter_predicates.len() == 1u64
+    assert r_occ.filter_predicates[0] == Condition.FieldEquals { field: "occupied", value_json: "true" }
+    assert r_occ.conditions.is_empty()
+    assert r_occ.actions.len() == 1u64
+    assert r_occ.actions[0] == FlowAction.Request {
+        path: fl_test_path("/home/insteon/garage/garage_lights")
+        schema: fl_test_schema("switch", 1u16)
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }
+
+    let movie: Scene = fl_import_rust_scene_json(scene_raw)?
+    assert movie.id == "scene-1"
+    assert movie.name == "Movie Time"
+    assert movie.members.len() == 2u64
+    assert movie.members[0] == SceneMember {
+        path: fl_test_path("/home/insteon/kitchen/kitchen_overhead_lights")
+        schema: fl_test_schema("switch", 1u16)
+        payload_json: "{\"on\":false}"
+    }
+    assert movie.members[1] == SceneMember {
+        path: fl_test_path("/home/hue/lights/dimmable-light-1")
+        schema: fl_test_schema("brightness", 1u16)
+        payload_json: "{\"level\":0.5}"
+    }
+
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    flow_add_rule(mut st, move r_sunset)?
+    flow_add_rule(mut st, move r_10pm)?
+    flow_add_rule(mut st, move r_hold)?
+    flow_add_rule(mut st, move r_occ)?
+    flow_add_scene(mut st, move movie)?
+    assert st.rules.len() == 4u64
+    assert st.scenes.len() == 1u64
+
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let ev_sun_ok: wrath_core.Event = fl_test_event(1u64, "/astronomy/sun", "sun.transition", r#"{"transition":"sunset"}"#, clean)
+    ev_sun_ok.timestamp_ns = (19i64 * 3600i64 + 30i64 * 60i64) * 1_000_000_000i64
+    let res_sun_ok: FlowRunResult = flow_eval_event(st, ev_sun_ok, 4u16)?
+    assert res_sun_ok.matched_rule_ids.len() == 1u64
+    assert res_sun_ok.matched_rule_ids[0] == "flow-exterior-lights-on-at-sunset"
+    assert res_sun_ok.emitted_actions.len() == 1u64
+
+    let ev_sun_late: wrath_core.Event = fl_test_event(2u64, "/astronomy/sun", "sun.transition", r#"{"transition":"sunset"}"#, clean)
+    ev_sun_late.timestamp_ns = 22i64 * 3600i64 * 1_000_000_000i64
+    let res_sun_late: FlowRunResult = flow_eval_event(st, ev_sun_late, 4u16)?
+    assert res_sun_late.matched_rule_ids.is_empty()
+
+    let ev_sunrise: wrath_core.Event = fl_test_event(3u64, "/astronomy/sun", "sun.transition", r#"{"transition":"sunrise"}"#, clean)
+    ev_sunrise.timestamp_ns = 6i64 * 3600i64 * 1_000_000_000i64
+    assert flow_eval_event(st, ev_sunrise, 4u16)?.matched_rule_ids.is_empty()
+
+    let ev_10pm: wrath_core.Event = fl_test_event(4u64, "/system/clock", "clock.tick", r#"{"hour":22,"minute":0}"#, clean)
+    let res_10pm: FlowRunResult = flow_eval_event(st, ev_10pm, 4u16)?
+    assert res_10pm.matched_rule_ids.len() == 1u64
+    assert res_10pm.matched_rule_ids[0] == "flow-exterior-lights-off-at-10pm"
+
+    let ev_959: wrath_core.Event = fl_test_event(5u64, "/system/clock", "clock.tick", r#"{"hour":21,"minute":59}"#, clean)
+    assert flow_eval_event(st, ev_959, 4u16)?.matched_rule_ids.is_empty()
+
+    let ev_occ: wrath_core.Event = fl_test_event(6u64, "/home/insteon/garage/motion_sensor", "occupancy", r#"{"occupied":true}"#, clean)
+    let res_occ: FlowRunResult = flow_eval_event(st, ev_occ, 4u16)?
+    assert res_occ.matched_rule_ids.len() == 1u64
+    assert res_occ.matched_rule_ids[0] == "flow-garage-lights-on-occupancy"
+
+    let ev_unocc: wrath_core.Event = fl_test_event(7u64, "/home/insteon/garage/motion_sensor", "occupancy", r#"{"occupied":false}"#, clean)
+    let res_unocc: FlowRunResult = flow_eval_event_mut(mut st, ev_unocc, 4u16)?
+    assert res_unocc.matched_rule_ids.is_empty()
+    assert st.pending_holds.len() == 1u64
+    let res_due: FlowRunResult = flow_tick_holds(mut st, ev_unocc.timestamp_ns + 300_000_000_000i64)?
+    assert res_due.matched_rule_ids.len() == 1u64
+    assert res_due.matched_rule_ids[0] == "flow-garage-lights-off-unoccupied"
+
+    let act: FlowRunResult = flow_activate_scene(mut st, "scene-1", clean)?
+    assert act.emitted_actions.len() == 2u64
+    assert act.emitted_actions[0] == fl_test_req_action("/home/insteon/kitchen/kitchen_overhead_lights", "switch", r#"{"on":false}"#)
+    assert act.emitted_actions[1] == fl_test_req_action("/home/hue/lights/dimmable-light-1", "brightness", r#"{"level":0.5}"#)
+}
+
+test "fl_import_rust_validation_and_time_of_day" {
+    // Overnight wrap-around window and leading-slash pointer and multi-action emit_actions.
+    let extra_raw: str = r#"{"id":"f-extra","name":"Extra","trigger_route":{"filter":{"target":{"kind":"prefix","value":"/home/a/"},"schema":{"kind":"family","value":"temp"}}},"filter_predicates":[{"op":"field_gt","pointer":"/c","value":25}],"transform":{"kind":"hold","duration_ms":1000,"retrigger":true},"conditions":[{"kind":"time","predicate":{"op":"time_of_day","hour":22,"minute":0,"end_hour":6,"end_minute":0,"timezone":{"kind":"utc"}}}],"emit_actions":[{"kind":"emit_fact","target_path":"/home/a/alert","schema":"alert@1","payload":{"hot":true}},{"kind":"activate_scene","scene_id":"scene-1"}]}"#
+    let extra: FlowRule = fl_import_rust_flow_json(extra_raw)?
+    assert extra.enabled
+    assert extra.hold_duration_ms == 1000u64
+    assert extra.hold_retrigger
+    assert extra.trigger == Trigger.Event {
+        path_glob: fl_test_glob("/home/a/**")
+        schema: wrath_core.SchemaPattern.Family { name: "temp" }
+    }
+    assert extra.filter_predicates.len() == 1u64
+    assert extra.filter_predicates[0] == Condition.FieldCompare { field: "c", op: CompareOp.Gt, value_json: "25" }
+    assert extra.conditions.len() == 1u64
+    assert extra.conditions[0] == Condition.TimeOfDay {
+        hour: 22u8
+        minute: 0u8
+        end_hour: Option<u8>.Some(6u8)
+        end_minute: Option<u8>.Some(0u8)
+        timezone: "utc"
+    }
+    assert extra.actions.len() == 2u64
+    assert extra.actions[0] == FlowAction.EmitFact {
+        path: fl_test_path("/home/a/alert")
+        schema: fl_test_schema("alert", 1u16)
+        payload_json: "{\"hot\":true}"
+    }
+    assert extra.actions[1] == FlowAction.ActivateScene { scene_id: "scene-1" }
+
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    assert flow_eval_conditions(extra.conditions, r#"{"c":30,"hour":23,"minute":0}"#, clean)?
+    assert flow_eval_conditions(extra.conditions, r#"{"c":30,"hour":5,"minute":59}"#, clean)?
+    assert !flow_eval_conditions(extra.conditions, r#"{"c":30,"hour":6,"minute":0}"#, clean)?
+    assert !flow_eval_conditions(extra.conditions, r#"{"c":30,"hour":12,"minute":0}"#, clean)?
+    assert !flow_eval_conditions(extra.conditions, r#"{"c":30}"#, clean)?
+
+    // Existing native JSON without new defaulted fields still decodes cleanly.
+    let native_act: FlowAction = std.json.decode<FlowAction>(r#"{"Request":{"path":{"raw":"/a"},"schema":{"name":"switch","major":1},"payload_json":"{}"}}"#)?
+    assert native_act == fl_test_req_action("/a", "switch", "{}")
+    let native_rule: FlowRule = std.json.decode<FlowRule>(r#"{"id":"nr","name":"NR","enabled":true,"trigger":{"Cron":{"expr":"0 7 * * *"}},"conditions":[],"actions":[]}"#)?
+    assert native_rule.hold_duration_ms == 0u64
+    assert !native_rule.hold_retrigger
+    assert native_rule.hold_predicates.is_empty()
+
+    // Malformed / invalid Rust specs fail cleanly with InvalidCondition.
+    assert fl_test_import_flow_err("{broken") is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err("[]") is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err(r#"{"id":"","name":"x","trigger_route":{"filter":{"target":{"kind":"any"}}}}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err(r#"{"id":"f","name":"x","trigger_route":{"filter":{"target":{"kind":"bogus"}}}}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err(r#"{"id":"f","name":"x","trigger_route":{"filter":{"target":{"kind":"any"}}},"filter_predicates":[{"op":"time_of_day","hour":24,"minute":0}]}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err(r#"{"id":"f","name":"x","trigger_route":{"filter":{"target":{"kind":"any"}}},"filter_predicates":[{"op":"time_of_day","hour":1,"minute":0,"end_hour":2}]}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err(r#"{"id":"f","name":"x","trigger_route":{"filter":{"target":{"kind":"any"}}},"transform":{"kind":"bogus"}}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err(r#"{"id":"f","name":"x","trigger_route":{"filter":{"target":{"kind":"any"}}},"emit_actions":[{"kind":"emit_request","target_path":"no-slash","schema":"switch@1"}]}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_scene_err("{broken") is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_scene_err(r#"{"id":"s","name":"S","members":[]}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_scene_err(r#"{"id":"s","name":"S","entries":[{"target_path":"/a","schema":"bad","payload":{}}]}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_scene_err(r#"{"id":"s","name":"S","entries":[{"target_path":"/a","schema":"switch@1","payload":"str"}]}"#) is Option.Some(FlowError.InvalidCondition { .. })
+}
+
+test "fl_local_hm_and_dst_transitions" {
+    let ns: i64 = 1_000_000_000i64
+    // 2026-01-15T06:00:00Z -> 22:00 PST (UTC-8) in America/Los_Angeles.
+    let pst_ns: i64 = 1_768_456_800i64 * ns
+    assert fl_local_hm_from_ns(pst_ns, "UTC") == (6u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "Etc/UTC") == (6u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "America/Los_Angeles") == (22u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "America/Denver") == (23u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "America/Chicago") == (0u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "America/New_York") == (1u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "America/Phoenix") == (23u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "America/Anchorage") == (21u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "Pacific/Honolulu") == (20u8, 0u8)
+    assert fl_local_hm_from_ns(pst_ns, "Europe/London") == (6u8, 0u8)
+
+    // 2026-07-15T05:00:00Z -> 22:00 PDT (UTC-7) in America/Los_Angeles; Phoenix stays UTC-7.
+    let pdt_ns: i64 = 1_784_091_600i64 * ns
+    assert fl_local_hm_from_ns(pdt_ns, "America/Los_Angeles") == (22u8, 0u8)
+    assert fl_local_hm_from_ns(pdt_ns, "America/Phoenix") == (22u8, 0u8)
+    assert fl_local_hm_from_ns(pdt_ns, "America/Denver") == (23u8, 0u8)
+    assert fl_local_hm_from_ns(pdt_ns, "America/Chicago") == (0u8, 0u8)
+    assert fl_local_hm_from_ns(pdt_ns, "America/New_York") == (1u8, 0u8)
+    assert fl_local_hm_from_ns(pdt_ns, "America/Anchorage") == (21u8, 0u8)
+    assert fl_local_hm_from_ns(pdt_ns, "Pacific/Honolulu") == (19u8, 0u8)
+    assert fl_local_hm_from_ns(pdt_ns, "Europe/London") == (6u8, 0u8)
+
+    // US DST spring-forward 2026-03-08: 09:59 UTC = 01:59 PST, 10:00 UTC = 03:00 PDT.
+    assert fl_local_hm_from_ns(1_772_963_940i64 * ns, "America/Los_Angeles") == (1u8, 59u8)
+    assert fl_local_hm_from_ns(1_772_964_000i64 * ns, "America/Los_Angeles") == (3u8, 0u8)
+    // Gap time 02:30 runs once at the end of the jump (10:00 UTC = 03:00 PDT).
+    assert !fl_exact_minute_matches(1_772_963_940i64 * ns, "America/Los_Angeles", 2u8, 30u8)
+    assert fl_exact_minute_matches(1_772_964_000i64 * ns, "America/Los_Angeles", 2u8, 30u8)
+
+    // US DST fall-back 2026-11-01: 01:30 repeats at 08:30 UTC (PDT) and 09:30 UTC (PST); runs once at first.
+    assert fl_local_hm_from_ns(1_793_521_800i64 * ns, "America/Los_Angeles") == (1u8, 30u8)
+    assert fl_local_hm_from_ns(1_793_525_400i64 * ns, "America/Los_Angeles") == (1u8, 30u8)
+    assert fl_exact_minute_matches(1_793_521_800i64 * ns, "America/Los_Angeles", 1u8, 30u8)
+    assert !fl_exact_minute_matches(1_793_525_400i64 * ns, "America/Los_Angeles", 1u8, 30u8)
+
+    // EU DST 2026: London starts 2026-03-29T01:00Z, ends 2026-10-25T01:00Z.
+    assert fl_local_hm_from_ns(1_774_745_940i64 * ns, "Europe/London") == (0u8, 59u8)
+    assert fl_local_hm_from_ns(1_774_746_000i64 * ns, "Europe/London") == (2u8, 0u8)
+    assert fl_local_hm_from_ns(1_792_890_000i64 * ns, "Europe/London") == (1u8, 0u8)
+    assert fl_exact_minute_matches(1_774_746_000i64 * ns, "Europe/London", 1u8, 30u8)
+
+    // Fixed offset JSON imported from Rust TimeZoneSpec::FixedOffset.
+    assert fl_local_hm_from_ns(pst_ns, r#"{"kind":"fixed_offset","offset_minutes":-300}"#) == (1u8, 0u8)
+}
+
+test "fl_clock_tick_local_tz_emitted_at_and_dedup" {
+    let off_10pm_raw: str = r#"{"id":"off-10pm","name":"Off at 10 PM","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/system/clock"},"schema":{"kind":"exact","value":"clock.tick@1"}}},"filter_predicates":[{"op":"time_of_day","hour":22,"minute":0,"timezone":{"kind":"local"}}],"transform":{"kind":"identity"},"conditions":[],"emit_actions":[{"kind":"emit_request","target_path":"/home/lights/front","schema":"switch@1","payload_override":{"on":false}}]}"#
+    let sunset_raw: str = r#"{"id":"on-sunset","name":"On at sunset","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/astronomy/sun"},"schema":{"kind":"exact","value":"sun.transition@1"}}},"filter_predicates":[{"op":"field_equals","pointer":"transition","value":"sunset"}],"transform":{"kind":"identity"},"conditions":[{"kind":"time","predicate":{"op":"time_of_day","hour":0,"minute":0,"end_hour":22,"end_minute":0,"timezone":{"kind":"local"}}}],"emit_actions":[{"kind":"emit_request","target_path":"/home/lights/front","schema":"switch@1","payload_override":{"on":true}}]}"#
+    let night_raw: str = r#"{"id":"night-motion","name":"Night motion","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/home/hall/motion"},"schema":{"kind":"exact","value":"occupancy@1"}}},"filter_predicates":[{"op":"field_equals","pointer":"occupied","value":true}],"transform":{"kind":"identity"},"conditions":[{"kind":"time","predicate":{"op":"time_of_day","hour":22,"minute":0,"end_hour":6,"end_minute":0,"timezone":{"kind":"local"}}}],"emit_actions":[{"kind":"emit_request","target_path":"/home/lights/hall","schema":"switch@1","payload_override":{"on":true}}]}"#
+
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    st.home_time_zone = "America/Los_Angeles"
+    let r_10pm: FlowRule = fl_import_rust_flow_json(off_10pm_raw)?
+    let r_sunset: FlowRule = fl_import_rust_flow_json(sunset_raw)?
+    let r_night: FlowRule = fl_import_rust_flow_json(night_raw)?
+    flow_add_rule(mut st, move r_10pm)?
+    flow_add_rule(mut st, move r_sunset)?
+    flow_add_rule(mut st, move r_night)?
+
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+
+    // PST: 2026-01-15T06:00:05Z = 22:00:05 PST -> fires once even when emitted_at overrides UTC hour/minute.
+    let t1: wrath_core.Event = fl_test_event(1u64, "/system/clock", "clock.tick", r#"{"emitted_at":"2026-01-15T06:00:05Z","hour":6,"minute":0}"#, clean)
+    assert flow_eval_event_mut(mut st, t1, 4u16)?.matched_rule_ids == ["off-10pm"]
+
+    // Second tick in the same minute is deduplicated.
+    let t2: wrath_core.Event = fl_test_event(2u64, "/system/clock", "clock.tick", r#"{"emitted_at":"2026-01-15T06:00:45Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, t2, 4u16)?.matched_rule_ids.is_empty()
+
+    // 22:01 PST does not match exact 22:00.
+    let t3: wrath_core.Event = fl_test_event(3u64, "/system/clock", "clock.tick", r#"{"emitted_at":"2026-01-15T06:01:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, t3, 4u16)?.matched_rule_ids.is_empty()
+
+    // 22:00 UTC in winter is 14:00 PST -> must not fire local 22:00.
+    let t_utc: wrath_core.Event = fl_test_event(4u64, "/system/clock", "clock.tick", r#"{"emitted_at":"2026-01-14T22:00:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, t_utc, 4u16)?.matched_rule_ids.is_empty()
+
+    // PDT: 2026-07-15T05:00:00Z = 22:00 PDT -> fires; 06:00Z = 23:00 PDT -> does not.
+    let t_pdt: wrath_core.Event = fl_test_event(5u64, "/system/clock", "clock.tick", r#"{"emitted_at":"2026-07-15T05:00:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, t_pdt, 4u16)?.matched_rule_ids == ["off-10pm"]
+    let t_pdt_late: wrath_core.Event = fl_test_event(6u64, "/system/clock", "clock.tick", r#"{"emitted_at":"2026-07-15T06:00:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, t_pdt_late, 4u16)?.matched_rule_ids.is_empty()
+
+    // Range 00:00..22:00 local: 21:59 PST (2026-01-15T05:59:00Z) matches; 22:00 PST (06:00:00Z) does not.
+    let s_in: wrath_core.Event = fl_test_event(7u64, "/astronomy/sun", "sun.transition", r#"{"transition":"sunset","emitted_at":"2026-01-15T05:59:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, s_in, 4u16)?.matched_rule_ids == ["on-sunset"]
+    let s_out: wrath_core.Event = fl_test_event(8u64, "/astronomy/sun", "sun.transition", r#"{"transition":"sunset","emitted_at":"2026-01-15T06:00:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, s_out, 4u16)?.matched_rule_ids.is_empty()
+
+    // Overnight range 22:00..06:00 local: 23:00 PST (07:00Z) and 05:30 PST (13:30Z) match; 06:00 PST (14:00Z) does not.
+    let m1: wrath_core.Event = fl_test_event(9u64, "/home/hall/motion", "occupancy", r#"{"occupied":true,"emitted_at":"2026-01-15T07:00:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, m1, 4u16)?.matched_rule_ids == ["night-motion"]
+    let m2: wrath_core.Event = fl_test_event(10u64, "/home/hall/motion", "occupancy", r#"{"occupied":true,"emitted_at":"2026-01-15T13:30:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, m2, 4u16)?.matched_rule_ids == ["night-motion"]
+    let m3: wrath_core.Event = fl_test_event(11u64, "/home/hall/motion", "occupancy", r#"{"occupied":true,"emitted_at":"2026-01-15T14:00:00Z"}"#, clean)
+    assert flow_eval_event_mut(mut st, m3, 4u16)?.matched_rule_ids.is_empty()
+}
+
+test "fl_hold_arm_cancel_fire_latch_and_retrigger" {
+    let sec: i64 = 1_000_000_000i64
+    let hold_raw: str = r#"{"id":"garage-off","name":"Garage off 5m","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/home/garage/motion"},"schema":{"kind":"exact","value":"occupancy@1"}}},"filter_predicates":[],"transform":{"kind":"hold","predicate":{"op":"field_equals","pointer":"occupied","value":false},"duration_ms":300000,"retrigger":false},"conditions":[],"emit_actions":[{"kind":"emit_request","target_path":"/home/garage/light","schema":"switch@1","payload_override":{"on":false}}]}"#
+    let retrig_raw: str = r#"{"id":"door-chime","name":"Door chime","enabled":true,"trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/home/door/contact"},"schema":{"kind":"exact","value":"contact@1"}}},"filter_predicates":[],"transform":{"kind":"hold","predicate":{"op":"field_equals","pointer":"open","value":true},"duration_ms":1000,"retrigger":true},"conditions":[],"emit_actions":[{"kind":"emit_fact","target_path":"/home/door/alert","schema":"alert@1","payload":{"chime":true}}]}"#
+
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let r_hold: FlowRule = fl_import_rust_flow_json(hold_raw)?
+    let r_retrig: FlowRule = fl_import_rust_flow_json(retrig_raw)?
+    flow_add_rule(mut st, move r_hold)?
+    flow_add_rule(mut st, move r_retrig)?
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+
+    // Arm at t = 0: must not fire immediately, at t = 0, or at t = 299s.
+    let e0: wrath_core.Event = fl_test_event(1u64, "/home/garage/motion", "occupancy", r#"{"occupied":false}"#, clean)
+    e0.timestamp_ns = 0i64
+    assert flow_eval_event_mut(mut st, e0, 4u16)?.matched_rule_ids.is_empty()
+    assert flow_tick_holds(mut st, 0i64)?.matched_rule_ids.is_empty()
+    assert flow_tick_holds(mut st, 299i64 * sec)?.matched_rule_ids.is_empty()
+
+    // Duplicate true at t = 100s preserves original deadline (300s).
+    let e_dup: wrath_core.Event = fl_test_event(2u64, "/home/garage/motion", "occupancy", r#"{"occupied":false}"#, clean)
+    e_dup.timestamp_ns = 100i64 * sec
+    assert flow_eval_event_mut(mut st, e_dup, 4u16)?.matched_rule_ids.is_empty()
+    assert st.pending_holds.len() == 1u64 && st.pending_holds[0].fire_at_ns == 300i64 * sec
+
+    // Cancel at t = 200s when occupied becomes true; does not fire at t = 300s.
+    let e_cancel: wrath_core.Event = fl_test_event(3u64, "/home/garage/motion", "occupancy", r#"{"occupied":true}"#, clean)
+    e_cancel.timestamp_ns = 200i64 * sec
+    assert flow_eval_event_mut(mut st, e_cancel, 4u16)?.matched_rule_ids.is_empty()
+    assert st.pending_holds.is_empty()
+    assert flow_tick_holds(mut st, 300i64 * sec)?.matched_rule_ids.is_empty()
+
+    // Re-arm at t = 400s: silent at t = 699s, fires at t = 700s via flow_on_tick.
+    let e_rearm: wrath_core.Event = fl_test_event(4u64, "/home/garage/motion", "occupancy", r#"{"occupied":false}"#, clean)
+    e_rearm.timestamp_ns = 400i64 * sec
+    assert flow_eval_event_mut(mut st, e_rearm, 4u16)?.matched_rule_ids.is_empty()
+    let tk_early: ClockTick = fl_test_tick(0u8, 0u8, 1u8, 1u8, 4u8)
+    tk_early.epoch_ns = 699i64 * sec
+    assert flow_on_tick(mut st, tk_early)?.matched_rule_ids.is_empty()
+    let tk_due: ClockTick = fl_test_tick(0u8, 0u8, 1u8, 1u8, 4u8)
+    tk_due.epoch_ns = 700i64 * sec
+    let fired: FlowRunResult = flow_on_tick(mut st, tk_due)?
+    assert fired.matched_rule_ids == ["garage-off"]
+    assert fired.emitted_actions.len() == 1u64
+    assert st.pending_holds.len() == 1u64 && st.pending_holds[0].fired
+
+    // Non-retrigger hold stays latched on repeated true until predicate becomes false.
+    let e_still: wrath_core.Event = fl_test_event(5u64, "/home/garage/motion", "occupancy", r#"{"occupied":false}"#, clean)
+    e_still.timestamp_ns = 705i64 * sec
+    assert flow_eval_event_mut(mut st, e_still, 4u16)?.matched_rule_ids.is_empty()
+    assert flow_tick_holds(mut st, 1005i64 * sec)?.matched_rule_ids.is_empty()
+    let e_clear: wrath_core.Event = fl_test_event(6u64, "/home/garage/motion", "occupancy", r#"{"occupied":true}"#, clean)
+    e_clear.timestamp_ns = 1010i64 * sec
+    assert flow_eval_event_mut(mut st, e_clear, 4u16)?.matched_rule_ids.is_empty()
+    assert st.pending_holds.is_empty()
+
+    // Retrigger hold resets to idle after firing so the next true re-arms without a false.
+    let d0: wrath_core.Event = fl_test_event(7u64, "/home/door/contact", "contact", r#"{"open":true}"#, clean)
+    d0.timestamp_ns = 2000i64 * sec
+    assert flow_eval_event_mut(mut st, d0, 4u16)?.matched_rule_ids.is_empty()
+    assert flow_tick_holds(mut st, 2001i64 * sec)?.matched_rule_ids == ["door-chime"]
+    assert st.pending_holds.is_empty()
+    let d1: wrath_core.Event = fl_test_event(8u64, "/home/door/contact", "contact", r#"{"open":true}"#, clean)
+    d1.timestamp_ns = 2002i64 * sec
+    assert flow_eval_event_mut(mut st, d1, 4u16)?.matched_rule_ids.is_empty()
+    assert flow_tick_holds(mut st, 2003i64 * sec)?.matched_rule_ids == ["door-chime"]
+
+    // Removing a rule clears its armed hold entry.
+    let d2: wrath_core.Event = fl_test_event(9u64, "/home/door/contact", "contact", r#"{"open":true}"#, clean)
+    d2.timestamp_ns = 2010i64 * sec
+    assert flow_eval_event_mut(mut st, d2, 4u16)?.matched_rule_ids.is_empty()
+    assert st.pending_holds.len() == 1u64
+    let _: FlowRule = flow_remove_rule(mut st, "door-chime")?
+    assert st.pending_holds.is_empty()
+}
+
+test "fl_import_unnamed_opaque_patch_and_scene_provenance" {
+    // Unnamed flows (missing, null, or empty name) use id and set raw_name_present = false.
+    let unnamed_body: str = r#"{"id":"legacy-unnamed","trigger_route":{"filter":{"target":{"kind":"any"}}},"condition_mode":"any","emit_actions":[{"kind":"emit_request","target_path":"/home/lamp","schema":"switch@1","payload_override":{"on":true}}]}"#
+    let r_missing: FlowRule = fl_import_rust_flow_json("  ${unnamed_body}\n")?
+    assert r_missing.id == "legacy-unnamed"
+    assert r_missing.name == "legacy-unnamed"
+    assert !r_missing.raw_name_present
+    assert r_missing.condition_mode == "any"
+    assert !r_missing.has_opaque_spec
+    assert r_missing.raw_spec_json == unnamed_body
+
+    let r_null: FlowRule = fl_import_rust_flow_json(r#"{"id":"null-name","name":null,"trigger_route":{"filter":{"target":{"kind":"any"}}}}"#)?
+    assert r_null.name == "null-name"
+    assert !r_null.raw_name_present
+    assert r_null.condition_mode == "all"
+
+    let r_empty: FlowRule = fl_import_rust_flow_json(r#"{"id":"empty-name","name":"","trigger_route":{"filter":{"target":{"kind":"any"}}}}"#)?
+    assert r_empty.name == "empty-name"
+    assert !r_empty.raw_name_present
+
+    let r_named: FlowRule = fl_import_rust_flow_json(r#"{"id":"named-1","name":"Porch","trigger_route":{"filter":{"target":{"kind":"any"}}}}"#)?
+    assert r_named.name == "Porch"
+    assert r_named.raw_name_present
+
+    // Opaque predicates, conditions, and transforms load safely without misfiring.
+    let opaque_raw: str = r#"{"id":"weekday-debounce","name":"Weekday","enabled":true,"trigger_route":{"filter":{"target":{"kind":"any"}}},"filter_predicates":[{"op":"day_of_week","days":["mon"]},{"op":"timestamp_ahead","pointer":"/at","from_ms":0,"to_ms":60000},{"op":"field_exists","pointer":"/x"},{"op":"contains","pointer":"/s","substring":"ok"},{"op":"not","predicate":{"op":"field_exists","pointer":"/y"}},{"op":"any","predicates":[]},{"op":"all","predicates":[]},{"op":"time_of_day","hour":8,"minute":0,"timestamp_pointer":"/ts"}],"transform":{"kind":"debounce","window_ms":500},"conditions":[{"kind":"sun","daytime":false},{"kind":"state","path":"/home/mode","schema":"mode@1","predicate":{"op":"field_equals","pointer":"/v","value":"away"}}],"emit_actions":[{"kind":"emit_request","target_path":"/home/lamp","schema":"switch@1","payload_override":{"on":true,"enabled":true,"level":1.0}}]}"#
+    let r_opaque: FlowRule = fl_import_rust_flow_json(" ${opaque_raw} ")?
+    assert r_opaque.enabled
+    assert r_opaque.has_opaque_spec
+    assert r_opaque.raw_spec_json == opaque_raw
+
+    let r_template: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-tpl","enabled":false,"trigger_route":{"filter":{"target":{"kind":"any"}}},"transform":{"kind":"template","template":{}}}"#)?
+    assert r_template.has_opaque_spec && !r_template.enabled
+    let r_map: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-map","trigger_route":{"filter":{"target":{"kind":"any"}}},"transform":{"kind":"map","mappings":[]}}"#)?
+    assert r_map.has_opaque_spec
+    let r_coalesce: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-coa","trigger_route":{"filter":{"target":{"kind":"any"}}},"transform":{"kind":"coalesce"}}"#)?
+    assert r_coalesce.has_opaque_spec
+    let r_pipe: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-pip","trigger_route":{"filter":{"target":{"kind":"any"}}},"transform":{"kind":"pipeline","steps":[]}}"#)?
+    assert r_pipe.has_opaque_spec
+    let r_script: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-scr","trigger_route":{"filter":{"target":{"kind":"any"}}},"transform":{"kind":"script","steps":[]}}"#)?
+    assert r_script.has_opaque_spec
+    let r_hold_opaque: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-hold-op","trigger_route":{"filter":{"target":{"kind":"any"}}},"transform":{"kind":"hold","duration_ms":1000,"predicate":{"op":"field_exists","pointer":"/x"}}}"#)?
+    assert r_hold_opaque.has_opaque_spec
+
+    let r_cron_opaque: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-cron-op","trigger_route":{"cron":"* * * * *"},"conditions":[{"kind":"sun","daytime":true}]}"#)?
+    assert r_cron_opaque.has_opaque_spec
+    let r_sun_opaque: FlowRule = fl_import_rust_flow_json(r#"{"id":"t-sun-op","trigger_route":{"sun_edge":"sunset","offset_min":-15},"conditions":[{"kind":"sun","daytime":false}]}"#)?
+    assert r_sun_opaque.has_opaque_spec
+
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    flow_add_rule(mut st, move r_opaque)?
+    flow_add_rule(mut st, move r_hold_opaque)?
+    flow_add_rule(mut st, move r_cron_opaque)?
+    flow_add_rule(mut st, move r_sun_opaque)?
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let ev: wrath_core.Event = fl_test_event(1u64, "/home/lamp", "switch", r#"{"on":true}"#, clean)
+    assert flow_eval_event_mut(mut st, ev, 4u16)?.matched_rule_ids.is_empty()
+    assert st.pending_holds.is_empty()
+    let tk: ClockTick = fl_test_tick(0u8, 0u8, 1u8, 1u8, 4u8)
+    assert flow_on_tick(mut st, tk)?.matched_rule_ids.is_empty()
+    assert flow_on_sun_edge(st, SunEdge.Sunset, -15i32)?.matched_rule_ids.is_empty()
+
+    // Patching top-level enabled toggles only top-level enabled, preserving nested fields and exact numbers.
+    let patched_off: str = fl_patch_raw_flow_enabled(opaque_raw, false)
+    let p_off_val: std.json.Value = fl_parse_json_value(patched_off, "patched off")?
+    assert fl_json_get(p_off_val, "enabled") == Option<std.json.Value>.Some(std.json.Value.Bool { value: false })
+    assert std.text.contains(patched_off, r#""enabled":true"#)
+    assert std.text.contains(patched_off, r#""level":1.0"#)
+    assert std.text.contains(patched_off, r#""window_ms":500"#)
+
+    let patched_on: str = fl_patch_raw_flow_enabled(patched_off, true)
+    let p_on_val: std.json.Value = fl_parse_json_value(patched_on, "patched on")?
+    assert fl_json_get(p_on_val, "enabled") == Option<std.json.Value>.Some(std.json.Value.Bool { value: true })
+
+    let patched_added: str = fl_patch_raw_flow_enabled(unnamed_body, false)
+    let p_add_val: std.json.Value = fl_parse_json_value(patched_added, "patched added")?
+    assert fl_json_get(p_add_val, "enabled") == Option<std.json.Value>.Some(std.json.Value.Bool { value: false })
+    assert fl_json_get(p_add_val, "condition_mode") == Option<std.json.Value>.Some(std.json.Value.Str { value: "any" })
+
+    assert fl_patch_raw_flow_enabled("{broken", false) == "{broken"
+    assert fl_patch_raw_flow_enabled("[]", true) == "[]"
+
+    // Scene import preserves captured_at, captured_by, compact capture_provenance_json, and raw_spec_json.
+    let scene_body: str = r#"{"id":"sc-prov","name":"Night","entries":[{"target_path":"/home/lamp","schema":"switch@1","payload":{"on":false},"provenance":{"origin":"llm_derived","tainted_by_external":false,"llm_derived":true}}],"captured_at":"2026-12-20T05:00:00Z","captured_by":"/principals/agent/a1","capture_provenance":{"origin": "llm_derived", "tainted_by_external": true, "llm_derived": true}}"#
+    let sc: Scene = fl_import_rust_scene_json("  ${scene_body}\n")?
+    assert sc.captured_at == "2026-12-20T05:00:00Z"
+    assert sc.captured_by == "/principals/agent/a1"
+    assert sc.capture_provenance_json == r#"{"origin":"llm_derived","tainted_by_external":true,"llm_derived":true}"#
+    assert sc.raw_spec_json == scene_body
+
+    let sc_plain: Scene = fl_import_rust_scene_json(r#"{"id":"sc-plain","name":"Plain","entries":[]}"#)?
+    assert sc_plain.captured_at == ""
+    assert sc_plain.captured_by == ""
+    assert sc_plain.capture_provenance_json == ""
+    assert sc_plain.raw_spec_json == r#"{"id":"sc-plain","name":"Plain","entries":[]}"#
+
+    // Legacy native JSON without new defaulted fields decodes with expected defaults.
+    let dec_rule: FlowRule = std.json.decode<FlowRule>(r#"{"id":"nr2","name":"NR2","enabled":true,"trigger":{"Cron":{"expr":"0 7 * * *"}},"conditions":[],"actions":[]}"#)?
+    assert dec_rule.condition_mode == "all"
+    assert dec_rule.raw_name_present
+    assert !dec_rule.has_opaque_spec
+    assert dec_rule.raw_spec_json == ""
+    let dec_scene: Scene = std.json.decode<Scene>(r#"{"id":"ns2","name":"NS2","members":[]}"#)?
+    assert dec_scene.captured_at == ""
+    assert dec_scene.captured_by == ""
+    assert dec_scene.capture_provenance_json == ""
+    assert dec_scene.raw_spec_json == ""
+
+    // Unsupported condition_mode still fails cleanly.
+    assert fl_test_import_flow_err(r#"{"id":"bad-cm","trigger_route":{"filter":{"target":{"kind":"any"}}},"condition_mode":"xor"}"#) is Option.Some(FlowError.InvalidCondition { .. })
+}
+
+test "fl_import_cron_sun_triggers" {
+    let r_cron: FlowRule = fl_import_rust_flow_json(r#"{"id":"c1","name":"Morning","trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/adapters/clock"},"schema":{"kind":"exact","value":"clock.tick@1"}},"cron":"0 7 * * *"}}"#)?
+    assert r_cron.trigger == Trigger.Cron { expr: "0 7 * * *" }
+    assert !r_cron.has_opaque_spec
+
+    let r_sun: FlowRule = fl_import_rust_flow_json(r#"{"id":"s1","name":"Dusk","trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/astronomy/sun"},"schema":{"kind":"exact","value":"sun.transition@1"}},"sun_edge":"sunset","offset_min":-15}}"#)?
+    assert r_sun.trigger == Trigger.Sun { edge: SunEdge.Sunset, offset_min: -15i32 }
+
+    let r_rise: FlowRule = fl_import_rust_flow_json(r#"{"id":"s2","name":"Dawn","trigger_route":{"sun_edge":"sunrise"}}"#)?
+    assert r_rise.trigger == Trigger.Sun { edge: SunEdge.Sunrise, offset_min: 0i32 }
+
+    assert fl_test_import_flow_err(r#"{"id":"s-bad","trigger_route":{"sun_edge":"noon"}}"#) is Option.Some(FlowError.InvalidCondition { .. })
+    assert fl_test_import_flow_err(r#"{"id":"c-bad","trigger_route":{"cron":"bad"}}"#) is Option.Some(FlowError.InvalidCron { .. })
+}
+
+test "fl_condition_mode_any_and_safety_guards" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let rule: FlowRule = FlowRule {
+        id: "r-any"
+        name: "Any"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/home/sensor")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("state", 1u16) }
+        }
+        conditions: [
+            Condition.FieldEquals { field: "a", value_json: "1" },
+            Condition.FieldEquals { field: "b", value_json: "2" },
+            Condition.RequireCleanTaint,
+        ]
+        actions: [fl_test_req_action("/home/lamp", "switch", r#"{"on":true}"#)]
+        condition_mode: "any"
+    }
+    flow_add_rule(mut st, move rule)?
+
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let tainted: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.ExternalUntrusted)
+
+    // Matches when only one predicate holds.
+    assert flow_eval_event(st, fl_test_event(1u64, "/home/sensor", "state", r#"{"a":0,"b":2}"#, clean), 4u16)?.matched_rule_ids == ["r-any"]
+    assert flow_eval_event(st, fl_test_event(2u64, "/home/sensor", "state", r#"{"a":1,"b":9}"#, clean), 4u16)?.matched_rule_ids == ["r-any"]
+    // Does not match when neither predicate holds.
+    assert flow_eval_event(st, fl_test_event(3u64, "/home/sensor", "state", r#"{"a":0,"b":0}"#, clean), 4u16)?.matched_rule_ids.is_empty()
+    // RequireCleanTaint remains mandatory even under condition_mode == "any".
+    assert flow_eval_event(st, fl_test_event(4u64, "/home/sensor", "state", r#"{"a":1,"b":2}"#, tainted), 4u16)?.matched_rule_ids.is_empty()
+    assert flow_eval_conditions_with_mode(
+        [Condition.FieldEquals { field: "x", value_json: "1" }, Condition.FieldEquals { field: "y", value_json: "2" }],
+        "any",
+        r#"{"y":2}"#,
+        clean,
+    )?
+}
+
+test "fl_json_pointer_nested_and_escaped" {
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let payload: str = r#"{"a":{"b":42,"items":[{"ok":true}]},"x/y":{"m~n":"hit","~1":"no"}}"#
+    assert flow_eval_conditions([Condition.FieldEquals { field: "/a/b", value_json: "42" }], payload, clean)?
+    assert flow_eval_conditions([Condition.FieldCompare { field: "/a/b", op: CompareOp.Gt, value_json: "40" }], payload, clean)?
+    assert !flow_eval_conditions([Condition.FieldEquals { field: "/a/b", value_json: "7" }], payload, clean)?
+    assert flow_eval_conditions([Condition.FieldEquals { field: "/a/items/0/ok", value_json: "true" }], payload, clean)?
+    assert !flow_eval_conditions([Condition.FieldEquals { field: "/a/items/01/ok", value_json: "true" }], payload, clean)?
+    assert flow_eval_conditions([Condition.FieldEquals { field: "/x~1y/m~0n", value_json: "\"hit\"" }], payload, clean)?
+    // ~01 unescapes to literal "~1" (RFC 6901), not "/".
+    assert flow_eval_conditions([Condition.FieldEquals { field: "/x~1y/~01", value_json: "\"no\"" }], payload, clean)?
+    assert !flow_eval_conditions([Condition.FieldEquals { field: "/x~2y", value_json: "1" }], payload, clean)?
+
+    // Import preserves nested RFC 6901 pointer and rejects malformed tilde escapes.
+    let imported: FlowRule = fl_import_rust_flow_json(r#"{"id":"ptr","trigger_route":{"filter":{"target":{"kind":"any"}}},"filter_predicates":[{"op":"field_equals","pointer":"/a/b","value":42}]}"#)?
+    assert imported.filter_predicates.len() == 1u64
+    assert imported.filter_predicates[0] == Condition.FieldEquals { field: "/a/b", value_json: "42" }
+    assert imported.conditions.is_empty()
+    assert fl_test_import_flow_err(r#"{"id":"bad-ptr","trigger_route":{"filter":{"target":{"kind":"any"}}},"filter_predicates":[{"op":"field_equals","pointer":"/a~2b","value":1}]}"#) is Option.Some(FlowError.InvalidCondition { .. })
+}
+
+test "fl_cron_and_sun_evaluate_conditions_and_taint" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let r_blocked: FlowRule = FlowRule {
+        id: "c-blocked"
+        name: "Blocked"
+        enabled: true
+        trigger: Trigger.Cron { expr: "30 12 * * *" }
+        conditions: [Condition.TimeOfDay { hour: 18u8, minute: 0u8, end_hour: .Some(20u8), end_minute: .Some(0u8), timezone: "utc" }]
+        actions: [fl_test_req_action("/a", "switch", "{}")]
+    }
+    let r_tainted: FlowRule = FlowRule {
+        id: "c-tainted"
+        name: "Tainted"
+        enabled: true
+        trigger: Trigger.Cron { expr: "30 12 * * *" }
+        conditions: []
+        actions: [fl_test_req_action("/b", "switch", "{}")]
+        created_by: "agent:1"
+        creator_taint: wrath_core.Taint.LlmGenerated
+    }
+    let r_tainted_guarded: FlowRule = FlowRule {
+        id: "c-guarded"
+        name: "Guarded"
+        enabled: true
+        trigger: Trigger.Cron { expr: "30 12 * * *" }
+        conditions: [Condition.RequireCleanTaint]
+        actions: [fl_test_req_action("/c", "switch", "{}")]
+        creator_taint: wrath_core.Taint.ExternalUntrusted
+    }
+    let r_sun_blocked: FlowRule = FlowRule {
+        id: "s-blocked"
+        name: "SunBlocked"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunset, offset_min: 0i32 }
+        conditions: [Condition.FieldEquals { field: "mode", value_json: "\"away\"" }]
+        actions: [fl_test_req_action("/d", "switch", "{}")]
+    }
+    let r_sun_tainted: FlowRule = FlowRule {
+        id: "s-tainted"
+        name: "SunTainted"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunset, offset_min: 0i32 }
+        conditions: []
+        actions: [fl_test_req_action("/e", "switch", "{}")]
+        creator_taint: wrath_core.Taint.ExternalUntrusted
+    }
+    flow_add_rule(mut st, move r_blocked)?
+    flow_add_rule(mut st, move r_tainted)?
+    flow_add_rule(mut st, move r_tainted_guarded)?
+    flow_add_rule(mut st, move r_sun_blocked)?
+    flow_add_rule(mut st, move r_sun_tainted)?
+
+    // 1970-01-01T12:30:00Z = 45000s
+    let tk: ClockTick = fl_test_tick(30u8, 12u8, 1u8, 1u8, 4u8)
+    tk.epoch_ns = 45_000i64 * 1_000_000_000i64
+    let tres: FlowRunResult = flow_on_tick(mut st, tk)?
+    assert tres.matched_rule_ids == ["c-tainted"]
+    assert tres.causality.taint == wrath_core.Taint.LlmGenerated
+
+    let sres: FlowRunResult = flow_on_sun_edge(st, SunEdge.Sunset, 0i32)?
+    assert sres.matched_rule_ids == ["s-tainted"]
+    assert sres.causality.taint == wrath_core.Taint.ExternalUntrusted
+}
+
+test "fl_hold_preserves_causality_taint_and_key_pointer" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let rule: FlowRule = fl_import_rust_flow_json(r#"{"id":"h-key","trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/s"},"schema":{"kind":"exact","value":"m@1"}}},"transform":{"kind":"hold","key_pointer":"/zone","duration_ms":1000,"predicate":{"op":"field_equals","pointer":"/on","value":true}},"emit_actions":[{"kind":"emit_request","target_path":"/l","schema":"switch@1","payload_override":{"on":true}}]}"#)?
+    assert rule.hold_key_pointer == "zone"
+    flow_add_rule(mut st, move rule)?
+
+    let sec: i64 = 1_000_000_000i64
+    let corr: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(9u64, 9u64) }
+    let tainted: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(corr)
+        hop_count: 1u16
+        taint: wrath_core.Taint.ExternalUntrusted
+    }
+    let e_a: wrath_core.Event = fl_test_event(10u64, "/s", "m", r#"{"zone":"north","on":true}"#, tainted)
+    e_a.timestamp_ns = 0i64
+    let e_b: wrath_core.Event = fl_test_event(11u64, "/s", "m", r#"{"zone":"south","on":true}"#, fl_test_causality(0u16, wrath_core.Taint.Clean))
+    e_b.timestamp_ns = 500_000_000i64
+    let _ = flow_eval_event_mut(mut st, e_a, 4u16)?
+    let _ = flow_eval_event_mut(mut st, e_b, 4u16)?
+    assert st.pending_holds.len() == 2u64
+
+    let fired: FlowRunResult = flow_tick_holds(mut st, sec)?
+    assert fired.matched_rule_ids == ["h-key"]
+    assert fired.causality.taint == wrath_core.Taint.ExternalUntrusted
+    assert fired.causality.hop_count == 2u16
+    assert fired.causality.correlation_id == Option<wrath_core.CorrelationId>.Some(corr)
+    assert fired.causality.caused_by == Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_new(0u64, 10u64) })
+}
+
+test "fl_emit_fact_action_cap_and_cycle_check" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let many_actions: Vec<FlowAction> = Vec.with_capacity<FlowAction>(40u64)
+    for i in 0u64..40u64 {
+        many_actions.push(fl_test_req_action("/out/${i}", "switch", "{}"))
+    }
+    let r_cap: FlowRule = FlowRule {
+        id: "r-cap"
+        name: "Cap"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/burst")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("go", 1u16) }
+        }
+        conditions: []
+        actions: move many_actions
+    }
+    let r_cyc: FlowRule = FlowRule {
+        id: "r-cyc"
+        name: "Cyc"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/loop")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("ping", 1u16) }
+        }
+        conditions: []
+        actions: [FlowAction.EmitFact {
+            path: fl_test_path("/loop")
+            schema: fl_test_schema("ping", 1u16)
+            payload_json: "{}"
+        }]
+    }
+    flow_add_rule(mut st, move r_cap)?
+    flow_add_rule(mut st, move r_cyc)?
+
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let res_cap: FlowRunResult = flow_eval_event_mut(mut st, fl_test_event(100u64, "/burst", "go", "{}", clean), 4u16)?
+    assert res_cap.emitted_actions.len() == FLOW_MAX_ACTIONS_PER_ROOT
+    assert !res_cap.diagnostics.is_empty()
+
+    let res_cyc: FlowRunResult = flow_eval_event_mut(mut st, fl_test_event(101u64, "/loop", "ping", "{}", clean), 4u16)?
+    assert res_cyc.emitted_actions.is_empty()
+    assert !res_cyc.diagnostics.is_empty()
+}
+
+test "fl_scene_limits_and_provenance_taint" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let sc_body: str = r#"{"id":"sc-t","name":"T","entries":[{"target_path":"/l","schema":"switch@1","payload":{"on":true},"provenance":{"origin":"llm_derived","tainted_by_external":false,"llm_derived":true}}]}"#
+    let sc: Scene = fl_import_rust_scene_json(sc_body)?
+    assert sc.members[0].provenance_taint == wrath_core.Taint.LlmGenerated
+    flow_add_scene(mut st, move sc)?
+    let act: FlowRunResult = flow_activate_scene(mut st, "sc-t", fl_test_causality(0u16, wrath_core.Taint.Clean))?
+    assert act.causality.taint == wrath_core.Taint.LlmGenerated
+
+    let too_many: Vec<SceneMember> = Vec.with_capacity<SceneMember>(FLOW_MAX_SCENE_ENTRIES + 1u64)
+    for i in 0u64..(FLOW_MAX_SCENE_ENTRIES + 1u64) {
+        too_many.push(SceneMember {
+            path: fl_test_path("/l/${i}")
+            schema: fl_test_schema("switch", 1u16)
+            payload_json: "{}"
+        })
+    }
+    let big_sc: Scene = Scene { id: "big", name: "Big", members: move too_many }
+    let res: Result<(), FlowError> = try flow_add_scene(mut st, move big_sc)
+    assert res is Result.Err { error: FlowError.InvalidCondition { .. } }
+}
+
+test "fl_filter_predicates_and_while_any_conditions_or_and_sun_at" {
+    let raw: str = r#"{"id":"fp-any","name":"FP Any","condition_mode":"any","trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/s"},"schema":{"kind":"exact","value":"ev@1"}}},"filter_predicates":[{"op":"field_equals","pointer":"/kind","value":"motion"}],"conditions":[{"kind":"predicate","predicate":{"op":"field_equals","pointer":"/a","value":1}},{"kind":"predicate","predicate":{"op":"field_equals","pointer":"/b","value":2}}],"emit_actions":[{"kind":"emit_request","target_path":"/l","schema":"switch@1","payload_override":{"on":true}}]}"#
+    let rule: FlowRule = fl_import_rust_flow_json(raw)?
+    assert rule.filter_predicates.len() == 1u64
+    assert rule.conditions.len() == 2u64
+
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    flow_add_rule(mut st, move rule)?
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+
+    // Filter predicate is always ANDed even when condition_mode is "any".
+    assert flow_eval_event(st, fl_test_event(1u64, "/s", "ev", r#"{"kind":"other","a":1,"b":2}"#, clean), 4u16)?.matched_rule_ids.is_empty()
+    assert flow_eval_event(st, fl_test_event(2u64, "/s", "ev", r#"{"kind":"motion","a":0,"b":2}"#, clean), 4u16)?.matched_rule_ids == ["fp-any"]
+    assert flow_eval_event(st, fl_test_event(3u64, "/s", "ev", r#"{"kind":"motion","a":1,"b":0}"#, clean), 4u16)?.matched_rule_ids == ["fp-any"]
+    assert flow_eval_event(st, fl_test_event(4u64, "/s", "ev", r#"{"kind":"motion","a":0,"b":0}"#, clean), 4u16)?.matched_rule_ids.is_empty()
+
+    // flow_on_sun_edge_at passes real payload JSON and now_ns timestamp into condition evaluation.
+    let sun_rule: FlowRule = FlowRule {
+        id: "sun-ctx"
+        name: "SunCtx"
+        enabled: true
+        trigger: Trigger.Sun { edge: SunEdge.Sunset, offset_min: 0i32 }
+        filter_predicates: [Condition.FieldEquals { field: "mode", value_json: "\"away\"" }]
+        conditions: [Condition.TimeOfDay { hour: 17u8, minute: 0u8, end_hour: Option<u8>.Some(21u8), end_minute: Option<u8>.Some(0u8), timezone: "utc" }]
+        actions: [fl_test_req_action("/porch", "switch", r#"{"on":true}"#)]
+    }
+    flow_add_rule(mut st, move sun_rule)?
+    let t_19z: i64 = 19i64 * 3600i64 * 1_000_000_000i64
+    let t_22z: i64 = 22i64 * 3600i64 * 1_000_000_000i64
+    assert flow_on_sun_edge_at(st, SunEdge.Sunset, 0i32, r#"{"transition":"sunset","mode":"away"}"#, t_19z)?.matched_rule_ids == ["sun-ctx"]
+    assert flow_on_sun_edge_at(st, SunEdge.Sunset, 0i32, r#"{"transition":"sunset","mode":"home"}"#, t_19z)?.matched_rule_ids.is_empty()
+    assert flow_on_sun_edge_at(st, SunEdge.Sunset, 0i32, r#"{"transition":"sunset","mode":"away"}"#, t_22z)?.matched_rule_ids.is_empty()
+    assert flow_on_sun_edge(st, SunEdge.Sunset, 0i32)?.matched_rule_ids.is_empty()
+}
+
+test "fl_cron_dedupe_per_minute_and_action_cap" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let acts1: Vec<FlowAction> = Vec.with_capacity<FlowAction>(20u64)
+    let acts2: Vec<FlowAction> = Vec.with_capacity<FlowAction>(20u64)
+    for i in 0u64..20u64 {
+        acts1.push(fl_test_req_action("/c1/${i}", "switch", "{}"))
+        acts2.push(fl_test_req_action("/c2/${i}", "switch", "{}"))
+    }
+    flow_add_rule(mut st, FlowRule {
+        id: "c1"
+        name: "C1"
+        enabled: true
+        trigger: Trigger.Cron { expr: "30 12 * * *" }
+        conditions: []
+        actions: move acts1
+    })?
+    flow_add_rule(mut st, FlowRule {
+        id: "c2"
+        name: "C2"
+        enabled: true
+        trigger: Trigger.Cron { expr: "30 12 * * *" }
+        conditions: []
+        actions: move acts2
+    })?
+    flow_add_rule(mut st, FlowRule {
+        id: "c3"
+        name: "C3"
+        enabled: true
+        trigger: Trigger.Cron { expr: "31 12 * * *" }
+        conditions: []
+        actions: [fl_test_req_action("/c3", "switch", "{}")]
+    })?
+
+    let sec: i64 = 1_000_000_000i64
+    let tk1: ClockTick = fl_test_tick(30u8, 12u8, 1u8, 1u8, 4u8)
+    tk1.epoch_ns = (12i64 * 3600i64 + 30i64 * 60i64 + 5i64) * sec
+    let r1: FlowRunResult = flow_on_tick(mut st, tk1)?
+    assert r1.matched_rule_ids == ["c1", "c2"]
+    assert r1.emitted_actions.len() == FLOW_MAX_ACTIONS_PER_ROOT
+    assert r1.action_causalities.len() == FLOW_MAX_ACTIONS_PER_ROOT
+    assert r1.remaining_budget == 0u64
+    assert !r1.diagnostics.is_empty()
+
+    // Second schedule within the same minute must not double-fire c1 or c2.
+    let tk2: ClockTick = fl_test_tick(30u8, 12u8, 1u8, 1u8, 4u8)
+    tk2.epoch_ns = (12i64 * 3600i64 + 30i64 * 60i64 + 45i64) * sec
+    let r2: FlowRunResult = flow_on_tick(mut st, tk2)?
+    assert r2.matched_rule_ids.is_empty()
+    assert r2.emitted_actions.is_empty()
+
+    // Next minute gets a fresh budget and fires once.
+    let tk3: ClockTick = fl_test_tick(31u8, 12u8, 1u8, 1u8, 4u8)
+    tk3.epoch_ns = (12i64 * 3600i64 + 31i64 * 60i64 + 1i64) * sec
+    let r3: FlowRunResult = flow_on_tick(mut st, tk3)?
+    assert r3.matched_rule_ids == ["c3"]
+    assert r3.remaining_budget == FLOW_MAX_ACTIONS_PER_ROOT - 1u64
+    let tk4: ClockTick = fl_test_tick(31u8, 12u8, 1u8, 1u8, 4u8)
+    tk4.epoch_ns = (12i64 * 3600i64 + 31i64 * 60i64 + 59i64) * sec
+    assert flow_on_tick(mut st, tk4)?.matched_rule_ids.is_empty()
+}
+
+test "fl_hold_per_entry_causality_any_mode_budget_and_name_patch" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let r_key: FlowRule = fl_import_rust_flow_json(r#"{"id":"h-sim","name":"Sim","trigger_route":{"filter":{"target":{"kind":"exact_path","value":"/s"},"schema":{"kind":"exact","value":"m@1"}}},"transform":{"kind":"hold","key_pointer":"/zone","duration_ms":1000,"predicate":{"op":"field_equals","pointer":"/on","value":true}},"emit_actions":[{"kind":"emit_request","target_path":"/l","schema":"switch@1","payload_override":{"on":true}}]}"#)?
+    flow_add_rule(mut st, move r_key)?
+
+    let sec: i64 = 1_000_000_000i64
+    let corr_a: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(1u64, 10u64) }
+    let corr_b: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(2u64, 20u64) }
+    let caus_a: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(corr_a)
+        hop_count: 1u16
+        taint: wrath_core.Taint.ExternalUntrusted
+    }
+    let caus_b: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(corr_b)
+        hop_count: 0u16
+        taint: wrath_core.Taint.Clean
+    }
+    let ev_a: wrath_core.Event = fl_test_event(10u64, "/s", "m", r#"{"zone":"north","on":true}"#, caus_a)
+    ev_a.timestamp_ns = 0i64
+    let ev_b: wrath_core.Event = fl_test_event(11u64, "/s", "m", r#"{"zone":"south","on":true}"#, caus_b)
+    ev_b.timestamp_ns = 0i64
+    let _ = flow_eval_event_mut(mut st, ev_a, 4u16)?
+    let _ = flow_eval_event_mut(mut st, ev_b, 4u16)?
+    let fired: FlowRunResult = flow_tick_holds(mut st, sec)?
+    assert fired.emitted_actions.len() == 2u64
+    assert fired.action_causalities.len() == 2u64
+    assert fired.action_causalities[0].correlation_id == Option<wrath_core.CorrelationId>.Some(corr_a)
+    assert fired.action_causalities[0].caused_by == Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_new(0u64, 10u64) })
+    assert fired.action_causalities[0].taint == wrath_core.Taint.ExternalUntrusted
+    assert fired.action_causalities[1].correlation_id == Option<wrath_core.CorrelationId>.Some(corr_b)
+    assert fired.action_causalities[1].caused_by == Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_new(0u64, 11u64) })
+    assert fired.action_causalities[1].taint == wrath_core.Taint.Clean
+
+    // Hold recheck honors condition_mode == "any" across TimeOfDay conditions.
+    let st_any: FlowState = flow_state_new(100i64, 300i64)
+    flow_add_rule(mut st_any, FlowRule {
+        id: "h-any"
+        name: "HAny"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/m")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("occ", 1u16) }
+        }
+        conditions: [
+            Condition.TimeOfDay { hour: 8u8, minute: 0u8, end_hour: Option<u8>.Some(9u8), end_minute: Option<u8>.Some(0u8), timezone: "utc" },
+            Condition.TimeOfDay { hour: 17u8, minute: 0u8, end_hour: Option<u8>.Some(18u8), end_minute: Option<u8>.Some(0u8), timezone: "utc" },
+        ]
+        actions: [fl_test_req_action("/l", "switch", "{}")]
+        hold_duration_ms: 1000u64
+        condition_mode: "any"
+    })?
+    let t_arm: i64 = (17i64 * 3600i64 + 30i64 * 60i64) * sec
+    let ev_arm: wrath_core.Event = fl_test_event(20u64, "/m", "occ", "{}", fl_test_causality(0u16, wrath_core.Taint.Clean))
+    ev_arm.timestamp_ns = t_arm
+    let _ = flow_eval_event_mut(mut st_any, ev_arm, 4u16)?
+    assert flow_tick_holds(mut st_any, t_arm + sec)?.matched_rule_ids == ["h-any"]
+
+    // Hold emissions are capped at FLOW_MAX_ACTIONS_PER_ROOT.
+    let st_cap: FlowState = flow_state_new(100i64, 300i64)
+    let many: Vec<FlowAction> = Vec.with_capacity<FlowAction>(40u64)
+    for i in 0u64..40u64 {
+        many.push(fl_test_req_action("/hc/${i}", "switch", "{}"))
+    }
+    flow_add_rule(mut st_cap, FlowRule {
+        id: "h-cap"
+        name: "HCap"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/hc")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("go", 1u16) }
+        }
+        conditions: []
+        actions: move many
+        hold_duration_ms: 1000u64
+    })?
+    let ev_hc: wrath_core.Event = fl_test_event(30u64, "/hc", "go", "{}", fl_test_causality(0u16, wrath_core.Taint.Clean))
+    ev_hc.timestamp_ns = 0i64
+    let _ = flow_eval_event_mut(mut st_cap, ev_hc, 4u16)?
+    let hc_res: FlowRunResult = flow_tick_holds(mut st_cap, sec)?
+    assert hc_res.emitted_actions.len() == FLOW_MAX_ACTIONS_PER_ROOT
+    assert hc_res.remaining_budget == 0u64
+    assert !hc_res.diagnostics.is_empty()
+
+    // fl_patch_raw_flow_name updates or inserts top-level name without altering opaque fields.
+    let orig: str = r#"{"id":"op1","name":"Old","enabled":true,"filter_predicates":[{"op":"day_of_week","days":["mon"]}]}"#
+    let renamed: str = fl_patch_raw_flow_name(orig, "New \"Quoted\"")
+    let rv: std.json.Value = fl_parse_json_value(renamed, "renamed")?
+    assert fl_json_get(rv, "name") == Option<std.json.Value>.Some(std.json.Value.Str { value: "New \"Quoted\"" })
+    assert std.text.contains(renamed, "day_of_week")
+    let added: str = fl_patch_raw_flow_name(r#"{"id":"op2"}"#, "Added")
+    let av: std.json.Value = fl_parse_json_value(added, "added")?
+    assert fl_json_get(av, "name") == Option<std.json.Value>.Some(std.json.Value.Str { value: "Added" })
+    assert fl_patch_raw_flow_name("{broken", "X") == "{broken"
+    assert fl_patch_raw_flow_name("[]", "X") == "[]"
+}
+
+test "fl_root_budget_propagates_across_fresh_request_correlation" {
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let a1: Vec<FlowAction> = Vec.with_capacity<FlowAction>(20u64)
+    let a2: Vec<FlowAction> = Vec.with_capacity<FlowAction>(20u64)
+    for i in 0u64..20u64 {
+        a1.push(fl_test_req_action("/s1/${i}", "switch", "{}"))
+        a2.push(fl_test_req_action("/s2/${i}", "switch", "{}"))
+    }
+    flow_add_rule(mut st, FlowRule {
+        id: "r1"
+        name: "R1"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/s1")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("go", 1u16) }
+        }
+        conditions: []
+        actions: move a1
+    })?
+    flow_add_rule(mut st, FlowRule {
+        id: "r2"
+        name: "R2"
+        enabled: true
+        trigger: Trigger.Event {
+            path_glob: fl_test_glob("/s2")
+            schema: wrath_core.SchemaPattern.Exact { schema: fl_test_schema("go", 1u16) }
+        }
+        conditions: []
+        actions: move a2
+    })?
+
+    let clean: wrath_core.Causality = fl_test_causality(0u16, wrath_core.Taint.Clean)
+    let res1: FlowRunResult = flow_eval_event_mut(mut st, fl_test_event(1u64, "/s1", "go", "{}", clean), 8u16)?
+    assert res1.emitted_actions.len() == 20u64
+    assert res1.remaining_budget == 12u64
+    assert flow_remaining_root_budget(st, res1.causality) == 12u64
+
+    let fresh_corr: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(77u64, 88u64) }
+    let child_caus: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.Some(wrath_core.EventId { id: wrath_core.uuid_new(0u64, 1u64) })
+        correlation_id: Option<wrath_core.CorrelationId>.Some(fresh_corr)
+        hop_count: 1u16
+        taint: wrath_core.Taint.Clean
+    }
+    let res2: FlowRunResult = flow_eval_event_mut(mut st, fl_test_event(2u64, "/s2", "go", "{}", child_caus), 8u16)?
+    assert res2.emitted_actions.len() == 12u64
+    assert res2.remaining_budget == 0u64
+
+    // Follow-up carrying only the aliased fresh correlation (no caused_by) stays exhausted.
+    let alias_caus: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(fresh_corr)
+        hop_count: 2u16
+        taint: wrath_core.Taint.Clean
+    }
+    assert flow_eval_event_mut(mut st, fl_test_event(3u64, "/s2", "go", "{}", alias_caus), 8u16)?.emitted_actions.is_empty()
+
+    // Explicit linking helper binds another correlation to the exhausted root.
+    let linked_corr: wrath_core.CorrelationId = wrath_core.CorrelationId { id: wrath_core.uuid_new(99u64, 100u64) }
+    flow_link_root_correlation(mut st, res1.causality, linked_corr)
+    let linked_caus: wrath_core.Causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.Some(linked_corr)
+        hop_count: 1u16
+        taint: wrath_core.Taint.Clean
+    }
+    assert flow_remaining_root_budget(st, linked_caus) == 0u64
+}
+
+test "fl_scene_byte_caps_per_scene_and_total" {
+    let chunk: str = "a"
+    for _i in 0u64..16u64 {
+        let dup: str = chunk.clone()
+        chunk.push(dup)
+    }
+    // chunk is 65536 bytes; wrapping in JSON exceeds FLOW_MAX_SCENE_BYTES.
+    let huge_payload: str = "{\"d\":\"${chunk}\"}"
+    let st: FlowState = flow_state_new(100i64, 300i64)
+    let huge_sc: Scene = Scene {
+        id: "huge"
+        name: "Huge"
+        members: [SceneMember {
+            path: fl_test_path("/l")
+            schema: fl_test_schema("switch", 1u16)
+            payload_json: huge_payload.clone()
+        }]
+    }
+    assert (try flow_validate_scene(huge_sc)) is Result.Err { error: FlowError.InvalidCondition { .. } }
+    assert (try flow_add_scene(mut st, move huge_sc)) is Result.Err { error: FlowError.InvalidCondition { .. } }
+    let huge_raw: str = "{\"id\":\"h\",\"name\":\"H\",\"entries\":[{\"target_path\":\"/l\",\"schema\":\"switch@1\",\"payload\":${huge_payload}}]}"
+    assert (try fl_import_rust_scene_json(huge_raw)) is Result.Err { error: FlowError.InvalidCondition { .. } }
+
+    // Aggregate cap FLOW_MAX_SCENES_TOTAL_BYTES (4 MiB): 64 scenes of ~65000 bytes fit; 65th fails.
+    let medium: str = chunk[0u64..64900u64].clone()
+    let med_payload: str = "{\"d\":\"${medium}\"}"
+    for i in 0u64..64u64 {
+        let sc: Scene = Scene {
+            id: "s-${i}"
+            name: "S"
+            members: [SceneMember {
+                path: fl_test_path("/l")
+                schema: fl_test_schema("switch", 1u16)
+                payload_json: med_payload.clone()
+            }]
+        }
+        flow_add_scene(mut st, move sc)?
+    }
+    let over: Scene = Scene {
+        id: "s-over"
+        name: "S"
+        members: [SceneMember {
+            path: fl_test_path("/l")
+            schema: fl_test_schema("switch", 1u16)
+            payload_json: med_payload.clone()
+        }]
+    }
+    assert (try flow_add_scene(mut st, move over)) is Result.Err { error: FlowError.InvalidCondition { .. } }
+}

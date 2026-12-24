@@ -1,0 +1,265 @@
+namespace wrath_api
+
+/// Default cache policy for index.html and unhashed static web UI assets.
+priv const AP_STATIC_CACHE_REVALIDATE: str = "no-cache"
+
+/// Long-lived cache policy for content-hashed static web UI assets (e.g. app-3f9a1c2b.js).
+priv const AP_STATIC_CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
+
+/// Minimum length of a contiguous hex token required to treat a filename as content-hashed.
+priv const AP_STATIC_HASH_MIN_LEN: u64 = 8u64
+
+/// Pure resolution result for a static web UI asset path under the hub's UI root directory.
+@derive(Eq, Show, std.Json)
+pub struct StaticFilePlan {
+    pub rel_path: str
+    pub content_type: str
+    pub cache_control: str
+}
+
+/// Returns the StaticFilePlan for the SPA entry point (index.html).
+pub fn static_ui_index_plan() -> StaticFilePlan {
+    StaticFilePlan {
+        rel_path: "index.html"
+        content_type: "text/html; charset=utf-8"
+        cache_control: AP_STATIC_CACHE_REVALIDATE
+    }
+}
+
+/// Returns true iff req_path falls within the /v1 API namespace (/v1 or /v1/...).
+priv fn ap_is_v1_path(req_path: str) -> bool {
+    req_path == "/v1" || req_path.starts_with("/v1/")
+}
+
+/// Returns true iff raw contains an ASCII case-insensitive "%2e%2e" sequence.
+priv fn ap_contains_encoded_dotdot(raw: str) -> bool {
+    let n = raw.len()
+    if n < 6u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 6u64 <= n {
+        if raw.byte(i) == '%'
+            && raw.byte(i + 1u64) == '2'
+            && std.text.ascii_lower(raw.byte(i + 2u64)) == 'e'
+            && raw.byte(i + 3u64) == '%'
+            && raw.byte(i + 4u64) == '2'
+            && std.text.ascii_lower(raw.byte(i + 5u64)) == 'e'
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the MIME content-type for file_name based on its lowercased file extension.
+priv fn ap_static_content_type(file_name: str) -> str {
+    let n = file_name.len()
+    let last_dot: Option<u64> = Option<u64>.None
+    for i in 0u64..n {
+        if file_name.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    let .Some(dot) = last_dot else {
+        return "application/octet-stream"
+    }
+    if dot + 1u64 >= n {
+        return "application/octet-stream"
+    }
+    let raw_ext = file_name[dot + 1u64..n].clone()
+    let ext = std.text.ascii_lower_str(raw_ext)
+    if ext == "html" || ext == "htm" {
+        "text/html; charset=utf-8"
+    } else if ext == "js" || ext == "mjs" {
+        "text/javascript; charset=utf-8"
+    } else if ext == "wasm" {
+        "application/wasm"
+    } else if ext == "css" {
+        "text/css; charset=utf-8"
+    } else if ext == "png" {
+        "image/png"
+    } else if ext == "svg" {
+        "image/svg+xml"
+    } else if ext == "ico" {
+        "image/x-icon"
+    } else if ext == "ttf" {
+        "font/ttf"
+    } else if ext == "woff2" {
+        "font/woff2"
+    } else if ext == "woff" {
+        "font/woff"
+    } else if ext == "otf" {
+        "font/otf"
+    } else if ext == "json" || ext == "map" {
+        "application/json"
+    } else if ext == "webmanifest" {
+        "application/manifest+json"
+    } else if ext == "jpg" || ext == "jpeg" {
+        "image/jpeg"
+    } else if ext == "gif" {
+        "image/gif"
+    } else if ext == "webp" {
+        "image/webp"
+    } else if ext == "txt" {
+        "text/plain; charset=utf-8"
+    } else if ext == "xml" {
+        "application/xml"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Returns true iff file_name has a '-', '.', or '_'-delimited token of >= 8 ASCII hex digits.
+priv fn ap_has_content_hash(file_name: str) -> bool {
+    let n = file_name.len()
+    let run_len: u64 = 0u64
+    let run_hex = true
+    for i in 0u64..n {
+        let b = file_name.byte(i)
+        if b == '-' || b == '.' || b == '_' {
+            if run_hex && run_len >= AP_STATIC_HASH_MIN_LEN {
+                return true
+            }
+            run_len = 0u64
+            run_hex = true
+        } else {
+            run_len += 1u64
+            if !std.text.is_ascii_hexdigit(b) {
+                run_hex = false
+            }
+        }
+    }
+    run_hex && run_len >= AP_STATIC_HASH_MIN_LEN
+}
+
+/// Returns Cache-Control header value for a static UI asset filename.
+priv fn ap_static_cache_control(file_name: str) -> str {
+    if std.text.eq_ignore_ascii_case(file_name, "index.html") || !ap_has_content_hash(file_name) {
+        AP_STATIC_CACHE_REVALIDATE
+    } else {
+        AP_STATIC_CACHE_IMMUTABLE
+    }
+}
+
+/// Decodes and validates a single URL path segment for static UI serving, returning None if unsafe.
+priv fn ap_decode_static_segment(raw_seg: str) -> Option<str> {
+    if raw_seg.len() == 0u64 || ap_contains_encoded_dotdot(raw_seg) {
+        return Option<str>.None
+    }
+    let decoded = if std.text.contains(raw_seg, "%") {
+        let buf: str = ""
+        let ok = try {
+            std.enc.push_percent_decode(mut buf, raw_seg)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !ok {
+            return Option<str>.None
+        }
+        buf
+    } else {
+        raw_seg.clone()
+    }
+    if decoded.len() == 0u64
+        || decoded.starts_with(".")
+        || std.text.contains(decoded, "..")
+    {
+        return Option<str>.None
+    }
+    for i in 0u64..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 0u8 || b == '/' || b == '\\' || b == ':' || b < 0x20u8 || b == 0x7fu8 {
+            return Option<str>.None
+        }
+    }
+    .Some(move decoded)
+}
+
+/// Resolves a non-/v1/ HTTP request path into a sanitized StaticFilePlan relative to ui_dir.
+pub fn resolve_static_ui_path(req_path: str) -> Option<StaticFilePlan> {
+    let no_query = req_path.clone()
+    try {
+        let pair = std.text.split_once(req_path, "?")?
+        no_query = pair.before
+    } catch {
+        std.NotFound { .. } => {}
+    }
+    let path_part = no_query.clone()
+    try {
+        let pair = std.text.split_once(no_query, "#")?
+        path_part = pair.before
+    } catch {
+        std.NotFound { .. } => {}
+    }
+    if path_part.len() == 0u64 || path_part.byte(0u64) != '/' {
+        return Option<StaticFilePlan>.None
+    }
+    if ap_is_v1_path(path_part) {
+        return Option<StaticFilePlan>.None
+    }
+    for i in 0u64..path_part.len() {
+        let b = path_part.byte(i)
+        if b == 0u8 || b == '\\' || b < 0x20u8 || b == 0x7fu8 {
+            return Option<StaticFilePlan>.None
+        }
+    }
+    if std.text.contains(path_part, "//") || ap_contains_encoded_dotdot(path_part) {
+        return Option<StaticFilePlan>.None
+    }
+    if path_part == "/" {
+        return .Some(static_ui_index_plan())
+    }
+    let tail = path_part[1u64..path_part.len()].clone()
+    let raw_segments = std.text.split(tail, "/")
+    let decoded_segments: Vec<str> = []
+    for raw_seg in raw_segments {
+        let .Some(seg) = ap_decode_static_segment(raw_seg) else {
+            return Option<StaticFilePlan>.None
+        }
+        decoded_segments.push(move seg)
+    }
+    if decoded_segments.len() == 0u64 {
+        return .Some(static_ui_index_plan())
+    }
+    if decoded_segments[0u64] == "v1" {
+        return Option<StaticFilePlan>.None
+    }
+    let last_idx = decoded_segments.len() - 1u64
+    let file_name = decoded_segments[last_idx].clone()
+    let rel_path = std.text.join(decoded_segments, "/")
+    .Some(StaticFilePlan {
+        rel_path: move rel_path
+        content_type: ap_static_content_type(file_name)
+        cache_control: ap_static_cache_control(file_name)
+    })
+}
+
+/// Returns true iff a missing resolved rel_path should fall back to index.html for SPA routing.
+pub fn static_ui_is_spa_route(rel_path: str) -> bool {
+    if rel_path.len() == 0u64 {
+        return true
+    }
+    if !std.text.contains(rel_path, "/") {
+        let lower = std.text.ascii_lower_str(rel_path)
+        if lower == "health"
+            || lower == "healthz"
+            || lower == "livez"
+            || lower == "readyz"
+            || lower == "metrics"
+        {
+            return false
+        }
+        return !std.text.contains(rel_path, ".")
+    }
+    let last_slash: u64 = 0u64
+    for i in 0u64..rel_path.len() {
+        if rel_path.byte(i) == '/' {
+            last_slash = i
+        }
+    }
+    let tail = rel_path[last_slash + 1u64..rel_path.len()].clone()
+    tail.len() > 0u64 && !std.text.contains(tail, ".")
+}

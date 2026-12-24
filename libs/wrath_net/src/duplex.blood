@@ -1,0 +1,335 @@
+namespace wrath_net
+
+/// Maximum single duplex TCP read chunk in bytes (64 KiB).
+pub const NET_DUPLEX_TCP_MAX_READ_BYTES: u64 = 65536u64
+
+/// Persistent non-blocking duplex TCP stream supporting both plain TCP and pinned TLS 1.2/1.3.
+/// Call `duplex_tcp_close` when finished to release the underlying OS socket or TLS slot handle.
+@derive(Eq, Show, std.Json)
+pub struct DuplexTcpStream {
+    pub host: str
+    pub port: u16
+    pub pinned_ip: str
+    pub use_tls: bool
+    pub plain_fd: i32 = -1i32
+    pub tls_conn: Option<wrath_hw.TlsCompatConn> = Option<wrath_hw.TlsCompatConn>.None
+    pub is_open: bool = false
+    pub eof: bool = false
+    pub last_rx_ns: u64 = 0u64
+}
+
+/// Formats a host-order IPv4 address word as a dotted-quad literal.
+priv fn nt_dp_format_ipv4(bits: u32) -> str {
+    let a: u32 = (bits >> 24u32) & 0xFFu32
+    let b: u32 = (bits >> 16u32) & 0xFFu32
+    let c: u32 = (bits >> 8u32) & 0xFFu32
+    let d: u32 = bits & 0xFFu32
+    "${a}.${b}.${c}.${d}"
+}
+
+/// Validates host/port against `policy` under scheme `"tcp"` before DNS or dialing,
+/// rejecting wildcard CIDRs, disallowed loopback targets, and plaintext non-loopback
+/// connections lacking an explicit matching `"tcp"` rule (mirroring `nt_check_http_scheme`).
+priv fn nt_dp_check_tcp_scheme(
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    use_tls: bool,
+) fails { NetError } {
+    nt_check_policy_rules(policy, host, port, "tcp")?
+    let loopback: bool = nt_is_loopback_ip_str(host)
+        || wrath_sdk.is_loopback_host(host, policy.allow_localhost_name)
+    if loopback && !policy.allow_loopback {
+        fail NetError.EgressDenied {
+            host: host.clone()
+            port: port
+            scheme: "tcp"
+            detail: "loopback address is forbidden"
+        }
+    }
+    if !use_tls && !loopback {
+        let allow_tcp: bool = if nt_try_parse_ip(host) is .Some(_) {
+            let ip_res: Result<(), NetError> = try nt_check_resolved_ip(policy, host, port, "tcp")
+            ip_res is Result.Ok
+        } else {
+            let sc_res: Result<wrath_sdk.EgressScope, NetError> = try nt_check_egress(policy, host, port, "tcp")
+            sc_res is Result.Ok { .. }
+        }
+        if !allow_tcp {
+            fail NetError.EgressDenied {
+                host: host.clone()
+                port: port
+                scheme: "tcp"
+                detail: "plaintext TCP disallowed without matching tcp egress rule"
+            }
+        }
+    }
+}
+
+/// Performs one bounded non-blocking/polling TLS read step (`None` on clean EOF, `Some([])` on timeout).
+priv fn nt_dp_tls_read_once(
+    mut conn: wrath_hw.TlsCompatConn,
+    want: u64,
+    bounded_ms: u64,
+    deadline_ns: u64,
+) -> Option<Vec<u8>> needs { std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    loop {
+        let step_ms: u64 = if bounded_ms == 0u64 {
+            0u64
+        } else {
+            let rem_ms: u64 = nt_tls_remaining_ms_or_zero(deadline_ns)
+            if rem_ms == 0u64 {
+                return Option<Vec<u8>>.Some(Vec.new<u8>())
+            }
+            std.num.min<u64>(rem_ms, NT_TLS_POLL_SLICE_MS)
+        }
+        let got: Option<Vec<u8>> = try {
+            wrath_hw.tls_compat_read(mut conn, want, step_ms)?
+        } catch {
+            err => fail nt_map_tls_err(err, "duplex_tcp_read", bounded_ms)
+        }
+        match move got {
+            Option.None => return Option<Vec<u8>>.None
+            Option.Some(chunk) => {
+                if chunk.len() > 0u64 || bounded_ms == 0u64 {
+                    return Option<Vec<u8>>.Some(move chunk)
+                }
+            }
+        }
+    }
+}
+
+/// Opens a persistent non-blocking duplex TCP stream (plain TCP or pinned TLS 1.2/1.3).
+/// Validates `host:port` against `policy` under scheme `"tcp"` (including a pre-DNS scheme check
+/// and DNS-pinning of every resolved IP). When `use_tls` is true, connects via `wrath_hw.TlsCompatConn`.
+pub fn duplex_tcp_connect(
+    host: str,
+    port: u16,
+    use_tls: bool,
+    policy: wrath_sdk.EgressPolicy,
+    tls_opts: TlsRequestOpts,
+    timeout_ms: u64,
+) -> DuplexTcpStream needs { std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if port == 0u16 {
+        fail NetError.Malformed { detail: "duplex TCP port must be > 0" }
+    }
+    let norm_host: str = nt_tls_parse_host(host)?
+    nt_dp_check_tcp_scheme(policy, norm_host, port, use_tls)?
+    if !use_tls && nt_tls_opts_require_tls(tls_opts) {
+        fail NetError.EgressDenied {
+            host: norm_host.clone()
+            port: port
+            scheme: "tcp"
+            detail: "TLS required; plaintext tcp downgrade is forbidden"
+        }
+    }
+    if use_tls {
+        let eff_ms: u64 = nt_tls_effective_timeout_ms(timeout_ms, tls_opts.timeout_ms, policy)
+        let connect_ms: u64 = nt_tls_effective_connect_ms(tls_opts.timeout_ms, policy, eff_ms)
+        let tls_sni: str = nt_tls_effective_server_name(norm_host, tls_opts)
+        let _pre_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config(tls_sni, "", port, tls_opts, connect_ms)?
+        let addrs: Vec<str> = resolve_and_pin_host(policy, norm_host, port, "tcp")?
+        let pinned_ip: str = nt_tls_first_ip_literal(addrs, norm_host)?
+        let conn: wrath_hw.TlsCompatConn = nt_tls_connect_pinned(tls_sni, pinned_ip, port, tls_opts, connect_ms)?
+        return DuplexTcpStream {
+            host: move norm_host
+            port: port
+            pinned_ip: move pinned_ip
+            use_tls: true
+            plain_fd: -1i32
+            tls_conn: Option<wrath_hw.TlsCompatConn>.Some(move conn)
+            is_open: true
+            eof: false
+            last_rx_ns: std.sys.Clock.now()
+        }
+    }
+    let cfg: HttpClientConfig = http_client_config_default()
+    cfg.connect_timeout_ms = timeout_ms
+    cfg.request_timeout_ms = timeout_ms
+    let eff_ms: u64 = effective_timeout_ms(timeout_ms, policy.request_timeout_ms)
+    let connect_ms: u64 = nt_effective_connect_ms(cfg, policy, eff_ms)
+    let addrs: Vec<str> = resolve_and_pin_host(policy, norm_host, port, "tcp")?
+    let ip_bits: u32 = nt_first_ipv4_bits(addrs, norm_host)?
+    let pinned_ip: str = nt_dp_format_ipv4(ip_bits)
+    let conn_ts: std.os.Timespec = nt_timespec_from_ms(connect_ms)
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), port), Option<std.os.Timespec>.Some(conn_ts))?
+    } catch {
+        e => fail nt_map_io_err(e, "connect", connect_ms)
+    }
+    let nb_res: Result<(), NetError> = try nt_set_nonblocking(fd, connect_ms)
+    match nb_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            std.sys.Net.close_quiet(move fd)
+            fail error
+        }
+    }
+    let raw_fd: i32 = std.os.into_raw(move fd)
+    DuplexTcpStream {
+        host: move norm_host
+        port: port
+        pinned_ip: move pinned_ip
+        use_tls: false
+        plain_fd: raw_fd
+        tls_conn: Option<wrath_hw.TlsCompatConn>.None
+        is_open: true
+        eof: false
+        last_rx_ns: std.sys.Clock.now()
+    }
+}
+
+/// Writes every byte of `data` to `s` before `timeout_ms` elapses (`0` uses the default request timeout).
+pub fn duplex_tcp_write_all(
+    mut s: DuplexTcpStream,
+    data: [u8],
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if !s.is_open || s.eof {
+        fail NetError.Io { detail: "duplex_tcp_write: stream is closed" }
+    }
+    if data.len() == 0u64 {
+        return
+    }
+    let eff_ms: u64 = effective_timeout_ms(timeout_ms, 0u64)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    if s.use_tls {
+        let taken: Option<wrath_hw.TlsCompatConn> = std.Option.take<wrath_hw.TlsCompatConn>(mut s.tls_conn)
+        match move taken {
+            Option.None => {
+                s.is_open = false
+                fail NetError.Io { detail: "duplex_tcp_write: TLS stream is closed" }
+            }
+            Option.Some(conn_raw) => {
+                let conn: wrath_hw.TlsCompatConn = move conn_raw
+                try {
+                    nt_tls_write_all(mut conn, data, deadline_ns, eff_ms)?
+                } catch {
+                    err => {
+                        wrath_hw.tls_compat_close(mut conn)
+                        s.is_open = false
+                        s.eof = true
+                        fail err
+                    }
+                }
+                s.tls_conn = Option<wrath_hw.TlsCompatConn>.Some(move conn)
+            }
+        }
+        return
+    }
+    if s.plain_fd < 0i32 {
+        s.is_open = false
+        fail NetError.Io { detail: "duplex_tcp_write: plain TCP stream is closed" }
+    }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    defer std.bytes.Bytes.zeroize(mut tx)
+    let fd: std.os.Fd = std.os.from_raw(s.plain_fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    nt_send_all_nb(fd, tx, deadline_ns, eff_ms)?
+}
+
+/// Reads up to `max_bytes` from `s` within `timeout_ms` (`0` = non-blocking poll).
+/// Returns an empty `Vec<u8>` on timeout/WouldBlock (leaving `s.eof` false), or sets
+/// `s.eof = true` and returns an empty `Vec<u8>` on clean EOF or closed stream.
+pub fn duplex_tcp_read(
+    mut s: DuplexTcpStream,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if s.eof || !s.is_open {
+        s.eof = true
+        return Vec.new<u8>()
+    }
+    if max_bytes == 0u64 {
+        return Vec.new<u8>()
+    }
+    let want: u64 = std.num.min<u64>(max_bytes, NET_DUPLEX_TCP_MAX_READ_BYTES)
+    let bounded_ms: u64 = std.num.min<u64>(timeout_ms, NT_MAX_TIMEOUT_MS)
+    let deadline_ns: u64 = nt_deadline_ns(bounded_ms)
+    if s.use_tls {
+        let taken: Option<wrath_hw.TlsCompatConn> = std.Option.take<wrath_hw.TlsCompatConn>(mut s.tls_conn)
+        match move taken {
+            Option.None => {
+                s.is_open = false
+                s.eof = true
+                return Vec.new<u8>()
+            }
+            Option.Some(conn_raw) => {
+                let conn: wrath_hw.TlsCompatConn = move conn_raw
+                let opt: Option<Vec<u8>> = try {
+                    nt_dp_tls_read_once(mut conn, want, bounded_ms, deadline_ns)?
+                } catch {
+                    err => {
+                        s.tls_conn = Option<wrath_hw.TlsCompatConn>.Some(move conn)
+                        fail err
+                    }
+                }
+                s.tls_conn = Option<wrath_hw.TlsCompatConn>.Some(move conn)
+                match move opt {
+                    Option.None => {
+                        s.eof = true
+                        return Vec.new<u8>()
+                    }
+                    Option.Some(chunk) => {
+                        if chunk.len() > 0u64 {
+                            s.last_rx_ns = std.sys.Clock.now()
+                        }
+                        return chunk
+                    }
+                }
+            }
+        }
+    }
+    if s.plain_fd < 0i32 {
+        s.is_open = false
+        s.eof = true
+        return Vec.new<u8>()
+    }
+    let fd: std.os.Fd = std.os.from_raw(s.plain_fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let attempt: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, want)
+        match attempt {
+            Result.Ok { value } => {
+                if value == 0u64 {
+                    s.eof = true
+                    return Vec.new<u8>()
+                }
+                s.last_rx_ns = std.sys.Clock.now()
+                return std.bytes.Bytes.into_vec(move rx)
+            }
+            Result.Err { error } => {
+                if error.kind is std.sys.IoKind.WouldBlock {
+                    if bounded_ms == 0u64 || std.sys.Clock.now() >= deadline_ns {
+                        return Vec.new<u8>()
+                    }
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    fail nt_map_io_err(error, "duplex_tcp_read", bounded_ms)
+                }
+            }
+        }
+    }
+}
+
+/// Closes a `DuplexTcpStream` (plain TCP or TLS) idempotently and marks it closed and EOF.
+pub fn duplex_tcp_close(mut s: DuplexTcpStream) needs { std.sys.Net, wrath_hw.WrathHwSys } {
+    if s.plain_fd >= 0i32 {
+        let raw: i32 = s.plain_fd
+        s.plain_fd = -1i32
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+    let taken: Option<wrath_hw.TlsCompatConn> = std.Option.take<wrath_hw.TlsCompatConn>(mut s.tls_conn)
+    match move taken {
+        Option.Some(conn_raw) => {
+            let conn: wrath_hw.TlsCompatConn = move conn_raw
+            wrath_hw.tls_compat_close(mut conn)
+        }
+        Option.None => {}
+    }
+    s.is_open = false
+    s.eof = true
+}

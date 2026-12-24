@@ -1,0 +1,1581 @@
+namespace wrath
+
+priv const cl_DEFAULT_WATCH_MAX_EVENTS: u32 = 1000u32
+priv const cl_MAX_WATCH_LIMIT_U64: u64 = 4294967295u64
+priv const cl_MAX_WATCH_LIMIT_U32: u32 = 4294967295u32
+priv const cl_TOGGLE_PATH: str = "/adapters/flow"
+priv const cl_TOGGLE_SCHEMA: str = "device.toggle.request@1"
+priv const cl_DEFAULT_REQUEST_DEADLINE_MS: u64 = 5_000u64
+priv const cl_MAX_ERROR_BODY_BYTES: u64 = 256u64
+priv const cl_MAX_SEND_STDIN_BYTES: u64 = 65536u64
+priv const cl_MAX_FAN_TIMER_SECS: u64 = 86400u64
+
+/// Planned schema tag and canonical JSON payload produced for `wrath set`.
+priv struct ClPlannedSet {
+    schema: str
+    payload_json: str
+}
+
+/// Minimal device metadata fetched from the hub to disambiguate `wrath set` fields.
+priv struct ClDeviceMeta {
+    path: str
+    kind: wrath_traits.DeviceKind
+    traits: Vec<str>
+}
+
+/// Copies a UTF-8 string's bytes into an owned Vec<u8>.
+priv fn cl_str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity_u8(s.len())
+    out.push_bytes(s)
+    out
+}
+
+/// Truncates a UTF-8 string to at most max_bytes without splitting a scalar sequence.
+priv fn cl_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Converts a single-host string into an Ip or Exact HostPattern.
+priv fn cl_host_pattern_for(host: str) -> wrath_core.HostPattern {
+    let is_ip = try {
+        let _ = std.sys.IpAddr.parse(host)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if is_ip {
+        wrath_core.HostPattern.Ip { addr: host.clone() }
+    } else {
+        wrath_core.HostPattern.Exact { host: host.clone() }
+    }
+}
+
+/// Builds a loopback/host-scoped wrath_sdk.EgressPolicy for the configured CLI target.
+priv fn cl_default_egress_policy(opts: CliOptions) -> wrath_sdk.EgressPolicy {
+    let is_lb = wrath_sdk.is_loopback_host(opts.host, true)
+    let req_timeout = if opts.timeout_ms > 0u64 {
+        opts.timeout_ms
+    } else {
+        wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    }
+    let conn_timeout = if req_timeout < wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS {
+        req_timeout
+    } else {
+        wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+    }
+    let rule = wrath_core.EgressRule {
+        host: cl_host_pattern_for(opts.host)
+        port: opts.port
+        scheme: "http"
+    }
+    wrath_sdk.EgressPolicy {
+        rules: [move rule]
+        allow_localhost_name: is_lb
+        allow_loopback: is_lb
+        max_hosts: 1u32
+        connect_timeout_ms: conn_timeout
+        request_timeout_ms: req_timeout
+    }
+}
+
+/// Validates connection fields in CliOptions before constructing an outbound HTTP request.
+priv fn cl_validate_options(opts: CliOptions) fails { CliError } {
+    if opts.host.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "host must not be empty" }
+    }
+    if cl_contains_ctl(opts.host) || cl_contains_ws(opts.host) {
+        fail CliError.InvalidArgs { detail: "host contains invalid whitespace or control characters" }
+    }
+    if opts.port == 0u16 {
+        fail CliError.InvalidArgs { detail: "port must be between 1 and 65535" }
+    }
+    if opts.token is .Some(tok) {
+        if tok.len() == 0u64 {
+            fail CliError.InvalidArgs { detail: "token must not be empty" }
+        }
+        if cl_contains_ctl(tok) {
+            fail CliError.InvalidArgs { detail: "token contains invalid control characters" }
+        }
+    }
+}
+
+/// Appends a single percent-encoded query parameter using '?' or '&' depending on has_query.
+priv fn cl_append_query_param_sep(base: str, has_query: bool, key: str, value: str) -> str {
+    let out: str = std.text.with_capacity(base.len() + key.len() + value.len() + 2u64)
+    out.push(base)
+    if has_query {
+        out.push("&")
+    } else {
+        out.push("?")
+    }
+    out.push(key)
+    out.push("=")
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Query)
+    out
+}
+
+/// Appends a single percent-encoded query parameter to a path with no existing query string.
+priv fn cl_append_query_param(base: str, key: str, value: str) -> str {
+    cl_append_query_param_sep(base, false, key, value)
+}
+
+/// Percent-encodes a single URL path segment (encoding '/' as %2F).
+priv fn cl_encode_path_segment(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len() + 16u64)
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Component)
+    out
+}
+
+/// Reads all bytes from stdin up to max_bytes, failing with InvalidArgs if exceeded or not UTF-8.
+priv fn cl_read_stdin_capped(max_bytes: u64) -> str needs { std.sys.Stdio } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail CliError.IoFailed { detail: "stdin error: ${kind.message()}" }
+            }
+        }
+        let n = chunk.len()
+        if got == 0u64 && n == 0u64 {
+            break
+        }
+        if n > max_bytes || out.len() > max_bytes - n {
+            fail CliError.InvalidArgs { detail: "stdin payload exceeds $max_bytes byte limit" }
+        }
+        let chunk_view: [u8] = chunk.view_of()
+        out.push_bytes(chunk_view)
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { at } => {
+            fail CliError.InvalidArgs { detail: "stdin payload is not valid UTF-8 at byte $at" }
+        }
+    }
+}
+
+/// Verifies that payload_json is valid JSON whose root value is a JSON object.
+priv fn cl_validate_json_object(payload_json: str) fails { CliError } {
+    let val = try {
+        std.json.decode_value_bytes(payload_json, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail CliError.InvalidArgs { detail: "invalid JSON payload" }
+    }
+    if !(val is std.json.Value.Object { .. }) {
+        fail CliError.InvalidArgs { detail: "JSON payload must be an object" }
+    }
+}
+
+/// Encodes a single key/value JSON object string.
+priv fn cl_single_field_json(field: str, val: std.json.Value) -> str {
+    let ob = std.json.object()
+    ob.push(field.clone(), val)
+    std.json.encode(ob.finish())
+}
+
+/// Encodes a single-key object with a nullable string field (empty string -> JSON null).
+priv fn cl_nullable_str_body(field: str, raw: str) -> Vec<u8> {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if raw.len() == 0u64 {
+        w.field_null(field)
+    } else {
+        w.field_str(field, raw)
+    }
+    w.end_object()
+    cl_str_to_bytes(w.finish())
+}
+
+/// Returns true iff raw is a valid 32-hex or 36-char canonical UUID string.
+priv fn cl_is_uuid_str(raw: str) -> bool {
+    if raw.len() == 36u64 {
+        let res: Result<wrath_core.Uuid128, wrath_core.CoreError> = try wrath_core.uuid_from_canonical(raw)
+        res is Result.Ok { .. }
+    } else if raw.len() == 32u64 {
+        let res: Result<wrath_core.Uuid128, wrath_core.CoreError> = try wrath_core.uuid_from_hex(raw)
+        res is Result.Ok { .. }
+    } else {
+        false
+    }
+}
+
+/// Returns true iff raw starts with an ASCII digit and ends with an ASCII letter (e.g. "30m", "1h30m").
+priv fn cl_has_duration_unit(raw: str) -> bool {
+    let lo = std.text.ascii_lower_str(std.text.trim(raw))
+    if lo.len() < 2u64 {
+        return false
+    }
+    std.text.is_ascii_digit(lo.byte(0u64)) && std.text.is_ascii_alpha(lo.byte(lo.len() - 1u64))
+}
+
+/// Returns true iff raw is a recognized keyword disabling a timer ("off", "none", "cancel", "stop").
+priv fn cl_is_duration_off_word(raw: str) -> bool {
+    let lo = std.text.ascii_lower_str(std.text.trim(raw))
+    lo == "off" || lo == "none" || lo == "cancel" || lo == "stop"
+}
+
+/// Parses a non-negative duration (e.g. "30m", "1h30m", "90s", or optional bare seconds/"off") into seconds.
+priv fn cl_parse_duration_secs(raw: str, allow_bare_and_off: bool) -> u64 fails { CliError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "empty duration value" }
+    }
+    let lo = std.text.ascii_lower_str(trimmed)
+    if allow_bare_and_off && cl_is_duration_off_word(lo) {
+        return 0u64
+    }
+    let n = lo.len()
+    let all_digits = true
+    for i in 0u64..n {
+        if !std.text.is_ascii_digit(lo.byte(i)) {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits {
+        if !allow_bare_and_off {
+            fail CliError.InvalidArgs { detail: "duration requires a unit suffix (s, m, h, d): $raw" }
+        }
+        return cl_parse_u64_strict(lo, "duration")?
+    }
+    let total: u64 = 0u64
+    let prev_rank: u8 = 255u8
+    let i: u64 = 0u64
+    while i < n {
+        let num_start = i
+        while i < n && std.text.is_ascii_digit(lo.byte(i)) {
+            i += 1u64
+        }
+        if i == num_start {
+            fail CliError.InvalidArgs { detail: "invalid duration: $raw" }
+        }
+        let num = cl_parse_u64_strict(lo[num_start..i].clone(), "duration")?
+        let unit_start = i
+        while i < n && std.text.is_ascii_alpha(lo.byte(i)) {
+            i += 1u64
+        }
+        if i == unit_start {
+            fail CliError.InvalidArgs { detail: "missing duration unit in: $raw" }
+        }
+        let unit = lo[unit_start..i].clone()
+        let mult: u64 = 0u64
+        let rank: u8 = 0u8
+        if unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" {
+            mult = 1u64
+            rank = 1u8
+        } else if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" {
+            mult = 60u64
+            rank = 2u8
+        } else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" {
+            mult = 3600u64
+            rank = 3u8
+        } else if unit == "d" || unit == "day" || unit == "days" {
+            mult = 86400u64
+            rank = 4u8
+        } else {
+            fail CliError.InvalidArgs { detail: "unknown duration unit in: $raw" }
+        }
+        if rank >= prev_rank {
+            fail CliError.InvalidArgs { detail: "duplicate or out-of-order duration unit in: $raw" }
+        }
+        prev_rank = rank
+        if num > (std.u64.MAX - total) / mult {
+            fail CliError.InvalidArgs { detail: "duration overflow: $raw" }
+        }
+        total = total + num * mult
+    }
+    total
+}
+
+/// Ensures a fan timer duration fits within the 0..=86400 second trait bound.
+priv fn cl_check_fan_timer_bounds(secs: u64) fails { CliError } {
+    if secs > cl_MAX_FAN_TIMER_SECS {
+        fail CliError.InvalidArgs { detail: "fan timer duration exceeds maximum of 86400 seconds (24h)" }
+    }
+}
+
+/// Returns true iff tag belongs to the given canonical trait family ("<family>@<major>").
+priv fn cl_is_trait_family(tag: str, family: str) -> bool {
+    let flen = family.len()
+    tag.len() > flen && std.text.starts_with(tag, family) && tag.byte(flen) == '@'
+}
+
+/// Returns true iff any trait tag in traits belongs to family.
+priv fn cl_has_trait_family(traits: Vec<str>, family: str) -> bool {
+    for i in 0u64..traits.len() {
+        if cl_is_trait_family(traits[i], family) {
+            return true
+        }
+    }
+    false
+}
+
+/// Filters trait tags to thermostat and thermostat.request families.
+priv fn cl_filter_thermostat_tags(traits: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..traits.len() {
+        let t = traits[i].clone()
+        if cl_is_trait_family(t, "thermostat") || cl_is_trait_family(t, "thermostat.request") {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Filters trait tags to the fan family.
+priv fn cl_filter_fan_tags(traits: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..traits.len() {
+        let t = traits[i].clone()
+        if cl_is_trait_family(t, "fan") {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Parses a wire-format or PascalCase DeviceKind string.
+priv fn cl_parse_device_kind_str(raw: str) -> Option<wrath_traits.DeviceKind> {
+    let k = std.text.ascii_lower_str(raw)
+    if k == "alarm" { return .Some(wrath_traits.DeviceKind.Alarm) }
+    if k == "camera" { return .Some(wrath_traits.DeviceKind.Camera) }
+    if k == "vacuum" { return .Some(wrath_traits.DeviceKind.Vacuum) }
+    if k == "printer" { return .Some(wrath_traits.DeviceKind.Printer) }
+    if k == "lock" { return .Some(wrath_traits.DeviceKind.Lock) }
+    if k == "valve" { return .Some(wrath_traits.DeviceKind.Valve) }
+    if k == "garagedoor" || k == "garage_door" || k == "garage-door" {
+        return .Some(wrath_traits.DeviceKind.GarageDoor)
+    }
+    if k == "cover" { return .Some(wrath_traits.DeviceKind.Cover) }
+    if k == "thermostat" { return .Some(wrath_traits.DeviceKind.Thermostat) }
+    if k == "mediaplayer" || k == "media_player" || k == "media-player" {
+        return .Some(wrath_traits.DeviceKind.MediaPlayer)
+    }
+    if k == "fan" { return .Some(wrath_traits.DeviceKind.Fan) }
+    if k == "light" { return .Some(wrath_traits.DeviceKind.Light) }
+    if k == "outlet" { return .Some(wrath_traits.DeviceKind.Outlet) }
+    if k == "switch" { return .Some(wrath_traits.DeviceKind.Switch) }
+    if k == "sensor" { return .Some(wrath_traits.DeviceKind.Sensor) }
+    if k == "energy" { return .Some(wrath_traits.DeviceKind.Energy) }
+    if k == "weather" { return .Some(wrath_traits.DeviceKind.Weather) }
+    if k == "helper" { return .Some(wrath_traits.DeviceKind.Helper) }
+    if k == "generic" || k == "other" { return .Some(wrath_traits.DeviceKind.Generic) }
+    Option<wrath_traits.DeviceKind>.None
+}
+
+/// Infers a canonical schema tag from a JSON object payload when `[schema]` is omitted in `send`.
+priv fn cl_infer_schema_from_payload(payload_json: str) -> Option<str> fails { CliError } {
+    let val = cl_parse_json_value(payload_json, "send payload")?
+    if cl_json_obj_get(val, "on") is .Some(_) || cl_json_obj_get(val, "toggle") is .Some(_) {
+        return .Some("on_off@1")
+    }
+    if cl_json_obj_get(val, "level") is .Some(_) {
+        return .Some("brightness.request@1")
+    }
+    if cl_json_obj_get(val, "kelvin") is .Some(_) {
+        return .Some("color_temp@1")
+    }
+    if cl_json_obj_get(val, "target_c") is .Some(_)
+        || cl_json_obj_get(val, "eco") is .Some(_)
+        || cl_json_obj_get(val, "fan_timer_seconds") is .Some(_)
+        || cl_json_obj_get(val, "display_units") is .Some(_)
+    {
+        return .Some("thermostat.request@1")
+    }
+    if cl_json_obj_get(val, "speed") is .Some(_) {
+        return .Some("fan@1")
+    }
+    if cl_json_obj_get(val, "open") is .Some(_) {
+        return .Some("valve@1")
+    }
+    match cl_json_obj_get(val, "state") {
+        .Some(std.json.Value.Str { value: st }) => {
+            if st == "locked" || st == "unlocked" {
+                return .Some("lock@1")
+            }
+            if st == "open" || st == "closed" || st == "stopped" {
+                return .Some("cover@1")
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    Option<str>.None
+}
+
+/// Delegates a field assignment to wrath_traits.plan_set, wrapping TraitError as InvalidArgs.
+priv fn cl_plan_set_via_traits(
+    reg: wrath_traits.TraitRegistry,
+    path: str,
+    tags: Vec<str>,
+    field: str,
+    value: str,
+) -> ClPlannedSet fails { CliError } {
+    let planned = try {
+        wrath_traits.plan_set(reg, path, tags, field, value)?
+    } catch {
+        err => fail CliError.InvalidArgs { detail: std.text.show(err) }
+    }
+    ClPlannedSet {
+        schema: planned.schema_tag.clone()
+        payload_json: planned.payload_json.clone()
+    }
+}
+
+/// Plans `wrath set` without fetched device metadata (used by pure request building and 404 fallback).
+priv fn cl_plan_set_offline(device: str, field: str, value: str) -> ClPlannedSet fails { CliError } {
+    let fl = std.text.ascii_lower_str(field)
+    if fl == "on" {
+        return ClPlannedSet {
+            schema: "on_off@1"
+            payload_json: cl_single_field_json(field, cl_coerce_set_value(value))
+        }
+    }
+    if fl == "fan" {
+        let reg = wrath_traits.registry_default()
+        if cl_has_duration_unit(value) || cl_is_duration_off_word(value) {
+            let secs = cl_parse_duration_secs(value, true)?
+            cl_check_fan_timer_bounds(secs)?
+            return cl_plan_set_via_traits(reg, device, ["thermostat@1"], "fan_timer_seconds", "$secs")?
+        }
+        return cl_plan_set_via_traits(reg, device, ["fan@1"], "speed", value)?
+    }
+    if fl == "fan_timer" || fl == "fan_timer_seconds" || fl == "timer_seconds" {
+        let reg = wrath_traits.registry_default()
+        let secs = cl_parse_duration_secs(value, true)?
+        cl_check_fan_timer_bounds(secs)?
+        let tags: Vec<str> = if fl == "timer_seconds" { ["fan@1"] } else { ["thermostat@1"] }
+        return cl_plan_set_via_traits(reg, device, tags, "fan_timer_seconds", "$secs")?
+    }
+    if fl == "speed" {
+        let reg = wrath_traits.registry_default()
+        return cl_plan_set_via_traits(reg, device, ["fan@1"], "speed", value)?
+    }
+    if fl == "eco" {
+        let reg = wrath_traits.registry_default()
+        return cl_plan_set_via_traits(reg, device, ["thermostat@1"], "eco", value)?
+    }
+    ClPlannedSet {
+        schema: "set@1"
+        payload_json: cl_single_field_json(field, cl_coerce_set_value(value))
+    }
+}
+
+/// Plans `wrath set` using a device's projected kind and trait tags.
+/// Maps `fan <duration>` to `fan_timer_seconds` on thermostats while keeping `fan <speed>` on Fan devices.
+priv fn cl_plan_set_for_device(
+    reg: wrath_traits.TraitRegistry,
+    dev_path: str,
+    dev_kind: wrath_traits.DeviceKind,
+    dev_traits: Vec<str>,
+    field: str,
+    value: str,
+) -> ClPlannedSet fails { CliError } {
+    let fl = std.text.ascii_lower_str(field)
+    let has_th_trait = cl_has_trait_family(dev_traits, "thermostat")
+        || cl_has_trait_family(dev_traits, "thermostat.request")
+    let has_fan_trait = cl_has_trait_family(dev_traits, "fan")
+    let is_thermostat = dev_kind == wrath_traits.DeviceKind.Thermostat || has_th_trait
+    let is_fan = dev_kind == wrath_traits.DeviceKind.Fan || has_fan_trait
+
+    if fl == "fan" {
+        if is_thermostat && !is_fan {
+            let secs = cl_parse_duration_secs(value, true)?
+            cl_check_fan_timer_bounds(secs)?
+            let th_tags: Vec<str> = if has_th_trait {
+                cl_filter_thermostat_tags(dev_traits)
+            } else {
+                ["thermostat@1"]
+            }
+            return cl_plan_set_via_traits(reg, dev_path, th_tags, "fan_timer_seconds", "$secs")?
+        }
+        if is_fan && !is_thermostat {
+            let fan_tags: Vec<str> = if has_fan_trait {
+                cl_filter_fan_tags(dev_traits)
+            } else {
+                ["fan@1"]
+            }
+            return cl_plan_set_via_traits(reg, dev_path, fan_tags, "speed", value)?
+        }
+        if is_thermostat && is_fan {
+            if cl_has_duration_unit(value) || cl_is_duration_off_word(value) {
+                let secs = cl_parse_duration_secs(value, true)?
+                cl_check_fan_timer_bounds(secs)?
+                let th_tags: Vec<str> = if has_th_trait {
+                    cl_filter_thermostat_tags(dev_traits)
+                } else {
+                    ["thermostat@1"]
+                }
+                return cl_plan_set_via_traits(reg, dev_path, th_tags, "fan_timer_seconds", "$secs")?
+            }
+            let fan_tags: Vec<str> = if has_fan_trait {
+                cl_filter_fan_tags(dev_traits)
+            } else {
+                ["fan@1"]
+            }
+            return cl_plan_set_via_traits(reg, dev_path, fan_tags, "speed", value)?
+        }
+    }
+
+    if fl == "fan_timer" || fl == "fan_timer_seconds" || fl == "timer_seconds" {
+        let secs = cl_parse_duration_secs(value, true)?
+        cl_check_fan_timer_bounds(secs)?
+        if dev_traits.len() > 0u64 {
+            if dev_kind == wrath_traits.DeviceKind.Thermostat && has_th_trait && fl != "timer_seconds" {
+                let th_tags = cl_filter_thermostat_tags(dev_traits)
+                return cl_plan_set_via_traits(reg, dev_path, th_tags, "fan_timer_seconds", "$secs")?
+            }
+            return cl_plan_set_via_traits(reg, dev_path, dev_traits, field, "$secs")?
+        }
+        if is_thermostat && !is_fan && fl != "timer_seconds" {
+            return cl_plan_set_via_traits(reg, dev_path, ["thermostat@1"], "fan_timer_seconds", "$secs")?
+        }
+        if is_fan {
+            return cl_plan_set_via_traits(reg, dev_path, ["fan@1"], "fan_timer_seconds", "$secs")?
+        }
+    }
+
+    if dev_traits.len() > 0u64 {
+        return cl_plan_set_via_traits(reg, dev_path, dev_traits, field, value)?
+    }
+    cl_plan_set_offline(dev_path, field, value)?
+}
+
+/// Returns true if raw matches a strict JSON number literal (RFC 8259).
+priv fn cl_is_json_number(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    if raw.byte(i) == 45u8 {
+        i += 1u64
+        if i >= n {
+            return false
+        }
+    }
+    if raw.byte(i) == 48u8 {
+        i += 1u64
+    } else if raw.byte(i) >= 49u8 && raw.byte(i) <= 57u8 {
+        i += 1u64
+        while i < n && raw.byte(i) >= 48u8 && raw.byte(i) <= 57u8 {
+            i += 1u64
+        }
+    } else {
+        return false
+    }
+    if i < n && raw.byte(i) == 46u8 {
+        i += 1u64
+        if i >= n || raw.byte(i) < 48u8 || raw.byte(i) > 57u8 {
+            return false
+        }
+        while i < n && raw.byte(i) >= 48u8 && raw.byte(i) <= 57u8 {
+            i += 1u64
+        }
+    }
+    i == n
+}
+
+/// Coerces a CLI `set` value token into a typed JSON value (bool, null, number, or string).
+priv fn cl_coerce_set_value(raw: str) -> std.json.Value {
+    if raw == "true" {
+        std.json.Value.Bool { value: true }
+    } else if raw == "false" {
+        std.json.Value.Bool { value: false }
+    } else if raw == "null" {
+        std.json.Value.Null
+    } else if cl_is_json_number(raw) {
+        std.json.Value.Number { value: std.json.Number { text: raw.clone() } }
+    } else {
+        std.json.Value.Str { value: raw.clone() }
+    }
+}
+
+/// Encodes a SubmitRequestBody (path, schema, payload object, deadline_ms) into JSON UTF-8 bytes.
+priv fn cl_encode_simple_request(path: str, schema: str, payload_json: str, deadline_ms: u64) -> Vec<u8> fails { CliError } {
+    let eff_deadline = if deadline_ms > 0u64 { deadline_ms } else { cl_DEFAULT_REQUEST_DEADLINE_MS }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", path)
+    w.field_str("schema", schema)
+    try {
+        w.field_raw("payload", payload_json)?
+    } catch {
+        std.json.Bad { .. } => fail CliError.InvalidArgs { detail: "invalid JSON payload" }
+    }
+    w.field_u64("deadline_ms", eff_deadline)
+    w.end_object()
+    cl_str_to_bytes(w.finish())
+}
+
+/// Encodes a POST /v1/statistics body for `wrath history <device> [--bucket ...]`.
+priv fn cl_encode_history_body(device: str, bucket: str) -> Vec<u8> {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if cl_is_uuid_str(device) {
+        w.field_str("device_id", device)
+    } else {
+        w.field_str("path", device)
+    }
+    w.field_str("bucket", bucket)
+    w.end_object()
+    cl_str_to_bytes(w.finish())
+}
+
+/// Constructs a wrath_net.NetRequest with standard headers and optional Bearer token.
+priv fn cl_make_net_request(
+    opts: CliOptions,
+    method: wrath_net.NetMethod,
+    path_and_query: str,
+    accept: str,
+    content_type: Option<str>,
+    move body: Vec<u8>,
+) -> wrath_net.NetRequest {
+    let headers: Vec<wrath_net.NetHeader> = []
+    if content_type is .Some(ct) {
+        let h_ct = wrath_net.NetHeader { name: "Content-Type", value: ct.clone() }
+        headers.push(move h_ct)
+    }
+    let h_acc = wrath_net.NetHeader { name: "Accept", value: accept.clone() }
+    headers.push(move h_acc)
+    if opts.token is .Some(tok) {
+        let h_auth = wrath_net.NetHeader { name: "Authorization", value: "Bearer $tok" }
+        headers.push(move h_auth)
+    }
+    wrath_net.NetRequest {
+        method: method
+        scheme: "http"
+        host: opts.host.clone()
+        port: opts.port
+        path_and_query: path_and_query.clone()
+        headers: move headers
+        secret_headers: []
+        secret_refs: []
+        body: move body
+        timeout_ms: opts.timeout_ms
+        max_response_bytes: wrath_net.NET_DEFAULT_MAX_BODY_BYTES
+    }
+}
+
+/// Builds the outbound wrath_net.NetRequest for an HTTP-backed CliCommand.
+priv fn cl_build_http_request(
+    opts: CliOptions,
+    cmd: CliCommand,
+) -> wrath_net.NetRequest fails { CliError } {
+    cl_validate_options(opts)?
+    let post_path = if opts.dry_run { "/v1/requests/preview" } else { "/v1/requests" }
+    match cmd {
+        CliCommand.Version
+        | CliCommand.Help
+        | CliCommand.KernelStep
+        | CliCommand.PluginsSpec
+        | CliCommand.PluginsList { .. }
+        | CliCommand.PluginsNew { .. }
+        | CliCommand.PluginsTest { .. }
+        | CliCommand.PluginsInstall { .. }
+        | CliCommand.PluginsRemove { .. }
+        | CliCommand.PluginsRollback { .. } => {
+            fail CliError.InvalidArgs { detail: "command does not issue an HTTP request" }
+        }
+        CliCommand.Spec => {
+            if opts.json_output {
+                cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/schemas", "application/json", Option<str>.None, [])
+            } else {
+                cl_make_net_request(opts, wrath_net.NetMethod.Get, "/skill.md", "text/markdown", Option<str>.None, [])
+            }
+        }
+        CliCommand.Status => {
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/hub", "application/json", Option<str>.None, [])
+        }
+        CliCommand.Devices { schema, filter } => {
+            if schema {
+                let target = match filter {
+                    .Some(f) => {
+                        if f.len() > 0u64 {
+                            let enc = cl_encode_path_segment(f)
+                            "/v1/devices/$enc/schema"
+                        } else {
+                            "/v1/schemas"
+                        }
+                    }
+                    .None => "/v1/schemas"
+                }
+                cl_make_net_request(opts, wrath_net.NetMethod.Get, target, "application/json", Option<str>.None, [])
+            } else {
+                let target = match filter {
+                    .Some(f) => if f.len() > 0u64 { cl_append_query_param("/v1/devices", "filter", f) } else { "/v1/devices" }
+                    .None => "/v1/devices"
+                }
+                cl_make_net_request(opts, wrath_net.NetMethod.Get, target, "application/json", Option<str>.None, [])
+            }
+        }
+        CliCommand.DeviceShow { device } => {
+            let enc = cl_encode_path_segment(device)
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/devices/$enc", "application/json", Option<str>.None, [])
+        }
+        CliCommand.DeviceMove { device, room } => {
+            let enc = cl_encode_path_segment(device)
+            let body = cl_nullable_str_body("room", room)
+            cl_make_net_request(opts, wrath_net.NetMethod.Put, "/v1/devices/$enc/room", "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.DeviceRename { device, new_name } => {
+            let enc = cl_encode_path_segment(device)
+            let body = cl_nullable_str_body("name", new_name)
+            cl_make_net_request(opts, wrath_net.NetMethod.Patch, "/v1/devices/$enc", "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Rooms => {
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/rooms", "application/json", Option<str>.None, [])
+        }
+        CliCommand.Scenes => {
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/scenes", "application/json", Option<str>.None, [])
+        }
+        CliCommand.Routines => {
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/routines", "application/json", Option<str>.None, [])
+        }
+        CliCommand.Integrations => {
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/integrations", "application/json", Option<str>.None, [])
+        }
+        CliCommand.Approvals => {
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/approvals", "application/json", Option<str>.None, [])
+        }
+        CliCommand.Logs { limit } => {
+            let target = match limit {
+                .Some(lim) => cl_append_query_param("/v1/admin/error-logs", "limit", "$lim")
+                .None => "/v1/admin/error-logs"
+            }
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, target, "application/json", Option<str>.None, [])
+        }
+        CliCommand.History { device, bucket } => {
+            let body = cl_encode_history_body(device, bucket)
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, "/v1/statistics", "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Watch { pattern, limit } => {
+            let target: str = "/v1/events"
+            let has_query = false
+            if pattern is .Some(p) {
+                if p.len() > 0u64 {
+                    target = cl_append_query_param_sep(target, has_query, "pattern", p)
+                    has_query = true
+                }
+            }
+            if limit is .Some(lim) {
+                target = cl_append_query_param_sep(target, has_query, "limit", "$lim")
+            }
+            cl_make_net_request(opts, wrath_net.NetMethod.Get, target, "text/event-stream", Option<str>.None, [])
+        }
+        CliCommand.Send { path, schema, payload_json } => {
+            cl_validate_json_object(payload_json)?
+            let eff_schema = if schema.len() > 0u64 {
+                schema.clone()
+            } else {
+                match cl_infer_schema_from_payload(payload_json)? {
+                    .Some(s) => s
+                    .None => fail CliError.InvalidArgs { detail: "missing schema for send; specify <schema> explicitly" }
+                }
+            }
+            let body = cl_encode_simple_request(path, eff_schema, payload_json, opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Set { device, field, value } => {
+            let planned = cl_plan_set_offline(device, field, value)?
+            let body = cl_encode_simple_request(device, planned.schema, planned.payload_json, opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.On { device } => {
+            let body = cl_encode_simple_request(device, "on_off@1", "{\"on\":true}", opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Off { device } => {
+            let body = cl_encode_simple_request(device, "on_off@1", "{\"on\":false}", opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Toggle { device } => {
+            let payload_json = cl_single_field_json("path", std.json.Value.Str { value: device.clone() })
+            let body = cl_encode_simple_request(cl_TOGGLE_PATH, cl_TOGGLE_SCHEMA, payload_json, opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Open { device } => {
+            let body = cl_encode_simple_request(device, "cover@1", "{\"action\":\"open\"}", opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Close { device } => {
+            let body = cl_encode_simple_request(device, "cover@1", "{\"action\":\"close\"}", opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Lock { device } => {
+            let body = cl_encode_simple_request(device, "lock@1", "{\"locked\":true}", opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+        CliCommand.Unlock { device } => {
+            let body = cl_encode_simple_request(device, "lock@1", "{\"locked\":false}", opts.timeout_ms)?
+            cl_make_net_request(opts, wrath_net.NetMethod.Post, post_path, "application/json", .Some("application/json"), move body)
+        }
+    }
+}
+
+/// Redacts the configured bearer token from text when present.
+priv fn cl_redact_with_token(text: str, token: Option<str>) -> str {
+    let .Some(tok) = token else { return text.clone() }
+    if tok.len() == 0u64 {
+        return text.clone()
+    }
+    wrath_sdk.redact_text(text, [tok.clone()])
+}
+
+/// Builds the bounded HttpClientConfig aligned with policy timeouts.
+priv fn cl_client_config(policy: wrath_sdk.EgressPolicy) -> wrath_net.HttpClientConfig {
+    let cfg = wrath_net.http_client_config_default()
+    cfg.connect_timeout_ms = policy.connect_timeout_ms
+    cfg.request_timeout_ms = policy.request_timeout_ms
+    cfg.allow_insecure_http = true
+    cfg
+}
+
+/// Writes text to stdout, mapping I/O errors to CliError.IoFailed.
+priv fn cl_write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    if text.len() == 0u64 {
+        return
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail CliError.IoFailed { detail: "stdout error: ${kind.message()}" }
+        }
+    }
+}
+
+/// Writes text to stdout, appending a trailing newline when non-empty and absent.
+priv fn cl_write_stdout_line(text: str) needs { std.sys.Stdio } fails { CliError } {
+    if text.len() == 0u64 {
+        return
+    }
+    cl_write_stdout(text)?
+    if !std.text.ends_with(text, "\n") {
+        cl_write_stdout("\n")?
+    }
+}
+
+/// Validates that body is valid JSON before emitting it in --json mode (preventing prose on stdout).
+priv fn cl_ensure_json_output(body: str) -> str fails { CliError } {
+    let _ = try {
+        std.json.decode_value_bytes(body, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail CliError.HttpFailed { detail: "server returned non-JSON response" }
+    }
+    body.clone()
+}
+
+/// Writes a command response body to stdout, validating JSON syntax when as_json is true.
+priv fn cl_write_command_output(body: str, as_json: bool) needs { std.sys.Stdio } fails { CliError } {
+    let out = if as_json { cl_ensure_json_output(body)? } else { body.clone() }
+    cl_write_stdout_line(out)?
+}
+
+/// Decodes and writes a POST /v1/requests response (passing /v1/requests/preview through when dry_run is true).
+priv fn cl_write_request_output(body: str, as_json: bool, dry_run: bool) needs { std.sys.Stdio } fails { CliError } {
+    if dry_run {
+        cl_write_command_output(body, as_json)?
+        return
+    }
+    let formatted = cl_format_request_response(body, as_json)?
+    cl_write_stdout_line(formatted)?
+}
+
+/// Inserts every JSON string element of obj[key] into into when obj[key] is an array.
+priv fn cl_collect_json_str_array(obj: std.json.Value, key: str, mut into: std.BTreeSet<str>) {
+    match cl_json_obj_get(obj, key) {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                match items.get(i) {
+                    std.json.Value.Str { value } => {
+                        let _ = into.insert(value.clone())
+                    }
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.List { .. }
+                    | std.json.Value.Object { .. } => ()
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+}
+
+/// Extracts sorted, deduplicated schema tags from a GET /v1/devices/{id}/schema response body.
+priv fn cl_extract_schema_tags(schema_body: str) -> Vec<str> fails { CliError } {
+    let parsed = cl_parse_json_value(schema_body, "device schema response")?
+    let tags: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    cl_collect_json_str_array(parsed, "traits", mut tags)
+    cl_collect_json_str_array(parsed, "schemas_emitted", mut tags)
+    cl_collect_json_str_array(parsed, "schemas_accepted", mut tags)
+    tags.to_vec_cloned()
+}
+
+/// Extracts a device path from a GET /v1/devices JSON body matching query by name (case-insensitive).
+priv fn cl_match_device_path_in_list(list_body: str, query: str) -> Option<str> fails { CliError } {
+    let parsed = cl_parse_json_value(list_body, "devices response")?
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "devices")
+        _ => Option<std.json.Value>.None
+    }
+    let matches: Vec<str> = []
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let p = cl_json_str_field(it, "path", "")
+                let id = cl_json_first_str(it, "id", "thing_id", "")
+                let name = cl_json_first_str(it, "name", "display_name", "")
+                let own_name = cl_json_str_field(it, "own_name", "")
+                if p == query || id == query || (id.len() > 0u64 && std.text.eq_ignore_ascii_case(id, query)) {
+                    return .Some(if p.len() > 0u64 { p } else { id })
+                }
+                if std.text.eq_ignore_ascii_case(name, query)
+                    || (own_name.len() > 0u64 && std.text.eq_ignore_ascii_case(own_name, query))
+                {
+                    if p.len() > 0u64 {
+                        matches.push(move p)
+                    }
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    if matches.len() == 1u64 {
+        .Some(matches[0u64].clone())
+    } else if matches.len() > 1u64 {
+        fail CliError.InvalidArgs { detail: "ambiguous device '$query'; use its full path" }
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Resolves a device query (path, UUID, or friendly display name) to a hub path/id.
+priv fn cl_resolve_device_ref(
+    cfg: wrath_net.HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    opts: CliOptions,
+    query: str,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { CliError } {
+    if std.text.starts_with(query, "/") || cl_is_uuid_str(query) {
+        return query.clone()
+    }
+    let req = cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/devices", "application/json", Option<str>.None, [])
+    let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+    match cl_match_device_path_in_list(body, query)? {
+        .Some(p) => p
+        .None => query.clone()
+    }
+}
+
+/// Resolves a room id or friendly room name (case-insensitive) via GET /v1/rooms.
+priv fn cl_resolve_room_ref(
+    cfg: wrath_net.HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    opts: CliOptions,
+    room_query: str,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { CliError } {
+    if room_query.len() == 0u64 {
+        return ""
+    }
+    let req = cl_make_net_request(opts, wrath_net.NetMethod.Get, "/v1/rooms", "application/json", Option<str>.None, [])
+    let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+    let parsed = cl_parse_json_value(body, "rooms response")?
+    let list_opt: Option<std.json.Value> = match parsed {
+        std.json.Value.List { .. } => .Some(parsed.clone())
+        std.json.Value.Object { .. } => cl_json_obj_get(parsed, "rooms")
+        _ => Option<std.json.Value>.None
+    }
+    let matches: Vec<str> = []
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                let id = cl_json_str_field(it, "id", "")
+                let name = cl_json_str_field(it, "name", "")
+                if id == room_query {
+                    return id
+                }
+                if std.text.eq_ignore_ascii_case(name, room_query) && id.len() > 0u64 {
+                    matches.push(move id)
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    if matches.len() == 1u64 {
+        matches[0u64].clone()
+    } else if matches.len() > 1u64 {
+        fail CliError.InvalidArgs { detail: "ambiguous room '$room_query'; use its room id" }
+    } else {
+        room_query.clone()
+    }
+}
+
+/// Fetches device path, kind, and trait tags (supporting both ApDeviceView and ProjectedDevice JSON).
+priv fn cl_fetch_device_for_set(
+    cfg: wrath_net.HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    opts: CliOptions,
+    reg: wrath_traits.TraitRegistry,
+    device: str,
+) -> Option<ClDeviceMeta> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { CliError } {
+    let encoded = cl_encode_path_segment(device)
+    let dev_req = cl_make_net_request(
+        opts,
+        wrath_net.NetMethod.Get,
+        "/v1/devices/$encoded",
+        "application/json",
+        Option<str>.None,
+        [],
+    )
+    let body_opt: Option<str> = try {
+        .Some(cl_exec_http_text(cfg, policy, dev_req, opts.token)?)
+    } catch {
+        CliError.ApiFailed { status, code, message } => {
+            if status == 404u16 {
+                Option<str>.None
+            } else {
+                fail CliError.ApiFailed { status: status, code: code.clone(), message: message.clone() }
+            }
+        }
+        _ => ?
+    }
+    let .Some(body) = body_opt else { return Option<ClDeviceMeta>.None }
+    let parsed_root = cl_parse_json_value(body, "device response")?
+    let parsed = match cl_json_obj_get(parsed_root, "device") {
+        .Some(v) => if v.is_object() { v.clone() } else { parsed_root.clone() }
+        .None => parsed_root.clone()
+    }
+    let p_str = cl_json_str_field(parsed, "path", "")
+    let dev_path = if p_str.len() > 0u64 { p_str } else { device.clone() }
+    let trait_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    cl_collect_json_str_array(parsed, "traits", mut trait_set)
+    cl_collect_json_str_array(parsed, "capabilities", mut trait_set)
+    let dev_traits = trait_set.to_vec_cloned()
+    let kind_raw = cl_json_kind_field(parsed)
+    let dev_kind = match cl_parse_device_kind_str(kind_raw) {
+        .Some(k) => {
+            if k == wrath_traits.DeviceKind.Generic && dev_traits.len() > 0u64 {
+                wrath_traits.classify_device_kind(reg, dev_path, dev_traits)
+            } else {
+                k
+            }
+        }
+        .None => {
+            if dev_traits.len() > 0u64 {
+                wrath_traits.classify_device_kind(reg, dev_path, dev_traits)
+            } else {
+                wrath_traits.DeviceKind.Generic
+            }
+        }
+    }
+    if dev_traits.len() == 0u64 {
+        let schema_req = cl_make_net_request(
+            opts,
+            wrath_net.NetMethod.Get,
+            "/v1/devices/$encoded/schema",
+            "application/json",
+            Option<str>.None,
+            [],
+        )
+        let schema_opt: Option<str> = try {
+            .Some(cl_exec_http_text(cfg, policy, schema_req, opts.token)?)
+        } catch {
+            CliError.ApiFailed { status, code, message } => {
+                if status == 404u16 {
+                    Option<str>.None
+                } else {
+                    fail CliError.ApiFailed { status: status, code: code.clone(), message: message.clone() }
+                }
+            }
+            _ => ?
+        }
+        if schema_opt is .Some(schema_body) {
+            dev_traits = cl_extract_schema_tags(schema_body)?
+            if dev_traits.len() > 0u64 {
+                dev_kind = wrath_traits.classify_device_kind(reg, dev_path, dev_traits)
+            }
+        }
+    }
+    .Some(ClDeviceMeta {
+        path: move dev_path
+        kind: dev_kind
+        traits: move dev_traits
+    })
+}
+
+/// Resolves an omitted schema for `wrath send <name> <json>` using GET /v1/devices/{id}/schema.
+priv fn cl_resolve_send_schema(
+    cfg: wrath_net.HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    opts: CliOptions,
+    target_path: str,
+    payload_json: str,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { CliError } {
+    if cl_infer_schema_from_payload(payload_json)? is .Some(inferred) {
+        return inferred
+    }
+    let enc = cl_encode_path_segment(target_path)
+    let schema_req = cl_make_net_request(
+        opts,
+        wrath_net.NetMethod.Get,
+        "/v1/devices/$enc/schema",
+        "application/json",
+        Option<str>.None,
+        [],
+    )
+    let schema_opt: Option<str> = try {
+        .Some(cl_exec_http_text(cfg, policy, schema_req, opts.token)?)
+    } catch {
+        CliError.ApiFailed { status, code, message } => {
+            if status == 404u16 {
+                Option<str>.None
+            } else {
+                fail CliError.ApiFailed { status: status, code: code.clone(), message: message.clone() }
+            }
+        }
+        _ => ?
+    }
+    if schema_opt is .Some(schema_body) {
+        let parsed = cl_parse_json_value(schema_body, "device schema response")?
+        let accepted_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        cl_collect_json_str_array(parsed, "schemas_accepted", mut accepted_set)
+        let accepted = accepted_set.to_vec_cloned()
+        if accepted.len() == 1u64 {
+            return accepted[0u64].clone()
+        }
+        let reg = wrath_traits.registry_default()
+        for i in 0u64..accepted.len() {
+            let tag = accepted[i]
+            let chk: Result<(), wrath_traits.TraitError> = try wrath_traits.check_payload(reg, tag, payload_json)
+            if chk is Result.Ok { .. } {
+                return tag.clone()
+            }
+        }
+    }
+    fail CliError.InvalidArgs { detail: "could not infer schema for send; specify <schema> explicitly" }
+}
+
+/// Maps a wrath_net.NetError into CliError, distinguishing unreachable/timeout (exit 3) from other failures (exit 1).
+priv fn cl_map_net_error(err: wrath_net.NetError, token: Option<str>) -> CliError {
+    let detail = cl_redact_with_token(std.text.show(err), token)
+    match err {
+        wrath_net.NetError.Timeout { .. } => CliError.Unreachable { timeout: true, detail: move detail }
+        wrath_net.NetError.DnsFailed { .. }
+        | wrath_net.NetError.Io { .. } => CliError.Unreachable { timeout: false, detail: move detail }
+        wrath_net.NetError.Unwired
+        | wrath_net.NetError.EgressDenied { .. }
+        | wrath_net.NetError.TriangleRejected { .. }
+        | wrath_net.NetError.Malformed { .. }
+        | wrath_net.NetError.BodyTooLarge { .. }
+        | wrath_net.NetError.RedirectForbidden { .. }
+        | wrath_net.NetError.TlsUnsupported { .. }
+        | wrath_net.NetError.VaultFailed { .. } => CliError.HttpFailed { detail: move detail }
+    }
+}
+
+/// Executes one HTTP request and returns its decoded UTF-8 body for 2xx responses.
+priv fn cl_exec_http_text(
+    cfg: wrath_net.HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    req: wrath_net.NetRequest,
+    token: Option<str>,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { CliError } {
+    let resp = try {
+        wrath_net.http_execute(cfg, policy, req)?
+    } catch {
+        err => fail cl_map_net_error(err, token)
+    }
+    let body_text = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { at } => {
+            fail CliError.HttpFailed { detail: "response body is not valid UTF-8 at byte $at" }
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let parsed_err: Option<wrath_api.ApiErrorBody> = try {
+            .Some(std.json.decode<wrath_api.ApiErrorBody>(body_text)?)
+        } catch {
+            std.json.Bad { .. } => Option<wrath_api.ApiErrorBody>.None
+        }
+        let (raw_code, raw_msg) = match parsed_err {
+            .Some(eb) => {
+                let msg = if eb.message.len() > 0u64 {
+                    eb.message.clone()
+                } else {
+                    eb.code.clone()
+                }
+                (eb.code.clone(), move msg)
+            }
+            .None => {
+                let nc = match cl_extract_nested_error_code(body_text) {
+                    .Some(c) => c
+                    .None => ""
+                }
+                let nm = match cl_extract_nested_error_message(body_text) {
+                    .Some(m) => m
+                    .None => {
+                        let trimmed = std.text.trim(body_text)
+                        if trimmed.len() == 0u64 {
+                            resp.reason.clone()
+                        } else if trimmed.len() > cl_MAX_ERROR_BODY_BYTES {
+                            cl_truncate_utf8(trimmed, cl_MAX_ERROR_BODY_BYTES)
+                        } else {
+                            trimmed
+                        }
+                    }
+                }
+                (move nc, move nm)
+            }
+        }
+        fail CliError.ApiFailed {
+            status: resp.status
+            code: cl_redact_with_token(raw_code, token)
+            message: cl_redact_with_token(raw_msg, token)
+        }
+    }
+    body_text
+}
+
+/// Renders the built-in trait specification offline directly from wrath_traits.
+priv fn cl_render_offline_spec(as_json: bool) -> str {
+    let reg = wrath_traits.registry_default()
+    if as_json {
+        wrath_traits.emit_registry_schemas_json(reg)
+    } else {
+        wrath_traits.render_skill_md(reg, WRATH_VERSION)
+    }
+}
+
+/// Executes a parsed CliCommand and returns the POSIX exit code (0 = ok; errors map to 1–5).
+priv fn cl_run_command(
+    parsed: ParsedCli,
+) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys }
+    fails { CliError }
+{
+    match parsed.command {
+        CliCommand.Version => {
+            cl_write_stdout_line(cl_format_version(WRATH_VERSION, parsed.options.json_output))?
+            return 0u8
+        }
+        CliCommand.Help => {
+            cl_write_stdout_line(cl_format_help(cl_usage_text(), WRATH_VERSION, parsed.options.json_output))?
+            return 0u8
+        }
+        CliCommand.KernelStep => {
+            return run_kernel_step()
+        }
+        CliCommand.Spec => {
+            if parsed.options.url is .None {
+                cl_write_stdout_line(cl_render_offline_spec(parsed.options.json_output))?
+                return 0u8
+            }
+        }
+        CliCommand.PluginsSpec => {
+            cl_write_stdout_line(cl_exec_plugins_spec(parsed.options.json_output))?
+            return 0u8
+        }
+        CliCommand.PluginsNew { id, kind, out } => {
+            let rendered = cl_exec_plugins_new(id, kind, out, parsed.options.json_output)?
+            cl_write_stdout_line(rendered)?
+            return 0u8
+        }
+        CliCommand.PluginsTest { path, fixture } => {
+            let (out, rc) = cl_exec_plugins_test(path, fixture, parsed.options.json_output)?
+            cl_write_stdout_line(out)?
+            return rc
+        }
+        CliCommand.PluginsList { data_dir } => {
+            let resolved_dir = cl_resolve_plugin_data_dir(parsed.options, data_dir)?
+            cl_write_stdout_line(cl_exec_plugins_list(resolved_dir, parsed.options.config_path, parsed.options.json_output)?)?
+            return 0u8
+        }
+        CliCommand.PluginsInstall { source, data_dir, yes } => {
+            let resolved_dir = cl_resolve_plugin_data_dir(parsed.options, data_dir)?
+            let (out, rc) = cl_exec_plugins_install(resolved_dir, source, yes, parsed.options.json_output)?
+            cl_write_stdout_line(out)?
+            return rc
+        }
+        CliCommand.PluginsRemove { id, data_dir, yes } => {
+            let resolved_dir = cl_resolve_plugin_data_dir(parsed.options, data_dir)?
+            cl_write_stdout_line(cl_exec_plugins_remove(resolved_dir, id, yes, parsed.options.config_path, parsed.options.json_output)?)?
+            return 0u8
+        }
+        CliCommand.PluginsRollback { id, data_dir } => {
+            let resolved_dir = cl_resolve_plugin_data_dir(parsed.options, data_dir)?
+            cl_write_stdout_line(cl_exec_plugins_rollback(resolved_dir, id, parsed.options.json_output)?)?
+            return 0u8
+        }
+        _ => {}
+    }
+
+    let resolved = cl_resolve_env_and_config(parsed.options)?
+    let opts = resolved.options
+
+    let policy = cl_default_egress_policy(opts)
+    let cfg = cl_client_config(policy)
+
+    match parsed.command {
+        CliCommand.Watch { limit, .. } => {
+            let req = cl_build_http_request(opts, parsed.command)?
+            let max_events: u32 = match limit {
+                .Some(lim) => {
+                    if lim == 0u64 {
+                        return 0u8
+                    }
+                    if lim > cl_MAX_WATCH_LIMIT_U64 {
+                        cl_MAX_WATCH_LIMIT_U32
+                    } else {
+                        lim.to_u32()
+                    }
+                }
+                .None => cl_DEFAULT_WATCH_MAX_EVENTS
+            }
+            let events = try {
+                wrath_net.sse_fetch_events(cfg, policy, req, max_events)?
+            } catch {
+                err => fail cl_map_net_error(err, opts.token)
+            }
+            for i in 0u64..events.len() {
+                let line = cl_format_sse_event(events[i], opts.json_output)
+                cl_write_stdout_line(line)?
+            }
+            0u8
+        }
+        CliCommand.Status => {
+            let hub_req = cl_build_http_request(opts, CliCommand.Status)?
+            let hub_json = cl_exec_http_text(cfg, policy, hub_req, opts.token)?
+            let health_req = cl_make_net_request(
+                opts,
+                wrath_net.NetMethod.Get,
+                "/v1/health",
+                "application/json",
+                Option<str>.None,
+                [],
+            )
+            let health_json = cl_exec_http_text(cfg, policy, health_req, opts.token)?
+            let formatted = cl_format_status(hub_json, health_json, opts.json_output)?
+            cl_write_stdout_line(formatted)?
+            0u8
+        }
+        CliCommand.Devices { schema, filter } => {
+            if schema {
+                let eff_filter: Option<str> = match filter {
+                    .Some(f) => {
+                        if f.len() > 0u64 {
+                            .Some(cl_resolve_device_ref(cfg, policy, opts, f)?)
+                        } else {
+                            Option<str>.None
+                        }
+                    }
+                    .None => Option<str>.None
+                }
+                let req = cl_build_http_request(opts, CliCommand.Devices { schema: true, filter: move eff_filter })?
+                let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+                cl_write_command_output(body, opts.json_output)?
+            } else {
+                let req = cl_build_http_request(opts, parsed.command)?
+                let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+                let formatted = cl_format_devices(body, opts.json_output)?
+                cl_write_stdout_line(formatted)?
+            }
+            0u8
+        }
+        CliCommand.DeviceShow { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.DeviceShow { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            let formatted = cl_format_device_show(body, opts.json_output)?
+            cl_write_stdout_line(formatted)?
+            0u8
+        }
+        CliCommand.DeviceMove { device, room } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let room_id = cl_resolve_room_ref(cfg, policy, opts, room)?
+            let req = cl_build_http_request(opts, CliCommand.DeviceMove { device: move target, room: move room_id })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_command_output(body, opts.json_output)?
+            0u8
+        }
+        CliCommand.DeviceRename { device, new_name } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.DeviceRename { device: move target, new_name: new_name.clone() })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_command_output(body, opts.json_output)?
+            0u8
+        }
+        CliCommand.Rooms => {
+            let req = cl_build_http_request(opts, CliCommand.Rooms)?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_stdout_line(cl_format_rooms(body, opts.json_output)?)?
+            0u8
+        }
+        CliCommand.Scenes => {
+            let req = cl_build_http_request(opts, CliCommand.Scenes)?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_stdout_line(cl_format_scenes(body, opts.json_output)?)?
+            0u8
+        }
+        CliCommand.Routines => {
+            let req = cl_build_http_request(opts, CliCommand.Routines)?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_stdout_line(cl_format_routines(body, opts.json_output)?)?
+            0u8
+        }
+        CliCommand.Integrations => {
+            let req = cl_build_http_request(opts, CliCommand.Integrations)?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_stdout_line(cl_format_integrations(body, opts.json_output)?)?
+            0u8
+        }
+        CliCommand.Approvals => {
+            let req = cl_build_http_request(opts, CliCommand.Approvals)?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_stdout_line(cl_format_approvals(body, opts.json_output)?)?
+            0u8
+        }
+        CliCommand.Logs { limit } => {
+            let req = cl_build_http_request(opts, CliCommand.Logs { limit: limit })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_stdout_line(cl_format_logs(body, opts.json_output)?)?
+            0u8
+        }
+        CliCommand.History { device, bucket } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.History { device: move target, bucket: bucket.clone() })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_command_output(body, opts.json_output)?
+            0u8
+        }
+        CliCommand.Send { path, schema, payload_json } => {
+            let resolved_payload = if payload_json == "-" {
+                std.text.trim(cl_read_stdin_capped(cl_MAX_SEND_STDIN_BYTES)?)
+            } else {
+                payload_json.clone()
+            }
+            cl_validate_json_object(resolved_payload)?
+            let target = cl_resolve_device_ref(cfg, policy, opts, path)?
+            let eff_schema = if schema.len() > 0u64 {
+                schema.clone()
+            } else {
+                cl_resolve_send_schema(cfg, policy, opts, target, resolved_payload)?
+            }
+            let resolved_cmd = CliCommand.Send {
+                path: move target
+                schema: move eff_schema
+                payload_json: move resolved_payload
+            }
+            let req = cl_build_http_request(opts, resolved_cmd)?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Set { device, field, value } => {
+            cl_validate_options(opts)?
+            let target_ref = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let reg = wrath_traits.registry_default()
+            let meta_opt = cl_fetch_device_for_set(cfg, policy, opts, reg, target_ref)?
+            let target_path: str = target_ref.clone()
+            let planned = match meta_opt {
+                .Some(meta) => {
+                    target_path = meta.path.clone()
+                    cl_plan_set_for_device(reg, meta.path, meta.kind, meta.traits, field, value)?
+                }
+                .None => cl_plan_set_offline(target_ref, field, value)?
+            }
+            let post_path = if opts.dry_run { "/v1/requests/preview" } else { "/v1/requests" }
+            let req_body = cl_encode_simple_request(target_path, planned.schema, planned.payload_json, opts.timeout_ms)?
+            let req = cl_make_net_request(
+                opts,
+                wrath_net.NetMethod.Post,
+                post_path,
+                "application/json",
+                .Some("application/json"),
+                move req_body,
+            )
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.On { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.On { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Off { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.Off { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Toggle { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.Toggle { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Open { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.Open { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Close { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.Close { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Lock { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.Lock { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Unlock { device } => {
+            let target = cl_resolve_device_ref(cfg, policy, opts, device)?
+            let req = cl_build_http_request(opts, CliCommand.Unlock { device: move target })?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_request_output(body, opts.json_output, opts.dry_run)?
+            0u8
+        }
+        CliCommand.Spec => {
+            let req = cl_build_http_request(opts, CliCommand.Spec)?
+            let body = cl_exec_http_text(cfg, policy, req, opts.token)?
+            cl_write_command_output(body, opts.json_output)?
+            0u8
+        }
+        CliCommand.Version
+        | CliCommand.Help
+        | CliCommand.KernelStep
+        | CliCommand.PluginsSpec
+        | CliCommand.PluginsList { .. }
+        | CliCommand.PluginsNew { .. }
+        | CliCommand.PluginsTest { .. }
+        | CliCommand.PluginsInstall { .. }
+        | CliCommand.PluginsRemove { .. }
+        | CliCommand.PluginsRollback { .. } => 0u8
+    }
+}

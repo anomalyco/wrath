@@ -1,0 +1,943 @@
+namespace wrath_net
+
+/// Maximum MQTT publish payload size in bytes permitted for user plugins (8 KiB).
+pub const MQTT_PLUGIN_MAX_PAYLOAD_BYTES: u64 = 8192u64
+
+/// Hard upper bound for a single MQTT payload when a native caller requests a higher cap (4 MiB).
+priv const NT_MQ_HARD_MAX_PAYLOAD_BYTES: u64 = 4_194_304u64
+
+/// Maximum MQTT variable-byte Remaining Length value defined by MQTT 3.1.1 section 2.2.3.
+priv const NT_MQ_MAX_VARINT: u64 = 268_435_455u64
+
+/// Maximum non-payload overhead in a PUBLISH variable header (2-byte topic len + 65535 topic + 2-byte packet id).
+priv const NT_MQ_PUBLISH_OVERHEAD_BYTES: u64 = 65539u64
+
+/// Maximum inbound PUBLISH messages buffered while waiting for a SUBACK or PUBACK.
+priv const NT_MQ_MAX_QUEUED: u64 = 256u64
+
+/// Configuration for establishing an MQTT 3.1.1 client session.
+/// Intentionally omits `Show` and `std.Json` to avoid exposing raw passwords.
+@derive(Eq)
+pub struct MqttConfig {
+    pub host: str
+    pub port: u16
+    pub use_tls: bool
+    pub client_id: str
+    pub username: str
+    pub password: str
+    pub keepalive_secs: u16
+}
+
+/// Inbound MQTT 3.1.1 PUBLISH message returned by `mqtt_try_recv`.
+@derive(Eq, Show, std.Json)
+pub struct MqttMessage {
+    pub topic: str
+    pub payload: Vec<u8>
+    pub retain: bool
+    pub qos: u8
+}
+
+/// Persistent MQTT 3.1.1 client session over pinned TCP or `TlsCompatConn`.
+/// Call `mqtt_close` when finished to transmit DISCONNECT and release the underlying socket handle.
+@derive(Eq)
+pub struct MqttClient {
+    pub host: str
+    pub port: u16
+    pub client_id: str
+    pub is_open: bool
+    pub keepalive_secs: u16
+    pub last_send_ns: u64 = 0u64
+    pub last_recv_ns: u64 = 0u64
+    pub ping_pending: bool = false
+    priv use_tls: bool
+    priv raw_fd: i32
+    priv tls_conn: Option<wrath_hw.TlsCompatConn>
+    priv rx_buf: Vec<u8>
+    priv next_packet_id: u16
+    priv queued: Vec<MqttMessage>
+    priv queued_head: u64
+}
+
+/// Result of reading a length-prefixed UTF-8 string from an MQTT packet body.
+priv struct NtMqStrRead {
+    value: str
+    next_pos: u64
+}
+
+/// Result of streaming MQTT 3.1.1 control packet decoding.
+priv enum NtMqDecodeStep {
+    Incomplete
+    Packet { packet: MqttPacket, consumed: u64 }
+}
+
+/// Outcome of inspecting a decoded inbound packet inside `mqtt_try_recv`.
+priv enum NtMqPollStep {
+    NeedMore
+    Continue
+    Delivered { msg: MqttMessage }
+}
+
+// --- MQTT 3.1.1 validation and codec helpers ---
+
+/// Returns a short diagnostic phrase for an MQTT 3.1.1 CONNACK return code.
+priv fn nt_mq_connack_reason(code: u8) -> str {
+    if code == 0u8 {
+        "accepted"
+    } else if code == 1u8 {
+        "unacceptable protocol version"
+    } else if code == 2u8 {
+        "identifier rejected"
+    } else if code == 3u8 {
+        "server unavailable"
+    } else if code == 4u8 {
+        "bad user name or password"
+    } else if code == 5u8 {
+        "not authorized"
+    } else {
+        "reserved error"
+    }
+}
+
+/// Clamps `max_payload_bytes` (0 defaults to `MQTT_PLUGIN_MAX_PAYLOAD_BYTES`; capped at 4 MiB).
+priv fn nt_mq_effective_max_payload(max_payload_bytes: u64) -> u64 {
+    if max_payload_bytes == 0u64 {
+        MQTT_PLUGIN_MAX_PAYLOAD_BYTES
+    } else {
+        std.num.min<u64>(max_payload_bytes, NT_MQ_HARD_MAX_PAYLOAD_BYTES)
+    }
+}
+
+/// Validates an MQTT 3.1.1 UTF-8 string (length <= 65535, no embedded NUL byte).
+priv fn nt_mq_validate_str(s: str, label: str) fails { NetError } {
+    if s.len() > 65535u64 {
+        fail NetError.Malformed { detail: "${label} exceeds 65535 bytes" }
+    }
+    if nt_str_has_byte(s, 0u8) {
+        fail NetError.Malformed { detail: "${label} must not contain NUL byte" }
+    }
+}
+
+/// Validates a concrete MQTT PUBLISH topic name (non-empty, <= 65535, no NUL or '+'/'#' wildcards).
+priv fn nt_mq_validate_topic_name(topic: str) fails { NetError } {
+    if topic.len() == 0u64 {
+        fail NetError.Malformed { detail: "MQTT topic name must not be empty" }
+    }
+    nt_mq_validate_str(topic, "MQTT topic name")?
+    for i in 0u64..topic.len() {
+        let b: u8 = topic.byte(i)
+        if b == 35u8 || b == 43u8 {
+            fail NetError.Malformed { detail: "MQTT topic name must not contain '#' or '+' wildcards" }
+        }
+    }
+}
+
+/// Validates an MQTT SUBSCRIBE topic filter (non-empty, <= 65535, valid '+' and '#' placement per §4.7.1).
+priv fn nt_mq_validate_topic_filter(filter: str) fails { NetError } {
+    let n: u64 = filter.len()
+    if n == 0u64 {
+        fail NetError.Malformed { detail: "MQTT topic filter must not be empty" }
+    }
+    nt_mq_validate_str(filter, "MQTT topic filter")?
+    for i in 0u64..n {
+        let b: u8 = filter.byte(i)
+        if b == 35u8 {
+            let prev_ok: bool = i == 0u64 || filter.byte(i - 1u64) == 47u8
+            let next_ok: bool = i + 1u64 == n
+            if !prev_ok || !next_ok {
+                fail NetError.Malformed { detail: "MQTT '#' wildcard must occupy the final topic level" }
+            }
+        } else if b == 43u8 {
+            let prev_ok: bool = i == 0u64 || filter.byte(i - 1u64) == 47u8
+            let next_ok: bool = i + 1u64 == n || filter.byte(i + 1u64) == 47u8
+            if !prev_ok || !next_ok {
+                fail NetError.Malformed { detail: "MQTT '+' wildcard must occupy an entire topic level" }
+            }
+        }
+    }
+}
+
+/// Encodes an MQTT 3.1.1 variable-byte Remaining Length field (1..=4 bytes) into `buf`.
+priv fn nt_mq_encode_varint(mut buf: std.bytes.Bytes, value: u64) fails { NetError } {
+    if value > NT_MQ_MAX_VARINT {
+        fail NetError.Malformed { detail: "MQTT remaining length exceeds protocol maximum" }
+    }
+    let x: u64 = value
+    loop {
+        let enc: u8 = (x % 128u64).to_u8()
+        x = x / 128u64
+        if x > 0u64 {
+            buf.push_byte(enc | 0x80u8)
+        } else {
+            buf.push_byte(enc)
+            return
+        }
+    }
+}
+
+/// Appends a 2-byte big-endian length-prefixed UTF-8 string to `buf`.
+priv fn nt_mq_push_str(mut buf: std.bytes.Bytes, s: str, label: str) fails { NetError } {
+    nt_mq_validate_str(s, label)?
+    buf.push_u16_be(s.len().to_u16())
+    buf.push_str(s)
+}
+
+/// Encodes an MQTT 3.1.1 CONNECT control packet (with optional username and password).
+priv fn nt_mq_encode_connect(
+    client_id: str,
+    username: str,
+    password: str,
+    keepalive_secs: u16,
+    clean_session: bool,
+) -> Vec<u8> fails { NetError } {
+    nt_mq_validate_str(client_id, "MQTT client_id")?
+    nt_mq_validate_str(username, "MQTT username")?
+    nt_mq_validate_str(password, "MQTT password")?
+    let has_user: bool = username.len() > 0u64
+    let has_pass: bool = password.len() > 0u64
+    if has_pass && !has_user {
+        fail NetError.Malformed { detail: "MQTT 3.1.1 forbids password without username" }
+    }
+    let remaining: u64 = 10u64 + 2u64 + client_id.len()
+    if has_user {
+        remaining += 2u64 + username.len()
+    }
+    if has_pass {
+        remaining += 2u64 + password.len()
+    }
+    let cflags: u8 = (if clean_session { 0x02u8 } else { 0x00u8 })
+        | (if has_user { 0x80u8 } else { 0x00u8 })
+        | (if has_pass { 0x40u8 } else { 0x00u8 })
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + remaining)
+    buf.push_byte(0x10u8)
+    nt_mq_encode_varint(mut buf, remaining)?
+    nt_mq_push_str(mut buf, "MQTT", "MQTT protocol name")?
+    buf.push_byte(4u8)
+    buf.push_byte(cflags)
+    buf.push_u16_be(keepalive_secs)
+    nt_mq_push_str(mut buf, client_id, "MQTT client_id")?
+    if has_user {
+        nt_mq_push_str(mut buf, username, "MQTT username")?
+    }
+    if has_pass {
+        buf.push_u16_be(password.len().to_u16())
+        buf.push_str(password)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encodes an MQTT 3.1.1 SUBSCRIBE control packet for a single topic filter (fixed header `0x82`).
+priv fn nt_mq_encode_subscribe(packet_id: u16, topic_filter: str, qos: u8) -> Vec<u8> fails { NetError } {
+    if packet_id == 0u16 {
+        fail NetError.Malformed { detail: "MQTT SUBSCRIBE packet id must be non-zero" }
+    }
+    if qos > 1u8 {
+        fail NetError.Malformed { detail: "MQTT SUBSCRIBE QoS must be 0 or 1" }
+    }
+    nt_mq_validate_topic_filter(topic_filter)?
+    let remaining: u64 = 2u64 + 2u64 + topic_filter.len() + 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + remaining)
+    buf.push_byte(0x82u8)
+    nt_mq_encode_varint(mut buf, remaining)?
+    buf.push_u16_be(packet_id)
+    nt_mq_push_str(mut buf, topic_filter, "MQTT topic filter")?
+    buf.push_byte(qos)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encodes an MQTT 3.1.1 PUBLISH control packet (QoS 0 or 1).
+priv fn nt_mq_encode_publish(
+    topic: str,
+    payload: [u8],
+    qos: u8,
+    retain: bool,
+    packet_id: u16,
+) -> Vec<u8> fails { NetError } {
+    nt_mq_validate_topic_name(topic)?
+    if qos > 1u8 {
+        fail NetError.Malformed { detail: "MQTT PUBLISH QoS must be 0 or 1" }
+    }
+    if qos == 1u8 && packet_id == 0u16 {
+        fail NetError.Malformed { detail: "MQTT PUBLISH QoS 1 requires non-zero packet id" }
+    }
+    if payload.len() > NT_MQ_HARD_MAX_PAYLOAD_BYTES {
+        fail NetError.BodyTooLarge { len: payload.len(), limit: NT_MQ_HARD_MAX_PAYLOAD_BYTES }
+    }
+    let pid_len: u64 = if qos == 1u8 { 2u64 } else { 0u64 }
+    let remaining: u64 = 2u64 + topic.len() + pid_len + payload.len()
+    let header: u8 = 0x30u8 | (qos << 1u8) | (if retain { 1u8 } else { 0u8 })
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + remaining)
+    buf.push_byte(header)
+    nt_mq_encode_varint(mut buf, remaining)?
+    nt_mq_push_str(mut buf, topic, "MQTT topic name")?
+    if qos == 1u8 {
+        buf.push_u16_be(packet_id)
+    }
+    if payload.len() > 0u64 {
+        buf.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Encodes an MQTT 3.1.1 PUBACK control packet (`0x40 0x02 <pid>`).
+priv fn nt_mq_encode_puback(packet_id: u16) -> [u8; 4] {
+    [0x40u8, 0x02u8, (packet_id >> 8u16).to_u8(), (packet_id & 0xFFu16).to_u8()]
+}
+
+/// Reads a bounded MQTT 3.1.1 UTF-8 string (rejecting NUL bytes and invalid UTF-8) from `data[pos..end]`.
+priv fn nt_mq_read_str(data: [u8], pos: u64, end: u64) -> NtMqStrRead fails { NetError } {
+    if pos > end || 2u64 > end - pos {
+        fail NetError.Malformed { detail: "truncated MQTT string length" }
+    }
+    let slen: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+    let body_start: u64 = pos + 2u64
+    if slen > end - body_start {
+        fail NetError.Malformed { detail: "truncated MQTT string body" }
+    }
+    let body_end: u64 = body_start + slen
+    let text: str = nt_utf8_or_malformed(data[body_start..body_end], "MQTT string")?
+    if nt_str_has_byte(text, 0u8) {
+        fail NetError.Malformed { detail: "MQTT string contains NUL byte" }
+    }
+    NtMqStrRead { value: move text, next_pos: body_end }
+}
+
+/// Decodes one MQTT 3.1.1 control packet incrementally from `data`, enforcing `max_payload_bytes` on incomplete PUBLISH.
+/// When a full PUBLISH packet is present with `payload.len() > max_payload_bytes`, it is returned so the caller can
+/// advance `rx_buf` past `consumed` before rejecting it with `NetError.BodyTooLarge`.
+priv fn nt_mq_try_decode_packet(data: [u8], max_payload_bytes: u64) -> NtMqDecodeStep fails { NetError } {
+    let n: u64 = data.len()
+    if n < 2u64 {
+        return NtMqDecodeStep.Incomplete
+    }
+    let header: u8 = data[0u64]
+    let ptype: u8 = header >> 4u8
+    let flags: u8 = header & 0x0Fu8
+    let idx: u64 = 1u64
+    let multiplier: u64 = 1u64
+    let remaining: u64 = 0u64
+    let rl_done: bool = false
+    while !rl_done {
+        if idx >= n {
+            return NtMqDecodeStep.Incomplete
+        }
+        let enc: u8 = data[idx]
+        idx += 1u64
+        if enc == 0x00u8 && idx > 2u64 {
+            fail NetError.Malformed { detail: "non-canonical MQTT remaining length encoding" }
+        }
+        remaining += (enc & 0x7Fu8).to_u64() * multiplier
+        if (enc & 0x80u8) == 0u8 {
+            rl_done = true
+        } else {
+            if idx >= 5u64 {
+                fail NetError.Malformed { detail: "MQTT remaining length exceeds 4 bytes" }
+            }
+            multiplier = multiplier * 128u64
+        }
+    }
+    let max_rem: u64 = nt_sat_add(max_payload_bytes, NT_MQ_PUBLISH_OVERHEAD_BYTES)
+    if remaining > max_rem {
+        fail NetError.BodyTooLarge { len: remaining, limit: max_payload_bytes }
+    }
+    if ptype == 3u8 {
+        let qos: u8 = (flags >> 1u8) & 0x03u8
+        if qos == 3u8 {
+            fail NetError.Malformed { detail: "invalid MQTT PUBLISH QoS 3" }
+        }
+        if qos == 0u8 && (flags & 0x08u8) != 0u8 {
+            fail NetError.Malformed { detail: "MQTT PUBLISH QoS 0 must have DUP flag cleared" }
+        }
+        if remaining > n - idx && n >= idx + 2u64 {
+            let tlen: u64 = std.bytes.load_u16_be(data, idx).to_u64()
+            let pid_len: u64 = if qos > 0u8 { 2u64 } else { 0u64 }
+            let hdr_len: u64 = 2u64 + tlen + pid_len
+            if hdr_len > remaining {
+                fail NetError.Malformed { detail: "MQTT PUBLISH topic exceeds remaining length" }
+            }
+            let plen: u64 = remaining - hdr_len
+            if plen > max_payload_bytes {
+                fail NetError.BodyTooLarge { len: plen, limit: max_payload_bytes }
+            }
+        }
+    }
+    if remaining > n - idx {
+        return NtMqDecodeStep.Incomplete
+    }
+    let consumed: u64 = idx + remaining
+    if ptype == 2u8 {
+        if flags != 0u8 || remaining != 2u64 {
+            fail NetError.Malformed { detail: "malformed MQTT CONNACK header" }
+        }
+        let ack_flags: u8 = data[idx]
+        if (ack_flags & 0xFEu8) != 0u8 {
+            fail NetError.Malformed { detail: "MQTT CONNACK has reserved acknowledge flags set" }
+        }
+        return NtMqDecodeStep.Packet {
+            packet: MqttPacket.ConnAck {
+                session_present: (ack_flags & 0x01u8) != 0u8
+                return_code: data[idx + 1u64]
+            }
+            consumed: consumed
+        }
+    }
+    if ptype == 3u8 {
+        let qos: u8 = (flags >> 1u8) & 0x03u8
+        if qos > 1u8 {
+            fail NetError.Malformed { detail: "unsupported MQTT PUBLISH QoS ${qos}" }
+        }
+        let retain: bool = (flags & 0x01u8) != 0u8
+        let tr: NtMqStrRead = nt_mq_read_str(data, idx, consumed)?
+        let NtMqStrRead { value: topic, next_pos: cur } = move tr
+        nt_mq_validate_topic_name(topic)?
+        let pid: u16 = 0u16
+        if qos == 1u8 {
+            if consumed - cur < 2u64 {
+                fail NetError.Malformed { detail: "truncated MQTT PUBLISH packet identifier" }
+            }
+            pid = std.bytes.load_u16_be(data, cur)
+            if pid == 0u16 {
+                fail NetError.Malformed { detail: "MQTT PUBLISH QoS 1 packet identifier must be non-zero" }
+            }
+            cur += 2u64
+        }
+        let payload: Vec<u8> = nt_slice_to_vec(data[cur..consumed])
+        return NtMqDecodeStep.Packet {
+            packet: MqttPacket.Publish {
+                topic: move topic
+                qos: qos
+                retain: retain
+                packet_id: pid
+                payload: move payload
+            }
+            consumed: consumed
+        }
+    }
+    if ptype == 4u8 {
+        if flags != 0u8 || remaining != 2u64 {
+            fail NetError.Malformed { detail: "malformed MQTT PUBACK header" }
+        }
+        return NtMqDecodeStep.Packet {
+            packet: MqttPacket.PubAck { packet_id: std.bytes.load_u16_be(data, idx) }
+            consumed: consumed
+        }
+    }
+    if ptype == 9u8 {
+        if flags != 0u8 || remaining < 3u64 {
+            fail NetError.Malformed { detail: "malformed MQTT SUBACK header" }
+        }
+        let pid: u16 = std.bytes.load_u16_be(data, idx)
+        let codes: Vec<u8> = nt_slice_to_vec(data[(idx + 2u64)..consumed])
+        return NtMqDecodeStep.Packet {
+            packet: MqttPacket.SubAck { packet_id: pid, return_codes: move codes }
+            consumed: consumed
+        }
+    }
+    if ptype == 13u8 {
+        if flags != 0u8 || remaining != 0u64 {
+            fail NetError.Malformed { detail: "malformed MQTT PINGRESP header" }
+        }
+        return NtMqDecodeStep.Packet {
+            packet: MqttPacket.PingResp
+            consumed: consumed
+        }
+    }
+    fail NetError.Malformed { detail: "unexpected MQTT packet type ${ptype}" }
+}
+
+// --- Client state helpers ---
+
+/// Allocates the next non-zero MQTT packet identifier in `1..=65535`.
+priv fn nt_mq_alloc_packet_id(mut c: MqttClient) -> u16 {
+    let pid: u16 = if c.next_packet_id == 0u16 { 1u16 } else { c.next_packet_id }
+    c.next_packet_id = if pid == 65535u16 { 1u16 } else { pid + 1u16 }
+    pid
+}
+
+/// Pops the oldest queued `MqttMessage` from `c.queued`, compacting when drained.
+priv fn nt_mq_pop_queued(mut c: MqttClient) -> Option<MqttMessage> {
+    if c.queued_head >= c.queued.len() {
+        if c.queued.len() > 0u64 {
+            c.queued.clear()
+        }
+        c.queued_head = 0u64
+        return Option<MqttMessage>.None
+    }
+    let idx: u64 = c.queued_head
+    let blank = MqttMessage { topic: "", payload: Vec.new<u8>(), retain: false, qos: 0u8 }
+    let msg_res: Result<MqttMessage, NotFound> = try Vec.replace<MqttMessage>(mut c.queued, idx, move blank)
+    let Result.Ok { value: msg } = move msg_res else {
+        return Option<MqttMessage>.None
+    }
+    c.queued_head = idx + 1u64
+    if c.queued_head >= c.queued.len() {
+        c.queued.clear()
+        c.queued_head = 0u64
+    }
+    Option<MqttMessage>.Some(move msg)
+}
+
+/// Appends an inbound `MqttMessage` to `c.queued` while waiting for a control ack, enforcing `NT_MQ_MAX_QUEUED`.
+priv fn nt_mq_push_queued(mut c: MqttClient, move msg: MqttMessage) fails { NetError } {
+    let live: u64 = c.queued.len() - c.queued_head
+    if live >= NT_MQ_MAX_QUEUED {
+        fail NetError.BodyTooLarge { len: live + 1u64, limit: NT_MQ_MAX_QUEUED }
+    }
+    c.queued.push(move msg)
+}
+
+/// Marks `c` closed and releases its underlying socket without transmitting DISCONNECT.
+priv fn nt_mq_abort(mut c: MqttClient) needs { std.sys.Net, wrath_hw.WrathHwSys } {
+    c.is_open = false
+    c.ping_pending = false
+    let use_tls: bool = c.use_tls
+    nt_w18_close_transport(use_tls, mut c.raw_fd, mut c.tls_conn)
+}
+
+/// Writes `data` to `c`'s active transport before `deadline_ns`.
+priv fn nt_mq_write_client(
+    mut c: MqttClient,
+    data: [u8],
+    deadline_ns: u64,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let use_tls: bool = c.use_tls
+    let raw_fd: i32 = c.raw_fd
+    nt_w18_write_all(use_tls, raw_fd, mut c.tls_conn, data, deadline_ns, timeout_ms)?
+    c.last_send_ns = std.sys.Clock.now()
+}
+
+/// Sends a single `MqttPacket` byte buffer while zeroizing the temporary wire bytes afterward.
+priv fn nt_mq_write_packet_vec(
+    mut c: MqttClient,
+    move wire: Vec<u8>,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire)
+    defer std.bytes.Bytes.zeroize(mut buf)
+    let slice: [u8] = buf.view_of()
+    nt_mq_write_client(mut c, slice, deadline_ns, timeout_ms)?
+}
+
+/// Peeks and decodes one MQTT 3.1.1 packet from `buf` without modifying it.
+priv fn nt_mq_peek_buf(buf: Vec<u8>, max_payload_bytes: u64) -> NtMqDecodeStep fails { NetError } {
+    let rx_slice: [u8] = buf.view_of()
+    nt_mq_try_decode_packet(rx_slice, max_payload_bytes)?
+}
+
+/// Decodes and removes the next complete packet from `c.rx_buf`, reading from the socket until `deadline_ns`.
+priv fn nt_mq_read_next_packet(
+    mut c: MqttClient,
+    max_payload_bytes: u64,
+    deadline_ns: u64,
+    op_name: str,
+    timeout_ms: u64,
+) -> MqttPacket needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    loop {
+        let dec: NtMqDecodeStep = nt_mq_peek_buf(c.rx_buf, max_payload_bytes)?
+        match move dec {
+            NtMqDecodeStep.Packet { packet, consumed } => {
+                nt_st_drop_prefix_inplace(mut c.rx_buf, consumed)
+                return packet
+            }
+            NtMqDecodeStep.Incomplete => {}
+        }
+        let use_tls: bool = c.use_tls
+        let raw_fd: i32 = c.raw_fd
+        let chunk: Vec<u8> = nt_w18_read_until_data(
+            use_tls,
+            raw_fd,
+            mut c.tls_conn,
+            NT_RECV_CHUNK_BYTES,
+            deadline_ns,
+            op_name,
+            timeout_ms,
+        )?
+        if chunk.len() == 0u64 {
+            nt_mq_abort(mut c)
+            fail NetError.Malformed { detail: "EOF while waiting for MQTT packet" }
+        }
+        c.last_recv_ns = std.sys.Clock.now()
+        let chunk_slice: [u8] = chunk.view_of()
+        c.rx_buf.push_bytes(chunk_slice)
+    }
+}
+
+/// Waits for either a `SUBACK` (`want_suback == true`) or `PUBACK` (`want_suback == false`) matching `want_pid`.
+/// Buffers interleaved inbound PUBLISH messages (auto-acking QoS 1) and skips PINGRESP.
+priv fn nt_mq_wait_ack(
+    mut c: MqttClient,
+    want_suback: bool,
+    want_pid: u16,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let op_name: str = if want_suback { "mqtt_suback" } else { "mqtt_puback" }
+    loop {
+        let pkt: MqttPacket = nt_mq_read_next_packet(
+            mut c,
+            NT_MQ_HARD_MAX_PAYLOAD_BYTES,
+            deadline_ns,
+            op_name,
+            timeout_ms,
+        )?
+        match move pkt {
+            MqttPacket.SubAck { packet_id, return_codes } => {
+                if want_suback && packet_id == want_pid {
+                    if return_codes.len() != 1u64 {
+                        fail NetError.Malformed { detail: "MQTT SUBACK return code count mismatch" }
+                    }
+                    let rc: u8 = return_codes[0u64]
+                    if rc == 0x80u8 || rc > 2u8 {
+                        fail NetError.Io { detail: "MQTT SUBACK rejected subscription (code ${rc})" }
+                    }
+                    return
+                }
+            }
+            MqttPacket.PubAck { packet_id } => {
+                if !want_suback && packet_id == want_pid {
+                    return
+                }
+            }
+            MqttPacket.PingResp => { c.ping_pending = false }
+            MqttPacket.Publish { topic, qos, retain, packet_id, payload } => {
+                if qos == 1u8 {
+                    let ack: [u8; 4] = nt_mq_encode_puback(packet_id)
+                    nt_mq_write_client(mut c, ack, deadline_ns, timeout_ms)?
+                }
+                let msg = MqttMessage { topic: move topic, payload: move payload, retain: retain, qos: qos }
+                nt_mq_push_queued(mut c, move msg)?
+            }
+            MqttPacket.ConnAck { .. }
+            | MqttPacket.Connect { .. }
+            | MqttPacket.Subscribe { .. }
+            | MqttPacket.PingReq
+            | MqttPacket.Disconnect => {
+                fail NetError.Malformed { detail: "unexpected MQTT packet while waiting for ack" }
+            }
+        }
+    }
+}
+
+/// Decodes and handles one buffered packet for `mqtt_try_recv`.
+priv fn nt_mq_step_buffered(
+    mut c: MqttClient,
+    limit: u64,
+    ack_timeout_ms: u64,
+) -> NtMqPollStep needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let dec_res: Result<NtMqDecodeStep, NetError> = try nt_mq_peek_buf(c.rx_buf, limit)
+    let dec: NtMqDecodeStep = match move dec_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            // Incomplete oversized or malformed packet leaves stream framing desynced; close transport.
+            nt_mq_abort(mut c)
+            fail error
+        }
+    }
+    let NtMqDecodeStep.Packet { packet, consumed } = move dec else {
+        return NtMqPollStep.NeedMore
+    }
+    nt_st_drop_prefix_inplace(mut c.rx_buf, consumed)
+    match move packet {
+        MqttPacket.Publish { topic, qos, retain, packet_id, payload } => {
+            let plen: u64 = payload.len()
+            if plen > limit {
+                fail NetError.BodyTooLarge { len: plen, limit: limit }
+            }
+            if qos == 1u8 && c.is_open {
+                let ack: [u8; 4] = nt_mq_encode_puback(packet_id)
+                let ack_deadline: u64 = nt_deadline_ns(ack_timeout_ms)
+                nt_mq_write_client(mut c, ack, ack_deadline, ack_timeout_ms)?
+            }
+            NtMqPollStep.Delivered {
+                msg: MqttMessage { topic: move topic, payload: move payload, retain: retain, qos: qos }
+            }
+        }
+        MqttPacket.PingResp => {
+            c.ping_pending = false
+            NtMqPollStep.Continue
+        }
+        MqttPacket.PubAck { .. } | MqttPacket.SubAck { .. } => {
+            NtMqPollStep.Continue
+        }
+        MqttPacket.ConnAck { .. }
+        | MqttPacket.Connect { .. }
+        | MqttPacket.Subscribe { .. }
+        | MqttPacket.PingReq
+        | MqttPacket.Disconnect => {
+            nt_mq_abort(mut c)
+            fail NetError.Malformed { detail: "unexpected MQTT control packet on inbound stream" }
+        }
+    }
+}
+
+/// Drains buffered MQTT packets until a PUBLISH is ready or more bytes are needed.
+priv fn nt_mq_drain_buffered(
+    mut c: MqttClient,
+    limit: u64,
+    ack_timeout_ms: u64,
+) -> Option<MqttMessage> needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    loop {
+        match nt_mq_step_buffered(mut c, limit, ack_timeout_ms)? {
+            NtMqPollStep.NeedMore => return Option<MqttMessage>.None
+            NtMqPollStep.Continue => {}
+            NtMqPollStep.Delivered { msg } => return Option<MqttMessage>.Some(move msg)
+        }
+    }
+}
+
+// --- Public MQTT 3.1.1 client API ---
+
+/// Opens an egress-pinned MQTT 3.1.1 client connection, sends CONNECT, and validates CONNACK.
+pub fn mqtt_connect(
+    cfg: MqttConfig,
+    policy: wrath_sdk.EgressPolicy,
+    tls_opts: TlsRequestOpts,
+    timeout_ms: u64,
+) -> MqttClient needs { std.sys.Dns, std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    if cfg.port == 0u16 {
+        fail NetError.Malformed { detail: "MQTT port must be > 0" }
+    }
+    let host: str = nt_tls_parse_host(cfg.host)?
+    let connect_vec: Vec<u8> = nt_mq_encode_connect(
+        cfg.client_id,
+        cfg.username,
+        cfg.password,
+        cfg.keepalive_secs,
+        true,
+    )?
+    let connect_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move connect_vec)
+    defer std.bytes.Bytes.zeroize(mut connect_buf)
+    let eff_ms: u64 = nt_tls_effective_timeout_ms(timeout_ms, tls_opts.timeout_ms, policy)
+    let connect_ms: u64 = nt_tls_effective_connect_ms(tls_opts.timeout_ms, policy, eff_ms)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    if cfg.use_tls {
+        let sni: str = nt_tls_effective_server_name(host, tls_opts)
+        let _pre_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config(sni, "", cfg.port, tls_opts, connect_ms)?
+    } else if nt_tls_opts_require_tls(tls_opts) {
+        fail NetError.EgressDenied {
+            host: host.clone()
+            port: cfg.port
+            scheme: "mqtt"
+            detail: "TLS required; plaintext mqtt downgrade is forbidden"
+        }
+    }
+    let primary_scheme: str = if cfg.use_tls { "mqtts" } else { "mqtt" }
+    let addrs: Vec<str> = nt_w18_resolve_pin_scheme(policy, host, cfg.port, primary_scheme, "tcp")?
+    let raw_fd: i32 = -1i32
+    let tls_conn: Option<wrath_hw.TlsCompatConn> = Option<wrath_hw.TlsCompatConn>.None
+    if cfg.use_tls {
+        let conn: wrath_hw.TlsCompatConn = nt_w18_dial_tls(host, addrs, cfg.port, tls_opts, connect_ms)?
+        tls_conn = Option<wrath_hw.TlsCompatConn>.Some(move conn)
+    } else {
+        raw_fd = nt_w18_dial_tcp(addrs, host, cfg.port, connect_ms, eff_ms)?
+    }
+    let client = MqttClient {
+        host: move host
+        port: cfg.port
+        client_id: cfg.client_id.clone()
+        is_open: true
+        keepalive_secs: cfg.keepalive_secs
+        last_send_ns: 0u64
+        last_recv_ns: 0u64
+        ping_pending: false
+        use_tls: cfg.use_tls
+        raw_fd: raw_fd
+        tls_conn: move tls_conn
+        rx_buf: Vec.new<u8>()
+        next_packet_id: 1u16
+        queued: Vec.new<MqttMessage>()
+        queued_head: 0u64
+    }
+    let hs_res: Result<(), NetError> = try {
+        let conn_slice: [u8] = connect_buf.view_of()
+        nt_mq_write_client(mut client, conn_slice, deadline_ns, eff_ms)?
+        let pkt: MqttPacket = nt_mq_read_next_packet(mut client, 64u64, deadline_ns, "mqtt_connack", eff_ms)?
+        match move pkt {
+            MqttPacket.ConnAck { return_code, .. } => {
+                if return_code != 0u8 {
+                    let why: str = nt_mq_connack_reason(return_code)
+                    fail NetError.Io { detail: "MQTT CONNACK rejected connection (code ${return_code}: ${why})" }
+                }
+            }
+            _ => fail NetError.Malformed { detail: "expected MQTT CONNACK as first server packet" }
+        }
+    }
+    match move hs_res {
+        Result.Ok { .. } => client
+        Result.Err { error } => {
+            nt_mq_abort(mut client)
+            fail error
+        }
+    }
+}
+
+/// Subscribes to `topic_filter` at QoS 0 or 1 and waits for the matching SUBACK before `timeout_ms`.
+pub fn mqtt_subscribe(
+    mut c: MqttClient,
+    topic_filter: str,
+    qos: u8,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    if !c.is_open {
+        fail NetError.Io { detail: "mqtt_subscribe: MQTT client is closed" }
+    }
+    let pid: u16 = nt_mq_alloc_packet_id(mut c)
+    let wire: Vec<u8> = nt_mq_encode_subscribe(pid, topic_filter, qos)?
+    let eff_ms: u64 = effective_timeout_ms(timeout_ms, 0u64)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    nt_mq_write_packet_vec(mut c, move wire, deadline_ns, eff_ms)?
+    nt_mq_wait_ack(mut c, true, pid, deadline_ns, eff_ms)?
+}
+
+/// Publishes `payload` to `topic` at QoS 0 or 1 (waiting for matching PUBACK when `qos == 1`).
+pub fn mqtt_publish(
+    mut c: MqttClient,
+    topic: str,
+    payload: [u8],
+    qos: u8,
+    retain: bool,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    if !c.is_open {
+        fail NetError.Io { detail: "mqtt_publish: MQTT client is closed" }
+    }
+    let pid: u16 = if qos == 1u8 { nt_mq_alloc_packet_id(mut c) } else { 0u16 }
+    let wire: Vec<u8> = nt_mq_encode_publish(topic, payload, qos, retain, pid)?
+    let eff_ms: u64 = effective_timeout_ms(timeout_ms, 0u64)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    nt_mq_write_packet_vec(mut c, move wire, deadline_ns, eff_ms)?
+    if qos == 1u8 {
+        nt_mq_wait_ack(mut c, false, pid, deadline_ns, eff_ms)?
+    }
+}
+
+/// Encodes an MQTT 3.1.1 PINGREQ keepalive control packet (0xC0, 0x00).
+pub fn mqtt_build_pingreq() -> Vec<u8> {
+    [0xC0u8, 0x00u8]
+}
+
+/// Returns true when an open MQTT client with non-zero keepalive is due to send PINGREQ at now_ns.
+pub fn mqtt_needs_ping(c: MqttClient, now_ns: u64) -> bool {
+    if !c.is_open || c.keepalive_secs == 0u16 || c.ping_pending {
+        return false
+    }
+    if now_ns < c.last_send_ns {
+        return false
+    }
+    let interval_ns: u64 = c.keepalive_secs.to_u64() * 1_000_000_000u64
+    now_ns - c.last_send_ns >= interval_ns
+}
+
+/// Sends an MQTT 3.1.1 PINGREQ keepalive control packet and marks a PINGRESP as pending.
+pub fn mqtt_ping(
+    mut c: MqttClient,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    if !c.is_open {
+        fail NetError.Io { detail: "mqtt_ping: MQTT client is closed" }
+    }
+    let eff_ms: u64 = effective_timeout_ms(timeout_ms, 0u64)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    let ping: Vec<u8> = mqtt_build_pingreq()
+    let ping_slice: [u8] = ping.view_of()
+    nt_mq_write_client(mut c, ping_slice, deadline_ns, eff_ms)?
+    c.ping_pending = true
+}
+
+/// Polls the next inbound MQTT PUBLISH message (non-blocking when `timeout_ms == 0`).
+/// Auto-replies PUBACK on QoS 1, skips PINGRESP, and drops/rejects payloads exceeding `max_payload_bytes`
+/// (`0` defaults to `MQTT_PLUGIN_MAX_PAYLOAD_BYTES` = 8192 bytes).
+pub fn mqtt_try_recv(
+    mut c: MqttClient,
+    timeout_ms: u64,
+    max_payload_bytes: u64,
+) -> Option<MqttMessage> needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let limit: u64 = nt_mq_effective_max_payload(max_payload_bytes)
+    if nt_mq_pop_queued(mut c) is Option.Some(msg) {
+        let plen: u64 = msg.payload.len()
+        if plen > limit {
+            fail NetError.BodyTooLarge { len: plen, limit: limit }
+        }
+        return Option<MqttMessage>.Some(move msg)
+    }
+    let bounded_ms: u64 = std.num.min<u64>(timeout_ms, NT_MAX_TIMEOUT_MS)
+    let ack_ms: u64 = if bounded_ms == 0u64 { NT_W18_CLOSE_TIMEOUT_MS } else { bounded_ms }
+    if nt_mq_drain_buffered(mut c, limit, ack_ms)? is Option.Some(msg) {
+        return Option<MqttMessage>.Some(move msg)
+    }
+    if !c.is_open {
+        if c.rx_buf.len() > 0u64 {
+            fail NetError.Malformed { detail: "EOF in middle of MQTT packet" }
+        }
+        return Option<MqttMessage>.None
+    }
+    let deadline_ns: u64 = nt_deadline_ns(bounded_ms)
+    loop {
+        let wait_ms: u64 = if bounded_ms == 0u64 {
+            0u64
+        } else {
+            let rem_ms: u64 = nt_tls_remaining_ms_or_zero(deadline_ns)
+            if rem_ms == 0u64 {
+                return Option<MqttMessage>.None
+            }
+            if c.use_tls { std.num.min<u64>(rem_ms, NT_TLS_POLL_SLICE_MS) } else { 0u64 }
+        }
+        let use_tls: bool = c.use_tls
+        let raw_fd: i32 = c.raw_fd
+        let step_res: Result<NtW18ReadResult, NetError> = try nt_w18_read_step(
+            use_tls,
+            raw_fd,
+            mut c.tls_conn,
+            NT_RECV_CHUNK_BYTES,
+            wait_ms,
+            "mqtt_recv",
+            bounded_ms,
+        )
+        let step: NtW18ReadResult = match move step_res {
+            Result.Ok { value } => move value
+            Result.Err { error } => {
+                nt_mq_abort(mut c)
+                fail error
+            }
+        }
+        match move step {
+            NtW18ReadResult.Data { bytes } => {
+                c.last_recv_ns = std.sys.Clock.now()
+                let b_slice: [u8] = bytes.view_of()
+                c.rx_buf.push_bytes(b_slice)
+                if nt_mq_drain_buffered(mut c, limit, ack_ms)? is Option.Some(msg) {
+                    return Option<MqttMessage>.Some(move msg)
+                }
+            }
+            NtW18ReadResult.WouldBlock => {
+                if bounded_ms == 0u64 || nt_tls_remaining_ms_or_zero(deadline_ns) == 0u64 {
+                    return Option<MqttMessage>.None
+                }
+                if !c.use_tls {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+            }
+            NtW18ReadResult.Eof => {
+                nt_mq_abort(mut c)
+                if c.rx_buf.len() > 0u64 {
+                    fail NetError.Malformed { detail: "EOF in middle of MQTT packet" }
+                }
+                return Option<MqttMessage>.None
+            }
+        }
+    }
+}
+
+/// Sends a best-effort MQTT 3.1.1 DISCONNECT packet and closes the underlying transport.
+pub fn mqtt_close(mut c: MqttClient) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } {
+    if c.is_open {
+        let disc: [u8; 2] = [0xE0u8, 0x00u8]
+        let deadline_ns: u64 = nt_deadline_ns(NT_W18_CLOSE_TIMEOUT_MS)
+        let _ = try nt_mq_write_client(mut c, disc, deadline_ns, NT_W18_CLOSE_TIMEOUT_MS)
+    }
+    nt_mq_abort(mut c)
+    nt_st_zeroize_vec(mut c.rx_buf)
+    c.queued.clear()
+    c.queued_head = 0u64
+}

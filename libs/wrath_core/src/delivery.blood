@@ -1,0 +1,325 @@
+namespace wrath_core
+
+/// Returns true when `schema` is registered as `ProtectedLoad` or `Critical`.
+priv fn kt_schema_is_protected(schemas: SchemaState, schema: SchemaName) -> bool {
+    if schemas.entries.get_view(schema) is .Some(entry) {
+        entry.safety == wrath_traits.SafetyClass.ProtectedLoad
+            || entry.safety == wrath_traits.SafetyClass.Critical
+    } else {
+        false
+    }
+}
+
+/// Returns true iff a subscriber class is permitted to receive a protected event.
+priv fn kt_subscriber_allows_protected(sub_class: SubscriberClass, allow_new_critical: bool) -> bool {
+    match sub_class {
+        SubscriberClass.Trusted => true
+        SubscriberClass.Standard => allow_new_critical
+        SubscriberClass.Restricted | SubscriberClass.Untrusted => false
+    }
+}
+
+/// Shared delivery authorization check taking disjoint `KernelState` fields so callers holding a
+/// map view or iterating `state.retained` never alias `state`.
+priv fn kt_delivery_allows_parts(
+    principals: std.BTreeMap<str, Principal>,
+    schemas: SchemaState,
+    grants: GrantState,
+    subscriber_id: str,
+    event: Event,
+    is_critical: bool,
+    is_protected: bool,
+    now_ns: i64,
+) -> bool {
+    if subscriber_id.len() == 0u64 {
+        return false
+    }
+    let .Some(sub) = principals.get_view(subscriber_id) else {
+        return false
+    }
+    if sub.kind == PrincipalKind.System {
+        return true
+    }
+    let eff_critical = is_critical || schema_is_critical(schemas, event.schema)
+    let eff_protected = is_protected || kt_schema_is_protected(schemas, event.schema)
+    if !ks_route_allows_class(sub.subscriber_class, sub.allow_new_critical, event, eff_critical) {
+        return false
+    }
+    if eff_protected && !kt_subscriber_allows_protected(sub.subscriber_class, sub.allow_new_critical) {
+        return false
+    }
+    grant_evaluate(
+        grants,
+        subscriber_id,
+        BusAction.Subscribe,
+        event.path,
+        event.schema,
+        Taint.Clean,
+        now_ns,
+    ) == GrantEffect.Allow
+}
+
+/// Returns true iff `subscriber_id` is non-empty, registered, permitted by subscriber class
+/// and critical/protected metadata, and holds an active `Subscribe` Allow grant for `event`.
+pub fn delivery_allows_subscriber(
+    state: KernelState,
+    subscriber_id: str,
+    event: Event,
+    is_critical: bool,
+    is_protected: bool,
+    now_ns: i64,
+) -> bool {
+    kt_delivery_allows_parts(
+        state.principals,
+        state.schemas,
+        state.grants,
+        subscriber_id,
+        event,
+        is_critical,
+        is_protected,
+        now_ns,
+    )
+}
+
+/// Routes an event to all matching subscriptions and returns DeliverEvent effects.
+/// Enforces non-empty subscriber identity, subscriber class, critical and protected metadata,
+/// and current Subscribe Allow grants per event (honoring narrower Deny and revocation).
+pub fn deliver_event_with_protected(
+    state: KernelState,
+    move event: Event,
+    is_critical: bool,
+    is_protected: bool,
+) -> Vec<KernelEffect> {
+    let eff_critical = is_critical || schema_is_critical(state.schemas, event.schema)
+    let ids = matching_route_ids(state.routes, state.principals, event, eff_critical)
+    let now_ns = state.clock.last_ns
+    let effects = Vec.with_capacity<KernelEffect>(ids.len())
+    for rid in ids {
+        if state.routes.get_view(rid) is .Some(route) {
+            if kt_delivery_allows_parts(
+                state.principals,
+                state.schemas,
+                state.grants,
+                route.subscriber_id,
+                event,
+                eff_critical,
+                is_protected,
+                now_ns,
+            ) {
+                effects.push(KernelEffect.DeliverEvent {
+                    route_id: rid
+                    event: event.clone()
+                })
+            }
+        }
+    }
+    effects
+}
+
+/// Routes an event to all matching subscriptions and returns DeliverEvent effects.
+/// Re-checks subscriber identity, subscriber class, critical/protected metadata, and current
+/// Subscribe grants per event, failing closed when a route's subscriber principal is missing.
+pub fn deliver_event(mut state: KernelState, move event: Event, is_critical: bool) -> Vec<KernelEffect> {
+    deliver_event_with_protected(state, move event, is_critical, false)
+}
+
+/// Records an in-flight request, rejecting duplicate correlation IDs.
+pub fn open_pending_request(mut state: KernelState, move req: PendingRequest) fails { CoreError } {
+    let cid = req.correlation_id
+    if state.pending_requests.contains(cid) {
+        fail .DuplicateCorrelation { correlation_id: cid }
+    }
+    if correlation_ring_seen_or_insert(mut state.seen_correlations, cid) {
+        fail .DuplicateCorrelation { correlation_id: cid }
+    }
+    state.pending_requests.insert(cid, move req)
+}
+
+/// Returns true if responder_id is authorized to resolve req from response_path.
+/// For mounted things owned by a non-System adapter/principal, only that owner (mounted
+/// at or before req.created_at_ns) may emit a Response on the target path or an owned
+/// alias of the same thing; synthetic EventKind.System events may resolve as System.
+priv fn kt_can_resolve_request_inner(
+    state: KernelState,
+    req: PendingRequest,
+    responder_id: str,
+    response_path: ThingPath,
+    is_system_event: bool,
+) -> bool {
+    if responder_id.len() == 0u64 {
+        return false
+    }
+    let .Some(responder) = state.principals.get_view(responder_id) else {
+        return false
+    }
+    let responder_is_sys = responder.kind == PrincipalKind.System
+    let .Some(target_rec) = path_get(state.paths, req.target_path) else {
+        return responder_is_sys
+    }
+    if responder_is_sys {
+        if is_system_event || target_rec.owner_id == responder_id {
+            return true
+        }
+        return match state.principals.get_view(target_rec.owner_id) {
+            .Some(owner) => owner.kind == PrincipalKind.System
+            .None => false
+        }
+    }
+    if target_rec.owner_id != responder_id {
+        return false
+    }
+    if target_rec.mounted_at_ns > req.created_at_ns {
+        return false
+    }
+    let target_tid = target_rec.thing_id
+    if response_path == req.target_path {
+        return true
+    }
+    match path_get(state.paths, response_path) {
+        .Some(resp_rec) => resp_rec.thing_id == target_tid && resp_rec.owner_id == responder_id
+        .None => false
+    }
+}
+
+/// Returns true if responder_id is authorized to resolve req with a Response on response_path.
+priv fn kt_can_resolve_request(
+    state: KernelState,
+    req: PendingRequest,
+    responder_id: str,
+    response_path: ThingPath,
+) -> bool {
+    kt_can_resolve_request_inner(state, req, responder_id, response_path, false)
+}
+
+/// Resolves and removes a pending request if present and the responder matches the request's owner.
+pub fn resolve_pending_request(
+    mut state: KernelState,
+    correlation_id: CorrelationId,
+    move response: Event,
+) -> Option<KernelEffect> {
+    if response.causality.correlation_id != .Some(correlation_id) {
+        return Option<KernelEffect>.None
+    }
+    let is_sys_ev = response.kind == EventKind.System && response.provenance.origin == EventOrigin.System
+    if response.kind != EventKind.Response && !is_sys_ev {
+        return Option<KernelEffect>.None
+    }
+    let can_resolve = match state.pending_requests.get_cloned(correlation_id) {
+        .Some(req) => {
+            let not_expired = is_sys_ev || req.deadline_ns > state.clock.last_ns
+            not_expired
+                && kt_can_resolve_request_inner(
+                    state,
+                    req,
+                    response.provenance.principal_id,
+                    response.path,
+                    is_sys_ev,
+                )
+        }
+        .None => false
+    }
+    if !can_resolve {
+        return Option<KernelEffect>.None
+    }
+    if state.pending_requests.remove(correlation_id) is .Some(_) {
+        .Some(KernelEffect.ResolveRequest {
+            correlation_id: correlation_id
+            event: response
+        })
+    } else {
+        Option<KernelEffect>.None
+    }
+}
+
+priv fn kt_take_expired_requests(mut state: KernelState, now_ns: i64) -> Vec<PendingRequest> {
+    let expired_ids = Vec.new<CorrelationId>()
+    state.pending_requests.for_each(|cid: CorrelationId, req: PendingRequest| {
+        if req.deadline_ns <= now_ns {
+            expired_ids.push(cid)
+        }
+    })
+    let removed = Vec.with_capacity<PendingRequest>(expired_ids.len())
+    for cid in expired_ids {
+        if state.pending_requests.remove(cid) is .Some(req) {
+            removed.push(move req)
+        }
+    }
+    removed
+}
+
+/// Builds the synthetic timeout resolution event for an expired PendingRequest.
+///
+/// Timeout representation (aligned with Rust `wrath-core` `build_synthetic_rejection`):
+/// - Delivered via `KernelEffect.ResolveRequest { correlation_id, event }`.
+/// - `event.kind` is `EventKind.System` (distinct from a normal `EventKind.Response`).
+/// - `event.schema` is `request.rejected@1`.
+/// - `event.provenance` is `{ principal_id: "/system/bus", origin: EventOrigin.System, physical_control: false }`.
+/// - `event.payload_json` is `{"correlation_id":"<canonical-uuid>","reason":{"code":"timeout"}}`.
+/// - `event.payload_hash_hex` is the lowercase hex SHA-256 of `payload_json`.
+/// - `event.id` is minted deterministically from `state.ids` in ascending `CorrelationId` order.
+priv fn kt_build_timeout_event(mut state: KernelState, req: PendingRequest, now_ns: i64) -> Event {
+    let cid_canon = uuid_to_canonical(req.correlation_id.id)
+    let payload = std.text.with_capacity(96u64)
+    payload.push("{\"correlation_id\":\"")
+    payload.push(cid_canon)
+    payload.push("\",\"reason\":{\"code\":\"timeout\"}}")
+    let digest: [u8; 32] = std.crypto.sha256(payload)
+    let payload_hash = std.enc.hex_32(digest)
+    let tid = match path_get(state.paths, req.target_path) {
+        .Some(rec) => rec.thing_id
+        .None => state.system_thing_id
+    }
+    let eid = EventId { id: idgen_next(mut state.ids) }
+    Event {
+        id: eid
+        bus_id: state.bus_id
+        kind: EventKind.System
+        path: req.target_path.clone()
+        thing_id: tid
+        schema: SchemaName { name: "request.rejected", major: 1u16 }
+        payload_json: move payload
+        payload_hash_hex: move payload_hash
+        timestamp_ns: now_ns
+        causality: Causality {
+            caused_by: Option<EventId>.None
+            correlation_id: .Some(req.correlation_id)
+            hop_count: 0u16
+            taint: Taint.Clean
+        }
+        provenance: Provenance {
+            principal_id: "/system/bus"
+            origin: EventOrigin.System
+            physical_control: false
+        }
+    }
+}
+
+/// Removes all pending requests with deadline_ns <= now_ns, returning expired IDs sorted ascending.
+pub fn expire_pending_requests(mut state: KernelState, now_ns: i64) -> Vec<CorrelationId> {
+    let expired = Vec.new<CorrelationId>()
+    state.pending_requests.for_each(|cid: CorrelationId, req: PendingRequest| {
+        if req.deadline_ns <= now_ns {
+            expired.push(cid)
+        }
+    })
+    for cid in expired {
+        let _ = state.pending_requests.remove(cid)
+    }
+    expired
+}
+
+/// Removes all pending requests with deadline_ns <= now_ns in ascending CorrelationId order
+/// and emits one deterministic synthetic timeout `KernelEffect.ResolveRequest` per expired ID.
+pub fn expire_pending_request_effects(mut state: KernelState, now_ns: i64) -> Vec<KernelEffect> {
+    let expired = kt_take_expired_requests(mut state, now_ns)
+    let effects = Vec.with_capacity<KernelEffect>(expired.len())
+    for req in expired {
+        let cid = req.correlation_id
+        let ev = kt_build_timeout_event(mut state, req, now_ns)
+        effects.push(KernelEffect.ResolveRequest {
+            correlation_id: cid
+            event: move ev
+        })
+    }
+    effects
+}

@@ -1,0 +1,1105 @@
+namespace wrath_net
+
+/// Per-read chunk size for socket receives (16 KiB).
+priv const NT_RECV_CHUNK_BYTES: u64 = 16384u64
+
+/// Maximum IPv4 UDP datagram payload size in bytes.
+priv const NT_MAX_UDP_DATAGRAM_BYTES: u64 = 65507u64
+
+/// Hard upper bound on HTTP response header count accepted by client calls.
+priv const NT_MAX_HEADERS_HARD: u32 = 1024u32
+
+/// Rejects EgressPolicy instances containing wildcard or invalid CIDR rules (e.g. 0.0.0.0/0, ::/0).
+priv fn nt_check_policy_rules(
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    scheme: str,
+) fails { NetError } {
+    for i in 0u64..policy.rules.len() {
+        if nt_rule_is_wildcard_cidr(policy.rules[i].host) {
+            fail NetError.EgressDenied {
+                host: host.clone()
+                port: port
+                scheme: scheme.clone()
+                detail: "wildcard CIDR (0.0.0.0/0 or ::/0) is forbidden"
+            }
+        }
+    }
+}
+
+/// Validates a single (host, port, scheme) tuple against EgressPolicy and returns its matched scope.
+priv fn nt_check_egress(
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    scheme: str,
+) -> wrath_sdk.EgressScope fails { NetError } {
+    nt_check_policy_rules(policy, host, port, scheme)?
+    if !nt_is_valid_host_chars(host) || port == 0u16 || scheme.len() == 0u64 {
+        fail NetError.EgressDenied {
+            host: host.clone()
+            port: port
+            scheme: scheme.clone()
+            detail: "invalid host, port, or scheme"
+        }
+    }
+    let scope: wrath_sdk.EgressScope = try {
+        wrath_sdk.egress_policy_check_host(policy, host, port, scheme)?
+    } catch {
+        e => fail NetError.EgressDenied {
+            host: host.clone()
+            port: port
+            scheme: scheme.clone()
+            detail: std.text.show(e)
+        }
+    }
+    scope
+}
+
+/// Validates a resolved IP literal against policy, unwrapping ::ffff:... IPv4-embedded IPv6.
+priv fn nt_check_resolved_ip(
+    policy: wrath_sdk.EgressPolicy,
+    raw_addr: str,
+    port: u16,
+    scheme: str,
+) fails { NetError } {
+    nt_check_policy_rules(policy, raw_addr, port, scheme)?
+    let ip: std.sys.IpAddr = match nt_try_parse_ip(raw_addr) {
+        Option.Some(parsed) => parsed
+        Option.None => fail NetError.EgressDenied {
+            host: raw_addr.clone()
+            port: port
+            scheme: scheme.clone()
+            detail: "resolved address is not a valid IP literal"
+        }
+    }
+    match ip {
+        std.sys.IpAddr.V4(v4) => {
+            let bits: u32 = nt_v4_bits(v4)
+            if bits == 0u32 {
+                fail NetError.EgressDenied {
+                    host: raw_addr.clone()
+                    port: port
+                    scheme: scheme.clone()
+                    detail: "unspecified IPv4 address 0.0.0.0 is forbidden"
+                }
+            }
+            if ((bits >> 24u32) & 0xFFu32) == 127u32 && !policy.allow_loopback {
+                fail NetError.EgressDenied {
+                    host: raw_addr.clone()
+                    port: port
+                    scheme: scheme.clone()
+                    detail: "loopback address is forbidden"
+                }
+            }
+            let _ = nt_check_egress(policy, v4.text(), port, scheme)?
+        }
+        std.sys.IpAddr.V6(v6) => {
+            if nt_v6_is_unspecified(v6) {
+                fail NetError.EgressDenied {
+                    host: raw_addr.clone()
+                    port: port
+                    scheme: scheme.clone()
+                    detail: "unspecified IPv6 address :: is forbidden"
+                }
+            }
+            if nt_v6_is_loopback(v6) {
+                if !policy.allow_loopback {
+                    fail NetError.EgressDenied {
+                        host: raw_addr.clone()
+                        port: port
+                        scheme: scheme.clone()
+                        detail: "loopback address is forbidden"
+                    }
+                }
+                let _ = nt_check_egress(policy, "::1", port, scheme)?
+                return
+            }
+            if nt_v6_embedded_v4(v6) is .Some(v4) {
+                let bits: u32 = nt_v4_bits(v4)
+                if bits == 0u32 {
+                    fail NetError.EgressDenied {
+                        host: raw_addr.clone()
+                        port: port
+                        scheme: scheme.clone()
+                        detail: "unspecified IPv4-mapped IPv6 address is forbidden"
+                    }
+                }
+                if ((bits >> 24u32) & 0xFFu32) == 127u32 && !policy.allow_loopback {
+                    fail NetError.EgressDenied {
+                        host: raw_addr.clone()
+                        port: port
+                        scheme: scheme.clone()
+                        detail: "loopback IPv4-mapped IPv6 address is forbidden"
+                    }
+                }
+                let _ = nt_check_egress(policy, v4.text(), port, scheme)?
+                return
+            }
+            let _ = nt_check_egress(policy, v6.text(), port, scheme)?
+        }
+    }
+}
+
+/// Returns true if policy contains any local-scope (or invalid/spanning) rule, meaning resolved IPs
+/// for hostnames must still satisfy an explicit policy rule (e.g. LocalLan or an allowed local CIDR).
+priv fn nt_policy_requires_ip_rule_match(policy: wrath_sdk.EgressPolicy) -> bool {
+    for i in 0u64..policy.rules.len() {
+        let scope_res: Result<wrath_sdk.EgressScope, NetError> = try nt_classify_rule_strict(
+            policy.rules[i].host,
+            policy.allow_localhost_name,
+        )
+        match scope_res {
+            Result.Ok { value } => {
+                if value == wrath_sdk.EgressScope.LocalLan {
+                    return true
+                }
+            }
+            Result.Err { .. } => return true
+        }
+    }
+    false
+}
+
+/// Validates a resolved IP literal for an allowed cloud hostname against non-public deny classes
+/// (loopback, unspecified, link-local/metadata, RFC1918, CGNAT, ULA, multicast/reserved, and
+/// IPv4-embedded IPv6 equivalents) without requiring an IP/CIDR rule in policy.
+priv fn nt_check_resolved_cloud_ip(
+    raw_addr: str,
+    port: u16,
+    scheme: str,
+) fails { NetError } {
+    let ip: std.sys.IpAddr = match nt_try_parse_ip(raw_addr) {
+        Option.Some(parsed) => parsed
+        Option.None => fail NetError.EgressDenied {
+            host: raw_addr.clone()
+            port: port
+            scheme: scheme.clone()
+            detail: "resolved address is not a valid IP literal"
+        }
+    }
+    match ip {
+        std.sys.IpAddr.V4(v4) => {
+            if wrath_sdk.is_non_public_ip4(wrath_sdk.Ip4 { bits: nt_v4_bits(v4) }) {
+                fail NetError.EgressDenied {
+                    host: raw_addr.clone()
+                    port: port
+                    scheme: scheme.clone()
+                    detail: "cloud hostname resolved to denied non-public IPv4 address"
+                }
+            }
+        }
+        std.sys.IpAddr.V6(v6) => {
+            if nt_v6_is_unspecified(v6) || nt_v6_is_loopback(v6) {
+                fail NetError.EgressDenied {
+                    host: raw_addr.clone()
+                    port: port
+                    scheme: scheme.clone()
+                    detail: "cloud hostname resolved to denied loopback or unspecified IPv6 address"
+                }
+            }
+            if nt_v6_embedded_v4(v6) is .Some(v4) {
+                if wrath_sdk.is_non_public_ip4(wrath_sdk.Ip4 { bits: nt_v4_bits(v4) }) {
+                    fail NetError.EgressDenied {
+                        host: raw_addr.clone()
+                        port: port
+                        scheme: scheme.clone()
+                        detail: "cloud hostname resolved to denied IPv4-embedded IPv6 address"
+                    }
+                }
+            }
+            if nt_v6_is_local(v6) || wrath_sdk.is_non_public_host(v6.text()) {
+                fail NetError.EgressDenied {
+                    host: raw_addr.clone()
+                    port: port
+                    scheme: scheme.clone()
+                    detail: "cloud hostname resolved to denied non-public IPv6 address"
+                }
+            }
+        }
+    }
+}
+
+/// Returns true iff policy has a valid matching `scheme="http"` rule for a non-loopback (host, port).
+priv fn nt_policy_allows_http_host(
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+) -> bool {
+    if nt_is_loopback_ip_str(host)
+        || wrath_sdk.is_loopback_host(host, policy.allow_localhost_name)
+    {
+        return false
+    }
+    if nt_try_parse_ip(host) is .Some(_) {
+        return (try nt_check_resolved_ip(policy, host, port, "http")) is Result.Ok
+    }
+    let scope_res: Result<wrath_sdk.EgressScope, NetError> = try nt_check_egress(policy, host, port, "http")
+    scope_res is Result.Ok { .. }
+}
+
+/// Ensures plaintext HTTP without allow_insecure_http or a matching policy HTTP rule only connects to loopback.
+priv fn nt_check_insecure_addrs(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    addrs: Vec<str>,
+    host: str,
+    port: u16,
+    scheme: str,
+) fails { NetError } {
+    if cfg.allow_insecure_http || nt_policy_allows_http_host(policy, host, port) {
+        return
+    }
+    for i in 0u64..addrs.len() {
+        if !nt_is_loopback_ip_str(addrs[i]) {
+            fail NetError.EgressDenied {
+                host: host.clone()
+                port: port
+                scheme: scheme.clone()
+                detail: "insecure HTTP resolved to non-loopback address"
+            }
+        }
+    }
+}
+
+/// Extracts the first IPv4 literal (or unwrapped ::ffff: IPv4-mapped IPv6) in addrs as a u32.
+priv fn nt_first_ipv4_bits(addrs: Vec<str>, host: str) -> u32 fails { NetError } {
+    for i in 0u64..addrs.len() {
+        match nt_try_parse_ip(addrs[i]) {
+            Option.Some(std.sys.IpAddr.V4(v4)) => return nt_v4_bits(v4)
+            Option.Some(std.sys.IpAddr.V6(v6)) => {
+                if nt_v6_mapped_v4(v6) is .Some(v4) {
+                    return nt_v4_bits(v4)
+                }
+            }
+            Option.None => {}
+        }
+    }
+    fail NetError.DnsFailed { host: host.clone(), detail: "no IPv4 address resolved" }
+}
+
+/// Converts milliseconds into a std.os.Timespec, saturating sec at i64.MAX.
+priv fn nt_timespec_from_ms(ms: u64) -> std.os.Timespec {
+    let secs: u64 = ms / 1000u64
+    let rem_ms: u64 = ms % 1000u64
+    let max_sec: u64 = std.i64.MAX.to_u64()
+    if secs >= max_sec {
+        std.os.Timespec { sec: std.i64.MAX, nsec: 0i64 }
+    } else {
+        std.os.Timespec { sec: secs.to_i64(), nsec: (rem_ms * 1000000u64).to_i64() }
+    }
+}
+
+/// Computes a saturating monotonic deadline in nanoseconds from now + timeout_ms.
+priv fn nt_deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let max_ms: u64 = (std.u64.MAX - now) / 1000000u64
+    if timeout_ms >= max_ms {
+        std.u64.MAX
+    } else {
+        now + timeout_ms * 1000000u64
+    }
+}
+
+/// Fails NetError.Timeout if the monotonic clock has reached deadline_ns.
+priv fn nt_check_deadline(
+    deadline_ns: u64,
+    operation: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock } fails { NetError } {
+    if std.sys.Clock.now() >= deadline_ns {
+        fail NetError.Timeout { operation: operation.clone(), timeout_ms: timeout_ms }
+    }
+}
+
+/// Maps a std.sys.IoError into NetError.Timeout or NetError.Io.
+priv fn nt_map_io_err(err: std.sys.IoError, operation: str, timeout_ms: u64) -> NetError {
+    if err.kind is std.sys.IoKind.TimedOut {
+        NetError.Timeout { operation: operation.clone(), timeout_ms: timeout_ms }
+    } else {
+        let msg: str = std.sys.IoKind.message(err.kind)
+        NetError.Io { detail: "$operation: $msg" }
+    }
+}
+
+/// Resolves the effective response body byte cap (0 falls back to default; clamped to 2 MiB).
+priv fn nt_effective_max_body(cfg: HttpClientConfig, req_max: u64) -> u64 {
+    let raw: u64 = if req_max == 0u64 && cfg.max_body_bytes == 0u64 {
+        NET_DEFAULT_MAX_BODY_BYTES
+    } else if req_max == 0u64 {
+        cfg.max_body_bytes
+    } else if cfg.max_body_bytes == 0u64 {
+        req_max
+    } else {
+        std.num.min<u64>(req_max, cfg.max_body_bytes)
+    }
+    std.num.min<u64>(raw, NET_OPTIN_MAX_BODY_BYTES)
+}
+
+/// Resolves the effective HTTP response header count cap (0 falls back to default; clamped to 1024).
+priv fn nt_effective_max_headers(cfg_max: u32) -> u32 {
+    if cfg_max == 0u32 {
+        NET_DEFAULT_MAX_HEADERS
+    } else if cfg_max > NT_MAX_HEADERS_HARD {
+        NT_MAX_HEADERS_HARD
+    } else {
+        cfg_max
+    }
+}
+
+/// Resolves the effective finite connect timeout (0 falls back to default connect timeout; <= timeout_ms).
+priv fn nt_effective_connect_ms(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    timeout_ms: u64,
+) -> u64 {
+    let raw: u64 = if cfg.connect_timeout_ms == 0u64 && policy.connect_timeout_ms == 0u64 {
+        wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+    } else {
+        effective_timeout_ms(cfg.connect_timeout_ms, policy.connect_timeout_ms)
+    }
+    std.num.min<u64>(raw, timeout_ms)
+}
+
+/// Computes a saturating sum of two u64 values.
+priv fn nt_sat_add(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+/// Zeroizes and drains a Vec<NetHeader> containing injected secret values.
+priv fn nt_wipe_net_headers(mut headers: Vec<NetHeader>) {
+    loop {
+        match headers.try_pop() {
+            Option.Some { value: item } => {
+                std.text.zeroize(mut item.value)
+            }
+            Option.None => break
+        }
+    }
+}
+
+/// Zeroizes and drains a Vec<wrath_vault.InjectedHeader>.
+priv fn nt_wipe_injected_headers(mut headers: Vec<wrath_vault.InjectedHeader>) {
+    loop {
+        match headers.try_pop() {
+            Option.Some { value: item } => {
+                std.text.zeroize(mut item.value)
+            }
+            Option.None => break
+        }
+    }
+}
+
+/// Rejects all HTTP redirect statuses (301/302/303/305/307/308, plus any 3xx with Location).
+priv fn nt_reject_redirect(status: u16, headers: Vec<NetHeader>) fails { NetError } {
+    if status == 301u16
+        || status == 302u16
+        || status == 303u16
+        || status == 305u16
+        || status == 307u16
+        || status == 308u16
+    {
+        let loc: str = match http_find_header(headers, "Location") {
+            Option.Some(v) => v
+            Option.None => ""
+        }
+        fail NetError.RedirectForbidden { location: loc }
+    }
+    if status >= 300u16 && status < 400u16 {
+        if http_find_header(headers, "Location") is .Some(loc) {
+            fail NetError.RedirectForbidden { location: loc }
+        }
+    }
+}
+
+/// Rejects caller-supplied and broker-injected routing/framing/proxy headers and collisions.
+priv fn nt_validate_outbound_headers(
+    headers: Vec<NetHeader>,
+    extra: Vec<NetHeader>,
+) fails { NetError } {
+    for i in 0u64..extra.len() {
+        if nt_is_forbidden_header_name(extra[i].name) {
+            fail NetError.Malformed { detail: "forbidden injected HTTP header" }
+        }
+    }
+    for i in 0u64..headers.len() {
+        if nt_is_forbidden_header_name(headers[i].name) {
+            fail NetError.Malformed { detail: "forbidden caller-supplied HTTP header" }
+        }
+        if nt_has_header_ci(extra, headers[i].name) {
+            fail NetError.Malformed { detail: "caller header collides with injected header" }
+        }
+    }
+}
+
+/// Validates HTTP scheme and insecure-HTTP policy before dialing.
+priv fn nt_check_http_scheme(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    scheme: str,
+) fails { NetError } {
+    if std.text.eq_ignore_ascii_case(scheme, "https") {
+        fail NetError.TlsUnsupported { detail: "HTTPS is not supported in pure-std Wave 2 build" }
+    }
+    if !std.text.eq_ignore_ascii_case(scheme, "http") {
+        fail NetError.Malformed { detail: "unsupported HTTP scheme" }
+    }
+    let loopback: bool = nt_is_loopback_ip_str(host)
+        || wrath_sdk.is_loopback_host(host, policy.allow_localhost_name)
+    let allow_http: bool = cfg.allow_insecure_http || nt_policy_allows_http_host(policy, host, port)
+    if !allow_http && !loopback {
+        fail NetError.EgressDenied {
+            host: host.clone()
+            port: port
+            scheme: scheme.clone()
+            detail: "insecure HTTP disallowed for non-loopback host"
+        }
+    }
+}
+
+/// Switches a socket to non-blocking mode, mapping IoError to NetError.
+priv fn nt_set_nonblocking(fd: std.os.Fd, timeout_ms: u64) needs { std.sys.Net } fails { NetError } {
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        e => fail nt_map_io_err(e, "set_nonblocking", timeout_ms)
+    }
+}
+
+/// Writes all bytes of tx to a non-blocking stream socket before deadline_ns.
+priv fn nt_send_all_nb(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let total: u64 = tx.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        nt_check_deadline(deadline_ns, "send", timeout_ms)?
+        let attempt: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, sent)
+        match attempt {
+            Result.Ok { value } => {
+                if value == 0u64 {
+                    fail NetError.Io { detail: "send: zero-byte write" }
+                }
+                if value > total - sent {
+                    fail NetError.Io { detail: "send: write advance exceeded remaining bytes" }
+                }
+                sent += value
+            }
+            Result.Err { error } => {
+                if error.kind is std.sys.IoKind.WouldBlock {
+                    nt_check_deadline(deadline_ns, "send", timeout_ms)?
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    fail nt_map_io_err(error, "send", timeout_ms)
+                }
+            }
+        }
+    }
+}
+
+/// Sends one UDP datagram on a non-blocking socket before deadline_ns.
+priv fn nt_send_to_nb(
+    fd: std.os.Fd,
+    ip_bits: u32,
+    port: u16,
+    payload: [u8],
+    deadline_ns: u64,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    loop {
+        nt_check_deadline(deadline_ns, "send_to", timeout_ms)?
+        let attempt: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), port), payload)
+        match attempt {
+            Result.Ok { .. } => return
+            Result.Err { error } => {
+                if error.kind is std.sys.IoKind.WouldBlock {
+                    nt_check_deadline(deadline_ns, "send_to", timeout_ms)?
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    fail nt_map_io_err(error, "send_to", timeout_ms)
+                }
+            }
+        }
+    }
+}
+
+/// Reads at most max_bytes from a non-blocking stream socket, waiting until data, EOF, or deadline.
+priv fn nt_recv_some_nb(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    loop {
+        nt_check_deadline(deadline_ns, "recv", timeout_ms)?
+        let attempt: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+        match attempt {
+            Result.Ok { value } => return value
+            Result.Err { error } => {
+                if error.kind is std.sys.IoKind.WouldBlock {
+                    nt_check_deadline(deadline_ns, "recv", timeout_ms)?
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    fail nt_map_io_err(error, "recv", timeout_ms)
+                }
+            }
+        }
+    }
+}
+
+/// Resolves and verifies an HTTP target once, returning its pinned IPv4 address.
+priv fn nt_prepare_http_ip(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    req: NetRequest,
+) -> u32 needs { std.sys.Dns } fails { NetError } {
+    nt_check_http_scheme(cfg, policy, req.host, req.port, req.scheme)?
+    let addrs: Vec<str> = resolve_and_pin_host(policy, req.host, req.port, req.scheme)?
+    nt_check_insecure_addrs(cfg, policy, addrs, req.host, req.port, req.scheme)?
+    nt_first_ipv4_bits(addrs, req.host)?
+}
+
+/// Internal HTTP/1.1 exchange against an already-validated and pinned IPv4 address.
+priv fn nt_http_execute_pinned(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    req: NetRequest,
+    extra_headers: Vec<NetHeader>,
+    ip_bits: u32,
+) -> NetResponse needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    nt_validate_outbound_headers(req.headers, extra_headers)?
+    let wire: Vec<u8> = http_encode_request(req, extra_headers, cfg.user_agent)?
+    let wire_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire)
+    defer std.bytes.Bytes.zeroize(mut wire_bytes)
+    let req_default_ms: u64 = effective_timeout_ms(cfg.request_timeout_ms, policy.request_timeout_ms)
+    let timeout_ms: u64 = effective_timeout_ms(req.timeout_ms, req_default_ms)
+    let connect_ms: u64 = nt_effective_connect_ms(cfg, policy, timeout_ms)
+    let max_body: u64 = nt_effective_max_body(cfg, req.max_response_bytes)
+    let max_headers: u32 = nt_effective_max_headers(cfg.max_headers)
+    let deadline_ns: u64 = nt_deadline_ns(timeout_ms)
+    let conn_ts: std.os.Timespec = nt_timespec_from_ms(connect_ms)
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), req.port), Option<std.os.Timespec>.Some(conn_ts))?
+    } catch {
+        e => fail nt_map_io_err(e, "connect", connect_ms)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    nt_set_nonblocking(fd, timeout_ms)?
+    nt_send_all_nb(fd, wire_bytes, deadline_ns, timeout_ms)?
+    std.bytes.Bytes.zeroize(mut wire_bytes)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let known_target: Option<u64> = Option<u64>.None
+    let parsed_head: bool = false
+    let head_offset: u64 = 0u64
+    let interim_count: u32 = 0u32
+    let body_wire_limit: u64 = nt_sat_add(max_body, NT_MAX_HEADER_BYTES)
+    loop {
+        if known_target is .Some(target) {
+            if rx.len() >= target {
+                break
+            }
+        }
+        let want: u64 = if known_target is .Some(target) {
+            std.num.min<u64>(NT_RECV_CHUNK_BYTES, target - rx.len())
+        } else {
+            NT_RECV_CHUNK_BYTES
+        }
+        let got: u64 = nt_recv_some_nb(fd, mut rx, want, deadline_ns, timeout_ms)?
+        if got == 0u64 {
+            break
+        }
+        while !parsed_head {
+            let rx_slice: [u8] = rx.view_of()
+            if nt_find_header_end(rx_slice, head_offset) is .Some(hend) {
+                let hdr_len: u64 = hend - head_offset
+                if hdr_len > NT_MAX_HEADER_BYTES {
+                    fail NetError.BodyTooLarge { len: hdr_len, limit: NT_MAX_HEADER_BYTES }
+                }
+                let cur_slice: [u8] = rx_slice[head_offset..rx_slice.len()]
+                let head: NtResponseHead = nt_decode_response_head(cur_slice, max_headers)?
+                let abs_body_start: u64 = head_offset + head.body_start
+                if nt_status_is_interim(head.status) {
+                    let _ = nt_inspect_framing(head.headers)?
+                    interim_count += 1u32
+                    if interim_count > NT_MAX_INTERIM_RESPONSES {
+                        fail NetError.Malformed { detail: "too many interim 1xx HTTP responses" }
+                    }
+                    head_offset = abs_body_start
+                    continue
+                }
+                nt_reject_redirect(head.status, head.headers)?
+                let framing: NtBodyFraming = nt_inspect_framing(head.headers)?
+                parsed_head = true
+                if req.method is NetMethod.Head || nt_status_has_no_body(head.status) {
+                    return NetResponse {
+                        status: head.status
+                        reason: head.reason
+                        headers: head.headers
+                        body: Vec.new<u8>()
+                    }
+                }
+                if framing.has_content_length {
+                    if framing.content_length > max_body {
+                        fail NetError.BodyTooLarge { len: framing.content_length, limit: max_body }
+                    }
+                    let target: u64 = nt_sat_add(abs_body_start, framing.content_length)
+                    known_target = Option<u64>.Some(target)
+                } else if !framing.has_chunked {
+                    body_wire_limit = nt_sat_add(abs_body_start, max_body)
+                } else {
+                    body_wire_limit = nt_sat_add(abs_body_start, nt_sat_add(max_body, NT_MAX_HEADER_BYTES))
+                }
+            } else if rx_slice.len() - head_offset > NT_MAX_HEADER_BYTES {
+                fail NetError.BodyTooLarge { len: rx_slice.len() - head_offset, limit: NT_MAX_HEADER_BYTES }
+            } else {
+                break
+            }
+        }
+        if parsed_head && known_target is Option.None && rx.len() > body_wire_limit {
+            fail NetError.BodyTooLarge { len: rx.len(), limit: body_wire_limit }
+        }
+    }
+    let final_slice: [u8] = rx.view_of()
+    let decoded: DecodedHttpResponse = http_decode_response(final_slice, max_body, max_headers)?
+    nt_reject_redirect(decoded.response.status, decoded.response.headers)?
+    decoded.response
+}
+
+/// Drops the first count bytes from a Vec<u8>, preserving the remaining tail.
+priv fn nt_drop_prefix_vec(buf: Vec<u8>, count: u64) -> Vec<u8> {
+    if count >= buf.len() {
+        return Vec.new<u8>()
+    }
+    let slice: [u8] = buf.view_of()
+    nt_slice_to_vec(slice[count..slice.len()])
+}
+
+/// Finds the index just past the last LF byte in xs, or 0 if none is present.
+priv fn nt_last_lf_end(xs: [u8]) -> u64 {
+    let i: u64 = xs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if xs[i] == 10u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+/// Resolves host via std.sys.Dns and validates every returned IP (including ::ffff: mapped IPv6) against policy.
+/// Cloud hostname rules validate every resolved IP against non-public deny classes without requiring an IP/CIDR rule;
+/// IP-literal hosts, loopback hosts, and policies containing local/CIDR rules still require full rule matching.
+pub fn resolve_and_pin_host(
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    scheme: str,
+) -> Vec<str> needs { std.sys.Dns } fails { NetError } {
+    let is_ip_literal: bool = nt_try_parse_ip(host) is .Some(_)
+    let host_scope: wrath_sdk.EgressScope = if is_ip_literal {
+        nt_check_resolved_ip(policy, host, port, scheme)?
+        wrath_sdk.EgressScope.None
+    } else {
+        nt_check_egress(policy, host, port, scheme)?
+    }
+    let addrs: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        e => fail NetError.DnsFailed { host: host.clone(), detail: std.text.show(e) }
+    }
+    if addrs.len() == 0u64 {
+        fail NetError.DnsFailed {
+            host: host.clone()
+            detail: "DNS resolution returned no addresses"
+        }
+    }
+    let is_cloud_scope: bool = host_scope == wrath_sdk.EgressScope.Cloud
+    let check_cloud_only: bool = !is_ip_literal
+        && is_cloud_scope
+        && !nt_policy_requires_ip_rule_match(policy)
+    for i in 0u64..addrs.len() {
+        if check_cloud_only {
+            nt_check_resolved_cloud_ip(addrs[i], port, scheme)?
+        } else {
+            nt_check_resolved_ip(policy, addrs[i], port, scheme)?
+        }
+    }
+    addrs
+}
+
+/// Executes a single egress-pinned HTTP/1.1 request (no redirects, no proxy, finite timeouts).
+pub fn http_execute(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    req: NetRequest,
+) -> NetResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { NetError } {
+    if req.secret_refs.len() > 0u64 || req.secret_headers.len() > 0u64 {
+        fail NetError.VaultFailed { detail: "secret_refs require http_execute_with_broker" }
+    }
+    let ip_bits: u32 = nt_prepare_http_ip(cfg, policy, req)?
+    let empty: Vec<NetHeader> = Vec.new<NetHeader>()
+    nt_http_execute_pinned(cfg, policy, req, empty, ip_bits)?
+}
+
+/// Executes a single egress-pinned HTTP/1.1 request with vault EgressBroker header injection.
+pub fn http_execute_with_broker(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    broker: wrath_vault.EgressBroker,
+    snap: wrath_vault.VaultSnapshot,
+    req: NetRequest,
+) -> NetResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { NetError } {
+    // Validate scheme, DNS, and egress policy before extracting any secret from the vault.
+    let ip_bits: u32 = nt_prepare_http_ip(cfg, policy, req)?
+    let b_req = wrath_vault.BrokerRequest {
+        host: req.host.clone()
+        port: req.port
+        scheme: req.scheme.clone()
+        headers: req.secret_headers.clone()
+        secret_refs: req.secret_refs.clone()
+    }
+    let injection: wrath_vault.BrokerInjection = try {
+        wrath_vault.broker_inject(broker, snap, b_req)?
+    } catch {
+        e => fail NetError.VaultFailed { detail: std.text.show(e) }
+    }
+    let extra: Vec<NetHeader> = Vec.with_capacity<NetHeader>(injection.headers.len())
+    for i in 0u64..injection.headers.len() {
+        let hdr = NetHeader {
+            name: injection.headers[i].name.clone()
+            value: injection.headers[i].value.clone()
+        }
+        extra.push(move hdr)
+    }
+    nt_wipe_injected_headers(mut injection.headers)
+    let res: Result<NetResponse, NetError> = try nt_http_execute_pinned(cfg, policy, req, extra, ip_bits)
+    nt_wipe_net_headers(mut extra)
+    match res {
+        Result.Ok { value } => value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Connects to an egress-pinned SSE endpoint and reads up to max_events parsed messages.
+pub fn sse_fetch_events(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    req: NetRequest,
+    max_events: u32,
+) -> Vec<SseMessage> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { NetError } {
+    if req.secret_refs.len() > 0u64 || req.secret_headers.len() > 0u64 {
+        fail NetError.VaultFailed { detail: "secret_refs are not supported by sse_fetch_events" }
+    }
+    nt_check_http_scheme(cfg, policy, req.host, req.port, req.scheme)?
+    let addrs: Vec<str> = resolve_and_pin_host(policy, req.host, req.port, req.scheme)?
+    nt_check_insecure_addrs(cfg, policy, addrs, req.host, req.port, req.scheme)?
+    if max_events == 0u32 {
+        return Vec.new<SseMessage>()
+    }
+    let ip_bits: u32 = nt_first_ipv4_bits(addrs, req.host)?
+    let extra: Vec<NetHeader> = Vec.new<NetHeader>()
+    if !nt_has_header_ci(req.headers, "Accept") {
+        let accept_hdr = NetHeader { name: "Accept", value: "text/event-stream" }
+        extra.push(move accept_hdr)
+    }
+    nt_validate_outbound_headers(req.headers, extra)?
+    let wire: Vec<u8> = http_encode_request(req, extra, cfg.user_agent)?
+    let wire_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire)
+    defer std.bytes.Bytes.zeroize(mut wire_bytes)
+    let req_default_ms: u64 = effective_timeout_ms(cfg.request_timeout_ms, policy.request_timeout_ms)
+    let timeout_ms: u64 = effective_timeout_ms(req.timeout_ms, req_default_ms)
+    let connect_ms: u64 = nt_effective_connect_ms(cfg, policy, timeout_ms)
+    let max_body: u64 = nt_effective_max_body(cfg, req.max_response_bytes)
+    let max_headers: u32 = nt_effective_max_headers(cfg.max_headers)
+    let frame_limit: u64 = std.num.min<u64>(max_body, NET_MAX_SSE_FRAME_BYTES)
+    let deadline_ns: u64 = nt_deadline_ns(timeout_ms)
+    let conn_ts: std.os.Timespec = nt_timespec_from_ms(connect_ms)
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), req.port), Option<std.os.Timespec>.Some(conn_ts))?
+    } catch {
+        e => fail nt_map_io_err(e, "connect", connect_ms)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    nt_set_nonblocking(fd, timeout_ms)?
+    nt_send_all_nb(fd, wire_bytes, deadline_ns, timeout_ms)?
+    std.bytes.Bytes.zeroize(mut wire_bytes)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let body_start: u64 = 0u64
+    let is_chunked: bool = false
+    let content_len_opt: Option<u64> = Option<u64>.None
+    loop {
+        let rx_slice: [u8] = rx.view_of()
+        if nt_find_header_end(rx_slice, 0u64) is .Some(hend) {
+            if hend > NT_MAX_HEADER_BYTES {
+                fail NetError.BodyTooLarge { len: hend, limit: NT_MAX_HEADER_BYTES }
+            }
+            let head: NtResponseHead = nt_decode_response_head(rx_slice, max_headers)?
+            nt_reject_redirect(head.status, head.headers)?
+            if head.status < 200u16 || head.status >= 300u16 {
+                fail NetError.Malformed { detail: "SSE endpoint returned non-2xx status" }
+            }
+            let framing: NtBodyFraming = nt_inspect_framing(head.headers)?
+            is_chunked = framing.has_chunked
+            if framing.has_content_length {
+                if framing.content_length > max_body {
+                    fail NetError.BodyTooLarge { len: framing.content_length, limit: max_body }
+                }
+                content_len_opt = Option<u64>.Some(framing.content_length)
+            }
+            body_start = head.body_start
+            break
+        }
+        if rx.len() > NT_MAX_HEADER_BYTES {
+            fail NetError.BodyTooLarge { len: rx.len(), limit: NT_MAX_HEADER_BYTES }
+        }
+        let got: u64 = nt_recv_some_nb(fd, mut rx, NT_RECV_CHUNK_BYTES, deadline_ns, timeout_ms)?
+        if got == 0u64 {
+            fail NetError.Malformed { detail: "EOF before SSE response headers completed" }
+        }
+    }
+    let rx_init_slice: [u8] = rx.view_of()
+    let init_avail: u64 = rx_init_slice.len() - body_start
+    let init_take: u64 = if content_len_opt is .Some(cl) {
+        std.num.min<u64>(init_avail, cl)
+    } else {
+        init_avail
+    }
+    let pending: Vec<u8> = nt_slice_to_vec(rx_init_slice[body_start..(body_start + init_take)])
+    let events: Vec<SseMessage> = Vec.new<SseMessage>()
+    let max_ev: u64 = max_events.to_u64()
+    if is_chunked {
+        let chunk_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let p_slice: [u8] = pending.view_of()
+        chunk_buf.push_bytes(p_slice)
+        loop {
+            if chunk_buf.len() > nt_sat_add(max_body, NT_MAX_HEADER_BYTES) {
+                fail NetError.BodyTooLarge { len: chunk_buf.len(), limit: max_body }
+            }
+            let got: u64 = nt_recv_some_nb(fd, mut chunk_buf, NT_RECV_CHUNK_BYTES, deadline_ns, timeout_ms)?
+            if got == 0u64 {
+                break
+            }
+        }
+        let cb_slice: [u8] = chunk_buf.view_of()
+        let decoded_body: Vec<u8> = http_decode_chunked(cb_slice, max_body)?
+        let db_slice: [u8] = decoded_body.view_of()
+        let text: str = nt_utf8_or_malformed(db_slice, "SSE stream")?
+        let parsed: SseParseResult = sse_parse_messages(text, frame_limit)?
+        let take_n: u64 = std.num.min<u64>(parsed.messages.len(), max_ev)
+        for i in 0u64..take_n {
+            events.push(parsed.messages[i].clone())
+        }
+        return events
+    }
+    let total_body_read: u64 = pending.len()
+    loop {
+        if total_body_read > max_body {
+            fail NetError.BodyTooLarge { len: total_body_read, limit: max_body }
+        }
+        let p_slice: [u8] = pending.view_of()
+        let safe_end: u64 = nt_last_lf_end(p_slice)
+        if safe_end > 0u64 {
+            let text: str = nt_utf8_or_malformed(p_slice[0u64..safe_end], "SSE stream")?
+            let parsed: SseParseResult = sse_parse_messages(text, frame_limit)?
+            for i in 0u64..parsed.messages.len() {
+                if events.len() >= max_ev {
+                    return events
+                }
+                events.push(parsed.messages[i].clone())
+            }
+            if parsed.consumed > 0u64 {
+                pending = nt_drop_prefix_vec(pending, parsed.consumed)
+            }
+        }
+        if events.len() >= max_ev {
+            return events
+        }
+        if pending.len() > frame_limit {
+            fail NetError.BodyTooLarge { len: pending.len(), limit: frame_limit }
+        }
+        if content_len_opt is .Some(cl) {
+            if total_body_read >= cl {
+                break
+            }
+        }
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+        let want: u64 = if content_len_opt is .Some(cl) {
+            std.num.min<u64>(NT_RECV_CHUNK_BYTES, cl - total_body_read)
+        } else {
+            std.num.min<u64>(NT_RECV_CHUNK_BYTES, nt_sat_add(max_body - total_body_read, 1u64))
+        }
+        let got: u64 = nt_recv_some_nb(fd, mut tmp, want, deadline_ns, timeout_ms)?
+        if got == 0u64 {
+            break
+        }
+        let tmp_slice: [u8] = tmp.view_of()
+        pending.push_bytes(tmp_slice)
+        total_body_read += got
+    }
+    events
+}
+
+/// Performs one egress-pinned TCP framed request/response exchange over IPv4.
+pub fn tcp_exchange(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    payload: [u8],
+    codec: TcpFrameCodec,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { NetError } {
+    let addrs: Vec<str> = resolve_and_pin_host(policy, host, port, "tcp")?
+    let ip_bits: u32 = nt_first_ipv4_bits(addrs, host)?
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    match codec {
+        TcpFrameCodec.Raw => {
+            out_buf.push_bytes(payload)
+        }
+        TcpFrameCodec.Newline => {
+            out_buf.push_bytes(payload)
+            out_buf.push_byte(10u8)
+        }
+        TcpFrameCodec.LengthU32Be => {
+            let max_u32: u64 = std.u32.MAX.to_u64()
+            if payload.len() > max_u32 {
+                fail NetError.BodyTooLarge { len: payload.len(), limit: max_u32 }
+            }
+            out_buf.push_u32_be(payload.len().to_u32())
+            out_buf.push_bytes(payload)
+        }
+    }
+    defer std.bytes.Bytes.zeroize(mut out_buf)
+    let timeout_ms: u64 = effective_timeout_ms(cfg.request_timeout_ms, policy.request_timeout_ms)
+    let connect_ms: u64 = nt_effective_connect_ms(cfg, policy, timeout_ms)
+    let deadline_ns: u64 = nt_deadline_ns(timeout_ms)
+    let max_body: u64 = nt_effective_max_body(cfg, 0u64)
+    let conn_ts: std.os.Timespec = nt_timespec_from_ms(connect_ms)
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), port), Option<std.os.Timespec>.Some(conn_ts))?
+    } catch {
+        e => fail nt_map_io_err(e, "connect", connect_ms)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    nt_set_nonblocking(fd, timeout_ms)?
+    nt_send_all_nb(fd, out_buf, deadline_ns, timeout_ms)?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    match codec {
+        TcpFrameCodec.Raw => {
+            loop {
+                let got: u64 = nt_recv_some_nb(fd, mut rx, NT_RECV_CHUNK_BYTES, deadline_ns, timeout_ms)?
+                if got == 0u64 {
+                    break
+                }
+                if rx.len() > max_body {
+                    fail NetError.BodyTooLarge { len: rx.len(), limit: max_body }
+                }
+            }
+            std.bytes.Bytes.into_vec(move rx)
+        }
+        TcpFrameCodec.Newline => {
+            loop {
+                let got: u64 = nt_recv_some_nb(fd, mut rx, NT_RECV_CHUNK_BYTES, deadline_ns, timeout_ms)?
+                let rx_slice: [u8] = rx.view_of()
+                if nt_find_byte(rx_slice, 0u64, 10u8) is .Some(nl) {
+                    if nl > max_body {
+                        fail NetError.BodyTooLarge { len: nl, limit: max_body }
+                    }
+                    break nt_slice_to_vec(rx_slice[0u64..nl])
+                }
+                if rx.len() > max_body {
+                    fail NetError.BodyTooLarge { len: rx.len(), limit: max_body }
+                }
+                if got == 0u64 {
+                    fail NetError.Malformed { detail: "EOF before newline delimiter in TCP reply" }
+                }
+            }
+        }
+        TcpFrameCodec.LengthU32Be => {
+            while rx.len() < 4u64 {
+                let got: u64 = nt_recv_some_nb(fd, mut rx, 4u64 - rx.len(), deadline_ns, timeout_ms)?
+                if got == 0u64 {
+                    fail NetError.Malformed { detail: "EOF before 4-byte TCP length prefix" }
+                }
+            }
+            let hdr_slice: [u8] = rx.view_of()
+            let frame_len: u64 = (hdr_slice[0u64].to_u64() << 24u64)
+                | (hdr_slice[1u64].to_u64() << 16u64)
+                | (hdr_slice[2u64].to_u64() << 8u64)
+                | hdr_slice[3u64].to_u64()
+            if frame_len > max_body {
+                fail NetError.BodyTooLarge { len: frame_len, limit: max_body }
+            }
+            let target: u64 = 4u64 + frame_len
+            while rx.len() < target {
+                let want: u64 = std.num.min<u64>(NT_RECV_CHUNK_BYTES, target - rx.len())
+                let got: u64 = nt_recv_some_nb(fd, mut rx, want, deadline_ns, timeout_ms)?
+                if got == 0u64 {
+                    fail NetError.Malformed { detail: "EOF before length-prefixed TCP payload" }
+                }
+            }
+            let full_slice: [u8] = rx.view_of()
+            nt_slice_to_vec(full_slice[4u64..target])
+        }
+    }
+}
+
+/// Sends one egress-pinned UDP datagram and returns the reply datagram (empty when max_reply_bytes is 0).
+pub fn udp_exchange(
+    cfg: HttpClientConfig,
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    payload: [u8],
+    max_reply_bytes: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { NetError } {
+    let addrs: Vec<str> = resolve_and_pin_host(policy, host, port, "udp")?
+    let ip_bits: u32 = nt_first_ipv4_bits(addrs, host)?
+    let timeout_ms: u64 = effective_timeout_ms(cfg.request_timeout_ms, policy.request_timeout_ms)
+    let deadline_ns: u64 = nt_deadline_ns(timeout_ms)
+    let fd: std.os.Fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        e => fail nt_map_io_err(e, "bind_udp", timeout_ms)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    nt_set_nonblocking(fd, timeout_ms)?
+    nt_send_to_nb(fd, ip_bits, port, payload, deadline_ns, timeout_ms)?
+    if max_reply_bytes == 0u64 {
+        return Vec.new<u8>()
+    }
+    let reply_cap: u64 = std.num.min<u64>(max_reply_bytes, NT_MAX_UDP_DATAGRAM_BYTES)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        nt_check_deadline(deadline_ns, "recv_from", timeout_ms)?
+        let attempt: Result<std.sys.DatagramInfo, std.sys.IoError> = try std.sys.Net.recv_from(fd, mut rx, reply_cap)
+        match attempt {
+            Result.Ok { value: info } => {
+                if info.addr == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), port) {
+                    if rx.len() > reply_cap {
+                        fail NetError.BodyTooLarge { len: rx.len(), limit: reply_cap }
+                    }
+                    return std.bytes.Bytes.into_vec(move rx)
+                }
+                rx.clear()
+            }
+            Result.Err { error } => {
+                if error.kind is std.sys.IoKind.WouldBlock {
+                    nt_check_deadline(deadline_ns, "recv_from", timeout_ms)?
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else if error.kind is std.sys.IoKind.Other { code } && code == std.os.EMSGSIZE {
+                    let over: u64 = nt_sat_add(reply_cap, 1u64)
+                    fail NetError.BodyTooLarge { len: over, limit: reply_cap }
+                } else {
+                    fail nt_map_io_err(error, "recv_from", timeout_ms)
+                }
+            }
+        }
+    }
+}

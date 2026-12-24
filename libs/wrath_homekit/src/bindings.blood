@@ -1,0 +1,1494 @@
+namespace wrath_homekit
+
+/// Returns true if `xs` contains `needle`.
+priv fn hm_str_vec_has(xs: Vec<str>, needle: str) -> bool {
+    for item in xs {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the latest FactSnapshot payload matching `tag` (last index breaks timestamp ties).
+priv fn hm_latest_fact_payload(facts: Vec<wrath_traits.FactSnapshot>, tag: str) -> Option<str> {
+    let best: Option<u64> = Option<u64>.None
+    let best_ts: i64 = 0i64
+    for i in 0u64..facts.len() {
+        if facts.get_view(i) is .Some(fact) {
+            if fact.trait_tag == tag {
+                if best is .None || fact.timestamp_ns >= best_ts {
+                    best = .Some(i)
+                    best_ts = fact.timestamp_ns
+                }
+            }
+        }
+    }
+    let .Some(idx) = best else {
+        return Option<str>.None
+    }
+    match facts.get_view(idx) {
+        .Some(f) => .Some(f.payload_json.clone())
+        .None => Option<str>.None
+    }
+}
+
+/// Parses a JSON object for a fact payload or fails with HapError.InvalidValue.
+priv fn hm_parse_fact_object(raw: str, tag: str) -> std.json.Value fails { HapError } {
+    let .Some(val) = hm_try_parse_json(raw) else {
+        fail .InvalidValue { detail: "malformed JSON in ${tag} fact" }
+    }
+    if !val.is_object() {
+        fail .InvalidValue { detail: "${tag} fact payload must be a JSON object" }
+    }
+    move val
+}
+
+/// Clones a borrowed Option<str>.
+priv fn hm_clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone())
+        .None => Option<str>.None
+    }
+}
+
+/// Constructs a HapCharacteristic with standard optional defaults.
+priv fn hm_make_char(
+    iid: u64,
+    char_type: str,
+    format: str,
+    move perms: Vec<str>,
+    move value_json: Option<str>,
+    unit: Option<str>,
+    description: Option<str>,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    min_step: Option<f64>,
+    move valid_values: Vec<i32>,
+    response_policy: wrath_traits.ResponsePolicy,
+    write_order: u8,
+    trait_tag: str,
+    field: str,
+) -> HapCharacteristic {
+    HapCharacteristic {
+        iid: iid
+        char_type: char_type.clone()
+        format: format.clone()
+        perms: move perms
+        value_json: move value_json
+        unit: hm_clone_opt_str(unit)
+        description: hm_clone_opt_str(description)
+        min_value: min_value
+        max_value: max_value
+        min_step: min_step
+        valid_values: move valid_values
+        ev: false
+        response_policy: response_policy
+        write_order: write_order
+        trait_tag: trait_tag.clone()
+        field: field.clone()
+    }
+}
+
+/// Builds an AccessoryInformation (0x3E) service for a bridged accessory or bridge root.
+priv fn hm_build_info_service(
+    start_iid: u64,
+    name: str,
+    manufacturer: str,
+    model: str,
+    serial: str,
+    firmware: str,
+) -> HapService {
+    let c_id = hm_make_char(
+        start_iid + 1u64, "14", "bool", ["pw"], Option<str>.None,
+        Option<str>.None, .Some("Identify"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "identify@1", "identify",
+    )
+    let c_mfg = hm_make_char(
+        start_iid + 2u64, "20", "string", ["pr"], .Some(std.json.encode(manufacturer)),
+        Option<str>.None, .Some("Manufacturer"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "accessory_info@1", "manufacturer",
+    )
+    let c_mod = hm_make_char(
+        start_iid + 3u64, "21", "string", ["pr"], .Some(std.json.encode(model)),
+        Option<str>.None, .Some("Model"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "accessory_info@1", "model",
+    )
+    let c_name = hm_make_char(
+        start_iid + 4u64, "23", "string", ["pr"], .Some(std.json.encode(name)),
+        Option<str>.None, .Some("Name"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "name@1", "value",
+    )
+    let c_ser = hm_make_char(
+        start_iid + 5u64, "30", "string", ["pr"], .Some(std.json.encode(serial)),
+        Option<str>.None, .Some("Serial Number"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "accessory_info@1", "serial_number",
+    )
+    let c_fw = hm_make_char(
+        start_iid + 6u64, "52", "string", ["pr"], .Some(std.json.encode(firmware)),
+        Option<str>.None, .Some("Firmware Revision"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "accessory_info@1", "firmware_revision",
+    )
+    HapService {
+        iid: start_iid
+        service_type: "3E"
+        primary: false
+        hidden: false
+        linked: []
+        characteristics: [move c_id, move c_mfg, move c_mod, move c_name, move c_ser, move c_fw]
+    }
+}
+
+/// Default manufacturer string matching Rust `labels::DEFAULT_MANUFACTURER`.
+priv const HM_DEFAULT_MANUFACTURER: str = "Wrath"
+
+/// Maximum manufacturer or model length matching Rust `labels::MAX_INFO_CHARS`.
+priv const HM_MAX_INFO_BYTES: u64 = 64u64
+
+/// Sort key ordering device maker metadata facts chronologically with deterministic tie-breaks.
+priv struct HmMakerFactKey {
+    idx: u64
+    ts: i64
+    tag: str
+}
+
+/// Returns a human-readable model label matching Rust `labels::kind_words`.
+priv fn hm_device_kind_model(kind: wrath_traits.DeviceKind) -> str {
+    match kind {
+        wrath_traits.DeviceKind.Alarm => "Alarm"
+        wrath_traits.DeviceKind.Camera => "Camera"
+        wrath_traits.DeviceKind.Vacuum => "Vacuum"
+        wrath_traits.DeviceKind.Printer => "Printer"
+        wrath_traits.DeviceKind.Lock => "Lock"
+        wrath_traits.DeviceKind.Valve => "Valve"
+        wrath_traits.DeviceKind.GarageDoor => "Garage door"
+        wrath_traits.DeviceKind.Cover => "Blind"
+        wrath_traits.DeviceKind.Thermostat => "Thermostat"
+        wrath_traits.DeviceKind.MediaPlayer => "Media player"
+        wrath_traits.DeviceKind.Fan => "Fan"
+        wrath_traits.DeviceKind.Light => "Light"
+        wrath_traits.DeviceKind.Outlet => "Outlet"
+        wrath_traits.DeviceKind.Switch => "Switch"
+        wrath_traits.DeviceKind.Sensor => "Sensor"
+        wrath_traits.DeviceKind.Energy => "Energy"
+        wrath_traits.DeviceKind.Weather => "Weather"
+        wrath_traits.DeviceKind.Helper => "Helper"
+        wrath_traits.DeviceKind.Generic => "Device"
+    }
+}
+
+/// Extracts and sanitizes a non-empty string field from a JSON object (None when absent or blank).
+priv fn hm_info_text_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(val) = obj.get_view(key) else {
+        return Option<str>.None
+    }
+    let .Some(raw) = val.as_str() else {
+        return Option<str>.None
+    }
+    let clean: str = wrath_sdk.sanitize_name(raw, HM_MAX_INFO_BYTES)
+    if clean.len() == 0u64 {
+        Option<str>.None
+    } else {
+        .Some(move clean)
+    }
+}
+
+/// Resolves `(manufacturer, model)` matching Rust `labels::DeviceLabels`: applies `camera.info@1`
+/// and `esphome.node_info@1` overrides (`manufacturer` before `vendor`, `model`), defaulting to
+/// `"Wrath"` and `hm_device_kind_model(kind)`.
+priv fn hm_resolve_device_maker(
+    kind: wrath_traits.DeviceKind,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> (str, str) {
+    let mfg: str = HM_DEFAULT_MANUFACTURER
+    let mdl: str = hm_device_kind_model(kind)
+    let order: Vec<HmMakerFactKey> = []
+    for i in 0u64..facts.len() {
+        if facts.get_view(i) is .Some(fact) {
+            if fact.trait_tag == "camera.info@1" || fact.trait_tag == "esphome.node_info@1" {
+                order.push(HmMakerFactKey {
+                    idx: i
+                    ts: fact.timestamp_ns
+                    tag: fact.trait_tag.clone()
+                })
+            }
+        }
+    }
+    if order.is_empty() {
+        return (move mfg, move mdl)
+    }
+    if order.len() > 1u64 {
+        order.sort_by(|a: HmMakerFactKey, b: HmMakerFactKey| -> std.Ordering {
+            if a.ts < b.ts {
+                return std.Ordering.Less
+            }
+            if a.ts > b.ts {
+                return std.Ordering.Greater
+            }
+            let to: std.Ordering = std.text.cmp(a.tag, b.tag)
+            if to != std.Ordering.Equal {
+                return to
+            }
+            if a.idx < b.idx {
+                std.Ordering.Less
+            } else if a.idx > b.idx {
+                std.Ordering.Greater
+            } else {
+                std.Ordering.Equal
+            }
+        })
+    }
+    for entry in order {
+        if facts.get_view(entry.idx) is .Some(fact) {
+            if hm_try_parse_json(fact.payload_json) is .Some(obj) {
+                if obj.is_object() {
+                    if hm_info_text_field(obj, "manufacturer") is .Some(m) {
+                        mfg = m.clone()
+                    } else if hm_info_text_field(obj, "vendor") is .Some(v) {
+                        mfg = v.clone()
+                    }
+                    if hm_info_text_field(obj, "model") is .Some(md) {
+                        mdl = md.clone()
+                    }
+                }
+            }
+        }
+    }
+    (move mfg, move mdl)
+}
+
+/// Returns true if a characteristic bound to `field` on `spec` should be treated as writable.
+/// Fail-closed: unknown/unlisted fields on a writable trait return true.
+priv fn hm_binding_is_writable(spec: wrath_traits.TraitSpec, field_name: str) -> bool {
+    match spec.control {
+        wrath_traits.TraitControl.ReadOnly => return false
+        wrath_traits.TraitControl.Writable { .. } => {}
+    }
+    for f in spec.fields {
+        if f.canonical == field_name || hm_str_vec_has(f.aliases, field_name) {
+            return f.writable
+        }
+    }
+    true
+}
+
+/// Collects all declarative HapBinding rows from wrath_traits.TraitSpec.hap_bindings in sorted order.
+pub fn hap_bindings_from_registry(reg: wrath_traits.TraitRegistry) -> Vec<wrath_traits.HapBinding> {
+    let out: Vec<wrath_traits.HapBinding> = []
+    let tags: Vec<str> = wrath_traits.registry_tags(reg)
+    for tag in tags {
+        if wrath_traits.registry_get(reg, tag) is .Some(spec) {
+            for b in spec.hap_bindings {
+                out.push(b.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns true for built-in critical trait families (lock, cover, alarm, valve), including .request variants.
+priv fn hm_is_critical_trait(tag: str) -> bool {
+    let low: str = std.text.ascii_lower_str(std.text.trim(tag))
+    let at_opt: Option<u64> = try {
+        .Some(std.text.find(low, "@")?)
+    } catch {
+        std.NotFound { .. } => Option<u64>.None
+    }
+    let name: str = match at_opt {
+        .Some(idx) => low[0u64..idx].clone()
+        .None => low.clone()
+    }
+    let dot_opt: Option<u64> = try {
+        .Some(std.text.find(name, ".")?)
+    } catch {
+        std.NotFound { .. } => Option<u64>.None
+    }
+    let base: str = match dot_opt {
+        .Some(idx) => name[0u64..idx].clone()
+        .None => name.clone()
+    }
+    base == "lock" || base == "cover" || base == "alarm" || base == "valve"
+}
+
+/// Resolves the fail-closed ResponsePolicy for `tag` from `reg` and built-in critical families.
+priv fn hm_policy_for_trait(reg: wrath_traits.TraitRegistry, tag: str) -> wrath_traits.ResponsePolicy {
+    if hm_is_critical_trait(tag) {
+        return wrath_traits.ResponsePolicy.SuppressIfCritical
+    }
+    if wrath_traits.registry_safety(reg, tag) is .Some(safety) {
+        if safety == wrath_traits.SafetyClass.Critical {
+            return wrath_traits.ResponsePolicy.SuppressIfCritical
+        }
+    }
+    wrath_traits.ResponsePolicy.Allow
+}
+
+/// Upgrades characteristics on critical traits (and all writable chars when `device_has_critical`
+/// has no individually critical trait in `reg`) to `ResponsePolicy.SuppressIfCritical`.
+priv fn hm_enforce_services_critical_policy(
+    reg: wrath_traits.TraitRegistry,
+    mut services: Vec<HapService>,
+    device_has_critical: bool,
+) {
+    let found_explicit: bool = false
+    for svc in mut services {
+        for ch in mut svc.characteristics {
+            if hm_policy_for_trait(reg, ch.trait_tag) == wrath_traits.ResponsePolicy.SuppressIfCritical {
+                ch.response_policy = wrath_traits.ResponsePolicy.SuppressIfCritical
+                found_explicit = true
+            }
+        }
+    }
+    if device_has_critical && !found_explicit {
+        for svc in mut services {
+            for ch in mut svc.characteristics {
+                if hm_str_vec_has(ch.perms, "pw") {
+                    ch.response_policy = wrath_traits.ResponsePolicy.SuppressIfCritical
+                }
+            }
+        }
+    }
+}
+
+/// Verifies fail-closed policy across mapped services (including hand-written custom FSMs):
+/// returns Err if any writable critical characteristic does not declare SuppressIfCritical.
+pub fn hap_check_service_critical_policies(
+    reg: wrath_traits.TraitRegistry,
+    services: Vec<HapService>,
+) fails { HapError } {
+    for svc in services {
+        for ch in svc.characteristics {
+            if !hm_str_vec_has(ch.perms, "pw") {
+                continue
+            }
+            let must_suppress: bool = hm_policy_for_trait(reg, ch.trait_tag)
+                == wrath_traits.ResponsePolicy.SuppressIfCritical
+            if must_suppress && ch.response_policy != wrath_traits.ResponsePolicy.SuppressIfCritical {
+                fail .PermissionDenied {
+                    detail: "writable critical characteristic ${ch.trait_tag}.${ch.field} must declare SuppressIfCritical"
+                }
+            }
+        }
+    }
+}
+
+/// Verifies fail-closed policy: returns Err if any critical trait binding violates response suppression rules.
+pub fn hap_check_critical_policies(
+    reg: wrath_traits.TraitRegistry,
+    bindings: Vec<wrath_traits.HapBinding>,
+) fails { HapError } {
+    for b in bindings {
+        let is_crit: bool = hm_policy_for_trait(reg, b.trait_tag)
+            == wrath_traits.ResponsePolicy.SuppressIfCritical
+        if is_crit {
+            let writable: bool = match wrath_traits.registry_get(reg, b.trait_tag) {
+                .Some(spec) => hm_binding_is_writable(spec, b.field)
+                .None => true
+            }
+            if writable && b.response_policy != wrath_traits.ResponsePolicy.SuppressIfCritical {
+                fail .PermissionDenied {
+                    detail: "writable critical binding ${b.trait_tag}.${b.field} must declare SuppressIfCritical"
+                }
+            }
+        }
+    }
+}
+
+/// Parses a garage-door state string into HAP CurrentDoorState (0..=4).
+priv fn hm_door_state_code(s: str) -> Option<i32> {
+    let low: str = std.text.ascii_lower_str(std.text.trim(s))
+    if low == "open" { return .Some(0i32) }
+    if low == "closed" { return .Some(1i32) }
+    if low == "opening" { return .Some(2i32) }
+    if low == "closing" { return .Some(3i32) }
+    if low == "stopped" || low == "open_timeout" || low == "closed_timeout" {
+        return .Some(4i32)
+    }
+    Option<i32>.None
+}
+
+/// Extracts HAP CurrentDoorState JSON from a cover@1 object (never reads position).
+priv fn hm_extract_door_current(obj: std.json.Value) -> Option<str> {
+    let .Some(v) = obj.get_view("state") else {
+        return Option<str>.None
+    }
+    if v.as_str() is .Some(s) {
+        if hm_door_state_code(s) is .Some(code) {
+            return .Some("${code}")
+        }
+        return Option<str>.None
+    }
+    if v.as_i64() is .Some(n) {
+        if n >= 0i64 && n <= 4i64 {
+            return .Some("${n}")
+        }
+    }
+    Option<str>.None
+}
+
+/// Extracts HAP TargetDoorState JSON from a cover@1 object (infers only when target_state absent).
+priv fn hm_extract_door_target(obj: std.json.Value) -> Option<str> {
+    if obj.get_view("target_state") is .Some(tv) {
+        if !tv.is_null() {
+            if tv.as_str() is .Some(s) {
+                let low: str = std.text.ascii_lower_str(std.text.trim(s))
+                if low == "open" { return .Some("0") }
+                if low == "closed" { return .Some("1") }
+                return Option<str>.None
+            }
+            if tv.as_i64() is .Some(n) {
+                if n == 0i64 || n == 1i64 {
+                    return .Some("${n}")
+                }
+            }
+            return Option<str>.None
+        }
+    }
+    let .Some(sv) = obj.get_view("state") else {
+        return Option<str>.None
+    }
+    if sv.as_str() is .Some(s) {
+        let low: str = std.text.ascii_lower_str(std.text.trim(s))
+        if low == "open" || low == "opening" { return .Some("0") }
+        if low == "closed" || low == "closing" { return .Some("1") }
+    }
+    Option<str>.None
+}
+
+/// Maps a cover@1 garage-door fact to HAP GarageDoorOpener service (never deriving current state from position).
+pub fn hap_map_garage_door(
+    start_iid: u64,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> HapService fails { HapError } {
+    let cur_val: Option<str> = Option<str>.None
+    let tgt_val: Option<str> = Option<str>.None
+    let obs_val: Option<str> = .Some("false")
+    if hm_latest_fact_payload(facts, "cover@1") is .Some(raw) {
+        let obj: std.json.Value = hm_parse_fact_object(raw, "cover@1")?
+        cur_val = hm_extract_door_current(obj)
+        tgt_val = hm_extract_door_target(obj)
+        if obj.get_view("obstruction_detected") is .Some(ov) {
+            if ov.as_bool() is .Some(b) {
+                obs_val = .Some(if b { "true" } else { "false" })
+            }
+        } else if obj.get_view("obstruction") is .Some(ov) {
+            if ov.as_bool() is .Some(b) {
+                obs_val = .Some(if b { "true" } else { "false" })
+            }
+        } else if obj.get_view("obstructed") is .Some(ov) {
+            if ov.as_bool() is .Some(b) {
+                obs_val = .Some(if b { "true" } else { "false" })
+            }
+        }
+    }
+    let c_cur = hm_make_char(
+        start_iid + 1u64, "E", "uint8", ["pr", "ev"], move cur_val,
+        Option<str>.None, .Some("Current Door State"),
+        .Some(0.0f64), .Some(4.0f64), .Some(1.0f64), [0i32, 1i32, 2i32, 3i32, 4i32],
+        wrath_traits.ResponsePolicy.SuppressIfCritical, 10u8, "cover@1", "state",
+    )
+    let c_tgt = hm_make_char(
+        start_iid + 2u64, "32", "uint8", ["pr", "pw", "ev"], move tgt_val,
+        Option<str>.None, .Some("Target Door State"),
+        .Some(0.0f64), .Some(1.0f64), .Some(1.0f64), [0i32, 1i32],
+        wrath_traits.ResponsePolicy.SuppressIfCritical, 10u8, "cover@1", "target_state",
+    )
+    let c_obs = hm_make_char(
+        start_iid + 3u64, "24", "bool", ["pr", "ev"], move obs_val,
+        Option<str>.None, .Some("Obstruction Detected"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.SuppressIfCritical, 10u8, "cover@1", "obstruction_detected",
+    )
+    HapService {
+        iid: start_iid
+        service_type: "41"
+        primary: true
+        hidden: false
+        linked: []
+        characteristics: [move c_cur, move c_tgt, move c_obs]
+    }
+}
+
+/// Parses a thermostat mode or HVAC action token into 0 (off/idle), 1 (heat), 2 (cool), 3 (auto).
+priv fn hm_thermo_mode_code(v: std.json.Value) -> Option<i32> {
+    if v.as_i64() is .Some(n) {
+        if n >= 0i64 && n <= 3i64 {
+            return .Some(n.to_i32())
+        }
+        return Option<i32>.None
+    }
+    if v.as_str() is .Some(s) {
+        let low: str = std.text.ascii_lower_str(std.text.trim(s))
+        if low == "off" || low == "idle" || low == "fan" { return .Some(0i32) }
+        if low == "heat" || low == "heating" { return .Some(1i32) }
+        if low == "cool" || low == "cooling" { return .Some(2i32) }
+        if low == "auto" || low == "heat_cool" || low == "heatcool" { return .Some(3i32) }
+    }
+    Option<i32>.None
+}
+
+/// Extracts CurrentHeatingCoolingState: hvac_action -> heating/cooling bools -> current_mode (never mode).
+priv fn hm_extract_thermo_current(obj: std.json.Value) -> Option<str> {
+    if obj.get_view("hvac_action") is .Some(av) {
+        if hm_thermo_mode_code(av) is .Some(code) {
+            if code <= 2i32 {
+                return .Some("${code}")
+            }
+        }
+    }
+    let has_heating: bool = false
+    let is_heating: bool = false
+    if obj.get_view("heating") is .Some(hv) {
+        if hv.as_bool() is .Some(b) {
+            has_heating = true
+            is_heating = b
+        }
+    }
+    let has_cooling: bool = false
+    let is_cooling: bool = false
+    if obj.get_view("cooling") is .Some(cv) {
+        if cv.as_bool() is .Some(b) {
+            has_cooling = true
+            is_cooling = b
+        }
+    }
+    if is_heating { return .Some("1") }
+    if is_cooling { return .Some("2") }
+    if has_heating || has_cooling { return .Some("0") }
+    if obj.get_view("current_mode") is .Some(cmv) {
+        if hm_thermo_mode_code(cmv) is .Some(code) {
+            let clamped: i32 = if code > 2i32 { 2i32 } else { code }
+            return .Some("${clamped}")
+        }
+    }
+    Option<str>.None
+}
+
+/// Reads the first present finite numeric key from `obj` (up to 3 candidate keys).
+priv fn hm_first_opt_f64_3(obj: std.json.Value, k1: str, k2: str, k3: str) -> Option<f64> {
+    if obj.get_view(k1) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) { return .Some(n) }
+        }
+    }
+    if obj.get_view(k2) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) { return .Some(n) }
+        }
+    }
+    if obj.get_view(k3) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) { return .Some(n) }
+        }
+    }
+    Option<f64>.None
+}
+
+/// Formats an optional finite f64 into an optional compact JSON string.
+priv fn hm_opt_f64_to_json(opt: Option<f64>) -> Option<str> {
+    let .Some(v) = opt else {
+        return Option<str>.None
+    }
+    if !std.f64.is_finite(v) {
+        return Option<str>.None
+    }
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    if clean == std.f64.trunc(clean) && clean >= -9007199254740991.0f64 && clean <= 9007199254740991.0f64 {
+        return .Some("${clean.to_i64()}")
+    }
+    .Some(std.json.encode(clean))
+}
+
+/// Clamps an optional setpoint to the HAP thermostat safe range (10.0..=35.0 C).
+priv fn hm_opt_setpoint_json(opt: Option<f64>) -> Option<str> {
+    match opt {
+        .Some(v) => hm_opt_f64_to_json(.Some(hm_clamp_f64_range(v, 10.0f64, 35.0f64)))
+        .None => Option<str>.None
+    }
+}
+
+/// Maps a thermostat@1 fact to HAP Thermostat service (current mode from hvac_action/heating/cooling, dual keys).
+pub fn hap_map_thermostat(
+    start_iid: u64,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> HapService fails { HapError } {
+    let cur_mode: Option<str> = Option<str>.None
+    let tgt_mode: Option<str> = Option<str>.None
+    let cur_temp: Option<str> = Option<str>.None
+    let tgt_temp: Option<str> = Option<str>.None
+    let heat_thr: Option<str> = Option<str>.None
+    let cool_thr: Option<str> = Option<str>.None
+    let disp_units: Option<str> = .Some("0")
+    if hm_latest_fact_payload(facts, "thermostat@1") is .Some(raw) {
+        let obj: std.json.Value = hm_parse_fact_object(raw, "thermostat@1")?
+        cur_mode = hm_extract_thermo_current(obj)
+        if obj.get_view("mode") is .Some(mv) {
+            if hm_thermo_mode_code(mv) is .Some(code) {
+                tgt_mode = .Some("${code}")
+            }
+        } else if obj.get_view("target_mode") is .Some(mv) {
+            if hm_thermo_mode_code(mv) is .Some(code) {
+                tgt_mode = .Some("${code}")
+            }
+        }
+        cur_temp = hm_opt_f64_to_json(hm_first_opt_f64_3(obj, "current_celsius", "current_c", "current_temp"))
+        tgt_temp = hm_opt_setpoint_json(hm_first_opt_f64_3(obj, "target_celsius", "target_c", "target_temp"))
+        heat_thr = hm_opt_setpoint_json(
+            hm_first_opt_f64_3(obj, "heat_setpoint_celsius", "heating_threshold", "heating_threshold_temperature"),
+        )
+        cool_thr = hm_opt_setpoint_json(
+            hm_first_opt_f64_3(obj, "cool_setpoint_celsius", "cooling_threshold", "cooling_threshold_temperature"),
+        )
+        if obj.get_view("display_units") is .Some(uv) {
+            if uv.as_str() is .Some(s) {
+                let low: str = std.text.ascii_lower_str(std.text.trim(s))
+                if low == "fahrenheit" || low == "f" {
+                    disp_units = .Some("1")
+                } else if low == "celsius" || low == "c" {
+                    disp_units = .Some("0")
+                }
+            } else if uv.as_i64() is .Some(n) {
+                disp_units = .Some(if n == 0i64 { "0" } else { "1" })
+            }
+        }
+    }
+    let c_cm = hm_make_char(
+        start_iid + 1u64, "F", "uint8", ["pr", "ev"], move cur_mode,
+        Option<str>.None, .Some("Current Heating Cooling State"),
+        .Some(0.0f64), .Some(2.0f64), .Some(1.0f64), [0i32, 1i32, 2i32],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "thermostat@1", "hvac_action",
+    )
+    let c_tm = hm_make_char(
+        start_iid + 2u64, "33", "uint8", ["pr", "pw", "ev"], move tgt_mode,
+        Option<str>.None, .Some("Target Heating Cooling State"),
+        .Some(0.0f64), .Some(3.0f64), .Some(1.0f64), [0i32, 1i32, 2i32, 3i32],
+        wrath_traits.ResponsePolicy.Allow, 5u8, "thermostat@1", "mode",
+    )
+    let c_ct = hm_make_char(
+        start_iid + 3u64, "11", "float", ["pr", "ev"], move cur_temp,
+        .Some("celsius"), .Some("Current Temperature"),
+        .Some(0.0f64), .Some(100.0f64), .Some(0.1f64), [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "thermostat@1", "current_celsius",
+    )
+    let c_tt = hm_make_char(
+        start_iid + 4u64, "35", "float", ["pr", "pw", "ev"], move tgt_temp,
+        .Some("celsius"), .Some("Target Temperature"),
+        .Some(10.0f64), .Some(35.0f64), .Some(0.1f64), [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "thermostat@1", "target_celsius",
+    )
+    let c_du = hm_make_char(
+        start_iid + 5u64, "36", "uint8", ["pr", "pw", "ev"], move disp_units,
+        Option<str>.None, .Some("Temperature Display Units"),
+        .Some(0.0f64), .Some(1.0f64), .Some(1.0f64), [0i32, 1i32],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "thermostat@1", "display_units",
+    )
+    let c_ht = hm_make_char(
+        start_iid + 6u64, "12", "float", ["pr", "pw", "ev"], move heat_thr,
+        .Some("celsius"), .Some("Heating Threshold Temperature"),
+        .Some(10.0f64), .Some(35.0f64), .Some(0.1f64), [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "thermostat@1", "heating_threshold",
+    )
+    let c_clt = hm_make_char(
+        start_iid + 7u64, "D", "float", ["pr", "pw", "ev"], move cool_thr,
+        .Some("celsius"), .Some("Cooling Threshold Temperature"),
+        .Some(10.0f64), .Some(35.0f64), .Some(0.1f64), [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "thermostat@1", "cooling_threshold",
+    )
+    HapService {
+        iid: start_iid
+        service_type: "4A"
+        primary: true
+        hidden: false
+        linked: []
+        characteristics: [move c_cm, move c_tm, move c_ct, move c_tt, move c_du, move c_ht, move c_clt]
+    }
+}
+
+/// Parses a lock state token into 0 (unlocked), 1 (secured/locked), 2 (jammed), 3 (unknown).
+priv fn hm_lock_state_code(v: std.json.Value) -> Option<i32> {
+    if v.as_i64() is .Some(n) {
+        if n >= 0i64 && n <= 3i64 {
+            return .Some(n.to_i32())
+        }
+        return Option<i32>.None
+    }
+    if v.as_str() is .Some(s) {
+        let low: str = std.text.ascii_lower_str(std.text.trim(s))
+        if low == "unlocked" || low == "unsecured" { return .Some(0i32) }
+        if low == "secured" || low == "locked" { return .Some(1i32) }
+        if low == "jammed" { return .Some(2i32) }
+        if low == "unknown" { return .Some(3i32) }
+    }
+    Option<i32>.None
+}
+
+/// Maps a lock@1 fact to HAP LockMechanism service with fail-closed critical response policy.
+pub fn hap_map_lock(
+    start_iid: u64,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> HapService fails { HapError } {
+    let cur_val: Option<str> = Option<str>.None
+    let tgt_val: Option<str> = Option<str>.None
+    if hm_latest_fact_payload(facts, "lock@1") is .Some(raw) {
+        let obj: std.json.Value = hm_parse_fact_object(raw, "lock@1")?
+        if obj.get_view("state") is .Some(sv) {
+            if hm_lock_state_code(sv) is .Some(code) {
+                cur_val = .Some("${code}")
+                if code == 0i32 || code == 1i32 {
+                    tgt_val = .Some("${code}")
+                }
+            }
+        }
+        if cur_val is .None {
+            if obj.get_view("current_state") is .Some(cv) {
+                if hm_lock_state_code(cv) is .Some(code) {
+                    cur_val = .Some("${code}")
+                    if code == 0i32 || code == 1i32 {
+                        tgt_val = .Some("${code}")
+                    }
+                }
+            }
+        }
+        if cur_val is .None {
+            if obj.get_view("locked") is .Some(lv) {
+                if lv.as_bool() is .Some(is_locked) {
+                    let code: i32 = if is_locked { 1i32 } else { 0i32 }
+                    cur_val = .Some("${code}")
+                    tgt_val = .Some("${code}")
+                }
+            }
+        }
+        if obj.get_view("target_state") is .Some(tv) {
+            if !tv.is_null() {
+                tgt_val = match hm_lock_state_code(tv) {
+                    .Some(code) => if code == 0i32 || code == 1i32 { .Some("${code}") } else { Option<str>.None }
+                    .None => Option<str>.None
+                }
+            }
+        }
+    }
+    let c_cur = hm_make_char(
+        start_iid + 1u64, "1D", "uint8", ["pr", "ev"], move cur_val,
+        Option<str>.None, .Some("Lock Current State"),
+        .Some(0.0f64), .Some(3.0f64), .Some(1.0f64), [0i32, 1i32, 2i32, 3i32],
+        wrath_traits.ResponsePolicy.SuppressIfCritical, 10u8, "lock@1", "state",
+    )
+    let c_tgt = hm_make_char(
+        start_iid + 2u64, "1E", "uint8", ["pr", "pw", "ev"], move tgt_val,
+        Option<str>.None, .Some("Lock Target State"),
+        .Some(0.0f64), .Some(1.0f64), .Some(1.0f64), [0i32, 1i32],
+        wrath_traits.ResponsePolicy.SuppressIfCritical, 10u8, "lock@1", "target_state",
+    )
+    HapService {
+        iid: start_iid
+        service_type: "45"
+        primary: true
+        hidden: false
+        linked: []
+        characteristics: [move c_cur, move c_tgt]
+    }
+}
+
+/// Returns true if `svc` already contains a characteristic with normalized short UUID `ctype`.
+priv fn hm_service_has_char(svc: HapService, ctype: str) -> bool {
+    for ch in svc.characteristics {
+        if hm_norm_short_uuid(ch.char_type) == ctype {
+            return true
+        }
+    }
+    false
+}
+
+/// Merges `incoming` into `services` by normalized short service_type (first characteristic wins).
+priv fn hm_merge_service(mut services: Vec<HapService>, move incoming: HapService) {
+    let target_type: str = hm_norm_short_uuid(incoming.service_type)
+    for svc in mut services {
+        if hm_norm_short_uuid(svc.service_type) == target_type {
+            let rev: Vec<HapCharacteristic> = []
+            while incoming.characteristics.try_pop() is .Some(ch) {
+                rev.push(move ch)
+            }
+            while rev.try_pop() is .Some(ch) {
+                let ctype: str = hm_norm_short_uuid(ch.char_type)
+                if !hm_service_has_char(svc, ctype) {
+                    svc.characteristics.push(move ch)
+                }
+            }
+            return
+        }
+    }
+    services.push(move incoming)
+}
+
+/// Infers HAP format string from a TraitSpec field type.
+priv fn hm_hap_format_for_field(
+    spec: wrath_traits.TraitSpec,
+    field_name: str,
+    transform: wrath_traits.ValueTransform,
+) -> str {
+    match transform {
+        wrath_traits.ValueTransform.EnumOrder { .. } => return "uint8"
+        wrath_traits.ValueTransform.Custom { codec } => {
+            if codec == "brightness_3tier" || codec == "color_temp_mireds" {
+                return "int"
+            }
+        }
+        wrath_traits.ValueTransform.Identity
+        | wrath_traits.ValueTransform.Linear { .. }
+        | wrath_traits.ValueTransform.Reciprocal { .. } => {}
+    }
+    for f in spec.fields {
+        if f.canonical == field_name || hm_str_vec_has(f.aliases, field_name) {
+            return match f.ty {
+                wrath_traits.FieldType.Scalar { scalar } => match scalar {
+                    wrath_traits.ScalarType.Bool => "bool"
+                    wrath_traits.ScalarType.Int { .. } => "int"
+                    wrath_traits.ScalarType.Number { .. } => "float"
+                    wrath_traits.ScalarType.Enum { .. } => "uint8"
+                    wrath_traits.ScalarType.Const { .. }
+                    | wrath_traits.ScalarType.String { .. } => "string"
+                }
+                wrath_traits.FieldType.Array { .. }
+                | wrath_traits.FieldType.Object => "string"
+            }
+        }
+    }
+    "string"
+}
+
+/// Extracted numeric bounds, step, and valid enum values for a declarative HAP characteristic.
+priv struct HmConstraints {
+    min_value: Option<f64>
+    max_value: Option<f64>
+    min_step: Option<f64>
+    valid_values: Vec<i32>
+}
+
+/// Appends contiguous enum wire codes 0..count (clamped to i32.MAX) to `out`.
+priv fn hm_push_enum_indices(mut out: Vec<i32>, count: u64) {
+    for i in 0u64..count {
+        if i <= 2147483647u64 {
+            out.push(i.to_i32())
+        }
+    }
+}
+
+/// Derives min_value, max_value, min_step, and valid_values from a HapBinding transform and FieldSpec.
+priv fn hm_binding_constraints(
+    reg: wrath_traits.TraitRegistry,
+    trait_tag: str,
+    field_name: str,
+    transform: wrath_traits.ValueTransform,
+) -> HmConstraints {
+    let min_v: Option<f64> = Option<f64>.None
+    let max_v: Option<f64> = Option<f64>.None
+    let step_v: Option<f64> = Option<f64>.None
+    let valid_vals: Vec<i32> = []
+    match transform {
+        wrath_traits.ValueTransform.EnumOrder { values } => {
+            if !values.is_empty() {
+                min_v = .Some(0.0f64)
+                max_v = .Some((values.len() - 1u64).to_f64())
+                step_v = .Some(1.0f64)
+                hm_push_enum_indices(mut valid_vals, values.len())
+            }
+        }
+        wrath_traits.ValueTransform.Custom { codec } => {
+            if codec == "brightness_3tier" {
+                min_v = .Some(0.0f64)
+                max_v = .Some(100.0f64)
+                step_v = .Some(1.0f64)
+            } else if codec == "color_temp_mireds" {
+                min_v = .Some(140.0f64)
+                max_v = .Some(500.0f64)
+                step_v = .Some(1.0f64)
+            }
+        }
+        wrath_traits.ValueTransform.Linear { scale: _, offset: _, clamp } => {
+            if clamp is .Some(cb) {
+                min_v = .Some(cb.min)
+                max_v = .Some(cb.max)
+            }
+        }
+        wrath_traits.ValueTransform.Reciprocal { numerator: _, clamp } => {
+            if clamp is .Some(cb) {
+                min_v = .Some(cb.min)
+                max_v = .Some(cb.max)
+            }
+        }
+        wrath_traits.ValueTransform.Identity => {
+            if wrath_traits.registry_get(reg, trait_tag) is .Some(spec) {
+                for f in spec.fields {
+                    if f.canonical == field_name || hm_str_vec_has(f.aliases, field_name) {
+                        match f.ty {
+                            wrath_traits.FieldType.Scalar { scalar } => match scalar {
+                                wrath_traits.ScalarType.Int { unit: _, bounds } => {
+                                    if bounds is .Some(cb) {
+                                        min_v = .Some(cb.min)
+                                        max_v = .Some(cb.max)
+                                    }
+                                    step_v = .Some(1.0f64)
+                                }
+                                wrath_traits.ScalarType.Number { unit: _, bounds, step } => {
+                                    if bounds is .Some(cb) {
+                                        min_v = .Some(cb.min)
+                                        max_v = .Some(cb.max)
+                                    }
+                                    step_v = step
+                                }
+                                wrath_traits.ScalarType.Enum { values, allow_int: _ } => {
+                                    if !values.is_empty() {
+                                        min_v = .Some(0.0f64)
+                                        max_v = .Some((values.len() - 1u64).to_f64())
+                                        step_v = .Some(1.0f64)
+                                        hm_push_enum_indices(mut valid_vals, values.len())
+                                    }
+                                }
+                                wrath_traits.ScalarType.Bool
+                                | wrath_traits.ScalarType.Const { .. }
+                                | wrath_traits.ScalarType.String { .. } => {}
+                            }
+                            wrath_traits.FieldType.Array { .. }
+                            | wrath_traits.FieldType.Object => {}
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    HmConstraints {
+        min_value: min_v
+        max_value: max_v
+        min_step: step_v
+        valid_values: move valid_vals
+    }
+}
+
+/// Builds a HapCharacteristic from a declarative HapBinding row and retained facts.
+priv fn hm_char_from_binding(
+    reg: wrath_traits.TraitRegistry,
+    b: wrath_traits.HapBinding,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> HapCharacteristic fails { HapError } {
+    let val_json: Option<str> = Option<str>.None
+    if hm_latest_fact_payload(facts, b.trait_tag) is .Some(raw) {
+        let obj: std.json.Value = hm_parse_fact_object(raw, b.trait_tag)?
+        let is_obj_codec: bool = match b.transform {
+            wrath_traits.ValueTransform.Custom { codec } => {
+                codec == "brightness_3tier" || codec == "color_temp_mireds"
+            }
+            wrath_traits.ValueTransform.Identity
+            | wrath_traits.ValueTransform.Linear { .. }
+            | wrath_traits.ValueTransform.EnumOrder { .. }
+            | wrath_traits.ValueTransform.Reciprocal { .. } => false
+        }
+        if is_obj_codec {
+            val_json = .Some(hap_apply_transform(b.transform, raw)?)
+        } else if obj.get_view(b.field) is .Some(fv) {
+            if !fv.is_null() {
+                let encoded: str = std.json.encode(fv)
+                val_json = .Some(hap_apply_transform(b.transform, encoded)?)
+            }
+        }
+    }
+    let writable: bool = match wrath_traits.registry_get(reg, b.trait_tag) {
+        .Some(spec) => hm_binding_is_writable(spec, b.field)
+        .None => false
+    }
+    let fmt: str = match wrath_traits.registry_get(reg, b.trait_tag) {
+        .Some(spec) => hm_hap_format_for_field(spec, b.field, b.transform)
+        .None => "string"
+    }
+    let perms: Vec<str> = if writable { ["pr", "pw", "ev"] } else { ["pr", "ev"] }
+    let ctype: str = hm_norm_short_uuid(b.char_type)
+    let cs: HmConstraints = hm_binding_constraints(reg, b.trait_tag, b.field, b.transform)
+    let HmConstraints { min_value, max_value, min_step, valid_values } = move cs
+    hm_make_char(
+        0u64, ctype, fmt, move perms, move val_json,
+        Option<str>.None, Option<str>.None,
+        min_value, max_value, min_step, move valid_values,
+        b.response_policy, b.write_order, b.trait_tag, b.field,
+    )
+}
+
+/// Extracts an optional boolean field from a fact payload by trait tag and field key.
+priv fn hm_fact_bool_json(
+    facts: Vec<wrath_traits.FactSnapshot>,
+    tag: str,
+    key: str,
+) -> Option<str> fails { HapError } {
+    let .Some(raw) = hm_latest_fact_payload(facts, tag) else {
+        return Option<str>.None
+    }
+    let obj: std.json.Value = hm_parse_fact_object(raw, tag)?
+    if obj.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return .Some(if b { "true" } else { "false" })
+        }
+    }
+    Option<str>.None
+}
+
+/// Extracts an optional numeric field (clamped) from a fact payload as JSON.
+priv fn hm_fact_num_json(
+    facts: Vec<wrath_traits.FactSnapshot>,
+    tag: str,
+    key: str,
+    lo: f64,
+    hi: f64,
+) -> Option<str> fails { HapError } {
+    let .Some(raw) = hm_latest_fact_payload(facts, tag) else {
+        return Option<str>.None
+    }
+    let obj: std.json.Value = hm_parse_fact_object(raw, tag)?
+    if obj.get_view(key) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) {
+                return hm_opt_f64_to_json(.Some(hm_clamp_f64_range(n, lo, hi)))
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Builds a Lightbulb (0x43) service allowing coexisting Hue/Saturation and ColorTemperature.
+priv fn hm_build_lightbulb(
+    reg: wrath_traits.TraitRegistry,
+    traits: Vec<str>,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> HapService fails { HapError } {
+    let chars: Vec<HapCharacteristic> = []
+    let on_pol: wrath_traits.ResponsePolicy = hm_policy_for_trait(reg, "switch@1")
+    let on_val: Option<str> = match hm_fact_bool_json(facts, "switch@1", "on")? {
+        .Some(v) => .Some(v.clone())
+        .None => hm_fact_bool_json(facts, "on_off@1", "on")?
+    }
+    chars.push(hm_make_char(
+        0u64, "25", "bool", ["pr", "pw", "ev"], move on_val,
+        Option<str>.None, .Some("On"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        on_pol, 5u8, "switch@1", "on",
+    ))
+    if hm_str_vec_has(traits, "brightness@1") {
+        let bri_pol: wrath_traits.ResponsePolicy = hm_policy_for_trait(reg, "brightness@1")
+        let bri_val: Option<str> = Option<str>.None
+        if hm_latest_fact_payload(facts, "brightness@1") is .Some(raw) {
+            let b: i32 = hap_brightness_from_fact(raw)?
+            bri_val = .Some("${b}")
+        }
+        chars.push(hm_make_char(
+            0u64, "8", "int", ["pr", "pw", "ev"], move bri_val,
+            .Some("percentage"), .Some("Brightness"),
+            .Some(0.0f64), .Some(100.0f64), .Some(1.0f64), [],
+            bri_pol, 10u8, "brightness@1", "level",
+        ))
+    }
+    if hm_str_vec_has(traits, "color@1") {
+        let col_pol: wrath_traits.ResponsePolicy = hm_policy_for_trait(reg, "color@1")
+        let hue_val: Option<str> = hm_fact_num_json(facts, "color@1", "hue", 0.0f64, 360.0f64)?
+        let sat_val: Option<str> = hm_fact_num_json(facts, "color@1", "saturation", 0.0f64, 100.0f64)?
+        chars.push(hm_make_char(
+            0u64, "13", "float", ["pr", "pw", "ev"], move hue_val,
+            .Some("arcdegrees"), .Some("Hue"),
+            .Some(0.0f64), .Some(360.0f64), .Some(1.0f64), [],
+            col_pol, 10u8, "color@1", "hue",
+        ))
+        chars.push(hm_make_char(
+            0u64, "2F", "float", ["pr", "pw", "ev"], move sat_val,
+            .Some("percentage"), .Some("Saturation"),
+            .Some(0.0f64), .Some(100.0f64), .Some(1.0f64), [],
+            col_pol, 10u8, "color@1", "saturation",
+        ))
+    }
+    if hm_str_vec_has(traits, "color_temp@1") {
+        let ct_pol: wrath_traits.ResponsePolicy = hm_policy_for_trait(reg, "color_temp@1")
+        let ct_val: Option<str> = Option<str>.None
+        if hm_latest_fact_payload(facts, "color_temp@1") is .Some(raw) {
+            let m: i32 = hap_color_temp_from_fact(raw)?
+            ct_val = .Some("${m}")
+        }
+        chars.push(hm_make_char(
+            0u64, "CE", "int", ["pr", "pw", "ev"], move ct_val,
+            Option<str>.None, .Some("Color Temperature"),
+            .Some(140.0f64), .Some(500.0f64), .Some(1.0f64), [],
+            ct_pol, 10u8, "color_temp@1", "mireds",
+        ))
+    }
+    HapService {
+        iid: 0u64
+        service_type: "43"
+        primary: false
+        hidden: false
+        linked: []
+        characteristics: move chars
+    }
+}
+
+/// Parses a humidifier@1 mode value into wrath_traits.HumidifierMode (0=auto, 1=humidifier, 2=dehumidifier).
+priv fn hm_humidifier_mode_from_val(v: std.json.Value) -> Option<wrath_traits.HumidifierMode> {
+    if v.as_i64() is .Some(n) {
+        if n >= 0i64 && n <= 2i64 {
+            return wrath_traits.humidifier_mode_from_code(n.to_u8())
+        }
+        return Option<wrath_traits.HumidifierMode>.None
+    }
+    if v.as_str() is .Some(s) {
+        let low: str = std.text.ascii_lower_str(std.text.trim(s))
+        if low == "auto" { return .Some(wrath_traits.HumidifierMode.Auto) }
+        if low == "humidifier" { return .Some(wrath_traits.HumidifierMode.Humidifier) }
+        if low == "dehumidifier" { return .Some(wrath_traits.HumidifierMode.Dehumidifier) }
+    }
+    Option<wrath_traits.HumidifierMode>.None
+}
+
+/// Maps a humidifier@1 fact to HAP HumidifierDehumidifier ("BD") with 0=auto, 1=humidifier, 2=dehumidifier.
+priv fn hm_build_humidifier(
+    reg: wrath_traits.TraitRegistry,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> HapService fails { HapError } {
+    let pol: wrath_traits.ResponsePolicy = hm_policy_for_trait(reg, "humidifier@1")
+    let active_val: Option<str> = Option<str>.None
+    let is_on: Option<bool> = Option<bool>.None
+    let mode_opt: Option<wrath_traits.HumidifierMode> = Option<wrath_traits.HumidifierMode>.None
+    let tgt_pct: Option<str> = Option<str>.None
+    if hm_latest_fact_payload(facts, "humidifier@1") is .Some(raw) {
+        let obj: std.json.Value = hm_parse_fact_object(raw, "humidifier@1")?
+        if obj.get_view("on") is .Some(ov) {
+            if ov.as_bool() is .Some(b) {
+                is_on = .Some(b)
+                active_val = .Some(if b { "1" } else { "0" })
+            }
+        }
+        if obj.get_view("mode") is .Some(mv) {
+            mode_opt = hm_humidifier_mode_from_val(mv)
+        }
+        if obj.get_view("target_percent") is .Some(tv) {
+            if tv.as_f64() is .Some(n) {
+                if std.f64.is_finite(n) {
+                    tgt_pct = hm_opt_f64_to_json(.Some(hm_clamp_f64_range(n, 0.0f64, 100.0f64)))
+                }
+            }
+        }
+    }
+    let tgt_mode: Option<str> = match mode_opt {
+        .Some(m) => {
+            let code: u8 = wrath_traits.humidifier_mode_code(m)
+            .Some("${code}")
+        }
+        .None => Option<str>.None
+    }
+    let is_off: bool = match is_on {
+        .Some(b) => !b
+        .None => false
+    }
+    let cur_state: Option<str> = if is_off {
+        .Some("0")
+    } else {
+        match mode_opt {
+            .Some(wrath_traits.HumidifierMode.Auto) => .Some("1")
+            .Some(wrath_traits.HumidifierMode.Humidifier) => .Some("2")
+            .Some(wrath_traits.HumidifierMode.Dehumidifier) => .Some("3")
+            .None => Option<str>.None
+        }
+    }
+    let c_act = hm_make_char(
+        0u64, "B0", "uint8", ["pr", "pw", "ev"], move active_val,
+        Option<str>.None, .Some("Active"),
+        .Some(0.0f64), .Some(1.0f64), .Some(1.0f64), [0i32, 1i32],
+        pol, 5u8, "humidifier@1", "on",
+    )
+    let c_cur = hm_make_char(
+        0u64, "B3", "uint8", ["pr", "ev"], move cur_state,
+        Option<str>.None, .Some("Current Humidifier Dehumidifier State"),
+        .Some(0.0f64), .Some(3.0f64), .Some(1.0f64), [0i32, 1i32, 2i32, 3i32],
+        pol, 10u8, "humidifier@1", "mode",
+    )
+    let c_tgt = hm_make_char(
+        0u64, "B4", "uint8", ["pr", "pw", "ev"], move tgt_mode,
+        Option<str>.None, .Some("Target Humidifier Dehumidifier State"),
+        .Some(0.0f64), .Some(2.0f64), .Some(1.0f64), [0i32, 1i32, 2i32],
+        pol, 8u8, "humidifier@1", "mode",
+    )
+    let c_thr = hm_make_char(
+        0u64, "CA", "float", ["pr", "pw", "ev"], move tgt_pct,
+        .Some("percentage"), .Some("Relative Humidity Humidifier Threshold"),
+        .Some(0.0f64), .Some(100.0f64), .Some(1.0f64), [],
+        pol, 10u8, "humidifier@1", "target_percent",
+    )
+    HapService {
+        iid: 0u64
+        service_type: "BD"
+        primary: false
+        hidden: false
+        linked: []
+        characteristics: [move c_act, move c_cur, move c_tgt, move c_thr]
+    }
+}
+
+/// Maps fallback single-trait services for standard catalog traits not already covered by bindings.
+priv fn hm_add_standard_fallbacks(
+    mut functional: Vec<HapService>,
+    reg: wrath_traits.TraitRegistry,
+    device: wrath_traits.ProjectedDevice,
+    facts: Vec<wrath_traits.FactSnapshot>,
+    covered_traits: Vec<str>,
+    is_light: bool,
+) fails { HapError } {
+    let has_on: bool = hm_str_vec_has(device.traits, "on_off@1")
+    let has_sw: bool = hm_str_vec_has(device.traits, "switch@1")
+    let has_out: bool = hm_str_vec_has(device.traits, "outlet@1")
+    let has_fan: bool = hm_str_vec_has(device.traits, "fan@1")
+    if !is_light && (has_on || has_sw || has_out || has_fan) {
+        if !hm_str_vec_has(covered_traits, "on_off@1")
+            && !hm_str_vec_has(covered_traits, "switch@1")
+            && !hm_str_vec_has(covered_traits, "outlet@1")
+            && !hm_str_vec_has(covered_traits, "fan@1")
+        {
+            let svc_type: str = if device.kind == wrath_traits.DeviceKind.Outlet || has_out {
+                "47"
+            } else if device.kind == wrath_traits.DeviceKind.Fan || has_fan {
+                "40"
+            } else {
+                "49"
+            }
+            let src_tag: str = if has_on {
+                "on_off@1"
+            } else if has_sw {
+                "switch@1"
+            } else if has_out {
+                "outlet@1"
+            } else {
+                "fan@1"
+            }
+            let on_v: Option<str> = hm_fact_bool_json(facts, src_tag, "on")?
+            let on_pol: wrath_traits.ResponsePolicy = hm_policy_for_trait(reg, src_tag)
+            let c_on = hm_make_char(
+                0u64, "25", "bool", ["pr", "pw", "ev"], move on_v,
+                Option<str>.None, .Some("On"),
+                Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+                on_pol, 10u8, src_tag, "on",
+            )
+            let svc = HapService {
+                iid: 0u64
+                service_type: move svc_type
+                primary: false
+                hidden: false
+                linked: []
+                characteristics: [move c_on]
+            }
+            hm_merge_service(mut functional, move svc)
+        }
+    }
+    if hm_str_vec_has(device.traits, "temperature@1") && !hm_str_vec_has(covered_traits, "temperature@1") {
+        let tv: Option<str> = hm_fact_num_json(facts, "temperature@1", "celsius", -100.0f64, 200.0f64)?
+        let c_t = hm_make_char(
+            0u64, "11", "float", ["pr", "ev"], move tv,
+            .Some("celsius"), .Some("Current Temperature"),
+            .Some(-100.0f64), .Some(200.0f64), .Some(0.1f64), [],
+            wrath_traits.ResponsePolicy.Allow, 10u8, "temperature@1", "celsius",
+        )
+        let svc = HapService {
+            iid: 0u64
+            service_type: "8A"
+            primary: false
+            hidden: false
+            linked: []
+            characteristics: [move c_t]
+        }
+        hm_merge_service(mut functional, move svc)
+    }
+    if hm_str_vec_has(device.traits, "humidity@1") && !hm_str_vec_has(covered_traits, "humidity@1") {
+        let hv: Option<str> = hm_fact_num_json(facts, "humidity@1", "percent", 0.0f64, 100.0f64)?
+        let c_h = hm_make_char(
+            0u64, "10", "float", ["pr", "ev"], move hv,
+            .Some("percentage"), .Some("Current Relative Humidity"),
+            .Some(0.0f64), .Some(100.0f64), .Some(1.0f64), [],
+            wrath_traits.ResponsePolicy.Allow, 10u8, "humidity@1", "percent",
+        )
+        let svc = HapService {
+            iid: 0u64
+            service_type: "82"
+            primary: false
+            hidden: false
+            linked: []
+            characteristics: [move c_h]
+        }
+        hm_merge_service(mut functional, move svc)
+    }
+    if hm_str_vec_has(device.traits, "motion@1") && !hm_str_vec_has(covered_traits, "motion@1") {
+        let mv: Option<str> = hm_fact_bool_json(facts, "motion@1", "detected")?
+        let c_m = hm_make_char(
+            0u64, "22", "bool", ["pr", "ev"], move mv,
+            Option<str>.None, .Some("Motion Detected"),
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+            wrath_traits.ResponsePolicy.Allow, 10u8, "motion@1", "detected",
+        )
+        let svc = HapService {
+            iid: 0u64
+            service_type: "85"
+            primary: false
+            hidden: false
+            linked: []
+            characteristics: [move c_m]
+        }
+        hm_merge_service(mut functional, move svc)
+    }
+    if hm_str_vec_has(device.traits, "battery@1") && !hm_str_vec_has(covered_traits, "battery@1") {
+        let bv: Option<str> = hm_fact_num_json(facts, "battery@1", "level", 0.0f64, 100.0f64)?
+        let c_b = hm_make_char(
+            0u64, "68", "uint8", ["pr", "ev"], move bv,
+            .Some("percentage"), .Some("Battery Level"),
+            .Some(0.0f64), .Some(100.0f64), .Some(1.0f64), [],
+            wrath_traits.ResponsePolicy.Allow, 10u8, "battery@1", "level",
+        )
+        let svc = HapService {
+            iid: 0u64
+            service_type: "96"
+            primary: false
+            hidden: false
+            linked: []
+            characteristics: [move c_b]
+        }
+        hm_merge_service(mut functional, move svc)
+    }
+    if hm_str_vec_has(device.traits, "humidifier@1") && !hm_str_vec_has(covered_traits, "humidifier@1") {
+        let hum_svc: HapService = hm_build_humidifier(reg, facts)?
+        hm_merge_service(mut functional, move hum_svc)
+    }
+}
+
+/// Maps a projected device and its retained facts into ordered HAP services (including AccessoryInformation)
+/// using `serial_prefix` for the AccessoryInformation Serial Number characteristic.
+priv fn hm_map_device_to_services_with_prefix(
+    reg: wrath_traits.TraitRegistry,
+    device: wrath_traits.ProjectedDevice,
+    facts: Vec<wrath_traits.FactSnapshot>,
+    serial_prefix: str,
+) -> Vec<HapService> fails { HapError } {
+    let all_bindings: Vec<wrath_traits.HapBinding> = hap_bindings_from_registry(reg)
+    let device_bindings: Vec<wrath_traits.HapBinding> = []
+    let covered_traits: Vec<str> = []
+    for b in all_bindings {
+        if hm_str_vec_has(device.traits, b.trait_tag) {
+            if !hm_str_vec_has(covered_traits, b.trait_tag) {
+                covered_traits.push(b.trait_tag.clone())
+            }
+            device_bindings.push(b.clone())
+        }
+    }
+    hap_check_critical_policies(reg, device_bindings)?
+
+    let functional: Vec<HapService> = []
+    for b in device_bindings {
+        let stype: str = hm_norm_short_uuid(b.service_type)
+        let ch: HapCharacteristic = hm_char_from_binding(reg, b, facts)?
+        let svc = HapService {
+            iid: 0u64
+            service_type: move stype
+            primary: false
+            hidden: false
+            linked: []
+            characteristics: [move ch]
+        }
+        hm_merge_service(mut functional, move svc)
+    }
+
+    if hm_str_vec_has(device.traits, "cover@1") {
+        let door_svc: HapService = hap_map_garage_door(0u64, facts)?
+        hm_merge_service(mut functional, move door_svc)
+    }
+    if hm_str_vec_has(device.traits, "thermostat@1") {
+        let th_svc: HapService = hap_map_thermostat(0u64, facts)?
+        hm_merge_service(mut functional, move th_svc)
+    }
+    if hm_str_vec_has(device.traits, "lock@1") {
+        let lk_svc: HapService = hap_map_lock(0u64, facts)?
+        hm_merge_service(mut functional, move lk_svc)
+    }
+
+    let is_light: bool = device.kind == wrath_traits.DeviceKind.Light
+        || hm_str_vec_has(device.traits, "brightness@1")
+        || hm_str_vec_has(device.traits, "color@1")
+        || hm_str_vec_has(device.traits, "color_temp@1")
+    if is_light {
+        let lb_svc: HapService = hm_build_lightbulb(reg, device.traits, facts)?
+        hm_merge_service(mut functional, move lb_svc)
+    }
+
+    hm_add_standard_fallbacks(mut functional, reg, device, facts, covered_traits, is_light)?
+
+    functional.sort_by(|a: HapService, b: HapService| -> std.Ordering {
+        let a_bat: bool = hm_norm_short_uuid(a.service_type) == "96"
+        let b_bat: bool = hm_norm_short_uuid(b.service_type) == "96"
+        if a_bat && !b_bat { return std.Ordering.Greater }
+        if !a_bat && b_bat { return std.Ordering.Less }
+        std.text.cmp(a.service_type, b.service_type)
+    })
+
+    let label: str = if device.display_name.len() > 0u64 {
+        device.display_name.clone()
+    } else {
+        device.path.clone()
+    }
+    let seed: str = if device.thing_id.len() > 0u64 {
+        device.thing_id.clone()
+    } else {
+        device.path.clone()
+    }
+    let (manufacturer, model): (str, str) = hm_resolve_device_maker(device.kind, facts)
+    let info: HapService = hm_build_info_service(
+        1u64,
+        label,
+        manufacturer,
+        model,
+        hap_serial_number_with_prefix(serial_prefix, seed),
+        "0.2.0",
+    )
+
+    let out: Vec<HapService> = [move info]
+    let rev_func: Vec<HapService> = []
+    while functional.try_pop() is .Some(svc) {
+        rev_func.push(move svc)
+    }
+    let assigned_primary: bool = false
+    while rev_func.try_pop() is .Some(svc) {
+        let st: str = hm_norm_short_uuid(svc.service_type)
+        if !assigned_primary && st != "3E" && st != "A2" && st != "96" {
+            svc.primary = true
+            assigned_primary = true
+        } else {
+            svc.primary = false
+        }
+        out.push(move svc)
+    }
+
+    hm_enforce_services_critical_policy(reg, mut out, device.has_critical)
+    hap_check_service_critical_policies(reg, out)?
+
+    let next_iid: u64 = 1u64
+    for svc in mut out {
+        svc.iid = next_iid
+        next_iid += 1u64
+        for ch in mut svc.characteristics {
+            ch.iid = next_iid
+            next_iid += 1u64
+        }
+    }
+    out
+}
+
+/// Maps a projected device and its retained facts into ordered HAP services (including AccessoryInformation).
+pub fn hap_map_device_to_services(
+    reg: wrath_traits.TraitRegistry,
+    device: wrath_traits.ProjectedDevice,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> Vec<HapService> fails { HapError } {
+    hm_map_device_to_services_with_prefix(reg, device, facts, "TTM-")?
+}

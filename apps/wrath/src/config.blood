@@ -1,0 +1,410 @@
+namespace wrath
+
+priv const cl_DEFAULT_DATA_DIR: str = "./wrath-data"
+priv const cl_MAX_CONFIG_BYTES: u64 = 33_554_432u64
+priv const cl_MAX_TOKEN_BYTES: u64 = 65_536u64
+priv const cl_LEGACY_TOKEN_FILENAME: str = "bearer.token"
+
+/// Resolved runtime connection and data-directory context from CLI flags, env vars, and wrath.toml.
+priv struct ClResolvedEnv {
+    options: CliOptions
+    data_dir: str
+}
+
+/// Normalizes wildcard and IPv6 loopback bind addresses for IPv4 client dialing (0.0.0.0, ::, ::1 -> 127.0.0.1).
+priv fn cl_normalize_connect_host(host: str) -> str {
+    if host == "0.0.0.0" || host == "::" || host == "::1" {
+        "127.0.0.1"
+    } else {
+        host.clone()
+    }
+}
+
+/// Joins a directory path and leaf filename without duplicate slashes.
+priv fn cl_join_path(dir: str, leaf: str) -> str {
+    let end = dir.len()
+    while end > 1u64 && dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        leaf.clone()
+    } else {
+        let base = dir[0u64..end].clone()
+        if base == "/" { "/$leaf" } else { "$base/$leaf" }
+    }
+}
+
+/// Splits a bind_addr ("host", "host:port", "[::]", or "[::]:port") into (host, port).
+priv fn cl_split_bind_addr(raw: str, default_port: u16) -> (str, u16) fails { CliError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail CliError.InvalidArgs { detail: "bind_addr must not be empty" }
+    }
+    if cl_contains_ctl(trimmed) || cl_contains_ws(trimmed) {
+        fail CliError.InvalidArgs { detail: "bind_addr contains invalid whitespace or control characters" }
+    }
+    if trimmed.byte(0u64) == 91u8 {
+        let .Some(close) = cl_find_byte(trimmed, 93u8) else {
+            fail CliError.InvalidArgs { detail: "bind_addr IPv6 host is missing closing bracket" }
+        }
+        let host_raw = trimmed[1u64..close].clone()
+        if host_raw.len() == 0u64 || cl_find_byte(host_raw, 91u8) is .Some(_) {
+            fail CliError.InvalidArgs { detail: "invalid IPv6 host in bind_addr" }
+        }
+        let port_val: u16 = if close + 1u64 < trimmed.len() {
+            if trimmed.byte(close + 1u64) != 58u8 {
+                fail CliError.InvalidArgs { detail: "invalid port delimiter in bind_addr" }
+            }
+            cl_parse_port_value(trimmed[close + 2u64..trimmed.len()].clone(), "bind_addr")?
+        } else {
+            default_port
+        }
+        return (cl_normalize_connect_host(host_raw), port_val)
+    }
+    match cl_find_byte(trimmed, 58u8) {
+        .Some(colon) => {
+            let host_raw = trimmed[0u64..colon].clone()
+            if host_raw.len() == 0u64 {
+                fail CliError.InvalidArgs { detail: "bind_addr must include a host" }
+            }
+            let port_val = cl_parse_port_value(trimmed[colon + 1u64..trimmed.len()].clone(), "bind_addr")?
+            (cl_normalize_connect_host(host_raw), port_val)
+        }
+        .None => (cl_normalize_connect_host(trimmed), default_port)
+    }
+}
+
+/// Returns true if b is a valid ASCII identifier byte for ${ENV_VAR} scanning.
+priv fn cl_is_env_name_byte(b: u8, first: bool) -> bool {
+    let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+    if first { alpha } else { alpha || (b >= 48u8 && b <= 57u8) }
+}
+
+/// Collects environment values for ${VAR} placeholders in text (unset vars map to "").
+priv fn cl_collect_toml_env(text: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let out: Vec<(str, str)> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if text.byte(i) == 36u8 && text.byte(i + 1u64) == 123u8 {
+            let start = i + 2u64
+            let j = start
+            while j < n && text.byte(j) != 125u8 {
+                j += 1u64
+            }
+            if j < n && j > start {
+                let valid = true
+                for k in start..j {
+                    if !cl_is_env_name_byte(text.byte(k), k == start) {
+                        valid = false
+                        break
+                    }
+                }
+                if valid {
+                    let name = text[start..j].clone()
+                    if seen.insert(name.clone()) {
+                        let val = match std.sys.Env.var(name) {
+                            .Some(v) => v
+                            .None => ""
+                        }
+                        out.push((move name, move val))
+                    }
+                }
+                i = j + 1u64
+            } else {
+                i += 2u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Reads a bounded regular non-symlink UTF-8 file via std.sys.Fs.
+priv fn cl_read_file_nofollow(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { CliError } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail CliError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail CliError.IoFailed { detail: "symlink refused: $path" }
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail CliError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    if raw.len() > max_bytes {
+        fail CliError.IoFailed { detail: "$path exceeds $max_bytes byte limit" }
+    }
+    try {
+        std.bytes.Bytes.into_str(move raw)?
+    } catch {
+        std.Malformed { at } => {
+            fail CliError.IoFailed { detail: "$path is not valid UTF-8 at byte $at" }
+        }
+    }
+}
+
+/// Reads an optional bearer token file (refusing symlinks); returns None when absent or empty.
+priv fn cl_read_optional_token_file(path: str) -> Option<str> needs { std.sys.Fs } fails { CliError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail CliError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    if !exists {
+        return Option<str>.None
+    }
+    let raw = cl_read_file_nofollow(path, cl_MAX_TOKEN_BYTES)?
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return Option<str>.None
+    }
+    if cl_contains_ctl(trimmed) {
+        fail CliError.InvalidArgs { detail: "token file contains invalid control characters" }
+    }
+    .Some(move trimmed)
+}
+
+/// Decodes a JSON-encoded string from FullHubConfig.extra_sections if present.
+priv fn cl_extra_toml_str(extras: Vec<wrath_store.ConfigKv>, key: str) -> Option<str> {
+    let .Some(encoded) = wrath_store.hub_kv_get(extras, key) else {
+        return Option<str>.None
+    }
+    try {
+        .Some(std.json.decode<str>(encoded)?)
+    } catch {
+        std.json.Bad { .. } => Option<str>.None
+    }
+}
+
+/// Strips optional IPv6 brackets and ASCII-lowercases a host string for comparison.
+priv fn cl_host_key(raw: str) -> str {
+    let t = std.text.trim(raw)
+    let inner = if t.len() >= 2u64 && t.byte(0u64) == 91u8 && t.byte(t.len() - 1u64) == 93u8 {
+        t[1u64..t.len() - 1u64].clone()
+    } else {
+        t
+    }
+    std.text.ascii_lower_str(inner)
+}
+
+/// Returns true when target_host is loopback or matches the configured bind_addr host.
+priv fn cl_is_token_host_allowed(target_host: str, cfg_bind_host: Option<str>) -> bool {
+    let key = cl_host_key(target_host)
+    if key.len() == 0u64 {
+        return false
+    }
+    if key == "localhost" || wrath_sdk.is_loopback_host(key, false) {
+        return true
+    }
+    match cfg_bind_host {
+        .Some(bh) => {
+            let bkey = cl_host_key(bh)
+            bkey.len() > 0u64 && key == bkey
+        }
+        .None => false
+    }
+}
+
+/// Probes default wrath.toml locations in precedence order when --config and --url are omitted.
+priv fn cl_discover_config_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let cands: Vec<str> = ["./wrath.toml", "/etc/wrath/wrath.toml"]
+    if std.sys.Env.var("HOME") is .Some(home_raw) {
+        let home = std.text.trim(home_raw)
+        if home.len() > 0u64 && home.byte(0u64) == '/' {
+            cands.push(cl_join_path(home, ".config/wrath/wrath.toml"))
+        }
+    }
+    for i in 0u64..cands.len() {
+        let p = cands[i].clone()
+        let exists = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            return .Some(move p)
+        }
+    }
+    Option<str>.None
+}
+
+/// Resolves CLI options and data_dir from --config/WRATH_CONFIG (or default paths), WRATH_URL,
+/// WRATH_TOKEN/WRATH_BEARER_TOKEN, WRATH_ROOT_TOKEN, and WRATH_DATA_DIR.
+/// Precedence: explicit CLI flags > explicit env vars > WRATH_ROOT_TOKEN > wrath.toml > defaults.
+/// Local/config-sourced root tokens are only attached to loopback or the configured bind_addr host.
+priv fn cl_resolve_env_and_config(base: CliOptions) -> ClResolvedEnv
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { CliError }
+{
+    let opts = base.clone()
+    let data_dir: str = cl_DEFAULT_DATA_DIR
+    let has_env_data_dir = false
+
+    if std.sys.Env.var("WRATH_DATA_DIR") is .Some(dd) {
+        let t = std.text.trim(dd)
+        if t.len() > 0u64 {
+            data_dir = move t
+            has_env_data_dir = true
+        }
+    }
+
+    let env_has_url = false
+    if !opts.has_url && !opts.has_host && !opts.has_port {
+        if std.sys.Env.var("WRATH_URL") is .Some(env_url) {
+            let trimmed = std.text.trim(env_url)
+            if trimmed.len() > 0u64 {
+                cl_set_url(mut opts, trimmed)?
+                env_has_url = true
+            }
+        }
+    }
+
+    let cli_has_token = opts.token is .Some(_)
+    let env_has_token = false
+    let local_tok: Option<str> = Option<str>.None
+    if !cli_has_token {
+        let primary: Option<str> = match std.sys.Env.var("WRATH_TOKEN") {
+            .Some(v) => if v.len() > 0u64 { .Some(move v) } else { Option<str>.None }
+            .None => Option<str>.None
+        }
+        let chosen: Option<str> = match primary {
+            .Some(v) => .Some(move v)
+            .None => match std.sys.Env.var("WRATH_BEARER_TOKEN") {
+                .Some(v) => if v.len() > 0u64 { .Some(move v) } else { Option<str>.None }
+                .None => Option<str>.None
+            }
+        }
+        if chosen is .Some(tok) {
+            if cl_contains_ctl(tok) {
+                fail CliError.InvalidArgs { detail: "WRATH_TOKEN contains invalid control characters" }
+            }
+            opts.token = .Some(move tok)
+            env_has_token = true
+        } else if std.sys.Env.var("WRATH_ROOT_TOKEN") is .Some(rt_env) {
+            let tr = std.text.trim(rt_env)
+            if tr.len() > 0u64 {
+                if cl_contains_ctl(tr) {
+                    fail CliError.InvalidArgs { detail: "WRATH_ROOT_TOKEN contains invalid control characters" }
+                }
+                local_tok = .Some(move tr)
+            }
+        }
+    }
+
+    let explicit_cfg: Option<str> = match opts.config_path {
+        .Some(p) => .Some(p.clone())
+        .None => match std.sys.Env.var("WRATH_CONFIG") {
+            .Some(p) => {
+                let t = std.text.trim(p)
+                if t.len() > 0u64 { .Some(move t) } else { Option<str>.None }
+            }
+            .None => Option<str>.None
+        }
+    }
+    let cfg_path_opt: Option<str> = match explicit_cfg {
+        .Some(p) => .Some(move p)
+        .None => {
+            if !opts.has_url && opts.url is .None && !env_has_url {
+                cl_discover_config_path()
+            } else {
+                Option<str>.None
+            }
+        }
+    }
+
+    let cfg_bind_host: Option<str> = Option<str>.None
+    if cfg_path_opt is .Some(cfg_path) {
+        let text = cl_read_file_nofollow(cfg_path, cl_MAX_CONFIG_BYTES)?
+        let env_pairs = cl_collect_toml_env(text)
+        let full = try {
+            wrath_store.hub_toml_parse(text, env_pairs)?
+        } catch {
+            err => fail CliError.InvalidArgs { detail: "failed to parse config $cfg_path: ${std.text.show(err)}" }
+        }
+        let defaults = wrath_store.daemon_cfg_default()
+        let cfg_bind = full.daemon.bind_addr.clone()
+        if cfg_bind == defaults.bind_addr {
+            if cl_extra_toml_str(full.extra_sections, "bind_addr") is .Some(fb) {
+                if std.text.trim(fb).len() > 0u64 {
+                    cfg_bind = fb
+                }
+            }
+        }
+        let cfg_data_dir = full.daemon.data_dir.clone()
+        if cfg_data_dir == defaults.data_dir {
+            if cl_extra_toml_str(full.extra_sections, "data_dir") is .Some(fd) {
+                if std.text.trim(fd).len() > 0u64 {
+                    cfg_data_dir = fd
+                }
+            }
+        }
+        if !has_env_data_dir && cfg_data_dir.len() > 0u64 {
+            data_dir = cfg_data_dir.clone()
+        }
+        let (bind_host, bind_port) = cl_split_bind_addr(cfg_bind, cl_DEFAULT_PORT)?
+        cfg_bind_host = .Some(bind_host.clone())
+        if !opts.has_url && !env_has_url {
+            if !opts.has_host {
+                cl_set_host(mut opts, bind_host)?
+            }
+            if !opts.has_port {
+                opts.port = bind_port
+            }
+        }
+        if !cli_has_token && !env_has_token && local_tok is .None {
+            if full.daemon.root_token is .Some(rt) {
+                let tr = std.text.trim(rt)
+                if tr.len() > 0u64 {
+                    if cl_contains_ctl(tr) {
+                        fail CliError.InvalidArgs { detail: "daemon.root_token contains invalid control characters" }
+                    }
+                    local_tok = .Some(move tr)
+                }
+            }
+            if local_tok is .None {
+                if full.daemon.root_token_file is .Some(rtf) {
+                    let tf = std.text.trim(rtf)
+                    if tf.len() > 0u64 {
+                        local_tok = cl_read_optional_token_file(tf)?
+                    }
+                }
+            }
+            if local_tok is .None {
+                let paths = wrath_store.store_paths_for(cfg_data_dir)
+                local_tok = cl_read_optional_token_file(paths.access_token_file)?
+                if local_tok is .None {
+                    let legacy = cl_join_path(paths.data_dir, cl_LEGACY_TOKEN_FILENAME)
+                    local_tok = cl_read_optional_token_file(legacy)?
+                }
+            }
+        }
+    }
+
+    if !cli_has_token && !env_has_token {
+        if local_tok is .Some(tok) {
+            if cl_is_token_host_allowed(opts.host, cfg_bind_host) {
+                opts.token = .Some(tok.clone())
+            } else {
+                let warn_host = cl_sanitize_error_detail(opts.host)
+                std.sys.Stdio.eprintln("wrath: warning: local root token not sent to $warn_host (only loopback or configured bind_addr host is allowed)")
+            }
+        }
+    }
+
+    ClResolvedEnv {
+        options: move opts
+        data_dir: move data_dir
+    }
+}

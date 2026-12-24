@@ -1,0 +1,1036 @@
+namespace wrath_net
+
+/// Maximum WebSocket frame and reassembled message payload size accepted by `WsClient` (4 MiB).
+pub const WS_CLIENT_MAX_FRAME_BYTES: u64 = 4_194_304u64
+
+/// RFC 6455 section 1.3 WebSocket handshake GUID appended to `Sec-WebSocket-Key`.
+priv const NT_WSC_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Bounded best-effort timeout in milliseconds when transmitting a close/disconnect frame.
+priv const NT_W18_CLOSE_TIMEOUT_MS: u64 = 1000u64
+
+/// Reassembled RFC 6455 WebSocket message or control frame returned by `ws_try_recv`.
+/// Named `WsMessage` because `wrath_net.WsFrame` in `types.blood` is the raw wire-frame struct.
+@derive(Eq, Show, std.Json)
+pub enum WsMessage {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Ping { data: Vec<u8> }
+    Pong { data: Vec<u8> }
+    Close { code: u16, reason: str }
+}
+
+/// Persistent RFC 6455 WebSocket client (`ws://` over pinned TCP or `wss://` over `TlsCompatConn`).
+/// Call `ws_close` when finished to transmit a masked Close frame and release the socket handle.
+/// Intentionally omits `Show` because `url` may include query-string credentials.
+@derive(Eq)
+pub struct WsClient {
+    pub url: str
+    pub is_open: bool
+    pub max_frame_bytes: u64
+    priv use_tls: bool
+    priv raw_fd: i32
+    priv tls_conn: Option<wrath_hw.TlsCompatConn>
+    priv rx_buf: Vec<u8>
+    priv frag_active: bool
+    priv frag_is_text: bool
+    priv frag_buf: Vec<u8>
+    priv close_sent: bool
+}
+
+/// Result of a single non-blocking or bounded-wait read step on a plain TCP or TLS stream.
+priv enum NtW18ReadResult {
+    Data { bytes: Vec<u8> }
+    WouldBlock
+    Eof
+}
+
+/// Parsed and validated WebSocket target URL components.
+priv struct NtWscTarget {
+    use_tls: bool
+    host: str
+    port: u16
+    path_and_query: str
+}
+
+/// Result of streaming RFC 6455 frame decoding against a buffered byte slice.
+priv enum NtWscDecodeStep {
+    Incomplete
+    Frame { frame: WsFrame, consumed: u64 }
+}
+
+/// Outcome of processing one buffered frame inside `ws_try_recv`.
+priv enum NtWscPollStep {
+    NeedMore
+    Continue
+    Delivered { msg: WsMessage }
+}
+
+// --- Shared Wave 18a egress-pinned TCP/TLS stream helpers (used by ws_client and mqtt_client) ---
+
+/// Resolves and pins `host:port` once under `primary` scheme if allowed, else `fallback` scheme.
+priv fn nt_w18_resolve_pin_scheme(
+    policy: wrath_sdk.EgressPolicy,
+    host: str,
+    port: u16,
+    primary: str,
+    fallback: str,
+) -> Vec<str> needs { std.sys.Dns } fails { NetError } {
+    let is_ip: bool = nt_try_parse_ip(host) is Option.Some(_)
+    let primary_ok: bool = if is_ip {
+        (try nt_check_resolved_ip(policy, host, port, primary)) is Result.Ok
+    } else {
+        (try nt_check_egress(policy, host, port, primary)) is Result.Ok
+    }
+    if primary_ok {
+        return resolve_and_pin_host(policy, host, port, primary)?
+    }
+    let primary_tls: bool = std.text.eq_ignore_ascii_case(primary, "wss")
+        || std.text.eq_ignore_ascii_case(primary, "https")
+        || std.text.eq_ignore_ascii_case(primary, "mqtts")
+    let fallback_plain: bool = std.text.eq_ignore_ascii_case(fallback, "ws")
+        || std.text.eq_ignore_ascii_case(fallback, "http")
+        || std.text.eq_ignore_ascii_case(fallback, "mqtt")
+        || (std.text.eq_ignore_ascii_case(fallback, "tcp") && !std.text.eq_ignore_ascii_case(primary, "mqtts"))
+    if fallback.len() > 0u64 && !(primary_tls && fallback_plain) {
+        let fallback_ok: bool = if is_ip {
+            (try nt_check_resolved_ip(policy, host, port, fallback)) is Result.Ok
+        } else {
+            (try nt_check_egress(policy, host, port, fallback)) is Result.Ok
+        }
+        if fallback_ok {
+            return resolve_and_pin_host(policy, host, port, fallback)?
+        }
+    }
+    resolve_and_pin_host(policy, host, port, primary)?
+}
+
+/// Opens a non-blocking TCP socket to the first validated IPv4 address in `addrs`, returning its raw fd.
+priv fn nt_w18_dial_tcp(
+    addrs: Vec<str>,
+    host: str,
+    port: u16,
+    connect_ms: u64,
+    timeout_ms: u64,
+) -> i32 needs { std.sys.Net } fails { NetError } {
+    let ip_bits: u32 = nt_first_ipv4_bits(addrs, host)?
+    let conn_ts: std.os.Timespec = nt_timespec_from_ms(connect_ms)
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip_bits), port), Option<std.os.Timespec>.Some(conn_ts))?
+    } catch {
+        e => fail nt_map_io_err(e, "connect", connect_ms)
+    }
+    let nb_res: Result<(), NetError> = try nt_set_nonblocking(fd, timeout_ms)
+    match move nb_res {
+        Result.Ok { .. } => std.os.into_raw(move fd)
+        Result.Err { error } => {
+            std.sys.Net.close_quiet(move fd)
+            fail error
+        }
+    }
+}
+
+/// Opens a pinned TLS 1.2/1.3 connection to the first validated IP literal in `addrs`.
+priv fn nt_w18_dial_tls(
+    host: str,
+    addrs: Vec<str>,
+    port: u16,
+    opts: TlsRequestOpts,
+    connect_ms: u64,
+) -> wrath_hw.TlsCompatConn needs { wrath_hw.WrathHwSys } fails { NetError } {
+    let sni: str = nt_tls_effective_server_name(host, opts)
+    let pinned_ip: str = nt_tls_first_ip_literal(addrs, host)?
+    nt_tls_connect_pinned(sni, pinned_ip, port, opts, connect_ms)?
+}
+
+/// Writes all bytes of `data` to either `tls_conn` or `raw_fd` before `deadline_ns`.
+priv fn nt_w18_write_all(
+    use_tls: bool,
+    raw_fd: i32,
+    mut tls_conn: Option<wrath_hw.TlsCompatConn>,
+    data: [u8],
+    deadline_ns: u64,
+    timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if data.len() == 0u64 {
+        return
+    }
+    if use_tls {
+        let c_opt: Option<wrath_hw.TlsCompatConn> = std.mem.replace<Option<wrath_hw.TlsCompatConn>>(
+            mut tls_conn,
+            Option<wrath_hw.TlsCompatConn>.None,
+        )
+        let .Some(conn) = move c_opt else {
+            fail NetError.Io { detail: "write: TLS stream is closed" }
+        }
+        let wr: Result<(), NetError> = try nt_tls_write_all(mut conn, data, deadline_ns, timeout_ms)
+        match move wr {
+            Result.Ok { .. } => {
+                tls_conn = Option<wrath_hw.TlsCompatConn>.Some(move conn)
+            }
+            Result.Err { error } => {
+                wrath_hw.tls_compat_close(mut conn)
+                fail error
+            }
+        }
+        return
+    }
+    if raw_fd < 0i32 {
+        fail NetError.Io { detail: "write: TCP stream is closed" }
+    }
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    defer std.bytes.Bytes.zeroize(mut tx)
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let wr: Result<(), NetError> = try nt_send_all_nb(fd, tx, deadline_ns, timeout_ms)
+    let _: i32 = std.os.into_raw(move fd)
+    match move wr {
+        Result.Ok { .. } => ()
+        Result.Err { error } => fail error
+    }
+}
+
+/// Performs one read attempt up to `max_bytes` on `tls_conn` (waiting up to `wait_ms`) or non-blocking `raw_fd`.
+priv fn nt_w18_read_step(
+    use_tls: bool,
+    raw_fd: i32,
+    mut tls_conn: Option<wrath_hw.TlsCompatConn>,
+    max_bytes: u64,
+    wait_ms: u64,
+    op_name: str,
+    op_timeout_ms: u64,
+) -> NtW18ReadResult needs { std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    if use_tls {
+        let c_opt: Option<wrath_hw.TlsCompatConn> = std.mem.replace<Option<wrath_hw.TlsCompatConn>>(
+            mut tls_conn,
+            Option<wrath_hw.TlsCompatConn>.None,
+        )
+        let .Some(conn) = move c_opt else {
+            return NtW18ReadResult.Eof
+        }
+        let rr: Result<Option<Vec<u8>>, wrath_hw.TlsCompatError> = try wrath_hw.tls_compat_read(
+            mut conn,
+            max_bytes,
+            wait_ms,
+        )
+        tls_conn = Option<wrath_hw.TlsCompatConn>.Some(move conn)
+        return match move rr {
+            Result.Ok { value: Option.None } => NtW18ReadResult.Eof
+            Result.Ok { value: Option.Some(chunk) } => {
+                if chunk.len() == 0u64 {
+                    NtW18ReadResult.WouldBlock
+                } else {
+                    NtW18ReadResult.Data { bytes: move chunk }
+                }
+            }
+            Result.Err { error } => fail nt_map_tls_err(error, op_name, op_timeout_ms)
+        }
+    }
+    if raw_fd < 0i32 {
+        return NtW18ReadResult.Eof
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
+    let _: i32 = std.os.into_raw(move fd)
+    match move rr {
+        Result.Ok { value: n } => {
+            if n == 0u64 {
+                NtW18ReadResult.Eof
+            } else {
+                NtW18ReadResult.Data { bytes: std.bytes.Bytes.into_vec(move buf) }
+            }
+        }
+        Result.Err { error } => {
+            if error.kind is std.sys.IoKind.WouldBlock {
+                NtW18ReadResult.WouldBlock
+            } else {
+                fail nt_map_io_err(error, op_name, op_timeout_ms)
+            }
+        }
+    }
+}
+
+/// Closes whichever underlying TLS or plain TCP handle is open and resets it to its closed sentinel.
+priv fn nt_w18_close_transport(
+    use_tls: bool,
+    mut raw_fd: i32,
+    mut tls_conn: Option<wrath_hw.TlsCompatConn>,
+) needs { std.sys.Net, wrath_hw.WrathHwSys } {
+    if use_tls {
+        let c_opt: Option<wrath_hw.TlsCompatConn> = std.mem.replace<Option<wrath_hw.TlsCompatConn>>(
+            mut tls_conn,
+            Option<wrath_hw.TlsCompatConn>.None,
+        )
+        match move c_opt {
+            Option.Some(conn) => wrath_hw.tls_compat_close(mut conn)
+            Option.None => {}
+        }
+        return
+    }
+    if raw_fd >= 0i32 {
+        let fd_num: i32 = raw_fd
+        raw_fd = -1i32
+        let fd: std.os.Fd = std.os.from_raw(fd_num)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Reads at least one byte from the transport before `deadline_ns`, returning empty vec on clean EOF.
+priv fn nt_w18_read_until_data(
+    use_tls: bool,
+    raw_fd: i32,
+    mut tls_conn: Option<wrath_hw.TlsCompatConn>,
+    max_bytes: u64,
+    deadline_ns: u64,
+    op_name: str,
+    timeout_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    loop {
+        let rem_ms: u64 = nt_tls_remaining_ms(deadline_ns, op_name, timeout_ms)?
+        let wait_ms: u64 = if use_tls {
+            std.num.min<u64>(rem_ms, NT_TLS_POLL_SLICE_MS)
+        } else {
+            0u64
+        }
+        let step: NtW18ReadResult = nt_w18_read_step(
+            use_tls,
+            raw_fd,
+            mut tls_conn,
+            max_bytes,
+            wait_ms,
+            op_name,
+            timeout_ms,
+        )?
+        match move step {
+            NtW18ReadResult.Data { bytes } => return bytes
+            NtW18ReadResult.Eof => return Vec.new<u8>()
+            NtW18ReadResult.WouldBlock => {
+                nt_check_deadline(deadline_ns, op_name, timeout_ms)?
+                if !use_tls {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+            }
+        }
+    }
+}
+
+// --- RFC 6455 WebSocket handshake and frame helpers ---
+
+/// Generates `n` cryptographically random bytes from `std.sys.Random`, failing closed on short read.
+priv fn nt_wsc_random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { NetError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { code } => fail NetError.Io { detail: "random bytes failed: errno ${code}" }
+    }
+    if raw.len() != n {
+        fail NetError.Io { detail: "random bytes returned unexpected length" }
+    }
+    raw
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` value `base64(sha1(key + GUID))`.
+pub fn ws_compute_accept_key(sec_websocket_key: str) -> str {
+    let joined: str = "${sec_websocket_key}${NT_WSC_GUID}"
+    let digest: [u8; 20] = std.crypto.sha1(joined)
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// Parses and validates a `ws://` or `wss://` URL (forbidding userinfo, fragments, and port 0).
+priv fn nt_wsc_parse_url(raw_url: str) -> NtWscTarget fails { NetError } {
+    if nt_tls_authority_has_at(raw_url) {
+        fail NetError.Malformed { detail: "WebSocket URL userinfo is forbidden" }
+    }
+    let u: std.url.Url = try {
+        std.url.parse(raw_url)?
+    } catch {
+        std.Malformed { .. } => fail NetError.Malformed { detail: "invalid WebSocket URL" }
+    }
+    if u.userinfo.len() > 0u64 || u.fragment is Option.Some(_) {
+        fail NetError.Malformed { detail: "WebSocket URL userinfo and fragment are forbidden" }
+    }
+    let use_tls: bool = if u.scheme == "wss" {
+        true
+    } else if u.scheme == "ws" {
+        false
+    } else {
+        fail NetError.Malformed { detail: "unsupported WebSocket URL scheme (expected ws or wss)" }
+    }
+    let host: str = nt_tls_parse_host(u.host)?
+    let port: u16 = match u.port {
+        Option.Some(p) => {
+            if p == 0u16 {
+                fail NetError.Malformed { detail: "WebSocket URL port must be > 0" }
+            }
+            p
+        }
+        Option.None => if use_tls { 443u16 } else { 80u16 }
+    }
+    let base_path: str = if u.path.len() == 0u64 { "/" } else { u.path.clone() }
+    let target: str = match u.query {
+        Option.Some(q) => "${base_path}?${q}"
+        Option.None => move base_path
+    }
+    nt_tls_validate_target(target)?
+    NtWscTarget {
+        use_tls: use_tls
+        host: move host
+        port: port
+        path_and_query: move target
+    }
+}
+
+/// Trims leading and trailing ASCII OWS (space and horizontal tab) from `s`.
+priv fn nt_wsc_trim_ows(s: str) -> str {
+    let n: u64 = s.len()
+    let start: u64 = 0u64
+    while start < n && (s.byte(start) == 32u8 || s.byte(start) == 9u8) {
+        start += 1u64
+    }
+    let end: u64 = n
+    while end > start && (s.byte(end - 1u64) == 32u8 || s.byte(end - 1u64) == 9u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Returns true if any `header_name` entry in `headers` contains comma-separated token `want` (ASCII CI).
+priv fn nt_wsc_headers_have_token_ci(headers: Vec<NetHeader>, header_name: str, want: str) -> bool {
+    for i in 0u64..headers.len() {
+        if !std.text.eq_ignore_ascii_case(headers[i].name, header_name) {
+            continue
+        }
+        let val: str = headers[i].value
+        let n: u64 = val.len()
+        let start: u64 = 0u64
+        while start <= n {
+            let end: u64 = start
+            while end < n && val.byte(end) != 44u8 {
+                end += 1u64
+            }
+            let tok: str = nt_wsc_trim_ows(val[start..end].clone())
+            if tok.len() > 0u64 && std.text.eq_ignore_ascii_case(tok, want) {
+                return true
+            }
+            if end == n {
+                break
+            }
+            start = end + 1u64
+        }
+    }
+    false
+}
+
+/// Validates an HTTP/1.1 101 Switching Protocols WebSocket handshake response head and accept key.
+priv fn nt_wsc_validate_handshake(
+    raw_head: [u8],
+    head: NtResponseHead,
+    expected_accept: str,
+) fails { NetError } {
+    if raw_head.len() < 8u64 || raw_head[7u64] != 49u8 {
+        fail NetError.Malformed { detail: "WebSocket upgrade response must be HTTP/1.1" }
+    }
+    if head.status != 101u16 {
+        fail NetError.Malformed { detail: "WebSocket upgrade rejected with HTTP status ${head.status}" }
+    }
+    if !nt_wsc_headers_have_token_ci(head.headers, "Upgrade", "websocket") {
+        fail NetError.Malformed { detail: "WebSocket upgrade response missing Upgrade: websocket" }
+    }
+    if !nt_wsc_headers_have_token_ci(head.headers, "Connection", "upgrade") {
+        fail NetError.Malformed { detail: "WebSocket upgrade response missing Connection: Upgrade" }
+    }
+    let found_accept: bool = false
+    for i in 0u64..head.headers.len() {
+        if !std.text.eq_ignore_ascii_case(head.headers[i].name, "Sec-WebSocket-Accept") {
+            continue
+        }
+        if found_accept {
+            fail NetError.Malformed { detail: "WebSocket upgrade response has duplicate Sec-WebSocket-Accept" }
+        }
+        let got: str = nt_wsc_trim_ows(head.headers[i].value)
+        if !std.crypto.ct_eq(got, expected_accept) {
+            fail NetError.Malformed { detail: "WebSocket upgrade response has invalid Sec-WebSocket-Accept" }
+        }
+        found_accept = true
+    }
+    if !found_accept {
+        fail NetError.Malformed { detail: "WebSocket upgrade response missing Sec-WebSocket-Accept" }
+    }
+}
+
+/// Encodes a single client-to-server masked RFC 6455 frame up to `max_frame_bytes` (capped at 4 MiB).
+priv fn nt_wsc_encode_client_frame(
+    fin: bool,
+    opcode: WsOpcode,
+    payload: [u8],
+    mask_key: [u8],
+    max_frame_bytes: u64,
+) -> Vec<u8> fails { NetError } {
+    if mask_key.len() != 4u64 {
+        fail NetError.Malformed { detail: "WebSocket mask key must be 4 bytes" }
+    }
+    let plen: u64 = payload.len()
+    if nt_ws_is_control(opcode) && (!fin || plen > 125u64) {
+        fail NetError.Malformed { detail: "WebSocket control frame must be final and <= 125 bytes" }
+    }
+    let limit: u64 = if max_frame_bytes == 0u64 {
+        WS_CLIENT_MAX_FRAME_BYTES
+    } else {
+        std.num.min<u64>(max_frame_bytes, WS_CLIENT_MAX_FRAME_BYTES)
+    }
+    if plen > limit {
+        fail NetError.BodyTooLarge { len: plen, limit: limit }
+    }
+    let b0: u8 = (if fin { 0x80u8 } else { 0x00u8 }) | ws_opcode_to_u8(opcode)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(14u64 + plen)
+    buf.push_byte(b0)
+    if plen <= 125u64 {
+        buf.push_byte(0x80u8 | plen.to_u8())
+    } else if plen <= 65535u64 {
+        buf.push_byte(0x80u8 | 126u8)
+        buf.push_u16_be(plen.to_u16())
+    } else {
+        buf.push_byte(0x80u8 | 127u8)
+        buf.push_u64_be(plen)
+    }
+    buf.push_bytes(mask_key)
+    let masked: Vec<u8> = ws_apply_mask(payload, mask_key)?
+    let masked_slice: [u8] = masked.view_of()
+    buf.push_bytes(masked_slice)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes one RFC 6455 frame incrementally, checking length bounds before waiting for the full payload.
+priv fn nt_wsc_try_decode_frame(
+    raw: [u8],
+    max_frame_bytes: u64,
+    reject_masked: bool,
+) -> NtWscDecodeStep fails { NetError } {
+    let limit: u64 = if max_frame_bytes == 0u64 {
+        WS_CLIENT_MAX_FRAME_BYTES
+    } else {
+        std.num.min<u64>(max_frame_bytes, WS_CLIENT_MAX_FRAME_BYTES)
+    }
+    let n: u64 = raw.len()
+    if n < 2u64 {
+        return NtWscDecodeStep.Incomplete
+    }
+    let b0: u8 = raw[0u64]
+    let b1: u8 = raw[1u64]
+    if (b0 & 0x70u8) != 0u8 {
+        fail NetError.Malformed { detail: "non-zero WebSocket RSV bits" }
+    }
+    let fin: bool = (b0 & 0x80u8) != 0u8
+    let opcode: WsOpcode = ws_opcode_from_u8(b0 & 0x0Fu8)?
+    let masked: bool = (b1 & 0x80u8) != 0u8
+    if reject_masked && masked {
+        fail NetError.Malformed { detail: "server WebSocket frame must not be masked" }
+    }
+    let len7: u8 = b1 & 0x7Fu8
+    let pos: u64 = 2u64
+    let plen: u64 = 0u64
+    if len7 <= 125u8 {
+        plen = len7.to_u64()
+    } else if len7 == 126u8 {
+        if n < 4u64 {
+            return NtWscDecodeStep.Incomplete
+        }
+        plen = std.bytes.load_u16_be(raw, 2u64).to_u64()
+        if plen <= 125u64 {
+            fail NetError.Malformed { detail: "non-canonical WebSocket 16-bit payload length" }
+        }
+        pos = 4u64
+    } else {
+        if n < 10u64 {
+            return NtWscDecodeStep.Incomplete
+        }
+        plen = (raw[2u64].to_u64() << 56u64)
+            | (raw[3u64].to_u64() << 48u64)
+            | (raw[4u64].to_u64() << 40u64)
+            | (raw[5u64].to_u64() << 32u64)
+            | (raw[6u64].to_u64() << 24u64)
+            | (raw[7u64].to_u64() << 16u64)
+            | (raw[8u64].to_u64() << 8u64)
+            | raw[9u64].to_u64()
+        if (plen >> 63u64) != 0u64 {
+            fail NetError.Malformed { detail: "WebSocket 64-bit payload length has MSB set" }
+        }
+        if plen <= 65535u64 {
+            fail NetError.Malformed { detail: "non-canonical WebSocket 64-bit payload length" }
+        }
+        pos = 10u64
+    }
+    if nt_ws_is_control(opcode) && (!fin || plen > 125u64) {
+        fail NetError.Malformed { detail: "WebSocket control frame must be final and <= 125 bytes" }
+    }
+    if plen > limit {
+        fail NetError.BodyTooLarge { len: plen, limit: limit }
+    }
+    let mask_key: Vec<u8> = Vec.new<u8>()
+    if masked {
+        if n - pos < 4u64 {
+            return NtWscDecodeStep.Incomplete
+        }
+        mask_key.push_bytes(raw[pos..(pos + 4u64)])
+        pos += 4u64
+    }
+    if n - pos < plen {
+        return NtWscDecodeStep.Incomplete
+    }
+    let pay_slice: [u8] = raw[pos..(pos + plen)]
+    let payload: Vec<u8> = if masked {
+        let key_slice: [u8] = mask_key.view_of()
+        ws_apply_mask(pay_slice, key_slice)?
+    } else {
+        nt_slice_to_vec(pay_slice)
+    }
+    NtWscDecodeStep.Frame {
+        frame: WsFrame {
+            fin: fin
+            opcode: opcode
+            masked: masked
+            mask_key: move mask_key
+            payload: move payload
+        }
+        consumed: pos + plen
+    }
+}
+
+/// Returns the effective clamped frame/message payload limit for `ws` (0 defaults to 4 MiB).
+priv fn nt_wsc_limit(ws: WsClient) -> u64 {
+    if ws.max_frame_bytes == 0u64 {
+        WS_CLIENT_MAX_FRAME_BYTES
+    } else {
+        std.num.min<u64>(ws.max_frame_bytes, WS_CLIENT_MAX_FRAME_BYTES)
+    }
+}
+
+/// Marks `ws` closed and releases its underlying socket without transmitting a Close frame.
+priv fn nt_wsc_abort(mut ws: WsClient) needs { std.sys.Net, wrath_hw.WrathHwSys } {
+    ws.is_open = false
+    let use_tls: bool = ws.use_tls
+    nt_w18_close_transport(use_tls, mut ws.raw_fd, mut ws.tls_conn)
+}
+
+/// Sends a single final client-masked RFC 6455 frame over `ws`.
+priv fn nt_wsc_send_raw(
+    mut ws: WsClient,
+    opcode: WsOpcode,
+    payload: [u8],
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    if !ws.is_open {
+        fail NetError.Io { detail: "ws_send: WebSocket connection is closed" }
+    }
+    let limit: u64 = nt_wsc_limit(ws)
+    let mask: Vec<u8> = nt_wsc_random_bytes(4u64)?
+    let mask_slice: [u8] = mask.view_of()
+    let wire: Vec<u8> = nt_wsc_encode_client_frame(true, opcode, payload, mask_slice, limit)?
+    let eff_ms: u64 = effective_timeout_ms(timeout_ms, 0u64)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    let wire_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire)
+    defer std.bytes.Bytes.zeroize(mut wire_buf)
+    let wire_slice: [u8] = wire_buf.view_of()
+    let use_tls: bool = ws.use_tls
+    let raw_fd: i32 = ws.raw_fd
+    nt_w18_write_all(use_tls, raw_fd, mut ws.tls_conn, wire_slice, deadline_ns, eff_ms)?
+}
+
+/// Sends the HTTP/1.1 Upgrade request and reads/validates the 101 response, returning trailing bytes.
+priv fn nt_wsc_handshake(
+    use_tls: bool,
+    raw_fd: i32,
+    mut tls_conn: Option<wrath_hw.TlsCompatConn>,
+    req_bytes: [u8],
+    expected_accept: str,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) -> Vec<u8> needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    nt_w18_write_all(use_tls, raw_fd, mut tls_conn, req_bytes, deadline_ns, timeout_ms)?
+    let rx: Vec<u8> = Vec.new<u8>()
+    let max_hdr: u64 = NT_MAX_HEADER_BYTES + 4u64
+    loop {
+        let rx_slice: [u8] = rx.view_of()
+        if nt_find_header_end(rx_slice, 0u64) is Option.Some(_) {
+            let head: NtResponseHead = nt_decode_response_head(rx_slice, NET_DEFAULT_MAX_HEADERS)?
+            let body_start: u64 = head.body_start
+            nt_wsc_validate_handshake(rx_slice, head, expected_accept)?
+            return nt_drop_prefix_vec(rx, body_start)
+        }
+        if rx.len() > max_hdr {
+            fail NetError.BodyTooLarge { len: rx.len(), limit: NT_MAX_HEADER_BYTES }
+        }
+        let chunk: Vec<u8> = nt_w18_read_until_data(
+            use_tls,
+            raw_fd,
+            mut tls_conn,
+            NT_RECV_CHUNK_BYTES,
+            deadline_ns,
+            "ws_handshake",
+            timeout_ms,
+        )?
+        if chunk.len() == 0u64 {
+            fail NetError.Malformed { detail: "EOF before WebSocket HTTP 101 handshake completed" }
+        }
+        let chunk_slice: [u8] = chunk.view_of()
+        rx.push_bytes(chunk_slice)
+    }
+}
+
+/// Peeks and decodes one unmasked server frame from `buf` without modifying it.
+priv fn nt_wsc_peek_buf(buf: Vec<u8>, limit: u64) -> NtWscDecodeStep fails { NetError } {
+    let rx_slice: [u8] = buf.view_of()
+    nt_wsc_try_decode_frame(rx_slice, limit, true)?
+}
+
+/// Processes a single complete frame from `ws.rx_buf` (auto-replying Pong to Ping, reassembling fragments).
+priv fn nt_wsc_step_buffered(
+    mut ws: WsClient,
+    reply_timeout_ms: u64,
+) -> NtWscPollStep needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let limit: u64 = nt_wsc_limit(ws)
+    let decoded: NtWscDecodeStep = nt_wsc_peek_buf(ws.rx_buf, limit)?
+    let NtWscDecodeStep.Frame { frame, consumed } = move decoded else {
+        return NtWscPollStep.NeedMore
+    }
+    nt_st_drop_prefix_inplace(mut ws.rx_buf, consumed)
+    let WsFrame { fin, opcode, payload, .. } = move frame
+    match opcode {
+        WsOpcode.Ping => {
+            if ws.is_open {
+                let pay_slice: [u8] = payload.view_of()
+                nt_wsc_send_raw(mut ws, WsOpcode.Pong, pay_slice, reply_timeout_ms)?
+            }
+            NtWscPollStep.Continue
+        }
+        WsOpcode.Pong => NtWscPollStep.Delivered {
+            msg: WsMessage.Pong { data: move payload }
+        }
+        WsOpcode.Close => {
+            let plen: u64 = payload.len()
+            if plen == 1u64 {
+                fail NetError.Malformed { detail: "WebSocket close frame payload of length 1 is invalid" }
+            }
+            let code: u16 = 1005u16
+            let reason: str = ""
+            if plen >= 2u64 {
+                let pay_slice: [u8] = payload.view_of()
+                code = std.bytes.load_u16_be(pay_slice, 0u64)
+                reason = nt_utf8_or_malformed(pay_slice[2u64..plen], "WebSocket close reason")?
+            }
+            if ws.is_open && !ws.close_sent {
+                ws.close_sent = true
+                let echo: [u8; 2] = [0x03u8, 0xE8u8]
+                let _ = try nt_wsc_send_raw(mut ws, WsOpcode.Close, echo, NT_W18_CLOSE_TIMEOUT_MS)
+            }
+            nt_wsc_abort(mut ws)
+            NtWscPollStep.Delivered {
+                msg: WsMessage.Close { code: code, reason: move reason }
+            }
+        }
+        WsOpcode.Text | WsOpcode.Binary => {
+            if ws.frag_active {
+                fail NetError.Malformed {
+                    detail: "unexpected WebSocket data frame while fragmented message is active"
+                }
+            }
+            let is_text: bool = opcode is WsOpcode.Text
+            if fin {
+                if is_text {
+                    let pay_slice: [u8] = payload.view_of()
+                    let text: str = nt_utf8_or_malformed(pay_slice, "WebSocket text frame")?
+                    NtWscPollStep.Delivered { msg: WsMessage.Text { text: move text } }
+                } else {
+                    NtWscPollStep.Delivered { msg: WsMessage.Binary { data: move payload } }
+                }
+            } else {
+                ws.frag_active = true
+                ws.frag_is_text = is_text
+                ws.frag_buf = move payload
+                NtWscPollStep.Continue
+            }
+        }
+        WsOpcode.Continuation => {
+            if !ws.frag_active {
+                fail NetError.Malformed {
+                    detail: "unexpected WebSocket continuation frame without initial fragment"
+                }
+            }
+            let cur_len: u64 = ws.frag_buf.len()
+            if payload.len() > limit - cur_len {
+                fail NetError.BodyTooLarge { len: nt_sat_add(cur_len, payload.len()), limit: limit }
+            }
+            let pay_slice: [u8] = payload.view_of()
+            ws.frag_buf.push_bytes(pay_slice)
+            if !fin {
+                return NtWscPollStep.Continue
+            }
+            let assembled: Vec<u8> = std.mem.replace<Vec<u8>>(mut ws.frag_buf, Vec.new<u8>())
+            let is_text: bool = ws.frag_is_text
+            ws.frag_active = false
+            ws.frag_is_text = false
+            if is_text {
+                let asm_slice: [u8] = assembled.view_of()
+                let text: str = nt_utf8_or_malformed(asm_slice, "WebSocket text frame")?
+                NtWscPollStep.Delivered { msg: WsMessage.Text { text: move text } }
+            } else {
+                NtWscPollStep.Delivered { msg: WsMessage.Binary { data: move assembled } }
+            }
+        }
+    }
+}
+
+/// Drains buffered WebSocket frames until a message is ready or more bytes are needed.
+priv fn nt_wsc_drain_buffered(
+    mut ws: WsClient,
+    reply_timeout_ms: u64,
+) -> Option<WsMessage> needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    loop {
+        match nt_wsc_step_buffered(mut ws, reply_timeout_ms)? {
+            NtWscPollStep.NeedMore => return Option<WsMessage>.None
+            NtWscPollStep.Continue => {}
+            NtWscPollStep.Delivered { msg } => return Option<WsMessage>.Some(move msg)
+        }
+    }
+}
+
+// --- Public WebSocket client API ---
+
+/// Opens a persistent RFC 6455 WebSocket connection (`ws://` or `wss://`) pinned against `policy`.
+/// Validates HTTP/1.1 101, `Upgrade: websocket`, `Connection: Upgrade`, and `Sec-WebSocket-Accept`.
+pub fn ws_connect(
+    url: str,
+    headers: Vec<NetHeader>,
+    policy: wrath_sdk.EgressPolicy,
+    tls_opts: TlsRequestOpts,
+    timeout_ms: u64,
+) -> WsClient needs { std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let target: NtWscTarget = nt_wsc_parse_url(url)?
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, "Sec-WebSocket-Accept") {
+            fail NetError.Malformed { detail: "forbidden caller-supplied WebSocket header" }
+        }
+    }
+    let key_raw: Vec<u8> = nt_wsc_random_bytes(16u64)?
+    let key_slice: [u8] = key_raw.view_of()
+    let ws_key: str = std.enc.base64_str(key_slice, std.enc.Base64.Standard)
+    let expected_accept: str = ws_compute_accept_key(ws_key)
+    let extra: Vec<NetHeader> = [
+        NetHeader { name: "Upgrade", value: "websocket" },
+        NetHeader { name: "Connection", value: "Upgrade" },
+        NetHeader { name: "Sec-WebSocket-Key", value: move ws_key },
+        NetHeader { name: "Sec-WebSocket-Version", value: "13" },
+    ]
+    nt_validate_outbound_headers(headers, extra)?
+    let eff_ms: u64 = nt_tls_effective_timeout_ms(timeout_ms, tls_opts.timeout_ms, policy)
+    let connect_ms: u64 = nt_tls_effective_connect_ms(tls_opts.timeout_ms, policy, eff_ms)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    if target.use_tls {
+        let sni: str = nt_tls_effective_server_name(target.host, tls_opts)
+        let _pre_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config(sni, "", target.port, tls_opts, connect_ms)?
+    } else {
+        if std.text.starts_with(std.text.ascii_lower_str(std.text.trim(url)), "wss://")
+            || nt_tls_opts_require_tls(tls_opts)
+        {
+            fail NetError.EgressDenied {
+                host: target.host.clone()
+                port: target.port
+                scheme: "ws"
+                detail: "TLS required; plaintext ws downgrade is forbidden"
+            }
+        }
+        if nt_has_header_ci(headers, "RefreshToken") {
+            fail NetError.EgressDenied {
+                host: target.host.clone()
+                port: target.port
+                scheme: "ws"
+                detail: "token refresh headers require wss; plaintext ws is forbidden"
+            }
+        }
+    }
+    let http_scheme: str = if target.use_tls { "https" } else { "http" }
+    let ws_scheme: str = if target.use_tls { "wss" } else { "ws" }
+    let addrs: Vec<str> = nt_w18_resolve_pin_scheme(policy, target.host, target.port, ws_scheme, http_scheme)?
+    let req = NetRequest {
+        method: NetMethod.Get
+        scheme: move http_scheme
+        host: target.host.clone()
+        port: target.port
+        path_and_query: target.path_and_query.clone()
+        headers: headers.clone()
+        secret_headers: Vec.new<str>()
+        secret_refs: Vec.new<str>()
+        body: Vec.new<u8>()
+        timeout_ms: eff_ms
+        max_response_bytes: 0u64
+    }
+    let req_vec: Vec<u8> = http_encode_request(req, extra, "wrath/0.2")?
+    let req_buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move req_vec)
+    defer std.bytes.Bytes.zeroize(mut req_buf)
+    let req_slice: [u8] = req_buf.view_of()
+    let raw_fd: i32 = -1i32
+    let tls_conn: Option<wrath_hw.TlsCompatConn> = Option<wrath_hw.TlsCompatConn>.None
+    if target.use_tls {
+        let conn: wrath_hw.TlsCompatConn = nt_w18_dial_tls(target.host, addrs, target.port, tls_opts, connect_ms)?
+        tls_conn = Option<wrath_hw.TlsCompatConn>.Some(move conn)
+    } else {
+        raw_fd = nt_w18_dial_tcp(addrs, target.host, target.port, connect_ms, eff_ms)?
+    }
+    let trailing: Vec<u8> = try {
+        nt_wsc_handshake(target.use_tls, raw_fd, mut tls_conn, req_slice, expected_accept, deadline_ns, eff_ms)?
+    } catch {
+        err => {
+            nt_w18_close_transport(target.use_tls, mut raw_fd, mut tls_conn)
+            fail err
+        }
+    }
+    WsClient {
+        url: url.clone()
+        is_open: true
+        max_frame_bytes: WS_CLIENT_MAX_FRAME_BYTES
+        use_tls: target.use_tls
+        raw_fd: raw_fd
+        tls_conn: move tls_conn
+        rx_buf: move trailing
+        frag_active: false
+        frag_is_text: false
+        frag_buf: Vec.new<u8>()
+        close_sent: false
+    }
+}
+
+/// Sends a UTF-8 text message as a client-masked RFC 6455 Text frame.
+pub fn ws_send_text(
+    mut ws: WsClient,
+    text: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    nt_wsc_send_raw(mut ws, WsOpcode.Text, text, timeout_ms)?
+}
+
+/// Sends a binary message as a client-masked RFC 6455 Binary frame.
+pub fn ws_send_binary(
+    mut ws: WsClient,
+    data: [u8],
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    nt_wsc_send_raw(mut ws, WsOpcode.Binary, data, timeout_ms)?
+}
+
+/// Sends a client-masked RFC 6455 Ping control frame (payload <= 125 bytes).
+pub fn ws_send_ping(
+    mut ws: WsClient,
+    data: [u8],
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    nt_wsc_send_raw(mut ws, WsOpcode.Ping, data, timeout_ms)?
+}
+
+/// Sends a client-masked RFC 6455 Pong control frame (payload <= 125 bytes).
+pub fn ws_send_pong(
+    mut ws: WsClient,
+    data: [u8],
+    timeout_ms: u64,
+) needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    nt_wsc_send_raw(mut ws, WsOpcode.Pong, data, timeout_ms)?
+}
+
+/// Polls the next WebSocket message (non-blocking when `timeout_ms == 0`).
+/// Auto-replies masked `Pong` to `Ping`, rejects masked server or oversized frames, and reassembles fragments up to 4 MiB.
+pub fn ws_try_recv(
+    mut ws: WsClient,
+    timeout_ms: u64,
+) -> Option<WsMessage> needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
+    let bounded_ms: u64 = std.num.min<u64>(timeout_ms, NT_MAX_TIMEOUT_MS)
+    let reply_ms: u64 = if bounded_ms == 0u64 { NT_W18_CLOSE_TIMEOUT_MS } else { bounded_ms }
+    let init_res: Result<Option<WsMessage>, NetError> = try nt_wsc_drain_buffered(mut ws, reply_ms)
+    match move init_res {
+        Result.Ok { value: Option.Some(msg) } => return Option<WsMessage>.Some(move msg)
+        Result.Ok { value: Option.None } => {}
+        Result.Err { error } => {
+            nt_wsc_abort(mut ws)
+            fail error
+        }
+    }
+    if !ws.is_open {
+        if ws.rx_buf.len() > 0u64 || ws.frag_active {
+            fail NetError.Malformed { detail: "EOF in middle of WebSocket frame" }
+        }
+        return Option<WsMessage>.None
+    }
+    let deadline_ns: u64 = nt_deadline_ns(bounded_ms)
+    loop {
+        let wait_ms: u64 = if bounded_ms == 0u64 {
+            0u64
+        } else {
+            let rem_ms: u64 = nt_tls_remaining_ms_or_zero(deadline_ns)
+            if rem_ms == 0u64 {
+                return Option<WsMessage>.None
+            }
+            if ws.use_tls { std.num.min<u64>(rem_ms, NT_TLS_POLL_SLICE_MS) } else { 0u64 }
+        }
+        let use_tls: bool = ws.use_tls
+        let raw_fd: i32 = ws.raw_fd
+        let step_res: Result<NtW18ReadResult, NetError> = try nt_w18_read_step(
+            use_tls,
+            raw_fd,
+            mut ws.tls_conn,
+            NT_RECV_CHUNK_BYTES,
+            wait_ms,
+            "ws_recv",
+            bounded_ms,
+        )
+        let step: NtW18ReadResult = match move step_res {
+            Result.Ok { value } => move value
+            Result.Err { error } => {
+                nt_wsc_abort(mut ws)
+                fail error
+            }
+        }
+        match move step {
+            NtW18ReadResult.Data { bytes } => {
+                let b_slice: [u8] = bytes.view_of()
+                ws.rx_buf.push_bytes(b_slice)
+                let dr: Result<Option<WsMessage>, NetError> = try nt_wsc_drain_buffered(mut ws, reply_ms)
+                match move dr {
+                    Result.Ok { value: Option.Some(msg) } => return Option<WsMessage>.Some(move msg)
+                    Result.Ok { value: Option.None } => {}
+                    Result.Err { error } => {
+                        nt_wsc_abort(mut ws)
+                        fail error
+                    }
+                }
+            }
+            NtW18ReadResult.WouldBlock => {
+                if bounded_ms == 0u64 || nt_tls_remaining_ms_or_zero(deadline_ns) == 0u64 {
+                    return Option<WsMessage>.None
+                }
+                if !ws.use_tls {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                }
+            }
+            NtW18ReadResult.Eof => {
+                nt_wsc_abort(mut ws)
+                if ws.rx_buf.len() > 0u64 || ws.frag_active {
+                    fail NetError.Malformed { detail: "EOF in middle of WebSocket frame" }
+                }
+                return Option<WsMessage>.None
+            }
+        }
+    }
+}
+
+/// Sends a best-effort masked Close frame (code 1000) and closes the underlying WebSocket transport.
+pub fn ws_close(mut ws: WsClient) needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys } {
+    if ws.is_open && !ws.close_sent {
+        ws.close_sent = true
+        let close_payload: [u8; 2] = [0x03u8, 0xE8u8]
+        let _ = try nt_wsc_send_raw(mut ws, WsOpcode.Close, close_payload, NT_W18_CLOSE_TIMEOUT_MS)
+    }
+    nt_wsc_abort(mut ws)
+    nt_st_zeroize_vec(mut ws.rx_buf)
+    nt_st_zeroize_vec(mut ws.frag_buf)
+    ws.frag_active = false
+    ws.frag_is_text = false
+}

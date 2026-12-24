@@ -1,0 +1,513 @@
+namespace wrath_net
+
+/// Helper appending an unmasked server-to-client WebSocket frame onto `dst`.
+priv fn nt_w18_push_ws_server_frame(mut dst: Vec<u8>, fin: bool, opcode: WsOpcode, payload: [u8]) {
+    let b0: u8 = (if fin { 0x80u8 } else { 0x00u8 }) | ws_opcode_to_u8(opcode)
+    dst.push(b0)
+    let plen: u64 = payload.len()
+    if plen <= 125u64 {
+        dst.push(plen.to_u8())
+    } else if plen <= 65535u64 {
+        dst.push(126u8)
+        dst.push((plen >> 8u64).to_u8())
+        dst.push((plen & 0xFFu64).to_u8())
+    } else {
+        dst.push(127u8)
+        dst.push((plen >> 56u64).to_u8())
+        dst.push((plen >> 48u64).to_u8())
+        dst.push((plen >> 40u64).to_u8())
+        dst.push((plen >> 32u64).to_u8())
+        dst.push((plen >> 24u64).to_u8())
+        dst.push((plen >> 16u64).to_u8())
+        dst.push((plen >> 8u64).to_u8())
+        dst.push((plen & 0xFFu64).to_u8())
+    }
+    dst.push_bytes(payload)
+}
+
+/// Helper building an HTTP/1.1 101 Switching Protocols handshake response using `FixedRandom`'s 16-byte key.
+priv fn nt_w18_fixed_ws_101() -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let key_raw: Vec<u8> = std.sys.Random.bytes(16u64)?
+    let key_slice: [u8] = key_raw.view_of()
+    let key_b64: str = std.enc.base64_str(key_slice, std.enc.Base64.Standard)
+    let accept: str = ws_compute_accept_key(key_b64)
+    let raw: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+    nt_str_vec(raw)
+}
+
+/// Helper creating a byte vector of length `n` filled with `fill`.
+priv fn nt_w18_repeat_byte(n: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n {
+        out.push(fill)
+    }
+    out
+}
+
+// --- WebSocket codec and client tests ---
+
+test "nt_w18_ws_accept_key_and_mask_codec" {
+    // RFC 6455 section 1.3 vector.
+    assert ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    // Masked client frame round-trip and unmasking (including RFC 6455 section 5.7 mask key).
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire: Vec<u8> = nt_wsc_encode_client_frame(true, WsOpcode.Text, "Hello", mask, WS_CLIENT_MAX_FRAME_BYTES)?
+    assert wire == [0x81u8, 0x85u8, 0x37u8, 0xFAu8, 0x21u8, 0x3Du8, 0x7Fu8, 0x9Fu8, 0x4Du8, 0x51u8, 0x58u8]
+    let w_slice: [u8] = wire.view_of()
+    // Incomplete prefix returns Incomplete rather than Malformed.
+    assert nt_wsc_try_decode_frame(w_slice[0u64..7u64], WS_CLIENT_MAX_FRAME_BYTES, false)? is NtWscDecodeStep.Incomplete
+    // Server frames with MASK bit set are rejected when reject_masked == true.
+    assert (try nt_wsc_try_decode_frame(w_slice, WS_CLIENT_MAX_FRAME_BYTES, true)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+    let dec: NtWscDecodeStep = nt_wsc_try_decode_frame(w_slice, WS_CLIENT_MAX_FRAME_BYTES, false)?
+    match move dec {
+        NtWscDecodeStep.Frame { frame, consumed } => {
+            assert consumed == wire.len()
+            assert frame.fin && frame.masked && frame.opcode == WsOpcode.Text
+            let ps: [u8] = frame.payload.view_of()
+            assert std.text.from_utf8_slice(ps)? == "Hello"
+        }
+        NtWscDecodeStep.Incomplete => assert false
+    }
+
+    // 64-bit extended length (> 65535 bytes, <= 4 MiB) round-trip.
+    let big: Vec<u8> = nt_w18_repeat_byte(70000u64, 0x5Au8)
+    let big_slice: [u8] = big.view_of()
+    let big_wire: Vec<u8> = nt_wsc_encode_client_frame(true, WsOpcode.Binary, big_slice, mask, WS_CLIENT_MAX_FRAME_BYTES)?
+    let bw_slice: [u8] = big_wire.view_of()
+    assert bw_slice[1u64] == (0x80u8 | 127u8)
+    assert big_wire.len() == 10u64 + 4u64 + 70000u64
+    let big_dec: NtWscDecodeStep = nt_wsc_try_decode_frame(bw_slice, WS_CLIENT_MAX_FRAME_BYTES, false)?
+    match move big_dec {
+        NtWscDecodeStep.Frame { frame, consumed } => {
+            assert consumed == big_wire.len()
+            assert frame.payload.len() == 70000u64
+            assert frame.payload[0u64] == 0x5Au8 && frame.payload[69999u64] == 0x5Au8
+        }
+        NtWscDecodeStep.Incomplete => assert false
+    }
+
+    // Oversized frame header (4 MiB + 1) is rejected immediately without waiting for payload bytes.
+    let over_len: u64 = WS_CLIENT_MAX_FRAME_BYTES + 1u64
+    let over_hdr: [u8; 10] = [
+        0x82u8, 127u8,
+        (over_len >> 56u64).to_u8(), (over_len >> 48u64).to_u8(),
+        (over_len >> 40u64).to_u8(), (over_len >> 32u64).to_u8(),
+        (over_len >> 24u64).to_u8(), (over_len >> 16u64).to_u8(),
+        (over_len >> 8u64).to_u8(), (over_len & 0xFFu64).to_u8(),
+    ]
+    assert (try nt_wsc_try_decode_frame(over_hdr, WS_CLIENT_MAX_FRAME_BYTES, true)) is Result.Err {
+        error: NetError.BodyTooLarge { .. }
+    }
+    // Control frame > 125 bytes is rejected.
+    let long_ctl: Vec<u8> = nt_w18_repeat_byte(126u64, 1u8)
+    let lc_slice: [u8] = long_ctl.view_of()
+    assert (try nt_wsc_encode_client_frame(true, WsOpcode.Ping, lc_slice, mask, WS_CLIENT_MAX_FRAME_BYTES)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+}
+
+test "nt_w18_ws_connect_handshake_fragments_ping_and_close" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 8123u16, "ws")], true, false)
+        let opts: TlsRequestOpts = tls_request_opts_default()
+
+        // Egress denial before dialing.
+        assert (try ws_connect("ws://127.0.0.1:9999/ws", [], pol, opts, 500u64)) is Result.Err {
+            error: NetError.EgressDenied { .. }
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Invalid Sec-WebSocket-Accept closes socket and fails Malformed.
+        NtFakeCtrl.reset_reply(
+            nt_str_vec("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"),
+            0u64,
+        )
+        assert (try ws_connect("ws://127.0.0.1:8123/api/websocket", [], pol, opts, 500u64)) is Result.Err {
+            error: NetError.Malformed { .. }
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Non-101 status fails Malformed and closes socket.
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"), 0u64)
+        assert (try ws_connect("ws://127.0.0.1:8123/api/websocket", [], pol, opts, 500u64)) is Result.Err {
+            error: NetError.Malformed { .. }
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Valid 101 handshake with trailing fragmented text + interleaved Ping frame.
+        let reply: Vec<u8> = nt_w18_fixed_ws_101()?
+        nt_w18_push_ws_server_frame(mut reply, false, WsOpcode.Text, "hel")
+        nt_w18_push_ws_server_frame(mut reply, true, WsOpcode.Ping, "p1")
+        nt_w18_push_ws_server_frame(mut reply, true, WsOpcode.Continuation, "lo!")
+        NtFakeCtrl.reset_reply(reply, 7u64)
+        let custom_hdrs: Vec<NetHeader> = [NetHeader { name: "X-Test", value: "ok" }]
+        let ws: WsClient = ws_connect("ws://127.0.0.1:8123/api/websocket", custom_hdrs, pol, opts, 500u64)?
+        assert ws.is_open
+        assert ws.max_frame_bytes == WS_CLIENT_MAX_FRAME_BYTES
+        let sent_hs: Vec<u8> = NtFakeCtrl.sent_bytes()
+        let sent_before: u64 = sent_hs.len()
+        let hs_slice: [u8] = sent_hs.view_of()
+        let hs_str: str = std.text.from_utf8_slice(hs_slice)?
+        assert std.text.contains(hs_str, "GET /api/websocket HTTP/1.1\r\n")
+        assert std.text.contains(hs_str, "Upgrade: websocket\r\n")
+        assert std.text.contains(hs_str, "X-Test: ok\r\n")
+
+        // Drain the chunked fragmented frames; interleaved Ping triggers an auto-replied masked Pong.
+        let got: Option<WsMessage> = ws_try_recv(mut ws, 0u64)?
+        assert got == Option<WsMessage>.Some(WsMessage.Text { text: "hello!" })
+        let sent_after: Vec<u8> = NtFakeCtrl.sent_bytes()
+        let sa_slice: [u8] = sent_after.view_of()
+        let pong_dec: WsDecodedFrame = ws_decode_frame(sa_slice[sent_before..sent_after.len()], 125u64)?
+        assert pong_dec.frame.masked
+        assert pong_dec.frame.opcode == WsOpcode.Pong
+        assert pong_dec.frame.payload == nt_str_vec("p1")
+
+        // Non-blocking recv on WouldBlock returns None and stays open.
+        NtFakeCtrl.arm_would_block()
+        assert ws_try_recv(mut ws, 0u64)? is Option.None
+        assert ws.is_open
+
+        // Sending text emits a masked Text frame.
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        ws_send_text(mut ws, "hi", 500u64)?
+        let tx_wire: Vec<u8> = NtFakeCtrl.sent_bytes()
+        let tx_slice: [u8] = tx_wire.view_of()
+        let tx_dec: WsDecodedFrame = ws_decode_frame(tx_slice, 125u64)?
+        assert tx_dec.frame.masked && tx_dec.frame.opcode == WsOpcode.Text
+        assert tx_dec.frame.payload == nt_str_vec("hi")
+
+        // Sending binary and ping/pong emit masked frames.
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        ws_send_binary(mut ws, [1u8, 2u8, 3u8], 500u64)?
+        ws_send_ping(mut ws, "k", 500u64)?
+        ws_send_pong(mut ws, "k", 500u64)?
+        let multi: Vec<u8> = NtFakeCtrl.sent_bytes()
+        assert multi.len() > 0u64
+
+        // ws_close emits masked Close frame and releases the fd; second close is idempotent.
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        ws_close(mut ws)
+        assert !ws.is_open
+        assert NtFakeCtrl.open_count() == 0i32
+        let cl_wire: Vec<u8> = NtFakeCtrl.sent_bytes()
+        let cl_slice: [u8] = cl_wire.view_of()
+        let cl_dec: WsDecodedFrame = ws_decode_frame(cl_slice, 125u64)?
+        assert cl_dec.frame.masked && cl_dec.frame.opcode == WsOpcode.Close
+        assert cl_dec.frame.payload == [0x03u8, 0xE8u8]
+        ws_close(mut ws)
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Reassembled fragments exceeding max_frame_bytes fail BodyTooLarge and close socket.
+        let pol_http = nt_test_policy([nt_rule_ip("127.0.0.1", 8123u16, "http")], true, false)
+        let r2: Vec<u8> = nt_w18_fixed_ws_101()?
+        NtFakeCtrl.reset_reply(r2, 0u64)
+        let ws2: WsClient = ws_connect("ws://127.0.0.1:8123/", [], pol_http, opts, 500u64)?
+        ws2.max_frame_bytes = 5u64
+        let frags: Vec<u8> = Vec.new<u8>()
+        nt_w18_push_ws_server_frame(mut frags, false, WsOpcode.Text, "abc")
+        nt_w18_push_ws_server_frame(mut frags, true, WsOpcode.Continuation, "def")
+        NtFakeCtrl.reset_reply(frags, 0u64)
+        assert (try ws_try_recv(mut ws2, 0u64)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+        assert !ws2.is_open
+        assert NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+// --- MQTT 3.1.1 codec and client tests ---
+
+test "nt_w18_mqtt_varint_and_packet_codecs" {
+    assert MQTT_PLUGIN_MAX_PAYLOAD_BYTES == 8192u64
+
+    // Remaining length varint boundary values per MQTT 3.1.1 section 2.2.3.
+    let b0 = std.bytes.Bytes.new()
+    nt_mq_encode_varint(mut b0, 0u64)?
+    assert b0.into_vec() == [0x00u8]
+    let b1 = std.bytes.Bytes.new()
+    nt_mq_encode_varint(mut b1, 127u64)?
+    assert b1.into_vec() == [0x7Fu8]
+    let b2 = std.bytes.Bytes.new()
+    nt_mq_encode_varint(mut b2, 128u64)?
+    assert b2.into_vec() == [0x80u8, 0x01u8]
+    let b3 = std.bytes.Bytes.new()
+    nt_mq_encode_varint(mut b3, 16383u64)?
+    assert b3.into_vec() == [0xFFu8, 0x7Fu8]
+    let b4 = std.bytes.Bytes.new()
+    nt_mq_encode_varint(mut b4, 16384u64)?
+    assert b4.into_vec() == [0x80u8, 0x80u8, 0x01u8]
+    let b5 = std.bytes.Bytes.new()
+    nt_mq_encode_varint(mut b5, 268_435_455u64)?
+    assert b5.into_vec() == [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+    let b_over = std.bytes.Bytes.new()
+    assert (try nt_mq_encode_varint(mut b_over, 268_435_456u64)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+
+    // 5-byte varint and non-canonical varint rejected on decode.
+    assert (try nt_mq_try_decode_packet([0x30u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8], 8192u64)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+    assert (try nt_mq_try_decode_packet([0x30u8, 0x81u8, 0x00u8, 0x00u8], 8192u64)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+
+    // CONNECT with username + password sets flags 0xC2 (user|pass|clean_session).
+    let conn_pkt: Vec<u8> = nt_mq_encode_connect("cid", "u", "p", 60u16, true)?
+    assert conn_pkt[0u64] == 0x10u8
+    assert conn_pkt[1u64] == 21u8
+    assert conn_pkt[8u64] == 4u8
+    assert conn_pkt[9u64] == 0xC2u8
+    assert conn_pkt[10u64] == 0u8 && conn_pkt[11u64] == 60u8
+    // Password without username is forbidden by MQTT 3.1.1.
+    assert (try nt_mq_encode_connect("cid", "", "p", 60u16, true)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+
+    // SUBSCRIBE fixed header is 0x82; invalid wildcard rejected.
+    let sub_pkt: Vec<u8> = nt_mq_encode_subscribe(1u16, "home/+/temp", 1u8)?
+    assert sub_pkt[0u64] == 0x82u8
+    assert sub_pkt[2u64] == 0u8 && sub_pkt[3u64] == 1u8
+    assert sub_pkt[sub_pkt.len() - 1u64] == 1u8
+    assert (try nt_mq_encode_subscribe(1u16, "home/#/temp", 0u8)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+
+    // PUBLISH encode + decode round-trip (QoS 1, retain=true).
+    let pub_pkt: Vec<u8> = nt_mq_encode_publish("home/t", "22.5", 1u8, true, 7u16)?
+    assert pub_pkt[0u64] == 0x33u8
+    let ps: [u8] = pub_pkt.view_of()
+    match nt_mq_try_decode_packet(ps, MQTT_PLUGIN_MAX_PAYLOAD_BYTES)? {
+        NtMqDecodeStep.Packet { packet, consumed } => {
+            assert consumed == pub_pkt.len()
+            assert packet == MqttPacket.Publish {
+                topic: "home/t"
+                qos: 1u8
+                retain: true
+                packet_id: 7u16
+                payload: nt_str_vec("22.5")
+            }
+        }
+        NtMqDecodeStep.Incomplete => assert false
+    }
+    // Wildcard in PUBLISH topic rejected.
+    assert (try nt_mq_encode_publish("home/+/t", "1", 0u8, false, 0u16)) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+}
+
+test "nt_w18_mqtt_client_lifecycle_and_8192_cap" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 1883u16, "mqtt")], true, false)
+        let opts: TlsRequestOpts = tls_request_opts_default()
+        let cfg = MqttConfig {
+            host: "127.0.0.1"
+            port: 1883u16
+            use_tls: false
+            client_id: "wrath-1"
+            username: ""
+            password: ""
+            keepalive_secs: 30u16
+        }
+
+        // Non-zero CONNACK return code (5 = not authorized) fails and closes fd.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x05u8], 0u64)
+        assert (try mqtt_connect(cfg, pol, opts, 500u64)) is Result.Err { error: NetError.Io { .. } }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Valid CONNACK opens session; also verify tcp fallback scheme works.
+        let tcp_pol = nt_test_policy([nt_rule_ip("127.0.0.1", 1883u16, "tcp")], true, false)
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let c: MqttClient = mqtt_connect(cfg, tcp_pol, opts, 500u64)?
+        assert c.is_open && NtFakeCtrl.open_count() == 1i32
+
+        // SUBSCRIBE (pid 1) waits for SUBACK (0x90 0x03 0x00 0x01 0x01).
+        NtFakeCtrl.reset_reply([0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8], 0u64)
+        mqtt_subscribe(mut c, "home/#", 1u8, 500u64)?
+
+        // PUBLISH QoS 1 (pid 2) waits for PUBACK (0x40 0x02 0x00 0x02).
+        NtFakeCtrl.reset_reply([0x40u8, 0x02u8, 0x00u8, 0x02u8], 0u64)
+        mqtt_publish(mut c, "home/set", "on", 1u8, false, 500u64)?
+
+        // PING sends PINGREQ (0xC0 0x00).
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        mqtt_ping(mut c, 500u64)?
+        assert NtFakeCtrl.sent_bytes() == [0xC0u8, 0x00u8]
+
+        // Inbound PINGRESP skipped; inbound QoS 1 PUBLISH returns MqttMessage and auto-sends PUBACK.
+        let inbound: Vec<u8> = [0xD0u8, 0x00u8]
+        let p_in: Vec<u8> = nt_mq_encode_publish("home/ev", "ok", 1u8, false, 42u16)?
+        let p_in_s: [u8] = p_in.view_of()
+        inbound.push_bytes(p_in_s)
+        // Append an exact 8192-byte PUBLISH (accepted) and an 8193-byte PUBLISH (rejected & dropped).
+        let exact_pay: Vec<u8> = nt_w18_repeat_byte(8192u64, 0x41u8)
+        let exact_s: [u8] = exact_pay.view_of()
+        let p_exact: Vec<u8> = nt_mq_encode_publish("home/big", exact_s, 0u8, false, 0u16)?
+        let p_exact_s: [u8] = p_exact.view_of()
+        inbound.push_bytes(p_exact_s)
+        let over_pay: Vec<u8> = nt_w18_repeat_byte(8193u64, 0x42u8)
+        let over_s: [u8] = over_pay.view_of()
+        let p_over: Vec<u8> = nt_mq_encode_publish("home/too_big", over_s, 0u8, false, 0u16)?
+        let p_over_s: [u8] = p_over.view_of()
+        inbound.push_bytes(p_over_s)
+        NtFakeCtrl.reset_reply(inbound, 0u64)
+
+        let m1: Option<MqttMessage> = mqtt_try_recv(mut c, 0u64, MQTT_PLUGIN_MAX_PAYLOAD_BYTES)?
+        assert m1 == Option<MqttMessage>.Some(MqttMessage {
+            topic: "home/ev"
+            payload: nt_str_vec("ok")
+            retain: false
+            qos: 1u8
+        })
+        assert NtFakeCtrl.sent_bytes() == [0x40u8, 0x02u8, 0x00u8, 42u8]
+
+        let m2: Option<MqttMessage> = mqtt_try_recv(mut c, 0u64, MQTT_PLUGIN_MAX_PAYLOAD_BYTES)?
+        match move m2 {
+            Option.Some(msg) => assert msg.topic == "home/big" && msg.payload.len() == 8192u64
+            Option.None => assert false
+        }
+
+        // 8193-byte payload is rejected with BodyTooLarge and does not get delivered.
+        assert (try mqtt_try_recv(mut c, 0u64, MQTT_PLUGIN_MAX_PAYLOAD_BYTES)) is Result.Err {
+            error: NetError.BodyTooLarge { .. }
+        }
+        mqtt_close(mut c)
+        assert !c.is_open
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Complete buffered oversized PUBLISH is dropped while keeping connection open; close sends DISCONNECT.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let c2: MqttClient = mqtt_connect(cfg, tcp_pol, opts, 500u64)?
+        let pair: Vec<u8> = nt_mq_encode_publish("home/x", "12345", 0u8, false, 0u16)?
+        let p_ok: Vec<u8> = nt_mq_encode_publish("home/y", "1234", 0u8, false, 0u16)?
+        let p_ok_s: [u8] = p_ok.view_of()
+        pair.push_bytes(p_ok_s)
+        NtFakeCtrl.reset_reply(pair, 0u64)
+        assert (try mqtt_try_recv(mut c2, 0u64, 4u64)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+        assert c2.is_open
+        let m3: Option<MqttMessage> = mqtt_try_recv(mut c2, 0u64, 4u64)?
+        assert m3 == Option<MqttMessage>.Some(MqttMessage {
+            topic: "home/y"
+            payload: nt_str_vec("1234")
+            retain: false
+            qos: 0u8
+        })
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        mqtt_close(mut c2)
+        assert NtFakeCtrl.sent_bytes() == [0xE0u8, 0x00u8]
+        assert !c2.is_open
+        assert NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+// --- HTTP Digest auth RFC 2617 / RFC 7616 tests ---
+
+test "nt_w18_http_digest_md5_sha256_and_qop_less" {
+    // RFC 2617 section 3.5 (MD5, qop="auth, auth-int").
+    let ch_2617: str = r#"Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#
+    let auth_2617: str = http_digest_authorization(
+        ch_2617,
+        "GET",
+        "/dir/index.html",
+        "Mufasa",
+        "Circle Of Life",
+        "0a4f113b",
+        "00000001",
+    )?
+    assert std.text.contains(auth_2617, "algorithm=MD5")
+    assert std.text.contains(auth_2617, "qop=auth, nc=00000001, cnonce=\"0a4f113b\"")
+    assert std.text.contains(auth_2617, "response=\"6629fae49393a05397450978507c4ef1\"")
+    assert std.text.contains(auth_2617, "opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"")
+
+    // RFC 2617 / RFC 2069 qop-less fallback (no qop/nc/cnonce emitted).
+    let ch_noqop: str = r#"Digest realm="testrealm@host.com", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093""#
+    let auth_noqop: str = http_digest_authorization(
+        ch_noqop,
+        "GET",
+        "/dir/index.html",
+        "Mufasa",
+        "Circle Of Life",
+        "",
+        "",
+    )?
+    assert !std.text.contains(auth_noqop, "qop=")
+    assert !std.text.contains(auth_noqop, "nc=")
+    assert !std.text.contains(auth_noqop, "cnonce=")
+    assert std.text.contains(auth_noqop, "response=\"670fd8c2df070c60b045671b8b24ff02\"")
+
+    // RFC 7616 SHA-256 (qop="auth, auth-int") and MD5.
+    let ch_7616_s: str = r#"Digest realm="http-auth@example.org", qop="auth, auth-int", algorithm=SHA-256, nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQHE/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#
+    let auth_7616_s: str = http_digest_authorization(
+        ch_7616_s,
+        "GET",
+        "/dir/index.html",
+        "Mufasa",
+        "Circle of life",
+        "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+        "00000001",
+    )?
+    assert std.text.contains(auth_7616_s, "algorithm=SHA-256")
+    assert std.text.contains(auth_7616_s, "response=\"925bb211925537e5cd0b91642b1a73ecbe2387e9f02be3802bbc5608deb4e079\"")
+
+    let ch_7616_m: str = r#"Digest realm="http-auth@example.org", qop="auth", algorithm="MD5", nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v""#
+    let auth_7616_m: str = http_digest_authorization(
+        ch_7616_m,
+        "GET",
+        "/dir/index.html",
+        "Mufasa",
+        "Circle of life",
+        "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+        "00000001",
+    )?
+    assert std.text.contains(auth_7616_m, "response=\"2693b80cfafa016834805462ac56bfe3\"")
+
+    // Shelly Gen2 SHA-256 challenge (case-insensitive algorithm, uppercase nc normalized to lower).
+    let ch_shelly: str = r#"Digest qop="auth", realm="shellyplus1-a8032abe1234", nonce="60dc3339", algorithm=sha-256"#
+    let auth_shelly: str = http_digest_authorization(
+        ch_shelly,
+        "POST",
+        "/rpc/Switch.Set",
+        "admin",
+        "mypass",
+        "deadbeef",
+        "00000001",
+    )?
+    assert std.text.contains(auth_shelly, "algorithm=SHA-256")
+    assert std.text.contains(auth_shelly, "response=\"8fa96a840650dc1195237c45a851a643755c634e9c713ef549b42671b4f0a490\"")
+
+    // Negative cases: bad scheme, unsupported algorithm, missing nonce, auth-int only, bad nc, CRLF injection.
+    assert (try http_digest_authorization("Basic realm=\"x\"", "GET", "/", "u", "p", "c", "00000001")) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+    assert (try http_digest_authorization(r#"Digest realm="x", nonce="n", algorithm=SHA-512-256"#, "GET", "/", "u", "p", "c", "00000001")) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+    assert (try http_digest_authorization(r#"Digest realm="x""#, "GET", "/", "u", "p", "c", "00000001")) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+    assert (try http_digest_authorization(r#"Digest realm="x", nonce="n", qop="auth-int""#, "GET", "/", "u", "p", "c", "00000001")) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+    assert (try http_digest_authorization(r#"Digest realm="x", nonce="n", qop="auth""#, "GET", "/", "u", "p", "c", "001")) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+    assert (try http_digest_authorization(r#"Digest realm="x", nonce="n""#, "GET", "/", "u\r\nEvil: 1", "p", "", "")) is Result.Err {
+        error: NetError.Malformed { .. }
+    }
+}

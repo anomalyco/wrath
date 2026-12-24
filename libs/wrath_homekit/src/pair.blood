@@ -1,0 +1,1223 @@
+namespace wrath_homekit
+
+priv const hc_TAG_METHOD: u8 = 0x00u8
+priv const hc_TAG_IDENTIFIER: u8 = 0x01u8
+priv const hc_TAG_SALT: u8 = 0x02u8
+priv const hc_TAG_PUBLIC_KEY: u8 = 0x03u8
+priv const hc_TAG_PROOF: u8 = 0x04u8
+priv const hc_TAG_ENCRYPTED_DATA: u8 = 0x05u8
+priv const hc_TAG_STATE: u8 = 0x06u8
+priv const hc_TAG_ERROR: u8 = 0x07u8
+priv const hc_TAG_SIGNATURE: u8 = 0x0Au8
+priv const hc_TAG_PERMISSIONS: u8 = 0x0Bu8
+
+priv const hc_METH_PAIR_SETUP: u8 = 0x00u8
+priv const hc_METH_PAIR_SETUP_WITH_AUTH: u8 = 0x01u8
+priv const hc_METH_ADD_PAIRING: u8 = 0x03u8
+priv const hc_METH_REMOVE_PAIRING: u8 = 0x04u8
+priv const hc_METH_LIST_PAIRINGS: u8 = 0x05u8
+
+priv const hc_ERR_UNKNOWN: u8 = 0x01u8
+priv const hc_ERR_AUTHENTICATION: u8 = 0x02u8
+priv const hc_ERR_MAX_PEERS: u8 = 0x04u8
+priv const hc_ERR_MAX_TRIES: u8 = 0x05u8
+priv const hc_ERR_UNAVAILABLE: u8 = 0x06u8
+
+priv const hc_MAX_SETUP_ATTEMPTS: u32 = HAP_MAX_PAIR_ATTEMPTS
+priv const hc_SRP_USER: str = "Pair-Setup"
+priv const hc_SETUP_SALT_LEN: u64 = 16u64
+priv const hc_SETUP_ENTROPY_MIN: u64 = 48u64
+priv const hc_VERIFY_ENTROPY_MIN: u64 = 32u64
+priv const hc_ED25519_PK_LEN: u64 = 32u64
+priv const hc_ED25519_SIG_LEN: u64 = 64u64
+priv const hc_SRP_PROOF_LEN: u64 = 64u64
+
+/// Builds a 12-byte HAP nonce: four zero bytes followed by an 8-byte ASCII label.
+priv fn hc_label_nonce(label: str) -> [u8; 12] {
+    let nonce: [u8; 12] = [0u8; 12]
+    let n: u64 = if label.len() < 8u64 { label.len() } else { 8u64 }
+    for i in 0u64..n {
+        nonce[4u64 + i] = label.byte(i)
+    }
+    nonce
+}
+
+/// Derives a 32-byte key via HKDF-SHA512 (extract + expand).
+priv fn hc_hkdf_sha512_32(ikm: [u8], salt: [u8], info: [u8]) -> [u8; 32] fails { HapError } {
+    let prk: [u8; 64] = std.crypto.hkdf_sha512_extract(salt, ikm)
+    defer std.mem.volatile_zero(mut prk)
+    let okm: [u8; 32] = [0u8; 32]
+    try {
+        std.crypto.hkdf_sha512_expand_into(prk, info, mut okm)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => {
+            std.mem.volatile_zero(mut okm)
+            fail HapError.CryptoFailed { detail: "HKDF-SHA512 output length exceeded" }
+        }
+    }
+    okm
+}
+
+/// Seals plaintext with IETF ChaCha20-Poly1305 and returns ciphertext || 16-byte tag.
+priv fn hc_aead_seal(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+) -> Vec<u8> fails { HapError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + HAP_AUTH_TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)?
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => {
+            fail HapError.CryptoFailed { detail: "AEAD seal input too long" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Opens ciphertext || 16-byte tag with IETF ChaCha20-Poly1305, returning None on authentication failure.
+priv fn hc_aead_open(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+) -> Option<Vec<u8>> {
+    if sealed.len() < HAP_AUTH_TAG_LEN {
+        return Option<Vec<u8>>.None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len() - HAP_AUTH_TAG_LEN)
+    let ok: bool = try {
+        std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => false
+        std.crypto.AeadOpenError.InputTooLong => false
+    }
+    if ok {
+        .Some(std.bytes.Bytes.into_vec(move out))
+    } else {
+        Option<Vec<u8>>.None
+    }
+}
+
+/// Decodes a 64-character hex string into a fixed 32-byte array.
+priv fn hc_decode_hex32(hex: str, detail: str) -> [u8; 32] fails { HapError } {
+    if hex.len() != 64u64 {
+        fail HapError.CryptoFailed { detail: detail.clone() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let n: u64 = try {
+        std.enc.hex_decode(hex, mut out)?
+    } catch {
+        std.Malformed { .. } => fail HapError.CryptoFailed { detail: detail.clone() }
+    }
+    if n != 32u64 {
+        fail HapError.CryptoFailed { detail: detail.clone() }
+    }
+    out
+}
+
+/// Loads the bridge Ed25519 signing seed (LTSK) and verifies/derives its public key (LTPK).
+priv fn hc_bridge_identity(bridge: HapBridgeState) -> ([u8; 32], [u8; 32]) fails { HapError } {
+    let ltsk: [u8; 32] = hc_decode_hex32(bridge.accessory_ltsk_hex, "invalid bridge accessory_ltsk_hex")?
+    let ltpk: [u8; 32] = if bridge.accessory_ltpk_hex.len() == 0u64 {
+        std.crypto.ed25519_public(ltsk)
+    } else {
+        hc_decode_hex32(bridge.accessory_ltpk_hex, "invalid bridge accessory_ltpk_hex")?
+    }
+    (ltsk, ltpk)
+}
+
+/// Zeroizes and clears ephemeral secret buffers in PairState, preserving failed_attempts.
+priv fn hc_clear_pair_ephemerals(mut state: PairState) {
+    std.Vec.zeroize(mut state.salt)
+    state.salt.clear()
+    std.text.zeroize(mut state.verifier_hex)
+    state.verifier_hex = ""
+    std.text.zeroize(mut state.server_priv_hex)
+    state.server_priv_hex = ""
+    state.server_pub_hex = ""
+    std.Vec.zeroize(mut state.session_key)
+    state.session_key.clear()
+    std.Vec.zeroize(mut state.shared_secret)
+    state.shared_secret.clear()
+    state.client_pub.clear()
+}
+
+/// Builds a TLV8 error reply for Pair-Setup or Pair-Verify.
+priv fn hc_pair_error_reply(reply_state: u8, err_code: u8) -> HapPairReply {
+    let items: Vec<TlvItem> = Vec.with_capacity<TlvItem>(2u64)
+    hc_tlv_push_u8(mut items, hc_TAG_STATE, reply_state)
+    hc_tlv_push_u8(mut items, hc_TAG_ERROR, err_code)
+    HapPairReply {
+        response_tlv: tlv8_encode(items)
+        stage: PairStage.Failed
+        completed: false
+        controller_id: Option<str>.None
+    }
+}
+
+/// Builds a TLV8 error reply for POST /pairings (State = 0x02, Error = err_code).
+priv fn hc_pairings_error_tlv(err_code: u8) -> Vec<u8> {
+    let items: Vec<TlvItem> = Vec.with_capacity<TlvItem>(2u64)
+    hc_tlv_push_u8(mut items, hc_TAG_STATE, 0x02u8)
+    hc_tlv_push_u8(mut items, hc_TAG_ERROR, err_code)
+    tlv8_encode(items)
+}
+
+/// Finds the index of a stored pairing matching controller_id, if present.
+priv fn hc_find_pairing_index(pairings: Vec<HapPairing>, controller_id: str) -> Option<u64> {
+    let n: u64 = pairings.len()
+    for i in 0u64..n {
+        if pairings[i].controller_id == controller_id {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Returns true when the per-connection handshake failure counter reached the lockout limit.
+priv fn hc_is_conn_pair_locked_out(state: PairState) -> bool {
+    state.failed_attempts >= hc_MAX_SETUP_ATTEMPTS
+}
+
+/// Returns the bridge's failed Pair-Setup attempt count (taking the max of the synced alias fields).
+pub fn hap_failed_setup_attempts(bridge: HapBridgeState) -> u32 {
+    if bridge.failed_setup_attempts > bridge.failed_pair_attempts {
+        bridge.failed_setup_attempts
+    } else {
+        bridge.failed_pair_attempts
+    }
+}
+
+/// Sets both `failed_setup_attempts` and legacy alias `failed_pair_attempts` on `bridge`.
+pub fn hap_set_failed_setup_attempts(mut bridge: HapBridgeState, count: u32) {
+    bridge.failed_setup_attempts = count
+    bridge.failed_pair_attempts = count
+}
+
+/// Returns true when either the shared bridge Pair-Setup failure counter or per-handshake counter reached the lockout limit.
+priv fn hc_is_pair_locked_out(state: PairState, bridge: HapBridgeState) -> bool {
+    hap_failed_setup_attempts(bridge) >= hc_MAX_SETUP_ATTEMPTS || hc_is_conn_pair_locked_out(state)
+}
+
+/// Increments only the per-connection failed pairing counter (saturating), leaving the shared bridge counter unchanged.
+priv fn hc_record_conn_pair_failure(mut state: PairState) {
+    if state.failed_attempts < std.u32.MAX {
+        state.failed_attempts += 1u32
+    }
+}
+
+/// Increments the shared bridge-level failed Pair-Setup counter (saturating) and mirrors the higher count on state.
+priv fn hc_record_pair_failure(mut state: PairState, mut bridge: HapBridgeState) {
+    let cur: u32 = hap_failed_setup_attempts(bridge)
+    let next: u32 = if cur < std.u32.MAX {
+        cur + 1u32
+    } else {
+        std.u32.MAX
+    }
+    bridge.failed_pair_attempts = next
+    bridge.failed_setup_attempts = next
+    hc_record_conn_pair_failure(mut state)
+    if next > state.failed_attempts {
+        state.failed_attempts = next
+    }
+}
+
+/// Bumps the bridge revocation epoch and records every removed controller ID so active sessions are rejected.
+priv fn hc_revoke_controller_ids(mut bridge: HapBridgeState, ids: Vec<str>) {
+    if ids.is_empty() {
+        return
+    }
+    if bridge.revocation_epoch < std.u64.MAX {
+        bridge.revocation_epoch += 1u64
+    }
+    let epoch: u64 = bridge.revocation_epoch
+    for i in 0u64..ids.len() {
+        let cid: str = ids[i].clone()
+        bridge.revoked_controllers.insert(move cid, epoch)
+    }
+}
+
+/// Returns true iff a HAP TLV8 pairing permission byte is strictly valid (0x00 regular or 0x01 admin).
+pub fn hap_permissions_valid(perms: u8) -> bool {
+    perms == 0x00u8 || perms == HAP_PERM_ADMIN
+}
+
+/// Validates and returns a strict HAP pairing permission byte (0x00 regular or 0x01 admin),
+/// failing closed with `HapError.InvalidValue` on any other value.
+pub fn hap_parse_permissions(perms: u8) -> u8 fails { HapError } {
+    if hap_permissions_valid(perms) {
+        perms
+    } else {
+        fail HapError.InvalidValue { detail: "invalid HAP pairing permissions byte: ${perms}" }
+    }
+}
+
+/// Parses a strict HAP pairing permission label ("admin", "regular", "regular_user", "regularuser",
+/// "0", or "1"), failing closed with `HapError.InvalidValue` on any other value.
+pub fn hap_parse_permissions_str(raw: str) -> u8 fails { HapError } {
+    let lo: str = std.text.ascii_lower_str(std.text.trim(raw))
+    if lo == "admin" || lo == "1" {
+        HAP_PERM_ADMIN
+    } else if lo == "regular" || lo == "regular_user" || lo == "regularuser" || lo == "0" {
+        0x00u8
+    } else {
+        fail HapError.InvalidValue { detail: "invalid HAP pairing permissions value" }
+    }
+}
+
+/// Validates that every stored pairing holds a non-empty unique controller identifier, a valid
+/// 64-hex (32-byte) Ed25519 LTPK, and a strictly valid permission byte (0x00 or 0x01), failing
+/// closed without discarding entries so Pair-Setup remains closed on malformed state.
+pub fn hap_validate_pairings(pairings: Vec<HapPairing>) fails { HapError } {
+    for i in 0u64..pairings.len() {
+        if pairings[i].controller_id.len() == 0u64 {
+            fail HapError.InvalidState { detail: "empty stored controller identifier" }
+        }
+        for j in 0u64..i {
+            if pairings[j].controller_id == pairings[i].controller_id {
+                fail HapError.InvalidState { detail: "duplicate stored controller identifier" }
+            }
+        }
+        let key_res: Result<[u8; 32], HapError> = try hc_decode_hex32(
+            pairings[i].ltpk_hex,
+            "invalid stored controller LTPK",
+        )
+        if key_res is Result.Err { .. } {
+            fail HapError.InvalidState { detail: "invalid stored controller LTPK" }
+        }
+        if !hap_permissions_valid(pairings[i].permissions) {
+            fail HapError.InvalidState { detail: "invalid stored controller permissions" }
+        }
+    }
+}
+
+/// Clears Pair-Setup ephemerals and fails closed if any stored pairing holds invalid permissions.
+priv fn hc_check_setup_pairings(mut state: PairState, pairings: Vec<HapPairing>) fails { HapError } {
+    match (try hap_validate_pairings(pairings)) {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            fail error
+        }
+    }
+}
+
+/// Counts stored pairings holding exact HAP admin permissions (0x01).
+priv fn hc_count_admin_pairings(pairings: Vec<HapPairing>) -> u64 {
+    let count: u64 = 0u64
+    let n: u64 = pairings.len()
+    for i in 0u64..n {
+        if pairings[i].permissions == HAP_PERM_ADMIN {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns true if at least one pairing holds exact HAP admin permissions (0x01).
+priv fn hc_has_admin_pairing(pairings: Vec<HapPairing>) -> bool {
+    hc_count_admin_pairings(pairings) > 0u64
+}
+
+/// Handles Pair-Setup M1 -> M2 (HAP R2 §5.6.2).
+priv fn hc_pair_setup_m1(
+    mut state: PairState,
+    bridge: HapBridgeState,
+    tlv: Vec<TlvItem>,
+    entropy: [u8],
+) -> HapPairReply fails { HapError } {
+    hc_check_setup_pairings(mut state, bridge.pairings)?
+    if !bridge.pairings.is_empty() {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x02u8, hc_ERR_UNAVAILABLE)
+    }
+    if hc_is_pair_locked_out(state, bridge) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x02u8, hc_ERR_MAX_TRIES)
+    }
+    let method_opt: Option<u8> = tlv8_find_u8(tlv, hc_TAG_METHOD)
+    let method: u8 = match method_opt {
+        Option.Some { value: m } => m
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x02u8, hc_ERR_UNKNOWN)
+        }
+    }
+    if method != hc_METH_PAIR_SETUP && method != hc_METH_PAIR_SETUP_WITH_AUTH {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x02u8, hc_ERR_UNKNOWN)
+    }
+    if entropy.len() < hc_SETUP_ENTROPY_MIN {
+        fail HapError.CryptoFailed { detail: "pair-setup M1 requires at least 48 entropy bytes" }
+    }
+    hap_validate_pin(bridge.config.pin_code)?
+
+    let salt_slice: [u8] = entropy[0u64..hc_SETUP_SALT_LEN]
+    let priv_slice: [u8] = entropy[hc_SETUP_SALT_LEN..hc_SETUP_ENTROPY_MIN]
+    let server_priv_hex: str = std.enc.hex_str(priv_slice)
+    let verifier_hex: str = srp6a_verifier_hex(hc_SRP_USER, bridge.config.pin_code, salt_slice)?
+    let server_pub_hex: str = srp6a_server_ephemeral_hex(verifier_hex, server_priv_hex)?
+    let server_pub_bytes: Vec<u8> = hc_hex_to_padded_bytes(server_pub_hex, hc_SRP_N_LEN)?
+
+    hc_clear_pair_ephemerals(mut state)
+    state.is_setup = true
+    state.stage = PairStage.SetupM3
+    state.salt = hc_bytes_copy_vec(salt_slice)
+    state.verifier_hex = move verifier_hex
+    state.server_priv_hex = move server_priv_hex
+    state.server_pub_hex = move server_pub_hex
+
+    let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(3u64)
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x02u8)
+    hc_tlv_push_bytes(mut resp, hc_TAG_PUBLIC_KEY, server_pub_bytes.view_of())
+    hc_tlv_push_bytes(mut resp, hc_TAG_SALT, salt_slice)
+
+    HapPairReply {
+        response_tlv: tlv8_encode(resp)
+        stage: PairStage.SetupM3
+        completed: false
+        controller_id: Option<str>.None
+    }
+}
+
+/// Handles Pair-Setup M3 -> M4 (HAP R2 §5.6.4).
+priv fn hc_pair_setup_m3(
+    mut state: PairState,
+    mut bridge: HapBridgeState,
+    tlv: Vec<TlvItem>,
+) -> HapPairReply fails { HapError } {
+    hc_check_setup_pairings(mut state, bridge.pairings)?
+    if !bridge.pairings.is_empty() {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_UNAVAILABLE)
+    }
+    if hc_is_pair_locked_out(state, bridge) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_MAX_TRIES)
+    }
+    if !(state.stage is PairStage.SetupM3) || !state.is_setup {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+    }
+
+    let client_pub: Vec<u8> = match tlv8_find(tlv, hc_TAG_PUBLIC_KEY) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+        }
+    }
+    let client_proof: Vec<u8> = match tlv8_find(tlv, hc_TAG_PROOF) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+        }
+    }
+    if client_pub.len() == 0u64 || client_pub.len() > hc_SRP_N_LEN || client_proof.len() != hc_SRP_PROOF_LEN {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+    }
+
+    let client_pub_hex: str = std.enc.hex_str(client_pub.view_of())
+    let sk_res: Result<Vec<u8>, HapError> = try srp6a_server_session_key(
+        client_pub_hex,
+        state.server_pub_hex,
+        state.server_priv_hex,
+        state.verifier_hex,
+    )
+    let session_key: Vec<u8> = match sk_res {
+        Result.Ok { value: k } => k
+        Result.Err { error } => {
+            if error is HapError.AuthFailed { .. } {
+                hc_record_pair_failure(mut state, mut bridge)
+                hc_clear_pair_ephemerals(mut state)
+                state.stage = PairStage.Failed
+                return hc_pair_error_reply(0x04u8, hc_ERR_AUTHENTICATION)
+            }
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            fail error
+        }
+    }
+
+    let expected_m1: Vec<u8> = srp6a_compute_m1(
+        hc_SRP_USER,
+        state.salt.view_of(),
+        client_pub_hex,
+        state.server_pub_hex,
+        session_key.view_of(),
+    )?
+    if expected_m1.len() != client_proof.len() || !std.crypto.ct_eq(expected_m1.view_of(), client_proof.view_of()) {
+        std.Vec.zeroize(mut session_key)
+        hc_record_pair_failure(mut state, mut bridge)
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_AUTHENTICATION)
+    }
+
+    let server_m2: Vec<u8> = srp6a_compute_m2(
+        client_pub_hex,
+        client_proof.view_of(),
+        session_key.view_of(),
+    )?
+
+    std.text.zeroize(mut state.verifier_hex)
+    state.verifier_hex = ""
+    std.text.zeroize(mut state.server_priv_hex)
+    state.server_priv_hex = ""
+    state.session_key = move session_key
+    state.client_pub = move client_pub
+    state.stage = PairStage.SetupM5
+
+    let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(2u64)
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x04u8)
+    hc_tlv_push_bytes(mut resp, hc_TAG_PROOF, server_m2.view_of())
+
+    HapPairReply {
+        response_tlv: tlv8_encode(resp)
+        stage: PairStage.SetupM5
+        completed: false
+        controller_id: Option<str>.None
+    }
+}
+
+/// Handles Pair-Setup M5 -> M6 (HAP R2 §5.6.6).
+priv fn hc_pair_setup_m5(
+    mut state: PairState,
+    mut bridge: HapBridgeState,
+    tlv: Vec<TlvItem>,
+) -> HapPairReply fails { HapError } {
+    hc_check_setup_pairings(mut state, bridge.pairings)?
+    if !bridge.pairings.is_empty() {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x06u8, hc_ERR_UNAVAILABLE)
+    }
+    if hc_is_pair_locked_out(state, bridge) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x06u8, hc_ERR_MAX_TRIES)
+    }
+    if !(state.stage is PairStage.SetupM5) || !state.is_setup || state.session_key.len() != hc_SRP_PROOF_LEN {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+    }
+
+    let enc_data: Vec<u8> = match tlv8_find(tlv, hc_TAG_ENCRYPTED_DATA) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+        }
+    }
+
+    let enc_key: [u8; 32] = hc_hkdf_sha512_32(
+        state.session_key.view_of(),
+        "Pair-Setup-Encrypt-Salt",
+        "Pair-Setup-Encrypt-Info",
+    )?
+    defer std.mem.volatile_zero(mut enc_key)
+
+    let nonce_m5: [u8; 12] = hc_label_nonce("PS-Msg05")
+    let plain_m5: Vec<u8> = match hc_aead_open(enc_key, nonce_m5, "", enc_data.view_of()) {
+        Option.Some { value: p } => p
+        Option.None => {
+            hc_record_pair_failure(mut state, mut bridge)
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x06u8, hc_ERR_AUTHENTICATION)
+        }
+    }
+
+    let sub_res: Result<Vec<TlvItem>, HapError> = try tlv8_decode(plain_m5.view_of())
+    let sub_tlv: Vec<TlvItem> = match sub_res {
+        Result.Ok { value: s } => s
+        Result.Err { .. } => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+        }
+    }
+    if hc_tlv_has_duplicate_tags(sub_tlv) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+    }
+
+    let ctrl_id_bytes: Vec<u8> = match tlv8_find(sub_tlv, hc_TAG_IDENTIFIER) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+        }
+    }
+    let ctrl_ltpk_vec: Vec<u8> = match tlv8_find(sub_tlv, hc_TAG_PUBLIC_KEY) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+        }
+    }
+    let ctrl_sig_vec: Vec<u8> = match tlv8_find(sub_tlv, hc_TAG_SIGNATURE) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+        }
+    }
+    if ctrl_id_bytes.len() == 0u64
+        || ctrl_ltpk_vec.len() != hc_ED25519_PK_LEN
+        || ctrl_sig_vec.len() != hc_ED25519_SIG_LEN
+    {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+    }
+
+    let ctrl_id_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(ctrl_id_bytes.view_of())
+    let ctrl_id: str = match ctrl_id_res {
+        Result.Ok { value: s } => s
+        Result.Err { .. } => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x06u8, hc_ERR_UNKNOWN)
+        }
+    }
+
+    let ctrl_ltpk: [u8; 32] = hc_slice_to_array32(ctrl_ltpk_vec.view_of(), "invalid controller LTPK length")?
+    let ctrl_x: [u8; 32] = hc_hkdf_sha512_32(
+        state.session_key.view_of(),
+        "Pair-Setup-Controller-Sign-Salt",
+        "Pair-Setup-Controller-Sign-Info",
+    )?
+    defer std.mem.volatile_zero(mut ctrl_x)
+
+    let ctrl_info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + ctrl_id_bytes.len())
+    ctrl_info.push_bytes(ctrl_x)
+    ctrl_info.push_bytes(ctrl_id_bytes.view_of())
+    ctrl_info.push_bytes(ctrl_ltpk)
+    let sig_check: std.crypto.SignatureCheck = std.crypto.ed25519_verify_bytes(
+        ctrl_ltpk,
+        ctrl_info.view_of(),
+        ctrl_sig_vec.view_of(),
+    )
+    if !(sig_check is std.crypto.SignatureCheck.Valid) {
+        hc_record_pair_failure(mut state, mut bridge)
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x06u8, hc_ERR_AUTHENTICATION)
+    }
+
+    let (acc_ltsk, acc_ltpk): ([u8; 32], [u8; 32]) = hc_bridge_identity(bridge)?
+    defer std.mem.volatile_zero(mut acc_ltsk)
+
+    let acc_x: [u8; 32] = hc_hkdf_sha512_32(
+        state.session_key.view_of(),
+        "Pair-Setup-Accessory-Sign-Salt",
+        "Pair-Setup-Accessory-Sign-Info",
+    )?
+    defer std.mem.volatile_zero(mut acc_x)
+
+    let acc_info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + bridge.config.device_id.len())
+    acc_info.push_bytes(acc_x)
+    acc_info.push_str(bridge.config.device_id)
+    acc_info.push_bytes(acc_ltpk)
+    let acc_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(acc_ltsk, acc_info.view_of())
+
+    let acc_sub: Vec<TlvItem> = Vec.with_capacity<TlvItem>(3u64)
+    hc_tlv_push_bytes(mut acc_sub, hc_TAG_IDENTIFIER, bridge.config.device_id)
+    hc_tlv_push_bytes(mut acc_sub, hc_TAG_PUBLIC_KEY, acc_ltpk)
+    hc_tlv_push_bytes(mut acc_sub, hc_TAG_SIGNATURE, acc_sig)
+    let acc_sub_bytes: Vec<u8> = tlv8_encode(acc_sub)
+
+    let nonce_m6: [u8; 12] = hc_label_nonce("PS-Msg06")
+    let enc_m6: Vec<u8> = hc_aead_seal(enc_key, nonce_m6, "", acc_sub_bytes.view_of())?
+
+    let pairing = HapPairing {
+        controller_id: ctrl_id.clone()
+        ltpk_hex: std.enc.hex_str(ctrl_ltpk)
+        permissions: HAP_PERM_ADMIN
+    }
+    bridge.pairings.push(move pairing)
+    bridge.failed_pair_attempts = 0u32
+    bridge.failed_setup_attempts = 0u32
+    state.failed_attempts = 0u32
+    hc_clear_pair_ephemerals(mut state)
+    state.client_id = ctrl_id.clone()
+    state.stage = PairStage.Established
+
+    let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(2u64)
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x06u8)
+    hc_tlv_push_bytes(mut resp, hc_TAG_ENCRYPTED_DATA, enc_m6.view_of())
+
+    HapPairReply {
+        response_tlv: tlv8_encode(resp)
+        stage: PairStage.Established
+        completed: true
+        controller_id: .Some(move ctrl_id)
+    }
+}
+
+/// Handles Pair-Verify M1 -> M2 (HAP R2 §5.7.2).
+priv fn hc_pair_verify_m1(
+    mut state: PairState,
+    bridge: HapBridgeState,
+    tlv: Vec<TlvItem>,
+    entropy: [u8],
+) -> HapPairReply fails { HapError } {
+    if hc_is_conn_pair_locked_out(state) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x02u8, hc_ERR_MAX_TRIES)
+    }
+    if entropy.len() < hc_VERIFY_ENTROPY_MIN {
+        fail HapError.CryptoFailed { detail: "pair-verify M1 requires at least 32 entropy bytes" }
+    }
+    let client_pk_vec: Vec<u8> = match tlv8_find(tlv, hc_TAG_PUBLIC_KEY) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_record_conn_pair_failure(mut state)
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x02u8, hc_ERR_AUTHENTICATION)
+        }
+    }
+    if client_pk_vec.len() != 32u64 {
+        hc_record_conn_pair_failure(mut state)
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x02u8, hc_ERR_AUTHENTICATION)
+    }
+
+    let client_pk: [u8; 32] = hc_slice_to_array32(client_pk_vec.view_of(), "invalid client X25519 key")?
+    let acc_sk: [u8; 32] = hc_slice_to_array32(entropy[0u64..32u64], "invalid accessory X25519 entropy")?
+    defer std.mem.volatile_zero(mut acc_sk)
+    let acc_pk: [u8; 32] = std.crypto.x25519_public(acc_sk)
+
+    let shared_res: Result<[u8; 32], std.crypto.X25519Error> = try std.crypto.x25519_shared(acc_sk, client_pk)
+    let shared: [u8; 32] = match shared_res {
+        Result.Ok { value: s } => s
+        Result.Err { .. } => {
+            hc_record_conn_pair_failure(mut state)
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x02u8, hc_ERR_AUTHENTICATION)
+        }
+    }
+    defer std.mem.volatile_zero(mut shared)
+
+    let (acc_ltsk, _acc_ltpk): ([u8; 32], [u8; 32]) = hc_bridge_identity(bridge)?
+    defer std.mem.volatile_zero(mut acc_ltsk)
+
+    let acc_info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + bridge.config.device_id.len())
+    acc_info.push_bytes(acc_pk)
+    acc_info.push_str(bridge.config.device_id)
+    acc_info.push_bytes(client_pk)
+    let acc_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(acc_ltsk, acc_info.view_of())
+
+    let sub_tlv: Vec<TlvItem> = Vec.with_capacity<TlvItem>(2u64)
+    hc_tlv_push_bytes(mut sub_tlv, hc_TAG_IDENTIFIER, bridge.config.device_id)
+    hc_tlv_push_bytes(mut sub_tlv, hc_TAG_SIGNATURE, acc_sig)
+    let sub_bytes: Vec<u8> = tlv8_encode(sub_tlv)
+
+    let pv_key: [u8; 32] = hc_hkdf_sha512_32(
+        shared,
+        "Pair-Verify-Encrypt-Salt",
+        "Pair-Verify-Encrypt-Info",
+    )?
+    defer std.mem.volatile_zero(mut pv_key)
+
+    let nonce_m2: [u8; 12] = hc_label_nonce("PV-Msg02")
+    let enc_m2: Vec<u8> = hc_aead_seal(pv_key, nonce_m2, "", sub_bytes.view_of())?
+
+    hc_clear_pair_ephemerals(mut state)
+    state.is_setup = false
+    state.stage = PairStage.VerifyM3
+    state.shared_secret = hc_array32_to_vec(shared)
+    state.session_key = hc_array32_to_vec(pv_key)
+    state.client_pub = hc_array32_to_vec(client_pk)
+    state.server_pub_hex = std.enc.hex_str(acc_pk)
+
+    let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(3u64)
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x02u8)
+    hc_tlv_push_bytes(mut resp, hc_TAG_PUBLIC_KEY, acc_pk)
+    hc_tlv_push_bytes(mut resp, hc_TAG_ENCRYPTED_DATA, enc_m2.view_of())
+
+    HapPairReply {
+        response_tlv: tlv8_encode(resp)
+        stage: PairStage.VerifyM3
+        completed: false
+        controller_id: Option<str>.None
+    }
+}
+
+/// Handles Pair-Verify M3 -> M4 (HAP R2 §5.7.4).
+priv fn hc_pair_verify_m3(
+    mut state: PairState,
+    bridge: HapBridgeState,
+    mut session: HapSession,
+    tlv: Vec<TlvItem>,
+) -> HapPairReply fails { HapError } {
+    if hc_is_conn_pair_locked_out(state) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_MAX_TRIES)
+    }
+    if !(state.stage is PairStage.VerifyM3)
+        || state.is_setup
+        || state.session_key.len() != 32u64
+        || state.shared_secret.len() != 32u64
+        || state.client_pub.len() != 32u64
+        || state.server_pub_hex.len() != 64u64
+    {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+    }
+
+    let enc_data: Vec<u8> = match tlv8_find(tlv, hc_TAG_ENCRYPTED_DATA) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+        }
+    }
+
+    let pv_key: [u8; 32] = hc_slice_to_array32(state.session_key.view_of(), "invalid pair-verify key")?
+    defer std.mem.volatile_zero(mut pv_key)
+
+    let nonce_m3: [u8; 12] = hc_label_nonce("PV-Msg03")
+    let plain_m3: Vec<u8> = match hc_aead_open(pv_key, nonce_m3, "", enc_data.view_of()) {
+        Option.Some { value: p } => p
+        Option.None => {
+            hc_record_conn_pair_failure(mut state)
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_AUTHENTICATION)
+        }
+    }
+
+    let sub_res: Result<Vec<TlvItem>, HapError> = try tlv8_decode(plain_m3.view_of())
+    let sub_tlv: Vec<TlvItem> = match sub_res {
+        Result.Ok { value: s } => s
+        Result.Err { .. } => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+        }
+    }
+    if hc_tlv_has_duplicate_tags(sub_tlv) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+    }
+
+    let ctrl_id_bytes: Vec<u8> = match tlv8_find(sub_tlv, hc_TAG_IDENTIFIER) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+        }
+    }
+    let ctrl_sig_vec: Vec<u8> = match tlv8_find(sub_tlv, hc_TAG_SIGNATURE) {
+        Option.Some { value: v } => v
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+        }
+    }
+    if ctrl_id_bytes.len() == 0u64 || ctrl_sig_vec.len() != hc_ED25519_SIG_LEN {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+    }
+
+    let ctrl_id_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(ctrl_id_bytes.view_of())
+    let ctrl_id: str = match ctrl_id_res {
+        Result.Ok { value: s } => s
+        Result.Err { .. } => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_UNKNOWN)
+        }
+    }
+
+    let idx: u64 = match hc_find_pairing_index(bridge.pairings, ctrl_id) {
+        Option.Some { value: i } => i
+        Option.None => {
+            hc_record_conn_pair_failure(mut state)
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_AUTHENTICATION)
+        }
+    }
+    let paired_ltpk_res: Result<[u8; 32], HapError> = try hc_decode_hex32(
+        bridge.pairings[idx].ltpk_hex,
+        "invalid stored controller LTPK",
+    )
+    let paired_ltpk: [u8; 32] = match paired_ltpk_res {
+        Result.Ok { value: k } => k
+        Result.Err { .. } => {
+            hc_record_conn_pair_failure(mut state)
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x04u8, hc_ERR_AUTHENTICATION)
+        }
+    }
+    let paired_perms: u8 = bridge.pairings[idx].permissions
+    if !hap_permissions_valid(paired_perms) {
+        hc_record_conn_pair_failure(mut state)
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_AUTHENTICATION)
+    }
+    let acc_pk: [u8; 32] = hc_decode_hex32(state.server_pub_hex, "invalid stored accessory X25519 key")?
+
+    let ctrl_info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + ctrl_id_bytes.len())
+    ctrl_info.push_bytes(state.client_pub.view_of())
+    ctrl_info.push_bytes(ctrl_id_bytes.view_of())
+    ctrl_info.push_bytes(acc_pk)
+    let sig_check: std.crypto.SignatureCheck = std.crypto.ed25519_verify_bytes(
+        paired_ltpk,
+        ctrl_info.view_of(),
+        ctrl_sig_vec.view_of(),
+    )
+    if !(sig_check is std.crypto.SignatureCheck.Valid) {
+        hc_record_conn_pair_failure(mut state)
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x04u8, hc_ERR_AUTHENTICATION)
+    }
+
+    let a2c_key: [u8; 32] = hc_hkdf_sha512_32(
+        state.shared_secret.view_of(),
+        "Control-Salt",
+        "Control-Read-Encryption-Key",
+    )?
+    defer std.mem.volatile_zero(mut a2c_key)
+
+    let c2a_key: [u8; 32] = hc_hkdf_sha512_32(
+        state.shared_secret.view_of(),
+        "Control-Salt",
+        "Control-Write-Encryption-Key",
+    )?
+    defer std.mem.volatile_zero(mut c2a_key)
+
+    session.controller_id = ctrl_id.clone()
+    session.is_admin = paired_perms == HAP_PERM_ADMIN
+    session.c2a_key = hc_array32_to_vec(c2a_key)
+    session.a2c_key = hc_array32_to_vec(a2c_key)
+    session.c2a_nonce = 0u64
+    session.a2c_nonce = 0u64
+    session.verified = true
+    session.auth_generation = bridge.revocation_epoch
+    state.failed_attempts = 0u32
+
+    hc_clear_pair_ephemerals(mut state)
+    state.client_id = ctrl_id.clone()
+    state.stage = PairStage.Established
+
+    let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(1u64)
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x04u8)
+
+    HapPairReply {
+        response_tlv: tlv8_encode(resp)
+        stage: PairStage.Established
+        completed: true
+        controller_id: .Some(move ctrl_id)
+    }
+}
+
+/// Handles AddPairing (0x03).
+priv fn hc_pairings_add(mut bridge: HapBridgeState, tlv: Vec<TlvItem>) -> Vec<u8> fails { HapError } {
+    let id_bytes: Vec<u8> = match tlv8_find(tlv, hc_TAG_IDENTIFIER) {
+        Option.Some { value: v } => v
+        Option.None => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    let ltpk_vec: Vec<u8> = match tlv8_find(tlv, hc_TAG_PUBLIC_KEY) {
+        Option.Some { value: v } => v
+        Option.None => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    let perms: u8 = match tlv8_find_u8(tlv, hc_TAG_PERMISSIONS) {
+        Option.Some { value: p } => p
+        Option.None => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    if id_bytes.len() == 0u64 || ltpk_vec.len() != hc_ED25519_PK_LEN || (perms != 0x00u8 && perms != HAP_PERM_ADMIN) {
+        return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    let ctrl_id_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(id_bytes.view_of())
+    let ctrl_id: str = match ctrl_id_res {
+        Result.Ok { value: s } => s
+        Result.Err { .. } => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+
+    match hc_find_pairing_index(bridge.pairings, ctrl_id) {
+        Option.Some { value: idx } => {
+            let existing_key: [u8; 32] = hc_decode_hex32(
+                bridge.pairings[idx].ltpk_hex,
+                "invalid stored controller LTPK",
+            )?
+            if !std.crypto.ct_eq(existing_key, ltpk_vec.view_of()) {
+                return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+            }
+            let prev_perms: u8 = bridge.pairings[idx].permissions
+            if !hap_permissions_valid(prev_perms) {
+                return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+            }
+            if prev_perms == HAP_PERM_ADMIN
+                && perms != HAP_PERM_ADMIN
+                && hc_count_admin_pairings(bridge.pairings) <= 1u64
+            {
+                return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+            }
+            let updated = HapPairing {
+                controller_id: ctrl_id.clone()
+                ltpk_hex: std.enc.hex_str(ltpk_vec.view_of())
+                permissions: perms
+            }
+            try {
+                bridge.pairings.set(idx, move updated)?
+            } catch {
+                std.NotFound { .. } => fail HapError.InvalidState { detail: "pairing index out of bounds" }
+            }
+            if prev_perms != perms {
+                let revoked_ids: Vec<str> = [ctrl_id.clone()]
+                hc_revoke_controller_ids(mut bridge, revoked_ids)
+            }
+        }
+        Option.None => {
+            if bridge.pairings.len() >= bridge.config.max_pairings.to_u64() {
+                return hc_pairings_error_tlv(hc_ERR_MAX_PEERS)
+            }
+            let added = HapPairing {
+                controller_id: ctrl_id.clone()
+                ltpk_hex: std.enc.hex_str(ltpk_vec.view_of())
+                permissions: perms
+            }
+            bridge.pairings.push(move added)
+        }
+    }
+
+    let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(1u64)
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x02u8)
+    tlv8_encode(resp)
+}
+
+/// Handles RemovePairing (0x04), clearing remaining valid non-admin pairings if the last admin is removed.
+/// Fails closed before removing or clearing if any stored pairing holds malformed permissions.
+priv fn hc_pairings_remove(mut bridge: HapBridgeState, tlv: Vec<TlvItem>) -> Vec<u8> fails { HapError } {
+    hap_validate_pairings(bridge.pairings)?
+    let id_bytes: Vec<u8> = match tlv8_find(tlv, hc_TAG_IDENTIFIER) {
+        Option.Some { value: v } => v
+        Option.None => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    if id_bytes.len() == 0u64 {
+        return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    let ctrl_id_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(id_bytes.view_of())
+    let ctrl_id: str = match ctrl_id_res {
+        Result.Ok { value: s } => s
+        Result.Err { .. } => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+
+    let revoked_ids: Vec<str> = [ctrl_id.clone()]
+    match hc_find_pairing_index(bridge.pairings, ctrl_id) {
+        Option.Some { value: idx } => {
+            let _ = try {
+                bridge.pairings.remove(idx)?
+            } catch {
+                std.NotFound { .. } => fail HapError.InvalidState { detail: "pairing index out of bounds" }
+            }
+        }
+        Option.None => {}
+    }
+
+    if !hc_has_admin_pairing(bridge.pairings) {
+        for i in 0u64..bridge.pairings.len() {
+            revoked_ids.push(bridge.pairings[i].controller_id.clone())
+        }
+        bridge.pairings.clear()
+    }
+
+    hc_revoke_controller_ids(mut bridge, revoked_ids)
+
+    let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(1u64)
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x02u8)
+    tlv8_encode(resp)
+}
+
+/// Handles ListPairings (0x05), separating records with 0xFF separator items.
+priv fn hc_pairings_list(bridge: HapBridgeState) -> Vec<u8> fails { HapError } {
+    let resp: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x02u8)
+    let n: u64 = bridge.pairings.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            let sep = TlvItem { tag: hc_TLV_SEP, value: Vec.new<u8>() }
+            resp.push(move sep)
+        }
+        let ltpk: [u8; 32] = hc_decode_hex32(
+            bridge.pairings[i].ltpk_hex,
+            "invalid stored controller LTPK",
+        )?
+        let stored_perms: u8 = bridge.pairings[i].permissions
+        if !hap_permissions_valid(stored_perms) {
+            fail HapError.InvalidState { detail: "invalid stored controller permissions" }
+        }
+        hc_tlv_push_bytes(mut resp, hc_TAG_IDENTIFIER, bridge.pairings[i].controller_id)
+        hc_tlv_push_bytes(mut resp, hc_TAG_PUBLIC_KEY, ltpk)
+        hc_tlv_push_u8(mut resp, hc_TAG_PERMISSIONS, stored_perms)
+    }
+    tlv8_encode(resp)
+}
+
+/// Returns a clean Idle PairState with empty ephemeral key buffers.
+pub fn pair_state_idle() -> PairState {
+    PairState {
+        stage: PairStage.Idle
+        is_setup: false
+        salt: Vec.new<u8>()
+        verifier_hex: ""
+        server_priv_hex: ""
+        server_pub_hex: ""
+        session_key: Vec.new<u8>()
+        shared_secret: Vec.new<u8>()
+        client_pub: Vec.new<u8>()
+        client_id: ""
+        failed_attempts: 0u32
+    }
+}
+
+/// Advances HAP Pair-Setup (M1->M2, M3->M4, M5->M6) using caller-supplied entropy bytes.
+pub fn pair_setup_step(
+    mut state: PairState,
+    mut bridge: HapBridgeState,
+    request_tlv: [u8],
+    entropy: [u8],
+) -> HapPairReply fails { HapError } {
+    let tlv: Vec<TlvItem> = tlv8_decode(request_tlv)?
+    if hc_tlv_has_duplicate_tags(tlv) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x02u8, hc_ERR_UNKNOWN)
+    }
+    let msg_state: u8 = match tlv8_find_u8(tlv, hc_TAG_STATE) {
+        Option.Some { value: s } => s
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x02u8, hc_ERR_UNKNOWN)
+        }
+    }
+    match msg_state {
+        0x01u8 => hc_pair_setup_m1(mut state, bridge, tlv, entropy)?
+        0x03u8 => hc_pair_setup_m3(mut state, mut bridge, tlv)?
+        0x05u8 => hc_pair_setup_m5(mut state, mut bridge, tlv)?
+        _ => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            let next_state: u8 = if msg_state < 0xFFu8 { msg_state + 1u8 } else { 0xFFu8 }
+            hc_pair_error_reply(next_state, hc_ERR_UNKNOWN)
+        }
+    }
+}
+
+/// Advances HAP Pair-Verify (M1->M2, M3->M4), populating session keys on M4 completion.
+pub fn pair_verify_step(
+    mut state: PairState,
+    mut bridge: HapBridgeState,
+    mut session: HapSession,
+    request_tlv: [u8],
+    entropy: [u8],
+) -> HapPairReply fails { HapError } {
+    let tlv: Vec<TlvItem> = tlv8_decode(request_tlv)?
+    if hc_tlv_has_duplicate_tags(tlv) {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(0x02u8, hc_ERR_UNKNOWN)
+    }
+    let msg_state: u8 = match tlv8_find_u8(tlv, hc_TAG_STATE) {
+        Option.Some { value: s } => s
+        Option.None => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            return hc_pair_error_reply(0x02u8, hc_ERR_UNKNOWN)
+        }
+    }
+    match msg_state {
+        0x01u8 => hc_pair_verify_m1(mut state, bridge, tlv, entropy)?
+        0x03u8 => hc_pair_verify_m3(mut state, bridge, mut session, tlv)?
+        _ => {
+            hc_clear_pair_ephemerals(mut state)
+            state.stage = PairStage.Failed
+            let next_state: u8 = if msg_state < 0xFFu8 { msg_state + 1u8 } else { 0xFFu8 }
+            hc_pair_error_reply(next_state, hc_ERR_UNKNOWN)
+        }
+    }
+}
+
+/// Handles POST /pairings TLV8 operations (AddPairing, RemovePairing, ListPairings).
+pub fn pairings_handle(
+    mut bridge: HapBridgeState,
+    session: HapSession,
+    request_tlv: [u8],
+) -> Vec<u8> fails { HapError } {
+    if !session.verified || !session.is_admin || hap_session_is_revoked(bridge, session) {
+        fail HapError.PermissionDenied { detail: "pairings endpoint requires verified admin session" }
+    }
+    match hc_find_pairing_index(bridge.pairings, session.controller_id) {
+        Option.Some { value: caller_idx } => {
+            let caller_perms: u8 = bridge.pairings[caller_idx].permissions
+            if !hap_permissions_valid(caller_perms) || caller_perms != HAP_PERM_ADMIN {
+                fail HapError.PermissionDenied { detail: "pairings endpoint requires valid admin pairing record" }
+            }
+        }
+        Option.None => {
+            fail HapError.PermissionDenied { detail: "pairings endpoint caller has no stored pairing record" }
+        }
+    }
+    let tlv: Vec<TlvItem> = tlv8_decode(request_tlv)?
+    if hc_tlv_has_duplicate_tags(tlv) {
+        return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    let msg_state: u8 = match tlv8_find_u8(tlv, hc_TAG_STATE) {
+        Option.Some { value: s } => s
+        Option.None => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    if msg_state != 0x01u8 {
+        return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    let method: u8 = match tlv8_find_u8(tlv, hc_TAG_METHOD) {
+        Option.Some { value: m } => m
+        Option.None => return hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+    match method {
+        0x03u8 => hc_pairings_add(mut bridge, tlv)?
+        0x04u8 => hc_pairings_remove(mut bridge, tlv)?
+        0x05u8 => hc_pairings_list(bridge)?
+        _ => hc_pairings_error_tlv(hc_ERR_UNKNOWN)
+    }
+}

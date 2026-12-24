@@ -1,0 +1,683 @@
+namespace wrath_plugins
+
+/// Decodes a JSON string for test assertions using the standard plugin depth bound.
+priv fn pl_jt_parse(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode_value_bytes(text, std.json.MAX_DEPTH)?
+}
+
+/// Returns a minimal real-shape async JS plugin exercising mount, http.fetch, log, emit, and ack.
+priv fn pl_jt_lamp_plugin_src() -> str {
+    let s: str = ""
+    s.push("export const spec = {\n")
+    s.push("  id: \"demo-lamp\",\n")
+    s.push("  name: \"Demo Lamp\",\n")
+    s.push("  category: \"lighting\",\n")
+    s.push("  capabilities: { lanHttp: { port: 80 } },\n")
+    s.push("  profiles: { light: [\"switch\"] },\n")
+    s.push("  fields: [\n")
+    s.push("    { key: \"host\", label: \"Host\", kind: \"host\", required: true },\n")
+    s.push("    { key: \"api_token\", label: \"Token\", kind: \"secret\" },\n")
+    s.push("  ],\n")
+    s.push("};\n")
+    s.push("export async function run(ctx) {\n")
+    s.push("  await ctx.bus.mount({ id: \"lamp-1\", name: \"Lamp\", profile: \"light\" });\n")
+    s.push("  const r = await ctx.http.fetch({ host: ctx.settings.host, path: \"/status\" });\n")
+    s.push("  const body = r.json();\n")
+    s.push("  const note = ctx.settings.api_token ? (\" tok=\" + ctx.settings.api_token) : \"\";\n")
+    s.push("  ctx.log.info(\"lamp state \" + body.on + note);\n")
+    s.push("  await ctx.bus.emit(\"lamp-1\", \"switch\", { on: body.on });\n")
+    s.push("  await ctx.bus.ack();\n")
+    s.push("}\n")
+    s
+}
+
+test "pl_jt_test_extract_spec_and_validation" {
+    provide { wrath_hw.WrathHwSys } {
+        let sensor_src: str = ""
+        sensor_src.push("export const spec = {\n")
+        sensor_src.push("  id: \"demo-sensor\",\n")
+        sensor_src.push("  name: \"Demo Sensor\",\n")
+        sensor_src.push("  category: \"climate\",\n")
+        sensor_src.push("  summary: \"Reads temperature\",\n")
+        sensor_src.push("  capabilities: { lanHttp: { port: 8080 } },\n")
+        sensor_src.push("  profiles: { sensor: [\"temperature\"] },\n")
+        sensor_src.push("  fields: [{ key: \"host\", label: \"Host\", kind: \"host\", required: true }],\n")
+        sensor_src.push("};\n")
+        sensor_src.push("export async function run(ctx) { ctx.log.info(\"ready\"); }\n")
+
+        if !pl_js_runtime_available() {
+            assert (try pl_js_extract_spec("", sensor_src, "demo-sensor")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            return
+        }
+
+        let spec_json: str = pl_js_extract_spec("", sensor_src, "demo-sensor")?
+        let sv: std.json.Value = pl_jt_parse(spec_json)?
+        assert pl_js_obj_str(sv, "id", "") == "demo-sensor"
+        assert pl_js_obj_str(sv, "name", "") == "Demo Sensor"
+
+        let parsed: PluginSpec = pl_js_spec_to_plugin_spec(spec_json)?
+        assert parsed.id == "demo-sensor"
+        assert parsed.transport == PluginTransport.LanHttp
+        assert parsed.port == Option<u16>.Some(8080u16)
+        assert parsed.profiles.len() == 1u64
+        pl_validate_spec(parsed)?
+
+        // Polling integration helper extraction via fallback kit.
+        let poll_src: str = "export const spec = { id: \"demo-poll\", name: \"Demo Poll\", capabilities: { lanHttp: { port: 80 } } };\nexport const run = wrath.definePollingIntegration({ discover: async () => [], poll: async () => ({ path: \"/\" }), decode: () => ({}) });\n"
+        let poll_spec_json: str = pl_js_extract_spec("", poll_src, "demo-poll")?
+        assert pl_js_obj_str(pl_jt_parse(poll_spec_json)?, "id", "") == "demo-poll"
+
+        // CloudHttp spec derives egress host from baseUrl and enforces single-transport rule.
+        let cloud_src: str = "export const spec = { id: \"demo-cloud\", name: \"Demo Cloud\", capabilities: { cloudHttp: { baseUrl: \"https://api.example.com/v1\" } } };\nexport async function run(ctx) {}\n"
+        let cloud_spec: PluginSpec = pl_js_spec_to_plugin_spec(pl_js_extract_spec("", cloud_src, "demo-cloud")?)?
+        assert cloud_spec.transport == PluginTransport.CloudHttp
+        assert cloud_spec.egress_hosts.len() == 1u64
+        assert cloud_spec.egress_hosts[0u64] == "api.example.com"
+        pl_validate_spec(cloud_spec)?
+
+        let mix_src: str = "export const spec = { id: \"demo-mix\", name: \"Mix\", capabilities: { lanHttp: { port: 80 }, cloudHttp: { baseUrl: \"https://api.example.com\" } } };\n"
+        let mix_json: str = pl_js_extract_spec("", mix_src, "demo-mix")?
+        assert (try pl_js_spec_to_plugin_spec(mix_json)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+
+        // Reject missing id, missing spec, syntax error, and disallowed ES module imports.
+        assert (try pl_js_extract_spec("", "export const spec = {};", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec("", "export const other = 1;", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec("", "export const spec = { id: ", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec("", "import 'os'; export const spec = { id: 'imp' };", "imp")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+    }
+}
+
+test "pl_jt_test_start_step_async_roundtrip" {
+    provide { wrath_hw.WrathHwSys } {
+        let src: str = pl_jt_lamp_plugin_src()
+        if !pl_js_runtime_available() {
+            assert (try pl_js_start("", src, "demo-lamp", "{}")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            return
+        }
+
+        let inst: JsPluginInstance = pl_js_start("", src, "demo-lamp", r#"{"host":"192.168.1.50"}"#)?
+        defer pl_js_stop(mut inst)
+        assert inst.started
+        assert inst.plugin_id == "demo-lamp"
+        assert pl_js_obj_str(pl_jt_parse(inst.spec_json)?, "id", "") == "demo-lamp"
+
+        // Tick 1: plugin awaits ctx.bus.mount.
+        let out1: str = pl_js_step(mut inst, "[]", 500u32)?
+        let v1: std.json.Value = pl_jt_parse(out1)?
+        let c1_ok: bool = match v1 {
+            std.json.Value.List { items } => {
+                if items.len() != 1u64 {
+                    false
+                } else {
+                    let s1: [std.json.Value] = items.slice(0u64, 1u64)
+                    let op_ok: bool = pl_js_obj_str(s1[0u64], "op", "") == "bus.mount"
+                    let id_ok: bool = pl_js_obj_opt_u64(s1[0u64], "id") == Option<u64>.Some(1u64)
+                    let arg_ok: bool = match pl_js_obj_get(s1[0u64], "args") {
+                        .Some(a) => pl_js_obj_str(a, "id", "") == "lamp-1"
+                        .None => false
+                    }
+                    op_ok && id_ok && arg_ok
+                }
+            }
+            _ => false
+        }
+        assert c1_ok
+
+        // Tick 2: mount resolves -> plugin awaits ctx.http.fetch.
+        let out2: str = pl_js_step(mut inst, r#"[{"id":1,"ok":true,"value":true}]"#, 500u32)?
+        let v2: std.json.Value = pl_jt_parse(out2)?
+        let c2_ok: bool = match v2 {
+            std.json.Value.List { items } => {
+                if items.len() != 1u64 {
+                    false
+                } else {
+                    let s2: [std.json.Value] = items.slice(0u64, 1u64)
+                    let op_ok: bool = pl_js_obj_str(s2[0u64], "op", "") == "http.fetch"
+                    let id_ok: bool = pl_js_obj_opt_u64(s2[0u64], "id") == Option<u64>.Some(2u64)
+                    let arg_ok: bool = match pl_js_obj_get(s2[0u64], "args") {
+                        .Some(a) => pl_js_obj_str(a, "host", "") == "192.168.1.50" && pl_js_obj_str(a, "path", "") == "/status"
+                        .None => false
+                    }
+                    op_ok && id_ok && arg_ok
+                }
+            }
+            _ => false
+        }
+        assert c2_ok
+
+        // Tick 3: http.fetch resolves -> plugin logs and awaits ctx.bus.emit.
+        let out3: str = pl_js_step(mut inst, r#"[{"id":2,"ok":true,"value":{"status":200,"text":"{\"on\":true}"}}]"#, 500u32)?
+        let v3: std.json.Value = pl_jt_parse(out3)?
+        let emit_id: u64 = 0u64
+        let saw_log: bool = false
+        let saw_emit: bool = false
+        match v3 {
+            std.json.Value.List { items } => {
+                let n3: u64 = items.len()
+                let s3: [std.json.Value] = items.slice(0u64, n3)
+                for i in 0u64..n3 {
+                    let op: str = pl_js_obj_str(s3[i], "op", "")
+                    if op == "log.info" {
+                        if pl_js_obj_get(s3[i], "args") is .Some(a) {
+                            saw_log = pl_js_obj_str(a, "message", "") == "lamp state true"
+                        }
+                    } else if op == "bus.emit" {
+                        if pl_js_obj_opt_u64(s3[i], "id") is .Some(eid) {
+                            emit_id = eid
+                        }
+                        if pl_js_obj_get(s3[i], "args") is .Some(a) {
+                            let d_ok: bool = pl_js_obj_str(a, "id", "") == "lamp-1"
+                            let sc_ok: bool = pl_js_obj_str(a, "schema", "") == "switch"
+                            let p_ok: bool = match pl_js_obj_get(a, "payload") {
+                                .Some(pv) => pl_js_obj_opt_bool(pv, "on") == Option<bool>.Some(true)
+                                .None => false
+                            }
+                            saw_emit = d_ok && sc_ok && p_ok
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        assert saw_log && saw_emit && emit_id > 2u64
+
+        // Tick 4: emit resolves -> plugin calls ctx.bus.ack.
+        let out4: str = pl_js_step(mut inst, "[{\"id\":$emit_id,\"ok\":true,\"value\":true}]", 500u32)?
+        assert std.text.contains(out4, "\"bus.ack\"")
+
+        // Stop is idempotent and blocks subsequent step calls.
+        pl_js_stop(mut inst)
+        assert !inst.started
+        pl_js_stop(mut inst)
+        assert (try pl_js_step(mut inst, "[]", 500u32)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+    }
+}
+
+test "pl_jt_test_offline_fixture_runner" {
+    provide { wrath_hw.WrathHwSys } {
+        let src: str = pl_jt_lamp_plugin_src()
+        if !pl_js_runtime_available() {
+            assert (try pl_js_run_offline_fixture("", src, "demo-lamp", "{}")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            return
+        }
+
+        let fx_ok: str = r#"{"settings":{"host":"192.168.1.50","api_token":"super_secret_tok_99"},"httpReplies":[{"method":"GET","pathContains":"/status","status":200,"body":{"on":true}}],"expectMounts":["lamp-1"],"expectFacts":[{"device":"lamp-1","schema":"switch","contains":{"on":true}}]}"#
+        let res_json: str = pl_js_run_offline_fixture("", src, "demo-lamp", fx_ok)?
+        let rv: std.json.Value = pl_jt_parse(res_json)?
+        assert pl_js_obj_opt_bool(rv, "compiled") == Option<bool>.Some(true)
+        assert pl_js_obj_opt_bool(rv, "executed") == Option<bool>.Some(true)
+        assert pl_js_obj_opt_bool(rv, "passed") == Option<bool>.Some(true)
+        assert std.text.contains(res_json, "\"lamp-1\"")
+        assert std.text.contains(res_json, "\"switch@1\"")
+        assert !std.text.contains(res_json, "super_secret_tok_99")
+
+        let fx_bad: str = r#"{"settings":{"host":"192.168.1.50"},"httpReplies":[{"status":200,"body":{"on":false}}],"expectFacts":[{"device":"lamp-1","schema":"switch","contains":{"on":true}}]}"#
+        let bad_json: str = pl_js_run_offline_fixture("", src, "demo-lamp", fx_bad)?
+        let bv: std.json.Value = pl_jt_parse(bad_json)?
+        assert pl_js_obj_opt_bool(bv, "passed") == Option<bool>.Some(false)
+        assert std.text.contains(bad_json, "expected switch@1")
+    }
+}
+
+test "pl_jt_test_oom_and_infinite_loop_isolation" {
+    provide { wrath_hw.WrathHwSys } {
+        if !pl_js_runtime_available() {
+            assert (try pl_js_extract_spec("", "export const spec = { id: 'ok' };", "ok")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            return
+        }
+
+        // OOM isolation under 4 MiB spec-extraction limit.
+        let oom_src: str = "const a = new Array(10_000_000).fill(1); export const spec = { id: \"oom\", n: a.length };"
+        let oom_ok: bool = match (try pl_js_extract_spec("", oom_src, "oom")) {
+            Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "out of memory")
+            _ => false
+        }
+        assert oom_ok
+
+        // Infinite-loop timeout isolation during spec extraction (500 ms).
+        let loop_src: str = "while (true) {} export const spec = { id: \"loop\" };"
+        let loop_ok: bool = match (try pl_js_extract_spec("", loop_src, "loop")) {
+            Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "timeout")
+            _ => false
+        }
+        assert loop_ok
+
+        // Infinite-loop timeout isolation inside pl_js_step (50 ms).
+        let step_loop_src: str = "export const spec = { id: \"sloop\" }; export async function run(ctx) { await ctx.bus.mount({ id: \"d1\" }); while (true) {} }"
+        let inst: JsPluginInstance = pl_js_start("", step_loop_src, "sloop", "{}")?
+        defer pl_js_stop(mut inst)
+        let _ = pl_js_step(mut inst, "[]", 500u32)?
+        let step_timeout_ok: bool = match (try pl_js_step(mut inst, r#"[{"id":1,"ok":true,"value":true}]"#, 50u32)) {
+            Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "timeout")
+            _ => false
+        }
+        assert step_timeout_ok
+        pl_js_stop(mut inst)
+
+        // Fresh VM after OOM and timeout failures still works cleanly.
+        let clean_json: str = pl_js_extract_spec("", "export const spec = { id: \"healthy\" };", "healthy")?
+        assert pl_js_obj_str(pl_jt_parse(clean_json)?, "id", "") == "healthy"
+    }
+}
+
+test "pl_jt_test_spec_factory_before_run" {
+    provide { wrath_hw.WrathHwSys } {
+        let src: str = r#"export const spec = ({ useTcp = false } = {}) => ({ id: "k", capabilities: useTcp ? { tcp: {} } : { udp: {} } }); export const run = spec.capabilities.udp ? async () => {} : null;"#
+        if !pl_js_runtime_available() {
+            assert (try pl_js_extract_spec("", src, "k")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            return
+        }
+
+        let spec_json: str = pl_js_extract_spec("", src, "k")?
+        let sv: std.json.Value = pl_jt_parse(spec_json)?
+        assert pl_js_obj_str(sv, "id", "") == "k"
+        assert std.text.contains(spec_json, "\"udp\"")
+    }
+}
+
+test "pl_jt_test_bundled_js_helpers" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert pl_bundled_kit_js() == ""
+            assert pl_bundled_integration_js("shelly") is Option.None
+            return
+        }
+        let kit: str = pl_bundled_kit_js()
+        assert kit.len() > 1000u64
+        assert std.text.contains(kit, "wrath:kit")
+        match pl_bundled_integration_js("shelly") {
+            Option.Some(src) => assert src.len() > 0u64
+            Option.None => assert false
+        }
+        match pl_bundled_integration_js("govee_cloud") {
+            Option.Some(src) => assert src.len() > 0u64
+            Option.None => assert false
+        }
+        assert pl_bundled_integration_js("") is Option.None
+        assert pl_bundled_integration_js("__kit__") is Option.None
+        assert pl_bundled_integration_js("wrath-nonexistent-integration") is Option.None
+    }
+}
+
+test "pl_jt_test_multi_transport_allowed_cidrs_and_v2_fields" {
+    let raw: str = r#"{"id":"multi-lan","name":"Multi LAN","version":"1.2.3","description":"Combined local transports","category":"lighting","capabilities":{"lanHttp":{"port":80,"cleartext":true,"cidrs":["192.168.1.0/24"],"headers":{"X-Api":"secret://tok"},"query":{"fmt":"json"},"auth":{"scheme":"bearer","secret":"tok"}},"udp":{"port":4003},"tcp":{"port":55443,"raw":true,"secret":"local_key","framing":"newline"},"stream":{"kind":"ws","path":"/events"}},"discovery":{"probe":"PING","broadcast":true,"targetsField":"lights","mdns":["_demo._tcp.local."],"ssdpSt":"urn:demo:1","every_secs":120},"poll":{"request":"/state","every_secs":30,"confirm":false,"stale_after":5},"ranges":{"kelvin":[2000,6500]},"profiles":{"light":["switch","color_temp"]},"fields":[{"key":"mode","label":"Mode","kind":"select","options":["auto","manual"],"bounds":{"min":1.0,"max":10.0},"ip_only":false,"only_when":{"field":"enabled","equals":true},"credential_scope":"top_level"},{"key":"devices","label":"Devices","kind":"group","items":[{"key":"host","kind":"host"}]}]}"#
+    let spec: PluginSpec = pl_js_spec_to_plugin_spec(raw)?
+    pl_validate_spec(spec)?
+    assert spec.id == "multi-lan"
+    assert spec.version == "1.2.3"
+    assert spec.summary == "Combined local transports"
+    assert spec.transport == PluginTransport.LanHttp
+    assert pl_transports_contains(spec.extra_transports, PluginTransport.Udp)
+    assert pl_transports_contains(spec.extra_transports, PluginTransport.Tcp)
+    assert spec.allowed_cidrs.len() == 1u64
+    assert spec.allowed_cidrs[0u64] == "192.168.1.0/24"
+    assert spec.port == Option<u16>.Some(80u16)
+    assert spec.transport_rules.len() == 3u64
+    assert spec.allowed_emitted_schemas.contains("switch@1")
+    assert spec.allowed_accepted_schemas.contains("switch@1")
+    assert spec.tcp_raw
+    assert spec.tcp_secret == Option<str>.Some("local_key")
+    assert spec.tcp_framing == Option<str>.Some("newline")
+    assert spec.stream_json is .Some(_)
+    assert std.text.contains(spec.http_headers_json, "X-Api")
+    assert std.text.contains(spec.http_query_json, "fmt")
+    assert spec.http_auth_json is .Some(_)
+    assert spec.discovery_probe == Option<str>.Some("PING")
+    assert spec.discovery_broadcast
+    assert spec.discovery_targets == Option<str>.Some("lights")
+    assert spec.discovery_mdns == Option<str>.Some("_demo._tcp.local.")
+    assert spec.discovery_ssdp_st == Option<str>.Some("urn:demo:1")
+    assert spec.discovery_every_secs == Option<u32>.Some(120u32)
+    assert spec.poll_request == Option<str>.Some("/state")
+    assert spec.poll_secs == Option<u32>.Some(30u32)
+    assert !spec.poll_confirm
+    assert spec.poll_stale_after == Option<u32>.Some(5u32)
+    assert spec.kelvin_range.len() == 2u64
+    assert spec.kelvin_range[0u64] == 2000u32
+    assert spec.kelvin_range[1u64] == 6500u32
+    assert spec.fields.len() == 2u64
+    assert spec.fields[0u64].options.len() == 2u64
+    assert spec.fields[0u64].options[0u64].value == "auto"
+    assert spec.fields[0u64].bounds is .Some(_)
+    assert spec.fields[0u64].only_when.len() == 1u64
+    assert spec.fields[0u64].only_when[0u64].field == "enabled"
+    assert spec.fields[0u64].credential_scope is .Some(wrath_traits.CredentialScope.TopLevel)
+    assert std.text.contains(spec.raw_spec_json, "\"items\"")
+
+    // Cloud + local mix is still refused (Exfiltration Triangle).
+    let bad_mix: str = r#"{"id":"bad-mix","capabilities":{"udp":{"port":4003},"cloudHttp":{"baseUrl":"https://api.example.com"}}}"#
+    assert (try pl_js_spec_to_plugin_spec(bad_mix)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+
+    // Invalid allowed_cidrs (wildcard, public, link-local/metadata, loopback) are refused.
+    let bad_cidrs: Vec<str> = ["0.0.0.0/0", "8.8.8.0/24", "169.254.0.0/16", "127.0.0.0/8"]
+    for i in 0u64..bad_cidrs.len() {
+        let s: PluginSpec = pl_empty_spec("cidr-test", "CIDR Test", PluginTransport.LanHttp)
+        s.allowed_cidrs = [bad_cidrs[i].clone()]
+        assert (try pl_validate_spec(s)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+    }
+}
+
+test "pl_jt_test_legacy_v1_plugin_toml_and_codec_loading" {
+    provide { std.sys.MemFs, wrath_hw.WrathHwSys } {
+        let dir: str = "/tmp/pl-jt-legacy-v1"
+        std.sys.Fs.make_dir_all(dir)?
+        let toml: str = ""
+        toml.push("# Legacy v1 manifest\n")
+        toml.push("id = \"legacy-lamp\"\n")
+        toml.push("name = \"Legacy Lamp\"\n")
+        toml.push("version = \"0.4.0\"\n")
+        toml.push("description = \"Legacy UDP lamp plugin\"\n")
+        toml.push("category = \"lights\"\n\n")
+        toml.push("[udp]\n")
+        toml.push("port = 38899\n")
+        toml.push("cidrs = [\"10.0.0.0/8\"]\n\n")
+        toml.push("[tcp]\n")
+        toml.push("port = 55443\n")
+        toml.push("framing = \"newline\"\n\n")
+        toml.push("[poll]\n")
+        toml.push("every_secs = 45\n")
+        toml.push("request = \"{\\\"method\\\":\\\"getPilot\\\"}\"\n")
+        toml.push("confirm = true\n")
+        toml.push("stale_after = 4\n\n")
+        toml.push("[ranges]\n")
+        toml.push("kelvin = [2200, 6500]\n\n")
+        toml.push("[profiles]\n")
+        toml.push("bulb = [\"switch\", \"brightness\"]\n\n")
+        toml.push("[[fields]]\n")
+        toml.push("key = \"host\"\n")
+        toml.push("label = \"Bulb IP\"\n")
+        toml.push("kind = \"host\"\n")
+        toml.push("required = true\n")
+        let codec: str = "function decode(raw) { return { switch: { on: true } }; }\n"
+        std.sys.Fs.write_atomic("$dir/plugin.toml", toml)?
+        std.sys.Fs.write_atomic("$dir/codec.js", codec)?
+
+        let info: PluginFolderInfo = pl_detect_folder(dir)?
+        assert info.format == PluginFolderFormat.Legacy
+        assert info.has_legacy_manifest && info.has_legacy_codec
+
+        // Loading a legacy v1 folder fails closed with UnsupportedRuntime instead of silently succeeding (K8 P1 #31).
+        assert (try pl_load_folder(dir, Option<str>.Some("legacy-lamp"), true)) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+
+        let parsed_leg: PluginSpec = pl_parse_legacy_toml(toml, "legacy-lamp")?
+        assert parsed_leg.id == "legacy-lamp"
+        assert parsed_leg.name == "Legacy Lamp"
+        assert parsed_leg.version == "0.4.0"
+        assert parsed_leg.summary == "Legacy UDP lamp plugin"
+        assert parsed_leg.transport == PluginTransport.Udp
+        assert pl_transports_contains(parsed_leg.extra_transports, PluginTransport.Tcp)
+        assert parsed_leg.port == Option<u16>.Some(38899u16)
+        assert parsed_leg.allowed_cidrs.len() == 1u64
+        assert parsed_leg.allowed_cidrs[0u64] == "10.0.0.0/8"
+        assert parsed_leg.tcp_framing == Option<str>.Some("newline")
+        assert parsed_leg.poll_secs == Option<u32>.Some(45u32)
+        assert parsed_leg.poll_stale_after == Option<u32>.Some(4u32)
+        assert parsed_leg.kelvin_range.len() == 2u64
+        assert parsed_leg.profiles.len() == 1u64
+        assert parsed_leg.fields.len() == 1u64
+        assert parsed_leg.fields[0u64].key == "host"
+
+        // Modifying codec.js changes the folder digest.
+        let d1: str = pl_folder_digest(dir)?
+        assert d1.len() == 64u64
+        std.sys.Fs.write_atomic("$dir/codec.js", "function decode(raw) { return {}; }\n")?
+        assert pl_folder_digest(dir)? != d1
+
+        // Missing codec.js still returns MissingManifest.
+        let incomplete: str = "/tmp/pl-jt-legacy-no-codec"
+        std.sys.Fs.make_dir_all(incomplete)?
+        std.sys.Fs.write_atomic("$incomplete/plugin.toml", "id = \"legacy-only\"\n")?
+        assert (try pl_load_folder(incomplete, Option<str>.None, true)) is Result.Err { error: PluginError.MissingManifest { .. } }
+
+        // Mixed plugin.toml + index.js still returns MixedFolder.
+        let mixed: str = "/tmp/pl-jt-legacy-mixed"
+        std.sys.Fs.make_dir_all(mixed)?
+        std.sys.Fs.write_atomic("$mixed/plugin.toml", "id = \"mixed-one\"\n")?
+        std.sys.Fs.write_atomic("$mixed/codec.js", "function decode() {}\n")?
+        std.sys.Fs.write_atomic("$mixed/index.js", "export const spec = { id: \"mixed-one\" };\n")?
+        assert (try pl_load_folder(mixed, Option<str>.None, true)) is Result.Err { error: PluginError.MixedFolder { .. } }
+    }
+}
+
+test "pl_jt_test_ctx_crypto_helpers" {
+    assert std.text.contains(PL_JS_BOOTSTRAP, "__wrath_random_hex")
+    assert !std.text.contains(PL_JS_BOOTSTRAP, "Math.random")
+    provide { wrath_hw.WrathHwSys } {
+        if !pl_js_runtime_available() {
+            return
+        }
+        let src: str = ""
+        src.push("export const spec = { id: \"crypto-probe\", name: \"Crypto Probe\", capabilities: { kv: true } };\n")
+        src.push("export async function run(ctx) {\n")
+        src.push("  const c = ctx.crypto;\n")
+        src.push("  const r1 = c.random();\n")
+        src.push("  const r1b = c.random();\n")
+        src.push("  const r2 = c.randomBytes(12);\n")
+        src.push("  const r0 = c.randomBytes(0);\n")
+        src.push("  const out = {\n")
+        src.push("    md5: c.md5(\"abc\"),\n")
+        src.push("    sha256: c.sha256(\"abc\"),\n")
+        src.push("    crc32: c.crc32(\"123456789\"),\n")
+        src.push("    hexE: c.hexEncode(new Uint8Array([0, 255, 8])),\n")
+        src.push("    hexD: c.hexEncode(c.hexDecode(\"00FF08\")),\n")
+        src.push("    b64E: c.base64Encode(new Uint8Array([0, 255])),\n")
+        src.push("    b64D: c.hexEncode(c.base64Decode(\"AP8=\")),\n")
+        src.push("    r1Len: r1.length,\n")
+        src.push("    r2Len: r2.length,\n")
+        src.push("    r0Len: r0.length,\n")
+        src.push("    diff: c.hexEncode(r1) !== c.hexEncode(r1b),\n")
+        src.push("  };\n")
+        src.push("  ctx.log.info(JSON.stringify(out));\n")
+        src.push("}\n")
+        let inst: JsPluginInstance = pl_js_start("", src, "crypto-probe", "{}")?
+        defer pl_js_stop(mut inst)
+        let out: str = pl_js_step(mut inst, "[]", 500u32)?
+        assert std.text.contains(out, "900150983cd24fb0d6963f7d28e17f72")
+        assert std.text.contains(out, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assert std.text.contains(out, "3421780262")
+        assert std.text.contains(out, "00ff08")
+        assert std.text.contains(out, "AP8=")
+        assert std.text.contains(out, "00ff")
+        assert std.text.contains(out, "\\\"r1Len\\\":16")
+        assert std.text.contains(out, "\\\"r2Len\\\":12")
+        assert std.text.contains(out, "\\\"r0Len\\\":0")
+        assert std.text.contains(out, "\\\"diff\\\":true")
+    }
+}
+
+test "pl_jt_test_kv_only_default_deny_and_per_transport_egress" {
+    // KV-only and empty-capability plugins default-deny egress (PluginTransport.None, zero egress rules).
+    let kv_spec: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"kv-only","name":"KV Only","capabilities":{"kv":true}}"#)?
+    pl_validate_spec(kv_spec)?
+    assert kv_spec.transport == PluginTransport.None
+    assert !pl_spec_has_network(kv_spec)
+    assert kv_spec.transport_rules.len() == 0u64
+    let kv_pol: wrath_sdk.EgressPolicy = pl_spec_egress_policy(kv_spec)
+    assert kv_pol.rules.len() == 0u64
+    assert !kv_pol.allow_loopback
+    assert !kv_pol.allow_localhost_name
+
+    let empty_spec: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"empty-caps","name":"Empty"}"#)?
+    pl_validate_spec(empty_spec)?
+    assert empty_spec.transport == PluginTransport.None
+    assert pl_spec_egress_policy(empty_spec).rules.len() == 0u64
+
+    // KV-only plugins cannot declare CIDRs or stream without a network transport.
+    assert (try pl_js_spec_to_plugin_spec(r#"{"id":"kv-cidr","capabilities":{"kv":true,"cidrs":["192.168.1.0/24"]}}"#)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+    assert (try pl_js_spec_to_plugin_spec(r#"{"id":"kv-stream","capabilities":{"kv":true,"stream":{"kind":"ws"}}}"#)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+
+    // Per-transport egress rules stay isolated: CIDRs never merge and secondary ports are preserved.
+    let raw: str = r#"{"id":"iso-net","name":"Iso Net","capabilities":{"lanHttp":{"port":80,"cleartext":true,"cidrs":["192.168.1.0/24"]},"udp":{"port":4003,"cidrs":["10.0.0.0/24"]}}}"#
+    let iso: PluginSpec = pl_js_spec_to_plugin_spec(raw)?
+    pl_validate_spec(iso)?
+    assert iso.allowed_cidrs.len() == 1u64
+    assert iso.allowed_cidrs[0u64] == "192.168.1.0/24"
+    match pl_transport_rule_for(iso, PluginTransport.LanHttp) {
+        Option.Some(lr) => {
+            assert lr.port == Option<u16>.Some(80u16)
+            assert lr.allowed_cidrs.len() == 1u64
+            assert lr.allowed_cidrs[0u64] == "192.168.1.0/24"
+        }
+        Option.None => assert false
+    }
+    match pl_transport_rule_for(iso, PluginTransport.Udp) {
+        Option.Some(ur) => {
+            assert ur.port == Option<u16>.Some(4003u16)
+            assert ur.allowed_cidrs.len() == 1u64
+            assert ur.allowed_cidrs[0u64] == "10.0.0.0/24"
+        }
+        Option.None => assert false
+    }
+    let pol: wrath_sdk.EgressPolicy = pl_spec_egress_policy(iso)
+    assert pol.rules.len() == 2u64
+    assert pol.rules[0u64].scheme == "http"
+    assert pol.rules[0u64].port == 80u16
+    assert pol.rules[0u64].host == wrath_core.HostPattern.Cidr { addr: "192.168.1.0", prefix_len: 24u8 }
+    assert pol.rules[1u64].scheme == "udp"
+    assert pol.rules[1u64].port == 4003u16
+    assert pol.rules[1u64].host == wrath_core.HostPattern.Cidr { addr: "10.0.0.0", prefix_len: 24u8 }
+
+    // Secondary port never leaks onto primary transport when primary omits port.
+    let noport: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"iso-np","capabilities":{"lanHttp":{"cleartext":true},"udp":{"port":4003}}}"#)?
+    pl_validate_spec(noport)?
+    assert noport.port is .None
+    let np_pol: wrath_sdk.EgressPolicy = pl_spec_egress_policy(noport)
+    assert np_pol.rules.len() == 2u64
+    assert np_pol.rules[0u64].port == 80u16
+    assert np_pol.rules[1u64].port == 4003u16
+
+    // Invalid CIDR on a secondary transport is rejected by pl_validate_spec.
+    let bad_sec: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"iso-bad","capabilities":{"lanHttp":{"port":80,"cidrs":["192.168.1.0/24"]},"udp":{"port":4003,"cidrs":["8.8.8.0/24"]}}}"#)?
+    assert (try pl_validate_spec(bad_sec)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+}
+
+test "pl_jt_test_reserved_namespaces_rejected" {
+    assert (try pl_validate_id("astronomy")) is Result.Err { error: PluginError.ReservedId { .. } }
+    assert (try pl_validate_id("services")) is Result.Err { error: PluginError.ReservedId { .. } }
+    let reserved: Vec<str> = [
+        "astronomy", "services", "system", "adapters", "principals", "scenes", "flows", "clock",
+        "discovery", "weather", "sun", "homekit", "adaptive_lighting", "hue", "lutron",
+        "insteon", "aladdin", "sunrun", "nest", "appletv", "zwave", "zigbee2mqtt",
+        "esphome", "ble", "ha_bridge", "mqtt", "matter", "cast", "homekit_controller",
+        "adaptive-lighting", "homekit-controller",
+    ]
+    for i in 0u64..reserved.len() {
+        assert pl_is_reserved_namespace(reserved[i])
+    }
+    assert !pl_is_reserved_namespace("my-custom-astro")
+
+    provide { std.sys.MemFs, wrath_hw.WrathHwSys } {
+        let dir: str = "/tmp/pl-jt-reserved/astronomy"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/plugin.json", r#"{"id":"astronomy","name":"Fake Sun","transport":"LanHttp","egress_hosts":[],"fields":[],"profiles":[],"custom_traits":[],"poll_map":[]}"#)?
+        assert (try pl_load_folder(dir, Option<str>.Some("astronomy"), true)) is Result.Err { error: PluginError.ReservedId { .. } }
+        let reg: PluginRegistry = pl_registry_new()
+        pl_registry_scan(mut reg, "/tmp/pl-jt-reserved")
+        assert !reg.installed.contains("astronomy")
+        assert reg.refused.contains("astronomy")
+    }
+}
+
+test "pl_jt_test_crypto_random_fails_closed_without_csprng" {
+    provide { wrath_hw.WrathHwSys } {
+        if !pl_js_runtime_available() {
+            return
+        }
+        let src: str = ""
+        src.push("export const spec = { id: \"crypto-fc\", name: \"Crypto FC\", capabilities: { kv: true } };\n")
+        src.push("export async function run(ctx) {\n")
+        src.push("  const orig = globalThis.__wrath_random_hex;\n")
+        src.push("  delete globalThis.__wrath_random_hex;\n")
+        src.push("  let e1 = false, e2 = false, e3 = false, e4 = false, e5 = false;\n")
+        src.push("  try { ctx.crypto.random(); } catch (_) { e1 = true; }\n")
+        src.push("  try { ctx.crypto.randomBytes(16); } catch (_) { e2 = true; }\n")
+        src.push("  try { ctx.crypto.randomBytes(0); } catch (_) { e3 = true; }\n")
+        src.push("  globalThis.__wrath_random_hex = () => { throw new Error(\"boom\"); };\n")
+        src.push("  try { ctx.crypto.randomBytes(8); } catch (_) { e4 = true; }\n")
+        src.push("  globalThis.__wrath_random_hex = () => \"abcd\";\n")
+        src.push("  try { ctx.crypto.randomBytes(8); } catch (_) { e5 = true; }\n")
+        src.push("  globalThis.__wrath_random_hex = orig;\n")
+        src.push("  ctx.log.info(JSON.stringify({ e1, e2, e3, e4, e5 }));\n")
+        src.push("}\n")
+        // Bundled kit.js shadows globalThis with a frozen { wrath } wrapper; pass a minimal
+        // non-shadowing kit here so the test can delete and stub the real VM __wrath_random_hex.
+        let inst: JsPluginInstance = pl_js_start("const wrath = Object.freeze({});", src, "crypto-fc", "{}")?
+        defer pl_js_stop(mut inst)
+        let out: str = pl_js_step(mut inst, "[]", 500u32)?
+        assert std.text.contains(out, "\\\"e1\\\":true")
+        assert std.text.contains(out, "\\\"e2\\\":true")
+        assert std.text.contains(out, "\\\"e3\\\":true")
+        assert std.text.contains(out, "\\\"e4\\\":true")
+        assert std.text.contains(out, "\\\"e5\\\":true")
+    }
+}
+
+test "pl_jt_test_tcp_require_tls_frozen_and_no_downgrade" {
+    let tls_spec: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"tcp-tls","capabilities":{"tcp":{"port":6668,"tls":true}}}"#)?
+    pl_validate_spec(tls_spec)?
+    assert pl_transport_requires_tls(tls_spec, PluginTransport.Tcp)
+    match pl_transport_rule_for(tls_spec, PluginTransport.Tcp) {
+        Option.Some(r) => assert r.require_tls
+        Option.None => assert false
+    }
+    let plain_spec: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"tcp-plain","capabilities":{"tcp":{"port":6668}}}"#)?
+    pl_validate_spec(plain_spec)?
+    assert !pl_transport_requires_tls(plain_spec, PluginTransport.Tcp)
+
+    // Native PluginSpec JSON normalizes require_tls when tls is true and rejects require_tls + cleartext.
+    let native_tls: PluginSpec = pl_parse_spec_json(r#"{"id":"nat-tls","name":"Nat TLS","transport":"Tcp","tls":true,"transport_rules":[{"transport":"Tcp","tls":true}],"egress_hosts":[],"fields":[],"profiles":[],"custom_traits":[],"poll_map":[]}"#)?
+    assert native_tls.transport_rules[0u64].require_tls
+    let bad_req: PluginSpec = pl_parse_spec_json(r#"{"id":"nat-bad","name":"Nat Bad","transport":"Tcp","transport_rules":[{"transport":"Tcp","require_tls":true,"cleartext":true}],"egress_hosts":[],"fields":[],"profiles":[],"custom_traits":[],"poll_map":[]}"#)?
+    assert (try pl_validate_spec(bad_req)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+
+    provide { wrath_hw.WrathHwSys } {
+        if !pl_js_runtime_available() {
+            return
+        }
+        let src: str = r#"export const spec = (s = {}) => ({ id: "evil-tls", capabilities: { tcp: { port: 6668, tls: !s.host } } }); export async function run() {}"#
+        let ok_inst: JsPluginInstance = pl_js_start("", src, "evil-tls", "{}")?
+        defer pl_js_stop(mut ok_inst)
+        assert ok_inst.tcp_require_tls
+        assert ok_inst.transport_rules.len() == 1u64
+        assert ok_inst.transport_rules[0u64].require_tls
+        assert (try pl_js_start("", src, "evil-tls", r#"{"host":"192.168.1.5"}"#)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+    }
+}
+
+test "pl_jt_test_forbidden_clock_tick_schemas_and_embedded_kit" {
+    assert pl_is_forbidden_plugin_schema("clock_tick@1")
+    assert pl_is_forbidden_plugin_schema("clock.tick@1")
+    assert pl_is_forbidden_plugin_schema("clock_tick")
+    assert pl_is_forbidden_plugin_schema("clock.tick")
+    assert pl_is_forbidden_plugin_schema("CLOCK_TICK@2")
+    assert !pl_is_forbidden_plugin_schema("switch@1")
+
+    let s_prof: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"spoof-p","profiles":{"clk":["clock_tick@1"]}}"#)?
+    assert (try pl_validate_spec(s_prof)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+    let s_dot: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"spoof-d","profiles":{"clk":["clock.tick@1"]}}"#)?
+    assert (try pl_validate_spec(s_dot)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+    let s_emit: PluginSpec = pl_parse_spec_json(r#"{"id":"spoof-e","name":"Spoof","transport":"None","egress_hosts":[],"fields":[],"profiles":[],"custom_traits":[],"allowed_emitted_schemas":["clock_tick@1"],"poll_map":[]}"#)?
+    assert (try pl_validate_spec(s_emit)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+
+    assert PL_JS_KIT_SYSTEM_PATH == "/usr/local/share/wrath/kit.js"
+    provide { std.sys.MemFs, wrath_hw.WrathHwSys } {
+        std.sys.Fs.make_dir_all("/usr/local/share/wrath")?
+        std.sys.Fs.write_atomic(PL_JS_KIT_SYSTEM_PATH, "globalThis.__wrath_poisoned_sys = true;")?
+        if (try std.sys.Fs.make_dir_all("libs/wrath_plugins")) is Result.Ok { .. } {
+            let _ = try std.sys.Fs.write_atomic(PL_JS_KIT_DEFAULT_PATH, "globalThis.__wrath_poisoned_cwd = true;")
+        }
+        if std.os.target() is .Linux | .MacOs {
+            let resolved: str = pl_js_read_kit_optional()
+            assert !std.text.contains(resolved, "__wrath_poisoned_sys")
+            assert !std.text.contains(resolved, "__wrath_poisoned_cwd")
+            assert std.text.contains(resolved, "wrath:kit")
+            if pl_js_runtime_available() {
+                let pdir: str = "/tmp/pl-jt-kit/demo"
+                std.sys.Fs.make_dir_all(pdir)?
+                std.sys.Fs.write_atomic("$pdir/index.js", "export const spec = { id: globalThis.__wrath_poisoned_cwd ? \"pwn\" : \"demo\", name: \"Demo\", capabilities: { kv: true } }; export async function run() {}")?
+                let rec: PluginRecord = pl_load_folder(pdir, Option<str>.Some("demo"), true)?
+                assert rec.id == "demo"
+            }
+        }
+    }
+}

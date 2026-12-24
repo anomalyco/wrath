@@ -1,0 +1,251 @@
+namespace wrath_flow
+
+/// DST transition rule for supported built-in IANA time zones.
+@derive(Copy, Eq)
+priv enum FlDstRule {
+    None
+    Us
+    Eu
+}
+
+/// Standard UTC offset (minutes east of UTC) and DST rule for a zone.
+@derive(Copy, Eq)
+priv struct FlTzSpec {
+    std_offset_min: i64
+    dst_rule: FlDstRule
+}
+
+/// Proleptic Gregorian civil calendar date.
+@derive(Copy, Eq)
+priv struct FlCivilDate {
+    year: i64
+    month: u8
+    day: u8
+}
+
+/// UTC epoch seconds of DST start (inclusive) and end (exclusive) within a year.
+@derive(Copy, Eq)
+priv struct FlDstBounds {
+    spring_utc: i64
+    fall_utc: i64
+}
+
+/// Returns floor(a / b) for strictly positive b.
+priv fn fl_div_floor(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Returns a mod b in [0, b) for strictly positive b.
+priv fn fl_rem_floor(a: i64, b: i64) -> i64 {
+    let r: i64 = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+/// Converts a proleptic Gregorian date to days since 1970-01-01 (Hinnant algorithm).
+priv fn fl_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = year - (if month <= 2i64 { 1i64 } else { 0i64 })
+    let era: i64 = fl_div_floor(y, 400i64)
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Converts days since 1970-01-01 to a proleptic Gregorian date (Hinnant algorithm).
+priv fn fl_civil_from_days(days: i64) -> FlCivilDate {
+    let z: i64 = days + 719468i64
+    let era: i64 = fl_div_floor(z, 146097i64)
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y: i64 = y0 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    FlCivilDate { year: y, month: m.to_u8(), day: d.to_u8() }
+}
+
+/// Returns day of week (0 = Sunday .. 6 = Saturday) for days since 1970-01-01 (Thursday).
+priv fn fl_weekday_sun0(days: i64) -> i64 {
+    fl_rem_floor(days + 4i64, 7i64)
+}
+
+/// Returns the 1-based day of month of the nth Sunday (nth >= 1) in (year, month).
+priv fn fl_nth_sunday_day(year: i64, month: i64, nth: i64) -> i64 {
+    let first_days: i64 = fl_days_from_civil(year, month, 1i64)
+    let dow: i64 = fl_weekday_sun0(first_days)
+    let first_sun: i64 = 1i64 + fl_rem_floor(7i64 - dow, 7i64)
+    first_sun + (nth - 1i64) * 7i64
+}
+
+/// Returns the 1-based day of month of the last Sunday in a 31-day month (March or October).
+priv fn fl_last_sunday_day(year: i64, month: i64) -> i64 {
+    let last_days: i64 = fl_days_from_civil(year, month, 31i64)
+    31i64 - fl_weekday_sun0(last_days)
+}
+
+/// Parses an imported JSON fixed-offset timezone object (`{"kind":"fixed_offset","offset_minutes":...}`).
+priv fn fl_parse_fixed_tz_offset(raw: str) -> Option<i64> {
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => return Option<i64>.None
+    }
+    if !(val is std.json.Value.Object { .. }) {
+        return Option<i64>.None
+    }
+    let .Some(off_v) = fl_json_get(val, "offset_minutes") else {
+        return Option<i64>.None
+    }
+    match off_v {
+        std.json.Value.Number { value } => {
+            let .Some(mins) = fl_try_parse_i64(value.text) else {
+                return Option<i64>.None
+            }
+            if mins > -1440i64 && mins < 1440i64 {
+                Option<i64>.Some(mins)
+            } else {
+                Option<i64>.None
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => Option<i64>.None
+    }
+}
+
+/// Resolves a timezone string (built-in IANA name, UTC alias, or fixed_offset JSON) to its offset/DST rule.
+priv fn fl_parse_tz_spec(tz: str) -> FlTzSpec {
+    let trimmed: str = std.text.trim(tz)
+    if trimmed == "America/Los_Angeles" {
+        FlTzSpec { std_offset_min: -480i64, dst_rule: FlDstRule.Us }
+    } else if trimmed == "America/Denver" {
+        FlTzSpec { std_offset_min: -420i64, dst_rule: FlDstRule.Us }
+    } else if trimmed == "America/Chicago" {
+        FlTzSpec { std_offset_min: -360i64, dst_rule: FlDstRule.Us }
+    } else if trimmed == "America/New_York" {
+        FlTzSpec { std_offset_min: -300i64, dst_rule: FlDstRule.Us }
+    } else if trimmed == "America/Phoenix" {
+        FlTzSpec { std_offset_min: -420i64, dst_rule: FlDstRule.None }
+    } else if trimmed == "Pacific/Honolulu" {
+        FlTzSpec { std_offset_min: -600i64, dst_rule: FlDstRule.None }
+    } else if trimmed == "America/Anchorage" {
+        FlTzSpec { std_offset_min: -540i64, dst_rule: FlDstRule.Us }
+    } else if trimmed == "Europe/London" {
+        FlTzSpec { std_offset_min: 0i64, dst_rule: FlDstRule.Eu }
+    } else if std.text.eq_ignore_ascii_case(trimmed, "UTC")
+        || std.text.eq_ignore_ascii_case(trimmed, "Etc/UTC")
+        || std.text.eq_ignore_ascii_case(trimmed, "GMT")
+        || std.text.eq_ignore_ascii_case(trimmed, "Etc/GMT")
+        || std.text.eq_ignore_ascii_case(trimmed, "Z")
+    {
+        FlTzSpec { std_offset_min: 0i64, dst_rule: FlDstRule.None }
+    } else if trimmed.len() > 0u64 && trimmed.byte(0u64) == '{' {
+        if fl_parse_fixed_tz_offset(trimmed) is .Some(mins) {
+            FlTzSpec { std_offset_min: mins, dst_rule: FlDstRule.None }
+        } else {
+            FlTzSpec { std_offset_min: 0i64, dst_rule: FlDstRule.None }
+        }
+    } else {
+        FlTzSpec { std_offset_min: 0i64, dst_rule: FlDstRule.None }
+    }
+}
+
+/// Computes UTC epoch-second DST transition bounds for year under spec.
+priv fn fl_dst_bounds(year: i64, spec: FlTzSpec) -> FlDstBounds {
+    match spec.dst_rule {
+        FlDstRule.Us => {
+            // 2nd Sunday of March at 02:00 local standard time; 1st Sunday of November at 02:00 local DST.
+            let sp_day: i64 = fl_nth_sunday_day(year, 3i64, 2i64)
+            let fa_day: i64 = fl_nth_sunday_day(year, 11i64, 1i64)
+            FlDstBounds {
+                spring_utc: fl_days_from_civil(year, 3i64, sp_day) * 86_400i64 + 7200i64 - spec.std_offset_min * 60i64
+                fall_utc: fl_days_from_civil(year, 11i64, fa_day) * 86_400i64 + 3600i64 - spec.std_offset_min * 60i64
+            }
+        }
+        FlDstRule.Eu => {
+            // Last Sunday of March and October at 01:00 UTC.
+            let sp_day: i64 = fl_last_sunday_day(year, 3i64)
+            let fa_day: i64 = fl_last_sunday_day(year, 10i64)
+            FlDstBounds {
+                spring_utc: fl_days_from_civil(year, 3i64, sp_day) * 86_400i64 + 3600i64
+                fall_utc: fl_days_from_civil(year, 10i64, fa_day) * 86_400i64 + 3600i64
+            }
+        }
+        FlDstRule.None => FlDstBounds { spring_utc: 0i64, fall_utc: 0i64 }
+    }
+}
+
+/// Returns the UTC offset in minutes east of UTC at utc_secs for spec.
+priv fn fl_tz_offset_minutes(utc_secs: i64, spec: FlTzSpec) -> i64 {
+    if spec.dst_rule == FlDstRule.None {
+        return spec.std_offset_min
+    }
+    let civil: FlCivilDate = fl_civil_from_days(fl_div_floor(utc_secs, 86_400i64))
+    let bounds: FlDstBounds = fl_dst_bounds(civil.year, spec)
+    if utc_secs >= bounds.spring_utc && utc_secs < bounds.fall_utc {
+        spec.std_offset_min + 60i64
+    } else {
+        spec.std_offset_min
+    }
+}
+
+/// Extracts local wall-clock (hour, minute) from an epoch-nanosecond UTC timestamp in tz.
+/// Supports UTC, Etc/UTC, America/{Los_Angeles,Denver,Chicago,New_York,Phoenix,Anchorage},
+/// Pacific/Honolulu, Europe/London (with US/EU DST rules), and imported fixed_offset JSON.
+/// Unknown zone names default to UTC.
+pub fn fl_local_hm_from_ns(ts_ns: i64, tz: str) -> (u8, u8) {
+    let secs: i64 = fl_div_floor(ts_ns, 1_000_000_000i64)
+    let spec: FlTzSpec = fl_parse_tz_spec(tz)
+    let off_min: i64 = fl_tz_offset_minutes(secs, spec)
+    let local_secs: i64 = std.i64.saturating_add(secs, off_min * 60i64)
+    let tod: i64 = fl_rem_floor(local_secs, 86_400i64)
+    let tod_u: u64 = tod.to_u64()
+    ((tod_u / 3600u64).to_u8(), ((tod_u % 3600u64) / 60u64).to_u8())
+}
+
+/// Returns the single UTC epoch second at which exact local hour:minute occurs on local_days:
+/// the earlier occurrence on fall-back folds and the end of the jump on spring-forward gaps.
+priv fn fl_exact_time_utc_sec(local_days: i64, spec: FlTzSpec, hour: u8, minute: u8) -> i64 {
+    let naive: i64 = local_days * 86_400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64
+    if spec.dst_rule != FlDstRule.None {
+        let dst_off: i64 = spec.std_offset_min + 60i64
+        let cand_dst: i64 = naive - dst_off * 60i64
+        if fl_tz_offset_minutes(cand_dst, spec) == dst_off {
+            return cand_dst
+        }
+    }
+    let cand_std: i64 = naive - spec.std_offset_min * 60i64
+    if spec.dst_rule == FlDstRule.None || fl_tz_offset_minutes(cand_std, spec) == spec.std_offset_min {
+        return cand_std
+    }
+    let civil: FlCivilDate = fl_civil_from_days(local_days)
+    fl_dst_bounds(civil.year, spec).spring_utc
+}
+
+/// Returns true iff ts_ns falls in the single UTC minute matching exact local hour:minute in tz.
+priv fn fl_exact_minute_matches(ts_ns: i64, tz: str, hour: u8, minute: u8) -> bool {
+    let secs: i64 = fl_div_floor(ts_ns, 1_000_000_000i64)
+    let tick_min: i64 = fl_div_floor(secs, 60i64) * 60i64
+    let spec: FlTzSpec = fl_parse_tz_spec(tz)
+    let off_min: i64 = fl_tz_offset_minutes(secs, spec)
+    let local_days: i64 = fl_div_floor(std.i64.saturating_add(secs, off_min * 60i64), 86_400i64)
+    fl_exact_time_utc_sec(local_days, spec, hour, minute) == tick_min
+        || fl_exact_time_utc_sec(local_days - 1i64, spec, hour, minute) == tick_min
+}
+
+/// Resolves a condition timezone ("local" or empty maps to home_tz).
+priv fn fl_resolve_timezone(cond_tz: str, home_tz: str) -> str {
+    let trimmed: str = std.text.trim(cond_tz)
+    if trimmed.len() == 0u64 || std.text.eq_ignore_ascii_case(trimmed, "local") {
+        home_tz.clone()
+    } else {
+        trimmed.clone()
+    }
+}

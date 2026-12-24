@@ -1,0 +1,1175 @@
+namespace wrath_sdk
+
+priv const sd_REDACT_MARKER: str = "[REDACTED]"
+priv const sd_MAX_KEY_SCAN: u64 = 64u64
+
+/// Decoded quoted JSON/object key with the byte offset immediately after its closing quote.
+priv struct SdQuotedKey {
+    next_pos: u64
+    key: str
+}
+
+/// Matched unquoted key prefix at the start of a key=value or key: value pair.
+@derive(Copy, Eq)
+priv struct SdKeyMatch {
+    end_pos: u64
+    is_auth: bool
+}
+
+/// Matched separator between a sensitive key and its value.
+@derive(Copy, Eq)
+priv struct SdSepMatch {
+    end_pos: u64
+    is_colon: bool
+    url_mode: bool
+}
+
+/// Matched Bearer or Basic auth scheme prefix (sep_kind: 0=space/tab, 1=%20, 2=+).
+@derive(Copy, Eq)
+priv struct SdSchemeMatch {
+    is_bearer: bool
+    sep_kind: u8
+    val_start: u64
+}
+
+/// Returns true if secret a should be tested before secret b (longest-first, then lexicographic).
+priv fn sd_secret_before(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        a.len() > b.len()
+    } else {
+        std.text.cmp(a, b) is std.Ordering.Less
+    }
+}
+
+/// Appends bytes s[from..to] into out.
+priv fn sd_push_slice(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    let k: u64 = from
+    while k < to {
+        out.push_byte(s.byte(k))
+        k += 1u64
+    }
+}
+
+/// Returns the numeric value of an ASCII hex digit, or None.
+priv fn sd_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        Option<u8>.Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        Option<u8>.Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        Option<u8>.Some(b - 87u8)
+    } else {
+        Option<u8>.None
+    }
+}
+
+/// Decodes a pair of ASCII hex digits into one byte, or None.
+priv fn sd_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let h: u8 = match sd_hex_val(hi) {
+        Option.Some(v) => v,
+        Option.None => return Option<u8>.None,
+    }
+    let l: u8 = match sd_hex_val(lo) {
+        Option.Some(v) => v,
+        Option.None => return Option<u8>.None,
+    }
+    Option<u8>.Some((h << 4u8) | l)
+}
+
+/// Encodes a 4-bit nibble as an uppercase or lowercase ASCII hex digit.
+priv fn sd_hex_digit(nibble: u8, upper: bool) -> u8 {
+    if nibble < 10u8 {
+        48u8 + nibble
+    } else if upper {
+        55u8 + nibble
+    } else {
+        87u8 + nibble
+    }
+}
+
+/// Returns true if byte is an RFC 3986 unreserved URI character.
+priv fn sd_is_uri_unreserved(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+/// Percent-encodes bytes outside RFC 3986 unreserved set using upper or lowercase hex digits.
+priv fn sd_percent_encode(s: str, upper: bool) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if sd_is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(sd_hex_digit(b / 16u8, upper))
+            out.push_byte(sd_hex_digit(b & 15u8, upper))
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Percent-decodes ASCII %XX sequences inside a short key string.
+priv fn sd_percent_decode(raw: str) -> str {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == 37u8 && (i + 2u64) < n {
+            match sd_hex_byte(raw.byte(i + 1u64), raw.byte(i + 2u64)) {
+                Option.Some(dec) => {
+                    out.push_byte(dec)
+                    i += 3u64
+                }
+                Option.None => {
+                    out.push_byte(b)
+                    i += 1u64
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Returns true if s matches ASCII needle at pos, ignoring ASCII case.
+priv fn sd_matches_ascii_icase_at(s: str, pos: u64, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if pos > s.len() || (s.len() - pos) < nlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < nlen {
+        if std.text.ascii_lower(s.byte(pos + i)) != std.text.ascii_lower(needle.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns true if byte is an ASCII identifier character (alphanumeric or '_').
+priv fn sd_is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8
+}
+
+/// Returns true if the 3 bytes immediately before pos are a percent-encoded non-identifier byte.
+priv fn sd_preceded_by_pct_delim(s: str, pos: u64) -> bool {
+    if pos < 3u64 || s.byte(pos - 3u64) != 37u8 {
+        return false
+    }
+    match sd_hex_byte(s.byte(pos - 2u64), s.byte(pos - 1u64)) {
+        Option.Some(dec) => !sd_is_ident_byte(dec),
+        Option.None => false,
+    }
+}
+
+/// Returns true if pos immediately follows an OAuth token_type= or token-type= key at a word boundary.
+priv fn sd_preceded_by_token_type_eq(s: str, pos: u64) -> bool {
+    if pos < 11u64 {
+        return false
+    }
+    let start: u64 = pos - 11u64
+    if start > 0u64 && (sd_is_ident_byte(s.byte(start - 1u64)) || s.byte(start - 1u64) == 45u8) {
+        return false
+    }
+    sd_matches_ascii_icase_at(s, start, "token_type=")
+        || sd_matches_ascii_icase_at(s, start, "token-type=")
+}
+
+/// Returns true if low (already ASCII-lowercased) is an Authorization header key.
+priv fn sd_is_auth_key_lower(low: str) -> bool {
+    low == "authorization" || low == "proxy-authorization" || low == "proxy_authorization"
+}
+
+/// Returns true if low (already ASCII-lowercased) names a sensitive credential field.
+priv fn sd_is_sensitive_key_lower(low: str) -> bool {
+    low == "password"
+        || low == "passwd"
+        || low == "pwd"
+        || low == "passphrase"
+        || low == "token"
+        || low == "access_token"
+        || low == "refresh_token"
+        || low == "id_token"
+        || low == "auth_token"
+        || low == "session_token"
+        || low == "api_key"
+        || low == "apikey"
+        || low == "api-key"
+        || low == "x-api-key"
+        || low == "x_api_key"
+        || low == "x-auth-token"
+        || low == "x_auth_token"
+        || low == "secret"
+        || low == "client_secret"
+        || low == "secret_key"
+        || low == "private_key"
+        || low == "access_key"
+        || low == "auth"
+        || sd_is_auth_key_lower(low)
+        || std.text.ends_with(low, "_password")
+        || std.text.ends_with(low, "-password")
+        || std.text.ends_with(low, "_passwd")
+        || std.text.ends_with(low, "-passwd")
+        || std.text.ends_with(low, "_token")
+        || std.text.ends_with(low, "-token")
+        || std.text.ends_with(low, "_secret")
+        || std.text.ends_with(low, "-secret")
+        || std.text.ends_with(low, "_api_key")
+        || std.text.ends_with(low, "-api-key")
+        || std.text.ends_with(low, "_apikey")
+        || std.text.ends_with(low, "-apikey")
+        || std.text.ends_with(low, "_private_key")
+        || std.text.ends_with(low, "-private-key")
+        || std.text.ends_with(low, "_secret_key")
+        || std.text.ends_with(low, "-secret-key")
+        || std.text.ends_with(low, "_access_key")
+        || std.text.ends_with(low, "-access-key")
+}
+
+/// Returns true if key matches the standard sensitive credential list (ASCII icase).
+priv fn sd_is_sensitive_key(key: str) -> bool {
+    let low: str = std.text.ascii_lower_str(key)
+    sd_is_sensitive_key_lower(low)
+}
+
+/// Returns true if a (possibly percent-encoded) query/fragment key is sensitive (ASCII icase).
+priv fn sd_is_sensitive_url_key(raw_key: str) -> bool {
+    let decoded: str = if std.text.contains(raw_key, "%") {
+        sd_percent_decode(raw_key)
+    } else {
+        raw_key.clone()
+    }
+    let low: str = std.text.ascii_lower_str(decoded)
+    low == "key" || low == "sig" || low == "signature" || sd_is_sensitive_key_lower(low)
+}
+
+/// Returns true if key matches default sensitive keys or any non-empty entry in sensitive_keys.
+priv fn sd_is_sensitive_json_key(key: str, sensitive_keys: Vec<str>) -> bool {
+    if sd_is_sensitive_key(key) {
+        return true
+    }
+    for i in 0u64..sensitive_keys.len() {
+        let candidate: str = sensitive_keys[i].clone()
+        if candidate.len() > 0u64 && std.text.eq_ignore_ascii_case(key, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if byte terminates an embedded URL token in free-form text.
+priv fn sd_is_url_delim(b: u8) -> bool {
+    b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 34u8
+        || b == 39u8
+        || b == 60u8
+        || b == 62u8
+        || b == 40u8
+        || b == 41u8
+        || b == 123u8
+        || b == 125u8
+        || b == 44u8
+        || b == 59u8
+        || b == 92u8
+}
+
+/// Returns true if byte terminates an unquoted secret value token.
+priv fn sd_is_val_delim(b: u8) -> bool {
+    b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 38u8
+        || b == 59u8
+        || b == 44u8
+        || b == 34u8
+        || b == 39u8
+        || b == 41u8
+        || b == 93u8
+        || b == 125u8
+        || b == 62u8
+        || b == 35u8
+        || b == 92u8
+}
+
+/// Returns true if s at pos starts a value delimiter (including percent-encoded ones in url_mode).
+priv fn sd_is_val_delim_at(s: str, pos: u64, url_mode: bool) -> bool {
+    let n: u64 = s.len()
+    if pos >= n {
+        return true
+    }
+    let b: u8 = s.byte(pos)
+    if sd_is_val_delim(b) {
+        return true
+    }
+    if url_mode && b == 37u8 && (pos + 2u64) < n {
+        match sd_hex_byte(s.byte(pos + 1u64), s.byte(pos + 2u64)) {
+            Option.Some(dec) => return sd_is_val_delim(dec),
+            Option.None => {},
+        }
+    }
+    false
+}
+
+/// Advances past an unquoted secret value (including an existing "[REDACTED]" marker).
+priv fn sd_skip_secret_value(s: str, start: u64, url_mode: bool) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = start
+    if std.text.matches_at(s, i, sd_REDACT_MARKER) {
+        i += sd_REDACT_MARKER.len()
+    }
+    while i < n && !sd_is_val_delim_at(s, i, url_mode) {
+        i += 1u64
+    }
+    i
+}
+
+/// Scans a single/double-quoted or backslash-escaped-quoted secret value and writes "[REDACTED]".
+priv fn sd_scan_quoted_value(s: str, start: u64, escaped: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n: u64 = s.len()
+    if !escaped {
+        let q: u8 = s.byte(start)
+        out.push_byte(q)
+        out.push_str(sd_REDACT_MARKER)
+        let k: u64 = start + 1u64
+        while k < n {
+            let c: u8 = s.byte(k)
+            if c == 10u8 || c == 13u8 {
+                break
+            }
+            if q == 34u8 && c == 92u8 && (k + 1u64) < n {
+                k += 2u64
+                continue
+            }
+            if c == q {
+                out.push_byte(q)
+                return k + 1u64
+            }
+            k += 1u64
+        }
+        return k
+    }
+    out.push_byte(92u8)
+    out.push_byte(34u8)
+    out.push_str(sd_REDACT_MARKER)
+    let k: u64 = start + 2u64
+    while k < n {
+        let c: u8 = s.byte(k)
+        if c == 10u8 || c == 13u8 || c == 34u8 {
+            break
+        }
+        if c == 92u8 {
+            if (k + 3u64) < n
+                && s.byte(k + 1u64) == 92u8
+                && s.byte(k + 2u64) == 92u8
+                && s.byte(k + 3u64) == 34u8
+            {
+                k += 4u64
+                continue
+            }
+            if (k + 1u64) < n && s.byte(k + 1u64) == 92u8 {
+                k += 2u64
+                continue
+            }
+            if (k + 1u64) < n && s.byte(k + 1u64) == 34u8 {
+                out.push_byte(92u8)
+                out.push_byte(34u8)
+                return k + 2u64
+            }
+        }
+        k += 1u64
+    }
+    k
+}
+
+/// Reads a quoted ("key" or \"key\") identifier, decoding simple \u00XX escapes.
+priv fn sd_read_quoted_key(s: str, start: u64, escaped: bool) -> Option<SdQuotedKey> {
+    let n: u64 = s.len()
+    let q_len: u64 = if escaped { 2u64 } else { 1u64 }
+    if start >= n || (n - start) <= q_len {
+        return Option<SdQuotedKey>.None
+    }
+    let body_start: u64 = start + q_len
+    let rem: u64 = n - body_start
+    let span: u64 = if rem > sd_MAX_KEY_SCAN { sd_MAX_KEY_SCAN } else { rem }
+    let lim: u64 = body_start + span
+    let key_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(span)
+    let k: u64 = body_start
+    while k < lim {
+        let b: u8 = s.byte(k)
+        if b == 10u8 || b == 13u8 {
+            return Option<SdQuotedKey>.None
+        }
+        if !escaped {
+            if b == 34u8 {
+                if key_buf.len() == 0u64 {
+                    return Option<SdQuotedKey>.None
+                }
+                return Option<SdQuotedKey>.Some(SdQuotedKey {
+                    next_pos: k + 1u64
+                    key: key_buf.into_str_lossy()
+                })
+            }
+            if b == 92u8 {
+                if (k + 5u64) < lim
+                    && s.byte(k + 1u64) == 117u8
+                    && s.byte(k + 2u64) == 48u8
+                    && s.byte(k + 3u64) == 48u8
+                {
+                    match sd_hex_byte(s.byte(k + 4u64), s.byte(k + 5u64)) {
+                        Option.Some(ch) => {
+                            if ch < 128u8 {
+                                key_buf.push_byte(ch)
+                                k += 6u64
+                                continue
+                            }
+                        }
+                        Option.None => {},
+                    }
+                }
+                if (k + 1u64) < lim {
+                    key_buf.push_byte(s.byte(k + 1u64))
+                    k += 2u64
+                    continue
+                }
+                return Option<SdQuotedKey>.None
+            }
+            key_buf.push_byte(b)
+            k += 1u64
+        } else {
+            if b == 34u8 {
+                return Option<SdQuotedKey>.None
+            }
+            if b == 92u8 {
+                if (k + 1u64) < lim && s.byte(k + 1u64) == 34u8 {
+                    if key_buf.len() == 0u64 {
+                        return Option<SdQuotedKey>.None
+                    }
+                    return Option<SdQuotedKey>.Some(SdQuotedKey {
+                        next_pos: k + 2u64
+                        key: key_buf.into_str_lossy()
+                    })
+                }
+                if (k + 6u64) < lim
+                    && s.byte(k + 1u64) == 92u8
+                    && s.byte(k + 2u64) == 117u8
+                    && s.byte(k + 3u64) == 48u8
+                    && s.byte(k + 4u64) == 48u8
+                {
+                    match sd_hex_byte(s.byte(k + 5u64), s.byte(k + 6u64)) {
+                        Option.Some(ch) => {
+                            if ch < 128u8 {
+                                key_buf.push_byte(ch)
+                                k += 7u64
+                                continue
+                            }
+                        }
+                        Option.None => {},
+                    }
+                }
+                if (k + 1u64) < lim && s.byte(k + 1u64) == 92u8 {
+                    key_buf.push_byte(92u8)
+                    k += 2u64
+                    continue
+                }
+                return Option<SdQuotedKey>.None
+            }
+            key_buf.push_byte(b)
+            k += 1u64
+        }
+    }
+    Option<SdQuotedKey>.None
+}
+
+/// Returns end offset of a JSON scalar number/bool at pos, or pos if not a scalar primitive.
+priv fn sd_json_scalar_end(s: str, pos: u64) -> u64 {
+    let n: u64 = s.len()
+    if pos >= n {
+        return pos
+    }
+    if std.text.matches_at(s, pos, "true") {
+        return pos + 4u64
+    }
+    if std.text.matches_at(s, pos, "false") {
+        return pos + 5u64
+    }
+    let first: u8 = s.byte(pos)
+    if (first >= 48u8 && first <= 57u8) || first == 45u8 {
+        let k: u64 = pos + 1u64
+        while k < n {
+            let b: u8 = s.byte(k)
+            if (b >= 48u8 && b <= 57u8)
+                || b == 46u8
+                || b == 101u8
+                || b == 69u8
+                || b == 43u8
+                || b == 45u8
+            {
+                k += 1u64
+            } else {
+                break
+            }
+        }
+        return k
+    }
+    pos
+}
+
+/// Matches a Bearer or Basic scheme prefix followed by whitespace, %20, or + and a token.
+priv fn sd_try_match_auth_scheme(s: str, pos: u64) -> Option<SdSchemeMatch> {
+    let n: u64 = s.len()
+    let is_bearer: bool = false
+    let slen: u64 = 0u64
+    if sd_matches_ascii_icase_at(s, pos, "bearer") {
+        is_bearer = true
+        slen = 6u64
+    } else if sd_matches_ascii_icase_at(s, pos, "basic") {
+        is_bearer = false
+        slen = 5u64
+    } else {
+        return Option<SdSchemeMatch>.None
+    }
+    let j: u64 = pos + slen
+    let sep_kind: u8 = 0u8
+    let vs: u64 = j
+    let url_mode: bool = false
+    if j < n && (s.byte(j) == 32u8 || s.byte(j) == 9u8) {
+        while vs < n && (s.byte(vs) == 32u8 || s.byte(vs) == 9u8) {
+            vs += 1u64
+        }
+        sep_kind = 0u8
+        url_mode = false
+    } else if sd_matches_ascii_icase_at(s, j, "%20") {
+        vs = j + 3u64
+        sep_kind = 1u8
+        url_mode = true
+    } else if j < n && s.byte(j) == 43u8 {
+        vs = j + 1u64
+        sep_kind = 2u8
+        url_mode = true
+    } else {
+        return Option<SdSchemeMatch>.None
+    }
+    if vs >= n {
+        return Option<SdSchemeMatch>.None
+    }
+    let vb: u8 = s.byte(vs)
+    if vb == 34u8 || vb == 39u8 || !sd_is_val_delim_at(s, vs, url_mode) {
+        Option<SdSchemeMatch>.Some(SdSchemeMatch {
+            is_bearer: is_bearer
+            sep_kind: sep_kind
+            val_start: vs
+        })
+    } else {
+        Option<SdSchemeMatch>.None
+    }
+}
+
+/// Scans an unquoted sensitive key (allowing ASCII alnum, '_', '-', or %XX) starting at pos.
+priv fn sd_match_unquoted_key(s: str, pos: u64) -> Option<SdKeyMatch> {
+    let n: u64 = s.len()
+    let rem: u64 = n - pos
+    let span: u64 = if rem > sd_MAX_KEY_SCAN { sd_MAX_KEY_SCAN } else { rem }
+    let lim: u64 = pos + span
+    let k: u64 = pos
+    let has_pct: bool = false
+    while k < lim {
+        let b: u8 = s.byte(k)
+        if std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8 {
+            k += 1u64
+        } else if b == 37u8 && (k + 2u64) < lim {
+            if sd_hex_byte(s.byte(k + 1u64), s.byte(k + 2u64)) is Option.Some(dec) {
+                if std.text.is_ascii_alnum(dec) || dec == 95u8 || dec == 45u8 {
+                    has_pct = true
+                    k += 3u64
+                    continue
+                }
+            }
+            break
+        } else {
+            break
+        }
+    }
+    if k == pos {
+        return Option<SdKeyMatch>.None
+    }
+    let raw_key: str = s[pos..k].clone()
+    let decoded: str = if has_pct { sd_percent_decode(raw_key) } else { move raw_key }
+    let low: str = std.text.ascii_lower_str(decoded)
+    if sd_is_sensitive_key_lower(low) {
+        Option<SdKeyMatch>.Some(SdKeyMatch {
+            end_pos: k
+            is_auth: sd_is_auth_key_lower(low)
+        })
+    } else {
+        Option<SdKeyMatch>.None
+    }
+}
+
+/// Matches '=', ':', '%3D', or '%3A' at pos, skipping '://' and '%3A%2F%2F' URI schemes.
+priv fn sd_match_separator(s: str, pos: u64) -> Option<SdSepMatch> {
+    let n: u64 = s.len()
+    if pos >= n {
+        return Option<SdSepMatch>.None
+    }
+    let b: u8 = s.byte(pos)
+    if b == 61u8 {
+        return Option<SdSepMatch>.Some(SdSepMatch {
+            end_pos: pos + 1u64
+            is_colon: false
+            url_mode: false
+        })
+    }
+    if b == 58u8 {
+        if (pos + 2u64) < n && s.byte(pos + 1u64) == 47u8 && s.byte(pos + 2u64) == 47u8 {
+            return Option<SdSepMatch>.None
+        }
+        return Option<SdSepMatch>.Some(SdSepMatch {
+            end_pos: pos + 1u64
+            is_colon: true
+            url_mode: false
+        })
+    }
+    if sd_matches_ascii_icase_at(s, pos, "%3d") {
+        return Option<SdSepMatch>.Some(SdSepMatch {
+            end_pos: pos + 3u64
+            is_colon: false
+            url_mode: true
+        })
+    }
+    if sd_matches_ascii_icase_at(s, pos, "%3a") {
+        if sd_matches_ascii_icase_at(s, pos + 3u64, "%2f%2f") {
+            return Option<SdSepMatch>.None
+        }
+        return Option<SdSepMatch>.Some(SdSepMatch {
+            end_pos: pos + 3u64
+            is_colon: true
+            url_mode: true
+        })
+    }
+    Option<SdSepMatch>.None
+}
+
+/// Returns the end offset of a multi-part Authorization value (Digest / AWS4-HMAC-SHA256).
+priv fn sd_skip_multi_part_auth(s: str, start: u64) -> u64 {
+    let n: u64 = s.len()
+    let k: u64 = start
+    while k < n {
+        let c: u8 = s.byte(k)
+        if c == 10u8 || c == 13u8 || c == 125u8 || c == 93u8 {
+            break
+        }
+        if c == 34u8 && (k + 1u64) < n {
+            let nxt: u8 = s.byte(k + 1u64)
+            if nxt == 125u8 || nxt == 93u8 || (nxt == 44u8 && (k + 2u64) < n && s.byte(k + 2u64) == 34u8) {
+                break
+            }
+        }
+        k += 1u64
+    }
+    k
+}
+
+/// Attempts to redact a quoted ("k": v or \"k\": v) pair starting at i; returns next offset or 0.
+priv fn sd_try_redact_quoted_pair(s: str, i: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n: u64 = s.len()
+    let b: u8 = s.byte(i)
+    let escaped: bool = if b == 92u8 && (i + 1u64) < n && s.byte(i + 1u64) == 34u8 {
+        true
+    } else if b == 34u8 && (i == 0u64 || s.byte(i - 1u64) != 92u8) {
+        false
+    } else {
+        return 0u64
+    }
+    let qk: SdQuotedKey = match sd_read_quoted_key(s, i, escaped) {
+        Option.Some(found) => found,
+        Option.None => return 0u64,
+    }
+    if !sd_is_sensitive_key(qk.key) {
+        return 0u64
+    }
+    let p: u64 = qk.next_pos
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        p += 1u64
+    }
+    if p >= n || (s.byte(p) != 58u8 && s.byte(p) != 61u8) {
+        return 0u64
+    }
+    p += 1u64
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        p += 1u64
+    }
+    if p >= n {
+        return 0u64
+    }
+    sd_push_slice(mut out, s, i, p)
+    if !escaped && s.byte(p) == 34u8 {
+        return sd_scan_quoted_value(s, p, false, mut out)
+    }
+    if escaped && (p + 1u64) < n && s.byte(p) == 92u8 && s.byte(p + 1u64) == 34u8 {
+        return sd_scan_quoted_value(s, p, true, mut out)
+    }
+    let scalar_end: u64 = sd_json_scalar_end(s, p)
+    if scalar_end > p {
+        if escaped {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+            out.push_str(sd_REDACT_MARKER)
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(34u8)
+            out.push_str(sd_REDACT_MARKER)
+            out.push_byte(34u8)
+        }
+        return scalar_end
+    }
+    p
+}
+
+/// Redacts Bearer/Basic auth headers, sensitive key=value/key: value pairs, and JSON fields.
+priv fn sd_redact_patterns(s: str) -> str {
+    let n: u64 = s.len()
+    if n < 4u64 {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 34u8 || b == 92u8 {
+            let next_q: u64 = sd_try_redact_quoted_pair(s, i, mut out)
+            if next_q > i {
+                i = next_q
+                continue
+            }
+        }
+        let at_word: bool = i == 0u64
+            || !sd_is_ident_byte(s.byte(i - 1u64))
+            || sd_preceded_by_pct_delim(s, i)
+        if at_word && (b == 66u8 || b == 98u8) {
+            if sd_try_match_auth_scheme(s, i) is Option.Some(sm) {
+                if sm.is_bearer && sm.sep_kind == 0u8 && sd_preceded_by_token_type_eq(s, i) {
+                    out.push_byte(b)
+                    i += 1u64
+                    continue
+                }
+                if sm.is_bearer {
+                    out.push_str("Bearer")
+                } else {
+                    out.push_str("Basic")
+                }
+                let url_mode: bool = sm.sep_kind != 0u8
+                if sm.sep_kind == 0u8 {
+                    out.push_str(" ")
+                } else if sm.sep_kind == 1u8 {
+                    out.push_str("%20")
+                } else {
+                    out.push_str("+")
+                }
+                let vb: u8 = s.byte(sm.val_start)
+                if vb == 34u8 || vb == 39u8 {
+                    i = sd_scan_quoted_value(s, sm.val_start, false, mut out)
+                } else {
+                    out.push_str(sd_REDACT_MARKER)
+                    i = sd_skip_secret_value(s, sm.val_start, url_mode)
+                }
+                continue
+            }
+        }
+        let at_kv: bool = i == 0u64
+            || !std.text.is_ascii_alnum(s.byte(i - 1u64))
+            || sd_preceded_by_pct_delim(s, i)
+        if at_kv && (std.text.is_ascii_alpha(b) || b == 37u8) {
+            if sd_match_unquoted_key(s, i) is Option.Some(km) {
+                if sd_match_separator(s, km.end_pos) is Option.Some(sep) {
+                    let vs: u64 = sep.end_pos
+                    if sep.is_colon {
+                        while vs < n {
+                            if s.byte(vs) == 32u8 || s.byte(vs) == 9u8 {
+                                vs += 1u64
+                            } else if sep.url_mode && sd_matches_ascii_icase_at(s, vs, "%20") {
+                                vs += 3u64
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    if km.is_auth && vs < n && (sd_try_match_auth_scheme(s, vs) is Option.Some(_)) {
+                        sd_push_slice(mut out, s, i, vs)
+                        i = vs
+                        continue
+                    }
+                    let has_colon_val: bool = !sep.is_colon
+                        || (vs < n
+                            && (s.byte(vs) == 34u8
+                                || s.byte(vs) == 39u8
+                                || ((vs + 1u64) < n && s.byte(vs) == 92u8 && s.byte(vs + 1u64) == 34u8)
+                                || !sd_is_val_delim_at(s, vs, sep.url_mode)))
+                    if has_colon_val {
+                        sd_push_slice(mut out, s, i, vs)
+                        if vs < n && (s.byte(vs) == 34u8 || s.byte(vs) == 39u8) {
+                            i = sd_scan_quoted_value(s, vs, false, mut out)
+                        } else if (vs + 1u64) < n && s.byte(vs) == 92u8 && s.byte(vs + 1u64) == 34u8 {
+                            i = sd_scan_quoted_value(s, vs, true, mut out)
+                        } else if km.is_auth && sep.is_colon && !sep.url_mode {
+                            if sd_matches_ascii_icase_at(s, vs, "digest ")
+                                || sd_matches_ascii_icase_at(s, vs, "aws4-hmac-sha256 ")
+                            {
+                                out.push_str(sd_REDACT_MARKER)
+                                i = sd_skip_multi_part_auth(s, vs)
+                            } else if sd_matches_ascii_icase_at(s, vs, "token ")
+                                || sd_matches_ascii_icase_at(s, vs, "apikey ")
+                                || sd_matches_ascii_icase_at(s, vs, "api-key ")
+                            {
+                                let sp: u64 = vs
+                                while sp < n && s.byte(sp) != 32u8 {
+                                    sp += 1u64
+                                }
+                                while sp < n && (s.byte(sp) == 32u8 || s.byte(sp) == 9u8) {
+                                    sp += 1u64
+                                }
+                                out.push_str(sd_REDACT_MARKER)
+                                i = sd_skip_secret_value(s, sp, false)
+                            } else {
+                                out.push_str(sd_REDACT_MARKER)
+                                i = sd_skip_secret_value(s, vs, false)
+                            }
+                        } else {
+                            out.push_str(sd_REDACT_MARKER)
+                            i = sd_skip_secret_value(s, vs, sep.url_mode)
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Applies redact_url to each delimited token containing "://".
+priv fn sd_redact_urls_in_text(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if sd_is_url_delim(s.byte(i)) {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        } else {
+            let start: u64 = i
+            while i < n && !sd_is_url_delim(s.byte(i)) {
+                i += 1u64
+            }
+            let tok: str = s[start..i].clone()
+            if std.text.contains(tok, "://") {
+                out.push_str(redact_url(tok))
+            } else {
+                out.push_str(tok)
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Redacts embedded URLs and structured credential patterns in free-form text.
+priv fn sd_redact_embedded(s: str) -> str {
+    let with_urls: str = if std.text.contains(s, "://") {
+        sd_redact_urls_in_text(s)
+    } else {
+        s.clone()
+    }
+    sd_redact_patterns(with_urls)
+}
+
+/// Redacts userinfo (before '@' inside authority) of a URL string if present.
+priv fn sd_redact_url_userinfo(url: str) -> str {
+    let n: u64 = url.len()
+    let scheme_pos: Option<u64> = std.text.find_sub_in(url, 0u64, n, "://")
+    let auth_start: u64 = match scheme_pos {
+        Option.Some(pos) => pos + 3u64,
+        Option.None => return url.clone(),
+    }
+    let auth_end: u64 = auth_start
+    while auth_end < n {
+        let b: u8 = url.byte(auth_end)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            break
+        }
+        auth_end += 1u64
+    }
+    let at_pos: Option<u64> = Option<u64>.None
+    for i in auth_start..auth_end {
+        if url.byte(i) == 64u8 {
+            at_pos = Option<u64>.Some(i)
+        }
+    }
+    match at_pos {
+        Option.Some(at) => {
+            let out: str = std.text.with_capacity(n + sd_REDACT_MARKER.len())
+            out.push(url[0u64..auth_start])
+            out.push(sd_REDACT_MARKER)
+            out.push(url[at..n])
+            out
+        }
+        Option.None => url.clone(),
+    }
+}
+
+/// Redacts sensitive &-delimited key=value pairs in url[seg_start..seg_end] into out.
+priv fn sd_redact_url_kv_range(mut out: str, url: str, seg_start: u64, seg_end: u64) {
+    let pos: u64 = seg_start
+    let first: bool = true
+    while pos <= seg_end {
+        let pair_end: u64 = pos
+        while pair_end < seg_end && url.byte(pair_end) != 38u8 {
+            pair_end += 1u64
+        }
+        if !first {
+            out.push("&")
+        }
+        first = false
+        let eq_pos: Option<u64> = Option<u64>.None
+        for i in pos..pair_end {
+            if url.byte(i) == 61u8 {
+                eq_pos = Option<u64>.Some(i)
+                break
+            }
+        }
+        match eq_pos {
+            Option.Some(eq) => {
+                let key: str = url[pos..eq].clone()
+                if sd_is_sensitive_url_key(key) {
+                    out.push(url[pos..(eq + 1u64)])
+                    out.push(sd_REDACT_MARKER)
+                } else {
+                    out.push(url[pos..pair_end])
+                }
+            }
+            Option.None => {
+                out.push(url[pos..pair_end])
+            }
+        }
+        if pair_end >= seg_end {
+            break
+        }
+        pos = pair_end + 1u64
+    }
+}
+
+/// Redacts values of sensitive query parameters and key=value fragments inside a URL string.
+priv fn sd_redact_url_query(url: str) -> str {
+    let n: u64 = url.len()
+    let frag_start: u64 = n
+    for i in 0u64..n {
+        if url.byte(i) == 35u8 {
+            frag_start = i
+            break
+        }
+    }
+    let q_pos: Option<u64> = Option<u64>.None
+    for i in 0u64..frag_start {
+        if url.byte(i) == 63u8 {
+            q_pos = Option<u64>.Some(i)
+            break
+        }
+    }
+    let frag_has_kv: bool = false
+    if frag_start < n {
+        for i in (frag_start + 1u64)..n {
+            if url.byte(i) == 61u8 {
+                frag_has_kv = true
+                break
+            }
+        }
+    }
+    if (q_pos is Option.None) && !frag_has_kv {
+        return url.clone()
+    }
+    let out: str = std.text.with_capacity(n + 32u64)
+    match q_pos {
+        Option.Some(pos) => {
+            let query_start: u64 = pos + 1u64
+            out.push(url[0u64..query_start])
+            sd_redact_url_kv_range(mut out, url, query_start, frag_start)
+        }
+        Option.None => {
+            out.push(url[0u64..frag_start])
+        }
+    }
+    if frag_start < n {
+        if frag_has_kv {
+            out.push("#")
+            sd_redact_url_kv_range(mut out, url, frag_start + 1u64, n)
+        } else {
+            out.push(url[frag_start..n])
+        }
+    }
+    out
+}
+
+/// Expands caller-supplied secrets with JSON-escaped and percent-encoded variants when distinct.
+priv fn sd_expand_secrets(secrets: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = std.Vec.with_capacity<str>(secrets.len())
+    for i in 0u64..secrets.len() {
+        let s: str = secrets[i].clone()
+        if s.len() == 0u64 {
+            continue
+        }
+        out.push(s.clone())
+        let json_enc: str = std.json.encode<str>(s)
+        if json_enc.len() >= 2u64 {
+            let end: u64 = json_enc.len() - 1u64
+            let inner: str = json_enc[1u64..end].clone()
+            if inner.len() > 0u64 && inner != s {
+                out.push(move inner)
+            }
+        }
+        let pct_hi: str = sd_percent_encode(s, true)
+        if pct_hi != s {
+            let pct_lo: str = sd_percent_encode(s, false)
+            let add_lo: bool = pct_lo != pct_hi
+            out.push(move pct_hi)
+            if add_lo {
+                out.push(move pct_lo)
+            }
+        }
+    }
+    out
+}
+
+/// Replaces occurrences of explicit secret values (longest-first) with "[REDACTED]".
+priv fn sd_redact_explicit_secrets(text: str, secrets: Vec<str>) -> str {
+    let n: u64 = text.len()
+    if n == 0u64 || secrets.len() == 0u64 {
+        return text.clone()
+    }
+    let ordered: Vec<str> = sd_expand_secrets(secrets)
+    if ordered.len() == 0u64 {
+        return text.clone()
+    }
+    let i: u64 = 1u64
+    while i < ordered.len() {
+        let j: u64 = i
+        while j > 0u64 && sd_secret_before(ordered[j], ordered[j - 1u64]) {
+            ordered.swap(j, j - 1u64)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    while pos < n {
+        let matched_len: u64 = 0u64
+        for k in 0u64..ordered.len() {
+            let sec: str = ordered[k].clone()
+            if std.text.matches_at(text, pos, sec) {
+                matched_len = sec.len()
+                break
+            }
+        }
+        if matched_len > 0u64 {
+            out.push_str(sd_REDACT_MARKER)
+            pos += matched_len
+        } else {
+            out.push_byte(text.byte(pos))
+            pos += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Recursively redacts values of sensitive JSON keys and embedded secrets in string leaves.
+priv fn sd_redact_json_value(
+    v: std.json.Value,
+    sensitive_keys: Vec<str>,
+    redact_scalars: bool,
+) -> std.json.Value {
+    match v {
+        std.json.Value.Null => std.json.Value.Null,
+        std.json.Value.Bool { value } => {
+            if redact_scalars {
+                std.json.Value.Str { value: sd_REDACT_MARKER }
+            } else {
+                std.json.Value.Bool { value: value }
+            }
+        }
+        std.json.Value.Number { value } => {
+            if redact_scalars {
+                std.json.Value.Str { value: sd_REDACT_MARKER }
+            } else {
+                std.json.Value.Number {
+                    value: std.json.Number { text: value.text.clone() }
+                }
+            }
+        }
+        std.json.Value.Str { value } => {
+            if redact_scalars {
+                std.json.Value.Str { value: sd_REDACT_MARKER }
+            } else {
+                std.json.Value.Str { value: sd_redact_embedded(value) }
+            }
+        }
+        std.json.Value.List { items } => {
+            let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                let elem: std.json.Value = items.get(i)
+                let next_elem: std.json.Value = sd_redact_json_value(elem, sensitive_keys, redact_scalars)
+                out_items.push(move next_elem)
+            }
+            std.json.Value.List { items: out_items }
+        }
+        std.json.Value.Object { keys, values } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let count: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k: str = keys.get(i)
+                let val: std.json.Value = values.get(i)
+                let child_redact: bool = redact_scalars || sd_is_sensitive_json_key(k, sensitive_keys)
+                let next_val: std.json.Value = sd_redact_json_value(val, sensitive_keys, child_redact)
+                ob.push(k, next_val)
+            }
+            ob.finish()
+        }
+    }
+}
+
+/// Replaces explicit secrets (raw, JSON-escaped, URL-encoded), URL credentials, Bearer/Basic auth,
+/// and sensitive key=value / JSON fields in text with "[REDACTED]".
+pub fn redact_text(text: str, secrets: Vec<str>) -> str {
+    if text.len() == 0u64 {
+        return ""
+    }
+    let after_secrets: str = sd_redact_explicit_secrets(text, secrets)
+    sd_redact_embedded(after_secrets)
+}
+
+/// Redacts userinfo credentials and sensitive query/fragment parameter values in a URL string.
+pub fn redact_url(url: str) -> str {
+    let no_userinfo: str = sd_redact_url_userinfo(url)
+    sd_redact_url_query(no_userinfo)
+}
+
+/// Redacts named and standard sensitive JSON object keys (and embedded credentials) in json_text.
+pub fn redact_json_fields(json_text: str, sensitive_keys: Vec<str>) -> str {
+    let parsed: std.json.Value = try {
+        std.json.decode_value_bytes(json_text, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => return sd_redact_embedded(json_text)
+    }
+    let redacted: std.json.Value = sd_redact_json_value(parsed, sensitive_keys, false)
+    std.json.encode(redacted)
+}

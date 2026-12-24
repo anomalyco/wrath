@@ -1,0 +1,1198 @@
+namespace wrathd
+
+/// Returns true iff `schema_tag` is one of the Routines/Scenes management request schemas served on `/adapters/flow`.
+priv fn dm_is_flow_management_schema(schema_tag: str) -> bool {
+    schema_tag == "flow.list.request@1"
+        || schema_tag == "flow.upsert.request@1"
+        || schema_tag == "flow.remove.request@1"
+        || schema_tag == "scene.list.request@1"
+        || schema_tag == "scene.capture.request@1"
+        || schema_tag == "scene.activate.request@1"
+        || schema_tag == "scene.remove.request@1"
+}
+
+/// Ensures one permissive transient internal trait is registered in both `state.api.registry`
+/// and `state.api.kernel.schemas` for `/adapters/flow` management requests/responses.
+priv fn dm_ensure_flow_mgmt_schema(
+    mut state: DaemonState,
+    name: str,
+    is_request: bool,
+    now_ns: i64,
+) -> wrath_core.SchemaName fails { DaemonError } {
+    let tag = "${name}@1"
+    if !state.api.registry.by_tag.contains(tag) {
+        let ctrl = if is_request {
+            wrath_traits.TraitControl.Writable { actuates: false, safety: wrath_traits.SafetyClass.Standard }
+        } else {
+            wrath_traits.TraitControl.ReadOnly
+        }
+        let spec = wrath_traits.TraitSpec {
+            name: name.clone()
+            version: 1u16
+            category: wrath_traits.TraitCategory.Internal
+            request_schema: Option<str>.None
+            retention: wrath_traits.Retention.Transient
+            control: ctrl
+            device_kind: wrath_traits.DeviceKind.Generic
+            widget: wrath_traits.ControlWidget.Hidden
+            additional_properties: true
+            untrusted_origin: false
+            family_aliases: [name.clone()]
+            fields: []
+            actions: []
+            summary: []
+            hap_bindings: []
+            description: "Flow and scene management message $tag"
+        }
+        let reg_res: Result<(), wrath_traits.TraitError> = try wrath_traits.registry_register(mut state.api.registry, move spec)
+        if reg_res is Result.Err { error } {
+            let msg = std.text.show(error)
+            if !msg.contains("Duplicate") {
+                fail DaemonError.CoreFailed { detail: "register trait '$tag': $msg" }
+            }
+        }
+    }
+    dm_ensure_transient_schema_registered(mut state, tag, now_ns)?
+    dm_parse_schema(tag)?
+}
+
+/// Ensures the `/adapters/flow` management thing and its Routines, Scenes, and toggle schemas
+/// are registered and mounted (idempotent).
+priv fn dm_ensure_flow_management_thing(mut state: DaemonState, now_ns: i64) fails { DaemonError } {
+    dm_ensure_internal_principals(mut state, now_ns)?
+    let req_names: [str; 8] = [
+        "device.toggle.request",
+        "flow.list.request",
+        "flow.upsert.request",
+        "flow.remove.request",
+        "scene.list.request",
+        "scene.capture.request",
+        "scene.activate.request",
+        "scene.remove.request",
+    ]
+    let resp_names: [str; 8] = [
+        "device.toggle.response",
+        "flow.list.response",
+        "flow.upsert.response",
+        "flow.remove.response",
+        "scene.list.response",
+        "scene.capture.response",
+        "scene.activate.response",
+        "scene.remove.response",
+    ]
+    let accepted: Vec<wrath_core.SchemaName> = Vec.new<wrath_core.SchemaName>()
+    let emitted: Vec<wrath_core.SchemaName> = Vec.new<wrath_core.SchemaName>()
+    for i in 0u64..8u64 {
+        accepted.push(dm_ensure_flow_mgmt_schema(mut state, req_names[i], true, now_ns)?)
+        emitted.push(dm_ensure_flow_mgmt_schema(mut state, resp_names[i], false, now_ns)?)
+    }
+    let flow_tp = wrath_core.ThingPath { raw: "/adapters/flow" }
+    if !state.api.kernel.paths.by_path.contains(flow_tp) {
+        let _ = dm_step_kernel(
+            mut state,
+            wrath_core.KernelInput.MountThing {
+                actor_id: "wrathd:system"
+                owner_id: "wrathd:flow"
+                path: move flow_tp
+                thing_id: Option<wrath_core.ThingId>.None
+                schemas_emitted: move emitted
+                schemas_accepted: move accepted
+            },
+            now_ns,
+        )?
+    }
+}
+
+/// Writes a `wrath_core.SchemaPattern` in Rust `FlowSpec` JSON filter shape.
+priv fn dm_write_flow_schema_pattern_json(mut w: std.json.Writer, pat: wrath_core.SchemaPattern) {
+    w.begin_object()
+    match pat {
+        wrath_core.SchemaPattern.Any => {
+            w.field_str("kind", "any")
+        }
+        wrath_core.SchemaPattern.Exact { schema } => {
+            w.field_str("kind", "exact")
+            w.field_str("value", wrath_core.schema_name_text(schema))
+        }
+        wrath_core.SchemaPattern.Family { name } => {
+            w.field_str("kind", "family")
+            w.field_str("value", name)
+        }
+        wrath_core.SchemaPattern.Prefix { prefix } => {
+            w.field_str("kind", "prefix")
+            w.field_str("value", prefix)
+        }
+    }
+    w.end_object()
+}
+
+/// Writes a raw JSON string into `w` under `key`, falling back to `{}` when not valid JSON.
+priv fn dm_write_raw_json_obj_or_empty(mut w: std.json.Writer, key: str, raw: str) {
+    let ok: bool = try {
+        w.field_raw(key, raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok {
+        w.key(key)
+        w.begin_object()
+        w.end_object()
+    }
+}
+
+/// Parses a simple daily 5-field cron expression `M H * * *` into `Some((hour, minute))`.
+priv fn dm_parse_simple_cron_hhmm(expr: str) -> Option<(u8, u8)> {
+    let parts: Vec<str> = Vec.new<str>()
+    let n: u64 = expr.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (expr.byte(i) == ' ' || expr.byte(i) == 9u8) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && expr.byte(i) != ' ' && expr.byte(i) != 9u8 {
+            i += 1u64
+        }
+        if i > start {
+            parts.push(expr[start..i].clone())
+        }
+    }
+    if parts.len() != 5u64 || parts[2u64] != "*" || parts[3u64] != "*" || parts[4u64] != "*" {
+        return Option<(u8, u8)>.None
+    }
+    let .Some(min_u) = dm_parse_u64_opt(parts[0u64]) else { return Option<(u8, u8)>.None }
+    let .Some(hr_u) = dm_parse_u64_opt(parts[1u64]) else { return Option<(u8, u8)>.None }
+    if min_u > 59u64 || hr_u > 23u64 {
+        return Option<(u8, u8)>.None
+    }
+    Option<(u8, u8)>.Some((hr_u.to_u8(), min_u.to_u8()))
+}
+
+/// Writes a tagged Rust `TimeZoneSpec` JSON object (`utc`, `local`, or raw `fixed_offset`).
+priv fn dm_write_flow_timezone_json(mut w: std.json.Writer, timezone: str) {
+    let tz_trim: str = std.text.trim(timezone)
+    let tz_lower: str = std.text.ascii_lower_str(tz_trim)
+    if tz_lower == "utc" {
+        w.begin_object()
+        w.field_str("kind", "utc")
+        w.end_object()
+    } else if tz_trim.starts_with("{") {
+        let ok: bool = try {
+            w.raw(tz_trim)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !ok {
+            w.begin_object()
+            w.field_str("kind", "local")
+            w.end_object()
+        }
+    } else {
+        w.begin_object()
+        w.field_str("kind", "local")
+        w.end_object()
+    }
+}
+
+/// Writes a single `wrath_flow.Condition` in Rust `FilterPredicate` JSON shape.
+priv fn dm_write_flow_predicate_json(mut w: std.json.Writer, cond: wrath_flow.Condition) {
+    match cond {
+        wrath_flow.Condition.FieldEquals { field, value_json } => {
+            w.begin_object()
+            w.field_str("op", "field_equals")
+            let ptr = if field.starts_with("/") { field.clone() } else { "/$field" }
+            w.field_str("pointer", ptr)
+            let ok: bool = try {
+                w.field_raw("value", value_json)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !ok {
+                w.field_str("value", value_json)
+            }
+            w.end_object()
+        }
+        wrath_flow.Condition.FieldCompare { field, op, value_json } => {
+            w.begin_object()
+            let (op_name, val_key): (str, str) = match op {
+                wrath_flow.CompareOp.Eq => ("field_equals", "value")
+                wrath_flow.CompareOp.Ne => ("field_not_equals", "value")
+                wrath_flow.CompareOp.Lt => ("less_than", "threshold")
+                wrath_flow.CompareOp.Le => ("less_or_equal", "threshold")
+                wrath_flow.CompareOp.Gt => ("greater_than", "threshold")
+                wrath_flow.CompareOp.Ge => ("greater_or_equal", "threshold")
+            }
+            w.field_str("op", op_name)
+            let ptr = if field.starts_with("/") { field.clone() } else { "/$field" }
+            w.field_str("pointer", ptr)
+            let ok: bool = try {
+                w.field_raw(val_key, value_json)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !ok {
+                w.field_str(val_key, value_json)
+            }
+            w.end_object()
+        }
+        wrath_flow.Condition.TimeOfDay { hour, minute, end_hour, end_minute, timezone } => {
+            w.begin_object()
+            w.field_str("op", "time_of_day")
+            w.field_u64("hour", hour.to_u64())
+            w.field_u64("minute", minute.to_u64())
+            if end_hour is .Some(eh) {
+                w.field_u64("end_hour", eh.to_u64())
+            }
+            if end_minute is .Some(em) {
+                w.field_u64("end_minute", em.to_u64())
+            }
+            if timezone.len() > 0u64 {
+                w.key("timezone")
+                dm_write_flow_timezone_json(mut w, timezone)
+            }
+            w.end_object()
+        }
+        wrath_flow.Condition.RequireCleanTaint | wrath_flow.Condition.MaxHops { .. } => {
+            w.begin_object()
+            w.field_str("op", "all")
+            w.key("predicates")
+            w.begin_array()
+            w.end_array()
+            w.end_object()
+        }
+    }
+}
+
+/// Writes one `wrath_flow.FlowRule` in Rust `FlowSpec` JSON wire format expected by Rust and `apps/wrath-ui`.
+priv fn dm_write_flow_spec_json(mut w: std.json.Writer, rule: wrath_flow.FlowRule) {
+    w.begin_object()
+    w.field_str("id", rule.id)
+    if rule.raw_name_present && rule.name.len() > 0u64 {
+        w.field_str("name", rule.name)
+    }
+    w.field_bool("enabled", rule.enabled)
+    w.key("trigger_route")
+    w.begin_object()
+    match rule.trigger {
+        wrath_flow.Trigger.Event { path_glob, schema } => {
+            w.key("filter")
+            w.begin_object()
+            w.key("target")
+            w.begin_object()
+            let is_glob = path_glob.raw.contains("*")
+            w.field_str("kind", if is_glob { "path_glob" } else { "exact_path" })
+            w.field_str("value", path_glob.raw)
+            w.end_object()
+            w.key("schema")
+            dm_write_flow_schema_pattern_json(mut w, schema)
+            w.field_bool("include_retained", false)
+            w.end_object()
+        }
+        wrath_flow.Trigger.Cron { expr } => {
+            if dm_parse_simple_cron_hhmm(expr) is Option.None {
+                w.field_str("cron", expr)
+            }
+            w.key("filter")
+            w.begin_object()
+            w.key("target")
+            w.begin_object()
+            w.field_str("kind", "exact_path")
+            w.field_str("value", "/adapters/clock/minute")
+            w.end_object()
+            w.key("schema")
+            w.begin_object()
+            w.field_str("kind", "exact")
+            w.field_str("value", "clock.tick@1")
+            w.end_object()
+            w.field_bool("include_retained", false)
+            w.end_object()
+        }
+        wrath_flow.Trigger.Sun { edge, offset_min } => {
+            if offset_min != 0i32 {
+                let edge_str = match edge {
+                    wrath_flow.SunEdge.Sunrise => "sunrise"
+                    wrath_flow.SunEdge.Sunset => "sunset"
+                }
+                w.field_str("sun_edge", edge_str)
+                w.field_i64("offset_min", offset_min.to_i64())
+            }
+            w.key("filter")
+            w.begin_object()
+            w.key("target")
+            w.begin_object()
+            w.field_str("kind", "exact_path")
+            w.field_str("value", "/astronomy/sun")
+            w.end_object()
+            w.key("schema")
+            w.begin_object()
+            w.field_str("kind", "exact")
+            w.field_str("value", "sun.transition@1")
+            w.end_object()
+            w.field_bool("include_retained", false)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    let has_tod = false
+    let has_transition = false
+    for i in 0u64..rule.filter_predicates.len() {
+        match rule.filter_predicates[i] {
+            wrath_flow.Condition.TimeOfDay { .. } => { has_tod = true }
+            wrath_flow.Condition.FieldEquals { field, value_json: _ } => {
+                if field == "transition" || field == "/transition" {
+                    has_transition = true
+                }
+            }
+            wrath_flow.Condition.FieldCompare { .. }
+            | wrath_flow.Condition.RequireCleanTaint
+            | wrath_flow.Condition.MaxHops { .. } => {}
+        }
+    }
+    for i in 0u64..rule.conditions.len() {
+        match rule.conditions[i] {
+            wrath_flow.Condition.TimeOfDay { .. } => { has_tod = true }
+            wrath_flow.Condition.FieldEquals { field, value_json: _ } => {
+                if field == "transition" || field == "/transition" {
+                    has_transition = true
+                }
+            }
+            wrath_flow.Condition.FieldCompare { .. }
+            | wrath_flow.Condition.RequireCleanTaint
+            | wrath_flow.Condition.MaxHops { .. } => {}
+        }
+    }
+    let is_any_mode = rule.condition_mode == "any"
+    w.key("filter_predicates")
+    w.begin_array()
+    match rule.trigger {
+        wrath_flow.Trigger.Cron { expr } => {
+            if !has_tod {
+                if dm_parse_simple_cron_hhmm(expr) is .Some((hr, mn)) {
+                    w.begin_object()
+                    w.field_str("op", "time_of_day")
+                    w.field_u64("hour", hr.to_u64())
+                    w.field_u64("minute", mn.to_u64())
+                    w.key("timezone")
+                    dm_write_flow_timezone_json(mut w, "local")
+                    w.end_object()
+                }
+            }
+        }
+        wrath_flow.Trigger.Sun { edge, offset_min: _ } => {
+            if !has_transition {
+                let edge_str = match edge {
+                    wrath_flow.SunEdge.Sunrise => "sunrise"
+                    wrath_flow.SunEdge.Sunset => "sunset"
+                }
+                w.begin_object()
+                w.field_str("op", "field_equals")
+                w.field_str("pointer", "/transition")
+                w.field_str("value", edge_str)
+                w.end_object()
+            }
+        }
+        wrath_flow.Trigger.Event { .. } => {}
+    }
+    for i in 0u64..rule.filter_predicates.len() {
+        let fp = rule.filter_predicates[i]
+        if fp is wrath_flow.Condition.FieldEquals { .. }
+            || fp is wrath_flow.Condition.FieldCompare { .. }
+            || fp is wrath_flow.Condition.TimeOfDay { .. }
+        {
+            dm_write_flow_predicate_json(mut w, fp)
+        }
+    }
+    if !is_any_mode {
+        for i in 0u64..rule.conditions.len() {
+            let c = rule.conditions[i]
+            if c is wrath_flow.Condition.FieldEquals { .. } || c is wrath_flow.Condition.FieldCompare { .. } {
+                dm_write_flow_predicate_json(mut w, c)
+            }
+        }
+    }
+    w.end_array()
+    w.key("transform")
+    w.begin_object()
+    if rule.hold_duration_ms > 0u64 {
+        w.field_str("kind", "hold")
+        if rule.hold_key_pointer.len() > 0u64 {
+            let kp = if rule.hold_key_pointer.starts_with("/") {
+                rule.hold_key_pointer.clone()
+            } else {
+                "/${rule.hold_key_pointer}"
+            }
+            w.field_str("key_pointer", kp)
+        }
+        w.key("predicate")
+        if rule.hold_predicates.len() == 1u64 {
+            dm_write_flow_predicate_json(mut w, rule.hold_predicates[0u64])
+        } else if rule.hold_predicates.len() > 1u64 {
+            w.begin_object()
+            w.field_str("op", "all")
+            w.key("predicates")
+            w.begin_array()
+            for hi in 0u64..rule.hold_predicates.len() {
+                dm_write_flow_predicate_json(mut w, rule.hold_predicates[hi])
+            }
+            w.end_array()
+            w.end_object()
+        } else {
+            w.begin_object()
+            w.field_str("op", "all")
+            w.key("predicates")
+            w.begin_array()
+            w.end_array()
+            w.end_object()
+        }
+        w.field_u64("duration_ms", rule.hold_duration_ms)
+        w.field_bool("retrigger", rule.hold_retrigger)
+    } else {
+        w.field_str("kind", "identity")
+    }
+    w.end_object()
+    w.key("conditions")
+    w.begin_array()
+    for i in 0u64..rule.filter_predicates.len() {
+        match rule.filter_predicates[i] {
+            wrath_flow.Condition.RequireCleanTaint => {
+                w.begin_object()
+                w.field_str("kind", "require_clean_taint")
+                w.end_object()
+            }
+            wrath_flow.Condition.MaxHops { limit } => {
+                w.begin_object()
+                w.field_str("kind", "max_hops")
+                w.field_u64("limit", limit.to_u64())
+                w.end_object()
+            }
+            wrath_flow.Condition.FieldEquals { .. }
+            | wrath_flow.Condition.FieldCompare { .. }
+            | wrath_flow.Condition.TimeOfDay { .. } => {}
+        }
+    }
+    for i in 0u64..rule.conditions.len() {
+        match rule.conditions[i] {
+            wrath_flow.Condition.TimeOfDay { .. } => {
+                w.begin_object()
+                w.field_str("kind", "time")
+                w.key("predicate")
+                dm_write_flow_predicate_json(mut w, rule.conditions[i])
+                w.end_object()
+            }
+            wrath_flow.Condition.RequireCleanTaint => {
+                w.begin_object()
+                w.field_str("kind", "require_clean_taint")
+                w.end_object()
+            }
+            wrath_flow.Condition.MaxHops { limit } => {
+                w.begin_object()
+                w.field_str("kind", "max_hops")
+                w.field_u64("limit", limit.to_u64())
+                w.end_object()
+            }
+            wrath_flow.Condition.FieldEquals { .. }
+            | wrath_flow.Condition.FieldCompare { .. } => {
+                if is_any_mode {
+                    w.begin_object()
+                    w.field_str("kind", "predicate")
+                    w.key("predicate")
+                    dm_write_flow_predicate_json(mut w, rule.conditions[i])
+                    w.end_object()
+                }
+            }
+        }
+    }
+    w.end_array()
+    let mode_wire: str = if rule.condition_mode == "any" { "any" } else { "all" }
+    w.field_str("condition_mode", mode_wire)
+    w.key("emit_actions")
+    w.begin_array()
+    for i in 0u64..rule.actions.len() {
+        match rule.actions[i] {
+            wrath_flow.FlowAction.Request { path, schema, payload_json, deadline_ms } => {
+                w.begin_object()
+                w.field_str("kind", "emit_request")
+                w.field_str("target_path", path.raw)
+                w.field_str("schema", wrath_core.schema_name_text(schema))
+                if deadline_ms > 0u64 {
+                    w.field_u64("deadline_ms", deadline_ms)
+                }
+                dm_write_raw_json_obj_or_empty(mut w, "payload_override", payload_json)
+                w.end_object()
+            }
+            wrath_flow.FlowAction.EmitFact { path, schema, payload_json } => {
+                w.begin_object()
+                w.field_str("kind", "emit_fact")
+                w.field_str("target_path", path.raw)
+                w.field_str("schema", wrath_core.schema_name_text(schema))
+                dm_write_raw_json_obj_or_empty(mut w, "payload_override", payload_json)
+                w.end_object()
+            }
+            wrath_flow.FlowAction.ActivateScene { scene_id } => {
+                w.begin_object()
+                w.field_str("kind", "activate_scene")
+                w.field_str("scene_id", scene_id)
+                w.end_object()
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Writes one `wrath_flow.Scene` in Rust `SceneSpec` JSON wire format (`entries[].target_path`).
+priv fn dm_write_scene_spec_json(mut w: std.json.Writer, scene: wrath_flow.Scene) {
+    w.begin_object()
+    w.field_str("id", scene.id)
+    w.field_str("name", scene.name)
+    w.key("entries")
+    w.begin_array()
+    for i in 0u64..scene.members.len() {
+        let m = scene.members[i]
+        w.begin_object()
+        w.field_str("target_path", m.path.raw)
+        w.field_str("schema", wrath_core.schema_name_text(m.schema))
+        dm_write_raw_json_obj_or_empty(mut w, "payload", m.payload_json)
+        w.end_object()
+    }
+    w.end_array()
+    if scene.captured_at.len() > 0u64 {
+        w.field_str("captured_at", scene.captured_at)
+    }
+    if scene.captured_by.len() > 0u64 {
+        w.field_str("captured_by", wrath_api.ap_principal_wire(scene.captured_by))
+    }
+    let prov_trim: str = std.text.trim(scene.capture_provenance_json)
+    if prov_trim.starts_with("{") {
+        let _ = try w.field_raw("capture_provenance", prov_trim)
+    }
+    w.end_object()
+}
+
+/// Exports one `wrath_flow.FlowRule` as a Rust `FlowSpec` JSON string, preserving raw imported JSON
+/// verbatim (patching `enabled` and `name` when present) so rollback to Rust never loses opaque fields or renames.
+priv fn dm_export_rust_flow_json(rule: wrath_flow.FlowRule) -> str {
+    if rule.raw_spec_json.len() > 0u64 {
+        let patched = wrath_flow.fl_patch_raw_flow_enabled(rule.raw_spec_json, rule.enabled)
+        if rule.raw_name_present && rule.name.len() > 0u64 {
+            patched = wrath_flow.fl_patch_raw_flow_name(patched, rule.name)
+        }
+        return patched
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    dm_write_flow_spec_json(mut w, rule)
+    w.finish()
+}
+
+/// Exports one `wrath_flow.Scene` as a Rust `SceneSpec` JSON string, preserving raw imported JSON
+/// verbatim when present so rollback to Rust retains provenance and metadata.
+priv fn dm_export_rust_scene_json(scene: wrath_flow.Scene) -> str {
+    if scene.raw_spec_json.len() > 0u64 {
+        return scene.raw_spec_json.clone()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    dm_write_scene_spec_json(mut w, scene)
+    w.finish()
+}
+
+/// Returns true iff a `PATCH /v1/routines/{id}` JSON body edits any executable spec field
+/// (i.e. any key other than `"enabled"` and `"name"`). Name-only and enabled-only PATCHes must
+/// preserve `raw_spec_json` and `has_opaque_spec`.
+priv fn dm_patch_routine_edits_spec(body_json: str) -> bool {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(body_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if doc_opt is .Some(doc) {
+        if doc is std.json.Value.Object { keys, values: _ } {
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                if k != "enabled" && k != "name" {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts the percent-decoded routine id from `/v1/routines/{id}` or `/v1/flows/{id}`.
+priv fn dm_routine_id_from_patch_path(path: str) -> Option<str> {
+    let tail: str = if path.starts_with("/v1/routines/") {
+        path[13u64..path.len()].clone()
+    } else if path.starts_with("/v1/flows/") {
+        path[10u64..path.len()].clone()
+    } else {
+        return Option<str>.None
+    }
+    if tail.len() == 0u64 || tail.contains("/") {
+        return Option<str>.None
+    }
+    let decoded: str = dm_percent_decode_query_part(tail)
+    if decoded.len() == 0u64 { Option<str>.None } else { Option<str>.Some(move decoded) }
+}
+
+/// Parses one JSON request envelope (`{path, schema, payload | payload_json}`) into `(path, schema, payload_json)`.
+priv fn dm_extract_request_envelope(body_json: str) -> Option<(str, str, str)> {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(body_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return Option<(str, str, str)>.None }
+    let .Some(path_val) = dm_json_get_opt(doc, "path") else { return Option<(str, str, str)>.None }
+    let std.json.Value.Str { value: cmd_path } = path_val else { return Option<(str, str, str)>.None }
+    let .Some(schema_val) = dm_json_get_opt(doc, "schema") else { return Option<(str, str, str)>.None }
+    let std.json.Value.Str { value: cmd_schema } = schema_val else { return Option<(str, str, str)>.None }
+    let payload_opt: Option<str> = Option<str>.None
+    if dm_json_get_opt(doc, "payload") is .Some(pv) {
+        if !(pv is std.json.Value.Null) {
+            payload_opt = Option<str>.Some(std.json.encode<std.json.Value>(pv))
+        }
+    }
+    if payload_opt is .None {
+        if dm_json_get_opt(doc, "payload_json") is .Some(psv) {
+            if psv is std.json.Value.Str { value } {
+                payload_opt = Option<str>.Some(value.clone())
+            }
+        }
+    }
+    let .Some(cmd_payload) = payload_opt else { return Option<(str, str, str)>.None }
+    Option<(str, str, str)>.Some((cmd_path.clone(), cmd_schema.clone(), move cmd_payload))
+}
+
+/// Parses an explicit `entries` or `members` array from `scene.capture.request@1` into `Vec<SceneMember>`.
+priv fn dm_parse_scene_capture_entries(items_val: std.json.Value) -> Vec<wrath_flow.SceneMember> {
+    let out: Vec<wrath_flow.SceneMember> = Vec.new<wrath_flow.SceneMember>()
+    let std.json.Value.List { items } = items_val else { return out }
+    for i in 0u64..items.len() {
+        let entry = items.get(i)
+        let target_opt = dm_json_pick_str(entry, ["target_path", "path"])
+        let schema_opt = dm_json_pick_str(entry, ["schema"])
+        if target_opt is .Some(tp_raw) {
+            if schema_opt is .Some(sc_raw) {
+                let tp_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(tp_raw)
+                let sc_res: Result<wrath_core.SchemaName, DaemonError> = try dm_parse_schema(sc_raw)
+                if tp_res is Result.Ok { value: tp } {
+                    if sc_res is Result.Ok { value: sc } {
+                        let p_json: str = "{}"
+                        if dm_json_get_opt(entry, "payload") is .Some(pv) {
+                            if !(pv is std.json.Value.Null) {
+                                p_json = std.json.encode<std.json.Value>(pv)
+                            }
+                        } else if dm_json_get_opt(entry, "payload_json") is .Some(psv) {
+                            if psv is std.json.Value.Str { value } {
+                                p_json = value.clone()
+                            }
+                        }
+                        out.push(wrath_flow.SceneMember {
+                            path: move tp
+                            schema: move sc
+                            payload_json: move p_json
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Synchronously executes a `/adapters/flow` `flow.*` or `scene.*` management request, resolves its
+/// pending kernel request, emits the matching `*.response@1` event, persists automation state on
+/// mutations (outside shadow mode), and returns the `200 RequestResponse` HTTP response.
+priv fn dm_try_handle_flow_management_request(
+    mut state: DaemonState,
+    body_json: str,
+    req_cid_str: str,
+    caller_id: str,
+    agent_downgraded: bool,
+    caller_taint: wrath_core.Taint,
+    caller_caused_by: Option<wrath_core.EventId>,
+    now_ns: i64,
+) -> Option<wrath_api.HttpResponse> needs { std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } {
+    let .Some((cmd_path, cmd_schema, cmd_payload)) = dm_extract_request_envelope(body_json) else {
+        return Option<wrath_api.HttpResponse>.None
+    }
+    if cmd_path != "/adapters/flow" || !dm_is_flow_management_schema(cmd_schema) {
+        return Option<wrath_api.HttpResponse>.None
+    }
+    if !dm_is_root_or_admin_actor(state.api, caller_id, agent_downgraded) {
+        dm_reject_pending_request_system(mut state, req_cid_str, "not_allowed", "Flow and scene management requires root or admin access.", now_ns)
+        return Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+            403u16,
+            "not_allowed",
+            "Flow and scene management requires root or admin access.",
+        ))
+    }
+    let cid_u: wrath_core.Uuid128 = match (try dm_parse_uuid(req_cid_str)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => match (try dm_next_csprng_uuid(mut state)) {
+            Result.Ok { value } => value
+            Result.Err { .. } => {
+                dm_reject_pending_request_system(mut state, req_cid_str, "entropy_unavailable", "cryptographic RNG unavailable", now_ns)
+                return Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+                    503u16,
+                    "entropy_unavailable",
+                    "cryptographic RNG unavailable",
+                ))
+            }
+        }
+    }
+    let cid = wrath_core.CorrelationId { id: cid_u }
+    let cid_canon = wrath_core.uuid_to_canonical(cid_u)
+    let resp_schema: str = ""
+    let resp_payload: str = "{}"
+    let mutated: bool = false
+    let is_mgmt_write = cmd_schema == "flow.upsert.request@1"
+        || cmd_schema == "flow.remove.request@1"
+        || cmd_schema == "scene.capture.request@1"
+        || cmd_schema == "scene.remove.request@1"
+    let mgmt_flow_snap_opt: Option<wrath_flow.FlowState> = if is_mgmt_write && !state.config.shadow {
+        Option<wrath_flow.FlowState>.Some(dm_clone_flow_state(state.api.flow))
+    } else {
+        Option<wrath_flow.FlowState>.None
+    }
+
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(cmd_payload, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+
+    if cmd_schema == "flow.list.request@1" {
+        resp_schema = "flow.list.response@1"
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.key("flows")
+        w.begin_array()
+        let ids = state.api.flow.rules.keys_cloned()
+        for i in 0u64..ids.len() {
+            if state.api.flow.rules.get_cloned(ids[i]) is .Some(rule) {
+                if rule.raw_spec_json.len() > 0u64 {
+                    let exported: str = dm_export_rust_flow_json(rule)
+                    let ok: bool = try {
+                        w.raw(exported)?
+                        true
+                    } catch {
+                        std.json.Bad { .. } => false
+                    }
+                    if !ok {
+                        dm_write_flow_spec_json(mut w, rule)
+                    }
+                } else {
+                    dm_write_flow_spec_json(mut w, rule)
+                }
+            }
+        }
+        w.end_array()
+        w.key("runs")
+        w.begin_object()
+        w.end_object()
+        w.end_object()
+        resp_payload = w.finish()
+    } else if cmd_schema == "flow.upsert.request@1" {
+        resp_schema = "flow.upsert.response@1"
+        let spec_raw: str = match doc_opt {
+            .Some(doc) => match dm_json_get_opt(doc, "spec") {
+                .Some(sv) => std.json.encode<std.json.Value>(sv)
+                .None => cmd_payload.clone()
+            }
+            .None => cmd_payload.clone()
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        match dm_decode_flow_rule_compat(spec_raw) {
+            Result.Ok { value: rule } => {
+                if std.text.trim(rule.id).len() == 0u64 {
+                    w.field_bool("ok", false)
+                    w.field_str("id", "")
+                    w.field_bool("replaced", false)
+                    w.field_u64("active_flows", state.api.flow.rules.len())
+                    w.field_str("error", "flow id must not be empty")
+                } else {
+                    let rid = rule.id.clone()
+                    let replaced = state.api.flow.rules.contains(rid)
+                    if replaced {
+                        let _ = try wrath_flow.flow_remove_rule(mut state.api.flow, rid)
+                    }
+                    let stamped_rule = rule
+                    stamped_rule.created_by = caller_id.clone()
+                    stamped_rule.creator_taint = caller_taint
+                    stamped_rule.creator_epoch = wrath_core.grant_current_epoch(state.api.kernel.grants, caller_id)
+                    let add_res: Result<(), wrath_flow.FlowError> = try wrath_flow.flow_add_rule(mut state.api.flow, move stamped_rule)
+                    match add_res {
+                        Result.Ok { .. } => {
+                            mutated = true
+                            w.field_bool("ok", true)
+                            w.field_str("id", rid)
+                            w.field_bool("replaced", replaced)
+                            w.field_u64("active_flows", state.api.flow.rules.len())
+                        }
+                        Result.Err { error } => {
+                            w.field_bool("ok", false)
+                            w.field_str("id", rid)
+                            w.field_bool("replaced", false)
+                            w.field_u64("active_flows", state.api.flow.rules.len())
+                            w.field_str("error", std.text.show(error))
+                        }
+                    }
+                }
+            }
+            Result.Err { error } => {
+                w.field_bool("ok", false)
+                w.field_str("id", "")
+                w.field_bool("replaced", false)
+                w.field_u64("active_flows", state.api.flow.rules.len())
+                w.field_str("error", "invalid flow.upsert.request@1 payload: $error")
+            }
+        }
+        w.end_object()
+        resp_payload = w.finish()
+    } else if cmd_schema == "flow.remove.request@1" {
+        resp_schema = "flow.remove.response@1"
+        let rid: str = match dm_extract_json_str_field(cmd_payload, "id") {
+            .Some(s) => std.text.trim(s)
+            .None => ""
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if rid.len() == 0u64 {
+            w.field_bool("ok", false)
+            w.field_str("id", "")
+            w.field_bool("removed", false)
+            w.field_u64("active_flows", state.api.flow.rules.len())
+            w.field_str("error", "missing flow id")
+        } else {
+            let rem_res: Result<wrath_flow.FlowRule, wrath_flow.FlowError> = try wrath_flow.flow_remove_rule(mut state.api.flow, rid)
+            let removed = rem_res is Result.Ok { .. }
+            if removed {
+                mutated = true
+            }
+            w.field_bool("ok", true)
+            w.field_str("id", rid)
+            w.field_bool("removed", removed)
+            w.field_u64("active_flows", state.api.flow.rules.len())
+            w.field_bool("cut_short", false)
+        }
+        w.end_object()
+        resp_payload = w.finish()
+    } else if cmd_schema == "scene.list.request@1" {
+        resp_schema = "scene.list.response@1"
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.key("scenes")
+        w.begin_array()
+        let ids = state.api.flow.scenes.keys_cloned()
+        for i in 0u64..ids.len() {
+            if state.api.flow.scenes.get_cloned(ids[i]) is .Some(scene) {
+                if scene.raw_spec_json.len() > 0u64 {
+                    let ok: bool = try {
+                        w.raw(scene.raw_spec_json)?
+                        true
+                    } catch {
+                        std.json.Bad { .. } => false
+                    }
+                    if !ok {
+                        dm_write_scene_spec_json(mut w, scene)
+                    }
+                } else {
+                    dm_write_scene_spec_json(mut w, scene)
+                }
+            }
+        }
+        w.end_array()
+        w.key("gone")
+        w.begin_object()
+        for i in 0u64..ids.len() {
+            if state.api.flow.scenes.get_cloned(ids[i]) is .Some(scene) {
+                let missing: Vec<str> = Vec.new<str>()
+                for j in 0u64..scene.members.len() {
+                    let mp = scene.members[j].path.clone()
+                    if !state.api.kernel.paths.by_path.contains(mp) {
+                        missing.push(scene.members[j].path.raw.clone())
+                    }
+                }
+                if missing.len() > 0u64 {
+                    w.key(scene.id)
+                    w.begin_array()
+                    for j in 0u64..missing.len() {
+                        w.str(missing[j])
+                    }
+                    w.end_array()
+                }
+            }
+        }
+        w.end_object()
+        w.end_object()
+        resp_payload = w.finish()
+    } else if cmd_schema == "scene.capture.request@1" {
+        resp_schema = "scene.capture.response@1"
+        let sid: str = match dm_extract_json_str_field(cmd_payload, "id") {
+            .Some(s) => std.text.trim(s)
+            .None => ""
+        }
+        let sname_raw: str = match dm_extract_json_str_field(cmd_payload, "name") {
+            .Some(s) => std.text.trim(s)
+            .None => ""
+        }
+        let sname = if sname_raw.len() > 0u64 { move sname_raw } else { sid.clone() }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if sid.len() == 0u64 {
+            w.field_bool("ok", false)
+            w.field_str("id", "")
+            w.field_u64("entries", 0u64)
+            w.field_u64("scenes", state.api.flow.scenes.len())
+            w.field_bool("truncated", false)
+            w.field_str("error", "missing scene id")
+        } else {
+            let members: Vec<wrath_flow.SceneMember> = Vec.new<wrath_flow.SceneMember>()
+            if doc_opt is .Some(doc) {
+                if dm_json_get_opt(doc, "entries") is .Some(ev) {
+                    members = dm_parse_scene_capture_entries(ev)
+                } else if dm_json_get_opt(doc, "members") is .Some(mv) {
+                    members = dm_parse_scene_capture_entries(mv)
+                } else if dm_json_get_opt(doc, "paths") is .Some(pv) {
+                    let wanted: std.BTreeSet<str> = std.BTreeSet.new<str>()
+                    if pv is std.json.Value.List { items } {
+                        for i in 0u64..items.len() {
+                            let elem = items.get(i)
+                            if elem is std.json.Value.Str { value } {
+                                let _ = wanted.insert(value.clone())
+                            }
+                        }
+                    }
+                    state.api.kernel.retained.for_each(|_k: wrath_core.RetainedKey, ev_item: wrath_core.Event| {
+                        if ev_item.kind == wrath_core.EventKind.Fact && wanted.contains(ev_item.path.raw) {
+                            let tag = wrath_core.schema_name_text(ev_item.schema)
+                            if !wrath_api.sse_is_internal_event(ev_item.path.raw, tag) {
+                                members.push(wrath_flow.SceneMember {
+                                    path: ev_item.path.clone()
+                                    schema: ev_item.schema.clone()
+                                    payload_json: ev_item.payload_json.clone()
+                                    provenance_taint: ev_item.causality.taint
+                                })
+                            }
+                        }
+                    })
+                }
+            }
+            let entry_count = members.len()
+            let scene = wrath_flow.Scene {
+                id: sid.clone()
+                name: move sname
+                members: move members
+                captured_by: caller_id.clone()
+                created_by: caller_id.clone()
+                creator_taint: caller_taint
+                creator_epoch: wrath_core.grant_current_epoch(state.api.kernel.grants, caller_id)
+            }
+            let snap = scene.clone()
+            let _ = try wrath_flow.flow_remove_scene(mut state.api.flow, sid)
+            let add_res: Result<(), wrath_flow.FlowError> = try wrath_flow.flow_add_scene(mut state.api.flow, move scene)
+            match add_res {
+                Result.Ok { .. } => {
+                    mutated = true
+                    w.field_bool("ok", true)
+                    w.field_str("id", sid)
+                    w.field_u64("entries", entry_count)
+                    w.field_u64("scenes", state.api.flow.scenes.len())
+                    w.field_bool("truncated", false)
+                    w.key("scene")
+                    dm_write_scene_spec_json(mut w, snap)
+                }
+                Result.Err { error } => {
+                    w.field_bool("ok", false)
+                    w.field_str("id", sid)
+                    w.field_u64("entries", 0u64)
+                    w.field_u64("scenes", state.api.flow.scenes.len())
+                    w.field_bool("truncated", false)
+                    w.field_str("error", std.text.show(error))
+                }
+            }
+        }
+        w.end_object()
+        resp_payload = w.finish()
+    } else if cmd_schema == "scene.activate.request@1" {
+        resp_schema = "scene.activate.response@1"
+        let sid: str = match dm_extract_json_str_field(cmd_payload, "id") {
+            .Some(s) => std.text.trim(s)
+            .None => ""
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        match state.api.flow.scenes.get_cloned(sid) {
+            .None => {
+                w.field_bool("ok", false)
+                w.field_str("id", sid)
+                w.field_u64("requested", 0u64)
+                w.field_u64("confirmed", 0u64)
+                w.field_u64("rejected", 0u64)
+                w.field_u64("unresolved", 0u64)
+                w.field_u64("no_answer", 0u64)
+                w.field_u64("not_sent", 0u64)
+                w.field_str("error", "scene not found: $sid")
+            }
+            .Some(scene) => {
+                let total_entries = scene.members.len()
+                let unresolved: u64 = 0u64
+                for i in 0u64..total_entries {
+                    let mp = scene.members[i].path.clone()
+                    if !state.api.kernel.paths.by_path.contains(mp) {
+                        unresolved += 1u64
+                    }
+                }
+                let hop_count: u16 = match caller_caused_by {
+                    .Some(ceid) => match state.api.kernel.causality.hops.get_cloned(ceid) {
+                        .Some(h) => std.u16.saturating_add(h, 1u16)
+                        .None => 1u16
+                    }
+                    .None => 0u16
+                }
+                let causality = wrath_core.Causality {
+                    caused_by: caller_caused_by
+                    correlation_id: Option<wrath_core.CorrelationId>.Some(cid)
+                    hop_count: hop_count
+                    taint: caller_taint
+                }
+                let act_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_activate_scene(
+                    mut state.api.flow,
+                    sid,
+                    causality,
+                )
+                match act_res {
+                    Result.Ok { value: run } => {
+                        // Preserve the real kernel parent ID (flow_activate_scene synthesizes an unrecorded activation_id).
+                        let dispatch_caus = wrath_core.Causality {
+                            caused_by: caller_caused_by
+                            correlation_id: run.causality.correlation_id
+                            hop_count: run.causality.hop_count
+                            taint: run.causality.taint
+                        }
+                        let (_disp_n, rej_n) = dm_execute_flow_actions_for_actor_csprng(
+                            mut state,
+                            run.emitted_actions,
+                            dispatch_caus,
+                            "",
+                            Option<u64>.None,
+                            caller_id,
+                            caller_taint,
+                            now_ns,
+                            true,
+                        )
+                        let not_sent = if dm_is_readonly_mode(state) {
+                            total_entries - unresolved
+                        } else {
+                            0u64
+                        }
+                        w.field_bool("ok", true)
+                        w.field_str("id", sid)
+                        w.field_u64("requested", total_entries)
+                        w.field_u64("confirmed", 0u64)
+                        w.field_u64("rejected", rej_n)
+                        w.field_u64("unresolved", unresolved)
+                        w.field_u64("no_answer", 0u64)
+                        w.field_u64("not_sent", not_sent)
+                    }
+                    Result.Err { error } => {
+                        w.field_bool("ok", false)
+                        w.field_str("id", sid)
+                        w.field_u64("requested", total_entries)
+                        w.field_u64("confirmed", 0u64)
+                        w.field_u64("rejected", 0u64)
+                        w.field_u64("unresolved", unresolved)
+                        w.field_u64("no_answer", 0u64)
+                        w.field_u64("not_sent", 0u64)
+                        w.field_str("error", std.text.show(error))
+                    }
+                }
+            }
+        }
+        w.end_object()
+        resp_payload = w.finish()
+    } else {
+        resp_schema = "scene.remove.response@1"
+        let sid: str = match dm_extract_json_str_field(cmd_payload, "id") {
+            .Some(s) => std.text.trim(s)
+            .None => ""
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if sid.len() == 0u64 {
+            w.field_bool("ok", false)
+            w.field_str("id", "")
+            w.field_bool("removed", false)
+            w.field_u64("scenes", state.api.flow.scenes.len())
+            w.field_str("error", "missing scene id")
+        } else {
+            let rem_res: Result<wrath_flow.Scene, wrath_flow.FlowError> = try wrath_flow.flow_remove_scene(mut state.api.flow, sid)
+            let removed = rem_res is Result.Ok { .. }
+            if removed {
+                mutated = true
+            }
+            w.field_bool("ok", true)
+            w.field_str("id", sid)
+            w.field_bool("removed", removed)
+            w.field_u64("scenes", state.api.flow.scenes.len())
+        }
+        w.end_object()
+        resp_payload = w.finish()
+    }
+
+    if mutated && !state.config.shadow && (state.state_db is Option.Some(_) || state.config.data_dir.len() > 0u64) {
+        let save_res: Result<(), DaemonError> = try dm_persist_automation_state(mut state, now_ns)
+        if save_res is Result.Err { error } {
+            dm_push_log(mut state, "error", "flows", "failed saving automation state: ${std.text.show(error)}")
+            let snap_holder = std.Option.take<wrath_flow.FlowState>(mut mgmt_flow_snap_opt)
+            match move snap_holder {
+                Option.Some(prev_flow) => {
+                    state.api.flow = move prev_flow
+                }
+                Option.None => {}
+            }
+            dm_reject_pending_request_system(mut state, cid_canon, "storage_failed", "failed to persist automation state", now_ns)
+            return Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+                500u16,
+                "storage_failed",
+                "failed to persist automation state",
+            ))
+        }
+    }
+
+    let outcome_ev = dm_build_response_event(
+        mut state,
+        wrath_core.EventKind.Response,
+        "/adapters/flow",
+        resp_schema,
+        resp_payload,
+        Option<wrath_core.CorrelationId>.Some(cid),
+        "wrathd:flow",
+        wrath_core.EventOrigin.Local,
+        now_ns,
+    )
+    let outcome_copy = outcome_ev.clone()
+    let resolved_opt = wrath_core.resolve_pending_request(mut state.api.kernel, cid, move outcome_copy)
+    match resolved_opt {
+        .Some(eff) => {
+            let _ = try dm_dispatch_kernel_effect_csprng(mut state, eff, now_ns)
+        }
+        .None => {
+            state.event_seq = std.u64.saturating_add(state.event_seq, 1u64)
+            let frame = wrath_api.sse_encode_event_wrath(outcome_ev.clone())
+            dm_push_sse_frame_with_meta(mut state, move frame, "/adapters/flow", resp_schema, false)
+        }
+    }
+    let _ = state.completed_responses.remove(cid_canon)
+    let body = wrath_api.ap_encode_request_response(cid_u, outcome_ev, Option<str>.None)
+    Option<wrath_api.HttpResponse>.Some(wrath_api.json_response(200u16, body))
+}
+

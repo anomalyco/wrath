@@ -1,0 +1,494 @@
+namespace wrath_net
+
+/// Hard upper bound for any outbound connect/request timeout in milliseconds (5 minutes).
+priv const NT_MAX_TIMEOUT_MS: u64 = 300_000u64
+
+/// Strips a single matching pair of outer '[' and ']' brackets from host, if present.
+priv fn nt_strip_brackets(host: str) -> str {
+    let n: u64 = host.len()
+    if n >= 2u64 && host.byte(0u64) == 91u8 && host.byte(n - 1u64) == 93u8 {
+        host[1u64..(n - 1u64)].clone()
+    } else {
+        host.clone()
+    }
+}
+
+/// Parses an optional-bracketed bare IPv4 or IPv6 literal without raising.
+priv fn nt_try_parse_ip(raw: str) -> Option<std.sys.IpAddr> {
+    let bare: str = nt_strip_brackets(raw)
+    try {
+        Option<std.sys.IpAddr>.Some(std.sys.IpAddr.parse(bare)?)
+    } catch {
+        std.Malformed { .. } => Option<std.sys.IpAddr>.None
+    }
+}
+
+/// Returns true if host is non-empty printable ASCII without whitespace or URL/authority delimiters.
+priv fn nt_is_valid_host_chars(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = host.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 64u8 || b == 47u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Packs four network-order IPv4 octets into a host-byte-order u32.
+priv fn nt_u32_from_v4_octets(o: [u8; 4]) -> u32 {
+    (o[0u64].to_u32() << 24u32)
+        | (o[1u64].to_u32() << 16u32)
+        | (o[2u64].to_u32() << 8u32)
+        | o[3u64].to_u32()
+}
+
+/// Returns an Ipv4Addr as a host-byte-order u32.
+priv fn nt_v4_bits(v4: std.sys.Ipv4Addr) -> u32 {
+    nt_u32_from_v4_octets(v4.octets())
+}
+
+/// Returns true if the first count bytes of o are all zero (count <= 16).
+priv fn nt_v6_is_zero_prefix(o: [u8; 16], count: u64) -> bool {
+    for i in 0u64..count {
+        if o[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if v6 is the unspecified address ::.
+priv fn nt_v6_is_unspecified(v6: std.sys.Ipv6Addr) -> bool {
+    nt_v6_is_zero_prefix(v6.octets(), 16u64)
+}
+
+/// Returns true if v6 is the loopback address ::1.
+priv fn nt_v6_is_loopback(v6: std.sys.Ipv6Addr) -> bool {
+    let o: [u8; 16] = v6.octets()
+    nt_v6_is_zero_prefix(o, 15u64) && o[15u64] == 1u8
+}
+
+/// Extracts the embedded IPv4 address from a strictly IPv4-mapped IPv6 address (::ffff:0:0/96).
+priv fn nt_v6_mapped_v4(v6: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    let o: [u8; 16] = v6.octets()
+    if nt_v6_is_zero_prefix(o, 10u64) && o[10u64] == 0xFFu8 && o[11u64] == 0xFFu8 {
+        return Option<std.sys.Ipv4Addr>.Some(
+            std.sys.Ipv4Addr.from_octets([o[12u64], o[13u64], o[14u64], o[15u64]])
+        )
+    }
+    Option<std.sys.Ipv4Addr>.None
+}
+
+/// Extracts the embedded IPv4 address from IPv4-mapped, IPv4-translated, or IPv4-compatible IPv6.
+priv fn nt_v6_embedded_v4(v6: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    if nt_v6_mapped_v4(v6) is .Some(v4) {
+        return Option<std.sys.Ipv4Addr>.Some(v4)
+    }
+    let o: [u8; 16] = v6.octets()
+    if nt_v6_is_zero_prefix(o, 8u64)
+        && o[8u64] == 0xFFu8
+        && o[9u64] == 0xFFu8
+        && o[10u64] == 0u8
+        && o[11u64] == 0u8
+    {
+        return Option<std.sys.Ipv4Addr>.Some(
+            std.sys.Ipv4Addr.from_octets([o[12u64], o[13u64], o[14u64], o[15u64]])
+        )
+    }
+    if nt_v6_is_zero_prefix(o, 12u64)
+        && !(o[12u64] == 0u8 && o[13u64] == 0u8 && o[14u64] == 0u8 && o[15u64] <= 1u8)
+    {
+        return Option<std.sys.Ipv4Addr>.Some(
+            std.sys.Ipv4Addr.from_octets([o[12u64], o[13u64], o[14u64], o[15u64]])
+        )
+    }
+    Option<std.sys.Ipv4Addr>.None
+}
+
+/// Returns true if the leading prefix_len bits of two 16-byte IPv6 addresses match (prefix_len <= 128).
+priv fn nt_prefix_matches_16(a: [u8; 16], b: [u8; 16], prefix_len: u8) -> bool {
+    let full: u64 = (prefix_len / 8u8).to_u64()
+    let rem: u8 = prefix_len % 8u8
+    for i in 0u64..full {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    if rem > 0u8 {
+        let shift: u8 = 8u8 - rem
+        if (a[full] >> shift) != (b[full] >> shift) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if two IPv6 CIDRs share at least one address.
+priv fn nt_cidr6_overlaps(a: [u8; 16], a_len: u8, b: [u8; 16], b_len: u8) -> bool {
+    let m: u8 = if a_len < b_len { a_len } else { b_len }
+    nt_prefix_matches_16(a, b, m)
+}
+
+/// Returns true if an IPv6 CIDR is ::/0 or spans an entire IPv4-embedded /96 prefix (e.g. ::ffff:0:0/96).
+priv fn nt_v6_cidr_is_wildcard_mapped(o: [u8; 16], prefix_len: u8) -> bool {
+    if prefix_len == 0u8 {
+        return true
+    }
+    if prefix_len <= 96u8 {
+        let mapped: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8]
+        let xlat: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let compat: [u8; 16] = [0u8; 16]
+        return nt_cidr6_overlaps(o, prefix_len, mapped, 96u8)
+            || nt_cidr6_overlaps(o, prefix_len, xlat, 96u8)
+            || nt_cidr6_overlaps(o, prefix_len, compat, 96u8)
+    }
+    false
+}
+
+/// Returns true if IPv4 CIDR bits/plen is wholly contained in net/nlen.
+priv fn nt_v4_cidr_within(bits: u32, plen: u8, net: u32, nlen: u8) -> bool {
+    plen >= nlen && wrath_sdk.ip4_in_cidr(wrath_sdk.Ip4 { bits: bits }, wrath_sdk.Cidr4 { addr: net, prefix_len: nlen })
+}
+
+/// Returns true if IPv4 CIDR bits/plen overlaps net/nlen.
+priv fn nt_v4_cidr_overlaps(bits: u32, plen: u8, net: u32, nlen: u8) -> bool {
+    let m: u8 = if plen < nlen { plen } else { nlen }
+    wrath_sdk.ip4_in_cidr(wrath_sdk.Ip4 { bits: bits }, wrath_sdk.Cidr4 { addr: net, prefix_len: m })
+}
+
+/// Returns true if IPv4 CIDR bits/plen is wholly inside a non-public, non-loopback range.
+priv fn nt_v4_cidr_is_lan(bits: u32, plen: u8) -> bool {
+    nt_v4_cidr_within(bits, plen, 0x0000_0000u32, 8u8)
+        || nt_v4_cidr_within(bits, plen, 0x0A00_0000u32, 8u8)
+        || nt_v4_cidr_within(bits, plen, 0x6440_0000u32, 10u8)
+        || nt_v4_cidr_within(bits, plen, 0xA9FE_0000u32, 16u8)
+        || nt_v4_cidr_within(bits, plen, 0xAC10_0000u32, 12u8)
+        || nt_v4_cidr_within(bits, plen, 0xC0A8_0000u32, 16u8)
+        || nt_v4_cidr_within(bits, plen, 0xE000_0000u32, 4u8)
+        || nt_v4_cidr_within(bits, plen, 0xF000_0000u32, 4u8)
+}
+
+/// Returns true if IPv4 CIDR bits/plen overlaps any non-public or loopback range.
+priv fn nt_v4_cidr_overlaps_non_public(bits: u32, plen: u8) -> bool {
+    nt_v4_cidr_overlaps(bits, plen, 0x0000_0000u32, 8u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0x0A00_0000u32, 8u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0x6440_0000u32, 10u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0x7F00_0000u32, 8u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0xA9FE_0000u32, 16u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0xAC10_0000u32, 12u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0xC0A8_0000u32, 16u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0xE000_0000u32, 4u8)
+        || nt_v4_cidr_overlaps(bits, plen, 0xF000_0000u32, 4u8)
+}
+
+/// Returns true if v6 is a local/non-global address (ULA, link-local, multicast, or unspecified).
+priv fn nt_v6_is_local(v6: std.sys.Ipv6Addr) -> bool {
+    let o: [u8; 16] = v6.octets()
+    (o[0u64] & 0xFEu8) == 0xFCu8
+        || (o[0u64] == 0xFEu8 && (o[1u64] & 0xC0u8) == 0x80u8)
+        || o[0u64] == 0xFFu8
+        || nt_v6_is_zero_prefix(o, 16u64)
+}
+
+/// Classifies an IPv4 address into Loopback, LocalLan, or Cloud.
+priv fn nt_classify_v4_scope(bits: u32) -> wrath_sdk.EgressScope {
+    if ((bits >> 24u32) & 0xFFu32) == 127u32 {
+        wrath_sdk.EgressScope.Loopback
+    } else if wrath_sdk.is_non_public_ip4(wrath_sdk.Ip4 { bits: bits }) {
+        wrath_sdk.EgressScope.LocalLan
+    } else {
+        wrath_sdk.EgressScope.Cloud
+    }
+}
+
+/// Classifies an IP address (unwrapping IPv4-embedded IPv6) into Loopback, LocalLan, or Cloud.
+priv fn nt_classify_ip_scope(ip: std.sys.IpAddr) -> wrath_sdk.EgressScope {
+    match ip {
+        std.sys.IpAddr.V4(v4) => nt_classify_v4_scope(nt_v4_bits(v4))
+        std.sys.IpAddr.V6(v6) => {
+            if nt_v6_is_loopback(v6) {
+                wrath_sdk.EgressScope.Loopback
+            } else if nt_v6_embedded_v4(v6) is .Some(v4) {
+                nt_classify_v4_scope(nt_v4_bits(v4))
+            } else if nt_v6_is_local(v6) {
+                wrath_sdk.EgressScope.LocalLan
+            } else {
+                wrath_sdk.EgressScope.Cloud
+            }
+        }
+    }
+}
+
+/// Returns true if raw parses as a loopback IP literal (including ::1, 0::1, and ::ffff:127/8).
+priv fn nt_is_loopback_ip_str(raw: str) -> bool {
+    match nt_try_parse_ip(raw) {
+        Option.Some(ip) => nt_classify_ip_scope(ip) is wrath_sdk.EgressScope.Loopback
+        Option.None => false
+    }
+}
+
+/// Classifies an IPv4 CIDR strictly, rejecting 0.0.0.0/0 and CIDRs spanning local and cloud space.
+priv fn nt_classify_v4_cidr_strict(bits: u32, plen: u8) -> wrath_sdk.EgressScope fails { NetError } {
+    if plen == 0u8 || plen > 32u8 {
+        fail NetError.TriangleRejected {
+            detail: "wildcard or invalid IPv4 CIDR (e.g. 0.0.0.0/0) is forbidden"
+        }
+    }
+    if nt_v4_cidr_within(bits, plen, 0x7F00_0000u32, 8u8) {
+        return wrath_sdk.EgressScope.Loopback
+    }
+    if nt_v4_cidr_is_lan(bits, plen) {
+        return wrath_sdk.EgressScope.LocalLan
+    }
+    if nt_v4_cidr_overlaps_non_public(bits, plen) {
+        fail NetError.TriangleRejected {
+            detail: "IPv4 CIDR spans both local/non-public and cloud/internet addresses"
+        }
+    }
+    wrath_sdk.EgressScope.Cloud
+}
+
+/// Classifies an IPv6 CIDR strictly, rejecting ::/0, ::ffff:0:0/96, and spanning CIDRs.
+priv fn nt_classify_v6_cidr_strict(v6: std.sys.Ipv6Addr, plen: u8) -> wrath_sdk.EgressScope fails { NetError } {
+    if plen == 0u8 || plen > 128u8 {
+        fail NetError.TriangleRejected {
+            detail: "wildcard or invalid IPv6 CIDR (e.g. ::/0) is forbidden"
+        }
+    }
+    let o: [u8; 16] = v6.octets()
+    if nt_v6_cidr_is_wildcard_mapped(o, plen) {
+        fail NetError.TriangleRejected {
+            detail: "wildcard or IPv4-mapped spanning IPv6 CIDR is forbidden"
+        }
+    }
+    if plen > 96u8 && nt_v6_is_zero_prefix(o, 10u64) && o[10u64] == 0xFFu8 && o[11u64] == 0xFFu8 {
+        let v4_bits: u32 = nt_u32_from_v4_octets([o[12u64], o[13u64], o[14u64], o[15u64]])
+        return nt_classify_v4_cidr_strict(v4_bits, plen - 96u8)?
+    }
+    if nt_v6_is_loopback(v6) && plen == 128u8 {
+        return wrath_sdk.EgressScope.Loopback
+    }
+    if (o[0u64] & 0xFEu8) == 0xFCu8 && plen >= 7u8 {
+        return wrath_sdk.EgressScope.LocalLan
+    }
+    if o[0u64] == 0xFEu8 && (o[1u64] & 0xC0u8) == 0x80u8 && plen >= 10u8 {
+        return wrath_sdk.EgressScope.LocalLan
+    }
+    if o[0u64] == 0xFFu8 && plen >= 8u8 {
+        return wrath_sdk.EgressScope.LocalLan
+    }
+    if nt_v6_is_unspecified(v6) && plen == 128u8 {
+        return wrath_sdk.EgressScope.LocalLan
+    }
+    let ula: [u8; 16] = [0xFCu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let ll: [u8; 16] = [0xFEu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let mc: [u8; 16] = [0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let unspec: [u8; 16] = [0u8; 16]
+    if nt_cidr6_overlaps(o, plen, ula, 7u8)
+        || nt_cidr6_overlaps(o, plen, ll, 10u8)
+        || nt_cidr6_overlaps(o, plen, mc, 8u8)
+        || nt_cidr6_overlaps(o, plen, unspec, 8u8)
+    {
+        fail NetError.TriangleRejected {
+            detail: "IPv6 CIDR spans both local and global addresses"
+        }
+    }
+    wrath_sdk.EgressScope.Cloud
+}
+
+/// Classifies a single HostPattern rule strictly for Exfiltration Triangle enforcement.
+priv fn nt_classify_rule_strict(
+    pattern: wrath_core.HostPattern,
+    allow_localhost_name: bool,
+) -> wrath_sdk.EgressScope fails { NetError } {
+    match pattern {
+        wrath_core.HostPattern.LocalLan => wrath_sdk.EgressScope.LocalLan
+        wrath_core.HostPattern.Ip { addr } => {
+            match nt_try_parse_ip(addr) {
+                Option.Some(ip) => nt_classify_ip_scope(ip)
+                Option.None => fail NetError.TriangleRejected {
+                    detail: "invalid IP literal in egress rule"
+                }
+            }
+        }
+        wrath_core.HostPattern.Cidr { addr, prefix_len } => {
+            if prefix_len == 0u8 {
+                fail NetError.TriangleRejected {
+                    detail: "wildcard CIDR (0.0.0.0/0 or ::/0) is forbidden"
+                }
+            }
+            match nt_try_parse_ip(addr) {
+                Option.Some(std.sys.IpAddr.V4(v4)) => nt_classify_v4_cidr_strict(nt_v4_bits(v4), prefix_len)?
+                Option.Some(std.sys.IpAddr.V6(v6)) => nt_classify_v6_cidr_strict(v6, prefix_len)?
+                Option.None => fail NetError.TriangleRejected {
+                    detail: "invalid CIDR address in egress rule"
+                }
+            }
+        }
+        wrath_core.HostPattern.Exact { host } => {
+            if !nt_is_valid_host_chars(host) || host == "*" {
+                fail NetError.TriangleRejected {
+                    detail: "invalid exact host pattern in egress rule"
+                }
+            }
+            if allow_localhost_name && std.text.eq_ignore_ascii_case(host, "localhost") {
+                return wrath_sdk.EgressScope.Loopback
+            }
+            if nt_try_parse_ip(host) is .Some(ip) {
+                return nt_classify_ip_scope(ip)
+            }
+            wrath_sdk.EgressScope.Cloud
+        }
+        wrath_core.HostPattern.WildcardSubdomain { suffix } => {
+            if !nt_is_valid_host_chars(suffix) {
+                fail NetError.TriangleRejected {
+                    detail: "invalid wildcard subdomain in egress rule"
+                }
+            }
+            wrath_sdk.EgressScope.Cloud
+        }
+    }
+}
+
+/// Returns true if pattern is a wildcard or invalid CIDR (such as 0.0.0.0/0, ::/0, or ::ffff:0:0/96).
+priv fn nt_rule_is_wildcard_cidr(pattern: wrath_core.HostPattern) -> bool {
+    match pattern {
+        wrath_core.HostPattern.Cidr { addr, prefix_len } => {
+            if prefix_len == 0u8 {
+                return true
+            }
+            match nt_try_parse_ip(addr) {
+                Option.Some(std.sys.IpAddr.V4(_)) => prefix_len > 32u8
+                Option.Some(std.sys.IpAddr.V6(v6)) => {
+                    prefix_len > 128u8 || nt_v6_cidr_is_wildcard_mapped(v6.octets(), prefix_len)
+                }
+                Option.None => true
+            }
+        }
+        _ => false
+    }
+}
+
+/// Returns the default bounded HttpClientConfig (5s connect, 15s request, 512 KiB body).
+pub fn http_client_config_default() -> HttpClientConfig {
+    HttpClientConfig {
+        connect_timeout_ms: 5000u64
+        request_timeout_ms: 15000u64
+        max_body_bytes: NET_DEFAULT_MAX_BODY_BYTES
+        max_headers: NET_DEFAULT_MAX_HEADERS
+        allow_insecure_http: false
+        user_agent: "wrath/0.2"
+    }
+}
+
+/// Validates a PluginNetPolicy against the Exfiltration Triangle guard and MQTT prefix rules.
+pub fn check_plugin_net_policy(policy: PluginNetPolicy) fails { NetError } {
+    let has_lan_http: bool = false
+    let has_cloud_http: bool = false
+    let has_mqtt: bool = false
+    for i in 0u64..policy.transports.len() {
+        match policy.transports[i] {
+            TransportKind.LanHttp => { has_lan_http = true }
+            TransportKind.CloudHttp => { has_cloud_http = true }
+            TransportKind.Mqtt => { has_mqtt = true }
+            TransportKind.Tcp | TransportKind.Udp | TransportKind.Sse | TransportKind.Ws => {}
+        }
+    }
+    if has_lan_http && has_cloud_http {
+        fail NetError.TriangleRejected {
+            detail: "cannot mix LanHttp and CloudHttp transports"
+        }
+    }
+    let has_lan_rule: bool = false
+    let has_cloud_rule: bool = false
+    for i in 0u64..policy.egress.rules.len() {
+        let scope: wrath_sdk.EgressScope = nt_classify_rule_strict(
+            policy.egress.rules[i].host,
+            policy.egress.allow_localhost_name,
+        )?
+        match scope {
+            wrath_sdk.EgressScope.LocalLan => { has_lan_rule = true }
+            wrath_sdk.EgressScope.Cloud => { has_cloud_rule = true }
+            wrath_sdk.EgressScope.Loopback | wrath_sdk.EgressScope.None => {}
+        }
+    }
+    if has_lan_rule && has_cloud_rule {
+        fail NetError.TriangleRejected {
+            detail: "cannot mix LocalLan and cloud/internet egress rules"
+        }
+    }
+    if has_lan_http && has_cloud_rule {
+        fail NetError.TriangleRejected {
+            detail: "LanHttp transport cannot mix with cloud/internet egress rules"
+        }
+    }
+    if has_cloud_http && has_lan_rule {
+        fail NetError.TriangleRejected {
+            detail: "CloudHttp transport cannot mix with LocalLan egress rules"
+        }
+    }
+    if has_mqtt || policy.mqtt_publish_prefixes.len() > 0u64 {
+        validate_mqtt_publish_prefixes(policy.mqtt_publish_prefixes)?
+    }
+    let has_broad_publish: bool = has_mqtt && policy.mqtt_publish_prefixes.len() == 0u64
+    if (policy.uses_secrets || policy.subscribes_bus) && has_broad_publish {
+        fail NetError.TriangleRejected {
+            detail: "MQTT publish prefixes must be scoped when using secrets or subscribing to bus"
+        }
+    }
+    let has_unpinned_tls: bool = policy.has_custom_tls && !policy.has_host_pinned_spki
+    if policy.uses_secrets && has_unpinned_tls {
+        fail NetError.TriangleRejected {
+            detail: "custom TLS with secrets requires host-pinned SPKI"
+        }
+    }
+    try {
+        wrath_sdk.egress_policy_check_triangle(
+            policy.egress,
+            policy.uses_secrets,
+            has_broad_publish,
+            has_unpinned_tls,
+        )?
+    } catch {
+        e => fail NetError.TriangleRejected { detail: std.text.show(e) }
+    }
+}
+
+/// Validates MQTT publish prefixes (at most 16, non-empty, no '#' or '+' wildcards).
+pub fn validate_mqtt_publish_prefixes(prefixes: Vec<str>) fails { NetError } {
+    if prefixes.len() > NET_MAX_MQTT_PREFIXES {
+        fail NetError.TriangleRejected {
+            detail: "too many MQTT publish prefixes"
+        }
+    }
+    for i in 0u64..prefixes.len() {
+        let prefix_len: u64 = prefixes[i].len()
+        if prefix_len == 0u64 {
+            fail NetError.TriangleRejected {
+                detail: "MQTT publish prefix must not be empty"
+            }
+        }
+        for j in 0u64..prefix_len {
+            let b: u8 = prefixes[i].byte(j)
+            if b == 35u8 || b == 43u8 {
+                fail NetError.TriangleRejected {
+                    detail: "MQTT publish prefix must not contain '#' or '+' wildcards"
+                }
+            }
+        }
+    }
+}
+
+/// Returns the effective finite timeout in milliseconds (0 falls back to default; smaller wins; capped at 5 min).
+pub fn effective_timeout_ms(requested_ms: u64, default_ms: u64) -> u64 {
+    let raw: u64 = if requested_ms == 0u64 && default_ms == 0u64 {
+        wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    } else {
+        wrath_sdk.effective_deadline_ms(requested_ms, default_ms)
+    }
+    std.num.min<u64>(raw, NT_MAX_TIMEOUT_MS)
+}

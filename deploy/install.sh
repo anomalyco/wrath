@@ -28,6 +28,8 @@ if [[ -n ${WRATH_BIN_DIR:-} ]]; then
     bin_dir=$WRATH_BIN_DIR
 elif [[ -x $repo/bin/wrathd ]]; then
     bin_dir=$repo/bin
+elif [[ -x $repo/out/wrathd ]]; then
+    bin_dir=$repo/out
 else
     bin_dir=$repo/target/release
 fi

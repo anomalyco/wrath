@@ -1,0 +1,441 @@
+namespace wrathd
+
+/// Formats `tid` as `"<uuid>#<generation>"` matching Rust `ThingId::Display`.
+priv fn dm_format_thing_id_for_path(state: DaemonState, path_raw: str, tid: wrath_core.ThingId) -> str {
+    let gen: u64 = match state.reserved_identities.get_cloned(path_raw) {
+        .Some(ri) => if ri.uuid == tid.id { ri.generation } else { 1u64 }
+        .None => 1u64
+    }
+    "${wrath_core.uuid_to_canonical(tid.id)}#${gen}"
+}
+
+/// Resolves `path_raw` to `"<uuid>#<generation>"` via kernel paths or reserved identities, falling back to `path_raw`.
+priv fn dm_format_thing_id_by_path(state: DaemonState, path_raw: str) -> str {
+    let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+    if state.api.kernel.paths.by_path.get_cloned(tp) is .Some(tid) {
+        return dm_format_thing_id_for_path(state, path_raw, tid)
+    }
+    if state.reserved_identities.get_cloned(path_raw) is .Some(ri) {
+        return "${wrath_core.uuid_to_canonical(ri.uuid)}#${ri.generation}"
+    }
+    path_raw.clone()
+}
+
+/// Extracts the JSON `data:` payload line from a rendered SSE frame string, or `""` if absent.
+priv fn dm_extract_sse_data_json(frame: str) -> str {
+    let after_data: str = try {
+        let pair = std.text.split_once(frame, "\ndata: ")?
+        pair.after
+    } catch {
+        std.NotFound { .. } => {
+            if std.text.starts_with(frame, "data: ") && frame.len() > 6u64 {
+                frame[6u64..frame.len()].clone()
+            } else {
+                return ""
+            }
+        }
+    }
+    let trimmed = std.text.trim(after_data)
+    if trimmed.len() == 0u64 {
+        ""
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Normalizes a Blood adapter/principal owner string into a valid Rust `PrincipalId` path (or `None`).
+priv fn dm_format_rust_owner_principal(owner_id: str) -> Option<str> {
+    let trimmed = std.text.trim(owner_id)
+    if trimmed.len() == 0u64 {
+        return Option<str>.None
+    }
+    let candidate: str = if std.text.starts_with(trimmed, "/") {
+        trimmed.clone()
+    } else if trimmed == "wrathd:flow" {
+        "/adapters/flow"
+    } else if trimmed == "wrathd:homekit" {
+        "/adapters/homekit"
+    } else if trimmed == "wrathd:system" || trimmed == "api:bearer" {
+        "/principals/root"
+    } else if std.text.contains(trimmed, ":") {
+        return Option<str>.None
+    } else {
+        "/adapters/${std.text.ascii_lower_str(trimmed)}"
+    }
+    for i in 0u64..candidate.len() {
+        let b = candidate.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '/' || b == '_' || b == '-'
+        if !ok {
+            return Option<str>.None
+        }
+    }
+    match (try wrath_core.parse_thing_path(candidate)) {
+        Result.Ok { value } => Option<str>.Some(value.raw)
+        Result.Err { .. } => Option<str>.None
+    }
+}
+
+/// Persists a newly mounted device's `(path, uuid, generation)` into `state.db` `thing_identities`
+/// without overwriting existing Rust-owned rows whose UUID already matches.
+priv fn dm_persist_thing_identity_if_new(
+    mut state: DaemonState,
+    path_raw: str,
+    owner_id: str,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } {
+    if path_raw.len() == 0u64 || std.text.starts_with(path_raw, "/adapters/") || std.text.starts_with(path_raw, "/system/") {
+        return
+    }
+    let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+    let .Some(tid) = state.api.kernel.paths.by_path.get_cloned(tp) else { return }
+    let next_gen: u64 = 1u64
+    if state.reserved_identities.get_cloned(path_raw) is .Some(ri) {
+        if ri.uuid == tid.id {
+            return
+        }
+        next_gen = std.u64.saturating_add(ri.generation, 1u64)
+    }
+    state.reserved_identities.insert(
+        path_raw.clone(),
+        DmReservedIdentity {
+            uuid: tid.id
+            generation: next_gen
+        },
+    )
+    state.api.thing_generations.insert(path_raw.clone(), next_gen)
+    if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+        if rec.generation != next_gen {
+            let upd = rec
+            upd.generation = next_gen
+            state.api.kernel.paths.by_id.insert(tid, move upd)
+        }
+    }
+    if state.config.shadow || state.state_db is Option.None {
+        return
+    }
+    let uuid_str = wrath_core.uuid_to_canonical(tid.id)
+    let owner_opt = dm_format_rust_owner_principal(owner_id)
+    let now_rfc = dm_format_rfc3339_ns(now_ns)
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let res: Result<(), wrath_store.StoreError> = try wrath_store.sql_state_upsert_thing_identity(
+                mut db,
+                path_raw,
+                uuid_str,
+                next_gen,
+                owner_opt,
+                now_rfc,
+                now_rfc,
+            )
+            state.state_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            if res is Result.Err { error } {
+                dm_push_log(mut state, "warn", "store", "failed persisting thing identity '${path_raw}': ${std.text.show(error)}")
+            }
+        }
+        Option.None => {}
+    }
+}
+
+/// Persists a `protected_loads` toggle into `state.protected_loads` and `state.db` when open.
+priv fn dm_persist_protected_load(
+    mut state: DaemonState,
+    thing_uuid: str,
+    generation: u64,
+    enabled: bool,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    let key = "${thing_uuid}#${generation}"
+    if enabled {
+        let _ = state.protected_loads.insert(key.clone())
+        let _ = state.api.protected_loads.insert(key.clone())
+    }
+    if !state.config.shadow && state.state_db is Option.Some(_) {
+        let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+        match move db_opt {
+            Option.Some(db_raw) => {
+                let db = db_raw
+                let res: Result<(), wrath_store.StoreError> = try wrath_store.sql_state_set_protected_load(
+                    mut db,
+                    thing_uuid,
+                    generation,
+                    enabled,
+                )
+                state.state_db = Option<wrath_hw.SqliteDb>.Some(move db)
+                if res is Result.Err { error } {
+                    fail DaemonError.StoreFailed { detail: "failed persisting protected_load '${key}': ${std.text.show(error)}" }
+                }
+            }
+            Option.None => {}
+        }
+    }
+    if !enabled {
+        let _ = state.protected_loads.remove(key)
+        let _ = state.api.protected_loads.remove(key)
+    }
+}
+
+/// Syncs `state.api.protected_loads` mutations back into `state.protected_loads` and `state.db`
+/// after a successful `PUT /v1/devices/{id}/protected-load`.
+priv fn dm_sync_protected_loads_after_put(mut state: DaemonState) needs { wrath_hw.WrathHwSys } {
+    let api_items = state.api.protected_loads.to_vec_cloned()
+    for i in 0u64..api_items.len() {
+        let k = api_items[i]
+        if !state.protected_loads.contains(k) {
+            let (uuid_s, gen_u): (str, u64) = match (try std.text.split_once(k, "#")) {
+                Result.Ok { value: p } => (p.before, dm_parse_u64_opt(p.after) ?? 1u64)
+                Result.Err { .. } => (k.clone(), 1u64)
+            }
+            let _ = try dm_persist_protected_load(mut state, uuid_s, gen_u, true)
+        }
+    }
+    let dm_items = state.protected_loads.to_vec_cloned()
+    for i in 0u64..dm_items.len() {
+        let k = dm_items[i]
+        if !state.api.protected_loads.contains(k) {
+            let (uuid_s, gen_u): (str, u64) = match (try std.text.split_once(k, "#")) {
+                Result.Ok { value: p } => (p.before, dm_parse_u64_opt(p.after) ?? 1u64)
+                Result.Err { .. } => (k.clone(), 1u64)
+            }
+            let _ = try dm_persist_protected_load(mut state, uuid_s, gen_u, false)
+        }
+    }
+}
+
+/// Serializes one `wrath_core.Grant` into Rust `Grant` JSON wire format for `state.db`.
+priv fn dm_export_rust_grant_json(grant: wrath_core.Grant, created_at: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", wrath_core.uuid_to_canonical(grant.id))
+    w.field_str("principal", grant.principal_id)
+    let action_wire = match grant.action {
+        wrath_core.BusAction.Emit => "emit"
+        wrath_core.BusAction.Subscribe => "receive"
+        wrath_core.BusAction.Request => "request"
+        wrath_core.BusAction.Mount => "mount"
+        wrath_core.BusAction.RegisterSchema => "register_schema"
+        wrath_core.BusAction.Approve => "approve"
+        wrath_core.BusAction.Admin => "admin"
+    }
+    w.field_str("action", action_wire)
+    w.key("target")
+    w.begin_object()
+    let is_glob = grant.path.raw.contains("*")
+    w.field_str("kind", if is_glob { "path_glob" } else { "exact_path" })
+    w.field_str("value", grant.path.raw)
+    w.end_object()
+    w.key("schema")
+    dm_write_flow_schema_pattern_json(mut w, grant.schema)
+    let effect_wire = match grant.effect {
+        wrath_core.GrantEffect.Allow => "allow"
+        wrath_core.GrantEffect.Ask => "ask"
+        wrath_core.GrantEffect.Deny => "deny"
+    }
+    w.field_str("effect", effect_wire)
+    w.key("constraints")
+    w.begin_object()
+    if grant.constraints.deny_tainted || grant.constraints.deny_tainted_llm {
+        w.field_bool("deny_tainted_llm", true)
+    }
+    if grant.constraints.max_hops is .Some(mh) {
+        w.field_u64("max_hops", mh.to_u64())
+    }
+    if grant.constraints.max_per_window is .Some(mpw) {
+        w.field_u64("max_per_window", mpw.to_u64())
+    }
+    if grant.constraints.window_ns is .Some(wns) {
+        w.field_i64("window_ns", wns)
+    }
+    if grant.constraints.payload_hash_hex is .Some(ph) {
+        w.field_str("payload_hash_hex", ph)
+    }
+    w.end_object()
+    if grant.expires_at_ns is .Some(exp_ns) {
+        w.field_str("expires_at", dm_format_rfc3339_ns(exp_ns))
+    }
+    if grant.parent_grant is .Some(pg) {
+        w.field_str("parent_grant_id", wrath_core.uuid_to_canonical(pg))
+    }
+    if grant.issued_by.len() > 0u64 {
+        w.field_str("issued_by", grant.issued_by)
+    }
+    w.field_str("created_at", created_at)
+    w.end_object()
+    w.finish()
+}
+
+/// Persists a `/principals/...` grant to `state.db` when open (skips internal adapter/system grants).
+priv fn dm_persist_grant_if_user(mut state: DaemonState, grant: wrath_core.Grant, now_ns: i64)
+    needs { wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if state.config.shadow || state.state_db is Option.None {
+        return
+    }
+    if !std.text.starts_with(grant.principal_id, "/principals/") {
+        return
+    }
+    let gid = wrath_core.uuid_to_canonical(grant.id)
+    let created_at = dm_format_rfc3339_ns(now_ns)
+    let grant_json = dm_export_rust_grant_json(grant, created_at)
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let res: Result<(), wrath_store.StoreError> = try wrath_store.sql_state_upsert_grant(
+                mut db,
+                gid,
+                grant.principal_id,
+                grant_json,
+                created_at,
+            )
+            state.state_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            if res is Result.Err { error } {
+                fail DaemonError.StoreFailed { detail: "failed persisting grant '${gid}': ${std.text.show(error)}" }
+            }
+        }
+        Option.None => {}
+    }
+}
+
+/// Deletes a grant from `state.db` by `grant_id` when open.
+priv fn dm_delete_grant_in_state_db(mut state: DaemonState, grant_id: str)
+    needs { wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if state.config.shadow || state.state_db is Option.None || grant_id.len() == 0u64 {
+        return
+    }
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let res: Result<bool, wrath_store.StoreError> = try wrath_store.sql_state_delete_grant(mut db, grant_id)
+            state.state_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            if res is Result.Err { error } {
+                fail DaemonError.StoreFailed { detail: "failed deleting grant '${grant_id}': ${std.text.show(error)}" }
+            }
+        }
+        Option.None => {}
+    }
+}
+
+/// Extracts an optional boolean field from a JSON object, returning `fallback` when absent or non-boolean.
+priv fn dm_json_opt_bool_default(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    if dm_json_get_opt(obj, key) is .Some(v) {
+        if v is std.json.Value.Bool { value } {
+            return value
+        }
+    }
+    fallback
+}
+
+/// Atomically persists Rust-compatible `adaptive-lighting.json` when a command toggles `sleep` or `enabled` (`mounted`).
+priv fn dm_maybe_persist_adaptive_lighting(mut state: DaemonState, old_state_json: str, idx: u64)
+    needs { std.sys.Fs }
+{
+    if idx >= state.adapters.len() || state.config.shadow || state.config.data_dir.len() == 0u64 {
+        return
+    }
+    let new_state_json = state.adapters[idx].state_json.clone()
+    let old_doc_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(old_state_json, std.json.MAX_DEPTH)
+    let new_doc_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(new_state_json, std.json.MAX_DEPTH)
+    let Result.Ok { value: old_doc } = move old_doc_res else { return }
+    let Result.Ok { value: new_doc } = move new_doc_res else { return }
+    let old_sleep = dm_json_opt_bool_default(old_doc, "sleep", false)
+    let new_sleep = dm_json_opt_bool_default(new_doc, "sleep", false)
+    let old_mounted = dm_json_opt_bool_default(old_doc, "mounted", true)
+    let new_mounted = dm_json_opt_bool_default(new_doc, "mounted", true)
+    if old_sleep == new_sleep && old_mounted == new_mounted {
+        return
+    }
+    let enabled_map: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let any_sleep = false
+    for i in 0u64..state.adapters.len() {
+        if state.adapters[i].adapter_id != "adaptive_lighting" {
+            continue
+        }
+        let d_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(state.adapters[i].state_json, std.json.MAX_DEPTH)
+        if d_res is Result.Ok { value: d } {
+            if dm_json_opt_bool_default(d, "sleep", false) {
+                any_sleep = true
+            }
+            if dm_json_opt_str_field(d, "zone_id") is .Some(zid) {
+                if zid.len() > 0u64 {
+                    enabled_map.insert(move zid, dm_json_opt_bool_default(d, "mounted", true))
+                }
+            }
+        }
+    }
+    let effective_sleep = if new_sleep != old_sleep { new_sleep } else { any_sleep }
+    let target = dm_join_path(state.config.data_dir, "adaptive-lighting.json")
+    let overrides_raw: str = "{}"
+    let existing_res: Result<Option<std.json.Value>, DaemonError> = try dm_read_optional_json_object(target, DM_MAX_ADAPTER_CACHE_BYTES)
+    if existing_res is Result.Ok { value: Option.Some(edoc) } {
+        if dm_json_get_opt(edoc, "overrides") is .Some(ov) {
+            if ov is std.json.Value.Object { .. } {
+                overrides_raw = std.json.encode<std.json.Value>(ov)
+            }
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("sleep", effective_sleep)
+    w.key("enabled")
+    w.begin_object()
+    let zkeys = enabled_map.keys_cloned()
+    for i in 0u64..zkeys.len() {
+        let zk = zkeys[i]
+        if enabled_map.get_cloned(zk) is .Some(zv) {
+            w.field_bool(zk, zv)
+        }
+    }
+    w.end_object()
+    dm_write_raw_json_obj_or_empty(mut w, "overrides", overrides_raw)
+    w.end_object()
+    let encoded = w.finish()
+    if encoded == state.al_last_saved_state {
+        return
+    }
+    let wr: Result<(), DaemonError> = try dm_write_json_file_atomic(target, encoded)
+    match wr {
+        Result.Ok { .. } => {
+            state.al_last_saved_state = move encoded
+        }
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", "adaptive_lighting", "failed saving adaptive-lighting.json: ${std.text.show(error)}")
+        }
+    }
+}
+
+/// Appends `"config_number"` to a 200 JSON object returned by `GET /v1/integrations/homekit/pairing`.
+priv fn dm_inject_homekit_config_number(body: str, config_number: u32) -> str {
+    let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(body, std.json.MAX_DEPTH)
+    let Result.Ok { value: doc } = move parsed_res else { return body.clone() }
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            for i in 0u64..n {
+                if ks[i] == "config_number" {
+                    continue
+                }
+                let raw_v = std.json.encode<std.json.Value>(vs[i])
+                let _ = try w.field_raw(ks[i], raw_v)
+            }
+            let cn: u64 = if config_number == 0u32 { 1u64 } else { config_number.to_u64() }
+            w.field_u64("config_number", cn)
+            w.end_object()
+            w.finish()
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => body.clone()
+    }
+}
+

@@ -1,0 +1,897 @@
+namespace wrath_store
+
+/// Maximum number of rows returned per table query from `state.db` (matches Rust `LIST_LIMIT`).
+priv const ST_SQL_LIST_LIMIT: u64 = 100_000u64
+
+/// Default page size for paginated `state.db` loads so large tables never hit the 16 MiB query cap.
+priv const ST_SQL_PAGE_SIZE: u64 = 500u64
+
+/// Maximum `spec_json` byte size for a single persisted flow or scene (64 KiB).
+priv const ST_SQL_MAX_SPEC_BYTES: u64 = 65_536u64
+
+/// Maximum number of persisted rows allowed in `flows`.
+priv const ST_SQL_MAX_FLOWS: u64 = 512u64
+
+/// Maximum number of persisted rows allowed in `scenes`.
+priv const ST_SQL_MAX_SCENES: u64 = 256u64
+
+/// Maximum aggregate `spec_json` byte size across all rows in `flows` or `scenes` (4 MiB).
+priv const ST_SQL_MAX_TABLE_SPEC_BYTES: u64 = 4_194_304u64
+
+/// Maps a `wrath_hw.SqliteError` into `StoreError` without expanding the closed `StoreError` enum.
+priv fn st_sql_map_err(err: wrath_hw.SqliteError, op: str) -> StoreError {
+    match err {
+        wrath_hw.SqliteError.InvalidArg { detail } => {
+            StoreError.InvalidConfig { detail: "sqlite ${op}: ${detail}" }
+        }
+        wrath_hw.SqliteError.TableFull => {
+            StoreError.IoFailed { detail: "sqlite ${op}: handle table full" }
+        }
+        wrath_hw.SqliteError.Busy { detail } => {
+            StoreError.IoFailed { detail: "sqlite ${op} busy: ${detail}" }
+        }
+        wrath_hw.SqliteError.SqlFailed { detail } => {
+            StoreError.IoFailed { detail: "sqlite ${op}: ${detail}" }
+        }
+        wrath_hw.SqliteError.BufferTooSmall { detail } => {
+            StoreError.IoFailed { detail: "sqlite ${op} buffer overflow: ${detail}" }
+        }
+        wrath_hw.SqliteError.OutOfMemory { detail } => {
+            StoreError.IoFailed { detail: "sqlite ${op} out of memory: ${detail}" }
+        }
+        wrath_hw.SqliteError.UnsupportedOnPlatform { detail } => {
+            StoreError.IoFailed { detail: "sqlite ${op} unsupported: ${detail}" }
+        }
+    }
+}
+
+/// Opens a SQLite3 database via `wrath_hw`, mapping errors into `StoreError`.
+priv fn st_sql_open(path: str, readonly: bool, op: str) -> wrath_hw.SqliteDb
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    try {
+        wrath_hw.sql_open(path, readonly)?
+    } catch {
+        err => fail st_sql_map_err(err, op)
+    }
+}
+
+/// Executes parameterless SQL DDL or statements on `db`, mapping errors into `StoreError`.
+priv fn st_sql_exec(mut db: wrath_hw.SqliteDb, sql: str, op: str)
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    try {
+        wrath_hw.sql_exec(mut db, sql)?
+    } catch {
+        err => fail st_sql_map_err(err, op)
+    }
+}
+
+/// Executes a single parameterized SQL statement on `db`, returning modified row count.
+priv fn st_sql_exec_params(
+    mut db: wrath_hw.SqliteDb,
+    sql: str,
+    params_json: str,
+    op: str,
+) -> u64 needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    try {
+        wrath_hw.sql_exec_params(mut db, sql, params_json)?
+    } catch {
+        err => fail st_sql_map_err(err, op)
+    }
+}
+
+/// Executes a single parameterized SQL query on `db`, returning the raw JSON array string.
+priv fn st_sql_query_json(
+    mut db: wrath_hw.SqliteDb,
+    sql: str,
+    params_json: str,
+    op: str,
+) -> str needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    try {
+        wrath_hw.sql_query_json(mut db, sql, params_json)?
+    } catch {
+        err => fail st_sql_map_err(err, op)
+    }
+}
+
+/// Executes a single parameterized SQL query and decodes its result into JSON object rows.
+priv fn st_sql_query_rows(
+    mut db: wrath_hw.SqliteDb,
+    sql: str,
+    params_json: str,
+    op: str,
+    label: str,
+) -> Vec<std.json.Value> needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    let raw: str = st_sql_query_json(mut db, sql, params_json, op)?
+    let parsed: std.json.Value = try {
+        std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .InvalidJson { detail: st_format_json_bad(at, field, expected, found) }
+        }
+    }
+    match parsed {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                let row: std.json.Value = items.get(i)
+                if !(row is std.json.Value.Object { .. }) {
+                    fail .InvalidJson { detail: "sqlite ${label} row must be a JSON object" }
+                }
+                out.push(row.clone())
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail .InvalidJson { detail: "sqlite ${label} result must be a JSON array" }
+        }
+    }
+}
+
+/// Executes `base_sql` in `LIMIT ? OFFSET ?` pages (starting at `ST_SQL_PAGE_SIZE`, halving on
+/// single-query buffer overflow down to 1 row) up to `ST_SQL_LIST_LIMIT` total rows.
+priv fn st_sql_query_rows_paginated(
+    mut db: wrath_hw.SqliteDb,
+    base_sql: str,
+    op: str,
+    label: str,
+) -> Vec<std.json.Value> needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let sql: str = "${base_sql} LIMIT ? OFFSET ?"
+    let page_size: u64 = ST_SQL_PAGE_SIZE
+    let offset: u64 = 0u64
+    while offset < ST_SQL_LIST_LIMIT {
+        let remaining: u64 = ST_SQL_LIST_LIMIT - offset
+        let take: u64 = std.num.min<u64>(page_size, remaining)
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_array()
+        w.i64(take.to_i64())
+        w.i64(offset.to_i64())
+        w.end_array()
+        let page_res: Result<Vec<std.json.Value>, StoreError> = try {
+            Result<Vec<std.json.Value>, StoreError>.Ok {
+                value: st_sql_query_rows(mut db, sql, w.finish(), op, label)?
+            }
+        } catch {
+            err => Result<Vec<std.json.Value>, StoreError>.Err { error: err }
+        }
+        match move page_res {
+            Result.Ok { value: page } => {
+                let count: u64 = page.len()
+                for row in page {
+                    out.push(row.clone())
+                }
+                if count < take {
+                    break
+                }
+                offset += count
+            }
+            Result.Err { error: err } => {
+                if err is StoreError.IoFailed { detail } && take > 1u64 && std.text.contains(detail, "buffer overflow") {
+                    page_size = std.num.max<u64>(1u64, take / 2u64)
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+    out
+}
+
+/// Fails `StoreError.InvalidConfig` when `value` is empty.
+priv fn st_sql_require_nonempty(value: str, label: str) fails { StoreError } {
+    if value.len() == 0u64 {
+        fail .InvalidConfig { detail: "sqlite ${label} must not be empty" }
+    }
+}
+
+/// Writes an optional string into a JSON parameter array (`null` when `None`).
+priv fn st_sql_write_opt_str(mut w: std.json.Writer, val: Option<str>) {
+    match val {
+        Option.Some(s) => w.str(s)
+        Option.None => w.null()
+    }
+}
+
+/// Writes an optional finite `f64` into a JSON parameter array (`null` when `None`).
+priv fn st_sql_write_opt_f64(mut w: std.json.Writer, val: Option<f64>, label: str) fails { StoreError } {
+    match val {
+        Option.Some(v) => {
+            if !std.f64.is_finite(v) {
+                fail .InvalidConfig { detail: "sqlite ${label} must be finite" }
+            }
+            w.f64(v)
+        }
+        Option.None => w.null()
+    }
+}
+
+/// Writes a `u64` that fits within SQLite's signed 64-bit integer range into `w`.
+priv fn st_sql_write_u64_as_i64(mut w: std.json.Writer, value: u64, label: str) fails { StoreError } {
+    if value > std.i64.MAX.to_u64() {
+        fail .InvalidConfig { detail: "sqlite ${label} exceeds i64 range" }
+    }
+    w.i64(value.to_i64())
+}
+
+/// Validates an even-length ASCII hex string and writes it as `{"hex":"..."}` for `wrath_hw` BLOB binding.
+priv fn st_sql_write_blob_hex(mut w: std.json.Writer, hex: str, label: str) fails { StoreError } {
+    let n: u64 = hex.len()
+    if (n % 2u64) != 0u64 {
+        fail .InvalidConfig { detail: "sqlite ${label} hex length must be even" }
+    }
+    for i in 0u64..n {
+        if !std.text.is_ascii_hexdigit(hex.byte(i)) {
+            fail .InvalidConfig { detail: "sqlite ${label} contains non-hex byte" }
+        }
+    }
+    w.begin_object()
+    w.field_str("hex", hex)
+    w.end_object()
+}
+
+/// Extracts an optional finite `f64` column from a query row object, returning `0.0` when absent or `null`.
+priv fn st_sql_opt_f64_or_zero(obj: std.json.Value, key: str, label: str) -> f64 fails { StoreError } {
+    let .Some(v) = im_json_get(obj, key) else {
+        return 0.0f64
+    }
+    match v {
+        std.json.Value.Null => 0.0f64
+        std.json.Value.Number { value } => {
+            let parsed: f64 = try {
+                std.num.parse_f64(value.text)?
+            } catch {
+                std.Malformed { .. } => fail .InvalidJson { detail: "invalid number for '${label}.${key}'" }
+            }
+            if !std.f64.is_finite(parsed) {
+                fail .InvalidJson { detail: "'${label}.${key}' must be finite" }
+            }
+            parsed
+        }
+        std.json.Value.Bool { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => {
+            fail .InvalidJson { detail: "expected number or null for '${label}.${key}'" }
+        }
+    }
+}
+
+/// Strips one pair of surrounding `"` quotes (decoding as a JSON string literal when valid).
+priv fn st_sql_unquote(s: str) -> str {
+    let n: u64 = s.len()
+    if n >= 2u64 && s.byte(0u64) == '"' && s.byte(n - 1u64) == '"' {
+        let decoded: Option<str> = try {
+            match std.json.decode_value_bytes(s, 4u64)? {
+                std.json.Value.Str { value } => Option<str>.Some(value.clone())
+                std.json.Value.Null
+                | std.json.Value.Bool { .. }
+                | std.json.Value.Number { .. }
+                | std.json.Value.List { .. }
+                | std.json.Value.Object { .. } => Option<str>.None
+            }
+        } catch {
+            std.json.Bad { .. } => Option<str>.None
+        }
+        if decoded is .Some(inner) {
+            return inner
+        }
+        return s[1u64..(n - 1u64)].clone()
+    }
+    s.clone()
+}
+
+/// Configures writable `state.db` pragmas (`synchronous = FULL`, `journal_size_limit = 1048576`)
+/// and creates all 7 Rust-compatible `state.db` tables, indexes, and legacy `thing_mounts` backfill.
+priv fn st_sql_init_state_schema(mut db: wrath_hw.SqliteDb)
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    st_sql_exec(mut db, "PRAGMA synchronous = FULL;", "state pragma synchronous")?
+    st_sql_exec(mut db, "PRAGMA journal_size_limit = 1048576;", "state pragma journal_size_limit")?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS thing_mounts (primary_path TEXT PRIMARY KEY, thing_uuid TEXT NOT NULL, generation INTEGER NOT NULL, aliases_json TEXT NOT NULL, schemas_emitted_json TEXT NOT NULL, schemas_accepted_json TEXT NOT NULL, owner TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_thing_mounts_thing ON thing_mounts (thing_uuid, generation);",
+        "state init thing_mounts",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS protected_loads (thing_uuid TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (thing_uuid, generation));",
+        "state init protected_loads",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS grants (grant_id TEXT PRIMARY KEY, principal TEXT NOT NULL, grant_json TEXT NOT NULL, created_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_grants_principal ON grants (principal, created_at);",
+        "state init grants",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS principals (principal_id TEXT PRIMARY KEY, role TEXT NOT NULL, display_name TEXT NOT NULL, kind TEXT NOT NULL, subscriber_class TEXT NOT NULL, token_hash BLOB NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_principals_active ON principals (revoked); CREATE UNIQUE INDEX IF NOT EXISTS idx_principals_token_hash ON principals (token_hash);",
+        "state init principals",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS flows (flow_id TEXT PRIMARY KEY, spec_json TEXT NOT NULL, enabled INTEGER NOT NULL, updated_at TEXT NOT NULL);",
+        "state init flows",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS scenes (position INTEGER PRIMARY KEY AUTOINCREMENT, scene_id TEXT NOT NULL UNIQUE, spec_json TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        "state init scenes",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS thing_identities (path TEXT PRIMARY KEY, thing_uuid TEXT NOT NULL, generation INTEGER NOT NULL, owner TEXT, since TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        "state init thing_identities",
+    )?
+    st_sql_exec(
+        mut db,
+        "INSERT INTO thing_identities (path, thing_uuid, generation, owner, since, updated_at) SELECT primary_path, thing_uuid, generation, owner, created_at, updated_at FROM thing_mounts WHERE NOT EXISTS (SELECT 1 FROM thing_identities);",
+        "state backfill thing_identities",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS flow_meta (flow_id TEXT PRIMARY KEY, created_by TEXT NOT NULL, creator_taint TEXT NOT NULL, creator_epoch INTEGER NOT NULL);",
+        "state init flow_meta",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS scene_meta (scene_id TEXT PRIMARY KEY, created_by TEXT NOT NULL, creator_taint TEXT NOT NULL, creator_epoch INTEGER NOT NULL);",
+        "state init scene_meta",
+    )?
+}
+
+/// Returns true iff a table named `table` exists in `db`.
+priv fn st_sql_table_exists(mut db: wrath_hw.SqliteDb, table: str, op: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(table)
+    w.end_array()
+    let rows: Vec<std.json.Value> = st_sql_query_rows(
+        mut db,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        w.finish(),
+        op,
+        "sqlite_master",
+    )?
+    rows.len() > 0u64
+}
+
+/// Enforces the per-row byte cap (`ST_SQL_MAX_SPEC_BYTES`) plus aggregate row count and total
+/// UTF-8 byte cap (`ST_SQL_MAX_TABLE_SPEC_BYTES`) before upserting into `flows` or `scenes`,
+/// excluding any existing row with `id_col == id_val` so in-place updates do not double-count.
+priv fn st_sql_check_spec_quota(
+    mut db: wrath_hw.SqliteDb,
+    table: str,
+    id_col: str,
+    id_val: str,
+    spec_json: str,
+    max_rows: u64,
+    op: str,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    let spec_len: u64 = spec_json.len()
+    if spec_len > ST_SQL_MAX_SPEC_BYTES {
+        fail .FileTooLarge { path: "${table}/${id_val}", limit: ST_SQL_MAX_SPEC_BYTES }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(id_val)
+    w.end_array()
+    let sql: str = "SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(CAST(spec_json AS BLOB))), 0) AS total_bytes FROM ${table} WHERE ${id_col} != ?"
+    let rows: Vec<std.json.Value> = st_sql_query_rows(mut db, sql, w.finish(), op, table)?
+    let other_cnt: u64 = 0u64
+    let other_bytes: u64 = 0u64
+    for row in rows {
+        other_cnt = im_req_u64(row, "cnt", table)?
+        other_bytes = im_req_u64(row, "total_bytes", table)?
+    }
+    if other_cnt >= max_rows {
+        fail .InvalidConfig { detail: "sqlite ${table} row limit (${max_rows}) exceeded" }
+    }
+    if spec_len > ST_SQL_MAX_TABLE_SPEC_BYTES || other_bytes > ST_SQL_MAX_TABLE_SPEC_BYTES - spec_len {
+        fail .FileTooLarge { path: table.clone(), limit: ST_SQL_MAX_TABLE_SPEC_BYTES }
+    }
+}
+
+/// Opens a Rust-compatible `state.db` SQLite database; when writable, sets `PRAGMA synchronous = FULL`
+/// and `PRAGMA journal_size_limit = 1048576` and creates its tables and indexes.
+/// Closes the native handle if schema initialization fails.
+pub fn sql_state_open_and_init(path: str, readonly: bool) -> wrath_hw.SqliteDb
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let db: wrath_hw.SqliteDb = st_sql_open(path, readonly, "state open")?
+    if !readonly {
+        match (try st_sql_init_state_schema(mut db)) {
+            Result.Ok { .. } => {}
+            Result.Err { error: err } => {
+                wrath_hw.sql_close(mut db)
+                fail err
+            }
+        }
+    }
+    db
+}
+
+/// Loads `flows`, `scenes` (ordered by `position`), `grants`, `principals`, `thing_identities`,
+/// and `protected_loads` from `state.db` into `ImportedState` (`energy_daily` stays empty).
+/// Automatically strips surrounding `"` on `principals.kind`, `subscriber_class`, and `role`.
+/// Formats each `protected_loads` entry as `"${thing_uuid}#${generation}"` matching Rust `ThingId::Display`.
+pub fn sql_state_load_all(mut db: wrath_hw.SqliteDb) -> ImportedState
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let flow_rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT spec_json FROM flows ORDER BY flow_id ASC",
+        "state load flows",
+        "flows",
+    )?
+    let flows_json: Vec<str> = Vec.with_capacity<str>(flow_rows.len())
+    for row in flow_rows {
+        flows_json.push(im_req_str(row, "spec_json", "flows")?)
+    }
+
+    let scene_rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT spec_json FROM scenes ORDER BY position ASC",
+        "state load scenes",
+        "scenes",
+    )?
+    let scenes_json: Vec<str> = Vec.with_capacity<str>(scene_rows.len())
+    for row in scene_rows {
+        scenes_json.push(im_req_str(row, "spec_json", "scenes")?)
+    }
+
+    let grant_rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT grant_json FROM grants ORDER BY created_at ASC, grant_id ASC",
+        "state load grants",
+        "grants",
+    )?
+    let grants_json: Vec<str> = Vec.with_capacity<str>(grant_rows.len())
+    for row in grant_rows {
+        grants_json.push(im_req_str(row, "grant_json", "grants")?)
+    }
+
+    let principal_rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT principal_id, role, display_name, kind, subscriber_class, token_hash, revoked FROM principals ORDER BY created_at ASC, principal_id ASC",
+        "state load principals",
+        "principals",
+    )?
+    let principals: Vec<ImportedPrincipal> = Vec.with_capacity<ImportedPrincipal>(principal_rows.len())
+    for row in principal_rows {
+        let id: str = im_req_nonempty_str(row, "principal_id", "principals")?
+        let role_raw: str = im_req_str(row, "role", "principals")?
+        let display_name: str = im_req_str(row, "display_name", "principals")?
+        let kind_raw: str = im_req_str(row, "kind", "principals")?
+        let sub_raw: str = im_req_str(row, "subscriber_class", "principals")?
+        let token_hash: str = im_req_str(row, "token_hash", "principals")?
+        let revoked: bool = im_opt_bool(row, "revoked", "principals")?
+        principals.push(ImportedPrincipal {
+            id: move id
+            role: st_sql_unquote(role_raw)
+            display_name: move display_name
+            kind: st_sql_unquote(kind_raw)
+            subscriber_class: st_sql_unquote(sub_raw)
+            token_hash: move token_hash
+            revoked: revoked
+        })
+    }
+
+    let identity_rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT path, thing_uuid, generation, owner FROM thing_identities ORDER BY path ASC",
+        "state load thing_identities",
+        "thing_identities",
+    )?
+    let thing_identities: Vec<ImportedIdentity> = Vec.with_capacity<ImportedIdentity>(identity_rows.len())
+    for row in identity_rows {
+        let path: str = im_req_nonempty_str(row, "path", "thing_identities")?
+        let uuid: str = im_req_nonempty_str(row, "thing_uuid", "thing_identities")?
+        let generation: u64 = im_req_u64(row, "generation", "thing_identities")?
+        let owner: Option<str> = im_opt_str(row, "owner", "thing_identities")?
+        thing_identities.push(ImportedIdentity {
+            path: move path
+            uuid: move uuid
+            generation: generation
+            owner: move owner
+        })
+    }
+
+    let pl_rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT thing_uuid, generation FROM protected_loads ORDER BY thing_uuid ASC, generation ASC",
+        "state load protected_loads",
+        "protected_loads",
+    )?
+    let protected_loads: Vec<str> = Vec.with_capacity<str>(pl_rows.len())
+    for row in pl_rows {
+        let uuid: str = im_req_nonempty_str(row, "thing_uuid", "protected_loads")?
+        let generation: u64 = im_req_u64(row, "generation", "protected_loads")?
+        protected_loads.push("${uuid}#${generation}")
+    }
+
+    ImportedState {
+        flows_json: move flows_json
+        scenes_json: move scenes_json
+        grants_json: move grants_json
+        thing_identities: move thing_identities
+        principals: move principals
+        energy_daily: []
+        protected_loads: move protected_loads
+    }
+}
+
+/// Inserts or updates a row in `flows` keyed by `flow_id`, enforcing per-flow and table quotas.
+pub fn sql_state_upsert_flow(
+    mut db: wrath_hw.SqliteDb,
+    flow_id: str,
+    spec_json: str,
+    enabled: bool,
+    updated_at: str,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(flow_id, "flows.flow_id")?
+    st_sql_check_spec_quota(mut db, "flows", "flow_id", flow_id, spec_json, ST_SQL_MAX_FLOWS, "state quota flow")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(flow_id)
+    w.str(spec_json)
+    w.i64(if enabled { 1i64 } else { 0i64 })
+    w.str(updated_at)
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO flows (flow_id, spec_json, enabled, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(flow_id) DO UPDATE SET spec_json = excluded.spec_json, enabled = excluded.enabled, updated_at = excluded.updated_at",
+        w.finish(),
+        "state upsert flow",
+    )?
+}
+
+/// Deletes a row from `flows` by `flow_id`, returning `true` if a row existed.
+pub fn sql_state_delete_flow(mut db: wrath_hw.SqliteDb, flow_id: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(flow_id)
+    w.end_array()
+    st_sql_exec_params(
+        mut db,
+        "DELETE FROM flows WHERE flow_id = ?",
+        w.finish(),
+        "state delete flow",
+    )? > 0u64
+}
+
+/// Inserts or updates a row in the companion `flow_meta` table keyed by `flow_id`.
+pub fn sql_state_upsert_flow_meta(
+    mut db: wrath_hw.SqliteDb,
+    flow_id: str,
+    created_by: str,
+    creator_taint: str,
+    creator_epoch: u64,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(flow_id, "flow_meta.flow_id")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(flow_id)
+    w.str(created_by)
+    w.str(creator_taint)
+    st_sql_write_u64_as_i64(mut w, creator_epoch, "flow_meta.creator_epoch")?
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO flow_meta (flow_id, created_by, creator_taint, creator_epoch) VALUES (?, ?, ?, ?) ON CONFLICT(flow_id) DO UPDATE SET created_by = excluded.created_by, creator_taint = excluded.creator_taint, creator_epoch = excluded.creator_epoch",
+        w.finish(),
+        "state upsert flow_meta",
+    )?
+}
+
+/// Loads all rows from the companion `flow_meta` table ordered by `flow_id ASC`.
+/// Returns an empty list if `flow_meta` does not yet exist (e.g. read-only legacy `state.db`).
+pub fn sql_state_load_flow_meta(mut db: wrath_hw.SqliteDb) -> Vec<ImportedFlowMeta>
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    if !st_sql_table_exists(mut db, "flow_meta", "state check flow_meta")? {
+        return Vec.new<ImportedFlowMeta>()
+    }
+    let rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT flow_id, created_by, creator_taint, creator_epoch FROM flow_meta ORDER BY flow_id ASC",
+        "state load flow_meta",
+        "flow_meta",
+    )?
+    let out: Vec<ImportedFlowMeta> = Vec.with_capacity<ImportedFlowMeta>(rows.len())
+    for row in rows {
+        let flow_id: str = im_req_nonempty_str(row, "flow_id", "flow_meta")?
+        let created_by: str = im_req_str(row, "created_by", "flow_meta")?
+        let creator_taint: str = im_req_str(row, "creator_taint", "flow_meta")?
+        let creator_epoch: u64 = im_req_u64(row, "creator_epoch", "flow_meta")?
+        out.push(ImportedFlowMeta {
+            flow_id: move flow_id
+            created_by: move created_by
+            creator_taint: move creator_taint
+            creator_epoch: creator_epoch
+        })
+    }
+    out
+}
+
+/// Deletes a row from the companion `flow_meta` table by `flow_id`, returning `true` if one existed.
+pub fn sql_state_delete_flow_meta(mut db: wrath_hw.SqliteDb, flow_id: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(flow_id)
+    w.end_array()
+    st_sql_exec_params(
+        mut db,
+        "DELETE FROM flow_meta WHERE flow_id = ?",
+        w.finish(),
+        "state delete flow_meta",
+    )? > 0u64
+}
+
+/// Inserts or updates a row in `scenes` keyed by `scene_id`, preserving its `position` on update
+/// and enforcing per-scene and table quotas.
+pub fn sql_state_upsert_scene(
+    mut db: wrath_hw.SqliteDb,
+    scene_id: str,
+    spec_json: str,
+    updated_at: str,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(scene_id, "scenes.scene_id")?
+    st_sql_check_spec_quota(mut db, "scenes", "scene_id", scene_id, spec_json, ST_SQL_MAX_SCENES, "state quota scene")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(scene_id)
+    w.str(spec_json)
+    w.str(updated_at)
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO scenes (scene_id, spec_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(scene_id) DO UPDATE SET spec_json = excluded.spec_json, updated_at = excluded.updated_at",
+        w.finish(),
+        "state upsert scene",
+    )?
+}
+
+/// Deletes a row from `scenes` by `scene_id`, returning `true` if a row existed.
+pub fn sql_state_delete_scene(mut db: wrath_hw.SqliteDb, scene_id: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(scene_id)
+    w.end_array()
+    st_sql_exec_params(
+        mut db,
+        "DELETE FROM scenes WHERE scene_id = ?",
+        w.finish(),
+        "state delete scene",
+    )? > 0u64
+}
+
+/// Inserts or updates a row in the companion `scene_meta` table keyed by `scene_id`.
+pub fn sql_state_upsert_scene_meta(
+    mut db: wrath_hw.SqliteDb,
+    scene_id: str,
+    created_by: str,
+    creator_taint: str,
+    creator_epoch: u64,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(scene_id, "scene_meta.scene_id")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(scene_id)
+    w.str(created_by)
+    w.str(creator_taint)
+    st_sql_write_u64_as_i64(mut w, creator_epoch, "scene_meta.creator_epoch")?
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO scene_meta (scene_id, created_by, creator_taint, creator_epoch) VALUES (?, ?, ?, ?) ON CONFLICT(scene_id) DO UPDATE SET created_by = excluded.created_by, creator_taint = excluded.creator_taint, creator_epoch = excluded.creator_epoch",
+        w.finish(),
+        "state upsert scene_meta",
+    )?
+}
+
+/// Loads all rows from the companion `scene_meta` table ordered by `scene_id ASC`.
+/// Returns an empty list if `scene_meta` does not yet exist (e.g. read-only legacy `state.db`).
+pub fn sql_state_load_scene_meta(mut db: wrath_hw.SqliteDb) -> Vec<ImportedSceneMeta>
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    if !st_sql_table_exists(mut db, "scene_meta", "state check scene_meta")? {
+        return Vec.new<ImportedSceneMeta>()
+    }
+    let rows: Vec<std.json.Value> = st_sql_query_rows_paginated(
+        mut db,
+        "SELECT scene_id, created_by, creator_taint, creator_epoch FROM scene_meta ORDER BY scene_id ASC",
+        "state load scene_meta",
+        "scene_meta",
+    )?
+    let out: Vec<ImportedSceneMeta> = Vec.with_capacity<ImportedSceneMeta>(rows.len())
+    for row in rows {
+        let scene_id: str = im_req_nonempty_str(row, "scene_id", "scene_meta")?
+        let created_by: str = im_req_str(row, "created_by", "scene_meta")?
+        let creator_taint: str = im_req_str(row, "creator_taint", "scene_meta")?
+        let creator_epoch: u64 = im_req_u64(row, "creator_epoch", "scene_meta")?
+        out.push(ImportedSceneMeta {
+            scene_id: move scene_id
+            created_by: move created_by
+            creator_taint: move creator_taint
+            creator_epoch: creator_epoch
+        })
+    }
+    out
+}
+
+/// Deletes a row from the companion `scene_meta` table by `scene_id`, returning `true` if one existed.
+pub fn sql_state_delete_scene_meta(mut db: wrath_hw.SqliteDb, scene_id: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(scene_id)
+    w.end_array()
+    st_sql_exec_params(
+        mut db,
+        "DELETE FROM scene_meta WHERE scene_id = ?",
+        w.finish(),
+        "state delete scene_meta",
+    )? > 0u64
+}
+
+/// Inserts or updates a row in `thing_identities` keyed by `path`.
+pub fn sql_state_upsert_thing_identity(
+    mut db: wrath_hw.SqliteDb,
+    path: str,
+    thing_uuid: str,
+    generation: u64,
+    owner: Option<str>,
+    since: str,
+    updated_at: str,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(path, "thing_identities.path")?
+    st_sql_require_nonempty(thing_uuid, "thing_identities.thing_uuid")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(path)
+    w.str(thing_uuid)
+    st_sql_write_u64_as_i64(mut w, generation, "thing_identities.generation")?
+    st_sql_write_opt_str(mut w, owner)
+    w.str(since)
+    w.str(updated_at)
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO thing_identities (path, thing_uuid, generation, owner, since, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET thing_uuid = excluded.thing_uuid, generation = excluded.generation, owner = excluded.owner, since = excluded.since, updated_at = excluded.updated_at",
+        w.finish(),
+        "state upsert thing_identity",
+    )?
+}
+
+/// Marks `(thing_uuid, generation)` as protected (`INSERT OR IGNORE`) when `enabled` is true,
+/// or removes it from `protected_loads` when false.
+pub fn sql_state_set_protected_load(
+    mut db: wrath_hw.SqliteDb,
+    thing_uuid: str,
+    generation: u64,
+    enabled: bool,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(thing_uuid, "protected_loads.thing_uuid")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(thing_uuid)
+    st_sql_write_u64_as_i64(mut w, generation, "protected_loads.generation")?
+    w.end_array()
+    let sql: str = if enabled {
+        "INSERT OR IGNORE INTO protected_loads (thing_uuid, generation) VALUES (?, ?)"
+    } else {
+        "DELETE FROM protected_loads WHERE thing_uuid = ? AND generation = ?"
+    }
+    let _ = st_sql_exec_params(mut db, sql, w.finish(), "state set protected_load")?
+}
+
+/// Inserts or updates a row in `grants` keyed by `grant_id`.
+pub fn sql_state_upsert_grant(
+    mut db: wrath_hw.SqliteDb,
+    grant_id: str,
+    principal: str,
+    grant_json: str,
+    created_at: str,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(grant_id, "grants.grant_id")?
+    st_sql_require_nonempty(principal, "grants.principal")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(grant_id)
+    w.str(principal)
+    w.str(grant_json)
+    w.str(created_at)
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO grants (grant_id, principal, grant_json, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(grant_id) DO UPDATE SET principal = excluded.principal, grant_json = excluded.grant_json, created_at = excluded.created_at",
+        w.finish(),
+        "state upsert grant",
+    )?
+}
+
+/// Deletes a row from `grants` by `grant_id`, returning `true` if a row existed.
+pub fn sql_state_delete_grant(mut db: wrath_hw.SqliteDb, grant_id: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(grant_id)
+    w.end_array()
+    st_sql_exec_params(
+        mut db,
+        "DELETE FROM grants WHERE grant_id = ?",
+        w.finish(),
+        "state delete grant",
+    )? > 0u64
+}
+
+/// Inserts or updates a row in `principals` keyed by `principal_id` (preserving `created_at` on update).
+/// Stores `kind` and `subscriber_class` JSON-quoted (e.g. `"\"llm_agent\""`), `role` unquoted,
+/// and `token_hash` as a raw `SQLITE_BLOB` decoded from `token_hash_hex`, matching Rust `StateStore`.
+pub fn sql_state_upsert_principal(
+    mut db: wrath_hw.SqliteDb,
+    id: str,
+    role: str,
+    display_name: str,
+    kind: str,
+    subscriber_class: str,
+    token_hash_hex: str,
+    revoked: bool,
+    now_rfc3339: str,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(id, "principals.principal_id")?
+    if token_hash_hex.len() != 64u64 {
+        fail .InvalidConfig { detail: "sqlite principals.token_hash must be exactly 64 hex characters (32 bytes)" }
+    }
+    let role_clean: str = st_sql_unquote(role)
+    let kind_json: str = std.json.encode<str>(st_sql_unquote(kind))
+    let sub_json: str = std.json.encode<str>(st_sql_unquote(subscriber_class))
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(id)
+    w.str(role_clean)
+    w.str(display_name)
+    w.str(kind_json)
+    w.str(sub_json)
+    st_sql_write_blob_hex(mut w, token_hash_hex, "principals.token_hash")?
+    w.i64(if revoked { 1i64 } else { 0i64 })
+    w.str(now_rfc3339)
+    w.str(now_rfc3339)
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO principals (principal_id, role, display_name, kind, subscriber_class, token_hash, revoked, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(principal_id) DO UPDATE SET role = excluded.role, display_name = excluded.display_name, kind = excluded.kind, subscriber_class = excluded.subscriber_class, token_hash = excluded.token_hash, revoked = excluded.revoked, updated_at = excluded.updated_at",
+        w.finish(),
+        "state upsert principal",
+    )?
+}

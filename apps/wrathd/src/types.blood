@@ -1,0 +1,419 @@
+namespace wrathd
+
+/// Semantic version reported by wrathd --version.
+pub const WRATHD_VERSION: str = "0.1.0"
+
+/// Default loopback bind address for the daemon HTTP API.
+pub const WRATHD_DEFAULT_BIND: str = "127.0.0.1"
+
+/// Default HTTP API port.
+pub const WRATHD_DEFAULT_HTTP_PORT: u16 = 8787u16
+
+/// Default HAP-IP bridge port.
+pub const WRATHD_DEFAULT_HOMEKIT_PORT: u16 = 51827u16
+
+/// Default Rust-wrathd-compatible HAP-IP bridge port used when `[homekit].bind_addr` omits a port.
+priv const DM_HOMEKIT_CONFIG_DEFAULT_PORT: u16 = 51826u16
+
+/// Default directory containing built web UI static assets.
+priv const DM_DEFAULT_UI_DIR: str = "/usr/local/share/wrath/ui"
+
+/// User-local web UI directory relative to `$HOME` (matching the `~/.wrath` installer layout).
+priv const DM_USER_UI_REL_DIR: str = ".wrath/share/wrath/ui"
+
+/// Environment variable naming the configuration file when `--config` is omitted.
+priv const DM_CONFIG_ENV: str = "WRATH_CONFIG"
+
+/// System-wide fallback configuration file path.
+priv const DM_SYSTEM_CONFIG: str = "/etc/wrath/wrath.toml"
+
+/// Runtime configuration parsed from CLI flags, environment, and store config.
+@derive(Eq, Show, std.Json)
+pub struct DaemonConfig {
+    pub data_dir: str
+    pub bind_addr: str
+    pub http_port: u16
+    pub homekit_port: u16
+    pub bearer_token: Option<str>
+    pub enable_homekit: bool
+    pub enable_mcp: bool
+    pub tick_interval_ms: u64
+    pub max_request_bytes: u64
+    pub config_path: Option<str> = Option<str>.None
+    pub ui_dir: str = "/usr/local/share/wrath/ui"
+    pub shadow: bool = false
+    pub safety_profile: str = "standard"
+    pub homekit_bind_addr: str = ""
+    pub homekit_advertise_mdns: bool = true
+}
+
+/// Top-level wrathd subcommand parsed from argv.
+@derive(Eq, Show, std.Json)
+pub enum DaemonCommand {
+    Run
+    Check
+    Token { action: str }
+    Homekit { action: str }
+    Vault { action: str }
+    Backup { action: str, path: Option<str> }
+    Access { action: str, id: Option<str> }
+    PluginsSpec { target: str }
+    Mcp
+    Version
+    Help
+}
+
+/// Structured errors returned by the wrathd daemon CLI and single-owner engine.
+@derive(Eq, Show, std.Json)
+pub enum DaemonError {
+    Unwired
+    InvalidArgs { detail: str }
+    ConfigFailed { detail: str }
+    StoreFailed { detail: str }
+    VaultFailed { detail: str }
+    CoreFailed { detail: str }
+    NetFailed { detail: str }
+    ApiFailed { detail: str }
+    HomekitFailed { detail: str }
+    AdapterFailed { detail: str }
+    IoFailed { detail: str }
+}
+
+/// Supervised pure adapter instance owned by the daemon loop.
+@derive(Eq, Show, std.Json)
+pub struct AdapterInstance {
+    pub adapter_id: str
+    pub enabled: bool
+    pub state_json: str
+    pub egress: wrath_sdk.EgressPolicy
+    pub backoff: wrath_sdk.BackoffState
+    pub next_tick_ns: i64
+    pub error_count: u32
+}
+
+/// Non-secret pointer to a vault v2 OAuth2 bundle record used for 401 refresh.
+@derive(Eq, Show)
+priv struct DmOAuthRef {
+    vault_adapter: str
+    vault_name: str
+    token_url: str
+    client_id: str
+    secret_key: str
+    allowed_hosts: Vec<str>
+}
+
+/// Pending HomeKit characteristic value update queued for EVENT/1.0 fan-out.
+@derive(Eq, Show)
+priv struct DmHapEvent {
+    aid: u64
+    iid: u64
+    value_json: str
+}
+
+/// Pending BusFact queued during pure kernel stepping for reactive adapters (e.g. adaptive_lighting).
+@derive(Eq, Show)
+priv struct DmPendingBusFact {
+    source_id: str
+    path: str
+    schema: str
+    payload_json: str
+    timestamp_ns: i64
+}
+
+/// Pending outbound adapter command queued by flow actions or HomeKit PUT /characteristics.
+@derive(Eq, Show)
+priv struct DmPendingCommand {
+    adapter_id: str
+    correlation_id: str
+    path: str
+    schema: str
+    payload_json: str
+    deadline_ms: u64
+}
+
+/// Non-secret metadata record serialized by `wrathd vault list`.
+@derive(Eq, Show, std.Json)
+priv struct DmVaultListItem {
+    adapter: str
+    kind: str
+    name: str
+}
+
+/// Recorded adapter or kernel response for a correlated in-flight HTTP request.
+@derive(Eq, Show)
+priv struct DmCompletedResponse {
+    correlation_id: str
+    ok: bool
+    payload_json: str
+    schema: str
+}
+
+/// Metadata for the most recent accepted synchronous HTTP request awaiting adapter completion.
+@derive(Eq, Show)
+priv struct DmPendingHttpRequest {
+    correlation_id: str
+    path: str
+    schema: str
+    deadline_ms: u64
+    is_toggle: bool
+    toggle_target_path: str
+    toggle_next_on: bool
+}
+
+/// Runtime state for one configured periodic `clock.tick@1` schedule.
+@derive(Eq, Show)
+priv struct DmClockSchedule {
+    name: str
+    interval_ms: u64
+    next_due_ns: i64
+    sequence: u64
+}
+
+/// Named one-shot timer scheduled by an adapter via `AdapterEffect.ScheduleTimer`.
+@derive(Eq, Show)
+pub struct DmAdapterTimer {
+    pub adapter_id: str
+    pub timer_id: str
+    pub due_ns: i64
+}
+
+/// Reserved historical Thing identity imported from `state-import.json` (not mounted until a live adapter mounts it).
+@derive(Eq, Show)
+priv struct DmReservedIdentity {
+    uuid: wrath_core.Uuid128
+    generation: u64
+}
+
+/// Per-adapter exponential backoff and failure-class log deduplication state for OAuth2 refresh.
+@derive(Eq, Show)
+priv struct DmOAuthBackoff {
+    backoff: wrath_sdk.BackoffState
+    next_allowed_ns: i64
+    consecutive_failures: u32
+    last_logged_class: str
+    last_logged_ns: i64
+}
+
+/// Queued live SSE broadcast frame paired with path, schema, and protection metadata for per-client filtering.
+@derive(Eq, Show)
+priv struct DmSseBroadcastFrame {
+    frame: str
+    path: str
+    schema: str
+    is_protected: bool
+}
+
+/// In-memory integration pairing session tracked by daemon integration admin routes.
+@derive(Eq, Show)
+priv struct DmPairingSession {
+    pairing_id: str
+    integration_id: str
+    status: str
+    expires_ms: i64
+    values_json: str
+    step_id: str
+    step_title: str
+    step_message: str
+    step_physical: bool
+    error_code: Option<str>
+    error_message: Option<str>
+}
+
+/// Active persistent RFC 6455 WebSocket client session keyed by `(adapter_id, conn_id)`.
+@derive(Eq)
+priv struct DmWsConn {
+    adapter_id: str
+    conn_id: str
+    client: wrath_net.WsClient
+    url: str
+    auth_secret_ref: str
+}
+
+/// Active persistent MQTT 3.1.1 client session keyed by `(adapter_id, conn_id)`.
+@derive(Eq)
+priv struct DmMqttConn {
+    adapter_id: str
+    conn_id: str
+    client: wrath_net.MqttClient
+}
+
+/// Active persistent bidirectional IPv4 UDP socket keyed by `adapter_id`.
+@derive(Eq, Show)
+priv struct DmUdpSock {
+    adapter_id: str
+    socket: wrath_hw.UdpSocket
+}
+
+/// Active persistent duplex TCP/TLS stream keyed by `(adapter_id, conn_id)`.
+@derive(Eq, Show)
+priv struct DmDuplexConn {
+    adapter_id: str
+    conn_id: str
+    use_tls: bool
+    stream: wrath_net.DuplexTcpStream
+}
+
+/// Buffered inbound MQTT message waiting for a JS plugin's `ctx.mqtt.recv` call.
+@derive(Eq, Show)
+priv struct DmJsMqttMsg {
+    topic: str
+    payload_json: str
+}
+
+/// Queued inbound command waiting for a JS plugin's `ctx.bus.nextCommand` call.
+@derive(Eq, Show)
+priv struct DmJsQueuedCmd {
+    correlation_id: str
+    device_id: str
+    trait_name: str
+    payload_json: str
+}
+
+/// Running embedded QuickJS-NG plugin instance supervised by DaemonState.
+@derive(Eq, Show)
+priv struct DmJsPlugin {
+    instance: wrath_plugins.JsPluginInstance
+    transport: wrath_plugins.PluginTransport
+    default_tls: bool
+    default_port: u16
+    profiles: Vec<wrath_plugins.PluginProfile>
+    egress: wrath_sdk.EgressPolicy
+    pending_inbox: Vec<str>
+    mounted_devices: Vec<str>
+    sleep_until_ns: i64
+    sleep_call_id: u64
+    cmd_call_id: u64
+    cmd_deadline_ns: i64
+    active_cmd_cid: str
+    queued_cmds: Vec<DmJsQueuedCmd>
+    mqtt_call_id: u64
+    mqtt_deadline_ns: i64
+    mqtt_queue: Vec<DmJsMqttMsg>
+    initial_step_done: bool
+    consecutive_errors: u32
+    disabled: bool
+}
+
+/// Per-sample/per-row provenance taint and cumulative metadata buffered alongside recorder batches.
+@derive(Copy, Eq, Show)
+priv struct DmRecTaintMeta {
+    cumulative: bool
+    tainted_by_external: bool
+    llm_derived: bool
+}
+
+/// Buffered bus fact awaiting insertion into SQLite `recorder.db` `recorded_events`.
+@derive(Eq, Show)
+priv struct DmPendingRecEvent {
+    event_id: str
+    thing_id: str
+    path: str
+    schema_name: str
+    timestamp_ns: i64
+    event_json: str
+}
+
+/// Single-owner daemon state. Omits Show, Copy, and Json because it holds VaultSnapshot and API state.
+pub struct DaemonState {
+    pub config: DaemonConfig
+    pub api: wrath_api.ApiState
+    pub mcp_index: wrath_mcp.McpIndex
+    pub homekit: wrath_homekit.HapBridgeState
+    pub adapters: Vec<AdapterInstance>
+    pub broker: wrath_vault.EgressBroker
+    pub vault: wrath_vault.VaultSnapshot
+    pub running: bool
+    pub event_seq: u64
+    pub pending_sse_frames: Vec<str>
+    pub pending_logs: Vec<str>
+    priv sse_broadcast_queue: Vec<str>
+    priv sse_broadcast_meta: Vec<DmSseBroadcastFrame>
+    priv sse_broadcast_dropped: u64
+    priv vault_v2: Option<wrath_vault.RustVaultV2>
+    priv vault_v2_path: str
+    priv rooms_doc: wrath_store.RoomsTomlDoc
+    priv adapter_tls: std.BTreeMap<str, wrath_net.TlsRequestOpts>
+    priv adapter_oauth: std.BTreeMap<str, DmOAuthRef>
+    priv oauth_backoff: std.BTreeMap<str, DmOAuthBackoff>
+    priv oauth_shadow_logged: std.BTreeSet<str>
+    priv log_dedup_last_msg: std.BTreeMap<str, str>
+    priv log_dedup_suppressed: std.BTreeMap<str, u64>
+    priv hue_saved_alloc_rev: u64
+    priv pairing_sessions: std.BTreeMap<str, DmPairingSession>
+    priv next_pairing_seq: u64
+    priv pending_hap_events: Vec<DmHapEvent>
+    priv pending_bus_facts: Vec<DmPendingBusFact>
+    priv pending_commands: Vec<DmPendingCommand>
+    priv pending_history: Vec<wrath_store.HistorySample>
+    priv pending_history_meta: Vec<DmRecTaintMeta>
+    priv pending_rec_events: Vec<DmPendingRecEvent>
+    priv pending_energy_daily: Vec<wrath_api.ApiEnergyDailyRow>
+    priv pending_energy_daily_meta: Vec<DmRecTaintMeta>
+    priv energy_daily_provenance: std.BTreeMap<str, DmRecTaintMeta> = std.BTreeMap.new<str, DmRecTaintMeta>()
+    priv vault_mirror_errors: Vec<str> = Vec.new<str>()
+    priv pending_disk_logs: Vec<str> = Vec.new<str>()
+    priv recorder_enabled: bool
+    priv recorder_max_age_days: u64 = 30u64
+    priv recorder_max_events: u64 = 1_000_000u64
+    priv recorder_purge_interval_secs: u64 = 3_600u64
+    priv recorder_last_purge_ns: i64 = 0i64
+    priv safety_profile_checked: bool
+    pub state_db: Option<wrath_hw.SqliteDb>
+    pub recorder_db: Option<wrath_hw.SqliteDb>
+    priv protected_loads: std.BTreeSet<str>
+    priv al_last_saved_state: str
+    priv flow_exec_depth: u8
+    priv integration_total: u64
+    priv homekit_host_name: str
+    priv insteon_serial_path: str
+    priv insteon_serial: Option<wrath_hw.SerialPort>
+    priv insteon_framer: wrath_hw.PlmFrameFramer
+    priv mdns_socket: Option<wrath_hw.MdnsSocket>
+    priv lutron_stream: Option<wrath_net.TlsLineStream>
+    priv lutron_conn_id: str
+    priv hue_sse_stream: Option<wrath_net.TlsSseStream>
+    priv hue_sse_stream_id: str
+    priv ws_clients: Vec<DmWsConn>
+    priv mqtt_clients: Vec<DmMqttConn>
+    priv udp_sockets: Vec<DmUdpSock>
+    priv tcp_streams: Vec<DmDuplexConn>
+    priv plugin_registry: wrath_plugins.PluginRegistry
+    priv js_kit_src: str
+    priv js_kit_loaded: bool
+    priv js_plugins: Vec<DmJsPlugin>
+    priv reserved_identities: std.BTreeMap<str, DmReservedIdentity>
+    priv adapter_prefixes: std.BTreeMap<str, str>
+    priv adapter_friendly_paths: std.BTreeMap<str, str>
+    priv adapter_raw_paths: std.BTreeMap<str, str>
+    priv completed_responses: std.BTreeMap<str, DmCompletedResponse>
+    priv toggle_corr_bridge: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    priv last_http_request: Option<DmPendingHttpRequest>
+    pub scheduled_timers: Vec<DmAdapterTimer>
+    priv clock_schedules: Vec<DmClockSchedule>
+    priv next_flow_hold_tick_ns: i64
+    priv boot_grants_count: u64 = 0u64
+    priv boot_grants_hash_hi: u64 = 0u64
+    priv boot_grants_hash_lo: u64 = 0u64
+    priv boot_grants_hash_initialized: bool = false
+}
+
+/// Package-private default DaemonConfig (kept priv in binary package for unwired_export compliance).
+priv fn daemon_config_default() -> DaemonConfig {
+    DaemonConfig {
+        data_dir: "./wrath-data"
+        bind_addr: WRATHD_DEFAULT_BIND
+        http_port: WRATHD_DEFAULT_HTTP_PORT
+        homekit_port: WRATHD_DEFAULT_HOMEKIT_PORT
+        bearer_token: Option<str>.None
+        enable_homekit: false
+        enable_mcp: true
+        tick_interval_ms: 1000u64
+        max_request_bytes: 1048576u64
+        config_path: Option<str>.None
+        ui_dir: DM_DEFAULT_UI_DIR
+        shadow: false
+        safety_profile: "standard"
+        homekit_bind_addr: ""
+        homekit_advertise_mdns: true
+    }
+}

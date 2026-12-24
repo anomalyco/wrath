@@ -1,0 +1,1484 @@
+namespace wrathd
+
+/// Parsed `ws://` or `wss://` URL components used when authorizing `secret://` headers via `EgressBroker`.
+@derive(Eq, Show)
+priv struct DmParsedWsUrl {
+    scheme: str
+    host: str
+    port: u16
+    path_and_query: str
+}
+
+/// Returns true iff `adapter_id` refers to a bundled or installed user plugin in `state.plugin_registry`.
+priv fn dm_is_plugin_adapter(state: DaemonState, adapter_id: str) -> bool {
+    state.plugin_registry.installed.contains(adapter_id)
+        || state.plugin_registry.bundled.contains(adapter_id)
+        || dm_js_find_index(state, adapter_id) is .Some(_)
+}
+
+/// Zeroizes sensitive header values inside a standalone `Vec<wrath_net.NetHeader>`.
+priv fn dm_wipe_net_headers(mut headers: Vec<wrath_net.NetHeader>) {
+    let empty: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    let old = std.mem.replace<Vec<wrath_net.NetHeader>>(mut headers, move empty)
+    loop {
+        match old.try_pop() {
+            Option.Some { value: item } => {
+                let h = item
+                std.text.zeroize(mut h.value)
+            }
+            Option.None => break
+        }
+    }
+}
+
+/// Returns the index of the WebSocket connection matching `(adapter_id, conn_id)`, if open.
+priv fn dm_find_ws_conn(clients: Vec<DmWsConn>, adapter_id: str, conn_id: str) -> Option<u64> {
+    for i in 0u64..clients.len() {
+        if clients[i].adapter_id == adapter_id && clients[i].conn_id == conn_id {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Returns the index of the MQTT connection matching `(adapter_id, conn_id)`, if present.
+priv fn dm_find_mqtt_conn(clients: Vec<DmMqttConn>, adapter_id: str, conn_id: str) -> Option<u64> {
+    for i in 0u64..clients.len() {
+        if clients[i].adapter_id == adapter_id && clients[i].conn_id == conn_id {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Returns the index of `adapter_id`'s default (or first) MQTT connection, if present.
+priv fn dm_find_adapter_mqtt_conn(clients: Vec<DmMqttConn>, adapter_id: str) -> Option<u64> {
+    let first: Option<u64> = Option<u64>.None
+    for i in 0u64..clients.len() {
+        if clients[i].adapter_id == adapter_id {
+            if clients[i].conn_id == "default" {
+                return Option<u64>.Some(i)
+            }
+            if first is Option.None {
+                first = Option<u64>.Some(i)
+            }
+        }
+    }
+    first
+}
+
+/// Returns the index of the persistent UDP socket owned by `adapter_id`, if present.
+priv fn dm_find_udp_sock(sockets: Vec<DmUdpSock>, adapter_id: str) -> Option<u64> {
+    for i in 0u64..sockets.len() {
+        if sockets[i].adapter_id == adapter_id {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Returns the index of the persistent duplex TCP stream matching `(adapter_id, conn_id)`, if present.
+priv fn dm_find_tcp_stream(streams: Vec<DmDuplexConn>, adapter_id: str, conn_id: str) -> Option<u64> {
+    for i in 0u64..streams.len() {
+        if streams[i].adapter_id == adapter_id && streams[i].conn_id == conn_id {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Parses a `ws://` or `wss://` URL (rejecting userinfo, fragments, empty hosts, and port 0).
+priv fn dm_parse_ws_url_parts(raw_url: str) -> Option<DmParsedWsUrl> {
+    let u_opt: Option<std.url.Url> = try {
+        Option<std.url.Url>.Some(std.url.parse(std.text.trim(raw_url))?)
+    } catch {
+        std.Malformed { .. } => Option<std.url.Url>.None
+    }
+    let .Some(u) = u_opt else { return Option<DmParsedWsUrl>.None }
+    if u.userinfo.len() > 0u64 || u.fragment is Option.Some(_) {
+        return Option<DmParsedWsUrl>.None
+    }
+    let scheme = if u.scheme == "wss" {
+        "wss"
+    } else if u.scheme == "ws" {
+        "ws"
+    } else {
+        return Option<DmParsedWsUrl>.None
+    }
+    let host = std.text.ascii_lower_str(std.text.trim(u.host))
+    if host.len() == 0u64 {
+        return Option<DmParsedWsUrl>.None
+    }
+    let port: u16 = match u.port {
+        Option.Some(p) => {
+            if p == 0u16 {
+                return Option<DmParsedWsUrl>.None
+            }
+            p
+        }
+        Option.None => if scheme == "wss" { 443u16 } else { 80u16 }
+    }
+    let base_path = if u.path.len() == 0u64 { "/" } else { u.path.clone() }
+    let pq = match u.query {
+        Option.Some(q) => "${base_path}?${q}"
+        Option.None => move base_path
+    }
+    Option<DmParsedWsUrl>.Some(DmParsedWsUrl {
+        scheme: scheme
+        host: move host
+        port: port
+        path_and_query: move pq
+    })
+}
+
+/// Translates WebSocket upgrade headers and injects any `secret://` placeholders via `EgressBroker`.
+/// Supports both explicit `secret_headers`/`secret_refs` vectors and inline `secret://` header values.
+priv fn dm_inject_ws_headers(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    adapter_id: str,
+    raw_url: str,
+    headers: Vec<wrath_adapters.AdapterHeader>,
+    secret_headers: Vec<str>,
+    secret_refs: Vec<str>,
+) -> Vec<wrath_net.NetHeader> fails { DaemonError } {
+    let plain: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    let sh: Vec<str> = Vec.new<str>()
+    let sr: Vec<str> = Vec.new<str>()
+    for i in 0u64..headers.len() {
+        if headers[i].value.starts_with("secret://") {
+            sh.push(headers[i].name.clone())
+            sr.push(headers[i].value.clone())
+        } else {
+            plain.push(wrath_net.NetHeader {
+                name: headers[i].name.clone()
+                value: headers[i].value.clone()
+            })
+        }
+    }
+    for i in 0u64..secret_headers.len() {
+        sh.push(secret_headers[i].clone())
+    }
+    for i in 0u64..secret_refs.len() {
+        sr.push(secret_refs[i].clone())
+    }
+    if sh.len() == 0u64 && sr.len() == 0u64 {
+        return plain
+    }
+    let .Some(parsed) = dm_parse_ws_url_parts(raw_url) else {
+        fail DaemonError.NetFailed { detail: "invalid WebSocket URL for secret injection" }
+    }
+    let http_scheme = if parsed.scheme == "wss" { "https" } else { "http" }
+    let tmp_req = wrath_net.NetRequest {
+        method: wrath_net.NetMethod.Get
+        scheme: parsed.scheme.clone()
+        host: parsed.host.clone()
+        port: parsed.port
+        path_and_query: parsed.path_and_query.clone()
+        headers: move plain
+        secret_headers: move sh
+        secret_refs: move sr
+        body: Vec.new<u8>()
+        timeout_ms: DM_TRANSPORT_IO_TIMEOUT_MS
+        max_response_bytes: 0u64
+    }
+    let first_res: Result<(), DaemonError> = try dm_inject_net_secrets(broker, vault, adapter_id, mut tmp_req)
+    if first_res is Result.Err { .. } {
+        tmp_req.scheme = http_scheme
+        let second_res: Result<(), DaemonError> = try dm_inject_net_secrets(broker, vault, adapter_id, mut tmp_req)
+        if second_res is Result.Err { error } {
+            dm_wipe_net_req_headers(mut tmp_req)
+            fail error
+        }
+    }
+    tmp_req.headers
+}
+
+/// Resolves a `secret://<key>` reference scoped to `adapter_id` through `EgressBroker`.
+/// Callers must supply a non-empty `adapter_id` and zeroize the returned string immediately after use.
+priv fn dm_resolve_secret_ref_for_adapter(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    adapter_id: str,
+    host: str,
+    port: u16,
+    primary_scheme: str,
+    fallback_scheme: str,
+    header_name: str,
+    raw_ref: str,
+) -> str fails { DaemonError } {
+    if !raw_ref.starts_with("secret://") {
+        return raw_ref.clone()
+    }
+    if std.text.trim(adapter_id).len() == 0u64 {
+        fail DaemonError.VaultFailed { detail: "missing caller_adapter for secret resolution" }
+    }
+    let breq = wrath_vault.BrokerRequest {
+        host: host.clone()
+        port: port
+        scheme: primary_scheme.clone()
+        headers: [header_name.clone()]
+        secret_refs: [raw_ref.clone()]
+        caller_adapter: adapter_id.clone()
+    }
+    let inj_res: Result<wrath_vault.BrokerInjection, wrath_vault.VaultError> = try wrath_vault.broker_inject(broker, vault, breq)
+    let inj: wrath_vault.BrokerInjection = match move inj_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => {
+            let breq2 = wrath_vault.BrokerRequest {
+                host: host.clone()
+                port: port
+                scheme: fallback_scheme.clone()
+                headers: [header_name.clone()]
+                secret_refs: [raw_ref.clone()]
+                caller_adapter: adapter_id.clone()
+            }
+            try {
+                wrath_vault.broker_inject(broker, vault, breq2)?
+            } catch {
+                err => fail DaemonError.VaultFailed { detail: std.text.show(err) }
+            }
+        }
+    }
+    let out = if inj.headers.len() > 0u64 {
+        inj.headers[0u64].value.clone()
+    } else {
+        ""
+    }
+    let inj_headers = inj.headers
+    loop {
+        match inj_headers.try_pop() {
+            Option.Some { value: item } => {
+                let h = item
+                std.text.zeroize(mut h.value)
+            }
+            Option.None => break
+        }
+    }
+    out
+}
+
+/// Builds a Home Assistant WebSocket `{"type":"auth","access_token":...}` JSON frame by resolving
+/// `secret_ref` through `EgressBroker` for `ws_url`. Callers must zeroize the returned string after use.
+priv fn dm_build_ha_auth_frame(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    ws_url: str,
+    secret_ref: str,
+) -> str fails { DaemonError } {
+    if !secret_ref.starts_with("secret://") {
+        fail DaemonError.VaultFailed { detail: "ha_bridge missing secret:// token_ref for auth_required" }
+    }
+    let .Some(parsed) = dm_parse_ws_url_parts(ws_url) else {
+        fail DaemonError.NetFailed { detail: "invalid ha_bridge WebSocket URL for auth_required" }
+    }
+    let http_scheme = if parsed.scheme == "wss" { "https" } else { "http" }
+    let raw_tok = dm_resolve_secret_ref_for_adapter(
+        broker,
+        vault,
+        "ha_bridge",
+        parsed.host,
+        parsed.port,
+        parsed.scheme,
+        http_scheme,
+        "Authorization",
+        secret_ref,
+    )?
+    defer std.text.zeroize(mut raw_tok)
+    let access_tok: str = try {
+        std.text.strip_prefix(raw_tok, "Bearer ")?
+    } catch {
+        std.NotFound { .. } => raw_tok.clone()
+    }
+    defer std.text.zeroize(mut access_tok)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "auth")
+    w.field_str("access_token", access_tok)
+    w.end_object()
+    w.finish()
+}
+
+/// Sends a broker-resolved Home Assistant WebSocket `auth` frame when `text` is an `auth_required`
+/// message for `ha_bridge`. Never passes the raw token into adapter state or logs.
+priv fn dm_maybe_send_ha_ws_auth(mut state: DaemonState, conn_id: str, text: str)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys }
+{
+    if !std.text.contains(text, "auth_required") {
+        return
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(text, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let Option.Some(doc) = doc_opt else { return }
+    if dm_extract_json_trimmed_str(doc, "type") != Option<str>.Some("auth_required") {
+        return
+    }
+    let Option.Some(idx) = dm_find_ws_conn(state.ws_clients, "ha_bridge", conn_id) else { return }
+    let ws_url = state.ws_clients[idx].url.clone()
+    let secret_ref = state.ws_clients[idx].auth_secret_ref.clone()
+    if secret_ref.len() == 0u64 {
+        return
+    }
+    let frame_res: Result<str, DaemonError> = try dm_build_ha_auth_frame(state.broker, state.vault, ws_url, secret_ref)
+    match move frame_res {
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", "ha_bridge", "ha_bridge auth_required token resolution failed: ${std.text.show(error)}")
+        }
+        Result.Ok { value: frame_raw } => {
+            let frame = frame_raw
+            defer std.text.zeroize(mut frame)
+            let entry_opt: Option<DmWsConn> = try {
+                Option<DmWsConn>.Some(state.ws_clients.remove(idx)?)
+            } catch {
+                std.NotFound { .. } => Option<DmWsConn>.None
+            }
+            let Option.Some(entry_raw) = entry_opt else { return }
+            let entry = entry_raw
+            let send_res: Result<(), wrath_net.NetError> = try wrath_net.ws_send_text(
+                mut entry.client,
+                frame,
+                DM_TRANSPORT_IO_TIMEOUT_MS,
+            )
+            if send_res is Result.Err { error } {
+                wrath_net.ws_close(mut entry.client)
+                dm_push_log(mut state, "warn", "ha_bridge", "ha_bridge auth frame send failed: ${std.text.show(error)}")
+                return
+            }
+            if entry.client.is_open {
+                state.ws_clients.push(move entry)
+            } else {
+                wrath_net.ws_close(mut entry.client)
+            }
+        }
+    }
+}
+
+/// Extracts a fallback `wrath_net.MqttConfig` from an adapter's serialized `state_json` when an adapter
+/// emits `MqttSubscribe` or `MqttPublish` without a prior `MqttConnect` effect.
+priv fn dm_mqtt_config_from_adapter_state(state: DaemonState, adapter_id: str) -> Option<wrath_net.MqttConfig> {
+    let .Some(idx) = dm_find_adapter_index(state, adapter_id) else {
+        return Option<wrath_net.MqttConfig>.None
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(state.adapters[idx].state_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return Option<wrath_net.MqttConfig>.None }
+    let host: str = match dm_extract_json_trimmed_str(doc, "broker_host") {
+        Option.Some(h) => move h
+        Option.None => match dm_extract_json_trimmed_str(doc, "mqtt_host") {
+            Option.Some(h) => move h
+            Option.None => match dm_extract_json_trimmed_str(doc, "host") {
+                Option.Some(h) => move h
+                Option.None => ""
+            }
+        }
+    }
+    if host.len() == 0u64 {
+        return Option<wrath_net.MqttConfig>.None
+    }
+    let port_u64: u64 = match dm_json_get_opt(doc, "broker_port") {
+        Option.Some(v) => match dm_json_value_u64(v) {
+            Option.Some(n) => n
+            Option.None => 0u64
+        }
+        Option.None => match dm_json_get_opt(doc, "mqtt_port") {
+            Option.Some(v) => match dm_json_value_u64(v) {
+                Option.Some(n) => n
+                Option.None => 0u64
+            }
+            Option.None => match dm_json_get_opt(doc, "port") {
+                Option.Some(v) => match dm_json_value_u64(v) {
+                    Option.Some(n) => n
+                    Option.None => 0u64
+                }
+                Option.None => 0u64
+            }
+        }
+    }
+    let use_tls: bool = match dm_json_get_opt(doc, "use_tls") {
+        Option.Some(std.json.Value.Bool { value }) => value
+        Option.Some(_) | Option.None => match dm_json_get_opt(doc, "tls") {
+            Option.Some(std.json.Value.Bool { value }) => value
+            Option.Some(_) | Option.None => port_u64 == 8883u64
+        }
+    }
+    let port: u16 = if port_u64 >= 1u64 && port_u64 <= 65535u64 {
+        port_u64.to_u16()
+    } else if use_tls {
+        8883u16
+    } else {
+        1883u16
+    }
+    let client_id: str = match dm_extract_json_trimmed_str(doc, "client_id") {
+        Option.Some(c) => move c
+        Option.None => "wrath-${adapter_id}"
+    }
+    let username: str = match dm_extract_json_trimmed_str(doc, "username") {
+        Option.Some(u) => move u
+        Option.None => ""
+    }
+    let password_ref: str = match dm_extract_json_trimmed_str(doc, "password_ref") {
+        Option.Some(p) => move p
+        Option.None => match dm_extract_json_trimmed_str(doc, "password") {
+            Option.Some(p) => move p
+            Option.None => ""
+        }
+    }
+    let keepalive_secs: u16 = match dm_json_get_opt(doc, "keepalive_secs") {
+        Option.Some(v) => match dm_json_value_u64(v) {
+            Option.Some(n) => if n <= 65535u64 { n.to_u16() } else { 60u16 }
+            Option.None => 60u16
+        }
+        Option.None => 60u16
+    }
+    Option<wrath_net.MqttConfig>.Some(wrath_net.MqttConfig {
+        host: move host
+        port: port
+        use_tls: use_tls
+        client_id: move client_id
+        username: move username
+        password: move password_ref
+        keepalive_secs: keepalive_secs
+    })
+}
+
+/// Connects an MQTT 3.1.1 client for `(adapter_id, conn_id)`, resolving any `secret://` password via
+/// `EgressBroker`, replacing any prior session with the same key, and returns its index.
+priv fn dm_mqtt_connect_and_store(
+    mut state: DaemonState,
+    adapter_id: str,
+    conn_id: str,
+    host: str,
+    port: u16,
+    use_tls: bool,
+    client_id: str,
+    username: str,
+    password_ref: str,
+    keepalive_secs: u16,
+) -> u64
+    needs { std.sys.Dns, std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    let cid = if conn_id.len() > 0u64 { conn_id.clone() } else { "default" }
+    let eff_client_id = if client_id.len() > 0u64 { client_id.clone() } else { "wrath-${adapter_id}" }
+    let policy = dm_find_adapter_egress(state, adapter_id)?
+    let tls_opts = dm_tls_opts_for_adapter(state, adapter_id)
+    let primary_scheme = if use_tls { "mqtts" } else { "mqtt" }
+    let fallback_scheme = if use_tls { "https" } else { "http" }
+    let password = if password_ref.len() > 0u64 {
+        dm_resolve_secret_ref_for_adapter(
+            state.broker,
+            state.vault,
+            adapter_id,
+            host,
+            port,
+            primary_scheme,
+            fallback_scheme,
+            "Authorization",
+            password_ref,
+        )?
+    } else {
+        ""
+    }
+    let cfg = wrath_net.MqttConfig {
+        host: host.clone()
+        port: port
+        use_tls: use_tls
+        client_id: move eff_client_id
+        username: username.clone()
+        password: move password
+        keepalive_secs: keepalive_secs
+    }
+    let conn_res: Result<wrath_net.MqttClient, wrath_net.NetError> = try wrath_net.mqtt_connect(
+        cfg,
+        policy,
+        tls_opts,
+        DM_TRANSPORT_IO_TIMEOUT_MS,
+    )
+    std.text.zeroize(mut cfg.password)
+    let client: wrath_net.MqttClient = match move conn_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => fail DaemonError.NetFailed { detail: std.text.show(error) }
+    }
+    if dm_find_mqtt_conn(state.mqtt_clients, adapter_id, cid) is Option.Some(old_idx) {
+        let old_opt: Option<DmMqttConn> = try {
+            Option<DmMqttConn>.Some(state.mqtt_clients.remove(old_idx)?)
+        } catch {
+            std.NotFound { .. } => Option<DmMqttConn>.None
+        }
+        if old_opt is Option.Some(old_raw) {
+            let old = old_raw
+            wrath_net.mqtt_close(mut old.client)
+        }
+    }
+    if state.mqtt_clients.len() >= DM_MAX_MQTT_CLIENTS {
+        wrath_net.mqtt_close(mut client)
+        fail DaemonError.NetFailed { detail: "maximum MQTT client connections reached" }
+    }
+    state.mqtt_clients.push(DmMqttConn {
+        adapter_id: adapter_id.clone()
+        conn_id: move cid
+        client: move client
+    })
+    state.mqtt_clients.len() - 1u64
+}
+
+/// Returns the index of an existing open MQTT connection for `adapter_id`, or connects lazily using
+/// broker fields stored in `adapter_id`'s `state_json`.
+priv fn dm_mqtt_ensure_conn(mut state: DaemonState, adapter_id: str) -> u64
+    needs { std.sys.Dns, std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if dm_find_adapter_mqtt_conn(state.mqtt_clients, adapter_id) is Option.Some(idx) {
+        if state.mqtt_clients[idx].client.is_open {
+            return idx
+        }
+        let stale_opt: Option<DmMqttConn> = try {
+            Option<DmMqttConn>.Some(state.mqtt_clients.remove(idx)?)
+        } catch {
+            std.NotFound { .. } => Option<DmMqttConn>.None
+        }
+        if stale_opt is Option.Some(stale_raw) {
+            let stale = stale_raw
+            wrath_net.mqtt_close(mut stale.client)
+        }
+    }
+    let .Some(cfg) = dm_mqtt_config_from_adapter_state(state, adapter_id) else {
+        fail DaemonError.AdapterFailed {
+            detail: "mqtt not connected for adapter '$adapter_id' (emit MqttConnect or configure broker_host)"
+        }
+    }
+    let res: Result<u64, DaemonError> = try dm_mqtt_connect_and_store(
+        mut state,
+        adapter_id,
+        "default",
+        cfg.host,
+        cfg.port,
+        cfg.use_tls,
+        cfg.client_id,
+        cfg.username,
+        cfg.password,
+        cfg.keepalive_secs,
+    )
+    std.text.zeroize(mut cfg.password)
+    match res {
+        Result.Ok { value } => value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Returns the first IPv4 literal (unwrapping `::ffff:` IPv4-mapped addresses) from `addrs`.
+priv fn dm_first_ipv4_literal(addrs: Vec<str>) -> Option<str> {
+    for i in 0u64..addrs.len() {
+        let a = std.text.trim(addrs[i])
+        if a.starts_with("::ffff:") && std.text.contains(a, ".") {
+            return Option<str>.Some(a[7u64..a.len()].clone())
+        }
+        if std.text.contains(a, ".") && !std.text.contains(a, ":") {
+            return Option<str>.Some(move a)
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true when `(adapter_id, conn_id)` should reuse a persistent `DuplexTcpStream` instead of
+/// one-shot `tcp_exchange`.
+priv fn dm_uses_persistent_tcp(adapter_id: str, conn_id: str) -> bool {
+    adapter_id == "esphome"
+        || adapter_id == "tuya"
+        || adapter_id == "hvac"
+        || adapter_id == "yeelight"
+        || conn_id.starts_with("duplex:")
+        || conn_id.starts_with("tls:")
+}
+
+/// Returns true when a persistent duplex TCP stream for `(adapter_id, conn_id)` should use TLS.
+priv fn dm_tcp_wants_tls(state: DaemonState, adapter_id: str, conn_id: str) -> bool {
+    if conn_id.starts_with("tls:") {
+        return true
+    }
+    match state.adapter_tls.get_view(adapter_id) {
+        Option.Some(opts) => {
+            opts.ca_pem_path.len() > 0u64
+                || opts.cert_pem_path.len() > 0u64
+                || opts.spki_pins.len() > 0u64
+                || opts.insecure_pin_only
+        }
+        Option.None => false
+    }
+}
+
+/// Returns true iff `vault[key]` is absent, empty, whitespace-only, or the bare JSON empty string `""`.
+priv fn dm_vault_slot_is_empty_or_quotes(vault: wrath_vault.VaultSnapshot, key: str) -> bool {
+    if key.len() == 0u64 {
+        return true
+    }
+    for i in 0u64..vault.entries.len() {
+        let e = vault.entries[i]
+        if e.key == key {
+            if e.value.len() == 0u64 {
+                return true
+            }
+            let txt_opt: Option<str> = try {
+                Option<str>.Some(std.text.from_utf8_slice(e.value.view_of())?)
+            } catch {
+                std.Malformed { .. } => Option<str>.None
+            }
+            let .Some(txt) = txt_opt else { return false }
+            let buf = txt
+            defer std.text.zeroize(mut buf)
+            let trimmed = std.text.trim(buf)
+            return trimmed.len() == 0u64 || trimmed == "\"\""
+        }
+    }
+    true
+}
+
+/// Returns true iff an outbound adapter request references `adapter_id`'s OAuth2 access slot and the
+/// stored access token is empty/missing or expired (within a 60-second clock-skew margin).
+priv fn dm_oauth_needs_proactive_refresh(
+    mut state: DaemonState,
+    adapter_id: str,
+    net_req: wrath_net.NetRequest,
+    now_ns: i64,
+) -> bool {
+    if adapter_id == "sunrun" || (net_req.secret_refs.len() == 0u64 && net_req.secret_headers.len() == 0u64) {
+        return false
+    }
+    let .Some(oref) = state.adapter_oauth.get_cloned(adapter_id) else {
+        return false
+    }
+    let expected_ref = "secret://${oref.secret_key}"
+    let expected_mirror_ref = "secret://${dm_adapter_mirror_slot(adapter_id, oref.secret_key)}"
+    let expected_ns_ref = "secret://${dm_namespaced_vault_slot(adapter_id, oref.secret_key)}"
+    let expected_bundle_mirror_ref: str = if oref.vault_name.starts_with(DM_OAUTH_BUNDLE_PREFIX) {
+        let bare = oref.vault_name[DM_OAUTH_BUNDLE_PREFIX.len()..oref.vault_name.len()].clone()
+        "secret://${dm_adapter_mirror_slot(adapter_id, bare)}"
+    } else {
+        ""
+    }
+    let expected_bundle_ref: str = if oref.vault_name.starts_with(DM_OAUTH_BUNDLE_PREFIX) {
+        let bare = oref.vault_name[DM_OAUTH_BUNDLE_PREFIX.len()..oref.vault_name.len()].clone()
+        "secret://${dm_namespaced_vault_slot(adapter_id, bare)}"
+    } else {
+        ""
+    }
+    let uses_oauth = false
+    for i in 0u64..net_req.secret_refs.len() {
+        let r = net_req.secret_refs[i]
+        if r == expected_ref
+            || r == expected_mirror_ref
+            || r == expected_ns_ref
+            || (expected_bundle_mirror_ref.len() > 0u64 && r == expected_bundle_mirror_ref)
+            || (expected_bundle_ref.len() > 0u64 && r == expected_bundle_ref)
+        {
+            uses_oauth = true
+            break
+        }
+    }
+    if !uses_oauth {
+        return false
+    }
+    let slot_empty = dm_vault_slot_is_empty_or_quotes(state.vault, oref.secret_key)
+    let cutoff_ns = std.i64.saturating_add(now_ns, 60_000_000_000i64)
+    let bundle_expired = false
+    let bundle_access_empty = false
+    let has_refresh = false
+    let taken_v2 = std.Option.take<wrath_vault.RustVaultV2>(mut state.vault_v2)
+    if taken_v2 is .Some(v2) {
+        if wrath_vault.rust_vault_get(v2, oref.vault_adapter, oref.vault_name) is .Some(rec) {
+            if rec.expires_at is .Some(exp_str) {
+                if dm_stat_parse_rfc3339_opt(exp_str) is .Some(exp_ns) {
+                    if exp_ns <= cutoff_ns {
+                        bundle_expired = true
+                    }
+                }
+            }
+            let txt = if rec.value_str.len() > 0u64 { rec.value_str.clone() } else { rec.value_json.clone() }
+            defer std.text.zeroize(mut txt)
+            if dm_extract_json_str_field(txt, "expires_at") is .Some(jexp) {
+                if dm_stat_parse_rfc3339_opt(jexp) is .Some(exp_ns) {
+                    if exp_ns <= cutoff_ns {
+                        bundle_expired = true
+                    }
+                }
+            }
+            if dm_extract_json_secret_field(txt, "refresh_token", "refresh_token_b64") is .Some(rt) {
+                let rt_buf = rt
+                defer std.text.zeroize(mut rt_buf)
+                if std.text.trim(rt_buf).len() > 0u64 {
+                    has_refresh = true
+                }
+            }
+            if dm_extract_json_secret_field(txt, "access_token", "access_token_b64") is .Some(at) {
+                let at_buf = at
+                defer std.text.zeroize(mut at_buf)
+                let at_trim = std.text.trim(at_buf)
+                if at_trim.len() == 0u64 || at_trim == "\"\"" {
+                    bundle_access_empty = true
+                }
+            } else if oref.vault_name.starts_with(DM_OAUTH_BUNDLE_PREFIX) {
+                bundle_access_empty = true
+            }
+        }
+    }
+    state.vault_v2 = move taken_v2
+    slot_empty || (has_refresh && (bundle_expired || bundle_access_empty))
+}
+
+/// Dispatches a single pure AdapterEffect with bounded reply-recursion depth.
+priv fn dm_dispatch_adapter_effect_inner(
+    mut state: DaemonState,
+    adapter_id: str,
+    effect: wrath_adapters.AdapterEffect,
+    now_ns: i64,
+    depth: u8,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    dm_sync_safety_profile_from_config(mut state)
+    if dm_is_adapter_disabled(state, adapter_id) {
+        return
+    }
+    match effect {
+        wrath_adapters.AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+            let mapped_path = dm_rewrite_adapter_path(state, adapter_id, path)
+            let parsed_path = dm_parse_path(mapped_path)?
+            let parsed_schema = dm_parse_schema(schema)?
+            let digest: [u8; 32] = std.crypto.sha256(payload_json)
+            let payload_hash_hex = std.enc.hex_32(digest)
+            let taint = if untrusted {
+                wrath_core.Taint.ExternalUntrusted
+            } else {
+                wrath_core.Taint.Clean
+            }
+            let causality = wrath_core.Causality {
+                caused_by: Option<wrath_core.EventId>.None
+                correlation_id: Option<wrath_core.CorrelationId>.None
+                hop_count: 0u16
+                taint: taint
+            }
+            let input = wrath_core.KernelInput.Emit {
+                actor_id: adapter_id.clone()
+                path: move parsed_path
+                schema: move parsed_schema
+                payload_json: payload_json.clone()
+                payload_hash_hex: move payload_hash_hex
+                causality: move causality
+            }
+            let _ = dm_step_kernel_csprng(mut state, input, now_ns)?
+        }
+        wrath_adapters.AdapterEffect.Request { path, schema, payload_json } => {
+            if dm_is_readonly_mode(state) {
+                dm_push_log(mut state, "info", "shadow", "suppressed adapter request from $adapter_id to $path")
+                return
+            }
+            let parsed_path = dm_parse_path(path)?
+            let parsed_schema = dm_parse_schema(schema)?
+            let req_cid = wrath_core.CorrelationId { id: dm_next_csprng_uuid(mut state)? }
+            let cid_str = wrath_core.uuid_to_canonical(req_cid.id)
+            let digest: [u8; 32] = std.crypto.sha256(payload_json)
+            let causality = wrath_core.Causality {
+                caused_by: Option<wrath_core.EventId>.None
+                correlation_id: Option<wrath_core.CorrelationId>.Some(req_cid)
+                hop_count: 0u16
+                taint: wrath_core.Taint.Clean
+            }
+            let input = wrath_core.KernelInput.Request {
+                actor_id: adapter_id.clone()
+                path: move parsed_path
+                schema: move parsed_schema
+                payload_json: payload_json.clone()
+                payload_hash_hex: std.enc.hex_32(digest)
+                causality: move causality
+                ttl_ns: DM_DEFAULT_REQ_TTL_NS
+            }
+            let _ = dm_step_kernel_csprng(mut state, input, now_ns)?
+            dm_enqueue_owner_command_with_cid(mut state, cid_str, path, schema, payload_json, 10_000u64)?
+        }
+        wrath_adapters.AdapterEffect.MountDevice { path, schemas_emitted, schemas_accepted, .. } => {
+            let mapped_path = dm_rewrite_adapter_path(state, adapter_id, path)
+            let parsed_path = dm_parse_path(mapped_path)?
+            let emitted = dm_parse_schema_list(schemas_emitted)?
+            let accepted = dm_parse_schema_list(schemas_accepted)?
+            let reserved_tid: Option<wrath_core.ThingId> = match state.reserved_identities.get_cloned(parsed_path.raw) {
+                .Some(ri) => {
+                    let candidate = wrath_core.ThingId { id: ri.uuid }
+                    if state.api.kernel.paths.by_id.contains(candidate) {
+                        Option<wrath_core.ThingId>.None
+                    } else {
+                        Option<wrath_core.ThingId>.Some(candidate)
+                    }
+                }
+                .None => Option<wrath_core.ThingId>.None
+            }
+            let input = wrath_core.KernelInput.MountThing {
+                actor_id: adapter_id.clone()
+                owner_id: adapter_id.clone()
+                path: parsed_path.clone()
+                thing_id: reserved_tid
+                schemas_emitted: move emitted
+                schemas_accepted: move accepted
+            }
+            let _ = dm_step_kernel_csprng(mut state, input, now_ns)?
+            dm_persist_thing_identity_if_new(mut state, parsed_path.raw, adapter_id, now_ns)
+            if adapter_id == "sunrun" {
+                dm_seed_sunrun_energy_daily_fact(mut state, move parsed_path, now_ns)
+            }
+        }
+        wrath_adapters.AdapterEffect.UnmountDevice { path } => {
+            let mapped_path = dm_rewrite_adapter_path(state, adapter_id, path)
+            let parsed_path = dm_parse_path(mapped_path)?
+            let input = wrath_core.KernelInput.Unmount {
+                actor_id: adapter_id.clone()
+                path: move parsed_path
+            }
+            let _ = dm_step_kernel_csprng(mut state, input, now_ns)?
+        }
+        wrath_adapters.AdapterEffect.ReplaceHardware { old_id, new_id } => {
+            let old_u = dm_parse_uuid(old_id)?
+            let new_u = dm_parse_uuid(new_id)?
+            let input = wrath_core.KernelInput.ReplaceHardware {
+                actor_id: adapter_id.clone()
+                old_thing_id: wrath_core.ThingId { id: old_u }
+                new_thing_id: wrath_core.ThingId { id: new_u }
+            }
+            let _ = dm_step_kernel_csprng(mut state, input, now_ns)?
+        }
+        wrath_adapters.AdapterEffect.HttpCall { req_id, req } => {
+            let policy = dm_find_adapter_egress(state, adapter_id)?
+            let net_req = dm_adapter_req_to_net(req)?
+            if dm_is_readonly_mode(state) {
+                if dm_is_actuation_http(req_id, net_req.method, net_req.path_and_query) {
+                    dm_push_log(mut state, "info", "shadow", "suppressed HTTP actuation for $adapter_id (${net_req.path_and_query})")
+                    return
+                }
+                if (adapter_id == "sunrun" && req_id == "sunrun_refresh")
+                    || req_id.contains("refresh")
+                    || (net_req.method == wrath_net.NetMethod.Post && net_req.path_and_query.ends_with("/token"))
+                {
+                    dm_log_shadow_oauth_skip_once(mut state, adapter_id)
+                    return
+                }
+            }
+            dm_strip_internal_headers(mut net_req)
+            let tls_opts = dm_tls_opts_for_adapter(state, adapter_id)
+            if adapter_id == "hue" && net_req.path_and_query == "/eventstream/clip/v2" {
+                dm_inject_net_secrets(state.broker, state.vault, adapter_id, mut net_req)?
+                let old_sse = std.Option.take<wrath_net.TlsSseStream>(mut state.hue_sse_stream)
+                match move old_sse {
+                    Option.Some(os) => {
+                        let s = os
+                        wrath_net.tls_sse_stream_close(mut s)
+                    }
+                    Option.None => {}
+                }
+                let conn_res: Result<wrath_net.TlsSseStream, wrath_net.NetError> = try wrath_net.tls_sse_stream_connect(
+                    net_req,
+                    policy,
+                    tls_opts,
+                    300_000u64,
+                )
+                dm_wipe_net_req_headers(mut net_req)
+                match move conn_res {
+                    Result.Ok { value: stream } => {
+                        state.hue_sse_stream = Option<wrath_net.TlsSseStream>.Some(move stream)
+                        state.hue_sse_stream_id = req_id.clone()
+                        dm_push_log(mut state, "info", "hue", "connected to Hue CLIP v2 eventstream")
+                        dm_notify_hue_sse_open(mut state, req_id, now_ns, depth)
+                    }
+                    Result.Err { error } => {
+                        fail DaemonError.NetFailed { detail: std.text.show(error) }
+                    }
+                }
+                return
+            }
+            if adapter_id == "sunrun"
+                && req_id == "sunrun_refresh"
+                && !dm_vault_has_key(state.vault, DM_SLOT_SUNRUN_REFRESH)
+                && dm_vault_has_key(state.vault, DM_SLOT_SUNRUN_ACCESS)
+            {
+                let synth = if depth == 0u8 {
+                    wrath_adapters.AdapterHttpResp {
+                        status: 200u16
+                        headers: Vec.new<wrath_adapters.AdapterHeader>()
+                        body: std.bytes.of_str("{\"expires_in\":3600}")
+                    }
+                } else {
+                    wrath_adapters.AdapterHttpResp {
+                        status: 401u16
+                        headers: Vec.new<wrath_adapters.AdapterHeader>()
+                        body: std.bytes.of_str("{\"error\":\"no_refresh_token\"}")
+                    }
+                }
+                let reply_in = wrath_adapters.AdapterInput.HttpReply {
+                    req_id: req_id.clone()
+                    resp: move synth
+                }
+                dm_deliver_adapter_reply(mut state, adapter_id, reply_in, now_ns, depth)?
+                return
+            }
+            if adapter_id == "sunrun" {
+                dm_prepare_sunrun_net_req(state.vault, req_id, mut net_req)
+            }
+            let did_proactive_refresh = false
+            if dm_oauth_needs_proactive_refresh(mut state, adapter_id, net_req, now_ns) {
+                if dm_is_readonly_mode(state) {
+                    dm_log_shadow_oauth_skip_once(mut state, adapter_id)
+                } else {
+                    did_proactive_refresh = dm_try_refresh_oauth_for_adapter(mut state, adapter_id, now_ns)
+                }
+            }
+            let retry_req = dm_clone_net_req(net_req)
+            dm_inject_net_secrets(state.broker, state.vault, adapter_id, mut net_req)?
+            let first_res: Result<wrath_net.NetResponse, wrath_net.NetError> = try wrath_net.http_execute_tls(
+                net_req,
+                policy,
+                tls_opts,
+            )
+            dm_wipe_net_req_headers(mut net_req)
+            let resp = match first_res {
+                Result.Ok { value } => value
+                Result.Err { error } => {
+                    fail DaemonError.NetFailed { detail: std.text.show(error) }
+                }
+            }
+            let do_oauth_refresh = if resp.status == 401u16 && !did_proactive_refresh {
+                if dm_is_readonly_mode(state) {
+                    if state.adapter_oauth.contains(adapter_id) {
+                        dm_log_shadow_oauth_skip_once(mut state, adapter_id)
+                    }
+                    false
+                } else {
+                    dm_try_refresh_oauth_for_adapter(mut state, adapter_id, now_ns)
+                }
+            } else {
+                false
+            }
+            let final_resp = if do_oauth_refresh {
+                dm_inject_net_secrets(state.broker, state.vault, adapter_id, mut retry_req)?
+                let second_res: Result<wrath_net.NetResponse, wrath_net.NetError> = try wrath_net.http_execute_tls(
+                    retry_req,
+                    policy,
+                    tls_opts,
+                )
+                dm_wipe_net_req_headers(mut retry_req)
+                match second_res {
+                    Result.Ok { value } => value
+                    Result.Err { error } => {
+                        fail DaemonError.NetFailed { detail: std.text.show(error) }
+                    }
+                }
+            } else {
+                resp
+            }
+            let synth_sunrun_ttl = false
+            let sunrun_hdr_access = false
+            let sunrun_body_has_exp = false
+            if adapter_id == "sunrun"
+                && req_id == "sunrun_refresh"
+                && final_resp.status >= 200u16
+                && final_resp.status < 300u16
+            {
+                let body_v0 = final_resp.body.view_of()
+                let (body_err, has_exp) = dm_sunrun_inspect_raw_body(body_v0)
+                sunrun_body_has_exp = has_exp
+                if !body_err {
+                    sunrun_hdr_access = dm_update_sunrun_tokens_from_headers(mut state, final_resp.headers, now_ns)
+                }
+                let body_v = final_resp.body.view_of()
+                synth_sunrun_ttl = dm_update_sunrun_tokens_from_body(mut state, body_v, now_ns)
+            }
+            let ad_resp = dm_net_resp_to_adapter(final_resp)
+            if synth_sunrun_ttl {
+                let ttl_secs: i64 = dm_sunrun_effective_synth_ttl_secs(state.vault, now_ns) ?? 3600i64
+                ad_resp.body = std.bytes.of_str("{\"expires_in\":${ttl_secs}}")
+            } else if sunrun_hdr_access && !sunrun_body_has_exp {
+                if dm_sunrun_effective_synth_ttl_secs(state.vault, now_ns) is .Some(ttl_secs) {
+                    ad_resp.body = std.bytes.of_str("{\"expires_in\":${ttl_secs}}")
+                }
+            }
+            let reply_in = wrath_adapters.AdapterInput.HttpReply {
+                req_id: req_id.clone()
+                resp: move ad_resp
+            }
+            dm_deliver_adapter_reply(mut state, adapter_id, reply_in, now_ns, depth)?
+        }
+        wrath_adapters.AdapterEffect.TcpSend { conn_id, host, port, data } => {
+            let policy = dm_find_adapter_egress(state, adapter_id)?
+            let data_view = data.view_of()
+            if dm_is_readonly_mode(state) && dm_is_actuation_tcp(data_view) {
+                dm_push_log(mut state, "info", "shadow", "suppressed TCP actuation for $adapter_id ($host:$port)")
+                return
+            }
+            if adapter_id == "lutron" && conn_id == "leap" {
+                let tls_opts = dm_tls_opts_for_adapter(state, adapter_id)
+                let taken = std.Option.take<wrath_net.TlsLineStream>(mut state.lutron_stream)
+                let stream: wrath_net.TlsLineStream = match move taken {
+                    Option.Some(s_raw) => {
+                        let s = s_raw
+                        if s.conn.is_open && !s.eof {
+                            s
+                        } else {
+                            wrath_net.tls_line_stream_close(mut s)
+                            try {
+                                wrath_net.tls_line_stream_connect(host, port, policy, tls_opts)?
+                            } catch {
+                                err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+                            }
+                        }
+                    }
+                    Option.None => try {
+                        wrath_net.tls_line_stream_connect(host, port, policy, tls_opts)?
+                    } catch {
+                        err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+                    }
+                }
+                let text = try {
+                    std.text.from_utf8_slice(data_view)?
+                } catch {
+                    std.Malformed { .. } => {
+                        wrath_net.tls_line_stream_close(mut stream)
+                        fail DaemonError.NetFailed { detail: "Lutron LEAP payload is not valid UTF-8" }
+                    }
+                }
+                let lines = std.text.split(text, "\n")
+                for i in 0u64..lines.len() {
+                    let line = std.text.trim(lines[i])
+                    if line.len() == 0u64 {
+                        continue
+                    }
+                    let send_res: Result<(), wrath_net.NetError> = try wrath_net.tls_line_stream_send_line(
+                        mut stream,
+                        line,
+                        5_000u64,
+                    )
+                    if send_res is Result.Err { error } {
+                        wrath_net.tls_line_stream_close(mut stream)
+                        fail DaemonError.NetFailed { detail: std.text.show(error) }
+                    }
+                }
+                state.lutron_stream = Option<wrath_net.TlsLineStream>.Some(move stream)
+                state.lutron_conn_id = conn_id.clone()
+                return
+            }
+            if dm_uses_persistent_tcp(adapter_id, conn_id) {
+                let cid = if conn_id.len() > 0u64 { conn_id.clone() } else { "default" }
+                let want_tls = dm_tcp_wants_tls(state, adapter_id, cid)
+                let tls_opts = dm_tls_opts_for_adapter(state, adapter_id)
+                let stream_opt: Option<wrath_net.DuplexTcpStream> = match dm_find_tcp_stream(state.tcp_streams, adapter_id, cid) {
+                    Option.Some(idx) => {
+                        let old_opt: Option<DmDuplexConn> = try {
+                            Option<DmDuplexConn>.Some(state.tcp_streams.remove(idx)?)
+                        } catch {
+                            std.NotFound { .. } => Option<DmDuplexConn>.None
+                        }
+                        match move old_opt {
+                            Option.Some(old_raw) => {
+                                let DmDuplexConn { adapter_id: _aid, conn_id: _cid, use_tls: old_tls, stream: old_s } = move old_raw
+                                if old_s.is_open && !old_s.eof && old_s.host == host && old_s.port == port && old_tls == want_tls {
+                                    Option<wrath_net.DuplexTcpStream>.Some(move old_s)
+                                } else {
+                                    wrath_net.duplex_tcp_close(mut old_s)
+                                    Option<wrath_net.DuplexTcpStream>.None
+                                }
+                            }
+                            Option.None => Option<wrath_net.DuplexTcpStream>.None
+                        }
+                    }
+                    Option.None => Option<wrath_net.DuplexTcpStream>.None
+                }
+                let stream: wrath_net.DuplexTcpStream = match move stream_opt {
+                    Option.Some(s) => move s
+                    Option.None => {
+                        if state.tcp_streams.len() >= DM_MAX_TCP_STREAMS {
+                            fail DaemonError.NetFailed { detail: "maximum persistent TCP streams reached" }
+                        }
+                        try {
+                            wrath_net.duplex_tcp_connect(host, port, want_tls, policy, tls_opts, DM_TRANSPORT_IO_TIMEOUT_MS)?
+                        } catch {
+                            err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+                        }
+                    }
+                }
+                let wr_res: Result<(), wrath_net.NetError> = try wrath_net.duplex_tcp_write_all(
+                    mut stream,
+                    data_view,
+                    DM_TRANSPORT_IO_TIMEOUT_MS,
+                )
+                if wr_res is Result.Err { error } {
+                    wrath_net.duplex_tcp_close(mut stream)
+                    fail DaemonError.NetFailed { detail: std.text.show(error) }
+                }
+                state.tcp_streams.push(DmDuplexConn {
+                    adapter_id: adapter_id.clone()
+                    conn_id: move cid
+                    use_tls: want_tls
+                    stream: move stream
+                })
+                return
+            }
+            let http_cfg = wrath_net.http_client_config_default()
+            let reply = try {
+                wrath_net.tcp_exchange(http_cfg, policy, host, port, data_view, wrath_net.TcpFrameCodec.Raw)?
+            } catch {
+                err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+            }
+            if reply.len() > 0u64 {
+                let reply_in = wrath_adapters.AdapterInput.TcpData {
+                    conn_id: conn_id.clone()
+                    data: move reply
+                }
+                dm_deliver_adapter_reply(mut state, adapter_id, reply_in, now_ns, depth)?
+            }
+        }
+        wrath_adapters.AdapterEffect.UdpSend { dst_addr, dst_port, data } => {
+            if dm_is_readonly_mode(state) {
+                return
+            }
+            let policy = dm_find_adapter_egress(state, adapter_id)?
+            let addrs = try {
+                wrath_net.resolve_and_pin_host(policy, dst_addr, dst_port, "udp")?
+            } catch {
+                err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+            }
+            let .Some(target_ip) = dm_first_ipv4_literal(addrs) else {
+                fail DaemonError.NetFailed { detail: "UDP destination '$dst_addr' did not resolve to an IPv4 address" }
+            }
+            let need_bcast = target_ip.ends_with(".255")
+            let sock_opt: Option<wrath_hw.UdpSocket> = match dm_find_udp_sock(state.udp_sockets, adapter_id) {
+                Option.Some(idx) => {
+                    let old_opt: Option<DmUdpSock> = try {
+                        Option<DmUdpSock>.Some(state.udp_sockets.remove(idx)?)
+                    } catch {
+                        std.NotFound { .. } => Option<DmUdpSock>.None
+                    }
+                    match move old_opt {
+                        Option.Some(old_raw) => {
+                            let DmUdpSock { adapter_id: _aid, socket: old_sock } = move old_raw
+                            if old_sock.is_open && (!need_bcast || old_sock.broadcast) {
+                                Option<wrath_hw.UdpSocket>.Some(move old_sock)
+                            } else {
+                                wrath_hw.udp_close(mut old_sock)
+                                Option<wrath_hw.UdpSocket>.None
+                            }
+                        }
+                        Option.None => Option<wrath_hw.UdpSocket>.None
+                    }
+                }
+                Option.None => Option<wrath_hw.UdpSocket>.None
+            }
+            let sock: wrath_hw.UdpSocket = match move sock_opt {
+                Option.Some(s) => move s
+                Option.None => {
+                    if state.udp_sockets.len() >= DM_MAX_UDP_SOCKETS {
+                        fail DaemonError.NetFailed { detail: "maximum UDP sockets reached" }
+                    }
+                    try {
+                        wrath_hw.udp_open(0u16, need_bcast)?
+                    } catch {
+                        err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+                    }
+                }
+            }
+            let data_view = data.view_of()
+            let send_res: Result<u64, wrath_hw.UdpError> = try wrath_hw.udp_send(mut sock, target_ip, dst_port, data_view)
+            if sock.is_open {
+                state.udp_sockets.push(DmUdpSock {
+                    adapter_id: adapter_id.clone()
+                    socket: move sock
+                })
+            }
+            if send_res is Result.Err { error } {
+                fail DaemonError.NetFailed { detail: std.text.show(error) }
+            }
+        }
+        wrath_adapters.AdapterEffect.ScheduleTimer { timer_id, delay_ms } => {
+            let next_ns = std.i64.saturating_add(now_ns, dm_ms_to_ns(delay_ms))
+            if timer_id.len() > 0u64 {
+                dm_upsert_adapter_timer(mut state, adapter_id, timer_id, next_ns)
+                let earliest = match dm_earliest_adapter_timer_ns(state, adapter_id) {
+                    .Some(t) => t
+                    .None => next_ns
+                }
+                dm_set_adapter_next_tick(mut state, adapter_id, earliest)?
+            } else {
+                dm_set_adapter_next_tick(mut state, adapter_id, next_ns)?
+            }
+        }
+        wrath_adapters.AdapterEffect.Log { level, message } => {
+            dm_push_log(mut state, level, adapter_id, message)
+        }
+        wrath_adapters.AdapterEffect.Respond { correlation_id, ok, payload_json } => {
+            dm_push_log(mut state, "info", adapter_id, "respond correlation=$correlation_id ok=$ok")
+            dm_record_adapter_response(mut state, adapter_id, correlation_id, ok, payload_json, now_ns)
+        }
+        wrath_adapters.AdapterEffect.SerialWrite { port_id, data } => {
+            if dm_is_readonly_mode(state) {
+                dm_push_log(mut state, "info", "shadow", "suppressed serial write to '$port_id'")
+                return
+            }
+            let dev_path = if port_id.len() > 0u64 { port_id.clone() } else { state.insteon_serial_path.clone() }
+            let taken = std.Option.take<wrath_hw.SerialPort>(mut state.insteon_serial)
+            let port: wrath_hw.SerialPort = match move taken {
+                Option.Some(p_raw) => {
+                    let p = p_raw
+                    if p.is_open && p.config.device_path == dev_path {
+                        p
+                    } else {
+                        wrath_hw.serial_close(mut p)
+                        try {
+                            wrath_hw.serial_open(wrath_hw.serial_config_plm_default(dev_path))?
+                        } catch {
+                            err => {
+                                let detail = "serial open '$dev_path': ${std.text.show(err)}"
+                                dm_push_log(mut state, "warn", adapter_id, detail)
+                                fail DaemonError.IoFailed { detail: move detail }
+                            }
+                        }
+                    }
+                }
+                Option.None => try {
+                    wrath_hw.serial_open(wrath_hw.serial_config_plm_default(dev_path))?
+                } catch {
+                    err => {
+                        let detail = "serial open '$dev_path': ${std.text.show(err)}"
+                        dm_push_log(mut state, "warn", adapter_id, detail)
+                        fail DaemonError.IoFailed { detail: move detail }
+                    }
+                }
+            }
+            let data_view = data.view_of()
+            let wr_res: Result<u64, wrath_hw.SerialError> = try wrath_hw.serial_write(
+                mut port,
+                data_view,
+                wrath_hw.HW_PLM_TIMEOUT_MS,
+            )
+            state.insteon_serial = Option<wrath_hw.SerialPort>.Some(move port)
+            if wr_res is Result.Err { error } {
+                let detail = "serial write '$dev_path': ${std.text.show(error)}"
+                dm_push_log(mut state, "warn", adapter_id, detail)
+                fail DaemonError.IoFailed { detail: move detail }
+            }
+        }
+        wrath_adapters.AdapterEffect.WsConnect { conn_id, url, headers, secret_headers, secret_refs } => {
+            let cid = if conn_id.len() > 0u64 { conn_id.clone() } else { "default" }
+            let auth_secret_ref: str = ""
+            let sh_len: u64 = if secret_headers.len() < secret_refs.len() { secret_headers.len() } else { secret_refs.len() }
+            for i in 0u64..sh_len {
+                if std.text.eq_ignore_ascii_case(secret_headers[i], "authorization") && secret_refs[i].starts_with("secret://") {
+                    auth_secret_ref = secret_refs[i].clone()
+                    break
+                }
+            }
+            if auth_secret_ref.len() == 0u64 {
+                for i in 0u64..headers.len() {
+                    if std.text.eq_ignore_ascii_case(headers[i].name, "authorization") && headers[i].value.starts_with("secret://") {
+                        auth_secret_ref = headers[i].value.clone()
+                        break
+                    }
+                }
+            }
+            let policy = dm_find_adapter_egress(state, adapter_id)?
+            let tls_opts = dm_tls_opts_for_adapter(state, adapter_id)
+            let net_headers = dm_inject_ws_headers(
+                state.broker,
+                state.vault,
+                adapter_id,
+                url,
+                headers,
+                secret_headers,
+                secret_refs,
+            )?
+            let conn_res: Result<wrath_net.WsClient, wrath_net.NetError> = try wrath_net.ws_connect(
+                url,
+                net_headers,
+                policy,
+                tls_opts,
+                DM_TRANSPORT_IO_TIMEOUT_MS,
+            )
+            dm_wipe_net_headers(mut net_headers)
+            let client: wrath_net.WsClient = match move conn_res {
+                Result.Ok { value } => move value
+                Result.Err { error } => fail DaemonError.NetFailed { detail: std.text.show(error) }
+            }
+            if dm_find_ws_conn(state.ws_clients, adapter_id, cid) is Option.Some(old_idx) {
+                let old_opt: Option<DmWsConn> = try {
+                    Option<DmWsConn>.Some(state.ws_clients.remove(old_idx)?)
+                } catch {
+                    std.NotFound { .. } => Option<DmWsConn>.None
+                }
+                if old_opt is Option.Some(old_raw) {
+                    let old = old_raw
+                    wrath_net.ws_close(mut old.client)
+                }
+            }
+            if state.ws_clients.len() >= DM_MAX_WS_CLIENTS {
+                wrath_net.ws_close(mut client)
+                fail DaemonError.NetFailed { detail: "maximum WebSocket client connections reached" }
+            }
+            state.ws_clients.push(DmWsConn {
+                adapter_id: adapter_id.clone()
+                conn_id: move cid
+                client: move client
+                url: url.clone()
+                auth_secret_ref: move auth_secret_ref
+            })
+        }
+        wrath_adapters.AdapterEffect.WsSend { conn_id, is_text, data } => {
+            let ws_check_view = data.view_of()
+            if dm_is_readonly_mode(state) && dm_is_actuation_ws(adapter_id, is_text, ws_check_view) {
+                dm_push_log(mut state, "info", "shadow", "suppressed WS write for $adapter_id")
+                return
+            }
+            let cid = if conn_id.len() > 0u64 { conn_id.clone() } else { "default" }
+            let .Some(idx) = dm_find_ws_conn(state.ws_clients, adapter_id, cid) else {
+                fail DaemonError.NetFailed { detail: "WebSocket connection '$cid' is not open for adapter '$adapter_id'" }
+            }
+            let entry = try {
+                state.ws_clients.remove(idx)?
+            } catch {
+                std.NotFound { .. } => fail DaemonError.NetFailed { detail: "WebSocket connection index out of bounds" }
+            }
+            let data_view = data.view_of()
+            if is_text {
+                let text = try {
+                    std.text.from_utf8_slice(data_view)?
+                } catch {
+                    std.Malformed { .. } => {
+                        state.ws_clients.push(move entry)
+                        fail DaemonError.NetFailed { detail: "WebSocket text payload is not valid UTF-8" }
+                    }
+                }
+                let send_res: Result<(), wrath_net.NetError> = try wrath_net.ws_send_text(
+                    mut entry.client,
+                    text,
+                    DM_TRANSPORT_IO_TIMEOUT_MS,
+                )
+                if send_res is Result.Err { error } {
+                    wrath_net.ws_close(mut entry.client)
+                    fail DaemonError.NetFailed { detail: std.text.show(error) }
+                }
+            } else {
+                let send_res: Result<(), wrath_net.NetError> = try wrath_net.ws_send_binary(
+                    mut entry.client,
+                    data_view,
+                    DM_TRANSPORT_IO_TIMEOUT_MS,
+                )
+                if send_res is Result.Err { error } {
+                    wrath_net.ws_close(mut entry.client)
+                    fail DaemonError.NetFailed { detail: std.text.show(error) }
+                }
+            }
+            if entry.client.is_open {
+                state.ws_clients.push(move entry)
+            } else {
+                wrath_net.ws_close(mut entry.client)
+            }
+        }
+        wrath_adapters.AdapterEffect.WsClose { conn_id } => {
+            let cid = if conn_id.len() > 0u64 { conn_id.clone() } else { "default" }
+            if dm_find_ws_conn(state.ws_clients, adapter_id, cid) is Option.Some(idx) {
+                let old_opt: Option<DmWsConn> = try {
+                    Option<DmWsConn>.Some(state.ws_clients.remove(idx)?)
+                } catch {
+                    std.NotFound { .. } => Option<DmWsConn>.None
+                }
+                if old_opt is Option.Some(old_raw) {
+                    let old = old_raw
+                    wrath_net.ws_close(mut old.client)
+                }
+            }
+        }
+        wrath_adapters.AdapterEffect.MqttConnect { conn_id, host, port, use_tls, client_id, username, password_ref, keepalive_secs } => {
+            let _ = dm_mqtt_connect_and_store(
+                mut state,
+                adapter_id,
+                conn_id,
+                host,
+                port,
+                use_tls,
+                client_id,
+                username,
+                password_ref,
+                keepalive_secs,
+            )?
+        }
+        wrath_adapters.AdapterEffect.MqttSubscribe { topic, qos } => {
+            let idx = dm_mqtt_ensure_conn(mut state, adapter_id)?
+            let entry = try {
+                state.mqtt_clients.remove(idx)?
+            } catch {
+                std.NotFound { .. } => fail DaemonError.NetFailed { detail: "MQTT connection index out of bounds" }
+            }
+            let sub_res: Result<(), wrath_net.NetError> = try wrath_net.mqtt_subscribe(
+                mut entry.client,
+                topic,
+                qos,
+                DM_TRANSPORT_IO_TIMEOUT_MS,
+            )
+            if entry.client.is_open {
+                state.mqtt_clients.push(move entry)
+            } else {
+                wrath_net.mqtt_close(mut entry.client)
+            }
+            if sub_res is Result.Err { error } {
+                fail DaemonError.NetFailed { detail: std.text.show(error) }
+            }
+        }
+        wrath_adapters.AdapterEffect.MqttPublish { topic, qos, retain, payload } => {
+            if dm_is_plugin_adapter(state, adapter_id) && payload.len() > wrath_net.MQTT_PLUGIN_MAX_PAYLOAD_BYTES {
+                fail DaemonError.NetFailed {
+                    detail: "MQTT publish payload (${payload.len()} bytes) exceeds plugin limit (${wrath_net.MQTT_PLUGIN_MAX_PAYLOAD_BYTES} bytes)"
+                }
+            }
+            if dm_is_readonly_mode(state) {
+                dm_push_log(mut state, "info", "shadow", "suppressed MQTT publish for $adapter_id ($topic)")
+                return
+            }
+            let idx = dm_mqtt_ensure_conn(mut state, adapter_id)?
+            let entry = try {
+                state.mqtt_clients.remove(idx)?
+            } catch {
+                std.NotFound { .. } => fail DaemonError.NetFailed { detail: "MQTT connection index out of bounds" }
+            }
+            let pay_view = payload.view_of()
+            let pub_res: Result<(), wrath_net.NetError> = try wrath_net.mqtt_publish(
+                mut entry.client,
+                topic,
+                pay_view,
+                qos,
+                retain,
+                DM_TRANSPORT_IO_TIMEOUT_MS,
+            )
+            if entry.client.is_open {
+                state.mqtt_clients.push(move entry)
+            } else {
+                wrath_net.mqtt_close(mut entry.client)
+            }
+            if pub_res is Result.Err { error } {
+                fail DaemonError.NetFailed { detail: std.text.show(error) }
+            }
+        }
+    }
+}
+
+/// Dispatches a single pure AdapterEffect (translating HttpCall/TcpSend/UdpSend to wrath_net and EmitFact/Mount to kernel).
+priv fn dm_dispatch_adapter_effect(
+    mut state: DaemonState,
+    adapter_id: str,
+    effect: wrath_adapters.AdapterEffect,
+    now_ns: i64,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    dm_dispatch_adapter_effect_inner(mut state, adapter_id, effect, now_ns, 0u8)?
+}
+

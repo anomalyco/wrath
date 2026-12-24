@@ -1,0 +1,856 @@
+namespace wrath_net
+
+/// Maximum HTTP/1.1 response body size accepted over TLS in bytes (8 MiB).
+pub const NET_TLS_MAX_BODY_BYTES: u64 = 8388608u64
+
+/// Maximum number of non-empty chunks accepted in a single TLS chunked HTTP/1.1 body.
+priv const NT_TLS_MAX_CHUNKS: u64 = 524288u64
+
+/// Maximum single TLS read poll slice in milliseconds so outer deadlines fire promptly.
+priv const NT_TLS_POLL_SLICE_MS: u64 = 1000u64
+
+/// TLS 1.2/1.3, mTLS, and SPKI pinning options for outbound `wrath_net` requests and streams.
+/// Empty `ca_pem_path` with `insecure_pin_only == false` verifies against the system trust store.
+/// Empty `cert_pem_path` and `key_pem_path` disables mTLS client authentication.
+@derive(Eq, Show, std.Json)
+pub struct TlsRequestOpts {
+    pub ca_pem_path: str
+    pub cert_pem_path: str
+    pub key_pem_path: str
+    pub spki_pins: Vec<wrath_hw.SpkiPin>
+    pub insecure_pin_only: bool
+    pub timeout_ms: u32
+    pub server_name: str = ""
+    pub require_tls: bool = false
+}
+
+/// Returns default TLS request options (system trust roots, no mTLS, no pins, default timeout).
+pub fn tls_request_opts_default() -> TlsRequestOpts {
+    TlsRequestOpts {
+        ca_pem_path: ""
+        cert_pem_path: ""
+        key_pem_path: ""
+        spki_pins: Vec.new<wrath_hw.SpkiPin>()
+        insecure_pin_only: false
+        timeout_ms: 0u32
+        server_name: ""
+        require_tls: false
+    }
+}
+
+/// Returns true when opts requires TLS (explicitly or via CA, client cert/key, SPKI pin, or server_name).
+priv fn nt_tls_opts_require_tls(opts: TlsRequestOpts) -> bool {
+    opts.require_tls
+        || opts.ca_pem_path.len() > 0u64
+        || opts.cert_pem_path.len() > 0u64
+        || opts.key_pem_path.len() > 0u64
+        || !opts.spki_pins.is_empty()
+        || opts.insecure_pin_only
+        || std.text.trim(opts.server_name).len() > 0u64
+}
+
+/// Returns true if byte slice haystack contains the exact ASCII byte sequence needle.
+priv fn nt_tls_bytes_contains(haystack: [u8], needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    let hlen: u64 = haystack.len()
+    if nlen == 0u64 || nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen + 1u64
+    for i in 0u64..limit {
+        let matched: bool = true
+        for j in 0u64..nlen {
+            if haystack[i + j] != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when req carries OAuth token/refresh credentials that must never traverse plaintext HTTP.
+priv fn nt_tls_is_token_request(req: NetRequest) -> bool {
+    if nt_has_header_ci(req.headers, "RefreshToken") {
+        return true
+    }
+    if std.text.contains(req.path_and_query, "refresh_token=") {
+        return true
+    }
+    let body_slice: [u8] = req.body.view_of()
+    nt_tls_bytes_contains(body_slice, "grant_type=refresh_token")
+        || nt_tls_bytes_contains(body_slice, "refresh_token=")
+        || nt_tls_bytes_contains(body_slice, "\"refresh_token\"")
+        || nt_tls_bytes_contains(body_slice, "code_verifier=")
+}
+
+/// Returns the trimmed explicit `opts.server_name` when non-empty, else `default_host`.
+/// IP literals remain guarded against RFC 6066 SNI emission inside `wrath_hw_shim.c`.
+priv fn nt_tls_effective_server_name(default_host: str, opts: TlsRequestOpts) -> str {
+    let trimmed: str = std.text.trim(opts.server_name)
+    if trimmed.len() > 0u64 {
+        trimmed
+    } else {
+        default_host.clone()
+    }
+}
+
+/// Returns the default TCP port for an already-lowercased `"http"` or `"https"` scheme.
+priv fn nt_tls_default_port(scheme: str) -> u16 {
+    if scheme == "https" { 443u16 } else { 80u16 }
+}
+
+/// Returns true if the authority portion of a full `scheme://authority...` URL contains `'@'`.
+priv fn nt_tls_authority_has_at(raw_url: str) -> bool {
+    let n: u64 = raw_url.len()
+    let sep_opt: Option<u64> = std.text.find_sub_in(raw_url, 0u64, n, "://")
+    let start: u64 = match sep_opt {
+        Option.Some(idx) => idx + 3u64
+        Option.None => return false
+    }
+    for i in start..n {
+        let b: u8 = raw_url.byte(i)
+        if b == 64u8 {
+            return true
+        }
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            return false
+        }
+    }
+    false
+}
+
+/// Validates and canonicalizes a bare or bracketed host literal (lowercase, no brackets, no `:port`).
+priv fn nt_tls_parse_host(raw: str) -> str fails { NetError } {
+    let n: u64 = raw.len()
+    if !nt_is_valid_host_chars(raw) || std.text.contains(raw, "://") {
+        fail NetError.Malformed { detail: "invalid host in request" }
+    }
+    let has_open: bool = raw.byte(0u64) == 91u8
+    let has_close: bool = raw.byte(n - 1u64) == 93u8
+    if has_open != has_close {
+        fail NetError.Malformed { detail: "mismatched brackets in host" }
+    }
+    let bare: str = nt_strip_brackets(raw)
+    if bare.len() == 0u64 || nt_str_has_byte(bare, 91u8) || nt_str_has_byte(bare, 93u8) {
+        fail NetError.Malformed { detail: "invalid bracketed host" }
+    }
+    if nt_str_has_byte(bare, 58u8) {
+        if !(nt_try_parse_ip(bare) is Option.Some(std.sys.IpAddr.V6(_))) {
+            fail NetError.Malformed { detail: "non-IPv6 host must not contain ':'" }
+        }
+    } else if has_open {
+        fail NetError.Malformed { detail: "bracketed host must be an IPv6 literal" }
+    }
+    std.text.ascii_lower_str(bare)
+}
+
+/// Validates an HTTP/1.1 origin-form request target (`path_and_query`).
+priv fn nt_tls_validate_target(target: str) fails { NetError } {
+    let n: u64 = target.len()
+    if n == 0u64 || target.byte(0u64) != 47u8 {
+        fail NetError.Malformed { detail: "HTTP request path must start with '/'" }
+    }
+    for i in 0u64..n {
+        let b: u8 = target.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 35u8 {
+            fail NetError.Malformed { detail: "HTTP request path contains whitespace, control byte, or fragment" }
+        }
+    }
+}
+
+/// Normalizes a NetRequest's `(scheme, host, port, path_and_query)` fields or full URL in `host`.
+priv fn nt_tls_normalize_request(req: NetRequest) -> NetRequest fails { NetError } {
+    let scheme: str = ""
+    let host: str = ""
+    let port: u16 = 0u16
+    let target: str = ""
+    if req.scheme.len() == 0u64 {
+        if nt_tls_authority_has_at(req.host) {
+            fail NetError.Malformed { detail: "URL userinfo is forbidden" }
+        }
+        let u: std.url.Url = try {
+            std.url.parse(req.host)?
+        } catch {
+            std.Malformed { .. } => fail NetError.Malformed { detail: "invalid request URL" }
+        }
+        if u.userinfo.len() > 0u64 || u.fragment is Option.Some { .. } {
+            fail NetError.Malformed { detail: "URL userinfo and fragment are forbidden" }
+        }
+        if u.scheme != "http" && u.scheme != "https" {
+            fail NetError.Malformed { detail: "unsupported URL scheme (expected http or https)" }
+        }
+        scheme = u.scheme.clone()
+        host = nt_tls_parse_host(u.host)?
+        port = match u.port {
+            Option.Some(p) => {
+                if p == 0u16 {
+                    fail NetError.Malformed { detail: "URL port must be > 0" }
+                }
+                p
+            }
+            Option.None => nt_tls_default_port(scheme)
+        }
+        if req.port != 0u16 && req.port != port {
+            fail NetError.Malformed { detail: "request port disagrees with URL port" }
+        }
+        target = match u.query {
+            Option.Some(q) => "${u.path}?${q}"
+            Option.None => u.path.clone()
+        }
+        if req.path_and_query.len() > 0u64 && req.path_and_query != target {
+            fail NetError.Malformed { detail: "request path_and_query disagrees with URL target" }
+        }
+    } else {
+        if std.text.eq_ignore_ascii_case(req.scheme, "http") {
+            scheme = "http"
+        } else if std.text.eq_ignore_ascii_case(req.scheme, "https") {
+            scheme = "https"
+        } else {
+            fail NetError.Malformed { detail: "unsupported URL scheme (expected http or https)" }
+        }
+        host = nt_tls_parse_host(req.host)?
+        port = if req.port != 0u16 { req.port } else { nt_tls_default_port(scheme) }
+        target = req.path_and_query.clone()
+    }
+    nt_tls_validate_target(target)?
+    NetRequest {
+        method: req.method
+        scheme: move scheme
+        host: move host
+        port: port
+        path_and_query: move target
+        headers: req.headers.clone()
+        secret_headers: req.secret_headers.clone()
+        secret_refs: req.secret_refs.clone()
+        body: req.body.clone()
+        timeout_ms: req.timeout_ms
+        max_response_bytes: req.max_response_bytes
+    }
+}
+
+/// Picks the first validated IP literal from `addrs`, unwrapping strictly `::ffff:0:0/96` to IPv4.
+priv fn nt_tls_first_ip_literal(addrs: Vec<str>, host: str) -> str fails { NetError } {
+    for i in 0u64..addrs.len() {
+        match nt_try_parse_ip(addrs[i]) {
+            Option.Some(std.sys.IpAddr.V4(v4)) => return v4.text()
+            Option.Some(std.sys.IpAddr.V6(v6)) => {
+                if nt_v6_mapped_v4(v6) is Option.Some(v4) {
+                    return v4.text()
+                }
+                return v6.text()
+            }
+            Option.None => {}
+        }
+    }
+    fail NetError.DnsFailed { host: host.clone(), detail: "no valid IP address resolved" }
+}
+
+/// Resolves the effective request timeout in milliseconds for TLS calls.
+priv fn nt_tls_effective_timeout_ms(
+    req_timeout_ms: u64,
+    opts_timeout_ms: u32,
+    policy: wrath_sdk.EgressPolicy,
+) -> u64 {
+    let opts_ms: u64 = opts_timeout_ms.to_u64()
+    let base_ms: u64 = if opts_ms == 0u64 && policy.request_timeout_ms == 0u64 {
+        wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    } else {
+        effective_timeout_ms(opts_ms, policy.request_timeout_ms)
+    }
+    effective_timeout_ms(req_timeout_ms, base_ms)
+}
+
+/// Resolves the effective connect timeout in milliseconds, bounded by `timeout_ms`.
+priv fn nt_tls_effective_connect_ms(
+    opts_timeout_ms: u32,
+    policy: wrath_sdk.EgressPolicy,
+    timeout_ms: u64,
+) -> u64 {
+    let opts_ms: u64 = opts_timeout_ms.to_u64()
+    let raw: u64 = if opts_ms == 0u64 && policy.connect_timeout_ms == 0u64 {
+        wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+    } else {
+        effective_timeout_ms(opts_ms, policy.connect_timeout_ms)
+    }
+    std.num.min<u64>(raw, timeout_ms)
+}
+
+/// Resolves the effective TLS response body cap (0 defaults to 8 MiB; clamped to 8 MiB).
+priv fn nt_tls_effective_max_body(req_max: u64) -> u64 {
+    if req_max == 0u64 {
+        NET_TLS_MAX_BODY_BYTES
+    } else {
+        std.num.min<u64>(req_max, NET_TLS_MAX_BODY_BYTES)
+    }
+}
+
+/// Returns remaining milliseconds before `deadline_ns` (at least 1 while strictly before deadline).
+priv fn nt_tls_remaining_ms(
+    deadline_ns: u64,
+    operation: str,
+    timeout_ms: u64,
+) -> u64 needs { std.sys.Clock } fails { NetError } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail NetError.Timeout { operation: operation.clone(), timeout_ms: timeout_ms }
+    }
+    let rem_ms: u64 = (deadline_ns - now) / 1_000_000u64
+    if rem_ms == 0u64 { 1u64 } else { rem_ms }
+}
+
+/// Returns remaining milliseconds before `deadline_ns`, or 0 once reached.
+priv fn nt_tls_remaining_ms_or_zero(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return 0u64
+    }
+    let rem_ms: u64 = (deadline_ns - now) / 1_000_000u64
+    if rem_ms == 0u64 { 1u64 } else { rem_ms }
+}
+
+/// Maps a `wrath_hw.TlsCompatError` into a structured `NetError`.
+priv fn nt_map_tls_err(err: wrath_hw.TlsCompatError, operation: str, timeout_ms: u64) -> NetError {
+    match err {
+        wrath_hw.TlsCompatError.Unwired => NetError.Unwired
+        wrath_hw.TlsCompatError.UnsupportedOnPlatform { detail } => {
+            NetError.TlsUnsupported { detail: detail.clone() }
+        }
+        wrath_hw.TlsCompatError.InvalidPem { detail } => {
+            NetError.Malformed { detail: "${operation}: ${detail}" }
+        }
+        wrath_hw.TlsCompatError.InvalidPin { detail } => {
+            NetError.Malformed { detail: "${operation}: ${detail}" }
+        }
+        wrath_hw.TlsCompatError.ConfigRejected { detail } => {
+            NetError.Malformed { detail: "${operation}: ${detail}" }
+        }
+        wrath_hw.TlsCompatError.PinMismatch { host, expected, actual } => {
+            NetError.Io {
+                detail: "${operation}: TLS SPKI pin mismatch for ${host} (expected ${expected}, got ${actual})"
+            }
+        }
+        wrath_hw.TlsCompatError.HandshakeFailed { detail } => {
+            NetError.Io { detail: "${operation}: ${detail}" }
+        }
+        wrath_hw.TlsCompatError.IoFailed { detail } => {
+            if std.text.contains(detail, "timed out") {
+                NetError.Timeout { operation: operation.clone(), timeout_ms: timeout_ms }
+            } else {
+                NetError.Io { detail: "${operation}: ${detail}" }
+            }
+        }
+    }
+}
+
+/// Translates `TlsRequestOpts` into a validated `wrath_hw.TlsCompatConfig` (TLS 1.2+ minimum).
+priv fn nt_tls_build_config(
+    sni: str,
+    pinned_ip: str,
+    port: u16,
+    opts: TlsRequestOpts,
+    connect_ms: u64,
+) -> wrath_hw.TlsCompatConfig fails { NetError } {
+    let has_ca: bool = opts.ca_pem_path.len() > 0u64
+    let has_cert: bool = opts.cert_pem_path.len() > 0u64
+    let has_key: bool = opts.key_pem_path.len() > 0u64
+    if has_cert != has_key {
+        fail NetError.Malformed {
+            detail: "cert_pem_path and key_pem_path must both be set or both be empty"
+        }
+    }
+    if opts.insecure_pin_only && opts.spki_pins.is_empty() {
+        fail NetError.Malformed {
+            detail: "insecure_pin_only requires at least one SPKI pin"
+        }
+    }
+    if opts.insecure_pin_only && has_ca {
+        fail NetError.Malformed {
+            detail: "insecure_pin_only cannot be combined with ca_pem_path"
+        }
+    }
+    let use_system_roots: bool = !has_ca && !opts.insecure_pin_only
+    let ca_opt: Option<str> = if has_ca {
+        Option<str>.Some(opts.ca_pem_path.clone())
+    } else {
+        Option<str>.None
+    }
+    let cert_opt: Option<str> = if has_cert {
+        Option<str>.Some(opts.cert_pem_path.clone())
+    } else {
+        Option<str>.None
+    }
+    let key_opt: Option<str> = if has_key {
+        Option<str>.Some(opts.key_pem_path.clone())
+    } else {
+        Option<str>.None
+    }
+    let ip_opt: Option<str> = if pinned_ip.len() > 0u64 {
+        Option<str>.Some(pinned_ip.clone())
+    } else {
+        Option<str>.None
+    }
+    let cfg = wrath_hw.TlsCompatConfig {
+        host: sni.clone()
+        port: port
+        min_version_minor: 3u8
+        spki_pins: opts.spki_pins.clone()
+        has_client_cert: has_cert
+        ca_pem_path: move ca_opt
+        connect_timeout_ms: connect_ms
+        connect_ip: move ip_opt
+        client_cert_pem_path: move cert_opt
+        client_key_pem_path: move key_opt
+        use_system_roots: use_system_roots
+    }
+    try {
+        wrath_hw.tls_compat_validate_config(cfg)?
+    } catch {
+        err => fail nt_map_tls_err(err, "tls_config", connect_ms)
+    }
+    cfg
+}
+
+/// Defense-in-depth constant-time check that `verified_b64` matches an SPKI pin bound to `host`.
+priv fn nt_tls_verify_conn_pin(
+    host: str,
+    pins: Vec<wrath_hw.SpkiPin>,
+    verified_b64: str,
+) fails { NetError } {
+    if verified_b64.len() == 0u64 {
+        fail NetError.Io { detail: "tls_connect: missing verified peer SPKI pin digest" }
+    }
+    let matched: bool = false
+    for i in 0u64..pins.len() {
+        if pins[i].host.len() > 0u64 && std.text.eq_ignore_ascii_case(pins[i].host, host) {
+            if std.crypto.ct_eq(verified_b64, pins[i].sha256_b64) {
+                matched = true
+            }
+        }
+    }
+    if !matched {
+        fail NetError.Io { detail: "tls_connect: TLS SPKI pin mismatch for ${host}" }
+    }
+}
+
+/// Opens a TLS 1.2/1.3 connection to `pinned_ip:port` using `sni`, enforcing `spki_pins` via `ct_eq`.
+priv fn nt_tls_connect_pinned(
+    sni: str,
+    pinned_ip: str,
+    port: u16,
+    opts: TlsRequestOpts,
+    connect_ms: u64,
+) -> wrath_hw.TlsCompatConn needs { wrath_hw.WrathHwSys } fails { NetError } {
+    let tls_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config(sni, pinned_ip, port, opts, connect_ms)?
+    let conn: wrath_hw.TlsCompatConn = try {
+        wrath_hw.tls_compat_connect(tls_cfg)?
+    } catch {
+        err => fail nt_map_tls_err(err, "tls_connect", connect_ms)
+    }
+    if !opts.spki_pins.is_empty() {
+        try {
+            nt_tls_verify_conn_pin(sni, opts.spki_pins, conn.verified_pin_b64)?
+        } catch {
+            err => {
+                wrath_hw.tls_compat_close(mut conn)
+                fail err
+            }
+        }
+    }
+    conn
+}
+
+/// Writes every byte of `data` over `conn` before `deadline_ns`.
+priv fn nt_tls_write_all(
+    mut conn: wrath_hw.TlsCompatConn,
+    data: [u8],
+    deadline_ns: u64,
+    timeout_ms: u64,
+) needs { std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    let total: u64 = data.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        let rem_ms: u64 = nt_tls_remaining_ms(deadline_ns, "tls_write", timeout_ms)?
+        let wrote: u64 = try {
+            wrath_hw.tls_compat_write(mut conn, data[sent..total], rem_ms)?
+        } catch {
+            err => fail nt_map_tls_err(err, "tls_write", timeout_ms)
+        }
+        if wrote == 0u64 {
+            fail NetError.Io { detail: "tls_write: zero-byte write" }
+        }
+        if wrote > total - sent {
+            fail NetError.Io { detail: "tls_write: write advance exceeded remaining bytes" }
+        }
+        sent += wrote
+    }
+}
+
+/// Reads at least one byte or clean EOF from `conn` before `deadline_ns`.
+priv fn nt_tls_read_some(
+    mut conn: wrath_hw.TlsCompatConn,
+    max_bytes: u64,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) -> Option<Vec<u8>> needs { std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    loop {
+        let rem_ms: u64 = nt_tls_remaining_ms(deadline_ns, "tls_read", timeout_ms)?
+        let step_ms: u64 = std.num.min<u64>(rem_ms, NT_TLS_POLL_SLICE_MS)
+        let got: Option<Vec<u8>> = try {
+            wrath_hw.tls_compat_read(mut conn, max_bytes, step_ms)?
+        } catch {
+            err => fail nt_map_tls_err(err, "tls_read", timeout_ms)
+        }
+        match move got {
+            Option.None => return Option<Vec<u8>>.None
+            Option.Some(chunk) => {
+                if chunk.len() > 0u64 {
+                    return Option<Vec<u8>>.Some(move chunk)
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a chunked HTTP/1.1 body up to `max_body_bytes` (clamped to `NET_TLS_MAX_BODY_BYTES`).
+priv fn nt_tls_decode_chunked(
+    raw: [u8],
+    max_body_bytes: u64,
+) -> NtChunkedDecoded fails { NetError } {
+    let limit: u64 = std.num.min<u64>(max_body_bytes, NET_TLS_MAX_BODY_BYTES)
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let chunks: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let crlf: u64 = match nt_find_crlf(raw, pos) {
+            Option.Some(idx) => idx
+            Option.None => fail NetError.Malformed { detail: "unterminated chunk size line" }
+        }
+        let line: [u8] = raw[pos..crlf]
+        if line.len() > NT_MAX_CHUNK_LINE_BYTES {
+            fail NetError.Malformed { detail: "chunk size line too long" }
+        }
+        if nt_bytes_has_ctl_crlf_nul(line) {
+            fail NetError.Malformed { detail: "invalid control byte in chunk size line" }
+        }
+        let semi: u64 = match nt_find_byte(line, 0u64, 59u8) {
+            Option.Some(idx) => idx
+            Option.None => line.len()
+        }
+        let size_bytes: [u8] = nt_trim_trailing_ows_bytes(line[0u64..semi])
+        let chunk_size: u64 = nt_parse_hex_u64_bytes(size_bytes)?
+        pos = crlf + 2u64
+        if chunk_size == 0u64 {
+            let trailers: u32 = 0u32
+            let trailer_bytes: u64 = 0u64
+            loop {
+                let t_crlf: u64 = match nt_find_crlf(raw, pos) {
+                    Option.Some(idx) => idx
+                    Option.None => fail NetError.Malformed { detail: "unterminated chunked trailer" }
+                }
+                if t_crlf == pos {
+                    return NtChunkedDecoded {
+                        body: std.bytes.Bytes.into_vec(move out)
+                        consumed: pos + 2u64
+                    }
+                }
+                let t_line: [u8] = raw[pos..t_crlf]
+                if t_line.len() > NT_MAX_CHUNK_LINE_BYTES {
+                    fail NetError.Malformed { detail: "chunked trailer line too long" }
+                }
+                if nt_bytes_has_ctl_crlf_nul(t_line) {
+                    fail NetError.Malformed { detail: "invalid control byte in chunked trailer" }
+                }
+                if trailers >= NT_MAX_CHUNK_TRAILERS {
+                    fail NetError.Malformed { detail: "too many chunked trailers" }
+                }
+                if t_line.len() > NT_MAX_HEADER_BYTES - trailer_bytes {
+                    fail NetError.Malformed { detail: "chunked trailers exceed size limit" }
+                }
+                trailer_bytes += t_line.len()
+                trailers += 1u32
+                pos = t_crlf + 2u64
+            }
+        }
+        if chunks >= NT_TLS_MAX_CHUNKS {
+            fail NetError.Malformed { detail: "too many HTTP chunks" }
+        }
+        chunks += 1u64
+        if chunk_size > limit {
+            fail NetError.BodyTooLarge { len: chunk_size, limit: limit }
+        }
+        let cur_len: u64 = out.len()
+        if chunk_size > limit - cur_len {
+            fail NetError.BodyTooLarge { len: cur_len + chunk_size, limit: limit }
+        }
+        if chunk_size > n - pos || (n - pos) - chunk_size < 2u64 {
+            fail NetError.Malformed { detail: "truncated chunk payload" }
+        }
+        out.push_bytes(raw[pos..(pos + chunk_size)])
+        pos += chunk_size
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            fail NetError.Malformed { detail: "missing CRLF after chunk payload" }
+        }
+        pos += 2u64
+    }
+}
+
+/// Decodes an HTTP/1.1 response up to `max_body_bytes` (clamped to 8 MiB for TLS responses).
+priv fn nt_tls_decode_response(
+    raw: [u8],
+    max_body_bytes: u64,
+    max_headers: u32,
+) -> DecodedHttpResponse fails { NetError } {
+    let body_limit: u64 = std.num.min<u64>(max_body_bytes, NET_TLS_MAX_BODY_BYTES)
+    let offset: u64 = 0u64
+    let interim_count: u32 = 0u32
+    loop {
+        let cur: [u8] = raw[offset..raw.len()]
+        let head: NtResponseHead = nt_decode_response_head(cur, max_headers)?
+        let abs_body_start: u64 = offset + head.body_start
+        if nt_status_is_interim(head.status) {
+            let _ = nt_inspect_framing(head.headers)?
+            interim_count += 1u32
+            if interim_count > NT_MAX_INTERIM_RESPONSES {
+                fail NetError.Malformed { detail: "too many interim 1xx HTTP responses" }
+            }
+            offset = abs_body_start
+            continue
+        }
+        let framing: NtBodyFraming = nt_inspect_framing(head.headers)?
+        let rest: [u8] = cur[head.body_start..cur.len()]
+        let body: Vec<u8> = Vec.new<u8>()
+        let consumed: u64 = abs_body_start
+        if nt_status_has_no_body(head.status) {
+            consumed = abs_body_start
+        } else if framing.has_chunked {
+            let dec: NtChunkedDecoded = nt_tls_decode_chunked(rest, body_limit)?
+            body = dec.body
+            consumed = abs_body_start + dec.consumed
+        } else if framing.has_content_length {
+            if framing.content_length > body_limit {
+                fail NetError.BodyTooLarge { len: framing.content_length, limit: body_limit }
+            }
+            if rest.len() < framing.content_length {
+                fail NetError.Malformed { detail: "truncated HTTP response body" }
+            }
+            body = nt_slice_to_vec(rest[0u64..framing.content_length])
+            consumed = abs_body_start + framing.content_length
+        } else {
+            if rest.len() > body_limit {
+                fail NetError.BodyTooLarge { len: rest.len(), limit: body_limit }
+            }
+            body = nt_slice_to_vec(rest)
+            consumed = raw.len()
+        }
+        return DecodedHttpResponse {
+            response: NetResponse {
+                status: head.status
+                reason: head.reason
+                headers: head.headers
+                body: body
+            }
+            consumed: consumed
+        }
+    }
+}
+
+/// Returns true if a buffered chunked body already terminates cleanly (or exceeded `max_body`).
+priv fn nt_tls_chunked_ready(raw: [u8], body_start: u64, max_body: u64) -> bool {
+    let n: u64 = raw.len()
+    if n < nt_sat_add(body_start, 5u64) {
+        return false
+    }
+    if raw[n - 4u64] != 13u8
+        || raw[n - 3u64] != 10u8
+        || raw[n - 2u64] != 13u8
+        || raw[n - 1u64] != 10u8
+    {
+        return false
+    }
+    let res: Result<NtChunkedDecoded, NetError> = try nt_tls_decode_chunked(raw[body_start..n], max_body)
+    res is Result.Ok { .. } || res is Result.Err { error: NetError.BodyTooLarge { .. } }
+}
+
+/// Executes a single egress-pinned HTTP/1.1 request over plain TCP (`http://`) or TLS 1.2/1.3 (`https://`).
+/// Resolves DNS once, validates every returned IP against `policy` (including `::ffff:` mapped IPv6),
+/// pins the first allowed IP literal, enforces `spki_pins` via constant-time comparison, sends
+/// `Connection: close`, bounds responses to 8 MiB, closes the TLS handle via `defer`, and rejects 3xx redirects.
+pub fn http_execute_tls(
+    req: NetRequest,
+    policy: wrath_sdk.EgressPolicy,
+    opts: TlsRequestOpts,
+) -> NetResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if req.secret_refs.len() > 0u64 || req.secret_headers.len() > 0u64 {
+        fail NetError.VaultFailed { detail: "secret_refs are not supported by http_execute_tls" }
+    }
+    let norm: NetRequest = nt_tls_normalize_request(req)?
+    let empty_headers: Vec<NetHeader> = Vec.new<NetHeader>()
+    nt_validate_outbound_headers(norm.headers, empty_headers)?
+    if http_find_header(norm.headers, "Connection") is Option.Some(conn_val) {
+        if !std.text.eq_ignore_ascii_case(conn_val, "close") {
+            fail NetError.Malformed { detail: "Connection header must be 'close' for http_execute_tls" }
+        }
+    }
+    let timeout_ms: u64 = nt_tls_effective_timeout_ms(norm.timeout_ms, opts.timeout_ms, policy)
+    let connect_ms: u64 = nt_tls_effective_connect_ms(opts.timeout_ms, policy, timeout_ms)
+    if norm.scheme == "http" {
+        if nt_tls_opts_require_tls(opts) {
+            fail NetError.EgressDenied {
+                host: norm.host.clone()
+                port: norm.port
+                scheme: "http"
+                detail: "TLS required; plaintext http downgrade is forbidden"
+            }
+        }
+        if nt_tls_is_token_request(norm) {
+            fail NetError.EgressDenied {
+                host: norm.host.clone()
+                port: norm.port
+                scheme: "http"
+                detail: "OAuth token requests require https; plaintext http is forbidden"
+            }
+        }
+        let cfg: HttpClientConfig = http_client_config_default()
+        cfg.connect_timeout_ms = connect_ms
+        cfg.request_timeout_ms = timeout_ms
+        cfg.allow_insecure_http = nt_policy_allows_http_host(policy, norm.host, norm.port)
+        nt_check_http_scheme(cfg, policy, norm.host, norm.port, "http")?
+        let addrs: Vec<str> = resolve_and_pin_host(policy, norm.host, norm.port, "http")?
+        nt_check_insecure_addrs(cfg, policy, addrs, norm.host, norm.port, "http")?
+        let ip_bits: u32 = nt_first_ipv4_bits(addrs, norm.host)?
+        return nt_http_execute_pinned(cfg, policy, norm, empty_headers, ip_bits)?
+    }
+    // Validate TLS options before touching DNS so invalid option combinations fail closed fast.
+    let tls_sni: str = nt_tls_effective_server_name(norm.host, opts)
+    let _pre_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config(tls_sni, "", norm.port, opts, connect_ms)?
+    let addrs: Vec<str> = resolve_and_pin_host(policy, norm.host, norm.port, "https")?
+    let pinned_ip: str = nt_tls_first_ip_literal(addrs, norm.host)?
+    let wire: Vec<u8> = http_encode_request(norm, empty_headers, "wrath/0.2")?
+    let wire_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire)
+    defer std.bytes.Bytes.zeroize(mut wire_bytes)
+    let max_body: u64 = nt_tls_effective_max_body(norm.max_response_bytes)
+    let max_headers: u32 = NET_DEFAULT_MAX_HEADERS
+    let deadline_ns: u64 = nt_deadline_ns(timeout_ms)
+    let conn: wrath_hw.TlsCompatConn = nt_tls_connect_pinned(tls_sni, pinned_ip, norm.port, opts, connect_ms)?
+    defer wrath_hw.tls_compat_close(mut conn)
+    let wire_slice: [u8] = wire_bytes.view_of()
+    nt_tls_write_all(mut conn, wire_slice, deadline_ns, timeout_ms)?
+    std.bytes.Bytes.zeroize(mut wire_bytes)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let parsed_head: bool = false
+    let head_offset: u64 = 0u64
+    let interim_count: u32 = 0u32
+    let is_chunked: bool = false
+    let body_start: u64 = 0u64
+    let known_target: Option<u64> = Option<u64>.None
+    let body_wire_limit: u64 = nt_sat_add(max_body, NT_MAX_HEADER_BYTES)
+    loop {
+        if known_target is Option.Some(target) {
+            if rx.len() >= target {
+                break
+            }
+        }
+        let want: u64 = if known_target is Option.Some(target) {
+            std.num.min<u64>(NT_RECV_CHUNK_BYTES, target - rx.len())
+        } else {
+            NT_RECV_CHUNK_BYTES
+        }
+        let chunk_opt: Option<Vec<u8>> = nt_tls_read_some(mut conn, want, deadline_ns, timeout_ms)?
+        match move chunk_opt {
+            Option.None => break
+            Option.Some(chunk) => {
+                let c_slice: [u8] = chunk.view_of()
+                rx.push_bytes(c_slice)
+            }
+        }
+        while !parsed_head {
+            let rx_slice: [u8] = rx.view_of()
+            if nt_find_header_end(rx_slice, head_offset) is Option.Some(hend) {
+                let hdr_len: u64 = hend - head_offset
+                if hdr_len > NT_MAX_HEADER_BYTES {
+                    fail NetError.BodyTooLarge { len: hdr_len, limit: NT_MAX_HEADER_BYTES }
+                }
+                let cur_slice: [u8] = rx_slice[head_offset..rx_slice.len()]
+                let head: NtResponseHead = nt_decode_response_head(cur_slice, max_headers)?
+                let abs_body_start: u64 = head_offset + head.body_start
+                if nt_status_is_interim(head.status) {
+                    let _ = nt_inspect_framing(head.headers)?
+                    interim_count += 1u32
+                    if interim_count > NT_MAX_INTERIM_RESPONSES {
+                        fail NetError.Malformed { detail: "too many interim 1xx HTTP responses" }
+                    }
+                    head_offset = abs_body_start
+                    continue
+                }
+                nt_reject_redirect(head.status, head.headers)?
+                let framing: NtBodyFraming = nt_inspect_framing(head.headers)?
+                parsed_head = true
+                is_chunked = framing.has_chunked
+                body_start = abs_body_start
+                if norm.method is NetMethod.Head || nt_status_has_no_body(head.status) {
+                    return NetResponse {
+                        status: head.status
+                        reason: head.reason
+                        headers: head.headers
+                        body: Vec.new<u8>()
+                    }
+                }
+                if framing.has_content_length {
+                    if framing.content_length > max_body {
+                        fail NetError.BodyTooLarge { len: framing.content_length, limit: max_body }
+                    }
+                    let target: u64 = nt_sat_add(abs_body_start, framing.content_length)
+                    known_target = Option<u64>.Some(target)
+                } else if !framing.has_chunked {
+                    body_wire_limit = nt_sat_add(abs_body_start, max_body)
+                } else {
+                    let overhead: u64 = nt_sat_add(max_body / 8u64, NT_MAX_HEADER_BYTES)
+                    body_wire_limit = nt_sat_add(abs_body_start, nt_sat_add(max_body, overhead))
+                }
+            } else if rx_slice.len() - head_offset > NT_MAX_HEADER_BYTES {
+                fail NetError.BodyTooLarge { len: rx_slice.len() - head_offset, limit: NT_MAX_HEADER_BYTES }
+            } else {
+                break
+            }
+        }
+        if parsed_head && known_target is Option.None {
+            if rx.len() > body_wire_limit {
+                fail NetError.BodyTooLarge { len: rx.len(), limit: body_wire_limit }
+            }
+            if is_chunked {
+                let rx_chk: [u8] = rx.view_of()
+                if nt_tls_chunked_ready(rx_chk, body_start, max_body) {
+                    break
+                }
+            }
+        }
+    }
+    let final_slice: [u8] = rx.view_of()
+    let decoded: DecodedHttpResponse = nt_tls_decode_response(final_slice, max_body, max_headers)?
+    nt_reject_redirect(decoded.response.status, decoded.response.headers)?
+    decoded.response
+}
+
+/// Executes a single egress-pinned HTTP/1.1 request strictly over HTTPS (rejects plaintext HTTP).
+pub fn http_execute_https(
+    req: NetRequest,
+    policy: wrath_sdk.EgressPolicy,
+    opts: TlsRequestOpts,
+) -> NetResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    let strict = TlsRequestOpts {
+        ca_pem_path: opts.ca_pem_path.clone()
+        cert_pem_path: opts.cert_pem_path.clone()
+        key_pem_path: opts.key_pem_path.clone()
+        spki_pins: opts.spki_pins.clone()
+        insecure_pin_only: opts.insecure_pin_only
+        timeout_ms: opts.timeout_ms
+        server_name: opts.server_name.clone()
+        require_tls: true
+    }
+    http_execute_tls(req, policy, strict)?
+}

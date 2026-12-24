@@ -1,0 +1,1515 @@
+namespace wrath_api
+
+/// Schema version reported in health, hub, and catalog API responses.
+priv const AP_SCHEMA_VERSION: u32 = 1u32
+
+/// Length in bytes of the ASCII "Bearer " authorization scheme prefix.
+priv const AP_BEARER_PREFIX_LEN: u64 = 7u64
+
+/// Length in bytes of the "/v1/webhooks/" path prefix.
+priv const AP_WEBHOOKS_PREFIX_LEN: u64 = 13u64
+
+/// Default authenticated principal ID assigned to unauthenticated loopback API requests.
+pub const AP_DEFAULT_LOOPBACK_PRINCIPAL_ID: str = "api:loopback"
+
+/// Default authenticated principal ID assigned to bearer-authenticated API requests.
+pub const AP_DEFAULT_BEARER_PRINCIPAL_ID: str = "api:bearer"
+
+/// Verifies that the request uses the expected HTTP method, failing with MethodNotAllowed.
+priv fn ap_require_method(req: HttpRequest, expected: HttpMethod) fails { ApiError } {
+    if req.method != expected {
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+}
+
+/// Returns the single non-empty path segment after prefix (containing no '/'), or None.
+priv fn ap_single_segment_after(path: str, prefix: str) -> Option<str> {
+    let plen = prefix.len()
+    if !path.starts_with(prefix) || path.len() <= plen {
+        return Option<str>.None
+    }
+    let tail = path[plen..path.len()].clone()
+    if std.text.contains(tail, "/") {
+        return Option<str>.None
+    }
+    .Some(move tail)
+}
+
+/// Returns the single non-empty path segment between prefix and suffix (containing no '/'), or None.
+priv fn ap_single_segment_between(path: str, prefix: str, suffix: str) -> Option<str> {
+    let plen = prefix.len()
+    let slen = suffix.len()
+    if !path.starts_with(prefix) || !path.ends_with(suffix) || path.len() <= plen + slen {
+        return Option<str>.None
+    }
+    let mid = path[plen..path.len() - slen].clone()
+    if std.text.contains(mid, "/") {
+        return Option<str>.None
+    }
+    .Some(move mid)
+}
+
+/// Returns true iff s begins with the 7-byte ASCII "Bearer " prefix (case-insensitive).
+priv fn ap_has_bearer_prefix(s: str) -> bool {
+    if s.len() < AP_BEARER_PREFIX_LEN {
+        return false
+    }
+    std.text.ascii_lower(s.byte(0u64)) == 'b'
+        && std.text.ascii_lower(s.byte(1u64)) == 'e'
+        && std.text.ascii_lower(s.byte(2u64)) == 'a'
+        && std.text.ascii_lower(s.byte(3u64)) == 'r'
+        && std.text.ascii_lower(s.byte(4u64)) == 'e'
+        && std.text.ascii_lower(s.byte(5u64)) == 'r'
+        && s.byte(6u64) == ' '
+}
+
+/// Length in bytes of a hex-encoded SHA-256 digest.
+priv const AP_SHA256_HEX_LEN: u64 = 64u64
+
+/// Extracts the single non-empty `Authorization: Bearer <token>` value from req, or None when
+/// absent, duplicated, malformed, or empty/whitespace-only.
+priv fn ap_extract_bearer_token(req: HttpRequest) -> Option<str> {
+    let seen_auth = false
+    let found: Option<str> = Option<str>.None
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "authorization") {
+            if seen_auth {
+                return Option<str>.None
+            }
+            seen_auth = true
+            if h.value.len() <= AP_BEARER_PREFIX_LEN || !ap_has_bearer_prefix(h.value) {
+                return Option<str>.None
+            }
+            let provided = h.value[AP_BEARER_PREFIX_LEN..h.value.len()].clone()
+            if provided.len() == 0u64 || std.text.trim(provided).len() == 0u64 {
+                return Option<str>.None
+            }
+            found = .Some(move provided)
+        }
+    }
+    found
+}
+
+/// Returns the active per-request authenticated bearer principal ID, falling back to `state.bearer_principal_id`.
+priv fn ap_effective_bearer_principal_id(state: ApiState) -> str {
+    if state.auth_principal_id.len() > 0u64 {
+        state.auth_principal_id.clone()
+    } else {
+        state.bearer_principal_id.clone()
+    }
+}
+
+/// Returns the active (non-revoked) lowercased role recorded in `state.principal_tokens` for `principal_id`, if non-empty.
+priv fn ap_principal_token_role(state: ApiState, principal_id: str) -> Option<str> {
+    for pt in state.principal_tokens {
+        if !pt.revoked && pt.principal_id == principal_id {
+            let trimmed = std.text.trim(pt.role)
+            if trimmed.len() > 0u64 {
+                return .Some(std.text.ascii_lower_str(trimmed))
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns the active (non-revoked) lowercased subscriber_class recorded in `state.principal_tokens` for `principal_id`, if non-empty.
+priv fn ap_principal_token_subscriber_class(state: ApiState, principal_id: str) -> Option<str> {
+    for pt in state.principal_tokens {
+        if !pt.revoked && pt.principal_id == principal_id {
+            let trimmed = std.text.trim(pt.subscriber_class)
+            if trimmed.len() > 0u64 {
+                return .Some(std.text.ascii_lower_str(trimmed))
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// HTTP header carrying the optional MCP/assistant session isolation mode.
+priv const AP_AGENT_SESSION_HEADER: str = "x-wrath-agent-session"
+
+/// Response header appended when returning a cached idempotency replay response.
+pub const AP_IDEMPOTENCY_REPLAY_HEADER: str = "X-Wrath-Idempotency-Replay"
+
+/// Returns true iff an active principal token entry for `principal_id` declares `role == "agent"`.
+priv fn ap_principal_is_agent_role(state: ApiState, principal_id: str) -> bool {
+    for pt in state.principal_tokens {
+        if !pt.revoked && pt.principal_id == principal_id && std.text.eq_ignore_ascii_case(std.text.trim(pt.role), "agent") {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `principal_id` is explicitly assigned the `guest` household role.
+priv fn ap_is_guest_role(state: ApiState, principal_id: str) -> bool {
+    if ap_principal_token_role(state, principal_id) is .Some(role) {
+        return role == "guest"
+    }
+    false
+}
+
+/// Returns true iff `principal_id` is explicitly assigned the `family` household role.
+priv fn ap_is_family_role(state: ApiState, principal_id: str) -> bool {
+    if ap_principal_token_role(state, principal_id) is .Some(role) {
+        return role == "family"
+    }
+    false
+}
+
+/// Returns true iff `principal_id` has at least one token entry and all of its token entries are revoked.
+priv fn ap_is_principal_token_revoked(state: ApiState, principal_id: str) -> bool {
+    let saw_any = false
+    let saw_active = false
+    for pt in state.principal_tokens {
+        if pt.principal_id == principal_id {
+            saw_any = true
+            if !pt.revoked {
+                saw_active = true
+            }
+        }
+    }
+    saw_any && !saw_active
+}
+
+/// Returns true iff `principal_id` (with explicit `downgraded` flag) acts as an assistant/agent.
+/// Guest tokens never gain agent identity, and an explicit non-agent token role (e.g. `admin`
+/// reminted over a stale `PrincipalKind.Llm` kernel row) takes precedence over `p.kind`.
+priv fn ap_is_agent_caller_for(state: ApiState, principal_id: str, downgraded: bool) -> bool {
+    if principal_id.len() == 0u64 || ap_is_guest_role(state, principal_id) {
+        return false
+    }
+    if downgraded {
+        return true
+    }
+    if ap_principal_token_role(state, principal_id) is .Some(role) {
+        return role == "agent"
+    }
+    if state.kernel.principals.get_view(principal_id) is .Some(p) {
+        return p.kind == wrath_core.PrincipalKind.Llm
+    }
+    false
+}
+
+/// Returns true iff `principal_id` (or the current downgraded session) acts as an assistant/agent.
+priv fn ap_is_agent_caller(state: ApiState, principal_id: str) -> bool {
+    ap_is_agent_caller_for(state, principal_id, state.auth_agent_downgraded)
+}
+
+/// Returns true iff `expires_at_ns` has elapsed at `now_ns`.
+priv fn ap_grant_is_expired(expires_at_ns: Option<i64>, now_ns: i64) -> bool {
+    match expires_at_ns {
+        .Some(exp) => exp <= now_ns
+        .None => false
+    }
+}
+
+/// Returns true iff `principal_id` (given an explicit `downgraded` session flag) is an active
+/// root/admin caller (never merely `PrincipalKind.Human` and never `guest`).
+priv fn ap_is_root_or_admin_for(state: ApiState, principal_id: str, downgraded: bool) -> bool {
+    if downgraded || principal_id.len() == 0u64 || ap_is_guest_role(state, principal_id) {
+        return false
+    }
+    if principal_id == "/principals/root" {
+        return true
+    }
+    if ap_principal_token_role(state, principal_id) is .Some(role) {
+        return role == "admin"
+    }
+    if state.kernel.principals.get_view(principal_id) is .Some(p) {
+        if p.kind == wrath_core.PrincipalKind.System {
+            return true
+        }
+        if principal_id == AP_DEFAULT_BEARER_PRINCIPAL_ID || principal_id == AP_DEFAULT_LOOPBACK_PRINCIPAL_ID {
+            return p.kind == wrath_core.PrincipalKind.Human
+        }
+        return false
+    }
+    principal_id == AP_DEFAULT_BEARER_PRINCIPAL_ID || principal_id == AP_DEFAULT_LOOPBACK_PRINCIPAL_ID
+}
+
+/// Returns true iff `principal_id` is an active root/admin caller (never merely `PrincipalKind.Human`).
+pub fn ap_is_root_or_admin(state: ApiState, principal_id: str) -> bool {
+    ap_is_root_or_admin_for(state, principal_id, state.auth_agent_downgraded)
+}
+
+/// Returns true iff `principal_id` (with explicit `downgraded` flag) is eligible to decide approvals
+/// (root/admin or `family`, never `guest`/`agent`/`Llm`/`Plugin`).
+priv fn ap_is_eligible_approver_for(
+    state: ApiState,
+    principal_id: str,
+    downgraded: bool,
+    role_opt: Option<str>,
+) -> bool {
+    if downgraded || principal_id.len() == 0u64 || ap_is_guest_role(state, principal_id) {
+        return false
+    }
+    if ap_is_root_or_admin_for(state, principal_id, downgraded) {
+        return true
+    }
+    if ap_is_agent_caller_for(state, principal_id, downgraded) {
+        return false
+    }
+    if state.kernel.principals.get_view(principal_id) is .Some(p) {
+        if p.kind == wrath_core.PrincipalKind.Llm || p.kind == wrath_core.PrincipalKind.Plugin {
+            return false
+        }
+    }
+    let eff_role: Option<str> = match role_opt {
+        .Some(r) => {
+            let trimmed = std.text.trim(r)
+            if trimmed.len() > 0u64 {
+                .Some(std.text.ascii_lower_str(trimmed))
+            } else {
+                ap_principal_token_role(state, principal_id)
+            }
+        }
+        .None => ap_principal_token_role(state, principal_id)
+    }
+    match eff_role {
+        .Some(r) => r == "admin" || r == "family"
+        .None => false
+    }
+}
+
+/// Returns true iff `principal_id` is eligible to decide approvals (root/admin or `family`, never `guest`/`agent`).
+pub fn ap_is_eligible_approver(state: ApiState, principal_id: str, role_opt: Option<str>) -> bool {
+    ap_is_eligible_approver_for(state, principal_id, state.auth_agent_downgraded, role_opt)
+}
+
+/// Returns true iff `principal_id` (with explicit `downgraded` flag) may read `(path, schema)` at `now_ns`.
+priv fn ap_caller_can_read_event_for(
+    state: ApiState,
+    principal_id: str,
+    downgraded: bool,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    now_ns: i64,
+) -> bool {
+    if principal_id.len() == 0u64 || path.raw.len() == 0u64 {
+        return false
+    }
+    if ap_is_root_or_admin_for(state, principal_id, downgraded) {
+        return true
+    }
+    let read_taint = if downgraded {
+        wrath_core.Taint.LlmGenerated
+    } else {
+        wrath_core.Taint.Clean
+    }
+    let eff = wrath_core.grant_evaluate(
+        state.kernel.grants,
+        principal_id,
+        wrath_core.BusAction.Subscribe,
+        path,
+        schema,
+        read_taint,
+        now_ns,
+    )
+    eff == wrath_core.GrantEffect.Allow
+}
+
+/// Returns true iff `principal_id` may read `(path, schema)` at `now_ns` (root/admin or active Subscribe Allow).
+priv fn ap_caller_can_read_event_at(
+    state: ApiState,
+    principal_id: str,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    now_ns: i64,
+) -> bool {
+    ap_caller_can_read_event_for(state, principal_id, state.auth_agent_downgraded, path, schema, now_ns)
+}
+
+/// Returns true iff `principal_id` may read `(path, schema)` at `now_ns` (root/admin or active
+/// `BusAction.Subscribe` `Allow` grant for the parsed schema tag).
+priv fn ap_caller_can_read_schema_at(
+    state: ApiState,
+    principal_id: str,
+    path: str,
+    schema: str,
+    now_ns: i64,
+) -> bool {
+    if principal_id.len() == 0u64 || path.len() == 0u64 || schema.len() == 0u64 {
+        return false
+    }
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    let sc_res: Result<wrath_core.SchemaName, wrath_core.CoreError> = try wrath_core.parse_schema_name(schema)
+    let parsed_schema = match sc_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return false
+    }
+    let tp = wrath_core.ThingPath { raw: path.clone() }
+    wrath_core.grant_evaluate(
+        state.kernel.grants,
+        principal_id,
+        wrath_core.BusAction.Subscribe,
+        tp,
+        parsed_schema,
+        wrath_core.Taint.Clean,
+        now_ns,
+    ) == wrath_core.GrantEffect.Allow
+}
+
+/// Returns true iff `principal_id` may read `(path, schema)` at `state.kernel.clock.last_ns`
+/// (true for root/admin, else `grant_evaluate` on `(path, schema)`).
+pub fn ap_caller_can_read_schema(state: ApiState, principal_id: str, path: str, schema: str) -> bool {
+    ap_caller_can_read_schema_at(state, principal_id, path, schema, state.kernel.clock.last_ns)
+}
+
+/// Returns true iff `principal_id` may read at least one actual `(path, schema)` mounted or
+/// retained at `path` at `now_ns` (never probes a synthetic `any@1` schema).
+priv fn ap_caller_can_read_path_at(state: ApiState, principal_id: str, path: str, now_ns: i64) -> bool {
+    if principal_id.len() == 0u64 || path.len() == 0u64 {
+        return false
+    }
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    let tp = wrath_core.ThingPath { raw: path.clone() }
+    let tid_opt = state.kernel.paths.by_path.get_cloned(tp.clone())
+    if tid_opt is .Some(tid) {
+        if state.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+            for s in rec.schemas_emitted {
+                if ap_caller_can_read_event_at(state, principal_id, tp.clone(), s, now_ns) {
+                    return true
+                }
+            }
+            for s in rec.schemas_accepted {
+                if ap_caller_can_read_event_at(state, principal_id, tp.clone(), s, now_ns) {
+                    return true
+                }
+            }
+        }
+    }
+    let ret_keys = state.kernel.retained.keys_cloned()
+    for rk in ret_keys {
+        let matches_path = rk.path.raw == path
+        let matches_tid = match tid_opt {
+            .Some(tid) => match state.kernel.retained.get_view(rk.clone()) {
+                .Some(ev) => ev.thing_id == tid
+                .None => false
+            }
+            .None => false
+        }
+        if (matches_path || matches_tid) && ap_caller_can_read_event_at(state, principal_id, tp.clone(), rk.schema, now_ns) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `principal_id` is root/admin or holds at least one active, non-globally-denied
+/// `Subscribe` `Allow` grant whose path glob matches `path` (used for unmounted-path probes).
+priv fn ap_caller_has_read_grant_for_path_glob(state: ApiState, principal_id: str, path: str, now_ns: i64) -> bool {
+    if principal_id.len() == 0u64 || path.len() == 0u64 {
+        return false
+    }
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    let tp = wrath_core.ThingPath { raw: path.clone() }
+    let has_allow = false
+    let has_any_deny = false
+    state.kernel.grants.by_id.for_each(|_gid: wrath_core.Uuid128, g: wrath_core.Grant| {
+        if g.principal_id == principal_id
+            && g.action == wrath_core.BusAction.Subscribe
+            && !ap_grant_is_expired(g.expires_at_ns, now_ns)
+            && wrath_core.glob_matches(g.path, tp)
+        {
+            if g.effect == wrath_core.GrantEffect.Allow {
+                has_allow = true
+            } else if g.effect == wrath_core.GrantEffect.Deny {
+                if g.schema is wrath_core.SchemaPattern.Any {
+                    has_any_deny = true
+                }
+            }
+        }
+    })
+    has_allow && !has_any_deny
+}
+
+/// Returns true iff `principal_id` is root/admin or holds at least one active `Subscribe` `Allow`
+/// matching `schema_tag` that is not completely covered by a matching `Deny` grant.
+priv fn ap_caller_can_read_any_path_for_schema(
+    state: ApiState,
+    principal_id: str,
+    schema_tag: str,
+    now_ns: i64,
+) -> bool {
+    if principal_id.len() == 0u64 || schema_tag.len() == 0u64 {
+        return false
+    }
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    let sn_res: Result<wrath_core.SchemaName, wrath_core.CoreError> = try wrath_core.parse_schema_name(schema_tag)
+    let sn = match sn_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return false
+    }
+    let allow_paths: Vec<wrath_core.PathGlob> = []
+    let deny_paths: Vec<wrath_core.PathGlob> = []
+    state.kernel.grants.by_id.for_each(|_gid: wrath_core.Uuid128, g: wrath_core.Grant| {
+        if g.principal_id == principal_id
+            && g.action == wrath_core.BusAction.Subscribe
+            && !ap_grant_is_expired(g.expires_at_ns, now_ns)
+            && wrath_core.schema_pattern_matches(g.schema, sn)
+        {
+            if g.effect == wrath_core.GrantEffect.Allow {
+                allow_paths.push(g.path.clone())
+            } else if g.effect == wrath_core.GrantEffect.Deny {
+                deny_paths.push(g.path.clone())
+            }
+        }
+    })
+    for ap in allow_paths {
+        let covered = false
+        for dp in deny_paths {
+            if wrath_core.glob_is_subset(ap, dp) {
+                covered = true
+            }
+        }
+        if !covered {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `principal_id` may read `path` at `state.kernel.clock.last_ns`.
+pub fn ap_caller_can_read_path(state: ApiState, principal_id: str, path: str) -> bool {
+    ap_caller_can_read_path_at(state, principal_id, path, state.kernel.clock.last_ns)
+}
+
+/// Returns true iff `principal_id` is root/admin or holds at least one active, non-globally-denied Subscribe grant.
+priv fn ap_caller_has_any_read_grant(state: ApiState, principal_id: str, now_ns: i64) -> bool {
+    if principal_id.len() == 0u64 {
+        return false
+    }
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    let has_allow = false
+    let has_global_deny = false
+    state.kernel.grants.by_id.for_each(|_gid: wrath_core.Uuid128, g: wrath_core.Grant| {
+        if g.principal_id == principal_id
+            && g.action == wrath_core.BusAction.Subscribe
+            && !ap_grant_is_expired(g.expires_at_ns, now_ns)
+        {
+            if g.effect == wrath_core.GrantEffect.Allow {
+                has_allow = true
+            } else if g.effect == wrath_core.GrantEffect.Deny && g.path.raw == "/**" {
+                if g.schema is wrath_core.SchemaPattern.Any {
+                    has_global_deny = true
+                }
+            }
+        }
+    })
+    has_allow && !has_global_deny
+}
+
+/// Returns true iff `principal_id` may create, update, or delete routines, flows, or scenes.
+/// Non-admin callers must hold an explicit `SchemaPattern.Exact` `flow.manage@1` `Request` Allow
+/// grant covering `/adapters/flow` (wildcard `SchemaPattern.Any` never satisfies `flow.manage@1`).
+priv fn ap_can_manage_automation(
+    state: ApiState,
+    principal_id: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> bool {
+    if state.auth_agent_downgraded || principal_id.len() == 0u64 || auth_class == ApiAuthClass.Webhook {
+        return false
+    }
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    if ap_is_agent_caller(state, principal_id) || ap_is_guest_role(state, principal_id) {
+        return false
+    }
+    let taint = auth_class_taint(auth_class, state.bearer_taint, is_loopback)
+    if state.kernel.principals.get_view(principal_id) is .Some(p) {
+        if p.kind == wrath_core.PrincipalKind.Plugin {
+            taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+        }
+    }
+    let flow_path = wrath_core.ThingPath { raw: "/adapters/flow" }
+    let flow_schema = wrath_core.SchemaName { name: "flow.manage", major: 1u16 }
+    let eff = wrath_core.grant_evaluate(
+        state.kernel.grants,
+        principal_id,
+        wrath_core.BusAction.Request,
+        flow_path.clone(),
+        flow_schema.clone(),
+        taint,
+        now_ns,
+    )
+    if eff != wrath_core.GrantEffect.Allow {
+        return false
+    }
+    let untrusted = wrath_core.taint_is_untrusted(taint)
+    let has_exact = false
+    state.kernel.grants.by_id.for_each(|_gid: wrath_core.Uuid128, g: wrath_core.Grant| {
+        if !has_exact
+            && g.principal_id == principal_id
+            && g.effect == wrath_core.GrantEffect.Allow
+            && g.action == wrath_core.BusAction.Request
+            && !ap_grant_is_expired(g.expires_at_ns, now_ns)
+            && wrath_core.glob_matches(g.path, flow_path)
+            && !(g.constraints.deny_tainted && untrusted)
+            && !(g.constraints.deny_tainted_llm && taint == wrath_core.Taint.ExternalUntrusted)
+        {
+            match g.schema {
+                wrath_core.SchemaPattern.Exact { schema: gs } => {
+                    if gs == flow_schema {
+                        has_exact = true
+                    }
+                }
+                wrath_core.SchemaPattern.Any
+                | wrath_core.SchemaPattern.Family { .. }
+                | wrath_core.SchemaPattern.Prefix { .. } => ()
+            }
+        }
+    })
+    has_exact
+}
+
+/// Returns the single header value matching `name` (ASCII case-insensitive), or `Err { error: true }` on duplicates.
+priv fn ap_get_single_header(headers: Vec<HttpHeader>, name: str) -> Result<Option<str>, bool> {
+    let found: Option<str> = Option<str>.None
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            if found is .Some(_) {
+                return Result<Option<str>, bool>.Err { error: true }
+            }
+            found = .Some(h.value.clone())
+        }
+    }
+    Result<Option<str>, bool>.Ok { value: move found }
+}
+
+/// Validates an optional `x-wrath-agent-session` header value for an authenticated caller.
+/// Returns `Ok(true)` when a loopback root/admin/family/agent session downgrades via `local-stdio-dev`,
+/// `Ok(false)` when no downgrade applies, `Err("invalid_agent_session")` for unknown modes (HTTP 400),
+/// or `Err(message)` for forbidden tokens (HTTP 403).
+pub fn ap_check_agent_session_header(
+    state: ApiState,
+    principal_id: str,
+    is_loopback: bool,
+    header_val_opt: Option<str>,
+) -> Result<bool, str> {
+    let .Some(raw_mode) = header_val_opt else {
+        return Result<bool, str>.Ok { value: false }
+    }
+    let mode = std.text.trim(raw_mode)
+    if mode != "required" && mode != "mcp" && mode != "local-stdio-dev" {
+        return Result<bool, str>.Err { error: "invalid_agent_session" }
+    }
+    if principal_id.len() == 0u64 {
+        return Result<bool, str>.Err {
+            error: "Use an assistant access token; privileged tokens are rejected when x-wrath-agent-session is set."
+        }
+    }
+    let is_guest = ap_is_guest_role(state, principal_id)
+    let is_root_admin = ap_is_root_or_admin_for(state, principal_id, false)
+    let is_family = ap_is_family_role(state, principal_id)
+    let is_agent = ap_is_agent_caller_for(state, principal_id, false)
+    if mode == "local-stdio-dev" && is_loopback {
+        if is_guest || (!is_root_admin && !is_family && !is_agent) {
+            return Result<bool, str>.Err {
+                error: "Guest or unauthorized tokens cannot use x-wrath-agent-session: local-stdio-dev."
+            }
+        }
+        return Result<bool, str>.Ok { value: true }
+    }
+    if is_guest || !is_agent || is_root_admin {
+        return Result<bool, str>.Err {
+            error: "Use an assistant access token; privileged tokens are rejected when x-wrath-agent-session is set."
+        }
+    }
+    Result<bool, str>.Ok { value: false }
+}
+
+/// Enforces `x-wrath-agent-session` on an authenticated HTTP request, mapping errors to 400/403 responses.
+priv fn ap_check_agent_session_request(
+    state: ApiState,
+    req: HttpRequest,
+    principal_id: str,
+) -> Result<bool, HttpResponse> {
+    let hdr_opt = match ap_get_single_header(req.headers, AP_AGENT_SESSION_HEADER) {
+        Result.Ok { value } => move value
+        Result.Err { .. } => {
+            return Result<bool, HttpResponse>.Err {
+                error: error_response(400u16, "invalid_agent_session", "Send one valid assistant session mode.")
+            }
+        }
+    }
+    match ap_check_agent_session_header(state, principal_id, req.is_loopback, hdr_opt) {
+        Result.Ok { value } => Result<bool, HttpResponse>.Ok { value: value }
+        Result.Err { error } => {
+            if error == "invalid_agent_session" {
+                Result<bool, HttpResponse>.Err {
+                    error: error_response(400u16, "invalid_agent_session", "Send one valid assistant session mode.")
+                }
+            } else {
+                Result<bool, HttpResponse>.Err {
+                    error: error_response(403u16, "forbidden", error)
+                }
+            }
+        }
+    }
+}
+
+/// Returns a safe public `hub_id` for `GET /v1/hub`, falling back to `"home"` when empty,
+/// containing `${` or `secret://`, or redacted/secret-like.
+priv fn ap_sanitize_public_bus_id(state: ApiState, raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return "home"
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if std.text.contains(trimmed, r"${")
+        || std.text.contains(lower, "secret://")
+        || std.text.contains(lower, "begin private key")
+        || lower.starts_with("wrath_p_")
+        || std.text.contains(lower, "password=")
+        || std.text.contains(lower, "token=")
+    {
+        return "home"
+    }
+    let redacted = ap_redact_text(state, trimmed, 128u64, true)
+    if redacted.len() == 0u64
+        || std.text.contains(redacted, "[REDACTED]")
+        || std.text.contains(redacted, "[PATH]")
+    {
+        return "home"
+    }
+    redacted
+}
+
+/// Looks up the explicitly tracked non-zero target identity generation for `path` (or its mounted
+/// primary path when `path` is an alias), returning `None` when untracked.
+priv fn ap_target_generation_opt(state: ApiState, path: wrath_core.ThingPath) -> Option<u64> {
+    if state.thing_generations.get_cloned(path.raw) is .Some(g) {
+        return .Some(if g > 0u64 { g } else { 1u64 })
+    }
+    if state.kernel.paths.by_path.get_cloned(path) is .Some(tid) {
+        if state.kernel.paths.by_id.get_view(tid) is .Some(rec) {
+            if state.thing_generations.get_cloned(rec.path.raw) is .Some(g) {
+                return .Some(if g > 0u64 { g } else { 1u64 })
+            }
+        }
+    }
+    Option<u64>.None
+}
+
+/// Returns the current tracked target identity generation for `path`, defaulting to `1`.
+priv fn ap_target_generation(state: ApiState, path: wrath_core.ThingPath) -> u64 {
+    match ap_target_generation_opt(state, path) {
+        .Some(g) => g
+        .None => 1u64
+    }
+}
+
+/// Returns true iff `loc` is a valid `Etc/<loc>` IANA zone suffix.
+priv fn ap_is_valid_iana_etc_zone(loc: str) -> bool {
+    if loc == "UTC"
+        || loc == "GMT"
+        || loc == "GMT0"
+        || loc == "GMT+0"
+        || loc == "GMT-0"
+        || loc == "UCT"
+        || loc == "Universal"
+        || loc == "Zulu"
+        || loc == "Greenwich"
+    {
+        return true
+    }
+    if loc.starts_with("GMT+") || loc.starts_with("GMT-") {
+        let is_plus = loc.byte(3u64) == '+'
+        let rest = loc[4u64..loc.len()].clone()
+        let rlen = rest.len()
+        if rlen == 0u64 || rlen > 2u64 {
+            return false
+        }
+        if rlen == 2u64 && rest.byte(0u64) == '0' {
+            return false
+        }
+        let val: u64 = 0u64
+        for i in 0u64..rlen {
+            let b = rest.byte(i)
+            if !std.text.is_ascii_digit(b) {
+                return false
+            }
+            val = val * 10u64 + (b - 48u8).to_u64()
+        }
+        return if is_plus { val <= 12u64 } else { val <= 14u64 }
+    }
+    false
+}
+
+/// Returns true iff `area` is a standard IANA top-level timezone area (including common legacy aliases).
+priv fn ap_is_valid_iana_area(area: str) -> bool {
+    area == "Africa"
+        || area == "America"
+        || area == "Antarctica"
+        || area == "Arctic"
+        || area == "Asia"
+        || area == "Atlantic"
+        || area == "Australia"
+        || area == "Europe"
+        || area == "Indian"
+        || area == "Pacific"
+        || area == "Etc"
+        || area == "US"
+        || area == "Canada"
+        || area == "Brazil"
+        || area == "Mexico"
+        || area == "Chile"
+}
+
+/// Returns true iff `tz` matches `st_validate_timezone` (UTC, GMT, or 2-3 segment IANA Area/Location)
+/// with a recognized IANA area and strict `Etc/*` suffix.
+priv fn ap_is_valid_iana_time_zone(tz: str) -> bool {
+    let n = tz.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    if tz == "UTC" || tz == "GMT" {
+        return true
+    }
+    let parts: u64 = 1u64
+    let part_len: u64 = 0u64
+    let first_slash: u64 = n
+    for i in 0u64..n {
+        let b = tz.byte(i)
+        if b == '/' {
+            if part_len == 0u64 {
+                return false
+            }
+            if first_slash == n {
+                first_slash = i
+            }
+            parts += 1u64
+            if parts > 3u64 {
+                return false
+            }
+            part_len = 0u64
+        } else {
+            let ok = std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-'
+            if !ok {
+                return false
+            }
+            if part_len == 0u64 && !std.text.is_ascii_alpha(b) {
+                return false
+            }
+            part_len += 1u64
+        }
+    }
+    if part_len == 0u64 || parts < 2u64 || first_slash >= n {
+        return false
+    }
+    let area = tz[0u64..first_slash].clone()
+    if !ap_is_valid_iana_area(area) {
+        return false
+    }
+    if area == "Etc" {
+        let loc = tz[(first_slash + 1u64)..n].clone()
+        return parts == 2u64 && ap_is_valid_iana_etc_zone(loc)
+    }
+    true
+}
+
+/// Returns a safe public `time_zone` for `GET /v1/hub`, falling back to `"UTC"` when empty,
+/// containing `${` or `secret://`, secret-like/redacted, or not a valid IANA-looking zone.
+priv fn ap_sanitize_public_time_zone(state: ApiState, raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 || trimmed.len() > 128u64 {
+        return "UTC"
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if std.text.contains(trimmed, r"${")
+        || std.text.contains(lower, "secret://")
+        || std.text.contains(lower, "begin private key")
+        || std.text.contains(lower, "wrath_p_")
+        || std.text.contains(lower, "password=")
+        || std.text.contains(lower, "token=")
+    {
+        return "UTC"
+    }
+    if !ap_is_valid_iana_time_zone(trimmed) {
+        return "UTC"
+    }
+    let redacted = ap_redact_text(state, trimmed, 128u64, true)
+    if redacted != trimmed
+        || std.text.contains(redacted, "[REDACTED]")
+        || std.text.contains(redacted, "[PATH]")
+    {
+        return "UTC"
+    }
+    redacted
+}
+
+/// Returns true iff `method` mutates a resource.
+priv fn ap_is_mutation_method(method: HttpMethod) -> bool {
+    method == HttpMethod.Post
+        || method == HttpMethod.Put
+        || method == HttpMethod.Patch
+        || method == HttpMethod.Delete
+}
+
+/// Returns a `403 forbidden` response with the given message.
+priv fn ap_forbidden(message: str) -> HttpResponse {
+    error_response(403u16, "forbidden", message)
+}
+
+/// Returns a `403 not_allowed` response for structured denial handling on `/adapters/flow` routes.
+priv fn ap_not_allowed(message: str) -> HttpResponse {
+    error_response(403u16, "not_allowed", message)
+}
+
+/// Authenticates a non-exempt request against the root bearer token first, then against non-revoked
+/// per-principal SHA-256 token digests (matching Rust state.db `principals.token_hash`), failing
+/// closed with Unauthorized when bearer auth is missing or invalid.
+priv fn ap_authenticate_request(state: ApiState, req: HttpRequest) -> (ApiAuthClass, str) fails { ApiError } {
+    if check_bearer_token(state, req) {
+        return (ApiAuthClass.Bearer, state.bearer_principal_id.clone())
+    }
+    if state.principal_tokens.len() == 0u64 {
+        fail .Unauthorized
+    }
+    let .Some(provided) = ap_extract_bearer_token(req) else {
+        fail .Unauthorized
+    }
+    let trimmed: str = std.text.trim(provided)
+    let digest: [u8; 32] = std.crypto.sha256(trimmed)
+    let digest_hex: str = std.enc.hex_32(digest)
+    let matched_id: Option<str> = Option<str>.None
+    for pt in state.principal_tokens {
+        if !pt.revoked && pt.principal_id.len() > 0u64 && pt.token_sha256_hex.len() == AP_SHA256_HEX_LEN {
+            let expected_hex = std.text.ascii_lower_str(pt.token_sha256_hex)
+            if std.crypto.ct_eq(digest_hex, expected_hex) && matched_id is .None {
+                matched_id = .Some(pt.principal_id.clone())
+            }
+        }
+    }
+    let .Some(pid) = matched_id else {
+        fail .Unauthorized
+    }
+    (ApiAuthClass.Bearer, pid.clone())
+}
+
+/// Constructs an ApiState with no configured bearer token or webhook secret (fails closed until configured).
+pub fn api_state_new(
+    move registry: wrath_traits.TraitRegistry,
+    move kernel: wrath_core.KernelState,
+    move flow: wrath_flow.FlowState,
+    hub_version: str,
+) -> ApiState {
+    let start_ns = kernel.clock.last_ns
+    ApiState {
+        registry: move registry
+        kernel: move kernel
+        flow: move flow
+        hub_version: hub_version.clone()
+        bearer_token: Option<str>.None
+        principal_tokens: []
+        auth_principal_id: ""
+        auth_agent_downgraded: false
+        approved_scene_members: []
+        protected_loads: std.BTreeSet.new<str>()
+        idempotency_cache: []
+        last_idempotency_hit: false
+        webhook_secret: Option<str>.None
+        seen_webhook_nonces: std.BTreeSet.new<str>()
+        loopback_principal_id: AP_DEFAULT_LOOPBACK_PRINCIPAL_ID
+        bearer_principal_id: AP_DEFAULT_BEARER_PRINCIPAL_ID
+        bearer_taint: wrath_core.Taint.UserPrompted
+        webhook_nonce_order: std.BTreeSet.new<WebhookNonceEntry>()
+        webhook_nonce_seq: 0u64
+        webhook_nonce_cap: AP_MAX_WEBHOOK_NONCES
+        plugin_errors: []
+        redacted_host_paths: []
+        sse_subscribers: std.BTreeMap.new<u64, SseSubscriber>()
+        sse_next_sub_id: 1u64
+        sse_next_seq: 1u64
+        hub_name: ""
+        hub_id: "home"
+        hub_host: "127.0.0.1"
+        hub_time_zone: "UTC"
+        started_at_ns: start_ns
+        rooms_supported: true
+        rooms: std.BTreeMap.new<str, ApiRoom>()
+        device_rooms: std.BTreeMap.new<str, str>()
+        device_names: std.BTreeMap.new<str, str>()
+        thing_generations: std.BTreeMap.new<str, u64>()
+        integrations: std.BTreeMap.new<str, ApiIntegration>()
+        integration_catalog: []
+        found_integrations: []
+        plugins_needing_restart: []
+        history: []
+        energy_daily: []
+        error_logs: []
+        error_log_entries: []
+        error_logs_enabled: false
+        homekit_setup_uri: Option<str>.None
+        homekit_pin_code: Option<str>.None
+        homekit_paired: false
+        homekit_pairing_window_open: false
+    }
+}
+
+/// Maps a server-verified authentication class to the forced causality taint label.
+pub fn auth_class_taint(
+    auth_class: ApiAuthClass,
+    configured_bearer_taint: wrath_core.Taint,
+    is_loopback: bool,
+) -> wrath_core.Taint {
+    let _ = is_loopback
+    match auth_class {
+        ApiAuthClass.Loopback => wrath_core.Taint.UserPrompted
+        ApiAuthClass.Bearer => configured_bearer_taint
+        ApiAuthClass.Webhook => wrath_core.Taint.ExternalUntrusted
+    }
+}
+
+/// Parses an ASCII HTTP method token ("GET", "POST", ...).
+pub fn parse_http_method(raw: str) -> HttpMethod fails { ApiError } {
+    if raw == "GET" {
+        HttpMethod.Get
+    } else if raw == "POST" {
+        HttpMethod.Post
+    } else if raw == "PUT" {
+        HttpMethod.Put
+    } else if raw == "PATCH" {
+        HttpMethod.Patch
+    } else if raw == "DELETE" {
+        HttpMethod.Delete
+    } else if raw == "OPTIONS" {
+        HttpMethod.Options
+    } else if raw == "HEAD" {
+        HttpMethod.Head
+    } else {
+        fail .InvalidMethod { raw: raw.clone() }
+    }
+}
+
+/// Routes a single pure HTTP request and returns an HttpResponse (or structured ApiError).
+pub fn route_request(mut state: ApiState, req: HttpRequest, now_ns: i64) -> HttpResponse fails { ApiError } {
+    state.last_idempotency_hit = false
+    let is_webhook_root = req.path == "/v1/webhooks"
+    let is_webhook_named = req.path.starts_with("/v1/webhooks/") && req.path.len() > AP_WEBHOOKS_PREFIX_LEN
+    if (is_webhook_root || is_webhook_named) && req.method == HttpMethod.Post {
+        let webhook_id = if is_webhook_named {
+            req.path[AP_WEBHOOKS_PREFIX_LEN..req.path.len()].clone()
+        } else {
+            ""
+        }
+        return handle_webhook_request(mut state, req, webhook_id, now_ns)?
+    }
+
+    let is_exempt = (req.method == HttpMethod.Get && (req.path == "/v1/health" || req.path == "/v1/hub"))
+        || ((req.method == HttpMethod.Get || req.method == HttpMethod.Head) && !ap_is_v1_path(req.path))
+    let (auth_class, auth_principal) = if is_exempt {
+        (ApiAuthClass.Loopback, "")
+    } else {
+        ap_authenticate_request(state, req)?
+    }
+    let agent_downgraded = false
+    if !is_exempt {
+        match ap_check_agent_session_request(state, req, auth_principal) {
+            Result.Ok { value } => agent_downgraded = value
+            Result.Err { error } => return error
+        }
+    }
+    let role_opt: Option<str> = if is_exempt || (agent_downgraded && !ap_is_guest_role(state, auth_principal)) {
+        Option<str>.None
+    } else {
+        ap_principal_token_role(state, auth_principal)
+    }
+    let prev_auth_principal = state.auth_principal_id.clone()
+    let prev_agent_downgraded = state.auth_agent_downgraded
+    state.auth_principal_id = auth_principal.clone()
+    state.auth_agent_downgraded = agent_downgraded
+    let routed: Result<HttpResponse, ApiError> = try ap_route_dispatch(
+        mut state,
+        req,
+        auth_class,
+        auth_principal,
+        role_opt,
+        is_webhook_root || is_webhook_named,
+        now_ns,
+    )
+    state.auth_principal_id = move prev_auth_principal
+    state.auth_agent_downgraded = prev_agent_downgraded
+    match routed {
+        Result.Ok { value } => value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Dispatches an authenticated (or auth-exempt) HTTP request against ApiState routes.
+priv fn ap_route_dispatch(
+    mut state: ApiState,
+    req: HttpRequest,
+    auth_class: ApiAuthClass,
+    auth_principal: str,
+    role_opt: Option<str>,
+    is_webhook_path: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    if is_webhook_path {
+        ap_require_method(req, HttpMethod.Post)?
+    }
+
+    if req.path == "/v1/health" {
+        ap_require_method(req, HttpMethod.Get)?
+        let (_total_int, running_int, failed_int) = ap_integration_summary_counts(state)
+        let health_status = if failed_int > 0u64 { "degraded" } else { "ok" }
+        let health = HealthResponse {
+            status: health_status
+            ok: true
+            version: state.hub_version.clone()
+            schema_version: AP_SCHEMA_VERSION
+            bus_id: wrath_core.uuid_to_canonical(state.kernel.bus_id.id)
+            adapters_running: running_int
+            integrations: HealthIntegrationCounts {
+                running: running_int
+                failed: failed_int
+            }
+        }
+        return json_response(200u16, std.json.encode(health))
+    }
+
+    if req.path == "/skill.md" {
+        ap_require_method(req, HttpMethod.Get)?
+        return handle_skill_md(state)
+    }
+
+    if req.path == "/v1/hub" {
+        ap_require_method(req, HttpMethod.Get)?
+        let (total_int, _running_int, _failed_int) = ap_integration_summary_counts(state)
+        let uptime_secs: u64 = if now_ns > state.started_at_ns {
+            std.i64.saturating_sub(now_ns, state.started_at_ns).to_u64() / 1_000_000_000u64
+        } else {
+            0u64
+        }
+        let hub_id = ap_sanitize_public_bus_id(state, state.hub_name)
+        let time_zone = ap_sanitize_public_time_zone(state, state.hub_time_zone)
+        let info = HubInfoResponse {
+            name: "Wrath"
+            api: "v1"
+            hub_id: move hub_id
+            version: state.hub_version.clone()
+            host: state.hub_host.clone()
+            time_zone: move time_zone
+            uptime_secs: uptime_secs
+            schema_version: AP_SCHEMA_VERSION
+            device_count: ap_count_visible_devices(state)
+            integration_count: total_int
+            rooms_supported: state.rooms_supported
+            trait_count: state.registry.by_tag.len()
+            rule_count: state.flow.rules.len()
+        }
+        return json_response(200u16, std.json.encode(info))
+    }
+
+    if req.path == "/v1/catalog" {
+        ap_require_method(req, HttpMethod.Get)?
+        return handle_catalog(state)
+    }
+
+    if req.path == "/v1/devices" {
+        ap_require_method(req, HttpMethod.Get)?
+        let filter_raw: str = ""
+        let include_policy = false
+        for q in req.query {
+            if q.key == "filter" {
+                filter_raw = ap_percent_decode(q.value, "filter")?
+            } else if q.key == "policy" {
+                if q.value == "true" || q.value == "1" {
+                    include_policy = true
+                } else if q.value == "false" || q.value == "0" || q.value.len() == 0u64 {
+                    include_policy = false
+                } else {
+                    fail .BadRequest { detail: "policy must be true or false" }
+                }
+            }
+        }
+        if include_policy {
+            return ap_handle_list_devices_with_policy(state, filter_raw, auth_class, req.is_loopback, now_ns)?
+        }
+        return ap_handle_list_devices_for_caller(state, filter_raw, auth_principal, now_ns)
+    }
+
+    if ap_single_segment_between(req.path, "/v1/devices/", "/schema") is .Some(device_id) {
+        ap_require_method(req, HttpMethod.Get)?
+        return ap_handle_get_device_schema_for_caller(state, device_id, auth_principal, now_ns)?
+    }
+
+    if ap_single_segment_between(req.path, "/v1/devices/", "/snapshot") is .Some(device_id) {
+        ap_require_method(req, HttpMethod.Get)?
+        return ap_handle_get_device_snapshot_for_caller(state, device_id, auth_principal, now_ns)?
+    }
+
+    if ap_single_segment_between(req.path, "/v1/devices/", "/protected-load") is .Some(device_id) {
+        ap_require_method(req, HttpMethod.Put)?
+        return handle_set_device_protected_load(mut state, device_id, req.body)?
+    }
+
+    if ap_single_segment_between(req.path, "/v1/devices/", "/room") is .Some(device_id) {
+        ap_require_method(req, HttpMethod.Put)?
+        if !ap_is_root_or_admin(state, auth_principal) {
+            return ap_forbidden("Only the hub owner or an admin can change rooms.")
+        }
+        return handle_set_device_room(mut state, device_id, req.body)?
+    }
+
+    if ap_single_segment_after(req.path, "/v1/devices/") is .Some(device_id) {
+        if req.method == HttpMethod.Get {
+            return ap_handle_get_device_for_caller(state, device_id, auth_principal, now_ns)?
+        } else if req.method == HttpMethod.Patch {
+            if !ap_is_root_or_admin(state, auth_principal) {
+                return ap_forbidden("Only the hub owner or an admin can rename devices.")
+            }
+            return handle_rename_device(mut state, device_id, req.body)?
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if req.path == "/v1/rooms" {
+        if req.method == HttpMethod.Get {
+            return ap_handle_list_rooms_for_caller(state, auth_principal, now_ns)
+        } else if ap_is_mutation_method(req.method) {
+            if !ap_is_root_or_admin(state, auth_principal) {
+                return ap_forbidden("Only the hub owner or an admin can change rooms.")
+            }
+            if req.method == HttpMethod.Post {
+                return handle_create_room(mut state, req.body)?
+            }
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if ap_single_segment_after(req.path, "/v1/rooms/") is .Some(room_id) {
+        if ap_is_mutation_method(req.method) && !ap_is_root_or_admin(state, auth_principal) {
+            return ap_forbidden("Only the hub owner or an admin can change rooms.")
+        }
+        if req.method == HttpMethod.Patch {
+            return handle_rename_room(mut state, room_id, req.body)?
+        } else if req.method == HttpMethod.Delete {
+            return handle_delete_room(mut state, room_id)?
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if req.path == "/v1/scenes" {
+        if ap_is_mutation_method(req.method) {
+            if !ap_can_manage_automation(state, auth_principal, auth_class, req.is_loopback, now_ns) {
+                return ap_not_allowed("Caller is not allowed to manage scenes.")
+            }
+            if req.method == HttpMethod.Post {
+                return ap_handle_create_scene_for_auth(mut state, req.body, auth_class, req.is_loopback, now_ns)?
+            }
+        } else if req.method == HttpMethod.Get {
+            let can_manage = ap_can_manage_automation(state, auth_principal, auth_class, req.is_loopback, now_ns)
+            let can_read = can_manage
+                || ap_caller_can_read_schema_at(state, auth_principal, "/adapters/flow", "scene.list.response@1", now_ns)
+            if !can_read {
+                return ap_not_allowed("Caller is not allowed to list scenes.")
+            }
+            return ap_handle_list_scenes_for_caller(state, auth_principal, can_manage, now_ns)
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if ap_single_segment_between(req.path, "/v1/scenes/", "/activate") is .Some(scene_id) {
+        ap_require_method(req, HttpMethod.Post)?
+        return ap_handle_activate_scene_with_body(mut state, scene_id, req.body, auth_class, req.is_loopback, now_ns)?
+    }
+
+    if ap_single_segment_after(req.path, "/v1/scenes/") is .Some(scene_id) {
+        if ap_is_mutation_method(req.method)
+            && !ap_can_manage_automation(state, auth_principal, auth_class, req.is_loopback, now_ns)
+        {
+            return ap_not_allowed("Caller is not allowed to manage scenes.")
+        }
+        ap_require_method(req, HttpMethod.Delete)?
+        return handle_delete_scene(mut state, scene_id)?
+    }
+
+    if req.path == "/v1/routines" || req.path == "/v1/flows" {
+        if ap_is_mutation_method(req.method) {
+            if !ap_can_manage_automation(state, auth_principal, auth_class, req.is_loopback, now_ns) {
+                return ap_not_allowed("Caller is not allowed to manage routines.")
+            }
+            if req.method == HttpMethod.Post {
+                return ap_handle_create_routine_for_auth(mut state, req.body, auth_class, req.is_loopback, now_ns)?
+            }
+        } else if req.method == HttpMethod.Get {
+            let can_manage = ap_can_manage_automation(state, auth_principal, auth_class, req.is_loopback, now_ns)
+            let can_read = can_manage
+                || ap_caller_can_read_schema_at(state, auth_principal, "/adapters/flow", "flow.list.response@1", now_ns)
+            if !can_read {
+                return ap_not_allowed("Caller is not allowed to list routines.")
+            }
+            return ap_handle_list_routines_for_caller(state, auth_principal, can_manage, now_ns)
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    let routine_id_opt: Option<str> = match ap_single_segment_after(req.path, "/v1/routines/") {
+        .Some(rid) => .Some(move rid)
+        .None => ap_single_segment_after(req.path, "/v1/flows/")
+    }
+    if routine_id_opt is .Some(routine_id) {
+        if ap_is_mutation_method(req.method)
+            && !ap_can_manage_automation(state, auth_principal, auth_class, req.is_loopback, now_ns)
+        {
+            return ap_not_allowed("Caller is not allowed to manage routines.")
+        }
+        if req.method == HttpMethod.Get {
+            let can_manage = ap_can_manage_automation(state, auth_principal, auth_class, req.is_loopback, now_ns)
+            let can_read = can_manage
+                || ap_caller_can_read_schema_at(state, auth_principal, "/adapters/flow", "flow.list.response@1", now_ns)
+            if !can_read {
+                return ap_not_allowed("Caller is not allowed to read routines.")
+            }
+            return ap_handle_get_routine_for_caller(state, routine_id, auth_principal, can_manage, now_ns)?
+        } else if req.method == HttpMethod.Patch {
+            return ap_handle_patch_routine_for_auth(mut state, routine_id, req.body, auth_class, req.is_loopback, now_ns)?
+        } else if req.method == HttpMethod.Delete {
+            return handle_delete_routine(mut state, routine_id)?
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if req.path == "/v1/integrations" {
+        ap_require_method(req, HttpMethod.Get)?
+        return ap_handle_list_integrations_for_caller(state, auth_principal, now_ns)
+    }
+
+    if req.path == "/v1/integrations/catalog" {
+        ap_require_method(req, HttpMethod.Get)?
+        if !ap_is_root_or_admin(state, auth_principal) {
+            return integration_admin_root_only()
+        }
+        return handle_integrations_catalog(state)
+    }
+
+    if req.path == "/v1/integrations/found" {
+        ap_require_method(req, HttpMethod.Get)?
+        if !ap_is_root_or_admin(state, auth_principal) {
+            return integration_admin_root_only()
+        }
+        return handle_integrations_found(state)
+    }
+
+    if req.path == "/v1/integrations/homekit/pairing" {
+        if req.method == HttpMethod.Get {
+            if !ap_is_root_or_admin(state, auth_principal) {
+                return integration_admin_root_only()
+            }
+            return handle_homekit_pairing(state)
+        } else if req.method == HttpMethod.Post {
+            return handle_integration_start_homekit_pairing(state, req.body, auth_class, now_ns)
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if ap_single_segment_after(req.path, "/v1/integrations/pairing/") is .Some(pairing_id) {
+        if req.method == HttpMethod.Get {
+            return handle_integration_get_pairing(state, pairing_id, auth_class, now_ns)
+        } else if req.method == HttpMethod.Post {
+            return handle_integration_continue_pairing(state, pairing_id, req.body, auth_class, now_ns)
+        } else if req.method == HttpMethod.Delete {
+            return handle_integration_cancel_pairing(state, pairing_id, auth_class, now_ns)
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if ap_single_segment_between(req.path, "/v1/integrations/", "/pairing") is .Some(int_id) {
+        ap_require_method(req, HttpMethod.Post)?
+        return handle_integration_start_pairing(state, int_id, req.body, auth_class, now_ns)
+    }
+
+    if ap_single_segment_between(req.path, "/v1/integrations/", "/settings") is .Some(int_id) {
+        ap_require_method(req, HttpMethod.Get)?
+        if !ap_is_root_or_admin(state, auth_principal) {
+            return integration_admin_root_only()
+        }
+        return handle_integration_settings(state, int_id)?
+    }
+
+    if ap_single_segment_after(req.path, "/v1/integrations/") is .Some(int_id) {
+        if int_id != "pairing" {
+            if req.method == HttpMethod.Post {
+                return handle_integration_add(state, int_id, req.body, auth_class, now_ns)
+            } else if req.method == HttpMethod.Patch {
+                return handle_integration_change(state, int_id, req.body, auth_class, now_ns)
+            } else if req.method == HttpMethod.Delete {
+                return handle_integration_remove(state, int_id, auth_class, now_ns)
+            } else if req.method == HttpMethod.Get {
+                if !ap_is_root_or_admin(state, auth_principal) {
+                    return integration_admin_root_only()
+                }
+            }
+            fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+        }
+    }
+
+    if req.path == "/v1/paths" {
+        ap_require_method(req, HttpMethod.Get)?
+        return ap_handle_list_paths_for_caller(state, auth_principal, now_ns)
+    }
+
+    if req.path == "/v1/schemas" {
+        ap_require_method(req, HttpMethod.Get)?
+        return ap_handle_list_schemas_for_caller(state, auth_principal, now_ns)
+    }
+
+    if req.path == "/v1/grants" {
+        ap_require_method(req, HttpMethod.Get)?
+        return handle_list_grants(state, auth_class)?
+    }
+
+    if req.path == "/v1/approvals" {
+        if req.method == HttpMethod.Get {
+            return ap_handle_list_approvals_for_caller(state, auth_principal, role_opt, now_ns)
+        } else if req.method == HttpMethod.Post {
+            return handle_request_approval(mut state, req.body, auth_class, req.is_loopback, now_ns)?
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if ap_single_segment_between(req.path, "/v1/approvals/", "/decide") is .Some(approval_id) {
+        ap_require_method(req, HttpMethod.Post)?
+        return handle_submit_approval(mut state, approval_id, req.body, auth_class, req.is_loopback, now_ns)?
+    }
+
+    if ap_single_segment_after(req.path, "/v1/approvals/") is .Some(approval_id) {
+        ap_require_method(req, HttpMethod.Post)?
+        return handle_submit_approval(mut state, approval_id, req.body, auth_class, req.is_loopback, now_ns)?
+    }
+
+    if req.path == "/v1/events" {
+        if req.method == HttpMethod.Get {
+            return ap_handle_events_sse_at(mut state, req, now_ns)?
+        } else if req.method == HttpMethod.Post {
+            return handle_emit_event(mut state, req.body, auth_class, req.is_loopback, now_ns)?
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if req.path == "/v1/statistics" {
+        if (req.method == HttpMethod.Post || req.method == HttpMethod.Get)
+            && !ap_caller_has_any_read_grant(state, auth_principal, now_ns)
+        {
+            return ap_forbidden("Caller is not allowed to query device statistics.")
+        }
+        ap_require_method(req, HttpMethod.Post)?
+        return ap_handle_statistics_for_caller(state, req.body, auth_principal, now_ns)?
+    }
+
+    if req.path == "/v1/energy/daily" {
+        ap_require_method(req, HttpMethod.Get)?
+        return ap_handle_energy_daily_for_caller(state, req.query, auth_principal, now_ns)?
+    }
+
+    if req.path == "/v1/plugins/errors" {
+        ap_require_method(req, HttpMethod.Get)?
+        if !ap_is_root_or_admin(state, auth_principal) {
+            return ap_forbidden("Only the hub owner or an admin can view plugin errors.")
+        }
+        return handle_plugin_errors(state)
+    }
+
+    if req.path == "/v1/admin/error-logs" {
+        if (req.method == HttpMethod.Get || req.method == HttpMethod.Post || req.method == HttpMethod.Delete)
+            && !ap_is_root_or_admin(state, auth_principal)
+        {
+            return ap_forbidden("Only the hub owner or an admin can access error logs.")
+        }
+        if req.method == HttpMethod.Get {
+            return handle_admin_error_logs(state, req.query)?
+        } else if req.method == HttpMethod.Delete {
+            return handle_clear_admin_error_logs(mut state)
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if req.path == "/v1/admin/error-logs/settings" {
+        if (req.method == HttpMethod.Get || req.method == HttpMethod.Post || req.method == HttpMethod.Patch || req.method == HttpMethod.Put)
+            && !ap_is_root_or_admin(state, auth_principal)
+        {
+            return ap_forbidden("Only the hub owner or an admin can change error log settings.")
+        }
+        if req.method == HttpMethod.Patch {
+            return handle_admin_error_logs_settings(mut state, req.body, true)?
+        } else if req.method == HttpMethod.Put {
+            return handle_admin_error_logs_settings(mut state, req.body, false)?
+        }
+        fail .MethodNotAllowed { method: req.method, path: req.path.clone() }
+    }
+
+    if req.path == "/v1/openapi.json" {
+        ap_require_method(req, HttpMethod.Get)?
+        return handle_openapi_json(state)
+    }
+
+    if req.path == "/v1/requests/preview" {
+        ap_require_method(req, HttpMethod.Post)?
+        return handle_request_preview_for_auth(state, req.body, auth_class, req.is_loopback, now_ns)?
+    }
+
+    if req.path == "/v1/requests/undo" {
+        ap_require_method(req, HttpMethod.Post)?
+        return handle_request_undo(mut state, req.body, auth_class, req.is_loopback, now_ns)?
+    }
+
+    if req.path == "/v1/requests" || req.path == "/v1/send" {
+        ap_require_method(req, HttpMethod.Post)?
+        return ap_submit_request_with_headers(mut state, req.body, req.headers, auth_class, req.is_loopback, now_ns)?
+    }
+
+    fail .NotFound { path: req.path.clone() }
+}
+
+/// Builds an application/json HttpResponse.
+pub fn json_response(status: u16, body: str) -> HttpResponse {
+    text_response(status, "application/json", body)
+}
+
+/// Builds a JSON error response carrying both nested `{"error":{"code","message"}}` (Rust wire)
+/// and legacy flat `{"code","message"}` fields for backward compatibility with `ApiErrorBody` callers.
+pub fn error_response(status: u16, code: str, message: str) -> HttpResponse {
+    ap_error_with_field(status, code, message, Option<str>.None)
+}
+
+/// Builds a JSON error response with an optional nested `error.field` (used by integration admin/rooms).
+pub fn error_response_with_field(status: u16, code: str, message: str, field: Option<str>) -> HttpResponse {
+    ap_error_with_field(status, code, message, field)
+}
+
+/// Builds a text HttpResponse with an explicit Content-Type.
+pub fn text_response(status: u16, content_type: str, body: str) -> HttpResponse {
+    HttpResponse {
+        status: status
+        content_type: content_type.clone()
+        headers: []
+        body: body.clone()
+    }
+}
+
+/// Validates Authorization: Bearer <token> (case-insensitive prefix) against the root bearer token
+/// in constant time; fails closed when unset or empty.
+pub fn check_bearer_token(state: ApiState, req: HttpRequest) -> bool {
+    let .Some(expected) = state.bearer_token else { return false }
+    if expected.len() == 0u64 || std.text.trim(expected).len() == 0u64 {
+        return false
+    }
+    let .Some(provided) = ap_extract_bearer_token(req) else { return false }
+    std.crypto.ct_eq(provided, expected)
+}

@@ -1,0 +1,1772 @@
+namespace wrath_flow
+
+/// Parses raw text into a JSON value or fails with FlowError.InvalidCondition.
+priv fn fl_parse_json_value(raw: str, label: str) -> std.json.Value fails { FlowError } {
+    try {
+        std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidCondition { detail: "invalid JSON in ${label}" }
+    }
+}
+
+/// Parses raw text into a JSON object or fails with FlowError.InvalidCondition.
+priv fn fl_parse_json_object(raw: str) -> std.json.Value fails { FlowError } {
+    let val: std.json.Value = fl_parse_json_value(raw, "payload")?
+    match val {
+        std.json.Value.Object { .. } => {}
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .InvalidCondition { detail: "payload must be a JSON object" }
+        }
+    }
+    move val
+}
+
+/// Looks up key on a JSON object, returning None if absent.
+priv fn fl_json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(obj.get(key)?)
+    } catch {
+        NotFound {} => Option<std.json.Value>.None
+    }
+}
+
+/// Looks up index on a JSON array, returning None if out of bounds or not a list.
+priv fn fl_json_at(arr: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(arr.at(idx)?)
+    } catch {
+        NotFound {} => Option<std.json.Value>.None
+    }
+}
+
+/// Outcome of extracting optional integer hour/minute fields from an event payload.
+@derive(Copy, Eq)
+priv enum FlPayloadTime {
+    Absent
+    Invalid
+    At { hour: u8, minute: u8 }
+}
+
+/// Returns true iff s is a non-empty ASCII decimal digit string.
+priv fn fl_is_ascii_digits(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Unescapes one RFC 6901 JSON Pointer reference token (~1 -> /, ~0 -> ~).
+/// Returns None if the token contains a dangling '~' or an escape other than ~0 / ~1.
+priv fn fl_unescape_ptr_token(raw: str, start: u64, end: u64) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = raw.byte(i)
+        if b == '~' {
+            if i + 1u64 >= end {
+                return Option<str>.None
+            }
+            let nxt: u8 = raw.byte(i + 1u64)
+            if nxt == '1' {
+                out.push_byte('/')
+            } else if nxt == '0' {
+                out.push_byte('~')
+            } else {
+                return Option<str>.None
+            }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    Option<str>.Some(out.into_str_lossy())
+}
+
+/// Parses a canonical RFC 6901 array index ("0" or unsigned digits without leading zeros).
+priv fn fl_parse_ptr_index(tok: str) -> Option<u64> {
+    if !fl_is_ascii_digits(tok) {
+        return Option<u64>.None
+    }
+    if tok.len() > 1u64 && tok.byte(0u64) == '0' {
+        return Option<u64>.None
+    }
+    try {
+        Option<u64>.Some(std.num.parse_u64(tok)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None
+        std.Overflow {} => Option<u64>.None
+    }
+}
+
+/// Evaluates slash-separated RFC 6901 tokens starting at start_pos inside raw against root.
+priv fn fl_json_get_pointer_at(root: std.json.Value, raw: str, start_pos: u64) -> Option<std.json.Value> {
+    let cur: std.json.Value = root.clone()
+    let n: u64 = raw.len()
+    let seg_start: u64 = start_pos
+    let i: u64 = start_pos
+    while i <= n {
+        if i == n || raw.byte(i) == '/' {
+            let .Some(tok) = fl_unescape_ptr_token(raw, seg_start, i) else {
+                return Option<std.json.Value>.None
+            }
+            let next_opt: Option<std.json.Value> = if cur is std.json.Value.Object { .. } {
+                fl_json_get(cur, tok)
+            } else if cur is std.json.Value.List { .. } {
+                match fl_parse_ptr_index(tok) {
+                    .Some(idx) => fl_json_at(cur, idx)
+                    .None => Option<std.json.Value>.None
+                }
+            } else {
+                Option<std.json.Value>.None
+            }
+            let .Some(nxt) = move next_opt else {
+                return Option<std.json.Value>.None
+            }
+            cur = move nxt
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    Option<std.json.Value>.Some(move cur)
+}
+
+/// Looks up field on root, supporting RFC 6901 JSON Pointers ("/a/b", "~1" -> "/", "~0" -> "~")
+/// as well as bare top-level keys (with fallback pointer traversal for legacy unprefixed "a/b").
+priv fn fl_json_get_pointer(root: std.json.Value, field: str) -> Option<std.json.Value> {
+    let n: u64 = field.len()
+    if n == 0u64 {
+        return Option<std.json.Value>.None
+    }
+    if field.byte(0u64) == '/' {
+        return fl_json_get_pointer_at(root, field, 1u64)
+    }
+    if fl_json_get(root, field) is .Some(direct) {
+        return Option<std.json.Value>.Some(move direct)
+    }
+    let has_special: bool = false
+    for i in 0u64..n {
+        let b: u8 = field.byte(i)
+        if b == '/' || b == '~' {
+            has_special = true
+            break
+        }
+    }
+    if has_special {
+        fl_json_get_pointer_at(root, field, 0u64)
+    } else {
+        Option<std.json.Value>.None
+    }
+}
+
+/// Extracts a hold partition key string from payload_json via key_pointer, or "" when absent.
+priv fn fl_extract_hold_key(key_pointer: str, payload_json: str) -> str {
+    if key_pointer.len() == 0u64 {
+        return ""
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(val) = parsed else {
+        return ""
+    }
+    let .Some(found) = fl_json_get_pointer(val, key_pointer) else {
+        return ""
+    }
+    match found {
+        std.json.Value.Str { value } => value.clone()
+        std.json.Value.Null => ""
+        std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => std.json.encode<std.json.Value>(found)
+    }
+}
+
+/// Parses a JSON value as an unsigned integer in 0..=max_val, or returns None.
+priv fn fl_json_val_as_u8_range(val: std.json.Value, max_val: u8) -> Option<u8> {
+    match val {
+        std.json.Value.Number { value } => {
+            if !fl_is_ascii_digits(value.text) {
+                return Option<u8>.None
+            }
+            let parsed_opt: Option<u64> = try {
+                Option<u64>.Some(std.num.parse_u64(value.text)?)
+            } catch {
+                std.Malformed { .. } => Option<u64>.None
+                std.Overflow {} => Option<u64>.None
+            }
+            let .Some(parsed) = parsed_opt else {
+                return Option<u8>.None
+            }
+            if parsed > max_val.to_u64() {
+                return Option<u8>.None
+            }
+            Option<u8>.Some(parsed.to_u8())
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => Option<u8>.None
+    }
+}
+
+/// Validates TimeOfDay bounds (0..=23 hour, 0..=59 minute, both or neither end field).
+priv fn fl_validate_time_of_day(
+    hour: u8,
+    minute: u8,
+    end_hour: Option<u8>,
+    end_minute: Option<u8>,
+) fails { FlowError } {
+    if hour > 23u8 {
+        fail .InvalidCondition { detail: "time_of_day hour out of range: ${hour}" }
+    }
+    if minute > 59u8 {
+        fail .InvalidCondition { detail: "time_of_day minute out of range: ${minute}" }
+    }
+    match end_hour {
+        .Some(eh) => match end_minute {
+            .Some(em) => {
+                if eh > 23u8 {
+                    fail .InvalidCondition { detail: "time_of_day end_hour out of range: ${eh}" }
+                }
+                if em > 59u8 {
+                    fail .InvalidCondition { detail: "time_of_day end_minute out of range: ${em}" }
+                }
+            }
+            .None => fail .InvalidCondition { detail: "time_of_day requires both end_hour and end_minute" }
+        }
+        .None => {
+            if end_minute is .Some(_) {
+                fail .InvalidCondition { detail: "time_of_day requires both end_hour and end_minute" }
+            }
+        }
+    }
+}
+
+/// Extracts a valid RFC 3339 `emitted_at` timestamp (nanoseconds since epoch) from payload_val.
+priv fn fl_extract_payload_emitted_ns(payload_val: std.json.Value) -> Option<i64> {
+    let .Some(v) = fl_json_get(payload_val, "emitted_at") else {
+        return Option<i64>.None
+    }
+    match v {
+        std.json.Value.Str { value } => {
+            try {
+                Option<i64>.Some(std.time.parse_rfc3339(value)?.ns)
+            } catch {
+                std.Malformed { .. } => Option<i64>.None
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => Option<i64>.None
+    }
+}
+
+/// Returns payload `emitted_at` (RFC 3339) when present and valid on an object payload, else event.timestamp_ns.
+priv fn fl_event_effective_ts_ns(event: wrath_core.Event) -> i64 {
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(event.payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if parsed is .Some(val) {
+        if val is std.json.Value.Object { .. } {
+            if fl_extract_payload_emitted_ns(val) is .Some(emitted_ns) {
+                return emitted_ns
+            }
+        }
+    }
+    event.timestamp_ns
+}
+
+/// Returns true iff ts_ns matches an exact local minute (DST-aware) or half-open [start, end) range in tz.
+priv fn fl_time_of_day_matches_ns(
+    ts_ns: i64,
+    tz: str,
+    hour: u8,
+    minute: u8,
+    end_hour: Option<u8>,
+    end_minute: Option<u8>,
+) -> bool {
+    if (end_hour is .None) && (end_minute is .None) {
+        fl_exact_minute_matches(ts_ns, tz, hour, minute)
+    } else {
+        let hm: (u8, u8) = fl_local_hm_from_ns(ts_ns, tz)
+        fl_time_of_day_matches(hm.0, hm.1, hour, minute, end_hour, end_minute)
+    }
+}
+
+/// Extracts hour/minute from payload_val when present; distinguishes Absent from partial/invalid.
+priv fn fl_extract_payload_hm(payload_val: std.json.Value) -> FlPayloadTime {
+    let h_opt: Option<std.json.Value> = fl_json_get(payload_val, "hour")
+    let m_opt: Option<std.json.Value> = fl_json_get(payload_val, "minute")
+    match h_opt {
+        .None => if m_opt is .Some(_) { FlPayloadTime.Invalid } else { FlPayloadTime.Absent }
+        .Some(hv) => match m_opt {
+            .None => FlPayloadTime.Invalid
+            .Some(mv) => {
+                let .Some(h) = fl_json_val_as_u8_range(hv, 23u8) else {
+                    return FlPayloadTime.Invalid
+                }
+                let .Some(m) = fl_json_val_as_u8_range(mv, 59u8) else {
+                    return FlPayloadTime.Invalid
+                }
+                FlPayloadTime.At { hour: h, minute: m }
+            }
+        }
+    }
+}
+
+/// Returns true if (cur_h, cur_m) matches a point-in-time or half-open [start, end) window.
+priv fn fl_time_of_day_matches(
+    cur_h: u8,
+    cur_m: u8,
+    hour: u8,
+    minute: u8,
+    end_hour: Option<u8>,
+    end_minute: Option<u8>,
+) -> bool {
+    let cur: u16 = cur_h.to_u16() * 60u16 + cur_m.to_u16()
+    let start: u16 = hour.to_u16() * 60u16 + minute.to_u16()
+    if end_hour is .Some(eh) {
+        if end_minute is .Some(em) {
+            let end: u16 = eh.to_u16() * 60u16 + em.to_u16()
+            if start == end {
+                cur == start
+            } else if start < end {
+                cur >= start && cur < end
+            } else {
+                cur >= start || cur < end
+            }
+        } else {
+            false
+        }
+    } else {
+        cur == start
+    }
+}
+
+/// Parses s as i64, returning None on non-integer syntax or overflow.
+priv fn fl_try_parse_i64(s: str) -> Option<i64> {
+    try {
+        Option<i64>.Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => Option<i64>.None
+        std.Overflow {} => Option<i64>.None
+    }
+}
+
+/// Parses s as f64, returning None if malformed.
+priv fn fl_try_parse_f64(s: str) -> Option<f64> {
+    try {
+        Option<f64>.Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => Option<f64>.None
+    }
+}
+
+/// Compares two RFC 8259 JSON number texts numerically (exact i64 first, then f64).
+priv fn fl_cmp_json_numbers(a_text: str, b_text: str) -> Option<Ordering> {
+    if a_text == b_text {
+        return Option<Ordering>.Some(Ordering.Equal)
+    }
+    match fl_try_parse_i64(a_text) {
+        .Some(ai) => match fl_try_parse_i64(b_text) {
+            .Some(bi) => {
+                if ai < bi {
+                    return Option<Ordering>.Some(Ordering.Less)
+                }
+                if ai > bi {
+                    return Option<Ordering>.Some(Ordering.Greater)
+                }
+                return Option<Ordering>.Some(Ordering.Equal)
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    let af: f64 = match fl_try_parse_f64(a_text) {
+        .Some(v) => v
+        .None => return Option<Ordering>.None
+    }
+    let bf: f64 = match fl_try_parse_f64(b_text) {
+        .Some(v) => v
+        .None => return Option<Ordering>.None
+    }
+    if af != af || bf != bf {
+        return Option<Ordering>.None
+    }
+    if af < bf {
+        Option<Ordering>.Some(Ordering.Less)
+    } else if af > bf {
+        Option<Ordering>.Some(Ordering.Greater)
+    } else {
+        Option<Ordering>.Some(Ordering.Equal)
+    }
+}
+
+/// Checks semantic equality of two JSON values (numeric comparison for two Numbers).
+priv fn fl_json_values_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        std.json.Value.Number { value: na } => match b {
+            std.json.Value.Number { value: nb } => match fl_cmp_json_numbers(na.text, nb.text) {
+                .Some(Ordering.Equal) => true
+                .Some(Ordering.Less) | .Some(Ordering.Greater) | .None => false
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => false
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => a == b
+    }
+}
+
+/// Applies CompareOp to a computed Ordering.
+priv fn fl_apply_compare_op(ord: Ordering, op: CompareOp) -> bool {
+    match op {
+        CompareOp.Eq => ord is Ordering.Equal
+        CompareOp.Ne => !(ord is Ordering.Equal)
+        CompareOp.Lt => ord is Ordering.Less
+        CompareOp.Le => (ord is Ordering.Less) || (ord is Ordering.Equal)
+        CompareOp.Gt => ord is Ordering.Greater
+        CompareOp.Ge => (ord is Ordering.Greater) || (ord is Ordering.Equal)
+    }
+}
+
+/// Evaluates CompareOp between two JSON values; incompatible ordered comparisons return false.
+priv fn fl_eval_field_compare(actual: std.json.Value, op: CompareOp, expected: std.json.Value) -> bool {
+    match op {
+        CompareOp.Eq => return fl_json_values_eq(actual, expected)
+        CompareOp.Ne => return !fl_json_values_eq(actual, expected)
+        CompareOp.Lt | CompareOp.Le | CompareOp.Gt | CompareOp.Ge => {}
+    }
+    match actual {
+        std.json.Value.Number { value: na } => match expected {
+            std.json.Value.Number { value: nb } => match fl_cmp_json_numbers(na.text, nb.text) {
+                .Some(ord) => fl_apply_compare_op(ord, op)
+                .None => false
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => false
+        }
+        std.json.Value.Str { value: sa } => match expected {
+            std.json.Value.Str { value: sb } => fl_apply_compare_op(std.text.cmp(sa, sb), op)
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => false
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => false
+    }
+}
+
+/// Converts milliseconds to signed nanoseconds, clamping at std.i64.MAX.
+priv fn fl_ms_to_ns_i64(ms: u64) -> i64 {
+    if ms > 9_223_372_036_854u64 {
+        std.i64.MAX
+    } else {
+        ms.to_i64() * 1_000_000i64
+    }
+}
+
+/// Clones an optional Causality record.
+priv fn fl_clone_opt_causality(opt: Option<wrath_core.Causality>) -> Option<wrath_core.Causality> {
+    match opt {
+        .Some(c) => Option<wrath_core.Causality>.Some(c.clone())
+        .None => Option<wrath_core.Causality>.None
+    }
+}
+
+/// Clones one PendingHold record.
+priv fn fl_clone_hold(h: PendingHold) -> PendingHold {
+    PendingHold {
+        rule_id: h.rule_id.clone()
+        trigger_path: h.trigger_path.clone()
+        armed_at_ns: h.armed_at_ns
+        fire_at_ns: h.fire_at_ns
+        fired: h.fired
+        retrigger: h.retrigger
+        trigger_causality: fl_clone_opt_causality(h.trigger_causality)
+        key_value: h.key_value.clone()
+    }
+}
+
+/// Clones a PendingHold vector.
+priv fn fl_clone_holds(xs: Vec<PendingHold>) -> Vec<PendingHold> {
+    let out: Vec<PendingHold> = Vec.with_capacity<PendingHold>(xs.len())
+    for h in xs {
+        out.push(fl_clone_hold(h))
+    }
+    out
+}
+
+/// Clones a RuleMinuteMark vector.
+priv fn fl_clone_marks(xs: Vec<RuleMinuteMark>) -> Vec<RuleMinuteMark> {
+    let out: Vec<RuleMinuteMark> = Vec.with_capacity<RuleMinuteMark>(xs.len())
+    for m in xs {
+        out.push(RuleMinuteMark {
+            rule_id: m.rule_id.clone()
+            epoch_minute: m.epoch_minute
+        })
+    }
+    out
+}
+
+/// Clones a FlowRootBudget vector.
+priv fn fl_clone_budgets(xs: Vec<FlowRootBudget>) -> Vec<FlowRootBudget> {
+    let out: Vec<FlowRootBudget> = Vec.with_capacity<FlowRootBudget>(xs.len())
+    for b in xs {
+        out.push(b.clone())
+    }
+    out
+}
+
+/// Returns true iff xs contains needle.
+priv fn fl_str_vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for s in xs {
+        if s == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Appends val to xs if absent and xs has fewer than 64 entries.
+priv fn fl_str_vec_push_bounded(mut xs: Vec<str>, val: str) {
+    if xs.len() >= 64u64 || fl_str_vec_contains(xs, val) {
+        return
+    }
+    xs.push(val.clone())
+}
+
+/// Records event identity and (path, schema) fact key on a root budget.
+priv fn fl_budget_record_event(mut b: FlowRootBudget, ev_hex: str, ev_fact_key: str, is_fact: bool) {
+    fl_str_vec_push_bounded(mut b.event_ids, ev_hex)
+    if is_fact {
+        fl_str_vec_push_bounded(mut b.seen_facts, ev_fact_key)
+    }
+}
+
+/// Evicts the oldest root budget when budgets is at DEFAULT_MAX_ROOT_BUDGETS.
+priv fn fl_budget_evict_if_full(mut budgets: Vec<FlowRootBudget>) {
+    while budgets.len() >= DEFAULT_MAX_ROOT_BUDGETS {
+        match budgets.try_remove(0u64) {
+            .Some(_) => {}
+            .None => break
+        }
+    }
+}
+
+/// Returns remaining actions out of FLOW_MAX_ACTIONS_PER_ROOT given action_count (saturating at 0).
+priv fn fl_budget_remaining(action_count: u64) -> u64 {
+    if action_count >= FLOW_MAX_ACTIONS_PER_ROOT {
+        0u64
+    } else {
+        FLOW_MAX_ACTIONS_PER_ROOT - action_count
+    }
+}
+
+/// Finds a root budget whose root_key or alias_keys matches key.
+priv fn fl_root_budget_find_by_key(budgets: Vec<FlowRootBudget>, key: str) -> Option<u64> {
+    for i in 0u64..budgets.len() {
+        if budgets[i].root_key == key || fl_str_vec_contains(budgets[i].alias_keys, key) {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds a root budget whose event_ids contains ev_hex.
+priv fn fl_root_budget_find_by_event(budgets: Vec<FlowRootBudget>, ev_hex: str) -> Option<u64> {
+    for i in 0u64..budgets.len() {
+        if fl_str_vec_contains(budgets[i].event_ids, ev_hex) {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds a root budget matching causality via correlation_id (including alias_keys) or caused_by event_id.
+priv fn fl_root_budget_find_causality(budgets: Vec<FlowRootBudget>, causality: wrath_core.Causality) -> Option<u64> {
+    if causality.correlation_id is .Some(corr) {
+        let rkey: str = "c:${wrath_core.uuid_to_hex(corr.id)}"
+        if fl_root_budget_find_by_key(budgets, rkey) is .Some(idx) {
+            return Option<u64>.Some(idx)
+        }
+    }
+    if causality.caused_by is .Some(cb) {
+        let cb_hex: str = wrath_core.uuid_to_hex(cb.id)
+        if fl_root_budget_find_by_event(budgets, cb_hex) is .Some(idx) {
+            return Option<u64>.Some(idx)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds or creates the FlowRootBudget for an explicit key (e.g. a cron minute or hold fallback key).
+priv fn fl_root_budget_enter_key(mut budgets: Vec<FlowRootBudget>, key: str) -> u64 {
+    if fl_root_budget_find_by_key(budgets, key) is .Some(idx) {
+        return idx
+    }
+    fl_budget_evict_if_full(mut budgets)
+    budgets.push(FlowRootBudget {
+        root_key: key.clone()
+        action_count: 0u64
+        event_ids: []
+        seen_facts: []
+        alias_keys: []
+    })
+    budgets.len() - 1u64
+}
+
+/// Finds or initializes the FlowRootBudget for a causal chain without an incoming Event (e.g. firing holds).
+priv fn fl_root_budget_enter_causality(
+    mut budgets: Vec<FlowRootBudget>,
+    causality: wrath_core.Causality,
+    fallback_key: str,
+) -> u64 {
+    if fl_root_budget_find_causality(budgets, causality) is .Some(idx) {
+        if causality.correlation_id is .Some(corr) {
+            let ckey: str = "c:${wrath_core.uuid_to_hex(corr.id)}"
+            if budgets[idx].root_key != ckey {
+                let b: FlowRootBudget = budgets[idx].clone()
+                fl_str_vec_push_bounded(mut b.alias_keys, ckey)
+                budgets[idx] = move b
+            }
+        }
+        return idx
+    }
+    match causality.correlation_id {
+        .Some(corr) => fl_root_budget_enter_key(mut budgets, "c:${wrath_core.uuid_to_hex(corr.id)}")
+        .None => match causality.caused_by {
+            .Some(cb) => {
+                let cb_hex: str = wrath_core.uuid_to_hex(cb.id)
+                let idx: u64 = fl_root_budget_enter_key(mut budgets, "e:${cb_hex}")
+                let b: FlowRootBudget = budgets[idx].clone()
+                fl_str_vec_push_bounded(mut b.event_ids, cb_hex)
+                budgets[idx] = move b
+                idx
+            }
+            .None => fl_root_budget_enter_key(mut budgets, fallback_key)
+        }
+    }
+}
+
+/// Finds or initializes the FlowRootBudget tracking the causal root of event.
+/// Checks both correlation_id (including aliased Request correlations) and caused_by so freshly minted
+/// Request correlations cannot reset the 32-action cap. Independent root events start a fresh budget.
+priv fn fl_root_budget_enter(mut budgets: Vec<FlowRootBudget>, event: wrath_core.Event) -> u64 {
+    let ev_hex: str = wrath_core.uuid_to_hex(event.id.id)
+    let ev_fact_key: str = "${event.path.raw}|${wrath_core.schema_name_text(event.schema)}"
+    let is_fact: bool = event.kind == wrath_core.EventKind.Fact
+    match event.causality.correlation_id {
+        .Some(corr) => {
+            let rkey: str = "c:${wrath_core.uuid_to_hex(corr.id)}"
+            if fl_root_budget_find_by_key(budgets, rkey) is .Some(idx) {
+                let b: FlowRootBudget = budgets[idx].clone()
+                fl_budget_record_event(mut b, ev_hex, ev_fact_key, is_fact)
+                budgets[idx] = move b
+                return idx
+            }
+            if event.causality.caused_by is .Some(cb) {
+                let cb_hex: str = wrath_core.uuid_to_hex(cb.id)
+                if fl_root_budget_find_by_event(budgets, cb_hex) is .Some(idx) {
+                    let b: FlowRootBudget = budgets[idx].clone()
+                    fl_str_vec_push_bounded(mut b.alias_keys, rkey)
+                    fl_budget_record_event(mut b, ev_hex, ev_fact_key, is_fact)
+                    budgets[idx] = move b
+                    return idx
+                }
+            }
+            fl_budget_evict_if_full(mut budgets)
+            let b: FlowRootBudget = FlowRootBudget {
+                root_key: move rkey
+                action_count: 0u64
+                event_ids: []
+                seen_facts: []
+                alias_keys: []
+            }
+            fl_budget_record_event(mut b, ev_hex, ev_fact_key, is_fact)
+            budgets.push(move b)
+            budgets.len() - 1u64
+        }
+        .None => {
+            if event.causality.caused_by is .Some(cb) {
+                let cb_hex: str = wrath_core.uuid_to_hex(cb.id)
+                if fl_root_budget_find_by_event(budgets, cb_hex) is .Some(idx) {
+                    let b: FlowRootBudget = budgets[idx].clone()
+                    fl_budget_record_event(mut b, ev_hex, ev_fact_key, is_fact)
+                    budgets[idx] = move b
+                    return idx
+                }
+            }
+            let rkey: str = "e:${ev_hex}"
+            for i in 0u64..budgets.len() {
+                if budgets[i].root_key == rkey {
+                    let fresh: FlowRootBudget = FlowRootBudget {
+                        root_key: rkey.clone()
+                        action_count: 0u64
+                        event_ids: []
+                        seen_facts: []
+                        alias_keys: []
+                    }
+                    fl_budget_record_event(mut fresh, ev_hex, ev_fact_key, is_fact)
+                    budgets[i] = move fresh
+                    return i
+                }
+            }
+            fl_budget_evict_if_full(mut budgets)
+            let b: FlowRootBudget = FlowRootBudget {
+                root_key: move rkey
+                action_count: 0u64
+                event_ids: []
+                seen_facts: []
+                alias_keys: []
+            }
+            fl_budget_record_event(mut b, ev_hex, ev_fact_key, is_fact)
+            budgets.push(move b)
+            budgets.len() - 1u64
+        }
+    }
+}
+
+/// Appends actions for one matched rule while enforcing FLOW_MAX_ACTIONS_PER_ROOT and EmitFact cycle checks,
+/// recording action_causality 1:1 alongside each emitted action. Returns the number of actions emitted.
+priv fn fl_emit_rule_actions_budgeted(
+    rule_id: str,
+    actions: Vec<FlowAction>,
+    action_causality: wrath_core.Causality,
+    mut budget: FlowRootBudget,
+    mut emitted: Vec<FlowAction>,
+    mut action_causalities: Vec<wrath_core.Causality>,
+    mut diagnostics: Vec<DiagEntry>,
+) -> u64 {
+    let emitted_for_rule: u64 = 0u64
+    for act in actions {
+        if budget.action_count >= FLOW_MAX_ACTIONS_PER_ROOT {
+            let rid: str = rule_id.clone()
+            diagnostics.push(DiagEntry {
+                key: "rule_action_cap:${rid}"
+                value: "${FLOW_MAX_ACTIONS_PER_ROOT}"
+            })
+            break
+        }
+        if act is FlowAction.EmitFact { path: ep, schema: es, .. } {
+            let fkey: str = "${ep.raw}|${wrath_core.schema_name_text(es)}"
+            if fl_str_vec_contains(budget.seen_facts, fkey) {
+                let rid: str = rule_id.clone()
+                diagnostics.push(DiagEntry {
+                    key: "rule_emit_cycle:${rid}"
+                    value: move fkey
+                })
+                continue
+            }
+        }
+        emitted.push(act.clone())
+        action_causalities.push(action_causality.clone())
+        budget.action_count += 1u64
+        emitted_for_rule += 1u64
+    }
+    emitted_for_rule
+}
+
+/// Links a freshly minted Request correlation ID onto the existing root action budget of `parent`
+/// so follow-up events carrying `child_corr` share the parent's FLOW_MAX_ACTIONS_PER_ROOT cap.
+pub fn flow_link_root_correlation(
+    mut state: FlowState,
+    parent: wrath_core.Causality,
+    child_corr: wrath_core.CorrelationId,
+) {
+    if fl_root_budget_find_causality(state.root_budgets, parent) is .Some(idx) {
+        let ckey: str = "c:${wrath_core.uuid_to_hex(child_corr.id)}"
+        if state.root_budgets[idx].root_key != ckey {
+            let b: FlowRootBudget = state.root_budgets[idx].clone()
+            fl_str_vec_push_bounded(mut b.alias_keys, ckey)
+            state.root_budgets[idx] = move b
+        }
+    }
+}
+
+/// Links a freshly minted Request correlation ID onto the root action budget identified by `root_key`
+/// (such as `FlowRunResult.root_budget_key` from `flow_on_tick`), if tracked.
+pub fn flow_link_root_key_correlation(
+    mut state: FlowState,
+    root_key: str,
+    child_corr: wrath_core.CorrelationId,
+) {
+    if root_key.len() == 0u64 {
+        return
+    }
+    if fl_root_budget_find_by_key(state.root_budgets, root_key) is .Some(idx) {
+        let ckey: str = "c:${wrath_core.uuid_to_hex(child_corr.id)}"
+        if state.root_budgets[idx].root_key != ckey {
+            let b: FlowRootBudget = state.root_budgets[idx].clone()
+            fl_str_vec_push_bounded(mut b.alias_keys, ckey)
+            state.root_budgets[idx] = move b
+        }
+    }
+}
+
+/// Returns the remaining action budget (out of FLOW_MAX_ACTIONS_PER_ROOT) for `causality`.
+pub fn flow_remaining_root_budget(state: FlowState, causality: wrath_core.Causality) -> u64 {
+    match fl_root_budget_find_causality(state.root_budgets, causality) {
+        .Some(idx) => fl_budget_remaining(state.root_budgets[idx].action_count)
+        .None => FLOW_MAX_ACTIONS_PER_ROOT
+    }
+}
+
+/// Ordering comparator for PendingHold keys (rule_id, trigger_path, key_value).
+priv fn fl_hold_key_lt(a: PendingHold, b: PendingHold) -> bool {
+    let rc: Ordering = std.text.cmp(a.rule_id, b.rule_id)
+    if rc is Ordering.Less {
+        return true
+    }
+    if rc is Ordering.Greater {
+        return false
+    }
+    let pc: Ordering = std.text.cmp(a.trigger_path, b.trigger_path)
+    if pc is Ordering.Less {
+        return true
+    }
+    if pc is Ordering.Greater {
+        return false
+    }
+    std.text.cmp(a.key_value, b.key_value) is Ordering.Less
+}
+
+/// Arms, preserves (merging any higher taint if already armed), or re-arms (if fired and retrigger) a hold entry.
+priv fn fl_hold_arm_or_refresh(
+    mut holds: Vec<PendingHold>,
+    rule_id: str,
+    trigger_path: str,
+    key_value: str,
+    now_ns: i64,
+    duration_ms: u64,
+    retrigger: bool,
+    trigger_causality: wrath_core.Causality,
+) {
+    let fire_at_ns: i64 = std.i64.saturating_add(now_ns, fl_ms_to_ns_i64(duration_ms))
+    let n: u64 = holds.len()
+    for i in 0u64..n {
+        if holds[i].rule_id == rule_id
+            && holds[i].trigger_path == trigger_path
+            && holds[i].key_value == key_value
+        {
+            if !holds[i].fired {
+                let prev: PendingHold = fl_clone_hold(holds[i])
+                let merged_caus: wrath_core.Causality = match prev.trigger_causality {
+                    .Some(pc) => wrath_core.Causality {
+                        caused_by: pc.caused_by
+                        correlation_id: pc.correlation_id
+                        hop_count: if trigger_causality.hop_count > pc.hop_count { trigger_causality.hop_count } else { pc.hop_count }
+                        taint: wrath_core.merge_taint(pc.taint, trigger_causality.taint)
+                    }
+                    .None => trigger_causality.clone()
+                }
+                holds[i] = PendingHold {
+                    rule_id: prev.rule_id.clone()
+                    trigger_path: prev.trigger_path.clone()
+                    armed_at_ns: prev.armed_at_ns
+                    fire_at_ns: prev.fire_at_ns
+                    fired: false
+                    retrigger: prev.retrigger
+                    trigger_causality: Option<wrath_core.Causality>.Some(move merged_caus)
+                    key_value: prev.key_value.clone()
+                }
+                return
+            }
+            if retrigger {
+                holds[i] = PendingHold {
+                    rule_id: rule_id.clone()
+                    trigger_path: trigger_path.clone()
+                    armed_at_ns: now_ns
+                    fire_at_ns: fire_at_ns
+                    fired: false
+                    retrigger: true
+                    trigger_causality: Option<wrath_core.Causality>.Some(trigger_causality.clone())
+                    key_value: key_value.clone()
+                }
+            }
+            return
+        }
+    }
+    while holds.len() >= DEFAULT_MAX_PENDING_HOLDS {
+        match holds.try_remove(0u64) {
+            .Some(_) => {}
+            .None => break
+        }
+    }
+    holds.push(PendingHold {
+        rule_id: rule_id.clone()
+        trigger_path: trigger_path.clone()
+        armed_at_ns: now_ns
+        fire_at_ns: fire_at_ns
+        fired: false
+        retrigger: retrigger
+        trigger_causality: Option<wrath_core.Causality>.Some(trigger_causality.clone())
+        key_value: key_value.clone()
+    })
+    let j: u64 = holds.len() - 1u64
+    while j > 0u64 && fl_hold_key_lt(holds[j], holds[j - 1u64]) {
+        holds.swap(j, j - 1u64)
+        j -= 1u64
+    }
+}
+
+/// Cancels any armed or latched hold entry for (rule_id, trigger_path, key_value).
+priv fn fl_hold_cancel(mut holds: Vec<PendingHold>, rule_id: str, trigger_path: str, key_value: str) {
+    let i: u64 = 0u64
+    while i < holds.len() {
+        if holds[i].rule_id == rule_id
+            && holds[i].trigger_path == trigger_path
+            && holds[i].key_value == key_value
+        {
+            let _ = holds.try_remove(i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Records epoch_minute for rule_id; returns false if rule_id already fired in the same minute.
+priv fn fl_mark_exact_minute(mut marks: Vec<RuleMinuteMark>, rule_id: str, epoch_minute: i64) -> bool {
+    let n: u64 = marks.len()
+    for i in 0u64..n {
+        if marks[i].rule_id == rule_id {
+            if marks[i].epoch_minute == epoch_minute {
+                return false
+            }
+            marks[i] = RuleMinuteMark {
+                rule_id: rule_id.clone()
+                epoch_minute: epoch_minute
+            }
+            return true
+        }
+    }
+    while marks.len() >= DEFAULT_MAX_EXACT_MARKS {
+        match marks.try_remove(0u64) {
+            .Some(_) => {}
+            .None => break
+        }
+    }
+    marks.push(RuleMinuteMark {
+        rule_id: rule_id.clone()
+        epoch_minute: epoch_minute
+    })
+    true
+}
+
+/// Removes all pending holds and exact-minute fire marks belonging to rule_id.
+priv fn fl_remove_rule_tracking(mut state: FlowState, rule_id: str) {
+    let i: u64 = 0u64
+    while i < state.pending_holds.len() {
+        if state.pending_holds[i].rule_id == rule_id {
+            let _ = state.pending_holds.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < state.last_exact_minute.len() {
+        if state.last_exact_minute[j].rule_id == rule_id {
+            let _ = state.last_exact_minute.try_remove(j)
+        } else {
+            j += 1u64
+        }
+    }
+}
+
+/// Mutable per-evaluation hold, exact-minute, and root action budget tracking state.
+priv struct FlEvalScratch {
+    holds: Vec<PendingHold>
+    marks: Vec<RuleMinuteMark>
+    budgets: Vec<FlowRootBudget>
+}
+
+/// Outcome of evaluating a condition slice with InvalidCondition isolated into diagnostics.
+@derive(Copy, Eq)
+priv enum FlCondOutcome {
+    Matched
+    NotMatched
+    Errored
+}
+
+/// Evaluates conditions under logical AND (match_any = false) or OR (match_any = true),
+/// recording FlowError.InvalidCondition into diagnostics instead of failing.
+priv fn fl_try_eval_conditions_mode(
+    rule_id: str,
+    conditions: Vec<Condition>,
+    match_any: bool,
+    payload_json: str,
+    causality: wrath_core.Causality,
+    fallback_ts_ns: Option<i64>,
+    home_tz: str,
+    mut diagnostics: Vec<DiagEntry>,
+) -> FlCondOutcome fails { FlowError } {
+    try {
+        if fl_eval_conditions_at_mode(conditions, match_any, payload_json, causality, fallback_ts_ns, home_tz)? {
+            FlCondOutcome.Matched
+        } else {
+            FlCondOutcome.NotMatched
+        }
+    } catch {
+        FlowError.InvalidCondition { detail } => {
+            diagnostics.push(DiagEntry {
+                key: "rule_condition_error:${rule_id}"
+                value: detail.clone()
+            })
+            FlCondOutcome.Errored
+        }
+        _ => ?
+    }
+}
+
+/// Evaluates a rule's filter_predicates (always ANDed) followed by conditions (AND or OR per match_any),
+/// recording FlowError.InvalidCondition into diagnostics instead of failing.
+priv fn fl_try_eval_rule_conditions(
+    rule_id: str,
+    filter_predicates: Vec<Condition>,
+    conditions: Vec<Condition>,
+    match_any: bool,
+    payload_json: str,
+    causality: wrath_core.Causality,
+    fallback_ts_ns: Option<i64>,
+    home_tz: str,
+    mut diagnostics: Vec<DiagEntry>,
+) -> FlCondOutcome fails { FlowError } {
+    if !filter_predicates.is_empty() {
+        let fp_res: FlCondOutcome = fl_try_eval_conditions_mode(
+            rule_id,
+            filter_predicates,
+            false,
+            payload_json,
+            causality,
+            fallback_ts_ns,
+            home_tz,
+            mut diagnostics,
+        )?
+        if fp_res != FlCondOutcome.Matched {
+            return fp_res
+        }
+    }
+    fl_try_eval_conditions_mode(
+        rule_id,
+        conditions,
+        match_any,
+        payload_json,
+        causality,
+        fallback_ts_ns,
+        home_tz,
+        mut diagnostics,
+    )?
+}
+
+/// Evaluates conditions under logical AND, recording FlowError.InvalidCondition into diagnostics.
+priv fn fl_try_eval_conditions(
+    rule_id: str,
+    conditions: Vec<Condition>,
+    payload_json: str,
+    causality: wrath_core.Causality,
+    fallback_ts_ns: Option<i64>,
+    home_tz: str,
+    mut diagnostics: Vec<DiagEntry>,
+) -> FlCondOutcome fails { FlowError } {
+    fl_try_eval_conditions_mode(
+        rule_id,
+        conditions,
+        false,
+        payload_json,
+        causality,
+        fallback_ts_ns,
+        home_tz,
+        mut diagnostics,
+    )?
+}
+
+/// Returns true iff schema is a clock tick event schema (`clock.tick` or `clock_tick`).
+priv fn fl_is_clock_tick_schema(schema: wrath_core.SchemaName) -> bool {
+    schema.name == "clock.tick" || schema.name == "clock_tick"
+}
+
+/// Returns true iff conditions contains at least one exact-minute TimeOfDay (no end_hour/end_minute).
+priv fn fl_has_exact_time_of_day(conditions: Vec<Condition>) -> bool {
+    for cond in conditions {
+        match cond {
+            Condition.TimeOfDay { end_hour, end_minute, .. } => {
+                if (end_hour is .None) && (end_minute is .None) {
+                    return true
+                }
+            }
+            Condition.FieldEquals { .. }
+            | Condition.FieldCompare { .. }
+            | Condition.RequireCleanTaint
+            | Condition.MaxHops { .. } => {}
+        }
+    }
+    false
+}
+
+/// Validates JSON and TimeOfDay bounds for every condition in conditions.
+priv fn fl_validate_conditions(conditions: Vec<Condition>) fails { FlowError } {
+    for cond in conditions {
+        match cond {
+            Condition.FieldEquals { value_json, .. } => {
+                let _: std.json.Value = fl_parse_json_value(value_json, "condition value")?
+            }
+            Condition.FieldCompare { value_json, .. } => {
+                let _: std.json.Value = fl_parse_json_value(value_json, "condition value")?
+            }
+            Condition.TimeOfDay { hour, minute, end_hour, end_minute, .. } => {
+                fl_validate_time_of_day(hour, minute, end_hour, end_minute)?
+            }
+            Condition.RequireCleanTaint => {}
+            Condition.MaxHops { .. } => {}
+        }
+    }
+}
+
+/// Evaluates only TimeOfDay conditions in conditions against now_ns and home_tz using AND (match_any = false)
+/// or OR (match_any = true). Returns true when conditions contains no TimeOfDay predicates.
+priv fn fl_eval_time_conditions_at_mode(
+    conditions: Vec<Condition>,
+    match_any: bool,
+    now_ns: i64,
+    home_tz: str,
+) -> bool fails { FlowError } {
+    let saw_time: bool = false
+    let any_matched: bool = false
+    for cond in conditions {
+        match cond {
+            Condition.TimeOfDay { hour, minute, end_hour, end_minute, timezone } => {
+                fl_validate_time_of_day(hour, minute, end_hour, end_minute)?
+                saw_time = true
+                let eff_tz: str = fl_resolve_timezone(timezone, home_tz)
+                if fl_time_of_day_matches_ns(now_ns, eff_tz, hour, minute, end_hour, end_minute) {
+                    any_matched = true
+                } else if !match_any {
+                    return false
+                }
+            }
+            Condition.FieldEquals { .. }
+            | Condition.FieldCompare { .. }
+            | Condition.RequireCleanTaint
+            | Condition.MaxHops { .. } => {}
+        }
+    }
+    if !saw_time {
+        true
+    } else if match_any {
+        any_matched
+    } else {
+        true
+    }
+}
+
+/// Creates an empty FlowState with stale and offline liveness thresholds in nanoseconds.
+pub fn flow_state_new(stale_after_ns: i64, offline_after_ns: i64) -> FlowState {
+    FlowState {
+        rules: std.BTreeMap.new<str, FlowRule>()
+        scenes: std.BTreeMap.new<str, Scene>()
+        liveness: std.BTreeMap.new<str, ThingLiveness>()
+        stale_after_ns: stale_after_ns
+        offline_after_ns: offline_after_ns
+        max_liveness: DEFAULT_MAX_LIVENESS
+        active_scenes: Vec.new<SceneActivation>()
+        max_active_scenes: DEFAULT_MAX_SCENE_ACTIVATIONS
+        scene_activation_seq: 0u64
+        home_time_zone: "UTC"
+        pending_holds: Vec.new<PendingHold>()
+        last_exact_minute: Vec.new<RuleMinuteMark>()
+        root_budgets: Vec.new<FlowRootBudget>()
+    }
+}
+
+/// Inserts a FlowRule, rejecting duplicate IDs, excess rules, invalid cron expressions, or invalid condition JSON.
+pub fn flow_add_rule(mut state: FlowState, move rule: FlowRule) fails { FlowError } {
+    if state.rules.contains(rule.id) {
+        fail .DuplicateRule { id: rule.id.clone() }
+    }
+    if state.rules.len() >= FLOW_MAX_RULES {
+        fail .InvalidCondition { detail: "flow rule limit (${FLOW_MAX_RULES}) exceeded" }
+    }
+    match rule.trigger {
+        Trigger.Cron { expr } => {
+            fl_validate_cron(expr)?
+        }
+        Trigger.Event { .. } => {}
+        Trigger.Sun { .. } => {}
+    }
+    fl_validate_conditions(rule.filter_predicates)?
+    fl_validate_conditions(rule.conditions)?
+    fl_validate_conditions(rule.hold_predicates)?
+    let key: str = rule.id.clone()
+    state.rules.insert(move key, move rule)
+}
+
+/// Removes a FlowRule by ID and clears its tracked pending holds and exact-minute fire marks.
+pub fn flow_remove_rule(mut state: FlowState, rule_id: str) -> FlowRule fails { FlowError } {
+    match state.rules.remove(rule_id) {
+        .Some(rule) => {
+            fl_remove_rule_tracking(mut state, rule_id)
+            move rule
+        }
+        .None => fail .RuleNotFound { id: rule_id.clone() }
+    }
+}
+
+/// Evaluates sorted rule entries against event, updating scratch hold/dedup tracking in place.
+priv fn fl_eval_event_with(
+    entries: Vec<(str, FlowRule)>,
+    home_tz: str,
+    mut scratch: FlEvalScratch,
+    event: wrath_core.Event,
+    max_hops: u16,
+) -> FlowRunResult fails { FlowError } {
+    if event.causality.hop_count >= max_hops {
+        fail .HopLimitExceeded { hops: event.causality.hop_count, max_hops: max_hops }
+    }
+    let child_causality: wrath_core.Causality = try {
+        wrath_core.next_causality(
+            event.causality,
+            event.id,
+            event.causality.correlation_id,
+            wrath_core.Taint.Clean,
+        )?
+    } catch {
+        wrath_core.CoreError.HopLimitExceeded { hops, max_hops: lim } => {
+            fail .HopLimitExceeded { hops: hops, max_hops: lim }
+        }
+        err => {
+            fail .InvalidCondition { detail: "next_causality failed: ${err}" }
+        }
+    }
+
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<FlowAction> = Vec.new<FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let diagnostics: Vec<DiagEntry> = Vec.new<DiagEntry>()
+    let out_causality: wrath_core.Causality = child_causality.clone()
+    let budget_idx: u64 = fl_root_budget_enter(mut scratch.budgets, event)
+    let eff_ts_ns: i64 = fl_event_effective_ts_ns(event)
+    let fallback_ts_ns: Option<i64> = Option<i64>.Some(event.timestamp_ns)
+    let is_clock_tick: bool = fl_is_clock_tick_schema(event.schema)
+    let epoch_minute: i64 = fl_div_floor(eff_ts_ns, 60_000_000_000i64)
+    for entry in entries {
+        if !entry.1.enabled || entry.1.has_opaque_spec {
+            continue
+        }
+        match entry.1.trigger {
+            Trigger.Event { path_glob, schema } => {
+                if wrath_core.glob_matches(path_glob, event.path)
+                    && wrath_core.schema_pattern_matches(schema, event.schema)
+                {
+                    let match_any: bool = entry.1.condition_mode == "any"
+                    let rule_eval_caus: wrath_core.Causality = wrath_core.Causality {
+                        caused_by: event.causality.caused_by
+                        correlation_id: event.causality.correlation_id
+                        hop_count: event.causality.hop_count
+                        taint: wrath_core.merge_taint(event.causality.taint, entry.1.creator_taint)
+                    }
+                    if entry.1.hold_duration_ms > 0u64 {
+                        let key_val: str = fl_extract_hold_key(entry.1.hold_key_pointer, event.payload_json)
+                        let hold_child_caus: wrath_core.Causality = wrath_core.Causality {
+                            caused_by: child_causality.caused_by
+                            correlation_id: child_causality.correlation_id
+                            hop_count: child_causality.hop_count
+                            taint: wrath_core.merge_taint(child_causality.taint, entry.1.creator_taint)
+                        }
+                        if !entry.1.hold_predicates.is_empty() {
+                            let hold_res: FlCondOutcome = fl_try_eval_conditions(
+                                entry.1.id,
+                                entry.1.hold_predicates,
+                                event.payload_json,
+                                rule_eval_caus,
+                                fallback_ts_ns,
+                                home_tz,
+                                mut diagnostics,
+                            )?
+                            match hold_res {
+                                FlCondOutcome.Matched => {
+                                    let cond_res: FlCondOutcome = fl_try_eval_rule_conditions(
+                                        entry.1.id,
+                                        entry.1.filter_predicates,
+                                        entry.1.conditions,
+                                        match_any,
+                                        event.payload_json,
+                                        rule_eval_caus,
+                                        fallback_ts_ns,
+                                        home_tz,
+                                        mut diagnostics,
+                                    )?
+                                    if cond_res == FlCondOutcome.Matched {
+                                        fl_hold_arm_or_refresh(
+                                            mut scratch.holds,
+                                            entry.1.id,
+                                            event.path.raw,
+                                            key_val,
+                                            eff_ts_ns,
+                                            entry.1.hold_duration_ms,
+                                            entry.1.hold_retrigger,
+                                            hold_child_caus,
+                                        )
+                                    } else if cond_res == FlCondOutcome.NotMatched {
+                                        fl_hold_cancel(mut scratch.holds, entry.1.id, event.path.raw, key_val)
+                                    }
+                                }
+                                FlCondOutcome.NotMatched => {
+                                    fl_hold_cancel(mut scratch.holds, entry.1.id, event.path.raw, key_val)
+                                }
+                                FlCondOutcome.Errored => {}
+                            }
+                        } else {
+                            let cond_res: FlCondOutcome = fl_try_eval_rule_conditions(
+                                entry.1.id,
+                                entry.1.filter_predicates,
+                                entry.1.conditions,
+                                match_any,
+                                event.payload_json,
+                                rule_eval_caus,
+                                fallback_ts_ns,
+                                home_tz,
+                                mut diagnostics,
+                            )?
+                            if cond_res == FlCondOutcome.Matched {
+                                fl_hold_arm_or_refresh(
+                                    mut scratch.holds,
+                                    entry.1.id,
+                                    event.path.raw,
+                                    key_val,
+                                    eff_ts_ns,
+                                    entry.1.hold_duration_ms,
+                                    entry.1.hold_retrigger,
+                                    hold_child_caus,
+                                )
+                            } else if cond_res == FlCondOutcome.NotMatched {
+                                fl_hold_cancel(mut scratch.holds, entry.1.id, event.path.raw, key_val)
+                            }
+                        }
+                    } else {
+                        let cond_res: FlCondOutcome = fl_try_eval_rule_conditions(
+                            entry.1.id,
+                            entry.1.filter_predicates,
+                            entry.1.conditions,
+                            match_any,
+                            event.payload_json,
+                            rule_eval_caus,
+                            fallback_ts_ns,
+                            home_tz,
+                            mut diagnostics,
+                        )?
+                        let all_ok: bool = if cond_res == FlCondOutcome.Matched {
+                            if entry.1.hold_predicates.is_empty() {
+                                true
+                            } else {
+                                fl_try_eval_conditions(
+                                    entry.1.id,
+                                    entry.1.hold_predicates,
+                                    event.payload_json,
+                                    rule_eval_caus,
+                                    fallback_ts_ns,
+                                    home_tz,
+                                    mut diagnostics,
+                                )? == FlCondOutcome.Matched
+                            }
+                        } else {
+                            false
+                        }
+                        if all_ok {
+                            let should_emit: bool = if is_clock_tick
+                                && (fl_has_exact_time_of_day(entry.1.filter_predicates)
+                                    || fl_has_exact_time_of_day(entry.1.conditions)
+                                    || fl_has_exact_time_of_day(entry.1.hold_predicates))
+                            {
+                                fl_mark_exact_minute(mut scratch.marks, entry.1.id, epoch_minute)
+                            } else {
+                                true
+                            }
+                            if should_emit {
+                                let rule_out_caus: wrath_core.Causality = wrath_core.Causality {
+                                    caused_by: child_causality.caused_by
+                                    correlation_id: child_causality.correlation_id
+                                    hop_count: child_causality.hop_count
+                                    taint: wrath_core.merge_taint(child_causality.taint, entry.1.creator_taint)
+                                }
+                                let budget: FlowRootBudget = scratch.budgets[budget_idx].clone()
+                                let emitted_for_rule: u64 = fl_emit_rule_actions_budgeted(
+                                    entry.1.id,
+                                    entry.1.actions,
+                                    rule_out_caus,
+                                    mut budget,
+                                    mut emitted,
+                                    mut action_causalities,
+                                    mut diagnostics,
+                                )
+                                scratch.budgets[budget_idx] = move budget
+                                if emitted_for_rule > 0u64 || entry.1.actions.is_empty() {
+                                    matched.push(entry.1.id.clone())
+                                    out_causality.taint = wrath_core.merge_taint(out_causality.taint, entry.1.creator_taint)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Trigger.Cron { .. } => {}
+            Trigger.Sun { .. } => {}
+        }
+    }
+    let rem_budget: u64 = fl_budget_remaining(scratch.budgets[budget_idx].action_count)
+    let root_key: str = scratch.budgets[budget_idx].root_key.clone()
+    FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: move out_causality
+        diagnostics: move diagnostics
+        action_causalities: move action_causalities
+        remaining_budget: rem_budget
+        root_budget_key: move root_key
+    }
+}
+
+/// Evaluates all enabled event-triggered rules in deterministic sorted ID order, updating
+/// pending/latched hold state, exact-minute dedup marks, and root action budgets in state.
+pub fn flow_eval_event_mut(
+    mut state: FlowState,
+    event: wrath_core.Event,
+    max_hops: u16,
+) -> FlowRunResult fails { FlowError } {
+    let entries: Vec<(str, FlowRule)> = state.rules.entries_cloned()
+    let home_tz: str = state.home_time_zone.clone()
+    let scratch: FlEvalScratch = FlEvalScratch {
+        holds: fl_clone_holds(state.pending_holds)
+        marks: fl_clone_marks(state.last_exact_minute)
+        budgets: fl_clone_budgets(state.root_budgets)
+    }
+    let res: FlowRunResult = fl_eval_event_with(entries, home_tz, mut scratch, event, max_hops)?
+    let FlEvalScratch { holds, marks, budgets } = move scratch
+    state.pending_holds = move holds
+    state.last_exact_minute = move marks
+    state.root_budgets = move budgets
+    move res
+}
+
+/// Read-only event evaluation wrapper (evaluates with state.home_time_zone without persisting
+/// hold or exact-minute mutations; callers tracking holds or dedup should call flow_eval_event_mut).
+pub fn flow_eval_event(state: FlowState, event: wrath_core.Event, max_hops: u16) -> FlowRunResult fails { FlowError } {
+    let entries: Vec<(str, FlowRule)> = state.rules.entries_cloned()
+    let home_tz: str = state.home_time_zone.clone()
+    let scratch: FlEvalScratch = FlEvalScratch {
+        holds: fl_clone_holds(state.pending_holds)
+        marks: fl_clone_marks(state.last_exact_minute)
+        budgets: fl_clone_budgets(state.root_budgets)
+    }
+    fl_eval_event_with(entries, home_tz, mut scratch, event, max_hops)?
+}
+
+/// Returns true iff RequireCleanTaint (when present in conditions) allows taint.
+priv fn fl_hold_taint_allowed(conditions: Vec<Condition>, taint: wrath_core.Taint) -> bool {
+    for cond in conditions {
+        if cond is Condition.RequireCleanTaint {
+            if wrath_core.taint_is_untrusted(taint) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Fires any armed, unfired PendingHold entries whose fire_at_ns <= now_ns in deterministic
+/// sorted (rule_id, trigger_path, key_value) order, preserving triggering event causality/taint.
+/// Retriggering holds are removed upon firing (reset to idle); non-retriggering holds remain
+/// latched with fired = true until cancelled by a false predicate.
+pub fn flow_tick_holds(mut state: FlowState, now_ns: i64) -> FlowRunResult fails { FlowError } {
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<FlowAction> = Vec.new<FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let diagnostics: Vec<DiagEntry> = Vec.new<DiagEntry>()
+    let out_causality: wrath_core.Causality = fl_clean_root_causality()
+    let has_causality: bool = false
+    let min_remaining: u64 = FLOW_MAX_ACTIONS_PER_ROOT
+    let single_root_key: str = ""
+    let multi_root: bool = false
+    let i: u64 = 0u64
+    while i < state.pending_holds.len() {
+        let hold: PendingHold = fl_clone_hold(state.pending_holds[i])
+        let rule_opt: Option<FlowRule> = state.rules.get_cloned(hold.rule_id)
+        let .Some(rule) = rule_opt else {
+            let _ = state.pending_holds.try_remove(i)
+            continue
+        }
+        if !rule.enabled || rule.has_opaque_spec || rule.hold_duration_ms == 0u64 {
+            let _ = state.pending_holds.try_remove(i)
+            continue
+        }
+        if !hold.fired && now_ns >= hold.fire_at_ns {
+            let hold_caus: wrath_core.Causality = match hold.trigger_causality {
+                .Some(c) => wrath_core.Causality {
+                    caused_by: c.caused_by
+                    correlation_id: c.correlation_id
+                    hop_count: c.hop_count
+                    taint: wrath_core.merge_taint(c.taint, rule.creator_taint)
+                }
+                .None => wrath_core.Causality {
+                    caused_by: Option<wrath_core.EventId>.None
+                    correlation_id: Option<wrath_core.CorrelationId>.None
+                    hop_count: 0u16
+                    taint: rule.creator_taint
+                }
+            }
+            let tod_ok: bool = if !fl_hold_taint_allowed(rule.filter_predicates, hold_caus.taint)
+                || !fl_hold_taint_allowed(rule.conditions, hold_caus.taint)
+                || !fl_hold_taint_allowed(rule.hold_predicates, hold_caus.taint)
+            {
+                false
+            } else {
+                try {
+                    let fp_ok: bool = fl_eval_time_conditions_at_mode(
+                        rule.filter_predicates,
+                        false,
+                        now_ns,
+                        state.home_time_zone,
+                    )?
+                    if !fp_ok {
+                        false
+                    } else {
+                        fl_eval_time_conditions_at_mode(
+                            rule.conditions,
+                            rule.condition_mode == "any",
+                            now_ns,
+                            state.home_time_zone,
+                        )?
+                    }
+                } catch {
+                    FlowError.InvalidCondition { detail } => {
+                        let rid: str = rule.id.clone()
+                        diagnostics.push(DiagEntry {
+                            key: "rule_condition_error:${rid}"
+                            value: detail.clone()
+                        })
+                        false
+                    }
+                    _ => ?
+                }
+            }
+            if tod_ok {
+                let fallback_key: str = "hold:${hold.rule_id}|${hold.trigger_path}|${hold.key_value}|${hold.armed_at_ns}"
+                let bidx: u64 = fl_root_budget_enter_causality(mut state.root_budgets, hold_caus, fallback_key)
+                let rkey: str = state.root_budgets[bidx].root_key.clone()
+                let budget: FlowRootBudget = state.root_budgets[bidx].clone()
+                let emitted_for_rule: u64 = fl_emit_rule_actions_budgeted(
+                    rule.id,
+                    rule.actions,
+                    hold_caus,
+                    mut budget,
+                    mut emitted,
+                    mut action_causalities,
+                    mut diagnostics,
+                )
+                let rem: u64 = fl_budget_remaining(budget.action_count)
+                state.root_budgets[bidx] = move budget
+                if rem < min_remaining {
+                    min_remaining = rem
+                }
+                if emitted_for_rule > 0u64 || rule.actions.is_empty() {
+                    matched.push(rule.id.clone())
+                    if !has_causality {
+                        out_causality = hold_caus.clone()
+                        single_root_key = move rkey
+                        has_causality = true
+                    } else {
+                        if rkey != single_root_key {
+                            multi_root = true
+                        }
+                        out_causality.taint = wrath_core.merge_taint(out_causality.taint, hold_caus.taint)
+                        if hold_caus.hop_count > out_causality.hop_count {
+                            out_causality.hop_count = hold_caus.hop_count
+                        }
+                    }
+                }
+            }
+            if hold.retrigger {
+                let _ = state.pending_holds.try_remove(i)
+                continue
+            }
+            state.pending_holds[i] = PendingHold {
+                rule_id: hold.rule_id.clone()
+                trigger_path: hold.trigger_path.clone()
+                armed_at_ns: hold.armed_at_ns
+                fire_at_ns: hold.fire_at_ns
+                fired: true
+                retrigger: false
+                trigger_causality: fl_clone_opt_causality(hold.trigger_causality)
+                key_value: hold.key_value.clone()
+            }
+        }
+        i += 1u64
+    }
+    let out_root_key: str = if has_causality && !multi_root { move single_root_key } else { "" }
+    FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: move out_causality
+        diagnostics: move diagnostics
+        action_causalities: move action_causalities
+        remaining_budget: min_remaining
+        root_budget_key: move out_root_key
+    }
+}
+
+/// Evaluates conditions against payload_json, causality, optional fallback UTC timestamp, and home_tz.
+/// Safety guards (RequireCleanTaint, MaxHops) are always ANDed (fail closed); predicate conditions
+/// (FieldEquals, FieldCompare, TimeOfDay) use OR when match_any is true and AND otherwise.
+priv fn fl_eval_conditions_at_mode(
+    conditions: Vec<Condition>,
+    match_any: bool,
+    payload_json: str,
+    causality: wrath_core.Causality,
+    fallback_ts_ns: Option<i64>,
+    home_tz: str,
+) -> bool fails { FlowError } {
+    if conditions.is_empty() {
+        return true
+    }
+    let has_field_cond: bool = false
+    for cond in conditions {
+        match cond {
+            Condition.RequireCleanTaint => {
+                if wrath_core.taint_is_untrusted(causality.taint) {
+                    return false
+                }
+            }
+            Condition.MaxHops { limit } => {
+                if causality.hop_count > limit {
+                    return false
+                }
+            }
+            Condition.FieldEquals { .. } => { has_field_cond = true }
+            Condition.FieldCompare { .. } => { has_field_cond = true }
+            Condition.TimeOfDay { .. } => { has_field_cond = true }
+        }
+    }
+    if !has_field_cond {
+        return true
+    }
+    let payload_val: std.json.Value = fl_parse_json_object(payload_json)?
+    for cond in conditions {
+        let is_pred: bool = false
+        let pred_ok: bool = false
+        match cond {
+            Condition.FieldEquals { field, value_json } => {
+                is_pred = true
+                let expected: std.json.Value = fl_parse_json_value(value_json, "condition value")?
+                pred_ok = match fl_json_get_pointer(payload_val, field) {
+                    .Some(actual) => fl_json_values_eq(actual, expected)
+                    .None => false
+                }
+            }
+            Condition.FieldCompare { field, op, value_json } => {
+                is_pred = true
+                let expected: std.json.Value = fl_parse_json_value(value_json, "condition value")?
+                pred_ok = match fl_json_get_pointer(payload_val, field) {
+                    .Some(actual) => fl_eval_field_compare(actual, op, expected)
+                    .None => false
+                }
+            }
+            Condition.TimeOfDay { hour, minute, end_hour, end_minute, timezone } => {
+                is_pred = true
+                fl_validate_time_of_day(hour, minute, end_hour, end_minute)?
+                let eff_tz: str = fl_resolve_timezone(timezone, home_tz)
+                if fl_extract_payload_emitted_ns(payload_val) is .Some(emitted_ns) {
+                    pred_ok = fl_time_of_day_matches_ns(emitted_ns, eff_tz, hour, minute, end_hour, end_minute)
+                } else {
+                    pred_ok = match fl_extract_payload_hm(payload_val) {
+                        FlPayloadTime.At { hour: ch, minute: cm } => {
+                            fl_time_of_day_matches(ch, cm, hour, minute, end_hour, end_minute)
+                        }
+                        FlPayloadTime.Invalid => false
+                        FlPayloadTime.Absent => match fallback_ts_ns {
+                            .Some(ts_ns) => fl_time_of_day_matches_ns(ts_ns, eff_tz, hour, minute, end_hour, end_minute)
+                            .None => false
+                        }
+                    }
+                }
+            }
+            Condition.RequireCleanTaint => {}
+            Condition.MaxHops { .. } => {}
+        }
+        if is_pred {
+            if match_any {
+                if pred_ok {
+                    return true
+                }
+            } else if !pred_ok {
+                return false
+            }
+        }
+    }
+    !match_any
+}
+
+/// Evaluates conditions against payload_json, causality, optional fallback UTC timestamp, and home_tz (logical AND).
+priv fn fl_eval_conditions_at(
+    conditions: Vec<Condition>,
+    payload_json: str,
+    causality: wrath_core.Causality,
+    fallback_ts_ns: Option<i64>,
+    home_tz: str,
+) -> bool fails { FlowError } {
+    fl_eval_conditions_at_mode(conditions, false, payload_json, causality, fallback_ts_ns, home_tz)?
+}
+
+/// Evaluates a list of conditions against a JSON payload and causality (logical AND).
+pub fn flow_eval_conditions(
+    conditions: Vec<Condition>,
+    payload_json: str,
+    causality: wrath_core.Causality,
+) -> bool fails { FlowError } {
+    fl_eval_conditions_at_mode(conditions, false, payload_json, causality, Option<i64>.None, "UTC")?
+}
+
+/// Evaluates a list of conditions using condition_mode ("all" or "any"; safety guards always ANDed).
+pub fn flow_eval_conditions_with_mode(
+    conditions: Vec<Condition>,
+    condition_mode: str,
+    payload_json: str,
+    causality: wrath_core.Causality,
+) -> bool fails { FlowError } {
+    if condition_mode != "all" && condition_mode != "any" {
+        fail .InvalidCondition { detail: "unsupported condition_mode: '${condition_mode}'" }
+    }
+    fl_eval_conditions_at_mode(conditions, condition_mode == "any", payload_json, causality, Option<i64>.None, "UTC")?
+}

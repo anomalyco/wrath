@@ -1,0 +1,2484 @@
+namespace wrath_mcp_bin
+
+priv const WM_ERR_INVALID_PARAMS: i32 = -32602i32
+priv const WM_ERR_TRANSPORT: i32 = -32001i32
+priv const WM_ERR_FORBIDDEN: i32 = -32003i32
+priv const WM_ERR_BACKEND: i32 = -32004i32
+priv const WM_ERR_CONFLICT: i32 = -32005i32
+priv const WM_ERR_APPROVAL_REQUIRED: i32 = -32006i32
+priv const WM_MAX_FAN_TIMER_SECS: u64 = 86400u64
+priv const WM_MAX_ECHO_BYTES: u64 = 80u64
+priv const WM_ROUTINES_DENIED_MSG: str = "Routines was refused: this assistant is not allowed to do that."
+priv const WM_SCENE_DENIED_MSG: str = "Scene activation was refused: this assistant is not allowed to do that."
+
+/// Outbound HTTP request sent by wrath-mcp to wrathd.
+@derive(Eq, Show)
+priv struct WmHttpReq {
+    host: str
+    port: u16
+    method: wrath_net.NetMethod
+    path_and_query: str
+    accept: str
+    body_json: Option<str>
+    token: Option<str>
+    timeout_ms: u64
+    allow_privileged_dev: bool
+}
+
+/// HTTP response returned by wrathd (body decoded as UTF-8).
+@derive(Eq, Show)
+priv struct WmHttpResp {
+    status: u16
+    reason: str
+    body: str
+}
+
+/// Transport-layer failure emitted by WmHub (always invalidates McpIndex).
+@derive(Eq, Show)
+priv struct WmTransportErr {
+    detail: str
+}
+
+/// Encoded MCP `tools/call` payload paired with whether it represents a tool-level error (`isError`).
+priv enum WmToolOut {
+    Ok { payload: str }
+    Err { payload: str }
+}
+
+/// Outcome of a read-only POST /v1/requests call targeting `/adapters/flow`.
+priv enum WmFlowResult {
+    Ok { value: std.json.Value }
+    Unavailable
+    NotAllowed { message: str }
+}
+
+/// Transport service abstracting wrath_net HTTP calls for live execution and unit tests.
+priv shareable service WmHub {
+    fn request(req: WmHttpReq) -> WmHttpResp fails { WmTransportErr }
+}
+
+/// Mutable state for one wrath-mcp stdio session.
+priv struct WmSession {
+    host: str
+    port: u16
+    token: Option<str>
+    timeout_ms: u64
+    allow_privileged_dev: bool
+    enable_raw_bus: bool
+    taint: wrath_core.Taint
+    reg: wrath_traits.TraitRegistry
+    index: wrath_mcp.McpIndex
+    next_revision: u64
+    seen_idem: std.BTreeSet<str>
+}
+
+/// Creates a new WmSession with an Empty McpIndex and default TraitRegistry.
+priv fn wm_session_new(host: str, port: u16, token: Option<str>, timeout_ms: u64) -> WmSession {
+    let eff_timeout = if timeout_ms == 0u64 { WM_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    WmSession {
+        host: host.clone()
+        port: port
+        token: token.clone()
+        timeout_ms: eff_timeout
+        allow_privileged_dev: false
+        enable_raw_bus: false
+        // MCP tool calls originate from an LLM agent; fail closed as LlmGenerated until overridden.
+        taint: wrath_core.Taint.LlmGenerated
+        reg: wrath_traits.registry_default()
+        index: wrath_mcp.mcp_index_new()
+        next_revision: 1u64
+        seen_idem: std.BTreeSet.new<str>()
+    }
+}
+
+/// Redacts the session bearer token from detail text.
+priv fn wm_redact(text: str, token: Option<str>) -> str {
+    let .Some(tok) = token else { return text.clone() }
+    if tok.len() == 0u64 {
+        return text.clone()
+    }
+    wrath_sdk.redact_text(text, [tok.clone()])
+}
+
+/// Builds a host-scoped EgressPolicy for outbound wrathd HTTP calls.
+priv fn wm_egress_policy(host: str, port: u16, timeout_ms: u64) -> wrath_sdk.EgressPolicy {
+    let is_lb = wrath_sdk.is_loopback_host(host, true)
+    let is_ip = try {
+        let _ = std.sys.IpAddr.parse(host)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    let pat = if is_ip {
+        wrath_core.HostPattern.Ip { addr: host.clone() }
+    } else {
+        wrath_core.HostPattern.Exact { host: host.clone() }
+    }
+    let eff_req = if timeout_ms == 0u64 { WM_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let eff_conn = std.num.min<u64>(eff_req, wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS)
+    let rule = wrath_core.EgressRule {
+        host: move pat
+        port: port
+        scheme: "http"
+    }
+    wrath_sdk.EgressPolicy {
+        rules: [move rule]
+        allow_localhost_name: is_lb
+        allow_loopback: is_lb
+        max_hosts: 1u32
+        connect_timeout_ms: eff_conn
+        request_timeout_ms: eff_req
+    }
+}
+
+/// Executes one WmHttpReq over wrath_net.http_execute with the configured timeout.
+priv fn wm_net_execute(req: WmHttpReq) -> WmHttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { WmTransportErr }
+{
+    let policy = wm_egress_policy(req.host, req.port, req.timeout_ms)
+    let cfg = wrath_net.http_client_config_default()
+    cfg.connect_timeout_ms = policy.connect_timeout_ms
+    cfg.request_timeout_ms = policy.request_timeout_ms
+    cfg.allow_insecure_http = true
+    cfg.user_agent = "wrath-mcp/$WRATH_MCP_VERSION"
+
+    let headers: Vec<wrath_net.NetHeader> = []
+    let body_bytes: Vec<u8> = []
+    if req.body_json is .Some(raw_body) {
+        headers.push(wrath_net.NetHeader { name: "Content-Type", value: "application/json" })
+        body_bytes = std.Vec.with_capacity_u8(raw_body.len())
+        body_bytes.push_bytes(raw_body)
+    }
+    headers.push(wrath_net.NetHeader { name: "Accept", value: req.accept.clone() })
+    let session_mode = if req.allow_privileged_dev && wm_is_literal_loopback(req.host) {
+        "local-stdio-dev"
+    } else {
+        "required"
+    }
+    headers.push(wrath_net.NetHeader { name: "x-wrath-agent-session", value: move session_mode })
+    if req.token is .Some(tok) {
+        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Bearer $tok" })
+    }
+    let net_req = wrath_net.NetRequest {
+        method: req.method
+        scheme: "http"
+        host: req.host.clone()
+        port: req.port
+        path_and_query: req.path_and_query.clone()
+        headers: move headers
+        secret_headers: []
+        secret_refs: []
+        body: move body_bytes
+        timeout_ms: policy.request_timeout_ms
+        max_response_bytes: wrath_net.NET_DEFAULT_MAX_BODY_BYTES
+    }
+    let resp = try {
+        wrath_net.http_execute(cfg, policy, net_req)?
+    } catch {
+        err => fail WmTransportErr { detail: wm_redact(std.text.show(err), req.token) }
+    }
+    let body_text = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { at } => {
+            fail WmTransportErr { detail: "response body is not valid UTF-8 at byte $at" }
+        }
+    }
+    WmHttpResp {
+        status: resp.status
+        reason: resp.reason.clone()
+        body: move body_text
+    }
+}
+
+/// Production WmHub layer forwarding live HTTP calls via wrath_net.
+priv layer WmNetHub: WmHub needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    fn request(req: WmHttpReq) -> WmHttpResp fails { WmTransportErr } {
+        wm_net_execute(req)?
+    }
+}
+
+/// Issues an HTTP request to wrathd and immediately invalidates sess.index on any transport error.
+priv fn wm_hub_call(
+    mut sess: WmSession,
+    method: wrath_net.NetMethod,
+    path_and_query: str,
+    accept: str,
+    body_json: Option<str>,
+    timeout_ms: u64,
+) -> WmHttpResp needs { WmHub } fails { wrath_mcp.McpError } {
+    let eff_timeout = if timeout_ms == 0u64 { sess.timeout_ms } else { timeout_ms }
+    let req = WmHttpReq {
+        host: sess.host.clone()
+        port: sess.port
+        method: method
+        path_and_query: path_and_query.clone()
+        accept: accept.clone()
+        body_json: body_json.clone()
+        token: sess.token.clone()
+        timeout_ms: eff_timeout
+        allow_privileged_dev: sess.allow_privileged_dev && wm_is_literal_loopback(sess.host)
+    }
+    try {
+        WmHub.request(req)?
+    } catch {
+        WmTransportErr { detail } => {
+            let safe = wm_redact(detail, sess.token)
+            wrath_mcp.mcp_on_transport_error(mut sess.index, safe)?
+            fail wrath_mcp.McpError.TransportFailed { detail: move safe }
+        }
+    }
+}
+
+/// Extracts a concise error message from a non-2xx wrathd HTTP response body.
+priv fn wm_extract_http_error(resp: WmHttpResp, token: Option<str>) -> str {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let raw = match parsed_opt {
+        .Some(v) => {
+            let msg = wm_json_str(v, "message", "")
+            if msg.len() > 0u64 {
+                msg
+            } else {
+                let code = wm_json_str(v, "code", "")
+                if code.len() > 0u64 {
+                    code
+                } else {
+                    match wm_json_get(v, "error") {
+                        .Some(ev) => {
+                            let em = wm_json_str(ev, "message", "")
+                            if em.len() > 0u64 {
+                                em
+                            } else {
+                                let ec = wm_json_str(ev, "code", "")
+                                if ec.len() > 0u64 { ec } else { resp.reason.clone() }
+                            }
+                        }
+                        .None => resp.reason.clone()
+                    }
+                }
+            }
+        }
+        .None => {
+            let trimmed = std.text.trim(resp.body)
+            if trimmed.len() == 0u64 { resp.reason.clone() } else { trimmed }
+        }
+    }
+    wrath_sdk.sanitize_name(wm_redact(raw, token), 256u64)
+}
+
+/// Extracts the machine-readable error code (`code` or `error.code`) from a non-2xx JSON body.
+priv fn wm_extract_http_error_code(resp: WmHttpResp) -> str {
+    try {
+        let ev = std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?
+        let top = wm_json_str(ev, "code", "")
+        if top.len() > 0u64 {
+            top
+        } else {
+            match wm_json_get(ev, "error") {
+                .Some(inner) => wm_json_str(inner, "code", "")
+                .None => ""
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => ""
+    }
+}
+
+/// Returns true when the hub rejected a request with HTTP 403 and error code `not_allowed`.
+priv fn wm_is_not_allowed(resp: WmHttpResp) -> bool {
+    resp.status == 403u16 && wm_extract_http_error_code(resp) == "not_allowed"
+}
+
+/// Picks a sanitized hub denial message when distinct from the bare `not_allowed` code, else `fallback`.
+priv fn wm_not_allowed_detail(raw_msg: str, fallback: str) -> str {
+    if raw_msg.len() > 0u64 && raw_msg != "not_allowed" {
+        raw_msg.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+/// Formats a structured JSON denial payload for HTTP 403 `not_allowed` responses.
+priv fn wm_not_allowed_json(raw_msg: str, fallback: str, include_executed: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "denied")
+    w.field_str("code", "not_allowed")
+    if include_executed {
+        w.field_bool("executed", false)
+    }
+    w.field_str("message", wm_not_allowed_detail(raw_msg, fallback))
+    w.end_object()
+    w.finish()
+}
+
+/// Wraps a `WmToolOut` in a JSON-RPC 2.0 `tools/call` response (`isError: false` for `Ok`, `true` for `Err`).
+priv fn wm_tool_resp(id: wrath_mcp.JsonRpcId, out: WmToolOut) -> wrath_mcp.JsonRpcResponse {
+    match out {
+        WmToolOut.Ok { payload } => wrath_mcp.mcp_tool_ok(id, payload)
+        WmToolOut.Err { payload } => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.key("content")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", payload)
+            w.end_object()
+            w.end_array()
+            w.field_bool("isError", true)
+            w.end_object()
+            wrath_mcp.mcp_rpc_ok(id, w.finish())
+        }
+    }
+}
+
+/// Calls wrathd and returns decoded JSON, or `Result.Err` with the sanitized hub message on HTTP 403 `not_allowed`.
+priv fn wm_hub_get_json_checked(
+    mut sess: WmSession,
+    path_and_query: str,
+) -> Result<std.json.Value, str> needs { WmHub } fails { wrath_mcp.McpError } {
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Get,
+        path_and_query,
+        "application/json",
+        Option<str>.None,
+        sess.timeout_ms,
+    )?
+    if resp.status >= 500u16 {
+        let msg = "hub returned HTTP ${resp.status}: ${wm_extract_http_error(resp, sess.token)}"
+        wrath_mcp.mcp_on_transport_error(mut sess.index, msg)?
+    }
+    if wm_is_not_allowed(resp) {
+        return Result<std.json.Value, str>.Err { error: wm_extract_http_error(resp, sess.token) }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.BackendUnavailable {
+            tool: path_and_query.clone()
+            detail: "HTTP ${resp.status}: $msg"
+        }
+    }
+    let decoded = try {
+        std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            wrath_mcp.mcp_on_transport_error(mut sess.index, "invalid JSON returned by hub")?
+            fail wrath_mcp.McpError.TransportFailed { detail: "invalid JSON returned by hub" }
+        }
+    }
+    Result<std.json.Value, str>.Ok { value: move decoded }
+}
+
+/// Calls wrathd and returns the 2xx response body; maps HTTP 5xx/transport errors to invalidation.
+priv fn wm_hub_get_json(
+    mut sess: WmSession,
+    path_and_query: str,
+) -> std.json.Value needs { WmHub } fails { wrath_mcp.McpError } {
+    let res = wm_hub_get_json_checked(mut sess, path_and_query)?
+    match move res {
+        Result.Ok { value } => move value
+        Result.Err { error } => fail wrath_mcp.McpError.BackendUnavailable {
+            tool: path_and_query.clone()
+            detail: "HTTP 403: $error"
+        }
+    }
+}
+
+/// Returns true if any JSON object inside v has duplicate keys.
+priv fn wm_has_dup_keys(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let seen = std.BTreeSet.new<str>()
+            for i in 0u64..n {
+                if !seen.insert(keys.get(i).clone()) {
+                    return true
+                }
+            }
+            for i in 0u64..n {
+                if wm_has_dup_keys(values.get(i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if wm_has_dup_keys(items.get(i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => false
+    }
+}
+
+/// Looks up key in a JSON object.
+priv fn wm_json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys.get(i) == key {
+                    return .Some(values.get(i).clone())
+                }
+            }
+            Option<std.json.Value>.None
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Reads a string field from a JSON object with fallback.
+priv fn wm_json_str(v: std.json.Value, key: str, fallback: str) -> str {
+    match wm_json_get(v, key) {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        .Some(_) | .None => fallback.clone()
+    }
+}
+
+/// Reads a bool field from a JSON object with fallback.
+priv fn wm_json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match wm_json_get(v, key) {
+        .Some(std.json.Value.Bool { value }) => value
+        .Some(_) | .None => fallback
+    }
+}
+
+/// Collects string items from obj[key] into a BTreeSet.
+priv fn wm_collect_str_list(obj: std.json.Value, key: str, mut into: std.BTreeSet<str>) {
+    match wm_json_get(obj, key) {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                match items.get(i) {
+                    std.json.Value.Str { value } => {
+                        let _ = into.insert(value.clone())
+                    }
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.List { .. }
+                    | std.json.Value.Object { .. } => ()
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+}
+
+/// Parses a DeviceKind label from either snake_case wire format or PascalCase enum text.
+priv fn wm_parse_device_kind(raw: str) -> Option<wrath_traits.DeviceKind> {
+    let k = std.text.ascii_lower_str(raw)
+    if k == "alarm" { return .Some(wrath_traits.DeviceKind.Alarm) }
+    if k == "camera" { return .Some(wrath_traits.DeviceKind.Camera) }
+    if k == "vacuum" { return .Some(wrath_traits.DeviceKind.Vacuum) }
+    if k == "printer" { return .Some(wrath_traits.DeviceKind.Printer) }
+    if k == "lock" { return .Some(wrath_traits.DeviceKind.Lock) }
+    if k == "valve" { return .Some(wrath_traits.DeviceKind.Valve) }
+    if k == "garagedoor" || k == "garage_door" || k == "garage-door" {
+        return .Some(wrath_traits.DeviceKind.GarageDoor)
+    }
+    if k == "cover" { return .Some(wrath_traits.DeviceKind.Cover) }
+    if k == "thermostat" { return .Some(wrath_traits.DeviceKind.Thermostat) }
+    if k == "mediaplayer" || k == "media_player" || k == "media-player" {
+        return .Some(wrath_traits.DeviceKind.MediaPlayer)
+    }
+    if k == "fan" { return .Some(wrath_traits.DeviceKind.Fan) }
+    if k == "light" { return .Some(wrath_traits.DeviceKind.Light) }
+    if k == "outlet" { return .Some(wrath_traits.DeviceKind.Outlet) }
+    if k == "switch" { return .Some(wrath_traits.DeviceKind.Switch) }
+    if k == "sensor" { return .Some(wrath_traits.DeviceKind.Sensor) }
+    if k == "energy" { return .Some(wrath_traits.DeviceKind.Energy) }
+    if k == "weather" { return .Some(wrath_traits.DeviceKind.Weather) }
+    if k == "helper" { return .Some(wrath_traits.DeviceKind.Helper) }
+    if k == "generic" || k == "other" { return .Some(wrath_traits.DeviceKind.Generic) }
+    Option<wrath_traits.DeviceKind>.None
+}
+
+/// Converts a single wrathd ApDeviceView or ProjectedDevice JSON object into ProjectedDevice.
+priv fn wm_decode_projected_device(
+    reg: wrath_traits.TraitRegistry,
+    item: std.json.Value,
+) -> Option<wrath_traits.ProjectedDevice> {
+    if !(item is std.json.Value.Object { .. }) {
+        return Option<wrath_traits.ProjectedDevice>.None
+    }
+    let path = wm_json_str(item, "path", "")
+    if path.len() == 0u64 {
+        return Option<wrath_traits.ProjectedDevice>.None
+    }
+    let tid = wm_json_str(item, "thing_id", "")
+    let thing_id = if tid.len() > 0u64 { tid } else { wm_json_str(item, "id", path.clone()) }
+    let dn = wm_json_str(item, "display_name", "")
+    let display_name = if dn.len() > 0u64 { dn } else { wm_json_str(item, "name", path.clone()) }
+    let summary = wm_json_str(item, "summary", "")
+
+    let trait_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    wm_collect_str_list(item, "traits", mut trait_set)
+    wm_collect_str_list(item, "capabilities", mut trait_set)
+    let traits = trait_set.to_vec_cloned()
+
+    let ab_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    wm_collect_str_list(item, "abilities", mut ab_set)
+    let abilities = ab_set.to_vec_cloned()
+
+    let kind_raw = match wm_json_get(item, "kind") {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        .Some(std.json.Value.Object { keys, .. }) => {
+            if keys.len() > 0u64 { keys.get(0u64).clone() } else { "" }
+        }
+        .Some(_) | .None => ""
+    }
+    let kind = match wm_parse_device_kind(kind_raw) {
+        .Some(k) => {
+            if k == wrath_traits.DeviceKind.Generic && traits.len() > 0u64 {
+                wrath_traits.classify_device_kind(reg, path, traits)
+            } else {
+                k
+            }
+        }
+        .None => {
+            if traits.len() > 0u64 {
+                wrath_traits.classify_device_kind(reg, path, traits)
+            } else {
+                wrath_traits.DeviceKind.Generic
+            }
+        }
+    }
+
+    let has_critical = wm_json_bool(item, "has_critical", false)
+        || wm_json_bool(item, "requires_confirmation", false)
+        || wrath_mcp.mcp_is_protected_kind(kind)
+    if !has_critical {
+        for i in 0u64..traits.len() {
+            if wrath_mcp.mcp_schema_safety(reg, traits[i]) == wrath_traits.SafetyClass.Critical {
+                has_critical = true
+                break
+            }
+        }
+    }
+
+    .Some(wrath_traits.ProjectedDevice {
+        thing_id: move thing_id
+        path: move path
+        display_name: move display_name
+        kind: kind
+        summary: move summary
+        traits: move traits
+        abilities: move abilities
+        state_entries: []
+        has_critical: has_critical
+        updated_at_ns: 0i64
+    })
+}
+
+/// Fetches GET /v1/devices from wrathd and rebuilds sess.index.
+/// Immediately invalidates sess.index on any transport or decode failure.
+priv fn wm_refresh_index(mut sess: WmSession) needs { WmHub } fails { wrath_mcp.McpError } {
+    let val = wm_hub_get_json(mut sess, "/v1/devices")?
+    let items_opt: Option<std.json.Value> = match val {
+        std.json.Value.List { .. } => .Some(val.clone())
+        std.json.Value.Object { .. } => wm_json_get(val, "devices")
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+    let devs: Vec<wrath_traits.ProjectedDevice> = []
+    match items_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                if wm_decode_projected_device(sess.reg, items.get(i)) is .Some(d) {
+                    devs.push(move d)
+                }
+            }
+        }
+        .Some(_) | .None => {
+            wrath_mcp.mcp_on_transport_error(mut sess.index, "unexpected /v1/devices response shape")?
+            return
+        }
+    }
+    let rev = sess.next_revision
+    sess.next_revision = std.u64.saturating_add(rev, 1u64)
+    wrath_mcp.mcp_index_rebuild(mut sess.index, devs, rev)
+}
+
+/// Ensures sess.index is Ready by refreshing from wrathd when Empty or Stale.
+priv fn wm_ensure_index_ready(mut sess: WmSession) needs { WmHub } fails { wrath_mcp.McpError } {
+    if sess.index.state != wrath_mcp.McpIndexState.Ready {
+        wm_refresh_index(mut sess)?
+    }
+}
+
+/// Percent-encodes one URL path segment.
+priv fn wm_encode_segment(value: str) -> str {
+    let out: str = std.text.with_capacity(value.len() + 16u64)
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Component)
+    out
+}
+
+
+/// Reads an optional string argument from a JSON object (null/absent -> None).
+priv fn wm_arg_opt_str(args: std.json.Value, key: str) -> Option<str> fails { wrath_mcp.McpError } {
+    match wm_json_get(args, key) {
+        .None => Option<str>.None
+        .Some(v) => match v {
+            .Null => Option<str>.None
+            .Str { value } => .Some(value.clone())
+            .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field '$key' must be a string" }
+            }
+        }
+    }
+}
+
+/// Reads an optional bool argument from a JSON object (null/absent -> None).
+priv fn wm_arg_opt_bool(args: std.json.Value, key: str) -> Option<bool> fails { wrath_mcp.McpError } {
+    match wm_json_get(args, key) {
+        .None => Option<bool>.None
+        .Some(v) => match v {
+            .Null => Option<bool>.None
+            .Bool { value } => .Some(value)
+            .Str { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field '$key' must be a boolean" }
+            }
+        }
+    }
+}
+
+/// Reads an optional u64 argument from a JSON object (null/absent -> None).
+priv fn wm_arg_opt_u64(args: std.json.Value, key: str) -> Option<u64> fails { wrath_mcp.McpError } {
+    match wm_json_get(args, key) {
+        .None => Option<u64>.None
+        .Some(v) => match v {
+            .Null => Option<u64>.None
+            .Number { .. } => match v.as_u64() {
+                .Some(n) => .Some(n)
+                .None => fail wrath_mcp.McpError.InvalidParams { detail: "field '$key' must be a non-negative integer" }
+            }
+            .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field '$key' must be a non-negative integer" }
+            }
+        }
+    }
+}
+
+/// Reads an optional JSON object argument (null/absent -> None).
+priv fn wm_arg_opt_obj(args: std.json.Value, key: str) -> Option<std.json.Value> fails { wrath_mcp.McpError } {
+    match wm_json_get(args, key) {
+        .None => Option<std.json.Value>.None
+        .Some(v) => match v {
+            .Null => Option<std.json.Value>.None
+            .Object { .. } => .Some(v.clone())
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field '$key' must be a JSON object" }
+            }
+        }
+    }
+}
+
+/// Reads an optional replay/causality window argument ('24h' or '7d').
+priv fn wm_arg_opt_window(args: std.json.Value) -> Option<str> fails { wrath_mcp.McpError } {
+    match wm_arg_opt_str(args, "window")? {
+        .None => Option<str>.None
+        .Some(wv) => {
+            if wv == "24h" || wv == "7d" {
+                .Some(wv.clone())
+            } else {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'window' must be '24h' or '7d'" }
+            }
+        }
+    }
+}
+
+/// Reads a required non-empty string argument, rejecting conflicting primary + alias keys.
+priv fn wm_arg_req_str(args: std.json.Value, primary: str, alias: str) -> str fails { wrath_mcp.McpError } {
+    let p_opt = wm_arg_opt_str(args, primary)?
+    let a_opt = if alias.len() > 0u64 { wm_arg_opt_str(args, alias)? } else { Option<str>.None }
+    if p_opt is .Some(pv) {
+        if a_opt is .Some(_) {
+            fail wrath_mcp.McpError.InvalidParams { detail: "specify only one of '$primary' or '$alias'" }
+        }
+        if pv.len() == 0u64 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field '$primary' must not be empty" }
+        }
+        return pv
+    }
+    if a_opt is .Some(av) {
+        if av.len() == 0u64 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field '$alias' must not be empty" }
+        }
+        return av
+    }
+    fail wrath_mcp.McpError.InvalidParams { detail: "missing required string field '$primary'" }
+}
+
+/// Reads optional deadline_ms or timeout_ms (rejecting both).
+priv fn wm_arg_opt_deadline_ms(args: std.json.Value) -> Option<u64> fails { wrath_mcp.McpError } {
+    let d_opt = wm_arg_opt_u64(args, "deadline_ms")?
+    let t_opt = wm_arg_opt_u64(args, "timeout_ms")?
+    if d_opt is .Some(_) && t_opt is .Some(_) {
+        fail wrath_mcp.McpError.InvalidParams { detail: "specify only one of 'deadline_ms' or 'timeout_ms'" }
+    }
+    match d_opt {
+        .Some(v) => .Some(v)
+        .None => t_opt
+    }
+}
+
+/// Reads optional caused_by as a UUID string or 1-element UUID array, returning canonical UUID text.
+priv fn wm_arg_opt_caused_by(args: std.json.Value) -> Option<str> fails { wrath_mcp.McpError } {
+    let raw_opt: Option<str> = match wm_json_get(args, "caused_by") {
+        .None => Option<str>.None
+        .Some(v) => match v {
+            .Null => Option<str>.None
+            .Str { value } => .Some(value.clone())
+            .List { items } => {
+                if items.len() != 1u64 {
+                    fail wrath_mcp.McpError.InvalidParams { detail: "caused_by must contain exactly one parent event id" }
+                }
+                match items.get(0u64) {
+                    .Str { value } => .Some(value.clone())
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                        fail wrath_mcp.McpError.InvalidParams { detail: "caused_by entry must be a string" }
+                    }
+                }
+            }
+            .Bool { .. } | .Number { .. } | .Object { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'caused_by' must be a string or single-element array" }
+            }
+        }
+    }
+    let .Some(raw) = raw_opt else { return Option<str>.None }
+    let parsed = if raw.len() == 36u64 {
+        try {
+            wrath_core.uuid_from_canonical(raw)?
+        } catch {
+            err => fail wrath_mcp.McpError.InvalidParams { detail: "invalid UUID in 'caused_by': ${std.text.show(err)}" }
+        }
+    } else if raw.len() == 32u64 {
+        try {
+            wrath_core.uuid_from_hex(raw)?
+        } catch {
+            err => fail wrath_mcp.McpError.InvalidParams { detail: "invalid UUID in 'caused_by': ${std.text.show(err)}" }
+        }
+    } else {
+        fail wrath_mcp.McpError.InvalidParams { detail: "field 'caused_by' must be a 32-hex or canonical UUID" }
+    }
+    .Some(wrath_core.uuid_to_canonical(parsed))
+}
+
+/// Validates idempotency_key length and checks it has not been used yet in this session.
+priv fn wm_check_idempotency(
+    sess: WmSession,
+    idem_key: Option<str>,
+) fails { wrath_mcp.McpError } {
+    let .Some(k) = idem_key else { return }
+    if k.len() == 0u64 || k.len() > wrath_mcp.MCP_MAX_IDEMPOTENCY_KEY_BYTES {
+        fail wrath_mcp.McpError.InvalidParams { detail: "idempotency_key must be 1..=128 bytes" }
+    }
+    if sess.seen_idem.contains(k) {
+        fail wrath_mcp.McpError.DuplicateIdempotencyKey { key: k.clone() }
+    }
+}
+
+/// Records an accepted idempotency_key in sess.seen_idem.
+priv fn wm_record_idempotency(mut sess: WmSession, idem_key: Option<str>) {
+    if idem_key is .Some(k) {
+        let _ = sess.seen_idem.insert(k.clone())
+    }
+}
+
+/// Parses a duration string (e.g. "30m", "1h30m", "90s", "900", "off") into seconds.
+priv fn wm_parse_duration_secs(raw: str) -> u64 fails { wrath_mcp.McpError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail wrath_mcp.McpError.InvalidParams { detail: "empty duration value" }
+    }
+    let lo = std.text.ascii_lower_str(trimmed)
+    if lo == "off" || lo == "none" || lo == "cancel" || lo == "stop" {
+        return 0u64
+    }
+    let n = lo.len()
+    let all_digits = true
+    for i in 0u64..n {
+        if !std.text.is_ascii_digit(lo.byte(i)) {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits {
+        return try {
+            std.num.parse_u64(lo)?
+        } catch {
+            std.Malformed { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "invalid duration: $raw" }
+            std.Overflow { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "duration overflow: $raw" }
+        }
+    }
+    let total: u64 = 0u64
+    let prev_rank: u8 = 255u8
+    let i: u64 = 0u64
+    while i < n {
+        let ns = i
+        while i < n && std.text.is_ascii_digit(lo.byte(i)) {
+            i += 1u64
+        }
+        if i == ns {
+            fail wrath_mcp.McpError.InvalidParams { detail: "invalid duration: $raw" }
+        }
+        let num = try {
+            std.num.parse_u64(lo[ns..i].clone())?
+        } catch {
+            std.Malformed { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "invalid duration: $raw" }
+            std.Overflow { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "duration overflow: $raw" }
+        }
+        let us = i
+        while i < n && std.text.is_ascii_alpha(lo.byte(i)) {
+            i += 1u64
+        }
+        if i == us {
+            fail wrath_mcp.McpError.InvalidParams { detail: "missing duration unit in: $raw" }
+        }
+        let unit = lo[us..i].clone()
+        let mult: u64 = 0u64
+        let rank: u8 = 0u8
+        if unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" {
+            mult = 1u64
+            rank = 1u8
+        } else if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" {
+            mult = 60u64
+            rank = 2u8
+        } else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" {
+            mult = 3600u64
+            rank = 3u8
+        } else if unit == "d" || unit == "day" || unit == "days" {
+            mult = 86400u64
+            rank = 4u8
+        } else {
+            fail wrath_mcp.McpError.InvalidParams { detail: "unknown duration unit in: $raw" }
+        }
+        if rank >= prev_rank {
+            fail wrath_mcp.McpError.InvalidParams { detail: "duplicate or out-of-order duration unit in: $raw" }
+        }
+        prev_rank = rank
+        if num > (std.u64.MAX - total) / mult {
+            fail wrath_mcp.McpError.InvalidParams { detail: "duration overflow: $raw" }
+        }
+        total = total + num * mult
+    }
+    total
+}
+
+/// Returns true if tag matches "<family>@<major>".
+priv fn wm_is_trait_family(tag: str, family: str) -> bool {
+    let flen = family.len()
+    tag.len() > flen && std.text.starts_with(tag, family) && tag.byte(flen) == '@'
+}
+
+/// Returns true if any trait in tags belongs to family.
+priv fn wm_has_trait_family(tags: Vec<str>, family: str) -> bool {
+    for i in 0u64..tags.len() {
+        if wm_is_trait_family(tags[i], family) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a boolean string token (true/false/on/off/1/0).
+priv fn wm_parse_bool_str(raw: str, label: str) -> bool fails { wrath_mcp.McpError } {
+    let lo = std.text.ascii_lower_str(std.text.trim(raw))
+    if lo == "true" || lo == "on" || lo == "1" {
+        true
+    } else if lo == "false" || lo == "off" || lo == "0" {
+        false
+    } else {
+        fail wrath_mcp.McpError.InvalidParams { detail: "field '$label' must be boolean (true/false/on/off/1/0)" }
+    }
+}
+
+/// Decoded POST /v1/requests response (Rust RequestResponse or legacy effect array).
+@derive(Eq, Show)
+priv struct WmRequestReply {
+    status: str
+    correlation_id: Option<str>
+    event_id: Option<str>
+    effect_count: u64
+}
+
+/// Maps a rejection reason JSON string or tagged object to a normalized status word.
+priv fn wm_extract_rejection_status(rv: std.json.Value) -> str {
+    let tagged = wm_json_str(rv, "type", "")
+    let raw: str = if tagged.len() > 0u64 {
+        std.text.ascii_lower_str(tagged)
+    } else {
+        match rv {
+            .Str { value } => std.text.ascii_lower_str(value)
+            .Object { keys, .. } => {
+                if keys.len() > 0u64 { std.text.ascii_lower_str(keys.get(0u64).clone()) } else { "" }
+            }
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } => ""
+        }
+    }
+    if raw == "denied" || raw == "timeout" || raw == "no_route" || raw == "rate_limited" {
+        raw
+    } else {
+        "rejected"
+    }
+}
+
+/// Derives a normalized status from an outcome Event's kind field.
+priv fn wm_outcome_status(out_v: std.json.Value) -> str {
+    let .Some(kv) = wm_json_get(out_v, "kind") else {
+        return "submitted"
+    }
+    match kv {
+        .Str { value } => {
+            let lo = std.text.ascii_lower_str(value)
+            if lo == "response" {
+                "ok"
+            } else if lo == "rejection" {
+                "rejected"
+            } else {
+                "submitted"
+            }
+        }
+        .Object { .. } => {
+            let tagged = std.text.ascii_lower_str(wm_json_str(kv, "type", ""))
+            if tagged == "response" {
+                return "ok"
+            }
+            if tagged == "rejection" {
+                return match wm_json_get(kv, "reason") {
+                    .Some(rv) => wm_extract_rejection_status(rv)
+                    .None => "rejected"
+                }
+            }
+            let first_key: str = match kv {
+                .Object { keys, .. } => {
+                    if keys.len() > 0u64 { keys.get(0u64).clone() } else { "" }
+                }
+                _ => ""
+            }
+            let lo = std.text.ascii_lower_str(first_key)
+            if lo == "response" {
+                "ok"
+            } else if lo == "rejection" {
+                match wm_json_get(kv, first_key) {
+                    .Some(inner) => match wm_json_get(inner, "reason") {
+                        .Some(rv) => wm_extract_rejection_status(rv)
+                        .None => wm_extract_rejection_status(inner)
+                    }
+                    .None => "rejected"
+                }
+            } else {
+                "submitted"
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } => "submitted"
+    }
+}
+
+/// Decodes a 2xx POST /v1/requests response into RequestResponse metadata or legacy array count.
+priv fn wm_decode_request_reply(body: str) -> WmRequestReply {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(body, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    match parsed_opt {
+        .Some(std.json.Value.List { items }) => WmRequestReply {
+            status: "submitted"
+            correlation_id: Option<str>.None
+            event_id: Option<str>.None
+            effect_count: items.len()
+        }
+        .Some(v) => match wm_json_get(v, "outcome") {
+            .Some(out_v) => {
+                let cid_raw = wm_json_str(v, "correlation_id", "")
+                let cid: Option<str> = if cid_raw.len() > 0u64 { .Some(move cid_raw) } else { Option<str>.None }
+                let eid_raw = wm_json_str(out_v, "id", "")
+                let eid: Option<str> = if eid_raw.len() > 0u64 { .Some(move eid_raw) } else { Option<str>.None }
+                WmRequestReply {
+                    status: wm_outcome_status(out_v)
+                    correlation_id: move cid
+                    event_id: move eid
+                    effect_count: 1u64
+                }
+            }
+            .None => {
+                let ec_val: u64 = match wm_json_get(v, "effect_count") {
+                    .Some(ec) => match ec.as_u64() {
+                        .Some(n) => n
+                        .None => 0u64
+                    }
+                    .None => 0u64
+                }
+                WmRequestReply {
+                    status: "submitted"
+                    correlation_id: Option<str>.None
+                    event_id: Option<str>.None
+                    effect_count: ec_val
+                }
+            }
+        }
+        .None => WmRequestReply {
+            status: "submitted"
+            correlation_id: Option<str>.None
+            event_id: Option<str>.None
+            effect_count: 0u64
+        }
+    }
+}
+
+/// Submits POST /v1/requests to wrathd using SubmitRequestBody and decodes RequestResponse or legacy array.
+priv fn wm_post_device_request(
+    mut sess: WmSession,
+    path: str,
+    schema: str,
+    payload_json: str,
+    deadline_ms: u64,
+    caused_by: Option<str>,
+) -> WmRequestReply needs { WmHub } fails { wrath_mcp.McpError } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", path)
+    w.field_str("schema", schema)
+    try {
+        w.field_raw("payload", payload_json)?
+    } catch {
+        std.json.Bad { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "invalid JSON payload" }
+    }
+    w.field_u64("deadline_ms", deadline_ms)
+    if caused_by is .Some(cb) {
+        w.field_str("caused_by", cb)
+    }
+    w.end_object()
+    let body = w.finish()
+
+    let http_timeout = if deadline_ms > sess.timeout_ms { deadline_ms } else { sess.timeout_ms }
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Post,
+        "/v1/requests",
+        "application/json",
+        .Some(move body),
+        http_timeout,
+    )?
+    if resp.status >= 500u16 {
+        let msg = "hub returned HTTP ${resp.status}: ${wm_extract_http_error(resp, sess.token)}"
+        wrath_mcp.mcp_on_transport_error(mut sess.index, msg)?
+    }
+    if resp.status == 403u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        if std.text.contains(std.text.ascii_lower_str(msg), "approval") {
+            fail wrath_mcp.McpError.ApprovalRequired { path: path.clone(), schema: schema.clone() }
+        }
+        fail wrath_mcp.McpError.TaintedControlDenied { device: path.clone(), schema: schema.clone() }
+    }
+    if resp.status == 409u16 {
+        fail wrath_mcp.McpError.ApprovalRequired { path: path.clone(), schema: schema.clone() }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.InvalidParams { detail: "hub rejected request (HTTP ${resp.status}): $msg" }
+    }
+    wm_decode_request_reply(resp.body)
+}
+
+/// Converts a planned command into a dry-run or live McpControlResult JSON response.
+priv fn wm_finish_control(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    dev_kind: wrath_traits.DeviceKind,
+    cmd: wrath_traits.PlannedCommand,
+    dry_run: bool,
+    deadline_opt: Option<u64>,
+    idem_key: Option<str>,
+    caused_by: Option<str>,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let requires_approval = cmd.safety == wrath_traits.SafetyClass.Critical
+        || cmd.safety == wrath_traits.SafetyClass.ProtectedLoad
+    let default_ms = wrath_mcp.mcp_default_deadline_for_safety_ms(dev_kind, cmd.safety)
+    let eff_dl = wrath_mcp.mcp_resolve_deadline_ms(deadline_opt, default_ms)
+    if dry_run {
+        let res = wrath_mcp.McpControlResult {
+            dry_run: true
+            executed: false
+            status: "dry_run"
+            requires_approval: requires_approval
+            deadline_ms: eff_dl
+            correlation_id: Option<str>.None
+            event_id: Option<str>.None
+            effect_count: 0u64
+            command: cmd.clone()
+        }
+        return std.json.encode(res)
+    }
+    wrath_mcp.mcp_check_taint_gate(ctx, cmd.target_path, cmd.schema_tag, cmd.safety)?
+    wm_check_idempotency(sess, idem_key)?
+    let reply = wm_post_device_request(
+        mut sess,
+        cmd.target_path,
+        cmd.schema_tag,
+        cmd.payload_json,
+        eff_dl,
+        caused_by,
+    )?
+    wm_record_idempotency(mut sess, idem_key)
+    let executed = reply.status == "ok" || reply.status == "submitted"
+    let res = wrath_mcp.McpControlResult {
+        dry_run: false
+        executed: executed
+        status: reply.status.clone()
+        requires_approval: requires_approval
+        deadline_ms: eff_dl
+        correlation_id: reply.correlation_id.clone()
+        event_id: reply.event_id.clone()
+        effect_count: reply.effect_count
+        command: cmd.clone()
+    }
+    std.json.encode(res)
+}
+
+/// Resolves a device query against sess.index, returning owned (path, traits, kind).
+priv fn wm_resolve_device(
+    sess: WmSession,
+    query: str,
+) -> (str, Vec<str>, wrath_traits.DeviceKind) fails { wrath_mcp.McpError } {
+    let dev = wrath_mcp.mcp_index_find(sess.index, query)?
+    (dev.path.clone(), dev.traits.clone(), dev.kind)
+}
+
+/// Resolves a device query against sess.index, returning owned (thing_id, path, traits, kind).
+priv fn wm_resolve_device_full(
+    sess: WmSession,
+    query: str,
+) -> (str, str, Vec<str>, wrath_traits.DeviceKind) fails { wrath_mcp.McpError } {
+    let dev = wrath_mcp.mcp_index_find(sess.index, query)?
+    (dev.thing_id.clone(), dev.path.clone(), dev.traits.clone(), dev.kind)
+}
+
+/// Reads optional `payload` (JSON object) or `payload_json` (JSON-encoded object string), rejecting both or duplicate keys.
+priv fn wm_arg_opt_payload_json(args: std.json.Value) -> Option<str> fails { wrath_mcp.McpError } {
+    let p_obj = wm_json_get(args, "payload")
+    let p_str = wm_arg_opt_str(args, "payload_json")?
+    let payload_opt: Option<str> = Option<str>.None
+    if p_obj is .Some(v) {
+        match v {
+            .Null => ()
+            .Object { .. } => {
+                if p_str is .Some(_) {
+                    fail wrath_mcp.McpError.InvalidParams { detail: "specify only one of 'payload' or 'payload_json'" }
+                }
+                payload_opt = .Some(std.json.encode(v))
+            }
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'payload' must be a JSON object" }
+            }
+        }
+    }
+    if payload_opt is .None {
+        if p_str is .Some(raw) {
+            let parsed = try {
+                std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+            } catch {
+                std.json.Bad { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "field 'payload_json' must be valid JSON" }
+            }
+            if wm_has_dup_keys(parsed) {
+                fail wrath_mcp.McpError.InvalidParams { detail: "duplicate key in payload_json" }
+            }
+            if !(parsed is std.json.Value.Object { .. }) {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'payload_json' must encode a JSON object" }
+            }
+            payload_opt = .Some(std.json.encode(parsed))
+        }
+    }
+    payload_opt
+}
+
+/// Handles set_fan_timer (as a tool or via control_device action).
+priv fn wm_tool_set_fan_timer(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let device = wm_arg_req_str(args, "device", "")?
+    let dry_run = match wm_arg_opt_bool(args, "dry_run")? {
+        .Some(b) => b
+        .None => false
+    }
+    let idem_key = wm_arg_opt_str(args, "idempotency_key")?
+    let caused_by = wm_arg_opt_caused_by(args)?
+    let deadline_opt = wm_arg_opt_deadline_ms(args)?
+
+    let secs_opt: Option<u64> = Option<u64>.None
+    let s_count: u32 = 0u32
+    if wm_arg_opt_u64(args, "duration_seconds")? is .Some(v) {
+        secs_opt = .Some(v)
+        s_count += 1u32
+    }
+    if wm_arg_opt_u64(args, "seconds")? is .Some(v) {
+        secs_opt = .Some(v)
+        s_count += 1u32
+    }
+    if wm_arg_opt_u64(args, "fan_timer_seconds")? is .Some(v) {
+        secs_opt = .Some(v)
+        s_count += 1u32
+    }
+    if wm_arg_opt_u64(args, "minutes")? is .Some(m) {
+        secs_opt = .Some(std.u64.saturating_mul(m, 60u64))
+        s_count += 1u32
+    }
+    if wm_arg_opt_u64(args, "duration_minutes")? is .Some(m) {
+        secs_opt = .Some(std.u64.saturating_mul(m, 60u64))
+        s_count += 1u32
+    }
+    if wm_arg_opt_str(args, "duration")? is .Some(raw_d) {
+        secs_opt = .Some(wm_parse_duration_secs(raw_d)?)
+        s_count += 1u32
+    }
+    if wm_arg_opt_str(args, "value")? is .Some(raw_v) {
+        secs_opt = .Some(wm_parse_duration_secs(raw_v)?)
+        s_count += 1u32
+    }
+    if s_count == 0u32 {
+        fail wrath_mcp.McpError.InvalidParams { detail: "set_fan_timer requires duration_seconds, seconds, minutes, or duration" }
+    }
+    if s_count > 1u32 {
+        fail wrath_mcp.McpError.InvalidParams { detail: "set_fan_timer accepts only one duration parameter" }
+    }
+    let .Some(secs) = secs_opt else {
+        fail wrath_mcp.McpError.InvalidParams { detail: "missing fan timer duration" }
+    }
+    if secs > WM_MAX_FAN_TIMER_SECS {
+        fail wrath_mcp.McpError.InvalidParams { detail: "fan timer duration exceeds maximum of 86400 seconds (24h)" }
+    }
+
+    wm_ensure_index_ready(mut sess)?
+    let (dev_path, dev_traits, dev_kind) = wm_resolve_device(sess, device)?
+    let is_th = dev_kind == wrath_traits.DeviceKind.Thermostat
+        || wm_has_trait_family(dev_traits, "thermostat")
+        || wm_has_trait_family(dev_traits, "thermostat.request")
+    let is_fan = dev_kind == wrath_traits.DeviceKind.Fan || wm_has_trait_family(dev_traits, "fan")
+    let tags: Vec<str> = if is_th {
+        ["thermostat@1"]
+    } else if is_fan {
+        ["fan@1"]
+    } else {
+        fail wrath_mcp.McpError.InvalidParams { detail: "device does not support fan timer" }
+    }
+    let cmd = try {
+        wrath_traits.plan_set(sess.reg, dev_path, tags, "fan_timer_seconds", "$secs")?
+    } catch {
+        err => fail wrath_mcp.McpError.PlanFailed { detail: std.json.encode(err) }
+    }
+    wm_finish_control(mut sess, ctx, dev_kind, cmd, dry_run, deadline_opt, idem_key, caused_by)?
+}
+
+/// Handles set_eco (as a tool or via control_device action).
+priv fn wm_tool_set_eco(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let device = wm_arg_req_str(args, "device", "")?
+    let dry_run = match wm_arg_opt_bool(args, "dry_run")? {
+        .Some(b) => b
+        .None => false
+    }
+    let idem_key = wm_arg_opt_str(args, "idempotency_key")?
+    let caused_by = wm_arg_opt_caused_by(args)?
+    let deadline_opt = wm_arg_opt_deadline_ms(args)?
+
+    let enabled_opt: Option<bool> = Option<bool>.None
+    let b_count: u32 = 0u32
+    if wm_arg_opt_bool(args, "enabled")? is .Some(b) {
+        enabled_opt = .Some(b)
+        b_count += 1u32
+    }
+    if wm_arg_opt_bool(args, "eco")? is .Some(b) {
+        enabled_opt = .Some(b)
+        b_count += 1u32
+    }
+    if wm_arg_opt_str(args, "value")? is .Some(raw_v) {
+        enabled_opt = .Some(wm_parse_bool_str(raw_v, "value")?)
+        b_count += 1u32
+    }
+    if b_count == 0u32 {
+        fail wrath_mcp.McpError.InvalidParams { detail: "set_eco requires enabled, eco, or value" }
+    }
+    if b_count > 1u32 {
+        fail wrath_mcp.McpError.InvalidParams { detail: "set_eco accepts only one of enabled, eco, or value" }
+    }
+    let .Some(enabled) = enabled_opt else {
+        fail wrath_mcp.McpError.InvalidParams { detail: "missing eco boolean value" }
+    }
+
+    wm_ensure_index_ready(mut sess)?
+    let (dev_path, dev_traits, dev_kind) = wm_resolve_device(sess, device)?
+    let is_th = dev_kind == wrath_traits.DeviceKind.Thermostat
+        || wm_has_trait_family(dev_traits, "thermostat")
+        || wm_has_trait_family(dev_traits, "thermostat.request")
+    if !is_th {
+        fail wrath_mcp.McpError.InvalidParams { detail: "device does not support eco mode" }
+    }
+    let val_str = if enabled { "true" } else { "false" }
+    let cmd = try {
+        wrath_traits.plan_set(sess.reg, dev_path, ["thermostat@1"], "eco", val_str)?
+    } catch {
+        err => fail wrath_mcp.McpError.PlanFailed { detail: std.json.encode(err) }
+    }
+    wm_finish_control(mut sess, ctx, dev_kind, cmd, dry_run, deadline_opt, idem_key, caused_by)?
+}
+
+/// Handles send_device_request / wrath_send_request by forwarding POST /v1/requests to wrathd.
+priv fn wm_tool_send_device_request(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let path_raw = wm_arg_req_str(args, "path", "")?
+    let schema_raw = wm_arg_req_str(args, "schema", "")?
+    let p_obj = wm_json_get(args, "payload")
+    let p_str = wm_arg_opt_str(args, "payload_json")?
+    let payload_opt: Option<str> = Option<str>.None
+    if p_obj is .Some(v) {
+        match v {
+            .Null => ()
+            .Object { .. } => {
+                if p_str is .Some(_) {
+                    fail wrath_mcp.McpError.InvalidParams { detail: "specify only one of 'payload' or 'payload_json'" }
+                }
+                payload_opt = .Some(std.json.encode(v))
+            }
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'payload' must be a JSON object" }
+            }
+        }
+    }
+    if payload_opt is .None {
+        if p_str is .Some(raw) {
+            let parsed = try {
+                std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+            } catch {
+                std.json.Bad { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "field 'payload_json' must be valid JSON" }
+            }
+            if wm_has_dup_keys(parsed) {
+                fail wrath_mcp.McpError.InvalidParams { detail: "duplicate key in payload_json" }
+            }
+            if !(parsed is std.json.Value.Object { .. }) {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'payload_json' must encode a JSON object" }
+            }
+            payload_opt = .Some(std.json.encode(parsed))
+        }
+    }
+    let .Some(payload_json) = payload_opt else {
+        fail wrath_mcp.McpError.InvalidParams { detail: "missing required field 'payload'" }
+    }
+    let deadline_opt = wm_arg_opt_deadline_ms(args)?
+    let idem_key = wm_arg_opt_str(args, "idempotency_key")?
+    let caused_by = wm_arg_opt_caused_by(args)?
+
+    wm_ensure_index_ready(mut sess)?
+    let path = try {
+        wrath_core.parse_thing_path(path_raw)?
+    } catch {
+        err => fail wrath_mcp.McpError.InvalidParams { detail: "invalid path: ${std.text.show(err)}" }
+    }
+    let schema = try {
+        wrath_core.parse_schema_name(schema_raw)?
+    } catch {
+        err => fail wrath_mcp.McpError.InvalidParams { detail: "invalid schema: ${std.text.show(err)}" }
+    }
+    let schema_tag = wrath_core.schema_name_text(schema)
+    let dev_kind = match sess.index.by_path.get_cloned(path.raw) {
+        .Some(idx) => {
+            if idx < sess.index.devices.len() {
+                sess.index.devices[idx].kind
+            } else {
+                wrath_traits.DeviceKind.Generic
+            }
+        }
+        .None => wrath_traits.DeviceKind.Generic
+    }
+    let safety = wrath_mcp.mcp_schema_safety(sess.reg, schema_tag)
+    wrath_mcp.mcp_check_taint_gate(ctx, path.raw, schema_tag, safety)?
+    wm_check_idempotency(sess, idem_key)?
+    let default_ms = wrath_mcp.mcp_default_deadline_for_safety_ms(dev_kind, safety)
+    let eff_dl = wrath_mcp.mcp_resolve_deadline_ms(deadline_opt, default_ms)
+    let reply = wm_post_device_request(
+        mut sess,
+        path.raw,
+        schema_tag,
+        payload_json,
+        eff_dl,
+        caused_by,
+    )?
+    wm_record_idempotency(mut sess, idem_key)
+    let res = wrath_mcp.McpSendRequestResult {
+        status: reply.status.clone()
+        path: path.raw.clone()
+        schema: schema_tag.clone()
+        deadline_ms: eff_dl
+        correlation_id: reply.correlation_id.clone()
+        event_id: reply.event_id.clone()
+        effect_count: reply.effect_count
+    }
+    std.json.encode(res)
+}
+
+/// Handles control_device, delegating planning to wrath_mcp.mcp_plan_control and live calls to wrathd.
+priv fn wm_tool_control_device(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let action_opt = wm_arg_opt_str(args, "action")?
+    if action_opt is .Some(act) {
+        if act == "set_fan_timer" {
+            return wm_tool_set_fan_timer(mut sess, ctx, args)?
+        }
+        if act == "set_eco" {
+            return wm_tool_set_eco(mut sess, ctx, args)?
+        }
+    }
+    let device = wm_arg_req_str(args, "device", "")?
+    let field_opt = wm_arg_opt_str(args, "field")?
+    let value_opt = wm_arg_opt_str(args, "value")?
+    let dry_run = match wm_arg_opt_bool(args, "dry_run")? {
+        .Some(b) => b
+        .None => false
+    }
+    let idem_key = wm_arg_opt_str(args, "idempotency_key")?
+    let caused_by = wm_arg_opt_caused_by(args)?
+    let deadline_opt = wm_arg_opt_deadline_ms(args)?
+
+    wm_ensure_index_ready(mut sess)?
+    let input = wrath_mcp.McpControlInput {
+        device: device.clone()
+        action: action_opt.clone()
+        field: field_opt.clone()
+        value: value_opt.clone()
+        dry_run: dry_run
+        idempotency_key: idem_key.clone()
+        caused_by: caused_by.clone()
+    }
+    let planned = wrath_mcp.mcp_plan_control(sess.reg, sess.index, ctx, input)?
+    let (_p, _t, dev_kind) = wm_resolve_device(sess, device)?
+    wm_finish_control(mut sess, ctx, dev_kind, planned.command, dry_run, deadline_opt, idem_key, caused_by)?
+}
+
+/// Handles home_status by refreshing live devices and fetching /v1/hub and /v1/health.
+priv fn wm_tool_home_status(mut sess: WmSession) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    wm_refresh_index(mut sess)?
+    let hub = wm_hub_get_json(mut sess, "/v1/hub")?
+    let health = wm_hub_get_json(mut sess, "/v1/health")?
+    let critical: u64 = 0u64
+    for i in 0u64..sess.index.devices.len() {
+        if sess.index.devices[i].has_critical {
+            critical += 1u64
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field("index_state", sess.index.state)
+    w.field_u64("revision", sess.index.revision)
+    w.field_u64("device_count", sess.index.devices.len())
+    w.field_u64("critical_device_count", critical)
+    w.field_u64("schema_count", sess.reg.by_tag.len())
+    w.field("hub", hub)
+    w.field("health", health)
+    w.end_object()
+    w.finish()
+}
+
+
+/// Handles list_scenes by forwarding GET /v1/scenes and isolating untrusted scene names.
+/// Returns an empty list on HTTP 403 `not_allowed` (matching Rust `wrath-mcp`).
+priv fn wm_tool_list_scenes(mut sess: WmSession) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let scenes_res = wm_hub_get_json_checked(mut sess, "/v1/scenes")?
+    let val = match move scenes_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return "{\"scenes\":[]}"
+    }
+    let list_opt: Option<std.json.Value> = match val {
+        .List { .. } => .Some(val.clone())
+        .Object { .. } => wm_json_get(val, "scenes")
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("scenes")
+    w.begin_array()
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                let mcount: u64 = match wm_json_get(item, "members") {
+                    .Some(std.json.Value.List { items: ms }) => ms.len()
+                    .Some(_) | .None => 0u64
+                }
+                w.begin_object()
+                w.field_str("id", wm_json_str(item, "id", ""))
+                w.field_u64("member_count", mcount)
+                w.key("untrusted")
+                w.begin_object()
+                w.field_str("name", wm_json_str(item, "name", ""))
+                w.end_object()
+                w.end_object()
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Handles activate_scene, verifying member taint safety before POST /v1/scenes/{id}/activate.
+priv fn wm_tool_activate_scene(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    let scene_id = wm_arg_req_str(args, "scene_id", "scene")?
+    let dry_run = match wm_arg_opt_bool(args, "dry_run")? {
+        .Some(b) => b
+        .None => false
+    }
+    let caused_by = wm_arg_opt_caused_by(args)?
+    let deadline_opt = wm_arg_opt_deadline_ms(args)?
+    let eff_dl = wrath_mcp.mcp_resolve_deadline_ms(deadline_opt, wrath_mcp.MCP_DEFAULT_ROUTINE_DEADLINE_MS)
+
+    let scenes_res = wm_hub_get_json_checked(mut sess, "/v1/scenes")?
+    let val = match move scenes_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            return WmToolOut.Err { payload: wm_not_allowed_json(error, WM_SCENE_DENIED_MSG, true) }
+        }
+    }
+    let list_opt: Option<std.json.Value> = match val {
+        .List { .. } => .Some(val.clone())
+        .Object { .. } => wm_json_get(val, "scenes")
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+    let found_scene: Option<std.json.Value> = Option<std.json.Value>.None
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                if wm_json_str(item, "id", "") == scene_id {
+                    found_scene = .Some(item.clone())
+                    break
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    let .Some(scene) = found_scene else {
+        fail wrath_mcp.McpError.SceneNotFound { scene_id: scene_id.clone() }
+    }
+    let members_opt = wm_json_get(scene, "members")
+    if dry_run {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("scene_id", scene_id)
+        w.field_bool("dry_run", true)
+        w.field_bool("executed", false)
+        w.key("untrusted")
+        w.begin_object()
+        w.field_str("name", wm_json_str(scene, "name", ""))
+        w.end_object()
+        match members_opt {
+            .Some(mv) => w.field("members", mv)
+            .None => {
+                w.key("members")
+                w.begin_array()
+                w.end_array()
+            }
+        }
+        w.end_object()
+        return WmToolOut.Ok { payload: w.finish() }
+    }
+    match members_opt {
+        .Some(std.json.Value.List { items: ms }) => {
+            for i in 0u64..ms.len() {
+                let m = ms.get(i)
+                let mpath = wm_json_str(m, "path", "")
+                let mschema = wm_json_str(m, "schema", "")
+                let safety = wrath_mcp.mcp_schema_safety(sess.reg, mschema)
+                wrath_mcp.mcp_check_taint_gate(ctx, mpath, mschema, safety)?
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    let body_w: std.json.Writer = std.json.Writer.new()
+    body_w.begin_object()
+    if caused_by is .Some(cb) {
+        body_w.field_str("caused_by", cb)
+    }
+    body_w.end_object()
+    let body_json = body_w.finish()
+    let encoded = wm_encode_segment(scene_id)
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Post,
+        "/v1/scenes/$encoded/activate",
+        "application/json",
+        .Some(move body_json),
+        if eff_dl > sess.timeout_ms { eff_dl } else { sess.timeout_ms },
+    )?
+    if resp.status >= 500u16 {
+        let msg = "hub returned HTTP ${resp.status}: ${wm_extract_http_error(resp, sess.token)}"
+        wrath_mcp.mcp_on_transport_error(mut sess.index, msg)?
+    }
+    if wm_is_not_allowed(resp) {
+        let msg = wm_extract_http_error(resp, sess.token)
+        return WmToolOut.Err { payload: wm_not_allowed_json(msg, WM_SCENE_DENIED_MSG, true) }
+    }
+    if resp.status == 403u16 {
+        fail wrath_mcp.McpError.TaintedControlDenied {
+            device: "/v1/scenes/$encoded/activate"
+            schema: "scene.activate.request@1"
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.BackendUnavailable { tool: "activate_scene", detail: "HTTP ${resp.status}: $msg" }
+    }
+    let parsed = try {
+        std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            wrath_mcp.mcp_on_transport_error(mut sess.index, "invalid JSON in activate_scene response")?
+            fail wrath_mcp.McpError.TransportFailed { detail: "invalid JSON in activate_scene response" }
+        }
+    }
+    WmToolOut.Ok { payload: std.json.encode(parsed) }
+}
+
+/// Handles list_routines by forwarding GET /v1/routines and isolating untrusted names.
+priv fn wm_tool_list_routines(mut sess: WmSession) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    let res = wm_hub_get_json_checked(mut sess, "/v1/routines")?
+    let val = match move res {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            return WmToolOut.Err { payload: wm_not_allowed_json(error, WM_ROUTINES_DENIED_MSG, false) }
+        }
+    }
+    let list_opt: Option<std.json.Value> = match val {
+        .List { .. } => .Some(val.clone())
+        .Object { .. } => wm_json_get(val, "routines")
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("routines")
+    w.begin_array()
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                w.begin_object()
+                w.field_str("id", wm_json_str(item, "id", ""))
+                w.field_bool("enabled", wm_json_bool(item, "enabled", false))
+                if wm_json_get(item, "trigger") is .Some(tr) {
+                    w.field("trigger", tr)
+                }
+                w.key("untrusted")
+                w.begin_object()
+                w.field_str("name", wm_json_str(item, "name", ""))
+                w.end_object()
+                w.end_object()
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+    w.end_object()
+    WmToolOut.Ok { payload: w.finish() }
+}
+
+/// Writes routine fields into an open JSON object, isolating untrusted name text.
+priv fn wm_write_routine_fields(mut w: std.json.Writer, item: std.json.Value) {
+    w.field_str("id", wm_json_str(item, "id", ""))
+    w.field_bool("enabled", wm_json_bool(item, "enabled", false))
+    if wm_json_get(item, "trigger") is .Some(tr) {
+        w.field("trigger", tr)
+    }
+    if wm_json_get(item, "conditions") is .Some(conds) {
+        w.field("conditions", conds)
+    }
+    if wm_json_get(item, "actions") is .Some(acts) {
+        w.field("actions", acts)
+    }
+    if wm_json_get(item, "lifecycle") is .Some(lc) {
+        w.field("lifecycle", lc)
+    }
+    w.key("untrusted")
+    w.begin_object()
+    w.field_str("name", wm_json_str(item, "name", ""))
+    w.end_object()
+}
+
+/// Sends a read-only request to /adapters/flow via POST /v1/requests.
+priv fn wm_flow_request(
+    mut sess: WmSession,
+    schema: str,
+    payload_json: str,
+) -> WmFlowResult needs { WmHub } fails { wrath_mcp.McpError } {
+    let eff_dl = wrath_mcp.MCP_DEFAULT_ROUTINE_DEADLINE_MS
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", wrath_mcp.MCP_TOGGLE_PATH)
+    w.field_str("schema", schema)
+    try {
+        w.field_raw("payload", payload_json)?
+    } catch {
+        std.json.Bad { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "invalid JSON payload" }
+    }
+    w.field_u64("deadline_ms", eff_dl)
+    w.end_object()
+    let body = w.finish()
+    let http_timeout = if eff_dl > sess.timeout_ms { eff_dl } else { sess.timeout_ms }
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Post,
+        "/v1/requests",
+        "application/json",
+        .Some(move body),
+        http_timeout,
+    )?
+    if resp.status >= 500u16 {
+        let msg = "hub returned HTTP ${resp.status}: ${wm_extract_http_error(resp, sess.token)}"
+        wrath_mcp.mcp_on_transport_error(mut sess.index, msg)?
+    }
+    if wm_is_not_allowed(resp) {
+        return WmFlowResult.NotAllowed { message: wm_extract_http_error(resp, sess.token) }
+    }
+    if resp.status == 403u16 {
+        fail wrath_mcp.McpError.TaintedControlDenied {
+            device: wrath_mcp.MCP_TOGGLE_PATH
+            schema: schema.clone()
+        }
+    }
+    if resp.status == 400u16 || resp.status == 404u16 {
+        return WmFlowResult.Unavailable
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.BackendUnavailable { tool: schema.clone(), detail: "HTTP ${resp.status}: $msg" }
+    }
+    let parsed = try {
+        std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            wrath_mcp.mcp_on_transport_error(mut sess.index, "invalid JSON in flow response")?
+            fail wrath_mcp.McpError.TransportFailed { detail: "invalid JSON in flow response" }
+        }
+    }
+    if wm_json_get(parsed, "outcome") is .Some(out_v) {
+        let st = wm_outcome_status(out_v)
+        if st == "no_route" {
+            return WmFlowResult.Unavailable
+        }
+        if st == "denied" {
+            fail wrath_mcp.McpError.TaintedControlDenied {
+                device: wrath_mcp.MCP_TOGGLE_PATH
+                schema: schema.clone()
+            }
+        }
+        if st == "ok" {
+            if wm_json_get(out_v, "payload") is .Some(pv) {
+                return WmFlowResult.Ok { value: move pv }
+            }
+        }
+        return WmFlowResult.Ok { value: move out_v }
+    }
+    WmFlowResult.Ok { value: move parsed }
+}
+
+/// Handles undo_action by posting the undo_token to POST /v1/requests/undo.
+priv fn wm_tool_undo_action(
+    mut sess: WmSession,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let undo_token = wm_arg_req_str(args, "undo_token", "")?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("undo_token", undo_token)
+    w.end_object()
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Post,
+        "/v1/requests/undo",
+        "application/json",
+        .Some(w.finish()),
+        sess.timeout_ms,
+    )?
+    if resp.status >= 500u16 {
+        let msg = "hub returned HTTP ${resp.status}: ${wm_extract_http_error(resp, sess.token)}"
+        wrath_mcp.mcp_on_transport_error(mut sess.index, msg)?
+    }
+    if resp.status == 403u16 {
+        fail wrath_mcp.McpError.TaintedControlDenied { device: "/v1/requests/undo", schema: "undo" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let err_code = wm_extract_http_error_code(resp)
+        if err_code == "undo_expired_or_not_found" {
+            return "{\"status\":\"undo_expired_or_not_found\",\"code\":\"undo_expired_or_not_found\",\"message\":\"This change can no longer be undone.\"}"
+        }
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.BackendUnavailable { tool: "undo_action", detail: "HTTP ${resp.status}: $msg" }
+    }
+    let parsed = try {
+        std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            wrath_mcp.mcp_on_transport_error(mut sess.index, "invalid JSON in undo_action response")?
+            fail wrath_mcp.McpError.TransportFailed { detail: "invalid JSON in undo_action response" }
+        }
+    }
+    std.json.encode(parsed)
+}
+
+/// Handles get_routine by forwarding GET /v1/routines/{id} and isolating untrusted names.
+priv fn wm_tool_get_routine(
+    mut sess: WmSession,
+    args: std.json.Value,
+) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    let routine_id = wm_arg_req_str(args, "routine", "")?
+    let encoded = wm_encode_segment(routine_id)
+    let res = wm_hub_get_json_checked(mut sess, "/v1/routines/$encoded")?
+    let val = match move res {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            return WmToolOut.Err { payload: wm_not_allowed_json(error, WM_ROUTINES_DENIED_MSG, false) }
+        }
+    }
+    let item = match wm_json_get(val, "routine") {
+        .Some(rv) => rv
+        .None => val.clone()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    wm_write_routine_fields(mut w, item)
+    w.end_object()
+    WmToolOut.Ok { payload: w.finish() }
+}
+
+/// Handles simulate_routine by routing flow.simulate.request@1 to /adapters/flow (or returning clean JSON if unrouted).
+priv fn wm_tool_simulate_routine(
+    mut sess: WmSession,
+    args: std.json.Value,
+) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    let routine_opt = wm_arg_opt_str(args, "routine")?
+    if routine_opt is .Some(rv) {
+        if rv.len() == 0u64 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field 'routine' must not be empty" }
+        }
+    }
+    let spec_opt = wm_arg_opt_obj(args, "spec")?
+    let has_routine = routine_opt is .Some(_)
+    let has_spec = spec_opt is .Some(_)
+    if has_routine == has_spec {
+        fail wrath_mcp.McpError.InvalidParams { detail: "simulate_routine requires exactly one of 'routine' or 'spec'" }
+    }
+    let window: str = match wm_arg_opt_window(args)? {
+        .Some(wv) => wv
+        .None => "24h"
+    }
+    let sim_res = wm_flow_request(mut sess, "flow.simulate.request@1", std.json.encode(args))?
+    match sim_res {
+        WmFlowResult.Ok { value } => return WmToolOut.Ok { payload: std.json.encode(value) }
+        WmFlowResult.NotAllowed { message } => {
+            return WmToolOut.Err { payload: wm_not_allowed_json(message, WM_ROUTINES_DENIED_MSG, true) }
+        }
+        WmFlowResult.Unavailable => ()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "routines_unavailable")
+    w.field_bool("executed", false)
+    w.field_str("window", window)
+    if routine_opt is .Some(rid) {
+        w.field_str("routine", rid)
+    }
+    w.field_u64("events_considered", 0u64)
+    w.field_u64("fired_count", 0u64)
+    w.key("actions")
+    w.begin_array()
+    w.end_array()
+    w.key("conflicts")
+    w.begin_array()
+    w.end_array()
+    w.field_str("message", "routine simulation is not available on this hub")
+    w.end_object()
+    WmToolOut.Ok { payload: w.finish() }
+}
+
+/// Handles propose_routine by staging a disabled draft via POST /v1/routines after taint gating.
+priv fn wm_tool_propose_routine(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    let spec_opt = wm_arg_opt_obj(args, "spec")?
+    let .Some(spec) = spec_opt else {
+        fail wrath_mcp.McpError.InvalidParams { detail: "missing required object field 'spec'" }
+    }
+    let reason = wm_arg_req_str(args, "reason", "")?
+    let replaces = wm_arg_opt_str(args, "replaces")?
+    if replaces is .Some(rep) {
+        if rep.len() == 0u64 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field 'replaces' must not be empty" }
+        }
+    }
+    let mode: str = match wm_arg_opt_str(args, "mode")? {
+        .None => "pending_approval"
+        .Some(mv) => {
+            if mv == "shadow" || mv == "pending_approval" {
+                mv.clone()
+            } else {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'mode' must be 'shadow' or 'pending_approval'" }
+            }
+        }
+    }
+    let _caused_by = wm_arg_opt_caused_by(args)?
+    wrath_mcp.mcp_check_taint_gate(ctx, wrath_mcp.MCP_TOGGLE_PATH, "flow.propose.request@1", wrath_traits.SafetyClass.Critical)?
+
+    // Always force enabled=false so a proposed draft never activates before admin review.
+    let bw: std.json.Writer = std.json.Writer.new()
+    bw.begin_object()
+    match spec {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                if k == "id" || k == "name" || k == "trigger" || k == "conditions" || k == "actions" {
+                    bw.field(k, values.get(i).clone())
+                }
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => ()
+    }
+    bw.field_bool("enabled", false)
+    bw.end_object()
+
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Post,
+        "/v1/routines",
+        "application/json",
+        .Some(bw.finish()),
+        sess.timeout_ms,
+    )?
+    if resp.status >= 500u16 {
+        let msg = "hub returned HTTP ${resp.status}: ${wm_extract_http_error(resp, sess.token)}"
+        wrath_mcp.mcp_on_transport_error(mut sess.index, msg)?
+    }
+    // Return a structured tool-level denial when the hub rejects a disabled draft with 403 `not_allowed`
+    // (e.g. caller lacks automation-manage permission) instead of misreporting client taint.
+    if wm_is_not_allowed(resp) {
+        let detail = wm_not_allowed_detail(wm_extract_http_error(resp, sess.token), WM_ROUTINES_DENIED_MSG)
+        let dw: std.json.Writer = std.json.Writer.new()
+        dw.begin_object()
+        dw.field_str("status", "denied")
+        dw.field_str("code", "not_allowed")
+        dw.field_bool("staged", false)
+        dw.field_bool("executed", false)
+        dw.field_str("mode", mode)
+        dw.field_str("message", detail)
+        dw.end_object()
+        return WmToolOut.Err { payload: dw.finish() }
+    }
+    if resp.status == 403u16 {
+        fail wrath_mcp.McpError.TaintedControlDenied {
+            device: "/v1/routines"
+            schema: "flow.propose.request@1"
+        }
+    }
+    if resp.status == 404u16 || resp.status == 405u16 {
+        let uw: std.json.Writer = std.json.Writer.new()
+        uw.begin_object()
+        uw.field_str("status", "routines_unavailable")
+        uw.field_bool("staged", false)
+        uw.field_bool("executed", false)
+        uw.field_str("mode", mode)
+        uw.field_str("message", "routine proposals are not available on this hub")
+        uw.end_object()
+        return WmToolOut.Ok { payload: uw.finish() }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.BackendUnavailable { tool: "propose_routine", detail: "HTTP ${resp.status}: $msg" }
+    }
+    let parsed = try {
+        std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            wrath_mcp.mcp_on_transport_error(mut sess.index, "invalid JSON in propose_routine response")?
+            fail wrath_mcp.McpError.TransportFailed { detail: "invalid JSON in propose_routine response" }
+        }
+    }
+    let item = match wm_json_get(parsed, "routine") {
+        .Some(rv) => rv
+        .None => parsed.clone()
+    }
+    let ow: std.json.Writer = std.json.Writer.new()
+    ow.begin_object()
+    ow.field_str("status", mode)
+    ow.field_str("mode", mode)
+    ow.field_bool("staged", true)
+    ow.field_bool("enabled", false)
+    ow.field_bool("executed", false)
+    ow.field_str("reason", reason)
+    if replaces is .Some(rep) {
+        ow.field_str("replaces", rep)
+    }
+    ow.key("routine")
+    ow.begin_object()
+    wm_write_routine_fields(mut ow, item)
+    ow.end_object()
+    ow.end_object()
+    WmToolOut.Ok { payload: ow.finish() }
+}
+
+/// Handles explain_causality by routing causality.query@1 to /adapters/flow (or returning clean JSON if unrouted).
+priv fn wm_tool_explain_causality(
+    mut sess: WmSession,
+    args: std.json.Value,
+) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    let device_opt = wm_arg_opt_str(args, "device")?
+    if device_opt is .Some(dv) {
+        if dv.len() == 0u64 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field 'device' must not be empty" }
+        }
+    }
+    let routine_opt = wm_arg_opt_str(args, "routine")?
+    if routine_opt is .Some(rv) {
+        if rv.len() == 0u64 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field 'routine' must not be empty" }
+        }
+    }
+    let has_device = device_opt is .Some(_)
+    let has_routine = routine_opt is .Some(_)
+    if has_device == has_routine {
+        fail wrath_mcp.McpError.InvalidParams { detail: "explain_causality requires exactly one of 'device' or 'routine'" }
+    }
+    let event_id_opt = wm_arg_opt_str(args, "event_id")?
+    if event_id_opt is .Some(ev) {
+        if ev.len() == 0u64 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field 'event_id' must not be empty" }
+        }
+    }
+    if has_routine && event_id_opt is .Some(_) {
+        fail wrath_mcp.McpError.InvalidParams { detail: "field 'event_id' applies only to device queries" }
+    }
+    let at_or_window_opt = wm_arg_opt_str(args, "at_or_window")?
+    let window_opt = wm_arg_opt_window(args)?
+    let at_opt = wm_arg_opt_str(args, "at")?
+    if at_or_window_opt is .Some(_) && (window_opt is .Some(_) || at_opt is .Some(_)) {
+        fail wrath_mcp.McpError.InvalidParams { detail: "specify only one time selector ('at_or_window', 'window', or 'at')" }
+    }
+    let resolved_device: Option<str> = match device_opt {
+        .Some(dev_q) => {
+            wm_ensure_index_ready(mut sess)?
+            let (dev_path, _traits, _kind) = wm_resolve_device(sess, dev_q)?
+            Option<str>.Some(move dev_path)
+        }
+        .None => Option<str>.None
+    }
+    let pw: std.json.Writer = std.json.Writer.new()
+    pw.begin_object()
+    if resolved_device is .Some(dp) {
+        pw.field_str("device", dp)
+    }
+    if routine_opt is .Some(rid) {
+        pw.field_str("routine", rid)
+    }
+    if event_id_opt is .Some(eid) {
+        pw.field_str("event_id", eid)
+    }
+    if at_or_window_opt is .Some(aw) {
+        pw.field_str("at_or_window", aw)
+    }
+    if window_opt is .Some(wv) {
+        pw.field_str("window", wv)
+    }
+    if at_opt is .Some(av) {
+        pw.field_str("at", av)
+    }
+    pw.end_object()
+    let flow_res = wm_flow_request(mut sess, "causality.query@1", pw.finish())?
+    match flow_res {
+        WmFlowResult.Ok { value } => return WmToolOut.Ok { payload: std.json.encode(value) }
+        WmFlowResult.NotAllowed { message } => {
+            return WmToolOut.Err { payload: wm_not_allowed_json(message, WM_ROUTINES_DENIED_MSG, false) }
+        }
+        WmFlowResult.Unavailable => ()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "routines_unavailable")
+    if resolved_device is .Some(dp) {
+        w.field_str("device", dp)
+    }
+    if routine_opt is .Some(rid) {
+        w.field_str("routine", rid)
+    }
+    w.key("events")
+    w.begin_array()
+    w.end_array()
+    w.field_str("message", "causality queries are not available on this hub")
+    w.end_object()
+    WmToolOut.Ok { payload: w.finish() }
+}
+
+/// Handles request_approval by queueing an explicit approval ticket via POST /v1/approvals.
+/// Accepts either an explicit `schema` (with optional `payload`/`payload_json`) or a high-level `action` verb.
+priv fn wm_tool_request_approval(
+    mut sess: WmSession,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let device = wm_arg_req_str(args, "device", "")?
+    let reason_raw = wm_arg_req_str(args, "reason", "")?
+    let reason = std.text.trim(reason_raw)
+    if reason.len() == 0u64 {
+        fail wrath_mcp.McpError.InvalidParams { detail: "field 'reason' must not be empty" }
+    }
+    let schema_opt = wm_arg_opt_str(args, "schema")?
+    let action_opt = wm_arg_opt_str(args, "action")?
+    if schema_opt is .Some(_) && action_opt is .Some(_) {
+        fail wrath_mcp.McpError.InvalidParams { detail: "specify only one of 'schema' or 'action'" }
+    }
+    if schema_opt is .None && action_opt is .None {
+        fail wrath_mcp.McpError.InvalidParams { detail: "missing required string field 'schema' or 'action'" }
+    }
+    let payload_opt = wm_arg_opt_payload_json(args)?
+    let value_opt: Option<str> = match wm_json_get(args, "value") {
+        .None => Option<str>.None
+        .Some(v) => match v {
+            .Null => Option<str>.None
+            .Str { value } => .Some(value.clone())
+            .Number { value } => .Some(value.text.clone())
+            .Bool { value } => .Some(if value { "true" } else { "false" })
+            .List { .. } | .Object { .. } => {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'value' must be a scalar" }
+            }
+        }
+    }
+    let option_opt = wm_arg_opt_str(args, "option")?
+    let deadline_opt = wm_arg_opt_deadline_ms(args)?
+    let caused_by = wm_arg_opt_caused_by(args)?
+
+    wm_ensure_index_ready(mut sess)?
+    let (dev_id, dev_path, dev_traits, _dev_kind) = wm_resolve_device_full(sess, device)?
+
+    let explicit_schema: Option<str> = match schema_opt {
+        .Some(s) => {
+            let trimmed_s = std.text.trim(s)
+            if trimmed_s.len() == 0u64 {
+                fail wrath_mcp.McpError.InvalidParams { detail: "field 'schema' must not be empty" }
+            }
+            .Some(move trimmed_s)
+        }
+        .None => match action_opt {
+            .Some(a) => {
+                let trimmed_a = std.text.trim(a)
+                if trimmed_a.len() == 0u64 {
+                    fail wrath_mcp.McpError.InvalidParams { detail: "field 'action' must not be empty" }
+                }
+                if std.text.contains(trimmed_a, "@") {
+                    .Some(move trimmed_a)
+                } else {
+                    Option<str>.None
+                }
+            }
+            .None => Option<str>.None
+        }
+    }
+
+    let target_path: str = dev_path.clone()
+    let schema_tag: str = ""
+    let payload_json: str = "{}"
+    match explicit_schema {
+        .Some(schema_raw) => {
+            let parsed_schema = try {
+                wrath_core.parse_schema_name(schema_raw)?
+            } catch {
+                err => fail wrath_mcp.McpError.InvalidParams { detail: "invalid schema: ${std.text.show(err)}" }
+            }
+            schema_tag = wrath_core.schema_name_text(parsed_schema)
+            payload_json = match payload_opt {
+                .Some(p) => p.clone()
+                .None => "{}"
+            }
+        }
+        .None => {
+            let .Some(act_raw) = action_opt else {
+                fail wrath_mcp.McpError.InvalidParams { detail: "missing required string field 'schema' or 'action'" }
+            }
+            if std.text.ascii_lower_str(std.text.trim(act_raw)) == "toggle" {
+                fail wrath_mcp.McpError.InvalidParams {
+                    detail: "toggle is not supported for request_approval; specify an exact action such as turn_on or turn_off"
+                }
+            }
+            let verb_val: Option<str> = match value_opt {
+                .Some(v) => .Some(v.clone())
+                .None => option_opt.clone()
+            }
+            let cmd = try {
+                wrath_traits.plan_verb(sess.reg, dev_path, dev_traits, act_raw, verb_val)?
+            } catch {
+                err => fail wrath_mcp.McpError.PlanFailed { detail: std.json.encode(err) }
+            }
+            target_path = cmd.target_path.clone()
+            schema_tag = cmd.schema_tag.clone()
+            payload_json = match payload_opt {
+                .Some(p) => p.clone()
+                .None => cmd.payload_json.clone()
+            }
+        }
+    }
+
+    let eff_dl = wrath_mcp.mcp_resolve_deadline_ms(deadline_opt, wrath_mcp.MCP_APPROVAL_WAIT_MS)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("device_id", dev_id)
+    w.key("request")
+    w.begin_object()
+    w.field_str("path", target_path)
+    w.field_str("schema", schema_tag)
+    try {
+        w.field_raw("payload", payload_json)?
+    } catch {
+        std.json.Bad { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "invalid JSON payload" }
+    }
+    w.field_u64("deadline_ms", eff_dl)
+    if caused_by is .Some(cb) {
+        w.field_str("caused_by", cb)
+    }
+    w.end_object()
+    w.field_str("reason", reason)
+    w.end_object()
+    let body = w.finish()
+
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Post,
+        "/v1/approvals",
+        "application/json",
+        .Some(move body),
+        sess.timeout_ms,
+    )?
+    if resp.status >= 500u16 {
+        let msg = "hub returned HTTP ${resp.status}: ${wm_extract_http_error(resp, sess.token)}"
+        wrath_mcp.mcp_on_transport_error(mut sess.index, msg)?
+    }
+    if resp.status == 403u16 {
+        fail wrath_mcp.McpError.TaintedControlDenied { device: target_path.clone(), schema: schema_tag.clone() }
+    }
+    if resp.status == 404u16 || resp.status == 405u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.BackendUnavailable { tool: "request_approval", detail: "HTTP ${resp.status}: $msg" }
+    }
+    if resp.status == 409u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.InvalidParams { detail: "hub conflict (HTTP 409): $msg" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = wm_extract_http_error(resp, sess.token)
+        fail wrath_mcp.McpError.InvalidParams { detail: "hub rejected approval request (HTTP ${resp.status}): $msg" }
+    }
+    let parsed = try {
+        std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            wrath_mcp.mcp_on_transport_error(mut sess.index, "invalid JSON in request_approval response")?
+            fail wrath_mcp.McpError.TransportFailed { detail: "invalid JSON in request_approval response" }
+        }
+    }
+    std.json.encode(parsed)
+}
+
+/// Maps McpError to JSON-RPC 2.0 error code and single-line sanitized message.
+priv fn wm_mcp_err_response(id: wrath_mcp.JsonRpcId, err: wrath_mcp.McpError) -> wrath_mcp.JsonRpcResponse {
+    let code: i32 = match err {
+        .TransportFailed { .. } => WM_ERR_TRANSPORT
+        .IndexUnavailable { .. } => -32002i32
+        .TaintedControlDenied { .. } => WM_ERR_FORBIDDEN
+        .BackendUnavailable { .. } => WM_ERR_BACKEND
+        .DuplicateIdempotencyKey { .. } => WM_ERR_CONFLICT
+        .ApprovalRequired { .. } => WM_ERR_APPROVAL_REQUIRED
+        .InvalidJsonRpc { .. } => -32600i32
+        .UnknownMethod { .. } => -32601i32
+        .UnknownTool { .. }
+        | .InvalidParams { .. }
+        | .DeviceNotFound { .. }
+        | .AmbiguousDevice { .. }
+        | .SceneNotFound { .. }
+        | .PlanFailed { .. } => WM_ERR_INVALID_PARAMS
+        .KernelFailed { .. }
+        | .TokenBudgetExceeded { .. }
+        | .Unwired => -32603i32
+    }
+    let msg: str = match err {
+        .TransportFailed { detail } => "transport error: ${wrath_sdk.sanitize_name(detail, WM_MAX_ECHO_BYTES)}"
+        .IndexUnavailable { reason, .. } => "index unavailable: ${wrath_sdk.sanitize_name(reason, WM_MAX_ECHO_BYTES)}"
+        .TaintedControlDenied { device, schema } => {
+            "tainted control denied for ${wrath_sdk.sanitize_name(device, WM_MAX_ECHO_BYTES)} (${wrath_sdk.sanitize_name(schema, WM_MAX_ECHO_BYTES)})"
+        }
+        .BackendUnavailable { tool, detail } => {
+            "backend unavailable for ${wrath_sdk.sanitize_name(tool, WM_MAX_ECHO_BYTES)}: ${wrath_sdk.sanitize_name(detail, 256u64)}"
+        }
+        .DuplicateIdempotencyKey { key } => "duplicate idempotency_key: '${wrath_sdk.sanitize_name(key, WM_MAX_ECHO_BYTES)}'"
+        .ApprovalRequired { path, schema } => {
+            "approval required for ${wrath_sdk.sanitize_name(path, WM_MAX_ECHO_BYTES)} (${wrath_sdk.sanitize_name(schema, WM_MAX_ECHO_BYTES)})"
+        }
+        .InvalidJsonRpc { detail } => "invalid json-rpc: ${wrath_sdk.sanitize_name(detail, WM_MAX_ECHO_BYTES)}"
+        .UnknownMethod { method } => "unknown method: ${wrath_sdk.sanitize_name(method, WM_MAX_ECHO_BYTES)}"
+        .UnknownTool { name } => "unknown tool: ${wrath_sdk.sanitize_name(name, WM_MAX_ECHO_BYTES)}"
+        .InvalidParams { detail } => "invalid params: ${wrath_sdk.sanitize_name(detail, 256u64)}"
+        .DeviceNotFound { query } => "device not found (untrusted query): '${wrath_sdk.sanitize_name(query, WM_MAX_ECHO_BYTES)}'"
+        .AmbiguousDevice { query, matches } => {
+            let safe_q = wrath_sdk.sanitize_name(query, WM_MAX_ECHO_BYTES)
+            let out: str = "ambiguous device (untrusted query '$safe_q'): matches ["
+            for i in 0u64..matches.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                out.push(wrath_sdk.sanitize_name(matches[i], WM_MAX_ECHO_BYTES))
+            }
+            out.push("]")
+            out
+        }
+        .SceneNotFound { scene_id } => "scene not found: '${wrath_sdk.sanitize_name(scene_id, WM_MAX_ECHO_BYTES)}'"
+        .PlanFailed { detail } => "control plan failed: ${wrath_sdk.sanitize_name(detail, 256u64)}"
+        .KernelFailed { detail } => "kernel error: ${wrath_sdk.sanitize_name(detail, 256u64)}"
+        .TokenBudgetExceeded { estimated, budget } => "token budget exceeded: $estimated >= $budget"
+        .Unwired => "unwired mcp handler"
+    }
+    wrath_mcp.mcp_rpc_err(id, code, msg)
+}
+
+/// Dispatches a tools/call request to either libs/wrath_mcp or the live wrathd HTTP bridge.
+priv fn wm_dispatch_tools_call(
+    mut sess: WmSession,
+    ctx: wrath_mcp.McpContext,
+    id: wrath_mcp.JsonRpcId,
+    req: wrath_mcp.JsonRpcRequest,
+) -> wrath_mcp.JsonRpcResponse needs { WmHub } {
+    try {
+        let src = if req.params_json.len() == 0u64 { "{}" } else { req.params_json }
+        let parsed = try {
+            std.json.decode_value_bytes(src, std.json.MAX_DEPTH)?
+        } catch {
+            std.json.Bad { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "tools/call params must be valid JSON" }
+        }
+        if wm_has_dup_keys(parsed) {
+            fail wrath_mcp.McpError.InvalidParams { detail: "duplicate key in tools/call params" }
+        }
+        if !(parsed is std.json.Value.Object { .. }) {
+            fail wrath_mcp.McpError.InvalidParams { detail: "tools/call params must be a JSON object" }
+        }
+        let name = wm_arg_req_str(parsed, "name", "")?
+        let args = match wm_json_get(parsed, "arguments") {
+            .None => std.json.object().finish()
+            .Some(v) => match v {
+                .Null => std.json.object().finish()
+                .Object { .. } => v.clone()
+                .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                    fail wrath_mcp.McpError.InvalidParams { detail: "field 'arguments' must be a JSON object" }
+                }
+            }
+        }
+
+        if name == "home_status" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_home_status(mut sess)?)
+        }
+        if name == "list_devices" || name == "get_device" {
+            wm_refresh_index(mut sess)?
+            return match wrath_mcp.mcp_dispatch(sess.reg, sess.index, ctx, req) {
+                .Some(resp) => resp
+                .None => wrath_mcp.mcp_rpc_err(id, -32603i32, "unexpected empty device response")
+            }
+        }
+        if name == "control_device" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_control_device(mut sess, ctx, args)?)
+        }
+        if name == "send_device_request" || name == "wrath_send_request" {
+            if !sess.enable_raw_bus || !wm_is_literal_loopback(sess.host) {
+                fail wrath_mcp.McpError.UnknownTool { name: move name }
+            }
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_send_device_request(mut sess, ctx, args)?)
+        }
+        if name == "set_fan_timer" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_set_fan_timer(mut sess, ctx, args)?)
+        }
+        if name == "set_eco" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_set_eco(mut sess, ctx, args)?)
+        }
+        if name == "list_scenes" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_list_scenes(mut sess)?)
+        }
+        if name == "activate_scene" {
+            return wm_tool_resp(id, wm_tool_activate_scene(mut sess, ctx, args)?)
+        }
+        if name == "undo_action" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_undo_action(mut sess, args)?)
+        }
+        if name == "request_approval" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_request_approval(mut sess, args)?)
+        }
+        if name == "list_routines" {
+            return wm_tool_resp(id, wm_tool_list_routines(mut sess)?)
+        }
+        if name == "get_routine" {
+            return wm_tool_resp(id, wm_tool_get_routine(mut sess, args)?)
+        }
+        if name == "simulate_routine" {
+            return wm_tool_resp(id, wm_tool_simulate_routine(mut sess, args)?)
+        }
+        if name == "propose_routine" {
+            return wm_tool_resp(id, wm_tool_propose_routine(mut sess, ctx, args)?)
+        }
+        if name == "explain_causality" {
+            return wm_tool_resp(id, wm_tool_explain_causality(mut sess, args)?)
+        }
+        fail wrath_mcp.McpError.UnknownTool { name: move name }
+    } catch {
+        err => wm_mcp_err_response(id, err)
+    }
+}
+
+/// Processes one trimmed JSON-RPC 2.0 line, returning Some(single_line_json) or None for notifications.
+priv fn wm_handle_line(
+    mut sess: WmSession,
+    line: str,
+    now_ns: i64,
+) -> Option<str> needs { WmHub } {
+    let ctx = wrath_mcp.mcp_context_new("mcp-stdio", sess.taint, now_ns)
+    let req_res: Result<wrath_mcp.JsonRpcRequest, wrath_mcp.McpError> = try wrath_mcp.mcp_decode_request(line)
+    let req = match req_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return wrath_mcp.mcp_handle_line_opt(sess.reg, sess.index, ctx, line)
+    }
+    let .Some(id) = req.id else {
+        return Option<str>.None
+    }
+    if req.method != "tools/call" {
+        return match wrath_mcp.mcp_dispatch(sess.reg, sess.index, ctx, req) {
+            .Some(resp) => .Some(wrath_mcp.mcp_encode_response(resp))
+            .None => Option<str>.None
+        }
+    }
+    let resp = wm_dispatch_tools_call(mut sess, ctx, id.clone(), req)
+    .Some(wrath_mcp.mcp_encode_response(resp))
+}

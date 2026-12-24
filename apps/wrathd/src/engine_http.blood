@@ -1,0 +1,1471 @@
+namespace wrathd
+
+/// Converts a wrath_net.NetMethod into the corresponding wrath_api.HttpMethod.
+priv fn dm_net_method_to_api(method: wrath_net.NetMethod) -> wrath_api.HttpMethod {
+    match method {
+        wrath_net.NetMethod.Get => wrath_api.HttpMethod.Get
+        wrath_net.NetMethod.Post => wrath_api.HttpMethod.Post
+        wrath_net.NetMethod.Put => wrath_api.HttpMethod.Put
+        wrath_net.NetMethod.Patch => wrath_api.HttpMethod.Patch
+        wrath_net.NetMethod.Delete => wrath_api.HttpMethod.Delete
+        wrath_net.NetMethod.Head => wrath_api.HttpMethod.Head
+        wrath_net.NetMethod.Options => wrath_api.HttpMethod.Options
+    }
+}
+
+/// Returns the standard ASCII HTTP/1.1 reason phrase for a status code.
+priv fn dm_http_reason(status: u16) -> str {
+    if status == 200u16 {
+        "OK"
+    } else if status == 201u16 {
+        "Created"
+    } else if status == 202u16 {
+        "Accepted"
+    } else if status == 204u16 {
+        "No Content"
+    } else if status == 400u16 {
+        "Bad Request"
+    } else if status == 401u16 {
+        "Unauthorized"
+    } else if status == 403u16 {
+        "Forbidden"
+    } else if status == 404u16 {
+        "Not Found"
+    } else if status == 405u16 {
+        "Method Not Allowed"
+    } else if status == 408u16 {
+        "Request Timeout"
+    } else if status == 409u16 {
+        "Conflict"
+    } else if status == 413u16 {
+        "Payload Too Large"
+    } else if status == 422u16 {
+        "Unprocessable Entity"
+    } else if status == 429u16 {
+        "Too Many Requests"
+    } else if status == 431u16 {
+        "Request Header Fields Too Large"
+    } else if status == 500u16 {
+        "Internal Server Error"
+    } else if status == 501u16 {
+        "Not Implemented"
+    } else if status == 503u16 {
+        "Service Unavailable"
+    } else if status == 504u16 {
+        "Gateway Timeout"
+    } else {
+        "OK"
+    }
+}
+
+/// Percent-decodes a single URL query key or value, preserving `raw` verbatim on invalid escapes.
+priv fn dm_percent_decode_query_part(raw: str) -> str {
+    if !std.text.contains(raw, "%") {
+        return raw.clone()
+    }
+    let decoded: str = ""
+    let ok: bool = try {
+        std.enc.push_percent_decode(mut decoded, raw)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if ok {
+        move decoded
+    } else {
+        raw.clone()
+    }
+}
+
+/// Splits a raw query string (without leading '?') into percent-decoded wrath_api.QueryParam entries.
+priv fn dm_parse_query(raw_query: str) -> Vec<wrath_api.QueryParam> {
+    let out: Vec<wrath_api.QueryParam> = Vec.new<wrath_api.QueryParam>()
+    if raw_query.len() == 0u64 {
+        return out
+    }
+    let parts = std.text.split(raw_query, "&")
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.len() == 0u64 {
+            continue
+        }
+        let param: wrath_api.QueryParam = try {
+            let pair = std.text.split_once(seg, "=")?
+            wrath_api.QueryParam {
+                key: dm_percent_decode_query_part(pair.before)
+                value: dm_percent_decode_query_part(pair.after)
+            }
+        } catch {
+            std.NotFound { .. } => wrath_api.QueryParam {
+                key: dm_percent_decode_query_part(seg)
+                value: ""
+            }
+        }
+        out.push(move param)
+    }
+    out
+}
+
+/// Maps a wrath_api.ApiError into a structured HTTP error response.
+priv fn dm_api_error_to_response(err: wrath_api.ApiError) -> wrath_api.HttpResponse {
+    match err {
+        wrath_api.ApiError.Unauthorized => {
+            let r = wrath_api.error_response(401u16, "unauthorized", "missing or invalid bearer token")
+            r.headers.push(wrath_api.HttpHeader { name: "WWW-Authenticate", value: "Bearer" })
+            r
+        }
+        wrath_api.ApiError.NotFound { path } => {
+            wrath_api.error_response(404u16, "not_found", "route not found: $path")
+        }
+        wrath_api.ApiError.MethodNotAllowed { path, .. } => {
+            wrath_api.error_response(405u16, "method_not_allowed", "method not allowed for $path")
+        }
+        wrath_api.ApiError.BadRequest { detail } => {
+            wrath_api.error_response(400u16, "bad_request", detail)
+        }
+        wrath_api.ApiError.InvalidMethod { raw } => {
+            wrath_api.error_response(400u16, "invalid_method", "invalid method: $raw")
+        }
+        wrath_api.ApiError.InvalidPluginFolder { err: pf } => {
+            wrath_api.error_response(400u16, "invalid_plugin_folder", std.text.show(pf))
+        }
+        wrath_api.ApiError.InvalidWebhookSignature => {
+            wrath_api.error_response(401u16, "invalid_signature", "invalid webhook signature")
+        }
+        wrath_api.ApiError.WebhookReplay { .. } => {
+            wrath_api.error_response(409u16, "webhook_replay", "webhook nonce already seen")
+        }
+        wrath_api.ApiError.CoreFailed { detail } => {
+            if detail.contains("PermissionDenied") {
+                wrath_api.error_response(403u16, "not_allowed", detail)
+            } else if detail.contains("NotKept") || detail.contains("not_kept") {
+                wrath_api.error_response(503u16, "not_kept", detail)
+            } else if detail.contains("NotAccepted")
+                || detail.contains("not_accepted")
+                || detail.contains("OutOfBounds")
+                || detail.contains("out_of_range")
+            {
+                wrath_api.error_response(422u16, "invalid_payload", detail)
+            } else if detail.contains("PathNotFound") {
+                wrath_api.error_response(400u16, "unknown_path", detail)
+            } else if detail.contains("UnknownSchema") {
+                wrath_api.error_response(400u16, "schema_not_found", detail)
+            } else if detail.contains("RateLimited") {
+                let r = wrath_api.error_response(429u16, "rate_limited", detail)
+                r.headers.push(wrath_api.HttpHeader { name: "Retry-After", value: "1" })
+                r
+            } else {
+                wrath_api.error_response(400u16, "core_failed", detail)
+            }
+        }
+        wrath_api.ApiError.TraitFailed { detail } => {
+            if detail.contains("OutOfBounds")
+                || detail.contains("out_of_range")
+                || detail.contains("NotAccepted")
+                || detail.contains("not_accepted")
+            {
+                wrath_api.error_response(422u16, "invalid_payload", detail)
+            } else {
+                wrath_api.error_response(400u16, "trait_failed", detail)
+            }
+        }
+        wrath_api.ApiError.Unwired => {
+            wrath_api.error_response(501u16, "unwired", "endpoint not implemented")
+        }
+    }
+}
+
+/// Reads the freshest retained boolean `on` state for `target_path` (`switch@1`, `on_off@1`, etc.).
+priv fn dm_retained_device_on(state: DaemonState, target_path: str) -> bool {
+    let families: [str; 6] = ["switch", "on_off", "outlet", "fan", "light", "power"]
+    let found = false
+    let best_ts: i64 = 0i64
+    let best_val = false
+    for i in 0u64..6u64 {
+        let key = wrath_core.RetainedKey {
+            path: wrath_core.ThingPath { raw: target_path.clone() }
+            schema: wrath_core.SchemaName { name: families[i].clone(), major: 1u16 }
+        }
+        if state.api.kernel.retained.get_cloned(key) is .Some(ev) {
+            let doc_opt: Option<std.json.Value> = try {
+                Option<std.json.Value>.Some(std.json.decode_value_bytes(ev.payload_json, std.json.MAX_DEPTH)?)
+            } catch {
+                std.json.Bad { .. } => Option<std.json.Value>.None
+            }
+            if doc_opt is .Some(doc) {
+                if dm_json_get_opt(doc, "on") is .Some(ov) {
+                    if ov is std.json.Value.Bool { value } {
+                        if !found || ev.timestamp_ns > best_ts {
+                            found = true
+                            best_ts = ev.timestamp_ns
+                            best_val = value
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_val
+}
+
+/// Returns the power-control schema to emit when toggling `target_path` (prefers `switch@1`,
+/// falling back to `on_off@1` only when the mounted thing accepts `on_off@1` without `switch@1`).
+priv fn dm_toggle_target_schema(state: DaemonState, target_path: str) -> str {
+    let tp = wrath_core.ThingPath { raw: target_path.clone() }
+    if state.api.kernel.paths.by_path.get_cloned(tp) is .Some(tid) {
+        if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+            let accepts_switch = false
+            let accepts_on_off = false
+            for i in 0u64..rec.schemas_accepted.len() {
+                let s = rec.schemas_accepted[i]
+                if s.name == "switch" && s.major == 1u16 {
+                    accepts_switch = true
+                } else if s.name == "on_off" && s.major == 1u16 {
+                    accepts_on_off = true
+                }
+            }
+            if !accepts_switch && accepts_on_off {
+                return "on_off@1"
+            }
+        }
+    }
+    "switch@1"
+}
+
+/// Encodes a single `application/json` HTTP/1.1 response with `Connection: close`.
+priv fn dm_encode_json_http_bytes(status: u16, body: str) -> Vec<u8> {
+    let body_bytes: Vec<u8> = Vec.new<u8>()
+    body_bytes.push_bytes(body)
+    let net_resp = wrath_net.NetResponse {
+        status: status
+        reason: dm_http_reason(status)
+        headers: [
+            wrath_net.NetHeader { name: "Content-Type", value: "application/json" }
+            wrath_net.NetHeader { name: "Connection", value: "close" }
+        ]
+        body: move body_bytes
+    }
+    match (try wrath_net.http_encode_response(net_resp)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => {
+            let fallback: Vec<u8> = Vec.new<u8>()
+            fallback.push_bytes("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}")
+            fallback
+        }
+    }
+}
+
+/// Broadcasts the newly emitted event returned by `POST /v1/events` (`{"event_id","event"}`)
+/// to live SSE clients via `dm_push_sse_frame`.
+priv fn dm_broadcast_http_event_response(mut state: DaemonState, resp_body: str) {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(resp_body, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return }
+    let .Some(ev_val) = dm_json_get_opt(doc, "event") else { return }
+    let ev_id: str = match dm_extract_json_str_field(resp_body, "event_id") {
+        .Some(id) => id
+        .None => match dm_json_pick_str(ev_val, ["id"]) {
+            .Some(id) => id
+            .None => return
+        }
+    }
+    let ev_raw = std.json.encode<std.json.Value>(ev_val)
+    let fw: std.json.Writer = std.json.Writer.new()
+    fw.begin_object()
+    fw.field_str("id", ev_id)
+    let raw_ok: bool = try {
+        fw.field_raw("event", ev_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    fw.end_object()
+    if !raw_ok {
+        return
+    }
+    let ev_path: str = match dm_json_pick_str(ev_val, ["path"]) {
+        .Some(p) => p
+        .None => ""
+    }
+    let ev_schema: str = match dm_json_pick_str(ev_val, ["schema"]) {
+        .Some(s) => s
+        .None => ""
+    }
+    if ev_schema == "grant.ask@1" {
+        // Never rebroadcast system approval-ask metadata from POST /v1/events.
+        return
+    }
+    let ev_protected: bool = match (try dm_parse_schema(ev_schema)) {
+        Result.Ok { value: sc } => dm_is_event_protected(state, ev_path, sc, ev_schema)
+        Result.Err { .. } => false
+    }
+    let frame = wrath_api.sse_encode_frame(wrath_api.SseFrame {
+        id: Option<str>.Some(move ev_id)
+        event_name: "wrath"
+        data: fw.finish()
+    })
+    state.event_seq = std.u64.saturating_add(state.event_seq, 1u64)
+    dm_push_sse_frame_with_meta(mut state, move frame, ev_path, ev_schema, ev_protected)
+}
+
+/// Broadcasts the `grant.ask@1` event carried inside a `202` approval response's `outcome` field,
+/// enforcing canonical `/system/approvals` path, `grant.ask@1` schema, and audience-identifiable
+/// payload metadata so live SSE filtering restricts delivery strictly to requester/approver/admin.
+priv fn dm_broadcast_approval_outcome_if_present(mut state: DaemonState, resp_body: str) {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(resp_body, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return }
+    let .Some(ev_val) = dm_json_get_opt(doc, "outcome") else { return }
+    let .Some(ev_schema) = dm_json_pick_str(ev_val, ["schema"]) else { return }
+    if ev_schema != "grant.ask@1" {
+        return
+    }
+    let .Some(payload_val) = dm_json_get_opt(ev_val, "payload") else { return }
+    let has_approval_id = match dm_json_opt_str_field(payload_val, "approval_id") {
+        .Some(aid) => std.text.trim(aid).len() > 0u64
+        .None => false
+    }
+    let has_principal = match dm_json_opt_str_field(payload_val, "principal") {
+        .Some(pr) => std.text.trim(pr).len() > 0u64
+        .None => false
+    }
+    if !has_approval_id && !has_principal {
+        return
+    }
+    let ev_id: str = match dm_json_pick_str(ev_val, ["id"]) {
+        .Some(id) => id
+        .None => match dm_extract_json_str_field(resp_body, "approval_id") {
+            .Some(id) => id
+            .None => return
+        }
+    }
+    let ev_path: str = "/system/approvals"
+    let ev_raw = std.json.encode<std.json.Value>(ev_val)
+    let fw: std.json.Writer = std.json.Writer.new()
+    fw.begin_object()
+    fw.field_str("id", ev_id)
+    let raw_ok: bool = try {
+        fw.field_raw("event", ev_raw)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    fw.end_object()
+    if !raw_ok {
+        return
+    }
+    let frame = wrath_api.sse_encode_frame(wrath_api.SseFrame {
+        id: Option<str>.Some(move ev_id)
+        event_name: "wrath"
+        data: fw.finish()
+    })
+    state.event_seq = std.u64.saturating_add(state.event_seq, 1u64)
+    dm_push_sse_frame_with_meta(mut state, move frame, ev_path, ev_schema, false)
+}
+
+/// Resolves validated raw JPEG snapshot bytes for a camera device (matching Rust `snapshot.rs`).
+priv fn dm_get_device_snapshot_jpeg(state: DaemonState, device_id: str) -> Option<Vec<u8>> {
+    match (try wrath_api.resolve_device_snapshot_jpeg(state.api, device_id)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => Option<Vec<u8>>.None
+    }
+}
+
+/// Decodes an accepted POST /v1/requests or /v1/send JSON body, queues the owner command under
+/// `req_cid_str` (resolving `device.toggle.request@1` on `/adapters/flow`), and returns metadata
+/// for bounded synchronous waiting.
+priv fn dm_forward_http_request_command(
+    mut state: DaemonState,
+    body_json: str,
+    req_cid_str: str,
+    caller_id: str,
+    agent_downgraded: bool,
+    caller_taint: wrath_core.Taint,
+    now_ns: i64,
+) -> Option<DmPendingHttpRequest> needs { std.sys.Random } fails { DaemonError } {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(body_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return Option<DmPendingHttpRequest>.None }
+    let .Some(path_val) = dm_json_get_opt(doc, "path") else { return Option<DmPendingHttpRequest>.None }
+    let std.json.Value.Str { value: cmd_path } = path_val else { return Option<DmPendingHttpRequest>.None }
+    let .Some(schema_val) = dm_json_get_opt(doc, "schema") else { return Option<DmPendingHttpRequest>.None }
+    let std.json.Value.Str { value: cmd_schema } = schema_val else { return Option<DmPendingHttpRequest>.None }
+    let payload_opt: Option<str> = Option<str>.None
+    if dm_json_get_opt(doc, "payload") is .Some(pv) {
+        if !(pv is std.json.Value.Null) {
+            payload_opt = Option<str>.Some(std.json.encode<std.json.Value>(pv))
+        }
+    }
+    if payload_opt is .None {
+        if dm_json_get_opt(doc, "payload_json") is .Some(psv) {
+            if psv is std.json.Value.Str { value } {
+                payload_opt = Option<str>.Some(value.clone())
+            }
+        }
+    }
+    let .Some(cmd_payload) = payload_opt else { return Option<DmPendingHttpRequest>.None }
+    let cmd_deadline_ms: u64 = 5_000u64
+    if dm_json_get_opt(doc, "deadline_ms") is .Some(dv) {
+        if dm_json_value_u64(dv) is .Some(ms) {
+            cmd_deadline_ms = ms
+        }
+    }
+    if cmd_path == "/adapters/flow" && cmd_schema == "device.toggle.request@1" {
+        let .Some(target_path) = dm_extract_json_str_field(cmd_payload, "path") else {
+            return Option<DmPendingHttpRequest>.None
+        }
+        let cur_on = dm_retained_device_on(state, target_path)
+        let next_on = !cur_on
+        let toggle_payload = if next_on { "{\"on\":true}" } else { "{\"on\":false}" }
+        let target_schema = dm_toggle_target_schema(state, target_path)
+        if dm_authorize_resolved_toggle_target(state, caller_id, agent_downgraded, caller_taint, target_path, target_schema, now_ns) is .Some((_, code, msg)) {
+            dm_reject_pending_request_system(mut state, req_cid_str, code, msg, now_ns)
+            return Option<DmPendingHttpRequest>.None
+        }
+        if req_cid_str.len() == 0u64 {
+            return Option<DmPendingHttpRequest>.None
+        }
+        let target_tp = dm_parse_path(target_path)?
+        let target_sc = dm_parse_schema(target_schema)?
+        let wrap_u = dm_parse_uuid(req_cid_str)?
+        let wrap_canon = wrath_core.uuid_to_canonical(wrap_u)
+        let wrap_cid = wrath_core.CorrelationId { id: wrap_u }
+        let child_deadline_ns: i64 = std.i64.saturating_add(
+            now_ns,
+            if cmd_deadline_ms > 0u64 { dm_ms_to_ns(cmd_deadline_ms) } else { DM_DEFAULT_REQ_TTL_NS },
+        )
+        if state.api.kernel.pending_requests.get_cloned(wrap_cid) is .Some(wreq) {
+            if wreq.deadline_ns > now_ns {
+                child_deadline_ns = wreq.deadline_ns
+            }
+        }
+        let child_uuid = dm_next_csprng_uuid(mut state)?
+        let child_cid = wrath_core.CorrelationId { id: child_uuid }
+        let child_cid_str = wrath_core.uuid_to_canonical(child_uuid)
+        let child_req = wrath_core.PendingRequest {
+            correlation_id: child_cid
+            requester_id: if caller_id.len() > 0u64 { caller_id.clone() } else { "wrathd:flow" }
+            target_path: move target_tp
+            schema: move target_sc
+            created_at_ns: now_ns
+            deadline_ns: child_deadline_ns
+        }
+        let open_res: Result<(), wrath_core.CoreError> = try wrath_core.open_pending_request(mut state.api.kernel, move child_req)
+        if open_res is Result.Err { error } {
+            fail DaemonError.CoreFailed { detail: "open toggle child request: ${std.text.show(error)}" }
+        }
+        let enq_res: Result<(), DaemonError> = try dm_enqueue_owner_command_with_cid(
+            mut state,
+            child_cid_str,
+            target_path,
+            target_schema,
+            toggle_payload,
+            cmd_deadline_ms,
+        )
+        match move enq_res {
+            Result.Ok { .. } => {}
+            Result.Err { error } => {
+                let _ = state.api.kernel.pending_requests.remove(child_cid)
+                fail error
+            }
+        }
+        while state.toggle_corr_bridge.len() >= DM_MAX_COMPLETED_RESPONSES {
+            match state.toggle_corr_bridge.first_key_value_cloned() {
+                .Some((oldest_k, _)) => {
+                    let _ = state.toggle_corr_bridge.remove(oldest_k)
+                }
+                .None => break
+            }
+        }
+        state.toggle_corr_bridge.insert(move child_cid_str, wrap_canon.clone())
+        return Option<DmPendingHttpRequest>.Some(DmPendingHttpRequest {
+            correlation_id: move wrap_canon
+            path: cmd_path.clone()
+            schema: cmd_schema.clone()
+            deadline_ms: cmd_deadline_ms
+            is_toggle: true
+            toggle_target_path: move target_path
+            toggle_next_on: next_on
+        })
+    }
+    if req_cid_str.len() == 0u64 {
+        return Option<DmPendingHttpRequest>.None
+    }
+    dm_enqueue_owner_command_with_cid(mut state, req_cid_str, cmd_path, cmd_schema, cmd_payload, cmd_deadline_ms)?
+    Option<DmPendingHttpRequest>.Some(DmPendingHttpRequest {
+        correlation_id: req_cid_str.clone()
+        path: cmd_path.clone()
+        schema: cmd_schema.clone()
+        deadline_ms: cmd_deadline_ms
+        is_toggle: false
+        toggle_target_path: ""
+        toggle_next_on: false
+    })
+}
+
+/// Queues outbound owner commands strictly from kernel-approved per-member pending requests
+/// recorded in `state.api.approved_scene_members`, preserving original correlation IDs.
+priv fn dm_forward_http_scene_commands(
+    mut state: DaemonState,
+    req_path: str,
+    caller_id: str,
+    agent_downgraded: bool,
+    caller_taint: wrath_core.Taint,
+    now_ns: i64,
+) fails { DaemonError } {
+    let empty_approved: Vec<wrath_api.ApprovedSceneMember> = Vec.new<wrath_api.ApprovedSceneMember>()
+    let approved = std.mem.replace<Vec<wrath_api.ApprovedSceneMember>>(mut state.api.approved_scene_members, move empty_approved)
+    let prefix: str = "/v1/scenes/"
+    let suffix: str = "/activate"
+    if req_path.len() <= prefix.len() + suffix.len() {
+        return
+    }
+    let raw_id = req_path[prefix.len()..(req_path.len() - suffix.len())].clone()
+    if std.text.contains(raw_id, "/") {
+        return
+    }
+    let scene_id = if std.text.contains(raw_id, "%") {
+        let decoded: str = ""
+        let ok: bool = try {
+            std.enc.push_percent_decode(mut decoded, raw_id)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !ok {
+            return
+        }
+        move decoded
+    } else {
+        move raw_id
+    }
+    for i in 0u64..approved.len() {
+        let m = approved[i]
+        if m.scene_id != scene_id || m.correlation_id.len() == 0u64 {
+            continue
+        }
+        let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(m.correlation_id)
+        let Result.Ok { value: cid_u } = cid_res else { continue }
+        let cid = wrath_core.CorrelationId { id: cid_u }
+        let .Some(req) = state.api.kernel.pending_requests.get_cloned(cid) else { continue }
+        if req.target_path.raw != m.path {
+            continue
+        }
+        match dm_check_request_target_extra_authz_full(state, caller_id, agent_downgraded, caller_taint, m.path, m.schema, m.payload_json, now_ns) {
+            DmExtraAuthzDecision.Allow => {}
+            DmExtraAuthzDecision.Deny { message } => {
+                dm_reject_pending_request_system(mut state, m.correlation_id, "not_allowed", message, now_ns)
+                continue
+            }
+            DmExtraAuthzDecision.Ask { message } => {
+                dm_reject_pending_request_system(mut state, m.correlation_id, "approval_required", message, now_ns)
+                continue
+            }
+        }
+        dm_enqueue_owner_command_with_cid(
+            mut state,
+            m.correlation_id,
+            m.path,
+            m.schema,
+            m.payload_json,
+            10_000u64,
+        )?
+    }
+}
+
+/// Snapshot of mutable home-layout and SSE state taken before a persisted layout mutation.
+priv struct DmLayoutSnapshot {
+    rooms: std.BTreeMap<str, wrath_api.ApiRoom>
+    device_rooms: std.BTreeMap<str, str>
+    device_names: std.BTreeMap<str, str>
+    rooms_doc: wrath_store.RoomsTomlDoc
+    prev_layout_ev: Option<wrath_core.Event>
+    sse_next_seq: u64
+    sse_subscribers: std.BTreeMap<u64, wrath_api.SseSubscriber>
+}
+
+/// Deep-clones a `BTreeMap<str, str>` without relying on a map `Clone` impl.
+priv fn dm_clone_str_map(src: std.BTreeMap<str, str>) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    src.for_each(|k: str, v: str| {
+        let kc: str = k.clone()
+        let vc: str = v.clone()
+        out.insert(move kc, move vc)
+    })
+    out
+}
+
+/// Deep-clones a `BTreeMap<str, ApiRoom>` for layout rollback snapshots.
+priv fn dm_clone_rooms_map(src: std.BTreeMap<str, wrath_api.ApiRoom>) -> std.BTreeMap<str, wrath_api.ApiRoom> {
+    let out: std.BTreeMap<str, wrath_api.ApiRoom> = std.BTreeMap.new<str, wrath_api.ApiRoom>()
+    src.for_each(|k: str, v: wrath_api.ApiRoom| {
+        let kc: str = k.clone()
+        out.insert(move kc, wrath_api.ApiRoom { id: v.id.clone(), name: v.name.clone() })
+    })
+    out
+}
+
+/// Deep-clones a `BTreeMap<u64, SseSubscriber>` so failed layout writes do not enqueue live frames.
+priv fn dm_clone_sse_subs(src: std.BTreeMap<u64, wrath_api.SseSubscriber>) -> std.BTreeMap<u64, wrath_api.SseSubscriber> {
+    let out: std.BTreeMap<u64, wrath_api.SseSubscriber> = std.BTreeMap.new<u64, wrath_api.SseSubscriber>()
+    src.for_each(|k: u64, v: wrath_api.SseSubscriber| {
+        let vc: wrath_api.SseSubscriber = v.clone()
+        out.insert(k, move vc)
+    })
+    out
+}
+
+/// Deep-clones `FlowState` for rollback when persisting `automation-state.json` fails.
+priv fn dm_clone_flow_state(src: wrath_flow.FlowState) -> wrath_flow.FlowState {
+    let rules: std.BTreeMap<str, wrath_flow.FlowRule> = std.BTreeMap.new<str, wrath_flow.FlowRule>()
+    src.rules.for_each(|k: str, v: wrath_flow.FlowRule| {
+        let kc: str = k.clone()
+        let vc: wrath_flow.FlowRule = v.clone()
+        rules.insert(move kc, move vc)
+    })
+    let scenes: std.BTreeMap<str, wrath_flow.Scene> = std.BTreeMap.new<str, wrath_flow.Scene>()
+    src.scenes.for_each(|k: str, v: wrath_flow.Scene| {
+        let kc: str = k.clone()
+        let vc: wrath_flow.Scene = v.clone()
+        scenes.insert(move kc, move vc)
+    })
+    let liveness: std.BTreeMap<str, wrath_flow.ThingLiveness> = std.BTreeMap.new<str, wrath_flow.ThingLiveness>()
+    src.liveness.for_each(|k: str, v: wrath_flow.ThingLiveness| {
+        let kc: str = k.clone()
+        let vc: wrath_flow.ThingLiveness = v.clone()
+        liveness.insert(move kc, move vc)
+    })
+    wrath_flow.FlowState {
+        rules: move rules
+        scenes: move scenes
+        liveness: move liveness
+        stale_after_ns: src.stale_after_ns
+        offline_after_ns: src.offline_after_ns
+        max_liveness: src.max_liveness
+        active_scenes: src.active_scenes.clone()
+        max_active_scenes: src.max_active_scenes
+        scene_activation_seq: src.scene_activation_seq
+        home_time_zone: src.home_time_zone.clone()
+        pending_holds: src.pending_holds.clone()
+        last_exact_minute: src.last_exact_minute.clone()
+        root_budgets: src.root_budgets.clone()
+    }
+}
+
+/// Extracts the single non-empty `Authorization: Bearer <token>` value from `req` (case-insensitive scheme),
+/// returning None when absent, duplicated, malformed, or whitespace-only.
+priv fn dm_extract_bearer_token(req: wrath_api.HttpRequest) -> Option<str> {
+    let seen_auth = false
+    let found: Option<str> = Option<str>.None
+    for i in 0u64..req.headers.len() {
+        let h = req.headers[i]
+        if std.text.eq_ignore_ascii_case(h.name, "authorization") {
+            if seen_auth {
+                return Option<str>.None
+            }
+            seen_auth = true
+            if h.value.len() <= 7u64 {
+                return Option<str>.None
+            }
+            let ok_prefix = std.text.ascii_lower(h.value.byte(0u64)) == 'b'
+                && std.text.ascii_lower(h.value.byte(1u64)) == 'e'
+                && std.text.ascii_lower(h.value.byte(2u64)) == 'a'
+                && std.text.ascii_lower(h.value.byte(3u64)) == 'r'
+                && std.text.ascii_lower(h.value.byte(4u64)) == 'e'
+                && std.text.ascii_lower(h.value.byte(5u64)) == 'r'
+                && h.value.byte(6u64) == ' '
+            if !ok_prefix {
+                return Option<str>.None
+            }
+            let provided = h.value[7u64..h.value.len()].clone()
+            if provided.len() == 0u64 || std.text.trim(provided).len() == 0u64 {
+                return Option<str>.None
+            }
+            found = Option<str>.Some(move provided)
+        }
+    }
+    found
+}
+
+/// Authenticates `req` against the root bearer token first, then against non-revoked per-principal
+/// SHA-256 digests in `api.principal_tokens`, returning the matched principal ID on success.
+priv fn dm_authenticate_bearer_principal(api: wrath_api.ApiState, req: wrath_api.HttpRequest) -> Option<str> {
+    if wrath_api.check_bearer_token(api, req) {
+        return Option<str>.Some(api.bearer_principal_id.clone())
+    }
+    if api.principal_tokens.len() == 0u64 {
+        return Option<str>.None
+    }
+    let .Some(provided) = dm_extract_bearer_token(req) else {
+        return Option<str>.None
+    }
+    let trimmed: str = std.text.trim(provided)
+    let digest: [u8; 32] = std.crypto.sha256(trimmed)
+    let digest_hex: str = std.enc.hex_32(digest)
+    let matched_id: Option<str> = Option<str>.None
+    for i in 0u64..api.principal_tokens.len() {
+        let pt = api.principal_tokens[i]
+        if !pt.revoked && pt.principal_id.len() > 0u64 && pt.token_sha256_hex.len() == DM_SHA256_HEX_LEN {
+            let expected_hex = std.text.ascii_lower_str(pt.token_sha256_hex)
+            if std.crypto.ct_eq(digest_hex, expected_hex) && matched_id is .None {
+                matched_id = Option<str>.Some(pt.principal_id.clone())
+            }
+        }
+    }
+    matched_id
+}
+
+/// Decodes one raw HTTP/1.1 request, dispatches it via wrath_api.route_request, and encodes the HTTP/1.1 reply.
+priv fn dm_handle_http_bytes(
+    mut state: DaemonState,
+    raw_req: [u8],
+    is_loopback: bool,
+    now_ns: i64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Env, wrath_hw.WrathHwSys } fails { DaemonError } {
+    dm_sync_safety_profile_from_config(mut state)
+    let decoded = try {
+        wrath_net.http_decode_request(
+            raw_req,
+            state.config.max_request_bytes,
+            wrath_net.NET_DEFAULT_MAX_HEADERS,
+        )?
+    } catch {
+        err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+    }
+
+    let path: str = decoded.target.clone()
+    let query_raw: str = ""
+    try {
+        let pair = std.text.split_once(decoded.target, "?")?
+        path = pair.before
+        query_raw = pair.after
+    } catch {
+        std.NotFound { .. } => {}
+    }
+
+    let is_hk_pairing_get = decoded.method == wrath_net.NetMethod.Get && path == "/v1/integrations/homekit/pairing"
+    let is_catalog_get = decoded.method == wrath_net.NetMethod.Get && path == "/v1/integrations/catalog"
+    let is_stats_post = decoded.method == wrath_net.NetMethod.Post && path == "/v1/statistics"
+    let is_devices_list = decoded.method == wrath_net.NetMethod.Get && path == "/v1/devices"
+    let is_devices_get = is_devices_list
+        || (decoded.method == wrath_net.NetMethod.Get
+            && path.starts_with("/v1/devices/")
+            && !path.ends_with("/schema")
+            && !path.ends_with("/snapshot"))
+    let is_protected_load_put = decoded.method == wrath_net.NetMethod.Put
+        && path.starts_with("/v1/devices/")
+        && path.ends_with("/protected-load")
+    let is_webhook_post = decoded.method == wrath_net.NetMethod.Post
+        && (path == "/v1/webhooks" || path.starts_with("/v1/webhooks/"))
+    state.last_http_request = Option<DmPendingHttpRequest>.None
+    state.api.last_idempotency_hit = false
+    let is_event_post = decoded.method == wrath_net.NetMethod.Post && path == "/v1/events"
+    let is_req_post = decoded.method == wrath_net.NetMethod.Post
+        && (path == "/v1/requests" || path == "/v1/send")
+    let is_scene_act = decoded.method == wrath_net.NetMethod.Post
+        && path.starts_with("/v1/scenes/")
+        && path.ends_with("/activate")
+    let is_approval_create = decoded.method == wrath_net.NetMethod.Post
+        && path == "/v1/approvals"
+    let is_approval_post = decoded.method == wrath_net.NetMethod.Post
+        && path.starts_with("/v1/approvals/")
+    let is_error_logs_del = decoded.method == wrath_net.NetMethod.Delete
+        && path == "/v1/admin/error-logs"
+    let is_layout_mut = (path == "/v1/rooms" && decoded.method == wrath_net.NetMethod.Post)
+        || (path.starts_with("/v1/rooms/")
+            && (decoded.method == wrath_net.NetMethod.Patch || decoded.method == wrath_net.NetMethod.Delete))
+        || (path.starts_with("/v1/devices/")
+            && (decoded.method == wrath_net.NetMethod.Patch
+                || (decoded.method == wrath_net.NetMethod.Put && path.ends_with("/room"))))
+    let is_auto_mut_method = decoded.method == wrath_net.NetMethod.Post
+        || decoded.method == wrath_net.NetMethod.Patch
+        || decoded.method == wrath_net.NetMethod.Delete
+    let is_routine_patch = decoded.method == wrath_net.NetMethod.Patch
+        && (path.starts_with("/v1/routines/") || path.starts_with("/v1/flows/"))
+    let routine_patch_path: str = if is_routine_patch { path.clone() } else { "" }
+    let routine_patch_edits_spec: bool = false
+    let is_automation_mut = is_auto_mut_method
+        && !is_scene_act
+        && (path == "/v1/routines"
+            || path.starts_with("/v1/routines/")
+            || path == "/v1/flows"
+            || path.starts_with("/v1/flows/")
+            || path == "/v1/scenes"
+            || path.starts_with("/v1/scenes/"))
+    let is_auth_exempt = is_webhook_post
+        || (decoded.method == wrath_net.NetMethod.Get && (path == "/v1/health" || path == "/v1/hub" || path == "/skill.md"))
+    if !is_auth_exempt {
+        dm_reload_root_bearer_token(mut state)
+    }
+    let has_valid_token = match state.api.bearer_token {
+        .Some(tok) => tok.len() > 0u64
+        .None => false
+    }
+    if !has_valid_token {
+        for i in 0u64..state.api.principal_tokens.len() {
+            let pt = state.api.principal_tokens[i]
+            if !pt.revoked && pt.principal_id.len() > 0u64 && pt.token_sha256_hex.len() == DM_SHA256_HEX_LEN {
+                has_valid_token = true
+                break
+            }
+        }
+    }
+    let req_path_copy: str = ""
+    let req_body_copy: str = ""
+    let auth_principal: str = ""
+    let agent_downgraded: bool = false
+    let caller_caused_by: Option<wrath_core.EventId> = Option<wrath_core.EventId>.None
+    let caller_taint: wrath_core.Taint = wrath_core.Taint.Clean
+    let stats_metric_opt: Option<str> = Option<str>.None
+    let prev_req_count: u64 = 0u64
+    let prev_app_count: u64 = 0u64
+    let prev_approvals: Vec<wrath_core.PendingApproval> = Vec.new<wrath_core.PendingApproval>()
+    let layout_key = wrath_core.RetainedKey {
+        path: wrath_core.ThingPath { raw: "/system/home/layout" }
+        schema: wrath_core.SchemaName { name: "home.layout", major: 1u16 }
+    }
+    let prev_layout_id: Option<wrath_core.EventId> = match state.api.kernel.retained.get_view(layout_key) {
+        .Some(ev) => Option<wrath_core.EventId>.Some(ev.id)
+        .None => Option<wrath_core.EventId>.None
+    }
+    let layout_snap_opt: Option<DmLayoutSnapshot> = Option<DmLayoutSnapshot>.None
+    let flow_snap_opt: Option<wrath_flow.FlowState> = Option<wrath_flow.FlowState>.None
+    let api_resp = if !is_auth_exempt && !has_valid_token {
+        dm_api_error_to_response(wrath_api.ApiError.Unauthorized)
+    } else {
+        let api_headers: Vec<wrath_api.HttpHeader> = Vec.new<wrath_api.HttpHeader>()
+        for i in 0u64..decoded.headers.len() {
+            api_headers.push(wrath_api.HttpHeader {
+                name: decoded.headers[i].name.clone()
+                value: decoded.headers[i].value.clone()
+            })
+        }
+
+        let body_str = try {
+            std.text.from_utf8(decoded.body)?
+        } catch {
+            std.Malformed { at } => {
+                fail DaemonError.ApiFailed { detail: "request body is not valid UTF-8 at byte $at" }
+            }
+        }
+
+        let api_method = dm_net_method_to_api(decoded.method)
+        let admin_route_opt = wrath_api.parse_integration_admin_route(api_method, path)
+        let api_req = wrath_api.HttpRequest {
+            method: api_method
+            path: move path
+            query: dm_parse_query(query_raw)
+            headers: move api_headers
+            body: move body_str
+            is_loopback: is_loopback
+        }
+
+        // Authenticate and check x-wrath-agent-session BEFORE any deep cloning of rules, scenes,
+        // liveness, layout maps, or pending approvals (H-2).
+        let pre_err: Option<wrath_api.HttpResponse> = Option<wrath_api.HttpResponse>.None
+        if !is_auth_exempt {
+            match dm_authenticate_bearer_principal(state.api, api_req) {
+                .None => {
+                    pre_err = Option<wrath_api.HttpResponse>.Some(dm_api_error_to_response(wrath_api.ApiError.Unauthorized))
+                }
+                .Some(pid) => {
+                    match dm_check_agent_session_preauth(state.api, api_req, pid) {
+                        Result.Ok { value: dg } => {
+                            auth_principal = move pid
+                            agent_downgraded = dg
+                        }
+                        Result.Err { error: hdr_err } => {
+                            pre_err = Option<wrath_api.HttpResponse>.Some(move hdr_err)
+                        }
+                    }
+                }
+            }
+        }
+
+        match move pre_err {
+            Option.Some(err_r) => move err_r
+            Option.None => {
+                let caller_is_root = !is_auth_exempt && dm_is_root_or_admin_actor(state.api, auth_principal, agent_downgraded)
+                if !is_auth_exempt {
+                    dm_sync_protected_loads_to_api(mut state)
+                    if is_req_post || is_approval_create || is_approval_post {
+                        dm_sync_thing_generations_to_api(mut state, is_req_post || is_approval_create)
+                    }
+                }
+                if is_hk_pairing_get && caller_is_root {
+                    dm_sync_homekit_api_state_at(mut state, now_ns)
+                }
+                if is_catalog_get && caller_is_root {
+                    dm_rebuild_integration_catalog(mut state)
+                }
+                if is_req_post || is_approval_create || (!dm_is_readonly_mode(state) && (is_scene_act || is_approval_post)) {
+                    req_path_copy = api_req.path.clone()
+                    req_body_copy = api_req.body.clone()
+                    prev_req_count = state.api.kernel.pending_requests.len()
+                    prev_app_count = state.api.kernel.pending_approvals.len()
+                    if is_approval_post && !dm_is_readonly_mode(state) {
+                        let role_opt: Option<str> = if agent_downgraded {
+                            Option<str>.None
+                        } else {
+                            dm_principal_token_role_opt(state.api, auth_principal)
+                        }
+                        if !agent_downgraded && wrath_api.ap_is_eligible_approver(state.api, auth_principal, role_opt) {
+                            state.api.kernel.pending_approvals.for_each(|_aid: wrath_core.Uuid128, pa: wrath_core.PendingApproval| {
+                                prev_approvals.push(pa.clone())
+                            })
+                        }
+                    }
+                }
+                if !state.config.shadow && is_layout_mut && caller_is_root {
+                    layout_snap_opt = Option<DmLayoutSnapshot>.Some(DmLayoutSnapshot {
+                        rooms: dm_clone_rooms_map(state.api.rooms)
+                        device_rooms: dm_clone_str_map(state.api.device_rooms)
+                        device_names: dm_clone_str_map(state.api.device_names)
+                        rooms_doc: state.rooms_doc.clone()
+                        prev_layout_ev: state.api.kernel.retained.get_cloned(layout_key)
+                        sse_next_seq: state.api.sse_next_seq
+                        sse_subscribers: dm_clone_sse_subs(state.api.sse_subscribers)
+                    })
+                }
+                if is_routine_patch {
+                    routine_patch_edits_spec = dm_patch_routine_edits_spec(api_req.body)
+                }
+                let is_auto_authorized = !is_auth_exempt
+                    && is_automation_mut
+                    && dm_caller_can_manage_automation_preauth(state.api, auth_principal, is_loopback, agent_downgraded, now_ns)
+                if !state.config.shadow && is_auto_authorized {
+                    flow_snap_opt = Option<wrath_flow.FlowState>.Some(dm_clone_flow_state(state.api.flow))
+                }
+                if is_stats_post {
+                    stats_metric_opt = dm_extract_json_str_field(api_req.body, "metric")
+                }
+                if !is_auth_exempt && (is_req_post || is_scene_act) {
+                    caller_caused_by = dm_extract_caused_by_from_body(req_body_copy)
+                    caller_taint = dm_caller_resolve_taint(state.api, auth_principal, is_loopback, agent_downgraded, caller_caused_by)
+                }
+
+                match admin_route_opt {
+                    .Some(admin_route) => {
+                        let prev_auth_principal = state.api.auth_principal_id.clone()
+                        let prev_agent_dg = state.api.auth_agent_downgraded
+                        state.api.auth_principal_id = auth_principal.clone()
+                        state.api.auth_agent_downgraded = agent_downgraded
+                        let is_admin = !agent_downgraded
+                            && wrath_api.is_integration_admin_caller(state.api, wrath_api.ApiAuthClass.Bearer, now_ns)
+                        state.api.auth_principal_id = move prev_auth_principal
+                        state.api.auth_agent_downgraded = prev_agent_dg
+                        if !is_admin {
+                            wrath_api.integration_admin_root_only()
+                        } else {
+                            dm_handle_integration_admin(mut state, admin_route, api_req.body, now_ns)
+                        }
+                    }
+                    .None => {
+                        if is_scene_act {
+                            state.api.approved_scene_members = Vec.new<wrath_api.ApprovedSceneMember>()
+                        }
+                        let gate_err: Option<wrath_api.HttpResponse> = Option<wrath_api.HttpResponse>.None
+                        if !is_auth_exempt && is_req_post {
+                            if dm_extract_request_envelope(req_body_copy) is .Some((cmd_path, cmd_schema, cmd_payload)) {
+                                if cmd_path == "/adapters/flow" && dm_is_flow_management_schema(cmd_schema) {
+                                    if !caller_is_root {
+                                        gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+                                            403u16,
+                                            "not_allowed",
+                                            "Flow and scene management requires root or admin access.",
+                                        ))
+                                    } else {
+                                        let _ = try dm_ensure_flow_management_thing(mut state, now_ns)
+                                    }
+                                } else if cmd_path == "/adapters/flow" && cmd_schema == "device.toggle.request@1" {
+                                    match dm_extract_json_str_field(cmd_payload, "path") {
+                                        .None => {
+                                            gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+                                                400u16,
+                                                "bad_request",
+                                                "device.toggle.request@1 requires a target path.",
+                                            ))
+                                        }
+                                        .Some(target_path) => {
+                                            let target_schema = dm_toggle_target_schema(state, target_path)
+                                            if dm_authorize_resolved_toggle_target(
+                                                state,
+                                                auth_principal,
+                                                agent_downgraded,
+                                                caller_taint,
+                                                target_path,
+                                                target_schema,
+                                                now_ns,
+                                            ) is .Some((st_code, code, msg)) {
+                                                gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(st_code, code, msg))
+                                            } else if caller_is_root {
+                                                let _ = try dm_ensure_flow_management_thing(mut state, now_ns)
+                                            }
+                                        }
+                                    }
+                                } else if cmd_path != "/adapters/flow" {
+                                    match dm_check_request_target_extra_authz_full(
+                                        state,
+                                        auth_principal,
+                                        agent_downgraded,
+                                        caller_taint,
+                                        cmd_path,
+                                        cmd_schema,
+                                        cmd_payload,
+                                        now_ns,
+                                    ) {
+                                        DmExtraAuthzDecision.Allow => {}
+                                        DmExtraAuthzDecision.Deny { message } => {
+                                            gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(403u16, "not_allowed", message))
+                                        }
+                                        DmExtraAuthzDecision.Ask { message } => {
+                                            gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(403u16, "approval_required", message))
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !is_auth_exempt && is_routine_patch && routine_patch_edits_spec && is_auto_authorized {
+                            if dm_routine_id_from_patch_path(routine_patch_path) is .Some(rid) {
+                                if state.api.flow.rules.get_view(rid) is .Some(existing_rule) {
+                                    if existing_rule.has_opaque_spec {
+                                        gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+                                            422u16,
+                                            "opaque_routine",
+                                            "Imported routines with unsupported fields can only be renamed or toggled.",
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                        if (gate_err is Option.None)
+                            && (is_req_post || is_scene_act || is_approval_create || is_approval_post || is_event_post)
+                        {
+                            if (try dm_reseed_kernel_ids_csprng(mut state)) is Result.Err { .. } {
+                                gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+                                    503u16,
+                                    "entropy_unavailable",
+                                    "cryptographic RNG unavailable",
+                                ))
+                            }
+                        }
+                        match move gate_err {
+                            Option.Some(ge_r) => move ge_r
+                            Option.None => try {
+                                wrath_api.route_request(mut state.api, api_req, now_ns)?
+                            } catch {
+                                err => dm_api_error_to_response(err)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if is_scene_act && api_resp.status != 200u16 && state.api.approved_scene_members.len() > 0u64 {
+        state.api.approved_scene_members = Vec.new<wrath_api.ApprovedSceneMember>()
+    }
+    if is_protected_load_put && api_resp.status == 204u16 {
+        dm_sync_protected_loads_after_put(mut state)
+    }
+    if is_error_logs_del && api_resp.status >= 200u16 && api_resp.status < 300u16 {
+        state.log_dedup_last_msg = std.BTreeMap.new<str, str>()
+        state.log_dedup_suppressed = std.BTreeMap.new<str, u64>()
+    }
+    if is_event_post
+        && !state.api.last_idempotency_hit
+        && (api_resp.status == 200u16 || api_resp.status == 201u16)
+    {
+        dm_broadcast_http_event_response(mut state, api_resp.body)
+    }
+    if (is_req_post || is_approval_create)
+        && api_resp.status == 202u16
+        && state.api.kernel.pending_approvals.len() > prev_app_count
+    {
+        dm_broadcast_approval_outcome_if_present(mut state, api_resp.body)
+    }
+    let persist_failed = false
+    let is_2xx = api_resp.status >= 200u16 && api_resp.status < 300u16
+    if is_2xx && is_routine_patch {
+        if dm_routine_id_from_patch_path(routine_patch_path) is .Some(rid) {
+            if state.api.flow.rules.get_cloned(rid) is .Some(edited_rule) {
+                let updated = edited_rule
+                if routine_patch_edits_spec {
+                    if !updated.has_opaque_spec && updated.raw_spec_json.len() > 0u64 {
+                        updated.raw_spec_json = ""
+                        updated.raw_name_present = updated.name.len() > 0u64
+                        state.api.flow.rules.insert(rid.clone(), move updated)
+                    }
+                } else if updated.raw_spec_json.len() > 0u64 {
+                    let patched_raw = wrath_flow.fl_patch_raw_flow_enabled(updated.raw_spec_json, updated.enabled)
+                    if updated.raw_name_present && updated.name.len() > 0u64 {
+                        patched_raw = wrath_flow.fl_patch_raw_flow_name(patched_raw, updated.name)
+                    }
+                    updated.raw_spec_json = move patched_raw
+                    state.api.flow.rules.insert(rid.clone(), move updated)
+                }
+            }
+        }
+    }
+    if is_2xx && !state.config.shadow {
+        if is_layout_mut {
+            let save_res: Result<(), DaemonError> = try dm_persist_rooms_toml(mut state)
+            if save_res is Result.Err { error } {
+                dm_push_log(mut state, "error", "rooms", std.text.show(error))
+                let snap_holder = std.Option.take<DmLayoutSnapshot>(mut layout_snap_opt)
+                match move snap_holder {
+                    Option.Some(snap) => {
+                        let DmLayoutSnapshot {
+                            rooms: prev_rooms,
+                            device_rooms: prev_device_rooms,
+                            device_names: prev_device_names,
+                            rooms_doc: prev_rooms_doc,
+                            prev_layout_ev,
+                            sse_next_seq: prev_sse_next_seq,
+                            sse_subscribers: prev_sse_subs,
+                        } = move snap
+                        state.api.rooms = move prev_rooms
+                        state.api.device_rooms = move prev_device_rooms
+                        state.api.device_names = move prev_device_names
+                        state.rooms_doc = move prev_rooms_doc
+                        match move prev_layout_ev {
+                            Option.Some(prev_ev) => {
+                                state.api.kernel.retained.insert(layout_key.clone(), move prev_ev)
+                            }
+                            Option.None => {
+                                let _ = state.api.kernel.retained.remove(layout_key)
+                            }
+                        }
+                        state.api.sse_next_seq = prev_sse_next_seq
+                        state.api.sse_subscribers = move prev_sse_subs
+                    }
+                    Option.None => {}
+                }
+                persist_failed = true
+                api_resp = wrath_api.error_response(500u16, "storage_failed", "failed to persist rooms configuration")
+            }
+        }
+        if !persist_failed && is_automation_mut {
+            let save_res: Result<(), DaemonError> = try dm_persist_automation_state(mut state, now_ns)
+            if save_res is Result.Err { error } {
+                dm_push_log(mut state, "error", "flows", std.text.show(error))
+                let flow_holder = std.Option.take<wrath_flow.FlowState>(mut flow_snap_opt)
+                match move flow_holder {
+                    Option.Some(prev_flow) => {
+                        state.api.flow = move prev_flow
+                    }
+                    Option.None => {}
+                }
+                persist_failed = true
+                api_resp = wrath_api.error_response(500u16, "storage_failed", "failed to persist automation state")
+            }
+        }
+    }
+    if !is_event_post && !persist_failed {
+        if state.api.kernel.retained.get_cloned(layout_key) is .Some(lev) {
+            let layout_changed = match prev_layout_id {
+                .Some(pid) => pid != lev.id
+                .None => true
+            }
+            if layout_changed {
+                state.event_seq = std.u64.saturating_add(state.event_seq, 1u64)
+                dm_push_sse_frame_with_meta(mut state, wrath_api.sse_encode_event_wrath(lev), "/system/home/layout", "home.layout@1", false)
+            }
+        }
+    }
+    let handled_flow_mgmt = false
+    if api_resp.status == 200u16
+        && is_req_post
+        && state.api.kernel.pending_requests.len() > prev_req_count
+        && state.api.kernel.pending_approvals.len() <= prev_app_count
+    {
+        let req_cid_str = match dm_extract_json_str_field(api_resp.body, "correlation_id") {
+            .Some(cid) => cid
+            .None => ""
+        }
+        if dm_try_handle_flow_management_request(
+            mut state,
+            req_body_copy,
+            req_cid_str,
+            auth_principal,
+            agent_downgraded,
+            caller_taint,
+            caller_caused_by,
+            now_ns,
+        ) is .Some(mgmt_resp) {
+            api_resp = move mgmt_resp
+            handled_flow_mgmt = true
+        }
+    }
+    if !handled_flow_mgmt && api_resp.status == 200u16 && !dm_is_readonly_mode(state) {
+        if is_req_post
+            && state.api.kernel.pending_requests.len() > prev_req_count
+            && state.api.kernel.pending_approvals.len() <= prev_app_count
+        {
+            let req_cid_str = match dm_extract_json_str_field(api_resp.body, "correlation_id") {
+                .Some(cid) => cid
+                .None => ""
+            }
+            match (try dm_forward_http_request_command(
+                mut state,
+                req_body_copy,
+                req_cid_str,
+                auth_principal,
+                agent_downgraded,
+                caller_taint,
+                now_ns,
+            )) {
+                Result.Ok { value: pending_opt } => {
+                    state.last_http_request = move pending_opt
+                }
+                Result.Err { error } => {
+                    let emsg = std.text.show(error)
+                    let ecode = if emsg.contains("disabled") {
+                        "adapter_disabled"
+                    } else if emsg.contains("CSPRNG") || emsg.contains("random") || emsg.contains("entropy") {
+                        "entropy_unavailable"
+                    } else {
+                        "queue_full"
+                    }
+                    dm_reject_pending_request_system(mut state, req_cid_str, ecode, emsg, now_ns)
+                    api_resp = wrath_api.error_response(503u16, ecode, emsg)
+                }
+            }
+        } else if is_scene_act && state.api.approved_scene_members.len() > 0u64 {
+            match (try dm_forward_http_scene_commands(mut state, req_path_copy, auth_principal, agent_downgraded, caller_taint, now_ns)) {
+                Result.Ok { .. } => {}
+                Result.Err { error } => {
+                    let emsg = std.text.show(error)
+                    let ecode = if emsg.contains("disabled") { "adapter_disabled" } else { "queue_full" }
+                    api_resp = wrath_api.error_response(503u16, ecode, emsg)
+                }
+            }
+        } else if is_approval_post
+            && state.api.kernel.pending_approvals.len() < prev_app_count
+            && dm_json_payload_opt_bool_default(api_resp.body, "approved", false)
+        {
+            for i in 0u64..prev_approvals.len() {
+                let pa = prev_approvals[i]
+                if !state.api.kernel.pending_approvals.contains(pa.approval_id) {
+                    let pa_cid_existing = match pa.correlation_id {
+                        .Some(c) => wrath_core.uuid_to_canonical(c.id)
+                        .None => ""
+                    }
+                    if pa.deadline_ns <= now_ns {
+                        dm_push_log(mut state, "warn", "approvals", "skipping dispatch of expired approval for ${pa.path.raw}")
+                        dm_reject_pending_request_system(mut state, pa_cid_existing, "approval_expired", "That approval has expired.", now_ns)
+                        api_resp = wrath_api.error_response(409u16, "approval_expired", "That approval has expired.")
+                        continue
+                    }
+                    let .Some(tid) = state.api.kernel.paths.by_path.get_cloned(pa.path) else {
+                        dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: target device ${pa.path.raw} no longer exists")
+                        dm_reject_pending_request_system(mut state, pa_cid_existing, "unknown_path", "Target device no longer exists.", now_ns)
+                        continue
+                    }
+                    let .Some(rec) = state.api.kernel.paths.by_id.get_cloned(tid) else {
+                        dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: target record ${pa.path.raw} missing")
+                        dm_reject_pending_request_system(mut state, pa_cid_existing, "unknown_path", "Target device record missing.", now_ns)
+                        continue
+                    }
+                    if rec.mounted_at_ns > pa.created_at_ns {
+                        dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: target ${pa.path.raw} was remounted after ask")
+                        dm_reject_pending_request_system(mut state, pa_cid_existing, "not_allowed", "Target device was remounted after approval request.", now_ns)
+                        api_resp = wrath_api.error_response(403u16, "not_allowed", "This approval is no longer valid for the target device.")
+                        continue
+                    }
+                    if pa.requester_id.len() == 0u64 || dm_is_principal_token_revoked(state.api, pa.requester_id) {
+                        dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: requester '${pa.requester_id}' is revoked")
+                        dm_reject_pending_request_system(mut state, pa_cid_existing, "not_allowed", "Requester principal is revoked.", now_ns)
+                        api_resp = wrath_api.error_response(403u16, "not_allowed", "This approval is no longer valid for the requester.")
+                        continue
+                    }
+                    let req_is_sys = dm_principal_is_system(state.api, pa.requester_id)
+                    if !req_is_sys && !state.api.kernel.principals.contains(pa.requester_id) {
+                        dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: requester '${pa.requester_id}' no longer registered")
+                        dm_reject_pending_request_system(mut state, pa_cid_existing, "not_allowed", "Requester principal is no longer registered.", now_ns)
+                        api_resp = wrath_api.error_response(403u16, "not_allowed", "This approval is no longer valid for the requester.")
+                        continue
+                    }
+                    let cur_gen: u64 = dm_current_target_generation(state, pa.path, tid, rec)
+                    let cur_epoch = wrath_core.grant_current_epoch(state.api.kernel.grants, pa.requester_id)
+                    let expected_hash = wrath_core.canonical_request_payload_hash_with_generation(tid, cur_gen, pa.schema, pa.payload_json)
+                    let consume_res: Result<(), wrath_core.CoreError> = try wrath_core.approval_check_consume(
+                        pa,
+                        expected_hash,
+                        cur_epoch,
+                        cur_gen,
+                        now_ns,
+                    )
+                    if consume_res is Result.Err { error } {
+                        dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: consumption check failed for ${pa.path.raw}: ${std.text.show(error)}")
+                        dm_reject_pending_request_system(mut state, pa_cid_existing, "not_allowed", "This approval is no longer valid for the requester or target.", now_ns)
+                        api_resp = wrath_api.error_response(403u16, "not_allowed", "This approval is no longer valid for the requester or target.")
+                        continue
+                    }
+                    let pa_schema_tag = wrath_core.schema_name_text(pa.schema)
+                    let req_taint = pa.requester_taint
+                    if !req_is_sys {
+                        let req_is_llm = dm_principal_is_agent_or_llm(state.api, pa.requester_id, false)
+                        if req_is_llm {
+                            req_taint = wrath_core.merge_taint(req_taint, wrath_core.Taint.LlmGenerated)
+                        }
+                        if req_taint == wrath_core.Taint.ExternalUntrusted
+                            && (req_is_llm || dm_is_event_protected(state, pa.path.raw, pa.schema, pa_schema_tag))
+                        {
+                            dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: requester '${pa.requester_id}' carries external taint on ${pa.path.raw}")
+                            dm_reject_pending_request_system(mut state, pa_cid_existing, "tainted_causal_chain", "This approval follows untrusted external input and cannot be executed.", now_ns)
+                            api_resp = wrath_api.error_response(403u16, "tainted_causal_chain", "This approval follows untrusted external input and cannot be executed.")
+                            continue
+                        }
+                        let ge = wrath_core.grant_evaluate(
+                            state.api.kernel.grants,
+                            pa.requester_id,
+                            wrath_core.BusAction.Request,
+                            pa.path,
+                            pa.schema,
+                            req_taint,
+                            now_ns,
+                        )
+                        let extra_denied = match dm_check_request_target_extra_authz_full(
+                            state,
+                            pa.requester_id,
+                            false,
+                            req_taint,
+                            pa.path.raw,
+                            pa_schema_tag,
+                            pa.payload_json,
+                            now_ns,
+                        ) {
+                            DmExtraAuthzDecision.Deny { .. } => true
+                            DmExtraAuthzDecision.Allow | DmExtraAuthzDecision.Ask { .. } => false
+                        }
+                        if ge == wrath_core.GrantEffect.Deny || extra_denied {
+                            dm_push_log(mut state, "warn", "approvals", "skipping approval dispatch: requester '${pa.requester_id}' is denied on ${pa.path.raw}")
+                            dm_reject_pending_request_system(mut state, pa_cid_existing, "not_allowed", "Requester is denied on target device.", now_ns)
+                            api_resp = wrath_api.error_response(403u16, "not_allowed", "This approval is no longer valid for the requester.")
+                            continue
+                        }
+                    }
+                    let pa_cid: str = if pa_cid_existing.len() > 0u64 {
+                        pa_cid_existing
+                    } else {
+                        match (try dm_next_csprng_uuid(mut state)) {
+                            Result.Ok { value: u } => wrath_core.uuid_to_canonical(u)
+                            Result.Err { error } => {
+                                dm_push_log(mut state, "error", "approvals", "approved command skipped for ${pa.path.raw}: CSPRNG unavailable: ${std.text.show(error)}")
+                                api_resp = wrath_api.error_response(503u16, "entropy_unavailable", "cryptographic RNG unavailable")
+                                continue
+                            }
+                        }
+                    }
+                    match (try dm_enqueue_owner_command_with_cid(
+                        mut state,
+                        pa_cid,
+                        pa.path.raw,
+                        pa_schema_tag,
+                        pa.payload_json,
+                        10_000u64,
+                    )) {
+                        Result.Ok { .. } => {}
+                        Result.Err { error } => {
+                            let emsg = std.text.show(error)
+                            dm_push_log(mut state, "warn", "approvals", "approved command could not be queued for ${pa.path.raw}: $emsg")
+                            let ecode = if emsg.contains("disabled") { "adapter_disabled" } else { "queue_full" }
+                            api_resp = wrath_api.error_response(503u16, ecode, emsg)
+                        }
+                    }
+                }
+            }
+        }
+    } else if !handled_flow_mgmt && is_scene_act && state.api.approved_scene_members.len() > 0u64 {
+        state.api.approved_scene_members = Vec.new<wrath_api.ApprovedSceneMember>()
+    }
+    if is_devices_get && api_resp.status == 200u16 {
+        api_resp.body = dm_rewrite_sunrun_devices_body(api_resp.body, is_devices_list)
+    }
+    if is_hk_pairing_get && api_resp.status == 200u16 {
+        api_resp.body = dm_inject_homekit_config_number(api_resp.body, state.homekit.config.config_number)
+    }
+    if is_stats_post && api_resp.status == 200u16 && state.recorder_db is Option.Some(_) {
+        api_resp.body = dm_merge_statistics_from_recorder(mut state, api_resp.body, stats_metric_opt, auth_principal, agent_downgraded, now_ns)
+    }
+
+    let has_content_type = false
+    let has_connection = false
+    let decode_base64_body = false
+    let net_headers: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    for i in 0u64..api_resp.headers.len() {
+        let hname = api_resp.headers[i].name.clone()
+        let hval = api_resp.headers[i].value.clone()
+        if std.text.eq_ignore_ascii_case(hname, wrath_api.AP_SNAPSHOT_ENCODING_HEADER)
+            && std.text.eq_ignore_ascii_case(hval, "base64")
+        {
+            decode_base64_body = true
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(hname, "content-type") {
+            has_content_type = true
+        }
+        if std.text.eq_ignore_ascii_case(hname, "connection") {
+            has_connection = true
+        }
+        net_headers.push(wrath_net.NetHeader {
+            name: move hname
+            value: move hval
+        })
+    }
+    if !has_content_type && api_resp.content_type.len() > 0u64 {
+        net_headers.push(wrath_net.NetHeader {
+            name: "Content-Type"
+            value: api_resp.content_type.clone()
+        })
+    }
+    if !has_connection {
+        net_headers.push(wrath_net.NetHeader {
+            name: "Connection"
+            value: "close"
+        })
+    }
+
+    let body_bytes: Vec<u8> = Vec.new<u8>()
+    if decode_base64_body {
+        let dec_res: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(api_resp.body, std.enc.Base64.Standard)
+        match dec_res {
+            Result.Ok { value: raw_bytes } => {
+                if wrath_api.is_valid_jpeg_bytes(raw_bytes) {
+                    body_bytes = move raw_bytes
+                } else {
+                    let nf = wrath_api.error_response(404u16, "not_found", "No snapshot is available for that device.")
+                    return dm_encode_json_http_bytes(404u16, nf.body)
+                }
+            }
+            Result.Err { .. } => {
+                let nf = wrath_api.error_response(404u16, "not_found", "No snapshot is available for that device.")
+                return dm_encode_json_http_bytes(404u16, nf.body)
+            }
+        }
+    } else {
+        body_bytes.push_bytes(api_resp.body)
+    }
+    let net_resp = wrath_net.NetResponse {
+        status: api_resp.status
+        reason: dm_http_reason(api_resp.status)
+        headers: move net_headers
+        body: move body_bytes
+    }
+
+    try {
+        wrath_net.http_encode_response(net_resp)?
+    } catch {
+        err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+    }
+}
+

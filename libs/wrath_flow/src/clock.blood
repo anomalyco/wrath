@@ -1,0 +1,469 @@
+namespace wrath_flow
+
+/// Returns a clean root Causality with zero hops for timer- and sun-driven runs.
+priv fn fl_clean_root_causality() -> wrath_core.Causality {
+    wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.None
+        hop_count: 0u16
+        taint: wrath_core.Taint.Clean
+    }
+}
+
+/// Parses an unsigned decimal integer of 1..=6 ASCII digits from bs[start..end].
+priv fn fl_parse_cron_u32(bs: [u8], start: u64, end: u64) -> Option<u32> {
+    if end <= start || (end - start) > 6u64 {
+        return Option<u32>.None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' {
+            return Option<u32>.None
+        }
+        acc = acc * 10u32 + (b - '0').to_u32()
+        i += 1u64
+    }
+    Option<u32>.Some(acc)
+}
+
+/// Parses a single cron field bound and checks min_val <= v <= max_val.
+priv fn fl_parse_cron_u8_range(bs: [u8], start: u64, end: u64, min_val: u8, max_val: u8) -> Option<u8> {
+    let v: u32 = match fl_parse_cron_u32(bs, start, end) {
+        .Some(n) => n
+        .None => return Option<u8>.None
+    }
+    if v < min_val.to_u32() || v > max_val.to_u32() {
+        return Option<u8>.None
+    }
+    Option<u8>.Some(v.to_u8())
+}
+
+/// Validates and matches one comma-separated cron item (bs[start..end]).
+priv fn fl_cron_item_matches(
+    bs: [u8],
+    start: u64,
+    end: u64,
+    min_val: u8,
+    max_val: u8,
+    val: u8,
+    full_expr: str,
+) -> bool fails { FlowError } {
+    if end <= start {
+        fail .InvalidCron { expr: full_expr.clone() }
+    }
+    let slash_pos: Option<u64> = Option<u64>.None
+    let i: u64 = start
+    while i < end {
+        if bs[i] == '/' {
+            match slash_pos {
+                .None => { slash_pos = Option<u64>.Some(i) }
+                .Some(_) => fail .InvalidCron { expr: full_expr.clone() }
+            }
+        }
+        i += 1u64
+    }
+
+    let has_step: bool = false
+    let base_end: u64 = end
+    let step: u32 = 1u32
+    match slash_pos {
+        .Some(sp) => {
+            has_step = true
+            base_end = sp
+            let parsed_step: u32 = match fl_parse_cron_u32(bs, sp + 1u64, end) {
+                .Some(s) => s
+                .None => fail .InvalidCron { expr: full_expr.clone() }
+            }
+            if parsed_step == 0u32 {
+                fail .InvalidCron { expr: full_expr.clone() }
+            }
+            step = parsed_step
+        }
+        .None => {}
+    }
+
+    if base_end <= start {
+        fail .InvalidCron { expr: full_expr.clone() }
+    }
+
+    let lo: u8 = min_val
+    let hi: u8 = max_val
+    if (base_end - start) == 1u64 && bs[start] == '*' {
+        lo = min_val
+        hi = max_val
+    } else {
+        let dash_pos: Option<u64> = Option<u64>.None
+        let j: u64 = start
+        while j < base_end {
+            if bs[j] == '-' {
+                match dash_pos {
+                    .None => { dash_pos = Option<u64>.Some(j) }
+                    .Some(_) => fail .InvalidCron { expr: full_expr.clone() }
+                }
+            }
+            j += 1u64
+        }
+        match dash_pos {
+            .Some(dp) => {
+                let lo_u: u8 = match fl_parse_cron_u8_range(bs, start, dp, min_val, max_val) {
+                    .Some(v) => v
+                    .None => fail .InvalidCron { expr: full_expr.clone() }
+                }
+                let hi_u: u8 = match fl_parse_cron_u8_range(bs, dp + 1u64, base_end, min_val, max_val) {
+                    .Some(v) => v
+                    .None => fail .InvalidCron { expr: full_expr.clone() }
+                }
+                if lo_u > hi_u {
+                    fail .InvalidCron { expr: full_expr.clone() }
+                }
+                lo = lo_u
+                hi = hi_u
+            }
+            .None => {
+                if has_step {
+                    fail .InvalidCron { expr: full_expr.clone() }
+                }
+                let single: u8 = match fl_parse_cron_u8_range(bs, start, base_end, min_val, max_val) {
+                    .Some(v) => v
+                    .None => fail .InvalidCron { expr: full_expr.clone() }
+                }
+                lo = single
+                hi = single
+            }
+        }
+    }
+
+    val >= lo && val <= hi && ((val - lo).to_u32() % step) == 0u32
+}
+
+/// Validates every comma-separated item of one cron field and returns whether any matches val.
+priv fn fl_cron_field_matches(
+    field: str,
+    min_val: u8,
+    max_val: u8,
+    val: u8,
+    full_expr: str,
+) -> bool fails { FlowError } {
+    let bs: [u8] = field
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail .InvalidCron { expr: full_expr.clone() }
+    }
+    let matched: bool = false
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bs[i] == ',' {
+            if fl_cron_item_matches(bs, seg_start, i, min_val, max_val, val, full_expr)? {
+                matched = true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    matched
+}
+
+/// Validates a 5-field cron expression strictly without relying on any tick match.
+priv fn fl_validate_cron(expr: str) fails { FlowError } {
+    let probe: ClockTick = ClockTick {
+        epoch_ns: 0i64
+        minute: 0u8
+        hour: 0u8
+        day_of_month: 1u8
+        month: 1u8
+        day_of_week: 0u8
+    }
+    let _: bool = cron_matches_minute(expr, probe)?
+}
+
+/// Evaluates enabled Cron rules matching tick in deterministic sorted ID order (deduplicated per
+/// `(rule_id, UTC epoch minute)` and capped at FLOW_MAX_ACTIONS_PER_ROOT) and fires any due holds.
+pub fn flow_on_tick(mut state: FlowState, tick: ClockTick) -> FlowRunResult fails { FlowError } {
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<FlowAction> = Vec.new<FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let diagnostics: Vec<DiagEntry> = Vec.new<DiagEntry>()
+    let out_taint: wrath_core.Taint = wrath_core.Taint.Clean
+    let any_cron_matched: bool = false
+    let fallback_ts: Option<i64> = Option<i64>.Some(tick.epoch_ns)
+    let epoch_minute: i64 = fl_div_floor(tick.epoch_ns, 60_000_000_000i64)
+    let cron_budget_key: str = "cron:${epoch_minute}"
+    let cron_budget_idx: Option<u64> = Option<u64>.None
+    let home_tz: str = state.home_time_zone.clone()
+    let entries: Vec<(str, FlowRule)> = state.rules.entries_cloned()
+    for entry in entries {
+        if !entry.1.enabled || entry.1.has_opaque_spec {
+            continue
+        }
+        match entry.1.trigger {
+            Trigger.Cron { expr } => {
+                if cron_matches_minute(expr, tick)? {
+                    let rule_caus: wrath_core.Causality = wrath_core.Causality {
+                        caused_by: Option<wrath_core.EventId>.None
+                        correlation_id: Option<wrath_core.CorrelationId>.None
+                        hop_count: 0u16
+                        taint: entry.1.creator_taint
+                    }
+                    let cond_res: FlCondOutcome = fl_try_eval_rule_conditions(
+                        entry.1.id,
+                        entry.1.filter_predicates,
+                        entry.1.conditions,
+                        entry.1.condition_mode == "any",
+                        "{}",
+                        rule_caus,
+                        fallback_ts,
+                        home_tz,
+                        mut diagnostics,
+                    )?
+                    if cond_res == FlCondOutcome.Matched
+                        && fl_mark_exact_minute(mut state.last_exact_minute, entry.1.id, epoch_minute)
+                    {
+                        let bidx: u64 = match cron_budget_idx {
+                            .Some(idx) => idx
+                            .None => {
+                                let idx: u64 = fl_root_budget_enter_key(mut state.root_budgets, cron_budget_key)
+                                cron_budget_idx = Option<u64>.Some(idx)
+                                idx
+                            }
+                        }
+                        let budget: FlowRootBudget = state.root_budgets[bidx].clone()
+                        let emitted_for_rule: u64 = fl_emit_rule_actions_budgeted(
+                            entry.1.id,
+                            entry.1.actions,
+                            rule_caus,
+                            mut budget,
+                            mut emitted,
+                            mut action_causalities,
+                            mut diagnostics,
+                        )
+                        state.root_budgets[bidx] = move budget
+                        if emitted_for_rule > 0u64 || entry.1.actions.is_empty() {
+                            any_cron_matched = true
+                            out_taint = wrath_core.merge_taint(out_taint, entry.1.creator_taint)
+                            matched.push(entry.1.id.clone())
+                        }
+                    }
+                }
+            }
+            Trigger.Event { .. } => {}
+            Trigger.Sun { .. } => {}
+        }
+    }
+    let cron_rem: u64 = match cron_budget_idx {
+        .Some(idx) => fl_budget_remaining(state.root_budgets[idx].action_count)
+        .None => FLOW_MAX_ACTIONS_PER_ROOT
+    }
+    let hold_res: FlowRunResult = flow_tick_holds(mut state, tick.epoch_ns)?
+    let any_hold_matched: bool = !hold_res.matched_rule_ids.is_empty()
+    let hold_caus: wrath_core.Causality = hold_res.causality.clone()
+    for rid in hold_res.matched_rule_ids {
+        matched.push(rid.clone())
+    }
+    for act in hold_res.emitted_actions {
+        emitted.push(act.clone())
+    }
+    for ac in hold_res.action_causalities {
+        action_causalities.push(ac.clone())
+    }
+    for d in hold_res.diagnostics {
+        diagnostics.push(d.clone())
+    }
+    let out_causality: wrath_core.Causality = if any_hold_matched {
+        if any_cron_matched {
+            wrath_core.Causality {
+                caused_by: hold_caus.caused_by
+                correlation_id: hold_caus.correlation_id
+                hop_count: hold_caus.hop_count
+                taint: wrath_core.merge_taint(out_taint, hold_caus.taint)
+            }
+        } else {
+            move hold_caus
+        }
+    } else {
+        wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: Option<wrath_core.CorrelationId>.None
+            hop_count: 0u16
+            taint: out_taint
+        }
+    }
+    let out_rem: u64 = if hold_res.remaining_budget < cron_rem { hold_res.remaining_budget } else { cron_rem }
+    let out_root_key: str = if any_cron_matched && !any_hold_matched {
+        move cron_budget_key
+    } else if !any_cron_matched && any_hold_matched {
+        hold_res.root_budget_key.clone()
+    } else {
+        ""
+    }
+    FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: move out_causality
+        diagnostics: move diagnostics
+        action_causalities: move action_causalities
+        remaining_budget: out_rem
+        root_budget_key: move out_root_key
+    }
+}
+
+/// Encodes a canonical default JSON payload for a SunEdge trigger when no event payload is supplied.
+priv fn fl_sun_edge_default_payload(edge: SunEdge, offset_min: i32) -> str {
+    let edge_name: str = match edge {
+        SunEdge.Sunrise => "sunrise"
+        SunEdge.Sunset => "sunset"
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("edge", edge_name)
+    w.field_str("transition", edge_name)
+    w.field_i64("offset_min", offset_min.to_i64())
+    w.end_object()
+    w.finish()
+}
+
+/// Evaluates enabled Sun rules matching (edge, offset_min) against `payload_json` and optional `fallback_ts`,
+/// capping total emitted actions at FLOW_MAX_ACTIONS_PER_ROOT.
+priv fn fl_eval_sun_edge(
+    state: FlowState,
+    edge: SunEdge,
+    offset_min: i32,
+    payload_json: str,
+    fallback_ts: Option<i64>,
+) -> FlowRunResult fails { FlowError } {
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<FlowAction> = Vec.new<FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let diagnostics: Vec<DiagEntry> = Vec.new<DiagEntry>()
+    let out_taint: wrath_core.Taint = wrath_core.Taint.Clean
+    let eff_payload: str = if std.text.trim(payload_json).len() > 0u64 {
+        payload_json.clone()
+    } else {
+        fl_sun_edge_default_payload(edge, offset_min)
+    }
+    let budget: FlowRootBudget = FlowRootBudget {
+        root_key: "sun"
+        action_count: 0u64
+        event_ids: []
+        seen_facts: []
+        alias_keys: []
+    }
+    let entries: Vec<(str, FlowRule)> = state.rules.entries_cloned()
+    for entry in entries {
+        if !entry.1.enabled || entry.1.has_opaque_spec {
+            continue
+        }
+        match entry.1.trigger {
+            Trigger.Sun { edge: r_edge, offset_min: r_offset } => {
+                if r_edge == edge && r_offset == offset_min {
+                    let rule_caus: wrath_core.Causality = wrath_core.Causality {
+                        caused_by: Option<wrath_core.EventId>.None
+                        correlation_id: Option<wrath_core.CorrelationId>.None
+                        hop_count: 0u16
+                        taint: entry.1.creator_taint
+                    }
+                    let cond_res: FlCondOutcome = fl_try_eval_rule_conditions(
+                        entry.1.id,
+                        entry.1.filter_predicates,
+                        entry.1.conditions,
+                        entry.1.condition_mode == "any",
+                        eff_payload,
+                        rule_caus,
+                        fallback_ts,
+                        state.home_time_zone,
+                        mut diagnostics,
+                    )?
+                    if cond_res == FlCondOutcome.Matched {
+                        let emitted_for_rule: u64 = fl_emit_rule_actions_budgeted(
+                            entry.1.id,
+                            entry.1.actions,
+                            rule_caus,
+                            mut budget,
+                            mut emitted,
+                            mut action_causalities,
+                            mut diagnostics,
+                        )
+                        if emitted_for_rule > 0u64 || entry.1.actions.is_empty() {
+                            out_taint = wrath_core.merge_taint(out_taint, entry.1.creator_taint)
+                            matched.push(entry.1.id.clone())
+                        }
+                    }
+                }
+            }
+            Trigger.Event { .. } => {}
+            Trigger.Cron { .. } => {}
+        }
+    }
+    FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: Option<wrath_core.CorrelationId>.None
+            hop_count: 0u16
+            taint: out_taint
+        }
+        diagnostics: move diagnostics
+        action_causalities: move action_causalities
+        remaining_budget: fl_budget_remaining(budget.action_count)
+    }
+}
+
+/// Evaluates enabled Sun rules matching (edge, offset_min) in deterministic sorted ID order
+/// with a canonical synthetic Sun payload and no fallback timestamp.
+pub fn flow_on_sun_edge(state: FlowState, edge: SunEdge, offset_min: i32) -> FlowRunResult fails { FlowError } {
+    fl_eval_sun_edge(state, edge, offset_min, "", Option<i64>.None)?
+}
+
+/// Evaluates enabled Sun rules matching (edge, offset_min) in deterministic sorted ID order
+/// using the real Sun event `payload_json` and `now_ns` timestamp for condition and TimeOfDay evaluation.
+pub fn flow_on_sun_edge_at(
+    state: FlowState,
+    edge: SunEdge,
+    offset_min: i32,
+    payload_json: str,
+    now_ns: i64,
+) -> FlowRunResult fails { FlowError } {
+    fl_eval_sun_edge(state, edge, offset_min, payload_json, Option<i64>.Some(now_ns))?
+}
+
+/// Returns true if a Vixie 5-field numeric cron expression ("min hour dom mon dow") matches tick.
+/// Follows Vixie semantics: DOW 0 and 7 both denote Sunday, and when both DOM and DOW are
+/// restricted (neither starts with '*'), a tick matches if either DOM or DOW matches; otherwise
+/// both must match. Named months/weekdays and '@' macros are not supported in this subset.
+pub fn cron_matches_minute(expr: str, tick: ClockTick) -> bool fails { FlowError } {
+    let fields: Vec<str> = std.text.split_whitespace(expr)
+    if fields.len() != 5u64 {
+        fail .InvalidCron { expr: expr.clone() }
+    }
+    let m_ok: bool = fl_cron_field_matches(fields[0], 0u8, 59u8, tick.minute, expr)?
+    let h_ok: bool = fl_cron_field_matches(fields[1], 0u8, 23u8, tick.hour, expr)?
+    let dom_ok: bool = fl_cron_field_matches(fields[2], 1u8, 31u8, tick.day_of_month, expr)?
+    let mon_ok: bool = fl_cron_field_matches(fields[3], 1u8, 12u8, tick.month, expr)?
+    let norm_dow: u8 = if tick.day_of_week == 7u8 { 0u8 } else { tick.day_of_week }
+    let dow_ok: bool = if norm_dow == 0u8 {
+        if fl_cron_field_matches(fields[4], 0u8, 7u8, 0u8, expr)? {
+            true
+        } else {
+            fl_cron_field_matches(fields[4], 0u8, 7u8, 7u8, expr)?
+        }
+    } else {
+        fl_cron_field_matches(fields[4], 0u8, 7u8, norm_dow, expr)?
+    }
+    let day_in_range: bool = tick.day_of_month >= 1u8
+        && tick.day_of_month <= 31u8
+        && tick.day_of_week <= 7u8
+    if !day_in_range {
+        return false
+    }
+    let dom_restricted: bool = !std.text.starts_with(fields[2], "*")
+    let dow_restricted: bool = !std.text.starts_with(fields[4], "*")
+    let day_ok: bool = if dom_restricted && dow_restricted {
+        dom_ok || dow_ok
+    } else {
+        dom_ok && dow_ok
+    }
+    m_ok && h_ok && mon_ok && day_ok
+}

@@ -1,0 +1,1097 @@
+namespace wrathd
+
+/// Maximum buckets returned per series by `POST /v1/statistics` (matches `wrath_api`).
+priv const DM_STATS_MAX_BUCKETS: u64 = 200u64
+
+/// Maximum SQLite rollup rows returned by `sql_rec_query_statistics`.
+priv const DM_STATS_SQL_LIMIT: u64 = 10_000u64
+
+/// Statistics rollup bucket widths in nanoseconds.
+priv const DM_REC_STEP_5M_NS: i64 = 300_000_000_000i64
+priv const DM_REC_STEP_1H_NS: i64 = 3_600_000_000_000i64
+priv const DM_REC_STEP_1D_NS: i64 = 86_400_000_000_000i64
+
+/// Maximum absolute metric magnitude recorded into SQLite statistics buckets.
+priv const DM_REC_MAX_METRIC_MAG: f64 = 1.0e150
+
+/// Composite sorted map key for merging SQLite and in-memory statistics buckets.
+@derive(Eq, Ord)
+priv struct DmStatBucketKey {
+    schema_name: str
+    metric: str
+    bucket_start_ns: i64
+}
+
+/// Merged numeric aggregation for one statistics bucket (omits Eq/Ord because of f64).
+priv struct DmStatBucketAcc {
+    start_ns: i64
+    end_ns: i64
+    count: u64
+    min_val: f64
+    max_val: f64
+    sum_val: f64
+    cumulative: bool
+    tainted_by_external: bool = false
+    llm_derived: bool = false
+}
+
+/// Returns the nanosecond step size for a `POST /v1/statistics` bucket name, or `0` if unknown.
+priv fn dm_stat_step_ns(bucket: str) -> i64 {
+    if bucket == "5m" {
+        DM_REC_STEP_5M_NS
+    } else if bucket == "1h" {
+        DM_REC_STEP_1H_NS
+    } else if bucket == "1d" {
+        DM_REC_STEP_1D_NS
+    } else {
+        0i64
+    }
+}
+
+/// Returns true iff `(schema_name, metric)` is marked summable in `reg`.
+priv fn dm_stat_metric_is_summable(reg: wrath_traits.TraitRegistry, schema_name: str, metric: str) -> bool {
+    let .Some(spec) = reg.by_tag.get_view(schema_name) else { return false }
+    for f in spec.fields {
+        let key = match f.state_key {
+            .Some(sk) => sk.clone()
+            .None => f.canonical.clone()
+        }
+        if f.canonical == metric || key == metric {
+            return f.summable
+        }
+    }
+    false
+}
+
+/// Reads an optional finite `f64` field from a JSON object.
+priv fn dm_stat_parse_f64_opt(obj: std.json.Value, key: str) -> Option<f64> {
+    if dm_json_get_opt(obj, key) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) {
+                return Option<f64>.Some(n)
+            }
+        }
+    }
+    Option<f64>.None
+}
+
+/// Reads an optional `i64` field from a JSON object.
+priv fn dm_stat_parse_i64_opt(obj: std.json.Value, key: str) -> Option<i64> {
+    if dm_json_get_opt(obj, key) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return Option<i64>.Some(n)
+        }
+        if v.as_u64() is .Some(u) {
+            if u <= std.i64.MAX.to_u64() {
+                return Option<i64>.Some(u.to_i64())
+            }
+        }
+    }
+    Option<i64>.None
+}
+
+/// Reads a boolean or integer (`!= 0`) flag field from a JSON object.
+priv fn dm_stat_parse_bool_flag(obj: std.json.Value, key: str) -> bool {
+    if dm_json_get_opt(obj, key) is .Some(v) {
+        if v is std.json.Value.Bool { value } {
+            return value
+        }
+        if v.as_i64() is .Some(n) {
+            return n != 0i64
+        }
+        if v.as_u64() is .Some(u) {
+            return u != 0u64
+        }
+    }
+    false
+}
+
+/// Parses an RFC 3339 timestamp string into epoch nanoseconds, returning `None` on invalid input.
+priv fn dm_stat_parse_rfc3339_opt(raw: str) -> Option<i64> {
+    try {
+        Option<i64>.Some(std.time.parse_rfc3339(std.text.trim(raw))?.ns)
+    } catch {
+        std.Malformed { .. } => Option<i64>.None
+    }
+}
+
+/// Folds one bucket contribution into `agg`, merging overlapping `(schema_name, metric, start_ns)` rows.
+priv fn dm_stat_fold_bucket(
+    mut agg: std.BTreeMap<DmStatBucketKey, DmStatBucketAcc>,
+    schema_name: str,
+    metric: str,
+    start_ns: i64,
+    end_ns: i64,
+    count: u64,
+    min_v: f64,
+    max_v: f64,
+    sum_v: f64,
+    cumulative: bool,
+    tainted_by_external: bool,
+    llm_derived: bool,
+) {
+    if count == 0u64 || !std.f64.is_finite(min_v) || !std.f64.is_finite(max_v) || !std.f64.is_finite(sum_v) {
+        return
+    }
+    let lookup_key = DmStatBucketKey {
+        schema_name: schema_name.clone()
+        metric: metric.clone()
+        bucket_start_ns: start_ns
+    }
+    let updated = match agg.remove(lookup_key) {
+        .Some(prev) => DmStatBucketAcc {
+            start_ns: prev.start_ns
+            end_ns: prev.end_ns
+            count: std.u64.saturating_add(prev.count, count)
+            min_val: if min_v < prev.min_val { min_v } else { prev.min_val }
+            max_val: if max_v > prev.max_val { max_v } else { prev.max_val }
+            sum_val: prev.sum_val + sum_v
+            cumulative: prev.cumulative || cumulative
+            tainted_by_external: prev.tainted_by_external || tainted_by_external
+            llm_derived: prev.llm_derived || llm_derived
+        }
+        .None => DmStatBucketAcc {
+            start_ns: start_ns
+            end_ns: end_ns
+            count: count
+            min_val: min_v
+            max_val: max_v
+            sum_val: sum_v
+            cumulative: cumulative
+            tainted_by_external: tainted_by_external
+            llm_derived: llm_derived
+        }
+    }
+    let insert_key = DmStatBucketKey {
+        schema_name: schema_name.clone()
+        metric: metric.clone()
+        bucket_start_ns: start_ns
+    }
+    agg.insert(move insert_key, move updated)
+}
+
+/// Writes one merged `MetricSeries` JSON object, retaining only the most recent 200 buckets.
+priv fn dm_stat_write_series(
+    mut w: std.json.Writer,
+    schema_name: str,
+    metric: str,
+    buckets: Vec<DmStatBucketAcc>,
+    summable: bool,
+) -> bool {
+    let total = buckets.len()
+    let start_idx: u64 = if total > DM_STATS_MAX_BUCKETS {
+        total - DM_STATS_MAX_BUCKETS
+    } else {
+        0u64
+    }
+    w.begin_object()
+    w.field_str("schema_name", schema_name)
+    w.field_str("metric", metric)
+    w.key("buckets")
+    w.begin_array()
+    for i in start_idx..total {
+        let cnt = buckets[i].count
+        let mean_val = if cnt > 0u64 { buckets[i].sum_val / cnt.to_f64() } else { 0.0f64 }
+        w.begin_object()
+        w.field_str("start", dm_format_rfc3339_ns(buckets[i].start_ns))
+        w.field_str("end", dm_format_rfc3339_ns(buckets[i].end_ns))
+        w.field_u64("count", cnt)
+        w.field_f64("min", buckets[i].min_val)
+        w.field_f64("max", buckets[i].max_val)
+        w.field_f64("mean", mean_val)
+        if summable || buckets[i].cumulative {
+            let delta = buckets[i].max_val - buckets[i].min_val
+            if std.f64.is_finite(delta) {
+                w.field_f64("delta", delta)
+            }
+        }
+        w.field_bool("tainted_by_external", buckets[i].tainted_by_external)
+        w.field_bool("llm_derived", buckets[i].llm_derived)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    start_idx > 0u64
+}
+
+/// Returns true iff `principal_id` may read `(path, schema)` at `now_ns`.
+priv fn dm_caller_can_read_schema_at(
+    api: wrath_api.ApiState,
+    principal_id: str,
+    path: str,
+    schema: str,
+    now_ns: i64,
+) -> bool {
+    if principal_id.len() == 0u64 || path.len() == 0u64 || schema.len() == 0u64 {
+        return false
+    }
+    if wrath_api.ap_is_root_or_admin(api, principal_id) {
+        return true
+    }
+    let sc_res: Result<wrath_core.SchemaName, wrath_core.CoreError> = try wrath_core.parse_schema_name(schema)
+    let parsed_schema = match sc_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return false
+    }
+    let tp = wrath_core.ThingPath { raw: path.clone() }
+    wrath_core.grant_evaluate(
+        api.kernel.grants,
+        principal_id,
+        wrath_core.BusAction.Subscribe,
+        tp,
+        parsed_schema,
+        wrath_core.Taint.Clean,
+        now_ns,
+    ) == wrath_core.GrantEffect.Allow
+}
+
+/// Merges historical `recorder.db` statistics rollup buckets and unflushed `pending_history` samples
+/// into a validated 200 JSON response produced by `wrath_api.handle_statistics`, filtering every
+/// series by `dm_caller_can_read_schema_at` using the request `now_ns`.
+priv fn dm_merge_statistics_from_recorder(
+    mut state: DaemonState,
+    resp_body: str,
+    metric_opt: Option<str>,
+    principal_id: str,
+    agent_downgraded: bool,
+    now_ns: i64,
+) -> str needs { wrath_hw.WrathHwSys } {
+    let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(resp_body, std.json.MAX_DEPTH)
+    let Result.Ok { value: doc } = move parsed_res else { return resp_body.clone() }
+    let .Some(device_id) = dm_json_opt_str_field(doc, "device_id") else { return resp_body.clone() }
+    let .Some(target_path) = dm_json_opt_str_field(doc, "path") else { return resp_body.clone() }
+    let .Some(bucket_str) = dm_json_opt_str_field(doc, "bucket") else { return resp_body.clone() }
+    let .Some(from_str) = dm_json_opt_str_field(doc, "from") else { return resp_body.clone() }
+    let .Some(to_str) = dm_json_opt_str_field(doc, "to") else { return resp_body.clone() }
+    let step_ns = dm_stat_step_ns(bucket_str)
+    if step_ns <= 0i64 {
+        return resp_body.clone()
+    }
+    let .Some(from_ns) = dm_stat_parse_rfc3339_opt(from_str) else { return resp_body.clone() }
+    let .Some(to_ns) = dm_stat_parse_rfc3339_opt(to_str) else { return resp_body.clone() }
+    let to_incl = std.i64.saturating_sub(to_ns, 1i64)
+    if to_incl < from_ns {
+        return resp_body.clone()
+    }
+
+    let db_rows_raw: str = ""
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.recorder_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let q_res: Result<str, wrath_store.StoreError> = try wrath_store.sql_rec_query_statistics(
+                mut db,
+                target_path,
+                Option<str>.None,
+                metric_opt.clone(),
+                bucket_str,
+                from_ns,
+                to_incl,
+            )
+            state.recorder_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            match move q_res {
+                Result.Ok { value } => { db_rows_raw = move value }
+                Result.Err { error } => {
+                    dm_push_log(mut state, "warn", "recorder", "statistics query failed: ${std.text.show(error)}")
+                    return resp_body.clone()
+                }
+            }
+        }
+        Option.None => return resp_body.clone()
+    }
+
+    let agg: std.BTreeMap<DmStatBucketKey, DmStatBucketAcc> = std.BTreeMap.new<DmStatBucketKey, DmStatBucketAcc>()
+    let truncated = dm_json_opt_bool_default(doc, "truncated", false)
+    let prev_dg = state.api.auth_agent_downgraded
+    state.api.auth_agent_downgraded = agent_downgraded
+
+    // 1. Fold existing in-memory `state.api.history` buckets returned by `wrath_api`.
+    if dm_json_get_opt(doc, "series") is .Some(sv) {
+        if sv is std.json.Value.List { items: s_items } {
+            for si in 0u64..s_items.len() {
+                let s_obj = s_items.get(si)
+                let .Some(sc_name) = dm_json_opt_str_field(s_obj, "schema_name") else { continue }
+                if !dm_caller_can_read_schema_at(state.api, principal_id, target_path, sc_name, now_ns) {
+                    continue
+                }
+                let .Some(m_name) = dm_json_opt_str_field(s_obj, "metric") else { continue }
+                if dm_json_get_opt(s_obj, "buckets") is .Some(bv) {
+                    if bv is std.json.Value.List { items: b_items } {
+                        for bi in 0u64..b_items.len() {
+                            let b_obj = b_items.get(bi)
+                            let .Some(bs) = dm_json_opt_str_field(b_obj, "start") else { continue }
+                            let .Some(bs_ns) = dm_stat_parse_rfc3339_opt(bs) else { continue }
+                            let be_ns = match dm_json_opt_str_field(b_obj, "end") {
+                                .Some(es) => dm_stat_parse_rfc3339_opt(es) ?? std.i64.saturating_add(bs_ns, step_ns)
+                                .None => std.i64.saturating_add(bs_ns, step_ns)
+                            }
+                            let cnt = match dm_stat_parse_i64_opt(b_obj, "count") {
+                                .Some(c) => if c > 0i64 { c.to_u64() } else { 0u64 }
+                                .None => 0u64
+                            }
+                            let .Some(min_v) = dm_stat_parse_f64_opt(b_obj, "min") else { continue }
+                            let .Some(max_v) = dm_stat_parse_f64_opt(b_obj, "max") else { continue }
+                            let .Some(mean_v) = dm_stat_parse_f64_opt(b_obj, "mean") else { continue }
+                            let sum_v = mean_v * cnt.to_f64()
+                            let b_ext = dm_stat_parse_bool_flag(b_obj, "tainted_by_external")
+                            let b_llm = dm_stat_parse_bool_flag(b_obj, "llm_derived")
+                            dm_stat_fold_bucket(mut agg, sc_name, m_name, bs_ns, be_ns, cnt, min_v, max_v, sum_v, false, b_ext, b_llm)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fold persisted SQLite rollup buckets.
+    let db_parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(db_rows_raw, std.json.MAX_DEPTH)
+    if db_parsed_res is Result.Ok { value: db_val } {
+        if db_val is std.json.Value.List { items: r_items } {
+            if r_items.len() >= DM_STATS_SQL_LIMIT {
+                truncated = true
+            }
+            for ri in 0u64..r_items.len() {
+                let row = r_items.get(ri)
+                let .Some(sc_name) = dm_json_opt_str_field(row, "schema_name") else { continue }
+                if !dm_caller_can_read_schema_at(state.api, principal_id, target_path, sc_name, now_ns) {
+                    continue
+                }
+                let .Some(m_name) = dm_json_opt_str_field(row, "metric_key") else { continue }
+                let .Some(bs_ns) = dm_stat_parse_i64_opt(row, "bucket_start_ns") else { continue }
+                let cnt = match dm_stat_parse_i64_opt(row, "sample_count") {
+                    .Some(c) => if c > 0i64 { c.to_u64() } else { 0u64 }
+                    .None => 0u64
+                }
+                let .Some(min_v) = dm_stat_parse_f64_opt(row, "min") else { continue }
+                let .Some(max_v) = dm_stat_parse_f64_opt(row, "max") else { continue }
+                let sum_v = match dm_stat_parse_f64_opt(row, "sum") {
+                    .Some(sv2) => sv2
+                    .None => match dm_stat_parse_f64_opt(row, "mean") {
+                        .Some(mv) => mv * cnt.to_f64()
+                        .None => continue
+                    }
+                }
+                let is_cum = dm_stat_parse_bool_flag(row, "cumulative")
+                let r_ext = dm_stat_parse_bool_flag(row, "tainted_by_external")
+                let r_llm = dm_stat_parse_bool_flag(row, "llm_derived")
+                let be_ns = std.i64.saturating_add(bs_ns, step_ns)
+                dm_stat_fold_bucket(mut agg, sc_name, m_name, bs_ns, be_ns, cnt, min_v, max_v, sum_v, is_cum, r_ext, r_llm)
+            }
+        }
+    }
+
+    // 3. Fold unflushed `state.pending_history` samples so recent points appear before the periodic flush.
+    for pi in 0u64..state.pending_history.len() {
+        let s = state.pending_history[pi]
+        if s.path != target_path || s.timestamp_ns < from_ns || s.timestamp_ns >= to_ns {
+            continue
+        }
+        if !dm_caller_can_read_schema_at(state.api, principal_id, target_path, s.trait_tag, now_ns) {
+            continue
+        }
+        if !std.f64.is_finite(s.value) {
+            continue
+        }
+        if metric_opt is .Some(mf) {
+            if mf.len() > 0u64 && s.field != mf {
+                continue
+            }
+        }
+        let p_meta: DmRecTaintMeta = if pi < state.pending_history_meta.len() {
+            state.pending_history_meta[pi]
+        } else {
+            DmRecTaintMeta {
+                cumulative: s.trait_tag == "energy@1"
+                tainted_by_external: false
+                llm_derived: false
+            }
+        }
+        let b_idx = std.i64.div_floor(s.timestamp_ns, step_ns)
+        let bs_ns = std.i64.saturating_mul(b_idx, step_ns)
+        let be_ns = std.i64.saturating_add(bs_ns, step_ns)
+        dm_stat_fold_bucket(mut agg, s.trait_tag, s.field, bs_ns, be_ns, 1u64, s.value, s.value, s.value, p_meta.cumulative, p_meta.tainted_by_external, p_meta.llm_derived)
+    }
+    state.api.auth_agent_downgraded = prev_dg
+
+    let keys = agg.keys_cloned()
+    let sw: std.json.Writer = std.json.Writer.new()
+    sw.begin_array()
+    let cur_schema = ""
+    let cur_metric = ""
+    let has_cur = false
+    let cur_buckets: Vec<DmStatBucketAcc> = Vec.new<DmStatBucketAcc>()
+    for ki in 0u64..keys.len() {
+        let k = keys[ki]
+        let .Some(acc) = agg.remove(k) else { continue }
+        if has_cur && (cur_schema != k.schema_name || cur_metric != k.metric) {
+            let summable = dm_stat_metric_is_summable(state.api.registry, cur_schema, cur_metric)
+            if dm_stat_write_series(mut sw, cur_schema, cur_metric, cur_buckets, summable) {
+                truncated = true
+            }
+            cur_buckets = Vec.new<DmStatBucketAcc>()
+        }
+        cur_schema = k.schema_name.clone()
+        cur_metric = k.metric.clone()
+        has_cur = true
+        cur_buckets.push(move acc)
+    }
+    if has_cur {
+        let summable = dm_stat_metric_is_summable(state.api.registry, cur_schema, cur_metric)
+        if dm_stat_write_series(mut sw, cur_schema, cur_metric, cur_buckets, summable) {
+            truncated = true
+        }
+    }
+    sw.end_array()
+    let series_json = sw.finish()
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("device_id", device_id)
+    w.field_str("path", target_path)
+    w.field_str("bucket", bucket_str)
+    w.field_str("from", from_str)
+    w.field_str("to", to_str)
+    let ok_raw: bool = try {
+        w.field_raw("series", series_json)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok_raw {
+        w.key("series")
+        w.begin_array()
+        w.end_array()
+    }
+    w.field_bool("truncated", truncated)
+    w.end_object()
+    w.finish()
+}
+
+/// Writes buffered recorder events, 5m/1h/1d statistics buckets, and `energy_daily` rows into `recorder.db`.
+priv fn dm_flush_recorder_to_db_inner(
+    mut db: wrath_hw.SqliteDb,
+    rec_events: Vec<DmPendingRecEvent>,
+    samples: Vec<wrath_store.HistorySample>,
+    sample_meta: Vec<DmRecTaintMeta>,
+    sample_tids: Vec<str>,
+    energy_rows: Vec<wrath_api.ApiEnergyDailyRow>,
+    energy_meta: Vec<DmRecTaintMeta>,
+    energy_tids: Vec<str>,
+    hub_tz: str,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    for i in 0u64..rec_events.len() {
+        let ev = rec_events[i]
+        try {
+            let _ = wrath_store.sql_rec_insert_event(
+                mut db,
+                ev.event_id,
+                ev.thing_id,
+                ev.path,
+                ev.schema_name,
+                ev.timestamp_ns,
+                now_ns,
+                ev.event_json,
+            )?
+        } catch {
+            err => fail DaemonError.StoreFailed { detail: "recorder insert event failed: ${std.text.show(err)}" }
+        }
+    }
+    let bucket_names: [str; 3] = ["5m", "1h", "1d"]
+    let bucket_steps: [i64; 3] = [DM_REC_STEP_5M_NS, DM_REC_STEP_1H_NS, DM_REC_STEP_1D_NS]
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if s.path.len() == 0u64 || s.trait_tag.len() == 0u64 || s.field.len() == 0u64 {
+            continue
+        }
+        if !std.f64.is_finite(s.value) || std.f64.abs(s.value) > DM_REC_MAX_METRIC_MAG {
+            continue
+        }
+        let meta: DmRecTaintMeta = if i < sample_meta.len() {
+            sample_meta[i]
+        } else {
+            DmRecTaintMeta {
+                cumulative: s.trait_tag == "energy@1"
+                tainted_by_external: false
+                llm_derived: false
+            }
+        }
+        let tid = if i < sample_tids.len() { sample_tids[i] } else { s.path }
+        for bi in 0u64..3u64 {
+            let step = bucket_steps[bi]
+            let b_start = std.i64.saturating_mul(std.i64.div_floor(s.timestamp_ns, step), step)
+            try {
+                wrath_store.sql_rec_upsert_stat_bucket_opts(
+                    mut db,
+                    bucket_names[bi],
+                    tid,
+                    s.path,
+                    s.trait_tag,
+                    s.field,
+                    b_start,
+                    now_ns,
+                    s.value,
+                    meta.cumulative,
+                    meta.tainted_by_external,
+                    meta.llm_derived,
+                )?
+            } catch {
+                err => fail DaemonError.StoreFailed { detail: "recorder upsert ${bucket_names[bi]} bucket failed: ${std.text.show(err)}" }
+            }
+        }
+    }
+    let tz = if hub_tz.len() > 0u64 { hub_tz.clone() } else { "UTC" }
+    for i in 0u64..energy_rows.len() {
+        let row = energy_rows[i]
+        let (clean_day, upd_opt) = dm_decode_pending_energy_day(row.day_utc)
+        if row.path.len() == 0u64 || clean_day.len() == 0u64 {
+            continue
+        }
+        let meta: DmRecTaintMeta = if i < energy_meta.len() {
+            energy_meta[i]
+        } else {
+            DmRecTaintMeta {
+                cumulative: false
+                tainted_by_external: false
+                llm_derived: false
+            }
+        }
+        let is_complete = meta.cumulative
+        let eff_updated_ns = upd_opt ?? now_ns
+        let tid = if i < energy_tids.len() { energy_tids[i] } else { row.path }
+        let starts_at_ns = dm_stat_parse_rfc3339_opt("${clean_day}T00:00:00Z") ?? 0i64
+        let ends_at_ns = std.i64.saturating_add(starts_at_ns, DM_REC_STEP_1D_NS)
+        try {
+            wrath_store.sql_rec_upsert_energy_daily_opts(
+                mut db,
+                tid,
+                row.path,
+                if row.path.len() > 0u64 { row.path.clone() } else { "wrath" },
+                clean_day,
+                tz,
+                starts_at_ns,
+                ends_at_ns,
+                "daily",
+                is_complete,
+                eff_updated_ns,
+                Option<f64>.Some(row.solar_kwh),
+                Option<f64>.None,
+                Option<f64>.Some(row.import_kwh),
+                Option<f64>.Some(row.export_kwh),
+                Option<f64>.None,
+                Option<f64>.Some(row.battery_charge_kwh),
+                Option<f64>.Some(row.battery_discharge_kwh),
+                meta.tainted_by_external,
+                meta.llm_derived,
+            )?
+        } catch {
+            err => fail DaemonError.StoreFailed { detail: "recorder upsert energy_daily failed: ${std.text.show(err)}" }
+        }
+    }
+}
+
+/// Requeues failed `HistorySample` + `DmRecTaintMeta` batches ahead of newly buffered items,
+/// keeping at most `DM_MAX_PENDING_HISTORY` newest entries.
+priv fn dm_requeue_pending_history(
+    mut state: DaemonState,
+    failed: Vec<wrath_store.HistorySample>,
+    failed_meta: Vec<DmRecTaintMeta>,
+) {
+    let total = failed.len() + state.pending_history.len()
+    if total == 0u64 {
+        return
+    }
+    let drop_n: u64 = if total > DM_MAX_PENDING_HISTORY { total - DM_MAX_PENDING_HISTORY } else { 0u64 }
+    let empty_h: Vec<wrath_store.HistorySample> = Vec.new<wrath_store.HistorySample>()
+    let cur_h = std.mem.replace<Vec<wrath_store.HistorySample>>(mut state.pending_history, move empty_h)
+    let empty_m: Vec<DmRecTaintMeta> = Vec.new<DmRecTaintMeta>()
+    let cur_m = std.mem.replace<Vec<DmRecTaintMeta>>(mut state.pending_history_meta, move empty_m)
+    let keep = total - drop_n
+    let next_h: Vec<wrath_store.HistorySample> = Vec.with_capacity<wrath_store.HistorySample>(keep)
+    let next_m: Vec<DmRecTaintMeta> = Vec.with_capacity<DmRecTaintMeta>(keep)
+    let start_f: u64 = if drop_n < failed.len() { drop_n } else { failed.len() }
+    for i in start_f..failed.len() {
+        let s = failed[i]
+        let m = if i < failed_meta.len() {
+            failed_meta[i]
+        } else {
+            DmRecTaintMeta { cumulative: s.trait_tag == "energy@1", tainted_by_external: false, llm_derived: false }
+        }
+        next_h.push(wrath_store.HistorySample {
+            timestamp_ns: s.timestamp_ns
+            path: s.path.clone()
+            trait_tag: s.trait_tag.clone()
+            field: s.field.clone()
+            value: s.value
+        })
+        next_m.push(m)
+    }
+    let start_c: u64 = if drop_n > failed.len() { drop_n - failed.len() } else { 0u64 }
+    for i in start_c..cur_h.len() {
+        let s = cur_h[i]
+        let m = if i < cur_m.len() {
+            cur_m[i]
+        } else {
+            DmRecTaintMeta { cumulative: s.trait_tag == "energy@1", tainted_by_external: false, llm_derived: false }
+        }
+        next_h.push(wrath_store.HistorySample {
+            timestamp_ns: s.timestamp_ns
+            path: s.path.clone()
+            trait_tag: s.trait_tag.clone()
+            field: s.field.clone()
+            value: s.value
+        })
+        next_m.push(m)
+    }
+    state.pending_history = move next_h
+    state.pending_history_meta = move next_m
+}
+
+/// Requeues failed `DmPendingRecEvent` entries ahead of newly buffered items, bounded to `DM_MAX_PENDING_HISTORY`.
+priv fn dm_requeue_pending_rec_events(mut state: DaemonState, failed: Vec<DmPendingRecEvent>) {
+    let total = failed.len() + state.pending_rec_events.len()
+    if total == 0u64 {
+        return
+    }
+    let drop_n: u64 = if total > DM_MAX_PENDING_HISTORY { total - DM_MAX_PENDING_HISTORY } else { 0u64 }
+    let empty: Vec<DmPendingRecEvent> = Vec.new<DmPendingRecEvent>()
+    let cur = std.mem.replace<Vec<DmPendingRecEvent>>(mut state.pending_rec_events, move empty)
+    let next: Vec<DmPendingRecEvent> = Vec.with_capacity<DmPendingRecEvent>(total - drop_n)
+    let start_f: u64 = if drop_n < failed.len() { drop_n } else { failed.len() }
+    for i in start_f..failed.len() {
+        let ev = failed[i]
+        next.push(DmPendingRecEvent {
+            event_id: ev.event_id.clone()
+            thing_id: ev.thing_id.clone()
+            path: ev.path.clone()
+            schema_name: ev.schema_name.clone()
+            timestamp_ns: ev.timestamp_ns
+            event_json: ev.event_json.clone()
+        })
+    }
+    let start_c: u64 = if drop_n > failed.len() { drop_n - failed.len() } else { 0u64 }
+    for i in start_c..cur.len() {
+        let ev = cur[i]
+        next.push(DmPendingRecEvent {
+            event_id: ev.event_id.clone()
+            thing_id: ev.thing_id.clone()
+            path: ev.path.clone()
+            schema_name: ev.schema_name.clone()
+            timestamp_ns: ev.timestamp_ns
+            event_json: ev.event_json.clone()
+        })
+    }
+    state.pending_rec_events = move next
+}
+
+/// Requeues failed `ApiEnergyDailyRow` + `DmRecTaintMeta` entries ahead of newly buffered items,
+/// keeping at most `DM_MAX_PENDING_HISTORY` newest entries.
+priv fn dm_requeue_pending_energy_daily(
+    mut state: DaemonState,
+    failed: Vec<wrath_api.ApiEnergyDailyRow>,
+    failed_meta: Vec<DmRecTaintMeta>,
+) {
+    let total = failed.len() + state.pending_energy_daily.len()
+    if total == 0u64 {
+        return
+    }
+    let drop_n: u64 = if total > DM_MAX_PENDING_HISTORY { total - DM_MAX_PENDING_HISTORY } else { 0u64 }
+    let empty_r: Vec<wrath_api.ApiEnergyDailyRow> = Vec.new<wrath_api.ApiEnergyDailyRow>()
+    let cur_r = std.mem.replace<Vec<wrath_api.ApiEnergyDailyRow>>(mut state.pending_energy_daily, move empty_r)
+    let empty_m: Vec<DmRecTaintMeta> = Vec.new<DmRecTaintMeta>()
+    let cur_m = std.mem.replace<Vec<DmRecTaintMeta>>(mut state.pending_energy_daily_meta, move empty_m)
+    let keep = total - drop_n
+    let next_r: Vec<wrath_api.ApiEnergyDailyRow> = Vec.with_capacity<wrath_api.ApiEnergyDailyRow>(keep)
+    let next_m: Vec<DmRecTaintMeta> = Vec.with_capacity<DmRecTaintMeta>(keep)
+    let start_f: u64 = if drop_n < failed.len() { drop_n } else { failed.len() }
+    for i in start_f..failed.len() {
+        let r = failed[i]
+        let m = if i < failed_meta.len() {
+            failed_meta[i]
+        } else {
+            DmRecTaintMeta { cumulative: false, tainted_by_external: false, llm_derived: false }
+        }
+        next_r.push(wrath_api.ApiEnergyDailyRow {
+            path: r.path.clone()
+            day_utc: r.day_utc.clone()
+            import_kwh: r.import_kwh
+            export_kwh: r.export_kwh
+            solar_kwh: r.solar_kwh
+            battery_charge_kwh: r.battery_charge_kwh
+            battery_discharge_kwh: r.battery_discharge_kwh
+        })
+        next_m.push(m)
+    }
+    let start_c: u64 = if drop_n > failed.len() { drop_n - failed.len() } else { 0u64 }
+    for i in start_c..cur_r.len() {
+        let r = cur_r[i]
+        let m = if i < cur_m.len() {
+            cur_m[i]
+        } else {
+            DmRecTaintMeta { cumulative: false, tainted_by_external: false, llm_derived: false }
+        }
+        next_r.push(wrath_api.ApiEnergyDailyRow {
+            path: r.path.clone()
+            day_utc: r.day_utc.clone()
+            import_kwh: r.import_kwh
+            export_kwh: r.export_kwh
+            solar_kwh: r.solar_kwh
+            battery_charge_kwh: r.battery_charge_kwh
+            battery_discharge_kwh: r.battery_discharge_kwh
+        })
+        next_m.push(m)
+    }
+    state.pending_energy_daily = move next_r
+    state.pending_energy_daily_meta = move next_m
+}
+
+/// Appends buffered redacted warn/error JSONL lines to `<data_dir>/logs/errors.jsonl` (mode 0600),
+/// truncating before writing when the file would exceed `DM_MAX_ERROR_LOG_FILE_BYTES`.
+priv fn dm_flush_disk_logs(mut state: DaemonState, paths: wrath_store.StorePaths)
+    needs { std.sys.Fs }
+{
+    if state.pending_disk_logs.len() == 0u64 {
+        return
+    }
+    if dm_is_readonly_mode(state) || paths.data_dir.len() == 0u64 {
+        state.pending_disk_logs = Vec.new<str>()
+        return
+    }
+    let empty: Vec<str> = Vec.new<str>()
+    let batch = std.mem.replace<Vec<str>>(mut state.pending_disk_logs, move empty)
+    let log_path = dm_join_path(dm_join_path(paths.data_dir, "logs"), "errors.jsonl")
+    let mk_res: Result<(), DaemonError> = try dm_ensure_parent_dir(log_path)
+    if mk_res is Result.Err { .. } {
+        return
+    }
+    let sym_res: Result<(), DaemonError> = try dm_reject_symlink(log_path)
+    if sym_res is Result.Err { .. } {
+        return
+    }
+    let payload: str = ""
+    for i in 0u64..batch.len() {
+        payload.push(batch[i].clone())
+        payload.push("\n")
+    }
+    let payload_bytes: Vec<u8> = std.bytes.of_str(payload)
+    let n_bytes: u64 = payload_bytes.len()
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(log_path),
+        std.sys.OpenHow.ReadWriteCreateNoFollow,
+        DM_SECRET_FILE_MODE,
+    )
+    match move open_res {
+        Result.Err { .. } => {}
+        Result.Ok { value: fd_raw } => {
+            let fd = fd_raw
+            let locked = false
+            try {
+                let _ = try std.sys.set_file_mode(fd, DM_SECRET_FILE_MODE)
+                let st = std.sys.Fs.stat_fd(fd)?
+                if st.kind is std.sys.FileKind.File {
+                    std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+                    locked = true
+                    let cur_len: u64 = std.sys.Fs.stat_fd(fd)?.len
+                    let offset: u64 = if cur_len > 0u64
+                        && (cur_len > DM_MAX_ERROR_LOG_FILE_BYTES
+                            || n_bytes > DM_MAX_ERROR_LOG_FILE_BYTES - cur_len)
+                    {
+                        std.sys.Fs.truncate(fd, 0u64)?
+                        0u64
+                    } else {
+                        cur_len
+                    }
+                    let pb_view: [u8] = payload_bytes.view_of()
+                    let _ = std.sys.Fs.write_at(fd, offset, pb_view)?
+                }
+            } catch {
+                std.sys.IoError { .. } => {}
+            }
+            if locked {
+                let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+            }
+            std.sys.close_quiet(move fd)
+        }
+    }
+}
+
+/// Runs periodic `recorder.db` retention pruning when `recorder_purge_interval_secs` has elapsed.
+priv fn dm_maybe_prune_recorder(mut state: DaemonState, now_ns: i64)
+    needs { wrath_hw.WrathHwSys }
+{
+    if !state.recorder_enabled || state.config.shadow || state.recorder_purge_interval_secs == 0u64 {
+        return
+    }
+    let interval_ns: i64 = std.i64.saturating_mul(state.recorder_purge_interval_secs.to_i64(), 1_000_000_000i64)
+    if state.recorder_last_purge_ns > 0i64 && std.i64.saturating_sub(now_ns, state.recorder_last_purge_ns) < interval_ns {
+        return
+    }
+    let max_age = state.recorder_max_age_days
+    let max_ev = state.recorder_max_events
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.recorder_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let prune_res: Result<u64, wrath_store.StoreError> = try wrath_store.sql_rec_prune(mut db, now_ns, max_age, max_ev)
+            state.recorder_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            state.recorder_last_purge_ns = now_ns
+            match prune_res {
+                Result.Ok { value: removed } => {
+                    if removed > 0u64 {
+                        dm_push_log(mut state, "info", "recorder", "pruned ${removed} expired recorder row(s)")
+                    }
+                }
+                Result.Err { error } => {
+                    dm_push_log(mut state, "warn", "recorder", "retention prune failed: ${std.text.show(error)}")
+                }
+            }
+        }
+        Option.None => {}
+    }
+}
+
+/// Flushes buffered recorder events, statistics rollups, and `energy_daily` rows to `recorder.db`
+/// inside a single transaction when open and enabled, or falls back to `history.jsonl` when no SQLite
+/// handle is open. Requeues failed batches (bounded to `DM_MAX_PENDING_HISTORY`) instead of dropping them.
+priv fn dm_flush_recorder(mut state: DaemonState, paths: wrath_store.StorePaths)
+    needs { std.sys.Fs, std.sys.Clock, wrath_hw.WrathHwSys }
+{
+    dm_flush_disk_logs(mut state, paths)
+    if !state.recorder_enabled || state.config.shadow {
+        if state.pending_history.len() > 0u64 {
+            state.pending_history = Vec.new<wrath_store.HistorySample>()
+        }
+        if state.pending_history_meta.len() > 0u64 {
+            state.pending_history_meta = Vec.new<DmRecTaintMeta>()
+        }
+        if state.pending_rec_events.len() > 0u64 {
+            state.pending_rec_events = Vec.new<DmPendingRecEvent>()
+        }
+        if state.pending_energy_daily.len() > 0u64 {
+            state.pending_energy_daily = Vec.new<wrath_api.ApiEnergyDailyRow>()
+        }
+        if state.pending_energy_daily_meta.len() > 0u64 {
+            state.pending_energy_daily_meta = Vec.new<DmRecTaintMeta>()
+        }
+        return
+    }
+    if state.recorder_db is Option.Some(_) {
+        if state.pending_history.len() == 0u64
+            && state.pending_rec_events.len() == 0u64
+            && state.pending_energy_daily.len() == 0u64
+        {
+            dm_maybe_prune_recorder(mut state, dm_now_ns())
+            return
+        }
+        let empty_hist: Vec<wrath_store.HistorySample> = Vec.new<wrath_store.HistorySample>()
+        let samples = std.mem.replace<Vec<wrath_store.HistorySample>>(mut state.pending_history, move empty_hist)
+        let empty_hm: Vec<DmRecTaintMeta> = Vec.new<DmRecTaintMeta>()
+        let sample_meta = std.mem.replace<Vec<DmRecTaintMeta>>(mut state.pending_history_meta, move empty_hm)
+        let empty_evs: Vec<DmPendingRecEvent> = Vec.new<DmPendingRecEvent>()
+        let rec_events = std.mem.replace<Vec<DmPendingRecEvent>>(mut state.pending_rec_events, move empty_evs)
+        let empty_ed: Vec<wrath_api.ApiEnergyDailyRow> = Vec.new<wrath_api.ApiEnergyDailyRow>()
+        let energy_rows = std.mem.replace<Vec<wrath_api.ApiEnergyDailyRow>>(mut state.pending_energy_daily, move empty_ed)
+        let empty_em: Vec<DmRecTaintMeta> = Vec.new<DmRecTaintMeta>()
+        let energy_meta = std.mem.replace<Vec<DmRecTaintMeta>>(mut state.pending_energy_daily_meta, move empty_em)
+        let sample_tids: Vec<str> = Vec.with_capacity<str>(samples.len())
+        for i in 0u64..samples.len() {
+            sample_tids.push(dm_format_thing_id_by_path(state, samples[i].path))
+        }
+        let energy_tids: Vec<str> = Vec.with_capacity<str>(energy_rows.len())
+        for i in 0u64..energy_rows.len() {
+            energy_tids.push(dm_format_thing_id_by_path(state, energy_rows[i].path))
+        }
+        let hub_tz = state.api.hub_time_zone.clone()
+        let now_ns = dm_now_ns()
+        let flush_ok = false
+        let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.recorder_db)
+        match move db_opt {
+            Option.Some(db_raw) => {
+                let db = db_raw
+                let begin_res: Result<(), wrath_hw.SqliteError> = try wrath_hw.sql_exec(mut db, "BEGIN IMMEDIATE;")
+                match begin_res {
+                    Result.Ok { .. } => {
+                        let flush_res: Result<(), DaemonError> = try dm_flush_recorder_to_db_inner(
+                            mut db,
+                            rec_events,
+                            samples,
+                            sample_meta,
+                            sample_tids,
+                            energy_rows,
+                            energy_meta,
+                            energy_tids,
+                            hub_tz,
+                            now_ns,
+                        )
+                        match flush_res {
+                            Result.Ok { .. } => {
+                                let commit_res: Result<(), wrath_hw.SqliteError> = try wrath_hw.sql_exec(mut db, "COMMIT;")
+                                match commit_res {
+                                    Result.Ok { .. } => { flush_ok = true }
+                                    Result.Err { error } => {
+                                        let _ = try wrath_hw.sql_exec(mut db, "ROLLBACK;")
+                                        dm_push_log(mut state, "warn", "recorder", "commit failed: ${std.text.show(error)}")
+                                    }
+                                }
+                            }
+                            Result.Err { error } => {
+                                let _ = try wrath_hw.sql_exec(mut db, "ROLLBACK;")
+                                dm_push_log(mut state, "warn", "recorder", "flush failed: ${std.text.show(error)}")
+                            }
+                        }
+                    }
+                    Result.Err { error } => {
+                        dm_push_log(mut state, "warn", "recorder", "begin transaction failed: ${std.text.show(error)}")
+                    }
+                }
+                state.recorder_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            }
+            Option.None => {}
+        }
+        if !flush_ok {
+            dm_requeue_pending_rec_events(mut state, rec_events)
+            dm_requeue_pending_history(mut state, samples, sample_meta)
+            dm_requeue_pending_energy_daily(mut state, energy_rows, energy_meta)
+        } else {
+            dm_maybe_prune_recorder(mut state, now_ns)
+        }
+        return
+    }
+    if state.pending_rec_events.len() > 0u64 {
+        state.pending_rec_events = Vec.new<DmPendingRecEvent>()
+    }
+    if state.pending_energy_daily.len() > 0u64 {
+        state.pending_energy_daily = Vec.new<wrath_api.ApiEnergyDailyRow>()
+    }
+    if state.pending_energy_daily_meta.len() > 0u64 {
+        state.pending_energy_daily_meta = Vec.new<DmRecTaintMeta>()
+    }
+    if state.pending_history.len() == 0u64 {
+        return
+    }
+    let empty: Vec<wrath_store.HistorySample> = Vec.new<wrath_store.HistorySample>()
+    let batch = std.mem.replace<Vec<wrath_store.HistorySample>>(mut state.pending_history, move empty)
+    let empty_bm: Vec<DmRecTaintMeta> = Vec.new<DmRecTaintMeta>()
+    let batch_meta = std.mem.replace<Vec<DmRecTaintMeta>>(mut state.pending_history_meta, move empty_bm)
+    let res: Result<(), wrath_store.StoreError> = try wrath_store.recorder_append_samples(paths, batch)
+    match res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", "recorder", "flush failed: ${std.text.show(error)}")
+            dm_requeue_pending_history(mut state, batch, batch_meta)
+        }
+    }
+}
+
+/// Closes open SQLite3 `state.db` and `recorder.db` handles idempotently.
+priv fn dm_close_sqlite_dbs(mut state: DaemonState) needs { wrath_hw.WrathHwSys } {
+    let sdb_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+    match move sdb_opt {
+        Option.Some(s) => {
+            let db = s
+            wrath_hw.sql_close(mut db)
+        }
+        Option.None => {}
+    }
+    let rdb_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.recorder_db)
+    match move rdb_opt {
+        Option.Some(r) => {
+            let db = r
+            wrath_hw.sql_close(mut db)
+        }
+        Option.None => {}
+    }
+}
+
+/// Closes open native serial, mDNS, TLS, WebSocket, MQTT, UDP, and duplex TCP handles and wipes the in-memory vault v2 key.
+priv fn dm_shutdown_transports(mut state: DaemonState)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys }
+{
+    let sp_opt = std.Option.take<wrath_hw.SerialPort>(mut state.insteon_serial)
+    match move sp_opt {
+        Option.Some(p) => {
+            let port = p
+            wrath_hw.serial_close(mut port)
+        }
+        Option.None => {}
+    }
+    let ms_opt = std.Option.take<wrath_hw.MdnsSocket>(mut state.mdns_socket)
+    match move ms_opt {
+        Option.Some(s) => {
+            let sock = s
+            wrath_hw.mdns_close(mut sock)
+        }
+        Option.None => {}
+    }
+    let ls_opt = std.Option.take<wrath_net.TlsLineStream>(mut state.lutron_stream)
+    match move ls_opt {
+        Option.Some(l) => {
+            let ls = l
+            wrath_net.tls_line_stream_close(mut ls)
+        }
+        Option.None => {}
+    }
+    let hs_opt = std.Option.take<wrath_net.TlsSseStream>(mut state.hue_sse_stream)
+    match move hs_opt {
+        Option.Some(h) => {
+            let hs = h
+            wrath_net.tls_sse_stream_close(mut hs)
+        }
+        Option.None => {}
+    }
+    let empty_ws: Vec<DmWsConn> = Vec.new<DmWsConn>()
+    let ws_old = std.mem.replace<Vec<DmWsConn>>(mut state.ws_clients, move empty_ws)
+    loop {
+        match ws_old.try_pop() {
+            Option.Some { value: item } => {
+                let conn = item
+                wrath_net.ws_close(mut conn.client)
+            }
+            Option.None => break
+        }
+    }
+    let empty_mqtt: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
+    let mqtt_old = std.mem.replace<Vec<DmMqttConn>>(mut state.mqtt_clients, move empty_mqtt)
+    loop {
+        match mqtt_old.try_pop() {
+            Option.Some { value: item } => {
+                let conn = item
+                wrath_net.mqtt_close(mut conn.client)
+            }
+            Option.None => break
+        }
+    }
+    let empty_udp: Vec<DmUdpSock> = Vec.new<DmUdpSock>()
+    let udp_old = std.mem.replace<Vec<DmUdpSock>>(mut state.udp_sockets, move empty_udp)
+    loop {
+        match udp_old.try_pop() {
+            Option.Some { value: item } => {
+                let entry = item
+                wrath_hw.udp_close(mut entry.socket)
+            }
+            Option.None => break
+        }
+    }
+    let empty_tcp: Vec<DmDuplexConn> = Vec.new<DmDuplexConn>()
+    let tcp_old = std.mem.replace<Vec<DmDuplexConn>>(mut state.tcp_streams, move empty_tcp)
+    loop {
+        match tcp_old.try_pop() {
+            Option.Some { value: item } => {
+                let conn = item
+                wrath_net.duplex_tcp_close(mut conn.stream)
+            }
+            Option.None => break
+        }
+    }
+    dm_js_shutdown_all(mut state)
+    let v2_opt = std.Option.take<wrath_vault.RustVaultV2>(mut state.vault_v2)
+    match move v2_opt {
+        Option.Some(v) => {
+            let v2 = v
+            wrath_vault.rust_vault_wipe(mut v2)
+        }
+        Option.None => {}
+    }
+    dm_close_sqlite_dbs(mut state)
+}
+
