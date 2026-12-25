@@ -23,6 +23,8 @@ priv struct WmHttpReq {
     token: Option<str>
     timeout_ms: u64
     allow_privileged_dev: bool
+    use_tls: bool = false
+    allow_insecure_http: bool = false
 }
 
 /// HTTP response returned by wrathd (body decoded as UTF-8).
@@ -65,6 +67,8 @@ priv struct WmSession {
     timeout_ms: u64
     allow_privileged_dev: bool
     enable_raw_bus: bool
+    use_tls: bool = false
+    allow_insecure_http: bool = false
     taint: wrath_core.Taint
     reg: wrath_traits.TraitRegistry
     index: wrath_mcp.McpIndex
@@ -82,6 +86,8 @@ priv fn wm_session_new(host: str, port: u16, token: Option<str>, timeout_ms: u64
         timeout_ms: eff_timeout
         allow_privileged_dev: false
         enable_raw_bus: false
+        use_tls: false
+        allow_insecure_http: false
         // MCP tool calls originate from an LLM agent; fail closed as LlmGenerated until overridden.
         taint: wrath_core.Taint.LlmGenerated
         reg: wrath_traits.registry_default()
@@ -100,100 +106,63 @@ priv fn wm_redact(text: str, token: Option<str>) -> str {
     wrath_sdk.redact_text(text, [tok.clone()])
 }
 
-/// Builds a host-scoped EgressPolicy for outbound wrathd HTTP calls.
-priv fn wm_egress_policy(host: str, port: u16, timeout_ms: u64) -> wrath_sdk.EgressPolicy {
-    let is_lb = wrath_sdk.is_loopback_host(host, true)
-    let is_ip = try {
-        let _ = std.sys.IpAddr.parse(host)?
-        true
-    } catch {
-        std.Malformed { .. } => false
-    }
-    let pat = if is_ip {
-        wrath_core.HostPattern.Ip { addr: host.clone() }
-    } else {
-        wrath_core.HostPattern.Exact { host: host.clone() }
-    }
+/// Builds a host-scoped EgressPolicy for outbound wrathd HTTP/HTTPS calls.
+priv fn wm_egress_policy(host: str, port: u16, use_tls: bool, timeout_ms: u64) -> wrath_sdk.EgressPolicy {
+    let bare = wm_unwrap_host(host)
+    let is_lb = wrath_sdk.is_loopback_host(bare, true)
+    let scheme: str = if use_tls { "https" } else { "http" }
     let eff_req = if timeout_ms == 0u64 { WM_DEFAULT_TIMEOUT_MS } else { timeout_ms }
     let eff_conn = std.num.min<u64>(eff_req, wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS)
-    let rule = wrath_core.EgressRule {
-        host: move pat
-        port: port
-        scheme: "http"
+    let rules: Vec<wrath_core.EgressRule> = []
+    if std.text.eq_ignore_ascii_case(bare, "localhost") {
+        rules.push(wrath_core.EgressRule {
+            host: wrath_core.HostPattern.Exact { host: "localhost" }
+            port: port
+            scheme: scheme.clone()
+        })
+        rules.push(wrath_core.EgressRule {
+            host: wrath_core.HostPattern.Ip { addr: "127.0.0.1" }
+            port: port
+            scheme: scheme.clone()
+        })
+        rules.push(wrath_core.EgressRule {
+            host: wrath_core.HostPattern.Ip { addr: "::1" }
+            port: port
+            scheme: move scheme
+        })
+    } else {
+        let pat = if wm_try_parse_ip(bare) is .Some(_) {
+            wrath_core.HostPattern.Ip { addr: move bare }
+        } else {
+            wrath_core.HostPattern.Exact { host: move bare }
+        }
+        rules.push(wrath_core.EgressRule {
+            host: move pat
+            port: port
+            scheme: move scheme
+        })
     }
+    let max_hosts = rules.len().to_u32()
     wrath_sdk.EgressPolicy {
-        rules: [move rule]
+        rules: move rules
         allow_localhost_name: is_lb
         allow_loopback: is_lb
-        max_hosts: 1u32
+        max_hosts: max_hosts
         connect_timeout_ms: eff_conn
         request_timeout_ms: eff_req
     }
 }
 
-/// Executes one WmHttpReq over wrath_net.http_execute with the configured timeout.
+/// Executes one WmHttpReq over wrath_net (HTTPS or guarded HTTP) with the configured timeout.
 priv fn wm_net_execute(req: WmHttpReq) -> WmHttpResp
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys }
     fails { WmTransportErr }
 {
-    let policy = wm_egress_policy(req.host, req.port, req.timeout_ms)
-    let cfg = wrath_net.http_client_config_default()
-    cfg.connect_timeout_ms = policy.connect_timeout_ms
-    cfg.request_timeout_ms = policy.request_timeout_ms
-    cfg.allow_insecure_http = true
-    cfg.user_agent = "wrath-mcp/$WRATH_MCP_VERSION"
-
-    let headers: Vec<wrath_net.NetHeader> = []
-    let body_bytes: Vec<u8> = []
-    if req.body_json is .Some(raw_body) {
-        headers.push(wrath_net.NetHeader { name: "Content-Type", value: "application/json" })
-        body_bytes = std.Vec.with_capacity_u8(raw_body.len())
-        body_bytes.push_bytes(raw_body)
-    }
-    headers.push(wrath_net.NetHeader { name: "Accept", value: req.accept.clone() })
-    let session_mode = if req.allow_privileged_dev && wm_is_literal_loopback(req.host) {
-        "local-stdio-dev"
-    } else {
-        "required"
-    }
-    headers.push(wrath_net.NetHeader { name: "x-wrath-agent-session", value: move session_mode })
-    if req.token is .Some(tok) {
-        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Bearer $tok" })
-    }
-    let net_req = wrath_net.NetRequest {
-        method: req.method
-        scheme: "http"
-        host: req.host.clone()
-        port: req.port
-        path_and_query: req.path_and_query.clone()
-        headers: move headers
-        secret_headers: []
-        secret_refs: []
-        body: move body_bytes
-        timeout_ms: policy.request_timeout_ms
-        max_response_bytes: wrath_net.NET_DEFAULT_MAX_BODY_BYTES
-    }
-    let resp = try {
-        wrath_net.http_execute(cfg, policy, net_req)?
-    } catch {
-        err => fail WmTransportErr { detail: wm_redact(std.text.show(err), req.token) }
-    }
-    let body_text = try {
-        std.text.from_utf8(resp.body)?
-    } catch {
-        std.Malformed { at } => {
-            fail WmTransportErr { detail: "response body is not valid UTF-8 at byte $at" }
-        }
-    }
-    WmHttpResp {
-        status: resp.status
-        reason: resp.reason.clone()
-        body: move body_text
-    }
+    wm_net_execute_impl(req)?
 }
 
-/// Production WmHub layer forwarding live HTTP calls via wrath_net.
-priv layer WmNetHub: WmHub needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+/// Production WmHub layer forwarding live HTTP/HTTPS calls via wrath_net.
+priv layer WmNetHub: WmHub needs { std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys } {
     fn request(req: WmHttpReq) -> WmHttpResp fails { WmTransportErr } {
         wm_net_execute(req)?
     }
@@ -219,6 +188,8 @@ priv fn wm_hub_call(
         token: sess.token.clone()
         timeout_ms: eff_timeout
         allow_privileged_dev: sess.allow_privileged_dev && wm_is_literal_loopback(sess.host)
+        use_tls: sess.use_tls
+        allow_insecure_http: sess.allow_insecure_http
     }
     try {
         WmHub.request(req)?
@@ -583,10 +554,10 @@ priv fn wm_decode_projected_device(
     })
 }
 
-/// Fetches GET /v1/devices from wrathd and rebuilds sess.index.
+/// Fetches GET /v1/devices?policy=true from wrathd and rebuilds sess.index.
 /// Immediately invalidates sess.index on any transport or decode failure.
 priv fn wm_refresh_index(mut sess: WmSession) needs { WmHub } fails { wrath_mcp.McpError } {
-    let val = wm_hub_get_json(mut sess, "/v1/devices")?
+    let val = wm_hub_get_json(mut sess, "/v1/devices?policy=true")?
     let items_opt: Option<std.json.Value> = match val {
         std.json.Value.List { .. } => .Some(val.clone())
         std.json.Value.Object { .. } => wm_json_get(val, "devices")
@@ -609,6 +580,7 @@ priv fn wm_refresh_index(mut sess: WmSession) needs { WmHub } fails { wrath_mcp.
     let rev = sess.next_revision
     sess.next_revision = std.u64.saturating_add(rev, 1u64)
     wrath_mcp.mcp_index_rebuild(mut sess.index, devs, rev)
+    wm_enrich_index_from_devices_json(mut sess.index, val)
 }
 
 /// Ensures sess.index is Ready by refreshing from wrathd when Empty or Stale.
@@ -1477,71 +1449,15 @@ priv fn wm_tool_control_device(
     wm_finish_control(mut sess, ctx, dev_kind, planned.command, dry_run, deadline_opt, idem_key, caused_by)?
 }
 
-/// Handles home_status by refreshing live devices and fetching /v1/hub and /v1/health.
+/// Handles home_status by refreshing live devices and returning the full home digest.
 priv fn wm_tool_home_status(mut sess: WmSession) -> str needs { WmHub } fails { wrath_mcp.McpError } {
-    wm_refresh_index(mut sess)?
-    let hub = wm_hub_get_json(mut sess, "/v1/hub")?
-    let health = wm_hub_get_json(mut sess, "/v1/health")?
-    let critical: u64 = 0u64
-    for i in 0u64..sess.index.devices.len() {
-        if sess.index.devices[i].has_critical {
-            critical += 1u64
-        }
-    }
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    w.field("index_state", sess.index.state)
-    w.field_u64("revision", sess.index.revision)
-    w.field_u64("device_count", sess.index.devices.len())
-    w.field_u64("critical_device_count", critical)
-    w.field_u64("schema_count", sess.reg.by_tag.len())
-    w.field("hub", hub)
-    w.field("health", health)
-    w.end_object()
-    w.finish()
+    wm_tool_home_status_full(mut sess)?
 }
 
-
-/// Handles list_scenes by forwarding GET /v1/scenes and isolating untrusted scene names.
+/// Handles list_scenes by forwarding GET /v1/scenes with room, member, and pagination support.
 /// Returns an empty list on HTTP 403 `not_allowed` (matching Rust `wrath-mcp`).
-priv fn wm_tool_list_scenes(mut sess: WmSession) -> str needs { WmHub } fails { wrath_mcp.McpError } {
-    let scenes_res = wm_hub_get_json_checked(mut sess, "/v1/scenes")?
-    let val = match move scenes_res {
-        Result.Ok { value } => move value
-        Result.Err { .. } => return "{\"scenes\":[]}"
-    }
-    let list_opt: Option<std.json.Value> = match val {
-        .List { .. } => .Some(val.clone())
-        .Object { .. } => wm_json_get(val, "scenes")
-        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
-    }
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    w.key("scenes")
-    w.begin_array()
-    match list_opt {
-        .Some(std.json.Value.List { items }) => {
-            for i in 0u64..items.len() {
-                let item = items.get(i)
-                let mcount: u64 = match wm_json_get(item, "members") {
-                    .Some(std.json.Value.List { items: ms }) => ms.len()
-                    .Some(_) | .None => 0u64
-                }
-                w.begin_object()
-                w.field_str("id", wm_json_str(item, "id", ""))
-                w.field_u64("member_count", mcount)
-                w.key("untrusted")
-                w.begin_object()
-                w.field_str("name", wm_json_str(item, "name", ""))
-                w.end_object()
-                w.end_object()
-            }
-        }
-        .Some(_) | .None => ()
-    }
-    w.end_array()
-    w.end_object()
-    w.finish()
+priv fn wm_tool_list_scenes(mut sess: WmSession, args: std.json.Value) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    wm_tool_list_scenes_full(mut sess, args)?
 }
 
 /// Handles activate_scene, verifying member taint safety before POST /v1/scenes/{id}/activate.
@@ -1666,46 +1582,9 @@ priv fn wm_tool_activate_scene(
     WmToolOut.Ok { payload: std.json.encode(parsed) }
 }
 
-/// Handles list_routines by forwarding GET /v1/routines and isolating untrusted names.
-priv fn wm_tool_list_routines(mut sess: WmSession) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
-    let res = wm_hub_get_json_checked(mut sess, "/v1/routines")?
-    let val = match move res {
-        Result.Ok { value } => move value
-        Result.Err { error } => {
-            return WmToolOut.Err { payload: wm_not_allowed_json(error, WM_ROUTINES_DENIED_MSG, false) }
-        }
-    }
-    let list_opt: Option<std.json.Value> = match val {
-        .List { .. } => .Some(val.clone())
-        .Object { .. } => wm_json_get(val, "routines")
-        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
-    }
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    w.key("routines")
-    w.begin_array()
-    match list_opt {
-        .Some(std.json.Value.List { items }) => {
-            for i in 0u64..items.len() {
-                let item = items.get(i)
-                w.begin_object()
-                w.field_str("id", wm_json_str(item, "id", ""))
-                w.field_bool("enabled", wm_json_bool(item, "enabled", false))
-                if wm_json_get(item, "trigger") is .Some(tr) {
-                    w.field("trigger", tr)
-                }
-                w.key("untrusted")
-                w.begin_object()
-                w.field_str("name", wm_json_str(item, "name", ""))
-                w.end_object()
-                w.end_object()
-            }
-        }
-        .Some(_) | .None => ()
-    }
-    w.end_array()
-    w.end_object()
-    WmToolOut.Ok { payload: w.finish() }
+/// Handles list_routines by forwarding GET /v1/routines with lifecycle and pagination support.
+priv fn wm_tool_list_routines(mut sess: WmSession, args: std.json.Value) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    wm_tool_list_routines_full(mut sess, args)?
 }
 
 /// Writes routine fields into an open JSON object, isolating untrusted name text.
@@ -1905,25 +1784,7 @@ priv fn wm_tool_simulate_routine(
         }
         WmFlowResult.Unavailable => ()
     }
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("status", "routines_unavailable")
-    w.field_bool("executed", false)
-    w.field_str("window", window)
-    if routine_opt is .Some(rid) {
-        w.field_str("routine", rid)
-    }
-    w.field_u64("events_considered", 0u64)
-    w.field_u64("fired_count", 0u64)
-    w.key("actions")
-    w.begin_array()
-    w.end_array()
-    w.key("conflicts")
-    w.begin_array()
-    w.end_array()
-    w.field_str("message", "routine simulation is not available on this hub")
-    w.end_object()
-    WmToolOut.Ok { payload: w.finish() }
+    wm_flow_unavailable_err("routine simulation is not available on this hub", window, routine_opt, Option<str>.None)
 }
 
 /// Handles propose_routine by staging a disabled draft via POST /v1/routines after taint gating.
@@ -1937,23 +1798,13 @@ priv fn wm_tool_propose_routine(
         fail wrath_mcp.McpError.InvalidParams { detail: "missing required object field 'spec'" }
     }
     let reason = wm_arg_req_str(args, "reason", "")?
-    let replaces = wm_arg_opt_str(args, "replaces")?
-    if replaces is .Some(rep) {
-        if rep.len() == 0u64 {
-            fail wrath_mcp.McpError.InvalidParams { detail: "field 'replaces' must not be empty" }
+    if wm_json_get(args, "replaces") is .Some(_) || wm_json_get(args, "mode") is .Some(_) {
+        fail wrath_mcp.McpError.InvalidParams {
+            detail: "propose_routine does not support 'replaces' or 'mode' on this hub"
         }
     }
-    let mode: str = match wm_arg_opt_str(args, "mode")? {
-        .None => "pending_approval"
-        .Some(mv) => {
-            if mv == "shadow" || mv == "pending_approval" {
-                mv.clone()
-            } else {
-                fail wrath_mcp.McpError.InvalidParams { detail: "field 'mode' must be 'shadow' or 'pending_approval'" }
-            }
-        }
-    }
-    let _caused_by = wm_arg_opt_caused_by(args)?
+    let mode: str = "pending_approval"
+    let caused_by = wm_arg_opt_caused_by(args)?
     wrath_mcp.mcp_check_taint_gate(ctx, wrath_mcp.MCP_TOGGLE_PATH, "flow.propose.request@1", wrath_traits.SafetyClass.Critical)?
 
     // Always force enabled=false so a proposed draft never activates before admin review.
@@ -2042,8 +1893,8 @@ priv fn wm_tool_propose_routine(
     ow.field_bool("enabled", false)
     ow.field_bool("executed", false)
     ow.field_str("reason", reason)
-    if replaces is .Some(rep) {
-        ow.field_str("replaces", rep)
+    if caused_by is .Some(cb) {
+        ow.field_str("caused_by", cb)
     }
     ow.key("routine")
     ow.begin_object()
@@ -2127,21 +1978,7 @@ priv fn wm_tool_explain_causality(
         }
         WmFlowResult.Unavailable => ()
     }
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("status", "routines_unavailable")
-    if resolved_device is .Some(dp) {
-        w.field_str("device", dp)
-    }
-    if routine_opt is .Some(rid) {
-        w.field_str("routine", rid)
-    }
-    w.key("events")
-    w.begin_array()
-    w.end_array()
-    w.field_str("message", "causality queries are not available on this hub")
-    w.end_object()
-    WmToolOut.Ok { payload: w.finish() }
+    wm_flow_unavailable_err("causality queries are not available on this hub", "", routine_opt, resolved_device)
 }
 
 /// Handles request_approval by queueing an explicit approval ticket via POST /v1/approvals.
@@ -2406,12 +2243,11 @@ priv fn wm_dispatch_tools_call(
         if name == "home_status" {
             return wrath_mcp.mcp_tool_ok(id, wm_tool_home_status(mut sess)?)
         }
-        if name == "list_devices" || name == "get_device" {
-            wm_refresh_index(mut sess)?
-            return match wrath_mcp.mcp_dispatch(sess.reg, sess.index, ctx, req) {
-                .Some(resp) => resp
-                .None => wrath_mcp.mcp_rpc_err(id, -32603i32, "unexpected empty device response")
-            }
+        if name == "list_devices" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_list_devices_full(mut sess, ctx, args)?)
+        }
+        if name == "get_device" {
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_get_device_full(mut sess, ctx, args)?)
         }
         if name == "control_device" {
             return wrath_mcp.mcp_tool_ok(id, wm_tool_control_device(mut sess, ctx, args)?)
@@ -2429,7 +2265,7 @@ priv fn wm_dispatch_tools_call(
             return wrath_mcp.mcp_tool_ok(id, wm_tool_set_eco(mut sess, ctx, args)?)
         }
         if name == "list_scenes" {
-            return wrath_mcp.mcp_tool_ok(id, wm_tool_list_scenes(mut sess)?)
+            return wrath_mcp.mcp_tool_ok(id, wm_tool_list_scenes(mut sess, args)?)
         }
         if name == "activate_scene" {
             return wm_tool_resp(id, wm_tool_activate_scene(mut sess, ctx, args)?)
@@ -2441,7 +2277,7 @@ priv fn wm_dispatch_tools_call(
             return wrath_mcp.mcp_tool_ok(id, wm_tool_request_approval(mut sess, args)?)
         }
         if name == "list_routines" {
-            return wm_tool_resp(id, wm_tool_list_routines(mut sess)?)
+            return wm_tool_resp(id, wm_tool_list_routines(mut sess, args)?)
         }
         if name == "get_routine" {
             return wm_tool_resp(id, wm_tool_get_routine(mut sess, args)?)

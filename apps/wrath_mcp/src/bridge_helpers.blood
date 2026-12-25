@@ -1,0 +1,1073 @@
+namespace wrath_mcp_bin
+
+priv const WM_MAX_PAGE_LIMIT: u64 = 100u64
+priv const WM_DEFAULT_DEVICE_LIMIT: u64 = 40u64
+
+/// Zeroizes all header values owned by `req` after an outbound HTTP/HTTPS call completes.
+priv fn wm_zeroize_net_req(mut req: wrath_net.NetRequest) {
+    let empty: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    let old = std.mem.replace<Vec<wrath_net.NetHeader>>(mut req.headers, move empty)
+    loop {
+        match old.try_pop() {
+            Option.Some { value: item } => {
+                std.text.zeroize(mut item.value)
+            }
+            Option.None => break
+        }
+    }
+}
+
+/// Executes one WmHttpReq over wrath_net (HTTPS via http_execute_tls, HTTP via http_execute)
+/// with a defense-in-depth non-loopback plaintext guard and header zeroization on exit.
+priv fn wm_net_execute_impl(req: WmHttpReq) -> WmHttpResp
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys }
+    fails { WmTransportErr }
+{
+    let norm_host = wm_unwrap_host(req.host)
+    if !req.use_tls && wm_is_v6_loopback(norm_host) {
+        fail WmTransportErr { detail: WM_V6_PLAIN_HTTP_MSG }
+    }
+    if !req.use_tls && !wrath_sdk.is_loopback_host(norm_host, true) && !req.allow_insecure_http {
+        fail WmTransportErr {
+            detail: "plaintext http:// is forbidden for non-loopback host '$norm_host'; use https:// or pass --allow-insecure-http"
+        }
+    }
+    let policy = wm_egress_policy(norm_host, req.port, req.use_tls, req.timeout_ms)
+
+    let headers: Vec<wrath_net.NetHeader> = []
+    let body_bytes: Vec<u8> = []
+    if req.body_json is .Some(raw_body) {
+        headers.push(wrath_net.NetHeader { name: "Content-Type", value: "application/json" })
+        body_bytes = std.Vec.with_capacity_u8(raw_body.len())
+        body_bytes.push_bytes(raw_body)
+    }
+    headers.push(wrath_net.NetHeader { name: "Accept", value: req.accept.clone() })
+    let session_mode = if req.allow_privileged_dev && wm_is_literal_loopback(norm_host) {
+        "local-stdio-dev"
+    } else {
+        "required"
+    }
+    headers.push(wrath_net.NetHeader { name: "x-wrath-agent-session", value: move session_mode })
+    if req.token is .Some(tok) {
+        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Bearer $tok" })
+    }
+    let net_req = wrath_net.NetRequest {
+        method: req.method
+        scheme: if req.use_tls { "https" } else { "http" }
+        host: norm_host.clone()
+        port: req.port
+        path_and_query: req.path_and_query.clone()
+        headers: move headers
+        secret_headers: []
+        secret_refs: []
+        body: move body_bytes
+        timeout_ms: policy.request_timeout_ms
+        max_response_bytes: wrath_net.NET_DEFAULT_MAX_BODY_BYTES
+    }
+    defer wm_zeroize_net_req(mut net_req)
+
+    let resp = if req.use_tls {
+        let tls_opts = wrath_net.tls_request_opts_default()
+        tls_opts.require_tls = true
+        let max_u32 = std.u32.MAX.to_u64()
+        tls_opts.timeout_ms = if policy.request_timeout_ms > max_u32 {
+            std.u32.MAX
+        } else {
+            policy.request_timeout_ms.to_u32()
+        }
+        try {
+            wrath_net.http_execute_tls(net_req, policy, tls_opts)?
+        } catch {
+            err => fail WmTransportErr { detail: wm_redact(std.text.show(err), req.token) }
+        }
+    } else {
+        let cfg = wrath_net.http_client_config_default()
+        cfg.connect_timeout_ms = policy.connect_timeout_ms
+        cfg.request_timeout_ms = policy.request_timeout_ms
+        cfg.allow_insecure_http = true
+        cfg.user_agent = "wrath-mcp/$WRATH_MCP_VERSION"
+        try {
+            wrath_net.http_execute(cfg, policy, net_req)?
+        } catch {
+            err => fail WmTransportErr { detail: wm_redact(std.text.show(err), req.token) }
+        }
+    }
+    let body_text = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { at } => {
+            fail WmTransportErr { detail: "response body is not valid UTF-8 at byte $at" }
+        }
+    }
+    WmHttpResp {
+        status: resp.status
+        reason: resp.reason.clone()
+        body: move body_text
+    }
+}
+
+/// Builds a tool-level error (`isError: true`) when `/adapters/flow` is unavailable on the hub.
+priv fn wm_flow_unavailable_err(
+    message: str,
+    window: str,
+    routine_opt: Option<str>,
+    device_opt: Option<str>,
+) -> WmToolOut {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", "not_implemented")
+    w.field_str("status", "routines_unavailable")
+    if window.len() > 0u64 {
+        w.field_str("window", window)
+    }
+    if device_opt is .Some(dp) {
+        w.field_str("device", dp)
+    }
+    if routine_opt is .Some(rid) {
+        w.field_str("routine", rid)
+    }
+    w.field_str("message", message)
+    w.end_object()
+    WmToolOut.Err { payload: w.finish() }
+}
+
+/// Returns true if `haystack` contains the already-lowercased ASCII string `needle_lower`.
+priv fn wm_ascii_contains_ci(haystack: str, needle_lower: str) -> bool {
+    if needle_lower.len() == 0u64 {
+        return true
+    }
+    std.text.contains(std.text.ascii_lower_str(haystack), needle_lower)
+}
+
+/// Parses an optional `limit` argument in `1..=100`, defaulting to `default_limit`.
+priv fn wm_parse_page_limit(args: std.json.Value, default_limit: u64) -> u64 fails { wrath_mcp.McpError } {
+    let .Some(lim) = wm_arg_opt_u64(args, "limit")? else {
+        return default_limit
+    }
+    if lim == 0u64 || lim > WM_MAX_PAGE_LIMIT {
+        fail wrath_mcp.McpError.InvalidParams { detail: "field 'limit' must be between 1 and 100" }
+    }
+    lim
+}
+
+/// Parses an optional decimal offset `cursor` argument, defaulting to 0.
+priv fn wm_parse_cursor_offset(args: std.json.Value) -> u64 fails { wrath_mcp.McpError } {
+    let .Some(raw) = wm_arg_opt_str(args, "cursor")? else {
+        return 0u64
+    }
+    if raw.len() == 0u64 {
+        return 0u64
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail wrath_mcp.McpError.InvalidParams { detail: "field 'cursor' must be a non-negative integer offset" }
+        }
+    }
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "field 'cursor' must be a non-negative integer offset" }
+        std.Overflow { .. } => fail wrath_mcp.McpError.InvalidParams { detail: "field 'cursor' offset overflow" }
+    }
+}
+
+/// Best-effort GET returning decoded JSON, or None on any non-2xx HTTP status or non-JSON body
+/// without invalidating `sess.index`. Transport errors still propagate and invalidate `sess.index`.
+priv fn wm_hub_get_opt_json(
+    mut sess: WmSession,
+    path_and_query: str,
+) -> Option<std.json.Value> needs { WmHub } fails { wrath_mcp.McpError } {
+    let resp = wm_hub_call(
+        mut sess,
+        wrath_net.NetMethod.Get,
+        path_and_query,
+        "application/json",
+        Option<str>.None,
+        sess.timeout_ms,
+    )?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Option<std.json.Value>.None
+    }
+    try {
+        .Some(std.json.decode_value_bytes(resp.body, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Best-effort GET returning a JSON array (directly or from object field `key`), or None.
+priv fn wm_hub_get_opt_list(
+    mut sess: WmSession,
+    path_and_query: str,
+    key: str,
+) -> Option<std.json.Value> needs { WmHub } fails { wrath_mcp.McpError } {
+    let .Some(val) = wm_hub_get_opt_json(mut sess, path_and_query)? else {
+        return Option<std.json.Value>.None
+    }
+    match val {
+        std.json.Value.List { .. } => .Some(val.clone())
+        std.json.Value.Object { .. } => {
+            if wm_json_get(val, key) is .Some(lv) {
+                if lv is std.json.Value.List { .. } {
+                    return .Some(lv.clone())
+                }
+            }
+            Option<std.json.Value>.None
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Writes `opt` as JSON array field `key`, or an empty `[]` when absent or non-array.
+priv fn wm_write_opt_json_list(mut w: std.json.Writer, key: str, opt: Option<std.json.Value>) {
+    if opt is .Some(v) {
+        if v is std.json.Value.List { .. } {
+            w.field(key, v)
+            return
+        }
+    }
+    w.key(key)
+    w.begin_array()
+    w.end_array()
+}
+
+/// Populates extended metadata on one matching `IndexedDevice` from a `/v1/devices` JSON object.
+priv fn wm_enrich_one_device(mut index: wrath_mcp.McpIndex, item: std.json.Value) {
+    if !(item is std.json.Value.Object { .. }) {
+        return
+    }
+    let tid = wm_json_str(item, "thing_id", "")
+    let id = if tid.len() > 0u64 { tid } else { wm_json_str(item, "id", "") }
+    let path = wm_json_str(item, "path", "")
+    let by_id_opt: Option<u64> = if id.len() > 0u64 {
+        index.by_id.get_cloned(id)
+    } else {
+        Option<u64>.None
+    }
+    let resolved: Option<u64> = match by_id_opt {
+        .Some(i) => .Some(i)
+        .None => if path.len() > 0u64 {
+            index.by_path.get_cloned(path)
+        } else {
+            Option<u64>.None
+        }
+    }
+    let .Some(idx) = resolved else {
+        return
+    }
+    if idx >= index.devices.len() {
+        return
+    }
+    let avail = wm_json_bool(item, "available", true)
+    let avail_str = std.text.ascii_lower_str(wm_json_str(item, "availability", ""))
+    if avail_str == "down" || avail_str == "offline" || avail_str == "unavailable" {
+        avail = false
+    }
+    let room = wm_json_str(item, "room", "")
+    if room.len() == 0u64 {
+        room = wm_json_str(item, "room_name", "")
+    }
+    if room.len() == 0u64 {
+        room = wm_json_str(item, "room_id", "")
+    }
+    let state_text = wm_json_str(item, "state", "")
+    let issue = wm_json_str(item, "issue", "")
+    if issue.len() == 0u64 && !avail {
+        issue = "offline"
+    }
+    let overridden = wm_json_bool(item, "overridden", false)
+    let h_raw = std.text.ascii_lower_str(wm_json_str(item, "hazard", ""))
+    if h_raw.len() == 0u64 {
+        h_raw = std.text.ascii_lower_str(wm_json_str(item, "safety", ""))
+    }
+    let has_critical = index.devices[idx].has_critical
+    let hazard: str = if h_raw == "critical" {
+        "critical"
+    } else if h_raw == "protected_load" || h_raw == "protectedload" {
+        "protected_load"
+    } else if h_raw == "normal" {
+        "normal"
+    } else if has_critical {
+        "critical"
+    } else {
+        "normal"
+    }
+    index.devices[idx].available = avail
+    index.devices[idx].room = move room
+    index.devices[idx].state_text = move state_text
+    index.devices[idx].issue = move issue
+    index.devices[idx].overridden = overridden
+    index.devices[idx].hazard = move hazard
+}
+
+/// Applies one `policies` array entry from `GET /v1/devices?policy=true` to `index`.
+priv fn wm_enrich_one_policy(mut index: wrath_mcp.McpIndex, pol: std.json.Value) {
+    if !(pol is std.json.Value.Object { .. }) {
+        return
+    }
+    let id = wm_json_str(pol, "id", "")
+    if id.len() == 0u64 {
+        return
+    }
+    let .Some(idx) = index.by_id.get_cloned(id) else {
+        return
+    }
+    if idx >= index.devices.len() {
+        return
+    }
+    let h_raw = std.text.ascii_lower_str(wm_json_str(pol, "hazard", ""))
+    if h_raw == "critical" || h_raw == "protected_load" || h_raw == "normal" {
+        index.devices[idx].has_critical = h_raw == "critical"
+        index.devices[idx].hazard = move h_raw
+    }
+    let overridden = match wm_json_get(pol, "active_override") {
+        .Some(std.json.Value.Null) | .None => false
+        .Some(_) => true
+    }
+    index.devices[idx].overridden = overridden
+    match wm_json_get(pol, "commands") {
+        .Some(std.json.Value.List { items: cmds }) => {
+            let existing = std.BTreeSet.new<str>()
+            let ab = index.devices[idx].abilities.clone()
+            for i in 0u64..ab.len() {
+                let _ = existing.insert(ab[i].clone())
+            }
+            for i in 0u64..cmds.len() {
+                let schema = wm_json_str(cmds.get(i), "schema", "")
+                if schema.len() > 0u64 && existing.insert(schema.clone()) {
+                    ab.push(move schema)
+                }
+            }
+            index.devices[idx].abilities = move ab
+        }
+        .Some(_) | .None => ()
+    }
+}
+
+/// Enriches `index` in place with availability, room, state, issue, override, hazard, and
+/// command abilities parsed from the raw `GET /v1/devices?policy=true` JSON payload.
+priv fn wm_enrich_index_from_devices_json(mut index: wrath_mcp.McpIndex, raw_devices: std.json.Value) {
+    let list_opt: Option<std.json.Value> = match raw_devices {
+        std.json.Value.List { .. } => .Some(raw_devices.clone())
+        std.json.Value.Object { .. } => wm_json_get(raw_devices, "devices")
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                wm_enrich_one_device(mut index, items.get(i))
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    match wm_json_get(raw_devices, "policies") {
+        .Some(std.json.Value.List { items: pols }) => {
+            for i in 0u64..pols.len() {
+                wm_enrich_one_policy(mut index, pols.get(i))
+            }
+        }
+        .Some(_) | .None => ()
+    }
+}
+
+/// Returns the normalized integration state label (wire field `state` first, then `status`).
+priv fn wm_integration_state(item: std.json.Value) -> str {
+    let st = std.text.ascii_lower_str(std.text.trim(wm_json_str(item, "state", "")))
+    if st.len() == 0u64 {
+        st = std.text.ascii_lower_str(std.text.trim(wm_json_str(item, "status", "")))
+    }
+    if st == "error"
+        || st == "failed"
+        || st == "degraded"
+        || st == "unhealthy"
+        || st == "starting"
+        || st == "running"
+        || st == "retrying"
+        || st == "stopped"
+        || st == "connected"
+        || st == "disconnected"
+        || st == "ok"
+    {
+        st
+    } else {
+        "unknown"
+    }
+}
+
+/// Returns true if an integration JSON object reports a failing `state` or `status`.
+priv fn wm_integration_has_error(item: std.json.Value) -> bool {
+    let st = wm_integration_state(item)
+    st == "error" || st == "failed" || st == "degraded" || st == "unhealthy"
+}
+
+/// Writes `rooms` as a JSON array with untrusted names isolated under `untrusted`.
+priv fn wm_write_safe_rooms(mut w: std.json.Writer, opt: Option<std.json.Value>) {
+    w.key("rooms")
+    w.begin_array()
+    match opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                if !(item is std.json.Value.Object { .. }) {
+                    continue
+                }
+                let count_opt: Option<u64> = match wm_json_get(item, "device_count") {
+                    .Some(v) => v.as_u64()
+                    .None => Option<u64>.None
+                }
+                let dev_count: u64 = match count_opt {
+                    .Some(n) => n
+                    .None => match wm_json_get(item, "devices") {
+                        .Some(std.json.Value.List { items: ds }) => ds.len()
+                        .Some(_) | .None => 0u64
+                    }
+                }
+                w.begin_object()
+                w.field_str("id", wm_json_str(item, "id", ""))
+                w.field_u64("device_count", dev_count)
+                w.key("untrusted")
+                w.begin_object()
+                w.field_str("name", wm_json_str(item, "name", ""))
+                w.end_object()
+                w.end_object()
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+}
+
+/// Writes `integrations` as a JSON array with untrusted `id`, `name`, and `detail` isolated under `untrusted`.
+priv fn wm_write_safe_integrations(mut w: std.json.Writer, opt: Option<std.json.Value>) {
+    w.key("integrations")
+    w.begin_array()
+    match opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                if !(item is std.json.Value.Object { .. }) {
+                    continue
+                }
+                let detail = wm_json_str(item, "detail", "")
+                if detail.len() == 0u64 {
+                    detail = wm_json_str(item, "message", "")
+                }
+                w.begin_object()
+                w.field_str("state", wm_integration_state(item))
+                w.field_bool("enabled", wm_json_bool(item, "enabled", false))
+                w.field_str("source", wm_json_str(item, "source", ""))
+                w.key("untrusted")
+                w.begin_object()
+                w.field_str("id", wm_json_str(item, "id", ""))
+                w.field_str("name", wm_json_str(item, "name", ""))
+                w.field_str("detail", detail)
+                w.end_object()
+                w.end_object()
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+}
+
+/// Writes `approvals` as a JSON array with untrusted `reason` isolated under `untrusted`.
+priv fn wm_write_safe_approvals(mut w: std.json.Writer, opt: Option<std.json.Value>) {
+    w.key("approvals")
+    w.begin_array()
+    match opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                if !(item is std.json.Value.Object { .. }) {
+                    continue
+                }
+                let path = wm_json_str(item, "path", "")
+                if path.len() == 0u64 {
+                    path = wm_json_str(item, "device_path", "")
+                }
+                let actor_id = wm_json_str(item, "actor_id", "")
+                if actor_id.len() == 0u64 {
+                    actor_id = wm_json_str(item, "principal", "")
+                }
+                if actor_id.len() == 0u64 {
+                    actor_id = wm_json_str(item, "requested_by", "")
+                }
+                w.begin_object()
+                w.field_str("id", wm_json_str(item, "id", ""))
+                w.field_str("status", wm_json_str(item, "status", "pending"))
+                w.field_str("path", path)
+                w.field_str("schema", wm_json_str(item, "schema", ""))
+                w.field_str("actor_id", actor_id)
+                w.key("untrusted")
+                w.begin_object()
+                w.field_str("reason", wm_json_str(item, "reason", ""))
+                w.end_object()
+                w.end_object()
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+}
+
+/// Writes an issue object for a single unavailable or faulty device, isolating untrusted `name` and `issue` text.
+priv fn wm_write_device_issue(mut w: std.json.Writer, d: wrath_mcp.IndexedDevice) {
+    w.begin_object()
+    w.field_str("kind", "device")
+    w.field_str("id", d.thing_id)
+    w.field_str("path", d.path)
+    w.field_bool("available", d.available)
+    w.key("untrusted")
+    w.begin_object()
+    w.field_str("name", d.display_name)
+    if d.issue.len() > 0u64 {
+        w.field_str("issue", d.issue)
+    } else {
+        w.field_str("issue", "offline")
+    }
+    w.end_object()
+    w.end_object()
+}
+
+/// Writes an issue object for a failing integration, isolating untrusted `id`, `name`, and `detail` text.
+priv fn wm_write_integration_issue(mut w: std.json.Writer, item: std.json.Value) {
+    let detail = wm_json_str(item, "detail", "")
+    if detail.len() == 0u64 {
+        detail = wm_json_str(item, "message", "")
+    }
+    w.begin_object()
+    w.field_str("kind", "integration")
+    w.field_str("state", wm_integration_state(item))
+    w.key("untrusted")
+    w.begin_object()
+    w.field_str("id", wm_json_str(item, "id", ""))
+    w.field_str("name", wm_json_str(item, "name", ""))
+    w.field_str("detail", detail)
+    w.end_object()
+    w.end_object()
+}
+
+/// Handles `home_status` by refreshing devices, fetching required `/v1/hub` and `/v1/health`,
+/// best-effort fetching `/v1/rooms`, `/v1/integrations`, and `/v1/approvals`, and emitting a digest.
+priv fn wm_tool_home_status_full(mut sess: WmSession) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    wm_refresh_index(mut sess)?
+    let hub = wm_hub_get_json(mut sess, "/v1/hub")?
+    let health = wm_hub_get_json(mut sess, "/v1/health")?
+    let rooms_opt = wm_hub_get_opt_list(mut sess, "/v1/rooms", "rooms")?
+    let ints_opt = wm_hub_get_opt_list(mut sess, "/v1/integrations", "integrations")?
+    let apps_opt = wm_hub_get_opt_list(mut sess, "/v1/approvals", "approvals")?
+
+    let critical: u64 = 0u64
+    let issue_count: u64 = 0u64
+    for i in 0u64..sess.index.devices.len() {
+        let d = sess.index.devices[i]
+        if d.has_critical {
+            critical += 1u64
+        }
+        if !d.available || d.issue.len() > 0u64 {
+            issue_count += 1u64
+        }
+    }
+    match ints_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                if wm_integration_has_error(items.get(i)) {
+                    issue_count += 1u64
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field("index_state", sess.index.state)
+    w.field_u64("revision", sess.index.revision)
+    w.field_u64("device_count", sess.index.devices.len())
+    w.field_u64("critical_device_count", critical)
+    w.field_u64("schema_count", sess.reg.by_tag.len())
+    w.field("hub", hub)
+    w.field("health", health)
+    w.field_u64("issue_count", issue_count)
+    w.key("issues")
+    w.begin_array()
+    for i in 0u64..sess.index.devices.len() {
+        let d = sess.index.devices[i]
+        if !d.available || d.issue.len() > 0u64 {
+            wm_write_device_issue(mut w, d)
+        }
+    }
+    match ints_opt {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let it = items.get(i)
+                if wm_integration_has_error(it) {
+                    wm_write_integration_issue(mut w, it)
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+    wm_write_safe_rooms(mut w, rooms_opt)
+    wm_write_safe_integrations(mut w, ints_opt)
+    w.key("overrides")
+    w.begin_array()
+    for i in 0u64..sess.index.devices.len() {
+        let d = sess.index.devices[i]
+        if d.overridden {
+            w.begin_object()
+            w.field_str("id", d.thing_id)
+            w.field_str("path", d.path)
+            w.key("untrusted")
+            w.begin_object()
+            w.field_str("name", d.display_name)
+            w.end_object()
+            w.end_object()
+        }
+    }
+    w.end_array()
+    wm_write_safe_approvals(mut w, apps_opt)
+    w.end_object()
+    w.finish()
+}
+
+/// Returns true if any trait tag on `d` contains `needle_lower` (case-insensitive ASCII).
+priv fn wm_device_has_trait_ci(d: wrath_mcp.IndexedDevice, needle_lower: str) -> bool {
+    for i in 0u64..d.traits.len() {
+        if wm_ascii_contains_ci(d.traits[i], needle_lower) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates all `list_devices` filter criteria against one `IndexedDevice`.
+priv fn wm_device_matches_filters(
+    d: wrath_mcp.IndexedDevice,
+    room_lo: str,
+    kind_filter: Option<wrath_traits.DeviceKind>,
+    trait_lo: str,
+    hazard_filter: str,
+    avail_filter: Option<bool>,
+    has_issue_filter: Option<bool>,
+    overridden_filter: Option<bool>,
+    query_lo: str,
+) -> bool {
+    if room_lo.len() > 0u64 && !std.text.eq_ignore_ascii_case(d.room, room_lo) {
+        return false
+    }
+    if kind_filter is .Some(kf) {
+        if d.kind != kf {
+            return false
+        }
+    }
+    if trait_lo.len() > 0u64 && !wm_device_has_trait_ci(d, trait_lo) {
+        return false
+    }
+    if hazard_filter.len() > 0u64 && d.hazard != hazard_filter {
+        return false
+    }
+    if avail_filter is .Some(af) {
+        if d.available != af {
+            return false
+        }
+    }
+    if has_issue_filter is .Some(hif) {
+        let dev_has_issue = !d.available || d.issue.len() > 0u64
+        if dev_has_issue != hif {
+            return false
+        }
+    }
+    if overridden_filter is .Some(ovf) {
+        if d.overridden != ovf {
+            return false
+        }
+    }
+    if query_lo.len() > 0u64 {
+        let hit = wm_ascii_contains_ci(d.display_name, query_lo)
+            || wm_ascii_contains_ci(d.path, query_lo)
+            || wm_ascii_contains_ci(d.thing_id, query_lo)
+            || wm_ascii_contains_ci(d.room, query_lo)
+        if !hit {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes one filtered device summary for `list_devices`, isolating untrusted text under `untrusted`.
+priv fn wm_write_listed_device(mut w: std.json.Writer, d: wrath_mcp.IndexedDevice, include_actions: bool) {
+    w.begin_object()
+    w.field_str("id", d.thing_id)
+    w.field_str("thing_id", d.thing_id)
+    w.field_str("path", d.path)
+    w.field("kind", d.kind)
+    w.field_bool("available", d.available)
+    w.field_str("hazard", d.hazard)
+    w.field_str("state", d.state_text)
+    w.field_bool("overridden", d.overridden)
+    w.field("traits", d.traits)
+    if include_actions {
+        w.field("abilities", d.abilities)
+        w.field("actions", d.abilities)
+    }
+    w.field_bool("has_critical", d.has_critical)
+    w.key("untrusted")
+    w.begin_object()
+    w.field_str("name", d.display_name)
+    w.field_str("display_name", d.display_name)
+    if d.room.len() > 0u64 {
+        w.field_str("room", d.room)
+    }
+    if d.issue.len() > 0u64 {
+        w.field_str("issue", d.issue)
+    }
+    if d.summary.len() > 0u64 {
+        w.field_str("summary", d.summary)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+/// Handles `list_devices` honoring all 11 schema parameters (`room`, `kind`, `trait`, `hazard`,
+/// `available`, `has_issue`, `overridden`, `query`, `include_actions`, `limit`, `cursor`).
+priv fn wm_tool_list_devices_full(
+    mut sess: WmSession,
+    _ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    if wm_json_get(args, "room") is .Some(std.json.Value.Null) { fail wrath_mcp.McpError.InvalidParams { detail: "field 'room' must be a string" } }
+    let room_lo = match wm_arg_opt_str(args, "room")? {
+        .Some(r) => std.text.ascii_lower_str(r)
+        .None => ""
+    }
+    let kind_filter: Option<wrath_traits.DeviceKind> = match wm_arg_opt_str(args, "kind")? {
+        .None => Option<wrath_traits.DeviceKind>.None
+        .Some(raw) => match wm_parse_device_kind(raw) {
+            .Some(k) => .Some(k)
+            .None => fail wrath_mcp.McpError.InvalidParams {
+                detail: "unknown device kind: ${wrath_sdk.sanitize_name(raw, WM_MAX_ECHO_BYTES)}"
+            }
+        }
+    }
+    let trait_lo = match wm_arg_opt_str(args, "trait")? {
+        .Some(t) => std.text.ascii_lower_str(t)
+        .None => ""
+    }
+    let hazard_filter: str = match wm_arg_opt_str(args, "hazard")? {
+        .None => ""
+        .Some(h) => {
+            if h == "normal" || h == "protected_load" || h == "critical" {
+                h.clone()
+            } else {
+                fail wrath_mcp.McpError.InvalidParams {
+                    detail: "field 'hazard' must be 'normal', 'protected_load', or 'critical'"
+                }
+            }
+        }
+    }
+    let avail_filter = wm_arg_opt_bool(args, "available")?
+    let has_issue_filter = wm_arg_opt_bool(args, "has_issue")?
+    let overridden_filter = wm_arg_opt_bool(args, "overridden")?
+    let query_lo = match wm_arg_opt_str(args, "query")? {
+        .Some(q) => std.text.ascii_lower_str(q)
+        .None => ""
+    }
+    let include_actions = match wm_arg_opt_bool(args, "include_actions")? {
+        .Some(b) => b
+        .None => false
+    }
+    let limit = wm_parse_page_limit(args, WM_DEFAULT_DEVICE_LIMIT)?
+    let offset = wm_parse_cursor_offset(args)?
+
+    wm_refresh_index(mut sess)?
+
+    let matched: Vec<u64> = []
+    for i in 0u64..sess.index.devices.len() {
+        let d = sess.index.devices[i]
+        if wm_device_matches_filters(
+            d,
+            room_lo,
+            kind_filter,
+            trait_lo,
+            hazard_filter,
+            avail_filter,
+            has_issue_filter,
+            overridden_filter,
+            query_lo,
+        ) {
+            matched.push(i)
+        }
+    }
+    let total = matched.len()
+    let start = if offset > total { total } else { offset }
+    let end = std.num.min<u64>(std.u64.saturating_add(start, limit), total)
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("devices")
+    w.begin_array()
+    for i in start..end {
+        wm_write_listed_device(mut w, sess.index.devices[matched[i]], include_actions)
+    }
+    w.end_array()
+    if end < total {
+        w.field_str("next_cursor", "$end")
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Resolves a device query and formats its detail JSON without holding a view borrow across I/O.
+priv fn wm_format_device_for_query(
+    sess: WmSession,
+    query: str,
+) -> str fails { wrath_mcp.McpError } {
+    let dev = wrath_mcp.mcp_index_find(sess.index, query)?
+    wrath_mcp.mcp_format_device_detail(sess.reg, dev)
+}
+
+/// Handles `get_device`, rejecting unsupported `history`/`from` queries without calling SSE `/v1/events`.
+priv fn wm_tool_get_device_full(
+    mut sess: WmSession,
+    _ctx: wrath_mcp.McpContext,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    let query = wm_arg_req_str(args, "device", "query")?
+    if wm_json_get(args, "history") is .Some(_) || wm_json_get(args, "from") is .Some(_) {
+        fail wrath_mcp.McpError.InvalidParams {
+            detail: "device history queries ('history'/'from') are not yet supported by this hub"
+        }
+    }
+    wm_refresh_index(mut sess)?
+    wm_format_device_for_query(sess, query)?
+}
+
+/// Returns true if a scene JSON object belongs to `room_filter` (case-insensitive ASCII),
+/// checking the scene's optional `room`/`room_id` and any member's indexed device room.
+priv fn wm_scene_matches_room(item: std.json.Value, room_filter: str, index: wrath_mcp.McpIndex) -> bool {
+    if room_filter.len() == 0u64 {
+        return true
+    }
+    let sr = wm_json_str(item, "room", "")
+    if sr.len() > 0u64 && std.text.eq_ignore_ascii_case(sr, room_filter) {
+        return true
+    }
+    let srid = wm_json_str(item, "room_id", "")
+    if srid.len() > 0u64 && std.text.eq_ignore_ascii_case(srid, room_filter) {
+        return true
+    }
+    match wm_json_get(item, "members") {
+        .Some(std.json.Value.List { items: ms }) => {
+            for i in 0u64..ms.len() {
+                let mpath = wm_json_str(ms.get(i), "path", "")
+                if mpath.len() == 0u64 {
+                    continue
+                }
+                if index.by_path.get_cloned(mpath) is .Some(didx) {
+                    if didx < index.devices.len() {
+                        let d = index.devices[didx]
+                        if d.room.len() > 0u64 && std.text.eq_ignore_ascii_case(d.room, room_filter) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    false
+}
+
+/// Writes one scene entry for `list_scenes`, isolating untrusted name text.
+priv fn wm_write_scene_entry(mut w: std.json.Writer, item: std.json.Value, include_members: bool) {
+    let members_opt = wm_json_get(item, "members")
+    let mcount: u64 = match members_opt {
+        .Some(std.json.Value.List { items: ms }) => ms.len()
+        .Some(_) | .None => 0u64
+    }
+    w.begin_object()
+    w.field_str("id", wm_json_str(item, "id", ""))
+    let sr = wm_json_str(item, "room", "")
+    if sr.len() > 0u64 {
+        w.field_str("room", sr)
+    }
+    w.field_u64("member_count", mcount)
+    if include_members {
+        wm_write_opt_json_list(mut w, "members", members_opt)
+    }
+    w.key("untrusted")
+    w.begin_object()
+    w.field_str("name", wm_json_str(item, "name", ""))
+    w.end_object()
+    w.end_object()
+}
+
+/// Handles `list_scenes`, honoring `room`, `include_members`, `limit`, and `cursor`.
+/// Returns an empty list on HTTP 403 `not_allowed`.
+priv fn wm_tool_list_scenes_full(
+    mut sess: WmSession,
+    args: std.json.Value,
+) -> str needs { WmHub } fails { wrath_mcp.McpError } {
+    if wm_json_get(args, "room") is .Some(std.json.Value.Null) { fail wrath_mcp.McpError.InvalidParams { detail: "field 'room' must be a string" } }
+    let room_filter = match wm_arg_opt_str(args, "room")? {
+        .Some(r) => r.clone()
+        .None => ""
+    }
+    let include_members = match wm_arg_opt_bool(args, "include_members")? {
+        .Some(b) => b
+        .None => false
+    }
+    let limit = wm_parse_page_limit(args, WM_MAX_PAGE_LIMIT)?
+    let offset = wm_parse_cursor_offset(args)?
+
+    if room_filter.len() > 0u64 {
+        wm_ensure_index_ready(mut sess)?
+    }
+    let scenes_res = wm_hub_get_json_checked(mut sess, "/v1/scenes")?
+    let val = match move scenes_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return "{\"scenes\":[]}"
+    }
+    let list_opt: Option<std.json.Value> = match val {
+        .List { .. } => .Some(val.clone())
+        .Object { .. } => wm_json_get(val, "scenes")
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("scenes")
+    w.begin_array()
+    let has_more = false
+    let next_off: u64 = 0u64
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            let matched: Vec<u64> = []
+            for i in 0u64..items.len() {
+                if wm_scene_matches_room(items.get(i), room_filter, sess.index) {
+                    matched.push(i)
+                }
+            }
+            let total = matched.len()
+            let start = if offset > total { total } else { offset }
+            let end = std.num.min<u64>(std.u64.saturating_add(start, limit), total)
+            for i in start..end {
+                wm_write_scene_entry(mut w, items.get(matched[i]), include_members)
+            }
+            if end < total {
+                has_more = true
+                next_off = end
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+    if has_more {
+        w.field_str("next_cursor", "$next_off")
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Returns true if a routine JSON object matches the requested lifecycle filter (`active` or `paused`).
+priv fn wm_routine_matches_lifecycle(item: std.json.Value, want: str) -> bool {
+    if want.len() == 0u64 {
+        return true
+    }
+    let enabled = wm_json_bool(item, "enabled", false)
+    if want == "active" {
+        enabled
+    } else if want == "paused" {
+        !enabled
+    } else {
+        false
+    }
+}
+
+/// Writes one routine summary for `list_routines`, isolating untrusted name text.
+priv fn wm_write_routine_summary(mut w: std.json.Writer, item: std.json.Value) {
+    w.begin_object()
+    w.field_str("id", wm_json_str(item, "id", ""))
+    w.field_bool("enabled", wm_json_bool(item, "enabled", false))
+    if wm_json_get(item, "trigger") is .Some(tr) {
+        w.field("trigger", tr)
+    }
+    if wm_json_get(item, "lifecycle") is .Some(lc) {
+        w.field("lifecycle", lc)
+    }
+    w.key("untrusted")
+    w.begin_object()
+    w.field_str("name", wm_json_str(item, "name", ""))
+    w.end_object()
+    w.end_object()
+}
+
+/// Handles `list_routines`, honoring `lifecycle`, `limit`, and `cursor`.
+priv fn wm_tool_list_routines_full(
+    mut sess: WmSession,
+    args: std.json.Value,
+) -> WmToolOut needs { WmHub } fails { wrath_mcp.McpError } {
+    if wm_json_get(args, "lifecycle") is .Some(std.json.Value.Null) { fail wrath_mcp.McpError.InvalidParams { detail: "field 'lifecycle' must be a string" } }
+    let lifecycle_filter: str = match wm_arg_opt_str(args, "lifecycle")? {
+        .None => ""
+        .Some(lc) => {
+            if lc == "active" || lc == "paused" {
+                lc.clone()
+            } else {
+                fail wrath_mcp.McpError.InvalidParams {
+                    detail: "lifecycle must be 'active' or 'paused'"
+                }
+            }
+        }
+    }
+    let limit = wm_parse_page_limit(args, WM_MAX_PAGE_LIMIT)?
+    let offset = wm_parse_cursor_offset(args)?
+
+    let res = wm_hub_get_json_checked(mut sess, "/v1/routines")?
+    let val = match move res {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            return WmToolOut.Err { payload: wm_not_allowed_json(error, WM_ROUTINES_DENIED_MSG, false) }
+        }
+    }
+    let list_opt: Option<std.json.Value> = match val {
+        .List { .. } => .Some(val.clone())
+        .Object { .. } => wm_json_get(val, "routines")
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<std.json.Value>.None
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("routines")
+    w.begin_array()
+    let has_more = false
+    let next_off: u64 = 0u64
+    match list_opt {
+        .Some(std.json.Value.List { items }) => {
+            let matched: Vec<u64> = []
+            for i in 0u64..items.len() {
+                if wm_routine_matches_lifecycle(items.get(i), lifecycle_filter) {
+                    matched.push(i)
+                }
+            }
+            let total = matched.len()
+            let start = if offset > total { total } else { offset }
+            let end = std.num.min<u64>(std.u64.saturating_add(start, limit), total)
+            for i in start..end {
+                wm_write_routine_summary(mut w, items.get(matched[i]))
+            }
+            if end < total {
+                has_more = true
+                next_off = end
+            }
+        }
+        .Some(_) | .None => ()
+    }
+    w.end_array()
+    if has_more {
+        w.field_str("next_cursor", "$next_off")
+    }
+    w.end_object()
+    WmToolOut.Ok { payload: w.finish() }
+}

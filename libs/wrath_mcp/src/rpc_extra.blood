@@ -1,0 +1,179 @@
+namespace wrath_mcp
+
+priv const MC_FLOW_SPEC_URI: str = "wrath://spec/flow-v1"
+priv const MC_FLOW_SPEC_META_JSON: str = "{\"uri\":\"wrath://spec/flow-v1\",\"name\":\"Wrath Flow v1 Spec\",\"mimeType\":\"application/json\"}"
+priv const MC_RESOURCES_LIST_JSON: str = "{\"resources\":[{\"uri\":\"wrath://spec/flow-v1\",\"name\":\"Wrath Flow v1 Spec\",\"mimeType\":\"application/json\"}]}"
+priv const MC_RESOURCE_TEMPLATES_LIST_JSON: str = "{\"resourceTemplates\":[]}"
+priv const MC_FLOW_SPEC_TEXT: str = "{\"version\":\"flow-v1\",\"type\":\"object\",\"required\":[\"name\",\"trigger\",\"actions\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"trigger\":{\"type\":\"object\",\"description\":\"Event, cron, or sun trigger.\"},\"conditions\":{\"type\":\"array\",\"description\":\"Optional guard conditions.\"},\"actions\":{\"type\":\"array\",\"description\":\"Ordered request, emit-fact, or scene actions.\"}}}"
+priv const MC_ERR_RESOURCE_NOT_FOUND: i32 = -32002i32
+
+/// Renders the MCP initialize result advertising supported tools and resources capabilities.
+priv fn mc_initialize_result_json_impl(params_json: str) -> str {
+    let ver = mc_negotiate_protocol_version(params_json)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", ver)
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.key("resources")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", "wrath-mcp")
+    w.field_str("version", "0.1.0")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Handles `resources/read`, returning the flow-v1 spec document or JSON-RPC -32002 for unknown URIs.
+priv fn mc_handle_resources_read(id: JsonRpcId, params_json: str) -> JsonRpcResponse {
+    let src = if params_json.len() == 0u64 { "{}" } else { params_json }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(src, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(parsed) = parsed_opt else {
+        return mcp_rpc_err(id, MC_ERR_INVALID_PARAMS, "resources/read params must be valid JSON")
+    }
+    if mc_has_dup_keys(parsed) {
+        return mcp_rpc_err(id, MC_ERR_INVALID_PARAMS, "duplicate key in resources/read params")
+    }
+    let uri_res: Result<Option<str>, McpError> = try mc_obj_get_opt_str(parsed, "uri")
+    let uri_opt = match move uri_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => return mcp_rpc_err(id, mc_error_code(error), mc_error_message(error))
+    }
+    let .Some(uri) = uri_opt else {
+        return mcp_rpc_err(id, MC_ERR_INVALID_PARAMS, "missing required string field 'uri'")
+    }
+    if uri == MC_FLOW_SPEC_URI {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("contents")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("uri", MC_FLOW_SPEC_URI)
+        w.field_str("mimeType", "application/json")
+        w.field_str("text", MC_FLOW_SPEC_TEXT)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        return mcp_rpc_ok(id, w.finish())
+    }
+    mcp_rpc_err(id, MC_ERR_RESOURCE_NOT_FOUND, "unknown resource URI")
+}
+
+/// Handles `server/discover` by combining the frozen static tool catalog, resources, and empty events list.
+priv fn mc_handle_server_discover(id: JsonRpcId) -> JsonRpcResponse {
+    let raw = mcp_tools_list_json()
+    let tools_arr = if std.text.starts_with(raw, "{\"tools\":") && std.text.ends_with(raw, "}") {
+        raw[9u64..raw.len() - 1u64].clone()
+    } else {
+        "[]"
+    }
+    let out = "{\"tools\":$tools_arr,\"resources\":[$MC_FLOW_SPEC_META_JSON],\"events\":[]}"
+    mcp_rpc_ok(id, out)
+}
+
+/// Dispatches MCP resource, discovery, and unsupported event subscription JSON-RPC methods.
+priv fn mc_dispatch_extra_method(req: JsonRpcRequest, id: JsonRpcId) -> Option<JsonRpcResponse> {
+    if req.method == "resources/list" {
+        return Option<JsonRpcResponse>.Some(mcp_rpc_ok(id, MC_RESOURCES_LIST_JSON))
+    }
+    if req.method == "resources/templates/list" {
+        return Option<JsonRpcResponse>.Some(mcp_rpc_ok(id, MC_RESOURCE_TEMPLATES_LIST_JSON))
+    }
+    if req.method == "resources/read" {
+        return Option<JsonRpcResponse>.Some(mc_handle_resources_read(id, req.params_json))
+    }
+    if req.method == "server/discover" {
+        return Option<JsonRpcResponse>.Some(mc_handle_server_discover(id))
+    }
+    if req.method == "events/subscribe" || req.method == "events/unsubscribe" {
+        return Option<JsonRpcResponse>.Some(
+            mcp_rpc_err(id, MC_ERR_METHOD_NOT_FOUND, "event subscriptions are not supported by this stdio server"),
+        )
+    }
+    Option<JsonRpcResponse>.None
+}
+
+/// Rejects `args` with `InvalidParams` when either removed key is present (including JSON `null`).
+priv fn mc_reject_removed_args(args: std.json.Value, key_a: str, key_b: str, detail: str) fails { McpError } {
+    if mc_obj_get(args, key_a) is .Some(_) || mc_obj_get(args, key_b) is .Some(_) {
+        fail .InvalidParams { detail: detail.clone() }
+    }
+}
+
+/// Returns true when `scene` has a member indexed in `room_filter` (ASCII case-insensitive),
+/// or when `room_filter` is absent or empty.
+priv fn mc_scene_matches_room(scene: McpScene, room_filter: Option<str>, index: McpIndex) -> bool {
+    if room_filter is .Some(want) {
+        if want.len() == 0u64 {
+            return true
+        }
+        for i in 0u64..scene.members.len() {
+            let m = scene.members[i]
+            if m.path.len() == 0u64 {
+                continue
+            }
+            if index.by_path.get_cloned(m.path) is .Some(didx) {
+                if didx < index.devices.len() {
+                    let d = index.devices[didx]
+                    if d.room.len() > 0u64 && std.text.eq_ignore_ascii_case(d.room, want) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    true
+}
+
+/// Returns `None` only when `key` is absent; fails `InvalidParams` on `null` or any non-string value.
+priv fn mc_obj_get_opt_str_strict(args: std.json.Value, key: str) -> Option<str> fails { McpError } {
+    if args is std.json.Value.Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..n {
+            if keys.get(i) == key {
+                match values.get(i) {
+                    std.json.Value.Str { value } => return Option<str>.Some(value.clone())
+                    _ => fail .InvalidParams { detail: "field '${key}' must be a string" }
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Parses an optional `lifecycle` filter (`"active"` -> `Some(true)`, `"paused"` -> `Some(false)`).
+/// Returns `None` only when omitted, and fails `InvalidParams` for `null` or any other value.
+priv fn mc_parse_lifecycle_filter(args: std.json.Value) -> Option<bool> fails { McpError } {
+    match mc_obj_get_opt_str_strict(args, "lifecycle")? {
+        .None => Option<bool>.None
+        .Some(lc) => {
+            if lc == "active" {
+                Option<bool>.Some(true)
+            } else if lc == "paused" {
+                Option<bool>.Some(false)
+            } else {
+                fail .InvalidParams { detail: "lifecycle must be 'active' or 'paused'" }
+            }
+        }
+    }
+}
+
+/// Returns true when `rt` matches the parsed `lifecycle` filter (`None` = any).
+priv fn mc_routine_matches_lifecycle(rt: McpRoutine, lifecycle: Option<bool>) -> bool {
+    if lifecycle is .Some(want_enabled) {
+        return rt.enabled == want_enabled
+    }
+    true
+}

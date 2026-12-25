@@ -6,18 +6,23 @@ pub const WRATH_MCP_VERSION: str = "0.1.0"
 priv const WM_DEFAULT_HOST: str = "127.0.0.1"
 priv const WM_DEFAULT_PORT: u16 = 8787u16
 priv const WM_HTTP_DEFAULT_PORT: u16 = 80u16
+priv const WM_HTTPS_DEFAULT_PORT: u16 = 443u16
 priv const WM_HTTP_SCHEME_LEN: u64 = 7u64
+priv const WM_HTTPS_SCHEME_LEN: u64 = 8u64
 priv const WM_MAX_PORT: u64 = 65535u64
 priv const WM_DEFAULT_TIMEOUT_MS: u64 = 60_000u64
 priv const WM_MAX_LINE_BYTES: u64 = 1_048_576u64
 priv const WM_MAX_CONFIG_BYTES: u64 = 33_554_432u64
 priv const WM_MISSING_TOKEN_MSG: str = "missing agent access token; set WRATH_AGENT_TOKEN or pass --token (the hub's own root/access token is never used)"
+priv const WM_V6_PLAIN_HTTP_MSG: str = "IPv6 literal '[::1]' is not supported for plain http:// (use 127.0.0.1 or localhost)"
 
 /// Parsed CLI options for the standalone wrath-mcp stdio bridge.
 @derive(Eq, Show)
 priv struct WmOptions {
     host: str
     port: u16
+    use_tls: bool = false
+    allow_insecure_http: bool = false
     url: Option<str>
     token: Option<str>
     config_path: Option<str>
@@ -43,6 +48,8 @@ priv fn wm_default_options() -> WmOptions {
     WmOptions {
         host: WM_DEFAULT_HOST
         port: WM_DEFAULT_PORT
+        use_tls: false
+        allow_insecure_http: false
         url: Option<str>.None
         token: Option<str>.None
         config_path: Option<str>.None
@@ -117,53 +124,97 @@ priv fn wm_parse_port(raw: str, label: str) -> u16 fails { WmError } {
     p.to_u16()
 }
 
-/// Returns true if s starts with ASCII case-insensitive "http://".
-priv fn wm_starts_with_http(s: str) -> bool {
-    if s.len() < WM_HTTP_SCHEME_LEN {
+/// Returns true if s starts with ASCII case-insensitive `prefix` (ASCII-only prefix).
+priv fn wm_starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let n = prefix.len()
+    if s.len() < n {
         return false
     }
-    for i in 0u64..WM_HTTP_SCHEME_LEN {
+    for i in 0u64..n {
         if s.byte(i) >= 128u8 {
             return false
         }
     }
-    std.text.eq_ignore_ascii_case(s[0u64..WM_HTTP_SCHEME_LEN].clone(), "http://")
+    std.text.eq_ignore_ascii_case(s[0u64..n].clone(), prefix)
 }
 
-/// Returns true iff host is a literal loopback IP address (127.0.0.0/8 or ::1),
-/// never a hostname such as localhost or an IPv4-mapped IPv6 address (matching Rust IpAddr::is_loopback).
-priv fn wm_is_literal_loopback(host: str) -> bool {
+/// Parses a bare IPv4 or IPv6 literal without failing.
+priv fn wm_try_parse_ip(raw: str) -> Option<std.sys.IpAddr> {
+    if raw.len() == 0u64 {
+        return Option<std.sys.IpAddr>.None
+    }
+    try {
+        .Some(std.sys.IpAddr.parse(raw)?)
+    } catch {
+        std.Malformed { .. } => Option<std.sys.IpAddr>.None
+    }
+}
+
+/// Returns true iff `v6` is the IPv6 loopback address `::1`.
+priv fn wm_is_v6_loopback_addr(v6: std.sys.Ipv6Addr) -> bool {
+    let o: [u8; 16] = v6.octets()
+    for i in 0u64..15u64 {
+        if o[i] != 0u8 {
+            return false
+        }
+    }
+    o[15u64] == 1u8
+}
+
+/// Trims whitespace, strips matching `[...]` brackets, and unwraps strictly IPv4-mapped
+/// IPv6 literals (`::ffff:0:0/96`) to canonical dotted-quad IPv4 text.
+priv fn wm_unwrap_host(host: str) -> str {
     let trimmed = std.text.trim(host)
     if trimmed.len() == 0u64 {
-        return false
+        return ""
     }
     let inner: str = if std.text.starts_with(trimmed, "[") && std.text.ends_with(trimmed, "]") {
         if trimmed.len() < 3u64 {
-            return false
+            return trimmed
         }
         trimmed[1u64..trimmed.len() - 1u64].clone()
     } else {
         trimmed.clone()
     }
-    let parsed: Option<std.sys.IpAddr> = try {
-        .Some(std.sys.IpAddr.parse(inner)?)
-    } catch {
-        std.Malformed { .. } => Option<std.sys.IpAddr>.None
+    match wm_try_parse_ip(inner) {
+        .Some(std.sys.IpAddr.V6(v6)) => {
+            let o: [u8; 16] = v6.octets()
+            let zero_prefix = true
+            for i in 0u64..10u64 {
+                if o[i] != 0u8 {
+                    zero_prefix = false
+                    break
+                }
+            }
+            if zero_prefix && o[10u64] == 0xFFu8 && o[11u64] == 0xFFu8 {
+                let v4 = std.sys.Ipv4Addr.from_octets([o[12u64], o[13u64], o[14u64], o[15u64]])
+                return v4.text()
+            }
+            inner
+        }
+        .Some(std.sys.IpAddr.V4(_)) | .None => inner
     }
-    match parsed {
+}
+
+/// Returns true iff `host` (with optional `[...]` brackets) is the IPv6 loopback literal `::1`.
+priv fn wm_is_v6_loopback(host: str) -> bool {
+    let inner = wm_unwrap_host(host)
+    match wm_try_parse_ip(inner) {
+        .Some(std.sys.IpAddr.V6(v6)) => wm_is_v6_loopback_addr(v6)
+        .Some(std.sys.IpAddr.V4(_)) | .None => false
+    }
+}
+
+/// Returns true iff host is a literal loopback IP address (127.0.0.0/8, unwrapped
+/// ::ffff:127.0.0.0/8, or ::1), never a hostname such as localhost or a non-loopback mapped IP.
+priv fn wm_is_literal_loopback(host: str) -> bool {
+    let inner = wm_unwrap_host(host)
+    match wm_try_parse_ip(inner) {
         .Some(std.sys.IpAddr.V4(v4)) => {
             let o: [u8; 4] = v4.octets()
             o[0u64] == 127u8
         }
-        .Some(std.sys.IpAddr.V6(v6)) => {
-            let o: [u8; 16] = v6.octets()
-            for i in 0u64..15u64 {
-                if o[i] != 0u8 {
-                    return false
-                }
-            }
-            o[15u64] == 1u8
-        }
+        .Some(std.sys.IpAddr.V6(v6)) => wm_is_v6_loopback_addr(v6)
         .None => false
     }
 }
@@ -184,12 +235,13 @@ priv fn wm_resolve_rust_log() -> str needs { std.sys.Env } {
     std.text.ascii_lower_str(trimmed)
 }
 
-/// Normalizes wildcard bind hosts (0.0.0.0, :: -> 127.0.0.1) for client dialing.
+/// Normalizes wildcard bind hosts (0.0.0.0, :: -> 127.0.0.1) and unwraps IPv4-mapped IPv6 hosts.
 priv fn wm_normalize_connect_host(host: str) -> str {
-    if host == "0.0.0.0" || host == "::" {
+    let bare = wm_unwrap_host(host)
+    if bare == "0.0.0.0" || bare == "::" {
         "127.0.0.1"
     } else {
-        host.clone()
+        bare
     }
 }
 
@@ -236,7 +288,7 @@ priv fn wm_split_authority(auth: str, default_port: u16, label: str) -> (str, u1
     }
 }
 
-/// Validates an http:// origin URL and writes host, port, and url into opts.
+/// Validates an https:// or http:// origin URL and writes host, port, use_tls, and url into opts.
 priv fn wm_apply_url(mut opts: WmOptions, raw: str, label: str) fails { WmError } {
     if raw.len() == 0u64 {
         fail WmError.InvalidArgs { detail: "$label must not be empty" }
@@ -244,10 +296,21 @@ priv fn wm_apply_url(mut opts: WmOptions, raw: str, label: str) fails { WmError 
     if wm_contains_ctl(raw) || wm_contains_ws(raw) {
         fail WmError.InvalidArgs { detail: "$label contains invalid whitespace or control characters" }
     }
-    if !wm_starts_with_http(raw) {
-        fail WmError.InvalidArgs { detail: "$label must start with http://" }
+    let use_tls = false
+    let scheme_len: u64 = 0u64
+    let default_port: u16 = WM_HTTP_DEFAULT_PORT
+    if wm_starts_with_ascii_ci(raw, "https://") {
+        use_tls = true
+        scheme_len = WM_HTTPS_SCHEME_LEN
+        default_port = WM_HTTPS_DEFAULT_PORT
+    } else if wm_starts_with_ascii_ci(raw, "http://") {
+        use_tls = false
+        scheme_len = WM_HTTP_SCHEME_LEN
+        default_port = WM_HTTP_DEFAULT_PORT
+    } else {
+        fail WmError.InvalidArgs { detail: "$label must start with https:// or http://" }
     }
-    let rest = raw[WM_HTTP_SCHEME_LEN..raw.len()].clone()
+    let rest = raw[scheme_len..raw.len()].clone()
     if wm_find_byte(rest, 63u8) is .Some(_)
         || wm_find_byte(rest, 35u8) is .Some(_)
         || wm_find_byte(rest, 92u8) is .Some(_)
@@ -266,9 +329,10 @@ priv fn wm_apply_url(mut opts: WmOptions, raw: str, label: str) fails { WmError 
     if wm_find_byte(auth, 64u8) is .Some(_) {
         fail WmError.InvalidArgs { detail: "$label must not contain embedded credentials; use --token" }
     }
-    let (host_raw, port_val) = wm_split_authority(auth, WM_HTTP_DEFAULT_PORT, label)?
-    opts.host = host_raw
+    let (host_raw, port_val) = wm_split_authority(auth, default_port, label)?
+    opts.host = wm_unwrap_host(host_raw)
     opts.port = port_val
+    opts.use_tls = use_tls
     opts.url = .Some(raw.clone())
 }
 
@@ -345,6 +409,9 @@ priv fn wm_parse_args(args: Vec<str>) -> WmOptions fails { WmError } {
         } else if std.text.starts_with(tok, "--timeout-ms=") {
             opts.timeout_ms = wm_parse_u64_strict(tok[13u64..tok.len()].clone(), "--timeout-ms")?
             i += 1u64
+        } else if tok == "--allow-insecure-http" {
+            opts.allow_insecure_http = true
+            i += 1u64
         } else if tok == "--allow-privileged-dev" {
             opts.allow_privileged_dev = true
             i += 1u64
@@ -367,19 +434,27 @@ priv fn wm_parse_args(args: Vec<str>) -> WmOptions fails { WmError } {
     opts
 }
 
-/// Returns true for hub/CLI token env vars that wrath-mcp must never read during TOML interpolation.
-priv fn wm_is_disallowed_config_env(name: str) -> bool {
-    name == "WRATH_TOKEN" || name == "WRATH_BEARER_TOKEN" || name == "WRATH_ROOT_TOKEN"
+/// Returns true only for explicitly allowlisted env vars permitted during wrath.toml interpolation.
+priv fn wm_is_allowed_config_env(name: str) -> bool {
+    name == "HOME"
+        || name == "XDG_CONFIG_HOME"
+        || name == "XDG_DATA_HOME"
+        || name == "WRATH_HOST"
+        || name == "WRATH_PORT"
+        || name == "WRATH_BIND_ADDR"
+        || name == "WRATH_URL"
+        || name == "WRATH_DATA_DIR"
+        || name == "WRATH_CONFIG"
 }
 
 /// Collects env values for all ${VAR} and ${VAR:-default} placeholders in text via
-/// `wrath_store.hub_toml_collect_env_names` (unset or disallowed vars map to "").
+/// `wrath_store.hub_toml_collect_env_names` (unset or non-allowlisted vars map to "").
 priv fn wm_collect_toml_env(text: str) -> Vec<(str, str)> needs { std.sys.Env } {
     let names = wrath_store.hub_toml_collect_env_names(text)
     let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(names.len())
     for i in 0u64..names.len() {
         let name = names[i]
-        let val = if wm_is_disallowed_config_env(name) {
+        let val = if !wm_is_allowed_config_env(name) {
             ""
         } else {
             match std.sys.Env.var(name) {
@@ -555,6 +630,17 @@ priv fn wm_resolve_options(base: WmOptions) -> WmOptions needs { std.sys.Fs, std
         }
     }
 
+    let norm_host = wm_unwrap_host(opts.host)
+    opts.host = move norm_host
+    if !opts.use_tls && wm_is_v6_loopback(opts.host) {
+        fail WmError.InvalidArgs { detail: WM_V6_PLAIN_HTTP_MSG }
+    }
+    if !opts.use_tls && !wrath_sdk.is_loopback_host(opts.host, true) && !opts.allow_insecure_http {
+        fail WmError.InvalidArgs {
+            detail: "refusing plaintext http:// to non-loopback host '${opts.host}'; use https:// or pass --allow-insecure-http"
+        }
+    }
+
     if (opts.allow_privileged_dev || opts.enable_raw_bus) && !wm_is_literal_loopback(opts.host) {
         fail WmError.InvalidArgs {
             detail: "developer flags require a literal loopback hub address"
@@ -574,6 +660,8 @@ priv fn wm_usage_text() -> str {
     out.push("  --token <token>      Agent bearer token (or WRATH_AGENT_TOKEN; required)\n")
     out.push("  --config <path>      Path to wrath.toml (address/bind_addr discovery only)\n")
     out.push("  --timeout-ms <ms>    HTTP request timeout in ms (default: 60000)\n")
+    out.push("  --allow-insecure-http\n")
+    out.push("                       Allow plaintext http:// to non-loopback hub hosts\n")
     out.push("  --allow-privileged-dev\n")
     out.push("                       Ask a loopback-only hub to run an Admin/Family token as an isolated agent\n")
     out.push("  --enable-raw-bus     Enable technical bus tools on a literal loopback hub (agent permissions still apply)\n")
@@ -679,6 +767,8 @@ priv fn wm_run_entry() -> u8
         let resolved = wm_resolve_options(parsed)?
         let _log_filter = wm_resolve_rust_log()
         let sess = wm_session_new(resolved.host, resolved.port, resolved.token, resolved.timeout_ms)
+        sess.use_tls = resolved.use_tls
+        sess.allow_insecure_http = resolved.allow_insecure_http
         sess.allow_privileged_dev = resolved.allow_privileged_dev
         sess.enable_raw_bus = resolved.enable_raw_bus
         wm_serve_stdio(mut sess)?
@@ -699,6 +789,7 @@ pub fn main() -> u8 {
         std.sys.Net.Live,
         std.sys.Dns.Live,
         std.sys.Clock.Live,
+        wrath_hw.WrathHwSys,
         WmNetHub,
     } {
         wm_run_entry()
