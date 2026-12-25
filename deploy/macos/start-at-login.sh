@@ -63,7 +63,7 @@ if $remove; then
 fi
 
 bin=${WRATH_BIN:-$(command -v wrathd || true)}
-[[ -n $bin && -x $bin ]] || fail "wrathd was not found. Open a new shell so ~/.wrath/bin is on PATH, set WRATH_BIN=~/.wrath/bin/wrathd, or install it first: cargo install --locked --path crates/wrath-daemon"
+[[ -n $bin && -x $bin ]] || fail "wrathd was not found. Open a new shell so ~/.wrath/bin is on PATH, set WRATH_BIN=~/.wrath/bin/wrathd, or build it first: scripts/bootstrap.sh && scripts/b build wrathd.main -o out/wrathd"
 case $bin in
     /*) ;;
     *) bin=$PWD/$bin ;;

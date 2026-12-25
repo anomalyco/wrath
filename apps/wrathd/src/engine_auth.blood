@@ -149,10 +149,33 @@ priv fn dm_set_root_bearer_token(mut state: DaemonState, move next_opt: Option<s
     dm_bump_root_bearer_epochs(mut state)
 }
 
+/// Reloads or clears the cached root bearer token from a resolved `root_token_file` path.
+priv fn dm_reload_root_token_from_file(mut state: DaemonState, rtf: str) needs { std.sys.Fs } {
+    let exists = match (try dm_fs_exists(rtf)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => false
+    }
+    if !exists {
+        dm_set_root_bearer_token(mut state, Option<str>.None, true)
+        return
+    }
+    match (try dm_read_secret_text_checked(rtf)) {
+        Result.Ok { value: raw_tok } => {
+            let tok_buf = raw_tok
+            defer std.text.zeroize(mut tok_buf)
+            match (try dm_validate_token_str(tok_buf, rtf)) {
+                Result.Ok { value: tok } => dm_set_root_bearer_token(mut state, Option<str>.Some(move tok), true)
+                Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+            }
+        }
+        Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+    }
+}
+
 /// Reloads or invalidates the cached root bearer token from its active config/file source
-/// (`[daemon].root_token`, `[daemon].root_token_file`, `access-token`, or `bearer.token`).
-/// Clears the cached token when an inline `root_token` is removed from a readable `wrath.toml`
-/// and no fallback token file exists; preserves purely in-memory tokens when no config/token file exists.
+/// (`[daemon].root_token`, `[daemon].root_token_file`, resolved `root_token_file`, `access-token`, or `bearer.token`).
+/// Clears `resolved_root_token_file` whenever a readable `wrath.toml` stops using it so a later
+/// unreadable config cannot resurrect a stale token file; preserves purely in-memory tokens when no config/token file exists.
 priv fn dm_reload_root_bearer_token(mut state: DaemonState) needs { std.sys.Fs, std.sys.Env } {
     let config_read_without_token = false
     let explicit_empty_inline = false
@@ -160,53 +183,55 @@ priv fn dm_reload_root_bearer_token(mut state: DaemonState) needs { std.sys.Fs, 
         if cpath.len() > 0u64 {
             match (try dm_read_text_bounded_checked(cpath, DM_MAX_CONFIG_BYTES)) {
                 Result.Ok { value: cfg_text } => {
-                    if dm_toml_daemon_str_field(cfg_text, "root_token") is .Some(raw_inline) {
-                        let inline_buf = std.text.trim(raw_inline)
-                        defer std.text.zeroize(mut inline_buf)
-                        if inline_buf.len() > 0u64 {
-                            if std.text.contains(inline_buf, r"${") {
-                                return
-                            }
-                            match (try dm_validate_token_str(inline_buf, "config")) {
-                                Result.Ok { value: tok } => dm_set_root_bearer_token(mut state, Option<str>.Some(move tok), true)
-                                Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
-                            }
+                    let env = dm_collect_env_for_toml(cfg_text)
+                    let parsed: Result<wrath_store.FullHubConfig, wrath_store.StoreError> = try wrath_store.hub_toml_parse(cfg_text, env)
+                    match move parsed {
+                        Result.Err { .. } => {
+                            state.config.resolved_root_token_file = Option<str>.None
+                            dm_set_root_bearer_token(mut state, Option<str>.None, true)
                             return
                         }
-                        explicit_empty_inline = true
-                    }
-                    if dm_toml_daemon_str_field(cfg_text, "root_token_file") is .Some(raw_rtf) {
-                        let rtf = std.text.trim(raw_rtf)
-                        if rtf.len() > 0u64 {
-                            if std.text.contains(rtf, r"${") {
-                                return
-                            }
-                            let exists = match (try dm_fs_exists(rtf)) {
-                                Result.Ok { value } => value
-                                Result.Err { .. } => false
-                            }
-                            if !exists {
-                                dm_set_root_bearer_token(mut state, Option<str>.None, true)
-                                return
-                            }
-                            match (try dm_read_secret_text_checked(rtf)) {
-                                Result.Ok { value: raw_tok } => {
-                                    let tok_buf = raw_tok
-                                    defer std.text.zeroize(mut tok_buf)
-                                    match (try dm_validate_token_str(tok_buf, rtf)) {
+                        Result.Ok { value: full } => {
+                            if full.daemon.root_token is .Some(raw_rt) {
+                                state.config.resolved_root_token_file = Option<str>.None
+                                let inline_buf = std.text.trim(raw_rt)
+                                defer std.text.zeroize(mut inline_buf)
+                                if inline_buf.len() > 0u64 {
+                                    match (try dm_validate_token_str(inline_buf, "config")) {
                                         Result.Ok { value: tok } => dm_set_root_bearer_token(mut state, Option<str>.Some(move tok), true)
                                         Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
                                     }
+                                    return
                                 }
-                                Result.Err { .. } => dm_set_root_bearer_token(mut state, Option<str>.None, true)
+                                explicit_empty_inline = true
+                            } else if full.daemon.root_token_file is .Some(raw_rtf) {
+                                let rtf = std.text.trim(raw_rtf)
+                                if rtf.len() > 0u64 {
+                                    state.config.resolved_root_token_file = Option<str>.Some(rtf.clone())
+                                    dm_reload_root_token_from_file(mut state, rtf)
+                                    return
+                                }
+                                state.config.resolved_root_token_file = Option<str>.None
+                                config_read_without_token = true
+                            } else {
+                                state.config.resolved_root_token_file = Option<str>.None
+                                config_read_without_token = true
                             }
-                            return
                         }
                     }
-                    config_read_without_token = true
                 }
                 Result.Err { .. } => {}
             }
+        }
+    }
+    if !config_read_without_token {
+        let resolved_rtf: str = match state.config.resolved_root_token_file {
+            .Some(raw_rtf) => std.text.trim(raw_rtf)
+            .None => ""
+        }
+        if resolved_rtf.len() > 0u64 {
+            dm_reload_root_token_from_file(mut state, resolved_rtf)
+            return
         }
     }
     let has_acc = false
@@ -254,24 +279,79 @@ priv fn dm_reload_root_bearer_token(mut state: DaemonState) needs { std.sys.Fs, 
     }
 }
 
+/// Copies `[daemon].safety_profile` and resolved `[daemon].root_token_file` (after env expansion)
+/// from a loaded `FullHubConfig` into `DaemonConfig`.
+priv fn dm_apply_full_daemon_runtime_fields(mut cfg: DaemonConfig, full: wrath_store.FullHubConfig) {
+    let sp = std.text.trim(full.daemon.safety_profile)
+    if sp.len() > 0u64 && cfg.safety_profile != "side_by_side_readonly" {
+        cfg.safety_profile = move sp
+    }
+    if cfg.bearer_token is Option.None {
+        if full.daemon.root_token_file is .Some(raw_rtf) {
+            let trimmed = std.text.trim(raw_rtf)
+            if trimmed.len() > 0u64 {
+                cfg.resolved_root_token_file = Option<str>.Some(move trimmed)
+            }
+        }
+    }
+}
+
+/// Prints stderr warnings for ignored `wrath.toml` sections and enabled `[zigbee]`.
+priv fn dm_warn_unimplemented_config_stderr(full: wrath_store.FullHubConfig) needs { std.sys.Stdio } {
+    for i in 0u64..full.known_unimplemented_sections.len() {
+        let sec = full.known_unimplemented_sections[i]
+        std.sys.Stdio.eprintln("warning: wrath.toml section [$sec] is not implemented in this Blood build and is ignored")
+    }
+    if full.zigbee is .Some(z) {
+        if z.enabled {
+            std.sys.Stdio.eprintln("warning: wrath.toml section [zigbee] is not wired yet in this Blood build and is ignored (use [integrations.zigbee2mqtt] for z2m)")
+        }
+    }
+}
+
+/// Applies `[daemon].safety_profile` and records `warn` logs for ignored `wrath.toml` sections during boot.
+priv fn dm_boot_apply_full_daemon_cfg(mut state: DaemonState, full: wrath_store.FullHubConfig) {
+    let sp = std.text.trim(full.daemon.safety_profile)
+    if sp.len() > 0u64 && state.config.safety_profile != "side_by_side_readonly" {
+        state.config.safety_profile = move sp
+    }
+    for i in 0u64..full.known_unimplemented_sections.len() {
+        let sec = full.known_unimplemented_sections[i]
+        dm_push_log(mut state, "warn", "daemon", "wrath.toml section [$sec] is not implemented in this Blood build and is ignored")
+    }
+    if full.zigbee is .Some(z) {
+        if z.enabled {
+            dm_push_log(mut state, "warn", "daemon", "wrath.toml section [zigbee] is not wired yet in this Blood build and is ignored (use [integrations.zigbee2mqtt] for z2m)")
+        }
+    }
+}
+
 /// Lazily loads `[daemon].safety_profile` from `state.config.config_path` once so `side_by_side_readonly`
 /// is enforced centrally across `engine.blood` even when boot did not copy it into `DaemonConfig`.
+/// Fails closed to `side_by_side_readonly` if reading the configured file fails.
 priv fn dm_sync_safety_profile_from_config(mut state: DaemonState) needs { std.sys.Fs } {
     if state.safety_profile_checked || state.config.safety_profile == "side_by_side_readonly" {
         state.safety_profile_checked = true
         return
     }
-    state.safety_profile_checked = true
-    if state.config.config_path is .Some(cpath) {
-        if cpath.len() > 0u64 {
-            match (try dm_read_text_bounded_checked(cpath, DM_MAX_CONFIG_BYTES)) {
-                Result.Ok { value } => {
-                    if dm_toml_is_side_by_side_readonly(value) {
-                        state.config.safety_profile = "side_by_side_readonly"
-                    }
-                }
-                Result.Err { .. } => {}
+    let cpath: str = match state.config.config_path {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    if cpath.len() == 0u64 {
+        state.safety_profile_checked = true
+        return
+    }
+    match (try dm_read_text_bounded_checked(cpath, DM_MAX_CONFIG_BYTES)) {
+        Result.Ok { value } => {
+            if dm_toml_is_side_by_side_readonly(value) {
+                state.config.safety_profile = "side_by_side_readonly"
             }
+            state.safety_profile_checked = true
+        }
+        Result.Err { error } => {
+            state.config.safety_profile = "side_by_side_readonly"
+            dm_push_log(mut state, "warn", "daemon", "failed to read config '$cpath' for safety_profile (${std.text.show(error)}); failing closed to side_by_side_readonly")
         }
     }
 }
@@ -1317,5 +1397,99 @@ priv fn dm_current_target_generation(
         return rec.generation
     }
     1u64
+}
+
+/// Unique successful `Respond` entry collected from an adapter effect batch prior to dispatch.
+priv struct DmBatchCorr { path: str, family: str, cid: wrath_core.CorrelationId, respond_idx: u64 }
+
+/// Normalizes a schema tag to its base fact family by stripping `.request@` to `@`.
+priv fn dm_schema_base_family(tag: str) -> str { std.text.replace(tag, ".request@", "@") }
+
+/// Returns true iff `adapter_id` owns a mounted thing at `req.target_path` from at or before `req.created_at_ns`.
+priv fn dm_adapter_owns_pending(state: DaemonState, adapter_id: str, req: wrath_core.PendingRequest) -> bool {
+    if adapter_id.len() == 0u64 { return false }
+    match wrath_core.path_get(state.api.kernel.paths, req.target_path) { .Some(rec) => rec.owner_id == adapter_id && rec.mounted_at_ns <= req.created_at_ns, .None => false }
+}
+
+/// Collects unique successful `Respond` entries matching active, unexpired pending requests owned by `adapter_id`.
+priv fn dm_collect_batch_correlations(state: DaemonState, adapter_id: str, effects: Vec<wrath_adapters.AdapterEffect>, now_ns: i64) -> Vec<DmBatchCorr> {
+    let out: Vec<DmBatchCorr> = Vec.new<DmBatchCorr>()
+    if adapter_id.len() == 0u64 { return out }
+    let eff_now = if now_ns > state.api.kernel.clock.last_ns { now_ns } else { state.api.kernel.clock.last_ns }
+    for i in 0u64..effects.len() {
+        if effects[i] is wrath_adapters.AdapterEffect.Respond { correlation_id, ok, .. } {
+            if !ok { continue }
+            let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(correlation_id)
+            let Result.Ok { value: cid_u } = cid_res else { continue }
+            let cid = wrath_core.CorrelationId { id: cid_u }
+            let dup = false
+            for k in 0u64..out.len() {
+                if out[k].cid == cid { dup = true }
+            }
+            if dup { continue }
+            let .Some(req) = state.api.kernel.pending_requests.get_cloned(cid) else { continue }
+            if req.deadline_ns > eff_now && dm_adapter_owns_pending(state, adapter_id, req) {
+                out.push(DmBatchCorr { path: req.target_path.raw.clone(), family: dm_schema_base_family(wrath_core.schema_name_text(req.schema)), cid: cid, respond_idx: i })
+            }
+        }
+    }
+    out
+}
+
+/// Returns `(cid, respond_idx)` iff `corrs` contains a unique entry for `(mapped_path, schema_tag)`'s base family.
+priv fn dm_unique_batch_correlation(corrs: Vec<DmBatchCorr>, mapped_path: str, schema_tag: str) -> Option<(wrath_core.CorrelationId, u64)> {
+    let want_fam = dm_schema_base_family(schema_tag)
+    let found: Option<(wrath_core.CorrelationId, u64)> = Option<(wrath_core.CorrelationId, u64)>.None
+    let count: u64 = 0u64
+    for i in 0u64..corrs.len() {
+        if corrs[i].path == mapped_path && corrs[i].family == want_fam {
+            count += 1u64
+            if count > 1u64 { return Option<(wrath_core.CorrelationId, u64)>.None }
+            found = Option<(wrath_core.CorrelationId, u64)>.Some((corrs[i].cid, corrs[i].respond_idx))
+        }
+    }
+    found
+}
+
+/// Emits an adapter fact into the kernel with an optional verified batch correlation ID.
+priv fn dm_emit_adapter_fact(mut state: DaemonState, adapter_id: str, path: str, schema: str, payload_json: str, untrusted: bool, corr_id: Option<wrath_core.CorrelationId>, now_ns: i64) needs { std.sys.Random } fails { DaemonError } {
+    let parsed_path = dm_parse_path(dm_rewrite_adapter_path(state, adapter_id, path))?
+    let parsed_schema = dm_parse_schema(schema)?
+    let digest: [u8; 32] = std.crypto.sha256(payload_json)
+    let taint = if untrusted { wrath_core.Taint.ExternalUntrusted } else { wrath_core.Taint.Clean }
+    let input = wrath_core.KernelInput.Emit { actor_id: adapter_id.clone(), path: move parsed_path, schema: move parsed_schema, payload_json: payload_json.clone(), payload_hash_hex: std.enc.hex_32(digest), causality: wrath_core.Causality { caused_by: Option<wrath_core.EventId>.None, correlation_id: corr_id, hop_count: 0u16, taint: taint } }
+    let _ = dm_step_kernel_csprng(mut state, input, now_ns)?
+}
+
+/// Emits a validated JS plugin fact, attaching `correlation_id` only when matching an active pending request owned by `plugin_id`.
+priv fn dm_emit_js_fact(mut state: DaemonState, plugin_id: str, parsed_path: wrath_core.ThingPath, parsed_schema: wrath_core.SchemaName, schema_tag: str, payload_json: str, raw_cid: str, now_ns: i64) fails { DaemonError } {
+    let parked: Option<wrath_core.PendingRequest> = Option<wrath_core.PendingRequest>.None
+    let corr_id: Option<wrath_core.CorrelationId> = Option<wrath_core.CorrelationId>.None
+    if raw_cid.len() > 0u64 {
+        let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(raw_cid)
+        if cid_res is Result.Ok { value: cid_u } {
+            let cid = wrath_core.CorrelationId { id: cid_u }
+            let eff_now = if now_ns > state.api.kernel.clock.last_ns { now_ns } else { state.api.kernel.clock.last_ns }
+            let matched = match state.api.kernel.pending_requests.get_cloned(cid) {
+                .Some(req) => req.deadline_ns > eff_now && req.target_path == parsed_path && dm_schema_base_family(wrath_core.schema_name_text(req.schema)) == dm_schema_base_family(schema_tag) && dm_adapter_owns_pending(state, plugin_id, req)
+                .None => false
+            }
+            if matched {
+                parked = state.api.kernel.pending_requests.remove(cid)
+                if parked is .Some(_) { corr_id = Option<wrath_core.CorrelationId>.Some(cid) }
+            }
+        }
+    }
+    let digest: [u8; 32] = std.crypto.sha256(payload_json)
+    let input = wrath_core.KernelInput.Emit { actor_id: plugin_id.clone(), path: parsed_path.clone(), schema: parsed_schema.clone(), payload_json: payload_json.clone(), payload_hash_hex: std.enc.hex_32(digest), causality: wrath_core.Causality { caused_by: Option<wrath_core.EventId>.None, correlation_id: corr_id, hop_count: 0u16, taint: wrath_core.Taint.ExternalUntrusted } }
+    let step_res: Result<u64, DaemonError> = try dm_step_kernel(mut state, input, now_ns)
+    match move parked {
+        .Some(orig_req) => {
+            let orig_cid = orig_req.correlation_id
+            if !state.api.kernel.pending_requests.contains(orig_cid) { state.api.kernel.pending_requests.insert(orig_cid, move orig_req) }
+        }
+        .None => {}
+    }
+    let _ = match move step_res { Result.Ok { value } => value, Result.Err { error } => fail error }
 }
 

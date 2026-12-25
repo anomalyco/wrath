@@ -71,7 +71,7 @@ priv const DM_MAX_PENDING_HTTP_LOOPBACK: u64 = 32u64
 
 /// Maximum concurrent pending inbound HTTP sockets with unknown/non-loopback peer IP (`0`),
 /// reserving 16 of the 64 total slots for loopback/admin connections.
-priv const DM_MAX_PENDING_HTTP_UNKNOWN_PEER: u64 = 64u64
+priv const DM_MAX_PENDING_HTTP_UNKNOWN_PEER: u64 = 48u64
 
 /// Total idle deadline from accept time for an incomplete inbound HTTP request (5 s).
 priv const DM_HTTP_PENDING_IDLE_NS: u64 = 5_000_000_000u64
@@ -335,11 +335,11 @@ priv fn dm_close_pending_static_vec(move sends: Vec<DmPendingStaticSend>) needs 
     })
 }
 
-/// Returns the best-available IPv4 peer bucket key for an accepted socket.
-/// `std.sys.Net` does not expose `getpeername`, so loopback listeners report `127.0.0.1`
-/// (`0x7f00_0001`) while wildcard/LAN listeners share bucket `0` (capped at 48 to reserve 16 slots).
-priv fn dm_socket_peer_ipv4(is_loopback: bool) -> u32 {
-    if is_loopback { 0x7f00_0001u32 } else { 0u32 }
+/// Returns the peer IPv4 bucket key for an accepted socket (`127.0.0.1` on loopback listeners,
+/// `getpeername` via `wrath_hw` on native sockets, or `0` for virtual/unresolvable peers).
+priv fn dm_socket_peer_ipv4(conn: std.os.Fd, is_loopback: bool) -> u32 needs { std.sys.Net, wrath_hw.WrathHwSys } {
+    if is_loopback { return 0x7f00_0001u32 }
+    if std.sys.Net.native_fd(conn) is .Some(_) { wrath_hw.socket_peer_ipv4(std.os.Fd.borrow(conn).raw_fd()) } else { 0u32 }
 }
 
 /// Returns the per-IP pending HTTP connection cap for `peer_ip` (`0` means unknown/non-loopback peer).
@@ -3176,6 +3176,15 @@ priv fn dm_classify_awaited_refusal(
     Option<wrath_api.HttpResponse>.None
 }
 
+/// Returns true iff retained state confirms the undo correlation, owner provenance, and restore payload without physical control.
+priv fn dm_undo_is_confirmed(state: DaemonState, pending: DmPendingHttpRequest, cid: wrath_core.CorrelationId) -> bool {
+    let tp = match (try wrath_core.parse_thing_path(pending.path)) { Result.Ok { value } => value.clone(), Result.Err { .. } => return false }
+    let sc = match (try wrath_core.parse_schema_name(pending.schema)) { Result.Ok { value } => value.clone(), Result.Err { .. } => return false }
+    let .Some(ev) = state.api.kernel.retained.get_view(wrath_core.RetainedKey { path: tp.clone(), schema: move sc }) else { return false }
+    let owner_ok = match wrath_core.path_get(state.api.kernel.paths, tp) { .Some(rec) => ev.provenance.principal_id.len() > 0u64 && ev.provenance.principal_id == rec.owner_id, .None => false }
+    owner_ok && ev.provenance.origin != wrath_core.EventOrigin.System && !ev.provenance.physical_control && ev.causality.correlation_id == .Some(cid) && ev.payload_json == pending.undo_restore_payload
+}
+
 /// Dispatches queued commands for an accepted synchronous HTTP request and polls external
 /// transports in 20 ms slices up to the clamped `deadline_ms` (default 5 s, max 300 s).
 /// Returns `200 RequestResponse` with synthetic `Rejection { code: "timeout" }` on timeout,
@@ -3209,7 +3218,7 @@ priv fn dm_await_pending_http_request(
                     .Some(bp) => cmd.correlation_id == bp.1
                     .None => false
                 }
-            if matches_cid && (dm_find_adapter_index(state, cmd.adapter_id) is .Some(_)) {
+            if matches_cid && ((dm_find_adapter_index(state, cmd.adapter_id) is .Some(_)) || (dm_js_find_index(state, cmd.adapter_id) is .Some(_))) {
                 has_target = true
                 break
             }
@@ -3321,27 +3330,9 @@ priv fn dm_await_pending_http_request(
                 raw_payload.clone()
             }
             let is_rejected = done.schema == "request.rejected@1" || resp_schema == "request.rejected@1"
-            let ev_kind = if is_rejected {
-                wrath_core.EventKind.System
-            } else {
-                wrath_core.EventKind.Response
-            }
-            let ev_origin = if is_rejected {
-                wrath_core.EventOrigin.System
-            } else {
-                wrath_core.EventOrigin.Local
-            }
-            let outcome_ev = dm_build_response_event(
-                mut state,
-                ev_kind,
-                pending.path,
-                resp_schema,
-                resp_payload,
-                Option<wrath_core.CorrelationId>.Some(cid),
-                "wrathd:system",
-                ev_origin,
-                done_now,
-            )
+            let ev_kind = if is_rejected { wrath_core.EventKind.System } else { wrath_core.EventKind.Response }
+            let ev_origin = if is_rejected { wrath_core.EventOrigin.System } else { wrath_core.EventOrigin.Local }
+            let outcome_ev = dm_build_response_event(mut state, ev_kind, pending.path, resp_schema, resp_payload, Option<wrath_core.CorrelationId>.Some(cid), "wrathd:system", ev_origin, done_now)
             if from_child && state.api.kernel.pending_requests.contains(cid) {
                 let _ = try dm_ensure_system_principal(mut state, done_now)
                 if wrath_core.resolve_pending_request(mut state.api.kernel, cid, outcome_ev.clone()) is .Some(eff) {
@@ -3349,16 +3340,16 @@ priv fn dm_await_pending_http_request(
                     let _ = state.completed_responses.remove(pending.correlation_id)
                 }
             }
+            if pending.undo_thing_id is Option.Some(utid) {
+                let uresp = if done.ok && !is_rejected && dm_undo_is_confirmed(state, pending, cid) { wrath_api.api_undo_response([utid.clone()], [], []) } else { wrath_api.api_undo_response([], [], [utid.clone()]) }
+                return Option<Vec<u8>>.Some(dm_encode_json_http_bytes(200u16, uresp.body))
+            }
             if !done.ok || is_rejected {
                 if dm_classify_awaited_refusal(done.ok, raw_payload, outcome_ev) is .Some(err_resp) {
                     return Option<Vec<u8>>.Some(dm_encode_json_http_bytes(err_resp.status, err_resp.body))
                 }
             }
-            let change_opt = if done.ok {
-                wrath_api.lookup_undo_receipt_for_correlation(state.api, cid_u, done_now)
-            } else {
-                Option<str>.None
-            }
+            let change_opt = if done.ok { wrath_api.lookup_undo_receipt_for_correlation(state.api, cid_u, done_now) } else { Option<str>.None }
             let body = wrath_api.ap_encode_request_response(cid_u, outcome_ev, change_opt)
             Option<Vec<u8>>.Some(dm_encode_json_http_bytes(200u16, body))
         }
@@ -3410,6 +3401,10 @@ priv fn dm_await_pending_http_request(
                     }
                 }
                 let _ = state.completed_responses.remove(cc)
+            }
+            if pending.undo_thing_id is Option.Some(utid) {
+                let uresp = wrath_api.api_undo_response([], [], [utid.clone()])
+                return Option<Vec<u8>>.Some(dm_encode_json_http_bytes(200u16, uresp.body))
             }
             let body = wrath_api.ap_encode_request_response(cid_u, timeout_ev, Option<str>.None)
             Option<Vec<u8>>.Some(dm_encode_json_http_bytes(200u16, body))
@@ -3700,7 +3695,12 @@ priv fn dm_serve_http_buffer_filtered(
             let final_bytes: Vec<u8> = match move std.Option.take<DmPendingHttpRequest>(mut state.last_http_request) {
                 Option.Some(pending) => match move dm_await_pending_http_request(mut state, pending, sig_watch, mut stop) {
                     Option.Some(awaited) => awaited
-                    Option.None => resp_bytes.clone()
+                    Option.None => if pending.undo_thing_id is Option.Some(utid) {
+                        let uresp = wrath_api.api_undo_response([], [], [utid.clone()])
+                        dm_encode_json_http_bytes(200u16, uresp.body)
+                    } else {
+                        resp_bytes.clone()
+                    }
                 }
                 Option.None => resp_bytes.clone()
             }
@@ -5359,7 +5359,7 @@ priv fn dm_drain_http_listener_live(
     listener: std.os.Fd,
     is_loopback: bool,
     sig_watch: std.sys.SignalWatcher,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Signals } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Signals, wrath_hw.WrathHwSys } {
     let accepted_any = false
     for _k in 0u64..DM_MAX_ACCEPTS_PER_ITER {
         if dm_poll_shutdown_signal(sig_watch) {
@@ -5369,7 +5369,7 @@ priv fn dm_drain_http_listener_live(
         let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
         match move acc_res {
             Result.Ok { value: conn } => {
-                let peer_ip = dm_socket_peer_ipv4(is_loopback)
+                let peer_ip = dm_socket_peer_ipv4(conn, is_loopback)
                 let peer_cap = dm_peer_pending_cap(peer_ip)
                 let peer_cur = peer_counts.get_cloned(peer_ip) ?? 0u64
                 if pending_http.len_linear() >= DM_MAX_PENDING_HTTP_CONNS || peer_cur >= peer_cap {

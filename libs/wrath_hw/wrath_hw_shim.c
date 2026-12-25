@@ -1888,3 +1888,54 @@ int32_t wrath_hw_tls_connect(
         timeout_ms
     );
 }
+
+/* ---------- Socket peer IPv4/IPv6 bucket lookup (Linux + macOS) ---------- */
+
+uint32_t wrath_hw_socket_peer_ipv4(int32_t fd) {
+    if (fd < 0) {
+        return 0u;
+    }
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    socklen_t ss_len = (socklen_t)sizeof(ss);
+    if (getpeername((int)fd, (struct sockaddr *)&ss, &ss_len) != 0) {
+        return 0u;
+    }
+    if (ss.ss_family == AF_INET) {
+        if (ss_len < (socklen_t)sizeof(struct sockaddr_in)) {
+            return 0u;
+        }
+        struct sockaddr_in sin;
+        memcpy(&sin, &ss, sizeof(sin));
+        uint32_t ip = (uint32_t)ntohl(sin.sin_addr.s_addr);
+        return ip == (uint32_t)INADDR_ANY ? 0u : ip;
+    }
+    if (ss.ss_family == AF_INET6) {
+        if (ss_len < (socklen_t)sizeof(struct sockaddr_in6)) {
+            return 0u;
+        }
+        struct sockaddr_in6 sin6;
+        memcpy(&sin6, &ss, sizeof(sin6));
+        if (IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr)) {
+            return 0x7f000001u;
+        }
+        const uint8_t *b = sin6.sin6_addr.s6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(&sin6.sin6_addr)) {
+            uint32_t ip = ((uint32_t)b[12] << 24u)
+                | ((uint32_t)b[13] << 16u)
+                | ((uint32_t)b[14] << 8u)
+                | (uint32_t)b[15];
+            return ip == (uint32_t)INADDR_ANY ? 0u : ip;
+        }
+        uint32_t h = 2166136261u;
+        for (size_t i = 0u; i < 16u; i++) {
+            h ^= (uint32_t)b[i];
+            h *= 16777619u;
+        }
+        if (h == 0u || (h >> 24u) == 127u) {
+            h ^= 0x0a000001u;
+        }
+        return h;
+    }
+    return 0u;
+}

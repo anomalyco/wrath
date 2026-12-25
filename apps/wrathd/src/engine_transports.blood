@@ -748,31 +748,7 @@ priv fn dm_dispatch_adapter_effect_inner(
     }
     match effect {
         wrath_adapters.AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
-            let mapped_path = dm_rewrite_adapter_path(state, adapter_id, path)
-            let parsed_path = dm_parse_path(mapped_path)?
-            let parsed_schema = dm_parse_schema(schema)?
-            let digest: [u8; 32] = std.crypto.sha256(payload_json)
-            let payload_hash_hex = std.enc.hex_32(digest)
-            let taint = if untrusted {
-                wrath_core.Taint.ExternalUntrusted
-            } else {
-                wrath_core.Taint.Clean
-            }
-            let causality = wrath_core.Causality {
-                caused_by: Option<wrath_core.EventId>.None
-                correlation_id: Option<wrath_core.CorrelationId>.None
-                hop_count: 0u16
-                taint: taint
-            }
-            let input = wrath_core.KernelInput.Emit {
-                actor_id: adapter_id.clone()
-                path: move parsed_path
-                schema: move parsed_schema
-                payload_json: payload_json.clone()
-                payload_hash_hex: move payload_hash_hex
-                causality: move causality
-            }
-            let _ = dm_step_kernel_csprng(mut state, input, now_ns)?
+            dm_emit_adapter_fact(mut state, adapter_id, path, schema, payload_json, untrusted, Option<wrath_core.CorrelationId>.None, now_ns)?
         }
         wrath_adapters.AdapterEffect.Request { path, schema, payload_json } => {
             if dm_is_readonly_mode(state) {
@@ -1469,16 +1445,43 @@ priv fn dm_dispatch_adapter_effect_inner(
     }
 }
 
-/// Dispatches a single pure AdapterEffect (translating HttpCall/TcpSend/UdpSend to wrath_net and EmitFact/Mount to kernel).
-priv fn dm_dispatch_adapter_effect(
-    mut state: DaemonState,
-    adapter_id: str,
-    effect: wrath_adapters.AdapterEffect,
-    now_ns: i64,
-)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
-    fails { DaemonError }
-{
+/// Dispatches effect `i` within a batch, correlating `EmitFact` to a unique same-batch successful `Respond` (running a trailing matched `Respond` first).
+priv fn dm_dispatch_adapter_effect_step(mut state: DaemonState, adapter_id: str, effects: Vec<wrath_adapters.AdapterEffect>, i: u64, corrs: Vec<DmBatchCorr>, mut done: std.BTreeSet<u64>, now_ns: i64, depth: u8) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } fails { DaemonError } {
+    if done.contains(i) { return }
+    if effects[i] is wrath_adapters.AdapterEffect.EmitFact { path, schema, payload_json, untrusted } {
+        dm_sync_safety_profile_from_config(mut state)
+        if dm_is_adapter_disabled(state, adapter_id) { return }
+        let corr_id: Option<wrath_core.CorrelationId> = Option<wrath_core.CorrelationId>.None
+        if corrs.len() > 0u64 {
+            if dm_unique_batch_correlation(corrs, dm_rewrite_adapter_path(state, adapter_id, path), schema) is .Some((cid, ridx)) {
+                if state.api.kernel.pending_requests.contains(cid) && !done.contains(ridx) {
+                    let _ = done.insert(ridx)
+                    dm_dispatch_adapter_effect_inner(mut state, adapter_id, effects[ridx], now_ns, depth)?
+                }
+                if !state.api.kernel.pending_requests.contains(cid) {
+                    if state.completed_responses.get_cloned(wrath_core.uuid_to_canonical(cid.id)) is .Some(dr) {
+                        if dr.ok { corr_id = Option<wrath_core.CorrelationId>.Some(cid) }
+                    }
+                }
+            }
+        }
+        dm_emit_adapter_fact(mut state, adapter_id, path, schema, payload_json, untrusted, corr_id, now_ns)?
+    } else {
+        dm_dispatch_adapter_effect_inner(mut state, adapter_id, effects[i], now_ns, depth)?
+    }
+}
+
+/// Dispatches an adapter effect batch, correlating each `EmitFact` to a unique same-batch successful `Respond`.
+priv fn dm_dispatch_adapter_effect_batch(mut state: DaemonState, adapter_id: str, effects: Vec<wrath_adapters.AdapterEffect>, now_ns: i64, depth: u8) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } fails { DaemonError } {
+    let corrs = dm_collect_batch_correlations(state, adapter_id, effects, now_ns)
+    let done: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    for i in 0u64..effects.len() {
+        dm_dispatch_adapter_effect_step(mut state, adapter_id, effects, i, corrs, mut done, now_ns, depth)?
+    }
+}
+
+/// Dispatches a single pure AdapterEffect without a surrounding batch (isolated unit tests only).
+priv fn dm_dispatch_adapter_effect(mut state: DaemonState, adapter_id: str, effect: wrath_adapters.AdapterEffect, now_ns: i64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } fails { DaemonError } {
     dm_dispatch_adapter_effect_inner(mut state, adapter_id, effect, now_ns, 0u8)?
 }
 

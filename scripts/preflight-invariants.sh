@@ -40,20 +40,29 @@ if [[ -n "$targets" ]]; then
   exit 1
 fi
 
-if [[ -f scripts/file-size.sh ]]; then
-  bash scripts/file-size.sh
+bash scripts/file-size.sh
+python3 scripts/gen-bundled-js.py --check
+
+command -v cargo >/dev/null 2>&1 || { echo "Preflight requires cargo on PATH." >&2; exit 1; }
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+BLOOD_BIN=""
+if [[ -x .blood/blood ]]; then
+  BLOOD_BIN="$(readlink .blood/blood 2>/dev/null || echo "$PWD/.blood/blood")"
+elif command -v blood >/dev/null 2>&1; then
+  BLOOD_BIN="$(command -v blood)"
+fi
+[[ -n "$BLOOD_BIN" && -x "$BLOOD_BIN" ]] || { echo "Preflight requires the pinned Blood compiler (.blood/blood or PATH)." >&2; exit 1; }
+
+pinned="$(tr -d ' \t\r\n' < blood-toolchain.txt)"
+actual="$("$BLOOD_BIN" --version 2>/dev/null || true)"
+if ! grep -q "blood $pinned " <<< "$actual"; then
+  echo "Preflight requires blood $pinned (found: ${actual:-unknown})." >&2
+  exit 1
 fi
 
-cargo test --locked -p wrath-daemon \
-  --test integration_boundaries \
-  --test app_catalog_copy \
-  --test docker_context \
-  --test repo_paths \
-  --test copy_rules \
-  --test plain_log_lines \
-  --test backup_coverage_e2e \
-  --test apple_home_e2e \
-  --test schema_definitions \
-  --test unsafe_policy
-
-cargo test --locked -p wrath-protocol --test openapi_tests
+bash scripts/sync-pkg.sh
+"$BLOOD_BIN" --no-color check --all-errors
+"$BLOOD_BIN" --no-color --frozen lint libs/ apps/
+echo "preflight: ok"

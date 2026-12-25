@@ -15,47 +15,26 @@ priv fn dm_net_method_to_api(method: wrath_net.NetMethod) -> wrath_api.HttpMetho
 
 /// Returns the standard ASCII HTTP/1.1 reason phrase for a status code.
 priv fn dm_http_reason(status: u16) -> str {
-    if status == 200u16 {
-        "OK"
-    } else if status == 201u16 {
-        "Created"
-    } else if status == 202u16 {
-        "Accepted"
-    } else if status == 204u16 {
-        "No Content"
-    } else if status == 400u16 {
-        "Bad Request"
-    } else if status == 401u16 {
-        "Unauthorized"
-    } else if status == 403u16 {
-        "Forbidden"
-    } else if status == 404u16 {
-        "Not Found"
-    } else if status == 405u16 {
-        "Method Not Allowed"
-    } else if status == 408u16 {
-        "Request Timeout"
-    } else if status == 409u16 {
-        "Conflict"
-    } else if status == 413u16 {
-        "Payload Too Large"
-    } else if status == 422u16 {
-        "Unprocessable Entity"
-    } else if status == 429u16 {
-        "Too Many Requests"
-    } else if status == 431u16 {
-        "Request Header Fields Too Large"
-    } else if status == 500u16 {
-        "Internal Server Error"
-    } else if status == 501u16 {
-        "Not Implemented"
-    } else if status == 503u16 {
-        "Service Unavailable"
-    } else if status == 504u16 {
-        "Gateway Timeout"
-    } else {
-        "OK"
-    }
+    if status == 200u16 { "OK" }
+    else if status == 201u16 { "Created" }
+    else if status == 202u16 { "Accepted" }
+    else if status == 204u16 { "No Content" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 401u16 { "Unauthorized" }
+    else if status == 403u16 { "Forbidden" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 405u16 { "Method Not Allowed" }
+    else if status == 408u16 { "Request Timeout" }
+    else if status == 409u16 { "Conflict" }
+    else if status == 413u16 { "Payload Too Large" }
+    else if status == 422u16 { "Unprocessable Entity" }
+    else if status == 429u16 { "Too Many Requests" }
+    else if status == 431u16 { "Request Header Fields Too Large" }
+    else if status == 500u16 { "Internal Server Error" }
+    else if status == 501u16 { "Not Implemented" }
+    else if status == 503u16 { "Service Unavailable" }
+    else if status == 504u16 { "Gateway Timeout" }
+    else { "OK" }
 }
 
 /// Percent-decodes a single URL query key or value, preserving `raw` verbatim on invalid escapes.
@@ -762,6 +741,7 @@ priv fn dm_handle_http_bytes(
     let is_webhook_post = decoded.method == wrath_net.NetMethod.Post
         && (path == "/v1/webhooks" || path.starts_with("/v1/webhooks/"))
     state.last_http_request = Option<DmPendingHttpRequest>.None
+    state.api.pending_undo = Option<wrath_api.ApiPendingUndo>.None
     state.api.last_idempotency_hit = false
     let is_event_post = decoded.method == wrath_net.NetMethod.Post && path == "/v1/events"
     let is_req_post = decoded.method == wrath_net.NetMethod.Post
@@ -1042,7 +1022,7 @@ priv fn dm_handle_http_bytes(
                             }
                         }
                         if (gate_err is Option.None)
-                            && (is_req_post || is_scene_act || is_approval_create || is_approval_post || is_event_post)
+                            && (is_req_post || is_scene_act || is_approval_create || is_approval_post || is_event_post || (decoded.method == wrath_net.NetMethod.Post && api_req.path == "/v1/requests/undo"))
                         {
                             if (try dm_reseed_kernel_ids_csprng(mut state)) is Result.Err { .. } {
                                 gate_err = Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
@@ -1218,18 +1198,10 @@ priv fn dm_handle_http_bytes(
                 caller_taint,
                 now_ns,
             )) {
-                Result.Ok { value: pending_opt } => {
-                    state.last_http_request = move pending_opt
-                }
+                Result.Ok { value: pending_opt } => state.last_http_request = move pending_opt
                 Result.Err { error } => {
                     let emsg = std.text.show(error)
-                    let ecode = if emsg.contains("disabled") {
-                        "adapter_disabled"
-                    } else if emsg.contains("CSPRNG") || emsg.contains("random") || emsg.contains("entropy") {
-                        "entropy_unavailable"
-                    } else {
-                        "queue_full"
-                    }
+                    let ecode = if emsg.contains("disabled") { "adapter_disabled" } else if emsg.contains("CSPRNG") || emsg.contains("random") || emsg.contains("entropy") { "entropy_unavailable" } else { "queue_full" }
                     dm_reject_pending_request_system(mut state, req_cid_str, ecode, emsg, now_ns)
                     api_resp = wrath_api.error_response(503u16, ecode, emsg)
                 }
@@ -1382,6 +1354,62 @@ priv fn dm_handle_http_bytes(
         }
     } else if !handled_flow_mgmt && is_scene_act && state.api.approved_scene_members.len() > 0u64 {
         state.api.approved_scene_members = Vec.new<wrath_api.ApprovedSceneMember>()
+    }
+    if std.Option.take<wrath_api.ApiPendingUndo>(mut state.api.pending_undo) is Option.Some(undo) {
+        if !handled_flow_mgmt && api_resp.status == 200u16 && !dm_is_readonly_mode(state) {
+            let dec = if undo.path == "/adapters/flow" {
+                DmExtraAuthzDecision.Allow
+            } else {
+                dm_check_request_target_extra_authz_full(state, undo.actor_id, agent_downgraded, undo.taint, undo.path, undo.schema, undo.payload_json, now_ns)
+            }
+            match move dec {
+                DmExtraAuthzDecision.Deny { message } => {
+                    dm_reject_pending_request_system(mut state, undo.correlation_id, "not_allowed", message, now_ns)
+                    api_resp = wrath_api.error_response(403u16, "not_allowed", message)
+                }
+                DmExtraAuthzDecision.Ask { message } => {
+                    dm_reject_pending_request_system(mut state, undo.correlation_id, "approval_required", message, now_ns)
+                    api_resp = wrath_api.error_response(409u16, "approval_required", message)
+                }
+                DmExtraAuthzDecision.Allow => {
+                    let uw: std.json.Writer = std.json.Writer.new()
+                    uw.begin_object()
+                    uw.field_str("path", undo.path)
+                    uw.field_str("schema", undo.schema)
+                    let raw_res: Result<(), std.json.Bad> = try uw.field_raw("payload", undo.payload_json)
+                    if raw_res is Result.Err { .. } {
+                        dm_reject_pending_request_system(mut state, undo.correlation_id, "invalid_payload", "invalid restore payload", now_ns)
+                        api_resp = wrath_api.error_response(422u16, "invalid_payload", "invalid restore payload")
+                    } else {
+                        uw.end_object()
+                        let prev_cmds = state.pending_commands.len()
+                        let fwd_res: Result<Option<DmPendingHttpRequest>, DaemonError> = try dm_forward_http_request_command(mut state, uw.finish(), undo.correlation_id, undo.actor_id, agent_downgraded, undo.taint, now_ns)
+                        match move fwd_res {
+                            Result.Ok { value: pending_opt } => if state.pending_commands.len() > prev_cmds {
+                                match move pending_opt {
+                                    Option.Some(p) => {
+                                        let upd = p
+                                        upd.undo_thing_id = Option<str>.Some(undo.thing_id.clone())
+                                        upd.undo_restore_payload = undo.payload_json.clone()
+                                        state.last_http_request = Option<DmPendingHttpRequest>.Some(move upd)
+                                    }
+                                    Option.None => {}
+                                }
+                            } else {
+                                dm_reject_pending_request_system(mut state, undo.correlation_id, "adapter_not_running", "no owner adapter for undo target", now_ns)
+                                api_resp = wrath_api.api_undo_response([], [], [undo.thing_id.clone()])
+                            }
+                            Result.Err { error } => {
+                                let emsg = std.text.show(error)
+                                let ecode = if emsg.contains("disabled") { "adapter_disabled" } else if emsg.contains("CSPRNG") || emsg.contains("random") || emsg.contains("entropy") { "entropy_unavailable" } else { "queue_full" }
+                                dm_reject_pending_request_system(mut state, undo.correlation_id, ecode, emsg, now_ns)
+                                api_resp = wrath_api.error_response(503u16, ecode, emsg)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if is_devices_get && api_resp.status == 200u16 {
         api_resp.body = dm_rewrite_sunrun_devices_body(api_resp.body, is_devices_list)

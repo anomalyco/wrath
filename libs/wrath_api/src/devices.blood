@@ -83,6 +83,9 @@ priv struct ApUndoReceipt {
     restore_payload_json: str
     requested_payload_json: str
     expires_at_ns: i64
+    thing_generation: u64 = 0u64
+    prior_event_id: str = ""
+    grant_epoch: u64 = 0u64
 }
 
 /// Clamps an optional client-supplied request TTL into [1s, 5min], defaulting to 30s.
@@ -1857,18 +1860,27 @@ priv fn ap_prune_undo_receipts(mut state: ApiState, now_ns: i64) {
     }
 }
 
+/// Returns the current tracked identity generation for `(path, tid)`, checking `thing_generations` then `ThingRecord.generation`.
+priv fn ap_undo_thing_gen(state: ApiState, path: wrath_core.ThingPath, tid: wrath_core.ThingId) -> u64 {
+    if ap_target_generation_opt(state, path) is .Some(g) {
+        return g
+    }
+    if state.kernel.paths.by_id.get_view(tid) is .Some(rec) {
+        if rec.generation > 0u64 {
+            return rec.generation
+        }
+    }
+    1u64
+}
+
+/// Returns true iff `ev` was emitted directly by the mounted owner of `tid` with non-system origin.
+priv fn ap_event_from_thing_owner(state: ApiState, tid: wrath_core.ThingId, ev: wrath_core.Event) -> bool {
+    if ev.provenance.origin == wrath_core.EventOrigin.System || ev.provenance.principal_id.len() == 0u64 { return false }
+    match state.kernel.paths.by_id.get_view(tid) { .Some(rec) => ev.provenance.principal_id == rec.owner_id, .None => false }
+}
+
 /// Records an undo receipt for an accepted request and returns its `ChangeReceipt` JSON string.
-priv fn ap_record_undo_receipt(
-    mut state: ApiState,
-    actor_id: str,
-    corr_id: wrath_core.Uuid128,
-    target_tid: wrath_core.ThingId,
-    path: wrath_core.ThingPath,
-    schema: wrath_core.SchemaName,
-    prev_payload_opt: Option<str>,
-    requested_payload_json: str,
-    now_ns: i64,
-) -> str {
+priv fn ap_record_undo_receipt(mut state: ApiState, actor_id: str, corr_id: wrath_core.Uuid128, target_tid: wrath_core.ThingId, path: wrath_core.ThingPath, schema: wrath_core.SchemaName, prev_payload_opt: Option<str>, prev_event_id: str, requested_payload_json: str, now_ns: i64) -> str {
     ap_prune_undo_receipts(mut state, now_ns)
     let tok_id = wrath_core.idgen_next(mut state.kernel.ids)
     let tok_canon = wrath_core.uuid_to_canonical(tok_id)
@@ -1887,6 +1899,9 @@ priv fn ap_record_undo_receipt(
         restore_payload_json: move restore_json
         requested_payload_json: requested_payload_json.clone()
         expires_at_ns: expires_at_ns
+        thing_generation: ap_undo_thing_gen(state, path, target_tid)
+        prior_event_id: prev_event_id.clone()
+        grant_epoch: wrath_core.grant_current_epoch(state.kernel.grants, actor_id)
     }
     let rec_json = std.json.encode(receipt)
     let digest: [u8; 32] = std.crypto.sha256(rec_json)
@@ -1943,15 +1958,20 @@ pub fn lookup_undo_receipt_for_correlation(
     found
 }
 
-/// Handles POST /v1/requests/undo consuming a single-use undo token and returning `UndoReport`
-/// (or `404 undo_expired_or_not_found`).
-pub fn handle_request_undo(
-    mut state: ApiState,
-    body: str,
-    auth_class: ApiAuthClass,
-    is_loopback: bool,
-    now_ns: i64,
-) -> HttpResponse fails { ApiError } {
+/// Encodes a 200 OK `UndoReport` JSON response for POST /v1/requests/undo.
+pub fn api_undo_response(reverted: Vec<str>, skipped: Vec<str>, unconfirmed: Vec<str>) -> HttpResponse {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    ap_write_str_array(mut w, "reverted", reverted)
+    ap_write_str_array(mut w, "skipped_modified", skipped)
+    ap_write_str_array(mut w, "unconfirmed", unconfirmed)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles POST /v1/requests/undo consuming a single-use undo token and returning `UndoReport` (or `404 undo_expired_or_not_found`).
+pub fn handle_request_undo(mut state: ApiState, body: str, auth_class: ApiAuthClass, is_loopback: bool, now_ns: i64) -> HttpResponse fails { ApiError } {
+    state.pending_undo = Option<ApiPendingUndo>.None
     let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
     let root = ap_parse_json_object_root(body)?
     let tok_opt: Option<str> = Option<str>.None
@@ -1969,44 +1989,30 @@ pub fn handle_request_undo(
                 if k == "undo_token" {
                     match v {
                         std.json.Value.Str { value } => tok_opt = .Some(value.clone())
-                        std.json.Value.Null
-                        | std.json.Value.Bool { .. }
-                        | std.json.Value.Number { .. }
-                        | std.json.Value.List { .. }
-                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "undo_token must be a string" }
+                        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. } | std.json.Value.List { .. } | std.json.Value.Object { .. } => fail .BadRequest { detail: "undo_token must be a string" }
                     }
                 } else {
                     fail .BadRequest { detail: "unexpected field in request body: $k" }
                 }
             }
         }
-        std.json.Value.Null
-        | std.json.Value.Bool { .. }
-        | std.json.Value.Number { .. }
-        | std.json.Value.Str { .. }
-        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. } | std.json.Value.Str { .. } | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
     }
-    let .Some(tok_raw) = tok_opt else {
-        fail .BadRequest { detail: "missing undo_token in request body" }
-    }
-    let .Some(tok_uuid) = ap_try_parse_uuid(std.text.trim(tok_raw))? else {
-        return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
-    }
+    let .Some(tok_raw) = tok_opt else { fail .BadRequest { detail: "missing undo_token in request body" } }
+    let .Some(tok_uuid) = ap_try_parse_uuid(std.text.trim(tok_raw))? else { return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.") }
     let tok_canon = wrath_core.uuid_to_canonical(tok_uuid)
     let key = ap_undo_retained_key(tok_canon)
-    let .Some(ev) = state.kernel.retained.remove(key) else {
-        return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
-    }
-    let dec_rec: Result<ApUndoReceipt, std.json.Bad> =
-        try std.json.decode<ApUndoReceipt>(ev.payload_json)
+    let .Some(ev) = state.kernel.retained.remove(key) else { return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.") }
+    let dec_rec: Result<ApUndoReceipt, std.json.Bad> = try std.json.decode<ApUndoReceipt>(ev.payload_json)
     let receipt = match dec_rec {
         Result.Ok { value: rec } => rec
-        Result.Err { .. } => {
-            return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
-        }
+        Result.Err { .. } => { return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.") }
     }
     if receipt.actor_id != actor_id {
         state.kernel.retained.insert(move key, move ev)
+        return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
+    }
+    if receipt.grant_epoch > 0u64 && receipt.grant_epoch != wrath_core.grant_current_epoch(state.kernel.grants, actor_id) {
         return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
     }
     if now_ns > receipt.expires_at_ns {
@@ -2021,80 +2027,99 @@ pub fn handle_request_undo(
         Result.Err { .. } => skipped_modified.push(receipt.thing_id.clone())
         Result.Ok { value: target_path } => match schema_res {
             Result.Err { .. } => unconfirmed.push(receipt.thing_id.clone())
-            Result.Ok { value: target_schema } => {
-                let same_thing = match state.kernel.paths.by_path.get_cloned(target_path) {
-                    .Some(cur_tid) => wrath_core.uuid_to_canonical(cur_tid.id) == receipt.thing_id
-                    .None => false
-                }
-                if !same_thing {
-                    skipped_modified.push(receipt.thing_id.clone())
-                } else if !receipt.has_restore {
-                    unconfirmed.push(receipt.thing_id.clone())
-                } else {
-                    let ret_key = wrath_core.RetainedKey {
-                        path: target_path.clone()
-                        schema: target_schema.clone()
-                    }
-                    let modified_externally = match state.kernel.retained.get_view(ret_key) {
-                        .Some(cur_ev) => {
-                            cur_ev.payload_json != receipt.requested_payload_json
-                                && cur_ev.payload_json != receipt.restore_payload_json
-                        }
-                        .None => false
-                    }
-                    if modified_externally {
+            Result.Ok { value: target_schema } => match state.kernel.paths.by_path.get_cloned(target_path) {
+                .None => skipped_modified.push(receipt.thing_id.clone())
+                .Some(cur_tid) => {
+                    let same_id = wrath_core.uuid_to_canonical(cur_tid.id) == receipt.thing_id
+                    let same_gen = receipt.thing_generation == 0u64 || ap_undo_thing_gen(state, target_path, cur_tid) == receipt.thing_generation
+                    if !same_id || !same_gen {
                         skipped_modified.push(receipt.thing_id.clone())
+                    } else if !receipt.has_restore || std.text.contains(receipt.schema, ".request@") {
+                        unconfirmed.push(receipt.thing_id.clone())
                     } else {
-                        let undo_cid = wrath_core.CorrelationId { id: wrath_core.idgen_next(mut state.kernel.ids) }
-                        let digest: [u8; 32] = std.crypto.sha256(receipt.restore_payload_json)
-                        let restore_in = wrath_core.KernelInput.Request {
-                            actor_id: actor_id.clone()
-                            path: move target_path
-                            schema: move target_schema
-                            payload_json: receipt.restore_payload_json.clone()
-                            payload_hash_hex: std.enc.hex_32(digest)
-                            causality: wrath_core.Causality {
-                                caused_by: Option<wrath_core.EventId>.None
-                                correlation_id: .Some(undo_cid)
-                                hop_count: 0u16
-                                taint: taint
-                            }
-                            ttl_ns: clamp_request_ttl_ns(Option<i64>.None)
+                        let val_res: Result<Option<HttpResponse>, ApiError> = try ap_validate_request_payload(state.registry, receipt.schema, receipt.restore_payload_json)
+                        match move val_res {
+                            Result.Ok { value: err_opt } => { if err_opt is .Some(err_resp) { return err_resp.clone() } }
+                            Result.Err { error } => return error_response(422u16, "invalid_payload", std.text.show(error))
                         }
-                        let step_res: Result<Vec<wrath_core.KernelEffect>, wrath_core.CoreError> =
-                            try wrath_core.step(mut state.kernel, restore_in, now_ns)
-                        match step_res {
-                            Result.Ok { value: effects } => {
-                                let confirmed = false
-                                for eff in effects {
-                                    if eff is wrath_core.KernelEffect.ResolveRequest { correlation_id, event } {
-                                        if correlation_id == undo_cid && event.kind == wrath_core.EventKind.Response {
-                                            if classify_request_outcome(event) is .None {
-                                                confirmed = true
+                        let eff_taint = wrath_core.merge_taint(taint, ap_schema_origin_taint(state, target_schema))
+                        let (_hz, is_protected, grant_eff, refusal_opt) = ap_evaluate_actuation_gate(state, cur_tid, target_path, target_schema, false, actor_id, eff_taint, now_ns)
+                        let (is_sys, is_llm) = ap_actor_flags(state, actor_id)
+                        if refusal_opt is .Some(reason) {
+                            if reason == "tainted_causal_chain" { return error_response(403u16, "tainted_causal_chain", "This request follows untrusted external input and cannot be executed.") }
+                            return error_response(403u16, "not_allowed", "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.")
+                        }
+                        if is_protected && !is_sys && (is_llm || ap_is_guest_role(state, actor_id)) {
+                            return error_response(403u16, "not_allowed", "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.")
+                        }
+                        if !is_sys && grant_eff == wrath_core.GrantEffect.Ask {
+                            return error_response(409u16, "approval_required", "That change requires approval.")
+                        }
+                        let ret_key = wrath_core.RetainedKey { path: target_path.clone(), schema: target_schema.clone() }
+                        let confirmed_origin = match state.kernel.retained.get_view(ret_key) {
+                            .None => false
+                            .Some(cur_ev) => {
+                                let cur_ev_id = wrath_core.uuid_to_canonical(cur_ev.id.id)
+                                let corr_ok = match cur_ev.causality.correlation_id { .Some(cc) => wrath_core.uuid_to_canonical(cc.id) == receipt.correlation_id, .None => false }
+                                ap_event_from_thing_owner(state, cur_tid, cur_ev) && cur_ev_id != receipt.prior_event_id && !cur_ev.provenance.physical_control && corr_ok && cur_ev.payload_json == receipt.requested_payload_json
+                            }
+                        }
+                        if !confirmed_origin {
+                            skipped_modified.push(receipt.thing_id.clone())
+                        } else {
+                            let undo_cid = wrath_core.CorrelationId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+                            let digest: [u8; 32] = std.crypto.sha256(receipt.restore_payload_json)
+                            let restore_in = wrath_core.KernelInput.Request {
+                                actor_id: actor_id.clone()
+                                path: move target_path
+                                schema: move target_schema
+                                payload_json: receipt.restore_payload_json.clone()
+                                payload_hash_hex: std.enc.hex_32(digest)
+                                causality: wrath_core.Causality {
+                                    caused_by: Option<wrath_core.EventId>.None
+                                    correlation_id: .Some(undo_cid)
+                                    hop_count: 0u16
+                                    taint: eff_taint
+                                }
+                                ttl_ns: clamp_request_ttl_ns(Option<i64>.None)
+                            }
+                            let step_res: Result<Vec<wrath_core.KernelEffect>, wrath_core.CoreError> = try wrath_core.step(mut state.kernel, restore_in, now_ns)
+                            match step_res {
+                                Result.Ok { value: effects } => {
+                                    let confirmed = false
+                                    for eff in effects {
+                                        if eff is wrath_core.KernelEffect.ResolveRequest { correlation_id, event } {
+                                            if correlation_id == undo_cid && event.kind == wrath_core.EventKind.Response {
+                                                if classify_request_outcome(event) is .None { confirmed = true }
                                             }
                                         }
                                     }
+                                    if confirmed {
+                                        reverted.push(receipt.thing_id.clone())
+                                    } else {
+                                        unconfirmed.push(receipt.thing_id.clone())
+                                        if state.kernel.pending_requests.contains(undo_cid) {
+                                            state.pending_undo = Option<ApiPendingUndo>.Some(ApiPendingUndo {
+                                                path: receipt.path.clone()
+                                                schema: receipt.schema.clone()
+                                                payload_json: receipt.restore_payload_json.clone()
+                                                correlation_id: wrath_core.uuid_to_canonical(undo_cid.id)
+                                                thing_id: receipt.thing_id.clone()
+                                                actor_id: actor_id.clone()
+                                                taint: eff_taint
+                                            })
+                                        }
+                                    }
                                 }
-                                if confirmed {
-                                    reverted.push(receipt.thing_id.clone())
-                                } else {
-                                    unconfirmed.push(receipt.thing_id.clone())
-                                }
+                                Result.Err { .. } => unconfirmed.push(receipt.thing_id.clone())
                             }
-                            Result.Err { .. } => unconfirmed.push(receipt.thing_id.clone())
                         }
                     }
                 }
             }
         }
     }
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    ap_write_str_array(mut w, "reverted", reverted)
-    ap_write_str_array(mut w, "skipped_modified", skipped_modified)
-    ap_write_str_array(mut w, "unconfirmed", unconfirmed)
-    w.end_object()
-    json_response(200u16, w.finish())
+    api_undo_response(reverted, skipped_modified, unconfirmed)
 }
 
 /// Maximum number of cached idempotency responses retained per ApiState.
@@ -2394,29 +2419,12 @@ priv fn ap_submit_request_with_headers(
         wrath_core.merge_taint(taint, cause_taint),
         ap_schema_origin_taint(state, schema),
     )
-    let (hazard, _is_protected, grant_eff, refusal_opt) = ap_evaluate_actuation_gate(
-        state,
-        target_tid,
-        path,
-        schema,
-        false,
-        actor_id,
-        eff_taint,
-        now_ns,
-    )
+    let (hazard, _is_protected, grant_eff, refusal_opt) = ap_evaluate_actuation_gate(state, target_tid, path, schema, false, actor_id, eff_taint, now_ns)
     if refusal_opt is .Some(reason) {
         if reason == "tainted_causal_chain" {
-            return error_response(
-                403u16,
-                "tainted_causal_chain",
-                "This request follows untrusted external input and cannot be executed.",
-            )
+            return error_response(403u16, "tainted_causal_chain", "This request follows untrusted external input and cannot be executed.")
         }
-        return error_response(
-            403u16,
-            "not_allowed",
-            "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.",
-        )
+        return error_response(403u16, "not_allowed", "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.")
     }
     let hop_count: u16 = match cmd.caused_by {
         .Some(cid) => match state.kernel.causality.hops.get_cloned(cid) {
@@ -2452,13 +2460,17 @@ priv fn ap_submit_request_with_headers(
             }
         }
     }
-    let ret_key = wrath_core.RetainedKey {
-        path: path.clone()
-        schema: schema.clone()
-    }
-    let prev_payload_opt: Option<str> = match state.kernel.retained.get_view(ret_key) {
-        .Some(prev_ev) => .Some(prev_ev.payload_json.clone())
-        .None => Option<str>.None
+    let is_req_schema = schema.name.ends_with(".request")
+    let prev_payload_opt: Option<str> = Option<str>.None
+    let prev_event_id: str = ""
+    if !is_req_schema {
+        let ret_key = wrath_core.RetainedKey { path: path.clone(), schema: schema.clone() }
+        if state.kernel.retained.get_view(ret_key) is .Some(prev_ev) {
+            if ap_event_from_thing_owner(state, target_tid, prev_ev) {
+                prev_payload_opt = Option<str>.Some(prev_ev.payload_json.clone())
+                prev_event_id = wrath_core.uuid_to_canonical(prev_ev.id.id)
+            }
+        }
     }
     let ttl_ns = clamp_request_ttl_ns(cmd.ttl_ns)
     let req_cid = wrath_core.CorrelationId { id: wrath_core.idgen_next(mut state.kernel.ids) }
@@ -2670,21 +2682,7 @@ priv fn ap_submit_request_with_headers(
             return refusal_resp.clone()
         }
     }
-    let change_json: Option<str> = if ap_should_issue_undo_receipt(state, actor_id, hazard) {
-        .Some(ap_record_undo_receipt(
-            mut state,
-            actor_id,
-            out_cid,
-            target_tid,
-            path,
-            schema,
-            prev_payload_opt,
-            cmd.payload_json,
-            now_ns,
-        ))
-    } else {
-        Option<str>.None
-    }
+    let change_json: Option<str> = if !is_req_schema && ap_should_issue_undo_receipt(state, actor_id, hazard) { .Some(ap_record_undo_receipt(mut state, actor_id, out_cid, target_tid, path, schema, prev_payload_opt, prev_event_id, cmd.payload_json, now_ns)) } else { Option<str>.None }
     let ok_resp = json_response(200u16, ap_encode_request_response(out_cid, outcome_ev, change_json))
     if idem_key_opt is .Some(ikey) {
         ap_idempotency_store(mut state, "request", actor_id, ikey, fp_hex, ok_resp.clone())

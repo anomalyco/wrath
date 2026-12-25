@@ -1956,6 +1956,10 @@ test "ap_w17_requests_preview_undo_and_status_codes" {
         assert false
         return
     }
+    let .Some(orig_cid_s) = act_v.get("correlation_id")?.as_str() else {
+        assert false
+        return
+    }
     let desk_uuid = wrath_core.uuid_to_canonical(wrath_core.uuid_new(0u64, 99u64))
 
     // Internal undo receipt must not leak into SSE retained replay.
@@ -1963,10 +1967,19 @@ test "ap_w17_requests_preview_undo_and_status_codes" {
     assert !std.text.contains(sse_resp.body, "system.undo_receipt")
     assert !std.text.contains(sse_resp.body, "/system/undo/")
 
+    // Seed confirming retained report caused by orig_cid with the requested payload (ADR 0019).
+    let conf_ev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":true}", 51u64, 5_500_000_000i64)
+    conf_ev.causality.correlation_id = .Some(wrath_core.CorrelationId { id: wrath_core.uuid_from_canonical(orig_cid_s)? })
+    state.kernel.retained.insert(wrath_core.RetainedKey {
+        path: wrath_core.ThingPath { raw: "/lights/desk" }
+        schema: wrath_core.SchemaName { name: "on_off", major: 1u16 }
+    }, move conf_ev)
+
     let undo1 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", auth, "{\"undo_token\":\"$undo_tok\"}"), 6_000_000_000i64)?
     assert undo1.status == 200u16
     let undo1_v = std.json.decode_value_bytes(undo1.body, std.json.MAX_VALUE_DEPTH)?
     assert undo1_v.get("reverted")?.len() == 0u64
+    assert undo1_v.get("skipped_modified")?.len() == 0u64
     assert undo1_v.get("unconfirmed")?.len() == 1u64
     assert undo1_v.get("unconfirmed")?.at(0u64)?.as_str() == .Some(desk_uuid)
 
@@ -2739,4 +2752,291 @@ test "ap_w23c_session_idempotency_sse_and_hub_hardening" {
     assert (sse_drain_frames(mut state, app_sub.id, 10u64)?).len() == 1u64
     assert (sse_drain_frames(mut state, root_sub.id, 10u64)?).len() == 1u64
     let _ = root_auth
+}
+
+test "ap_b18_undo_stale_generation_missing_retained_and_protected_load" {
+    let state = ap_test_command_state(.Some("b18-root"))?
+    let root_auth = Option<str>.Some("Bearer b18-root")
+    ap_test_grant_request(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Human, 950u64, false, 1010i64)?
+    let agent_id = "/principals/b18-agent"
+    ap_test_grant_request(mut state, agent_id, wrath_core.PrincipalKind.Llm, 957u64, false, 1015i64)?
+    let agent_tok = "wrath_p_b18_agent_tok"
+    state.principal_tokens.push(ApiPrincipalToken {
+        principal_id: agent_id.clone()
+        token_sha256_hex: ap_test_w19_sha256_hex(agent_tok)
+        revoked: false
+        role: "agent"
+        subscriber_class: "agent"
+    })
+    let agent_auth = Option<str>.Some("Bearer $agent_tok")
+    let desk_uuid = wrath_core.uuid_to_canonical(wrath_core.uuid_new(0u64, 99u64))
+    let desk_key = wrath_core.RetainedKey { path: wrath_core.ThingPath { raw: "/lights/desk" }, schema: wrath_core.SchemaName { name: "on_off", major: 1u16 } }
+    let req_on = "{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":true}}"
+
+    // 1. Missing retained state -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 951u64)
+    let r1 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_000_000_000i64)?
+    assert r1.status == 200u16
+    let .Some(tok1) = std.json.decode_value_bytes(r1.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let _ = state.kernel.retained.remove(desk_key)
+    let u1 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok1\"}"), 5_100_000_000i64)?
+    assert u1.status == 200u16
+    let u1_v = std.json.decode_value_bytes(u1.body, std.json.MAX_VALUE_DEPTH)?
+    assert u1_v.get("skipped_modified")?.len() == 1u64
+    assert u1_v.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert u1_v.get("reverted")?.len() == 0u64
+    assert u1_v.get("unconfirmed")?.len() == 0u64
+
+    // 2. Changed thing generation -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 952u64)
+    state.thing_generations.insert("/lights/desk", 2u64)
+    let r2 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_200_000_000i64)?
+    assert r2.status == 200u16
+    let .Some(tok2) = std.json.decode_value_bytes(r2.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    state.thing_generations.insert("/lights/desk", 3u64)
+    let u2 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok2\"}"), 5_300_000_000i64)?
+    assert u2.status == 200u16
+    let u2_v = std.json.decode_value_bytes(u2.body, std.json.MAX_VALUE_DEPTH)?
+    assert u2_v.get("skipped_modified")?.len() == 1u64
+    assert u2_v.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert u2_v.get("unconfirmed")?.len() == 0u64
+
+    // 3. Physical-control change after receipt (even correlated with matching payload) -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 953u64)
+    let r3 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_400_000_000i64)?
+    assert r3.status == 200u16
+    let r3_v = std.json.decode_value_bytes(r3.body, std.json.MAX_VALUE_DEPTH)?
+    let .Some(tok3) = r3_v.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let .Some(cid3_s) = r3_v.get("correlation_id")?.as_str() else {
+        assert false
+        return
+    }
+    let phys_ev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":true}", 954u64, 5_450_000_000i64)
+    phys_ev.causality.correlation_id = .Some(wrath_core.CorrelationId { id: wrath_core.uuid_from_canonical(cid3_s)? })
+    phys_ev.provenance.physical_control = true
+    state.kernel.retained.insert(desk_key.clone(), move phys_ev)
+    let u3 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok3\"}"), 5_500_000_000i64)?
+    assert u3.status == 200u16
+    assert std.json.decode_value_bytes(u3.body, std.json.MAX_VALUE_DEPTH)?.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert state.pending_undo is .None
+
+    // 4. External revert back to prior payload with new event id -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 955u64)
+    let r4 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_600_000_000i64)?
+    assert r4.status == 200u16
+    let .Some(tok4) = std.json.decode_value_bytes(r4.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 956u64)
+    let u4 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok4\"}"), 5_700_000_000i64)?
+    assert u4.status == 200u16
+    assert std.json.decode_value_bytes(u4.body, std.json.MAX_VALUE_DEPTH)?.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert state.pending_undo is .None
+
+    // 5. Unchanged pre-command retained event (no confirming report) -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 960u64)
+    let r_same = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_710_000_000i64)?
+    assert r_same.status == 200u16
+    let .Some(tok_same) = std.json.decode_value_bytes(r_same.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let u_same = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok_same\"}"), 5_720_000_000i64)?
+    assert u_same.status == 200u16
+    let u_same_v = std.json.decode_value_bytes(u_same.body, std.json.MAX_VALUE_DEPTH)?
+    assert u_same_v.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert u_same_v.get("unconfirmed")?.len() == 0u64
+    assert state.pending_undo is .None
+
+    // 6. Uncorrelated poll with matching requested payload -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 961u64)
+    let r_poll = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_730_000_000i64)?
+    assert r_poll.status == 200u16
+    let .Some(tok_poll) = std.json.decode_value_bytes(r_poll.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":true}", 962u64)
+    let u_poll = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok_poll\"}"), 5_740_000_000i64)?
+    assert u_poll.status == 200u16
+    let u_poll_v = std.json.decode_value_bytes(u_poll.body, std.json.MAX_VALUE_DEPTH)?
+    assert u_poll_v.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert u_poll_v.get("unconfirmed")?.len() == 0u64
+    assert state.pending_undo is .None
+
+    // 6b. Non-owner (flow) emitting a matching correlated fact -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 965u64)
+    let r_flow = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_742_000_000i64)?
+    assert r_flow.status == 200u16
+    let r_flow_v = std.json.decode_value_bytes(r_flow.body, std.json.MAX_VALUE_DEPTH)?
+    let .Some(tok_flow) = r_flow_v.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let .Some(cid_flow_s) = r_flow_v.get("correlation_id")?.as_str() else {
+        assert false
+        return
+    }
+    let flow_ev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":true}", 966u64, 5_744_000_000i64)
+    flow_ev.causality.correlation_id = .Some(wrath_core.CorrelationId { id: wrath_core.uuid_from_canonical(cid_flow_s)? })
+    flow_ev.provenance.principal_id = "flow"
+    state.kernel.retained.insert(desk_key.clone(), move flow_ev)
+    let u_flow = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok_flow\"}"), 5_746_000_000i64)?
+    assert u_flow.status == 200u16
+    let u_flow_v = std.json.decode_value_bytes(u_flow.body, std.json.MAX_VALUE_DEPTH)?
+    assert u_flow_v.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert u_flow_v.get("unconfirmed")?.len() == 0u64
+    assert state.pending_undo is .None
+
+    // 6c. System-origin fact with owner principal_id and matching correlation_id -> 200 skipped_modified.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 967u64)
+    let r_sys = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_747_000_000i64)?
+    assert r_sys.status == 200u16
+    let r_sys_v = std.json.decode_value_bytes(r_sys.body, std.json.MAX_VALUE_DEPTH)?
+    let .Some(tok_sys) = r_sys_v.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let .Some(cid_sys_s) = r_sys_v.get("correlation_id")?.as_str() else {
+        assert false
+        return
+    }
+    let sys_ev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":true}", 968u64, 5_748_000_000i64)
+    sys_ev.causality.correlation_id = .Some(wrath_core.CorrelationId { id: wrath_core.uuid_from_canonical(cid_sys_s)? })
+    sys_ev.provenance.origin = wrath_core.EventOrigin.System
+    state.kernel.retained.insert(desk_key.clone(), move sys_ev)
+    let u_sys = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok_sys\"}"), 5_749_000_000i64)?
+    assert u_sys.status == 200u16
+    assert std.json.decode_value_bytes(u_sys.body, std.json.MAX_VALUE_DEPTH)?.get("skipped_modified")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert state.pending_undo is .None
+
+    // 7. Bumped grant epoch permanently invalidates receipt (404 without re-insert), even when confirmed.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 963u64)
+    let r_ep = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", root_auth.clone(), req_on), 5_750_000_000i64)?
+    assert r_ep.status == 200u16
+    let r_ep_v = std.json.decode_value_bytes(r_ep.body, std.json.MAX_VALUE_DEPTH)?
+    let .Some(tok_ep) = r_ep_v.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let .Some(cid_ep_s) = r_ep_v.get("correlation_id")?.as_str() else {
+        assert false
+        return
+    }
+    let ep_ev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":true}", 964u64, 5_755_000_000i64)
+    ep_ev.causality.correlation_id = .Some(wrath_core.CorrelationId { id: wrath_core.uuid_from_canonical(cid_ep_s)? })
+    state.kernel.retained.insert(move desk_key, move ep_ev)
+    let _ = wrath_core.grant_bump_epoch(mut state.kernel.grants, AP_DEFAULT_BEARER_PRINCIPAL_ID)
+    let u_ep = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth.clone(), "{\"undo_token\":\"$tok_ep\"}"), 5_760_000_000i64)?
+    assert u_ep.status == 404u16
+    assert std.json.decode_value_bytes(u_ep.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("undo_expired_or_not_found")
+    assert state.pending_undo is .None
+    let u_ep2 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", root_auth, "{\"undo_token\":\"$tok_ep\"}"), 5_765_000_000i64)?
+    assert u_ep2.status == 404u16
+
+    // 8. Target marked protected_load after receipt issuance -> 403 not_allowed for agent caller.
+    ap_test_put_retained(mut state, "/lights/desk", "on_off", "{\"on\":false}", 958u64)
+    let r5 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", agent_auth.clone(), req_on), 5_800_000_000i64)?
+    assert r5.status == 200u16
+    let .Some(tok5) = std.json.decode_value_bytes(r5.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let _ = state.protected_loads.insert("${desk_uuid}#3")
+    let u5 = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", agent_auth, "{\"undo_token\":\"$tok5\"}"), 5_900_000_000i64)?
+    assert u5.status == 403u16
+    assert std.json.decode_value_bytes(u5.body, std.json.MAX_VALUE_DEPTH)?.get("error")?.get("code")?.as_str() == .Some("not_allowed")
+    assert state.pending_undo is .None
+}
+
+test "ap_b18_undo_untrusted_prior_and_request_schema" {
+    let state = ap_test_command_state(.Some("b18-r4-root"))?
+    let auth = Option<str>.Some("Bearer b18-r4-root")
+    ap_test_grant_request(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, wrath_core.PrincipalKind.Human, 970u64, false, 1010i64)?
+    let desk_uuid = wrath_core.uuid_to_canonical(wrath_core.uuid_new(0u64, 99u64))
+    let desk_key = wrath_core.RetainedKey { path: wrath_core.ThingPath { raw: "/lights/desk" }, schema: wrath_core.SchemaName { name: "on_off", major: 1u16 } }
+    let req_on = "{\"path\":\"/lights/desk\",\"schema\":\"on_off@1\",\"payload\":{\"on\":true}}"
+
+    // (a) Flow-published prior retained event must not produce a restorable undo receipt.
+    let flow_prev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":false}", 971u64, 4_000_000_000i64)
+    flow_prev.provenance.principal_id = "flow"
+    state.kernel.retained.insert(desk_key.clone(), move flow_prev)
+    let r_flow = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", auth, req_on), 5_000_000_000i64)?
+    assert r_flow.status == 200u16
+    let .Some(tok_flow) = std.json.decode_value_bytes(r_flow.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let .Some(rec_ev_flow) = state.kernel.retained.get_cloned(ap_undo_retained_key(tok_flow)) else {
+        assert false
+        return
+    }
+    let rec_flow = std.json.decode<ApUndoReceipt>(rec_ev_flow.payload_json)?
+    assert !rec_flow.has_restore
+    assert rec_flow.restore_payload_json == ""
+    let u_flow = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", auth, "{\"undo_token\":\"$tok_flow\"}"), 5_100_000_000i64)?
+    assert u_flow.status == 200u16
+    let u_flow_v = std.json.decode_value_bytes(u_flow.body, std.json.MAX_VALUE_DEPTH)?
+    assert u_flow_v.get("unconfirmed")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert u_flow_v.get("reverted")?.len() == 0u64
+    assert state.pending_undo is .None
+
+    // (a2) System-origin prior retained event with owner principal_id is also ignored.
+    let sys_prev = ap_test_make_event("/lights/desk", "on_off", "{\"on\":false}", 972u64, 5_150_000_000i64)
+    sys_prev.provenance.origin = wrath_core.EventOrigin.System
+    state.kernel.retained.insert(move desk_key, move sys_prev)
+    let r_sys = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", auth, req_on), 5_200_000_000i64)?
+    assert r_sys.status == 200u16
+    let .Some(tok_sys) = std.json.decode_value_bytes(r_sys.body, std.json.MAX_VALUE_DEPTH)?.get("change")?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let u_sys = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", auth, "{\"undo_token\":\"$tok_sys\"}"), 5_300_000_000i64)?
+    assert u_sys.status == 200u16
+    assert std.json.decode_value_bytes(u_sys.body, std.json.MAX_VALUE_DEPTH)?.get("unconfirmed")?.at(0u64)?.as_str() == .Some(desk_uuid.clone())
+    assert state.pending_undo is .None
+
+    // (b) Transient *.request command schema (brightness.request@1) must not issue an undo receipt.
+    let br_req_spec = ap_test_named_bool_spec("brightness.request", "enabled", Option<str>.None)
+    br_req_spec.retention = wrath_traits.Retention.Transient
+    state.registry.by_tag.insert("brightness.request@1", move br_req_spec)
+    let br_sc = wrath_core.parse_schema_name("brightness.request@1")?
+    let br_entry = wrath_core.SchemaEntry {
+        schema: br_sc.clone()
+        retention: wrath_traits.Retention.Transient
+        safety: wrath_traits.SafetyClass.Standard
+        untrusted_origin: false
+    }
+    let _ = wrath_core.step(mut state.kernel, wrath_core.KernelInput.RegisterSchema { actor_id: "sys", entry: move br_entry }, 5_350_000_000i64)?
+    let r_br = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests", auth, "{\"path\":\"/lights/desk\",\"schema\":\"brightness.request@1\",\"payload\":{\"enabled\":true}}"), 5_400_000_000i64)?
+    assert r_br.status == 200u16
+    let r_br_v = std.json.decode_value_bytes(r_br.body, std.json.MAX_VALUE_DEPTH)?
+    assert r_br_v.get("change")?.is_null()
+    let .Some(br_cid_s) = r_br_v.get("correlation_id")?.as_str() else {
+        assert false
+        return
+    }
+    assert lookup_undo_receipt_for_correlation(state, wrath_core.uuid_from_canonical(br_cid_s)?, 5_400_000_000i64) is Option.None
+
+    // (c) Legacy *.request@ undo receipt returns unconfirmed without issuing a restore request.
+    let legacy_cid = wrath_core.uuid_new(0u64, 973u64)
+    let legacy_json = ap_record_undo_receipt(mut state, AP_DEFAULT_BEARER_PRINCIPAL_ID, legacy_cid, wrath_core.ThingId { id: wrath_core.uuid_new(0u64, 99u64) }, wrath_core.ThingPath { raw: "/lights/desk" }, br_sc, .Some("{\"enabled\":false}"), "", "{\"enabled\":true}", 5_450_000_000i64)
+    let .Some(legacy_tok) = std.json.decode_value_bytes(legacy_json, std.json.MAX_VALUE_DEPTH)?.get("undo_token")?.as_str() else {
+        assert false
+        return
+    }
+    let u_leg = route_request(mut state, ap_test_req(HttpMethod.Post, "/v1/requests/undo", auth, "{\"undo_token\":\"$legacy_tok\"}"), 5_500_000_000i64)?
+    assert u_leg.status == 200u16
+    assert std.json.decode_value_bytes(u_leg.body, std.json.MAX_VALUE_DEPTH)?.get("unconfirmed")?.at(0u64)?.as_str() == .Some(desk_uuid)
+    assert state.pending_undo is .None
 }

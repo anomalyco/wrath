@@ -4,7 +4,7 @@ Status: accepted
 
 ## Problem
 
-Maintaining a 59-crate Rust hub workspace alongside the Blood rewrite duplicates every
+Maintaining a 60-crate Rust workspace alongside the Blood rewrite duplicates every
 adapter, security fix, and contract check while slowing CI and local iteration.
 
 ## Options
@@ -22,8 +22,8 @@ adapter, security fix, and contract check while slowing CI and local iteration.
 
 Chosen: **Option 2**.
 
-- Remove the 59 replaced Rust crates and `examples/simulated-home`; shrink root `Cargo.toml`
-  to `crates/wrath-traits` and `crates/wrath-routines`.
+- Remove 58 Rust crates (keeping 2 of 60: `crates/wrath-traits` and `crates/wrath-routines`)
+  and `examples/simulated-home`; shrink root `Cargo.toml` to those two shared crates.
 - Vendor the Blood workspace (`workspace.blood`, `libs/`, `apps/{wrathd,wrath,wrath_mcp}`)
   pinned to `blood-toolchain.txt` (`0.0.21`, SHA-256 verified in `scripts/install-blood.sh`) plus `pkg/{psychoscript,regex,verify}` (commit-pinned in `scripts/sync-pkg.sh`),
   preserving `libs/wrath_plugins/kit.js` with `scripts/gen-bundled-js.py --check`.
@@ -37,6 +37,10 @@ Chosen: **Option 2**.
 - `macos-x64` (Intel Mac) hub tarballs are dropped until Blood ships a verified `macos-x64`
   release/cross-compile path (`Wrath.app` is already Apple Silicon only, and Rosetta Macs use
   `macos-arm64`).
-- The legacy Rust `wrath-registry` signing/diff binary is removed; `verify-adapter.yml` runs
+- 18 Rust crates are retired without a full Blood replacement in this cutover (11 adapters:
+  `config`, `voice`, `camera`, `setup`, `diagnostics`, `scheduler`, `health`, `federation`,
+  `room-presence`, `powercalc`, `http` beyond inbound `/v1/webhooks`; 7 infrastructure crates:
+  `wrath-relay`, `wrath-matter`, `wrath-zigbee`, `wrath-registry`, `wrath-media-proxy`,
+  `wrath-mcp-sim`, `wrath-alloc-counter`). `verify-adapter.yml` runs
   `gen-bundled-js.py --check`, `pl_js_tests.blood`, and `wrathd plugins-spec` until a Blood
   registry tool is added.
