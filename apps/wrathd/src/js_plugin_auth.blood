@@ -1,0 +1,937 @@
+namespace wrathd
+
+/// Appends manifest `http_query_json` onto `pq`, resolving `secret://` values through the scoped broker.
+/// Fails closed instead of emitting literal `secret://` references.
+priv fn dm_js_append_manifest_query(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    plugin_id: str,
+    scheme: str,
+    host: str,
+    port: u16,
+    mut pq: str,
+    raw_query_json: str,
+) -> Result<(), str> {
+    let t = std.text.trim(raw_query_json)
+    if t.len() == 0u64 || t == "{}" { return Result<(), str>.Ok { value: () } }
+    let qv = match (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<(), str>.Err { error: "malformed manifest http query JSON" }
+    }
+    let wrote_secret = false
+    match qv {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                if dm_js_val_to_plain_str(vs[i]) is .Some(val_str) {
+                    if dm_strip_secret_ref_key(val_str) is .Some(skey) {
+                        let secret_val = match dm_js_resolve_broker_secret_value(broker, vault, plugin_id, scheme, host, port, skey) {
+                            Result.Ok { value } => value
+                            Result.Err { error } => {
+                                if wrote_secret { std.text.zeroize(mut pq) }
+                                return Result<(), str>.Err { error }
+                            }
+                        }
+                        dm_js_push_query_kv(mut pq, ks[i], secret_val)
+                        std.text.zeroize(mut secret_val)
+                        wrote_secret = true
+                    } else if std.text.ascii_lower_str(val_str).contains("secret://") {
+                        if wrote_secret { std.text.zeroize(mut pq) }
+                        return Result<(), str>.Err { error: "malformed secret:// reference in manifest query parameter '${ks[i]}'" }
+                    } else {
+                        dm_js_push_query_kv(mut pq, ks[i], val_str)
+                    }
+                }
+            }
+        }
+        std.json.Value.Str { value } => {
+            if std.text.ascii_lower_str(value).contains("secret://") {
+                return Result<(), str>.Err { error: "secret:// query parameters must use object form in manifest" }
+            }
+            let sv = std.text.trim(value)
+            if sv.len() > 0u64 {
+                pq.push(if std.text.contains(pq, "?") { "&" } else { "?" })
+                pq.push(sv)
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.List { .. } => {}
+    }
+    Result<(), str>.Ok { value: () }
+}
+
+/// Parses an optional auth secret field strictly: only an absent field uses `default_key`;
+/// non-string values and empty or malformed declarations (e.g. `secret://` or `SECRET://foo`) return Err.
+priv fn dm_js_parse_opt_auth_secret(av: std.json.Value, field: str, default_key: str) -> Result<str, str> {
+    match dm_json_get_opt(av, field) {
+        Option.None => Result<str, str>.Ok { value: default_key.clone() }
+        Option.Some(v) => match v {
+            std.json.Value.Str { value } => {
+                let raw = std.text.trim(value)
+                let stripped = std.text.trim(dm_js_strip_opt_secret_ref(raw))
+                if stripped.len() == 0u64 || std.text.contains(stripped, "://") {
+                    Result<str, str>.Err { error: "malformed manifest http auth '${field}' declaration" }
+                } else {
+                    Result<str, str>.Ok { value: move stripped }
+                }
+            }
+            _ => Result<str, str>.Err { error: "manifest http auth '${field}' must be a string" }
+        }
+    }
+}
+
+/// Applies manifest `http_auth_json` (`bearer`, `basic`, `header`, `query`, `oauth2`) via the scoped broker
+/// when `has_auth` is false, zeroizing temporary secret buffers and failing closed on missing/denied secrets.
+priv fn dm_js_apply_http_auth(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    plugin_id: str,
+    auth_json_opt: Option<str>,
+    scheme: str,
+    host: str,
+    port: u16,
+    mut pq: str,
+    mut headers: Vec<wrath_net.NetHeader>,
+    secret_headers: Vec<str>,
+    mut has_auth: bool,
+) -> Result<(), str> {
+    if has_auth { return Result<(), str>.Ok { value: () } }
+    let .Some(raw_aj) = auth_json_opt else { return Result<(), str>.Ok { value: () } }
+    let aj = std.text.trim(raw_aj)
+    if aj.len() == 0u64 || aj == "{}" { return Result<(), str>.Ok { value: () } }
+    let av = match (try std.json.decode_value_bytes(aj, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<(), str>.Err { error: "malformed manifest http auth JSON" }
+    }
+    let auth_scheme = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "scheme", "")))
+    if auth_scheme.len() == 0u64 { return Result<(), str>.Ok { value: () } }
+    let default_sec = if auth_scheme == "oauth2" { "access_token" } else { "" }
+    let sec_key = match dm_js_parse_opt_auth_secret(av, "secret", default_sec) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<(), str>.Err { error }
+    }
+    if auth_scheme == "bearer" {
+        let val = match dm_js_resolve_broker_secret_value(broker, vault, plugin_id, scheme, host, port, sec_key) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<(), str>.Err { error }
+        }
+        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Bearer ${val}" })
+        std.text.zeroize(mut val)
+        has_auth = true
+    } else if auth_scheme == "basic" {
+        let user = dm_js_obj_str(av, "user", "")
+        let val = match dm_js_resolve_broker_secret_value(broker, vault, plugin_id, scheme, host, port, sec_key) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<(), str>.Err { error }
+        }
+        let pair: str = std.text.with_capacity(std.u64.saturating_add(user.len(), std.u64.saturating_add(val.len(), 1u64)))
+        pair.push(user)
+        pair.push(":")
+        pair.push(val)
+        std.text.zeroize(mut val)
+        let b64 = std.enc.base64_str(pair, std.enc.Base64.Standard)
+        std.text.zeroize(mut pair)
+        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Basic ${b64}" })
+        std.text.zeroize(mut b64)
+        has_auth = true
+    } else if auth_scheme == "header" {
+        let h_raw = std.text.trim(dm_js_obj_str(av, "header", ""))
+        let hname = if h_raw.len() > 0u64 { move h_raw } else { std.text.trim(dm_js_obj_str(av, "name", "")) }
+        if hname.len() == 0u64 { return Result<(), str>.Err { error: "manifest header auth requires 'header' name" } }
+        if dm_js_has_header_vec_ci(headers, secret_headers, hname) { return Result<(), str>.Ok { value: () } }
+        let pfx = dm_js_obj_str(av, "prefix", "")
+        let val = match dm_js_resolve_broker_secret_for_header(broker, vault, plugin_id, scheme, host, port, sec_key, hname) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<(), str>.Err { error }
+        }
+        headers.push(wrath_net.NetHeader { name: move hname, value: "${pfx}${val}" })
+        std.text.zeroize(mut val)
+        has_auth = true
+    } else if auth_scheme == "query" {
+        let p_raw = std.text.trim(dm_js_obj_str(av, "param", ""))
+        let pname = if p_raw.len() > 0u64 { move p_raw } else { std.text.trim(dm_js_obj_str(av, "name", "")) }
+        if pname.len() == 0u64 { return Result<(), str>.Err { error: "manifest query auth requires 'param' name" } }
+        let val = match dm_js_resolve_broker_secret_value(broker, vault, plugin_id, scheme, host, port, sec_key) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<(), str>.Err { error }
+        }
+        dm_js_push_query_kv(mut pq, pname, val)
+        std.text.zeroize(mut val)
+        has_auth = true
+    } else if auth_scheme == "oauth2" {
+        if !std.text.eq_ignore_ascii_case(scheme, "https") {
+            return Result<(), str>.Err { error: "oauth2 bearer requires https" }
+        }
+        let val = match dm_js_resolve_broker_secret_for_header(broker, vault, plugin_id, "https", host, port, sec_key, "Authorization") {
+            Result.Ok { value } => value
+            Result.Err { .. } => return Result<(), str>.Err { error: "oauth2 ${sec_key} missing or broker-denied for '${plugin_id}'" }
+        }
+        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Bearer ${val}" })
+        std.text.zeroize(mut val)
+        has_auth = true
+    }
+    Result<(), str>.Ok { value: () }
+}
+
+/// Collects bare or `secret://` secret key names (and custom header names for `header` auth) from `http_auth_json`.
+priv fn dm_js_collect_auth_secret_keys(aj: str, mut keys: Vec<str>, mut hdr_names: Vec<str>, mut hdr_keys: Vec<str>) {
+    let t = std.text.trim(aj)
+    if t.len() == 0u64 || t == "{}" { return }
+    let av_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)
+    let Result.Ok { value: av } = av_res else { return }
+    let sc = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "scheme", "")))
+    if sc == "oauth2" { dm_push_str_unique(mut keys, "access_token") }
+    let extra_fields: [str; 5] = ["clientSecret", "client_secret", "password", "accessSecret", "access_secret"]
+    for i in 0u64..5u64 {
+        let ef = dm_js_strip_opt_secret_ref(dm_js_obj_str(av, extra_fields[i], ""))
+        if ef.len() > 0u64 { dm_push_str_unique(mut keys, ef) }
+    }
+    let stem = dm_js_strip_opt_secret_ref(dm_js_obj_str(av, "secret", ""))
+    if stem.len() == 0u64 { return }
+    dm_push_str_unique(mut keys, stem)
+    if sc == "header" {
+        let h_raw = std.text.trim(dm_js_obj_str(av, "header", ""))
+        let hn = if h_raw.len() > 0u64 { move h_raw } else { std.text.trim(dm_js_obj_str(av, "name", "")) }
+        if hn.len() > 0u64 {
+            hdr_names.push(move hn)
+            hdr_keys.push(move stem)
+        }
+    }
+}
+
+/// Appends `raw` to `hosts` when it parses as a non-metadata local CIDR.
+priv fn dm_push_safe_local_cidr(raw: str, mut hosts: Vec<str>) {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 { return }
+    if (try wrath_core.parse_host_pattern(t)) is Result.Ok { value: pat } {
+        if pat is wrath_core.HostPattern.Cidr { addr, prefix_len } {
+            if wrath_sdk.is_local_cidr(addr, prefix_len) && !dm_js_is_blocked_metadata_host(addr) {
+                dm_push_host_unique(mut hosts, t)
+            }
+        }
+    }
+}
+
+/// Appends validated local CIDRs and user-configured `eff_settings` target hosts for a `LanHttp` plugin's broker rules.
+priv fn dm_collect_lan_broker_hosts(
+    spec: wrath_plugins.PluginSpec,
+    rules: Vec<wrath_plugins.PluginTransportRule>,
+    eff_settings: str,
+    mut hosts: Vec<str>,
+) {
+    for i in 0u64..spec.allowed_cidrs.len() { dm_push_safe_local_cidr(spec.allowed_cidrs[i], mut hosts) }
+    for ri in 0u64..rules.len() {
+        for ci in 0u64..rules[ri].allowed_cidrs.len() { dm_push_safe_local_cidr(rules[ri].allowed_cidrs[ci], mut hosts) }
+    }
+    let t = std.text.trim(eff_settings)
+    if t.len() == 0u64 || t == "{}" { return }
+    let doc_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)
+    let Result.Ok { value: doc } = doc_res else { return }
+    if dm_json_opt_str_field(doc, "host") is .Some(h) {
+        if !dm_js_is_blocked_metadata_host(h) { dm_push_host_unique(mut hosts, h) }
+    }
+    if doc is std.json.Value.Object { values, .. } {
+        let vs: [std.json.Value] = values.slice(0u64, values.len())
+        for i in 0u64..vs.len() {
+            if vs[i] is std.json.Value.List { items } {
+                let els: [std.json.Value] = items.slice(0u64, items.len())
+                for ei in 0u64..els.len() {
+                    if dm_json_opt_str_field(els[ei], "host") is .Some(eh) {
+                        if !dm_js_is_blocked_metadata_host(eh) { dm_push_host_unique(mut hosts, eh) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `503 spec_unavailable` when `id` is a bundled JS integration whose spec is missing and `raw_json` has keys.
+priv fn dm_check_bundled_spec_for_values(state: DaemonState, id: str, raw_json: str) -> Option<wrath_api.HttpResponse> {
+    if !dm_is_bundled_js_integration_id(id) { return Option<wrath_api.HttpResponse>.None }
+    if state.plugin_registry.bundled.contains(dm_canonical_integration_id(id)) { return Option<wrath_api.HttpResponse>.None }
+    let t = std.text.trim(raw_json)
+    if t.len() == 0u64 || t == "{}" { return Option<wrath_api.HttpResponse>.None }
+    let has_keys = match (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) {
+        Result.Ok { value: doc } => if doc is std.json.Value.Object { keys, .. } { keys.len() > 0u64 } else { true }
+        Result.Err { .. } => true
+    }
+    if !has_keys { return Option<wrath_api.HttpResponse>.None }
+    Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+        503u16,
+        "spec_unavailable",
+        "Bundled integration spec for '$id' could not be loaded; refusing to save settings without secret schema.",
+    ))
+}
+
+/// Returns true iff `s` is non-empty and consists strictly of lowercase ASCII hex digits.
+priv fn dm_is_lower_hex_str(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Extracts the logical secret field name from a vault key matching `ns_pfx` (`ad_<sa>__`) or `mirror_pfx`.
+priv fn dm_vault_extract_slot_name(ad_id: str, key: str, desc: str, ns_pfx: str, mirror_pfx: str) -> str {
+    if key.starts_with(ns_pfx) {
+        return key[ns_pfx.len()..key.len()].clone()
+    }
+    if !key.starts_with(mirror_pfx) {
+        return ""
+    }
+    let d_after: str = match (try std.text.split_once(desc, "::")) {
+        Result.Ok { value: pair } => std.text.trim(pair.after)
+        Result.Err { .. } => ""
+    }
+    if d_after.len() > 0u64 && dm_adapter_mirror_slot(ad_id, d_after) == key {
+        return d_after
+    }
+    let rest = key[mirror_pfx.len()..key.len()].clone()
+    if rest.len() > 13u64 && rest.byte(rest.len() - 13u64) == '_' {
+        let tail = rest[(rest.len() - 12u64)..rest.len()].clone()
+        if dm_is_lower_hex_str(tail) {
+            let cand = rest[0u64..(rest.len() - 13u64)].clone()
+            if dm_adapter_mirror_slot(ad_id, cand) == key { return cand }
+        }
+    }
+    if rest.starts_with("__") { return rest[2u64..rest.len()].clone() }
+    rest
+}
+
+/// Returns true iff `slot` is not a foreign length-prefixed mirror key and exists in `vault` owned by `plugin_id`.
+priv fn dm_slot_belongs_strictly_to(vault: wrath_vault.VaultSnapshot, slot: str, plugin_id: str) -> bool {
+    let sa = dm_sanitize_vault_key(std.text.ascii_lower_str(std.text.trim(plugin_id)))
+    if sa.len() == 0u64 || slot.len() == 0u64 { return false }
+    if dm_mirror_key_owner(slot) is Option.Some(owner) {
+        if !dm_mirror_owner_matches(slot, owner, sa) { return false }
+    }
+    dm_vault_slot_owned_by(vault, slot, plugin_id)
+}
+
+/// Returns true iff `host` matches an entry in `allowed_hosts` (ASCII case-insensitive exact match or host pattern).
+priv fn dm_host_matches_allowed_list(allowed_hosts: Vec<str>, host: str) -> bool {
+    for i in 0u64..allowed_hosts.len() {
+        let entry = std.text.trim(allowed_hosts[i])
+        if entry.len() == 0u64 { continue }
+        if std.text.eq_ignore_ascii_case(entry, host) { return true }
+        let pat_res: Result<wrath_core.HostPattern, wrath_core.CoreError> = try wrath_core.parse_host_pattern(entry)
+        if pat_res is Result.Ok { value: hp } {
+            if wrath_core.host_pattern_matches(hp, host) { return true }
+        }
+    }
+    false
+}
+
+/// Builds candidate `(adapter, name)` key lists for looking up `(plugin_id, slot, sk)` in `vault_v2`.
+priv fn dm_vault_v2_candidate_keys(plugin_id: str, slot: str, sk: str) -> (Vec<str>, Vec<str>) {
+    let pid_trim = std.text.trim(plugin_id)
+    let pid_low = std.text.ascii_lower_str(pid_trim)
+    let cid = dm_canonical_integration_id(pid_low)
+    let adapters: Vec<str> = Vec.new<str>()
+    dm_push_str_unique(mut adapters, "/adapters/${pid_trim}")
+    dm_push_str_unique(mut adapters, pid_trim)
+    dm_push_str_unique(mut adapters, "/plugins/${pid_trim}")
+    dm_push_str_unique(mut adapters, "/adapters/${pid_low}")
+    dm_push_str_unique(mut adapters, pid_low)
+    dm_push_str_unique(mut adapters, "/adapters/${cid}")
+    dm_push_str_unique(mut adapters, cid)
+    let names: Vec<str> = Vec.new<str>()
+    dm_push_str_unique(mut names, slot)
+    dm_push_str_unique(mut names, sk)
+    dm_push_str_unique(mut names, dm_sanitize_vault_key(sk))
+    (move adapters, move names)
+}
+
+/// Returns true iff `rule_scheme` matches `want_scheme` under `wrath_vault.broker_inject` rules
+/// (non-empty ASCII case-insensitive equality; no empty or wildcard acceptance).
+priv fn dm_broker_rule_permits_scheme(rule_scheme: str, want_scheme: str) -> bool {
+    rule_scheme.len() > 0u64 && want_scheme.len() > 0u64 && std.text.eq_ignore_ascii_case(rule_scheme, want_scheme)
+}
+
+/// Returns true iff `name` is a valid HTTP header name under `wrath_vault.broker_inject` rules.
+priv fn dm_broker_is_valid_header_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 58u8 { return false }
+    }
+    true
+}
+
+/// Returns true iff `allowed` permits `want_header` under `wrath_vault.broker_inject` rules.
+/// Empty `allowed` denies all headers in `broker_inject`, so empty `want_header` never matches an existing rule.
+priv fn dm_broker_rule_permits_header(allowed: Vec<str>, want_header: str) -> bool {
+    if !dm_broker_is_valid_header_name(want_header) { return false }
+    for i in 0u64..allowed.len() {
+        if dm_broker_is_valid_header_name(allowed[i]) && std.text.eq_ignore_ascii_case(allowed[i], want_header) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `state.broker.rules` already contains any rule for `(plugin_id, slot)`.
+priv fn dm_broker_has_existing_slot_rule(state: DaemonState, plugin_id: str, slot: str) -> bool {
+    for i in 0u64..state.broker.rules.len() {
+        let r = state.broker.rules[i]
+        if r.owner_adapter == plugin_id && r.secret_key == slot { return true }
+    }
+    false
+}
+
+/// Returns true iff `(host, want_scheme, want_header)` is permitted for `(plugin_id, slot, sk)`
+/// without widening existing `vault_v2` or broker rules (host, port, exact scheme, and header).
+/// Un-brokered entries with no `vault_v2` `allowed_hosts` are only permitted for bundled JS integrations.
+priv fn dm_broker_host_permitted_for_scheme_header(
+    state: DaemonState,
+    plugin_id: str,
+    slot: str,
+    sk: str,
+    host: str,
+    want_scheme: str,
+    want_header: str,
+) -> bool {
+    let h_trim = std.text.trim(host)
+    if h_trim.len() == 0u64 || plugin_id.len() == 0u64 || slot.len() == 0u64 || want_scheme.len() == 0u64 {
+        return false
+    }
+    let vault_v2_allowed = false
+    if state.vault_v2 is Option.Some(v2) {
+        let (adapters, names) = dm_vault_v2_candidate_keys(plugin_id, slot, sk)
+        for ai in 0u64..adapters.len() {
+            for ni in 0u64..names.len() {
+                if wrath_vault.rust_vault_get_record_meta(v2, adapters[ai], names[ni]) is Option.Some(meta) {
+                    if meta.allowed_hosts.len() > 0u64 {
+                        if !dm_host_matches_allowed_list(meta.allowed_hosts, h_trim) { return false }
+                        vault_v2_allowed = true
+                    }
+                }
+            }
+        }
+    }
+    let hp_res: Result<wrath_core.HostPattern, wrath_core.CoreError> = try wrath_core.parse_host_pattern(h_trim)
+    let hp_opt: Option<wrath_core.HostPattern> = match move hp_res {
+        Result.Ok { value } => Option<wrath_core.HostPattern>.Some(move value)
+        Result.Err { .. } => Option<wrath_core.HostPattern>.None
+    }
+    let has_existing = false
+    for i in 0u64..state.broker.rules.len() {
+        let r = state.broker.rules[i]
+        if r.owner_adapter == plugin_id && r.secret_key == slot {
+            has_existing = true
+            let host_ok = if wrath_core.host_pattern_matches(r.host_pattern, h_trim) {
+                true
+            } else if hp_opt is Option.Some(hp) {
+                r.host_pattern == hp
+            } else {
+                false
+            }
+            let scheme_ok = dm_broker_rule_permits_scheme(r.scheme, want_scheme)
+            let port_ok = r.port == 0u16 && r.exact_port == 0u16
+            let header_ok = dm_broker_rule_permits_header(r.allowed_headers, want_header)
+            if host_ok && scheme_ok && port_ok && header_ok { return true }
+        }
+    }
+    if has_existing { return false }
+    if vault_v2_allowed { return true }
+    dm_integration_backend(plugin_id) is Option.Some(DmIntegrationBackend.BundledJs)
+}
+
+/// Returns true iff `host` is permitted for `(plugin_id, slot, sk)` on `"https"` (and `"http"` separately
+/// when `allow_http` is true) for `"Authorization"` without widening existing `vault_v2` or broker rules.
+priv fn dm_broker_host_permitted_for_existing_slot(
+    state: DaemonState,
+    plugin_id: str,
+    slot: str,
+    sk: str,
+    host: str,
+    allow_http: bool,
+) -> bool {
+    if !dm_broker_host_permitted_for_scheme_header(state, plugin_id, slot, sk, host, "https", "Authorization") {
+        return false
+    }
+    if allow_http {
+        return dm_broker_host_permitted_for_scheme_header(state, plugin_id, slot, sk, host, "http", "Authorization")
+    }
+    true
+}
+
+/// Returns `settings_json` stripped of secret keys and `secret://` refs for non-secret runtime lookup.
+priv fn dm_js_clean_settings_json(state: DaemonState, plugin_id: str, spec: wrath_plugins.PluginSpec, settings_json: str) -> str {
+    let extra_keys = dm_js_collect_secret_keys(state, plugin_id, spec.fields, spec.tcp_secret, spec.http_auth_json)
+    match (try std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value: dv } => if dv is std.json.Value.Object { .. } {
+            let cw: std.json.Writer = std.json.Writer.new()
+            dm_write_sanitized_json_val(mut cw, dv, extra_keys)
+            cw.finish()
+        } else { "{}" }
+        Result.Err { .. } => "{}"
+    }
+}
+
+/// Adds the HTTPS `tokenUrl` host declared by static `spec.http_auth_json` to `egress` for `CloudHttp` plugins.
+priv fn dm_js_append_auth_token_egress(spec: wrath_plugins.PluginSpec, mut egress: wrath_sdk.EgressPolicy) {
+    let has_cloud = spec.transport == wrath_plugins.PluginTransport.CloudHttp
+    for i in 0u64..spec.transport_rules.len() {
+        if spec.transport_rules[i].transport == wrath_plugins.PluginTransport.CloudHttp { has_cloud = true }
+    }
+    if !has_cloud { return }
+    let Option.Some(aj) = spec.http_auth_json else { return }
+    let av_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(std.text.trim(aj), std.json.MAX_DEPTH)
+    let Result.Ok { value: av } = av_res else { return }
+    let tu_a = std.text.trim(dm_js_obj_str(av, "tokenUrl", ""))
+    let tu = if tu_a.len() > 0u64 { move tu_a } else { std.text.trim(dm_js_obj_str(av, "token_url", "")) }
+    if !std.text.starts_with(tu, "https://") { return }
+    let u_res = dm_js_parse_http_url_strict(tu, "")
+    let Result.Ok { value: u } = move u_res else { return }
+    let DmJsParsedUrl { scheme, host, port, path: _p, query: _q } = move u
+    if scheme != "https" || host.len() == 0u64 || port == 0u16 || dm_js_is_blocked_metadata_host(host) { return }
+    if (try wrath_sdk.egress_policy_check_host(egress, host, port, "https")) is Result.Ok { .. } { return }
+    let pat_res: Result<wrath_core.HostPattern, wrath_core.CoreError> = try wrath_core.parse_host_pattern(host)
+    let Result.Ok { value: pat } = pat_res else { return }
+    if !(pat is wrath_core.HostPattern.Exact { .. } || pat is wrath_core.HostPattern.Ip { .. }) { return }
+    egress.rules.push(wrath_core.EgressRule { host: move pat, port: port, scheme: "https" })
+    egress.max_hosts = egress.rules.len().to_u32()
+}
+
+/// Returns true iff a settings-resolved `run_spec` downgrades mandatory TCP or LAN HTTP TLS.
+priv fn dm_js_run_spec_downgraded(
+    run_spec_opt: Option<wrath_plugins.PluginSpec>,
+    frozen_tcp_require_tls: bool,
+    frozen_lan_require_tls: bool,
+) -> bool {
+    let Option.Some(rs) = run_spec_opt else { return false }
+    (frozen_tcp_require_tls && !wrath_plugins.pl_transport_requires_tls(rs, wrath_plugins.PluginTransport.Tcp))
+        || (frozen_lan_require_tls && !wrath_plugins.pl_transport_requires_tls(rs, wrath_plugins.PluginTransport.LanHttp))
+}
+
+/// Selects runtime HTTP base URL, headers, query, and auth from `run_spec_opt` when present, falling back to `spec`.
+/// Rejects a runtime `http_base_url` that is malformed, downgrades `default_tls`, or falls outside static `egress`.
+priv fn dm_js_resolve_runtime_http_cfg(
+    spec: wrath_plugins.PluginSpec,
+    run_spec_opt: Option<wrath_plugins.PluginSpec>,
+    default_tls: bool,
+    egress: wrath_sdk.EgressPolicy,
+) -> Result<(Option<str>, str, str, Option<str>), str> {
+    let Option.Some(rs) = run_spec_opt else {
+        let base_url: Option<str> = match spec.http_base_url {
+            Option.Some(s) => Option<str>.Some(s.clone())
+            Option.None => Option<str>.None
+        }
+        let auth_json: Option<str> = match spec.http_auth_json {
+            Option.Some(s) => Option<str>.Some(s.clone())
+            Option.None => Option<str>.None
+        }
+        return Result<(Option<str>, str, str, Option<str>), str>.Ok {
+            value: (move base_url, spec.http_headers_json.clone(), spec.http_query_json.clone(), move auth_json)
+        }
+    }
+    let out_base: Option<str> = match rs.http_base_url {
+        Option.Some(bu) => {
+            let trimmed = std.text.trim(bu)
+            if trimmed.len() == 0u64 {
+                Option<str>.None
+            } else {
+                let parsed = match dm_js_parse_http_url_strict(trimmed, "malformed runtime http baseUrl") {
+                    Result.Ok { value } => value
+                    Result.Err { error } => return Result<(Option<str>, str, str, Option<str>), str>.Err { error }
+                }
+                if default_tls && parsed.scheme != "https" {
+                    return Result<(Option<str>, str, str, Option<str>), str>.Err { error: "plugin spec factory cannot downgrade http baseUrl from HTTPS" }
+                }
+                if dm_js_is_blocked_metadata_host(parsed.host) {
+                    return Result<(Option<str>, str, str, Option<str>), str>.Err { error: "runtime http baseUrl targets blocked metadata host" }
+                }
+                if (try wrath_sdk.egress_policy_check_host(egress, parsed.host, parsed.port, parsed.scheme)) is Result.Err { .. } {
+                    return Result<(Option<str>, str, str, Option<str>), str>.Err { error: "runtime http baseUrl host '${parsed.host}' is not permitted by static egress policy" }
+                }
+                Option<str>.Some(move trimmed)
+            }
+        }
+        Option.None => Option<str>.None
+    }
+    let out_auth: Option<str> = match rs.http_auth_json {
+        Option.Some(s) => Option<str>.Some(s.clone())
+        Option.None => Option<str>.None
+    }
+    Result<(Option<str>, str, str, Option<str>), str>.Ok {
+        value: (move out_base, rs.http_headers_json.clone(), rs.http_query_json.clone(), move out_auth)
+    }
+}
+
+/// Zeroizes target, header values, and body of `req` in place.
+priv fn dm_wipe_net_req(mut req: wrath_net.NetRequest) {
+    std.text.zeroize(mut req.path_and_query)
+    dm_wipe_net_req_headers(mut req)
+    std.Vec.zeroize(mut req.body)
+}
+
+/// Computes the usable cached OAuth2 access-token TTL in seconds after subtracting a safety margin.
+/// Never inflates short-lived tokens; returns `0` when `raw_secs <= 2` so callers use the token once without caching.
+priv fn dm_oauth_usable_ttl_secs(raw_secs: i64) -> i64 {
+    let safety_secs: i64 = if raw_secs > 60i64 {
+        30i64
+    } else if raw_secs > 2i64 {
+        raw_secs / 2i64
+    } else {
+        raw_secs
+    }
+    if raw_secs > safety_secs { raw_secs - safety_secs } else { 0i64 }
+}
+
+/// Durably persists a rotated OAuth2 refresh token to `vault.bin` (when unlocked outside shadow mode)
+/// preserving existing record metadata, then updates the in-memory `state.vault` mirror slot.
+priv fn dm_js_persist_rotated_refresh_token(
+    mut state: DaemonState,
+    plugin_id: str,
+    sec_key: str,
+    token_url: str,
+    rot_rt: str,
+    now_ns: i64,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Random } {
+    if std.text.trim(plugin_id).len() == 0u64 || std.text.trim(sec_key).len() == 0u64 {
+        return Result<(), str>.Err { error: "refusing to persist rotated oauth2 refresh token to unowned slot" }
+    }
+    let rt_slot = dm_js_vault_ref_for_secret_field(state.vault, plugin_id, sec_key)
+    let sa = dm_sanitize_vault_key(std.text.ascii_lower_str(std.text.trim(plugin_id)))
+    let safe_slot = if dm_mirror_key_owner(rt_slot) is Option.Some(owner) {
+        dm_mirror_owner_matches(rt_slot, owner, sa)
+    } else {
+        dm_slot_belongs_strictly_to(state.vault, rt_slot, plugin_id)
+    }
+    if !safe_slot {
+        return Result<(), str>.Err { error: "refusing to persist rotated oauth2 refresh token to unowned slot" }
+    }
+    let v2_path = state.vault_v2_path.clone()
+    if !state.config.shadow && v2_path.len() > 0u64 {
+        let v2_holder = std.Option.take<wrath_vault.RustVaultV2>(mut state.vault_v2)
+        let vault_err: Option<str> = match move v2_holder {
+            Option.Some(v2_raw) => {
+                let v2 = v2_raw
+                let (adapters, names) = dm_vault_v2_candidate_keys(plugin_id, rt_slot, sec_key)
+                let pid_trim = std.text.trim(plugin_id)
+                let sname = dm_sanitize_vault_key(sec_key)
+                let rec_adapter: str = "/adapters/${pid_trim}"
+                let rec_name: str = if sname.len() > 0u64 { move sname } else { rt_slot.clone() }
+                let rec_kind: str = dm_oauth_kind_json(token_url, Vec.new<str>())
+                let rec_hosts: Vec<str> = Vec.new<str>()
+                let rec_exp: Option<str> = Option<str>.None
+                let found_meta: Option<wrath_vault.RustVaultRecordMeta> = Option<wrath_vault.RustVaultRecordMeta>.None
+                for ai in 0u64..adapters.len() {
+                    if found_meta is Option.Some { .. } { break }
+                    for ni in 0u64..names.len() {
+                        let m_opt = wrath_vault.rust_vault_get_record_meta(v2, adapters[ai], names[ni])
+                        if m_opt is Option.Some { .. } {
+                            found_meta = move m_opt
+                            break
+                        }
+                    }
+                }
+                match move found_meta {
+                    Option.Some(meta) => {
+                        let wrath_vault.RustVaultRecordMeta { adapter, name, kind_json, allowed_hosts, expires_at, .. } = move meta
+                        rec_adapter = move adapter
+                        rec_name = move name
+                        if kind_json.len() > 0u64 { rec_kind = move kind_json }
+                        rec_hosts = move allowed_hosts
+                        rec_exp = move expires_at
+                    }
+                    Option.None => {}
+                }
+                let batch: Vec<wrath_vault.RustVaultPutItem> = [
+                    wrath_vault.RustVaultPutItem {
+                        adapter: move rec_adapter
+                        name: move rec_name
+                        kind_json_or_tag: move rec_kind
+                        allowed_hosts: move rec_hosts
+                        plaintext: std.bytes.of_str(rot_rt)
+                        expires_at: move rec_exp
+                    },
+                ]
+                let clamped_now = if now_ns < 0i64 { 0i64 } else { now_ns }
+                let vr: Result<(), wrath_vault.VaultError> = try wrath_vault.rust_vault_put_batch_with_meta(
+                    mut v2,
+                    batch,
+                    dm_format_rfc3339_ns(clamped_now),
+                    Option<(str, str)>.None,
+                    Option<Vec<u8>>.None,
+                    v2_path,
+                )
+                loop {
+                    match batch.try_pop() {
+                        Option.Some { value: item } => std.Vec.zeroize(mut item.plaintext)
+                        Option.None => break
+                    }
+                }
+                let err_out: Option<str> = match vr {
+                    Result.Ok { .. } => Option<str>.None
+                    Result.Err { error } => Option<str>.Some(std.text.show(error))
+                }
+                state.vault_v2 = Option<wrath_vault.RustVaultV2>.Some(move v2)
+                err_out
+            }
+            Option.None => Option<str>.None
+        }
+        if vault_err is Option.Some(detail) {
+            let msg = "failed to persist rotated oauth2 refresh token: ${detail}"
+            dm_push_log(mut state, "error", "vault", msg)
+            return Result<(), str>.Err { error: move msg }
+        }
+    }
+    if !dm_try_put_vault_slot_str(mut state, rt_slot, rot_rt, "${plugin_id} oauth2", now_ns) {
+        return Result<(), str>.Err { error: "failed to update in-memory oauth2 refresh token slot" }
+    }
+    Result<(), str>.Ok { value: () }
+}
+
+/// Returns a fresh OAuth2 bearer access token for `plug`, exchanging the broker-authorized refresh token over HTTPS when expired.
+priv fn dm_js_ensure_oauth2_bearer(
+    mut state: DaemonState,
+    mut plug: DmJsPlugin,
+    now_ns: i64,
+    max_wait_ms: u64,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } {
+    if max_wait_ms == 0u64 {
+        return Result<str, str>.Err { error: "plugin poll time budget exceeded before oauth2 token refresh" }
+    }
+    if plug.oauth_access_token.len() > 0u64 && now_ns < plug.oauth_expires_ns {
+        return Result<str, str>.Ok { value: plug.oauth_access_token.clone() }
+    }
+    let aj: str = match plug.http_auth_json {
+        Option.Some(s) => std.text.trim(s)
+        Option.None => return Result<str, str>.Err { error: "oauth2 auth config missing" }
+    }
+    let av = match (try std.json.decode_value_bytes(aj, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<str, str>.Err { error: "malformed manifest http auth JSON" }
+    }
+    let plugin_id = plug.instance.plugin_id.clone()
+    let sec_key = match dm_js_parse_opt_auth_secret(av, "secret", "refresh_token") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error }
+    }
+    let tu_a = std.text.trim(dm_js_obj_str(av, "tokenUrl", ""))
+    let token_url = if tu_a.len() > 0u64 { move tu_a } else { std.text.trim(dm_js_obj_str(av, "token_url", "")) }
+    if !std.text.starts_with(token_url, "https://") { return Result<str, str>.Err { error: "oauth2 tokenUrl must use https://" } }
+    let parsed_url = match dm_js_parse_http_url_strict(token_url, "malformed oauth2 tokenUrl") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error }
+    }
+    let DmJsParsedUrl { scheme: _tsc, host: token_host, port: token_port, path: tpath, query: tquery } = move parsed_url
+    let token_pq: str = if tpath.len() > 0u64 { move tpath } else { "/" }
+    if tquery is Option.Some(tq) { token_pq.push("?${tq}") }
+    if token_host.len() == 0u64 || token_port == 0u16 { return Result<str, str>.Err { error: "oauth2 tokenUrl requires valid host and port" } }
+    if dm_js_is_blocked_metadata_host(token_host) { return Result<str, str>.Err { error: "oauth2 tokenUrl blocked metadata host '${token_host}'" } }
+    let http_policy = dm_js_filter_policy_schemes(plug.egress, "https", "")
+    if (try wrath_sdk.egress_policy_check_host(http_policy, token_host, token_port, "https")) is Result.Err { .. } {
+        return Result<str, str>.Err { error: "oauth2 tokenUrl host '${token_host}' is not permitted by plugin egress policy" }
+    }
+    let refresh_tok = match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, sec_key) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error }
+    }
+    defer std.text.zeroize(mut refresh_tok)
+    let raw_cid = std.text.trim(dm_js_obj_str(av, "clientId", ""))
+    let ns_json = plug.non_secret_settings_json.clone()
+    let client_id: str = if std.text.starts_with(raw_cid, "field://") {
+        let fname = std.text.trim(raw_cid[8u64..raw_cid.len()].clone())
+        let from_ns = if fname.len() > 0u64 {
+            match (try std.json.decode_value_bytes(ns_json, std.json.MAX_DEPTH)) {
+                Result.Ok { value: nsv } => dm_js_obj_str(nsv, fname, "")
+                Result.Err { .. } => ""
+            }
+        } else { "" }
+        if from_ns.len() > 0u64 {
+            move from_ns
+        } else if fname.len() > 0u64 && dm_js_is_secret_key(fname) {
+            match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, fname) {
+                Result.Ok { value } => value
+                Result.Err { .. } => ""
+            }
+        } else { "" }
+    } else { move raw_cid }
+    defer std.text.zeroize(mut client_id)
+    let raw_cs = dm_js_strip_opt_secret_ref(dm_js_obj_str(av, "clientSecret", ""))
+    let client_secret: str = if raw_cs.len() > 0u64 {
+        match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, raw_cs) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<str, str>.Err { error }
+        }
+    } else { "" }
+    defer std.text.zeroize(mut client_secret)
+    let ta_raw = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "tokenAuth", "body")))
+    let token_auth = if ta_raw.len() > 0u64 { move ta_raw } else { "body" }
+    if token_auth != "body" && token_auth != "basic" {
+        return Result<str, str>.Err { error: "unsupported oauth2 tokenAuth '${token_auth}'" }
+    }
+    let form_body: str = std.text.with_capacity(64u64 + refresh_tok.len() + client_id.len() + client_secret.len())
+    defer std.text.zeroize(mut form_body)
+    form_body.push("grant_type=refresh_token&refresh_token=")
+    std.url.encode_form(mut form_body, refresh_tok)
+    let req_headers: Vec<wrath_net.NetHeader> = [
+        wrath_net.NetHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }
+        wrath_net.NetHeader { name: "Accept", value: "application/json" }
+        wrath_net.NetHeader { name: "Connection", value: "close" }
+    ]
+    if token_auth == "basic" {
+        if client_id.len() == 0u64 {
+            return Result<str, str>.Err { error: "oauth2 basic tokenAuth requires clientId" }
+        }
+        let pair: str = std.text.with_capacity(client_id.len() + client_secret.len() + 1u64)
+        defer std.text.zeroize(mut pair)
+        std.url.encode_form(mut pair, client_id)
+        pair.push(":")
+        std.url.encode_form(mut pair, client_secret)
+        let b64 = std.enc.base64_str(pair, std.enc.Base64.Standard)
+        defer std.text.zeroize(mut b64)
+        req_headers.push(wrath_net.NetHeader { name: "Authorization", value: "Basic ${b64}" })
+    } else {
+        if client_id.len() > 0u64 {
+            form_body.push("&client_id=")
+            std.url.encode_form(mut form_body, client_id)
+        }
+        if client_secret.len() > 0u64 {
+            form_body.push("&client_secret=")
+            std.url.encode_form(mut form_body, client_secret)
+        }
+    }
+    let budget_ms: u64 = std.num.min<u64>(max_wait_ms, 15_000u64)
+    let req = wrath_net.NetRequest {
+        method: wrath_net.NetMethod.Post
+        scheme: "https"
+        host: token_host.clone()
+        port: token_port
+        path_and_query: move token_pq
+        headers: move req_headers
+        secret_headers: Vec.new<str>()
+        secret_refs: Vec.new<str>()
+        body: std.bytes.of_str(form_body)
+        timeout_ms: budget_ms
+        max_response_bytes: 65_536u64
+    }
+    defer dm_wipe_net_req(mut req)
+    http_policy.request_timeout_ms = budget_ms
+    http_policy.connect_timeout_ms = budget_ms
+    let tls_opts = dm_tls_opts_for_adapter(state, plugin_id)
+    if tls_opts.timeout_ms == 0u32 || tls_opts.timeout_ms.to_u64() > budget_ms {
+        tls_opts.timeout_ms = budget_ms.to_u32()
+    }
+    tls_opts.require_tls = true
+    let resp = match (try wrath_net.http_execute_tls(req, http_policy, tls_opts)) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error: std.text.show(error) }
+    }
+    let wrath_net.NetResponse { status: resp_status, reason: _rr, headers: resp_headers, body: resp_body } = move resp
+    defer dm_wipe_net_headers(mut resp_headers)
+    defer std.Vec.zeroize(mut resp_body)
+    if resp_status < 200u16 || resp_status >= 300u16 {
+        return Result<str, str>.Err { error: "oauth2 token exchange failed with HTTP ${resp_status}" }
+    }
+    let resp_text = match (try std.text.from_utf8_slice(resp_body.view_of())) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<str, str>.Err { error: "oauth2 token response is not valid UTF-8" }
+    }
+    defer std.text.zeroize(mut resp_text)
+    let parsed = match (try wrath_net.oauth2_parse_token_response(resp_text, now_ns / 1_000_000i64)) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error: std.text.show(error) }
+    }
+    defer wrath_net.oauth2_token_zeroize(mut parsed)
+    if parsed.access_token.len() == 0u64 {
+        return Result<str, str>.Err { error: "oauth2 token response missing access_token" }
+    }
+    let new_at = parsed.access_token.clone()
+    let usable_secs: i64 = dm_oauth_usable_ttl_secs(parsed.expires_in_secs.to_i64())
+    let rot_rt_opt: Option<str> = std.Option.take<str>(mut parsed.refresh_token)
+    match move rot_rt_opt {
+        Option.Some(rot_rt_raw) => {
+            let rot_rt = rot_rt_raw
+            defer std.text.zeroize(mut rot_rt)
+            if rot_rt.len() > 0u64 {
+                if dm_js_persist_rotated_refresh_token(mut state, plugin_id, sec_key, token_url, rot_rt, now_ns) is Result.Err { error } {
+                    std.text.zeroize(mut new_at)
+                    return Result<str, str>.Err { error }
+                }
+            }
+        }
+        Option.None => {}
+    }
+    std.text.zeroize(mut plug.oauth_access_token)
+    if usable_secs > 0i64 {
+        plug.oauth_access_token = new_at.clone()
+        plug.oauth_expires_ns = std.i64.saturating_add(now_ns, std.i64.saturating_mul(usable_secs, 1_000_000_000i64))
+    } else {
+        plug.oauth_access_token = ""
+        plug.oauth_expires_ns = 0i64
+    }
+    Result<str, str>.Ok { value: move new_at }
+}
+
+/// Applies manifest HTTP auth, exchanging `oauth2` refresh tokens via `dm_js_ensure_oauth2_bearer` when `tokenUrl` is set.
+priv fn dm_js_apply_http_auth_with_oauth(
+    mut state: DaemonState,
+    mut plug: DmJsPlugin,
+    plugin_id: str,
+    scheme: str,
+    host: str,
+    port: u16,
+    mut pq: str,
+    mut headers: Vec<wrath_net.NetHeader>,
+    secret_headers: Vec<str>,
+    mut has_auth: bool,
+    now_ns: i64,
+    max_wait_ms: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } {
+    let need_oauth = false
+    let oauth_sec_key: str = "refresh_token"
+    if !has_auth {
+        let has_cached = plug.oauth_access_token.len() > 0u64
+        if plug.http_auth_json is .Some(raw_aj) {
+            let aj_t = std.text.trim(raw_aj)
+            if (try std.json.decode_value_bytes(aj_t, std.json.MAX_DEPTH)) is Result.Ok { value: av } {
+                let sc = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "scheme", "")))
+                if sc == "oauth2" {
+                    let has_sec = dm_json_get_opt(av, "secret") is Option.Some(_)
+                    let parsed_sec = match dm_js_parse_opt_auth_secret(av, "secret", "refresh_token") {
+                        Result.Ok { value } => value
+                        Result.Err { error } => return Result<(), str>.Err { error }
+                    }
+                    if has_sec { oauth_sec_key = move parsed_sec }
+                    let tu_a = std.text.trim(dm_js_obj_str(av, "tokenUrl", ""))
+                    let tu = if tu_a.len() > 0u64 { move tu_a } else { std.text.trim(dm_js_obj_str(av, "token_url", "")) }
+                    let rt_slot = dm_js_vault_ref_for_secret_field(state.vault, plugin_id, "refresh_token")
+                    let has_rt = dm_slot_belongs_strictly_to(state.vault, rt_slot, plugin_id)
+                    let use_static = !has_cached && (tu.len() == 0u64 || (!has_sec && std.text.starts_with(tu, "https://") && !has_rt))
+                    if !use_static { need_oauth = true }
+                }
+            }
+        }
+    }
+    if need_oauth {
+        if scheme != "https" {
+            return Result<(), str>.Err { error: "oauth2 bearer requires https resource destination" }
+        }
+        let probe = match dm_js_resolve_broker_secret_for_header(state.broker, state.vault, plugin_id, "https", host, port, oauth_sec_key, "Authorization") {
+            Result.Ok { value } => value
+            Result.Err { .. } => return Result<(), str>.Err { error: "oauth2 bearer denied for host '$host'" }
+        }
+        std.text.zeroize(mut probe)
+        let tok = match dm_js_ensure_oauth2_bearer(mut state, mut plug, now_ns, max_wait_ms) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<(), str>.Err { error }
+        }
+        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Bearer ${tok}" })
+        std.text.zeroize(mut tok)
+        has_auth = true
+        return Result<(), str>.Ok { value: () }
+    }
+    dm_js_apply_http_auth(state.broker, state.vault, plugin_id, plug.http_auth_json, scheme, host, port, mut pq, mut headers, secret_headers, mut has_auth)
+}

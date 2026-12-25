@@ -21,7 +21,7 @@ priv fn dm_is_known_integration_id(state: DaemonState, id: str) -> bool {
     if !dm_is_valid_integration_id(id) {
         return false
     }
-    if id == "homekit" {
+    if id == "homekit" || (dm_integration_backend(id) is .Some(_)) {
         return true
     }
     let meta_res: Result<wrath_adapters.AdapterMeta, DaemonError> = try dm_adapter_meta_by_id(id)
@@ -192,14 +192,13 @@ priv fn dm_json_val_is_secret_ref(val: std.json.Value) -> bool {
     false
 }
 
-/// Collects secret field keys declared in `state.api.integration_catalog` for `integration_id`.
+/// Collects secret field keys declared in `state.api.integration_catalog` and `state.plugin_registry` for `integration_id`.
 priv fn dm_collect_catalog_secret_keys(state: DaemonState, integration_id: str) -> std.BTreeSet<str> {
     let out: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let cid = dm_canonical_integration_id(integration_id)
     for i in 0u64..state.api.integration_catalog.len() {
         let entry = state.api.integration_catalog[i]
-        if entry.id != integration_id {
-            continue
-        }
+        if entry.id != integration_id && entry.id != cid { continue }
         let parsed_opt: Option<std.json.Value> = try {
             Option<std.json.Value>.Some(std.json.decode_value_bytes(entry.fields_json, std.json.MAX_DEPTH)?)
         } catch {
@@ -226,7 +225,49 @@ priv fn dm_collect_catalog_secret_keys(state: DaemonState, integration_id: str) 
             }
         }
     }
+    let lookup_ids: [str; 2] = [integration_id.clone(), move cid]
+    for li in 0u64..2u64 {
+        let lid = lookup_ids[li]
+        if li == 1u64 && lid == lookup_ids[0u64] { continue }
+        if state.plugin_registry.bundled.get_view(lid) is .Some(rec) { dm_insert_spec_all_secret_keys(rec.spec, mut out) }
+        if state.plugin_registry.installed.get_view(lid) is .Some(rec) { dm_insert_spec_all_secret_keys(rec.spec, mut out) }
+    }
     out
+}
+
+/// Inserts `raw` (trimmed and ASCII-lowercased, when non-empty) into `out`.
+priv fn dm_insert_secret_key_pair(raw: str, mut out: std.BTreeSet<str>) {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 { return }
+    let tl = std.text.ascii_lower_str(t)
+    let _ = out.insert(move t)
+    let _ = out.insert(move tl)
+}
+
+/// Inserts every `FormFieldKind.Secret` key (trimmed and lowercased) from `fields` into `out`.
+priv fn dm_insert_spec_secret_fields(fields: Vec<wrath_traits.FormField>, mut out: std.BTreeSet<str>) {
+    for j in 0u64..fields.len() {
+        if fields[j].kind == wrath_traits.FormFieldKind.Secret { dm_insert_secret_key_pair(fields[j].key, mut out) }
+    }
+}
+
+/// Inserts secret fields, bare/ref `http_auth_json` keys, `tcp_secret`, and header/query `secret://` refs from `spec`.
+priv fn dm_insert_spec_all_secret_keys(spec: wrath_plugins.PluginSpec, mut out: std.BTreeSet<str>) {
+    dm_insert_spec_secret_fields(spec.fields, mut out)
+    let found: Vec<str> = Vec.new<str>()
+    let hdr_names: Vec<str> = Vec.new<str>()
+    let hdr_keys: Vec<str> = Vec.new<str>()
+    if spec.http_auth_json is .Some(aj) {
+        dm_js_collect_auth_secret_keys(aj, mut found, mut hdr_names, mut hdr_keys)
+        dm_js_collect_secret_refs_str(aj, mut found)
+    }
+    if spec.tcp_secret is .Some(ts) {
+        let stem = dm_js_strip_opt_secret_ref(ts)
+        if stem.len() > 0u64 { dm_push_str_unique(mut found, stem) }
+    }
+    dm_js_collect_secret_refs_str(spec.http_headers_json, mut found)
+    dm_js_collect_secret_refs_str(spec.http_query_json, mut found)
+    for i in 0u64..found.len() { dm_insert_secret_key_pair(found[i], mut out) }
 }
 
 /// Recursively writes `val` into `w`, omitting any object keys that match secret-field heuristics,
@@ -243,7 +284,8 @@ priv fn dm_write_sanitized_json_val(
             for i in 0u64..n {
                 let k = keys.get(i)
                 let v = values.get(i)
-                if dm_js_is_secret_key(k) || extra_secret_keys.contains(k) || dm_json_val_is_secret_ref(v) {
+                let kl = std.text.ascii_lower_str(std.text.trim(k))
+                if dm_js_is_secret_key(k) || extra_secret_keys.contains(k) || extra_secret_keys.contains(kl) || dm_json_val_is_secret_ref(v) {
                     continue
                 }
                 w.key(k)
@@ -351,12 +393,8 @@ priv fn dm_extract_integration_secrets(
         return Result<(str, str, Vec<str>), wrath_api.HttpResponse>.Ok { value: ("{}", "{}", saved_keys) }
     }
     let allowed_hosts: Vec<str> = Vec.new<str>()
-    if dm_json_opt_str_field(doc, "host") is .Some(h) {
-        let ht = std.text.trim(h)
-        if ht.len() > 0u64 {
-            allowed_hosts.push(move ht)
-        }
-    }
+    if dm_json_opt_str_field(doc, "host") is .Some(h) { dm_push_host_unique(mut allowed_hosts, h) }
+    dm_collect_plugin_hosts(state, id, mut allowed_hosts)
     let vault_items: Vec<wrath_vault.RustVaultPutItem> = Vec.new<wrath_vault.RustVaultPutItem>()
     let mem_slots: Vec<(str, str)> = Vec.new<(str, str)>()
     let clean_w: std.json.Writer = std.json.Writer.new()
@@ -372,7 +410,8 @@ priv fn dm_extract_integration_secrets(
         let k = keys.get(i).clone()
         let v = values.get(i)
         let is_ref = dm_json_val_is_secret_ref(v)
-        let is_sec = dm_js_is_secret_key(k) || extra_keys.contains(k) || is_ref
+        let k_low = std.text.ascii_lower_str(std.text.trim(k))
+        let is_sec = dm_js_is_secret_key(k) || extra_keys.contains(k) || extra_keys.contains(k_low) || is_ref
         if is_ref {
             if v is std.json.Value.Str { value } {
                 let raw_ref = std.text.trim(value)
@@ -546,13 +585,137 @@ priv fn dm_extract_integration_secrets(
     }
 }
 
+/// Collects deduped allowed egress hosts declared by bundled/installed `PluginRecord` for `id`.
+priv fn dm_collect_plugin_hosts(state: DaemonState, id: str, mut hosts: Vec<str>) {
+    let cid = dm_canonical_integration_id(id)
+    let ids: [str; 2] = [id.clone(), move cid]
+    for i in 0u64..2u64 {
+        let lid = ids[i]
+        if i == 1u64 && lid == ids[0u64] { continue }
+        if state.plugin_registry.bundled.get_view(lid) is .Some(rec) { dm_collect_spec_hosts_with_rules(rec.spec, rec.spec.transport_rules, mut hosts) }
+        if state.plugin_registry.installed.get_view(lid) is .Some(rec) { dm_collect_spec_hosts_with_rules(rec.spec, rec.spec.transport_rules, mut hosts) }
+    }
+}
+
+/// Registers a single-scheme EgressBroker rule allowing `header_name` for `secret_key` on `host_str`.
+priv fn dm_js_add_broker_header_rule(mut state: DaemonState, owner_adapter: str, secret_key: str, host_str: str, header_name: str, scheme: str) {
+    let hname = std.text.trim(header_name)
+    let trimmed = std.text.trim(host_str)
+    if secret_key.len() == 0u64 || trimmed.len() == 0u64 || hname.len() == 0u64 || scheme.len() == 0u64 { return }
+    let pat_res: Result<wrath_core.HostPattern, wrath_core.CoreError> = try wrath_core.parse_host_pattern(trimmed)
+    let Result.Ok { value: pat } = pat_res else { return }
+    wrath_vault.broker_add_rule(mut state.broker, wrath_vault.BrokerRule { secret_key: secret_key.clone(), host_pattern: move pat, port: 0u16, scheme: scheme.clone(), allowed_headers: [move hname], owner_adapter: owner_adapter.clone() })
+}
+
+/// Registers vault broker host and manifest secret-header rules for a booted JS plugin's declared hosts and secrets.
+priv fn dm_js_register_spec_broker_rules(
+    mut state: DaemonState,
+    plugin_id: str,
+    spec: wrath_plugins.PluginSpec,
+    transport_rules: Vec<wrath_plugins.PluginTransportRule>,
+    default_tls: bool,
+    transport: wrath_plugins.PluginTransport,
+    eff_settings: str,
+) {
+    let hosts: Vec<str> = Vec.new<str>()
+    dm_collect_spec_hosts_with_rules(spec, transport_rules, mut hosts)
+    if transport == wrath_plugins.PluginTransport.LanHttp { dm_collect_lan_broker_hosts(spec, transport_rules, eff_settings, mut hosts) }
+    if hosts.len() == 0u64 { return }
+    let keys: Vec<str> = Vec.new<str>()
+    let hdr_names: Vec<str> = Vec.new<str>()
+    let hdr_keys: Vec<str> = Vec.new<str>()
+    for i in 0u64..spec.fields.len() {
+        if spec.fields[i].kind == wrath_traits.FormFieldKind.Secret { dm_push_str_unique(mut keys, spec.fields[i].key) }
+    }
+    let mh_trim = std.text.trim(spec.http_headers_json)
+    if mh_trim.len() > 0u64 && mh_trim != "{}" {
+        if (try std.json.decode_value_bytes(mh_trim, std.json.MAX_DEPTH)) is Result.Ok { value: mhv } {
+            if mhv is std.json.Value.Object { keys: hks, values: hvs } {
+                let n = std.num.min<u64>(hks.len(), hvs.len())
+                let ks: [str] = hks.slice(0u64, n)
+                let vs: [std.json.Value] = hvs.slice(0u64, n)
+                for i in 0u64..n {
+                    if std.text.eq_ignore_ascii_case(ks[i], "connection") { continue }
+                    if dm_js_val_to_plain_str(vs[i]) is .Some(vstr) {
+                        if dm_js_extract_secret_ref(vstr) is .Some(sk) {
+                            let skt = std.text.trim(sk)
+                            if skt.len() > 0u64 {
+                                dm_push_str_unique(mut keys, skt)
+                                hdr_names.push(std.text.trim(ks[i]))
+                                hdr_keys.push(move skt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dm_js_collect_secret_refs_str(spec.http_query_json, mut keys)
+    if spec.http_auth_json is .Some(aj) {
+        dm_js_collect_secret_refs_str(aj, mut keys)
+        dm_js_collect_auth_secret_keys(aj, mut keys, mut hdr_names, mut hdr_keys)
+    }
+    dm_js_collect_secret_refs_str(eff_settings, mut keys)
+    let allow_http = !default_tls && transport == wrath_plugins.PluginTransport.LanHttp
+    let pid_low = std.text.ascii_lower_str(std.text.trim(plugin_id))
+    let sa = dm_sanitize_vault_key(pid_low)
+    let mirror_pfx = dm_adapter_mirror_prefix(pid_low)
+    let ns_pfx = "ad_${sa}__"
+    let leg_pfx = "${pid_low}::"
+    for ki in 0u64..keys.len() {
+        let sk = keys[ki]
+        if !dm_js_secret_ref_allowed(state.vault, plugin_id, sk) { continue }
+        let sname = dm_sanitize_vault_key(sk)
+        let slots: Vec<str> = Vec.new<str>()
+        dm_push_str_unique(mut slots, dm_adapter_mirror_slot(plugin_id, sname))
+        dm_push_str_unique(mut slots, dm_namespaced_vault_slot(plugin_id, sname))
+        let ref_slot = dm_js_vault_ref_for_secret_field(state.vault, plugin_id, sk)
+        if ref_slot.starts_with(mirror_pfx) || ref_slot.starts_with(ns_pfx) || ref_slot.starts_with(leg_pfx) {
+            dm_push_str_unique(mut slots, ref_slot)
+        }
+        for si in 0u64..slots.len() {
+            let slot = slots[si]
+            if dm_mirror_key_owner(slot) is Option.Some(owner) {
+                if !dm_mirror_owner_matches(slot, owner, sa) { continue }
+            }
+            if !dm_slot_belongs_strictly_to(state.vault, slot, plugin_id) { continue }
+            if dm_broker_has_existing_slot_rule(state, plugin_id, slot) {
+                for hi in 0u64..hosts.len() {
+                    let h = hosts[hi]
+                    for p in 0u64..hdr_names.len() {
+                        if hdr_keys[p] != sk { continue }
+                        let hn = hdr_names[p]
+                        if dm_broker_host_permitted_for_scheme_header(state, plugin_id, slot, sk, h, "https", hn) { dm_js_add_broker_header_rule(mut state, plugin_id, slot, h, hn, "https") }
+                        if allow_http && dm_broker_host_permitted_for_scheme_header(state, plugin_id, slot, sk, h, "http", hn) { dm_js_add_broker_header_rule(mut state, plugin_id, slot, h, hn, "http") }
+                    }
+                }
+            } else {
+                let ok_hosts: Vec<u64> = Vec.new<u64>()
+                for hi in 0u64..hosts.len() {
+                    if dm_broker_host_permitted_for_scheme_header(state, plugin_id, slot, sk, hosts[hi], "https", "") { ok_hosts.push(hi) }
+                }
+                for oi in 0u64..ok_hosts.len() {
+                    let h = hosts[ok_hosts[oi]]
+                    dm_add_broker_rule_for_owner(mut state, plugin_id, slot, h, allow_http)
+                    for p in 0u64..hdr_names.len() {
+                        if hdr_keys[p] != sk { continue }
+                        dm_js_add_broker_header_rule(mut state, plugin_id, slot, h, hdr_names[p], "https")
+                        if allow_http { dm_js_add_broker_header_rule(mut state, plugin_id, slot, h, hdr_names[p], "http") }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Writes an app-managed integration TOML file under `<integrations_dir>/<id>.toml`.
-/// Never writes secret-kind fields or `secret://` references as plaintext TOML scalars.
+/// Preserves arrays and nested objects as TOML arrays/inline tables while omitting secret fields and `secret://` refs.
 priv fn dm_save_managed_integration_toml(
     data_dir: str,
     id: str,
     enabled: bool,
     values_json: str,
+    extra_secrets: std.BTreeSet<str>,
 ) needs { std.sys.Fs } fails { DaemonError } {
     let paths = wrath_store.store_paths_for(data_dir)
     let target = dm_join_path(paths.integrations_dir, "$id.toml")
@@ -560,26 +723,21 @@ priv fn dm_save_managed_integration_toml(
     out.push(if enabled { "true\n" } else { "false\n" })
     let doc_opt: Option<std.json.Value> = try {
         Option<std.json.Value>.Some(std.json.decode_value_bytes(values_json, std.json.MAX_DEPTH)?)
-    } catch {
-        std.json.Bad { .. } => Option<std.json.Value>.None
-    }
+    } catch { std.json.Bad { .. } => Option<std.json.Value>.None }
     if doc_opt is .Some(doc) {
         if doc is std.json.Value.Object { keys, values } {
-            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
             for i in 0u64..n {
-                let k = keys.get(i).clone()
-                if k == "enabled" || dm_is_integration_secret_key(k) || !dm_is_valid_integration_id(std.text.ascii_lower_str(k)) {
+                let k = ks[i]
+                let kl = std.text.ascii_lower_str(std.text.trim(k))
+                if k == "enabled" || dm_is_integration_secret_key(k) || dm_js_is_secret_key(k)
+                    || extra_secrets.contains(k) || extra_secrets.contains(kl) || !dm_is_valid_integration_id(kl)
+                {
                     continue
                 }
-                let v = values.get(i)
-                if dm_json_val_is_secret_ref(v) {
-                    continue
-                }
-                if !(v is std.json.Value.Null) {
-                    if dm_json_scalar_compact(v) is .Some(encoded) {
-                        out.push("$k = $encoded\n")
-                    }
-                }
+                if dm_json_val_to_toml(vs[i], extra_secrets, 0u64) is .Some(encoded) { out.push("$k = $encoded\n") }
             }
         }
     }
@@ -730,6 +888,13 @@ priv fn dm_start_integration_pairing(
     if !dm_is_known_integration_id(state, id) {
         return wrath_api.error_response(404u16, "unknown_integration", "Unknown integration '$id'.")
     }
+    if id != "homekit" {
+        return wrath_api.error_response(
+            501u16,
+            "not_implemented",
+            "Interactive pairing is not implemented for '$id'; configure it in wrath.toml or via POST /v1/integrations/$id.",
+        )
+    }
     if state.api.integrations.get_cloned(id) is .Some(existing) {
         if existing.source == "config" || existing.source == "config_file" {
             return wrath_api.error_response(409u16, "managed_by_config_file", "Integration '$id' is managed in wrath.toml.")
@@ -764,15 +929,12 @@ priv fn dm_start_integration_pairing(
     let seq = state.next_pairing_seq
     state.next_pairing_seq = std.u64.saturating_add(seq, 1u64)
     let pid = "pair-${seq}"
-    let (step_id, step_title, step_msg, step_phys) = if id == "hue" {
-        ("link_button", "Press Hue Bridge button", "Press the link button on your Philips Hue Bridge, then select Continue.", true)
-    } else if id == "lutron" {
-        ("link_button", "Press Lutron Bridge button", "Press the small black button on the back of your Lutron Smart Bridge, then select Continue.", true)
-    } else if id == "homekit" {
-        ("pair_homekit", "Add to Apple Home", "Open Apple Home and enter or scan the hub setup code from /v1/integrations/homekit/pairing.", false)
-    } else {
-        ("confirm", "Finish pairing", "Complete pairing for '$id', then select Continue.", false)
-    }
+    let (step_id, step_title, step_msg, step_phys) = (
+        "pair_homekit",
+        "Add to Apple Home",
+        "Open Apple Home and enter or scan the hub setup code from /v1/integrations/homekit/pairing.",
+        false,
+    )
     let sess = DmPairingSession {
         pairing_id: pid.clone()
         integration_id: id.clone()
@@ -873,9 +1035,16 @@ priv fn dm_handle_integration_admin(
     let now_ms: i64 = if now_ns > 0i64 { now_ns / 1_000_000i64 } else { 0i64 }
     match route {
         wrath_api.IntegrationAdminRoute.Add { id: raw_id } => {
-            let id = std.text.ascii_lower_str(dm_percent_decode_query_part(raw_id))
+            let decoded_id = std.text.ascii_lower_str(dm_percent_decode_query_part(raw_id))
+            if !dm_is_valid_integration_id(decoded_id) {
+                return wrath_api.error_response(404u16, "unknown_integration", "Unknown integration '$decoded_id'.")
+            }
+            let id = dm_canonical_integration_id(decoded_id)
             if !dm_is_known_integration_id(state, id) {
                 return wrath_api.error_response(404u16, "unknown_integration", "Unknown integration '$id'.")
+            }
+            if id == "appletv" {
+                return wrath_api.error_response(501u16, "not_implemented", "Apple TV Companion protocol (SRP-6a/HAP/OPACK) is not yet supported.")
             }
             if state.api.integrations.get_cloned(id) is .Some(existing) {
                 if existing.source == "config" || existing.source == "config_file" {
@@ -895,15 +1064,22 @@ priv fn dm_handle_integration_admin(
                 Result.Err { error } => return error
             }
             defer std.text.zeroize(mut raw_values_json)
+            if dm_ensure_bundled_spec_loaded(mut state, id) { dm_rebuild_integration_catalog(mut state) }
+            if dm_check_bundled_spec_for_values(state, id, raw_values_json) is .Some(err_resp) { return err_resp }
             let (clean_values_json, init_values_json, saved_keys) = match dm_extract_integration_secrets(mut state, id, raw_values_json, now_ns) {
                 Result.Ok { value } => value
                 Result.Err { error } => return error
             }
             let disp_name = dm_integration_display_name(state, id)
-            let meta_chk: Result<wrath_adapters.AdapterMeta, DaemonError> = try dm_adapter_meta_by_id(id)
-            let has_native_meta = meta_chk is Result.Ok { .. }
-            let is_plugin_only = state.plugin_registry.installed.contains(id) && !has_native_meta
-            if id != "homekit" && !is_plugin_only && has_native_meta {
+            let is_bundled_js = dm_integration_backend(id) is .Some(DmIntegrationBackend.BundledJs)
+            let has_native_meta = if is_bundled_js {
+                false
+            } else {
+                let meta_chk: Result<wrath_adapters.AdapterMeta, DaemonError> = try dm_adapter_meta_by_id(id)
+                meta_chk is Result.Ok { .. }
+            }
+            let is_plugin_only = is_bundled_js || (state.plugin_registry.installed.contains(id) && !has_native_meta)
+            if id != "homekit" && !is_bundled_js && !is_plugin_only && has_native_meta {
                 let meta_res: Result<wrath_adapters.AdapterMeta, DaemonError> = try dm_adapter_meta_by_id(id)
                 if meta_res is Result.Ok { value: meta } {
                     let init_res: Result<wrath_adapters.AdapterOutput, DaemonError> = try dm_init_adapter_by_id(id, init_values_json, now_ns)
@@ -932,7 +1108,8 @@ priv fn dm_handle_integration_admin(
                 }
             }
             if !state.config.shadow && state.config.data_dir.len() > 0u64 {
-                let save_res: Result<(), DaemonError> = try dm_save_managed_integration_toml(state.config.data_dir, id, true, clean_values_json)
+                let toml_secrets = dm_collect_catalog_secret_keys(state, id)
+                let save_res: Result<(), DaemonError> = try dm_save_managed_integration_toml(state.config.data_dir, id, true, clean_values_json, toml_secrets)
                 if save_res is Result.Err { error } {
                     dm_remove_adapter_instance(mut state, id)
                     return wrath_api.error_response(500u16, "storage_failed", "failed to save integration settings: ${std.text.show(error)}")
@@ -975,7 +1152,14 @@ priv fn dm_handle_integration_admin(
             wrath_api.json_response(201u16, resp_body)
         }
         wrath_api.IntegrationAdminRoute.Change { id: raw_id } => {
-            let id = std.text.ascii_lower_str(dm_percent_decode_query_part(raw_id))
+            let raw_lower = std.text.ascii_lower_str(dm_percent_decode_query_part(raw_id))
+            let id = if state.api.integrations.contains(raw_lower) {
+                raw_lower
+            } else if dm_is_valid_integration_id(raw_lower) {
+                dm_canonical_integration_id(raw_lower)
+            } else {
+                raw_lower
+            }
             let .Some(existing) = state.api.integrations.get_cloned(id) else {
                 return wrath_api.error_response(404u16, "unknown_integration", "Unknown integration '$id'.")
             }
@@ -995,6 +1179,8 @@ priv fn dm_handle_integration_admin(
                         has_values_overlay = true
                         let raw_overlay = overlay
                         defer std.text.zeroize(mut raw_overlay)
+                        if dm_ensure_bundled_spec_loaded(mut state, id) { dm_rebuild_integration_catalog(mut state) }
+                        if dm_check_bundled_spec_for_values(state, id, raw_overlay) is .Some(err_resp) { return err_resp }
                         let (clean_overlay, init_ov, new_saved) = match dm_extract_integration_secrets(mut state, id, raw_overlay, now_ns) {
                             Result.Ok { value } => value
                             Result.Err { error } => return error
@@ -1029,7 +1215,8 @@ priv fn dm_handle_integration_admin(
                 }
             }
             if !state.config.shadow && state.config.data_dir.len() > 0u64 {
-                let save_res: Result<(), DaemonError> = try dm_save_managed_integration_toml(state.config.data_dir, id, next_enabled, next_values)
+                let toml_secrets = dm_collect_catalog_secret_keys(state, id)
+                let save_res: Result<(), DaemonError> = try dm_save_managed_integration_toml(state.config.data_dir, id, next_enabled, next_values, toml_secrets)
                 if save_res is Result.Err { error } {
                     return wrath_api.error_response(500u16, "storage_failed", "failed to save integration settings: ${std.text.show(error)}")
                 }
@@ -1060,13 +1247,14 @@ priv fn dm_handle_integration_admin(
             dm_set_adapter_enabled(mut state, id, next_enabled)
             let next_status: str = "Stopped"
             let next_detail: str = ""
+            let is_bundled_js = dm_integration_backend(id) is .Some(DmIntegrationBackend.BundledJs)
             if !next_enabled {
                 dm_js_stop_plugin(mut state, id)
                 dm_close_adapter_transports(mut state, id)
             } else if id == "homekit" {
                 next_status = "Running"
                 next_detail = if state.config.shadow { "shadow mode (listener skipped)" } else { existing.detail.clone() }
-            } else if dm_find_adapter_index(state, id) is .Some(_) {
+            } else if !is_bundled_js && dm_find_adapter_index(state, id) is .Some(_) {
                 next_status = "Running"
                 next_detail = existing.detail.clone()
             } else if dm_js_find_index(state, id) is .Some(_) {
@@ -1079,10 +1267,11 @@ priv fn dm_handle_integration_admin(
                     next_status = "Running"
                     next_detail = existing.detail.clone()
                 }
-            } else if !dm_js_is_core_native_id(id)
-                && (state.plugin_registry.installed.contains(id)
-                    || (wrath_plugins.pl_bundled_integration_js(id) is .Some(_))
-                    || dm_is_known_integration_id(state, id))
+            } else if is_bundled_js
+                || (!dm_js_is_core_native_id(id)
+                    && (state.plugin_registry.installed.contains(id)
+                        || (wrath_plugins.pl_bundled_integration_js(id) is .Some(_))
+                        || dm_is_known_integration_id(state, id)))
             {
                 let (js_st, js_det) = dm_start_js_plugin_for_admin(mut state, id, next_init_values, existing.source, now_ns)
                 next_status = move js_st
@@ -1110,26 +1299,56 @@ priv fn dm_handle_integration_admin(
             wrath_api.json_response(200u16, resp_body)
         }
         wrath_api.IntegrationAdminRoute.Remove { id: raw_id } => {
-            let id = std.text.ascii_lower_str(dm_percent_decode_query_part(raw_id))
-            let .Some(existing) = state.api.integrations.get_cloned(id) else {
-                return wrath_api.error_response(404u16, "unknown_integration", "Unknown integration '$id'.")
+            let raw_lower = std.text.ascii_lower_str(std.text.trim(dm_percent_decode_query_part(raw_id)))
+            let use_aliases = if dm_is_valid_integration_id(raw_lower) { dm_integration_backend(raw_lower) is .Some(_) } else { false }
+            let canon = if use_aliases { dm_canonical_integration_id(raw_lower) } else { raw_lower.clone() }
+            let alt = if !use_aliases { raw_lower.clone() } else if std.text.contains(canon, "-") { std.text.replace(canon, "-", "_") } else { std.text.replace(canon, "_", "-") }
+            let stored_key: str = ""
+            let existing_opt: Option<wrath_api.ApiIntegration> = Option<wrath_api.ApiIntegration>.None
+            let probe: [str; 3] = [raw_lower.clone(), canon.clone(), alt.clone()]
+            for pi in 0u64..3u64 {
+                if existing_opt is Option.None {
+                    if state.api.integrations.get_cloned(probe[pi]) is .Some(found) {
+                        stored_key = std.text.trim(probe[pi])
+                        existing_opt = Option<wrath_api.ApiIntegration>.Some(move found)
+                    }
+                }
             }
+            let Option.Some(existing) = existing_opt else {
+                return wrath_api.error_response(404u16, "unknown_integration", "Unknown integration '$raw_lower'.")
+            }
+            let id = stored_key
             if existing.source == "config" || existing.source == "config_file" {
                 return wrath_api.error_response(409u16, "managed_by_config_file", "Integration '$id' is managed in wrath.toml.")
             }
             if !state.config.shadow && state.config.data_dir.len() > 0u64 {
                 let paths = wrath_store.store_paths_for(state.config.data_dir)
-                let target = dm_join_path(paths.integrations_dir, "$id.toml")
-                let rem_res: Result<(), DaemonError> = try dm_remove_file_checked(target)
-                if rem_res is Result.Err { error } {
-                    return wrath_api.error_response(500u16, "storage_failed", "failed to remove integration configuration: ${std.text.show(error)}")
+                let rem_keys: [str; 3] = [raw_lower, canon.clone(), alt.clone()]
+                let rem_seen: Vec<str> = Vec.new<str>()
+                for fi in 0u64..3u64 {
+                    let fk = rem_keys[fi]
+                    if dm_is_valid_integration_id(fk) && !dm_vec_contains_str(rem_seen, fk) {
+                        let rem_res: Result<(), DaemonError> = try dm_remove_file_checked(dm_join_path(paths.integrations_dir, "$fk.toml"))
+                        if rem_res is Result.Err { error } {
+                            return wrath_api.error_response(500u16, "storage_failed", "failed to remove integration configuration: ${std.text.show(error)}")
+                        }
+                        dm_push_str_unique(mut rem_seen, fk)
+                    }
                 }
             }
-            dm_remove_adapter_instance(mut state, id)
-            dm_js_stop_plugin(mut state, id)
-            dm_close_adapter_transports(mut state, id)
-            let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, id)
-            let _ = state.api.integrations.remove(id.clone())
+            let stop_keys: [str; 3] = [id.clone(), move canon, move alt]
+            let stop_seen: Vec<str> = Vec.new<str>()
+            for si in 0u64..3u64 {
+                let sk = stop_keys[si]
+                if sk.len() > 0u64 && !dm_vec_contains_str(stop_seen, sk) {
+                    dm_remove_adapter_instance(mut state, sk)
+                    dm_js_stop_plugin(mut state, sk)
+                    dm_close_adapter_transports(mut state, sk)
+                    let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, sk)
+                    let _ = state.api.integrations.remove(std.text.trim(sk))
+                    dm_push_str_unique(mut stop_seen, sk)
+                }
+            }
             if id == "homekit" {
                 state.homekit.config.pin_code = ""
                 state.api.homekit_pin_code = Option<str>.None
@@ -1231,6 +1450,9 @@ priv fn dm_handle_integration_admin(
             let .Some(sess) = state.pairing_sessions.get_cloned(pid) else {
                 return wrath_api.error_response(404u16, "pairing_not_found", "Pairing session '$pid' was not found.")
             }
+            if sess.integration_id != "homekit" {
+                return wrath_api.error_response(501u16, "not_implemented", "Interactive pairing is not implemented for '${sess.integration_id}'.")
+            }
             let doc = match dm_parse_admin_json_body(body) {
                 Result.Ok { value } => value
                 Result.Err { error } => return error
@@ -1244,15 +1466,11 @@ priv fn dm_handle_integration_admin(
                 Result.Err { error } => return error
             }
             if sess.status == "waiting" {
-                if sess.integration_id == "homekit" {
+                dm_sync_homekit_api_state(mut state)
+                if state.api.homekit_paired {
+                    sess.status = "done"
+                    state.api.homekit_pairing_window_open = false
                     dm_sync_homekit_api_state(mut state)
-                    if state.api.homekit_paired {
-                        sess.status = "done"
-                        state.api.homekit_pairing_window_open = false
-                        dm_sync_homekit_api_state(mut state)
-                    }
-                } else {
-                    sess.status = "pairing"
                 }
             }
             let encoded = dm_encode_pairing_resp(state, sess)

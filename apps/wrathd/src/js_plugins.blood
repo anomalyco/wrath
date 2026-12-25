@@ -132,23 +132,20 @@ priv const DM_JS_KV_MAX_TOTAL_BYTES: u64 = 65_536u64
 /// Maximum on-disk byte size for a hex-encoded `plugin-state/<id>.json` file (256 KiB).
 priv const DM_JS_KV_MAX_FILE_BYTES: u64 = 262_144u64
 
-/// Returns true iff `id` is one of the 12 core native Blood adapters that must never be
-/// shadowed or executed via `index.js`.
+/// Returns true iff `id` is a core native Blood adapter or `homekit` and must never run via `index.js`.
 priv fn dm_js_is_core_native_id(id: str) -> bool {
     let lower = std.text.ascii_lower_str(std.text.trim(id))
     let norm = std.text.replace(lower, "-", "_")
-    norm == "hue"
-        || norm == "lutron"
-        || norm == "insteon"
-        || norm == "nest"
-        || norm == "aladdin"
-        || norm == "sunrun"
-        || norm == "weather"
-        || norm == "sun"
-        || norm == "appletv"
-        || norm == "adaptive_lighting"
-        || norm == "homekit"
-        || norm == "discovery"
+    if norm == "homekit" || norm == "google" || norm == "genie" || norm == "apple_tv" {
+        return true
+    }
+    let builtins: [str; 14] = dm_builtin_adapter_ids()
+    for i in 0u64..14u64 {
+        if norm == builtins[i] {
+            return true
+        }
+    }
+    false
 }
 
 /// Returns true iff `error` represents an expected SSE raw-byte idle watchdog timeout (`sse_idle`).
@@ -164,8 +161,9 @@ priv fn dm_js_is_sse_idle_error(error: wrath_net.NetError) -> bool {
 
 /// Returns the index of the running JS plugin matching `plugin_id`, if present.
 priv fn dm_js_find_index(state: DaemonState, plugin_id: str) -> Option<u64> {
+    let cid = dm_canonical_integration_id(plugin_id)
     for i in 0u64..state.js_plugins.len() {
-        if state.js_plugins[i].instance.plugin_id == plugin_id {
+        if state.js_plugins[i].instance.plugin_id == plugin_id || state.js_plugins[i].instance.plugin_id == cid {
             return Option<u64>.Some(i)
         }
     }
@@ -1437,6 +1435,7 @@ priv fn dm_js_boot_script_source(
     dm_js_check_plugin_namespace(spec.id, reject_bundled)?
     let display_name = if std.text.trim(spec.name).len() > 0u64 { spec.name.clone() } else { plugin_id.clone() }
     let egress = dm_js_egress_from_spec(spec)
+    dm_js_append_auth_token_egress(spec, mut egress)
     let default_port: u16 = match spec.port {
         .Some(p) => p
         .None => if spec.transport == wrath_plugins.PluginTransport.Tcp
@@ -1522,22 +1521,26 @@ priv fn dm_js_boot_script_source(
             fail DaemonError.AdapterFailed { detail: wrath_plugins.pl_error_message(err) }
         }
     }
-    let run_downgraded: bool = if std.text.trim(inst.spec_json).len() > 0u64 {
+    let run_spec_opt: Option<wrath_plugins.PluginSpec> = if std.text.trim(inst.spec_json).len() > 0u64 {
         match (try wrath_plugins.pl_js_spec_to_plugin_spec(inst.spec_json)) {
-            Result.Ok { value: run_spec } => {
-                (frozen_tcp_require_tls && !wrath_plugins.pl_transport_requires_tls(run_spec, wrath_plugins.PluginTransport.Tcp))
-                    || (frozen_lan_require_tls && !wrath_plugins.pl_transport_requires_tls(run_spec, wrath_plugins.PluginTransport.LanHttp))
-            }
-            Result.Err { .. } => false
+            Result.Ok { value: rs } => Option<wrath_plugins.PluginSpec>.Some(move rs)
+            Result.Err { .. } => Option<wrath_plugins.PluginSpec>.None
         }
-    } else {
-        false
-    }
-    if run_downgraded || (frozen_tcp_require_tls && !inst.tcp_require_tls) {
+    } else { Option<wrath_plugins.PluginSpec>.None }
+    if dm_js_run_spec_downgraded(run_spec_opt, frozen_tcp_require_tls, frozen_lan_require_tls) || (frozen_tcp_require_tls && !inst.tcp_require_tls) {
         wrath_plugins.pl_js_stop(mut inst)
         let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, plugin_id)
         fail DaemonError.AdapterFailed { detail: "plugin spec factory cannot downgrade mandatory TLS with runtime settings" }
     }
+    let (http_base_url, http_headers_json, http_query_json, http_auth_json) = match dm_js_resolve_runtime_http_cfg(spec, run_spec_opt, default_tls, egress) {
+        Result.Ok { value: cfg } => cfg
+        Result.Err { error } => {
+            wrath_plugins.pl_js_stop(mut inst)
+            let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, plugin_id)
+            fail DaemonError.AdapterFailed { detail: error }
+        }
+    }
+    dm_js_register_spec_broker_rules(mut state, plugin_id, spec, frozen_rules, default_tls, transport, eff_settings)
     inst.spec_json = move spec_json
     inst.transport_rules = move frozen_rules
     inst.tcp_require_tls = frozen_tcp_require_tls || inst.tcp_require_tls
@@ -1547,11 +1550,17 @@ priv fn dm_js_boot_script_source(
     inst.udp_broadcast = udp_broadcast
     inst.stream_kind = move stream_kind
     inst.stream_path = move stream_path
+    let non_secret_settings = dm_js_clean_settings_json(state, plugin_id, spec, settings_json)
     state.js_plugins.push(DmJsPlugin {
         instance: move inst
         transport: transport
         default_tls: default_tls
         default_port: default_port
+        http_base_url: move http_base_url
+        http_headers_json: move http_headers_json
+        http_query_json: move http_query_json
+        http_auth_json: move http_auth_json
+        non_secret_settings_json: move non_secret_settings
         profiles: move profiles
         egress: move egress
         pending_inbox: Vec.new<str>()
@@ -1569,8 +1578,57 @@ priv fn dm_js_boot_script_source(
         consecutive_errors: 0u32
         disabled: false
     })
-    dm_record_integration_status(mut state, plugin_id, display_name, "Running", "running (QuickJS-NG)", true, source, [], now_ns)
-    dm_push_log(mut state, "info", plugin_id, "started QuickJS-NG plugin from $source_label")
+    dm_js_record_booted_status(mut state, plugin_id, display_name, source, spec, settings_json, eff_settings, now_ns)
+    dm_push_log(mut state, "info", plugin_id, "started PsychoScript plugin from $source_label")
+}
+
+/// Loads and caches the validated `PluginSpec` for one bundled JS integration into `state.plugin_registry.bundled`.
+priv fn dm_ensure_bundled_spec_loaded(mut state: DaemonState, raw_id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    let cid = dm_canonical_integration_id(raw_id)
+    if !dm_is_bundled_js_integration_id(cid) || state.plugin_registry.bundled.contains(cid) || !wrath_plugins.pl_js_runtime_available() { return false }
+    let data_dir = state.config.data_dir.clone()
+    dm_js_load_kit_once(mut state, data_dir)
+    let .Some(src) = wrath_plugins.pl_bundled_integration_js(cid) else { return false }
+    let spec_json_res: Result<str, wrath_plugins.PluginError> = try wrath_plugins.pl_js_extract_spec(state.js_kit_src, src, cid)
+    let spec_json = match move spec_json_res {
+        Result.Ok { value } => value
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", "plugins", "failed extracting bundled spec '$cid': ${wrath_plugins.pl_error_message(error)}")
+            return false
+        }
+    }
+    let spec_res: Result<wrath_plugins.PluginSpec, wrath_plugins.PluginError> = try wrath_plugins.pl_js_spec_to_plugin_spec(spec_json)
+    let spec = match move spec_res {
+        Result.Ok { value } => value
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", "plugins", "failed parsing bundled spec '$cid': ${wrath_plugins.pl_error_message(error)}")
+            return false
+        }
+    }
+    let key = cid.clone()
+    let digest = std.enc.hex_32(std.crypto.sha256(src))
+    state.plugin_registry.bundled.insert(move key, wrath_plugins.PluginRecord {
+        id: move cid
+        spec: move spec
+        bundled: true
+        digest_sha256: move digest
+        folder: ""
+        codec_js: Option<str>.None
+        is_legacy_v1: false
+    })
+    true
+}
+
+/// Lazily extracts and caches every embedded bundled JS integration spec into `state.plugin_registry.bundled`.
+priv fn dm_ensure_all_bundled_specs_loaded(mut state: DaemonState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    if state.bundled_specs_loaded || !wrath_plugins.pl_js_runtime_available() || wrath_hw.bundled_js_count() == 0u64 { return }
+    state.bundled_specs_loaded = true
+    let ids: [str; 34] = wrath_plugins.pl_bundled_js_integration_ids()
+    for i in 0u64..34u64 { let _ = dm_ensure_bundled_spec_loaded(mut state, ids[i]) }
 }
 
 /// Resolves a bundled JS integration script path for `id` strictly under the trusted system
@@ -1610,7 +1668,7 @@ priv fn dm_js_try_boot_managed(
     m: wrath_store.ManagedIntegrationCfg,
     now_ns: i64,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } {
-    let mid = std.text.ascii_lower_str(std.text.trim(m.id))
+    let mid = dm_canonical_integration_id(m.id)
     if dm_js_is_core_native_id(mid) || wrath_plugins.pl_is_reserved_id(mid) {
         return DM_JS_MANAGED_NOT_FOUND
     }
@@ -1742,6 +1800,10 @@ priv fn dm_js_boot_user_plugins(
         if dm_js_find_index(state, name) is .Some(_) {
             continue
         }
+        if state.api.integrations.get_view(name) is .Some(cur) { if !cur.enabled { continue } }
+        if dm_integration_backend(name) is .Some(_) {
+            if state.api.integrations.get_view(dm_canonical_integration_id(name)) is .Some(cur) { if !cur.enabled { continue } }
+        }
         let det_res: Result<wrath_plugins.PluginFolderInfo, wrath_plugins.PluginError> = try wrath_plugins.pl_detect_folder(dir)
         if det_res is Result.Ok { value: info } {
             if info.has_legacy_manifest || info.has_legacy_codec || info.has_blood {
@@ -1779,7 +1841,9 @@ priv fn dm_js_boot_user_plugins(
             Result.Err { error } => {
                 let msg = std.text.show(error)
                 wrath_api.record_plugin_error(mut state.api, name, msg)
-                dm_record_integration_status(mut state, name, name, "Error", msg, true, "plugin", [], now_ns)
+                if !dm_js_is_protected_integration(state, name) {
+                    dm_record_integration_status(mut state, name, name, "Error", msg, true, "plugin", [], now_ns)
+                }
                 dm_push_log(mut state, "warn", name, "failed starting JS plugin: $msg")
             }
         }
@@ -1952,6 +2016,7 @@ priv fn dm_js_stop_plugin(mut state: DaemonState, id: str)
     let pid = plug.instance.plugin_id.clone()
     dm_js_close_plugin_handles(mut state, pid)
     dm_js_wipe_all_crypt_keys(mut plug.instance.tcp_rx)
+    std.text.zeroize(mut plug.oauth_access_token)
     plug.instance.tcp_rx = Vec.new<wrath_plugins.PlJsTcpChunk>()
     plug.instance.udp_rx = Vec.new<wrath_plugins.PlJsUdpPacket>()
     plug.instance.stream_rx = Vec.new<wrath_plugins.PlJsStreamMsg>()
@@ -1975,6 +2040,7 @@ priv fn dm_js_shutdown_all(mut state: DaemonState)
                 let pid = plug.instance.plugin_id.clone()
                 dm_js_close_plugin_handles(mut state, pid)
                 dm_js_wipe_all_crypt_keys(mut plug.instance.tcp_rx)
+                std.text.zeroize(mut plug.oauth_access_token)
                 wrath_plugins.pl_js_stop(mut plug.instance)
             }
             Option.None => break
@@ -2779,7 +2845,8 @@ priv fn dm_js_handle_http_fetch(
     max_wait_ms: u64,
     max_reply_bytes: u64,
     mut reply_overflow: bool,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys } {
+    now_ns: i64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } {
     let has_cloud: bool = dm_js_has_transport(plug, wrath_plugins.PluginTransport.CloudHttp)
     let has_lan: bool = dm_js_has_transport(plug, wrath_plugins.PluginTransport.LanHttp)
     if !has_cloud && !has_lan {
@@ -2794,74 +2861,14 @@ priv fn dm_js_handle_http_fetch(
         plug.pending_inbox.push(dm_js_reply_err(call_id, "unsupported HTTP method '$method_raw'"))
         return
     }
-    let scheme: str = ""
-    let host: str = ""
-    let port: u16 = 0u16
-    let pq: str = "/"
-    let raw_url = std.text.trim(dm_js_obj_str(args, "url", ""))
-    if raw_url.len() > 0u64 {
-        let u_opt: Option<std.url.Url> = try {
-            Option<std.url.Url>.Some(std.url.parse(raw_url)?)
-        } catch {
-            std.Malformed { .. } => Option<std.url.Url>.None
-        }
-        let .Some(u) = u_opt else {
-            plug.pending_inbox.push(dm_js_reply_err(call_id, "malformed URL in http.fetch"))
+    let target = match dm_js_resolve_http_target(args, plug.http_base_url, req_tls, decl_port) {
+        Result.Ok { value } => value
+        Result.Err { error } => {
+            plug.pending_inbox.push(dm_js_reply_err(call_id, error))
             return
-        }
-        if u.userinfo.len() > 0u64 || u.fragment is Option.Some(_) {
-            plug.pending_inbox.push(dm_js_reply_err(call_id, "URL userinfo and fragments are forbidden"))
-            return
-        }
-        let u_scheme = std.text.ascii_lower_str(u.scheme)
-        if u_scheme != "http" && u_scheme != "https" {
-            plug.pending_inbox.push(dm_js_reply_err(call_id, "unsupported URL scheme '$u_scheme'"))
-            return
-        }
-        scheme = move u_scheme
-        host = std.text.ascii_lower_str(std.text.trim(u.host))
-        port = match u.port {
-            Option.Some(p) => p
-            Option.None => if scheme == "https" { 443u16 } else { 80u16 }
-        }
-        let base_path = if u.path.len() > 0u64 { u.path.clone() } else { "/" }
-        pq = match u.query {
-            Option.Some(q) => "${base_path}?${q}"
-            Option.None => move base_path
-        }
-    } else {
-        host = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(args, "host", "")))
-        let sc_raw = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(args, "scheme", "")))
-        scheme = if sc_raw.len() > 0u64 {
-            move sc_raw
-        } else if req_tls {
-            "https"
-        } else {
-            "http"
-        }
-        if scheme != "http" && scheme != "https" {
-            plug.pending_inbox.push(dm_js_reply_err(call_id, "unsupported HTTP scheme '$scheme'"))
-            return
-        }
-        port = match dm_js_obj_u64(args, "port") {
-            Option.Some(p_u64) => {
-                if p_u64 == 0u64 || p_u64 > 65535u64 {
-                    plug.pending_inbox.push(dm_js_reply_err(call_id, "invalid port in http.fetch"))
-                    return
-                }
-                p_u64.to_u16()
-            }
-            Option.None => if decl_port > 0u16 { decl_port } else if scheme == "https" { 443u16 } else { 80u16 }
-        }
-        let p_raw = std.text.trim(dm_js_obj_str(args, "path", "/"))
-        if p_raw.len() == 0u64 {
-            pq = "/"
-        } else if p_raw.byte(0u64) == '/' {
-            pq = move p_raw
-        } else {
-            pq = "/$p_raw"
         }
     }
+    let DmJsHttpTarget { scheme, host, port, pq } = move target
     if req_tls && scheme != "https" {
         plug.pending_inbox.push(dm_js_reply_err(call_id, "TLS required by plugin manifest; plaintext HTTP downgrade is forbidden"))
         return
@@ -2883,9 +2890,6 @@ priv fn dm_js_handle_http_fetch(
         plug.pending_inbox.push(dm_js_reply_err(call_id, "HTTP egress is not permitted by plugin policy"))
         return
     }
-    if dm_json_get_opt(args, "query") is .Some(qv) {
-        dm_js_append_query(mut pq, qv)
-    }
     let is_write: bool = match method {
         wrath_net.NetMethod.Get | wrath_net.NetMethod.Head | wrath_net.NetMethod.Options => false
         wrath_net.NetMethod.Post
@@ -2900,33 +2904,44 @@ priv fn dm_js_handle_http_fetch(
         plug.pending_inbox.push(dm_js_reply_err(call_id, dm_js_readonly_err(state)))
         return
     }
+    if max_wait_ms == 0u64 {
+        plug.pending_inbox.push(dm_js_reply_err(call_id, "plugin poll time budget (${DM_JS_POLL_BUDGET_MS}ms) exceeded"))
+        return
+    }
+    let env_bytes: u64 = dm_js_reply_ok_envelope_bytes(call_id)
+    if max_reply_bytes <= std.u64.saturating_add(env_bytes, 48u64) {
+        reply_overflow = true
+        return
+    }
+    if dm_js_append_manifest_query(state.broker, state.vault, plugin_id, scheme, host, port, mut pq, plug.http_query_json) is Result.Err { error } {
+        std.text.zeroize(mut pq)
+        plug.pending_inbox.push(dm_js_reply_err(call_id, error))
+        return
+    }
+    if dm_json_get_opt(args, "query") is .Some(qv) {
+        dm_js_append_query(mut pq, qv)
+    }
     let headers: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
     let secret_headers: Vec<str> = Vec.new<str>()
     let secret_refs: Vec<str> = Vec.new<str>()
-    let has_content_type = false
-    if dm_json_get_opt(args, "headers") is .Some(hv) {
-        if hv is std.json.Value.Object { keys, values } {
-            let n = std.num.min<u64>(keys.len(), values.len())
-            let ks: [str] = keys.slice(0u64, n)
-            let vs: [std.json.Value] = values.slice(0u64, n)
-            for i in 0u64..n {
-                let k = ks[i]
-                if std.text.eq_ignore_ascii_case(k, "connection") {
-                    continue
-                }
-                if std.text.eq_ignore_ascii_case(k, "content-type") {
-                    has_content_type = true
-                }
-                if dm_js_val_to_plain_str(vs[i]) is .Some(val_str) {
-                    if dm_strip_secret_ref_key(val_str) is .Some(skey) {
-                        secret_headers.push(k.clone())
-                        secret_refs.push("secret://$skey")
-                    } else {
-                        headers.push(wrath_net.NetHeader { name: k.clone(), value: move val_str })
-                    }
-                }
-            }
-        }
+    let has_content_type = dm_js_merge_http_headers(
+        state.vault, plugin_id, plug.http_headers_json, args, mut headers, mut secret_headers, mut secret_refs,
+    )
+    let has_auth = dm_js_has_header_vec_ci(headers, secret_headers, "authorization")
+    let auth_t0: u64 = std.sys.Clock.now()
+    if dm_js_apply_http_auth_with_oauth(mut state, mut plug, plugin_id, scheme, host, port, mut pq, mut headers, secret_headers, mut has_auth, now_ns, max_wait_ms) is Result.Err { error } {
+        std.text.zeroize(mut pq)
+        dm_wipe_net_headers(mut headers)
+        plug.pending_inbox.push(dm_js_reply_err(call_id, error))
+        return
+    }
+    let auth_elapsed_ms: u64 = std.u64.saturating_sub(std.sys.Clock.now(), auth_t0) / 1_000_000u64
+    let rem_wait_ms: u64 = std.u64.saturating_sub(max_wait_ms, auth_elapsed_ms)
+    if rem_wait_ms == 0u64 {
+        std.text.zeroize(mut pq)
+        dm_wipe_net_headers(mut headers)
+        plug.pending_inbox.push(dm_js_reply_err(call_id, "plugin poll time budget (${DM_JS_POLL_BUDGET_MS}ms) exceeded during auth"))
+        return
     }
     let body: Vec<u8> = Vec.new<u8>()
     let auto_json_ct = false
@@ -2953,16 +2968,7 @@ priv fn dm_js_handle_http_fetch(
     if auto_json_ct && !has_content_type {
         headers.push(wrath_net.NetHeader { name: "Content-Type", value: "application/json" })
     }
-    if max_wait_ms == 0u64 {
-        plug.pending_inbox.push(dm_js_reply_err(call_id, "plugin poll time budget (${DM_JS_POLL_BUDGET_MS}ms) exceeded"))
-        return
-    }
-    let env_bytes: u64 = dm_js_reply_ok_envelope_bytes(call_id)
-    if max_reply_bytes <= std.u64.saturating_add(env_bytes, 48u64) {
-        reply_overflow = true
-        return
-    }
-    let cap_ms: u64 = std.num.min<u64>(DM_JS_POLL_BUDGET_MS, max_wait_ms)
+    let cap_ms: u64 = std.num.min<u64>(DM_JS_POLL_BUDGET_MS, rem_wait_ms)
     let req_timeout_ms: u64 = match dm_js_obj_u64(args, "timeoutMs") {
         Option.Some(t) => {
             if t == 0u64 {
@@ -2999,6 +3005,7 @@ priv fn dm_js_handle_http_fetch(
     }
     let inj_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(state.broker, state.vault, plugin_id, mut net_req)
     if inj_res is Result.Err { error } {
+        std.text.zeroize(mut net_req.path_and_query)
         dm_wipe_net_req_headers(mut net_req)
         plug.pending_inbox.push(dm_js_reply_err(call_id, std.text.show(error)))
         return
@@ -3015,6 +3022,7 @@ priv fn dm_js_handle_http_fetch(
         http_policy,
         tls_opts,
     )
+    std.text.zeroize(mut net_req.path_and_query)
     dm_wipe_net_req_headers(mut net_req)
     match move res {
         Result.Ok { value: resp } => {
@@ -6249,7 +6257,7 @@ priv fn dm_js_dispatch_outbox(
                     plug.sleep_until_ns = dm_js_add_ms_ns(now_ns, ms)
                 }
             } else if op == "http.fetch" {
-                dm_js_handle_http_fetch(mut state, mut plug, spec_opt, call_id, args, max_wait_ms, rem_reply_bytes, mut reply_overflow)
+                dm_js_handle_http_fetch(mut state, mut plug, spec_opt, call_id, args, max_wait_ms, rem_reply_bytes, mut reply_overflow, now_ns)
                 did_http = true
             } else if op == "mqtt.recv" {
                 if plug.mqtt_call_id > 0u64 {

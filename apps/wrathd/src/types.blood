@@ -272,12 +272,37 @@ priv struct DmJsQueuedCmd {
     payload_json: str
 }
 
+/// Parsed `http://` or `https://` URL components with userinfo and fragments already rejected.
+priv struct DmJsParsedUrl {
+    scheme: str
+    host: str
+    port: u16
+    path: str
+    query: Option<str>
+}
+
+/// Resolved HTTP target components for a JS plugin `http.fetch` call.
+@derive(Eq, Show)
+priv struct DmJsHttpTarget {
+    scheme: str
+    host: str
+    port: u16
+    pq: str
+}
+
 /// Running embedded PsychoScript plugin instance supervised by DaemonState. Omits Eq and Show.
 priv struct DmJsPlugin {
     instance: wrath_plugins.JsPluginInstance
     transport: wrath_plugins.PluginTransport
     default_tls: bool
     default_port: u16
+    http_base_url: Option<str> = Option<str>.None
+    http_headers_json: str = "{}"
+    http_query_json: str = "{}"
+    http_auth_json: Option<str> = Option<str>.None
+    non_secret_settings_json: str = "{}"
+    oauth_access_token: str = ""
+    oauth_expires_ns: i64 = 0i64
     profiles: Vec<wrath_plugins.PluginProfile>
     egress: wrath_sdk.EgressPolicy
     pending_inbox: Vec<str>
@@ -380,6 +405,7 @@ pub struct DaemonState {
     priv udp_sockets: Vec<DmUdpSock>
     priv tcp_streams: Vec<DmDuplexConn>
     priv plugin_registry: wrath_plugins.PluginRegistry
+    priv bundled_specs_loaded: bool = false
     priv js_kit_src: str
     priv js_kit_loaded: bool
     priv js_plugins: Vec<DmJsPlugin>
@@ -419,4 +445,336 @@ priv fn daemon_config_default() -> DaemonConfig {
         homekit_advertise_mdns: true
         resolved_root_token_file: Option<str>.None
     }
+}
+
+/// Appends trimmed `raw` to `out` when non-empty and not already present.
+priv fn dm_push_str_unique(mut out: Vec<str>, raw: str) {
+    let t = std.text.trim(raw)
+    if t.len() > 0u64 && !dm_vec_contains_str(out, t) { out.push(move t) }
+}
+
+/// Appends trimmed lowercased hostname `raw` to `hosts` when non-empty and not already present.
+priv fn dm_push_host_unique(mut hosts: Vec<str>, raw: str) {
+    let h = std.text.ascii_lower_str(std.text.trim(raw))
+    if h.len() > 0u64 && !dm_vec_contains_str(hosts, h) { hosts.push(move h) }
+}
+
+/// Appends the hostname of an `http://` or `https://` URL to `hosts` when valid and unique.
+priv fn dm_push_url_host_unique(mut hosts: Vec<str>, raw_url: str) {
+    let t = std.text.trim(raw_url)
+    if t.len() == 0u64 { return }
+    if (try std.url.parse(t)) is Result.Ok { value: u } {
+        let sc = std.text.ascii_lower_str(u.scheme)
+        if sc == "http" || sc == "https" { dm_push_host_unique(mut hosts, u.host) }
+    }
+}
+
+/// Collects deduped egress, `http_base_url`, and `http_auth_json.tokenUrl` hosts from `spec` and `rules`.
+priv fn dm_collect_spec_hosts_with_rules(spec: wrath_plugins.PluginSpec, rules: Vec<wrath_plugins.PluginTransportRule>, mut hosts: Vec<str>) {
+    for i in 0u64..spec.egress_hosts.len() { dm_push_host_unique(mut hosts, spec.egress_hosts[i]) }
+    for ri in 0u64..rules.len() {
+        for hi in 0u64..rules[ri].egress_hosts.len() { dm_push_host_unique(mut hosts, rules[ri].egress_hosts[hi]) }
+    }
+    if spec.http_base_url is .Some(bu) { dm_push_url_host_unique(mut hosts, bu) }
+    if spec.http_auth_json is .Some(aj) {
+        if (try std.json.decode_value_bytes(aj, std.json.MAX_DEPTH)) is Result.Ok { value: av } {
+            if dm_json_opt_str_field(av, "tokenUrl") is .Some(tu) { dm_push_url_host_unique(mut hosts, tu) }
+            if dm_json_opt_str_field(av, "token_url") is .Some(tu2) { dm_push_url_host_unique(mut hosts, tu2) }
+        }
+    }
+}
+
+/// Extracts `<key>` from `secret://<key>` or `Bearer secret://<key>`, or `None`.
+priv fn dm_js_extract_secret_ref(raw: str) -> Option<str> {
+    if dm_strip_secret_ref_key(raw) is .Some(sk) { return Option<str>.Some(move sk) }
+    let t = std.text.trim(raw)
+    if std.text.ascii_lower_str(t).starts_with("bearer ") { return dm_strip_secret_ref_key(t[7u64..t.len()].clone()) }
+    Option<str>.None
+}
+
+/// Recursively collects unique `secret://<key>` stems from a parsed JSON value (depth-bounded).
+priv fn dm_js_collect_secret_refs_json(v: std.json.Value, mut out: Vec<str>, depth: u64) {
+    if depth >= 16u64 { return }
+    match v {
+        std.json.Value.Str { value } => { if dm_js_extract_secret_ref(value) is .Some(sk) { dm_push_str_unique(mut out, sk) } }
+        std.json.Value.List { items } => {
+            let elems: [std.json.Value] = items.slice(0u64, items.len())
+            for i in 0u64..elems.len() { dm_js_collect_secret_refs_json(elems[i], mut out, depth + 1u64) }
+        }
+        std.json.Value.Object { values, .. } => {
+            let vs: [std.json.Value] = values.slice(0u64, values.len())
+            for i in 0u64..vs.len() { dm_js_collect_secret_refs_json(vs[i], mut out, depth + 1u64) }
+        }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. } => {}
+    }
+}
+
+/// Parses `raw_json` and collects any nested `secret://<key>` references into `out`.
+priv fn dm_js_collect_secret_refs_str(raw_json: str, mut out: Vec<str>) {
+    let t = std.text.trim(raw_json)
+    if t.len() == 0u64 || t == "{}" { return }
+    if (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) is Result.Ok { value: v } {
+        dm_js_collect_secret_refs_json(v, mut out, 0u64)
+    }
+}
+
+/// Collects top-level keys from `raw_json` whose value is a `secret://` reference.
+priv fn dm_js_collect_top_secret_ref_keys(raw_json: str, mut out: Vec<str>) {
+    let t = std.text.trim(raw_json)
+    if t.len() == 0u64 || t == "{}" { return }
+    if (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) is Result.Ok { value: doc } {
+        if doc is std.json.Value.Object { keys, values } {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n { if dm_json_val_is_secret_ref(vs[i]) { dm_push_str_unique(mut out, ks[i]) } }
+        }
+    }
+}
+
+/// Parses an `http://` or `https://` URL strictly, rejecting userinfo and fragments.
+priv fn dm_js_parse_http_url_strict(raw_url: str, malformed_msg: str) -> Result<DmJsParsedUrl, str> {
+    let u_opt: Option<std.url.Url> = try {
+        Option<std.url.Url>.Some(std.url.parse(raw_url)?)
+    } catch { std.Malformed { .. } => Option<std.url.Url>.None }
+    let .Some(u) = u_opt else { return Result<DmJsParsedUrl, str>.Err { error: malformed_msg.clone() } }
+    if u.userinfo.len() > 0u64 || u.fragment is Option.Some(_) {
+        return Result<DmJsParsedUrl, str>.Err { error: "URL userinfo and fragments are forbidden" }
+    }
+    let scheme = std.text.ascii_lower_str(u.scheme)
+    if scheme != "http" && scheme != "https" {
+        return Result<DmJsParsedUrl, str>.Err { error: "unsupported URL scheme '$scheme'" }
+    }
+    let host = std.text.ascii_lower_str(std.text.trim(u.host))
+    let port: u16 = match u.port {
+        Option.Some(p) => p
+        Option.None => if scheme == "https" { 443u16 } else { 80u16 }
+    }
+    let u_query: Option<str> = match u.query {
+        Option.Some(q) => Option<str>.Some(q.clone())
+        Option.None => Option<str>.None
+    }
+    Result<DmJsParsedUrl, str>.Ok { value: DmJsParsedUrl { scheme: move scheme, host: move host, port, path: u.path.clone(), query: move u_query } }
+}
+
+/// Resolves `(scheme, host, port, pq)` for `http.fetch` from `args` and an optional manifest `http_base_url`.
+priv fn dm_js_resolve_http_target(args: std.json.Value, base_url_opt: Option<str>, req_tls: bool, decl_port: u16) -> Result<DmJsHttpTarget, str> {
+    let raw_url = std.text.trim(dm_js_obj_str(args, "url", ""))
+    if raw_url.len() > 0u64 {
+        let pu = match dm_js_parse_http_url_strict(raw_url, "malformed URL in http.fetch") {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<DmJsHttpTarget, str>.Err { error }
+        }
+        let DmJsParsedUrl { scheme, host, port, path, query } = move pu
+        let base_path = if path.len() > 0u64 { move path } else { "/" }
+        let pq = match query { Option.Some(q) => "${base_path}?${q}", Option.None => move base_path }
+        return Result<DmJsHttpTarget, str>.Ok { value: DmJsHttpTarget { scheme: move scheme, host: move host, port, pq: move pq } }
+    }
+    let host = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(args, "host", "")))
+    let p_raw = std.text.trim(dm_js_obj_str(args, "path", "/"))
+    let req_pq: str = if p_raw.len() == 0u64 { "/" } else if p_raw.byte(0u64) == '/' { move p_raw } else { "/$p_raw" }
+    if host.len() == 0u64 {
+        if base_url_opt is .Some(bu_raw) {
+            let bu_trim = std.text.trim(bu_raw)
+            if bu_trim.len() > 0u64 {
+                let bu = match dm_js_parse_http_url_strict(bu_trim, "malformed baseUrl in plugin manifest") {
+                    Result.Ok { value } => value
+                    Result.Err { error } => return Result<DmJsHttpTarget, str>.Err { error }
+                }
+                let DmJsParsedUrl { scheme: b_scheme, host: b_host, port: b_port, path: b_path, query: b_query } = move bu
+                let bp_end: u64 = b_path.len()
+                while bp_end > 0u64 && b_path.byte(bp_end - 1u64) == '/' { bp_end -= 1u64 }
+                let bp = if bp_end > 0u64 { b_path[0u64..bp_end].clone() } else { "" }
+                let pq = if bp.len() > 0u64 { "${bp}${req_pq}" } else { req_pq }
+                if b_query is Option.Some(bq) {
+                    if bq.len() > 0u64 && !std.text.contains(pq, "?") { pq = "${pq}?${bq}" }
+                }
+                return Result<DmJsHttpTarget, str>.Ok { value: DmJsHttpTarget { scheme: move b_scheme, host: move b_host, port: b_port, pq: move pq } }
+            }
+        }
+    }
+    let sc_raw = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(args, "scheme", "")))
+    let scheme: str = if sc_raw.len() > 0u64 { move sc_raw } else if req_tls { "https" } else { "http" }
+    if scheme != "http" && scheme != "https" {
+        return Result<DmJsHttpTarget, str>.Err { error: "unsupported HTTP scheme '$scheme'" }
+    }
+    let port: u16 = match dm_js_obj_u64(args, "port") {
+        Option.Some(p_u64) => {
+            if p_u64 == 0u64 || p_u64 > 65535u64 { return Result<DmJsHttpTarget, str>.Err { error: "invalid port in http.fetch" } }
+            p_u64.to_u16()
+        }
+        Option.None => if decl_port > 0u16 { decl_port } else if scheme == "https" { 443u16 } else { 80u16 }
+    }
+    Result<DmJsHttpTarget, str>.Ok { value: DmJsHttpTarget { scheme: move scheme, host: move host, port, pq: move req_pq } }
+}
+
+/// Returns true iff `obj_opt` is a JSON object with a scalar header matching `name` (ASCII CI).
+priv fn dm_js_has_header_ci(obj_opt: Option<std.json.Value>, name: str) -> bool {
+    let .Some(hv) = obj_opt else { return false }
+    let std.json.Value.Object { keys, values } = hv else { return false }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let ks: [str] = keys.slice(0u64, n)
+    let vs: [std.json.Value] = values.slice(0u64, n)
+    for i in 0u64..n {
+        if std.text.eq_ignore_ascii_case(ks[i], name) {
+            if dm_js_val_to_plain_str(vs[i]) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+/// Formats a TOML key, emitting it bare when strictly `[A-Za-z0-9_-]+` and JSON-quoted otherwise.
+priv fn dm_toml_format_key(k: str) -> str {
+    let n = k.len()
+    if n == 0u64 { return std.json.encode<str>(k) }
+    for i in 0u64..n {
+        let b = k.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return std.json.encode<str>(k) }
+    }
+    k.clone()
+}
+
+/// Encodes a `std.json.Value` as a TOML scalar, array, or inline table, omitting nulls, secret keys, and `secret://` refs.
+priv fn dm_json_val_to_toml(v: std.json.Value, extra_secrets: std.BTreeSet<str>, depth: u64) -> Option<str> {
+    if depth >= 32u64 { return Option<str>.None }
+    match v {
+        std.json.Value.Null => Option<str>.None
+        std.json.Value.Bool { value } => Option<str>.Some(if value { "true" } else { "false" })
+        std.json.Value.Number { value } => Option<str>.Some(value.text.clone())
+        std.json.Value.Str { value } => {
+            if std.text.ascii_lower_str(std.text.trim(value)).starts_with("secret://") {
+                Option<str>.None
+            } else {
+                Option<str>.Some(std.json.encode<str>(value))
+            }
+        }
+        std.json.Value.List { items } => {
+            let out: str = "["
+            let wrote = false
+            let elems: [std.json.Value] = items.slice(0u64, items.len())
+            for i in 0u64..elems.len() {
+                if dm_json_val_to_toml(elems[i], extra_secrets, depth + 1u64) is .Some(enc) {
+                    if wrote { out.push(", ") }
+                    out.push(enc)
+                    wrote = true
+                }
+            }
+            out.push("]")
+            Option<str>.Some(move out)
+        }
+        std.json.Value.Object { keys, values } => {
+            let out: str = "{"
+            let wrote = false
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k = ks[i]
+                let kl = std.text.ascii_lower_str(std.text.trim(k))
+                if dm_is_integration_secret_key(k) || dm_js_is_secret_key(k) || extra_secrets.contains(k) || extra_secrets.contains(kl) {
+                    continue
+                }
+                if dm_json_val_to_toml(vs[i], extra_secrets, depth + 1u64) is .Some(enc) {
+                    if wrote { out.push(", ") }
+                    out.push(dm_toml_format_key(k))
+                    out.push(" = ")
+                    out.push(enc)
+                    wrote = true
+                }
+            }
+            out.push("}")
+            Option<str>.Some(move out)
+        }
+    }
+}
+/// Strips an optional `secret://` prefix from `raw`, returning `""` for malformed empty `secret://` refs.
+priv fn dm_js_strip_opt_secret_ref(raw: str) -> str {
+    let t = std.text.trim(raw)
+    if dm_strip_secret_ref_key(t) is .Some(k) { return std.text.trim(k) }
+    if std.text.ascii_lower_str(t).starts_with("secret://") { return "" }
+    t
+}
+
+/// Appends one URL-encoded `k=v` query pair onto `pq` using `?` or `&`.
+priv fn dm_js_push_query_kv(mut pq: str, k: str, v: str) {
+    pq.push(if std.text.contains(pq, "?") { "&" } else { "?" })
+    std.url.encode_component(mut pq, k)
+    pq.push("=")
+    std.url.encode_component(mut pq, v)
+}
+
+/// Returns true iff `headers` or `secret_headers` already contains `name` (ASCII case-insensitive).
+priv fn dm_js_has_header_vec_ci(headers: Vec<wrath_net.NetHeader>, secret_headers: Vec<str>, name: str) -> bool {
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) { return true }
+    }
+    for i in 0u64..secret_headers.len() {
+        if std.text.eq_ignore_ascii_case(secret_headers[i], name) { return true }
+    }
+    false
+}
+
+/// Resolves and authorizes `skey` for `plugin_id` via a scoped `EgressBroker` single-header probe.
+/// Zeroizes the probe result buffer; caller must `std.text.zeroize` the returned string.
+priv fn dm_js_resolve_broker_secret_for_header(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    plugin_id: str,
+    scheme: str,
+    host: str,
+    port: u16,
+    skey: str,
+    probe_header: str,
+) -> Result<str, str> {
+    let key = std.text.trim(skey)
+    let hdr = std.text.trim(probe_header)
+    if plugin_id.len() == 0u64 || key.len() == 0u64 || hdr.len() == 0u64 {
+        return Result<str, str>.Err { error: "secret reference requires non-empty plugin, key, and header" }
+    }
+    if !dm_js_secret_ref_allowed(vault, plugin_id, key) {
+        return Result<str, str>.Err { error: "secret reference '$key' is not allowed for '$plugin_id'" }
+    }
+    let slot = dm_js_vault_ref_for_secret_field(vault, plugin_id, key)
+    if !dm_js_secret_ref_allowed(vault, plugin_id, slot) {
+        return Result<str, str>.Err { error: "secret slot is not allowed for '$plugin_id'" }
+    }
+    let scoped = dm_js_scoped_broker(broker, plugin_id)
+    let breq = wrath_vault.BrokerRequest {
+        host: host.clone()
+        port: port
+        scheme: scheme.clone()
+        headers: [move hdr]
+        secret_refs: ["secret://${slot}"]
+        caller_adapter: plugin_id.clone()
+    }
+    let inj = match (try wrath_vault.broker_inject(scoped, vault, breq)) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error: std.text.show(error) }
+    }
+    let inj_headers = inj.headers
+    let has_out = inj_headers.len() > 0u64
+    let out: str = if has_out { inj_headers[0u64].value.clone() } else { "" }
+    loop {
+        match inj_headers.try_pop() {
+            Option.Some { value: item } => std.text.zeroize(mut item.value)
+            Option.None => break
+        }
+    }
+    if !has_out {
+        return Result<str, str>.Err { error: "broker returned no secret value for '$key'" }
+    }
+    Result<str, str>.Ok { value: move out }
+}
+
+/// Resolves and authorizes `skey` via `dm_js_resolve_broker_secret_for_header` using `"Authorization"`.
+priv fn dm_js_resolve_broker_secret_value(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    plugin_id: str,
+    scheme: str,
+    host: str,
+    port: u16,
+    skey: str,
+) -> Result<str, str> {
+    dm_js_resolve_broker_secret_for_header(broker, vault, plugin_id, scheme, host, port, skey, "Authorization")
 }

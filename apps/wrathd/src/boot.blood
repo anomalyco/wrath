@@ -2540,6 +2540,8 @@ priv fn dm_vault_slot_owned_by(vault: wrath_vault.VaultSnapshot, key: str, adapt
     if std.text.contains(key, "::") && !key.starts_with(legacy_prefix) {
         return false
     }
+    let norm_ad = std.text.replace(ad, "-", "_")
+    if !is_namespaced && (norm_ad == "google" || norm_ad == "genie" || norm_ad == "apple_tv") { return false }
     let ad_id = dm_vault_adapter_to_id(ad)
     for i in 0u64..vault.entries.len() {
         let e = vault.entries[i]
@@ -2695,7 +2697,7 @@ priv fn dm_is_integration_explicitly_disabled(
     managed: Vec<wrath_store.ManagedIntegrationCfg>,
     adapter_id: str,
 ) -> bool {
-    let ad = std.text.ascii_lower_str(std.text.trim(adapter_id))
+    let ad = dm_adapter_base_id(std.text.ascii_lower_str(std.text.trim(adapter_id)))
     let saw_disabled = false
     if ad == "hue" {
         if full_cfg.hue is .Some(c) {
@@ -3667,6 +3669,36 @@ priv fn dm_record_integration_status(
     )
 }
 
+/// Records a disabled managed integration as stopped, preserving scrubbed non-secret settings.
+priv fn dm_record_disabled_managed_integration(mut state: DaemonState, m: wrath_store.ManagedIntegrationCfg, now_ns: i64) {
+    let mid = dm_canonical_integration_id(m.id)
+    if mid.len() == 0u64 || state.api.integrations.contains(mid) { return }
+    let saved: Vec<str> = Vec.new<str>()
+    let clean: str = "{}"
+    if (try std.json.decode_value_bytes(m.settings_json, std.json.MAX_DEPTH)) is Result.Ok { value: doc } {
+        if doc is std.json.Value.Object { keys, values } {
+            for i in 0u64..std.num.min<u64>(keys.len(), values.len()) {
+                let k = keys.get(i)
+                if dm_json_val_is_secret_ref(values.get(i)) && !dm_vec_contains_str(saved, k) { saved.push(k.clone()) }
+            }
+        }
+        if doc is std.json.Value.Object { .. } {
+            let w: std.json.Writer = std.json.Writer.new()
+            dm_write_sanitized_json_val(mut w, doc, dm_collect_catalog_secret_keys(state, mid))
+            clean = w.finish()
+        }
+    }
+    let vault_saved = dm_vault_saved_secret_keys(state.vault, mid)
+    for i in 0u64..vault_saved.len() { dm_push_str_unique(mut saved, vault_saved[i]) }
+    let name = dm_integration_display_name(state, mid)
+    dm_record_integration_status(mut state, mid, name, "Stopped", "disabled", false, "app", saved, now_ns)
+    if clean != "{}" && state.api.integrations.get_cloned(mid) is .Some(cur) {
+        let upd = cur.clone()
+        upd.settings_json = move clean
+        state.api.integrations.insert(move mid, move upd)
+    }
+}
+
 /// Appends egress rules for a list of hostname/IP/CIDR strings onto `rules`.
 priv fn dm_append_egress_hosts(
     mut rules: Vec<wrath_core.EgressRule>,
@@ -3934,16 +3966,10 @@ priv fn dm_hue_pin_from_cfg(hue: wrath_store.HueCfg) -> Result<str, str> needs {
             let pem_res: Result<str, DaemonError> = try dm_read_text_bounded_checked(trimmed, DM_MAX_SECRET_FILE_BYTES)
             match pem_res {
                 Result.Ok { value: pem } => {
-                    let der_res: Result<Vec<u8>, wrath_hw.TlsCompatError> = try wrath_hw.pem_extract_der(pem, "CERTIFICATE")
-                    match der_res {
-                        Result.Ok { value: der } => {
-                            let der_v = der.view_of()
-                            return Result<str, str>.Ok { value: wrath_hw.spki_pin_compute_b64(der_v) }
-                        }
-                        Result.Err { error } => {
-                            return Result<str, str>.Err { error: "invalid Hue CA PEM '$trimmed': ${std.text.show(error)}" }
-                        }
-                    }
+                    return try {
+                        let der: Vec<u8> = wrath_hw.pem_extract_der(pem, "CERTIFICATE")?
+                        Result<str, str>.Ok { value: wrath_hw.spki_pin_from_cert_der(der.view_of())? }
+                    } catch { err => Result<str, str>.Err { error: "invalid Hue CA PEM '$trimmed': ${std.text.show(err)}" } }
                 }
                 Result.Err { error } => {
                     return Result<str, str>.Err { error: "could not read Hue CA PEM '$trimmed': ${std.text.show(error)}" }
@@ -5279,7 +5305,7 @@ priv fn dm_mount_cast_cfg(
     fails { DaemonError }
 {
     let cast_prefix = dm_effective_prefix(cast.owned_prefix, "/cast")
-    state.adapter_prefixes.insert("cast", cast_prefix)
+    state.adapter_prefixes.insert("cast", cast_prefix.clone())
     let targets: Vec<wrath_store.CastReceiverCfg> = Vec.new<wrath_store.CastReceiverCfg>()
     if cast.receivers.len() > 0u64 {
         for i in 0u64..cast.receivers.len() {
@@ -5326,7 +5352,7 @@ priv fn dm_mount_cast_cfg(
     }
     let eg = dm_build_adapter_egress(wrath_sdk.EgressScope.LocalLan, all_hosts, cast.allowed_cidrs, true)
     let mounted_devs: u64 = 0u64
-    let registered_cast = false
+    let seen_cast_ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
     let last_err: str = ""
     let sender_trim = std.text.trim(cast.sender_id)
     for i in 0u64..targets.len() {
@@ -5338,11 +5364,99 @@ priv fn dm_mount_cast_cfg(
             .None => std.text.trim(r.id)
         }
         let label = if r_name.len() > 0u64 { r_name.clone() } else { r_host.clone() }
+        let tls_opt: Option<wrath_net.TlsRequestOpts> = Option<wrath_net.TlsRequestOpts>.None
+        if !r.plaintext {
+            let tls = wrath_net.tls_request_opts_default()
+            tls.require_tls = true
+            if r.server_name is .Some(sn) {
+                let sn_trim = std.text.trim(sn)
+                if sn_trim.len() > 0u64 {
+                    tls.server_name = sn_trim
+                }
+            }
+            if r.pinned_cert_pem is .Some(raw_pin) {
+                let pin_trim = std.text.trim(raw_pin)
+                if pin_trim.len() > 0u64 {
+                    let is_inline = pin_trim.starts_with("-----BEGIN")
+                    let pem_text: str = ""
+                    if is_inline {
+                        pem_text = pin_trim.clone()
+                    } else {
+                        let pem_res: Result<str, DaemonError> = try dm_read_text_bounded_checked(pin_trim, DM_MAX_SECRET_FILE_BYTES)
+                        match pem_res {
+                            Result.Ok { value: pem } => { pem_text = pem }
+                            Result.Err { error } => {
+                                last_err = "Cast receiver '${label}' pinned_cert_pem unreadable: ${std.text.show(error)}"
+                                dm_push_log(mut state, "error", "cast", last_err)
+                                continue
+                            }
+                        }
+                    }
+                    let pin_res: Result<str, wrath_hw.TlsCompatError> = try {
+                        let der: Vec<u8> = wrath_hw.pem_extract_der(pem_text, "CERTIFICATE")?
+                        Result<str, wrath_hw.TlsCompatError>.Ok { value: wrath_hw.spki_pin_from_cert_der(der.view_of())? }
+                    } catch { err => Result<str, wrath_hw.TlsCompatError>.Err { error: err } }
+                    let pin_b64: str = match move pin_res {
+                        Result.Ok { value: b64 } => b64
+                        Result.Err { error } => {
+                            last_err = "Cast receiver '${label}' invalid pinned_cert_pem: ${std.text.show(error)}"
+                            dm_push_log(mut state, "error", "cast", last_err)
+                            continue
+                        }
+                    }
+                    let pin_host = if tls.server_name.len() > 0u64 { tls.server_name.clone() } else { r_host.clone() }
+                    if pin_host.len() == 0u64 {
+                        last_err = "Cast receiver '${label}' pinned_cert_pem requires host or server_name"
+                        dm_push_log(mut state, "error", "cast", last_err)
+                        continue
+                    }
+                    tls.spki_pins.push(wrath_hw.SpkiPin { host: move pin_host, sha256_b64: move pin_b64 })
+                    if is_inline {
+                        tls.insecure_pin_only = true
+                    } else {
+                        tls.ca_pem_path = pin_trim
+                    }
+                } else {
+                    last_err = "Cast receiver '${label}' pinned_cert_pem must not be empty"
+                    dm_push_log(mut state, "error", "cast", last_err)
+                    continue
+                }
+            }
+            tls_opt = Option<wrath_net.TlsRequestOpts>.Some(move tls)
+        }
+        let inst_id: str = "cast"
+        let conn_slug: str = ""
+        if targets.len() > 1u64 {
+            let raw_k = if std.text.trim(r.id).len() > 0u64 {
+                r.id.clone()
+            } else if r_name.len() > 0u64 {
+                r_name.clone()
+            } else {
+                r_host.clone()
+            }
+            let base_slug = wrath_sdk.slugify_segment(raw_k, 95u8)
+            let cand = if base_slug.len() > 0u64 { base_slug } else { "r${i + 1u64}" }
+            if cand.len() > 64u64 {
+                cand = cand[0u64..64u64].clone()
+            }
+            let slug_base = cand.clone()
+            let dedup: u64 = i + 1u64
+            while !seen_cast_ids.insert(cand.clone()) {
+                cand = "${slug_base}_${dedup}"
+                dedup += 1u64
+            }
+            inst_id = "cast:${cand}"
+            conn_slug = move cand
+            state.adapter_prefixes.insert(inst_id.clone(), cast_prefix.clone())
+        }
         let w: std.json.Writer = std.json.Writer.new()
         w.begin_object()
         w.field_str("host", r_host)
         w.field_u64("port", r_port.to_u64())
         w.field_bool("use_tls", !r.plaintext)
+        if conn_slug.len() > 0u64 {
+            w.field_str("conn_key", conn_slug)
+        }
         if sender_trim.len() > 0u64 {
             w.field_str("sender_id", sender_trim)
         }
@@ -5355,21 +5469,18 @@ priv fn dm_mount_cast_cfg(
             Result.Ok { value: init_out } => {
                 let ok_dev = dm_mount_prebuilt_adapter(
                     mut state,
-                    "cast",
+                    inst_id,
                     "Google Cast",
                     wrath_adapters_ext.ecst_meta(),
                     init_out,
                     eg,
-                    Option<wrath_net.TlsRequestOpts>.None,
+                    tls_opt,
                     [],
                     "config",
-                    !registered_cast,
+                    true,
                     false,
                     now_ns,
                 )?
-                if state.api.kernel.principals.contains("cast") {
-                    registered_cast = true
-                }
                 if ok_dev {
                     mounted_devs += 1u64
                 } else {
@@ -5953,124 +6064,9 @@ priv fn dm_boot_full_integrations(
     if full_cfg.appletv is .Some(atv) {
         if atv.enabled {
             total += 1u64
-            let atv_prefix = dm_effective_prefix(atv.owned_prefix, "/appletv")
-            state.adapter_prefixes.insert("appletv", atv_prefix.clone())
-            if atv.devices.len() == 0u64 {
-                dm_record_integration_status(mut state, "appletv", "Apple TV", "Running", "no devices configured", true, "config", [], now_ns)
-                running += 1u64
-            } else {
-                let all_hosts: Vec<str> = Vec.with_capacity<str>(atv.devices.len())
-                for hi in 0u64..atv.devices.len() {
-                    let h_trim = std.text.trim(atv.devices[hi].host)
-                    if h_trim.len() > 0u64 {
-                        all_hosts.push(move h_trim)
-                    }
-                }
-                let eg = dm_build_adapter_egress(wrath_sdk.EgressScope.LocalLan, all_hosts, atv.allowed_cidrs, true)
-                let mounted_devs: u64 = 0u64
-                let registered_atv = false
-                let last_atv_err: str = ""
-                let seen_atv_ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
-                for di in 0u64..atv.devices.len() {
-                    let dev = atv.devices[di]
-                    let id_trim = std.text.trim(dev.id)
-                    let ident = if id_trim.len() > 0u64 {
-                        id_trim
-                    } else if di == 0u64 {
-                        "appletv"
-                    } else {
-                        "appletv_${di + 1u64}"
-                    }
-                    // appletv adapter slugifies with '_'; preserve configured hyphenated id when valid on the bus.
-                    let raw_slug = wrath_sdk.slugify_segment(ident, 95u8)
-                    let eff_raw_slug = if raw_slug.len() > 0u64 { raw_slug } else { "default" }
-                    if !seen_atv_ids.insert(eff_raw_slug.clone()) {
-                        continue
-                    }
-                    let ident_lower = std.text.ascii_lower_str(ident)
-                    let cand_dev = "${atv_prefix}/devices/${ident_lower}"
-                    if ident_lower != eff_raw_slug && !std.text.contains(ident_lower, "/") {
-                        let cand_res: Result<wrath_core.ThingPath, wrath_core.CoreError> = try wrath_core.parse_thing_path(cand_dev)
-                        if cand_res is Result.Ok { .. } {
-                            dm_register_adapter_friendly_path(mut state, "appletv", "/devices/appletv/${eff_raw_slug}", cand_dev)
-                            dm_register_adapter_friendly_path(mut state, "appletv", "/services/appletv/${eff_raw_slug}", "${atv_prefix}/services/${ident_lower}")
-                        }
-                    }
-                    let has_cred = false
-                    let cred_ref: str = ""
-                    if dev.secret_handle is .Some(sh) {
-                        let sh_trim = std.text.trim(sh)
-                        if sh_trim.len() > 0u64 {
-                            cred_ref = if sh_trim.starts_with("secret://") {
-                                sh_trim
-                            } else {
-                                "secret://$sh_trim"
-                            }
-                            has_cred = true
-                        }
-                    }
-                    let w: std.json.Writer = std.json.Writer.new()
-                    w.begin_object()
-                    w.field_str("host", dev.host)
-                    if dev.airplay_port > 0u16 {
-                        w.field_u64("airplay_port", dev.airplay_port.to_u64())
-                    }
-                    if dev.companion_port > 0u16 {
-                        w.field_u64("companion_port", dev.companion_port.to_u64())
-                    }
-                    w.field_str("identifier", ident)
-                    w.field_bool("paired", has_cred)
-                    if has_cred {
-                        w.field_str("credential_ref", cred_ref)
-                    }
-                    w.end_object()
-                    let init_res: Result<wrath_adapters.AdapterOutput, wrath_adapters.AdapterError> = try wrath_adapters.appletv_init(
-                        w.finish(),
-                        now_ns,
-                    )
-                    match move init_res {
-                        Result.Ok { value: init_out } => {
-                            let ok_dev = dm_mount_prebuilt_adapter(
-                                mut state,
-                                "appletv",
-                                "Apple TV",
-                                wrath_adapters.appletv_meta(),
-                                init_out,
-                                eg,
-                                Option<wrath_net.TlsRequestOpts>.None,
-                                [],
-                                "config",
-                                !registered_atv,
-                                false,
-                                now_ns,
-                            )?
-                            if state.api.kernel.principals.contains("appletv") {
-                                registered_atv = true
-                            }
-                            if ok_dev {
-                                mounted_devs += 1u64
-                            } else {
-                                last_atv_err = "failed mounting Apple TV '${ident}'"
-                            }
-                        }
-                        Result.Err { error } => {
-                            last_atv_err = std.text.show(error)
-                            dm_push_log(mut state, "error", "appletv", "Apple TV '${ident}' init failed: $last_atv_err")
-                        }
-                    }
-                }
-                if mounted_devs == atv.devices.len() {
-                    dm_record_integration_status(mut state, "appletv", "Apple TV", "Running", "", true, "config", [], now_ns)
-                    running += 1u64
-                } else if mounted_devs > 0u64 {
-                    let detail = "${mounted_devs} of ${atv.devices.len()} devices mounted"
-                    dm_record_integration_status(mut state, "appletv", "Apple TV", "Running", detail, true, "config", [], now_ns)
-                    running += 1u64
-                } else {
-                    let detail = if last_atv_err.len() > 0u64 { last_atv_err } else { "no Apple TV devices mounted" }
-                    dm_record_integration_status(mut state, "appletv", "Apple TV", "Error", detail, true, "config", [], now_ns)
-                }
-            }
+            let msg = "Apple TV Companion protocol (SRP-6a/HAP/OPACK) is not yet supported in this hub release."
+            dm_push_log(mut state, "warn", "appletv", msg)
+            dm_record_integration_status(mut state, "appletv", "Apple TV", "Error", msg, true, "config", [], now_ns)
         }
     }
 
@@ -6168,6 +6164,7 @@ priv fn dm_boot_full_integrations(
     for i in 0u64..managed.len() {
         let m = managed[i]
         if !m.enabled {
+            dm_record_disabled_managed_integration(mut state, m, now_ns)
             continue
         }
         let mid = std.text.ascii_lower_str(m.id)
@@ -6326,18 +6323,26 @@ priv fn dm_boot_full_integrations(
                     running += 1u64
                 }
             }
-        } else if !dm_js_is_core_native_id(mid)
+        } else if dm_integration_backend(mid) is .Some(DmIntegrationBackend.BundledJs) {
+            let js_outcome = dm_js_try_boot_managed(mut state, m, now_ns)
+            if js_outcome == DM_JS_MANAGED_STARTED {
+                running += 1u64
+            } else if js_outcome == DM_JS_MANAGED_NOT_FOUND {
+                let cid = dm_canonical_integration_id(mid)
+                dm_record_integration_status(mut state, cid, m.id, "Error", "bundled JS integration script is not available", true, "app", [], now_ns)
+                dm_push_log(mut state, "error", cid, "bundled JS integration script is not available")
+            }
+        } else if dm_integration_backend(mid) is .None
+            && !dm_js_is_core_native_id(mid)
             && dm_find_adapter_index(state, mid) is .None
-            && (try dm_adapter_meta_by_id(mid)) is Result.Err { .. }
         {
             let js_outcome = dm_js_try_boot_managed(mut state, m, now_ns)
             if js_outcome == DM_JS_MANAGED_STARTED {
                 running += 1u64
             } else if js_outcome == DM_JS_MANAGED_NOT_FOUND {
-                let eg = dm_egress_policy_for_scope(wrath_sdk.EgressScope.LocalLan)
-                if dm_mount_full_adapter(mut state, mid, m.id, m.settings_json, eg, Option<wrath_net.TlsRequestOpts>.None, [], "app", now_ns)? {
-                    running += 1u64
-                }
+                let msg = "unknown integration '${mid}'"
+                dm_record_integration_status(mut state, mid, m.id, "Error", msg, true, "app", [], now_ns)
+                dm_push_log(mut state, "error", mid, msg)
             }
         } else {
             let scope = match (try dm_adapter_meta_by_id(mid)) { Result.Ok { value: am } => am.egress_scope, Result.Err { .. } => wrath_sdk.EgressScope.LocalLan }
