@@ -268,7 +268,7 @@ priv fn dm_dispatch_pending_queues(mut state: DaemonState, now_ns: i64)
     dm_sync_safety_profile_from_config(mut state)
     dm_reload_root_bearer_token(mut state)
     dm_flush_deferred_flow_requests(mut state, now_ns)
-    if state.api.homekit_pairing_window_open || !state.homekit.pairings.is_empty() {
+    if state.api.homekit_pairing_window_open || state.homekit.pairing_window_open || !state.homekit.pairings.is_empty() {
         dm_sync_homekit_api_state_at(mut state, now_ns)
     }
     let empty_facts: Vec<DmPendingBusFact> = Vec.new<DmPendingBusFact>()
@@ -390,13 +390,26 @@ priv fn dm_dispatch_hap_writes(
             if v_trim != "true" && v_trim != "1" {
                 continue
             }
-            if !state.api.flow.scenes.contains(scene_id) {
-                dm_push_log(mut state, "warn", "homekit", "HAP scene write skipped: unknown scene '$scene_id'")
-                continue
+            let (raw_creator, creator_epoch, creator_taint) = match state.api.flow.scenes.get_view(scene_id) {
+                .Some(scene) => {
+                    if std.text.trim(scene.created_by).len() == 0u64 {
+                        dm_push_log(mut state, "warn", "homekit", "refusing HAP scene activation for '$scene_id': missing scene or empty creator metadata")
+                        continue
+                    }
+                    (scene.created_by.clone(), scene.creator_epoch, scene.creator_taint)
+                }
+                .None => {
+                    dm_push_log(mut state, "warn", "homekit", "refusing HAP scene activation for '$scene_id': missing scene or empty creator metadata")
+                    continue
+                }
             }
             if w.is_critical && !state.homekit.allow_critical_control {
                 dm_push_log(mut state, "warn", "homekit", "HAP scene activation blocked for '$scene_id': critical control disabled")
                 continue
+            }
+            let scene_actor: str = match dm_validate_automation_creator(mut state, "scene", scene_id, raw_creator, creator_epoch) {
+                .Some(actor) => move actor
+                .None => continue
             }
             let req_uuid = match (try dm_next_csprng_uuid(mut state)) {
                 Result.Ok { value } => value
@@ -426,14 +439,15 @@ priv fn dm_dispatch_hap_writes(
                         hop_count: run.causality.hop_count
                         taint: run.causality.taint
                     }
+                    let scene_taint = wrath_core.merge_taint(wrath_core.Taint.UserPrompted, creator_taint)
                     let _ = dm_execute_flow_actions_for_actor_csprng(
                         mut state,
                         run.emitted_actions,
                         dispatch_caus,
                         "",
                         Option<u64>.None,
-                        "wrathd:homekit",
-                        wrath_core.Taint.UserPrompted,
+                        scene_actor,
+                        scene_taint,
                         now_ns,
                         state.homekit.allow_critical_control,
                     )
@@ -577,6 +591,9 @@ priv fn dm_expire_homekit_pairing_window_at(mut state: DaemonState, now_ns: i64)
         }
     }
     if is_paired || !has_active_hk {
+        if state.api.homekit_pairing_window_open || state.homekit.pairing_window_open || state.homekit.active_pair_setup {
+            wrath_homekit.hap_close_pairing_window(mut state.homekit)
+        }
         state.api.homekit_pairing_window_open = false
     }
 }
@@ -587,16 +604,27 @@ priv fn dm_sync_homekit_api_state_at(mut state: DaemonState, now_ns: i64) {
     dm_sync_homekit_api_state(mut state)
 }
 
-/// Synchronizes ApiState HomeKit pairing display fields from state.homekit, closing the pairing window
-/// and omitting PIN and setup URI whenever `state.homekit.pairings.len() > 0`.
+/// Synchronizes ApiState HomeKit pairing display fields and bridge window state from `state.homekit`,
+/// revealing PIN and setup URI only while unpaired with an explicitly open pairing window.
 priv fn dm_sync_homekit_api_state(mut state: DaemonState) {
     let is_paired = state.homekit.pairings.len() > 0u64
     state.api.homekit_paired = is_paired
     if is_paired {
+        if state.homekit.pairing_window_open || state.homekit.active_pair_setup {
+            wrath_homekit.hap_close_pairing_window(mut state.homekit)
+        }
         state.api.homekit_pairing_window_open = false
+    } else if state.homekit.pairing_window_open != state.api.homekit_pairing_window_open {
+        if state.api.homekit_pairing_window_open {
+            wrath_homekit.hap_open_pairing_window(mut state.homekit)
+        } else {
+            wrath_homekit.hap_close_pairing_window(mut state.homekit)
+        }
     }
-    let reveal_codes = !is_paired
-    if reveal_codes && state.homekit.config.pin_code.len() > 0u64 {
+    state.api.homekit_locked = wrath_homekit.hap_is_locked_out(state.homekit)
+    state.api.homekit_configured = state.homekit.config.pin_code.len() > 0u64
+    let reveal_codes = !is_paired && state.api.homekit_pairing_window_open
+    if reveal_codes && state.api.homekit_configured {
         state.api.homekit_pin_code = Option<str>.Some(state.homekit.config.pin_code.clone())
         let uri_res: Result<str, wrath_homekit.HapError> = try wrath_homekit.hap_setup_uri(state.homekit.config)
         state.api.homekit_setup_uri = match uri_res {
@@ -607,6 +635,55 @@ priv fn dm_sync_homekit_api_state(mut state: DaemonState) {
         state.api.homekit_pin_code = Option<str>.None
         state.api.homekit_setup_uri = Option<str>.None
     }
+}
+
+/// Syncs HomeKit pairing state, dispatches one HAP request with connection tracking, and re-syncs API fields.
+priv fn dm_hap_handle_request_synced(
+    mut state: DaemonState,
+    mut pair_state: wrath_homekit.PairState,
+    mut session: wrath_homekit.HapSession,
+    hap_req: wrath_homekit.HapHttpReq,
+    ent_view: [u8],
+    wall_ns: i64,
+    now_ms: u64,
+) -> wrath_homekit.HapRequestDispatch fails { wrath_homekit.HapError } {
+    dm_sync_homekit_api_state_at(mut state, wall_ns)
+    let cid: u64 = if session.session_id > 0u64 { session.session_id } else { 1u64 }
+    state.homekit.current_pair_conn_id = cid
+    let res: Result<wrath_homekit.HapRequestDispatch, wrath_homekit.HapError> = try wrath_homekit.hap_handle_request_with_writes(
+        mut state.homekit,
+        mut pair_state,
+        mut session,
+        hap_req,
+        ent_view,
+        now_ms,
+    )
+    state.homekit.current_pair_conn_id = 0u64
+    dm_sync_homekit_api_state(mut state)
+    match move res {
+        Result.Ok { value } => move value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Releases any active Pair-Setup lease owned by `session` and closes the HAP-IP session.
+priv fn dm_hap_close_session(mut state: DaemonState, mut session: wrath_homekit.HapSession) {
+    let cid: u64 = if session.session_id > 0u64 { session.session_id } else { 1u64 }
+    wrath_homekit.hap_pair_setup_release_conn(mut state.homekit, cid)
+    wrath_homekit.hap_session_close(mut session)
+}
+
+/// Clears HomeKit PIN, closes the pairing window, and resets API display fields on integration removal.
+priv fn dm_clear_homekit_removed(mut state: DaemonState) {
+    std.text.zeroize(mut state.homekit.config.pin_code)
+    state.homekit.config.pin_code = ""
+    wrath_homekit.hap_close_pairing_window(mut state.homekit)
+    state.api.homekit_pin_code = Option<str>.None
+    state.api.homekit_setup_uri = Option<str>.None
+    state.api.homekit_paired = false
+    state.api.homekit_pairing_window_open = false
+    state.api.homekit_configured = false
+    state.api.homekit_locked = false
 }
 
 /// Synchronizes projected devices (and optional scenes) into `state.homekit`, persisting
@@ -720,4 +797,145 @@ priv fn dm_mark_adapter_status_from_tick(mut state: DaemonState, adapter_id: str
         let retry_ms = dm_adapter_retry_at_ms(state, adapter_id)
         dm_update_integration_status(mut state, adapter_id, "retrying", detail, retry_ms, now_ns)
     }
+}
+
+/// Checks extra daemon-level authorization rules without the unattended `family` critical gate.
+priv fn dm_check_request_target_extra_authz_base(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    eff_taint: wrath_core.Taint,
+    path_raw: str,
+    schema_tag: str,
+    payload_json: str,
+    now_ns: i64,
+) -> DmExtraAuthzDecision {
+    dm_check_request_target_extra_authz_impl(state, caller_id, agent_downgraded, eff_taint, path_raw, schema_tag, payload_json, now_ns, false)
+}
+
+/// Checks extra daemon-level authorization rules including the unattended `family` critical gate.
+priv fn dm_check_request_target_extra_authz_full(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    eff_taint: wrath_core.Taint,
+    path_raw: str,
+    schema_tag: str,
+    payload_json: str,
+    now_ns: i64,
+) -> DmExtraAuthzDecision {
+    dm_check_request_target_extra_authz_impl(state, caller_id, agent_downgraded, eff_taint, path_raw, schema_tag, payload_json, now_ns, true)
+}
+
+/// Loads the HomeKit bridge read-only from the vault or legacy config files, wiping any opened vault handle.
+priv fn dm_cli_load_homekit_bridge_ro(
+    paths: wrath_store.StorePaths,
+    full_opt: Option<wrath_store.FullHubConfig>,
+    port: u16,
+    data_dir_overridden: bool,
+) -> Option<wrath_homekit.HapBridgeState> needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { DaemonError } {
+    let bridge_name = ""
+    let setup_code = ""
+    let allow_critical = false
+    let expose_scenes = false
+    if full_opt is .Some(full) {
+        if full.homekit is .Some(hk) {
+            bridge_name = hk.bridge_name.clone()
+            setup_code = hk.setup_code.clone()
+            allow_critical = hk.allow_critical_control
+            expose_scenes = hk.expose_scenes
+        }
+    }
+    let vc_opt = dm_full_vault_cfg(full_opt)
+    let vault_path = dm_resolve_vault_path_with_override(paths, vc_opt, dm_full_config_data_dir(full_opt), data_dir_overridden)
+    let v2_opt: Option<wrath_vault.RustVaultV2> = if dm_fs_exists(vault_path)? {
+        let pass_opt = dm_resolve_vault_passphrase_opt(paths, vc_opt)?
+        let has_pass = pass_opt is .Some(_)
+        if has_pass {
+            dm_open_or_init_vault_v2(paths, vault_path, move pass_opt, false)?
+        } else {
+            Option<wrath_vault.RustVaultV2>.None
+        }
+    } else {
+        Option<wrath_vault.RustVaultV2>.None
+    }
+    let load_res: Result<Option<wrath_homekit.HapBridgeState>, DaemonError> = try dm_load_homekit_bridge_readonly(
+        paths,
+        v2_opt,
+        port,
+        bridge_name,
+        setup_code,
+        allow_critical,
+        expose_scenes,
+    )
+    match move v2_opt {
+        Option.Some(v_raw) => {
+            let v2 = v_raw
+            wrath_vault.rust_vault_wipe(mut v2)
+        }
+        Option.None => {}
+    }
+    match move load_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Handles `wrathd homekit show`, hiding PIN and setup URI when the bridge is already paired.
+priv fn dm_cli_homekit_show(
+    shadow: bool,
+    full_opt: Option<wrath_store.FullHubConfig>,
+    paths: wrath_store.StorePaths,
+    port: u16,
+    data_dir_overridden: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { DaemonError } {
+    let bridge_opt = dm_cli_load_homekit_bridge_ro(paths, full_opt, port, data_dir_overridden)?
+    let .Some(bridge) = move bridge_opt else {
+        if shadow {
+            fail DaemonError.HomekitFailed {
+                detail: "homekit not initialized (refusing to create HomeKit identity in --shadow mode)"
+            }
+        }
+        fail DaemonError.HomekitFailed {
+            detail: "homekit not initialized; run 'wrathd homekit init'"
+        }
+    }
+    if bridge.pairings.len() > 0u64 {
+        dm_print("HomeKit bridge is already paired; pairing code hidden. Run 'wrathd homekit reset' to re-pair.\n")?
+        return 0u8
+    }
+    let uri = try {
+        wrath_homekit.hap_setup_uri(bridge.config)?
+    } catch {
+        err => fail DaemonError.HomekitFailed { detail: std.text.show(err) }
+    }
+    dm_print("Pairing code: ${bridge.config.pin_code}\nSetup URI: $uri\nNote: open a pairing window before pairing from Apple Home.\n")?
+    0u8
+}
+
+/// Handles `wrathd homekit uri`, refusing to print the setup URI when the bridge is already paired.
+priv fn dm_cli_homekit_uri(
+    full_opt: Option<wrath_store.FullHubConfig>,
+    paths: wrath_store.StorePaths,
+    port: u16,
+    data_dir_overridden: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { DaemonError } {
+    let bridge_opt = dm_cli_load_homekit_bridge_ro(paths, full_opt, port, data_dir_overridden)?
+    let .Some(bridge) = move bridge_opt else {
+        fail DaemonError.HomekitFailed {
+            detail: "homekit not initialized; run 'wrathd homekit init'"
+        }
+    }
+    if bridge.pairings.len() > 0u64 {
+        fail DaemonError.HomekitFailed {
+            detail: "HomeKit bridge is already paired; setup URI hidden."
+        }
+    }
+    let uri = try {
+        wrath_homekit.hap_setup_uri(bridge.config)?
+    } catch {
+        err => fail DaemonError.HomekitFailed { detail: std.text.show(err) }
+    }
+    dm_print("$uri\n")?
+    0u8
 }

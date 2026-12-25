@@ -15,6 +15,9 @@ priv const ANST_HTTPS_PORT: u16 = 443u16
 /// Default device-list poll interval in milliseconds (5 minutes).
 priv const ANST_DEVICE_POLL_MS: u64 = 300000u64
 
+/// Maximum accepted skew between an SDM HTTP Date header and local now_ns (5 minutes).
+priv const ANST_MAX_DATE_SKEW_NS: i64 = 300_000_000_000i64
+
 /// Default Pub/Sub pull interval in milliseconds (10 seconds).
 priv const ANST_PUBSUB_POLL_MS: u64 = 10000u64
 
@@ -1928,32 +1931,15 @@ priv fn anst_response_date_ns(headers: Vec<AdapterHeader>) -> i64 {
     0i64
 }
 
-/// Merges optimistic command fields and optional authoritative reply traits into the thermostat cache.
-priv fn anst_apply_command_reply_cache(
-    mut extra: AnstExtraState,
-    dev_id: str,
-    pending_opt: Option<AnstPendingCmd>,
-    body: Vec<u8>,
-) -> bool {
-    let cur: AnstThermostatSnapshot = anst_get_thermostat(extra, dev_id)
-    let updated: bool = false
-    if pending_opt is .Some(p) {
-        let p_mode: Option<str> = anst_clone_opt_str(p.mode)
-        let is_off: bool = p_mode == .Some("off")
-        let opt_snap = AnstThermostatSnapshot {
-            mode: move p_mode
-            hvac_action: if is_off { .Some("off") } else { Option<str>.None }
-            heat_c: p.heat_c
-            cool_c: p.cool_c
-            current_c: Option<f64>.None
-            humidity: Option<f64>.None
-            eco: p.eco
-            fan_timer_mode: anst_clone_opt_str(p.fan_timer_mode)
-            online: Option<bool>.None
-            has_data: true
-        }
-        cur = anst_merge_thermostat_unfenced(cur, opt_snap)
-        updated = true
+/// Merges optimistic command fields and optional authoritative reply traits into the thermostat cache under `fence`.
+priv fn anst_apply_command_reply_cache(mut extra: AnstExtraState, mut fence: std.BTreeMap<str, i64>, dev_id: str, pending_opt: Option<AnstPendingCmd>, body: Vec<u8>, fence_ns: i64) -> bool {
+    let .Some(p) = pending_opt else { return false }
+    let p_mode: Option<str> = anst_clone_opt_str(p.mode)
+    let is_off: bool = p_mode == .Some("off")
+    let combined = AnstThermostatSnapshot {
+        mode: move p_mode, hvac_action: if is_off { .Some("off") } else { Option<str>.None },
+        heat_c: p.heat_c, cool_c: p.cool_c, current_c: Option<f64>.None, humidity: Option<f64>.None,
+        eco: p.eco, fan_timer_mode: anst_clone_opt_str(p.fan_timer_mode), online: Option<bool>.None, has_data: true
     }
     if body.len() > 0u64 && body.len() <= ANST_MAX_BODY_BYTES {
         let doc_opt: Option<std.json.Value> = try {
@@ -1966,15 +1952,15 @@ priv fn anst_apply_command_reply_cache(
                 if tr.is_object() {
                     let reply_snap: AnstThermostatSnapshot = anst_extract_thermostat(tr)
                     if reply_snap.has_data || (reply_snap.online is .Some(_)) {
-                        cur = anst_merge_thermostat_unfenced(cur, reply_snap)
-                        updated = true
+                        combined = anst_merge_thermostat_unfenced(combined, reply_snap)
                     }
                 }
             }
         }
     }
-    if updated { anst_put_thermostat(mut extra, dev_id, cur) }
-    updated
+    let res: AnstMergeResult = anst_merge_thermostat_fenced(mut fence, dev_id, anst_get_thermostat(extra, dev_id), combined, fence_ns)
+    if res.changed { anst_put_thermostat(mut extra, dev_id, res.merged) }
+    res.changed
 }
 
 /// Extracts a scrubbed `"STATUS: message"` summary (capped at 160 bytes) from a Google SDM error body.
@@ -2039,6 +2025,15 @@ priv fn anst_cmd_fail_payload(status: u16, detail: str) -> str {
     }
     w.end_object()
     w.finish()
+}
+
+/// Clamps an HTTP `Date` timestamp to `now_ns ± ANST_MAX_DATE_SKEW_NS`, returning `0` when `now_ns <= 0`.
+priv fn anst_clamp_fence_ts(date_ns: i64, now_ns: i64) -> i64 {
+    if now_ns <= 0i64 { return 0i64 }
+    if date_ns <= 0i64 { return now_ns }
+    let lo: i64 = if now_ns > ANST_MAX_DATE_SKEW_NS { now_ns - ANST_MAX_DATE_SKEW_NS } else { 0i64 }
+    let hi: i64 = std.i64.saturating_add(now_ns, ANST_MAX_DATE_SKEW_NS)
+    if date_ns < lo { lo } else if date_ns > hi { hi } else { date_ns }
 }
 
 /// Dispatches an inbound HTTP reply for SDM or Pub/Sub requests.
@@ -2160,10 +2155,12 @@ priv fn anst_handle_http_reply(
             .None => Option<u16>.None
         }
         if resp.status >= 200u16 && resp.status < 300u16 && pre_fail is .None {
-            if date_ns > 0i64 && dev_id.len() > 0u64 {
-                anst_fence_hold_thermostat(mut fence, dev_id, date_ns)
-            }
-            let emit_slot: Option<u64> = if dev_id.len() > 0u64 && anst_apply_command_reply_cache(mut extra, dev_id, pending_opt, resp.body) { anst_find_device_slot(state.device_ids, dev_id) } else { Option<u64>.None }
+            let eff_fence_ns: i64 = anst_clamp_fence_ts(date_ns, now_ns)
+            let emit_slot: Option<u64> = if dev_id.len() > 0u64 && (pending_opt is .Some(_)) {
+                let changed: bool = anst_apply_command_reply_cache(mut extra, mut fence, dev_id, pending_opt, resp.body, eff_fence_ns)
+                if eff_fence_ns > 0i64 { anst_fence_hold_thermostat(mut fence, dev_id, eff_fence_ns) }
+                if changed { anst_find_device_slot(state.device_ids, dev_id) } else { Option<u64>.None }
+            } else { Option<u64>.None }
             effects.push(AdapterEffect.Respond { correlation_id: move corr_id, ok: true, payload_json: "{\"ok\":true}" })
             if emit_slot is .Some(slot) { anst_emit_thermostat_facts(mut effects, slot, anst_get_thermostat(extra, dev_id), false, false) }
         } else {
@@ -2673,7 +2670,7 @@ priv fn anst_apply_devices_reply(
     if !root.is_object() {
         fail AdapterError.ProtocolError { detail: "SDM device list response must be a JSON object" }
     }
-    let eff_ts: i64 = if date_ns > 0i64 { date_ns } else { now_ns }
+    let eff_ts: i64 = anst_clamp_fence_ts(date_ns, now_ns)
     let has_next_page: bool = match root.get_view("nextPageToken") {
         .Some(tok) => match tok.as_str() {
             .Some(s) => std.text.trim(s).len() > 0u64

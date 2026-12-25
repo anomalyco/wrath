@@ -22,6 +22,12 @@ priv const hc_ERR_AUTHENTICATION: u8 = 0x02u8
 priv const hc_ERR_MAX_PEERS: u8 = 0x04u8
 priv const hc_ERR_MAX_TRIES: u8 = 0x05u8
 priv const hc_ERR_UNAVAILABLE: u8 = 0x06u8
+priv const hc_ERR_BUSY: u8 = 0x07u8
+
+priv const hc_PAIR_SETUP_LEASE_MS: u64 = 60_000u64
+priv const hc_PAIR_SETUP_M1_MIN_GAP_MS: u64 = 2_000u64
+priv const hc_PAIR_SETUP_M1_WINDOW_MS: u64 = 60_000u64
+priv const hc_PAIR_SETUP_M1_MAX_PER_WINDOW: u32 = 10u32
 
 priv const hc_MAX_SETUP_ATTEMPTS: u32 = HAP_MAX_PAIR_ATTEMPTS
 priv const hc_SRP_USER: str = "Pair-Setup"
@@ -143,6 +149,7 @@ priv fn hc_clear_pair_ephemerals(mut state: PairState) {
     std.Vec.zeroize(mut state.shared_secret)
     state.shared_secret.clear()
     state.client_pub.clear()
+    state.window_gen = 0u64
 }
 
 /// Builds a TLV8 error reply for Pair-Setup or Pair-Verify.
@@ -200,6 +207,53 @@ pub fn hap_set_failed_setup_attempts(mut bridge: HapBridgeState, count: u32) {
 /// Returns true when either the shared bridge Pair-Setup failure counter or per-handshake counter reached the lockout limit.
 priv fn hc_is_pair_locked_out(state: PairState, bridge: HapBridgeState) -> bool {
     hap_failed_setup_attempts(bridge) >= hc_MAX_SETUP_ATTEMPTS || hc_is_conn_pair_locked_out(state)
+}
+
+/// Returns true iff the bridge has reached the shared Pair-Setup failed-attempt lockout limit.
+pub fn hap_is_locked_out(bridge: HapBridgeState) -> bool {
+    hap_failed_setup_attempts(bridge) >= hc_MAX_SETUP_ATTEMPTS
+}
+
+/// Clears any active Pair-Setup session lease on `bridge`.
+priv fn hc_clear_pair_setup_lease(mut bridge: HapBridgeState) {
+    bridge.active_pair_setup = false
+    bridge.active_pair_setup_conn_id = 0u64
+    bridge.active_pair_setup_started_ms = 0u64
+}
+
+/// Opens the Pair-Setup window, advances its generation, and clears any stale session lease.
+pub fn hap_open_pairing_window(mut bridge: HapBridgeState) {
+    bridge.pairing_window_open = true
+    bridge.pairing_window_gen = std.u64.saturating_add(bridge.pairing_window_gen, 1u64)
+    hc_clear_pair_setup_lease(mut bridge)
+}
+
+/// Closes the Pair-Setup window, advances its generation, and invalidates any active session lease.
+pub fn hap_close_pairing_window(mut bridge: HapBridgeState) {
+    bridge.pairing_window_open = false
+    bridge.pairing_window_gen = std.u64.saturating_add(bridge.pairing_window_gen, 1u64)
+    hc_clear_pair_setup_lease(mut bridge)
+}
+
+/// Releases the active Pair-Setup session lease when currently owned by `conn_id` (including `0`).
+pub fn hap_pair_setup_release_conn(mut bridge: HapBridgeState, conn_id: u64) {
+    if bridge.active_pair_setup && bridge.active_pair_setup_conn_id == conn_id {
+        hc_clear_pair_setup_lease(mut bridge)
+    }
+}
+
+/// Returns true iff an active Pair-Setup lease has strictly exceeded `hc_PAIR_SETUP_LEASE_MS` on a forward clock.
+priv fn hc_pair_setup_lease_timed_out(bridge: HapBridgeState, now_ms: u64) -> bool {
+    bridge.active_pair_setup
+        && now_ms >= bridge.active_pair_setup_started_ms
+        && (now_ms - bridge.active_pair_setup_started_ms) > hc_PAIR_SETUP_LEASE_MS
+}
+
+/// Returns true iff an active Pair-Setup lease is expired or invalidated by a clock rollback.
+priv fn hc_pair_lease_expired(bridge: HapBridgeState, now_ms: u64) -> bool {
+    bridge.active_pair_setup
+        && (now_ms < bridge.active_pair_setup_started_ms
+            || (now_ms - bridge.active_pair_setup_started_ms) > hc_PAIR_SETUP_LEASE_MS)
 }
 
 /// Increments only the per-connection failed pairing counter (saturating), leaving the shared bridge counter unchanged.
@@ -326,7 +380,7 @@ priv fn hc_has_admin_pairing(pairings: Vec<HapPairing>) -> bool {
 /// Handles Pair-Setup M1 -> M2 (HAP R2 §5.6.2).
 priv fn hc_pair_setup_m1(
     mut state: PairState,
-    bridge: HapBridgeState,
+    mut bridge: HapBridgeState,
     tlv: Vec<TlvItem>,
     entropy: [u8],
 ) -> HapPairReply fails { HapError } {
@@ -360,6 +414,37 @@ priv fn hc_pair_setup_m1(
     }
     hap_validate_pin(bridge.config.pin_code)?
 
+    let now_ms: u64 = bridge.current_pair_now_ms
+    if hc_pair_setup_lease_timed_out(bridge, now_ms) {
+        hc_clear_pair_setup_lease(mut bridge)
+    }
+    if bridge.active_pair_setup && bridge.active_pair_setup_conn_id != bridge.current_pair_conn_id {
+        return hc_pair_error_reply(0x02u8, hc_ERR_BUSY)
+    }
+    if bridge.pair_setup_m1_seen {
+        if now_ms < bridge.last_pair_setup_m1_ms {
+            return hc_pair_error_reply(0x02u8, hc_ERR_BUSY)
+        }
+        if (now_ms - bridge.last_pair_setup_m1_ms) < hc_PAIR_SETUP_M1_MIN_GAP_MS {
+            return hc_pair_error_reply(0x02u8, hc_ERR_BUSY)
+        }
+        if now_ms >= bridge.pair_setup_m1_window_start_ms
+            && (now_ms - bridge.pair_setup_m1_window_start_ms) >= hc_PAIR_SETUP_M1_WINDOW_MS
+        {
+            bridge.pair_setup_m1_window_start_ms = now_ms
+            bridge.pair_setup_m1_count = 0u32
+        }
+        if bridge.pair_setup_m1_count >= hc_PAIR_SETUP_M1_MAX_PER_WINDOW {
+            return hc_pair_error_reply(0x02u8, hc_ERR_BUSY)
+        }
+    } else {
+        bridge.pair_setup_m1_window_start_ms = now_ms
+        bridge.pair_setup_m1_count = 0u32
+    }
+    bridge.pair_setup_m1_seen = true
+    bridge.pair_setup_m1_count += 1u32
+    bridge.last_pair_setup_m1_ms = now_ms
+
     let salt_slice: [u8] = entropy[0u64..hc_SETUP_SALT_LEN]
     let priv_slice: [u8] = entropy[hc_SETUP_SALT_LEN..hc_SETUP_ENTROPY_MIN]
     let server_priv_hex: str = std.enc.hex_str(priv_slice)
@@ -370,10 +455,14 @@ priv fn hc_pair_setup_m1(
     hc_clear_pair_ephemerals(mut state)
     state.is_setup = true
     state.stage = PairStage.SetupM3
+    state.window_gen = bridge.pairing_window_gen
     state.salt = hc_bytes_copy_vec(salt_slice)
     state.verifier_hex = move verifier_hex
     state.server_priv_hex = move server_priv_hex
     state.server_pub_hex = move server_pub_hex
+    bridge.active_pair_setup = true
+    bridge.active_pair_setup_conn_id = bridge.current_pair_conn_id
+    bridge.active_pair_setup_started_ms = now_ms
 
     let resp: Vec<TlvItem> = Vec.with_capacity<TlvItem>(3u64)
     hc_tlv_push_u8(mut resp, hc_TAG_STATE, 0x02u8)
@@ -1108,6 +1197,7 @@ pub fn pair_state_idle() -> PairState {
         client_pub: Vec.new<u8>()
         client_id: ""
         failed_attempts: 0u32
+        window_gen: 0u64
     }
 }
 
@@ -1132,15 +1222,60 @@ pub fn pair_setup_step(
             return hc_pair_error_reply(0x02u8, hc_ERR_UNKNOWN)
         }
     }
-    match msg_state {
-        0x01u8 => hc_pair_setup_m1(mut state, bridge, tlv, entropy)?
-        0x03u8 => hc_pair_setup_m3(mut state, mut bridge, tlv)?
-        0x05u8 => hc_pair_setup_m5(mut state, mut bridge, tlv)?
-        _ => {
+    let resp_seq: u8 = if msg_state == 0x03u8 {
+        0x04u8
+    } else if msg_state == 0x05u8 {
+        0x06u8
+    } else {
+        0x02u8
+    }
+    if !bridge.pairing_window_open {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        return hc_pair_error_reply(resp_seq, hc_ERR_UNAVAILABLE)
+    }
+    if msg_state == 0x03u8 || msg_state == 0x05u8 {
+        let now_ms: u64 = bridge.current_pair_now_ms
+        let conn_id: u64 = bridge.current_pair_conn_id
+        let stale_gen: bool = state.window_gen != bridge.pairing_window_gen
+        let no_lease: bool = !bridge.active_pair_setup && (conn_id != 0u64 || bridge.pairing_window_gen > 0u64)
+        let wrong_conn: bool = no_lease || (bridge.active_pair_setup && bridge.active_pair_setup_conn_id != conn_id)
+        let expired: bool = hc_pair_lease_expired(bridge, now_ms)
+        if stale_gen || wrong_conn || expired {
+            if expired {
+                hap_pair_setup_release_conn(mut bridge, conn_id)
+            }
             hc_clear_pair_ephemerals(mut state)
             state.stage = PairStage.Failed
-            let next_state: u8 = if msg_state < 0xFFu8 { msg_state + 1u8 } else { 0xFFu8 }
-            hc_pair_error_reply(next_state, hc_ERR_UNKNOWN)
+            return hc_pair_error_reply(resp_seq, hc_ERR_UNAVAILABLE)
+        }
+    }
+    let step_res: Result<HapPairReply, HapError> = if msg_state == 0x01u8 {
+        try hc_pair_setup_m1(mut state, mut bridge, tlv, entropy)
+    } else if msg_state == 0x03u8 {
+        try hc_pair_setup_m3(mut state, mut bridge, tlv)
+    } else if msg_state == 0x05u8 {
+        try hc_pair_setup_m5(mut state, mut bridge, tlv)
+    } else {
+        hc_clear_pair_ephemerals(mut state)
+        state.stage = PairStage.Failed
+        let next_state: u8 = if msg_state < 0xFFu8 { msg_state + 1u8 } else { 0xFFu8 }
+        Result<HapPairReply, HapError>.Ok { value: hc_pair_error_reply(next_state, hc_ERR_UNKNOWN) }
+    }
+    match move step_res {
+        Result.Ok { value: reply } => {
+            if reply.completed {
+                hap_close_pairing_window(mut bridge)
+            } else if (msg_state == 0x03u8 || msg_state == 0x05u8) && (reply.stage is PairStage.Failed) {
+                hap_pair_setup_release_conn(mut bridge, bridge.current_pair_conn_id)
+            }
+            move reply
+        }
+        Result.Err { error } => {
+            if msg_state == 0x03u8 || msg_state == 0x05u8 {
+                hap_pair_setup_release_conn(mut bridge, bridge.current_pair_conn_id)
+            }
+            fail error
         }
     }
 }
