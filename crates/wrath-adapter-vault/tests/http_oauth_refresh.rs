@@ -246,7 +246,7 @@ async fn egress_broker_with_http_oauth_refreshes_a_sealed_credential() {
 
     let entry = broker
         .oauth()
-        .resolve_if_oauth(&principal, "oauth_main")
+        .resolve_if_oauth(&principal, "oauth_main", None)
         .await
         .expect("the broker refreshes")
         .expect("an OAuth entry exists");
@@ -284,7 +284,7 @@ async fn short_lived_access_token_is_reused_across_brokers() {
         let next = EgressBroker::with_http_oauth(store.clone());
         let entry = next
             .oauth()
-            .resolve_if_oauth(&principal, "access")
+            .resolve_if_oauth(&principal, "access", None)
             .await
             .unwrap()
             .unwrap();

@@ -40,9 +40,6 @@ const SECRET_NAME: &str = "nest-oauth";
 const ACCESS_TOKEN: &str = "test-access-token";
 const REFRESHED_TOKEN: &str = "refreshed-access-token";
 const WAIT: Duration = Duration::from_secs(5);
-// Keep the simulated Google clock independent of the machine running the adapter.
-const SDM_DATE: &str = "Fri, 02 Jan 2026 03:04:05 GMT";
-
 /// The in-process stand-in for Google's two APIs.
 struct Mock {
     devices: Mutex<Value>,
@@ -54,6 +51,8 @@ struct Mock {
     /// Pub/Sub messages the next pull delivers.
     queued: Mutex<Vec<Value>>,
     hold: Hold,
+    /// Simulated Google clock, offset behind the host clock but within the skew bound.
+    sdm_date: String,
 }
 
 impl Mock {
@@ -67,6 +66,7 @@ impl Mock {
             token_hits: AtomicUsize::new(0),
             queued: Mutex::new(Vec::new()),
             hold: Hold::new(),
+            sdm_date: (Utc::now() - ChronoDuration::seconds(60)).to_rfc2822(),
         }
     }
 
@@ -173,7 +173,7 @@ async fn execute_command(
     if mock.hold.gate(Some(HoldTarget::CommandReply)).await {
         mock.hold.written();
     }
-    Ok(([("date", SDM_DATE)], Json(reply)))
+    Ok(([("date", mock.sdm_date.clone())], Json(reply)))
 }
 
 fn apply_command(device: &mut Value, document: &Value) -> Result<(), StatusCode> {
@@ -881,7 +881,7 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
 async fn an_event_published_before_a_command_never_overwrites_its_confirmation() {
     let (harness, mock) = start(config("http://127.0.0.1:1")).await;
 
-    let google_time = chrono::DateTime::parse_from_rfc2822(SDM_DATE)
+    let google_time = chrono::DateTime::parse_from_rfc2822(&mock.sdm_date)
         .unwrap()
         .with_timezone(&Utc);
     let before_command = google_time - ChronoDuration::seconds(2);
@@ -910,7 +910,7 @@ async fn an_event_published_before_a_command_never_overwrites_its_confirmation()
         Some(&json!(23.0)),
         "after the confirmed 23 the setpoint was published as {setpoints:?}"
     );
-    // The next cloud report must pass even when the host clock is far ahead.
+    // The next cloud report must pass even when the host clock is ahead within the skew bound.
     mock.queued.lock().expect("queue lock").push(setpoint_event(
         "after",
         google_time + ChronoDuration::seconds(1),

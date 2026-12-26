@@ -788,7 +788,7 @@ impl GrantGuards {
 
     /// The turn every broker waits on to refresh `key`. It outlives a removal, so a refresh
     /// still in flight keeps the next sign-in under that name from offering beside it.
-    fn refresh_turn(&self, key: &SecretKey) -> Arc<Mutex<()>> {
+    pub(crate) fn refresh_turn(&self, key: &SecretKey) -> Arc<Mutex<()>> {
         Arc::clone(self.refreshing.lock().entry(key.clone()).or_default())
     }
 }
@@ -973,33 +973,48 @@ impl OAuthBroker {
         self: &Arc<Self>,
         adapter_id: &PrincipalId,
         secret_name: &str,
+        target_host: Option<&str>,
     ) -> Result<Option<SecretEntry>, VaultError> {
         let Some((sealed, issued)) = self.read_bundle(adapter_id, secret_name)? else {
             return Ok(None);
         };
+        ensure_host_allowed(&issued, secret_name, target_host)?;
 
         if is_expiring(&sealed, issued.metadata.updated_at) {
             let broker = Arc::clone(self);
-            let (adapter, name) = (adapter_id.clone(), secret_name.to_string());
+            let (adapter, name, host) = (
+                adapter_id.clone(),
+                secret_name.to_string(),
+                target_host.map(str::to_owned),
+            );
             let registered = tokio::spawn(async move {
-                broker.refresh(&adapter, &name).await.inspect_err(|_| {
-                    // Provider errors may contain credentials. Log only the binding.
-                    broker
-                        .store
-                        .warn_oauth(&adapter, &name, "OAuth refresh failed");
-                })
+                broker
+                    .refresh(&adapter, &name, host.as_deref())
+                    .await
+                    .inspect_err(|err| {
+                        if !matches!(err, VaultError::SecretHostDenied { .. }) {
+                            // Provider errors may contain credentials. Log only the binding.
+                            broker
+                                .store
+                                .warn_oauth(&adapter, &name, "OAuth refresh failed");
+                        }
+                    })
             })
-                .await
-                .map_err(|_| VaultError::OAuthRefreshFailed {
-                    secret_name: secret_name.to_string(),
-                    reason: "the refresh stopped before it finished".to_string(),
-                })??;
+            .await
+            .map_err(|_| VaultError::OAuthRefreshFailed {
+                secret_name: secret_name.to_string(),
+                reason: "the refresh stopped before it finished".to_string(),
+            })??;
             if !registered {
                 return Ok(None);
             }
         }
 
-        self.store.get(adapter_id, secret_name)
+        let entry = self.store.get(adapter_id, secret_name)?;
+        if let Some(record) = entry.as_ref() {
+            ensure_host_allowed(record, secret_name, target_host)?;
+        }
+        Ok(entry)
     }
 
     /// One refresh of `(adapter_id, secret_name)` in its turn, sealed before it returns.
@@ -1013,6 +1028,7 @@ impl OAuthBroker {
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
+        target_host: Option<&str>,
     ) -> Result<bool, VaultError> {
         let failed = |reason: String| VaultError::OAuthRefreshFailed {
             secret_name: secret_name.to_string(),
@@ -1028,6 +1044,7 @@ impl OAuthBroker {
         let Some((offered, issued)) = self.read_bundle(adapter_id, secret_name)? else {
             return Ok(false);
         };
+        ensure_host_allowed(&issued, secret_name, target_host)?;
         if !is_expiring(&offered, issued.metadata.updated_at) {
             return Ok(true);
         }
@@ -1075,6 +1092,22 @@ impl OAuthBroker {
         }
         Ok(true)
     }
+}
+
+fn ensure_host_allowed(
+    record: &SecretEntry,
+    secret_name: &str,
+    target_host: Option<&str>,
+) -> Result<(), VaultError> {
+    if let Some(host) = target_host {
+        if !record.metadata.allows_host(host) {
+            return Err(VaultError::SecretHostDenied {
+                secret_name: secret_name.to_string(),
+                host: host.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn is_expiring(cred: &OAuthCredential, issued: DateTime<Utc>) -> bool {
@@ -1239,7 +1272,7 @@ mod tests {
         broker.register(principal.clone(), "access", cred).unwrap();
         assert!(sealed(&store, &principal).unwrap().refresh_token.is_none());
         let entry = broker
-            .resolve_if_oauth(&principal, "access")
+            .resolve_if_oauth(&principal, "access", None)
             .await
             .unwrap()
             .unwrap();
@@ -1247,7 +1280,7 @@ mod tests {
 
         assert!(broker.unauthorized(&entry).unwrap());
         assert!(matches!(
-            broker.resolve_if_oauth(&principal, "access").await,
+            broker.resolve_if_oauth(&principal, "access", None).await,
             Err(VaultError::OAuthRefreshFailed { reason, .. })
                 if reason.contains("no refresh token")
         ));
@@ -1330,7 +1363,7 @@ mod tests {
                 Arc::new(HttpOAuthRefresher::new()),
             ));
             let entry = broker
-                .resolve_if_oauth(&principal, "access")
+                .resolve_if_oauth(&principal, "access", None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1398,7 +1431,7 @@ mod tests {
     ) -> tokio::task::JoinHandle<Result<Option<SecretEntry>, VaultError>> {
         let (broker, principal) = (broker.clone(), principal.clone());
         let caller =
-            tokio::spawn(async move { broker.resolve_if_oauth(&principal, "access").await });
+            tokio::spawn(async move { broker.resolve_if_oauth(&principal, "access", None).await });
         rotation.started.notified().await;
         caller
     }
@@ -1421,7 +1454,7 @@ mod tests {
         // The provider has retired grant-0 and not yet answered when the caller is dropped.
         tokio::select! {
             biased;
-            _ = broker.resolve_if_oauth(principal, "access") => panic!("answered while held"),
+            _ = broker.resolve_if_oauth(principal, "access", None) => panic!("answered while held"),
             () = rotation.started.notified() => {}
         }
         // The next caller waits for that same refresh instead of offering grant-0 again, on
@@ -1429,7 +1462,7 @@ mod tests {
         let next = tokio::spawn({
             let other = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
             let principal = principal.clone();
-            async move { other.resolve_if_oauth(&principal, "access").await }
+            async move { other.resolve_if_oauth(&principal, "access", None).await }
         });
         rotation.release.notify_one();
         let entry = next.await.unwrap().unwrap().unwrap();
@@ -1456,7 +1489,7 @@ mod tests {
         assert!(sealed(store, principal).is_none());
         assert!(store.get(principal, "access").unwrap().is_none());
         assert!(broker
-            .resolve_if_oauth(principal, "access")
+            .resolve_if_oauth(principal, "access", None)
             .await
             .unwrap()
             .is_none());
@@ -1487,7 +1520,7 @@ mod tests {
         }
         // The broker that refreshed kept no copy to hand out or seal later either.
         assert!(broker
-            .resolve_if_oauth(principal, "access")
+            .resolve_if_oauth(principal, "access", None)
             .await
             .unwrap()
             .is_none());
@@ -1519,7 +1552,7 @@ mod tests {
         let restarted = tokio::spawn({
             let next = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
             let principal = principal.clone();
-            async move { next.resolve_if_oauth(&principal, "access").await }
+            async move { next.resolve_if_oauth(&principal, "access", None).await }
         });
         rotation.release.notify_one();
 

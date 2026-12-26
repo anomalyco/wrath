@@ -5,7 +5,8 @@
 use crate::manifest::{Derived, FieldKind, PluginManifest, Transport};
 use crate::package::{PluginProblem, MAX_CODEC_BYTES, MAX_MANIFEST_BYTES};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, Statement, VariableDeclarationKind};
+use oxc_ast::ast::{Declaration, ImportExpression, Statement, VariableDeclarationKind};
+use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use psychoscript::{Clock, Compiled, Diagnostic, FixedClock, Limits, ProgramOptions, Runtime};
@@ -58,6 +59,17 @@ fn invalid(reason: impl std::fmt::Display) -> PluginProblem {
     PluginProblem(format!("index.js spec: {reason}"))
 }
 
+#[derive(Default)]
+struct ImportFinder {
+    found: bool,
+}
+
+impl<'a> Visit<'a> for ImportFinder {
+    fn visit_import_expression(&mut self, _it: &ImportExpression<'a>) {
+        self.found = true;
+    }
+}
+
 fn split(source: &str) -> Result<(&str, String), PluginProblem> {
     if source.len() > MAX_CODEC_BYTES as usize {
         return Err(invalid("source too large"));
@@ -69,6 +81,11 @@ fn split(source: &str) -> Result<(&str, String), PluginProblem> {
     }
     if parsed.fatal_error {
         return Err(invalid("invalid JavaScript"));
+    }
+    let mut imports = ImportFinder::default();
+    imports.visit_program(&parsed.program);
+    if imports.found {
+        return Err(invalid("dynamic import() is not supported"));
     }
     let mut initializer = None;
     let mut has_run = false;
@@ -455,5 +472,28 @@ impl ScriptPackage {
     /// For a receive-only MQTT plugin, the setting that holds its exact topic.
     pub fn mqtt_topic_field(&self) -> Option<&str> {
         self.derived.mqtt_topic_field.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_dynamic_import() {
+        let err = split(
+            r#"export const spec = { id: "x" }; export async function run() { await import("os"); }"#,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("dynamic import() is not supported"), "{err}");
+
+        let err = split(r#"export const spec = { id: import("os") }; export async function run() {}"#)
+            .unwrap_err();
+        assert!(err.0.contains("dynamic import() is not supported"), "{err}");
+
+        assert!(split(
+            r#"export const spec = { id: "x" }; export async function run(o) { return o.import("os"); }"#,
+        )
+        .is_ok());
     }
 }

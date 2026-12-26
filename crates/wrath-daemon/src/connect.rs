@@ -212,6 +212,21 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
     }
 }
 
+fn is_allowed_address_env(key: &str) -> bool {
+    matches!(
+        key,
+        "HOME"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "WRATH_HOST"
+            | "WRATH_PORT"
+            | "WRATH_BIND_ADDR"
+            | "WRATH_URL"
+            | "WRATH_DATA_DIR"
+            | "WRATH_CONFIG"
+    )
+}
+
 /// Callers with credentials of their own need only the address.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lookup {
@@ -219,16 +234,42 @@ pub enum Lookup {
     AddressAndToken,
 }
 
+fn load_config_with_env_reader(
+    path: &Path,
+    need_token: bool,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> Result<DaemonConfig, crate::ConfigError> {
+    DaemonConfig::load_with_env(path, |key| {
+        // Address-only lookup must still load configs referencing secrets without reading
+        // or leaking them (including whether they are set, or via validation errors).
+        if !need_token && !is_allowed_address_env(key) {
+            Some("[redacted]".to_owned())
+        } else {
+            read_env(key)
+        }
+    })
+}
+
 /// Reads the hub's configuration on this machine, the same way `wrathd` finds it.
 pub fn discover(config_flag: Option<&Path>, wanted: Lookup) -> HubLookup {
+    discover_located(locate::locate_from_env(config_flag), wanted, |key| {
+        std::env::var(key).ok()
+    })
+}
+
+fn discover_located(
+    located: Result<Located, String>,
+    wanted: Lookup,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> HubLookup {
     let mut lookup = HubLookup::default();
     if wanted == Lookup::AddressAndToken {
-        if let Ok(root) = std::env::var("WRATH_ROOT_TOKEN") {
+        if let Some(root) = read_env("WRATH_ROOT_TOKEN") {
             let root = Zeroizing::new(root);
             lookup.token = non_empty(Some(&root)).map(|s| (Token(s), TokenSource::RootEnvironment));
         }
     }
-    let (path, origin) = match locate::locate_from_env(config_flag) {
+    let (path, origin) = match located {
         Ok(Located::Found(path, origin)) => (path, origin),
         Ok(Located::Missing { .. }) => {
             lookup.problem = Some("No hub configuration was found on this machine.".to_owned());
@@ -249,15 +290,7 @@ pub fn discover(config_flag: Option<&Path>, wanted: Lookup) -> HubLookup {
         lookup.token = environment_token(&file).map(|token| (token, TokenSource::HubFile(file)));
     }
     let need_token = wanted == Lookup::AddressAndToken && lookup.token.is_none();
-    let config = match DaemonConfig::load_with_env(&path, |key| {
-        // The address lookup must still work with root_token = "${WRATH_ROOT_TOKEN}".
-        // Keep credentials out of interpolation, including validation errors for other fields.
-        if !need_token && matches!(key, "WRATH_TOKEN" | "WRATH_ROOT_TOKEN") {
-            Some("[redacted]".to_owned())
-        } else {
-            std::env::var(key).ok()
-        }
-    }) {
+    let config = match load_config_with_env_reader(&path, need_token, read_env) {
         Ok(config) => config,
         Err(err) => {
             lookup.config_problem = Some(config_report::render(&path, &err));
@@ -576,5 +609,68 @@ mod tests {
         assert_eq!(host_of("https://[::1]:8787"), "::1");
         assert_eq!(host_of("http://user@LocalHost"), "localhost");
         assert_eq!(host_of("hub.example"), "hub.example");
+    }
+
+    #[test]
+    fn address_only_lookup_uses_strict_env_allowlist() {
+        assert!(is_allowed_address_env("HOME"));
+        assert!(is_allowed_address_env("WRATH_BIND_ADDR"));
+        assert!(is_allowed_address_env("WRATH_PORT"));
+        assert!(!is_allowed_address_env("WRATH_VAULT_PASSPHRASE"));
+        assert!(!is_allowed_address_env("WRATH_AGENT_TOKEN"));
+        assert!(!is_allowed_address_env("WRATH_WEBHOOK_SECRET"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home").to_string_lossy().into_owned();
+        let env = |key: &str| match key {
+            "HOME" => Some(home.clone()),
+            "WRATH_ROOT_TOKEN" => Some("super-secret-root-tok".to_owned()),
+            "WRATH_VAULT_PASSPHRASE" => Some("super-secret-vault-pass".to_owned()),
+            "WRATH_AGENT_TOKEN" => Some("super-secret-agent-tok".to_owned()),
+            "WRATH_BIND_ADDR" => Some("127.0.0.1:19421".to_owned()),
+            "WRATH_PORT" => Some("19422".to_owned()),
+            _ => None,
+        };
+        let cfg = dir.path().join("wrath.toml");
+        let discover_cfg = || {
+            discover_located(
+                Ok(Located::Found(cfg.clone(), locate::Origin::Flag)),
+                Lookup::AddressOnly,
+                env,
+            )
+        };
+        std::fs::write(
+            &cfg,
+            format!(
+                "[daemon]\nbind_addr = \"${{WRATH_BIND_ADDR}}\"\ndata_dir = \"{}\"\nroot_token = \"${{WRATH_ROOT_TOKEN}}\"\n[vault]\nenabled = true\npath = \"{}\"\npassphrase = \"${{WRATH_VAULT_PASSPHRASE}}\"\n",
+                dir.path().join("data").display(),
+                dir.path().join("vault.bin").display(),
+            ),
+        )
+        .unwrap();
+        let lookup = discover_cfg();
+        assert_eq!(lookup.config_problem, None);
+        assert_eq!(lookup.url.as_deref(), Some("http://127.0.0.1:19421"));
+        assert!(lookup.token.is_none());
+
+        std::fs::write(
+            &cfg,
+            "[daemon]\nbind_addr = \"127.0.0.1:${WRATH_PORT}\"\ndata_dir = \"${HOME}/.wrath-connect-test\"\n",
+        )
+        .unwrap();
+        let lookup = discover_cfg();
+        assert_eq!(lookup.config_problem, None);
+        assert_eq!(lookup.url.as_deref(), Some("http://127.0.0.1:19422"));
+
+        for (var, secret) in [
+            ("WRATH_VAULT_PASSPHRASE", "super-secret-vault-pass"),
+            ("WRATH_AGENT_TOKEN", "super-secret-agent-tok"),
+        ] {
+            std::fs::write(&cfg, format!("[daemon]\nlog_level = \"${{{var}}}\"\n")).unwrap();
+            let lookup = discover_cfg();
+            let problem = lookup.config_problem.expect("invalid log_level reports a problem");
+            assert!(problem.contains("[redacted]"), "{problem}");
+            assert!(!problem.contains(secret), "{problem}");
+        }
     }
 }

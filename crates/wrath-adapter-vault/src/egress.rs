@@ -880,10 +880,11 @@ impl EgressBroker {
             });
         }
 
-        // Prefer OAuthBroker if this secret is an OAuth token (handles transparent refresh).
+        // Prefer OAuthBroker if this secret is an OAuth token (handles transparent refresh
+        // and enforces host authorization on both the fast path and locked reread before refresh).
         let entry = match self
             .oauth
-            .resolve_if_oauth(&manifest.principal, secret_name)
+            .resolve_if_oauth(&manifest.principal, secret_name, Some(target_host))
             .await?
         {
             Some(entry) => entry,
@@ -1625,5 +1626,125 @@ mod tests {
             .unwrap(),
             expected_sess
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_host_denied_skips_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::oauth::{OAuthCredential, OAuthRefresher, RefreshedToken};
+        use crate::secret::SecretKey;
+        use wrath_core::{EgressRule, Path, PrincipalId, PrincipalKind, SubscriberClass};
+
+        struct CountingRefresher(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl OAuthRefresher for CountingRefresher {
+            async fn refresh(&self, _: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(RefreshedToken {
+                    access_token: SecretValue::from_utf8("fresh"),
+                    refresh_token: None,
+                    expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                })
+            }
+        }
+
+        let store = Arc::new(VaultStore::in_memory());
+        let refresher = Arc::new(CountingRefresher(AtomicUsize::new(0)));
+        let oauth = Arc::new(OAuthBroker::new(Arc::clone(&store), refresher.clone()));
+        let principal = PrincipalId::new("/adapters/test").unwrap();
+        oauth
+            .register(
+                principal.clone(),
+                "access",
+                OAuthCredential {
+                    token_auth: Default::default(),
+                    pkce_bootstrap: None,
+                    token_url: "https://auth.example.test/token".into(),
+                    client_id: "client".into(),
+                    client_secret: None,
+                    access_token: SecretValue::from_utf8("expired"),
+                    refresh_token: Some(SecretValue::from_utf8("refresh")),
+                    scopes: vec![],
+                    allowed_hosts: vec!["allowed.example".into()],
+                    expires_at: Some(Utc::now() - chrono::Duration::hours(1)),
+                },
+            )
+            .unwrap();
+        let broker = EgressBroker::with_components(
+            Arc::clone(&store),
+            Arc::clone(&oauth),
+            Arc::new(SystemDnsResolver),
+            EgressBrokerConfig::default(),
+        );
+        let manifest = AdapterManifest {
+            name: "test".into(),
+            version: "0.1.0".into(),
+            principal: principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: Path::new("/adapters/test").unwrap(),
+            is_policy_adapter: false,
+            schemas_emitted: vec![],
+            schemas_accepted: vec![],
+            bus_grants: vec![],
+            sandbox: vec![
+                SandboxCapability::Egress(EgressRule::HostPattern {
+                    hosts: vec!["allowed.example".into(), "other.example".into()],
+                }),
+                SandboxCapability::Secret(SecretMode::OpaqueHandle {
+                    handle: "secret://access".into(),
+                }),
+            ],
+        }
+        .validate_into()
+        .unwrap();
+
+        let err = broker
+            .resolve_authorized_secret(&manifest, "access", "other.example")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            VaultError::SecretHostDenied { ref secret_name, ref host }
+                if secret_name == "access" && host == "other.example"
+        ));
+        assert_eq!(refresher.0.load(Ordering::SeqCst), 0);
+
+        // Hold the refresh turn so a caller for an initially allowed host passes the
+        // unlocked fast-path check, then narrow allowed_hosts before releasing the turn.
+        let turn = store
+            .grants
+            .refresh_turn(&SecretKey::new(principal.clone(), "access"));
+        let guard = turn.lock().await;
+        let waiter = tokio::spawn(async move {
+            broker
+                .resolve_authorized_secret(&manifest, "access", "allowed.example")
+                .await
+        });
+        while Arc::strong_count(&turn) < 3 {
+            assert!(
+                !waiter.is_finished(),
+                "waiter exited before waiting on refresh turn"
+            );
+            tokio::task::yield_now().await;
+        }
+        oauth
+            .edit(&principal, "access", |sealed| {
+                let mut narrowed = sealed.expect("oauth bundle is sealed");
+                narrowed.allowed_hosts = vec!["other.example".into()];
+                Ok::<_, VaultError>(narrowed)
+            })
+            .unwrap()
+            .unwrap();
+        drop(guard);
+
+        let err = waiter.await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            VaultError::SecretHostDenied { ref secret_name, ref host }
+                if secret_name == "access" && host == "allowed.example"
+        ));
+        assert_eq!(refresher.0.load(Ordering::SeqCst), 0);
     }
 }

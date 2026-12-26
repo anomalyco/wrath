@@ -41,8 +41,8 @@
 //! - Of two commands to one thermostat the older one can be answered last; its answer is not
 //!   applied.
 //! - Pub/Sub events are ordered per field by Google timestamps. When SDM returns a Date
-//!   header, its time also fences older events after a command. Without that header we
-//!   cannot date the confirmation. The host clock never participates in this comparison.
+//!   header, its time (clamped within five minutes of the host clock) also fences older events
+//!   after a command. Without that header we cannot date the confirmation.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -1102,15 +1102,28 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
     shared.command_response(&key)
 }
 
+const MAX_GOOGLE_DATE_SKEW_MS: i64 = 5 * 60 * 1000;
+
+fn clamp_google_date_ms(date_ms: i64, now_ms: i64) -> Option<i64> {
+    if now_ms <= 0 {
+        return None;
+    }
+    Some(date_ms.clamp(
+        now_ms.saturating_sub(MAX_GOOGLE_DATE_SKEW_MS),
+        now_ms.saturating_add(MAX_GOOGLE_DATE_SKEW_MS),
+    ))
+}
+
 /// HTTP Date has whole-second precision. Events in the same second still apply.
 fn google_date_ms(response: &EgressResponse) -> Option<i64> {
     let (_, date) = response
         .headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("date"))?;
-    chrono::DateTime::parse_from_rfc2822(date)
-        .ok()
-        .map(|time| time.timestamp_millis())
+    let date_ms = chrono::DateTime::parse_from_rfc2822(date)
+        .ok()?
+        .timestamp_millis();
+    clamp_google_date_ms(date_ms, chrono::Utc::now().timestamp_millis())
 }
 
 async fn sleep_or_shutdown(rt: &AdapterRuntime, duration: Duration) -> bool {
@@ -1558,11 +1571,30 @@ mod tests {
         assert_eq!(google_date_ms(&response), None);
         response.headers.push(("Date".into(), "unknown".into()));
         assert_eq!(google_date_ms(&response), None);
-        response.headers[0].1 = "Fri, 02 Jan 2026 03:04:05 GMT".into();
+        let rfc2822 = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc2822();
+        let expected = chrono::DateTime::parse_from_rfc2822(&rfc2822)
+            .unwrap()
+            .timestamp_millis();
+        response.headers[0].1 = rfc2822;
+        assert_eq!(google_date_ms(&response), Some(expected));
+    }
+
+    #[test]
+    fn clamp_google_date_ms_bounds_clock_skew() {
+        let now = 1_700_000_000_000;
+        let two_hours = 2 * 60 * 60 * 1000;
+        assert_eq!(clamp_google_date_ms(now + 12_345, now), Some(now + 12_345));
+        assert_eq!(clamp_google_date_ms(now - 12_345, now), Some(now - 12_345));
         assert_eq!(
-            google_date_ms(&response),
-            crate::sdm::timestamp_millis("2026-01-02T03:04:05Z")
+            clamp_google_date_ms(now + two_hours, now),
+            Some(now + MAX_GOOGLE_DATE_SKEW_MS)
         );
+        assert_eq!(
+            clamp_google_date_ms(now - two_hours, now),
+            Some(now - MAX_GOOGLE_DATE_SKEW_MS)
+        );
+        assert_eq!(clamp_google_date_ms(now, 0), None);
+        assert_eq!(clamp_google_date_ms(now, -1), None);
     }
 
     #[test]
