@@ -598,6 +598,80 @@ async fn lan_solar_reads_only_the_integer_sunspec_model_and_its_scale_factors() 
     hub.shutdown();
 }
 
+/// Serves registers from `memory`, zero where it has none, to one connection after another.
+async fn serve_registers(listener: TcpListener, memory: std::collections::BTreeMap<u16, u16>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 12];
+        while stream.read_exact(&mut request).await.is_ok() {
+            let start = u16::from_be_bytes([request[8], request[9]]);
+            let count = request[11];
+            let mut reply = vec![request[0], request[1], 0, 0, 0, 3 + 2 * count, 1, 3, 2 * count];
+            for at in start..start + u16::from(count) {
+                reply.extend(memory.get(&at).copied().unwrap_or(0).to_be_bytes());
+            }
+            if stream.write_all(&reply).await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn lan_solar_reads_a_solaredge_inverter_with_two_meters_and_a_battery() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut memory = std::collections::BTreeMap::from([(40000, 0x5375), (40001, 0x6e53)]);
+    let mut next = 40002u16;
+    let mut model = |id: u16, length: u16, registers: &[(u16, u16)]| {
+        memory.extend([(next, id), (next + 1, length)]);
+        memory.extend(registers.iter().map(|(at, value)| (next + 2 + at, *value)));
+        next += 2 + length;
+    };
+    let common = |job: &str| {
+        let mut text = [0u8; 80];
+        text[..9].copy_from_slice(b"SolarEdge");
+        text[64..64 + job.len()].copy_from_slice(job.as_bytes());
+        (0u16..)
+            .zip(text.chunks(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])))
+            .collect::<Vec<_>>()
+    };
+    let signed = |n: i16| n as u16;
+    model(1, 65, &common(""));
+    model(101, 50, &[(12, 1900), (23, 6000)]);
+    model(1, 65, &common("Production"));
+    model(203, 105, &[(16, 1890), (37, 7000)]);
+    model(1, 65, &common("Export+Import"));
+    // Buying 302.1 W: SolarEdge says so with a negative number.
+    model(203, 105, &[(16, signed(-3021)), (20, signed(-1)), (37, 3000), (45, 4000)]);
+    model(713, 7, &[(0, 65535), (1, 65535), (2, 3456), (5, signed(-2)), (6, signed(-2))]);
+    model(65535, 0, &[]);
+    let server = tokio::spawn(serve_registers(listener, memory));
+    let hub = mount_script_with(
+        &script_source("solar"),
+        json!({"transport": "sunspec", "port": port}),
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"Roof","host":"127.0.0.1","dialect":"sunspec"}]}),
+    )
+    .await;
+    for (channel, schema, expected) in [
+        ("inverter", "power@1", json!({"watts": 1890})),
+        ("inverter", "energy@1", json!({"kwh": 7, "cumulative": true})),
+        ("grid-net", "power@1", json!({"watts": 302.1, "role": "grid_net"})),
+        ("grid-import", "power@1", json!({"watts": 302.1, "role": "grid_import"})),
+        ("grid-import", "energy@1", json!({"kwh": 4, "role": "grid_import", "cumulative": true})),
+        ("grid-export", "power@1", json!({"watts": 0, "role": "grid_export"})),
+        ("grid-export", "energy@1", json!({"kwh": 3, "role": "grid_export", "cumulative": true})),
+        ("battery", "battery@1", json!({"level": 34.56, "percent": 34.56})),
+    ] {
+        let path = format!("/solar/roof-{channel}");
+        assert_eq!(first_fact(&hub, &path, schema).await, expected, "{channel} {schema}");
+    }
+    server.abort();
+    hub.shutdown();
+}
+
 #[tokio::test]
 async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};

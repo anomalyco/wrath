@@ -107,6 +107,32 @@ function scaled(reg, index, sf, wide = false) {
   return value * 10 ** scale;
 }
 
+const ascii = regs => String.fromCharCode(...regs.flatMap(n => [n >> 8, n & 255])).replace(/\0[^]*$/, "").trim();
+
+// What the common model (1) before a meter says about it. SolarEdge names the meter's job in the
+// options field and counts power leaving through a grid meter as positive, where Wrath counts it
+// as negative.
+function identity(regs) {
+  if (ascii(regs.slice(0, 16)) !== "SolarEdge") return {};
+  const job = ascii(regs.slice(32, 40));
+  const role = /^production/i.test(job) ? "production" : /^consumption/i.test(job) ? "consumption"
+    : /^(export|import)/i.test(job) ? "grid" : undefined;
+  return { role, exportPositive: true };
+}
+
+// At night an inverter draws a few watts: it produces nothing, rather than less.
+const floored = watts => watts === undefined ? undefined : Math.max(0, watts);
+const flipped = watts => watts === undefined ? undefined : 0 - watts;
+
+// Behind an inverter with a battery, what comes out is solar and battery together, so it is not
+// told as solar production.
+function withBattery(out) {
+  if (!out.battery || !out.production) return out;
+  const { production, ...rest } = out;
+  for (const facts of Object.values(production)) delete facts.role;
+  return { ...rest, inverter: production };
+}
+
 async function sunspec(tcp, config) {
   const unit = config.unit_id ?? 1;
   let address = config.sunspec_base ?? 40000, seq = 0;
@@ -126,17 +152,27 @@ async function sunspec(tcp, config) {
   if (signature[0] !== 0x5375 || signature[1] !== 0x6e53) throw Error("Missing SunSpec signature");
   address += 2;
   const out = {};
+  let about = {};
   for (let i = 0; i < 32; i++) {
     const [id, length] = await read(address, 2);
-    if (id === 65535) return out;
+    if (id === 65535) return withBattery(out);
     if (!length || length === 65535) throw Error("Invalid model");
+    if (id === 1 && length >= 40) about = identity(await read(address + 2, 40));
     if (id >= 101 && id <= 103 && length >= 37) {
       const regs = await read(address + 2, 37);
-      record(out, "production", scaled(regs, 12, 13), scaled(regs, 22, 24, true));
+      record(out, "production", floored(scaled(regs, 12, 13)), scaled(regs, 22, 24, true));
     }
     if (id >= 201 && id <= 204 && length >= 53) {
       const regs = await read(address + 2, 53);
-      meter(out, config.meter_role ?? "grid", scaled(regs, 16, 20), scaled(regs, 44, 52, true), scaled(regs, 36, 52, true));
+      const role = about.role ?? config.meter_role ?? "grid";
+      const watts = scaled(regs, 16, 20);
+      const told = role === "production" ? floored(watts) : role === "grid" && about.exportPositive ? flipped(watts) : watts;
+      meter(out, role, told, scaled(regs, 44, 52, true), scaled(regs, 36, 52, true));
+    }
+    if (id === 713 && length >= 7) {
+      const regs = await read(address + 2, 7);
+      // An inverter without a battery may still offer this model, at 0% for good. 65535: not known.
+      if (regs[2] > 0 && regs[2] < 65535) record(out, "battery", undefined, undefined, scaled(regs, 2, 6));
     }
     address += length + 2;
   }
