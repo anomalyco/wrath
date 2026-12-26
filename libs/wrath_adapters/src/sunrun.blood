@@ -1,0 +1,2760 @@
+namespace wrath_adapters
+
+priv const ASR_ADAPTER_ID: str = "sunrun"
+priv const ASR_DISPLAY_NAME: str = "Sunrun"
+priv const ASR_SITE_DISPLAY_NAME: str = "Sunrun Solar"
+priv const ASR_STORAGE_DISPLAY_NAME: str = "Sunrun Battery"
+priv const ASR_SCHEMA_ENERGY_DAILY: str = "energy_daily@1"
+priv const ASR_SCHEMA_BATTERY: str = "battery@1"
+priv const ASR_SCHEMA_NAME: str = "name@1"
+priv const ASR_DEFAULT_API_HOST: str = "gateway.sunrun.com"
+priv const ASR_DEFAULT_TOKEN_PATH: str = "/portal-auth/get-user"
+priv const ASR_OVERVIEW_PATH: str = "/portal-user/system-overview"
+priv const ASR_DEFAULT_TIMEZONE: str = "UTC"
+priv const ASR_MAX_TIMEZONE_LEN: u64 = 64u64
+priv const ASR_MIN_UTC_OFFSET_MIN: i64 = -720i64
+priv const ASR_MAX_UTC_OFFSET_MIN: i64 = 840i64
+priv const ASR_SECRET_ACCESS_REF: str = "secret://sunrun_access_token"
+priv const ASR_SECRET_REFRESH_REF: str = "secret://sunrun_refresh_token"
+priv const ASR_REQ_REFRESH: str = "sunrun_refresh"
+priv const ASR_REQ_DISCOVER: str = "sunrun_discover"
+priv const ASR_REQ_OVERVIEW: str = "sunrun_overview"
+priv const ASR_REQ_OFFERINGS: str = "sunrun_offerings"
+priv const ASR_REQ_POLL_DAILY: str = "sunrun_poll_daily"
+priv const ASR_REQ_POLL_BATTERY_DAILY: str = "sunrun_poll_battery_daily"
+priv const ASR_REQ_POLL_BATTERY_MIN: str = "sunrun_poll_battery_minute"
+priv const ASR_REQ_POLL_BATTERY_MIN_RAW: str = "sunrun_poll_battery_minute_raw"
+priv const ASR_TIMER_POLL: str = "sunrun_poll"
+priv const ASR_HTTPS_PORT: u16 = 443u16
+priv const ASR_POLL_INTERVAL_MS: u64 = 3_600_000u64
+priv const ASR_RETRY_BACKOFF_MS: u64 = 30_000u64
+priv const ASR_NS_PER_SEC: i64 = 1_000_000_000i64
+priv const ASR_REFRESH_SKEW_NS: i64 = 300_000_000_000i64
+priv const ASR_MIN_TOKEN_TTL_SECS: i64 = 60i64
+priv const ASR_MAX_TOKEN_TTL_SECS: i64 = 86_400i64
+priv const ASR_MAX_TOKEN_TTL_NS: i64 = 86_400_000_000_000i64
+priv const ASR_MAX_REPLY_BYTES: u64 = 524_288u64
+priv const ASR_DEVICE_KIND_LABEL: str = "sensor"
+priv const ASR_LOOKBACK_DAYS: i64 = 3i64
+priv const ASR_MAX_ROWS_PER_POLL: u64 = 14u64
+priv const ASR_MAX_PROSPECT_ID_LEN: u64 = 64u64
+priv const ASR_MAX_HOST_LEN: u64 = 253u64
+priv const ASR_MAX_LABEL_LEN: u64 = 63u64
+priv const ASR_MAX_DAILY_KWH: f64 = 1_000_000.0f64
+
+/// Cached daily battery charge/discharge totals in Wh (exact milli-kWh) for merging into daily rows.
+@derive(Eq, Show, std.Json)
+priv struct AsrBatteryDay {
+    pub date: str
+    pub charge_wh: Option<i64>
+    pub discharge_wh: Option<i64>
+}
+
+/// Canonical energy_daily@1 payload emitted by the Sunrun adapter (plus legacy day_utc/import_kwh/export_kwh fields).
+@derive(Show, std.Json)
+priv struct AsrEnergyDaily {
+    pub date: str
+    pub timezone: str
+    pub starts_at: str
+    pub ends_at: str
+    pub source: str
+    pub cadence: str
+    pub complete: bool
+    pub updated_at: str
+    pub day_utc: str
+    @std.Json(rename: "rowDate")
+    pub row_date: str
+    @std.Json(rename: "dayMidnightIso")
+    pub day_midnight_iso: str
+    pub device_kind: str
+    pub solar_kwh: f64
+    @std.Json(omit_empty: true)
+    pub consumption_kwh: Option<f64>
+    pub grid_import_kwh: f64
+    pub grid_export_kwh: f64
+    @std.Json(omit_empty: true)
+    pub self_consumed_kwh: Option<f64>
+    pub import_kwh: f64
+    pub export_kwh: f64
+    pub battery_charge_kwh: f64
+    pub battery_discharge_kwh: f64
+}
+
+/// Site-local parsing context passed when normalizing Sunrun energy rows.
+priv struct AsrRowCtx {
+    pub timezone: str
+    pub utc_offset_min: i64
+    pub today_local: str
+    pub updated_at: str
+    pub has_now: bool
+    pub battery_days: Vec<AsrBatteryDay>
+}
+
+/// Extended persisted state for Sunrun (JSON-compatible superset of SunrunState).
+@derive(Eq, Show, std.Json)
+priv struct AsrState {
+    pub prospect_id: str
+    pub token_url: str
+    pub api_host: str
+    pub last_day_utc: str
+    pub token_expires_ns: i64
+    pub poll_cursor: str
+    pub mounted: bool
+    pub last_ttl_secs: i64 = 0i64
+    pub last_refresh_ns: i64 = 0i64
+    pub retry_refresh_used: bool = false
+    pub consecutive_failures: u8 = 0u8
+    pub timezone: str = "UTC"
+    pub utc_offset_min: i64 = 0i64
+    pub has_storage: bool = false
+    pub storage_mounted: bool = false
+    pub battery_days: Vec<AsrBatteryDay> = []
+}
+
+/// Outcome of reading an OAuth2 expires_in / expiresIn field.
+priv enum AsrExpiryRead {
+    Missing
+    Invalid
+    Valid { secs: i64 }
+}
+
+/// Outcome of parsing a Sunrun poll response payload inside step.
+priv enum AsrPollParse {
+    Parsed { rows: Vec<AsrEmittedDay> }
+    Failed { err: AdapterError }
+}
+
+/// Validated components of an HTTPS token refresh URL.
+@derive(Eq, Show)
+priv struct AsrParsedUrl {
+    pub host: str
+    pub port: u16
+    pub path_and_query: str
+}
+
+/// Parsed daily energy fact paired with its UTC calendar date for deterministic sorting.
+@derive(Eq, Show)
+priv struct AsrEmittedDay {
+    pub day_utc: str
+    pub payload_json: str
+}
+
+/// Constructs a declarative FormField with empty optional bounds and selectors.
+priv fn asr_form_field(
+    key: str,
+    label: str,
+    kind: wrath_traits.FormFieldKind,
+    required: bool,
+    default_json: str,
+    is_secret: bool,
+    help: str,
+) -> wrath_traits.FormField {
+    let def_opt: Option<str> = if default_json.len() > 0u64 {
+        Option<str>.Some(default_json.clone())
+    } else {
+        Option<str>.None
+    }
+    let scope_opt: Option<wrath_traits.CredentialScope> = if is_secret {
+        Option<wrath_traits.CredentialScope>.Some(wrath_traits.CredentialScope.TopLevel)
+    } else {
+        Option<wrath_traits.CredentialScope>.None
+    }
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: kind
+        required: required
+        default_json: def_opt
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: std.Vec.new<wrath_traits.SelectOption>()
+        only_when: std.Vec.new<wrath_traits.OnlyWhen>()
+        credential_scope: scope_opt
+        help: help.clone()
+    }
+}
+
+/// Returns true iff prospect_id is 1..=64 ASCII bytes matching [A-Za-z0-9_-].
+priv fn asr_is_valid_prospect_id(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || n > ASR_MAX_PROSPECT_ID_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Attempts to parse an IPv4 dotted-quad literal using wrath_sdk without raising.
+priv fn asr_try_parse_ip4(host: str) -> Option<wrath_sdk.Ip4> {
+    let res: Result<wrath_sdk.Ip4, wrath_sdk.SdkError> = try wrath_sdk.parse_ip4(host)
+    match res {
+        Result.Ok { value } => Option<wrath_sdk.Ip4>.Some(value)
+        Result.Err { .. } => Option<wrath_sdk.Ip4>.None
+    }
+}
+
+/// Returns true iff s is a valid lowercased ASCII RFC 1123 hostname (1..=253 bytes).
+priv fn asr_is_valid_dns_host(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || n > ASR_MAX_HOST_LEN {
+        return false
+    }
+    let label_len: u64 = 0u64
+    let prev_hyphen: bool = false
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == '.' {
+            if label_len == 0u64 || prev_hyphen {
+                return false
+            }
+            label_len = 0u64
+            prev_hyphen = false
+        } else if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) {
+            label_len += 1u64
+            if label_len > ASR_MAX_LABEL_LEN {
+                return false
+            }
+            prev_hyphen = false
+        } else if b == '-' {
+            if label_len == 0u64 {
+                return false
+            }
+            label_len += 1u64
+            if label_len > ASR_MAX_LABEL_LEN {
+                return false
+            }
+            prev_hyphen = true
+        } else {
+            return false
+        }
+    }
+    label_len > 0u64 && !prev_hyphen
+}
+
+/// Validates and normalizes a public cloud hostname (rejecting loopback and non-public IPv4).
+priv fn asr_validate_cloud_host(raw: str) -> str fails { AdapterError } {
+    let trimmed: str = std.text.trim(raw)
+    let host: str = std.text.ascii_lower_str(trimmed)
+    if host.len() == 0u64 {
+        fail AdapterError.InvalidSettings { detail: "sunrun host must not be empty" }
+    }
+    if wrath_sdk.is_loopback_host(host, true) || std.text.ends_with(host, ".localhost") {
+        fail AdapterError.InvalidSettings { detail: "sunrun host must not be loopback" }
+    }
+    if !asr_is_valid_dns_host(host) {
+        fail AdapterError.InvalidSettings { detail: "sunrun host is not a valid hostname" }
+    }
+    match asr_try_parse_ip4(host) {
+        Option.Some(ip) => {
+            if wrath_sdk.is_non_public_ip4(ip) {
+                fail AdapterError.InvalidSettings { detail: "sunrun host must not be a private or non-public IPv4 address" }
+            }
+        }
+        Option.None => {}
+    }
+    host
+}
+
+/// Parses a strict decimal TCP port in 1..=65535 without leading zeros.
+priv fn asr_parse_port(raw: str) -> u16 fails { AdapterError } {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 5u64 {
+        fail AdapterError.InvalidSettings { detail: "token_url port must be between 1 and 65535" }
+    }
+    if n > 1u64 && raw.byte(0u64) == '0' {
+        fail AdapterError.InvalidSettings { detail: "token_url port must not have leading zeros" }
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            fail AdapterError.InvalidSettings { detail: "token_url port must be numeric" }
+        }
+        acc = acc * 10u32 + (b - '0').to_u32()
+    }
+    if acc == 0u32 || acc > 65535u32 {
+        fail AdapterError.InvalidSettings { detail: "token_url port must be between 1 and 65535" }
+    }
+    acc.to_u16()
+}
+
+/// Returns true iff segment equals "." or "%2e" (case-insensitive) at byte offset `at`.
+priv fn asr_match_dot_atom(s: str, at: u64, end: u64) -> Option<u64> {
+    if at >= end {
+        return Option<u64>.None
+    }
+    if s.byte(at) == '.' {
+        return Option<u64>.Some(at + 1u64)
+    }
+    if at + 3u64 <= end
+        && s.byte(at) == '%'
+        && s.byte(at + 1u64) == '2'
+        && (s.byte(at + 2u64) == 'e' || s.byte(at + 2u64) == 'E')
+    {
+        return Option<u64>.Some(at + 3u64)
+    }
+    Option<u64>.None
+}
+
+/// Returns true iff path_only (before '?') contains a dot-dot traversal segment (".." or %2e-encoded).
+priv fn asr_has_dotdot_segment(path_only: str) -> bool {
+    let n: u64 = path_only.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || path_only.byte(i) == '/' {
+            if asr_match_dot_atom(path_only, seg_start, i) is Option.Some(mid) {
+                if asr_match_dot_atom(path_only, mid, i) is Option.Some(after) {
+                    if after == i {
+                        return true
+                    }
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Strictly parses an HTTPS URL, rejecting non-HTTPS schemes, userinfo, fragments, and traversal.
+priv fn asr_parse_https_url(raw: str) -> AsrParsedUrl fails { AdapterError } {
+    let n: u64 = raw.len()
+    if n <= 8u64 {
+        fail AdapterError.InvalidSettings { detail: "token_url must be a valid https:// URL" }
+    }
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '\\' || b == '#' {
+            fail AdapterError.InvalidSettings { detail: "token_url contains disallowed character" }
+        }
+    }
+    let scheme: str = raw[0u64..8u64].clone()
+    if !std.text.eq_ignore_ascii_case(scheme, "https://") {
+        fail AdapterError.InvalidSettings { detail: "token_url must use https scheme" }
+    }
+    let auth_end: u64 = 8u64
+    while auth_end < n && raw.byte(auth_end) != '/' && raw.byte(auth_end) != '?' {
+        auth_end += 1u64
+    }
+    if auth_end == 8u64 {
+        fail AdapterError.InvalidSettings { detail: "token_url must include a host" }
+    }
+    let auth: str = raw[8u64..auth_end].clone()
+    let colon_pos: Option<u64> = Option<u64>.None
+    for i in 0u64..auth.len() {
+        let b: u8 = auth.byte(i)
+        if b == '@' {
+            fail AdapterError.InvalidSettings { detail: "token_url must not contain userinfo" }
+        }
+        if b == '[' || b == ']' {
+            fail AdapterError.InvalidSettings { detail: "token_url must use a public hostname" }
+        }
+        if b == ':' {
+            match colon_pos {
+                Option.Some(_) => {
+                    fail AdapterError.InvalidSettings { detail: "token_url authority has multiple colons" }
+                }
+                Option.None => {
+                    colon_pos = Option<u64>.Some(i)
+                }
+            }
+        }
+    }
+    let host_raw: str = match colon_pos {
+        Option.Some(pos) => auth[0u64..pos].clone()
+        Option.None => auth.clone()
+    }
+    let port: u16 = match colon_pos {
+        Option.Some(pos) => {
+            let port_raw: str = auth[(pos + 1u64)..auth.len()].clone()
+            asr_parse_port(port_raw)?
+        }
+        Option.None => ASR_HTTPS_PORT
+    }
+    let host: str = asr_validate_cloud_host(host_raw)?
+    let path_and_query: str = if auth_end == n {
+        "/"
+    } else if raw.byte(auth_end) == '?' {
+        let tail: str = raw[auth_end..n].clone()
+        let out: str = std.text.with_capacity(1u64 + tail.len())
+        out.push("/")
+        out.push(tail)
+        out
+    } else {
+        raw[auth_end..n].clone()
+    }
+    let q_pos: u64 = 0u64
+    while q_pos < path_and_query.len() && path_and_query.byte(q_pos) != '?' {
+        q_pos += 1u64
+    }
+    let path_only: str = path_and_query[0u64..q_pos].clone()
+    if asr_has_dotdot_segment(path_only) {
+        fail AdapterError.InvalidSettings { detail: "token_url path must not contain '..'" }
+    }
+    AsrParsedUrl {
+        host: host
+        port: port
+        path_and_query: path_and_query
+    }
+}
+
+/// Formats a normalized AsrParsedUrl back into canonical https:// text.
+priv fn asr_format_https_url(parsed: AsrParsedUrl) -> str {
+    let out: str = std.text.with_capacity(16u64 + parsed.host.len() + parsed.path_and_query.len())
+    out.push("https://")
+    out.push(parsed.host)
+    if parsed.port != ASR_HTTPS_PORT {
+        out.push(":")
+        std.text.push_u64(mut out, parsed.port.to_u64())
+    }
+    out.push(parsed.path_and_query)
+    out
+}
+
+/// Returns true iff `tz` is a clean bounded timezone label (no ASCII control bytes).
+priv fn asr_is_valid_timezone(tz: str) -> bool {
+    let n: u64 = tz.len()
+    if n == 0u64 || n > ASR_MAX_TIMEZONE_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = tz.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Re-validates persisted SunrunState before issuing any outbound request.
+priv fn asr_validate_state(state: AsrState) -> AsrParsedUrl fails { AdapterError } {
+    if state.prospect_id.len() == 0u64 {
+        if state.mounted {
+            fail AdapterError.InvalidState { detail: "sunrun state cannot be mounted without prospect_id" }
+        }
+    } else if !asr_is_valid_prospect_id(state.prospect_id) {
+        fail AdapterError.InvalidState { detail: "sunrun state has invalid prospect_id" }
+    }
+    if state.timezone.len() > 0u64 && !asr_is_valid_timezone(state.timezone) {
+        fail AdapterError.InvalidState { detail: "sunrun state has invalid timezone" }
+    }
+    if state.utc_offset_min < ASR_MIN_UTC_OFFSET_MIN || state.utc_offset_min > ASR_MAX_UTC_OFFSET_MIN {
+        fail AdapterError.InvalidState { detail: "sunrun state utc_offset_min out of range" }
+    }
+    let host_res: Result<str, AdapterError> = try asr_validate_cloud_host(state.api_host)
+    match host_res {
+        Result.Ok { value: norm_host } => {
+            if norm_host != state.api_host {
+                fail AdapterError.InvalidState { detail: "sunrun state api_host is not normalized" }
+            }
+        }
+        Result.Err { error: AdapterError.InvalidSettings { detail } } => {
+            fail AdapterError.InvalidState { detail: detail.clone() }
+        }
+        Result.Err { .. } => {
+            fail AdapterError.InvalidState { detail: "sunrun state api_host is invalid" }
+        }
+    }
+    let url_res: Result<AsrParsedUrl, AdapterError> = try asr_parse_https_url(state.token_url)
+    match url_res {
+        Result.Ok { value } => value
+        Result.Err { error: AdapterError.InvalidSettings { detail } } => {
+            fail AdapterError.InvalidState { detail: detail.clone() }
+        }
+        Result.Err { .. } => {
+            fail AdapterError.InvalidState { detail: "sunrun state token_url is invalid" }
+        }
+    }
+}
+
+/// Returns the canonical bus path for a Sunrun site (e.g. "/sunrun/site-12345").
+priv fn asr_device_path(prospect_id: str) -> str {
+    let slug: str = wrath_sdk.slugify_segment(prospect_id, '-')
+    let out: str = std.text.with_capacity(14u64 + slug.len())
+    out.push("/sunrun/site")
+    if slug.len() > 0u64 {
+        out.push("-")
+        out.push(slug)
+    }
+    out
+}
+
+/// Builds the MountDevice effect for a Sunrun site.
+priv fn asr_mount_effect(prospect_id: str) -> AdapterEffect {
+    AdapterEffect.MountDevice {
+        path: asr_device_path(prospect_id)
+        display_name: ASR_SITE_DISPLAY_NAME
+        schemas_emitted: [ASR_SCHEMA_ENERGY_DAILY, ASR_SCHEMA_NAME]
+        schemas_accepted: std.Vec.new<str>()
+        safety: wrath_traits.SafetyClass.Standard
+    }
+}
+
+/// Builds the retained `name@1` fact (`{"name":"Sunrun Solar"}`) for a Sunrun site.
+priv fn asr_name_effect(prospect_id: str) -> AdapterEffect {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", ASR_SITE_DISPLAY_NAME)
+    w.end_object()
+    AdapterEffect.EmitFact {
+        path: asr_device_path(prospect_id)
+        schema: ASR_SCHEMA_NAME
+        payload_json: w.finish()
+        untrusted: false
+    }
+}
+
+/// Returns the canonical bus path for a Sunrun Brightbox battery (e.g. "/sunrun/battery-12345").
+priv fn asr_storage_path(prospect_id: str) -> str {
+    let slug: str = wrath_sdk.slugify_segment(prospect_id, '-')
+    let out: str = std.text.with_capacity(17u64 + slug.len())
+    out.push("/sunrun/battery")
+    if slug.len() > 0u64 {
+        out.push("-")
+        out.push(slug)
+    }
+    out
+}
+
+/// Mounts the Sunrun Brightbox storage device if not yet mounted.
+priv fn asr_ensure_storage_mounted(mut state: AsrState, mut effects: Vec<AdapterEffect>) {
+    if !state.has_storage || state.storage_mounted || state.prospect_id.len() == 0u64 {
+        return
+    }
+    let path: str = asr_storage_path(state.prospect_id)
+    effects.push(AdapterEffect.MountDevice {
+        path: path.clone()
+        display_name: ASR_STORAGE_DISPLAY_NAME
+        schemas_emitted: [ASR_SCHEMA_BATTERY, ASR_SCHEMA_NAME]
+        schemas_accepted: std.Vec.new<str>()
+        safety: wrath_traits.SafetyClass.Standard
+    })
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", ASR_STORAGE_DISPLAY_NAME)
+    w.end_object()
+    effects.push(AdapterEffect.EmitFact {
+        path: move path
+        schema: ASR_SCHEMA_NAME
+        payload_json: w.finish()
+        untrusted: false
+    })
+    state.storage_mounted = true
+}
+
+/// Builds standard non-secret JSON request headers for Sunrun gateway calls.
+priv fn asr_default_headers() -> Vec<AdapterHeader> {
+    let h_accept: AdapterHeader = AdapterHeader { name: "Accept", value: "application/json" }
+    let h_cache: AdapterHeader = AdapterHeader { name: "Cache-Control", value: "no-cache" }
+    [move h_accept, move h_cache]
+}
+
+/// Builds the OAuth2 token refresh HttpCall carrying only the secret://sunrun_refresh_token ref.
+priv fn asr_build_refresh_call(token_parsed: AsrParsedUrl) -> AdapterEffect {
+    let req: AdapterHttpReq = AdapterHttpReq {
+        method: "GET"
+        scheme: "https"
+        host: token_parsed.host.clone()
+        port: token_parsed.port
+        path_and_query: token_parsed.path_and_query.clone()
+        headers: asr_default_headers()
+        secret_headers: ["Authorization"]
+        secret_refs: [ASR_SECRET_REFRESH_REF]
+        body: std.Vec.new<u8>()
+        timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    }
+    AdapterEffect.HttpCall {
+        req_id: ASR_REQ_REFRESH
+        req: move req
+    }
+}
+
+/// Appends a zero-padded 2-digit decimal number to out.
+priv fn asr_push_2digits(mut out: str, n: u64) {
+    let hi: u8 = ((n / 10u64) % 10u64).to_u8() + 48u8
+    let lo: u8 = (n % 10u64).to_u8() + 48u8
+    out.push_byte(hi)
+    out.push_byte(lo)
+}
+
+/// Appends a zero-padded 4-digit decimal number to out.
+priv fn asr_push_4digits(mut out: str, n: u64) {
+    asr_push_2digits(mut out, n / 100u64)
+    asr_push_2digits(mut out, n % 100u64)
+}
+
+/// Formats UTC days since 1970-01-01 as YYYY-MM-DD (Howard Hinnant civil-from-days algorithm).
+priv fn asr_utc_date_from_days(days_since_epoch: i64) -> str {
+    let z: i64 = days_since_epoch + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    let out: str = std.text.with_capacity(10u64)
+    let year_u: u64 = if year >= 0i64 { year.to_u64() } else { 0u64 }
+    asr_push_4digits(mut out, year_u)
+    out.push_byte('-')
+    asr_push_2digits(mut out, m.to_u64())
+    out.push_byte('-')
+    asr_push_2digits(mut out, d.to_u64())
+    out
+}
+
+/// Returns the number of calendar days in the given Gregorian year and month (1..=12).
+priv fn asr_days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        2u32 => {
+            if (year % 4u32 == 0u32 && year % 100u32 != 0u32) || (year % 400u32 == 0u32) {
+                29u32
+            } else {
+                28u32
+            }
+        }
+        4u32 | 6u32 | 9u32 | 11u32 => 30u32
+        _ => 31u32
+    }
+}
+
+/// Returns true iff s is a valid strict Gregorian YYYY-MM-DD date string.
+priv fn asr_validate_date_ymd(s: str) -> bool {
+    if s.len() != 10u64 {
+        return false
+    }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' {
+        return false
+    }
+    let idx: u64 = 0u64
+    while idx < 10u64 {
+        if idx != 4u64 && idx != 7u64 && !std.text.is_ascii_digit(s.byte(idx)) {
+            return false
+        }
+        idx += 1u64
+    }
+    let year: u32 = (s.byte(0u64) - '0').to_u32() * 1000u32
+        + (s.byte(1u64) - '0').to_u32() * 100u32
+        + (s.byte(2u64) - '0').to_u32() * 10u32
+        + (s.byte(3u64) - '0').to_u32()
+    let month: u32 = (s.byte(5u64) - '0').to_u32() * 10u32 + (s.byte(6u64) - '0').to_u32()
+    let day: u32 = (s.byte(8u64) - '0').to_u32() * 10u32 + (s.byte(9u64) - '0').to_u32()
+    if month < 1u32 || month > 12u32 {
+        return false
+    }
+    day >= 1u32 && day <= asr_days_in_month(year, month)
+}
+
+/// Floor division of `a` by strictly positive `b`.
+priv fn asr_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Converts a Gregorian civil date to days since 1970-01-01 (Howard Hinnant algorithm).
+priv fn asr_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Extracts the Gregorian year from days since 1970-01-01.
+priv fn asr_year_from_days(days_since_epoch: i64) -> i64 {
+    let z: i64 = days_since_epoch + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    if m <= 2i64 { y + 1i64 } else { y }
+}
+
+/// Returns the day of week (0 = Sunday .. 6 = Saturday) for days since 1970-01-01.
+priv fn asr_weekday_from_days(days: i64) -> i64 {
+    let d: i64 = (days + 4i64) % 7i64
+    if d < 0i64 { d + 7i64 } else { d }
+}
+
+/// Returns the day-of-month (1..=31) of the `nth` Sunday in `(year, month)`.
+priv fn asr_nth_sunday_day(year: i64, month: i64, nth: i64) -> i64 {
+    let first: i64 = asr_days_from_civil(year, month, 1i64)
+    let dow: i64 = asr_weekday_from_days(first)
+    let offset: i64 = (7i64 - dow) % 7i64
+    1i64 + offset + (nth - 1i64) * 7i64
+}
+
+/// Returns true iff `utc_secs` falls inside US DST (2nd Sunday Mar 02:00 to 1st Sunday Nov 02:00, >= 2007).
+priv fn asr_is_us_dst(utc_secs: i64, std_offset_min: i64) -> bool {
+    let local_days: i64 = asr_floor_div(utc_secs + std_offset_min * 60i64, 86_400i64)
+    let year: i64 = asr_year_from_days(local_days)
+    if year < 2007i64 {
+        return false
+    }
+    let start_day: i64 = asr_nth_sunday_day(year, 3i64, 2i64)
+    let end_day: i64 = asr_nth_sunday_day(year, 11i64, 1i64)
+    let start_utc: i64 = asr_days_from_civil(year, 3i64, start_day) * 86_400i64 + 7_200i64 - std_offset_min * 60i64
+    let end_utc: i64 = asr_days_from_civil(year, 11i64, end_day) * 86_400i64 + 7_200i64 - (std_offset_min + 60i64) * 60i64
+    utc_secs >= start_utc && utc_secs < end_utc
+}
+
+/// Returns the UTC offset in minutes for `tz` at `utc_secs` (supporting US IANA zones with DST + fallback offset).
+priv fn asr_zone_offset_min_at(tz: str, fallback_offset_min: i64, utc_secs: i64) -> i64 {
+    if tz.len() == 0u64 || tz == "UTC" || tz == "Etc/UTC" || tz == "Etc/GMT" || tz == "GMT" {
+        return fallback_offset_min
+    }
+    if tz == "America/New_York" || tz == "US/Eastern" || tz == "America/Detroit" || tz == "America/Toronto" {
+        return if asr_is_us_dst(utc_secs, -300i64) { -240i64 } else { -300i64 }
+    }
+    if tz == "America/Chicago" || tz == "US/Central" {
+        return if asr_is_us_dst(utc_secs, -360i64) { -300i64 } else { -360i64 }
+    }
+    if tz == "America/Denver" || tz == "US/Mountain" || tz == "America/Boise" {
+        return if asr_is_us_dst(utc_secs, -420i64) { -360i64 } else { -420i64 }
+    }
+    if tz == "America/Phoenix" || tz == "US/Arizona" {
+        return -420i64
+    }
+    if tz == "America/Los_Angeles" || tz == "US/Pacific" || tz == "America/Vancouver" {
+        return if asr_is_us_dst(utc_secs, -480i64) { -420i64 } else { -480i64 }
+    }
+    if tz == "America/Anchorage" || tz == "US/Alaska" {
+        return if asr_is_us_dst(utc_secs, -540i64) { -480i64 } else { -540i64 }
+    }
+    if tz == "Pacific/Honolulu" || tz == "US/Hawaii" {
+        return -600i64
+    }
+    if tz == "America/Puerto_Rico" {
+        return -240i64
+    }
+    fallback_offset_min
+}
+
+/// Returns true iff `(tz, fallback_offset_min)` resolves to a concrete non-UTC local zone.
+priv fn asr_has_local_zone(tz: str, fallback_offset_min: i64) -> bool {
+    if fallback_offset_min != 0i64 {
+        return true
+    }
+    tz == "America/New_York" || tz == "US/Eastern" || tz == "America/Detroit" || tz == "America/Toronto"
+        || tz == "America/Chicago" || tz == "US/Central"
+        || tz == "America/Denver" || tz == "US/Mountain" || tz == "America/Boise"
+        || tz == "America/Phoenix" || tz == "US/Arizona"
+        || tz == "America/Los_Angeles" || tz == "US/Pacific" || tz == "America/Vancouver"
+        || tz == "America/Anchorage" || tz == "US/Alaska"
+        || tz == "Pacific/Honolulu" || tz == "US/Hawaii"
+        || tz == "America/Puerto_Rico"
+}
+
+/// Returns the effective non-empty timezone name (falling back to "UTC").
+priv fn asr_effective_tz(tz: str) -> str {
+    if tz.len() > 0u64 { tz.clone() } else { ASR_DEFAULT_TIMEZONE }
+}
+
+/// Converts epoch nanoseconds to floor local calendar days in `(tz, fallback_offset_min)`.
+priv fn asr_local_days_from_ns(now_ns: i64, tz: str, fallback_offset_min: i64) -> i64 {
+    let utc_secs: i64 = asr_floor_div(now_ns, ASR_NS_PER_SEC)
+    let off_min: i64 = asr_zone_offset_min_at(tz, fallback_offset_min, utc_secs)
+    asr_floor_div(utc_secs + off_min * 60i64, 86_400i64)
+}
+
+/// Parses a validated YYYY-MM-DD string into days since 1970-01-01.
+priv fn asr_parse_ymd_days(ymd: str) -> i64 {
+    let y: i64 = (ymd.byte(0u64) - '0').to_i64() * 1000i64
+        + (ymd.byte(1u64) - '0').to_i64() * 100i64
+        + (ymd.byte(2u64) - '0').to_i64() * 10i64
+        + (ymd.byte(3u64) - '0').to_i64()
+    let m: i64 = (ymd.byte(5u64) - '0').to_i64() * 10i64 + (ymd.byte(6u64) - '0').to_i64()
+    let d: i64 = (ymd.byte(8u64) - '0').to_i64() * 10i64 + (ymd.byte(9u64) - '0').to_i64()
+    asr_days_from_civil(y, m, d)
+}
+
+/// Adds `delta` calendar days to a validated YYYY-MM-DD date string.
+priv fn asr_add_days_ymd(ymd: str, delta: i64) -> str {
+    asr_utc_date_from_days(asr_parse_ymd_days(ymd) + delta)
+}
+
+/// Formats epoch UTC seconds as "YYYY-MM-DDTHH:MM:SSZ".
+priv fn asr_format_utc_iso_secs(utc_secs: i64) -> str {
+    let days: i64 = asr_floor_div(utc_secs, 86_400i64)
+    let rem: i64 = utc_secs - days * 86_400i64
+    let hour: u64 = (rem / 3_600i64).to_u64()
+    let minute: u64 = ((rem % 3_600i64) / 60i64).to_u64()
+    let sec: u64 = (rem % 60i64).to_u64()
+    let out: str = std.text.with_capacity(20u64)
+    out.push(asr_utc_date_from_days(days))
+    out.push_byte('T')
+    asr_push_2digits(mut out, hour)
+    out.push_byte(':')
+    asr_push_2digits(mut out, minute)
+    out.push_byte(':')
+    asr_push_2digits(mut out, sec)
+    out.push_byte('Z')
+    out
+}
+
+/// Returns the UTC ISO-8601 instant corresponding to local midnight of `ymd` in `(tz, fallback_offset_min)`.
+priv fn asr_local_midnight_iso(ymd: str, tz: str, fallback_offset_min: i64) -> str {
+    let utc_guess: i64 = asr_parse_ymd_days(ymd) * 86_400i64
+    let off1: i64 = asr_zone_offset_min_at(tz, fallback_offset_min, utc_guess)
+    let cand: i64 = utc_guess - off1 * 60i64
+    let off2: i64 = asr_zone_offset_min_at(tz, fallback_offset_min, cand)
+    asr_format_utc_iso_secs(utc_guess - off2 * 60i64)
+}
+
+/// Builds an authenticated GET HttpCall against the Sunrun API host using `secret://sunrun_access_token`.
+priv fn asr_build_api_get(api_host: str, req_id: str, path_and_query: str) -> AdapterEffect {
+    let req: AdapterHttpReq = AdapterHttpReq {
+        method: "GET"
+        scheme: "https"
+        host: api_host.clone()
+        port: ASR_HTTPS_PORT
+        path_and_query: path_and_query.clone()
+        headers: asr_default_headers()
+        secret_headers: ["Authorization"]
+        secret_refs: [ASR_SECRET_ACCESS_REF]
+        body: std.Vec.new<u8>()
+        timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    }
+    AdapterEffect.HttpCall {
+        req_id: req_id.clone()
+        req: move req
+    }
+}
+
+/// Builds the `GET /portal-auth/get-user` discovery HttpCall.
+priv fn asr_build_discover_call(state: AsrState) -> AdapterEffect {
+    asr_build_api_get(state.api_host, ASR_REQ_DISCOVER, ASR_DEFAULT_TOKEN_PATH)
+}
+
+/// Builds the optional `POST /portal-user/system-overview` probe HttpCall for site timezone discovery.
+priv fn asr_build_overview_call(state: AsrState) -> AdapterEffect {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("prospectId", state.prospect_id)
+    w.end_object()
+    let body: Vec<u8> = w.finish_bytes().into_vec()
+    let headers: Vec<AdapterHeader> = asr_default_headers()
+    headers.push(AdapterHeader { name: "Content-Type", value: "application/json" })
+    let req: AdapterHttpReq = AdapterHttpReq {
+        method: "POST"
+        scheme: "https"
+        host: state.api_host.clone()
+        port: ASR_HTTPS_PORT
+        path_and_query: ASR_OVERVIEW_PATH
+        headers: move headers
+        secret_headers: ["Authorization"]
+        secret_refs: [ASR_SECRET_ACCESS_REF]
+        body: move body
+        timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    }
+    AdapterEffect.HttpCall {
+        req_id: ASR_REQ_OVERVIEW
+        req: move req
+    }
+}
+
+/// Builds the optional `GET /performance-api/v1/product-offerings/{prospectId}` probe HttpCall.
+priv fn asr_build_offerings_call(state: AsrState) -> AdapterEffect {
+    let pq: str = std.text.concat("/performance-api/v1/product-offerings/", state.prospect_id)
+    asr_build_api_get(state.api_host, ASR_REQ_OFFERINGS, pq)
+}
+
+/// Builds the daily battery aggregated poll HttpCall.
+priv fn asr_build_battery_daily_call(state: AsrState, now_ns: i64) -> AdapterEffect {
+    let end_days: i64 = asr_local_days_from_ns(now_ns, state.timezone, state.utc_offset_min)
+    let start_day: str = asr_utc_date_from_days(end_days - (ASR_LOOKBACK_DAYS - 1i64))
+    let end_day: str = asr_utc_date_from_days(end_days)
+    let pq: str = "/performance-api/v1/battery-daily-aggregated/${state.prospect_id}?startDate=${start_day}&endDate=${end_day}"
+    asr_build_api_get(state.api_host, ASR_REQ_POLL_BATTERY_DAILY, pq)
+}
+
+/// Builds the minute battery SOC poll HttpCall (aggregated or raw fallback).
+priv fn asr_build_battery_minute_call(state: AsrState, now_ns: i64, raw_fallback: bool) -> AdapterEffect {
+    let end_days: i64 = asr_local_days_from_ns(now_ns, state.timezone, state.utc_offset_min)
+    let start_day: str = asr_utc_date_from_days(end_days - 1i64)
+    let end_day: str = asr_utc_date_from_days(end_days)
+    let seg: str = if raw_fallback { "battery-minute" } else { "battery-minute-aggregated" }
+    let rid: str = if raw_fallback { ASR_REQ_POLL_BATTERY_MIN_RAW } else { ASR_REQ_POLL_BATTERY_MIN }
+    let pq: str = "/performance-api/v1/${seg}/${state.prospect_id}?startDate=${start_day}&endDate=${end_day}"
+    asr_build_api_get(state.api_host, rid, pq)
+}
+
+/// Builds the daily production poll HttpCall carrying only secret://sunrun_access_token, updating poll_cursor.
+priv fn asr_build_poll_call(mut state: AsrState, now_ns: i64) -> AdapterEffect {
+    let end_days: i64 = asr_local_days_from_ns(now_ns, state.timezone, state.utc_offset_min)
+    let start_days: i64 = end_days - (ASR_LOOKBACK_DAYS - 1i64)
+    let start_day: str = asr_utc_date_from_days(start_days)
+    let end_day: str = asr_utc_date_from_days(end_days)
+    let cursor: str = std.text.with_capacity(22u64)
+    cursor.push(start_day)
+    cursor.push("..")
+    cursor.push(end_day)
+    state.poll_cursor = cursor
+
+    let pq: str = std.text.with_capacity(96u64 + state.prospect_id.len())
+    pq.push("/performance-api/v1/site-production-daily/")
+    pq.push(state.prospect_id)
+    pq.push("?startDate=")
+    pq.push(start_day)
+    pq.push("&endDate=")
+    pq.push(end_day)
+    asr_build_api_get(state.api_host, ASR_REQ_POLL_DAILY, pq)
+}
+
+/// Starts a poll cycle: daily production only for non-storage sites, or battery daily + minute SOC first for storage.
+priv fn asr_push_poll_cycle(mut state: AsrState, now_ns: i64, mut effects: Vec<AdapterEffect>) {
+    asr_ensure_storage_mounted(mut state, mut effects)
+    if state.has_storage {
+        effects.push(asr_build_battery_daily_call(state, now_ns))
+        effects.push(asr_build_battery_minute_call(state, now_ns, false))
+    } else {
+        effects.push(asr_build_poll_call(mut state, now_ns))
+    }
+}
+
+/// Looks up a field inside a JSON object, returning None if absent or not an object.
+priv fn asr_json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(obj.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Ensures an optional secret field in settings_json is absent, null, or the exact secret:// ref.
+priv fn asr_check_secret_setting(
+    obj: std.json.Value,
+    key: str,
+    expected_ref: str,
+) fails { AdapterError } {
+    match asr_json_get(obj, key) {
+        Option.None => {}
+        Option.Some(val) => match val {
+            std.json.Value.Null => {}
+            std.json.Value.Str { value } => {
+                let trimmed: str = std.text.trim(value)
+                if trimmed != expected_ref {
+                    fail AdapterError.InvalidSettings {
+                        detail: "secret settings must use secret:// placeholder references, not raw values"
+                    }
+                }
+            }
+            std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => {
+                fail AdapterError.InvalidSettings {
+                    detail: "secret setting must be a secret:// reference string or null"
+                }
+            }
+        }
+    }
+}
+
+/// Reads an optional string field from a JSON object (failing InvalidSettings on wrong type).
+priv fn asr_opt_str_setting(obj: std.json.Value, key: str) -> Option<str> fails { AdapterError } {
+    match asr_json_get(obj, key) {
+        Option.None => Option<str>.None
+        Option.Some(val) => match val {
+            std.json.Value.Null => Option<str>.None
+            std.json.Value.Str { value } => Option<str>.Some(value.clone())
+            std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => {
+                fail AdapterError.InvalidSettings { detail: "setting field must be a string" }
+            }
+        }
+    }
+}
+
+/// Clamps an OAuth2 token TTL in seconds to [ASR_MIN_TOKEN_TTL_SECS, ASR_MAX_TOKEN_TTL_SECS].
+priv fn asr_clamp_ttl_secs(secs: i64) -> i64 {
+    if secs < ASR_MIN_TOKEN_TTL_SECS {
+        ASR_MIN_TOKEN_TTL_SECS
+    } else if secs > ASR_MAX_TOKEN_TTL_SECS {
+        ASR_MAX_TOKEN_TTL_SECS
+    } else {
+        secs
+    }
+}
+
+/// Returns true iff `s` is a non-empty string of pure ASCII decimal digits ('0'..'9').
+priv fn asr_is_ascii_digits(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a strictly positive integer TTL from a single named JSON field, distinguishing missing vs invalid.
+priv fn asr_read_expires_in_key(obj: std.json.Value, key: str) -> AsrExpiryRead {
+    match asr_json_get(obj, key) {
+        Option.None => AsrExpiryRead.Missing
+        Option.Some(val) => match val {
+            std.json.Value.Number { value } => {
+                if !asr_is_ascii_digits(value.text) {
+                    return AsrExpiryRead.Invalid
+                }
+                try {
+                    let parsed: i64 = std.num.parse_i64(value.text)?
+                    if parsed > 0i64 {
+                        AsrExpiryRead.Valid { secs: parsed }
+                    } else {
+                        AsrExpiryRead.Invalid
+                    }
+                } catch {
+                    std.Malformed { .. } => AsrExpiryRead.Invalid
+                    std.Overflow { .. } => AsrExpiryRead.Valid { secs: ASR_MAX_TOKEN_TTL_SECS }
+                }
+            }
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => AsrExpiryRead.Invalid
+        }
+    }
+}
+
+/// Reads an OAuth2 expiry field ("expires_in" or "expiresIn") without masking invalid values.
+priv fn asr_read_expires_in(obj: std.json.Value) -> AsrExpiryRead {
+    match asr_read_expires_in_key(obj, "expires_in") {
+        AsrExpiryRead.Valid { secs } => AsrExpiryRead.Valid { secs: secs }
+        AsrExpiryRead.Invalid => AsrExpiryRead.Invalid
+        AsrExpiryRead.Missing => asr_read_expires_in_key(obj, "expiresIn")
+    }
+}
+
+/// Returns true iff `obj` contains a truthy/non-empty "error" field.
+priv fn asr_has_error_field(obj: std.json.Value) -> bool {
+    match asr_json_get(obj, "error") {
+        Option.None => false
+        Option.Some(val) => match val {
+            std.json.Value.Null => false
+            std.json.Value.Bool { value } => value
+            std.json.Value.Str { value } => std.text.trim(value).len() > 0u64
+            std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => true
+        }
+    }
+}
+
+/// Validates an optional OAuth2 token field shape without retaining or exposing its contents.
+priv fn asr_check_opt_token_shape(obj: std.json.Value, key: str, allow_null: bool) -> bool {
+    match asr_json_get(obj, key) {
+        Option.None => true
+        Option.Some(val) => match val {
+            std.json.Value.Null => allow_null
+            std.json.Value.Str { value } => std.text.trim(value).len() > 0u64
+            std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => false
+        }
+    }
+}
+
+/// Validates optional access/refresh token field shapes and absence of errors on an OAuth2 object.
+priv fn asr_validate_refresh_obj(obj: std.json.Value) -> bool {
+    !asr_has_error_field(obj)
+        && asr_check_opt_token_shape(obj, "access_token", false)
+        && asr_check_opt_token_shape(obj, "accessToken", false)
+        && asr_check_opt_token_shape(obj, "refresh_token", true)
+        && asr_check_opt_token_shape(obj, "refreshToken", true)
+}
+
+/// Reads a positive integer epoch timestamp (seconds or milliseconds) from `key` and returns remaining TTL seconds.
+priv fn asr_read_epoch_exp_key(obj: std.json.Value, key: str, now_secs: i64) -> AsrExpiryRead {
+    match asr_json_get(obj, key) {
+        Option.None => AsrExpiryRead.Missing
+        Option.Some(val) => match val {
+            std.json.Value.Null => AsrExpiryRead.Missing
+            std.json.Value.Number { value } => {
+                if !asr_is_ascii_digits(value.text) {
+                    return AsrExpiryRead.Invalid
+                }
+                let parsed: i64 = try {
+                    std.num.parse_i64(value.text)?
+                } catch {
+                    std.Malformed { .. } => return AsrExpiryRead.Invalid
+                    std.Overflow { .. } => return AsrExpiryRead.Invalid
+                }
+                let exp_secs: i64 = if parsed > 10_000_000_000i64 { parsed / 1000i64 } else { parsed }
+                let ttl: i64 = exp_secs - now_secs
+                if ttl > 0i64 { AsrExpiryRead.Valid { secs: ttl } } else { AsrExpiryRead.Invalid }
+            }
+            std.json.Value.Bool { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => AsrExpiryRead.Invalid
+        }
+    }
+}
+
+/// Decodes the `exp` claim from a JWT access token string if present and valid.
+priv fn asr_read_jwt_exp_from_token(tok: str, now_secs: i64) -> Option<i64> {
+    let trimmed: str = std.text.trim(tok)
+    let dot1_opt: Option<u64> = Option<u64>.None
+    let dot2_opt: Option<u64> = Option<u64>.None
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == '.' {
+            if dot1_opt is Option.None {
+                dot1_opt = Option<u64>.Some(i)
+            } else if dot2_opt is Option.None {
+                dot2_opt = Option<u64>.Some(i)
+            } else {
+                return Option<i64>.None
+            }
+        }
+    }
+    let .Some(d1) = dot1_opt else { return Option<i64>.None }
+    let .Some(d2) = dot2_opt else { return Option<i64>.None }
+    if d1 == 0u64 || d2 <= d1 + 1u64 || d2 + 1u64 >= trimmed.len() {
+        return Option<i64>.None
+    }
+    let end_p: u64 = d2
+    while end_p > d1 + 1u64 && trimmed.byte(end_p - 1u64) == '=' {
+        end_p -= 1u64
+    }
+    let payload_b64: str = trimmed[(d1 + 1u64)..end_p].clone()
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(payload_b64, std.enc.Base64.UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => return Option<i64>.None
+    }
+    let dec_view: [u8] = decoded.view_of()
+    let claim_val: std.json.Value = try {
+        std.json.decode_value_bytes(dec_view, 8u64)?
+    } catch {
+        std.json.Bad { .. } => return Option<i64>.None
+    }
+    if !(claim_val is std.json.Value.Object { .. }) {
+        return Option<i64>.None
+    }
+    match asr_read_epoch_exp_key(claim_val, "exp", now_secs) {
+        AsrExpiryRead.Valid { secs } => Option<i64>.Some(secs)
+        AsrExpiryRead.Missing | AsrExpiryRead.Invalid => Option<i64>.None
+    }
+}
+
+/// Reads `accessTokenExp`/`access_token_exp` or JWT `exp` from an OAuth refresh object.
+priv fn asr_read_exp_fallback(obj: std.json.Value, now_secs: i64) -> Option<i64> {
+    if asr_read_epoch_exp_key(obj, "accessTokenExp", now_secs) is AsrExpiryRead.Valid { secs } {
+        return Option<i64>.Some(secs)
+    }
+    if asr_read_epoch_exp_key(obj, "access_token_exp", now_secs) is AsrExpiryRead.Valid { secs } {
+        return Option<i64>.Some(secs)
+    }
+    if asr_json_get(obj, "accessToken") is Option.Some(v) {
+        if v is std.json.Value.Str { value } {
+            if asr_read_jwt_exp_from_token(value, now_secs) is Option.Some(secs) {
+                return Option<i64>.Some(secs)
+            }
+        }
+    }
+    if asr_json_get(obj, "access_token") is Option.Some(v) {
+        if v is std.json.Value.Str { value } {
+            if asr_read_jwt_exp_from_token(value, now_secs) is Option.Some(secs) {
+                return Option<i64>.Some(secs)
+            }
+        }
+    }
+    Option<i64>.None
+}
+
+/// Strictly extracts bounded OAuth2 TTL seconds from a refresh reply; returns None (fail closed) on malformed/missing fields.
+priv fn asr_parse_refresh_ttl_secs(body: Vec<u8>, now_ns: i64) -> Option<i64> {
+    let slice: [u8] = body.view_of()
+    if slice.len() == 0u64 || slice.len() > ASR_MAX_REPLY_BYTES {
+        return Option<i64>.None
+    }
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(slice, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => return Option<i64>.None
+    }
+    let is_obj: bool = match val {
+        std.json.Value.Object { .. } => true
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => false
+    }
+    if !is_obj || !asr_validate_refresh_obj(val) {
+        return Option<i64>.None
+    }
+    let data_obj: Option<std.json.Value> = match asr_json_get(val, "data") {
+        Option.None => Option<std.json.Value>.None
+        Option.Some(inner) => {
+            if inner is std.json.Value.Null {
+                Option<std.json.Value>.None
+            } else if inner is std.json.Value.Object { .. } {
+                if !asr_validate_refresh_obj(inner) {
+                    return Option<i64>.None
+                }
+                Option<std.json.Value>.Some(move inner)
+            } else {
+                return Option<i64>.None
+            }
+        }
+    }
+    let now_secs: i64 = asr_floor_div(now_ns, ASR_NS_PER_SEC)
+    match asr_read_expires_in(val) {
+        AsrExpiryRead.Valid { secs } => return Option<i64>.Some(asr_clamp_ttl_secs(secs))
+        AsrExpiryRead.Invalid => return Option<i64>.None
+        AsrExpiryRead.Missing => {}
+    }
+    if data_obj is Option.Some(d_obj) {
+        match asr_read_expires_in(d_obj) {
+            AsrExpiryRead.Valid { secs } => return Option<i64>.Some(asr_clamp_ttl_secs(secs))
+            AsrExpiryRead.Invalid => return Option<i64>.None
+            AsrExpiryRead.Missing => {}
+        }
+    }
+    if asr_read_exp_fallback(val, now_secs) is Option.Some(secs) {
+        return Option<i64>.Some(asr_clamp_ttl_secs(secs))
+    }
+    if data_obj is Option.Some(d_obj) {
+        if asr_read_exp_fallback(d_obj, now_secs) is Option.Some(secs) {
+            return Option<i64>.Some(asr_clamp_ttl_secs(secs))
+        }
+    }
+    Option<i64>.None
+}
+
+/// Computes bounded exponential retry backoff (30s doubling, capped at 1h).
+priv fn asr_next_backoff_ms(mut state: AsrState) -> u64 {
+    let shift: u8 = if state.consecutive_failures > 7u8 { 7u8 } else { state.consecutive_failures }
+    if state.consecutive_failures < 255u8 {
+        state.consecutive_failures += 1u8
+    }
+    let mult: u64 = 1u64 << shift.to_u64()
+    let delay: u64 = ASR_RETRY_BACKOFF_MS * mult
+    if delay > ASR_POLL_INTERVAL_MS { ASR_POLL_INTERVAL_MS } else { delay }
+}
+
+/// Clones a vector of cached `AsrBatteryDay` entries.
+priv fn asr_clone_battery_days(xs: Vec<AsrBatteryDay>) -> Vec<AsrBatteryDay> {
+    let out: Vec<AsrBatteryDay> = std.Vec.with_capacity<AsrBatteryDay>(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(AsrBatteryDay {
+            date: xs[i].date.clone()
+            charge_wh: xs[i].charge_wh
+            discharge_wh: xs[i].discharge_wh
+        })
+    }
+    out
+}
+
+/// Builds an `AsrRowCtx` for a live poll using `state`'s timezone and `now_ns`.
+priv fn asr_ctx_from_state(state: AsrState, now_ns: i64) -> AsrRowCtx {
+    let tz: str = asr_effective_tz(state.timezone)
+    let today: str = asr_utc_date_from_days(asr_local_days_from_ns(now_ns, tz, state.utc_offset_min))
+    let updated_at: str = asr_format_utc_iso_secs(asr_floor_div(now_ns, ASR_NS_PER_SEC))
+    AsrRowCtx {
+        timezone: move tz
+        utc_offset_min: state.utc_offset_min
+        today_local: move today
+        updated_at: move updated_at
+        has_now: true
+        battery_days: asr_clone_battery_days(state.battery_days)
+    }
+}
+
+/// Builds a default UTC `AsrRowCtx` without a wall-clock instant (used by `sunrun_parse_energy_daily`).
+priv fn asr_ctx_utc_static() -> AsrRowCtx {
+    AsrRowCtx {
+        timezone: ASR_DEFAULT_TIMEZONE
+        utc_offset_min: 0i64
+        today_local: ""
+        updated_at: ""
+        has_now: false
+        battery_days: std.Vec.new<AsrBatteryDay>()
+    }
+}
+
+/// Attempts to parse a Sunrun daily poll HTTP body into sorted rows without aborting on ProtocolError.
+priv fn asr_try_parse_poll_body(body: Vec<u8>, state: AsrState, now_ns: i64) -> AsrPollParse {
+    let slice: [u8] = body.view_of()
+    try {
+        let body_str: str = try {
+            std.text.from_utf8_slice(slice)?
+        } catch {
+            std.Malformed { .. } => {
+                fail AdapterError.ProtocolError { detail: "sunrun poll response body is not valid UTF-8" }
+            }
+        }
+        let val: std.json.Value = try {
+            std.json.decode_value_bytes(body_str, std.json.MAX_VALUE_DEPTH)?
+        } catch {
+            std.json.Bad { .. } => {
+                fail AdapterError.ProtocolError { detail: "sunrun poll response body is not valid JSON" }
+            }
+        }
+        let ctx: AsrRowCtx = asr_ctx_from_state(state, now_ns)
+        let default_day: str = ctx.today_local.clone()
+        let rows: Vec<AsrEmittedDay> = asr_collect_poll_rows(val, default_day, ctx)?
+        AsrPollParse.Parsed { rows: move rows }
+    } catch {
+        err => AsrPollParse.Failed { err: move err }
+    }
+}
+
+/// Extracts a valid YYYY-MM-DD prefix from a bare date or ISO-8601 timestamp string.
+priv fn asr_extract_date_prefix(raw: str) -> Option<str> {
+    let trimmed: str = std.text.trim(raw)
+    let n: u64 = trimmed.len()
+    if n < 10u64 {
+        return Option<str>.None
+    }
+    for i in 0u64..10u64 {
+        if trimmed.byte(i) >= 128u8 {
+            return Option<str>.None
+        }
+    }
+    if n > 10u64 {
+        let sep: u8 = trimmed.byte(10u64)
+        if sep != 'T' && sep != 't' && sep != ' ' {
+            return Option<str>.None
+        }
+    }
+    let head: str = trimmed[0u64..10u64].clone()
+    if asr_validate_date_ymd(head) {
+        Option<str>.Some(head)
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Parses a 2-digit ASCII decimal field at `s[at..at+2]`.
+priv fn asr_read_2digits(s: str, at: u64) -> Option<i64> {
+    if at + 2u64 > s.len() {
+        return Option<i64>.None
+    }
+    let a: u8 = s.byte(at)
+    let b: u8 = s.byte(at + 1u64)
+    if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) {
+        return Option<i64>.None
+    }
+    Option<i64>.Some((a - '0').to_i64() * 10i64 + (b - '0').to_i64())
+}
+
+/// Resolves the home-local YYYY-MM-DD day of a date or ISO-8601 instant (preserving bare dates, offset-less times, and UTC-midnight labels).
+priv fn asr_extract_row_date(raw: str, tz: str, fallback_offset_min: i64) -> Option<str> {
+    let .Some(head) = asr_extract_date_prefix(raw) else {
+        return Option<str>.None
+    }
+    let trimmed: str = std.text.trim(raw)
+    let n: u64 = trimmed.len()
+    if n <= 10u64 {
+        return Option<str>.Some(move head)
+    }
+    let .Some(hh) = asr_read_2digits(trimmed, 11u64) else { return Option<str>.Some(move head) }
+    if n <= 13u64 || trimmed.byte(13u64) != ':' {
+        return Option<str>.Some(move head)
+    }
+    let .Some(mm) = asr_read_2digits(trimmed, 14u64) else { return Option<str>.Some(move head) }
+    let pos: u64 = 16u64
+    let ss: i64 = 0i64
+    if pos < n && trimmed.byte(pos) == ':' {
+        let .Some(sv) = asr_read_2digits(trimmed, pos + 1u64) else { return Option<str>.Some(move head) }
+        ss = sv
+        pos += 3u64
+    }
+    let frac_nonzero: bool = false
+    if pos < n && trimmed.byte(pos) == '.' {
+        pos += 1u64
+        while pos < n && std.text.is_ascii_digit(trimmed.byte(pos)) {
+            if trimmed.byte(pos) != '0' {
+                frac_nonzero = true
+            }
+            pos += 1u64
+        }
+    }
+    if pos >= n || hh > 23i64 || mm > 59i64 || ss > 59i64 {
+        return Option<str>.Some(move head)
+    }
+    let tz_ch: u8 = trimmed.byte(pos)
+    let src_off_min: i64 = 0i64
+    let is_z: bool = false
+    if (tz_ch == 'Z' || tz_ch == 'z') && pos + 1u64 == n {
+        is_z = true
+        src_off_min = 0i64
+    } else if tz_ch == '+' || tz_ch == '-' {
+        let sign: i64 = if tz_ch == '+' { 1i64 } else { -1i64 }
+        let .Some(oh) = asr_read_2digits(trimmed, pos + 1u64) else { return Option<str>.Some(move head) }
+        let om_pos: u64 = if pos + 3u64 < n && trimmed.byte(pos + 3u64) == ':' { pos + 4u64 } else { pos + 3u64 }
+        let .Some(om) = asr_read_2digits(trimmed, om_pos) else { return Option<str>.Some(move head) }
+        if om_pos + 2u64 != n || oh > 23i64 || om > 59i64 {
+            return Option<str>.Some(move head)
+        }
+        src_off_min = sign * (oh * 60i64 + om)
+    } else {
+        return Option<str>.Some(move head)
+    }
+    if is_z && hh == 0i64 && mm == 0i64 && ss == 0i64 && !frac_nonzero {
+        return Option<str>.Some(move head)
+    }
+    let base_days: i64 = asr_parse_ymd_days(head)
+    let utc_secs: i64 = base_days * 86_400i64 + hh * 3_600i64 + mm * 60i64 + ss - src_off_min * 60i64
+    let dst_off_min: i64 = asr_zone_offset_min_at(tz, fallback_offset_min, utc_secs)
+    let local_days: i64 = asr_floor_div(utc_secs + dst_off_min * 60i64, 86_400i64)
+    Option<str>.Some(asr_utc_date_from_days(local_days))
+}
+
+/// Extracts a valid YYYY-MM-DD date from a single named JSON field, converting instants to the site's timezone.
+priv fn asr_try_date_field(row: std.json.Value, key: str, tz: str, fallback_offset_min: i64) -> Option<str> {
+    match asr_json_get(row, key) {
+        Option.Some(val) => match val {
+            std.json.Value.Str { value } => asr_extract_row_date(value, tz, fallback_offset_min)
+            std.json.Value.Null
+            | std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => Option<str>.None
+        }
+        Option.None => Option<str>.None
+    }
+}
+
+/// Extracts a YYYY-MM-DD calendar date from a row's day_utc, rowDate, dayMidnightIso, date, or timestamp field.
+priv fn asr_extract_row_day_utc(row: std.json.Value, tz: str, fallback_offset_min: i64) -> Option<str> {
+    if asr_try_date_field(row, "day_utc", tz, fallback_offset_min) is Option.Some(d) {
+        return Option<str>.Some(move d)
+    }
+    if asr_try_date_field(row, "rowDate", tz, fallback_offset_min) is Option.Some(d) {
+        return Option<str>.Some(move d)
+    }
+    if asr_try_date_field(row, "dayMidnightIso", tz, fallback_offset_min) is Option.Some(d) {
+        return Option<str>.Some(move d)
+    }
+    if asr_try_date_field(row, "date", tz, fallback_offset_min) is Option.Some(d) {
+        return Option<str>.Some(move d)
+    }
+    asr_try_date_field(row, "timestamp", tz, fallback_offset_min)
+}
+
+/// Formats a canonical UTC midnight ISO-8601 timestamp ("YYYY-MM-DDT00:00:00Z") for `day_utc`.
+priv fn asr_day_midnight_iso(day_utc: str) -> str {
+    let out: str = std.text.with_capacity(day_utc.len() + 10u64)
+    out.push(day_utc)
+    out.push("T00:00:00Z")
+    out
+}
+
+/// Parses an optional numeric kWh field from a JSON object (rounding to 3 decimal places).
+priv fn asr_parse_metric_opt(
+    obj: std.json.Value,
+    key: str,
+    allow_abs_negative: bool,
+) -> Option<f64> fails { AdapterError } {
+    let val: std.json.Value = match asr_json_get(obj, key) {
+        Option.Some(v) => move v
+        Option.None => return Option<f64>.None
+    }
+    let parsed: f64 = match val {
+        std.json.Value.Null => return Option<f64>.None
+        std.json.Value.Number { value } => {
+            try {
+                std.num.parse_f64(value.text)?
+            } catch {
+                std.Malformed { .. } => {
+                    fail AdapterError.ProtocolError { detail: "sunrun energy field is not a valid number" }
+                }
+            }
+        }
+        std.json.Value.Str { value } => {
+            let trimmed: str = std.text.trim(value)
+            if trimmed.len() == 0u64 {
+                return Option<f64>.None
+            }
+            try {
+                std.num.parse_f64(trimmed)?
+            } catch {
+                std.Malformed { .. } => {
+                    fail AdapterError.ProtocolError { detail: "sunrun energy string field is not a valid number" }
+                }
+            }
+        }
+        std.json.Value.Bool { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => {
+            fail AdapterError.ProtocolError { detail: "sunrun energy field must be numeric" }
+        }
+    }
+    if !std.f64.is_finite(parsed) {
+        fail AdapterError.ProtocolError { detail: "sunrun energy field must be finite" }
+    }
+    let mag: f64 = if parsed < 0.0f64 {
+        if allow_abs_negative {
+            -parsed
+        } else {
+            fail AdapterError.ProtocolError { detail: "sunrun energy field must not be negative" }
+        }
+    } else {
+        parsed
+    }
+    if mag > ASR_MAX_DAILY_KWH {
+        fail AdapterError.ProtocolError { detail: "sunrun energy field exceeds maximum daily kWh" }
+    }
+    let rounded: f64 = std.f64.round(mag * 1000.0f64) / 1000.0f64
+    let clean: f64 = if rounded == 0.0f64 { 0.0f64 } else { rounded }
+    Option<f64>.Some(clean)
+}
+
+/// Returns true iff obj directly contains at least one recognized Sunrun or canonical metric key.
+priv fn asr_has_any_metric_key(obj: std.json.Value) -> bool {
+    asr_json_get(obj, "solar_kwh") is .Some(_)
+        || asr_json_get(obj, "batterySolar") is .Some(_)
+        || asr_json_get(obj, "pvSolar") is .Some(_)
+        || asr_json_get(obj, "solar") is .Some(_)
+        || asr_json_get(obj, "consumption_kwh") is .Some(_)
+        || asr_json_get(obj, "consumption") is .Some(_)
+        || asr_json_get(obj, "self_consumed_kwh") is .Some(_)
+        || asr_json_get(obj, "selfConsumption") is .Some(_)
+        || asr_json_get(obj, "import_kwh") is .Some(_)
+        || asr_json_get(obj, "grid_import_kwh") is .Some(_)
+        || asr_json_get(obj, "importReading") is .Some(_)
+        || asr_json_get(obj, "export_kwh") is .Some(_)
+        || asr_json_get(obj, "grid_export_kwh") is .Some(_)
+        || asr_json_get(obj, "exportReading") is .Some(_)
+        || asr_json_get(obj, "battery_charge_kwh") is .Some(_)
+        || asr_json_get(obj, "batteryCharge") is .Some(_)
+        || asr_json_get(obj, "battery_discharge_kwh") is .Some(_)
+        || asr_json_get(obj, "batteryDischarge") is .Some(_)
+}
+
+/// Finds cached battery charge/discharge totals for `date`, if present.
+priv fn asr_find_battery_day(days: Vec<AsrBatteryDay>, date: str) -> Option<AsrBatteryDay> {
+    for i in 0u64..days.len() {
+        if days[i].date == date {
+            return Option<AsrBatteryDay>.Some(AsrBatteryDay {
+                date: days[i].date.clone()
+                charge_wh: days[i].charge_wh
+                discharge_wh: days[i].discharge_wh
+            })
+        }
+    }
+    Option<AsrBatteryDay>.None
+}
+
+/// Parses one Sunrun daily production JSON object into an AsrEnergyDaily record.
+priv fn asr_parse_energy_row(
+    row: std.json.Value,
+    day_utc: str,
+    ctx: AsrRowCtx,
+) -> AsrEnergyDaily fails { AdapterError } {
+    match row {
+        std.json.Value.Object { .. } => {}
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail AdapterError.ProtocolError { detail: "sunrun energy row must be a JSON object" }
+        }
+    }
+    let has_any: bool = false
+
+    let solar_opt: Option<f64> = match asr_parse_metric_opt(row, "solar_kwh", false)? {
+        Option.Some(v) => Option<f64>.Some(v)
+        Option.None => match asr_parse_metric_opt(row, "batterySolar", false)? {
+            Option.Some(v) => Option<f64>.Some(v)
+            Option.None => match asr_parse_metric_opt(row, "pvSolar", false)? {
+                Option.Some(v) => Option<f64>.Some(v)
+                Option.None => asr_parse_metric_opt(row, "solar", false)?
+            }
+        }
+    }
+    let solar_kwh: f64 = match solar_opt {
+        Option.Some(v) => {
+            has_any = true
+            v
+        }
+        Option.None => 0.0f64
+    }
+
+    let import_opt: Option<f64> = match asr_parse_metric_opt(row, "import_kwh", false)? {
+        Option.Some(v) => Option<f64>.Some(v)
+        Option.None => match asr_parse_metric_opt(row, "grid_import_kwh", false)? {
+            Option.Some(v) => Option<f64>.Some(v)
+            Option.None => asr_parse_metric_opt(row, "importReading", false)?
+        }
+    }
+    let import_kwh: f64 = match import_opt {
+        Option.Some(v) => {
+            has_any = true
+            v
+        }
+        Option.None => 0.0f64
+    }
+
+    // Sunrun gateway reports daily exportReading as a negative value.
+    let export_opt: Option<f64> = match asr_parse_metric_opt(row, "export_kwh", false)? {
+        Option.Some(v) => Option<f64>.Some(v)
+        Option.None => match asr_parse_metric_opt(row, "grid_export_kwh", false)? {
+            Option.Some(v) => Option<f64>.Some(v)
+            Option.None => asr_parse_metric_opt(row, "exportReading", true)?
+        }
+    }
+    let export_kwh: f64 = match export_opt {
+        Option.Some(v) => {
+            has_any = true
+            v
+        }
+        Option.None => 0.0f64
+    }
+
+    let consumption_opt: Option<f64> = match asr_parse_metric_opt(row, "consumption_kwh", false)? {
+        Option.Some(v) => {
+            has_any = true
+            Option<f64>.Some(v)
+        }
+        Option.None => match asr_parse_metric_opt(row, "consumption", false)? {
+            Option.Some(v) => {
+                has_any = true
+                Option<f64>.Some(v)
+            }
+            Option.None => Option<f64>.None
+        }
+    }
+
+    let self_consumed_opt: Option<f64> = match asr_parse_metric_opt(row, "self_consumed_kwh", false)? {
+        Option.Some(v) => {
+            has_any = true
+            Option<f64>.Some(v)
+        }
+        Option.None => match asr_parse_metric_opt(row, "selfConsumption", false)? {
+            Option.Some(v) => {
+                has_any = true
+                Option<f64>.Some(v)
+            }
+            Option.None => Option<f64>.None
+        }
+    }
+
+    let bat_charge_wh: Option<i64> = Option<i64>.None
+    let bat_discharge_wh: Option<i64> = Option<i64>.None
+    if asr_find_battery_day(ctx.battery_days, day_utc) is Option.Some(bd) {
+        bat_charge_wh = bd.charge_wh
+        bat_discharge_wh = bd.discharge_wh
+    }
+    let charge_opt: Option<f64> = match asr_parse_metric_opt(row, "battery_charge_kwh", false)? {
+        Option.Some(v) => Option<f64>.Some(v)
+        Option.None => match asr_parse_metric_opt(row, "batteryCharge", true)? {
+            Option.Some(v) => Option<f64>.Some(v)
+            Option.None => match bat_charge_wh {
+                Option.Some(wh) => Option<f64>.Some(wh.to_f64() / 1000.0f64)
+                Option.None => Option<f64>.None
+            }
+        }
+    }
+    let battery_charge_kwh: f64 = match charge_opt {
+        Option.Some(v) => {
+            has_any = true
+            v
+        }
+        Option.None => 0.0f64
+    }
+
+    let discharge_opt: Option<f64> = match asr_parse_metric_opt(row, "battery_discharge_kwh", false)? {
+        Option.Some(v) => Option<f64>.Some(v)
+        Option.None => match asr_parse_metric_opt(row, "batteryDischarge", true)? {
+            Option.Some(v) => Option<f64>.Some(v)
+            Option.None => match bat_discharge_wh {
+                Option.Some(wh) => Option<f64>.Some(wh.to_f64() / 1000.0f64)
+                Option.None => Option<f64>.None
+            }
+        }
+    }
+    let battery_discharge_kwh: f64 = match discharge_opt {
+        Option.Some(v) => {
+            has_any = true
+            v
+        }
+        Option.None => 0.0f64
+    }
+
+    if !has_any {
+        fail AdapterError.ProtocolError { detail: "sunrun energy row contains no recognized energy fields" }
+    }
+    let eff_tz: str = asr_effective_tz(ctx.timezone)
+    let starts_at: str = asr_local_midnight_iso(day_utc, eff_tz, ctx.utc_offset_min)
+    let ends_at: str = asr_local_midnight_iso(asr_add_days_ymd(day_utc, 1i64), eff_tz, ctx.utc_offset_min)
+    let complete: bool = if ctx.has_now && ctx.today_local.len() == 10u64 {
+        if asr_has_local_zone(eff_tz, ctx.utc_offset_min) {
+            std.text.cmp(day_utc, ctx.today_local) is std.Ordering.Less
+        } else {
+            let yesterday: str = asr_add_days_ymd(ctx.today_local, -1i64)
+            std.text.cmp(day_utc, yesterday) is std.Ordering.Less
+        }
+    } else {
+        false
+    }
+    let updated_at: str = if ctx.has_now { ctx.updated_at.clone() } else { starts_at.clone() }
+    AsrEnergyDaily {
+        date: day_utc.clone()
+        timezone: move eff_tz
+        starts_at: move starts_at
+        ends_at: move ends_at
+        source: ASR_ADAPTER_ID
+        cadence: "daily"
+        complete: complete
+        updated_at: move updated_at
+        day_utc: day_utc.clone()
+        row_date: day_utc.clone()
+        day_midnight_iso: asr_day_midnight_iso(day_utc)
+        device_kind: ASR_DEVICE_KIND_LABEL
+        solar_kwh: solar_kwh
+        consumption_kwh: consumption_opt
+        grid_import_kwh: import_kwh
+        grid_export_kwh: export_kwh
+        self_consumed_kwh: self_consumed_opt
+        import_kwh: import_kwh
+        export_kwh: export_kwh
+        battery_charge_kwh: battery_charge_kwh
+        battery_discharge_kwh: battery_discharge_kwh
+    }
+}
+
+/// Finds and parses the matching day_utc row inside a JSON array of Sunrun rows (last match wins).
+priv fn asr_parse_energy_from_list(
+    items: buf<std.json.Value>,
+    day_utc: str,
+    ctx: AsrRowCtx,
+) -> AsrEnergyDaily fails { AdapterError } {
+    let matched_idx: Option<u64> = Option<u64>.None
+    for i in 0u64..items.len() {
+        let elem: std.json.Value = items.get(i)
+        match asr_extract_row_day_utc(elem, ctx.timezone, ctx.utc_offset_min) {
+            Option.Some(row_day) => {
+                if row_day == day_utc {
+                    matched_idx = Option<u64>.Some(i)
+                }
+            }
+            Option.None => {}
+        }
+    }
+    match matched_idx {
+        Option.Some(idx) => {
+            let elem: std.json.Value = items.get(idx)
+            asr_parse_energy_row(elem, day_utc, ctx)?
+        }
+        Option.None => {
+            fail AdapterError.ProtocolError { detail: "no sunrun energy row matches requested day_utc" }
+        }
+    }
+}
+
+/// Resolves and parses a single energy_daily@1 record from an object, array, or wrapped payload.
+priv fn asr_parse_energy_from_value(
+    val: std.json.Value,
+    day_utc: str,
+    ctx: AsrRowCtx,
+) -> AsrEnergyDaily fails { AdapterError } {
+    match val {
+        std.json.Value.List { items } => asr_parse_energy_from_list(items, day_utc, ctx)?
+        std.json.Value.Object { .. } => {
+            if asr_has_any_metric_key(val) {
+                return asr_parse_energy_row(val, day_utc, ctx)?
+            }
+            match asr_json_get(val, "data") {
+                Option.Some(inner) => match inner {
+                    std.json.Value.List { items } => return asr_parse_energy_from_list(items, day_utc, ctx)?
+                    std.json.Value.Object { .. } => return asr_parse_energy_row(inner, day_utc, ctx)?
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.Str { .. } => {
+                        fail AdapterError.ProtocolError { detail: "sunrun data wrapper must be an object or array" }
+                    }
+                }
+                Option.None => {}
+            }
+            match asr_json_get(val, "performanceData") {
+                Option.Some(inner) => match inner {
+                    std.json.Value.List { items } => return asr_parse_energy_from_list(items, day_utc, ctx)?
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.Str { .. }
+                    | std.json.Value.Object { .. } => {
+                        fail AdapterError.ProtocolError { detail: "sunrun performanceData must be an array" }
+                    }
+                }
+                Option.None => {}
+            }
+            asr_parse_energy_row(val, day_utc, ctx)?
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } => {
+            fail AdapterError.ProtocolError { detail: "sunrun energy payload must be a JSON object or array" }
+        }
+    }
+}
+
+/// Collects up to the last 14 dated rows from a Sunrun JSON array, deduped (last wins) and sorted ascending.
+priv fn asr_collect_rows_from_list(items: buf<std.json.Value>, ctx: AsrRowCtx) -> Vec<AsrEmittedDay> fails { AdapterError } {
+    let n: u64 = items.len()
+    let start: u64 = if n > ASR_MAX_ROWS_PER_POLL { n - ASR_MAX_ROWS_PER_POLL } else { 0u64 }
+    let out: Vec<AsrEmittedDay> = std.Vec.new<AsrEmittedDay>()
+    for i in start..n {
+        let elem: std.json.Value = items.get(i)
+        match asr_extract_row_day_utc(elem, ctx.timezone, ctx.utc_offset_min) {
+            Option.Some(day) => {
+                let parsed: AsrEnergyDaily = asr_parse_energy_row(elem, day, ctx)?
+                let payload_json: str = std.json.encode<AsrEnergyDaily>(parsed)
+                let j: u64 = 0u64
+                while j < out.len() {
+                    if out[j].day_utc == day {
+                        let _ = out.try_remove(j)
+                    } else {
+                        j += 1u64
+                    }
+                }
+                let entry: AsrEmittedDay = AsrEmittedDay {
+                    day_utc: day
+                    payload_json: payload_json
+                }
+                out.push(move entry)
+            }
+            Option.None => {}
+        }
+    }
+    out.sort_by(|a: AsrEmittedDay, b: AsrEmittedDay| -> std.Ordering {
+        std.text.cmp(a.day_utc, b.day_utc)
+    })
+    out
+}
+
+/// Collects one or more energy_daily@1 rows from a poll response payload.
+priv fn asr_collect_poll_rows(
+    val: std.json.Value,
+    default_day: str,
+    ctx: AsrRowCtx,
+) -> Vec<AsrEmittedDay> fails { AdapterError } {
+    match val {
+        std.json.Value.List { items } => asr_collect_rows_from_list(items, ctx)?
+        std.json.Value.Object { .. } => {
+            if !asr_has_any_metric_key(val) {
+                match asr_json_get(val, "data") {
+                    Option.Some(inner) => match inner {
+                        std.json.Value.List { items } => return asr_collect_rows_from_list(items, ctx)?
+                        std.json.Value.Object { .. } => {
+                            let day: str = match asr_extract_row_day_utc(inner, ctx.timezone, ctx.utc_offset_min) {
+                                Option.Some(d) => d
+                                Option.None => default_day.clone()
+                            }
+                            let parsed: AsrEnergyDaily = asr_parse_energy_row(inner, day, ctx)?
+                            let entry: AsrEmittedDay = AsrEmittedDay {
+                                day_utc: day
+                                payload_json: std.json.encode<AsrEnergyDaily>(parsed)
+                            }
+                            return [move entry]
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. } => {
+                            fail AdapterError.ProtocolError { detail: "sunrun data wrapper must be an object or array" }
+                        }
+                    }
+                    Option.None => {}
+                }
+                match asr_json_get(val, "performanceData") {
+                    Option.Some(inner) => match inner {
+                        std.json.Value.List { items } => return asr_collect_rows_from_list(items, ctx)?
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail AdapterError.ProtocolError { detail: "sunrun performanceData must be an array" }
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            let day: str = match asr_extract_row_day_utc(val, ctx.timezone, ctx.utc_offset_min) {
+                Option.Some(d) => d
+                Option.None => default_day.clone()
+            }
+            let parsed: AsrEnergyDaily = asr_parse_energy_row(val, day, ctx)?
+            let entry: AsrEmittedDay = AsrEmittedDay {
+                day_utc: day
+                payload_json: std.json.encode<AsrEnergyDaily>(parsed)
+            }
+            [move entry]
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } => {
+            fail AdapterError.ProtocolError { detail: "sunrun poll payload must be a JSON object or array" }
+        }
+    }
+}
+
+/// Safely decodes a bounded JSON HTTP reply body, returning None on oversized or malformed input.
+priv fn asr_decode_json_body_opt(body: Vec<u8>) -> Option<std.json.Value> {
+    let sl: [u8] = body.view_of()
+    if sl.len() == 0u64 || sl.len() > ASR_MAX_REPLY_BYTES {
+        return Option<std.json.Value>.None
+    }
+    try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(sl, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Extracts the first trimmed non-empty string for `key` from `obj`, if present.
+priv fn asr_get_trimmed_str(obj: std.json.Value, key: str) -> Option<str> {
+    if asr_json_get(obj, key) is Option.Some(v) {
+        if v is std.json.Value.Str { value } {
+            let t: str = std.text.trim(value)
+            if t.len() > 0u64 {
+                return Option<str>.Some(move t)
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true iff `obj[key]` is boolean `true`.
+priv fn asr_get_bool_true(obj: std.json.Value, key: str) -> bool {
+    if asr_json_get(obj, key) is Option.Some(v) {
+        if v is std.json.Value.Bool { value } {
+            return value
+        }
+    }
+    false
+}
+
+/// Picks the aggregate battery group from a Sunrun battery-*-aggregated JSON array.
+priv fn asr_find_aggregate_battery(val: std.json.Value) -> Option<std.json.Value> {
+    let list_val: std.json.Value = match val {
+        std.json.Value.List { .. } => val.clone()
+        std.json.Value.Object { .. } => match asr_json_get(val, "data") {
+            Option.Some(inner) => inner
+            Option.None => return Option<std.json.Value>.Some(val.clone())
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } => return Option<std.json.Value>.None
+    }
+    if list_val is std.json.Value.List { items } {
+        let unnamed: Option<u64> = Option<u64>.None
+        for i in 0u64..items.len() {
+            let g: std.json.Value = items.get(i)
+            if !(g is std.json.Value.Object { .. }) {
+                continue
+            }
+            if asr_get_bool_true(g, "isAggregated") {
+                return Option<std.json.Value>.Some(g.clone())
+            }
+            if asr_get_trimmed_str(g, "serialNumber") == Option<str>.Some("average") {
+                return Option<std.json.Value>.Some(g.clone())
+            }
+            if unnamed is Option.None && (asr_get_trimmed_str(g, "name") is Option.None) {
+                unnamed = Option<u64>.Some(i)
+            }
+        }
+        if unnamed is Option.Some(idx) {
+            return Option<std.json.Value>.Some(items.get(idx).clone())
+        }
+        if items.len() > 0u64 {
+            let first: std.json.Value = items.get(0u64)
+            if first is std.json.Value.Object { .. } {
+                return Option<std.json.Value>.Some(first.clone())
+            }
+        }
+    }
+    Option<std.json.Value>.None
+}
+
+/// Applies a `/portal-auth/get-user` JSON body to discover `prospect_id`, `timeZone`, and `contract.brightBox`.
+priv fn asr_apply_discover_body(mut state: AsrState, body: Vec<u8>, mut effects: Vec<AdapterEffect>) -> bool {
+    let .Some(root) = asr_decode_json_body_opt(body) else { return false }
+    if !(root is std.json.Value.Object { .. }) {
+        return false
+    }
+    let opps_opt: Option<std.json.Value> = match asr_json_get(root, "opportunitiesWithContracts") {
+        Option.Some(v) => Option<std.json.Value>.Some(move v)
+        Option.None => match asr_json_get(root, "data") {
+            Option.Some(d) => asr_json_get(d, "opportunitiesWithContracts")
+            Option.None => Option<std.json.Value>.None
+        }
+    }
+    let .Some(opps_val) = opps_opt else { return false }
+    if opps_val is std.json.Value.List { items } {
+        for i in 0u64..items.len() {
+            let opp: std.json.Value = items.get(i)
+            if !(opp is std.json.Value.Object { .. }) {
+                continue
+            }
+            let pid_opt: Option<str> = match asr_get_trimmed_str(opp, "prospect_id") {
+                Option.Some(s) => Option<str>.Some(move s)
+                Option.None => asr_get_trimmed_str(opp, "prospectId")
+            }
+            if pid_opt is Option.Some(pid) {
+                if !asr_is_valid_prospect_id(pid) {
+                    continue
+                }
+                state.prospect_id = pid.clone()
+                if asr_get_trimmed_str(opp, "timeZone") is Option.Some(tz) {
+                    if asr_is_valid_timezone(tz) {
+                        state.timezone = move tz
+                    }
+                }
+                if asr_json_get(opp, "contract") is Option.Some(c) {
+                    if asr_get_bool_true(c, "brightBox") {
+                        state.has_storage = true
+                    }
+                }
+                if !state.mounted {
+                    effects.push(asr_mount_effect(state.prospect_id))
+                    effects.push(asr_name_effect(state.prospect_id))
+                    state.mounted = true
+                }
+                asr_ensure_storage_mounted(mut state, mut effects)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Applies an optional `/portal-user/system-overview` reply body to update `state.timezone`.
+priv fn asr_apply_overview_body(mut state: AsrState, body: Vec<u8>) {
+    let .Some(root) = asr_decode_json_body_opt(body) else { return }
+    let entry_opt: Option<std.json.Value> = match root {
+        std.json.Value.Object { .. } => Option<std.json.Value>.Some(root.clone())
+        std.json.Value.List { items } => {
+            let found: Option<u64> = Option<u64>.None
+            for i in 0u64..items.len() {
+                let it: std.json.Value = items.get(i)
+                if asr_get_trimmed_str(it, "prospectId") == Option<str>.Some(state.prospect_id.clone()) {
+                    found = Option<u64>.Some(i)
+                    break
+                }
+            }
+            match found {
+                Option.Some(idx) => Option<std.json.Value>.Some(items.get(idx).clone())
+                Option.None => if items.len() > 0u64 { Option<std.json.Value>.Some(items.get(0u64).clone()) } else { Option<std.json.Value>.None }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. } => Option<std.json.Value>.None
+    }
+    let .Some(entry) = entry_opt else { return }
+    if asr_json_get(entry, "data") is Option.Some(d) {
+        if asr_json_get(d, "site") is Option.Some(site) {
+            if asr_get_trimmed_str(site, "tzName") is Option.Some(tz) {
+                if asr_is_valid_timezone(tz) {
+                    state.timezone = move tz
+                }
+            }
+        }
+    }
+}
+
+/// Applies an optional `/performance-api/v1/product-offerings/{id}` reply to detect Brightbox storage.
+priv fn asr_apply_offerings_body(mut state: AsrState, body: Vec<u8>, mut effects: Vec<AdapterEffect>) {
+    let .Some(root) = asr_decode_json_body_opt(body) else { return }
+    if !(root is std.json.Value.Object { .. }) {
+        return
+    }
+    let target: std.json.Value = match asr_json_get(root, "data") {
+        Option.Some(d) => if d is std.json.Value.Object { .. } { d.clone() } else { root.clone() }
+        Option.None => root.clone()
+    }
+    if asr_get_bool_true(target, "hasStorage") || asr_get_bool_true(target, "brightBox") {
+        state.has_storage = true
+        asr_ensure_storage_mounted(mut state, mut effects)
+    }
+}
+
+/// Parses an optional metric from `row` without propagating `ProtocolError`.
+priv fn asr_try_metric_wh(row: std.json.Value, key: str) -> Option<i64> {
+    let res: Result<Option<f64>, AdapterError> = try asr_parse_metric_opt(row, key, true)
+    match res {
+        Result.Ok { value: Option.Some(kwh) } => Option<i64>.Some(std.f64.round(kwh * 1000.0f64).to_i64())
+        Result.Ok { value: Option.None } | Result.Err { .. } => Option<i64>.None
+    }
+}
+
+/// Applies a `battery-daily-aggregated` reply body, caching per-date charge/discharge Wh totals in `state.battery_days`.
+priv fn asr_apply_battery_daily_body(mut state: AsrState, body: Vec<u8>) {
+    let .Some(root) = asr_decode_json_body_opt(body) else { return }
+    let .Some(agg) = asr_find_aggregate_battery(root) else { return }
+    let .Some(perf_val) = asr_json_get(agg, "performanceData") else { return }
+    if perf_val is std.json.Value.List { items } {
+        let tz: str = asr_effective_tz(state.timezone)
+        let out: Vec<AsrBatteryDay> = std.Vec.new<AsrBatteryDay>()
+        let n: u64 = items.len()
+        let start: u64 = if n > ASR_MAX_ROWS_PER_POLL { n - ASR_MAX_ROWS_PER_POLL } else { 0u64 }
+        for i in start..n {
+            let elem: std.json.Value = items.get(i)
+            if asr_extract_row_day_utc(elem, tz, state.utc_offset_min) is Option.Some(day) {
+                let ch: Option<i64> = asr_try_metric_wh(elem, "batteryCharge")
+                let dis: Option<i64> = asr_try_metric_wh(elem, "batteryDischarge")
+                if (ch is Option.Some(_)) || (dis is Option.Some(_)) {
+                    let j: u64 = 0u64
+                    while j < out.len() {
+                        if out[j].date == day {
+                            let _ = out.try_remove(j)
+                        } else {
+                            j += 1u64
+                        }
+                    }
+                    out.push(AsrBatteryDay { date: move day, charge_wh: ch, discharge_wh: dis })
+                }
+            }
+        }
+        state.battery_days = move out
+    }
+}
+
+/// Parses a finite SOC percentage in `[0.0, 100.0]` from a battery minute sample.
+priv fn asr_extract_soc(sample: std.json.Value) -> Option<f64> {
+    let keys: Vec<str> = ["averageBatteryPercentageState", "stateOfCharge", "soc"]
+    for i in 0u64..keys.len() {
+        let res: Result<Option<f64>, AdapterError> = try asr_parse_metric_opt(sample, keys[i], false)
+        if res is Result.Ok { value } {
+            if value is Option.Some(v) {
+                if v >= 0.0f64 && v <= 100.0f64 {
+                    return Option<f64>.Some(v)
+                }
+            }
+        }
+    }
+    Option<f64>.None
+}
+
+/// Applies a `battery-minute-aggregated` / `battery-minute` reply body and emits `battery@1` on the storage path.
+priv fn asr_apply_battery_minute_body(mut state: AsrState, body: Vec<u8>, mut effects: Vec<AdapterEffect>) {
+    let .Some(root) = asr_decode_json_body_opt(body) else { return }
+    let .Some(agg) = asr_find_aggregate_battery(root) else { return }
+    let .Some(perf_val) = asr_json_get(agg, "performanceData") else { return }
+    if perf_val is std.json.Value.List { items } {
+        let idx: u64 = items.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let sample: std.json.Value = items.get(idx)
+            if asr_extract_soc(sample) is Option.Some(soc) {
+                asr_ensure_storage_mounted(mut state, mut effects)
+                let w: std.json.Writer = std.json.Writer.new()
+                w.begin_object()
+                w.field_f64("level", soc)
+                w.field_f64("percent", soc)
+                w.end_object()
+                effects.push(AdapterEffect.EmitFact {
+                    path: asr_storage_path(state.prospect_id)
+                    schema: ASR_SCHEMA_BATTERY
+                    payload_json: w.finish()
+                    untrusted: false
+                })
+                return
+            }
+        }
+    }
+}
+
+/// Returns declarative metadata for the Sunrun solar/energy cloud adapter.
+pub fn sunrun_meta() -> AdapterMeta {
+    let f_prospect: wrath_traits.FormField = asr_form_field(
+        "prospect_id",
+        "Site ID",
+        wrath_traits.FormFieldKind.Text,
+        false,
+        "",
+        false,
+        "Optional Sunrun site prospect ID (1-64 ASCII letters, digits, '_' or '-'). Leave blank to discover the first site.",
+    )
+    let f_host: wrath_traits.FormField = asr_form_field(
+        "api_host",
+        "API host",
+        wrath_traits.FormFieldKind.Host,
+        false,
+        "\"gateway.sunrun.com\"",
+        false,
+        "Sunrun API gateway hostname (defaults to gateway.sunrun.com).",
+    )
+    let f_token_url: wrath_traits.FormField = asr_form_field(
+        "token_url",
+        "Token URL",
+        wrath_traits.FormFieldKind.Text,
+        false,
+        "\"https://gateway.sunrun.com/portal-auth/get-user\"",
+        false,
+        "HTTPS OAuth2 token refresh URL (defaults to https://gateway.sunrun.com/portal-auth/get-user).",
+    )
+    let f_access: wrath_traits.FormField = asr_form_field(
+        "sunrun_access_token",
+        "Access token",
+        wrath_traits.FormFieldKind.Secret,
+        true,
+        "",
+        true,
+        "mySunrun access token stored in the encrypted vault (secret://sunrun_access_token).",
+    )
+    let f_refresh: wrath_traits.FormField = asr_form_field(
+        "sunrun_refresh_token",
+        "Refresh token",
+        wrath_traits.FormFieldKind.Secret,
+        true,
+        "",
+        true,
+        "mySunrun refresh token stored in the encrypted vault (secret://sunrun_refresh_token).",
+    )
+    AdapterMeta {
+        id: ASR_ADAPTER_ID
+        display_name: ASR_DISPLAY_NAME
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.Cloud
+        schemas_emitted: [ASR_SCHEMA_ENERGY_DAILY, ASR_SCHEMA_NAME, ASR_SCHEMA_BATTERY]
+        schemas_accepted: std.Vec.new<str>()
+        form_fields: [move f_prospect, move f_host, move f_token_url, move f_access, move f_refresh]
+    }
+}
+
+/// Validates Sunrun prospect_id/host settings and returns initial SunrunState using secret:// placeholders.
+pub fn sunrun_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let _ = now_ns
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail AdapterError.InvalidSettings { detail: "sunrun settings must be valid JSON" }
+        }
+    }
+    match val {
+        std.json.Value.Object { .. } => {}
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail AdapterError.InvalidSettings { detail: "sunrun settings must be a JSON object" }
+        }
+    }
+    asr_check_secret_setting(val, "sunrun_access_token", ASR_SECRET_ACCESS_REF)?
+    asr_check_secret_setting(val, "access_token", ASR_SECRET_ACCESS_REF)?
+    asr_check_secret_setting(val, "sunrun_refresh_token", ASR_SECRET_REFRESH_REF)?
+    asr_check_secret_setting(val, "refresh_token", ASR_SECRET_REFRESH_REF)?
+
+    let prospect_id: str = match asr_opt_str_setting(val, "prospect_id")? {
+        Option.Some(s) => {
+            let trimmed: str = std.text.trim(s)
+            if trimmed.len() > 0u64 && !asr_is_valid_prospect_id(trimmed) {
+                fail AdapterError.InvalidSettings { detail: "prospect_id must be 1-64 ASCII letters, digits, '_' or '-'" }
+            }
+            trimmed
+        }
+        Option.None => ""
+    }
+
+    let timezone: str = match asr_opt_str_setting(val, "timezone")? {
+        Option.Some(raw_tz) => {
+            let trimmed: str = std.text.trim(raw_tz)
+            if trimmed.len() == 0u64 {
+                ASR_DEFAULT_TIMEZONE
+            } else if !asr_is_valid_timezone(trimmed) {
+                fail AdapterError.InvalidSettings { detail: "timezone must be a valid bounded identifier" }
+            } else {
+                trimmed
+            }
+        }
+        Option.None => ASR_DEFAULT_TIMEZONE
+    }
+
+    let utc_offset_min: i64 = match asr_json_get(val, "utc_offset_min") {
+        Option.None => 0i64
+        Option.Some(v) => match v {
+            std.json.Value.Null => 0i64
+            std.json.Value.Number { value } => {
+                let parsed: i64 = try {
+                    std.num.parse_i64(value.text)?
+                } catch {
+                    std.Malformed { .. } => fail AdapterError.InvalidSettings { detail: "utc_offset_min must be an integer" }
+                    std.Overflow { .. } => fail AdapterError.InvalidSettings { detail: "utc_offset_min out of range" }
+                }
+                if parsed < ASR_MIN_UTC_OFFSET_MIN || parsed > ASR_MAX_UTC_OFFSET_MIN {
+                    fail AdapterError.InvalidSettings { detail: "utc_offset_min must be in -720..=840" }
+                }
+                parsed
+            }
+            std.json.Value.Bool { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => {
+                fail AdapterError.InvalidSettings { detail: "utc_offset_min must be an integer" }
+            }
+        }
+    }
+
+    let has_storage: bool = match asr_json_get(val, "has_storage") {
+        Option.None => false
+        Option.Some(v) => match v {
+            std.json.Value.Null => false
+            std.json.Value.Bool { value } => value
+            std.json.Value.Number { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => {
+                fail AdapterError.InvalidSettings { detail: "has_storage must be a boolean" }
+            }
+        }
+    }
+
+    let api_host: str = match asr_opt_str_setting(val, "api_host")? {
+        Option.Some(raw_host) => asr_validate_cloud_host(raw_host)?
+        Option.None => ASR_DEFAULT_API_HOST
+    }
+
+    let token_raw: str = match asr_opt_str_setting(val, "token_url")? {
+        Option.Some(raw_url) => std.text.trim(raw_url)
+        Option.None => {
+            let built: str = std.text.with_capacity(8u64 + api_host.len() + ASR_DEFAULT_TOKEN_PATH.len())
+            built.push("https://")
+            built.push(api_host)
+            built.push(ASR_DEFAULT_TOKEN_PATH)
+            built
+        }
+    }
+    let token_parsed: AsrParsedUrl = asr_parse_https_url(token_raw)?
+    let token_url: str = asr_format_https_url(token_parsed)
+
+    let has_prospect: bool = prospect_id.len() > 0u64
+    let state: AsrState = AsrState {
+        prospect_id: prospect_id.clone()
+        token_url: token_url
+        api_host: api_host
+        last_day_utc: ""
+        token_expires_ns: 0i64
+        poll_cursor: ""
+        mounted: has_prospect
+        last_ttl_secs: 0i64
+        last_refresh_ns: 0i64
+        retry_refresh_used: false
+        consecutive_failures: 0u8
+        timezone: move timezone
+        utc_offset_min: utc_offset_min
+        has_storage: has_storage
+        storage_mounted: false
+        battery_days: std.Vec.new<AsrBatteryDay>()
+    }
+    let effects: Vec<AdapterEffect> = std.Vec.new<AdapterEffect>()
+    if has_prospect {
+        let mount_eff: AdapterEffect = asr_mount_effect(prospect_id)
+        let name_eff: AdapterEffect = asr_name_effect(prospect_id)
+        effects.push(move mount_eff)
+        effects.push(move name_eff)
+        asr_ensure_storage_mounted(mut state, mut effects)
+    }
+    let refresh_eff: AdapterEffect = asr_build_refresh_call(token_parsed)
+    let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+        timer_id: ASR_TIMER_POLL
+        delay_ms: ASR_POLL_INTERVAL_MS
+    }
+    effects.push(move refresh_eff)
+    effects.push(move timer_eff)
+    AdapterOutput {
+        state_json: std.json.encode<AsrState>(state)
+        effects: move effects
+    }
+}
+
+/// Returns the canonical DeviceKind classification for mounted Sunrun solar sensors.
+pub fn sunrun_device_kind() -> wrath_traits.DeviceKind {
+    wrath_traits.DeviceKind.Sensor
+}
+
+/// Advances Sunrun OAuth2 refresh and polling, emitting energy_daily@1 facts.
+pub fn sunrun_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: AsrState = try {
+        std.json.decode<AsrState>(state_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail AdapterError.InvalidState { detail: "corrupt sunrun state JSON" }
+        }
+    }
+    if state.last_ttl_secs < 0i64 {
+        state.last_ttl_secs = 0i64
+    }
+    let token_parsed: AsrParsedUrl = asr_validate_state(state)?
+    let effects: Vec<AdapterEffect> = std.Vec.new<AdapterEffect>()
+    if !state.mounted && state.prospect_id.len() > 0u64 {
+        let mount_eff: AdapterEffect = asr_mount_effect(state.prospect_id)
+        let name_eff: AdapterEffect = asr_name_effect(state.prospect_id)
+        effects.push(move mount_eff)
+        effects.push(move name_eff)
+        state.mounted = true
+    }
+
+    match input {
+        AdapterInput.Tick { .. } => {
+            state.retry_refresh_used = false
+            let effective_skew_ns: i64 = if state.last_ttl_secs > 0i64 {
+                let half_ns: i64 = std.i64.saturating_mul(state.last_ttl_secs / 2i64, ASR_NS_PER_SEC)
+                if half_ns < ASR_REFRESH_SKEW_NS { half_ns } else { ASR_REFRESH_SKEW_NS }
+            } else {
+                ASR_REFRESH_SKEW_NS
+            }
+            let max_expires_ns: i64 = std.i64.saturating_add(now_ns, ASR_MAX_TOKEN_TTL_NS)
+            let clock_regressed: bool = state.last_refresh_ns > 0i64 && now_ns < state.last_refresh_ns
+            let horizon_exceeded: bool = state.token_expires_ns > max_expires_ns
+            let needs_refresh: bool = state.token_expires_ns <= 0i64
+                || clock_regressed
+                || horizon_exceeded
+                || std.i64.saturating_add(now_ns, effective_skew_ns) >= state.token_expires_ns
+            if needs_refresh {
+                let refresh_eff: AdapterEffect = asr_build_refresh_call(token_parsed)
+                effects.push(move refresh_eff)
+            } else if state.prospect_id.len() == 0u64 {
+                effects.push(asr_build_discover_call(state))
+            } else {
+                asr_push_poll_cycle(mut state, now_ns, mut effects)
+            }
+            let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                timer_id: ASR_TIMER_POLL
+                delay_ms: ASR_POLL_INTERVAL_MS
+            }
+            effects.push(move timer_eff)
+        }
+        AdapterInput.HttpReply { req_id, resp } => {
+            if req_id == ASR_REQ_REFRESH {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    match asr_parse_refresh_ttl_secs(resp.body, now_ns) {
+                        Option.Some(ttl_secs) => {
+                            let ttl_ns: i64 = std.i64.saturating_mul(ttl_secs, ASR_NS_PER_SEC)
+                            state.token_expires_ns = std.i64.saturating_add(now_ns, ttl_ns)
+                            state.last_ttl_secs = ttl_secs
+                            state.last_refresh_ns = now_ns
+                            state.consecutive_failures = 0u8
+                            effects.push(AdapterEffect.Log {
+                                level: "info"
+                                message: "sunrun token refreshed"
+                            })
+                            if state.prospect_id.len() == 0u64 {
+                                if asr_apply_discover_body(mut state, resp.body, mut effects) {
+                                    effects.push(asr_build_overview_call(state))
+                                } else {
+                                    effects.push(asr_build_discover_call(state))
+                                }
+                            } else {
+                                asr_push_poll_cycle(mut state, now_ns, mut effects)
+                            }
+                            effects.push(AdapterEffect.ScheduleTimer {
+                                timer_id: ASR_TIMER_POLL
+                                delay_ms: ASR_POLL_INTERVAL_MS
+                            })
+                        }
+                        Option.None => {
+                            state.token_expires_ns = 0i64
+                            state.last_ttl_secs = 0i64
+                            state.retry_refresh_used = false
+                            let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                            let log_eff: AdapterEffect = AdapterEffect.Log {
+                                level: "warn"
+                                message: "sunrun token refresh reply malformed; failing closed"
+                            }
+                            let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                                timer_id: ASR_TIMER_POLL
+                                delay_ms: delay_ms
+                            }
+                            effects.push(move log_eff)
+                            effects.push(move timer_eff)
+                        }
+                    }
+                } else if resp.status == 401u16 || resp.status == 403u16 {
+                    state.token_expires_ns = 0i64
+                    state.last_ttl_secs = 0i64
+                    state.retry_refresh_used = false
+                    let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                    let log_eff: AdapterEffect = AdapterEffect.Log {
+                        level: "error"
+                        message: "sunrun token refresh unauthorized"
+                    }
+                    let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                        timer_id: ASR_TIMER_POLL
+                        delay_ms: delay_ms
+                    }
+                    effects.push(move log_eff)
+                    effects.push(move timer_eff)
+                } else {
+                    state.token_expires_ns = 0i64
+                    state.last_ttl_secs = 0i64
+                    state.retry_refresh_used = false
+                    let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                    let log_eff: AdapterEffect = AdapterEffect.Log {
+                        level: "warn"
+                        message: "sunrun token refresh failed"
+                    }
+                    let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                        timer_id: ASR_TIMER_POLL
+                        delay_ms: delay_ms
+                    }
+                    effects.push(move log_eff)
+                    effects.push(move timer_eff)
+                }
+            } else if req_id == ASR_REQ_POLL_DAILY {
+                if resp.status == 401u16 || resp.status == 403u16 {
+                    state.token_expires_ns = 0i64
+                    state.last_ttl_secs = 0i64
+                    if !state.retry_refresh_used {
+                        state.retry_refresh_used = true
+                        let refresh_eff: AdapterEffect = asr_build_refresh_call(token_parsed)
+                        let log_eff: AdapterEffect = AdapterEffect.Log {
+                            level: "warn"
+                            message: "sunrun access token rejected; refreshing"
+                        }
+                        let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                            timer_id: ASR_TIMER_POLL
+                            delay_ms: ASR_POLL_INTERVAL_MS
+                        }
+                        effects.push(move refresh_eff)
+                        effects.push(move log_eff)
+                        effects.push(move timer_eff)
+                    } else {
+                        state.retry_refresh_used = false
+                        let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                        let log_eff: AdapterEffect = AdapterEffect.Log {
+                            level: "error"
+                            message: "sunrun access token rejected after refresh; backing off"
+                        }
+                        let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                            timer_id: ASR_TIMER_POLL
+                            delay_ms: delay_ms
+                        }
+                        effects.push(move log_eff)
+                        effects.push(move timer_eff)
+                    }
+                } else if resp.status >= 200u16 && resp.status < 300u16 {
+                    if resp.body.len() > ASR_MAX_REPLY_BYTES {
+                        let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                        let log_eff: AdapterEffect = AdapterEffect.Log {
+                            level: "warn"
+                            message: "sunrun poll response exceeded size limit; retaining mounted device"
+                        }
+                        let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                            timer_id: ASR_TIMER_POLL
+                            delay_ms: delay_ms
+                        }
+                        effects.push(move log_eff)
+                        effects.push(move timer_eff)
+                    } else {
+                        match asr_try_parse_poll_body(resp.body, state, now_ns) {
+                            AsrPollParse.Parsed { rows } => {
+                                state.retry_refresh_used = false
+                                state.consecutive_failures = 0u8
+                                let dev_path: str = asr_device_path(state.prospect_id)
+                                for i in 0u64..rows.len() {
+                                    let day: str = rows[i].day_utc.clone()
+                                    let payload_json: str = rows[i].payload_json.clone()
+                                    let emit_eff: AdapterEffect = AdapterEffect.EmitFact {
+                                        path: dev_path.clone()
+                                        schema: ASR_SCHEMA_ENERGY_DAILY
+                                        payload_json: payload_json
+                                        untrusted: false
+                                    }
+                                    effects.push(move emit_eff)
+                                    if state.last_day_utc.len() == 0u64
+                                        || std.text.cmp(day, state.last_day_utc) is std.Ordering.Greater
+                                    {
+                                        state.last_day_utc = day
+                                    }
+                                }
+                                let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                                    timer_id: ASR_TIMER_POLL
+                                    delay_ms: ASR_POLL_INTERVAL_MS
+                                }
+                                effects.push(move timer_eff)
+                            }
+                            AsrPollParse.Failed { err } => match err {
+                                AdapterError.ProtocolError { .. } => {
+                                    let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                                    let log_eff: AdapterEffect = AdapterEffect.Log {
+                                        level: "warn"
+                                        message: "sunrun poll response malformed; retaining mounted device"
+                                    }
+                                    let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                                        timer_id: ASR_TIMER_POLL
+                                        delay_ms: delay_ms
+                                    }
+                                    effects.push(move log_eff)
+                                    effects.push(move timer_eff)
+                                }
+                                other => fail other
+                            }
+                        }
+                    }
+                } else {
+                    let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                    let log_eff: AdapterEffect = AdapterEffect.Log {
+                        level: "warn"
+                        message: "sunrun daily poll failed"
+                    }
+                    let timer_eff: AdapterEffect = AdapterEffect.ScheduleTimer {
+                        timer_id: ASR_TIMER_POLL
+                        delay_ms: delay_ms
+                    }
+                    effects.push(move log_eff)
+                    effects.push(move timer_eff)
+                }
+            } else if req_id == ASR_REQ_DISCOVER {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    if asr_apply_discover_body(mut state, resp.body, mut effects) {
+                        state.consecutive_failures = 0u8
+                        effects.push(asr_build_overview_call(state))
+                        effects.push(AdapterEffect.ScheduleTimer {
+                            timer_id: ASR_TIMER_POLL
+                            delay_ms: ASR_POLL_INTERVAL_MS
+                        })
+                    } else {
+                        let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                        effects.push(AdapterEffect.Log {
+                            level: "warn"
+                            message: "no valid Sunrun site (prospect_id) found in get-user response"
+                        })
+                        effects.push(AdapterEffect.ScheduleTimer {
+                            timer_id: ASR_TIMER_POLL
+                            delay_ms: delay_ms
+                        })
+                    }
+                } else {
+                    if resp.status == 401u16 || resp.status == 403u16 {
+                        state.token_expires_ns = 0i64
+                        state.last_ttl_secs = 0i64
+                    }
+                    let delay_ms: u64 = asr_next_backoff_ms(mut state)
+                    effects.push(AdapterEffect.Log {
+                        level: "warn"
+                        message: "sunrun discovery request failed"
+                    })
+                    effects.push(AdapterEffect.ScheduleTimer {
+                        timer_id: ASR_TIMER_POLL
+                        delay_ms: delay_ms
+                    })
+                }
+            } else if req_id == ASR_REQ_OVERVIEW {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    asr_apply_overview_body(mut state, resp.body)
+                } else {
+                    effects.push(AdapterEffect.Log {
+                        level: "debug"
+                        message: "sunrun site overview unavailable"
+                    })
+                }
+                if state.prospect_id.len() > 0u64 {
+                    effects.push(asr_build_offerings_call(state))
+                }
+            } else if req_id == ASR_REQ_OFFERINGS {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    asr_apply_offerings_body(mut state, resp.body, mut effects)
+                } else {
+                    effects.push(AdapterEffect.Log {
+                        level: "debug"
+                        message: "sunrun product offerings unavailable"
+                    })
+                }
+                if state.prospect_id.len() > 0u64 {
+                    asr_push_poll_cycle(mut state, now_ns, mut effects)
+                }
+            } else if req_id == ASR_REQ_POLL_BATTERY_DAILY {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    asr_apply_battery_daily_body(mut state, resp.body)
+                } else {
+                    effects.push(AdapterEffect.Log {
+                        level: "warn"
+                        message: "sunrun daily battery history unavailable"
+                    })
+                }
+                if state.prospect_id.len() > 0u64 {
+                    effects.push(asr_build_poll_call(mut state, now_ns))
+                }
+            } else if req_id == ASR_REQ_POLL_BATTERY_MIN {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    asr_apply_battery_minute_body(mut state, resp.body, mut effects)
+                } else if state.prospect_id.len() > 0u64 {
+                    effects.push(asr_build_battery_minute_call(state, now_ns, true))
+                }
+            } else if req_id == ASR_REQ_POLL_BATTERY_MIN_RAW {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    asr_apply_battery_minute_body(mut state, resp.body, mut effects)
+                } else {
+                    effects.push(AdapterEffect.Log {
+                        level: "warn"
+                        message: "sunrun battery SOC poll failed"
+                    })
+                }
+            } else {
+                fail AdapterError.InvalidInput { detail: "unknown sunrun http reply request id" }
+            }
+        }
+        AdapterInput.Command { .. } => {
+            fail AdapterError.PolicyDenied { detail: "sunrun adapter is read-only" }
+        }
+        AdapterInput.BusFact { .. } => {}
+        AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.TcpData { .. }
+        | AdapterInput.UdpDatagram { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.MqttMessage { .. } => {
+            fail AdapterError.Unsupported { detail: "unsupported input event for sunrun adapter" }
+        }
+    }
+
+    AdapterOutput {
+        state_json: std.json.encode<AsrState>(state)
+        effects: move effects
+    }
+}
+
+/// Parses a Sunrun daily production JSON payload into a canonical energy_daily@1 fact JSON string.
+pub fn sunrun_parse_energy_daily(body_json: str, day_utc: str) -> str fails { AdapterError } {
+    let day_trimmed: str = std.text.trim(day_utc)
+    if !asr_validate_date_ymd(day_trimmed) {
+        fail AdapterError.InvalidInput { detail: "day_utc must be a valid YYYY-MM-DD date" }
+    }
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(body_json, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail AdapterError.ProtocolError { detail: "sunrun energy payload is not valid JSON" }
+        }
+    }
+    let ctx: AsrRowCtx = asr_ctx_utc_static()
+    let daily: AsrEnergyDaily = asr_parse_energy_from_value(val, day_trimmed, ctx)?
+    std.json.encode<AsrEnergyDaily>(daily)
+}

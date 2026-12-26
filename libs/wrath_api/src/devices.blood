@@ -1,0 +1,3381 @@
+namespace wrath_api
+
+/// Maximum allowed byte length of a plugin folder identifier.
+priv const AP_MAX_PLUGIN_FOLDER_LEN: u64 = 64u64
+
+/// Minimum allowed request TTL in nanoseconds (1 second).
+pub const AP_MIN_REQUEST_TTL_NS: i64 = 1_000_000_000i64
+
+/// Default TTL in nanoseconds (30 seconds) for shorthand command request bodies.
+priv const AP_DEFAULT_REQUEST_TTL_NS: i64 = 30_000_000_000i64
+
+/// Maximum allowed request TTL in nanoseconds (5 minutes).
+pub const AP_MAX_REQUEST_TTL_NS: i64 = 300_000_000_000i64
+
+/// Maximum number of plugin load errors retained in ApiState.
+pub const AP_MAX_PLUGIN_ERRORS: u64 = 256u64
+
+/// Maximum number of local error log entries retained in ApiState.
+pub const AP_MAX_ERROR_LOGS: u64 = 500u64
+
+/// Maximum UTF-8 byte length of a redacted plugin error id.
+priv const AP_MAX_PLUGIN_ERROR_ID_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length of a redacted plugin error message.
+priv const AP_MAX_PLUGIN_ERROR_MSG_BYTES: u64 = 512u64
+
+/// Replacement placeholder emitted in place of host filesystem paths in plugin errors.
+priv const AP_REDACTED_PATH_MARKER: str = "[PATH]"
+
+/// Validated command request decoded from POST /v1/requests, /v1/send, or /v1/requests/preview.
+priv struct ApCommandRequest {
+    path: Option<str>
+    schema: str
+    payload_json: str
+    ttl_ns: Option<i64>
+    caused_by: Option<wrath_core.EventId>
+}
+
+/// Maximum allowed camera snapshot JPEG payload size in bytes (4 MiB, matching Rust wrath-server).
+pub const AP_MAX_SNAPSHOT_BYTES: u64 = 4_194_304u64
+
+/// Response header marking a base64-encoded binary payload inside UTF-8 `HttpResponse.body`.
+pub const AP_SNAPSHOT_ENCODING_HEADER: str = "X-Wrath-Body-Encoding"
+
+/// Undo receipt lifetime in nanoseconds (5 minutes, matching Rust `UNDO_TTL_MS`).
+pub const AP_UNDO_TTL_NS: i64 = 300_000_000_000i64
+
+/// Maximum number of active undo receipts kept in kernel retained state.
+priv const AP_MAX_UNDO_RECEIPTS: u64 = 1024u64
+
+/// Default approval wait TTL in milliseconds exposed by `POST /v1/requests/preview` (`APPROVAL_WAIT_MS`).
+priv const AP_APPROVAL_WAIT_MS: u64 = 210_000u64
+
+/// Default approval ticket lifetime in nanoseconds (5 minutes).
+priv const AP_APPROVAL_DEFAULT_TTL_NS: i64 = 300_000_000_000i64
+
+/// Binary HTTP response snapshot used for non-UTF-8 payloads such as JPEG camera snapshots.
+@derive(Eq, Show)
+pub struct BinaryHttpResponse {
+    pub status: u16
+    pub content_type: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+/// Numeric range clamp projected into `ActuationPlan.clamps` (omits Eq/Ord/Hash because of f64).
+priv struct ApValueClamp {
+    field: str
+    min: f64
+    max: f64
+    integral: bool
+}
+
+/// Internal undo receipt persisted transiently under `/system/undo/<token>` (`system.undo_receipt@1`).
+@derive(Eq, Show, std.Json)
+priv struct ApUndoReceipt {
+    actor_id: str
+    correlation_id: str
+    thing_id: str
+    path: str
+    schema: str
+    has_restore: bool
+    restore_payload_json: str
+    requested_payload_json: str
+    expires_at_ns: i64
+    thing_generation: u64 = 0u64
+    prior_event_id: str = ""
+    grant_epoch: u64 = 0u64
+}
+
+/// Clamps an optional client-supplied request TTL into [1s, 5min], defaulting to 30s.
+pub fn clamp_request_ttl_ns(ttl_opt: Option<i64>) -> i64 {
+    match ttl_opt {
+        .None => AP_DEFAULT_REQUEST_TTL_NS
+        .Some(t) => {
+            if t < AP_MIN_REQUEST_TTL_NS {
+                AP_MIN_REQUEST_TTL_NS
+            } else if t > AP_MAX_REQUEST_TTL_NS {
+                AP_MAX_REQUEST_TTL_NS
+            } else {
+                t
+            }
+        }
+    }
+}
+
+/// Truncates a UTF-8 string to at most max_bytes without splitting a scalar sequence.
+priv fn ap_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+/// Returns true iff byte b is a delimiter that may precede a host path in diagnostic text.
+priv fn ap_is_path_boundary_before(b: u8) -> bool {
+    b <= 0x20u8
+        || b == '('
+        || b == '['
+        || b == '{'
+        || b == '<'
+        || b == '\''
+        || b == '"'
+        || b == '`'
+        || b == '='
+        || b == ':'
+        || b == ','
+        || b == ';'
+}
+
+/// Returns true iff byte b terminates a host filesystem path token.
+priv fn ap_is_path_stop_byte(b: u8) -> bool {
+    b <= 0x20u8
+        || b == 0x7fu8
+        || b == '\''
+        || b == '"'
+        || b == ')'
+        || b == ']'
+        || b == '}'
+        || b == ','
+        || b == ';'
+        || b == ':'
+        || b == '<'
+        || b == '>'
+        || b == '|'
+        || b == '`'
+}
+
+/// Returns the byte length of a well-known Unix host filesystem root prefix at pos, or 0.
+priv fn ap_match_unix_host_root(text: str, pos: u64) -> u64 {
+    if std.text.matches_at(text, pos, "/Applications/") { return 14u64 }
+    if std.text.matches_at(text, pos, "/Library/") { return 9u64 }
+    if std.text.matches_at(text, pos, "/Volumes/") { return 9u64 }
+    if std.text.matches_at(text, pos, "/private/") { return 9u64 }
+    if std.text.matches_at(text, pos, "/System/") { return 8u64 }
+    if std.text.matches_at(text, pos, "/Users/") { return 7u64 }
+    if std.text.matches_at(text, pos, "/media/") { return 7u64 }
+    if std.text.matches_at(text, pos, "/home/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/root/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/proc/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/data/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/var/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/etc/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/tmp/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/opt/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/srv/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/usr/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/sys/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/run/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/mnt/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/bin/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/dev/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/lib/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/nix/") { return 5u64 }
+    if std.text.matches_at(text, pos, "/sbin/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/boot/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/snap/") { return 6u64 }
+    if std.text.matches_at(text, pos, "/lib64/") { return 7u64 }
+    if std.text.matches_at(text, pos, "/cores/") { return 7u64 }
+    0u64
+}
+
+/// Returns true iff text starts with ASCII case-insensitive "file://" at byte offset pos.
+priv fn ap_matches_file_scheme_at(text: str, pos: u64) -> bool {
+    if pos + 7u64 > text.len() {
+        return false
+    }
+    std.text.ascii_lower(text.byte(pos)) == 'f'
+        && std.text.ascii_lower(text.byte(pos + 1u64)) == 'i'
+        && std.text.ascii_lower(text.byte(pos + 2u64)) == 'l'
+        && std.text.ascii_lower(text.byte(pos + 3u64)) == 'e'
+        && text.byte(pos + 4u64) == ':'
+        && text.byte(pos + 5u64) == '/'
+        && text.byte(pos + 6u64) == '/'
+}
+
+/// Returns the prefix length of a host filesystem path token starting at pos, or 0.
+priv fn ap_match_host_path_prefix(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    if ap_matches_file_scheme_at(text, pos) {
+        let after = pos + 7u64
+        if after + 2u64 < n
+            && text.byte(after) == '/'
+            && std.text.is_ascii_alpha(text.byte(after + 1u64))
+            && text.byte(after + 2u64) == ':'
+        {
+            return 10u64
+        }
+        return 7u64
+    }
+    if std.text.matches_at(text, pos, "~/") {
+        return 2u64
+    }
+    if std.text.matches_at(text, pos, "\\\\") && pos + 2u64 < n && !ap_is_path_stop_byte(text.byte(pos + 2u64)) {
+        return 2u64
+    }
+    if pos + 2u64 < n
+        && std.text.is_ascii_alpha(text.byte(pos))
+        && text.byte(pos + 1u64) == ':'
+        && (text.byte(pos + 2u64) == '\\' || text.byte(pos + 2u64) == '/')
+    {
+        return 3u64
+    }
+    ap_match_unix_host_root(text, pos)
+}
+
+/// Sorts non-empty configured path prefixes longest-first (tie-broken lexicographically).
+priv fn ap_sort_paths_desc(extra_paths: Vec<str>) -> Vec<str> {
+    let ordered: Vec<str> = []
+    for p in extra_paths {
+        if p.len() > 0u64 {
+            ordered.push(p.clone())
+        }
+    }
+    let n = ordered.len()
+    if n <= 1u64 {
+        return ordered
+    }
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let prev_len = ordered[j - 1u64].len()
+            let cur_len = ordered[j].len()
+            let swap_needed = if prev_len != cur_len {
+                prev_len < cur_len
+            } else {
+                match std.text.cmp(ordered[j - 1u64], ordered[j]) {
+                    Ordering.Greater => true
+                    Ordering.Less | Ordering.Equal => false
+                }
+            }
+            if swap_needed {
+                ordered.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    ordered
+}
+
+/// Replaces configured host path prefixes and common OS filesystem paths with "[PATH]",
+/// keeping tokens that exactly match a mounted thing path in `paths` when `preserve_things`
+/// is true (configured `extra_paths` still take precedence).
+priv fn ap_redact_host_paths_inner(
+    text: str,
+    extra_paths: Vec<str>,
+    paths: wrath_core.PathState,
+    preserve_things: bool,
+) -> str {
+    let n = text.len()
+    if n == 0u64 {
+        return ""
+    }
+    let ordered = ap_sort_paths_desc(extra_paths)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < n {
+        let matched_extra: u64 = 0u64
+        for p in ordered {
+            if std.text.matches_at(text, pos, p) {
+                matched_extra = p.len()
+                break
+            }
+        }
+        if matched_extra > 0u64 {
+            out.push_str(AP_REDACTED_PATH_MARKER)
+            pos += matched_extra
+            continue
+        }
+        let at_boundary = pos == 0u64 || ap_is_path_boundary_before(text.byte(pos - 1u64))
+        if at_boundary {
+            let prefix_len = ap_match_host_path_prefix(text, pos)
+            if prefix_len > 0u64 {
+                let end = pos + prefix_len
+                while end < n && !ap_is_path_stop_byte(text.byte(end)) {
+                    end += 1u64
+                }
+                let preserved = false
+                if preserve_things && text.byte(pos) == '/' {
+                    let tp = wrath_core.ThingPath { raw: text[pos..end].clone() }
+                    if paths.by_path.contains(tp) {
+                        out.push_str(tp.raw)
+                        preserved = true
+                    }
+                }
+                if !preserved {
+                    out.push_str(AP_REDACTED_PATH_MARKER)
+                }
+                pos = end
+                continue
+            }
+        }
+        out.push_byte(text.byte(pos))
+        pos += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Replaces configured host path prefixes and common OS filesystem paths with "[PATH]".
+pub fn redact_host_paths(text: str, extra_paths: Vec<str>) -> str {
+    let empty_paths = wrath_core.path_state_new()
+    ap_redact_host_paths_inner(text, extra_paths, empty_paths, false)
+}
+
+/// Collects configured non-empty API secrets for diagnostic redaction.
+priv fn ap_collect_api_secrets(state: ApiState) -> Vec<str> {
+    let secrets: Vec<str> = []
+    if state.bearer_token is .Some(tok) {
+        if tok.len() > 0u64 {
+            secrets.push(tok.clone())
+        }
+    }
+    if state.webhook_secret is .Some(sec) {
+        if sec.len() > 0u64 {
+            secrets.push(sec.clone())
+        }
+    }
+    if state.homekit_pin_code is .Some(pin) {
+        if pin.len() > 0u64 {
+            secrets.push(pin.clone())
+        }
+    }
+    if state.homekit_setup_uri is .Some(uri) {
+        if uri.len() > 0u64 {
+            secrets.push(uri.clone())
+        }
+    }
+    secrets
+}
+
+/// Scrubs control newlines, host filesystem paths, and secrets from diagnostic text,
+/// preserving exact mounted thing paths when `preserve_things` is true.
+priv fn ap_redact_text(state: ApiState, text: str, max_bytes: u64, preserve_things: bool) -> str {
+    let no_cr = std.text.replace(text, "\r", " ")
+    let no_nl = std.text.replace(no_cr, "\n", " ")
+    let no_paths = ap_redact_host_paths_inner(no_nl, state.redacted_host_paths, state.kernel.paths, preserve_things)
+    let secrets = ap_collect_api_secrets(state)
+    let no_secrets = wrath_sdk.redact_text(no_paths, secrets)
+    ap_truncate_utf8(no_secrets, max_bytes)
+}
+
+/// Scrubs control newlines, host filesystem paths, and secrets from a plugin error string.
+priv fn ap_redact_plugin_text(state: ApiState, text: str, max_bytes: u64) -> str {
+    ap_redact_text(state, text, max_bytes, false)
+}
+
+/// Scrubs control newlines, host filesystem paths (preserving mounted thing paths such as
+/// `/home/garage/left`), and secrets from a local admin error log string.
+priv fn ap_redact_error_log_text(state: ApiState, text: str, max_bytes: u64) -> str {
+    ap_redact_text(state, text, max_bytes, true)
+}
+
+/// Records a plugin folder load failure after scrubbing secrets and host paths, bounded to AP_MAX_PLUGIN_ERRORS.
+pub fn record_plugin_error(mut state: ApiState, id: str, message: str) {
+    let clean_id = ap_redact_plugin_text(state, id, AP_MAX_PLUGIN_ERROR_ID_BYTES)
+    let clean_msg = ap_redact_plugin_text(state, message, AP_MAX_PLUGIN_ERROR_MSG_BYTES)
+    while state.plugin_errors.len() >= AP_MAX_PLUGIN_ERRORS {
+        state.plugin_errors.drop_front(1u64)
+    }
+    let entry = PluginLoadError {
+        id: move clean_id
+        message: move clean_msg
+    }
+    state.plugin_errors.push(move entry)
+}
+
+/// Handles GET /v1/plugins/errors, returning redacted plugin load failures.
+pub fn handle_plugin_errors(state: ApiState) -> HttpResponse {
+    let sanitized: Vec<PluginLoadError> = []
+    for err in state.plugin_errors {
+        let entry = PluginLoadError {
+            id: ap_redact_plugin_text(state, err.id, AP_MAX_PLUGIN_ERROR_ID_BYTES)
+            message: ap_redact_plugin_text(state, err.message, AP_MAX_PLUGIN_ERROR_MSG_BYTES)
+        }
+        sanitized.push(move entry)
+    }
+    let resp = PluginErrorsResponse {
+        plugin_errors: move sanitized
+    }
+    json_response(200u16, std.json.encode(resp))
+}
+
+/// Maximum UTF-8 byte length of a redacted error log timestamp.
+priv const AP_MAX_ERROR_LOG_TS_BYTES: u64 = 64u64
+
+/// Maps a recognized tracing level token to its canonical uppercase wire label.
+priv fn ap_error_log_level_opt(raw: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "warn" || lower == "warning" {
+        .Some("WARN")
+    } else if lower == "error" || lower == "err" {
+        .Some("ERROR")
+    } else if lower == "info" {
+        .Some("INFO")
+    } else if lower == "debug" {
+        .Some("DEBUG")
+    } else if lower == "trace" {
+        .Some("TRACE")
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Parses a formatted flat log line (e.g. `"[warn] insteon: foo"`) into an `ApiErrorLogEntry`.
+/// Unrecognized prefixes (such as `"[PATH] ..."`) are kept verbatim under `ERROR` / `wrath`.
+priv fn ap_parse_error_log_line(raw: str) -> ApiErrorLogEntry {
+    let trimmed = std.text.trim(raw)
+    if trimmed.starts_with("[") && trimmed.len() > 2u64 {
+        let after_open = trimmed[1u64..trimmed.len()].clone()
+        let bracket_opt: Option<std.text.Pair> = try {
+            .Some(std.text.split_once(after_open, "]")?)
+        } catch {
+            std.NotFound { .. } => Option<std.text.Pair>.None
+        }
+        if bracket_opt is .Some(bp) {
+            if ap_error_log_level_opt(bp.before) is .Some(level) {
+                let rest = std.text.trim(bp.after)
+                let colon_opt: Option<std.text.Pair> = try {
+                    .Some(std.text.split_once(rest, ": ")?)
+                } catch {
+                    std.NotFound { .. } => Option<std.text.Pair>.None
+                }
+                if colon_opt is .None {
+                    colon_opt = try {
+                        .Some(std.text.split_once(rest, ":")?)
+                    } catch {
+                        std.NotFound { .. } => Option<std.text.Pair>.None
+                    }
+                }
+                if colon_opt is .Some(cp) {
+                    let cand_target = std.text.trim(cp.before)
+                    if cand_target.len() > 0u64
+                        && cand_target.len() <= AP_MAX_PLUGIN_ERROR_ID_BYTES
+                        && !std.text.contains(cand_target, " ")
+                        && !std.text.contains(cand_target, "\t")
+                    {
+                        return ApiErrorLogEntry {
+                            timestamp: ""
+                            level: level.clone()
+                            target: move cand_target
+                            message: std.text.trim(cp.after)
+                        }
+                    }
+                }
+                return ApiErrorLogEntry {
+                    timestamp: ""
+                    level: level.clone()
+                    target: "wrath"
+                    message: move rest
+                }
+            }
+        }
+    }
+    ApiErrorLogEntry {
+        timestamp: ""
+        level: "ERROR"
+        target: "wrath"
+        message: raw.clone()
+    }
+}
+
+/// Formats a structured error log entry as a legacy flat line (`[level] target: message`).
+priv fn ap_format_error_log_line(entry: ApiErrorLogEntry) -> str {
+    let level_lower = std.text.ascii_lower_str(entry.level)
+    let target = if entry.target.len() > 0u64 { entry.target.clone() } else { "wrath" }
+    let msg = entry.message.clone()
+    "[$level_lower] $target: $msg"
+}
+
+/// Records a structured redacted local error log entry in ApiState, bounded to AP_MAX_ERROR_LOGS.
+pub fn record_error_log_structured(
+    mut state: ApiState,
+    timestamp: str,
+    level: str,
+    target: str,
+    message: str,
+) {
+    let clean_ts = std.text.trim(ap_redact_error_log_text(state, timestamp, AP_MAX_ERROR_LOG_TS_BYTES))
+    let clean_level = match ap_error_log_level_opt(level) {
+        .Some(lv) => lv.clone()
+        .None => "ERROR"
+    }
+    let red_target = std.text.trim(ap_redact_error_log_text(state, target, AP_MAX_PLUGIN_ERROR_ID_BYTES))
+    let clean_target = if red_target.len() > 0u64 { move red_target } else { "wrath" }
+    let clean_msg = ap_redact_error_log_text(state, message, AP_MAX_PLUGIN_ERROR_MSG_BYTES)
+    let entry = ApiErrorLogEntry {
+        timestamp: move clean_ts
+        level: move clean_level
+        target: move clean_target
+        message: move clean_msg
+    }
+    let line = ap_format_error_log_line(entry)
+    while state.error_logs.len() >= AP_MAX_ERROR_LOGS {
+        state.error_logs.drop_front(1u64)
+    }
+    while state.error_log_entries.len() >= AP_MAX_ERROR_LOGS {
+        state.error_log_entries.drop_front(1u64)
+    }
+    state.error_logs.push(move line)
+    state.error_log_entries.push(move entry)
+}
+
+/// Records a redacted local error log message in ApiState, bounded to AP_MAX_ERROR_LOGS.
+/// Automatically parses leading `"[level] target: message"` prefixes into structured fields.
+pub fn record_error_log(mut state: ApiState, message: str) {
+    let clean = ap_redact_error_log_text(state, message, AP_MAX_PLUGIN_ERROR_MSG_BYTES)
+    let parsed = ap_parse_error_log_line(clean)
+    while state.error_logs.len() >= AP_MAX_ERROR_LOGS {
+        state.error_logs.drop_front(1u64)
+    }
+    while state.error_log_entries.len() >= AP_MAX_ERROR_LOGS {
+        state.error_log_entries.drop_front(1u64)
+    }
+    state.error_logs.push(move clean)
+    state.error_log_entries.push(move parsed)
+}
+
+/// Handles GET /v1/admin/error-logs returning bounded redacted error log entries and metadata.
+pub fn handle_admin_error_logs(state: ApiState, query: Vec<QueryParam>) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can access error logs.")
+    }
+    let limit: u64 = AP_MAX_ERROR_LOGS
+    for q in query {
+        if q.key == "limit" {
+            let parsed = ap_parse_u64_strict(q.value, "limit")?
+            limit = if parsed < AP_MAX_ERROR_LOGS { parsed } else { AP_MAX_ERROR_LOGS }
+        }
+    }
+    let use_entries_only = state.error_log_entries.len() > 0u64 && state.error_logs.len() == 0u64
+    let entries_synced = state.error_log_entries.len() == state.error_logs.len()
+    let total = if use_entries_only { state.error_log_entries.len() } else { state.error_logs.len() }
+    let capped_total = if total > AP_MAX_ERROR_LOGS { AP_MAX_ERROR_LOGS } else { total }
+    let capped_start = total - capped_total
+    let keep = if limit < capped_total { limit } else { capped_total }
+    let start_idx = total - keep
+
+    let redacted_lines: Vec<str> = []
+    let redacted_entries: Vec<ApiErrorLogEntry> = []
+    let total_bytes: u64 = 0u64
+    let idx: u64 = capped_start
+    while idx < total {
+        let raw_entry: ApiErrorLogEntry = if use_entries_only || entries_synced {
+            let red_ts = std.text.trim(ap_redact_error_log_text(state, state.error_log_entries[idx].timestamp, AP_MAX_ERROR_LOG_TS_BYTES))
+            let red_lv = match ap_error_log_level_opt(state.error_log_entries[idx].level) {
+                .Some(lv) => lv.clone()
+                .None => "ERROR"
+            }
+            let red_tgt_raw = std.text.trim(ap_redact_error_log_text(state, state.error_log_entries[idx].target, AP_MAX_PLUGIN_ERROR_ID_BYTES))
+            let red_tgt = if red_tgt_raw.len() > 0u64 { move red_tgt_raw } else { "wrath" }
+            let red_msg = ap_redact_error_log_text(state, state.error_log_entries[idx].message, AP_MAX_PLUGIN_ERROR_MSG_BYTES)
+            ApiErrorLogEntry {
+                timestamp: move red_ts
+                level: move red_lv
+                target: move red_tgt
+                message: move red_msg
+            }
+        } else {
+            let clean_src = ap_redact_error_log_text(state, state.error_logs[idx], AP_MAX_PLUGIN_ERROR_MSG_BYTES)
+            ap_parse_error_log_line(clean_src)
+        }
+        let clean_line: str = if use_entries_only {
+            ap_format_error_log_line(raw_entry)
+        } else {
+            ap_redact_error_log_text(state, state.error_logs[idx], AP_MAX_PLUGIN_ERROR_MSG_BYTES)
+        }
+        total_bytes = std.u64.saturating_add(total_bytes, clean_line.len())
+        if idx >= start_idx {
+            redacted_lines.push(move clean_line)
+            redacted_entries.push(move raw_entry)
+        }
+        idx += 1u64
+    }
+
+    let text_export = std.text.join(redacted_lines, "\n")
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", state.error_logs_enabled)
+    w.field_str("path", "")
+    w.field_u64("bytes", total_bytes)
+    w.field_u64("total_entries", capped_total)
+    w.key("entries")
+    w.begin_array()
+    for item in redacted_entries {
+        w.begin_object()
+        w.field_str("timestamp", item.timestamp)
+        w.field_str("level", item.level)
+        w.field_str("target", item.target)
+        w.field_str("message", item.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("text", text_export)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles DELETE /v1/admin/error-logs by clearing buffered error log entries.
+pub fn handle_clear_admin_error_logs(mut state: ApiState) -> HttpResponse {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can access error logs.")
+    }
+    state.error_logs = []
+    state.error_log_entries = []
+    json_response(200u16, "{\"cleared\":true,\"bytes\":0}")
+}
+
+/// Handles PATCH / PUT /v1/admin/error-logs/settings, updating enabled when supplied (returns 200 {} on PATCH).
+pub fn handle_admin_error_logs_settings(
+    mut state: ApiState,
+    body: str,
+    return_empty: bool,
+) -> HttpResponse fails { ApiError } {
+    if !ap_is_root_or_admin(state, ap_effective_bearer_principal_id(state)) {
+        return ap_forbidden("Only the hub owner or an admin can change error log settings.")
+    }
+    if std.text.trim(body).len() > 0u64 {
+        let root = ap_parse_json_object_root(body)?
+        if ap_obj_field(root, "enabled") is .Some(val) {
+            match val.as_bool() {
+                .Some(en) => state.error_logs_enabled = en
+                .None => fail .BadRequest { detail: "enabled must be a boolean" }
+            }
+        }
+    }
+    if return_empty {
+        return json_response(200u16, "{}")
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("enabled", state.error_logs_enabled)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Returns the final non-empty '/'-delimited segment of path_raw as a default display name.
+priv fn ap_default_display_name(path_raw: str) -> str {
+    let n = path_raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let last_slash: Option<u64> = Option<u64>.None
+    for i in 0u64..n {
+        if path_raw.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        if idx + 1u64 < n {
+            return path_raw[idx + 1u64..n].clone()
+        }
+    }
+    path_raw.clone()
+}
+
+/// Collects all retained facts matching a mounted thing's ID or primary path, optionally filtered
+/// to `(path, schema)` pairs readable by `principal_opt` at `now_ns`.
+priv fn ap_collect_thing_facts_for_caller(
+    state: ApiState,
+    thing_id: wrath_core.ThingId,
+    path_raw: str,
+    principal_opt: Option<str>,
+    now_ns: i64,
+) -> Vec<wrath_traits.FactSnapshot> {
+    let facts: Vec<wrath_traits.FactSnapshot> = []
+    let ret_keys = state.kernel.retained.keys_cloned()
+    let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+    for key in ret_keys {
+        let .Some(ev) = state.kernel.retained.get_cloned(key.clone()) else { continue }
+        if ev.thing_id == thing_id || key.path.raw == path_raw {
+            let allowed = match principal_opt {
+                .Some(pid) => ap_caller_can_read_event_at(state, pid, key.path, key.schema, now_ns)
+                    && (key.path.raw == path_raw || ap_caller_can_read_event_at(state, pid, tp, key.schema, now_ns))
+                .None => true
+            }
+            if allowed {
+                let snap = wrath_traits.FactSnapshot {
+                    trait_tag: wrath_core.schema_name_text(key.schema)
+                    payload_json: ev.payload_json.clone()
+                    timestamp_ns: ev.timestamp_ns
+                }
+                facts.push(move snap)
+            }
+        }
+    }
+    facts
+}
+
+/// Collects all retained facts matching a mounted thing's ID or primary path.
+priv fn ap_collect_thing_facts(
+    state: ApiState,
+    thing_id: wrath_core.ThingId,
+    path_raw: str,
+) -> Vec<wrath_traits.FactSnapshot> {
+    ap_collect_thing_facts_for_caller(state, thing_id, path_raw, Option<str>.None, state.kernel.clock.last_ns)
+}
+
+/// Percent-decodes raw when it contains '%', returning it unchanged otherwise.
+priv fn ap_percent_decode(raw: str, label: str) -> str fails { ApiError } {
+    if !std.text.contains(raw, "%") {
+        return raw.clone()
+    }
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail .BadRequest { detail: "invalid percent-encoding in $label" }
+    }
+    out
+}
+
+/// Attempts to parse id as a 36-char canonical UUID or 32-char hex UUID.
+priv fn ap_try_parse_uuid(id: str) -> Option<wrath_core.Uuid128> fails { ApiError } {
+    if id.len() == 36u64 {
+        return try {
+            .Some(wrath_core.uuid_from_canonical(id)?)
+        } catch {
+            wrath_core.CoreError.InvalidHex { .. } => Option<wrath_core.Uuid128>.None
+            err => fail .CoreFailed { detail: std.text.show(err) }
+        }
+    }
+    if id.len() == 32u64 {
+        return try {
+            .Some(wrath_core.uuid_from_hex(id)?)
+        } catch {
+            wrath_core.CoreError.InvalidHex { .. } => Option<wrath_core.Uuid128>.None
+            err => fail .CoreFailed { detail: std.text.show(err) }
+        }
+    }
+    Option<wrath_core.Uuid128>.None
+}
+
+/// Resolves a device UUID or (optionally percent-encoded) canonical path to a mounted ThingId.
+priv fn ap_find_thing_id(state: ApiState, id: str) -> Option<wrath_core.ThingId> fails { ApiError } {
+    let decoded_id = ap_percent_decode(id, "device id")?
+    let found_id: Option<wrath_core.ThingId> = Option<wrath_core.ThingId>.None
+
+    if ap_try_parse_uuid(decoded_id)? is .Some(u) {
+        let candidate = wrath_core.ThingId { id: u }
+        if state.kernel.paths.by_id.contains(candidate) {
+            found_id = .Some(candidate)
+        }
+    }
+
+    if found_id is .None {
+        let tp = wrath_core.ThingPath { raw: decoded_id.clone() }
+        found_id = state.kernel.paths.by_path.get_cloned(tp)
+    }
+
+    if found_id is .None && decoded_id != id {
+        let tp_raw = wrath_core.ThingPath { raw: id.clone() }
+        found_id = state.kernel.paths.by_path.get_cloned(tp_raw)
+    }
+
+    if found_id is .None {
+        state.kernel.paths.by_id.for_each(|tid: wrath_core.ThingId, rec: wrath_core.ThingRecord| {
+            if found_id is .None && (rec.path.raw == decoded_id || rec.path.raw == id) {
+                found_id = .Some(tid)
+            }
+        })
+    }
+
+    found_id
+}
+
+/// Validates a JSON payload against a trait tag using TraitRegistry.
+priv fn ap_check_tag_payload(
+    reg: wrath_traits.TraitRegistry,
+    tag: str,
+    payload_json: str,
+) fails { ApiError } {
+    try {
+        wrath_traits.check_payload(reg, tag, payload_json)?
+    } catch {
+        err => fail .TraitFailed { detail: std.text.show(err) }
+    }
+}
+
+/// Enforces the HTTP KernelInput allowlist (Request only) and validates its payload against TraitRegistry.
+priv fn ap_validate_kernel_input(
+    reg: wrath_traits.TraitRegistry,
+    input: wrath_core.KernelInput,
+) -> (str, Option<str>) fails { ApiError } {
+    match input {
+        wrath_core.KernelInput.Request { path, schema, payload_json, .. } => {
+            let tag = wrath_core.schema_name_text(schema)
+            ap_check_tag_payload(reg, tag, payload_json)?
+            (tag, .Some(path.raw.clone()))
+        }
+        wrath_core.KernelInput.RegisterPrincipal { .. }
+        | wrath_core.KernelInput.RegisterPolicyPrincipal { .. }
+        | wrath_core.KernelInput.UnregisterPolicyPrincipal { .. }
+        | wrath_core.KernelInput.SetPolicyActive { .. }
+        | wrath_core.KernelInput.AllowReadingNewCritical { .. }
+        | wrath_core.KernelInput.SetCriticalRule { .. }
+        | wrath_core.KernelInput.AddGrant { .. }
+        | wrath_core.KernelInput.AddGrantAs { .. }
+        | wrath_core.KernelInput.RevokeGrant { .. }
+        | wrath_core.KernelInput.RevokeAllForPrincipal { .. }
+        | wrath_core.KernelInput.AddRevokingDeny { .. }
+        | wrath_core.KernelInput.Delegate { .. }
+        | wrath_core.KernelInput.RegisterSchema { .. }
+        | wrath_core.KernelInput.MountThing { .. }
+        | wrath_core.KernelInput.MountAlias { .. }
+        | wrath_core.KernelInput.RenamePath { .. }
+        | wrath_core.KernelInput.Unmount { .. }
+        | wrath_core.KernelInput.UnmountOwnedBy { .. }
+        | wrath_core.KernelInput.ReplaceHardware { .. }
+        | wrath_core.KernelInput.Subscribe { .. }
+        | wrath_core.KernelInput.Unsubscribe { .. }
+        | wrath_core.KernelInput.Emit { .. }
+        | wrath_core.KernelInput.PhysicalControl { .. }
+        | wrath_core.KernelInput.RequestApproval { .. }
+        | wrath_core.KernelInput.RequestForCaller { .. }
+        | wrath_core.KernelInput.AllowActingForCallers { .. }
+        | wrath_core.KernelInput.SubmitApproval { .. }
+        | wrath_core.KernelInput.Tick => {
+            fail .BadRequest { detail: "unsupported kernel input variant" }
+        }
+    }
+}
+
+/// Parses an optional JSON ttl_ns integer field, saturating extreme integer overflows into clamp bounds.
+priv fn ap_parse_ttl_json(val: std.json.Value) -> Option<i64> fails { ApiError } {
+    match val {
+        std.json.Value.Null => Option<i64>.None
+        std.json.Value.Number { value } => {
+            let is_neg = value.text.len() > 0u64 && value.text.byte(0u64) == '-'
+            let parsed = try {
+                std.num.parse_i64(value.text)?
+            } catch {
+                std.Malformed { .. } => fail .BadRequest { detail: "ttl_ns must be an integer" }
+                std.Overflow { .. } => if is_neg { AP_MIN_REQUEST_TTL_NS } else { AP_MAX_REQUEST_TTL_NS }
+            }
+            .Some(parsed)
+        }
+        std.json.Value.Bool { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => fail .BadRequest { detail: "ttl_ns must be an integer" }
+    }
+}
+
+/// Strictly decodes a client command request object; ignores legacy actor_id and rejects unknown/duplicate keys.
+priv fn ap_parse_command_request(body: str, require_path: bool) -> ApCommandRequest fails { ApiError } {
+    let root = try {
+        std.json.decode_value_bytes(body, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            fail .BadRequest { detail: "invalid request JSON: expected $expected" }
+        }
+    }
+    let path_opt: Option<str> = Option<str>.None
+    let schema_opt: Option<str> = Option<str>.None
+    let payload_str_opt: Option<str> = Option<str>.None
+    let payload_val_opt: Option<str> = Option<str>.None
+    let ttl_opt: Option<i64> = Option<i64>.None
+    let deadline_ns_opt: Option<i64> = Option<i64>.None
+    let caused_by_opt: Option<wrath_core.EventId> = Option<wrath_core.EventId>.None
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "actor_id" {
+                    // Accepted as an optional legacy field for CLI compatibility; always ignored.
+                    match val {
+                        std.json.Value.Null | std.json.Value.Str { .. } => ()
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail .BadRequest { detail: "actor_id must be a string" }
+                        }
+                    }
+                } else if k == "path" {
+                    match val {
+                        std.json.Value.Null => ()
+                        std.json.Value.Str { value } => path_opt = .Some(value.clone())
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail .BadRequest { detail: "path must be a string" }
+                        }
+                    }
+                } else if k == "schema" {
+                    match val {
+                        std.json.Value.Str { value } => schema_opt = .Some(value.clone())
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail .BadRequest { detail: "schema must be a string" }
+                        }
+                    }
+                } else if k == "payload_json" {
+                    match val {
+                        std.json.Value.Null => ()
+                        std.json.Value.Str { value } => {
+                            let inner = try {
+                                std.json.decode_value_bytes(value, std.json.MAX_VALUE_DEPTH)?
+                            } catch {
+                                std.json.Bad { expected, .. } => {
+                                    fail .BadRequest { detail: "invalid payload_json: expected $expected" }
+                                }
+                            }
+                            if !(inner is std.json.Value.Object { .. }) {
+                                fail .BadRequest { detail: "payload_json must be a JSON object" }
+                            }
+                            payload_str_opt = .Some(value.clone())
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail .BadRequest { detail: "payload_json must be a string" }
+                        }
+                    }
+                } else if k == "payload" {
+                    match val {
+                        std.json.Value.Null => ()
+                        std.json.Value.Object { .. } => {
+                            payload_val_opt = .Some(std.json.encode(val))
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.List { .. } => {
+                            fail .BadRequest { detail: "payload must be a JSON object" }
+                        }
+                    }
+                } else if k == "ttl_ns" {
+                    ttl_opt = ap_parse_ttl_json(val)?
+                } else if k == "deadline_ms" {
+                    match val {
+                        std.json.Value.Null => ()
+                        std.json.Value.Number { value } => {
+                            let is_neg = value.text.len() > 0u64 && value.text.byte(0u64) == '-'
+                            if is_neg {
+                                fail .BadRequest { detail: "deadline_ms must be a non-negative integer" }
+                            }
+                            let ms_ns = try {
+                                let ms = std.num.parse_i64(value.text)?
+                                std.i64.saturating_mul(ms, 1_000_000i64)
+                            } catch {
+                                std.Malformed { .. } => fail .BadRequest { detail: "deadline_ms must be an integer" }
+                                std.Overflow { .. } => AP_MAX_REQUEST_TTL_NS
+                            }
+                            deadline_ns_opt = .Some(ms_ns)
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "deadline_ms must be an integer" }
+                    }
+                } else if k == "caused_by" {
+                    match val {
+                        std.json.Value.Null => ()
+                        std.json.Value.Str { value } => {
+                            let .Some(u) = ap_try_parse_uuid(value)? else {
+                                fail .BadRequest { detail: "caused_by must be a valid UUID" }
+                            }
+                            caused_by_opt = .Some(wrath_core.EventId { id: u })
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "caused_by must be a UUID string" }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail .BadRequest { detail: "request body must be a JSON object" }
+        }
+    }
+
+    let .Some(schema) = schema_opt else {
+        fail .BadRequest { detail: "missing schema in request body" }
+    }
+    if schema.len() == 0u64 {
+        fail .BadRequest { detail: "schema must not be empty" }
+    }
+    if require_path {
+        match path_opt {
+            .None => fail .BadRequest { detail: "missing path in request body" }
+            .Some(p) => {
+                if p.len() == 0u64 {
+                    fail .BadRequest { detail: "path must not be empty" }
+                }
+            }
+        }
+    }
+    let payload_json = match payload_str_opt {
+        .Some(ps) => {
+            if payload_val_opt is .Some(_) {
+                fail .BadRequest { detail: "specify only one of payload_json or payload" }
+            }
+            ps.clone()
+        }
+        .None => match payload_val_opt {
+            .Some(pv) => pv.clone()
+            .None => fail .BadRequest { detail: "missing payload_json or payload in request body" }
+        }
+    }
+
+    let effective_ttl: Option<i64> = match ttl_opt {
+        .Some(t) => {
+            if deadline_ns_opt is .Some(_) {
+                fail .BadRequest { detail: "specify only one of ttl_ns or deadline_ms" }
+            }
+            .Some(t)
+        }
+        .None => deadline_ns_opt
+    }
+
+    ApCommandRequest {
+        path: move path_opt
+        schema: move schema
+        payload_json: move payload_json
+        ttl_ns: effective_ttl
+        caused_by: caused_by_opt
+    }
+}
+
+/// Resolves the server-authoritative actor principal ID and taint for an authenticated command request.
+priv fn ap_resolve_caller_identity(
+    state: ApiState,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+) -> (str, wrath_core.Taint) fails { ApiError } {
+    let actor_id = match auth_class {
+        ApiAuthClass.Loopback => state.loopback_principal_id.clone()
+        ApiAuthClass.Bearer => ap_effective_bearer_principal_id(state)
+        ApiAuthClass.Webhook => fail .Unauthorized
+    }
+    if actor_id.len() == 0u64 {
+        fail .Unauthorized
+    }
+    let taint = auth_class_taint(auth_class, state.bearer_taint, is_loopback)
+    if state.kernel.principals.get_view(actor_id) is .Some(p) {
+        if p.kind == wrath_core.PrincipalKind.Llm {
+            taint = wrath_core.merge_taint(taint, wrath_core.Taint.LlmGenerated)
+        } else if p.kind == wrath_core.PrincipalKind.Plugin {
+            taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+        }
+    }
+    if state.auth_agent_downgraded || ap_principal_is_agent_role(state, actor_id) {
+        taint = wrath_core.merge_taint(taint, wrath_core.Taint.LlmGenerated)
+    }
+    (move actor_id, taint)
+}
+
+/// Resolves the taint of an optional `caused_by` parent event (fail-closed to ExternalUntrusted when unknown).
+priv fn ap_caused_by_taint(state: ApiState, caused_by: Option<wrath_core.EventId>) -> wrath_core.Taint {
+    let .Some(cid) = caused_by else {
+        return wrath_core.Taint.Clean
+    }
+    if state.kernel.causality.taints.get_cloned(cid) is .Some(pt) {
+        return pt
+    }
+    let found: Option<wrath_core.Taint> = Option<wrath_core.Taint>.None
+    state.kernel.retained.for_each(|_k: wrath_core.RetainedKey, ev: wrath_core.Event| {
+        if found is .None && ev.id == cid {
+            found = .Some(ev.causality.taint)
+        }
+    })
+    match found {
+        .Some(pt) => pt
+        .None => wrath_core.Taint.ExternalUntrusted
+    }
+}
+
+/// Strips a single trailing suffix from s when present.
+priv fn ap_strip_schema_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        s[0u64..s.len() - suffix.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Formats a clamped 0..=100 percentage (multiplying by 100 when fraction is true).
+priv fn ap_fmt_percent(val: f64, fraction: bool) -> str {
+    let pct = if fraction { val * 100.0f64 } else { val }
+    let clamped = if pct < 0.0f64 {
+        0.0f64
+    } else if pct > 100.0f64 {
+        100.0f64
+    } else {
+        pct
+    }
+    "${ap_fmt_f64_1dec(clamped)}%"
+}
+
+/// Maps a security-system target word to a plain-English arm/disarm phrase.
+priv fn ap_arm_change_text(word: str) -> str {
+    let lower = std.text.ascii_lower_str(word)
+    if lower == "disarm" || lower == "disarmed" || lower == "off" {
+        "Disarm"
+    } else if lower == "armed_home" || lower == "stay_armed" || lower == "home" || lower == "stay" {
+        "Arm home"
+    } else if lower == "armed_away" || lower == "away_armed" || lower == "away" {
+        "Arm away"
+    } else if lower == "armed_night" || lower == "night_armed" || lower == "night" {
+        "Arm night"
+    } else {
+        ap_sentence_word(word)
+    }
+}
+
+/// Returns a human-readable description of a command request (e.g. "Turn on", "Set brightness to 50%", "Open").
+pub fn ap_change_text(schema: str, payload_json: str) -> str {
+    let obj_opt: Option<std.json.Value> = try {
+        let parsed = std.json.decode_value_bytes(payload_json, std.json.MAX_VALUE_DEPTH)?
+        if parsed.is_object() { .Some(move parsed) } else { Option<std.json.Value>.None }
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let family = ap_schema_family(schema)
+    let base = if family.ends_with(".request") {
+        ap_strip_schema_suffix(family, ".request")
+    } else if family.ends_with(".command") {
+        ap_strip_schema_suffix(family, ".command")
+    } else if family.ends_with(".set") {
+        ap_strip_schema_suffix(family, ".set")
+    } else if family.ends_with(".control") {
+        ap_strip_schema_suffix(family, ".control")
+    } else {
+        family.clone()
+    }
+    let direct = !std.text.contains(family, ".")
+    let parts: Vec<str> = []
+
+    if base == "lock" {
+        if ap_fact_bool(obj_opt, "locked") is .Some(locked) {
+            parts.push(if locked { "Lock" } else { "Unlock" })
+        } else if ap_fact_i64(obj_opt, "target_state") is .Some(ts) {
+            if ts == 1i64 {
+                parts.push("Lock")
+            } else if ts == 0i64 {
+                parts.push("Unlock")
+            }
+        }
+    } else if base == "security_system" || base == "alarm" {
+        if ap_fact_str(obj_opt, "target_state") is .Some(target) {
+            parts.push(ap_arm_change_text(target))
+        } else if ap_fact_str(obj_opt, "action") is .Some(action) {
+            if std.text.ascii_lower_str(action) == "arm" {
+                let mode = match ap_fact_str(obj_opt, "mode") {
+                    .Some(m) => m.clone()
+                    .None => "away"
+                }
+                parts.push(ap_arm_change_text(mode))
+            } else {
+                parts.push(ap_arm_change_text(action))
+            }
+        }
+    } else if base == "cover" || base == "garage_door" || base == "blind" || base == "window_covering" {
+        let target_opt: Option<str> = match ap_fact_str(obj_opt, "action") {
+            .Some(a) => .Some(a.clone())
+            .None => ap_fact_str(obj_opt, "target_state")
+        }
+        if target_opt is .Some(target) {
+            let lower = std.text.ascii_lower_str(target)
+            if lower == "open" {
+                parts.push("Open")
+            } else if lower == "close" || lower == "closed" {
+                parts.push("Close")
+            } else if lower == "stop" {
+                parts.push("Stop")
+            }
+        }
+        if parts.len() == 0u64 {
+            if ap_fact_f64(obj_opt, "position") is .Some(pos) {
+                parts.push("Move to ${ap_fmt_percent(pos, pos <= 1.0f64)}")
+            } else if ap_fact_f64(obj_opt, "target_position") is .Some(pos) {
+                parts.push("Move to ${ap_fmt_percent(pos, true)}")
+            }
+        }
+    } else if base == "brightness" {
+        if ap_fact_f64_2(obj_opt, "level", "brightness") is .Some(level) {
+            let fraction = direct && level <= 1.0f64
+            parts.push("Set brightness to ${ap_fmt_percent(level, fraction)}")
+        }
+    } else if base == "thermostat" || base == "climate" || base == "hvac" {
+        if ap_fact_str(obj_opt, "mode") is .Some(mode) {
+            let label = std.text.ascii_lower_str(ap_sentence_word(mode))
+            if label.len() > 0u64 {
+                parts.push("Set thermostat to $label")
+            }
+        }
+        if ap_fact_f64_2(obj_opt, "target_celsius", "target_temp") is .Some(celsius) {
+            let num = ap_fmt_f64_1dec(celsius)
+            if num.len() > 0u64 {
+                if parts.len() == 0u64 {
+                    parts.push("Set thermostat to ${num} °C")
+                } else {
+                    parts.push("set to ${num} °C")
+                }
+            }
+        }
+    } else if base == "valve" {
+        if ap_fact_bool(obj_opt, "active") is .Some(active) {
+            parts.push(if active { "Turn on" } else { "Turn off" })
+        }
+    } else if base == "media_player" || base == "tv" {
+        if ap_fact_f64(obj_opt, "volume") is .Some(volume) {
+            parts.push("Set volume to ${ap_fmt_percent(volume, volume <= 1.0f64)}")
+        } else if ap_fact_str(obj_opt, "action") is .Some(action) {
+            let label = ap_sentence_word(action)
+            if label.len() > 0u64 {
+                parts.push(move label)
+            }
+        }
+    } else if base == "scene.activate" {
+        if ap_fact_str(obj_opt, "id") is .Some(sid) {
+            parts.push("Activate the scene ${ap_words_from_segment(sid)}")
+        }
+    }
+
+    if parts.len() == 0u64 {
+        if ap_fact_bool(obj_opt, "on") is .Some(on) {
+            parts.push(if on { "Turn on" } else { "Turn off" })
+            if ap_fact_f64(obj_opt, "speed") is .Some(speed) {
+                parts.push("speed ${ap_fmt_percent(speed, speed <= 1.0f64)}")
+            }
+        } else if base == "light" {
+            if ap_fact_f64_2(obj_opt, "level", "brightness") is .Some(level) {
+                parts.push("Set brightness to ${ap_fmt_percent(level, direct && level <= 1.0f64)}")
+            }
+        }
+    }
+
+    if parts.len() > 0u64 {
+        std.text.join(parts, ", ")
+    } else if schema.len() > 0u64 {
+        "Send $schema"
+    } else {
+        "Send request"
+    }
+}
+
+/// Collects numeric value clamps from a trait's writable fields (matching Rust `ValueClamp`).
+priv fn ap_collect_clamps(reg: wrath_traits.TraitRegistry, tag: str) -> Vec<ApValueClamp> {
+    let out: Vec<ApValueClamp> = []
+    if reg.by_tag.get_view(tag) is .Some(spec) {
+        for f in spec.fields {
+            if !f.writable {
+                continue
+            }
+            let bounds_opt: Option<wrath_traits.Bounds> = f.command_bounds
+            let integral = false
+            match f.ty {
+                wrath_traits.FieldType.Scalar { scalar } => match scalar {
+                    wrath_traits.ScalarType.Int { bounds, .. } => {
+                        integral = true
+                        if bounds_opt is .None {
+                            bounds_opt = bounds
+                        }
+                    }
+                    wrath_traits.ScalarType.Number { bounds, .. } => {
+                        if bounds_opt is .None {
+                            bounds_opt = bounds
+                        }
+                    }
+                    wrath_traits.ScalarType.Bool
+                    | wrath_traits.ScalarType.Enum { .. }
+                    | wrath_traits.ScalarType.Const { .. }
+                    | wrath_traits.ScalarType.String { .. } => ()
+                }
+                wrath_traits.FieldType.Array { .. }
+                | wrath_traits.FieldType.Object => ()
+            }
+            if bounds_opt is .Some(b) {
+                if std.f64.is_finite(b.min) && std.f64.is_finite(b.max) && b.min <= b.max {
+                    let clamp = ApValueClamp {
+                        field: f.canonical.clone()
+                        min: b.min
+                        max: b.max
+                        integral: integral
+                    }
+                    out.push(move clamp)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the first plain-English clamp violation message for payload_json, or None.
+priv fn ap_first_clamp_violation(clamps: Vec<ApValueClamp>, payload_json: str) -> Option<str> {
+    if clamps.len() == 0u64 {
+        return Option<str>.None
+    }
+    let obj_opt: Option<std.json.Value> = try {
+        let parsed = std.json.decode_value_bytes(payload_json, std.json.MAX_VALUE_DEPTH)?
+        if parsed.is_object() { .Some(move parsed) } else { Option<std.json.Value>.None }
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if obj_opt is .None {
+        return Option<str>.None
+    }
+    for c in clamps {
+        if obj_opt is .Some(obj) {
+            if ap_obj_field(obj, c.field) is .Some(val) {
+                match val.as_f64() {
+                    .Some(n) => {
+                        let in_range = std.f64.is_finite(n) && n >= c.min && n <= c.max
+                        let int_ok = !c.integral || (std.f64.is_finite(n) && n == std.f64.trunc(n))
+                        if !in_range || !int_ok {
+                            return .Some("The device does not take that value: ${c.field} is outside the allowed range.")
+                        }
+                    }
+                    .None => {
+                        return .Some("The device does not take that value: ${c.field} must be a number.")
+                    }
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Validates a request payload against TraitRegistry, returning `422 invalid_payload` for
+/// out-of-range/clamp violations and failing `ApiError.TraitFailed` for other schema errors.
+priv fn ap_validate_request_payload(
+    reg: wrath_traits.TraitRegistry,
+    tag: str,
+    payload_json: str,
+) -> Option<HttpResponse> fails { ApiError } {
+    let check_res: Result<(), wrath_traits.TraitError> = try wrath_traits.check_payload(reg, tag, payload_json)
+    match check_res {
+        Result.Ok { .. } => {
+            let clamps = ap_collect_clamps(reg, tag)
+            if ap_first_clamp_violation(clamps, payload_json) is .Some(msg) {
+                return .Some(error_response(422u16, "invalid_payload", msg))
+            }
+            Option<HttpResponse>.None
+        }
+        Result.Err { error } => match error {
+            wrath_traits.TraitError.OutOfBounds { field, detail } => {
+                .Some(error_response(422u16, "invalid_payload", "The device does not take that value: $field $detail."))
+            }
+            wrath_traits.TraitError.ValidationFailed { issues } => {
+                let oob_field: Option<str> = Option<str>.None
+                for issue in issues {
+                    if oob_field is .None && (issue.code == "out_of_bounds" || issue.code == "out_of_range") {
+                        oob_field = .Some(issue.field.clone())
+                    }
+                }
+                if oob_field is .Some(fld) {
+                    return .Some(error_response(
+                        422u16,
+                        "invalid_payload",
+                        "The device does not take that value: $fld is outside the allowed range.",
+                    ))
+                }
+                fail .TraitFailed { detail: std.text.show(wrath_traits.TraitError.ValidationFailed { issues: issues.clone() }) }
+            }
+            other => fail .TraitFailed { detail: std.text.show(other) }
+        }
+    }
+}
+
+/// Maps a SafetyClass to a numeric rank for hazard aggregation (0=normal, 1=protected, 2=critical).
+priv fn ap_safety_rank(safety: wrath_traits.SafetyClass) -> u8 {
+    match safety {
+        wrath_traits.SafetyClass.Standard => 0u8
+        wrath_traits.SafetyClass.ProtectedLoad => 1u8
+        wrath_traits.SafetyClass.Critical => 2u8
+    }
+}
+
+/// Resolves the safety rank of a single schema from kernel registrations and TraitRegistry.
+priv fn ap_schema_safety_rank(state: ApiState, schema: wrath_core.SchemaName) -> u8 {
+    let rank: u8 = 0u8
+    if state.kernel.schemas.entries.get_view(schema) is .Some(entry) {
+        let r = ap_safety_rank(entry.safety)
+        if r > rank {
+            rank = r
+        }
+    }
+    let tag = wrath_core.schema_name_text(schema)
+    if state.registry.by_tag.get_view(tag) is .Some(spec) {
+        if spec.control is wrath_traits.TraitControl.Writable { safety, .. } {
+            let r = ap_safety_rank(safety)
+            if r > rank {
+                rank = r
+            }
+        }
+    }
+    rank
+}
+
+/// Returns true iff `state.protected_loads` contains bare `tid_canon` or any `tid_canon#<digits>`.
+priv fn ap_is_protected_load(state: ApiState, tid_canon: str) -> bool {
+    if state.protected_loads.len() == 0u64 || tid_canon.len() == 0u64 {
+        return false
+    }
+    if state.protected_loads.contains(tid_canon) || state.protected_loads.contains("${tid_canon}#1") {
+        return true
+    }
+    let prefix = "${tid_canon}#"
+    let plen = prefix.len()
+    let entries = state.protected_loads.to_vec_cloned()
+    for entry in entries {
+        let elen = entry.len()
+        if elen > plen && std.text.starts_with(entry, prefix) {
+            let all_digits = true
+            for j in plen..elen {
+                if !std.text.is_ascii_digit(entry.byte(j)) {
+                    all_digits = false
+                    break
+                }
+            }
+            if all_digits {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resolves intrinsic `(hazard_wire, protected)` for a mounted thing from its emitted and accepted schemas.
+priv fn ap_resolve_thing_hazard(state: ApiState, tid: wrath_core.ThingId) -> (str, bool) {
+    let critical = false
+    let protected = ap_is_protected_load(state, wrath_core.uuid_to_canonical(tid.id))
+    if state.kernel.paths.by_id.get_view(tid) is .Some(rec) {
+        for s in rec.schemas_emitted {
+            let r = ap_schema_safety_rank(state, s)
+            if r == 2u8 { critical = true } else if r == 1u8 { protected = true }
+        }
+        for s in rec.schemas_accepted {
+            let r = ap_schema_safety_rank(state, s)
+            if r == 2u8 { critical = true } else if r == 1u8 { protected = true }
+        }
+    }
+    let hazard = if critical {
+        "critical"
+    } else if protected {
+        "protected_load"
+    } else {
+        "normal"
+    }
+    (hazard, protected)
+}
+
+/// Resolves `(hazard_wire, protected)` for a mounted thing and target request schema.
+priv fn ap_resolve_request_hazard(
+    state: ApiState,
+    tid: wrath_core.ThingId,
+    schema: wrath_core.SchemaName,
+    tag: str,
+) -> (str, bool) {
+    let (base_hazard, base_protected) = ap_resolve_thing_hazard(state, tid)
+    let critical = base_hazard == "critical"
+    let protected = base_protected
+    let r_req = ap_schema_safety_rank(state, schema)
+    if r_req == 2u8 { critical = true } else if r_req == 1u8 { protected = true }
+    if state.registry.by_tag.get_view(tag) is .Some(spec) {
+        if spec.control is wrath_traits.TraitControl.Writable { safety, .. } {
+            if safety == wrath_traits.SafetyClass.Critical {
+                critical = true
+            } else if safety == wrath_traits.SafetyClass.ProtectedLoad {
+                protected = true
+            }
+        }
+    }
+    let hazard = if critical {
+        "critical"
+    } else if protected {
+        "protected_load"
+    } else {
+        "normal"
+    }
+    (hazard, protected)
+}
+
+/// Returns true iff an adapter refusal code belongs to Rust `Refusal::NotAccepted`.
+priv fn ap_is_not_accepted_code(code: str) -> bool {
+    code == "unsupported_command"
+        || code == "invalid_payload"
+        || code == "invalid_command"
+        || code == "invalid_request"
+        || code == "bad_request"
+        || code == "out_of_range"
+        || code == "unsupported"
+        || code == "not_supported"
+}
+
+/// Inspects a completed `Response` or `request.rejected` event and maps HTTP-level refusals
+/// (`Denied` -> `403 not_allowed`, `NotKept` -> `503 not_kept`, `NotAccepted`/out-of-range -> `422 invalid_payload`).
+/// Returns `None` for accepted responses, timeouts, and unreachable/generic failures (which stay `200 RequestResponse`).
+pub fn classify_request_outcome(outcome: wrath_core.Event) -> Option<HttpResponse> {
+    let obj_opt: Option<std.json.Value> = try {
+        let parsed = std.json.decode_value_bytes(outcome.payload_json, std.json.MAX_VALUE_DEPTH)?
+        if parsed.is_object() { .Some(move parsed) } else { Option<std.json.Value>.None }
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if outcome.kind == wrath_core.EventKind.System && outcome.schema.name == "request.rejected" {
+        let rej_code: str = ""
+        if obj_opt is .Some(obj) {
+            if ap_obj_field(obj, "reason") is .Some(rv) {
+                if rv is std.json.Value.Str { value } {
+                    rej_code = std.text.ascii_lower_str(value)
+                } else if rv.is_object() {
+                    let rv_opt: Option<std.json.Value> = .Some(rv.clone())
+                    if ap_fact_str(rv_opt, "code") is .Some(c) {
+                        rej_code = std.text.ascii_lower_str(c)
+                    }
+                }
+            }
+        }
+        if rej_code.len() == 0u64 {
+            if ap_fact_str(obj_opt, "code") is .Some(c) {
+                rej_code = std.text.ascii_lower_str(c)
+            }
+        }
+        if rej_code == "denied" {
+            return .Some(error_response(
+                403u16,
+                "not_allowed",
+                "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.",
+            ))
+        }
+        return Option<HttpResponse>.None
+    }
+    if outcome.kind == wrath_core.EventKind.Response {
+        if obj_opt is .None {
+            return Option<HttpResponse>.None
+        }
+        if ap_fact_bool(obj_opt, "ok") != .Some(false) {
+            return Option<HttpResponse>.None
+        }
+        let code = match ap_fact_str(obj_opt, "code") {
+            .Some(c) => std.text.ascii_lower_str(c)
+            .None => ""
+        }
+        let msg_opt = ap_fact_str(obj_opt, "message")
+        if code == "not_kept" {
+            let said = match msg_opt {
+                .Some(m) => "$m."
+                .None => "The hub could not keep that change, so nothing was changed. The hub's log says why."
+            }
+            return .Some(error_response(503u16, "not_kept", said))
+        }
+        if code == "out_of_range" {
+            let detail = match msg_opt {
+                .Some(m) => "The device does not take that value: $m."
+                .None => "The device does not take that value."
+            }
+            return .Some(error_response(422u16, "invalid_payload", detail))
+        }
+        if ap_is_not_accepted_code(code) {
+            return .Some(error_response(
+                422u16,
+                "invalid_payload",
+                "The device does not take that payload. GET /v1/schemas lists the fields each schema takes.",
+            ))
+        }
+    }
+    Option<HttpResponse>.None
+}
+
+/// Builds a Rust-compatible `grant.ask@1` system event announcing a newly opened pending approval.
+pub fn build_grant_ask_event(
+    bus_id: wrath_core.BusId,
+    system_thing_id: wrath_core.ThingId,
+    ask: wrath_core.PendingApproval,
+    thing_id: wrath_core.ThingId,
+    event_id: wrath_core.EventId,
+    request_event_id: wrath_core.EventId,
+    explicit: bool,
+) -> wrath_core.Event {
+    let cid = match ask.correlation_id {
+        .Some(c) => c
+        .None => wrath_core.CorrelationId { id: ask.approval_id }
+    }
+    let payload_hash = if ask.payload_hash.len() > 0u64 {
+        ask.payload_hash.clone()
+    } else {
+        wrath_core.canonical_request_payload_hash(thing_id, ask.schema, ask.payload_json)
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("approval_id", wrath_core.uuid_to_canonical(ask.approval_id))
+    w.field_str("correlation_id", wrath_core.uuid_to_canonical(cid.id))
+    w.field_str("payload_hash", payload_hash)
+    w.field_str("expires_at", ap_format_rfc3339_ns(ask.deadline_ns))
+    w.field_str("principal", ap_principal_wire(ask.requester_id))
+    w.key("thing_id")
+    w.begin_object()
+    w.field_str("id", wrath_core.uuid_to_canonical(thing_id.id))
+    w.field_u64("generation", if ask.target_generation > 0u64 { ask.target_generation } else { 1u64 })
+    w.end_object()
+    w.field_str("path", ask.path.raw)
+    w.field_str("schema", wrath_core.schema_name_text(ask.schema))
+    w.field_str("request_event_id", wrath_core.uuid_to_canonical(request_event_id.id))
+    if explicit {
+        w.field_bool("explicit", true)
+    }
+    w.field_str("reason", ask.reason)
+    w.end_object()
+    let body_json = w.finish()
+    let digest: [u8; 32] = std.crypto.sha256(body_json)
+    wrath_core.Event {
+        id: event_id
+        bus_id: bus_id
+        kind: wrath_core.EventKind.System
+        path: wrath_core.ThingPath { raw: "/system/approvals" }
+        thing_id: system_thing_id
+        schema: wrath_core.SchemaName { name: "grant.ask", major: 1u16 }
+        payload_json: move body_json
+        payload_hash_hex: std.enc.hex_32(digest)
+        timestamp_ns: ask.created_at_ns
+        causality: wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: .Some(cid)
+            hop_count: 0u16
+            taint: wrath_core.Taint.Clean
+        }
+        provenance: wrath_core.Provenance {
+            principal_id: "/system"
+            origin: wrath_core.EventOrigin.System
+            physical_control: false
+        }
+    }
+}
+
+/// Opens a pending approval via `KernelInput.RequestApproval`, binds `corr_override` if provided,
+/// and publishes the matching `grant.ask@1` system event to SSE subscribers.
+priv fn ap_open_approval_and_emit(
+    mut state: ApiState,
+    actor_id: str,
+    path: wrath_core.ThingPath,
+    target_tid: wrath_core.ThingId,
+    schema: wrath_core.SchemaName,
+    payload_json: str,
+    reason: str,
+    ttl_ns: i64,
+    corr_override: Option<wrath_core.CorrelationId>,
+    explicit: bool,
+    requester_taint: wrath_core.Taint,
+    now_ns: i64,
+) -> Result<(wrath_core.PendingApproval, wrath_core.Event), HttpResponse> fails { ApiError } {
+    let _ = wrath_core.kernel_evict_expired_approvals(mut state.kernel, now_ns)
+    let before_keys = state.kernel.pending_approvals.keys_cloned()
+    let before_set: std.BTreeSet<wrath_core.Uuid128> = std.BTreeSet.new<wrath_core.Uuid128>()
+    for aid in before_keys {
+        let _ = before_set.insert(aid)
+    }
+    let app_in = wrath_core.KernelInput.RequestApproval {
+        actor_id: actor_id.clone()
+        path: path.clone()
+        schema: schema.clone()
+        payload_json: payload_json.clone()
+        reason: reason.clone()
+        ttl_ns: ttl_ns
+    }
+    let step_res: Result<Vec<wrath_core.KernelEffect>, wrath_core.CoreError> =
+        try wrath_core.step(mut state.kernel, app_in, now_ns)
+    match step_res {
+        Result.Ok { .. } => ()
+        Result.Err { error } => match error {
+            wrath_core.CoreError.PermissionDenied { .. } => {
+                return Result<(wrath_core.PendingApproval, wrath_core.Event), HttpResponse>.Err {
+                    error: error_response(403u16, "not_allowed", "This change cannot be queued.")
+                }
+            }
+            wrath_core.CoreError.RateLimited { .. } => {
+                let rl = error_response(429u16, "rate_limited", "Too many pending approvals. Try again later.")
+                rl.headers.push(HttpHeader { name: "Retry-After", value: "1" })
+                return Result<(wrath_core.PendingApproval, wrath_core.Event), HttpResponse>.Err {
+                    error: move rl
+                }
+            }
+            err => fail .CoreFailed { detail: std.text.show(err) }
+        }
+    }
+    let after_keys = state.kernel.pending_approvals.keys_cloned()
+    let new_aid_opt: Option<wrath_core.Uuid128> = Option<wrath_core.Uuid128>.None
+    for aid in after_keys {
+        if new_aid_opt is .None && !before_set.contains(aid) {
+            new_aid_opt = .Some(aid)
+        }
+    }
+    let .Some(new_aid) = new_aid_opt else {
+        fail .CoreFailed { detail: "pending approval was not recorded by kernel" }
+    }
+    if state.kernel.pending_approvals.remove(new_aid) is .Some(prev_ask) {
+        let updated = prev_ask.clone()
+        if corr_override is .Some(cid) {
+            updated.correlation_id = .Some(cid)
+        }
+        updated.requester_epoch = wrath_core.grant_current_epoch(state.kernel.grants, actor_id)
+        updated.requester_taint = wrath_core.merge_taint(prev_ask.requester_taint, requester_taint)
+        updated.target_generation = match ap_target_generation_opt(state, path) {
+            .Some(g) => g
+            .None => if prev_ask.target_generation > 0u64 {
+                prev_ask.target_generation
+            } else {
+                1u64
+            }
+        }
+        if updated.target_generation != prev_ask.target_generation || updated.payload_hash.len() == 0u64 {
+            let hash_tid = match state.kernel.paths.by_path.get_cloned(path) {
+                .Some(found) => found
+                .None => state.kernel.system_thing_id
+            }
+            updated.payload_hash = wrath_core.canonical_request_payload_hash_with_generation(
+                hash_tid,
+                updated.target_generation,
+                updated.schema,
+                updated.payload_json,
+            )
+        }
+        state.kernel.pending_approvals.insert(new_aid, move updated)
+    }
+    let .Some(ask) = state.kernel.pending_approvals.get_cloned(new_aid) else {
+        fail .CoreFailed { detail: "pending approval missing after insert" }
+    }
+    let ev_id = wrath_core.EventId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+    let req_ev_id = wrath_core.EventId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+    let ask_ev = build_grant_ask_event(
+        state.kernel.bus_id,
+        state.kernel.system_thing_id,
+        ask,
+        target_tid,
+        ev_id,
+        req_ev_id,
+        explicit,
+    )
+    let _ = sse_publish_event(mut state, ask_ev)
+    Result<(wrath_core.PendingApproval, wrath_core.Event), HttpResponse>.Ok {
+        value: (move ask, move ask_ev)
+    }
+}
+
+/// Returns the internal `RetainedKey` used to store an undo receipt under `/system/undo/<token>`.
+priv fn ap_undo_retained_key(token_canon: str) -> wrath_core.RetainedKey {
+    wrath_core.RetainedKey {
+        path: wrath_core.ThingPath { raw: "/system/undo/$token_canon" }
+        schema: wrath_core.SchemaName { name: "system.undo_receipt", major: 1u16 }
+    }
+}
+
+/// Encodes a Rust-compatible `ChangeReceipt::Confirmed` JSON object.
+pub fn encode_change_receipt(undo_token: str, expires_at_ms: i64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", "confirmed")
+    w.field_str("undo_token", undo_token)
+    w.field_i64("expires_at_ms", expires_at_ms)
+    w.end_object()
+    w.finish()
+}
+
+/// Returns true iff an accepted actuation should mint an undo receipt for `actor_id`.
+priv fn ap_should_issue_undo_receipt(state: ApiState, actor_id: str, hazard: str) -> bool {
+    if hazard != "normal" {
+        return false
+    }
+    if state.kernel.principals.get_view(actor_id) is .Some(p) {
+        p.kind == wrath_core.PrincipalKind.Human
+            || p.kind == wrath_core.PrincipalKind.Llm
+            || p.kind == wrath_core.PrincipalKind.Client
+            || actor_id == "api:bearer"
+            || actor_id == "api:loopback"
+            || actor_id == "/principals/root"
+    } else {
+        false
+    }
+}
+
+/// Prunes expired undo receipts and evicts oldest entries when at capacity.
+priv fn ap_prune_undo_receipts(mut state: ApiState, now_ns: i64) {
+    let keys = state.kernel.retained.keys_cloned()
+    let live_keys: Vec<wrath_core.RetainedKey> = []
+    let live_ts: Vec<i64> = []
+    for k in keys {
+        if k.schema.name == "system.undo_receipt" && k.path.raw.starts_with("/system/undo/") {
+            if state.kernel.retained.get_cloned(k) is .Some(ev) {
+                let dec_res: Result<ApUndoReceipt, std.json.Bad> =
+                    try std.json.decode<ApUndoReceipt>(ev.payload_json)
+                let expired = match dec_res {
+                    Result.Ok { value: rec } => now_ns > rec.expires_at_ns
+                    Result.Err { .. } => true
+                }
+                if expired {
+                    let _ = state.kernel.retained.remove(k)
+                } else {
+                    live_keys.push(k.clone())
+                    live_ts.push(ev.timestamp_ns)
+                }
+            }
+        }
+    }
+    while live_keys.len() >= AP_MAX_UNDO_RECEIPTS {
+        let best_idx: u64 = 0u64
+        let best_ts: i64 = live_ts[0u64]
+        for i in 1u64..live_ts.len() {
+            if live_ts[i] < best_ts {
+                best_ts = live_ts[i]
+                best_idx = i
+            }
+        }
+        let rem_k: Result<wrath_core.RetainedKey, std.NotFound> = try live_keys.remove(best_idx)
+        let rem_t: Result<i64, std.NotFound> = try live_ts.remove(best_idx)
+        let _ = rem_t
+        match rem_k {
+            Result.Ok { value: victim } => {
+                let _ = state.kernel.retained.remove(victim)
+            }
+            Result.Err { .. } => break
+        }
+    }
+}
+
+/// Returns the current tracked identity generation for `(path, tid)`, checking `thing_generations` then `ThingRecord.generation`.
+priv fn ap_undo_thing_gen(state: ApiState, path: wrath_core.ThingPath, tid: wrath_core.ThingId) -> u64 {
+    if ap_target_generation_opt(state, path) is .Some(g) {
+        return g
+    }
+    if state.kernel.paths.by_id.get_view(tid) is .Some(rec) {
+        if rec.generation > 0u64 {
+            return rec.generation
+        }
+    }
+    1u64
+}
+
+/// Returns true iff `ev` was emitted directly by the mounted owner of `tid` with non-system origin.
+priv fn ap_event_from_thing_owner(state: ApiState, tid: wrath_core.ThingId, ev: wrath_core.Event) -> bool {
+    if ev.provenance.origin == wrath_core.EventOrigin.System || ev.provenance.principal_id.len() == 0u64 { return false }
+    match state.kernel.paths.by_id.get_view(tid) { .Some(rec) => ev.provenance.principal_id == rec.owner_id, .None => false }
+}
+
+/// Records an undo receipt for an accepted request and returns its `ChangeReceipt` JSON string.
+priv fn ap_record_undo_receipt(mut state: ApiState, actor_id: str, corr_id: wrath_core.Uuid128, target_tid: wrath_core.ThingId, path: wrath_core.ThingPath, schema: wrath_core.SchemaName, prev_payload_opt: Option<str>, prev_event_id: str, requested_payload_json: str, now_ns: i64) -> str {
+    ap_prune_undo_receipts(mut state, now_ns)
+    let tok_id = wrath_core.idgen_next(mut state.kernel.ids)
+    let tok_canon = wrath_core.uuid_to_canonical(tok_id)
+    let expires_at_ns = std.i64.saturating_add(now_ns, AP_UNDO_TTL_NS)
+    let (has_restore, restore_json) = match prev_payload_opt {
+        .Some(prev) => (true, prev.clone())
+        .None => (false, "")
+    }
+    let receipt = ApUndoReceipt {
+        actor_id: actor_id.clone()
+        correlation_id: wrath_core.uuid_to_canonical(corr_id)
+        thing_id: wrath_core.uuid_to_canonical(target_tid.id)
+        path: path.raw.clone()
+        schema: wrath_core.schema_name_text(schema)
+        has_restore: has_restore
+        restore_payload_json: move restore_json
+        requested_payload_json: requested_payload_json.clone()
+        expires_at_ns: expires_at_ns
+        thing_generation: ap_undo_thing_gen(state, path, target_tid)
+        prior_event_id: prev_event_id.clone()
+        grant_epoch: wrath_core.grant_current_epoch(state.kernel.grants, actor_id)
+    }
+    let rec_json = std.json.encode(receipt)
+    let digest: [u8; 32] = std.crypto.sha256(rec_json)
+    let key = ap_undo_retained_key(tok_canon)
+    let ev = wrath_core.Event {
+        id: wrath_core.EventId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+        bus_id: state.kernel.bus_id
+        kind: wrath_core.EventKind.System
+        path: key.path.clone()
+        thing_id: state.kernel.system_thing_id
+        schema: key.schema.clone()
+        payload_json: move rec_json
+        payload_hash_hex: std.enc.hex_32(digest)
+        timestamp_ns: now_ns
+        causality: wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: .Some(wrath_core.CorrelationId { id: corr_id })
+            hop_count: 0u16
+            taint: wrath_core.Taint.Clean
+        }
+        provenance: wrath_core.Provenance {
+            principal_id: "/system"
+            origin: wrath_core.EventOrigin.System
+            physical_control: false
+        }
+    }
+    state.kernel.retained.insert(move key, move ev)
+    encode_change_receipt(tok_canon, expires_at_ns / 1_000_000i64)
+}
+
+/// Looks up the active `ChangeReceipt` JSON string recorded for a given request `correlation_id`.
+pub fn lookup_undo_receipt_for_correlation(
+    state: ApiState,
+    correlation_id: wrath_core.Uuid128,
+    now_ns: i64,
+) -> Option<str> {
+    let want = wrath_core.uuid_to_canonical(correlation_id)
+    let found: Option<str> = Option<str>.None
+    state.kernel.retained.for_each(|key: wrath_core.RetainedKey, ev: wrath_core.Event| {
+        if found is .None && key.schema.name == "system.undo_receipt" && key.path.raw.starts_with("/system/undo/") {
+            let dec_res: Result<ApUndoReceipt, std.json.Bad> =
+                try std.json.decode<ApUndoReceipt>(ev.payload_json)
+            if dec_res is Result.Ok { value: rec } {
+                if rec.correlation_id == want && now_ns <= rec.expires_at_ns {
+                    let prefix_len: u64 = 13u64
+                    if key.path.raw.len() > prefix_len {
+                        let tok = key.path.raw[prefix_len..key.path.raw.len()].clone()
+                        found = .Some(encode_change_receipt(tok, rec.expires_at_ns / 1_000_000i64))
+                    }
+                }
+            }
+        }
+    })
+    found
+}
+
+/// Encodes a 200 OK `UndoReport` JSON response for POST /v1/requests/undo.
+pub fn api_undo_response(reverted: Vec<str>, skipped: Vec<str>, unconfirmed: Vec<str>) -> HttpResponse {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    ap_write_str_array(mut w, "reverted", reverted)
+    ap_write_str_array(mut w, "skipped_modified", skipped)
+    ap_write_str_array(mut w, "unconfirmed", unconfirmed)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles POST /v1/requests/undo consuming a single-use undo token and returning `UndoReport` (or `404 undo_expired_or_not_found`).
+pub fn handle_request_undo(mut state: ApiState, body: str, auth_class: ApiAuthClass, is_loopback: bool, now_ns: i64) -> HttpResponse fails { ApiError } {
+    state.pending_undo = Option<ApiPendingUndo>.None
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    let root = ap_parse_json_object_root(body)?
+    let tok_opt: Option<str> = Option<str>.None
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "undo_token" {
+                    match v {
+                        std.json.Value.Str { value } => tok_opt = .Some(value.clone())
+                        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. } | std.json.Value.List { .. } | std.json.Value.Object { .. } => fail .BadRequest { detail: "undo_token must be a string" }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. } | std.json.Value.Str { .. } | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    let .Some(tok_raw) = tok_opt else { fail .BadRequest { detail: "missing undo_token in request body" } }
+    let .Some(tok_uuid) = ap_try_parse_uuid(std.text.trim(tok_raw))? else { return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.") }
+    let tok_canon = wrath_core.uuid_to_canonical(tok_uuid)
+    let key = ap_undo_retained_key(tok_canon)
+    let .Some(ev) = state.kernel.retained.remove(key) else { return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.") }
+    let dec_rec: Result<ApUndoReceipt, std.json.Bad> = try std.json.decode<ApUndoReceipt>(ev.payload_json)
+    let receipt = match dec_rec {
+        Result.Ok { value: rec } => rec
+        Result.Err { .. } => { return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.") }
+    }
+    if receipt.actor_id != actor_id {
+        state.kernel.retained.insert(move key, move ev)
+        return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
+    }
+    if receipt.grant_epoch > 0u64 && receipt.grant_epoch != wrath_core.grant_current_epoch(state.kernel.grants, actor_id) {
+        return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
+    }
+    if now_ns > receipt.expires_at_ns {
+        return error_response(404u16, "undo_expired_or_not_found", "No current undo receipt for this change.")
+    }
+    let reverted: Vec<str> = []
+    let skipped_modified: Vec<str> = []
+    let unconfirmed: Vec<str> = []
+    let path_res: Result<wrath_core.ThingPath, wrath_core.CoreError> = try wrath_core.parse_thing_path(receipt.path)
+    let schema_res: Result<wrath_core.SchemaName, wrath_core.CoreError> = try wrath_core.parse_schema_name(receipt.schema)
+    match path_res {
+        Result.Err { .. } => skipped_modified.push(receipt.thing_id.clone())
+        Result.Ok { value: target_path } => match schema_res {
+            Result.Err { .. } => unconfirmed.push(receipt.thing_id.clone())
+            Result.Ok { value: target_schema } => match state.kernel.paths.by_path.get_cloned(target_path) {
+                .None => skipped_modified.push(receipt.thing_id.clone())
+                .Some(cur_tid) => {
+                    let same_id = wrath_core.uuid_to_canonical(cur_tid.id) == receipt.thing_id
+                    let same_gen = receipt.thing_generation == 0u64 || ap_undo_thing_gen(state, target_path, cur_tid) == receipt.thing_generation
+                    if !same_id || !same_gen {
+                        skipped_modified.push(receipt.thing_id.clone())
+                    } else if !receipt.has_restore || std.text.contains(receipt.schema, ".request@") {
+                        unconfirmed.push(receipt.thing_id.clone())
+                    } else {
+                        let val_res: Result<Option<HttpResponse>, ApiError> = try ap_validate_request_payload(state.registry, receipt.schema, receipt.restore_payload_json)
+                        match move val_res {
+                            Result.Ok { value: err_opt } => { if err_opt is .Some(err_resp) { return err_resp.clone() } }
+                            Result.Err { error } => return error_response(422u16, "invalid_payload", std.text.show(error))
+                        }
+                        let eff_taint = wrath_core.merge_taint(taint, ap_schema_origin_taint(state, target_schema))
+                        let (_hz, is_protected, grant_eff, refusal_opt) = ap_evaluate_actuation_gate(state, cur_tid, target_path, target_schema, false, actor_id, eff_taint, now_ns)
+                        let (is_sys, is_llm) = ap_actor_flags(state, actor_id)
+                        if refusal_opt is .Some(reason) {
+                            if reason == "tainted_causal_chain" { return error_response(403u16, "tainted_causal_chain", "This request follows untrusted external input and cannot be executed.") }
+                            return error_response(403u16, "not_allowed", "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.")
+                        }
+                        if is_protected && !is_sys && (is_llm || ap_is_guest_role(state, actor_id)) {
+                            return error_response(403u16, "not_allowed", "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.")
+                        }
+                        if !is_sys && grant_eff == wrath_core.GrantEffect.Ask {
+                            return error_response(409u16, "approval_required", "That change requires approval.")
+                        }
+                        let ret_key = wrath_core.RetainedKey { path: target_path.clone(), schema: target_schema.clone() }
+                        let confirmed_origin = match state.kernel.retained.get_view(ret_key) {
+                            .None => false
+                            .Some(cur_ev) => {
+                                let cur_ev_id = wrath_core.uuid_to_canonical(cur_ev.id.id)
+                                let corr_ok = match cur_ev.causality.correlation_id { .Some(cc) => wrath_core.uuid_to_canonical(cc.id) == receipt.correlation_id, .None => false }
+                                ap_event_from_thing_owner(state, cur_tid, cur_ev) && cur_ev_id != receipt.prior_event_id && !cur_ev.provenance.physical_control && corr_ok && cur_ev.payload_json == receipt.requested_payload_json
+                            }
+                        }
+                        if !confirmed_origin {
+                            skipped_modified.push(receipt.thing_id.clone())
+                        } else {
+                            let undo_cid = wrath_core.CorrelationId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+                            let digest: [u8; 32] = std.crypto.sha256(receipt.restore_payload_json)
+                            let restore_in = wrath_core.KernelInput.Request {
+                                actor_id: actor_id.clone()
+                                path: move target_path
+                                schema: move target_schema
+                                payload_json: receipt.restore_payload_json.clone()
+                                payload_hash_hex: std.enc.hex_32(digest)
+                                causality: wrath_core.Causality {
+                                    caused_by: Option<wrath_core.EventId>.None
+                                    correlation_id: .Some(undo_cid)
+                                    hop_count: 0u16
+                                    taint: eff_taint
+                                }
+                                ttl_ns: clamp_request_ttl_ns(Option<i64>.None)
+                            }
+                            let step_res: Result<Vec<wrath_core.KernelEffect>, wrath_core.CoreError> = try wrath_core.step(mut state.kernel, restore_in, now_ns)
+                            match step_res {
+                                Result.Ok { value: effects } => {
+                                    let confirmed = false
+                                    for eff in effects {
+                                        if eff is wrath_core.KernelEffect.ResolveRequest { correlation_id, event } {
+                                            if correlation_id == undo_cid && event.kind == wrath_core.EventKind.Response {
+                                                if classify_request_outcome(event) is .None { confirmed = true }
+                                            }
+                                        }
+                                    }
+                                    if confirmed {
+                                        reverted.push(receipt.thing_id.clone())
+                                    } else {
+                                        unconfirmed.push(receipt.thing_id.clone())
+                                        if state.kernel.pending_requests.contains(undo_cid) {
+                                            state.pending_undo = Option<ApiPendingUndo>.Some(ApiPendingUndo {
+                                                path: receipt.path.clone()
+                                                schema: receipt.schema.clone()
+                                                payload_json: receipt.restore_payload_json.clone()
+                                                correlation_id: wrath_core.uuid_to_canonical(undo_cid.id)
+                                                thing_id: receipt.thing_id.clone()
+                                                actor_id: actor_id.clone()
+                                                taint: eff_taint
+                                            })
+                                        }
+                                    }
+                                }
+                                Result.Err { .. } => unconfirmed.push(receipt.thing_id.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    api_undo_response(reverted, skipped_modified, unconfirmed)
+}
+
+/// Maximum number of cached idempotency responses retained per ApiState.
+priv const AP_MAX_IDEMPOTENCY_ENTRIES: u64 = 256u64
+
+/// Lookup outcome against `state.idempotency_cache`.
+priv enum ApIdempotencyHit {
+    Miss
+    Replay { response: HttpResponse }
+    Conflict
+}
+
+/// Checks whether `(scope, principal_id, key)` already ran with a matching or conflicting fingerprint.
+priv fn ap_idempotency_lookup(
+    state: ApiState,
+    scope: str,
+    principal_id: str,
+    key: str,
+    fingerprint_hex: str,
+) -> ApIdempotencyHit {
+    for i in 0u64..state.idempotency_cache.len() {
+        let ent = state.idempotency_cache[i]
+        if ent.scope == scope && ent.principal_id == principal_id && ent.key == key {
+            if ent.fingerprint_hex == fingerprint_hex {
+                return ApIdempotencyHit.Replay { response: ent.response.clone() }
+            }
+            return ApIdempotencyHit.Conflict
+        }
+    }
+    ApIdempotencyHit.Miss
+}
+
+/// Appends a completed 2xx response into `state.idempotency_cache` with FIFO eviction at capacity.
+priv fn ap_idempotency_store(
+    mut state: ApiState,
+    scope: str,
+    principal_id: str,
+    key: str,
+    fingerprint_hex: str,
+    response: HttpResponse,
+) {
+    while state.idempotency_cache.len() >= AP_MAX_IDEMPOTENCY_ENTRIES {
+        state.idempotency_cache.drop_front(1u64)
+    }
+    state.idempotency_cache.push(ApiIdempotencyEntry {
+        scope: scope.clone()
+        principal_id: principal_id.clone()
+        key: key.clone()
+        fingerprint_hex: fingerprint_hex.clone()
+        response: response.clone()
+    })
+}
+
+/// Formats a kernel `Taint` variant as a stable canonical lowercase tag for idempotency fingerprints.
+priv fn ap_taint_tag(taint: wrath_core.Taint) -> str {
+    match taint {
+        wrath_core.Taint.Clean => "clean"
+        wrath_core.Taint.UserPrompted => "user_prompted"
+        wrath_core.Taint.LlmGenerated => "llm_generated"
+        wrath_core.Taint.ExternalUntrusted => "external_untrusted"
+    }
+}
+
+/// Returns `ExternalUntrusted` if `schema` is registered with `untrusted_origin`, else `Clean`.
+priv fn ap_schema_origin_taint(state: ApiState, schema: wrath_core.SchemaName) -> wrath_core.Taint {
+    match wrath_core.schema_get(state.kernel.schemas, schema) {
+        .Some(entry) => if entry.untrusted_origin {
+            wrath_core.Taint.ExternalUntrusted
+        } else {
+            wrath_core.Taint.Clean
+        }
+        .None => wrath_core.Taint.Clean
+    }
+}
+
+/// Read-only authorization pre-check mirroring `wrath_core` grant evaluation and constraints
+/// (`deny_tainted`, `deny_tainted_llm`, `payload_hash_hex`, `max_hops`) without mutating rate limits.
+priv fn ap_can_authorize_bus_action(
+    state: ApiState,
+    actor_id: str,
+    action: wrath_core.BusAction,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    payload_hash_hex: str,
+    hop_count: u16,
+    eff_taint: wrath_core.Taint,
+    now_ns: i64,
+) -> bool {
+    if actor_id.len() == 0u64 || ap_is_principal_token_revoked(state, actor_id) {
+        return false
+    }
+    let is_sys = match state.kernel.principals.get_view(actor_id) {
+        .Some(p) => p.kind == wrath_core.PrincipalKind.System
+        .None => return false
+    }
+    if is_sys {
+        return true
+    }
+    let eff = wrath_core.grant_evaluate(
+        state.kernel.grants,
+        actor_id,
+        action,
+        path,
+        schema,
+        eff_taint,
+        now_ns,
+    )
+    if eff != wrath_core.GrantEffect.Allow {
+        return false
+    }
+    let untrusted = wrath_core.taint_is_untrusted(eff_taint)
+    let any_deny_tainted_llm = false
+    let any_payload_ok = false
+    let min_hops: Option<u16> = Option<u16>.None
+    state.kernel.grants.by_id.for_each(|_gid: wrath_core.Uuid128, g: wrath_core.Grant| {
+        if g.effect == wrath_core.GrantEffect.Allow
+            && g.principal_id == actor_id
+            && g.action == action
+            && !ap_grant_is_expired(g.expires_at_ns, now_ns)
+            && wrath_core.glob_matches(g.path, path)
+            && wrath_core.schema_pattern_matches(g.schema, schema)
+        {
+            if g.constraints.deny_tainted_llm && eff_taint == wrath_core.Taint.ExternalUntrusted {
+                any_deny_tainted_llm = true
+            }
+            let taint_ok = !(g.constraints.deny_tainted && untrusted)
+                && !(g.constraints.deny_tainted_llm && eff_taint == wrath_core.Taint.ExternalUntrusted)
+            if taint_ok {
+                let payload_ok = match g.constraints.payload_hash_hex {
+                    .Some(expected) => expected == payload_hash_hex
+                    .None => true
+                }
+                if payload_ok {
+                    any_payload_ok = true
+                    if g.constraints.max_hops is .Some(mh) {
+                        min_hops = match min_hops {
+                            .None => .Some(mh)
+                            .Some(prev) => if mh < prev { .Some(mh) } else { .Some(prev) }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    if any_deny_tainted_llm || !any_payload_ok {
+        return false
+    }
+    if min_hops is .Some(limit) {
+        if hop_count > limit {
+            return false
+        }
+    }
+    true
+}
+
+/// Opens a pending approval, publishes `grant.ask@1`, caches the `202 pending_approval` reply when
+/// `idem_key_opt` is set, and returns the HTTP response.
+priv fn ap_build_pending_approval_response(
+    mut state: ApiState,
+    actor_id: str,
+    requester_taint: wrath_core.Taint,
+    path: wrath_core.ThingPath,
+    target_tid: wrath_core.ThingId,
+    schema: wrath_core.SchemaName,
+    payload_json: str,
+    ask_ttl: i64,
+    req_cid: wrath_core.CorrelationId,
+    idem_key_opt: Option<str>,
+    fp_hex: str,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let (ask, ask_ev) = match ap_open_approval_and_emit(
+        mut state,
+        actor_id,
+        path.clone(),
+        target_tid,
+        schema.clone(),
+        payload_json,
+        "Request requires approval",
+        ask_ttl,
+        .Some(req_cid),
+        false,
+        requester_taint,
+        now_ns,
+    )? {
+        Result.Ok { value } => move value
+        Result.Err { error: err_resp } => return err_resp
+    }
+    let ask_corr = match ask.correlation_id {
+        .Some(c) => wrath_core.uuid_to_canonical(c.id)
+        .None => wrath_core.uuid_to_canonical(req_cid.id)
+    }
+    let ask_hash = if ask.payload_hash.len() > 0u64 {
+        ask.payload_hash.clone()
+    } else {
+        wrath_core.canonical_request_payload_hash(target_tid, schema, payload_json)
+    }
+    let pw: std.json.Writer = std.json.Writer.new()
+    pw.begin_object()
+    pw.field_str("status", "pending_approval")
+    pw.field_str("approval_id", wrath_core.uuid_to_canonical(ask.approval_id))
+    pw.field_str("correlation_id", ask_corr)
+    pw.field_str("payload_hash", ask_hash)
+    pw.field_str("expires_at", ap_format_rfc3339_ns(ask.deadline_ns))
+    pw.field_i64("expires_at_ms", ask.deadline_ns / 1_000_000i64)
+    pw.field_str("device_id", wrath_core.uuid_to_canonical(target_tid.id))
+    pw.field_str("path", path.raw)
+    pw.field_str("schema", wrath_core.schema_name_text(schema))
+    pw.key("outcome")
+    ap_write_event_wrath(mut pw, ask_ev)
+    pw.end_object()
+    let pending_resp = json_response(202u16, pw.finish())
+    if idem_key_opt is .Some(ikey) {
+        ap_idempotency_store(mut state, "request", actor_id, ikey, fp_hex, pending_resp.clone())
+    }
+    pending_resp
+}
+
+/// Handles POST /v1/requests and POST /v1/send using server-derived actor identity and taint.
+priv fn ap_submit_request_for_auth(
+    mut state: ApiState,
+    body: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    ap_submit_request_with_headers(mut state, body, [], auth_class, is_loopback, now_ns)?
+}
+
+/// Handles POST /v1/requests and POST /v1/send enforcing `X-Wrath-Expected-Device`, `Idempotency-Key`,
+/// and the shared preview/execute actuation gate.
+priv fn ap_submit_request_with_headers(
+    mut state: ApiState,
+    body: str,
+    headers: Vec<HttpHeader>,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    state.last_idempotency_hit = false
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    let expected_hdr: Option<str> = match ap_get_single_header(headers, "x-wrath-expected-device") {
+        Result.Ok { value } => move value
+        Result.Err { .. } => fail .BadRequest { detail: "duplicate X-Wrath-Expected-Device header" }
+    }
+    let idem_hdr: Option<str> = match ap_get_single_header(headers, "idempotency-key") {
+        Result.Ok { value } => move value
+        Result.Err { .. } => fail .BadRequest { detail: "duplicate Idempotency-Key header" }
+    }
+    let idem_key_opt: Option<str> = match idem_hdr {
+        .Some(raw_key) => {
+            if !ap_is_valid_idempotency_key(raw_key) {
+                return error_response(400u16, "invalid_key", "Use a plain text key.")
+            }
+            .Some(move raw_key)
+        }
+        .None => Option<str>.None
+    }
+    let cmd = ap_parse_command_request(body, true)?
+    let .Some(path_raw) = cmd.path else {
+        fail .BadRequest { detail: "missing path in request body" }
+    }
+    let path = try {
+        wrath_core.parse_thing_path(path_raw)?
+    } catch {
+        err => fail .CoreFailed { detail: std.text.show(err) }
+    }
+    let schema = try {
+        wrath_core.parse_schema_name(cmd.schema)?
+    } catch {
+        err => fail .CoreFailed { detail: std.text.show(err) }
+    }
+    let .Some(target_tid) = state.kernel.paths.by_path.get_cloned(path) else {
+        return error_response(
+            400u16,
+            "unknown_path",
+            "That device is not known to the hub. It may have been removed or renamed.",
+        )
+    }
+    if expected_hdr is .Some(raw_exp) {
+        let parsed_exp: Option<wrath_core.Uuid128> = ap_try_parse_uuid(std.text.trim(raw_exp))?
+        let matches_dev = match parsed_exp {
+            .Some(u) => u == target_tid.id
+            .None => false
+        }
+        if !matches_dev {
+            return error_response(409u16, "device_replaced", "This device has changed. Refresh the directory.")
+        }
+    }
+    if ap_validate_request_payload(state.registry, cmd.schema, cmd.payload_json)? is .Some(err_resp) {
+        return err_resp.clone()
+    }
+    let digest: [u8; 32] = std.crypto.sha256(cmd.payload_json)
+    let payload_hash_hex = std.enc.hex_32(digest)
+    let cause_taint = ap_caused_by_taint(state, cmd.caused_by)
+    let eff_taint = wrath_core.merge_taint(
+        wrath_core.merge_taint(taint, cause_taint),
+        ap_schema_origin_taint(state, schema),
+    )
+    let (hazard, _is_protected, grant_eff, refusal_opt) = ap_evaluate_actuation_gate(state, target_tid, path, schema, false, actor_id, eff_taint, now_ns)
+    if refusal_opt is .Some(reason) {
+        if reason == "tainted_causal_chain" {
+            return error_response(403u16, "tainted_causal_chain", "This request follows untrusted external input and cannot be executed.")
+        }
+        return error_response(403u16, "not_allowed", "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.")
+    }
+    let hop_count: u16 = match cmd.caused_by {
+        .Some(cid) => match state.kernel.causality.hops.get_cloned(cid) {
+            .Some(h) => std.u16.saturating_add(h, 1u16)
+            .None => 1u16
+        }
+        .None => 0u16
+    }
+    let grant_epoch = wrath_core.grant_current_epoch(state.kernel.grants, actor_id)
+    let fp_hex: str = if idem_key_opt is .Some(_) {
+        let tid_str = wrath_core.uuid_to_canonical(target_tid.id)
+        let taint_tag = ap_taint_tag(eff_taint)
+        let caused_str = match cmd.caused_by {
+            .Some(cid) => wrath_core.uuid_to_canonical(cid.id)
+            .None => ""
+        }
+        let fp_digest: [u8; 32] = std.crypto.sha256("${tid_str}\n${path.raw}\n${cmd.schema}\n${payload_hash_hex}\n${taint_tag}\n${hop_count}\n${caused_str}\n${grant_epoch}")
+        std.enc.hex_32(fp_digest)
+    } else {
+        ""
+    }
+    if idem_key_opt is .Some(ikey) {
+        match ap_idempotency_lookup(state, "request", actor_id, ikey, fp_hex) {
+            ApIdempotencyHit.Miss => ()
+            ApIdempotencyHit.Replay { response } => {
+                state.last_idempotency_hit = true
+                let replay_resp = response
+                replay_resp.headers.push(HttpHeader { name: AP_IDEMPOTENCY_REPLAY_HEADER, value: "true" })
+                return replay_resp
+            }
+            ApIdempotencyHit.Conflict => {
+                return error_response(409u16, "idempotency_conflict", "Idempotency-Key was already used for a different request.")
+            }
+        }
+    }
+    let is_req_schema = schema.name.ends_with(".request")
+    let prev_payload_opt: Option<str> = Option<str>.None
+    let prev_event_id: str = ""
+    if !is_req_schema {
+        let ret_key = wrath_core.RetainedKey { path: path.clone(), schema: schema.clone() }
+        if state.kernel.retained.get_view(ret_key) is .Some(prev_ev) {
+            if ap_event_from_thing_owner(state, target_tid, prev_ev) {
+                prev_payload_opt = Option<str>.Some(prev_ev.payload_json.clone())
+                prev_event_id = wrath_core.uuid_to_canonical(prev_ev.id.id)
+            }
+        }
+    }
+    let ttl_ns = clamp_request_ttl_ns(cmd.ttl_ns)
+    let req_cid = wrath_core.CorrelationId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+    if grant_eff == wrath_core.GrantEffect.Ask {
+        let raw_eff = wrath_core.grant_evaluate(
+            state.kernel.grants,
+            actor_id,
+            wrath_core.BusAction.Request,
+            path,
+            schema,
+            eff_taint,
+            now_ns,
+        )
+        if raw_eff == wrath_core.GrantEffect.Allow {
+            if !wrath_core.schema_exists(state.kernel.schemas, schema) {
+                return error_response(
+                    400u16,
+                    "schema_not_found",
+                    "The hub does not know that kind of message. Check the schema name.",
+                )
+            }
+            if !ap_can_authorize_bus_action(
+                state,
+                actor_id,
+                wrath_core.BusAction.Request,
+                path,
+                schema,
+                payload_hash_hex,
+                hop_count,
+                eff_taint,
+                now_ns,
+            ) {
+                return error_response(
+                    403u16,
+                    "not_allowed",
+                    "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.",
+                )
+            }
+            let ask_ttl = if cmd.ttl_ns is .Some(_) { ttl_ns } else { AP_APPROVAL_DEFAULT_TTL_NS }
+            return ap_build_pending_approval_response(
+                mut state,
+                actor_id,
+                eff_taint,
+                path,
+                target_tid,
+                schema,
+                cmd.payload_json,
+                ask_ttl,
+                req_cid,
+                idem_key_opt,
+                fp_hex,
+                now_ns,
+            )?
+        }
+    }
+    let input = wrath_core.KernelInput.Request {
+        actor_id: actor_id.clone()
+        path: path.clone()
+        schema: schema.clone()
+        payload_json: cmd.payload_json.clone()
+        payload_hash_hex: payload_hash_hex.clone()
+        causality: wrath_core.Causality {
+            caused_by: cmd.caused_by
+            correlation_id: .Some(req_cid)
+            hop_count: hop_count
+            taint: eff_taint
+        }
+        ttl_ns: ttl_ns
+    }
+
+    let step_res: Result<Vec<wrath_core.KernelEffect>, wrath_core.CoreError> =
+        try wrath_core.step(mut state.kernel, input, now_ns)
+    let effects = match step_res {
+        Result.Ok { value } => value
+        Result.Err { error } => match error {
+            wrath_core.CoreError.PermissionDenied { .. } => {
+                if cause_taint == wrath_core.Taint.ExternalUntrusted
+                    && wrath_core.grant_evaluate(
+                        state.kernel.grants,
+                        actor_id,
+                        wrath_core.BusAction.Request,
+                        path,
+                        schema,
+                        taint,
+                        now_ns,
+                    ) != wrath_core.GrantEffect.Deny
+                {
+                    return error_response(
+                        403u16,
+                        "tainted_causal_chain",
+                        "This request follows untrusted external input and cannot be executed.",
+                    )
+                }
+                return error_response(
+                    403u16,
+                    "not_allowed",
+                    "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.",
+                )
+            }
+            wrath_core.CoreError.ApprovalRequired { .. } => {
+                let ask_ttl = if cmd.ttl_ns is .Some(_) { ttl_ns } else { AP_APPROVAL_DEFAULT_TTL_NS }
+                return ap_build_pending_approval_response(
+                    mut state,
+                    actor_id,
+                    eff_taint,
+                    path,
+                    target_tid,
+                    schema,
+                    cmd.payload_json,
+                    ask_ttl,
+                    req_cid,
+                    idem_key_opt,
+                    fp_hex,
+                    now_ns,
+                )?
+            }
+            wrath_core.CoreError.PathNotFound { .. } => {
+                return error_response(
+                    400u16,
+                    "unknown_path",
+                    "That device is not known to the hub. It may have been removed or renamed.",
+                )
+            }
+            wrath_core.CoreError.UnknownSchema { .. } => {
+                return error_response(
+                    400u16,
+                    "schema_not_found",
+                    "The hub does not know that kind of message. Check the schema name.",
+                )
+            }
+            wrath_core.CoreError.RateLimited { .. } => {
+                let rl_resp = error_response(429u16, "rate_limited", "Too many requests. Try again in a second.")
+                rl_resp.headers.push(HttpHeader { name: "Retry-After", value: "1" })
+                return rl_resp
+            }
+            wrath_core.CoreError.HopLimitExceeded { .. }
+            | wrath_core.CoreError.CausalityCycle { .. } => {
+                return error_response(
+                    400u16,
+                    "loop_detected",
+                    "That would set off a loop of changes, so the hub stopped it.",
+                )
+            }
+            err => fail .CoreFailed { detail: std.text.show(err) }
+        }
+    }
+    let out_cid: wrath_core.Uuid128 = req_cid.id
+    let outcome_opt: Option<wrath_core.Event> = Option<wrath_core.Event>.None
+    let resolved = false
+    for eff in effects {
+        match eff {
+            wrath_core.KernelEffect.ResolveRequest { correlation_id, event } => {
+                if !resolved && correlation_id == req_cid {
+                    out_cid = correlation_id.id
+                    outcome_opt = .Some(event.clone())
+                    resolved = true
+                }
+            }
+            wrath_core.KernelEffect.DeliverEvent { event, .. } => {
+                if outcome_opt is .None {
+                    let matches_cid = match event.causality.correlation_id {
+                        .Some(ec) => ec == req_cid
+                        .None => true
+                    }
+                    if matches_cid {
+                        out_cid = req_cid.id
+                        outcome_opt = .Some(event.clone())
+                    }
+                }
+            }
+            wrath_core.KernelEffect.SystemEvent { .. }
+            | wrath_core.KernelEffect.ResolveAsk { .. } => ()
+        }
+    }
+    let outcome_ev = match outcome_opt {
+        .Some(ev) => ev.clone()
+        .None => {
+            let ev_origin = if eff_taint == wrath_core.Taint.ExternalUntrusted {
+                wrath_core.EventOrigin.ExternalUntrusted
+            } else {
+                wrath_core.EventOrigin.Local
+            }
+            wrath_core.Event {
+                id: wrath_core.EventId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+                bus_id: state.kernel.bus_id
+                kind: wrath_core.EventKind.Request
+                path: path.clone()
+                thing_id: target_tid
+                schema: schema.clone()
+                payload_json: cmd.payload_json.clone()
+                payload_hash_hex: payload_hash_hex.clone()
+                timestamp_ns: state.kernel.clock.last_ns
+                causality: wrath_core.Causality {
+                    caused_by: cmd.caused_by
+                    correlation_id: .Some(req_cid)
+                    hop_count: hop_count
+                    taint: eff_taint
+                }
+                provenance: wrath_core.Provenance {
+                    principal_id: actor_id.clone()
+                    origin: ev_origin
+                    physical_control: false
+                }
+            }
+        }
+    }
+    if resolved {
+        if classify_request_outcome(outcome_ev) is .Some(refusal_resp) {
+            return refusal_resp.clone()
+        }
+    }
+    let change_json: Option<str> = if !is_req_schema && ap_should_issue_undo_receipt(state, actor_id, hazard) { .Some(ap_record_undo_receipt(mut state, actor_id, out_cid, target_tid, path, schema, prev_payload_opt, prev_event_id, cmd.payload_json, now_ns)) } else { Option<str>.None }
+    let ok_resp = json_response(200u16, ap_encode_request_response(out_cid, outcome_ev, change_json))
+    if idem_key_opt is .Some(ikey) {
+        ap_idempotency_store(mut state, "request", actor_id, ikey, fp_hex, ok_resp.clone())
+    }
+    ok_resp
+}
+
+/// Handles GET /v1/devices by projecting all mounted things into the UI wire shape.
+pub fn handle_list_devices(state: ApiState) -> HttpResponse {
+    handle_list_devices_filtered(state, "")
+}
+
+/// Handles GET /v1/devices/{id} for a single thing UUID or encoded path.
+pub fn handle_get_device(state: ApiState, id: str) -> HttpResponse fails { ApiError } {
+    ap_handle_get_device_for_caller(state, id, ap_effective_bearer_principal_id(state), state.kernel.clock.last_ns)?
+}
+
+/// Handles GET /v1/devices/{id} after verifying `principal_id` may read the target device at `now_ns`.
+priv fn ap_handle_get_device_for_caller(
+    state: ApiState,
+    id: str,
+    principal_id: str,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let found_id = ap_find_thing_id(state, id)?
+    if found_id is .Some(tid) {
+        if state.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+            if !ap_caller_can_read_path_at(state, principal_id, rec.path.raw, now_ns) {
+                return ap_forbidden("Caller is not allowed to read this device.")
+            }
+            let caller_opt = if ap_is_root_or_admin(state, principal_id) {
+                Option<str>.None
+            } else {
+                Option<str>.Some(principal_id.clone())
+            }
+            let dev = ap_build_device_view_for_caller(state, rec, caller_opt, now_ns)
+            let w: std.json.Writer = std.json.Writer.new()
+            ap_write_device_view(mut w, dev)
+            return json_response(200u16, w.finish())
+        }
+    }
+    if !ap_caller_has_any_read_grant(state, principal_id, now_ns) {
+        return ap_forbidden("Caller is not allowed to read devices.")
+    }
+    fail .NotFound { path: id.clone() }
+}
+
+/// Returns true iff `bytes` is a non-empty JPEG within `AP_MAX_SNAPSHOT_BYTES` (SOI `FF D8 FF`, EOI `FF D9`).
+pub fn is_valid_jpeg_bytes(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    n >= 5u64
+        && n <= AP_MAX_SNAPSHOT_BYTES
+        && bytes[0u64] == 0xffu8
+        && bytes[1u64] == 0xd8u8
+        && bytes[2u64] == 0xffu8
+        && bytes[n - 2u64] == 0xffu8
+        && bytes[n - 1u64] == 0xd9u8
+}
+
+/// Returns true iff a ThingRecord advertises `camera.snapshot@1` or `camera.status@1`.
+priv fn ap_record_is_camera_capable(rec: wrath_core.ThingRecord) -> bool {
+    for s in rec.schemas_emitted {
+        if (s.name == "camera.snapshot" || s.name == "camera.status") && s.major == 1u16 {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves the owner-authored retained `camera.snapshot@1` fact for a camera device (matching Rust `snapshot.rs`).
+pub fn resolve_device_snapshot_fact(state: ApiState, id: str) -> Option<wrath_core.Event> fails { ApiError } {
+    let .Some(tid) = ap_find_thing_id(state, id)? else {
+        return Option<wrath_core.Event>.None
+    }
+    let .Some(rec) = state.kernel.paths.by_id.get_cloned(tid) else {
+        return Option<wrath_core.Event>.None
+    }
+    let dev = ap_build_device_view(state, rec)
+    if dev.kind != "camera" && !ap_record_is_camera_capable(rec) {
+        return Option<wrath_core.Event>.None
+    }
+    let key = wrath_core.RetainedKey {
+        path: rec.path.clone()
+        schema: wrath_core.SchemaName { name: "camera.snapshot", major: 1u16 }
+    }
+    let .Some(ev) = state.kernel.retained.get_cloned(key) else {
+        return Option<wrath_core.Event>.None
+    }
+    if ev.thing_id != rec.thing_id || ev.path != rec.path || ev.provenance.principal_id != rec.owner_id {
+        return Option<wrath_core.Event>.None
+    }
+    .Some(move ev)
+}
+
+/// Decodes inline validated JPEG bytes from a camera's retained `camera.snapshot@1` fact when present.
+pub fn resolve_device_snapshot_jpeg(state: ApiState, id: str) -> Option<Vec<u8>> fails { ApiError } {
+    let .Some(ev) = resolve_device_snapshot_fact(state, id)? else {
+        return Option<Vec<u8>>.None
+    }
+    let obj_opt: Option<std.json.Value> = try {
+        let parsed = std.json.decode_value_bytes(ev.payload_json, std.json.MAX_VALUE_DEPTH)?
+        if parsed.is_object() { .Some(move parsed) } else { Option<std.json.Value>.None }
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let raw_b64_opt: Option<str> = match ap_fact_str(obj_opt, "jpeg_b64") {
+        .Some(s) => .Some(move s)
+        .None => match ap_fact_str(obj_opt, "data_b64") {
+            .Some(s) => .Some(move s)
+            .None => ap_fact_str(obj_opt, "image_b64")
+        }
+    }
+    let .Some(raw_b64) = raw_b64_opt else {
+        return Option<Vec<u8>>.None
+    }
+    let b64 = if raw_b64.starts_with("data:image/jpeg;base64,") && raw_b64.len() > 23u64 {
+        raw_b64[23u64..raw_b64.len()].clone()
+    } else {
+        raw_b64.clone()
+    }
+    let dec_res: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)
+    match dec_res {
+        Result.Ok { value: bytes } => {
+            if is_valid_jpeg_bytes(bytes) {
+                .Some(move bytes)
+            } else {
+                Option<Vec<u8>>.None
+            }
+        }
+        Result.Err { .. } => Option<Vec<u8>>.None
+    }
+}
+
+/// Builds a binary `200 image/jpeg` response for valid JPEG bytes, or `404 not_found` JSON bytes otherwise.
+pub fn snapshot_bytes_response(jpeg_opt: Option<Vec<u8>>) -> BinaryHttpResponse {
+    if jpeg_opt is .Some(bytes) {
+        if is_valid_jpeg_bytes(bytes) {
+            return BinaryHttpResponse {
+                status: 200u16
+                content_type: "image/jpeg"
+                headers: [HttpHeader { name: "Cache-Control", value: "no-store" }]
+                body: bytes.clone()
+            }
+        }
+    }
+    let err = error_response(404u16, "not_found", "No snapshot is available for that device.")
+    let err_bytes: Vec<u8> = Vec.new<u8>()
+    err_bytes.push_bytes(err.body)
+    BinaryHttpResponse {
+        status: 404u16
+        content_type: "application/json"
+        headers: []
+        body: move err_bytes
+    }
+}
+
+/// Returns true iff `principal_id` is authorized to read `camera.snapshot@1` for `id` at `now_ns`.
+priv fn ap_caller_can_read_device_snapshot(
+    state: ApiState,
+    id: str,
+    principal_id: str,
+    now_ns: i64,
+) -> bool fails { ApiError } {
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    if ap_find_thing_id(state, id)? is .Some(tid) {
+        if state.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+            let snap_schema = wrath_core.SchemaName { name: "camera.snapshot", major: 1u16 }
+            return ap_caller_can_read_event_at(state, principal_id, rec.path, snap_schema, now_ns)
+        }
+    }
+    ap_caller_has_any_read_grant(state, principal_id, now_ns)
+}
+
+/// Handles GET /v1/devices/{id}/snapshot returning raw JPEG bytes (`200 image/jpeg`), `403`, or `404 not_found`.
+pub fn handle_get_device_snapshot_bytes(state: ApiState, id: str) -> BinaryHttpResponse fails { ApiError } {
+    let pid = ap_effective_bearer_principal_id(state)
+    if !ap_caller_can_read_device_snapshot(state, id, pid, state.kernel.clock.last_ns)? {
+        let err = ap_forbidden("Caller is not allowed to read camera snapshots.")
+        let err_bytes: Vec<u8> = Vec.new<u8>()
+        err_bytes.push_bytes(err.body)
+        return BinaryHttpResponse {
+            status: 403u16
+            content_type: "application/json"
+            headers: []
+            body: move err_bytes
+        }
+    }
+    snapshot_bytes_response(resolve_device_snapshot_jpeg(state, id)?)
+}
+
+/// Handles GET /v1/devices/{id}/snapshot in the UTF-8 router (`200 image/jpeg` with base64 body
+/// when inline JPEG bytes are present, or `404 not_found`; daemon callers with raw sockets should
+/// use `resolve_device_snapshot_fact` / `handle_get_device_snapshot_bytes` / `snapshot_bytes_response`).
+pub fn handle_get_device_snapshot(state: ApiState, id: str) -> HttpResponse fails { ApiError } {
+    ap_handle_get_device_snapshot_for_caller(state, id, ap_effective_bearer_principal_id(state), state.kernel.clock.last_ns)?
+}
+
+/// Handles GET /v1/devices/{id}/snapshot after verifying `principal_id` may read snapshots for `id`.
+priv fn ap_handle_get_device_snapshot_for_caller(
+    state: ApiState,
+    id: str,
+    principal_id: str,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    if !ap_caller_can_read_device_snapshot(state, id, principal_id, now_ns)? {
+        return ap_forbidden("Caller is not allowed to read camera snapshots.")
+    }
+    if resolve_device_snapshot_jpeg(state, id)? is .Some(bytes) {
+        return HttpResponse {
+            status: 200u16
+            content_type: "image/jpeg"
+            headers: [
+                HttpHeader { name: "Cache-Control", value: "no-store" },
+                HttpHeader { name: AP_SNAPSHOT_ENCODING_HEADER, value: "base64" },
+            ]
+            body: std.enc.base64_str(bytes, std.enc.Base64.Standard)
+        }
+    }
+    error_response(404u16, "not_found", "No snapshot is available for that device.")
+}
+
+/// Handles GET /v1/devices/{id}/schema returning JSON Schemas for traits associated with one device.
+pub fn handle_get_device_schema(state: ApiState, id: str) -> HttpResponse fails { ApiError } {
+    ap_handle_get_device_schema_for_caller(state, id, ap_effective_bearer_principal_id(state), state.kernel.clock.last_ns)?
+}
+
+/// Handles GET /v1/devices/{id}/schema after verifying `principal_id` may read `id` at `now_ns`.
+priv fn ap_handle_get_device_schema_for_caller(
+    state: ApiState,
+    id: str,
+    principal_id: str,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let found_id = ap_find_thing_id(state, id)?
+    if found_id is .Some(tid) {
+        if state.kernel.paths.by_id.get_view(tid) is .Some(rec) {
+            if !ap_caller_can_read_path_at(state, principal_id, rec.path.raw, now_ns) {
+                return ap_forbidden("Caller is not allowed to read this device schema.")
+            }
+            let thing_id_text = wrath_core.uuid_to_canonical(rec.thing_id.id)
+            let path_raw = rec.path.raw.clone()
+            let emitted_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            let accepted_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            let all_tags: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            let is_admin = ap_is_root_or_admin(state, principal_id)
+            for s in rec.schemas_emitted {
+                if is_admin || ap_caller_can_read_event_at(state, principal_id, rec.path, s, now_ns) {
+                    let tag = wrath_core.schema_name_text(s)
+                    let _ = emitted_set.insert(tag.clone())
+                    let _ = all_tags.insert(move tag)
+                }
+            }
+            for s in rec.schemas_accepted {
+                if is_admin || ap_caller_can_read_event_at(state, principal_id, rec.path, s, now_ns) {
+                    let tag = wrath_core.schema_name_text(s)
+                    let _ = accepted_set.insert(tag.clone())
+                    let _ = all_tags.insert(move tag)
+                }
+            }
+            let caller_opt = if is_admin { Option<str>.None } else { Option<str>.Some(principal_id.clone()) }
+            let facts = ap_collect_thing_facts_for_caller(state, rec.thing_id, path_raw, caller_opt, now_ns)
+            for fact in facts {
+                let _ = all_tags.insert(fact.trait_tag.clone())
+            }
+
+            let trait_tags = all_tags.to_vec_cloned()
+            let emitted_tags = emitted_set.to_vec_cloned()
+            let accepted_tags = accepted_set.to_vec_cloned()
+
+            let schema_tags: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            for tag in trait_tags {
+                let _ = schema_tags.insert(tag.clone())
+                if state.registry.by_tag.get_view(tag) is .Some(spec) {
+                    if spec.request_schema is .Some(req_tag) {
+                        if is_admin || ap_caller_can_read_schema_at(state, principal_id, path_raw, req_tag, now_ns) {
+                            let _ = schema_tags.insert(req_tag.clone())
+                        }
+                    }
+                }
+            }
+            let ordered_schema_tags = schema_tags.to_vec_cloned()
+
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("thing_id", thing_id_text)
+            w.field_str("path", path_raw)
+            w.key("traits")
+            w.begin_array()
+            for tag in trait_tags {
+                w.str(tag)
+            }
+            w.end_array()
+            w.key("schemas_emitted")
+            w.begin_array()
+            for tag in emitted_tags {
+                w.str(tag)
+            }
+            w.end_array()
+            w.key("schemas_accepted")
+            w.begin_array()
+            for tag in accepted_tags {
+                w.str(tag)
+            }
+            w.end_array()
+            w.key("schemas")
+            w.begin_object()
+            for stag in ordered_schema_tags {
+                if state.registry.by_tag.get_view(stag) is .Some(spec) {
+                    let schema_json = wrath_traits.emit_trait_schema_json(spec)
+                    try {
+                        w.field_raw(stag, schema_json)?
+                    } catch {
+                        std.json.Bad { .. } => fail .TraitFailed { detail: "failed to encode schema for $stag" }
+                    }
+                } else {
+                    w.key(stag)
+                    w.begin_object()
+                    w.field_str("title", stag)
+                    w.field_bool("known", false)
+                    w.end_object()
+                }
+            }
+            w.end_object()
+            w.end_object()
+            return json_response(200u16, w.finish())
+        }
+    }
+    if !ap_caller_has_any_read_grant(state, principal_id, now_ns) {
+        return ap_forbidden("Caller is not allowed to read device schemas.")
+    }
+    fail .NotFound { path: id.clone() }
+}
+
+/// Handles GET /v1/schemas by returning registered trait and kernel schema descriptors.
+pub fn handle_list_schemas(state: ApiState) -> HttpResponse {
+    ap_handle_list_schemas_for_caller(state, ap_effective_bearer_principal_id(state), state.kernel.clock.last_ns)
+}
+
+/// Handles GET /v1/schemas requiring root/admin or at least one active Subscribe grant.
+priv fn ap_handle_list_schemas_for_caller(state: ApiState, principal_id: str, now_ns: i64) -> HttpResponse {
+    if !ap_caller_has_any_read_grant(state, principal_id, now_ns) {
+        return ap_forbidden("Caller is not allowed to list schemas.")
+    }
+    let all_tags: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let reg_tags = state.registry.by_tag.keys_cloned()
+    for t in reg_tags {
+        let _ = all_tags.insert(t.clone())
+    }
+    let kernel_map: std.BTreeMap<str, wrath_core.SchemaEntry> = std.BTreeMap.new<str, wrath_core.SchemaEntry>()
+    state.kernel.schemas.entries.for_each(|sn: wrath_core.SchemaName, entry: wrath_core.SchemaEntry| {
+        let tag = wrath_core.schema_name_text(sn)
+        let _ = all_tags.insert(tag.clone())
+        kernel_map.insert(move tag, entry.clone())
+    })
+    let ordered = all_tags.to_vec_cloned()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("schemas")
+    w.begin_array()
+    let is_admin = ap_is_root_or_admin(state, principal_id)
+    for tag in ordered {
+        if !is_admin && !ap_caller_can_read_any_path_for_schema(state, principal_id, tag, now_ns) {
+            continue
+        }
+        w.begin_object()
+        w.field_str("name", tag)
+        if state.registry.by_tag.get_view(tag) is .Some(spec) {
+            let is_retained = spec.retention == wrath_traits.Retention.Retained
+            let safety = match spec.control {
+                wrath_traits.TraitControl.ReadOnly => wrath_traits.SafetyClass.Standard
+                wrath_traits.TraitControl.Writable { safety: s, .. } => s
+            }
+            let schema_json = wrath_traits.emit_trait_schema_json(spec)
+            w.field_bool("retained", is_retained)
+            w.field_bool("ephemeral", !is_retained)
+            w.field_str("safety", ap_safety_wire(safety))
+            ap_write_raw_object_field(mut w, "json_schema", schema_json)
+            w.field_str("description", spec.description)
+        } else {
+            let is_retained = false
+            let safety_str = "standard"
+            if kernel_map.get_cloned(tag) is .Some(entry) {
+                is_retained = entry.retention == wrath_traits.Retention.Retained
+                safety_str = ap_safety_wire(entry.safety)
+            }
+            w.field_bool("retained", is_retained)
+            w.field_bool("ephemeral", !is_retained)
+            w.field_str("safety", safety_str)
+            w.key("json_schema")
+            w.begin_object()
+            w.field_str("title", tag)
+            w.field_bool("known", false)
+            w.end_object()
+            w.field_str("description", "")
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles POST /v1/requests/preview for an authenticated caller without mutating kernel state,
+/// resolving `path` (`require_path=true`) and returning Rust `ActuationPlan`.
+pub fn handle_request_preview_for_auth(
+    state: ApiState,
+    body: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    let cmd = ap_parse_command_request(body, true)?
+    let .Some(path_raw) = cmd.path else {
+        fail .BadRequest { detail: "missing path in request body" }
+    }
+    let path = try {
+        wrath_core.parse_thing_path(path_raw)?
+    } catch {
+        err => fail .CoreFailed { detail: std.text.show(err) }
+    }
+    let schema = try {
+        wrath_core.parse_schema_name(cmd.schema)?
+    } catch {
+        err => fail .CoreFailed { detail: std.text.show(err) }
+    }
+    let .Some(tid) = state.kernel.paths.by_path.get_cloned(path) else {
+        return error_response(
+            400u16,
+            "unknown_path",
+            "That device is not known to the hub. It may have been removed or renamed.",
+        )
+    }
+    let value_out_of_range = match ap_validate_request_payload(state.registry, cmd.schema, cmd.payload_json)? {
+        .Some(_) => true
+        .None => false
+    }
+    let eff_taint = wrath_core.merge_taint(taint, ap_caused_by_taint(state, cmd.caused_by))
+    let w: std.json.Writer = std.json.Writer.new()
+    ap_write_actuation_plan(mut w, state, tid, path, schema, value_out_of_range, actor_id, eff_taint, now_ns)
+    json_response(200u16, w.finish())
+}
+
+/// Returns `(is_system, is_llm)` flags for `actor_id` from session downgrade state, kernel principals,
+/// and agent token roles (never elevating `guest` or stale-`Llm` reminted non-agent roles to `is_llm`).
+priv fn ap_actor_flags(state: ApiState, actor_id: str) -> (bool, bool) {
+    if ap_is_guest_role(state, actor_id) {
+        return (false, false)
+    }
+    if state.auth_agent_downgraded {
+        return (false, true)
+    }
+    let is_system = false
+    if state.kernel.principals.get_view(actor_id) is .Some(p) {
+        is_system = p.kind == wrath_core.PrincipalKind.System
+    }
+    let is_llm = ap_is_agent_caller_for(state, actor_id, false)
+    (is_system, is_llm)
+}
+
+/// Evaluates the shared actuation gate `(hazard, protected, grant_eff, refusal_reason)` used by
+/// `/v1/requests/preview`, `/v1/requests`, `/v1/send`, `/v1/approvals`, and `/v1/scenes/{id}/activate`.
+/// Enforces `family` (`critical_rule == "ask_first"`) `Ask` on critical targets before a broad `Allow`.
+priv fn ap_evaluate_actuation_gate(
+    state: ApiState,
+    tid: wrath_core.ThingId,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    value_out_of_range: bool,
+    actor_id: str,
+    eff_taint: wrath_core.Taint,
+    now_ns: i64,
+) -> (str, bool, wrath_core.GrantEffect, Option<str>) {
+    let tag = wrath_core.schema_name_text(schema)
+    let (hazard, protected) = ap_resolve_request_hazard(state, tid, schema, tag)
+    let (is_system, is_llm) = ap_actor_flags(state, actor_id)
+    let is_guest = ap_is_guest_role(state, actor_id)
+    let raw_grant_eff = if is_system {
+        wrath_core.GrantEffect.Allow
+    } else {
+        wrath_core.grant_evaluate(
+            state.kernel.grants,
+            actor_id,
+            wrath_core.BusAction.Request,
+            path,
+            schema,
+            eff_taint,
+            now_ns,
+        )
+    }
+    let role_opt = if state.auth_agent_downgraded {
+        Option<str>.None
+    } else {
+        ap_principal_token_role(state, actor_id)
+    }
+    let is_ask_first = !is_system
+        && !is_llm
+        && !is_guest
+        && ap_critical_rule_for_role(role_opt) == .Some("ask_first")
+    let grant_eff = if is_ask_first
+        && hazard == "critical"
+        && raw_grant_eff == wrath_core.GrantEffect.Allow
+    {
+        wrath_core.GrantEffect.Ask
+    } else {
+        raw_grant_eff
+    }
+    let tainted_external = eff_taint == wrath_core.Taint.ExternalUntrusted
+    let refusal_reason: Option<str> = if !is_system
+        && tainted_external
+        && (is_llm || grant_eff == wrath_core.GrantEffect.Ask || protected || (hazard == "critical" && is_ask_first))
+    {
+        .Some("tainted_causal_chain")
+    } else if !is_system && hazard == "critical" && (is_llm || is_guest) {
+        .Some("critical_target_forbidden")
+    } else if !is_system && grant_eff == wrath_core.GrantEffect.Deny {
+        .Some("grant_denied")
+    } else if value_out_of_range {
+        .Some("value_out_of_range")
+    } else {
+        Option<str>.None
+    }
+    (hazard, protected, grant_eff, move refusal_reason)
+}
+
+/// Evaluates policy/grants for `(tid, path, schema)` and writes Rust `ActuationPlan` JSON into `w`.
+priv fn ap_write_actuation_plan(
+    mut w: std.json.Writer,
+    state: ApiState,
+    tid: wrath_core.ThingId,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+    value_out_of_range: bool,
+    actor_id: str,
+    eff_taint: wrath_core.Taint,
+    now_ns: i64,
+) {
+    let tag = wrath_core.schema_name_text(schema)
+    let clamps = ap_collect_clamps(state.registry, tag)
+    let (hazard, protected, grant_eff, refusal_reason) = ap_evaluate_actuation_gate(
+        state,
+        tid,
+        path,
+        schema,
+        value_out_of_range,
+        actor_id,
+        eff_taint,
+        now_ns,
+    )
+    let now_ms: u64 = if now_ns > 0i64 {
+        (now_ns / 1_000_000i64).to_u64()
+    } else {
+        0u64
+    }
+    w.begin_object()
+    w.key("revision")
+    w.begin_object()
+    w.key("thing_id")
+    w.begin_object()
+    w.field_str("id", wrath_core.uuid_to_canonical(tid.id))
+    w.field_u64("generation", 1u64)
+    w.end_object()
+    w.field_u64("state_rev", state.kernel.changes.seq)
+    w.end_object()
+    w.field_str("hazard", hazard)
+    w.field_bool("protected", protected)
+    w.key("gate")
+    w.begin_object()
+    if refusal_reason is .Some(reason) {
+        w.field_str("gate", "refuse")
+        w.key("refusal")
+        w.begin_object()
+        w.field_str("reason", reason)
+        w.end_object()
+    } else if grant_eff == wrath_core.GrantEffect.Ask {
+        w.field_str("gate", "ask")
+        w.field_bool("explicit", false)
+        w.field_u64("ttl_ms", AP_APPROVAL_WAIT_MS)
+    } else {
+        w.field_str("gate", "allow")
+    }
+    w.end_object()
+    w.field_null("rate_remaining")
+    w.field_null("active_override")
+    w.field_u64("now_ms", now_ms)
+    w.key("clamps")
+    w.begin_array()
+    for c in clamps {
+        w.begin_object()
+        w.field_str("field", c.field)
+        w.field_f64("min", c.min)
+        w.field_f64("max", c.max)
+        w.field_bool("integral", c.integral)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Writes the `"policies"` array matching Rust `Vec<DevicePolicy>` for `GET /v1/devices?policy=true`.
+priv fn ap_write_device_policies(
+    mut w: std.json.Writer,
+    state: ApiState,
+    paths: Vec<str>,
+    actor_id: str,
+    taint: wrath_core.Taint,
+    now_ns: i64,
+) {
+    w.key("policies")
+    w.begin_array()
+    for path_raw in paths {
+        let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+        let .Some(tid) = state.kernel.paths.by_path.get_cloned(tp) else { continue }
+        let .Some(rec) = state.kernel.paths.by_id.get_cloned(tid) else { continue }
+        let (hazard, _protected) = ap_resolve_thing_hazard(state, tid)
+        w.begin_object()
+        w.field_str("id", wrath_core.uuid_to_canonical(tid.id))
+        w.field_str("hazard", hazard)
+        w.field_null("active_override")
+        w.key("commands")
+        w.begin_array()
+        for s in rec.schemas_accepted {
+            if !ap_caller_can_read_event_at(state, actor_id, rec.path, s, now_ns) {
+                continue
+            }
+            let tag = wrath_core.schema_name_text(s)
+            w.begin_object()
+            w.field_str("schema", tag)
+            w.key("plan")
+            ap_write_actuation_plan(mut w, state, tid, rec.path, s, false, actor_id, taint, now_ns)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Handles POST /v1/requests/preview without mutating kernel state using default loopback bearer auth.
+pub fn handle_request_preview(state: ApiState, body: str) -> HttpResponse fails { ApiError } {
+    handle_request_preview_for_auth(state, body, ApiAuthClass.Bearer, true, state.kernel.clock.last_ns)?
+}
+
+/// Handles POST /v1/requests directly by building KernelInput.Request server-side and stepping wrath_core.
+pub fn handle_submit_request(mut state: ApiState, body: str, now_ns: i64) -> HttpResponse fails { ApiError } {
+    let auth_class = match state.bearer_token {
+        .None => fail .Unauthorized
+        .Some(tok) => {
+            if tok.len() == 0u64 || std.text.trim(tok).len() == 0u64 {
+                fail .Unauthorized
+            }
+            ApiAuthClass.Bearer
+        }
+    }
+    ap_submit_request_for_auth(mut state, body, auth_class, true, now_ns)?
+}
+
+/// Returns true iff byte b is in ASCII [a-z0-9].
+priv fn ap_is_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Validates a plugin folder identifier (lowercase ASCII, no traversal or reserved names).
+pub fn validate_plugin_folder_id(name: str) fails { PluginFolderError } {
+    let n = name.len()
+    if n == 0u64 {
+        fail .Empty
+    }
+    if n > AP_MAX_PLUGIN_FOLDER_LEN {
+        fail .TooLong { len: n, max_len: AP_MAX_PLUGIN_FOLDER_LEN }
+    }
+    if name == "." || name == ".." {
+        fail .PathTraversal
+    }
+    if name == ".prev" || name == "node_modules" {
+        fail .ReservedName { name: name.clone() }
+    }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' {
+            fail .PathTraversal
+        }
+    }
+    let first = name.byte(0u64)
+    if !ap_is_lower_alnum(first) {
+        fail .InvalidChar { ch: first }
+    }
+    for i in 1u64..n {
+        let b = name.byte(i)
+        if !ap_is_lower_alnum(b) && b != '_' && b != '-' {
+            fail .InvalidChar { ch: b }
+        }
+    }
+}

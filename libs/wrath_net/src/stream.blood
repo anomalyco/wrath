@@ -1,0 +1,745 @@
+namespace wrath_net
+
+/// Default and hard maximum NDJSON line length for `TlsLineStream` (256 KiB).
+pub const NET_TLS_LINE_MAX_BYTES: u64 = 262144u64
+
+/// Default raw-byte idle watchdog timeout for persistent `TlsSseStream` connections (60 seconds).
+pub const NET_TLS_SSE_IDLE_TIMEOUT_MS: u64 = 60000u64
+
+/// Incremental HTTP/1.1 chunked decoder state: expecting `<hex>[;ext]\r\n`.
+priv const NT_ST_CHUNK_SIZE: u8 = 0u8
+/// Incremental HTTP/1.1 chunked decoder state: copying chunk payload bytes.
+priv const NT_ST_CHUNK_DATA: u8 = 1u8
+/// Incremental HTTP/1.1 chunked decoder state: expecting trailing `\r\n` after chunk payload.
+priv const NT_ST_CHUNK_DATA_CRLF: u8 = 2u8
+/// Incremental HTTP/1.1 chunked decoder state: consuming trailer lines after `0\r\n`.
+priv const NT_ST_CHUNK_TRAILERS: u8 = 3u8
+/// Incremental HTTP/1.1 chunked decoder state: terminating CRLF observed.
+priv const NT_ST_CHUNK_DONE: u8 = 4u8
+
+/// Outcome of polling a single newline-delimited frame from `TlsLineStream`.
+@derive(Eq, Show, std.Json)
+pub enum TlsLinePoll {
+    Line { line: str }
+    WouldBlock
+    Eof
+}
+
+/// Outcome of polling a single Server-Sent Events message from `TlsSseStream`.
+@derive(Eq, Show, std.Json)
+pub enum TlsSsePoll {
+    Event { message: SseMessage }
+    WouldBlock
+    Eof
+}
+
+/// Non-blocking newline-delimited (NDJSON) stream over a pinned TLS 1.2/1.3 (mTLS) connection.
+@derive(Eq, Show, std.Json)
+pub struct TlsLineStream {
+    pub conn: wrath_hw.TlsCompatConn
+    pub rx_buf: Vec<u8>
+    pub max_line_bytes: u64
+    pub eof: bool
+    pub last_rx_ns: u64
+}
+
+/// Non-blocking persistent SSE stream over pinned TLS 1.2/1.3 with a raw-byte idle watchdog.
+@derive(Eq, Show, std.Json)
+pub struct TlsSseStream {
+    pub conn: wrath_hw.TlsCompatConn
+    pub is_chunked: bool
+    pub raw_buf: Vec<u8>
+    pub chunk_state: u8
+    pub chunk_remaining: u64
+    pub chunk_trailers: u32
+    pub chunk_trailer_bytes: u64
+    pub content_remaining: Option<u64>
+    pub sse_buf: Vec<u8>
+    pub queued: Vec<SseMessage>
+    pub queued_head: u64
+    pub max_frame_bytes: u64
+    pub idle_timeout_ms: u64
+    pub last_raw_rx_ns: u64
+    pub last_event_id: Option<str>
+    pub eof: bool
+}
+
+/// Parsed HTTP/1.1 response header state captured when opening a `TlsSseStream`.
+priv struct NtStSseInit {
+    is_chunked: bool
+    content_remaining: Option<u64>
+    initial_body: Vec<u8>
+    last_raw_rx_ns: u64
+}
+
+/// Parsed chunk-size line header with wire byte count consumed.
+priv struct NtStChunkHeader {
+    size: u64
+    consumed: u64
+}
+
+/// Parsed chunk-trailer line header with wire byte count consumed.
+priv struct NtStTrailerLine {
+    line_len: u64
+    consumed: u64
+}
+
+/// Volatile-zeroizes and empties a byte vector.
+priv fn nt_st_zeroize_vec(mut v: Vec<u8>) {
+    let raw: Vec<u8> = std.mem.replace<Vec<u8>>(mut v, Vec.new<u8>())
+    let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move raw)
+    std.bytes.Bytes.zeroize(mut b)
+}
+
+/// Drops the first `count` bytes from `v` in place.
+priv fn nt_st_drop_prefix_inplace(mut v: Vec<u8>, count: u64) {
+    let next: Vec<u8> = nt_drop_prefix_vec(v, count)
+    let _ = std.mem.replace<Vec<u8>>(mut v, move next)
+}
+
+/// Appends all bytes of `src` onto `dst`.
+priv fn nt_st_append_vec(mut dst: Vec<u8>, src: Vec<u8>) {
+    let slice: [u8] = src.view_of()
+    dst.push_bytes(slice)
+}
+
+/// Copies the first `count` bytes of `v` into a fresh owned `Vec<u8>`.
+priv fn nt_st_copy_prefix(v: Vec<u8>, count: u64) -> Vec<u8> {
+    let slice: [u8] = v.view_of()
+    nt_slice_to_vec(slice[0u64..count])
+}
+
+/// Finds the first occurrence of `target` byte in `v` starting at `from`.
+priv fn nt_st_vec_find_byte(v: Vec<u8>, from: u64, target: u8) -> Option<u64> {
+    let slice: [u8] = v.view_of()
+    nt_find_byte(slice, from, target)
+}
+
+/// Returns the index just past the last LF byte in `v`, or 0 when absent.
+priv fn nt_st_vec_last_lf_end(v: Vec<u8>) -> u64 {
+    let slice: [u8] = v.view_of()
+    nt_last_lf_end(slice)
+}
+
+/// Decodes the first `len` bytes of `v` as UTF-8 or fails `NetError.Malformed`.
+priv fn nt_st_vec_utf8_prefix(v: Vec<u8>, len: u64, label: str) -> str fails { NetError } {
+    let slice: [u8] = v.view_of()
+    nt_utf8_or_malformed(slice[0u64..len], label)?
+}
+
+/// Clamps `max_line_bytes` (0 defaults to `NET_TLS_LINE_MAX_BYTES`; capped at 256 KiB).
+priv fn nt_st_effective_max_line(max_line_bytes: u64) -> u64 {
+    if max_line_bytes == 0u64 {
+        NET_TLS_LINE_MAX_BYTES
+    } else {
+        std.num.min<u64>(max_line_bytes, NET_TLS_LINE_MAX_BYTES)
+    }
+}
+
+/// Clamps `idle_timeout_ms` (0 defaults to 60s; capped at `NT_MAX_TIMEOUT_MS`).
+priv fn nt_st_effective_idle_ms(idle_timeout_ms: u64) -> u64 {
+    if idle_timeout_ms == 0u64 {
+        NET_TLS_SSE_IDLE_TIMEOUT_MS
+    } else {
+        std.num.min<u64>(idle_timeout_ms, NT_MAX_TIMEOUT_MS)
+    }
+}
+
+/// Pops one complete `\n`-delimited line (stripping optional `\r`) from `stream.rx_buf`.
+priv fn nt_st_line_pop(mut stream: TlsLineStream) -> Option<str> fails { NetError } {
+    match nt_st_vec_find_byte(stream.rx_buf, 0u64, 10u8) {
+        Option.Some(nl) => {
+            let content_len: u64 = if nl > 0u64 && stream.rx_buf[nl - 1u64] == 13u8 {
+                nl - 1u64
+            } else {
+                nl
+            }
+            if content_len > stream.max_line_bytes {
+                fail NetError.BodyTooLarge { len: content_len, limit: stream.max_line_bytes }
+            }
+            let line: str = nt_st_vec_utf8_prefix(stream.rx_buf, content_len, "TLS line stream")?
+            nt_st_drop_prefix_inplace(mut stream.rx_buf, nl + 1u64)
+            Option<str>.Some(move line)
+        }
+        Option.None => {
+            let len: u64 = stream.rx_buf.len()
+            let max_unterm: u64 = if len > 0u64 && stream.rx_buf[len - 1u64] == 13u8 {
+                nt_sat_add(stream.max_line_bytes, 1u64)
+            } else {
+                stream.max_line_bytes
+            }
+            if len > max_unterm {
+                fail NetError.BodyTooLarge { len: len, limit: stream.max_line_bytes }
+            }
+            Option<str>.None
+        }
+    }
+}
+
+/// Wraps an already-established `TlsCompatConn` in a non-blocking `TlsLineStream`.
+pub fn tls_line_stream_from_conn(
+    move conn: wrath_hw.TlsCompatConn,
+    max_line_bytes: u64,
+) -> TlsLineStream needs { std.sys.Clock } {
+    let eof: bool = !conn.is_open
+    TlsLineStream {
+        conn: move conn
+        rx_buf: Vec.new<u8>()
+        max_line_bytes: nt_st_effective_max_line(max_line_bytes)
+        eof: eof
+        last_rx_ns: std.sys.Clock.now()
+    }
+}
+
+/// Opens a pinned TLS 1.2/1.3 (mTLS) `TlsLineStream` (for Lutron LEAP NDJSON).
+/// Validates `host:port` against `policy` under scheme `"tcp"` (matching `wrathd` egress rules).
+pub fn tls_line_stream_connect(
+    host: str,
+    port: u16,
+    policy: wrath_sdk.EgressPolicy,
+    opts: TlsRequestOpts,
+) -> TlsLineStream needs { std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if port == 0u16 {
+        fail NetError.Malformed { detail: "TLS stream port must be > 0" }
+    }
+    let norm_host: str = nt_tls_parse_host(host)?
+    let timeout_ms: u64 = nt_tls_effective_timeout_ms(0u64, opts.timeout_ms, policy)
+    let connect_ms: u64 = nt_tls_effective_connect_ms(opts.timeout_ms, policy, timeout_ms)
+    let tls_sni: str = nt_tls_effective_server_name(norm_host, opts)
+    let _pre_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config(tls_sni, "", port, opts, connect_ms)?
+    let addrs: Vec<str> = resolve_and_pin_host(policy, norm_host, port, "tcp")?
+    let pinned_ip: str = nt_tls_first_ip_literal(addrs, norm_host)?
+    let conn: wrath_hw.TlsCompatConn = nt_tls_connect_pinned(tls_sni, pinned_ip, port, opts, connect_ms)?
+    tls_line_stream_from_conn(move conn, NET_TLS_LINE_MAX_BYTES)
+}
+
+/// Writes one newline-terminated UTF-8 line to `stream`, rejecting embedded CR, LF, or NUL bytes.
+pub fn tls_line_stream_send_line(
+    mut stream: TlsLineStream,
+    line: str,
+    timeout_ms: u64,
+) needs { std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if stream.eof || !stream.conn.is_open {
+        fail NetError.Io { detail: "tls_line_send: stream is closed" }
+    }
+    if line.len() > stream.max_line_bytes {
+        fail NetError.BodyTooLarge { len: line.len(), limit: stream.max_line_bytes }
+    }
+    if nt_has_ctl_crlf_nul(line) {
+        fail NetError.Malformed { detail: "TLS line must not contain CR, LF, or NUL" }
+    }
+    let eff_ms: u64 = effective_timeout_ms(timeout_ms, 0u64)
+    let deadline_ns: u64 = nt_deadline_ns(eff_ms)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    wire.push_str(line)
+    wire.push_byte(10u8)
+    defer std.bytes.Bytes.zeroize(mut wire)
+    let wire_slice: [u8] = wire.view_of()
+    nt_tls_write_all(mut stream.conn, wire_slice, deadline_ns, eff_ms)?
+}
+
+/// Appends raw received bytes into `stream.rx_buf` and updates `last_rx_ns` when non-empty.
+priv fn nt_st_line_feed(mut stream: TlsLineStream, data: [u8]) needs { std.sys.Clock } {
+    if data.len() > 0u64 {
+        stream.last_rx_ns = std.sys.Clock.now()
+        stream.rx_buf.push_bytes(data)
+    }
+}
+
+/// Polls one complete line from `stream` (pass `timeout_ms == 0` for non-blocking poll).
+pub fn tls_line_stream_read_line(
+    mut stream: TlsLineStream,
+    timeout_ms: u64,
+) -> TlsLinePoll needs { std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if nt_st_line_pop(mut stream)? is Option.Some(line) {
+        return TlsLinePoll.Line { line: move line }
+    }
+    if stream.eof || !stream.conn.is_open {
+        if stream.rx_buf.len() > 0u64 {
+            fail NetError.Malformed { detail: "EOF with unterminated TLS line" }
+        }
+        return TlsLinePoll.Eof
+    }
+    let bounded_ms: u64 = std.num.min<u64>(timeout_ms, NT_MAX_TIMEOUT_MS)
+    let deadline_ns: u64 = nt_deadline_ns(bounded_ms)
+    loop {
+        let step_ms: u64 = if bounded_ms == 0u64 {
+            0u64
+        } else {
+            let rem_ms: u64 = nt_tls_remaining_ms_or_zero(deadline_ns)
+            if rem_ms == 0u64 {
+                return TlsLinePoll.WouldBlock
+            }
+            std.num.min<u64>(rem_ms, NT_TLS_POLL_SLICE_MS)
+        }
+        let max_buf: u64 = nt_sat_add(stream.max_line_bytes, 2u64)
+        let room: u64 = std.u64.saturating_sub(max_buf, stream.rx_buf.len())
+        let want: u64 = std.num.min<u64>(NT_RECV_CHUNK_BYTES, if room == 0u64 { 1u64 } else { room })
+        let got: Option<Vec<u8>> = try {
+            wrath_hw.tls_compat_read(mut stream.conn, want, step_ms)?
+        } catch {
+            err => fail nt_map_tls_err(err, "tls_line_read", bounded_ms)
+        }
+        match move got {
+            Option.None => {
+                stream.eof = true
+                if stream.rx_buf.len() > 0u64 {
+                    fail NetError.Malformed { detail: "EOF with unterminated TLS line" }
+                }
+                return TlsLinePoll.Eof
+            }
+            Option.Some(chunk) => {
+                let c_slice: [u8] = chunk.view_of()
+                nt_st_line_feed(mut stream, c_slice)
+                if nt_st_line_pop(mut stream)? is Option.Some(line) {
+                    return TlsLinePoll.Line { line: move line }
+                }
+            }
+        }
+        if bounded_ms == 0u64 {
+            return TlsLinePoll.WouldBlock
+        }
+    }
+}
+
+/// Closes `stream`'s underlying TLS connection and zeroizes buffered bytes.
+pub fn tls_line_stream_close(mut stream: TlsLineStream) needs { wrath_hw.WrathHwSys } {
+    wrath_hw.tls_compat_close(mut stream.conn)
+    stream.eof = true
+    nt_st_zeroize_vec(mut stream.rx_buf)
+}
+
+/// Inspects `raw_buf` for a complete HTTP/1.1 chunk-size line.
+priv fn nt_st_peek_chunk_header(raw_buf: Vec<u8>) -> Option<NtStChunkHeader> fails { NetError } {
+    let raw: [u8] = raw_buf.view_of()
+    match nt_find_crlf(raw, 0u64) {
+        Option.None => {
+            if raw.len() > NT_MAX_CHUNK_LINE_BYTES {
+                fail NetError.Malformed { detail: "chunk size line too long" }
+            }
+            Option<NtStChunkHeader>.None
+        }
+        Option.Some(crlf) => {
+            if crlf > NT_MAX_CHUNK_LINE_BYTES {
+                fail NetError.Malformed { detail: "chunk size line too long" }
+            }
+            let line: [u8] = raw[0u64..crlf]
+            if nt_bytes_has_ctl_crlf_nul(line) {
+                fail NetError.Malformed { detail: "invalid control byte in chunk size line" }
+            }
+            let semi: u64 = match nt_find_byte(line, 0u64, 59u8) {
+                Option.Some(idx) => idx
+                Option.None => line.len()
+            }
+            let size_bytes: [u8] = nt_trim_trailing_ows_bytes(line[0u64..semi])
+            let chunk_size: u64 = nt_parse_hex_u64_bytes(size_bytes)?
+            Option<NtStChunkHeader>.Some(NtStChunkHeader {
+                size: chunk_size
+                consumed: crlf + 2u64
+            })
+        }
+    }
+}
+
+/// Inspects `raw_buf` for a complete HTTP/1.1 chunked trailer line (or terminating empty line).
+priv fn nt_st_peek_trailer_line(raw_buf: Vec<u8>) -> Option<NtStTrailerLine> fails { NetError } {
+    let raw: [u8] = raw_buf.view_of()
+    match nt_find_crlf(raw, 0u64) {
+        Option.None => {
+            if raw.len() > NT_MAX_CHUNK_LINE_BYTES {
+                fail NetError.Malformed { detail: "chunked trailer line too long" }
+            }
+            Option<NtStTrailerLine>.None
+        }
+        Option.Some(crlf) => {
+            if crlf > NT_MAX_CHUNK_LINE_BYTES {
+                fail NetError.Malformed { detail: "chunked trailer line too long" }
+            }
+            let line: [u8] = raw[0u64..crlf]
+            if nt_bytes_has_ctl_crlf_nul(line) {
+                fail NetError.Malformed { detail: "invalid control byte in chunked trailer" }
+            }
+            Option<NtStTrailerLine>.Some(NtStTrailerLine {
+                line_len: crlf
+                consumed: crlf + 2u64
+            })
+        }
+    }
+}
+
+/// Parses complete SSE messages up to the last LF in `stream.sse_buf` into `stream.queued`.
+priv fn nt_st_sse_parse_pending(mut stream: TlsSseStream) fails { NetError } {
+    let safe_end: u64 = nt_st_vec_last_lf_end(stream.sse_buf)
+    if safe_end > 0u64 {
+        let text: str = nt_st_vec_utf8_prefix(stream.sse_buf, safe_end, "SSE stream")?
+        let parsed: SseParseResult = sse_parse_messages(text, stream.max_frame_bytes)?
+        for i in 0u64..parsed.messages.len() {
+            if parsed.messages[i].id is Option.Some(ev_id) {
+                stream.last_event_id = Option<str>.Some(ev_id.clone())
+            }
+            stream.queued.push(parsed.messages[i].clone())
+        }
+        if parsed.consumed > 0u64 {
+            nt_st_drop_prefix_inplace(mut stream.sse_buf, parsed.consumed)
+        }
+    }
+    if stream.sse_buf.len() > stream.max_frame_bytes {
+        fail NetError.BodyTooLarge { len: stream.sse_buf.len(), limit: stream.max_frame_bytes }
+    }
+}
+
+/// Incrementally decodes `stream.raw_buf` into `stream.sse_buf` and parses complete SSE frames.
+priv fn nt_st_sse_drain_buffers(mut stream: TlsSseStream) fails { NetError } {
+    if !stream.is_chunked {
+        nt_st_sse_parse_pending(mut stream)?
+        return
+    }
+    loop {
+        if stream.chunk_state == NT_ST_CHUNK_SIZE {
+            match nt_st_peek_chunk_header(stream.raw_buf)? {
+                Option.None => break
+                Option.Some(hdr) => {
+                    nt_st_drop_prefix_inplace(mut stream.raw_buf, hdr.consumed)
+                    if hdr.size == 0u64 {
+                        stream.chunk_state = NT_ST_CHUNK_TRAILERS
+                    } else {
+                        stream.chunk_remaining = hdr.size
+                        stream.chunk_state = NT_ST_CHUNK_DATA
+                    }
+                }
+            }
+        } else if stream.chunk_state == NT_ST_CHUNK_DATA {
+            if stream.raw_buf.len() == 0u64 {
+                break
+            }
+            let cap: u64 = nt_sat_add(stream.max_frame_bytes, 1u64)
+            let room: u64 = std.u64.saturating_sub(cap, stream.sse_buf.len())
+            if room == 0u64 {
+                fail NetError.BodyTooLarge { len: stream.sse_buf.len(), limit: stream.max_frame_bytes }
+            }
+            let avail: u64 = std.num.min<u64>(stream.raw_buf.len(), stream.chunk_remaining)
+            let take: u64 = std.num.min<u64>(avail, room)
+            let part: Vec<u8> = nt_st_copy_prefix(stream.raw_buf, take)
+            nt_st_drop_prefix_inplace(mut stream.raw_buf, take)
+            nt_st_append_vec(mut stream.sse_buf, part)
+            stream.chunk_remaining -= take
+            if stream.chunk_remaining == 0u64 {
+                stream.chunk_state = NT_ST_CHUNK_DATA_CRLF
+            }
+            nt_st_sse_parse_pending(mut stream)?
+        } else if stream.chunk_state == NT_ST_CHUNK_DATA_CRLF {
+            if stream.raw_buf.len() < 2u64 {
+                break
+            }
+            if stream.raw_buf[0u64] != 13u8 || stream.raw_buf[1u64] != 10u8 {
+                fail NetError.Malformed { detail: "missing CRLF after chunk payload" }
+            }
+            nt_st_drop_prefix_inplace(mut stream.raw_buf, 2u64)
+            stream.chunk_state = NT_ST_CHUNK_SIZE
+        } else if stream.chunk_state == NT_ST_CHUNK_TRAILERS {
+            match nt_st_peek_trailer_line(stream.raw_buf)? {
+                Option.None => break
+                Option.Some(tr) => {
+                    nt_st_drop_prefix_inplace(mut stream.raw_buf, tr.consumed)
+                    if tr.line_len == 0u64 {
+                        stream.chunk_state = NT_ST_CHUNK_DONE
+                        stream.eof = true
+                        break
+                    }
+                    if stream.chunk_trailers >= NT_MAX_CHUNK_TRAILERS {
+                        fail NetError.Malformed { detail: "too many chunked trailers" }
+                    }
+                    if tr.line_len > NT_MAX_HEADER_BYTES - stream.chunk_trailer_bytes {
+                        fail NetError.Malformed { detail: "chunked trailers exceed size limit" }
+                    }
+                    stream.chunk_trailers += 1u32
+                    stream.chunk_trailer_bytes += tr.line_len
+                }
+            }
+        } else {
+            break
+        }
+    }
+    nt_st_sse_parse_pending(mut stream)?
+}
+
+/// Feeds raw decrypted body bytes into `stream`, updating `last_raw_rx_ns` whenever non-empty.
+priv fn nt_st_sse_feed_raw(mut stream: TlsSseStream, data: [u8]) needs { std.sys.Clock } {
+    if data.len() == 0u64 {
+        return
+    }
+    stream.last_raw_rx_ns = std.sys.Clock.now()
+    let rem_opt: Option<u64> = stream.content_remaining
+    let take: u64 = match rem_opt {
+        Option.Some(rem) => {
+            let n: u64 = std.num.min<u64>(data.len(), rem)
+            stream.content_remaining = Option<u64>.Some(rem - n)
+            if rem - n == 0u64 {
+                stream.eof = true
+            }
+            n
+        }
+        Option.None => data.len()
+    }
+    if take == 0u64 {
+        return
+    }
+    if stream.is_chunked {
+        stream.raw_buf.push_bytes(data[0u64..take])
+    } else {
+        stream.sse_buf.push_bytes(data[0u64..take])
+    }
+}
+
+/// Pops the next queued `SseMessage`, resetting the queue buffer when empty.
+priv fn nt_st_sse_pop_queued(mut stream: TlsSseStream) -> Option<SseMessage> {
+    if stream.queued_head >= stream.queued.len() {
+        return Option<SseMessage>.None
+    }
+    let msg: SseMessage = stream.queued[stream.queued_head].clone()
+    stream.queued_head += 1u64
+    if stream.queued_head >= stream.queued.len() {
+        stream.queued.clear()
+        stream.queued_head = 0u64
+    }
+    Option<SseMessage>.Some(move msg)
+}
+
+/// Computes remaining raw-byte idle watchdog budget in milliseconds (0 when expired).
+priv fn nt_st_sse_idle_remaining_ms(stream: TlsSseStream) -> u64 needs { std.sys.Clock } {
+    let limit_ns: u64 = std.u64.saturating_mul(stream.idle_timeout_ms, 1_000_000u64)
+    let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), stream.last_raw_rx_ns)
+    if elapsed_ns >= limit_ns {
+        return 0u64
+    }
+    let rem_ms: u64 = (limit_ns - elapsed_ns) / 1_000_000u64
+    if rem_ms == 0u64 { 1u64 } else { rem_ms }
+}
+
+/// Performs the HTTP/1.1 SSE request write and 2xx header read over an already-connected TLS handle.
+priv fn nt_st_sse_handshake(
+    mut conn: wrath_hw.TlsCompatConn,
+    norm: NetRequest,
+    extra: Vec<NetHeader>,
+    deadline_ns: u64,
+    timeout_ms: u64,
+) -> NtStSseInit needs { std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    let wire: Vec<u8> = http_encode_request(norm, extra, "wrath/0.2")?
+    let wire_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire)
+    defer std.bytes.Bytes.zeroize(mut wire_bytes)
+    let wire_slice: [u8] = wire_bytes.view_of()
+    nt_tls_write_all(mut conn, wire_slice, deadline_ns, timeout_ms)?
+    std.bytes.Bytes.zeroize(mut wire_bytes)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let last_rx_ns: u64 = std.sys.Clock.now()
+    loop {
+        let rx_slice: [u8] = rx.view_of()
+        if nt_find_header_end(rx_slice, 0u64) is Option.Some(hend) {
+            if hend > NT_MAX_HEADER_BYTES {
+                fail NetError.BodyTooLarge { len: hend, limit: NT_MAX_HEADER_BYTES }
+            }
+            let head: NtResponseHead = nt_decode_response_head(rx_slice, NET_DEFAULT_MAX_HEADERS)?
+            nt_reject_redirect(head.status, head.headers)?
+            if head.status < 200u16 || head.status >= 300u16 {
+                fail NetError.Malformed { detail: "SSE endpoint returned non-2xx status (${head.status})" }
+            }
+            let framing: NtBodyFraming = nt_inspect_framing(head.headers)?
+            let content_rem: Option<u64> = if framing.has_content_length {
+                Option<u64>.Some(framing.content_length)
+            } else {
+                Option<u64>.None
+            }
+            let tail: Vec<u8> = nt_slice_to_vec(rx_slice[head.body_start..rx_slice.len()])
+            return NtStSseInit {
+                is_chunked: framing.has_chunked
+                content_remaining: content_rem
+                initial_body: move tail
+                last_raw_rx_ns: last_rx_ns
+            }
+        }
+        if rx.len() > NT_MAX_HEADER_BYTES {
+            fail NetError.BodyTooLarge { len: rx.len(), limit: NT_MAX_HEADER_BYTES }
+        }
+        let chunk_opt: Option<Vec<u8>> = nt_tls_read_some(mut conn, NT_RECV_CHUNK_BYTES, deadline_ns, timeout_ms)?
+        match move chunk_opt {
+            Option.None => fail NetError.Malformed { detail: "EOF before SSE response headers completed" }
+            Option.Some(chunk) => {
+                last_rx_ns = std.sys.Clock.now()
+                let c_slice: [u8] = chunk.view_of()
+                rx.push_bytes(c_slice)
+            }
+        }
+    }
+}
+
+/// Constructs a `TlsSseStream` from an existing `TlsCompatConn` and framing mode.
+priv fn nt_st_sse_new(
+    move conn: wrath_hw.TlsCompatConn,
+    is_chunked: bool,
+    content_remaining: Option<u64>,
+    idle_timeout_ms: u64,
+    last_raw_rx_ns: u64,
+) -> TlsSseStream {
+    let eof: bool = !conn.is_open
+        || (content_remaining is Option.Some(rem) && rem == 0u64)
+    TlsSseStream {
+        conn: move conn
+        is_chunked: is_chunked
+        raw_buf: Vec.new<u8>()
+        chunk_state: NT_ST_CHUNK_SIZE
+        chunk_remaining: 0u64
+        chunk_trailers: 0u32
+        chunk_trailer_bytes: 0u64
+        content_remaining: content_remaining
+        sse_buf: Vec.new<u8>()
+        queued: Vec.new<SseMessage>()
+        queued_head: 0u64
+        max_frame_bytes: NET_MAX_SSE_FRAME_BYTES
+        idle_timeout_ms: nt_st_effective_idle_ms(idle_timeout_ms)
+        last_raw_rx_ns: last_raw_rx_ns
+        last_event_id: Option<str>.None
+        eof: eof
+    }
+}
+
+/// Opens a pinned TLS 1.2/1.3 HTTPS SSE stream (for Hue CLIP v2) with a raw-byte idle watchdog.
+/// Pass `idle_timeout_ms == 0` for the default 60-second idle watchdog.
+pub fn tls_sse_stream_connect(
+    req: NetRequest,
+    policy: wrath_sdk.EgressPolicy,
+    opts: TlsRequestOpts,
+    idle_timeout_ms: u64,
+) -> TlsSseStream needs { std.sys.Dns, std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if req.secret_refs.len() > 0u64 || req.secret_headers.len() > 0u64 {
+        fail NetError.VaultFailed { detail: "secret_refs are not supported by tls_sse_stream_connect" }
+    }
+    let norm: NetRequest = nt_tls_normalize_request(req)?
+    if norm.scheme != "https" {
+        fail NetError.Malformed { detail: "tls_sse_stream_connect requires https scheme" }
+    }
+    let extra: Vec<NetHeader> = Vec.new<NetHeader>()
+    if !nt_has_header_ci(norm.headers, "Accept") {
+        let accept_hdr = NetHeader { name: "Accept", value: "text/event-stream" }
+        extra.push(move accept_hdr)
+    }
+    nt_validate_outbound_headers(norm.headers, extra)?
+    let timeout_ms: u64 = nt_tls_effective_timeout_ms(norm.timeout_ms, opts.timeout_ms, policy)
+    let connect_ms: u64 = nt_tls_effective_connect_ms(opts.timeout_ms, policy, timeout_ms)
+    let tls_sni: str = nt_tls_effective_server_name(norm.host, opts)
+    let _pre_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config(tls_sni, "", norm.port, opts, connect_ms)?
+    let addrs: Vec<str> = resolve_and_pin_host(policy, norm.host, norm.port, "https")?
+    let pinned_ip: str = nt_tls_first_ip_literal(addrs, norm.host)?
+    let deadline_ns: u64 = nt_deadline_ns(timeout_ms)
+    let conn: wrath_hw.TlsCompatConn = nt_tls_connect_pinned(tls_sni, pinned_ip, norm.port, opts, connect_ms)?
+    let init: NtStSseInit = try {
+        nt_st_sse_handshake(mut conn, norm, extra, deadline_ns, timeout_ms)?
+    } catch {
+        err => {
+            wrath_hw.tls_compat_close(mut conn)
+            fail err
+        }
+    }
+    let NtStSseInit { is_chunked, content_remaining, initial_body, last_raw_rx_ns } = move init
+    let stream: TlsSseStream = nt_st_sse_new(
+        move conn,
+        is_chunked,
+        content_remaining,
+        idle_timeout_ms,
+        last_raw_rx_ns,
+    )
+    if initial_body.len() > 0u64 {
+        let init_slice: [u8] = initial_body.view_of()
+        nt_st_sse_feed_raw(mut stream, init_slice)
+    }
+    stream
+}
+
+/// Returns true if no raw bytes have arrived on `stream` for at least `stream.idle_timeout_ms`.
+pub fn tls_sse_stream_is_idle_expired(stream: TlsSseStream) -> bool needs { std.sys.Clock } {
+    nt_st_sse_idle_remaining_ms(stream) == 0u64
+}
+
+/// Polls the next SSE message from `stream` (pass `timeout_ms == 0` for non-blocking poll).
+/// Fails `NetError.Timeout` (operation `"sse_idle"`) when the raw-byte idle watchdog expires.
+pub fn tls_sse_stream_poll(
+    mut stream: TlsSseStream,
+    timeout_ms: u64,
+) -> TlsSsePoll needs { std.sys.Clock, wrath_hw.WrathHwSys } fails { NetError } {
+    if nt_st_sse_pop_queued(mut stream) is Option.Some(msg) {
+        return TlsSsePoll.Event { message: move msg }
+    }
+    nt_st_sse_drain_buffers(mut stream)?
+    if nt_st_sse_pop_queued(mut stream) is Option.Some(msg) {
+        return TlsSsePoll.Event { message: move msg }
+    }
+    if stream.eof || !stream.conn.is_open {
+        if stream.is_chunked && stream.chunk_state != NT_ST_CHUNK_DONE {
+            fail NetError.Malformed { detail: "EOF in middle of chunked SSE stream" }
+        }
+        return TlsSsePoll.Eof
+    }
+    if nt_st_sse_idle_remaining_ms(stream) == 0u64 {
+        fail NetError.Timeout { operation: "sse_idle", timeout_ms: stream.idle_timeout_ms }
+    }
+    let bounded_ms: u64 = std.num.min<u64>(timeout_ms, NT_MAX_TIMEOUT_MS)
+    let deadline_ns: u64 = nt_deadline_ns(bounded_ms)
+    loop {
+        let idle_rem_ms: u64 = nt_st_sse_idle_remaining_ms(stream)
+        if idle_rem_ms == 0u64 {
+            fail NetError.Timeout { operation: "sse_idle", timeout_ms: stream.idle_timeout_ms }
+        }
+        let step_ms: u64 = if bounded_ms == 0u64 {
+            0u64
+        } else {
+            let poll_rem_ms: u64 = nt_tls_remaining_ms_or_zero(deadline_ns)
+            if poll_rem_ms == 0u64 {
+                return TlsSsePoll.WouldBlock
+            }
+            let min_rem: u64 = std.num.min<u64>(poll_rem_ms, idle_rem_ms)
+            std.num.min<u64>(min_rem, NT_TLS_POLL_SLICE_MS)
+        }
+        let got: Option<Vec<u8>> = try {
+            wrath_hw.tls_compat_read(mut stream.conn, NT_RECV_CHUNK_BYTES, step_ms)?
+        } catch {
+            err => fail nt_map_tls_err(err, "tls_sse_read", bounded_ms)
+        }
+        match move got {
+            Option.None => {
+                stream.eof = true
+                if stream.is_chunked && stream.chunk_state != NT_ST_CHUNK_DONE {
+                    fail NetError.Malformed { detail: "EOF in middle of chunked SSE stream" }
+                }
+                return TlsSsePoll.Eof
+            }
+            Option.Some(chunk) => {
+                if chunk.len() > 0u64 {
+                    let c_slice: [u8] = chunk.view_of()
+                    nt_st_sse_feed_raw(mut stream, c_slice)
+                    nt_st_sse_drain_buffers(mut stream)?
+                    if nt_st_sse_pop_queued(mut stream) is Option.Some(msg) {
+                        return TlsSsePoll.Event { message: move msg }
+                    }
+                    if stream.eof {
+                        return TlsSsePoll.Eof
+                    }
+                }
+            }
+        }
+        if nt_st_sse_idle_remaining_ms(stream) == 0u64 {
+            fail NetError.Timeout { operation: "sse_idle", timeout_ms: stream.idle_timeout_ms }
+        }
+        if bounded_ms == 0u64 {
+            return TlsSsePoll.WouldBlock
+        }
+    }
+}
+
+/// Closes `stream`'s underlying TLS connection and clears buffered bytes.
+pub fn tls_sse_stream_close(mut stream: TlsSseStream) needs { wrath_hw.WrathHwSys } {
+    wrath_hw.tls_compat_close(mut stream.conn)
+    stream.eof = true
+    nt_st_zeroize_vec(mut stream.raw_buf)
+    nt_st_zeroize_vec(mut stream.sse_buf)
+    stream.queued.clear()
+    stream.queued_head = 0u64
+}

@@ -3,7 +3,7 @@
 #
 # Works from either an unpacked release archive (bin/ and share/wrath/ui/) or a source
 # checkout built with:
-#   cargo build --release --locked -p wrath-daemon -p wrath-cli -p wrath-mcp
+#   scripts/bootstrap.sh && scripts/build-linux-static.sh (places binaries in out-linux/)
 #   apps/wrath-ui/web/build.sh
 # Then install:
 #   sudo deploy/install.sh
@@ -28,6 +28,10 @@ if [[ -n ${WRATH_BIN_DIR:-} ]]; then
     bin_dir=$WRATH_BIN_DIR
 elif [[ -x $repo/bin/wrathd ]]; then
     bin_dir=$repo/bin
+elif [[ -x $repo/out/wrathd ]]; then
+    bin_dir=$repo/out
+elif [[ -x $repo/out-linux/wrathd ]]; then
+    bin_dir=$repo/out-linux
 else
     bin_dir=$repo/target/release
 fi
@@ -108,7 +112,7 @@ rollback_upgrade() {
 
 [[ $(id -u) -eq 0 ]] || fail "run it as root: sudo deploy/install.sh"
 command -v systemctl >/dev/null 2>&1 || fail "this system does not use systemd; see docs/install-docker.md instead"
-[[ -x $bin_dir/wrathd ]] || fail "no hub binary at $bin_dir/wrathd. Build it first: cargo build --release --locked -p wrath-daemon -p wrath-cli"
+[[ -x $bin_dir/wrathd ]] || fail "no hub binary at $bin_dir/wrathd. Build it first: scripts/bootstrap.sh && scripts/build-linux-static.sh"
 
 if ! getent group wrath >/dev/null; then
     groupadd --system wrath

@@ -1,0 +1,152 @@
+namespace wrath_core
+
+/// Inserts a new PendingApproval.
+pub fn open_approval(mut state: KernelState, move ask: PendingApproval) fails { CoreError } {
+    let aid = ask.approval_id
+    if state.pending_approvals.contains(aid) {
+        fail .DuplicateApproval { approval_id: aid }
+    }
+    state.pending_approvals.insert(aid, move ask)
+}
+
+/// Resolves a pending approval if not expired and emits ResolveAsk.
+pub fn submit_approval(
+    mut state: KernelState,
+    approval_id: Uuid128,
+    approver_id: str,
+    approved: bool,
+    detail: Option<str>,
+    now_ns: i64,
+) -> KernelEffect fails { CoreError } {
+    let approver_kind = match state.principals.get_view(approver_id) {
+        .Some(p) => p.kind
+        .None => fail .UnknownPrincipal { id: approver_id.clone() }
+    }
+    let ask = match state.pending_approvals.get_cloned(approval_id) {
+        .Some(a) => a
+        .None => fail .ApprovalNotFound { approval_id: approval_id }
+    }
+    if ask.requester_id == approver_id {
+        fail .PermissionDenied {
+            principal_id: approver_id.clone()
+            action: BusAction.Approve
+        }
+    }
+    let is_privileged = approver_kind == PrincipalKind.System
+    if !is_privileged {
+        let eff = grant_evaluate(
+            state.grants,
+            approver_id,
+            BusAction.Approve,
+            ask.path,
+            ask.schema,
+            ask.requester_taint,
+            now_ns,
+        )
+        if eff != GrantEffect.Allow {
+            fail .PermissionDenied {
+                principal_id: approver_id.clone()
+                action: BusAction.Approve
+            }
+        }
+        let payload_ok = false
+        state.grants.by_id.for_each(|_gid: Uuid128, g: Grant| {
+            if !payload_ok
+                && g.effect == GrantEffect.Allow
+                && !kg_is_expired(g.expires_at_ns, now_ns)
+                && g.principal_id == approver_id
+                && g.action == BusAction.Approve
+                && glob_matches(g.path, ask.path)
+                && schema_pattern_matches(g.schema, ask.schema)
+                && !(g.constraints.deny_tainted && ask.requester_taint != Taint.Clean)
+                && !(g.constraints.deny_tainted_llm && ask.requester_taint == Taint.ExternalUntrusted)
+            {
+                match g.constraints.payload_hash_hex {
+                    .None => {
+                        payload_ok = true
+                    }
+                    .Some(expected) => {
+                        if expected.len() > 0u64
+                            && expected.len() == ask.payload_hash.len()
+                            && std.crypto.ct_eq(expected, ask.payload_hash)
+                        {
+                            payload_ok = true
+                        }
+                    }
+                }
+            }
+        })
+        if !payload_ok {
+            fail .PermissionDenied {
+                principal_id: approver_id.clone()
+                action: BusAction.Approve
+            }
+        }
+    }
+    let _ = state.pending_approvals.remove(approval_id)
+    if ask.deadline_ns <= now_ns {
+        fail .ApprovalExpired { approval_id: approval_id }
+    }
+    if approved && grant_current_epoch(state.grants, ask.requester_id) != ask.requester_epoch {
+        fail .PermissionDenied {
+            principal_id: ask.requester_id.clone()
+            action: BusAction.Approve
+        }
+    }
+    KernelEffect.ResolveAsk {
+        approval_id: approval_id
+        approved: approved
+        detail: detail.clone()
+    }
+}
+
+/// Verifies that `approval` is unexpired (`now_ns < deadline_ns`), matches `expected_payload_hash_hex`
+/// in constant time (rejecting empty hashes), matches `current_epoch`, and matches
+/// `current_target_generation` before consuming or dispatching an approved request.
+pub fn approval_check_consume(
+    approval: PendingApproval,
+    expected_payload_hash_hex: str,
+    current_epoch: u64,
+    current_target_generation: u64,
+    now_ns: i64,
+) fails { CoreError } {
+    if approval.deadline_ns <= now_ns {
+        fail .ApprovalExpired { approval_id: approval.approval_id }
+    }
+    if expected_payload_hash_hex.len() == 0u64
+        || approval.payload_hash.len() == 0u64
+        || expected_payload_hash_hex.len() != approval.payload_hash.len()
+        || !std.crypto.ct_eq(expected_payload_hash_hex, approval.payload_hash)
+    {
+        fail .PermissionDenied {
+            principal_id: approval.requester_id.clone()
+            action: BusAction.Approve
+        }
+    }
+    if current_epoch != approval.requester_epoch || current_target_generation != approval.target_generation {
+        fail .PermissionDenied {
+            principal_id: approval.requester_id.clone()
+            action: BusAction.Approve
+        }
+    }
+}
+
+/// Expires all pending approvals with deadline_ns <= now_ns and returns ResolveAsk(false).
+pub fn expire_approvals(mut state: KernelState, now_ns: i64) -> Vec<KernelEffect> {
+    let expired = Vec.new<Uuid128>()
+    state.pending_approvals.for_each(|aid: Uuid128, ask: PendingApproval| {
+        if ask.deadline_ns <= now_ns {
+            expired.push(aid)
+        }
+    })
+    let effects = Vec.with_capacity<KernelEffect>(expired.len())
+    for aid in expired {
+        let _ = state.pending_approvals.remove(aid)
+        effects.push(KernelEffect.ResolveAsk {
+            approval_id: aid
+            approved: false
+            detail: .Some("expired")
+        })
+    }
+    effects
+}

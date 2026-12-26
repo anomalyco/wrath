@@ -1,0 +1,1318 @@
+namespace wrath_homekit
+
+/// HAP MIME type for accessory and characteristic JSON documents.
+priv const HS_CT_HAP_JSON: str = "application/hap+json"
+
+/// HAP MIME type for Pair-Setup, Pair-Verify, and Pairings TLV8 payloads.
+priv const HS_CT_TLV8: str = "application/pairing+tlv8"
+
+/// HAP R2 Table 6-12 status codes.
+priv const HS_STATUS_OK: i32 = 0i32
+priv const HS_STATUS_INSUFFICIENT_PRIV: i32 = -70401i32
+priv const HS_STATUS_READ_ONLY: i32 = -70404i32
+priv const HS_STATUS_WRITE_ONLY: i32 = -70405i32
+priv const HS_STATUS_NOTIF_UNSUPPORTED: i32 = -70406i32
+priv const HS_STATUS_NOT_FOUND: i32 = -70409i32
+priv const HS_STATUS_INVALID_VALUE: i32 = -70410i32
+
+/// Defensive bounds on GET /characteristics query strings and PUT /characteristics bodies.
+priv const HS_MAX_ID_QUERY_BYTES: u64 = 4096u64
+priv const HS_MAX_GET_IDS: u64 = 256u64
+priv const HS_MAX_PUT_BODY_BYTES: u64 = 32768u64
+priv const HS_MAX_PUT_ITEMS: u64 = 256u64
+
+/// Standard HAP TargetDoorState UUIDs (short and full canonical form).
+priv const HS_UUID_TARGET_DOOR_SHORT: str = "32"
+priv const HS_UUID_TARGET_DOOR_FULL: str = "00000032-0000-1000-8000-0026BB765291"
+
+/// Owned snapshot of a looked-up characteristic for read/write validation.
+priv struct HsCharInfo {
+    acc_path: str
+    owner_id: str
+    char_type: str
+    format: str
+    perms: Vec<str>
+    value_json: Option<str>
+    min_value: Option<f64>
+    max_value: Option<f64>
+    min_step: Option<f64>
+    valid_values: Vec<i32>
+    response_policy: wrath_traits.ResponsePolicy
+    write_order: u8
+    trait_tag: str
+    field: str
+}
+
+/// Parsed item from a PUT /characteristics JSON payload.
+priv struct HsPutEntry {
+    aid: u64
+    iid: u64
+    value_json: Option<str>
+    ev: Option<bool>
+    remote: bool
+    want_readback: bool
+}
+
+/// Removes CR and LF bytes from an HTTP header field name or value.
+priv fn hs_sanitize_header(raw: str) -> str {
+    let no_cr = std.text.replace(raw, "\r", "")
+    std.text.replace(no_cr, "\n", "")
+}
+
+/// Returns the canonical HTTP/1.1 reason phrase for a HAP response status code.
+priv fn hs_http_reason(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        204u16 => "No Content"
+        207u16 => "Multi-Status"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        422u16 => "Unprocessable Entity"
+        429u16 => "Too Many Requests"
+        470u16 => "Connection Authorization Required"
+        500u16 => "Internal Server Error"
+        503u16 => "Service Unavailable"
+        _ => "Unknown"
+    }
+}
+
+/// Formats `{"status":<code>}` as a compact JSON string.
+priv fn hs_status_json(code: i32) -> str {
+    let out: str = "{\"status\":"
+    std.text.push_i64(mut out, code.to_i64())
+    out.push("}")
+    out
+}
+
+/// Formats an `"<aid>.<iid>"` characteristic identifier key.
+priv fn hs_pair_key(aid: u64, iid: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, aid)
+    out.push(".")
+    std.text.push_u64(mut out, iid)
+    out
+}
+
+/// Constructs an `application/hap+json` HTTP response.
+priv fn hs_resp_json(status: u16, body: str) -> HapHttpResp {
+    HapHttpResp {
+        status: status
+        content_type: HS_CT_HAP_JSON.clone()
+        headers: []
+        body: std.bytes.of_str(body)
+    }
+}
+
+/// Constructs an `application/pairing+tlv8` HTTP response.
+priv fn hs_resp_tlv8(status: u16, move body: Vec<u8>) -> HapHttpResp {
+    HapHttpResp {
+        status: status
+        content_type: HS_CT_TLV8.clone()
+        headers: []
+        body: move body
+    }
+}
+
+/// Constructs an empty HTTP `204 No Content` response.
+priv fn hs_resp_no_content() -> HapHttpResp {
+    HapHttpResp {
+        status: 204u16
+        content_type: ""
+        headers: []
+        body: []
+    }
+}
+
+/// Constructs a HAP `470 Connection Authorization Required` response for unverified sessions.
+priv fn hs_resp_auth_required() -> HapHttpResp {
+    hs_resp_json(470u16, hs_status_json(HS_STATUS_INSUFFICIENT_PRIV))
+}
+
+/// Constructs a HAP `470 Connection Authorization Required` response with `Connection: close` for revoked sessions.
+priv fn hs_resp_auth_required_close() -> HapHttpResp {
+    let hdr = wrath_traits.KeyValue { key: "Connection", value: "close" }
+    HapHttpResp {
+        status: 470u16
+        content_type: HS_CT_HAP_JSON.clone()
+        headers: [move hdr]
+        body: std.bytes.of_str(hs_status_json(HS_STATUS_INSUFFICIENT_PRIV))
+    }
+}
+
+/// Wraps an HTTP response in a HapRequestDispatch containing no device writes or write plan.
+priv fn hs_empty_dispatch(move resp: HapHttpResp) -> HapRequestDispatch {
+    HapRequestDispatch {
+        response: move resp
+        writes: []
+        write_plan: Option<HapWritePlan>.None
+    }
+}
+
+/// Verifies that session is verified and unrevoked; closes revoked sessions and returns a 470 response on denial.
+priv fn hs_require_active_session(bridge: HapBridgeState, mut session: HapSession) -> Option<HapHttpResp> {
+    let was_verified = session.verified
+    if hap_session_enforce_active(bridge, mut session) {
+        return Option<HapHttpResp>.None
+    }
+    if was_verified {
+        .Some(hs_resp_auth_required_close())
+    } else {
+        .Some(hs_resp_auth_required())
+    }
+}
+
+/// Clones a Vec<i32> into an owned copy.
+priv fn hs_clone_i32_vec(xs: Vec<i32>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+/// Clones a HapWritePlan into an owned copy.
+priv fn hs_clone_write_plan(plan: HapWritePlan) -> HapWritePlan {
+    let ordered: Vec<HapWriteItem> = []
+    for i in 0u64..plan.ordered.len() {
+        ordered.push(hs_clone_write_item(plan.ordered[i]))
+    }
+    let deadlines: Vec<wrath_traits.KeyValue> = []
+    for i in 0u64..plan.owner_deadlines_ms.len() {
+        let kv = wrath_traits.KeyValue {
+            key: plan.owner_deadlines_ms[i].key.clone()
+            value: plan.owner_deadlines_ms[i].value.clone()
+        }
+        deadlines.push(move kv)
+    }
+    HapWritePlan {
+        ordered: move ordered
+        owner_deadlines_ms: move deadlines
+        door_window_ms: plan.door_window_ms
+        total_deadline_ms: plan.total_deadline_ms
+    }
+}
+
+/// Looks up the scaled batch deadline in milliseconds for `owner_id` inside `plan`.
+priv fn hs_lookup_owner_deadline(plan: HapWritePlan, owner_id: str) -> u64 {
+    for i in 0u64..plan.owner_deadlines_ms.len() {
+        if plan.owner_deadlines_ms[i].key == owner_id {
+            let parsed: Option<u64> = try {
+                .Some(std.text.parse_u64(plan.owner_deadlines_ms[i].value)?)
+            } catch {
+                std.Malformed { .. } => Option<u64>.None
+                std.Overflow {} => Option<u64>.None
+            }
+            if parsed is .Some(ms) {
+                return ms
+            }
+        }
+    }
+    HAP_BASE_WRITE_DEADLINE_MS
+}
+
+/// Validates min_value, max_value, min_step, and valid_values for a finite numeric characteristic value.
+priv fn hs_check_num_constraints(
+    num: f64,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    min_step: Option<f64>,
+    valid_values: Vec<i32>,
+    exact_u64: Option<u64>,
+    exact_i64: Option<i64>,
+) -> bool {
+    if !std.f64.is_finite(num) {
+        return false
+    }
+    if min_value is .Some(lo) {
+        if std.f64.is_nan(lo) || num < lo {
+            return false
+        }
+    }
+    if max_value is .Some(hi) {
+        if std.f64.is_nan(hi) || num > hi {
+            return false
+        }
+        if exact_u64 is .Some(u) {
+            if u > 9007199254740992u64 && hi <= 9007199254740992.0f64 {
+                return false
+            }
+        }
+    }
+    if min_step is .Some(step) {
+        if !std.f64.is_finite(step) || step <= 0.0f64 {
+            return false
+        }
+        let base: f64 = match min_value {
+            .Some(lo) => if std.f64.is_finite(lo) { lo } else { 0.0f64 }
+            .None => 0.0f64
+        }
+        let ratio: f64 = (num - base) / step
+        if !std.f64.is_finite(ratio) {
+            return false
+        }
+        let nearest: f64 = std.f64.round(ratio)
+        let diff: f64 = std.f64.abs(ratio - nearest)
+        let tol: f64 = 0.000000001f64 * (1.0f64 + std.f64.abs(ratio))
+        if diff > tol {
+            return false
+        }
+    }
+    if !valid_values.is_empty() {
+        if exact_i64 is .Some(iv) {
+            for i in 0u64..valid_values.len() {
+                if valid_values[i].to_i64() == iv {
+                    return true
+                }
+            }
+            return false
+        }
+        if exact_u64 is .Some(uv) {
+            if uv > std.i32.MAX.to_u64() {
+                return false
+            }
+            for i in 0u64..valid_values.len() {
+                if valid_values[i] >= 0i32 && valid_values[i].to_u64() == uv {
+                    return true
+                }
+            }
+            return false
+        }
+        for i in 0u64..valid_values.len() {
+            if std.f64.abs(num - valid_values[i].to_f64()) <= 0.000000001f64 {
+                return true
+            }
+        }
+        return false
+    }
+    true
+}
+
+/// Validates a JSON characteristic value against HAP format, min/max bounds, step, and valid_values.
+priv fn hs_validate_char_value(info: HsCharInfo, val_json: str) -> bool {
+    let val_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(val_json)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(val) = val_opt else {
+        return false
+    }
+    if val.is_null() {
+        return false
+    }
+    let fmt: str = std.text.ascii_lower_str(std.text.trim(info.format))
+    if fmt == "bool" {
+        if val.is_bool() {
+            return true
+        }
+        if val.as_u64() is .Some(u) {
+            return u == 0u64 || u == 1u64
+        }
+        return false
+    }
+    if fmt == "uint8" {
+        let .Some(u) = val.as_u64() else {
+            return false
+        }
+        if u > std.u8.MAX.to_u64() {
+            return false
+        }
+        return hs_check_num_constraints(
+            u.to_f64(), info.min_value, info.max_value, info.min_step, info.valid_values, .Some(u), Option<i64>.None,
+        )
+    }
+    if fmt == "uint16" {
+        let .Some(u) = val.as_u64() else {
+            return false
+        }
+        if u > std.u16.MAX.to_u64() {
+            return false
+        }
+        return hs_check_num_constraints(
+            u.to_f64(), info.min_value, info.max_value, info.min_step, info.valid_values, .Some(u), Option<i64>.None,
+        )
+    }
+    if fmt == "uint32" {
+        let .Some(u) = val.as_u64() else {
+            return false
+        }
+        if u > std.u32.MAX.to_u64() {
+            return false
+        }
+        return hs_check_num_constraints(
+            u.to_f64(), info.min_value, info.max_value, info.min_step, info.valid_values, .Some(u), Option<i64>.None,
+        )
+    }
+    if fmt == "uint64" {
+        let .Some(u) = val.as_u64() else {
+            return false
+        }
+        return hs_check_num_constraints(
+            u.to_f64(), info.min_value, info.max_value, info.min_step, info.valid_values, .Some(u), Option<i64>.None,
+        )
+    }
+    if fmt == "int" {
+        let .Some(n) = val.as_i64() else {
+            return false
+        }
+        if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() {
+            return false
+        }
+        return hs_check_num_constraints(
+            n.to_f64(), info.min_value, info.max_value, info.min_step, info.valid_values, Option<u64>.None, .Some(n),
+        )
+    }
+    if fmt == "float" {
+        let .Some(f) = val.as_f64() else {
+            return false
+        }
+        return hs_check_num_constraints(
+            f, info.min_value, info.max_value, info.min_step, info.valid_values, Option<u64>.None, Option<i64>.None,
+        )
+    }
+    if fmt == "string" {
+        return val.is_str()
+    }
+    if fmt == "data" {
+        let .Some(s) = val.as_str() else {
+            return false
+        }
+        return try {
+            let _ = std.enc.base64_decode_vec(s, std.enc.Base64.Standard)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+    }
+    if fmt == "tlv8" {
+        let .Some(s) = val.as_str() else {
+            return false
+        }
+        let raw_opt: Option<Vec<u8>> = try {
+            .Some(std.enc.base64_decode_vec(s, std.enc.Base64.Standard)?)
+        } catch {
+            std.Malformed { .. } => Option<Vec<u8>>.None
+        }
+        let .Some(raw) = raw_opt else {
+            return false
+        }
+        let dec_res: Result<Vec<TlvItem>, HapError> = try tlv8_decode(raw.view_of())
+        return dec_res is Result.Ok { .. }
+    }
+    false
+}
+
+/// Normalizes accepted numeric HAP booleans (0/1) to canonical JSON booleans for bool characteristics.
+priv fn hs_normalize_char_value(format: str, raw: str) -> str {
+    if std.text.ascii_lower_str(std.text.trim(format)) == "bool" {
+        let trimmed: str = std.text.trim(raw)
+        if trimmed == "1" {
+            return "true"
+        }
+        if trimmed == "0" {
+            return "false"
+        }
+    }
+    raw.clone()
+}
+
+/// Appends a failed HapWriteResult with the given HAP status code.
+priv fn hs_push_err_result(mut results: Vec<HapWriteResult>, aid: u64, iid: u64, status: i32) {
+    let res = HapWriteResult {
+        aid: aid
+        iid: iid
+        status: status
+        value_json: Option<str>.None
+        suppressed: false
+        early_ack: false
+    }
+    results.push(move res)
+}
+
+/// Constructs a HAP `400 Bad Request` response with a single status code.
+priv fn hs_resp_bad_request(code: i32) -> HapHttpResp {
+    hs_resp_json(400u16, hs_status_json(code))
+}
+
+/// Constructs a HAP `404 Not Found` response with `-70409`.
+priv fn hs_resp_not_found() -> HapHttpResp {
+    hs_resp_json(404u16, hs_status_json(HS_STATUS_NOT_FOUND))
+}
+
+/// Parses a strictly ASCII-decimal unsigned 64-bit integer (no sign or whitespace).
+priv fn hs_parse_strict_u64(raw: str) -> u64 fails { HapError } {
+    if raw.len() == 0u64 {
+        fail HapError.MalformedHttp { detail: "empty integer in characteristic id" }
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            fail HapError.MalformedHttp { detail: "non-digit character in characteristic id" }
+        }
+    }
+    try {
+        std.text.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail HapError.MalformedHttp { detail: "invalid integer in characteristic id" }
+        std.Overflow {} => fail HapError.MalformedHttp { detail: "integer overflow in characteristic id" }
+    }
+}
+
+/// Parses a target door state byte (0..=255) from a JSON value string.
+priv fn hs_parse_door_target_u8(val_json: str) -> Option<u8> {
+    let trimmed = std.text.trim(val_json)
+    if trimmed.len() == 0u64 {
+        return Option<u8>.None
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            return Option<u8>.None
+        }
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.text.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None
+        std.Overflow {} => Option<u64>.None
+    }
+    match parsed {
+        .Some(n) => {
+            if n <= 255u64 {
+                .Some(n.to_u8())
+            } else {
+                Option<u8>.None
+            }
+        }
+        .None => Option<u8>.None
+    }
+}
+
+/// Clones a Vec<str> into an owned copy.
+priv fn hs_clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Returns true iff xs contains an element equal to needle.
+priv fn hs_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Updates session.subscriptions for the given `"aid.iid"` key.
+priv fn hs_set_subscription(mut session: HapSession, key: str, enabled: bool) {
+    if enabled {
+        if !hs_contains_str(session.subscriptions, key) {
+            session.subscriptions.push(key.clone())
+        }
+        return
+    }
+    let kept: Vec<str> = []
+    for i in 0u64..session.subscriptions.len() {
+        if session.subscriptions[i] != key {
+            kept.push(session.subscriptions[i].clone())
+        }
+    }
+    session.subscriptions = move kept
+}
+
+/// Returns true iff a characteristic represents a DirectDoor target state write.
+priv fn hs_is_direct_door_char(info: HsCharInfo) -> bool {
+    if std.text.eq_ignore_ascii_case(info.char_type, HS_UUID_TARGET_DOOR_SHORT) {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(info.char_type, HS_UUID_TARGET_DOOR_FULL) {
+        return true
+    }
+    info.trait_tag == "cover@1" && info.field == "target_state"
+}
+
+/// Looks up a characteristic by (aid, iid) in bridge.accessories.
+priv fn hs_find_char_info(bridge: HapBridgeState, aid: u64, iid: u64) -> Option<HsCharInfo> {
+    for i in 0u64..bridge.accessories.len() {
+        if bridge.accessories[i].aid == aid {
+            for s in 0u64..bridge.accessories[i].services.len() {
+                for c in 0u64..bridge.accessories[i].services[s].characteristics.len() {
+                    if bridge.accessories[i].services[s].characteristics[c].iid == iid {
+                        let owner_id: str = match bridge.accessories[i].thing_id {
+                            .Some(tid) => tid.clone()
+                            .None => bridge.accessories[i].path.clone()
+                        }
+                        let ch_perms = hs_clone_str_vec(bridge.accessories[i].services[s].characteristics[c].perms)
+                        let ch_valid = hs_clone_i32_vec(bridge.accessories[i].services[s].characteristics[c].valid_values)
+                        let info = HsCharInfo {
+                            acc_path: bridge.accessories[i].path.clone()
+                            owner_id: move owner_id
+                            char_type: bridge.accessories[i].services[s].characteristics[c].char_type.clone()
+                            format: bridge.accessories[i].services[s].characteristics[c].format.clone()
+                            perms: move ch_perms
+                            value_json: hs_clone_opt_str(bridge.accessories[i].services[s].characteristics[c].value_json)
+                            min_value: bridge.accessories[i].services[s].characteristics[c].min_value
+                            max_value: bridge.accessories[i].services[s].characteristics[c].max_value
+                            min_step: bridge.accessories[i].services[s].characteristics[c].min_step
+                            valid_values: move ch_valid
+                            response_policy: bridge.accessories[i].services[s].characteristics[c].response_policy
+                            write_order: bridge.accessories[i].services[s].characteristics[c].write_order
+                            trait_tag: bridge.accessories[i].services[s].characteristics[c].trait_tag.clone()
+                            field: bridge.accessories[i].services[s].characteristics[c].field.clone()
+                        }
+                        return .Some(move info)
+                    }
+                }
+            }
+            return Option<HsCharInfo>.None
+        }
+    }
+    Option<HsCharInfo>.None
+}
+
+/// Updates the stored value_json of a non-critical characteristic matching (aid, iid).
+priv fn hs_set_char_value(mut bridge: HapBridgeState, aid: u64, iid: u64, value_json: str) {
+    for acc in mut bridge.accessories {
+        if acc.aid == aid {
+            for svc in mut acc.services {
+                for ch in mut svc.characteristics {
+                    if ch.iid == iid {
+                        ch.value_json = .Some(value_json.clone())
+                        return
+                    }
+                }
+            }
+            return
+        }
+    }
+}
+
+/// Reads an optional field from a JSON object without failing on absence.
+priv fn hs_json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(obj.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Decodes a JSON value from optional raw JSON text, defaulting to JSON null.
+priv fn hs_decode_value_or_null(raw_opt: Option<str>) -> std.json.Value {
+    match raw_opt {
+        .Some(raw) => try {
+            std.json.decode<std.json.Value>(raw)?
+        } catch {
+            std.json.Bad { .. } => std.json.Value.Null
+        }
+        .None => std.json.Value.Null
+    }
+}
+
+/// Encodes a `buf<std.json.Value>` into `{"characteristics":[...]}`.
+priv fn hs_encode_characteristics_list(move items: buf<std.json.Value>) -> str {
+    let arr: std.json.Value = std.json.Value.List { items: move items }
+    let root: std.json.ObjectBuilder = std.json.object()
+    root.push("characteristics", arr)
+    let finished: std.json.Value = std.json.ObjectBuilder.finish(move root)
+    std.json.encode<std.json.Value>(finished)
+}
+
+/// Parses a `PUT /characteristics` request body into typed entries, or None if malformed.
+priv fn hs_parse_put_body(body: [u8]) -> Option<Vec<HsPutEntry>> {
+    if body.len() == 0u64 || body.len() > HS_MAX_PUT_BODY_BYTES {
+        return Option<Vec<HsPutEntry>>.None
+    }
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_bytes<std.json.Value>(body)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(root) = root_opt else {
+        return Option<Vec<HsPutEntry>>.None
+    }
+    if !root.is_object() {
+        return Option<Vec<HsPutEntry>>.None
+    }
+    let .Some(chars_val) = hs_json_get_opt(root, "characteristics") else {
+        return Option<Vec<HsPutEntry>>.None
+    }
+    let entries: Vec<HsPutEntry> = []
+    match chars_val {
+        std.json.Value.List { items } => {
+            let count = items.len()
+            if count == 0u64 || count > HS_MAX_PUT_ITEMS {
+                return Option<Vec<HsPutEntry>>.None
+            }
+            for i in 0u64..count {
+                let elem: std.json.Value = items.get(i)
+                if !elem.is_object() {
+                    return Option<Vec<HsPutEntry>>.None
+                }
+                let .Some(aid_v) = hs_json_get_opt(elem, "aid") else {
+                    return Option<Vec<HsPutEntry>>.None
+                }
+                let .Some(aid) = aid_v.as_u64() else {
+                    return Option<Vec<HsPutEntry>>.None
+                }
+                let .Some(iid_v) = hs_json_get_opt(elem, "iid") else {
+                    return Option<Vec<HsPutEntry>>.None
+                }
+                let .Some(iid) = iid_v.as_u64() else {
+                    return Option<Vec<HsPutEntry>>.None
+                }
+
+                let value_json: Option<str> = match hs_json_get_opt(elem, "value") {
+                    .Some(vv) => .Some(std.json.encode<std.json.Value>(vv))
+                    .None => Option<str>.None
+                }
+
+                let ev_opt: Option<bool> = match hs_json_get_opt(elem, "ev") {
+                    .Some(evv) => {
+                        let .Some(b) = evv.as_bool() else {
+                            return Option<Vec<HsPutEntry>>.None
+                        }
+                        .Some(b)
+                    }
+                    .None => Option<bool>.None
+                }
+
+                let remote: bool = match hs_json_get_opt(elem, "remote") {
+                    .Some(rv) => {
+                        let .Some(b) = rv.as_bool() else {
+                            return Option<Vec<HsPutEntry>>.None
+                        }
+                        b
+                    }
+                    .None => false
+                }
+
+                let want_readback: bool = match hs_json_get_opt(elem, "r") {
+                    .Some(rbv) => {
+                        let .Some(b) = rbv.as_bool() else {
+                            return Option<Vec<HsPutEntry>>.None
+                        }
+                        b
+                    }
+                    .None => false
+                }
+
+                let entry = HsPutEntry {
+                    aid: aid
+                    iid: iid
+                    value_json: move value_json
+                    ev: ev_opt
+                    remote: remote
+                    want_readback: want_readback
+                }
+                entries.push(move entry)
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            return Option<Vec<HsPutEntry>>.None
+        }
+    }
+    .Some(move entries)
+}
+
+/// Handles a verified `GET /characteristics` request.
+priv fn hs_handle_get_characteristics(bridge: HapBridgeState, query: str) -> HapHttpResp fails { HapError } {
+    let targets_opt: Option<Vec<HapGetTarget>> = try {
+        .Some(hap_parse_characteristics_get(query)?)
+    } catch {
+        HapError.MalformedHttp { .. } => Option<Vec<HapGetTarget>>.None
+        _ => ?
+    }
+    let .Some(targets) = targets_opt else {
+        return hs_resp_bad_request(HS_STATUS_INVALID_VALUE)
+    }
+
+    let statuses: Vec<i32> = []
+    let values: Vec<Option<str>> = []
+    let any_error = false
+
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        match hs_find_char_info(bridge, t.aid, t.iid) {
+            .None => {
+                any_error = true
+                statuses.push(HS_STATUS_NOT_FOUND)
+                values.push(Option<str>.None)
+            }
+            .Some(info) => {
+                if !hs_contains_str(info.perms, "pr") {
+                    any_error = true
+                    statuses.push(HS_STATUS_WRITE_ONLY)
+                    values.push(Option<str>.None)
+                } else {
+                    statuses.push(HS_STATUS_OK)
+                    values.push(hs_clone_opt_str(info.value_json))
+                }
+            }
+        }
+    }
+
+    let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("aid", std.json.Value.from_u64(t.aid))
+        ob.push("iid", std.json.Value.from_u64(t.iid))
+        if statuses[i] == HS_STATUS_OK {
+            let val = hs_decode_value_or_null(hs_clone_opt_str(values[i]))
+            ob.push("value", val)
+        }
+        if any_error {
+            ob.push("status", std.json.Value.from_i64(statuses[i].to_i64()))
+        }
+        let item_obj: std.json.Value = std.json.ObjectBuilder.finish(move ob)
+        out_items.push(move item_obj)
+    }
+
+    let body = hs_encode_characteristics_list(move out_items)
+    if any_error {
+        hs_resp_json(207u16, body)
+    } else {
+        hs_resp_json(200u16, body)
+    }
+}
+
+/// Handles a verified `PUT /characteristics` request, returning the HTTP response and ordered dispatched writes.
+priv fn hs_handle_put_characteristics(
+    mut bridge: HapBridgeState,
+    mut session: HapSession,
+    body: [u8],
+    now_ms: u64,
+) -> HapRequestDispatch {
+    let .Some(entries) = hs_parse_put_body(body) else {
+        bridge.last_write_plan = Option<HapWritePlan>.None
+        return hs_empty_dispatch(hs_resp_bad_request(HS_STATUS_INVALID_VALUE))
+    }
+
+    let write_items: Vec<HapWriteItem> = []
+    let readback_map: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0u64..entries.len() {
+        let key = hs_pair_key(entries[i].aid, entries[i].iid)
+        if entries[i].want_readback {
+            readback_map.insert(move key, true)
+        }
+        let info_opt = hs_find_char_info(bridge, entries[i].aid, entries[i].iid)
+        let wi = match info_opt {
+            .Some(info) => {
+                let is_direct_door = hs_is_direct_door_char(info)
+                let is_critical = info.response_policy is wrath_traits.ResponsePolicy.SuppressIfCritical
+                    || hm_is_critical_trait(info.trait_tag)
+                let eff_policy = if is_critical {
+                    wrath_traits.ResponsePolicy.SuppressIfCritical
+                } else {
+                    info.response_policy
+                }
+                HapWriteItem {
+                    aid: entries[i].aid
+                    iid: entries[i].iid
+                    value_json: hs_clone_opt_str(entries[i].value_json)
+                    ev: entries[i].ev
+                    remote: entries[i].remote
+                    owner_id: info.owner_id.clone()
+                    write_order: info.write_order
+                    is_critical: is_critical
+                    response_policy: eff_policy
+                    is_direct_door: is_direct_door
+                }
+            }
+            .None => HapWriteItem {
+                aid: entries[i].aid
+                iid: entries[i].iid
+                value_json: hs_clone_opt_str(entries[i].value_json)
+                ev: entries[i].ev
+                remote: entries[i].remote
+                owner_id: ""
+                write_order: 255u8
+                is_critical: false
+                response_policy: wrath_traits.ResponsePolicy.Allow
+                is_direct_door: false
+            }
+        }
+        write_items.push(move wi)
+    }
+
+    let plan = hap_plan_writes(write_items, HAP_BASE_WRITE_DEADLINE_MS)
+    let results: Vec<HapWriteResult> = []
+    let accepted_items: Vec<HapWriteItem> = []
+    let dispatched: Vec<HapDispatchedWrite> = []
+    let any_error = false
+    let any_readback = false
+
+    for i in 0u64..plan.ordered.len() {
+        let aid = plan.ordered[i].aid
+        let iid = plan.ordered[i].iid
+        let sub_key = hs_pair_key(aid, iid)
+        let want_rb: bool = match readback_map.get_cloned(sub_key) {
+            .Some(flag) => flag
+            .None => false
+        }
+
+        let info_opt = hs_find_char_info(bridge, aid, iid)
+        let .Some(info) = info_opt else {
+            any_error = true
+            hs_push_err_result(mut results, aid, iid, HS_STATUS_NOT_FOUND)
+            continue
+        }
+
+        let ev_req = plan.ordered[i].ev
+        if ev_req is .Some(_) {
+            if !hs_contains_str(info.perms, "ev") {
+                any_error = true
+                hs_push_err_result(mut results, aid, iid, HS_STATUS_NOTIF_UNSUPPORTED)
+                continue
+            }
+        }
+
+        let val_opt = hs_clone_opt_str(plan.ordered[i].value_json)
+        let .Some(raw_val_json) = val_opt else {
+            if ev_req is .Some(enabled) {
+                hs_set_subscription(mut session, sub_key, enabled)
+                let res = HapWriteResult {
+                    aid: aid
+                    iid: iid
+                    status: HS_STATUS_OK
+                    value_json: Option<str>.None
+                    suppressed: false
+                    early_ack: false
+                }
+                results.push(move res)
+            } else {
+                any_error = true
+                hs_push_err_result(mut results, aid, iid, HS_STATUS_INVALID_VALUE)
+            }
+            continue
+        }
+
+        if !hs_contains_str(info.perms, "pw") {
+            any_error = true
+            hs_push_err_result(mut results, aid, iid, HS_STATUS_READ_ONLY)
+            continue
+        }
+
+        let is_critical = plan.ordered[i].is_critical
+            || info.response_policy is wrath_traits.ResponsePolicy.SuppressIfCritical
+            || hm_is_critical_trait(info.trait_tag)
+        // P0-14: Do not hard-reject critical writes with -70401 when allow_critical_control is false.
+        // Emit HapDispatchedWrite with is_critical = true so wrathd routes through Wrath approvals
+        // (matching Rust server/put.rs); cached state and readback remain suppressed below.
+
+        if !hs_validate_char_value(info, raw_val_json) {
+            any_error = true
+            hs_push_err_result(mut results, aid, iid, HS_STATUS_INVALID_VALUE)
+            continue
+        }
+        let val_json: str = hs_normalize_char_value(info.format, raw_val_json)
+
+        let door_target_opt: Option<u8> = if plan.ordered[i].is_direct_door {
+            match hs_parse_door_target_u8(val_json) {
+                .Some(ts) => if ts <= 1u8 { .Some(ts) } else { Option<u8>.None }
+                .None => Option<u8>.None
+            }
+        } else {
+            Option<u8>.None
+        }
+        if plan.ordered[i].is_direct_door && !(door_target_opt is .Some(_)) {
+            any_error = true
+            hs_push_err_result(mut results, aid, iid, HS_STATUS_INVALID_VALUE)
+            continue
+        }
+
+        if ev_req is .Some(enabled) {
+            hs_set_subscription(mut session, sub_key, enabled)
+        }
+
+        // DirectDoor early-ack fast path is gated on allow_critical_control (Rust server/put.rs:263-269).
+        let allow_direct_door = plan.ordered[i].is_direct_door && bridge.allow_critical_control
+        let early_ack = false
+        if allow_direct_door {
+            if door_target_opt is .Some(target_state) {
+                early_ack = hap_reconcile_door_target(mut bridge, aid, info.acc_path, target_state, now_ms)
+            }
+        }
+
+        let eff_policy = if is_critical {
+            wrath_traits.ResponsePolicy.SuppressIfCritical
+        } else {
+            info.response_policy
+        }
+        let acc_item = HapWriteItem {
+            aid: aid
+            iid: iid
+            value_json: .Some(val_json.clone())
+            ev: ev_req
+            remote: plan.ordered[i].remote
+            owner_id: info.owner_id.clone()
+            write_order: info.write_order
+            is_critical: is_critical
+            response_policy: eff_policy
+            is_direct_door: allow_direct_door
+        }
+        accepted_items.push(move acc_item)
+
+        let dw = HapDispatchedWrite {
+            aid: aid
+            iid: iid
+            path: info.acc_path.clone()
+            owner_id: info.owner_id.clone()
+            trait_tag: info.trait_tag.clone()
+            field: info.field.clone()
+            char_type: info.char_type.clone()
+            value_json: val_json.clone()
+            remote: plan.ordered[i].remote
+            write_order: info.write_order
+            is_critical: is_critical
+            response_policy: eff_policy
+            is_direct_door: allow_direct_door
+            early_ack: early_ack
+            owner_deadline_ms: 0u64
+            dispatched_at_ms: now_ms
+        }
+        dispatched.push(move dw)
+
+        if is_critical {
+            // Never overwrite or echo unconfirmed critical state.
+            let res = HapWriteResult {
+                aid: aid
+                iid: iid
+                status: HS_STATUS_OK
+                value_json: Option<str>.None
+                suppressed: true
+                early_ack: early_ack
+            }
+            results.push(move res)
+        } else {
+            hs_set_char_value(mut bridge, aid, iid, val_json)
+            let echoed: Option<str> = if want_rb {
+                any_readback = true
+                .Some(val_json.clone())
+            } else {
+                Option<str>.None
+            }
+            let res = HapWriteResult {
+                aid: aid
+                iid: iid
+                status: HS_STATUS_OK
+                value_json: move echoed
+                suppressed: false
+                early_ack: early_ack
+            }
+            results.push(move res)
+        }
+    }
+
+    let final_plan_opt: Option<HapWritePlan> = if accepted_items.is_empty() {
+        bridge.last_write_plan = Option<HapWritePlan>.None
+        Option<HapWritePlan>.None
+    } else {
+        let accepted_plan = hap_plan_writes(accepted_items, HAP_BASE_WRITE_DEADLINE_MS)
+        for dw in mut dispatched {
+            let dl = hs_lookup_owner_deadline(accepted_plan, dw.owner_id)
+            dw.owner_deadline_ms = dl
+        }
+        bridge.last_write_plan = .Some(hs_clone_write_plan(accepted_plan))
+        .Some(move accepted_plan)
+    }
+
+    let resp: HapHttpResp = if !any_error && !any_readback {
+        hs_resp_no_content()
+    } else {
+        let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0u64..results.len() {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("aid", std.json.Value.from_u64(results[i].aid))
+            ob.push("iid", std.json.Value.from_u64(results[i].iid))
+            ob.push("status", std.json.Value.from_i64(results[i].status.to_i64()))
+            if results[i].status == HS_STATUS_OK && !results[i].suppressed {
+                if results[i].value_json is .Some(rv) {
+                    let decoded = hs_decode_value_or_null(.Some(rv.clone()))
+                    ob.push("value", decoded)
+                }
+            }
+            let item_obj: std.json.Value = std.json.ObjectBuilder.finish(move ob)
+            out_items.push(move item_obj)
+        }
+        let resp_body = hs_encode_characteristics_list(move out_items)
+        if any_error {
+            hs_resp_json(207u16, resp_body)
+        } else {
+            hs_resp_json(200u16, resp_body)
+        }
+    }
+
+    HapRequestDispatch {
+        response: move resp
+        writes: move dispatched
+        write_plan: move final_plan_opt
+    }
+}
+
+/// Internal router returning both the HTTP response and any ordered device writes from PUT /characteristics.
+priv fn hs_route_request(
+    mut bridge: HapBridgeState,
+    mut pair_state: PairState,
+    mut session: HapSession,
+    req: HapHttpReq,
+    entropy: [u8],
+    now_ms: u64,
+) -> HapRequestDispatch fails { HapError } {
+    let q_pos: Option<u64> = try {
+        .Some(std.text.find(req.path, "?")?)
+    } catch {
+        std.NotFound { .. } => Option<u64>.None
+    }
+    let route_path: str = match q_pos {
+        .Some(idx) => req.path[0u64..idx].clone()
+        .None => req.path.clone()
+    }
+    let query: str = match q_pos {
+        .Some(idx) => {
+            if idx + 1u64 < req.path.len() {
+                req.path[idx + 1u64..req.path.len()].clone()
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+
+    if req.method == "POST" && route_path == "/identify" {
+        if bridge.pairings.is_empty() {
+            return hs_empty_dispatch(hs_resp_no_content())
+        }
+        return hs_empty_dispatch(hs_resp_bad_request(HS_STATUS_INSUFFICIENT_PRIV))
+    }
+
+    if req.method == "POST" && route_path == "/pair-setup" {
+        if bridge.current_pair_conn_id == 0u64 && session.session_id != 0u64 {
+            bridge.current_pair_conn_id = session.session_id
+        }
+        bridge.current_pair_now_ms = now_ms
+        defer {
+            bridge.current_pair_conn_id = 0u64
+            bridge.current_pair_now_ms = 0u64
+        }
+        let reply: HapPairReply = pair_setup_step(mut pair_state, mut bridge, req.body, entropy)?
+        let HapPairReply { response_tlv, .. } = move reply
+        return hs_empty_dispatch(hs_resp_tlv8(200u16, move response_tlv))
+    }
+
+    if req.method == "POST" && route_path == "/pair-verify" {
+        let reply = pair_verify_step(mut pair_state, mut bridge, mut session, req.body, entropy)?
+        let HapPairReply { response_tlv, .. } = move reply
+        return hs_empty_dispatch(hs_resp_tlv8(200u16, move response_tlv))
+    }
+
+    if req.method == "POST" && route_path == "/pairings" {
+        if hs_require_active_session(bridge, mut session) is .Some(denied) {
+            return hs_empty_dispatch(move denied)
+        }
+        if !session.is_admin {
+            return hs_empty_dispatch(hs_resp_json(403u16, hs_status_json(HS_STATUS_INSUFFICIENT_PRIV)))
+        }
+        let reply_tlv = pairings_handle(mut bridge, session, req.body)?
+        let resp = hs_resp_tlv8(200u16, move reply_tlv)
+        if !hap_session_enforce_active(bridge, mut session) {
+            let hdr = wrath_traits.KeyValue { key: "Connection", value: "close" }
+            resp.headers.push(move hdr)
+        }
+        return hs_empty_dispatch(move resp)
+    }
+
+    if req.method == "GET" && route_path == "/accessories" {
+        if hs_require_active_session(bridge, mut session) is .Some(denied) {
+            return hs_empty_dispatch(move denied)
+        }
+        let doc = hap_accessories_json(bridge)
+        return hs_empty_dispatch(hs_resp_json(200u16, doc))
+    }
+
+    if req.method == "GET" && route_path == "/characteristics" {
+        if hs_require_active_session(bridge, mut session) is .Some(denied) {
+            return hs_empty_dispatch(move denied)
+        }
+        return hs_empty_dispatch(hs_handle_get_characteristics(bridge, query)?)
+    }
+
+    if req.method == "PUT" && route_path == "/characteristics" {
+        if hs_require_active_session(bridge, mut session) is .Some(denied) {
+            return hs_empty_dispatch(move denied)
+        }
+        return hs_handle_put_characteristics(mut bridge, mut session, req.body, now_ms)
+    }
+
+    hs_empty_dispatch(hs_resp_not_found())
+}
+
+/// Routes one HAP-IP HTTP request and records any accepted PUT writes into bridge.pending_writes.
+pub fn hap_handle_request(
+    mut bridge: HapBridgeState,
+    mut pair_state: PairState,
+    mut session: HapSession,
+    req: HapHttpReq,
+    entropy: [u8],
+    now_ms: u64,
+) -> HapHttpResp fails { HapError } {
+    let out = hs_route_request(mut bridge, mut pair_state, mut session, req, entropy, now_ms)?
+    let HapRequestDispatch { response, writes, .. } = move out
+    let rev: Vec<HapDispatchedWrite> = []
+    while writes.try_pop() is .Some(w) {
+        rev.push(move w)
+    }
+    while rev.try_pop() is .Some(w) {
+        bridge.pending_writes.push(move w)
+    }
+    response
+}
+
+/// Routes one HAP-IP HTTP request and returns the response together with ordered dispatched writes directly.
+pub fn hap_handle_request_with_writes(
+    mut bridge: HapBridgeState,
+    mut pair_state: PairState,
+    mut session: HapSession,
+    req: HapHttpReq,
+    entropy: [u8],
+    now_ms: u64,
+) -> HapRequestDispatch fails { HapError } {
+    hs_route_request(mut bridge, mut pair_state, mut session, req, entropy, now_ms)?
+}
+
+/// Drains and returns all pending ordered device writes accumulated on bridge in FIFO order.
+pub fn hap_drain_pending_writes(mut bridge: HapBridgeState) -> Vec<HapDispatchedWrite> {
+    let rev: Vec<HapDispatchedWrite> = []
+    while bridge.pending_writes.try_pop() is .Some(w) {
+        rev.push(move w)
+    }
+    let out: Vec<HapDispatchedWrite> = []
+    while rev.try_pop() is .Some(w) {
+        out.push(move w)
+    }
+    out
+}
+
+/// Parses the query string id list of GET /characteristics?id=1.2,3.4 into HapGetTarget items.
+pub fn hap_parse_characteristics_get(query: str) -> Vec<HapGetTarget> fails { HapError } {
+    let clean: str = if query.starts_with("?") {
+        query[1u64..query.len()].clone()
+    } else {
+        query.clone()
+    }
+    if clean.len() == 0u64 {
+        fail HapError.MalformedHttp { detail: "empty characteristics query" }
+    }
+    if clean.len() > HS_MAX_ID_QUERY_BYTES {
+        fail HapError.MalformedHttp { detail: "characteristics query exceeds maximum length" }
+    }
+
+    let params = std.text.split(clean, "&")
+    let ids_raw_opt: Option<str> = Option<str>.None
+    for i in 0u64..params.len() {
+        if params[i].starts_with("id=") {
+            if ids_raw_opt is .Some(_) {
+                fail HapError.MalformedHttp { detail: "duplicate id query parameter" }
+            }
+            let val = params[i][3u64..params[i].len()].clone()
+            ids_raw_opt = .Some(move val)
+        }
+    }
+
+    let .Some(ids_raw) = ids_raw_opt else {
+        fail HapError.MalformedHttp { detail: "missing id query parameter" }
+    }
+    if ids_raw.len() == 0u64 {
+        fail HapError.MalformedHttp { detail: "empty id query parameter" }
+    }
+
+    let pairs = std.text.split(ids_raw, ",")
+    if pairs.len() == 0u64 || pairs.len() > HS_MAX_GET_IDS {
+        fail HapError.MalformedHttp { detail: "invalid number of characteristic ids" }
+    }
+
+    let targets: Vec<HapGetTarget> = []
+    for i in 0u64..pairs.len() {
+        let dot_opt: Option<u64> = try {
+            .Some(std.text.find(pairs[i], ".")?)
+        } catch {
+            std.NotFound { .. } => Option<u64>.None
+        }
+        let .Some(dot_idx) = dot_opt else {
+            fail HapError.MalformedHttp { detail: "characteristic id missing dot separator" }
+        }
+        let aid_str = pairs[i][0u64..dot_idx].clone()
+        let iid_str = pairs[i][dot_idx + 1u64..pairs[i].len()].clone()
+        let aid = hs_parse_strict_u64(aid_str)?
+        let iid = hs_parse_strict_u64(iid_str)?
+        let target = HapGetTarget { aid: aid, iid: iid }
+        targets.push(move target)
+    }
+
+    targets
+}
+
+/// Formats an asynchronous HAP EVENT/1.0 200 OK notification frame with JSON body.
+pub fn hap_format_event_frame(body_json: str) -> Vec<u8> {
+    let head: str = "EVENT/1.0 200 OK\r\nContent-Type: application/hap+json\r\nContent-Length: "
+    std.text.push_u64(mut head, body_json.len())
+    head.push("\r\n\r\n")
+    let out: Vec<u8> = std.bytes.of_str(head)
+    out.push_bytes(body_json)
+    out
+}
+
+/// Serializes a HapHttpResp into an HTTP/1.1 wire response (status line, headers, Content-Length, body).
+pub fn hap_format_http_response(resp: HapHttpResp) -> Vec<u8> {
+    let reason = hs_http_reason(resp.status)
+    let head: str = "HTTP/1.1 "
+    std.text.push_u64(mut head, resp.status.to_u64())
+    head.push(" ")
+    head.push(reason)
+    head.push("\r\n")
+
+    if resp.content_type.len() > 0u64 {
+        let clean_ct = hs_sanitize_header(resp.content_type)
+        if clean_ct.len() > 0u64 {
+            head.push("Content-Type: ")
+            head.push(clean_ct)
+            head.push("\r\n")
+        }
+    }
+
+    for i in 0u64..resp.headers.len() {
+        let clean_k = hs_sanitize_header(resp.headers[i].key)
+        if clean_k.len() == 0u64 {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(clean_k, "content-type")
+            || std.text.eq_ignore_ascii_case(clean_k, "content-length")
+        {
+            continue
+        }
+        let clean_v = hs_sanitize_header(resp.headers[i].value)
+        head.push(clean_k)
+        head.push(": ")
+        head.push(clean_v)
+        head.push("\r\n")
+    }
+
+    head.push("Content-Length: ")
+    std.text.push_u64(mut head, resp.body.len())
+    head.push("\r\n\r\n")
+
+    let out: Vec<u8> = std.bytes.of_str(head)
+    out.push_bytes(resp.body)
+    out
+}

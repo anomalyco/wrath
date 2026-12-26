@@ -28,7 +28,7 @@ case "$channel" in
   *) die "Unknown release channel: $channel." ;;
 esac
 
-hub_targets=(linux-x64 linux-arm64 macos-arm64 macos-x64)
+hub_targets=(linux-x64 linux-arm64 macos-arm64)
 hub_target_args=()
 for target in "${hub_targets[@]}"; do
   local_file="$dist/wrath-${version}-${target}.tar.gz"

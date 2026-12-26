@@ -1,27 +1,17 @@
 # Working in this repo
 
-The mechanical rules are enforced by checks, so run them before you hand work back:
-`cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`
-(for the app, the same two with `--manifest-path apps/wrath-ui/Cargo.toml`).
+`wrathd`, `wrath`, and `wrath-mcp` live in the Blood workspace (`workspace.blood`, `libs/`,
+`apps/{wrathd,wrath,wrath_mcp}`), pinned to `blood-toolchain.txt` (`0.0.23`). The desktop,
+iOS, and web app (`apps/wrath-ui`) stays in Rust/Rune and depends only on
+`crates/wrath-traits` and `crates/wrath-routines`.
 
-What no check can catch:
+Run the mechanical checks before handing work back:
+- Hub (Blood): run `scripts/sync-pkg.sh` once to stage `pkg/{psychoscript,regex,verify}`, then `blood check --all-errors`, relevant `blood test` suites, `python3 scripts/gen-bundled-js.py --check`, and `bash scripts/file-size.sh`.
+- Shared UI crates & app (Rust): `cargo test --workspace --locked`, and for `apps/wrath-ui`, `cargo clippy --manifest-path apps/wrath-ui/Cargo.toml --all-targets --locked -- -D warnings` and `cargo test --manifest-path apps/wrath-ui/Cargo.toml --locked`.
 
-1. This repo is public. Never commit private conversations, meeting content or anyone's
-   personal data. Summarise ideas instead of pasting them.
-2. Clean room. Never copy code from another project, whatever its licence. Write it yourself
-   and link what you learned from.
-3. One obvious place, no duplicate layers. Extend existing functions, shared crates
-   (`wrath-protocol`, `wrath-adapter-sdk`, `wrath-routines`), and existing `tests/*_e2e.rs`
-   harnesses in place rather than adding parallel `*_with_*` wrappers, copy-pasted
-   parsers/HTTP/mDNS stacks, or new Cargo integration-test binaries. Coordinate file
-   ownership in the orchestrator instead of duplicating code across crate boundaries.
-4. Functional core, single-owner shell: zero locks or interior mutability (`Mutex`,
-   `RwLock`, `RefCell`, `Cell`, `thread_local!`) in pure cores, protocol/codec/reducer
-   modules, or `apps/wrath-ui`.
-5. Imperative shells (`wrath-daemon`, `wrath-server`, `wrath-mcp`, `wrath-adapter-*`)
-   must use single-owner `tokio::select!` tasks for mutable state and
-   `tokio::sync::watch<Arc<T>>` immutable snapshots for concurrent readers: never
-   `Arc<Mutex<State>>` shared across tasks/handlers or guards held across `.await` /
-   disk / network I/O.
-6. Every new `Mutex` or `RwLock` requires a 1-line `// LOCK-JUSTIFICATION:` comment
-   naming the synchronous OS/FFI/trait boundary that prevents single-task ownership.
+Rules no check can catch:
+1. This repo is public. Never commit private conversations, meeting content, or personal data.
+2. Clean room. Never copy code from another project regardless of license.
+3. Keep core logic pure and single-owner; keep `unsafe` out of `.blood` (and forbidden in Rust).
+4. Changes to `libs/wrath_core/src/{step,grant,delivery,approval}.blood` require an ADR under `docs/decisions/` (or `Decision-Record: none (<reason>)`).
+5. When editing `libs/wrath_plugins/kit.js` or `integrations/*/index.js`, run `python3 scripts/gen-bundled-js.py`.

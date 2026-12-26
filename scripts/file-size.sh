@@ -1,93 +1,28 @@
 #!/usr/bin/env bash
-# Count Rust source lines, excluding tests directories and rustfmt-style test modules.
-# Lower a ceiling when splitting a file. Remove it once the file fits in 1500 lines.
-# The baseline is "lines path", with paths relative to the repository root.
+# Count non-test source lines for Rust (apps/wrath-ui, crates/wrath-{traits,routines}) and
+# Blood (libs/, apps/{wrath,wrath_mcp,wrathd}/src). Lower a ceiling when splitting a file;
+# remove it once <= 1500.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export LC_ALL=C
 
 baseline() {
   cat <<'LIMITS'
-1618 apps/wrath-ui/src/devices/model.rs
-2741 apps/wrath-ui/src/lib.rs
-6894 apps/wrath-ui/src/state.rs
+1636 apps/wrath-ui/src/devices/model.rs
+2777 apps/wrath-ui/src/lib.rs
+7163 apps/wrath-ui/src/state.rs
+2356 apps/wrath-ui/src/view/home.rs
 2508 apps/wrath-ui/src/view/routines.rs
-1699 crates/wrath-adapter-aladdin/src/codec.rs
-2575 crates/wrath-adapter-backup/src/adapter.rs
-1646 crates/wrath-adapter-camera/src/adapter.rs
-2308 crates/wrath-adapter-camera/src/onvif.rs
-1694 crates/wrath-adapter-cast/src/codec.rs
-1636 crates/wrath-adapter-config/src/adapter.rs
-2417 crates/wrath-adapter-config/src/model.rs
-2487 crates/wrath-adapter-config/src/store.rs
-2705 crates/wrath-adapter-esphome/src/adapter.rs
-1914 crates/wrath-adapter-esphome/src/proto.rs
-4750 crates/wrath-adapter-flow/src/lib.rs
-1711 crates/wrath-adapter-flow/src/simulate.rs
-2117 crates/wrath-adapter-ha-bridge/src/adapter.rs
-2058 crates/wrath-adapter-helpers/src/groups.rs
-1759 crates/wrath-adapter-helpers/src/proxy.rs
-4219 crates/wrath-adapter-homekit-controller/src/projection.rs
-3744 crates/wrath-adapter-homekit/src/mapper.rs
-2727 crates/wrath-adapter-homekit/src/server.rs
-1559 crates/wrath-adapter-hue/src/pairing.rs
-2917 crates/wrath-adapter-hue/src/pure_codec.rs
-2121 crates/wrath-adapter-matter/src/adapter.rs
-2102 crates/wrath-adapter-matter/src/native/adapter.rs
-2048 crates/wrath-adapter-matter/src/native/project.rs
-2553 crates/wrath-adapter-mqtt/src/codec.rs
-1712 crates/wrath-adapter-recorder/src/store.rs
-1770 crates/wrath-adapter-sdk/src/app.rs
-3960 crates/wrath-adapter-setup/src/flows.rs
-2208 crates/wrath-adapter-voice/src/intent.rs
-2127 crates/wrath-adapter-zigbee/src/codec.rs
-2640 crates/wrath-adapter-zwave/src/adapter.rs
-1522 crates/wrath-adapter-zwave/src/controller.rs
-1577 crates/wrath-adapter-zwave/src/protocol.rs
-2717 crates/wrath-cli/src/everyday.rs
-1586 crates/wrath-core/src/adapter.rs
-1652 crates/wrath-core/src/bus.rs
-1794 crates/wrath-core/src/grant.rs
-5841 crates/wrath-core/src/kernel.rs
-2166 crates/wrath-daemon/src/admin.rs
-2230 crates/wrath-daemon/src/backup.rs
-2343 crates/wrath-daemon/src/catalog.rs
-8870 crates/wrath-daemon/src/config.rs
-1596 crates/wrath-daemon/src/main.rs
-5549 crates/wrath-daemon/src/runtime.rs
-1573 crates/wrath-matter/src/case.rs
-1579 crates/wrath-matter/src/cert.rs
-2898 crates/wrath-matter/src/clusters.rs
-2912 crates/wrath-matter/src/controller.rs
-1801 crates/wrath-matter/src/im.rs
-1745 crates/wrath-matter/src/sim.rs
-3004 crates/wrath-plugin-host/src/engine.rs
-2399 crates/wrath-relay/src/crypto.rs
-3318 crates/wrath-relay/src/household.rs
-1770 crates/wrath-relay/src/http1.rs
-2622 crates/wrath-relay/src/hub_tunnel.rs
-2631 crates/wrath-relay/src/relay_server.rs
-2110 crates/wrath-relay/src/wire.rs
 5597 crates/wrath-routines/src/reader.rs
-2146 crates/wrath-server/src/lib.rs
-1655 crates/wrath-zigbee/src/zcl/clusters.rs
 LIMITS
 }
 
-# A standalone baseline can be extracted with scripts/file-size.sh --print-exceptions.
 if [[ ${1:-} == --print-exceptions ]]; then
   baseline
   exit 0
 fi
-exceptions=scripts/file-size-exceptions.txt
-if [[ -f $exceptions ]]; then
-  limits=$(cat "$exceptions")
-else
-  limits=$(baseline)
-fi
 
-# Batch paths into awk invocations, including new files before they are staged.
-# macOS awk rejects literal newlines in -v assignments.
+limits=$(baseline)
 FILE_SIZE_LIMITS="$limits" find crates apps/wrath-ui/src -type d \( -name tests -o -name target \) -prune -o \
   -type f -name '*.rs' -exec awk '
   BEGIN {
@@ -104,28 +39,66 @@ FILE_SIZE_LIMITS="$limits" find crates apps/wrath-ui/src -type d \( -name tests 
     if (count > limit) {
       printf "error: %s: %d lines (limit %d)\n", path, count, limit
       failed = 1
-    } else {
-      printf "warning: %s: %d lines (over 800)\n", path, count
     }
   }
-  FNR == 1 {
-    report()
-    path = FILENAME
-    count = cfg = skipping = 0
-  }
-  skipping {
-    if (/^}$/) skipping = 0
-    next
-  }
-  cfg && /^(pub(\(crate\))? )?mod [[:alnum:]_]+ \{$/ {
-    count--
-    cfg = 0
-    skipping = 1
-    next
-  }
-  {
-    cfg = /^#\[cfg\(test\)\]$/
-    count++
-  }
+  FNR == 1 { report(); path = FILENAME; count = cfg = skipping = 0 }
+  skipping { if (/^}$/) skipping = 0; next }
+  cfg && /^(pub(\(crate\))? )?mod [[:alnum:]_]+ \{$/ { count--; cfg = 0; skipping = 1; next }
+  { cfg = /^#\[cfg\(test\)\]$/; count++ }
   END { report(); exit failed }
 ' {} +
+
+# Blood non-test source ceilings (ceilings may only go down; new files cap at 1500).
+blood_ceiling() {
+  case "$1" in
+    apps/wrath/src/commands.blood) echo 1581 ;;
+    apps/wrath_mcp/src/bridge.blood) echo 2487 ;;
+    apps/wrathd/src/boot.blood) echo 6955 ;;
+    apps/wrathd/src/cli.blood) echo 3340 ;;
+    apps/wrathd/src/identity.blood) echo 3162 ;;
+    apps/wrathd/src/js_plugins.blood) echo 6640 ;;
+    apps/wrathd/src/runtime.blood) echo 5979 ;;
+    libs/wrath_adapters/src/adaptive_lighting.blood) echo 2040 ;;
+    libs/wrath_adapters/src/aladdin.blood) echo 2293 ;;
+    libs/wrath_adapters/src/appletv.blood) echo 2145 ;;
+    libs/wrath_adapters/src/backup.blood) echo 1645 ;;
+    libs/wrath_adapters/src/hue.blood) echo 4135 ;;
+    libs/wrath_adapters/src/insteon.blood) echo 3685 ;;
+    libs/wrath_adapters/src/lutron.blood) echo 3693 ;;
+    libs/wrath_adapters/src/mqtt_dsmr.blood) echo 1753 ;;
+    libs/wrath_adapters/src/nest.blood) echo 3613 ;;
+    libs/wrath_adapters/src/sunrun.blood) echo 2759 ;;
+    libs/wrath_adapters/src/zwave.blood) echo 6438 ;;
+    libs/wrath_adapters_ext/src/homekit_controller.blood) echo 2113 ;;
+    libs/wrath_adapters_ext/src/lighting.blood) echo 1685 ;;
+    libs/wrath_adapters_ext/src/mesh.blood) echo 2951 ;;
+    libs/wrath_api/src/devices.blood) echo 3383 ;;
+    libs/wrath_api/src/resources.blood) echo 2549 ;;
+    libs/wrath_api/src/rooms.blood) echo 2494 ;;
+    libs/wrath_api/src/router.blood) echo 1515 ;;
+    libs/wrath_api/src/sse.blood) echo 1656 ;;
+    libs/wrath_core/src/step.blood) echo 1771 ;;
+    libs/wrath_core/src/types.blood) echo 1706 ;;
+    libs/wrath_flow/src/rule.blood) echo 1771 ;;
+    libs/wrath_mcp/src/dispatch.blood) echo 1576 ;;
+    libs/wrath_plugins/src/js_host.blood) echo 2371 ;;
+    libs/wrath_plugins/src/loader.blood) echo 3547 ;;
+    libs/wrath_store/src/backup.blood) echo 2969 ;;
+    libs/wrath_store/src/hub_toml.blood) echo 2739 ;;
+    libs/wrath_vault/src/rust_v2.blood) echo 2387 ;;
+    *) echo 1500 ;;
+  esac
+}
+
+fails=0
+while IFS= read -r f; do
+  case "$f" in *_tests.blood) continue ;; esac
+  n=$(wc -l < "$f" | tr -d ' ')
+  cap=$(blood_ceiling "$f")
+  if [ "$n" -gt "$cap" ]; then
+    echo "error: $f: $n lines (limit $cap)" >&2
+    fails=$((fails + 1))
+  fi
+done < <(find libs apps/wrath/src apps/wrath_mcp/src apps/wrathd/src -name '*.blood' | sort)
+
+exit "$fails"

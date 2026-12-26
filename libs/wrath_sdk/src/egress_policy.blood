@@ -1,0 +1,641 @@
+namespace wrath_sdk
+
+/// Internal network reach classification for a single egress rule.
+@derive(Copy, Eq)
+priv enum SdRuleReach {
+    Loopback
+    LocalOnly
+    CloudOnly
+    Mixed
+}
+
+/// Parses a strict dotted-quad IPv4 literal without throwing.
+priv fn sd_try_parse_ip4(raw: str) -> Option<Ip4> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return Option<Ip4>.None
+    }
+    let bits: u32 = 0u32
+    let octet_idx: u32 = 0u32
+    let pos: u64 = 0u64
+    while octet_idx < 4u32 {
+        let start: u64 = pos
+        let val: u32 = 0u32
+        while pos < n && raw.byte(pos) != 46u8 {
+            let b: u8 = raw.byte(pos)
+            if b < 48u8 || b > 57u8 {
+                return Option<Ip4>.None
+            }
+            let digit: u32 = (b - 48u8).to_u32()
+            if pos > start && val == 0u32 {
+                return Option<Ip4>.None
+            }
+            val = val * 10u32 + digit
+            if val > 255u32 {
+                return Option<Ip4>.None
+            }
+            pos += 1u64
+        }
+        if pos == start {
+            return Option<Ip4>.None
+        }
+        bits = (bits << 8u32) | val
+        octet_idx += 1u32
+        if octet_idx < 4u32 {
+            if pos >= n || raw.byte(pos) != 46u8 {
+                return Option<Ip4>.None
+            }
+            pos += 1u64
+        } else if pos != n {
+            return Option<Ip4>.None
+        }
+    }
+    Option<Ip4>.Some(Ip4 { bits: bits })
+}
+
+/// Strips one matching pair of brackets and an optional non-empty IPv6 zone ID for classification.
+priv fn sd_strip_ip6_literal(raw: str) -> Option<str> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return Option<str>.None
+    }
+    let has_open: bool = raw.byte(0u64) == 91u8
+    let has_close: bool = raw.byte(n - 1u64) == 93u8
+    if has_open != has_close {
+        return Option<str>.None
+    }
+    let start: u64 = if has_open { 1u64 } else { 0u64 }
+    let end: u64 = if has_open { n - 1u64 } else { n }
+    if end <= start {
+        return Option<str>.None
+    }
+    for i in start..end {
+        if raw.byte(i) == 37u8 {
+            if i == start || (i + 1u64) >= end {
+                return Option<str>.None
+            }
+            end = i
+            break
+        }
+    }
+    Option<str>.Some(raw[start..end].clone())
+}
+
+/// Packs 16 network-order IPv6 octets into two big-endian u64 words.
+priv fn sd_octets_to_ip6(o: [u8; 16]) -> Ip6 {
+    let hi: u64 = 0u64
+    for i in 0u64..8u64 {
+        hi = (hi << 8u64) | o[i].to_u64()
+    }
+    let lo: u64 = 0u64
+    for i in 8u64..16u64 {
+        lo = (lo << 8u64) | o[i].to_u64()
+    }
+    Ip6 { hi: hi, lo: lo }
+}
+
+/// Parses a bare or bracketed RFC 4291 IPv6 literal (including embedded IPv4 and optional zone ID).
+priv fn sd_try_parse_ip6(raw: str) -> Option<Ip6> {
+    let inner: str = match sd_strip_ip6_literal(raw) {
+        Option.Some(s) => s,
+        Option.None => return Option<Ip6>.None,
+    }
+    let parsed: Option<std.sys.IpAddr> = try {
+        Option<std.sys.IpAddr>.Some(std.sys.IpAddr.parse(inner)?)
+    } catch {
+        std.Malformed { .. } => Option<std.sys.IpAddr>.None
+    }
+    match parsed {
+        Option.Some(std.sys.IpAddr.V6(v6)) => Option<Ip6>.Some(sd_octets_to_ip6(v6.octets())),
+        _ => Option<Ip6>.None,
+    }
+}
+
+/// Unmaps an RFC 4291 IPv4-mapped IPv6 address (::ffff:0:0/96) to its IPv4 address.
+priv fn sd_ip6_mapped_ip4(ip: Ip6) -> Option<Ip4> {
+    if ip.hi == 0u64 && (ip.lo >> 32u64) == 0xFFFFu64 {
+        Option<Ip4>.Some(Ip4 { bits: (ip.lo & 0xFFFF_FFFFu64).to_u32() })
+    } else {
+        Option<Ip4>.None
+    }
+}
+
+/// Returns true if the leading bits of (a_hi, a_lo) equal (b_hi, b_lo).
+priv fn sd_ip6_prefix_eq(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64, bits: u8) -> bool {
+    if bits == 0u8 {
+        return true
+    }
+    if bits < 64u8 {
+        let shift: u64 = (64u8 - bits).to_u64()
+        return (a_hi >> shift) == (b_hi >> shift)
+    }
+    if bits == 64u8 {
+        return a_hi == b_hi
+    }
+    if bits < 128u8 {
+        let shift: u64 = (128u8 - bits).to_u64()
+        return a_hi == b_hi && (a_lo >> shift) == (b_lo >> shift)
+    }
+    a_hi == b_hi && a_lo == b_lo
+}
+
+/// Returns true if ip/p1 is wholly contained in (net_hi, net_lo)/p2.
+priv fn sd_ip6_within(ip: Ip6, p1: u8, net_hi: u64, net_lo: u64, p2: u8) -> bool {
+    p1 >= p2 && p1 <= 128u8 && sd_ip6_prefix_eq(ip.hi, ip.lo, net_hi, net_lo, p2)
+}
+
+/// Returns true if ip/p1 overlaps (net_hi, net_lo)/p2.
+priv fn sd_ip6_overlaps(ip: Ip6, p1: u8, net_hi: u64, net_lo: u64, p2: u8) -> bool {
+    let min_p: u8 = if p1 < p2 { p1 } else { p2 }
+    sd_ip6_prefix_eq(ip.hi, ip.lo, net_hi, net_lo, min_p)
+}
+
+/// Returns true if ip is in IPv4 loopback (127.0.0.0/8).
+priv fn sd_ip4_is_loopback(ip: Ip4) -> bool {
+    ((ip.bits >> 24u32) & 0xFFu32) == 127u32
+}
+
+/// Returns true if ip is in IPv4 unspecified / "this host" space (0.0.0.0/8).
+priv fn sd_ip4_is_unspecified(ip: Ip4) -> bool {
+    ((ip.bits >> 24u32) & 0xFFu32) == 0u32
+}
+
+/// Returns true if ip is a well-known cloud instance metadata IPv4 endpoint.
+priv fn sd_ip4_is_metadata(ip: Ip4) -> bool {
+    ip.bits == 0xA9FE_A9FEu32 || ip.bits == 0xA9FE_AA02u32 || ip.bits == 0x6464_64C8u32
+}
+
+/// Returns true if ip is the unspecified IPv6 address (::).
+priv fn sd_ip6_is_unspecified(ip: Ip6) -> bool {
+    ip.hi == 0u64 && ip.lo == 0u64
+}
+
+/// Returns true if ip is the IPv6 loopback address (::1).
+priv fn sd_ip6_is_loopback(ip: Ip6) -> bool {
+    ip.hi == 0u64 && ip.lo == 1u64
+}
+
+/// Returns true if ip is the AWS IPv6 instance metadata endpoint (fd00:ec2::254).
+priv fn sd_ip6_is_metadata(ip: Ip6) -> bool {
+    ip.hi == 0xFD00_0EC2_0000_0000u64 && ip.lo == 0x0000_0000_0000_0254u64
+}
+
+/// Returns true if a non-IPv4-mapped IPv6 address is ULA (fc00::/7) or link-local (fe80::/10).
+priv fn sd_ip6_is_local_lan_native(ip: Ip6) -> bool {
+    sd_ip6_prefix_eq(ip.hi, ip.lo, 0xFC00_0000_0000_0000u64, 0u64, 7u8)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0xFE80_0000_0000_0000u64, 0u64, 10u8)
+}
+
+/// Returns true if a non-IPv4-mapped IPv6 address falls in non-public, reserved, or local space.
+priv fn sd_ip6_is_non_public_native(ip: Ip6) -> bool {
+    if sd_ip6_is_unspecified(ip)
+        || sd_ip6_is_loopback(ip)
+        || sd_ip6_is_local_lan_native(ip)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0xFEC0_0000_0000_0000u64, 0u64, 10u8)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0xFF00_0000_0000_0000u64, 0u64, 8u8)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0x0100_0000_0000_0000u64, 0u64, 64u8)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0x2001_0000_0000_0000u64, 0u64, 32u8)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0x2001_0DB8_0000_0000u64, 0u64, 32u8)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0x2002_0000_0000_0000u64, 0u64, 16u8)
+        || sd_ip6_prefix_eq(ip.hi, ip.lo, 0u64, 0u64, 96u8)
+    {
+        return true
+    }
+    if (ip.hi == 0x0064_FF9B_0000_0000u64 && (ip.lo >> 32u64) == 0u64)
+        || (ip.hi == 0u64 && (ip.lo >> 32u64) == 0xFFFF_0000u64)
+    {
+        let embedded: Ip4 = Ip4 { bits: (ip.lo & 0xFFFF_FFFFu64).to_u32() }
+        return is_non_public_ip4(embedded)
+    }
+    false
+}
+
+/// Returns true if host matches an RFC 6761 localhost name (ASCII case-insensitive).
+priv fn sd_is_localhost_name(host: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(host)
+    if lower == "localhost" || lower == "localhost." {
+        return true
+    }
+    if lower.len() > 10u64 && std.text.ends_with(lower, ".localhost") {
+        return true
+    }
+    lower.len() > 11u64 && std.text.ends_with(lower, ".localhost.")
+}
+
+/// Returns true if host is an unspecified address (0.0.0.0/8, ::, or ::ffff:0.0.0.0/104).
+priv fn sd_is_unspecified_host(host: str) -> bool {
+    match sd_try_parse_ip4(host) {
+        Option.Some(ip4) => return sd_ip4_is_unspecified(ip4),
+        Option.None => {},
+    }
+    match sd_try_parse_ip6(host) {
+        Option.Some(ip6) => {
+            match sd_ip6_mapped_ip4(ip6) {
+                Option.Some(ip4) => sd_ip4_is_unspecified(ip4),
+                Option.None => sd_ip6_is_unspecified(ip6),
+            }
+        }
+        Option.None => false,
+    }
+}
+
+/// Returns true if host targets a cloud instance metadata endpoint (including IPv4-mapped IPv6).
+priv fn sd_is_metadata_host(host: str) -> bool {
+    match sd_try_parse_ip4(host) {
+        Option.Some(ip4) => return sd_ip4_is_metadata(ip4),
+        Option.None => {},
+    }
+    match sd_try_parse_ip6(host) {
+        Option.Some(ip6) => {
+            match sd_ip6_mapped_ip4(ip6) {
+                Option.Some(ip4) => sd_ip4_is_metadata(ip4),
+                Option.None => sd_ip6_is_metadata(ip6),
+            }
+        }
+        Option.None => false,
+    }
+}
+
+/// Returns true if ip4/prefix_len is wholly contained in net_bits/net_prefix.
+priv fn sd_cidr4_within(ip: Ip4, prefix_len: u8, net_bits: u32, net_prefix: u8) -> bool {
+    prefix_len >= net_prefix
+        && prefix_len <= 32u8
+        && ip4_in_cidr(ip, Cidr4 { addr: net_bits, prefix_len: net_prefix })
+}
+
+/// Returns true if ip4/prefix_len overlaps net_bits/net_prefix.
+priv fn sd_cidr4_overlaps(ip: Ip4, prefix_len: u8, net_bits: u32, net_prefix: u8) -> bool {
+    let min_p: u8 = if prefix_len < net_prefix { prefix_len } else { net_prefix }
+    ip4_in_cidr(ip, Cidr4 { addr: net_bits, prefix_len: min_p })
+}
+
+/// Returns true if ip4/prefix_len falls entirely inside RFC1918 private space.
+priv fn sd_cidr4_is_rfc1918(ip: Ip4, prefix_len: u8) -> bool {
+    sd_cidr4_within(ip, prefix_len, 0x0A00_0000u32, 8u8)
+        || sd_cidr4_within(ip, prefix_len, 0xAC10_0000u32, 12u8)
+        || sd_cidr4_within(ip, prefix_len, 0xC0A8_0000u32, 16u8)
+}
+
+/// Returns true if ip4/prefix_len intersects any non-public IPv4 range.
+priv fn sd_cidr4_overlaps_non_public(ip: Ip4, prefix_len: u8) -> bool {
+    sd_cidr4_overlaps(ip, prefix_len, 0x0000_0000u32, 8u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0x0A00_0000u32, 8u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0x6440_0000u32, 10u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0x7F00_0000u32, 8u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0xA9FE_0000u32, 16u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0xAC10_0000u32, 12u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0xC0A8_0000u32, 16u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0xE000_0000u32, 4u8)
+        || sd_cidr4_overlaps(ip, prefix_len, 0xF000_0000u32, 4u8)
+}
+
+/// Classifies an IPv4 address reach for Exfiltration Triangle evaluation.
+priv fn sd_classify_ip4_reach(ip: Ip4) -> SdRuleReach {
+    if sd_ip4_is_loopback(ip) {
+        return SdRuleReach.Loopback
+    }
+    if sd_ip4_is_unspecified(ip) || sd_ip4_is_metadata(ip) {
+        return SdRuleReach.Mixed
+    }
+    if is_non_public_ip4(ip) {
+        SdRuleReach.LocalOnly
+    } else {
+        SdRuleReach.CloudOnly
+    }
+}
+
+/// Classifies an IPv6 address reach (unmapping ::ffff:0:0/96 to IPv4 first).
+priv fn sd_classify_ip6_reach(ip: Ip6) -> SdRuleReach {
+    match sd_ip6_mapped_ip4(ip) {
+        Option.Some(ip4) => return sd_classify_ip4_reach(ip4),
+        Option.None => {},
+    }
+    if sd_ip6_is_loopback(ip) {
+        return SdRuleReach.Loopback
+    }
+    if sd_ip6_is_unspecified(ip) || sd_ip6_is_metadata(ip) {
+        return SdRuleReach.Mixed
+    }
+    if sd_ip6_is_local_lan_native(ip) {
+        return SdRuleReach.LocalOnly
+    }
+    if sd_ip6_is_non_public_native(ip) {
+        return SdRuleReach.Mixed
+    }
+    SdRuleReach.CloudOnly
+}
+
+/// Classifies an IPv4 CIDR; rejects prefix_len 0 or any CIDR spanning non-RFC1918 and non-public space.
+priv fn sd_classify_cidr4_reach(ip: Ip4, prefix_len: u8) -> SdRuleReach {
+    if prefix_len == 0u8 || prefix_len > 32u8 {
+        return SdRuleReach.Mixed
+    }
+    if sd_cidr4_within(ip, prefix_len, 0x7F00_0000u32, 8u8) {
+        return SdRuleReach.Loopback
+    }
+    if sd_cidr4_is_rfc1918(ip, prefix_len) {
+        return SdRuleReach.LocalOnly
+    }
+    if sd_cidr4_overlaps_non_public(ip, prefix_len) {
+        return SdRuleReach.Mixed
+    }
+    SdRuleReach.CloudOnly
+}
+
+/// Classifies an IPv6 CIDR (unmapping ::ffff:0:0/96 when prefix_len >= 96).
+priv fn sd_classify_cidr6_reach(ip: Ip6, prefix_len: u8) -> SdRuleReach {
+    if prefix_len == 0u8 || prefix_len > 128u8 {
+        return SdRuleReach.Mixed
+    }
+    if prefix_len == 128u8 && sd_ip6_is_loopback(ip) {
+        return SdRuleReach.Loopback
+    }
+    if prefix_len >= 96u8 && sd_ip6_prefix_eq(ip.hi, ip.lo, 0u64, 0x0000_FFFF_0000_0000u64, 96u8) {
+        let mapped: Ip4 = Ip4 { bits: (ip.lo & 0xFFFF_FFFFu64).to_u32() }
+        return sd_classify_cidr4_reach(mapped, prefix_len - 96u8)
+    }
+    if sd_ip6_within(ip, prefix_len, 0xFC00_0000_0000_0000u64, 0u64, 7u8) {
+        if prefix_len == 128u8 && sd_ip6_is_metadata(ip) {
+            return SdRuleReach.Mixed
+        }
+        return SdRuleReach.LocalOnly
+    }
+    if sd_ip6_within(ip, prefix_len, 0x2000_0000_0000_0000u64, 0u64, 3u8)
+        && !sd_ip6_overlaps(ip, prefix_len, 0x2001_0000_0000_0000u64, 0u64, 32u8)
+        && !sd_ip6_overlaps(ip, prefix_len, 0x2001_0002_0000_0000u64, 0u64, 48u8)
+        && !sd_ip6_overlaps(ip, prefix_len, 0x2001_0010_0000_0000u64, 0u64, 28u8)
+        && !sd_ip6_overlaps(ip, prefix_len, 0x2001_0DB8_0000_0000u64, 0u64, 32u8)
+        && !sd_ip6_overlaps(ip, prefix_len, 0x2002_0000_0000_0000u64, 0u64, 16u8)
+    {
+        return SdRuleReach.CloudOnly
+    }
+    SdRuleReach.Mixed
+}
+
+/// Classifies a CIDR address string and prefix length, failing closed to Mixed on malformed inputs.
+priv fn sd_classify_cidr_reach(addr: str, prefix_len: u8) -> SdRuleReach {
+    if prefix_len == 0u8 {
+        return SdRuleReach.Mixed
+    }
+    match sd_try_parse_ip4(addr) {
+        Option.Some(ip4) => return sd_classify_cidr4_reach(ip4, prefix_len),
+        Option.None => {},
+    }
+    match sd_try_parse_ip6(addr) {
+        Option.Some(ip6) => sd_classify_cidr6_reach(ip6, prefix_len),
+        Option.None => SdRuleReach.Mixed,
+    }
+}
+
+/// Classifies a single HostPattern rule for Exfiltration Triangle evaluation.
+priv fn sd_classify_rule_reach(pattern: wrath_core.HostPattern, allow_localhost_name: bool) -> SdRuleReach {
+    match pattern {
+        wrath_core.HostPattern.LocalLan => SdRuleReach.LocalOnly,
+        wrath_core.HostPattern.Ip { addr } => {
+            match sd_try_parse_ip4(addr) {
+                Option.Some(ip4) => return sd_classify_ip4_reach(ip4),
+                Option.None => {},
+            }
+            match sd_try_parse_ip6(addr) {
+                Option.Some(ip6) => sd_classify_ip6_reach(ip6),
+                Option.None => SdRuleReach.Mixed,
+            }
+        }
+        wrath_core.HostPattern.Cidr { addr, prefix_len } => sd_classify_cidr_reach(addr, prefix_len),
+        wrath_core.HostPattern.Exact { host } => {
+            if is_loopback_host(host, allow_localhost_name) || sd_is_localhost_name(host) {
+                return SdRuleReach.Loopback
+            }
+            match sd_try_parse_ip4(host) {
+                Option.Some(ip4) => return sd_classify_ip4_reach(ip4),
+                Option.None => {},
+            }
+            match sd_try_parse_ip6(host) {
+                Option.Some(ip6) => sd_classify_ip6_reach(ip6),
+                Option.None => SdRuleReach.CloudOnly,
+            }
+        }
+        wrath_core.HostPattern.WildcardSubdomain { .. } => SdRuleReach.CloudOnly,
+    }
+}
+
+/// Returns true if a non-loopback matched host should be classified as LocalLan.
+priv fn sd_is_local_lan_match(pattern: wrath_core.HostPattern, host: str) -> bool {
+    if pattern is wrath_core.HostPattern.LocalLan {
+        return true
+    }
+    is_non_public_host(host)
+}
+
+/// Parses a dotted-quad IPv4 literal.
+pub fn parse_ip4(raw: str) -> Ip4 fails { SdkError } {
+    match sd_try_parse_ip4(raw) {
+        Option.Some(ip) => ip,
+        Option.None => fail .InvalidIp { raw: raw.clone() },
+    }
+}
+
+/// Parses an IPv4 CIDR block ("a.b.c.d/len").
+pub fn parse_cidr4(raw: str) -> Cidr4 fails { SdkError } {
+    let n: u64 = raw.len()
+    let slash_pos: Option<u64> = Option<u64>.None
+    for i in 0u64..n {
+        if raw.byte(i) == 47u8 {
+            slash_pos = Option<u64>.Some(i)
+            break
+        }
+    }
+    let slash: u64 = match slash_pos {
+        Option.Some(pos) => pos,
+        Option.None => fail .InvalidCidr { raw: raw.clone() },
+    }
+    let ip_part: str = raw[0u64..slash].clone()
+    let ip: Ip4 = match sd_try_parse_ip4(ip_part) {
+        Option.Some(parsed) => parsed,
+        Option.None => fail .InvalidCidr { raw: raw.clone() },
+    }
+    let len_start: u64 = slash + 1u64
+    if len_start >= n {
+        fail .InvalidCidr { raw: raw.clone() }
+    }
+    let prefix_val: u32 = 0u32
+    for i in len_start..n {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail .InvalidCidr { raw: raw.clone() }
+        }
+        if i > len_start && prefix_val == 0u32 {
+            fail .InvalidCidr { raw: raw.clone() }
+        }
+        prefix_val = prefix_val * 10u32 + (b - 48u8).to_u32()
+        if prefix_val > 32u32 {
+            fail .InvalidCidr { raw: raw.clone() }
+        }
+    }
+    Cidr4 { addr: ip.bits, prefix_len: prefix_val.to_u8() }
+}
+
+/// Returns true if ip falls inside cidr.
+pub fn ip4_in_cidr(ip: Ip4, cidr: Cidr4) -> bool {
+    if cidr.prefix_len > 32u8 {
+        return false
+    }
+    if cidr.prefix_len == 0u8 {
+        return true
+    }
+    if cidr.prefix_len == 32u8 {
+        return ip.bits == cidr.addr
+    }
+    let shift: u32 = 32u32 - cidr.prefix_len.to_u32()
+    (ip.bits >> shift) == (cidr.addr >> shift)
+}
+
+/// Returns true for loopback, RFC1918, link-local, CGNAT, or unspecified IPv4 addresses.
+pub fn is_non_public_ip4(ip: Ip4) -> bool {
+    let a: u32 = (ip.bits >> 24u32) & 0xFFu32
+    let b: u32 = (ip.bits >> 16u32) & 0xFFu32
+    a == 0u32
+        || a == 10u32
+        || (a == 100u32 && b >= 64u32 && b <= 127u32)
+        || a == 127u32
+        || (a == 169u32 && b == 254u32)
+        || (a == 172u32 && b >= 16u32 && b <= 31u32)
+        || (a == 192u32 && b == 168u32)
+        || a >= 224u32
+}
+
+/// Returns true if host is a non-public IPv4, IPv6, or unmapped IPv4-mapped IPv6 literal.
+pub fn is_non_public_host(host: str) -> bool {
+    match sd_try_parse_ip4(host) {
+        Option.Some(ip4) => return is_non_public_ip4(ip4),
+        Option.None => {},
+    }
+    match sd_try_parse_ip6(host) {
+        Option.Some(ip6) => {
+            match sd_ip6_mapped_ip4(ip6) {
+                Option.Some(ip4) => is_non_public_ip4(ip4),
+                Option.None => sd_ip6_is_non_public_native(ip6),
+            }
+        }
+        Option.None => false,
+    }
+}
+
+/// Returns true if addr/prefix_len is a non-wildcard CIDR strictly inside RFC1918 or IPv6 ULA.
+pub fn is_local_cidr(addr: str, prefix_len: u8) -> bool {
+    sd_classify_cidr_reach(addr, prefix_len) is SdRuleReach.LocalOnly
+}
+
+/// Returns true if host refers to loopback (unmapping ::ffff:0:0/96; optionally allowing localhost).
+pub fn is_loopback_host(host: str, allow_localhost_name: bool) -> bool {
+    if allow_localhost_name && sd_is_localhost_name(host) {
+        return true
+    }
+    match sd_try_parse_ip4(host) {
+        Option.Some(ip4) => return sd_ip4_is_loopback(ip4),
+        Option.None => {},
+    }
+    match sd_try_parse_ip6(host) {
+        Option.Some(ip6) => {
+            match sd_ip6_mapped_ip4(ip6) {
+                Option.Some(ip4) => sd_ip4_is_loopback(ip4),
+                Option.None => sd_ip6_is_loopback(ip6),
+            }
+        }
+        Option.None => false,
+    }
+}
+
+/// Verifies policy permits (host, port, scheme); returns EgressScope or fails EgressDenied.
+pub fn egress_policy_check_host(
+    policy: EgressPolicy,
+    host: str,
+    port: u16,
+    scheme: str,
+) -> EgressScope fails { SdkError } {
+    if sd_is_unspecified_host(host) || sd_is_metadata_host(host) {
+        fail .EgressDenied { host: host.clone(), port: port, scheme: scheme.clone() }
+    }
+    if !policy.allow_localhost_name && sd_is_localhost_name(host) {
+        fail .EgressDenied { host: host.clone(), port: port, scheme: scheme.clone() }
+    }
+    let loopback: bool = is_loopback_host(host, policy.allow_localhost_name)
+    if loopback && !policy.allow_loopback {
+        fail .EgressDenied { host: host.clone(), port: port, scheme: scheme.clone() }
+    }
+    for i in 0u64..policy.rules.len() {
+        match policy.rules[i].host {
+            wrath_core.HostPattern.Cidr { addr, prefix_len } => {
+                if sd_classify_cidr_reach(addr, prefix_len) is SdRuleReach.Mixed {
+                    continue
+                }
+            }
+            _ => {}
+        }
+        if wrath_core.egress_rule_allows(policy.rules[i], host, port, scheme) {
+            if loopback {
+                return EgressScope.Loopback
+            }
+            if sd_is_local_lan_match(policy.rules[i].host, host) {
+                return EgressScope.LocalLan
+            }
+            return EgressScope.Cloud
+        }
+    }
+    fail .EgressDenied { host: host.clone(), port: port, scheme: scheme.clone() }
+}
+
+/// Checks policy against Exfiltration Triangle invariants (never mixing LocalLan and Cloud).
+pub fn egress_policy_check_triangle(
+    policy: EgressPolicy,
+    has_secrets: bool,
+    has_broad_publish: bool,
+    has_unpinned_tls: bool,
+) fails { SdkError } {
+    let has_lan: bool = false
+    let has_cloud: bool = false
+    for i in 0u64..policy.rules.len() {
+        match sd_classify_rule_reach(policy.rules[i].host, policy.allow_localhost_name) {
+            SdRuleReach.LocalOnly => { has_lan = true }
+            SdRuleReach.CloudOnly => { has_cloud = true }
+            SdRuleReach.Mixed => {
+                has_lan = true
+                has_cloud = true
+            }
+            SdRuleReach.Loopback => {}
+        }
+    }
+    let violations: Vec<TriangleViolation> = std.Vec.new<TriangleViolation>()
+    if has_lan && has_cloud {
+        violations.push(TriangleViolation.MixedLanAndCloud)
+    }
+    if policy.max_hosts > 0u32 && policy.rules.len() > policy.max_hosts.to_u64() {
+        let too_many: TriangleViolation = TriangleViolation.TooManyHosts {
+            count: policy.rules.len()
+            limit: policy.max_hosts
+        }
+        violations.push(move too_many)
+    }
+    if has_secrets && has_broad_publish {
+        violations.push(TriangleViolation.SecretWithBroadPublish)
+    }
+    if has_secrets && has_unpinned_tls {
+        violations.push(TriangleViolation.UnpinnedCustomTlsWithSecret)
+    }
+    if violations.len() > 0u64 {
+        fail .EgressPolicyRejected { violations: violations }
+    }
+}
+
+/// Resolves an effective request timeout: 0 falls back to default_ms; smaller > 0 wins.
+pub fn effective_deadline_ms(requested_ms: u64, default_ms: u64) -> u64 {
+    if requested_ms == 0u64 {
+        default_ms
+    } else if default_ms == 0u64 {
+        requested_ms
+    } else if requested_ms < default_ms {
+        requested_ms
+    } else {
+        default_ms
+    }
+}

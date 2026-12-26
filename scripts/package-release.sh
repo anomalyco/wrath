@@ -39,6 +39,16 @@ mkdir -p "$pkg/bin" "$pkg/share/wrath/ui"
 for bin in wrathd wrath wrath-mcp; do
   src="$bin_dir/$bin"
   [ -x "$src" ] || { echo "package-release.sh: missing executable $src" >&2; exit 1; }
+  if [[ "$target" == linux-* ]] && command -v readelf >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      lib=$(printf '%s\n' "$line" | sed -n 's/.*\[\([^]]*\)\].*/\1/p')
+      case "$lib" in
+        libc.so.6|libm.so.6|ld-linux*) ;;
+        *) echo "package-release.sh: disallowed NEEDED library in $src: $lib" >&2; exit 1 ;;
+      esac
+    done < <(readelf -d "$src" | grep -F '(NEEDED)' || true)
+  fi
   cp "$src" "$pkg/bin/$bin"
   chmod 0755 "$pkg/bin/$bin"
 done

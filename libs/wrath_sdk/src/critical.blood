@@ -1,0 +1,315 @@
+namespace wrath_sdk
+
+/// Returns true if ticket is currently waiting in q.
+priv fn sd_queue_has_ticket(q: Vec<CriticalWaiter>, ticket: u64) -> bool {
+    for i in 0u64..q.len() {
+        if q[i].ticket == ticket {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if any queued waiter in q targets thing_id.
+priv fn sd_queue_has_thing(q: Vec<CriticalWaiter>, thing_id: wrath_core.ThingId) -> bool {
+    for i in 0u64..q.len() {
+        if q[i].thing_id == thing_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes the first waiter matching ticket from q. Returns true if removed.
+priv fn sd_remove_ticket(mut q: Vec<CriticalWaiter>, ticket: u64) -> bool {
+    let i: u64 = 0u64
+    while i < q.len() {
+        if q[i].ticket == ticket {
+            let _ = q.try_remove(i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Allocates the next unused non-zero permit token from budget.
+priv fn sd_next_token(mut budget: CriticalBudget) -> u64 {
+    let limit: u64 = budget.issued.len() + 2u64
+    let attempts: u64 = 0u64
+    while attempts < limit {
+        let cur: u64 = if budget.next_token == 0u64 { 1u64 } else { budget.next_token }
+        let next: u64 = std.u64.wrapping_add(cur, 1u64)
+        budget.next_token = if next == 0u64 { 1u64 } else { next }
+        if !budget.issued.contains(cur) {
+            return cur
+        }
+        attempts += 1u64
+    }
+    let fallback: u64 = if budget.next_token == 0u64 { 1u64 } else { budget.next_token }
+    let next_fb: u64 = std.u64.wrapping_add(fallback, 1u64)
+    budget.next_token = if next_fb == 0u64 { 1u64 } else { next_fb }
+    fallback
+}
+
+/// Allocates the next unused non-zero waiter ticket from budget.
+priv fn sd_next_ticket(mut budget: CriticalBudget) -> u64 {
+    let limit: u64 = budget.granted.len()
+        + budget.critical_queue.len()
+        + budget.standard_queue.len()
+        + 2u64
+    let attempts: u64 = 0u64
+    while attempts < limit {
+        let cur: u64 = if budget.next_ticket == 0u64 { 1u64 } else { budget.next_ticket }
+        let next: u64 = std.u64.wrapping_add(cur, 1u64)
+        budget.next_ticket = if next == 0u64 { 1u64 } else { next }
+        if !budget.granted.contains(cur)
+            && !sd_queue_has_ticket(budget.critical_queue, cur)
+            && !sd_queue_has_ticket(budget.standard_queue, cur)
+        {
+            return cur
+        }
+        attempts += 1u64
+    }
+    let fallback: u64 = if budget.next_ticket == 0u64 { 1u64 } else { budget.next_ticket }
+    let next_fb: u64 = std.u64.wrapping_add(fallback, 1u64)
+    budget.next_ticket = if next_fb == 0u64 { 1u64 } else { next_fb }
+    fallback
+}
+
+/// Issues a permit for the requested pool tier and records active barrier state for critical ops.
+priv fn sd_issue_permit(
+    mut budget: CriticalBudget,
+    kind: PermitKind,
+    thing_id: wrath_core.ThingId,
+) -> CriticalPermit {
+    let token: u64 = sd_next_token(mut budget)
+    match kind {
+        PermitKind.Critical => {
+            budget.used_critical += 1u32
+            let _ = budget.active_critical_things.insert(thing_id)
+        }
+        PermitKind.Standard => {
+            budget.used_standard += 1u32
+        }
+    }
+    let permit: CriticalPermit = CriticalPermit {
+        token: token
+        kind: kind
+        thing_id: thing_id
+    }
+    budget.issued.insert(token, permit)
+    permit
+}
+
+/// Promotes eligible queued critical waiters in FIFO order without head-of-line blocking other things.
+priv fn sd_promote_critical(mut budget: CriticalBudget) {
+    let idx: u64 = 0u64
+    while idx < budget.critical_queue.len() && budget.used_critical < budget.max_critical {
+        let waiter: CriticalWaiter = budget.critical_queue[idx]
+        if !budget.active_critical_things.contains(waiter.thing_id) {
+            let _ = budget.critical_queue.try_remove(idx)
+            let permit: CriticalPermit = sd_issue_permit(mut budget, PermitKind.Critical, waiter.thing_id)
+            budget.granted.insert(waiter.ticket, permit)
+        } else {
+            idx += 1u64
+        }
+    }
+}
+
+/// Promotes queued standard waiters in strict FIFO order while standard permits are available.
+priv fn sd_promote_standard(mut budget: CriticalBudget) {
+    while !budget.standard_queue.is_empty() && budget.used_standard < budget.max_standard {
+        let waiter_opt: Option<CriticalWaiter> = budget.standard_queue.try_remove(0u64)
+        match waiter_opt {
+            Option.Some(waiter) => {
+                let permit: CriticalPermit = sd_issue_permit(mut budget, PermitKind.Standard, waiter.thing_id)
+                budget.granted.insert(waiter.ticket, permit)
+            }
+            Option.None => break,
+        }
+    }
+}
+
+/// Releases an already-verified permit and promotes eligible FIFO waiters in the same tier.
+priv fn sd_release_verified(mut budget: CriticalBudget, permit: CriticalPermit) {
+    let _ = budget.issued.remove(permit.token)
+    match permit.kind {
+        PermitKind.Critical => {
+            budget.used_critical = std.u32.saturating_sub(budget.used_critical, 1u32)
+            let _ = budget.active_critical_things.remove(permit.thing_id)
+            sd_promote_critical(mut budget)
+        }
+        PermitKind.Standard => {
+            budget.used_standard = std.u32.saturating_sub(budget.used_standard, 1u32)
+            sd_promote_standard(mut budget)
+        }
+    }
+}
+
+/// Creates a CriticalBudget with default 56 standard and 8 critical permits.
+pub fn critical_budget_default() -> CriticalBudget {
+    critical_budget_new(DEFAULT_STANDARD_PERMITS, DEFAULT_CRITICAL_PERMITS)
+}
+
+/// Creates a CriticalBudget with explicit pool sizes and default bounded FIFO queue capacity.
+pub fn critical_budget_new(max_standard: u32, max_critical: u32) -> CriticalBudget {
+    critical_budget_with_queue_cap(max_standard, max_critical, DEFAULT_CRITICAL_QUEUE_CAP)
+}
+
+/// Creates a CriticalBudget with explicit pool sizes and per-tier bounded FIFO queue capacity.
+pub fn critical_budget_with_queue_cap(
+    max_standard: u32,
+    max_critical: u32,
+    max_queue: u32,
+) -> CriticalBudget {
+    CriticalBudget {
+        max_standard: max_standard
+        max_critical: max_critical
+        used_standard: 0u32
+        used_critical: 0u32
+        next_token: 1u64
+        active_critical_things: std.BTreeSet.new<wrath_core.ThingId>()
+        issued: std.BTreeMap.new<u64, CriticalPermit>()
+        max_queue: max_queue
+        next_ticket: 1u64
+        standard_queue: std.Vec.new<CriticalWaiter>()
+        critical_queue: std.Vec.new<CriticalWaiter>()
+        granted: std.BTreeMap.new<u64, CriticalPermit>()
+    }
+}
+
+/// Acquires a permit immediately without queuing; critical requests enforce a width-1 per-thing barrier.
+pub fn budget_acquire(
+    mut budget: CriticalBudget,
+    safety: wrath_traits.SafetyClass,
+    thing_id: wrath_core.ThingId,
+) -> CriticalPermit fails { SdkError } {
+    match safety {
+        wrath_traits.SafetyClass.Critical => {
+            if budget.active_critical_things.contains(thing_id)
+                || sd_queue_has_thing(budget.critical_queue, thing_id)
+            {
+                fail .CriticalThingBusy { thing_id: thing_id }
+            }
+            if budget.used_critical >= budget.max_critical {
+                fail .BudgetExhausted { kind: PermitKind.Critical }
+            }
+            sd_issue_permit(mut budget, PermitKind.Critical, thing_id)
+        }
+        wrath_traits.SafetyClass.Standard | wrath_traits.SafetyClass.ProtectedLoad => {
+            if budget.used_standard >= budget.max_standard || !budget.standard_queue.is_empty() {
+                fail .BudgetExhausted { kind: PermitKind.Standard }
+            }
+            sd_issue_permit(mut budget, PermitKind.Standard, thing_id)
+        }
+    }
+}
+
+/// Acquires a permit immediately if available, or enqueues in the tier's bounded FIFO queue when busy.
+pub fn budget_acquire_or_queue(
+    mut budget: CriticalBudget,
+    safety: wrath_traits.SafetyClass,
+    thing_id: wrath_core.ThingId,
+) -> AcquireOutcome fails { SdkError } {
+    match safety {
+        wrath_traits.SafetyClass.Critical => {
+            if budget.max_critical == 0u32 {
+                fail .BudgetExhausted { kind: PermitKind.Critical }
+            }
+            let thing_busy: bool = budget.active_critical_things.contains(thing_id)
+                || sd_queue_has_thing(budget.critical_queue, thing_id)
+            if !thing_busy && budget.used_critical < budget.max_critical {
+                let permit: CriticalPermit = sd_issue_permit(mut budget, PermitKind.Critical, thing_id)
+                return AcquireOutcome.Granted { permit: permit }
+            }
+            if budget.critical_queue.len() >= budget.max_queue.to_u64() {
+                fail .QueueFull { kind: PermitKind.Critical, limit: budget.max_queue }
+            }
+            let ticket: u64 = sd_next_ticket(mut budget)
+            let position: u32 = budget.critical_queue.len().to_u32()
+            budget.critical_queue.push(CriticalWaiter {
+                ticket: ticket
+                kind: PermitKind.Critical
+                thing_id: thing_id
+            })
+            AcquireOutcome.Queued { ticket: ticket, position: position }
+        }
+        wrath_traits.SafetyClass.Standard | wrath_traits.SafetyClass.ProtectedLoad => {
+            if budget.max_standard == 0u32 {
+                fail .BudgetExhausted { kind: PermitKind.Standard }
+            }
+            if budget.standard_queue.is_empty() && budget.used_standard < budget.max_standard {
+                let permit: CriticalPermit = sd_issue_permit(mut budget, PermitKind.Standard, thing_id)
+                return AcquireOutcome.Granted { permit: permit }
+            }
+            if budget.standard_queue.len() >= budget.max_queue.to_u64() {
+                fail .QueueFull { kind: PermitKind.Standard, limit: budget.max_queue }
+            }
+            let ticket: u64 = sd_next_ticket(mut budget)
+            let position: u32 = budget.standard_queue.len().to_u32()
+            budget.standard_queue.push(CriticalWaiter {
+                ticket: ticket
+                kind: PermitKind.Standard
+                thing_id: thing_id
+            })
+            AcquireOutcome.Queued { ticket: ticket, position: position }
+        }
+    }
+}
+
+/// Claims a permit promoted from the FIFO queue for ticket, or returns None if still waiting/unknown.
+pub fn budget_claim_ticket(mut budget: CriticalBudget, ticket: u64) -> Option<CriticalPermit> {
+    budget.granted.remove(ticket)
+}
+
+/// Cancels a queued waiter ticket (or releases its unclaimed promoted permit). Returns true if found.
+pub fn budget_cancel_ticket(mut budget: CriticalBudget, ticket: u64) -> bool {
+    if sd_remove_ticket(mut budget.critical_queue, ticket) {
+        return true
+    }
+    if sd_remove_ticket(mut budget.standard_queue, ticket) {
+        return true
+    }
+    match budget.granted.remove(ticket) {
+        Option.Some(permit) => {
+            sd_release_verified(mut budget, permit)
+            true
+        }
+        Option.None => false,
+    }
+}
+
+/// Releases a previously acquired permit and promotes the next eligible FIFO waiter in its tier.
+pub fn budget_release(mut budget: CriticalBudget, permit: CriticalPermit) fails { SdkError } {
+    match budget.issued.get_cloned(permit.token) {
+        Option.Some(stored) => {
+            if stored != permit {
+                fail .UnknownPermit { token: permit.token }
+            }
+        }
+        Option.None => fail .UnknownPermit { token: permit.token },
+    }
+    sd_release_verified(mut budget, permit)
+}
+
+/// Returns remaining available permits for the requested pool tier.
+pub fn budget_available(budget: CriticalBudget, kind: PermitKind) -> u32 {
+    match kind {
+        PermitKind.Standard => std.u32.saturating_sub(budget.max_standard, budget.used_standard),
+        PermitKind.Critical => std.u32.saturating_sub(budget.max_critical, budget.used_critical),
+    }
+}
+
+/// Returns the number of waiters currently queued for the requested pool tier.
+pub fn budget_queue_len(budget: CriticalBudget, kind: PermitKind) -> u32 {
+    match kind {
+        PermitKind.Standard => budget.standard_queue.len().to_u32(),
+        PermitKind.Critical => budget.critical_queue.len().to_u32(),
+    }
+}
+
+/// Returns the number of promoted permits awaiting claim via budget_claim_ticket.
+pub fn budget_pending_granted_len(budget: CriticalBudget) -> u32 {
+    budget.granted.len().to_u32()
+}

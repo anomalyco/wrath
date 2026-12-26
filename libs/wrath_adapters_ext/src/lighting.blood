@@ -1,0 +1,1686 @@
+/// Pure deterministic smart-lighting and smart-plug adapters (W5B-EXT-LIGHTING).
+/// Covers shelly, kasa, wled, lifx, wiz, yeelight, govee, govee_cloud, sonoff, and meross.
+namespace wrath_adapters_ext
+
+priv const EL_HTTP_TIMEOUT_MS: u64 = 10000u64
+priv const EL_BCAST: str = "255.255.255.255"
+priv const EL_KASA_KEY: u8 = 171u8
+priv const EL_KASA_SYSINFO: str = "{\"system\":{\"get_sysinfo\":{}},\"emeter\":{\"get_realtime\":{}}}"
+priv const EL_LIFX_SRC: u32 = 0x544F_544Du32
+priv const EL_GC_HOST: str = "openapi.api.govee.com"
+priv const EL_FENCE_COLOR: str = "color_mode"
+priv const EL_MAX_PENDING: u64 = 64u64
+priv const EL_MAX_DIGEST_HOSTS: u64 = 64u64
+
+/// Hue (0..360 deg) and saturation (0.0..1.0 fraction) pair for color@1 conversions.
+@derive(Copy, Show)
+pub struct ElHs { pub hue: f64, pub sat: f64 }
+priv struct ElPair { a: str, b: str }
+priv struct ElHsbk { h: u16, s: u16, b: u16, k: u16 }
+
+@derive(std.Json)
+priv struct ElTarget {
+    pub name: str = "", pub host: str = "", pub port: u16 = 0u16
+    pub device_id: str = "", pub family: str = "", pub dimmer: bool = false
+}
+
+@derive(std.Json)
+priv struct ElDev {
+    pub path: str, pub host: str, pub port: u16 = 0u16, pub name: str, pub profile: str
+    pub kind: str = "", pub channel: i64 = -1i64, pub key: str = "", pub extra: str = ""
+}
+
+@derive(std.Json)
+priv struct ElDigestCache { pub host: str, pub challenge: str, pub nc: u64 = 0u64 }
+
+@derive(std.Json)
+priv struct ElPendingHttp { pub req_id: str, pub method: str, pub host: str, pub port: u16, pub path_and_query: str, pub retried: bool = false }
+
+@derive(std.Json)
+priv struct ElPendingYee { pub id: u64, pub host: str, pub corr_id: str }
+
+@derive(std.Json)
+priv struct ElState {
+    pub host: str = "", pub name: str = "", pub port: u16 = 0u16, pub device_id: str = "", pub family: str = ""
+    pub use_tcp: bool = false, pub tcp: bool = false
+    pub username: str = "admin", pub password: str = ""
+    pub api_key_ref: str = "secret://api_key", pub key_ref: str = "secret://key", pub password_ref: str = ""
+    pub devices: Vec<ElTarget> = [], pub lights: Vec<ElTarget> = [], pub mounted: Vec<ElDev> = [], pub seen_hosts: Vec<str> = []
+    pub shelly_digest: Vec<ElDigestCache> = [], pub shelly_pending: Vec<ElPendingHttp> = [], pub yee_pending: Vec<ElPendingYee> = []
+    pub lw_seq: u64 = 0u64, pub lw_entries: Vec<wrath_core.LastWordEntry> = []
+    pub seq: u64 = 0u64, pub now_ms: u64 = 0u64, pub last_discover_ms: u64 = 0u64, pub discovered_once: bool = false
+    pub poll_ms: u64 = 0u64, pub discover_ms: u64 = 0u64, pub mainseg: i64 = 0i64, pub rx_buf: str = ""
+}
+
+/// Returns the 10 canonical adapter IDs handled by el_step.
+pub fn el_ids() -> Vec<str> {
+    ["shelly", "kasa", "wled", "lifx", "wiz", "yeelight", "govee", "govee_cloud", "sonoff", "meross"]
+}
+
+/// Dispatches one pure adapter step for a smart-lighting or smart-plug integration.
+pub fn el_step(id: str, state_json: str, input: wrath_adapters.AdapterInput) -> Option<wrath_adapters.AdapterOutput> fails { wrath_adapters.AdapterError } {
+    if !el_has_s(el_ids(), id) { return Option<wrath_adapters.AdapterOutput>.None }
+    let st: ElState = el_load_state(state_json)?
+    let lw: wrath_core.LastWord = el_lw_load(st)
+    let fx: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { timer_id } => el_on_tick(id, mut st, timer_id, mut fx)
+        wrath_adapters.AdapterInput.HttpReply { req_id, resp } => el_on_http(id, mut st, mut lw, req_id, resp, mut fx)
+        wrath_adapters.AdapterInput.UdpDatagram { src_addr, data, .. } => el_on_udp(id, mut st, mut lw, src_addr, data, mut fx)
+        wrath_adapters.AdapterInput.TcpData { conn_id, data } => el_on_tcp(id, mut st, mut lw, conn_id, data, mut fx)
+        wrath_adapters.AdapterInput.Command { correlation_id, path, schema, payload_json, .. } => el_on_cmd(id, mut st, mut lw, correlation_id, path, schema, payload_json, mut fx)?
+        wrath_adapters.AdapterInput.BusFact { timestamp_ns, .. } => { if timestamp_ns > 0i64 { st.now_ms = (timestamp_ns / 1_000_000i64).to_u64() } }
+        wrath_adapters.AdapterInput.SseEvent { .. } | wrath_adapters.AdapterInput.WsMessage { .. }
+        | wrath_adapters.AdapterInput.SerialBytes { .. } | wrath_adapters.AdapterInput.MqttMessage { .. } => {}
+    }
+    el_lw_save(mut st, lw)
+    .Some(wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx })
+}
+
+priv fn el_on_tick(id: str, mut st: ElState, tid: Option<str>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if id == "shelly" { el_shelly_tick(mut st, mut fx) }
+    else if id == "kasa" { el_kasa_tick(mut st, mut fx) }
+    else if id == "wled" { el_wled_tick(st, mut fx) }
+    else if id == "lifx" { el_lifx_tick(mut st, mut fx) }
+    else if id == "wiz" { el_wiz_tick(st, mut fx) }
+    else if id == "yeelight" { el_yee_tick(mut st, mut fx) }
+    else if id == "govee" { el_govee_tick(st, mut fx) }
+    else if id == "govee_cloud" { el_gc_tick(mut st, tid, mut fx) }
+    else if id == "sonoff" { el_sonoff_tick(st, mut fx) }
+    else if id == "meross" { el_meross_tick(mut st, mut fx) }
+}
+priv fn el_on_http(id: str, mut st: ElState, mut lw: wrath_core.LastWord, rid: str, resp: wrath_adapters.AdapterHttpResp, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if id == "shelly" { el_shelly_http(mut st, mut lw, rid, resp, mut fx) }
+    else if id == "wled" { el_wled_http(mut st, rid, resp, mut fx) }
+    else if id == "govee_cloud" { el_gc_http(mut st, rid, resp, mut fx) }
+    else if id == "sonoff" { el_sonoff_http(mut st, rid, resp, mut fx) }
+    else if id == "meross" { el_meross_http(mut st, rid, resp, mut fx) }
+}
+priv fn el_on_udp(id: str, mut st: ElState, mut lw: wrath_core.LastWord, src: str, data: Vec<u8>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if id == "kasa" { el_kasa_rx(mut st, mut lw, src, data, false, mut fx) }
+    else if id == "lifx" { el_lifx_udp(mut st, src, data, mut fx) }
+    else if id == "wiz" { el_wiz_udp(mut st, src, data, mut fx) }
+    else if id == "govee" { el_govee_udp(mut st, src, data, mut fx) }
+}
+priv fn el_on_tcp(id: str, mut st: ElState, mut lw: wrath_core.LastWord, conn: str, data: Vec<u8>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if id == "kasa" { el_kasa_rx(mut st, mut lw, el_sor(el_strip(conn, "kasa:"), conn), data, true, mut fx) }
+    else if id == "yeelight" { el_yee_tcp(mut st, conn, data, mut fx) }
+}
+priv fn el_on_cmd(id: str, mut st: ElState, mut lw: wrath_core.LastWord, corr: str, path: str, sc: str, pl: str, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let dev: ElDev = el_req_dev(st, path)?
+    let obj: std.json.Value = el_parse_cmd(pl)?
+    if id == "shelly" { el_shelly_cmd(mut st, mut lw, dev, corr, sc, obj, mut fx)? }
+    else if id == "kasa" { el_kasa_cmd(st, mut lw, dev, corr, sc, obj, mut fx)? }
+    else if id == "wled" { el_wled_cmd(st, dev, corr, sc, obj, mut fx)? }
+    else if id == "lifx" { el_lifx_cmd(mut st, dev, corr, sc, obj, mut fx)? }
+    else if id == "wiz" { el_wiz_cmd(dev, corr, sc, obj, mut fx)? }
+    else if id == "yeelight" { el_yee_cmd(mut st, dev, corr, sc, obj, mut fx)? }
+    else if id == "govee" { el_govee_cmd(dev, corr, sc, obj, mut fx)? }
+    else if id == "govee_cloud" { el_gc_cmd(mut st, dev, corr, sc, obj, mut fx)? }
+    else if id == "sonoff" { el_sonoff_cmd(dev, corr, sc, obj, mut fx)? }
+    else if id == "meross" { el_meross_cmd(mut st, dev, corr, sc, obj, mut fx)? }
+}
+
+// ---- Shared JSON, byte, color, mount, and LastWord helpers ----
+
+priv fn el_mk_dev(p: str, h: str, port: u16, n: str, prof: str, k: str, ch: i64, key: str, ex: str) -> ElDev { ElDev { path: p.clone(), host: h.clone(), port: port, name: n.clone(), profile: prof.clone(), kind: k.clone(), channel: ch, key: key.clone(), extra: ex.clone() } }
+priv fn el_dc(d: ElDev) -> ElDev { el_mk_dev(d.path, d.host, d.port, d.name, d.profile, d.kind, d.channel, d.key, d.extra) }
+priv fn el_tc(t: ElTarget) -> ElTarget { ElTarget { name: t.name.clone(), host: t.host.clone(), port: t.port, device_id: t.device_id.clone(), family: t.family.clone(), dimmer: t.dimmer } }
+priv fn el_dg_cache_clone(c: ElDigestCache) -> ElDigestCache { ElDigestCache { host: c.host.clone(), challenge: c.challenge.clone(), nc: c.nc } }
+priv fn el_ph_clone(p: ElPendingHttp) -> ElPendingHttp { ElPendingHttp { req_id: p.req_id.clone(), method: p.method.clone(), host: p.host.clone(), port: p.port, path_and_query: p.path_and_query.clone(), retried: p.retried } }
+priv fn el_py_clone(p: ElPendingYee) -> ElPendingYee { ElPendingYee { id: p.id, host: p.host.clone(), corr_id: p.corr_id.clone() } }
+priv fn el_ne(a: str, b: str) -> str { if a.len() > 0u64 { a.clone() } else { b.clone() } }
+priv fn el_sor(o: Option<str>, d: str) -> str { match o { .Some(s) => s.clone(), .None => d.clone() } }
+priv fn el_ior(o: Option<i64>, d: i64) -> i64 { match o { .Some(v) => v, .None => d } }
+priv fn el_port(p: u16, d: u16) -> u16 { if p == 0u16 { d } else { p } }
+priv fn el_ok(r: wrath_adapters.AdapterHttpResp) -> bool { r.status >= 200u16 && r.status < 300u16 }
+priv fn el_is_bri(sc: str) -> bool { sc == "brightness@1" || sc == "brightness.request@1" }
+priv fn el_clamp(x: f64, lo: f64, hi: f64) -> f64 { if std.f64.is_finite(x) { std.f64.round(std.f64.clamp(x, lo, hi)) } else { lo } }
+priv fn el_r2(x: f64) -> f64 { std.f64.round(x * 100.0f64) / 100.0f64 }
+priv fn el_r4(x: f64) -> f64 { std.f64.round(x * 10000.0f64) / 10000.0f64 }
+priv fn el_pct_to_unit(pct: f64) -> f64 { if std.f64.is_finite(pct) { std.f64.clamp(el_r4(pct / 100.0f64), 0.0f64, 1.0f64) } else { 0.0f64 } }
+priv fn el_vs(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn el_vb(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn el_vu(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn el_vi(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn el_vf(x: f64) -> std.json.Value { if std.f64.is_finite(x) { std.json.Value.Number { value: std.json.Number { text: std.json.encode(x) } } } else { std.json.Value.Null } }
+priv fn el_enc(v: std.json.Value) -> str { std.json.encode<std.json.Value>(v) }
+priv fn el_enc_ob(move o: std.json.ObjectBuilder) -> str { el_enc(std.json.ObjectBuilder.finish(move o)) }
+priv fn el_o0() -> std.json.Value { std.json.object().finish() }
+priv fn el_o1(k: str, v: std.json.Value) -> std.json.Value { let o: std.json.ObjectBuilder = std.json.object(); o.push(k, v); std.json.ObjectBuilder.finish(move o) }
+priv fn el_o2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value { let o: std.json.ObjectBuilder = std.json.object(); o.push(k1, v1); o.push(k2, v2); std.json.ObjectBuilder.finish(move o) }
+priv fn el_o3(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value, k3: str, v3: std.json.Value) -> std.json.Value { let o: std.json.ObjectBuilder = std.json.object(); o.push(k1, v1); o.push(k2, v2); o.push(k3, v3); std.json.ObjectBuilder.finish(move o) }
+priv fn el_l1(move a: std.json.Value) -> std.json.Value { let b: buf<std.json.Value> = std.buf.new<std.json.Value>(); b.push(move a); std.json.Value.List { items: move b } }
+priv fn el_f_sw(on: bool) -> str { el_enc(el_o1("on", el_vb(on))) }
+priv fn el_f_bri(lvl: f64) -> str { el_enc(el_o1("level", el_vf(lvl))) }
+priv fn el_f_col(hs: ElHs) -> str { el_enc(el_o2("hue", el_vf(hs.hue), "saturation", el_vf(std.f64.clamp(hs.sat, 0.0f64, 1.0f64)))) }
+priv fn el_f_col_rgb(hs: ElHs, c: wrath_adapters.RgbColor) -> str {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("hue", el_vf(hs.hue))
+    o.push("saturation", el_vf(std.f64.clamp(hs.sat, 0.0f64, 1.0f64)))
+    o.push("r", el_vu(c.r.to_u64()))
+    o.push("g", el_vu(c.g.to_u64()))
+    o.push("b", el_vu(c.b.to_u64()))
+    el_enc_ob(move o)
+}
+priv fn el_f_avail(up: bool) -> str { el_enc(el_o1("status", el_vs(if up { "up" } else { "down" }))) }
+priv fn el_f_ct(k: u32) -> str { el_enc(el_o1("kelvin", el_vu(k.to_u64()))) }
+priv fn el_f_pwr(w: f64) -> str { el_enc(el_o1("watts", el_vf(w))) }
+priv fn el_f_en(k: f64) -> str { el_enc(el_o1("kwh", el_vf(k))) }
+priv fn el_f_tmp(c: f64) -> str { el_enc(el_o1("celsius", el_vf(c))) }
+priv fn el_f_hum(p: f64) -> str { el_enc(el_o1("percent", el_vf(p))) }
+priv fn el_bad_cmd(d: str) -> wrath_adapters.AdapterError { wrath_adapters.AdapterError.InvalidCommand { detail: d.clone() } }
+
+priv fn el_load_state(s: str) -> ElState fails { wrath_adapters.AdapterError } {
+    let src: str = if std.text.trim(s).len() == 0u64 { "{}" } else { s.clone() }
+    try { std.json.decode<ElState>(src)? } catch { std.json.Bad { .. } => fail wrath_adapters.AdapterError.InvalidState { detail: "invalid adapter state json" } }
+}
+priv fn el_parse_cmd(s: str) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    let v: std.json.Value = try { std.json.decode<std.json.Value>(s)? } catch { std.json.Bad { .. } => fail el_bad_cmd("invalid command json") }
+    if !(v is std.json.Value.Object { .. }) { fail el_bad_cmd("command must be json object") }
+    v
+}
+priv fn el_parse_sl(sl: [u8]) -> Option<std.json.Value> { try { .Some(std.json.decode_bytes<std.json.Value>(sl)?) } catch { std.json.Bad { .. } => Option<std.json.Value>.None } }
+priv fn el_parse_b(d: Vec<u8>) -> Option<std.json.Value> { let sl: [u8] = d.view_of(); el_parse_sl(sl) }
+priv fn el_get(v: std.json.Value, k: str) -> Option<std.json.Value> { try { .Some(v.get(k)?) } catch { std.NotFound { .. } => Option<std.json.Value>.None } }
+priv fn el_pf64(s: str) -> Option<f64> {
+    let p: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => Option<f64>.None }
+    if p is .Some(n) { if std.f64.is_finite(n) { return .Some(n) } }
+    Option<f64>.None
+}
+priv fn el_pi64(s: str) -> Option<i64> { try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None } }
+priv fn el_pu64(s: str) -> Option<u64> { try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None } }
+priv fn el_gs(v: std.json.Value, k: str) -> Option<str> { if el_get(v, k) is .Some(x) { if x is std.json.Value.Str { value } { return .Some(value.clone()) } }; Option<str>.None }
+priv fn el_gb(v: std.json.Value, k: str) -> Option<bool> { if el_get(v, k) is .Some(x) { if x is std.json.Value.Bool { value } { return .Some(value) } }; Option<bool>.None }
+priv fn el_gf(v: std.json.Value, k: str) -> Option<f64> { if el_get(v, k) is .Some(x) { if x is std.json.Value.Number { value } { return el_pf64(value.text) } }; Option<f64>.None }
+priv fn el_gi(v: std.json.Value, k: str) -> Option<i64> { if el_get(v, k) is .Some(x) { if x is std.json.Value.Number { value } { return el_pi64(value.text) } }; Option<i64>.None }
+priv fn el_vu8(v: std.json.Value) -> Option<u8> { if v is std.json.Value.Number { value } { if el_pi64(value.text) is .Some(n) { if n >= 0i64 && n <= 255i64 { return .Some(n.to_u8()) } } }; Option<u8>.None }
+priv fn el_gnum(v: std.json.Value, k: str) -> Option<f64> {
+    if el_get(v, k) is .Some(x) {
+        if x is std.json.Value.Number { value } { return el_pf64(value.text) }
+        if x is std.json.Value.Str { value } { let t: str = std.text.trim(value); if t.len() > 0u64 { return el_pf64(t) } }
+    }
+    Option<f64>.None
+}
+priv fn el_gon(v: std.json.Value, k: str) -> Option<bool> {
+    if el_get(v, k) is .Some(x) {
+        if x is std.json.Value.Bool { value } { return .Some(value) }
+        if x is std.json.Value.Number { value } { if el_pi64(value.text) is .Some(n) { if n == 1i64 { return .Some(true) }; if n == 0i64 { return .Some(false) } } }
+        if x is std.json.Value.Str { value } {
+            let lo: str = std.text.ascii_lower_str(std.text.trim(value))
+            if lo == "on" || lo == "1" || lo == "true" { return .Some(true) }
+            if lo == "off" || lo == "0" || lo == "false" { return .Some(false) }
+        }
+    }
+    Option<bool>.None
+}
+
+priv fn el_strip(s: str, pfx: str) -> Option<str> { if std.text.starts_with(s, pfx) { .Some(s[pfx.len()..s.len()].clone()) } else { Option<str>.None } }
+priv fn el_split1(s: str, sep: u8) -> Option<ElPair> {
+    for i in 0u64..s.len() { if s.byte(i) == sep { return .Some(ElPair { a: s[0u64..i].clone(), b: s[(i + 1u64)..s.len()].clone() }) } }
+    Option<ElPair>.None
+}
+priv fn el_valid_host(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 253u64 { return false }
+    for i in 0u64..s.len() { let b: u8 = s.byte(i); if b <= 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == '?' || b == '#' { return false } }
+    true
+}
+priv fn el_valid_id(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 96u64 { return false }
+    for i in 0u64..s.len() { let b: u8 = s.byte(i); if !(std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == ':') { return false } }
+    true
+}
+priv fn el_sec_ref(raw: str, fb: str) -> str { if std.text.starts_with(raw, "secret://") && raw.len() > 9u64 { raw.clone() } else { fb.clone() } }
+priv fn el_slug(raw: str, fb: str) -> str { el_ne(wrath_sdk.slugify_segment(raw, 45u8), el_ne(wrath_sdk.slugify_segment(fb, 45u8), "device")) }
+priv fn el_cname(raw: str, fb: str) -> str { el_ne(wrath_sdk.sanitize_name(raw, wrath_sdk.MAX_NAME_BYTES), el_ne(wrath_sdk.sanitize_name(fb, wrath_sdk.MAX_NAME_BYTES), "Device")) }
+priv fn el_has_s(xs: Vec<str>, n: str) -> bool { for i in 0u64..xs.len() { if xs[i] == n { return true } }; false }
+priv fn el_has_i(xs: Vec<i64>, n: i64) -> bool { for i in 0u64..xs.len() { if xs[i] == n { return true } }; false }
+priv fn el_push_u(mut xs: Vec<str>, x: str) { if !el_has_s(xs, x) { xs.push(x.clone()) } }
+priv fn el_seq(mut st: ElState) -> u64 { st.seq += 1u64; st.seq }
+priv fn el_u16_le(b: [u8], at: u64) -> u16 { (b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64)).to_u16() }
+priv fn el_u32_le(b: [u8], at: u64) -> u32 { (b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)).to_u32() }
+priv fn el_u32_be(b: [u8], at: u64) -> u32 { ((b[at].to_u64() << 24u64) | (b[at + 1u64].to_u64() << 16u64) | (b[at + 2u64].to_u64() << 8u64) | b[at + 3u64].to_u64()).to_u32() }
+priv fn el_set16(mut v: Vec<u8>, at: u64, x: u16) { let w: u64 = x.to_u64(); std.bytes.set_byte(mut v, at, (w & 0xFFu64).to_u8()); std.bytes.set_byte(mut v, at + 1u64, ((w >> 8u64) & 0xFFu64).to_u8()) }
+priv fn el_set32(mut v: Vec<u8>, at: u64, x: u32) { el_set16(mut v, at, (x.to_u64() & 0xFFFFu64).to_u16()); el_set16(mut v, at + 2u64, (x.to_u64() >> 16u64).to_u16()) }
+
+/// Converts 8-bit sRGB channels to hue (0..360 deg) and saturation (0.0..1.0 fraction) for color@1.
+pub fn el_rgb_to_hs(r: u8, g: u8, b: u8) -> ElHs {
+    let rf: f64 = r.to_f64() / 255.0f64
+    let gf: f64 = g.to_f64() / 255.0f64
+    let bf: f64 = b.to_f64() / 255.0f64
+    let mx: f64 = std.f64.max(rf, std.f64.max(gf, bf))
+    let d: f64 = mx - std.f64.min(rf, std.f64.min(gf, bf))
+    let sat: f64 = if mx <= 0.0f64 { 0.0f64 } else { d / mx }
+    let hue: f64 = if d <= 1e-9f64 { 0.0f64 }
+        else if std.f64.abs(mx - rf) <= 1e-9f64 { 60.0f64 * std.f64.rem_euclid((gf - bf) / d, 6.0f64) }
+        else if std.f64.abs(mx - gf) <= 1e-9f64 { 60.0f64 * (((bf - rf) / d) + 2.0f64) }
+        else { 60.0f64 * (((rf - gf) / d) + 4.0f64) }
+    ElHs { hue: el_r2(std.f64.rem_euclid(hue, 360.0f64)), sat: std.f64.clamp(el_r4(sat), 0.0f64, 1.0f64) }
+}
+
+/// Converts hue (0..360 deg) and saturation (0.0..1.0 fraction) at full value to 8-bit sRGB.
+pub fn el_hs_to_rgb(hue_deg: f64, sat_unit: f64) -> wrath_adapters.RgbColor {
+    let s: f64 = if std.f64.is_finite(sat_unit) { std.f64.clamp(sat_unit, 0.0f64, 1.0f64) } else { 0.0f64 }
+    let sec: f64 = std.f64.rem_euclid(hue_deg, 360.0f64) / 60.0f64
+    let m: f64 = s * (1.0f64 - std.f64.abs(std.f64.rem_euclid(sec, 2.0f64) - 1.0f64))
+    let r1: f64 = if sec < 1.0f64 || sec >= 5.0f64 { s } else if sec < 2.0f64 || sec >= 4.0f64 { m } else { 0.0f64 }
+    let g1: f64 = if sec >= 1.0f64 && sec < 3.0f64 { s } else if sec < 1.0f64 || sec < 4.0f64 { m } else { 0.0f64 }
+    let b1: f64 = if sec >= 3.0f64 && sec < 5.0f64 { s } else if (sec >= 2.0f64 && sec < 3.0f64) || sec >= 5.0f64 { m } else { 0.0f64 }
+    let l: f64 = 1.0f64 - s
+    wrath_adapters.RgbColor { r: el_clamp((r1 + l) * 255.0f64, 0.0f64, 255.0f64).to_u8(), g: el_clamp((g1 + l) * 255.0f64, 0.0f64, 255.0f64).to_u8(), b: el_clamp((b1 + l) * 255.0f64, 0.0f64, 255.0f64).to_u8() }
+}
+
+priv fn el_packed_hs(rgb: i64) -> Option<ElHs> {
+    if rgb < 0i64 || rgb > 0xFF_FFFFi64 { return Option<ElHs>.None }
+    let u: u64 = rgb.to_u64()
+    .Some(el_rgb_to_hs(((u >> 16u64) & 255u64).to_u8(), ((u >> 8u64) & 255u64).to_u8(), (u & 255u64).to_u8()))
+}
+priv fn el_rgb_obj(obj: std.json.Value) -> Option<wrath_adapters.RgbColor> {
+    let .Some(r) = el_gf(obj, "r") else { return Option<wrath_adapters.RgbColor>.None }
+    let .Some(g) = el_gf(obj, "g") else { return Option<wrath_adapters.RgbColor>.None }
+    let .Some(b) = el_gf(obj, "b") else { return Option<wrath_adapters.RgbColor>.None }
+    if r < 0.0f64 || r > 255.0f64 || g < 0.0f64 || g > 255.0f64 || b < 0.0f64 || b > 255.0f64 { return Option<wrath_adapters.RgbColor>.None }
+    .Some(wrath_adapters.RgbColor { r: el_clamp(r, 0.0f64, 255.0f64).to_u8(), g: el_clamp(g, 0.0f64, 255.0f64).to_u8(), b: el_clamp(b, 0.0f64, 255.0f64).to_u8() })
+}
+priv fn el_req_on(o: std.json.Value) -> bool fails { wrath_adapters.AdapterError } { match el_gb(o, "on") { .Some(b) => b, .None => fail el_bad_cmd("expected bool on") } }
+priv fn el_req_lvl(o: std.json.Value, sc: str) -> f64 fails { wrath_adapters.AdapterError } {
+    let raw: Option<f64> = match el_gf(o, "level") { .Some(v) => .Some(v), .None => el_gf(o, "brightness") }
+    if raw is .Some(v) { if sc == "brightness.request@1" && v >= 0.0f64 && v <= 100.0f64 { return v / 100.0f64 }; if v >= 0.0f64 && v <= 1.0f64 { return v } }
+    fail el_bad_cmd("invalid brightness")
+}
+priv fn el_req_k(o: std.json.Value) -> u32 fails { wrath_adapters.AdapterError } {
+    if el_gf(o, "kelvin") is .Some(k) { if k >= 1000.0f64 && k <= 20000.0f64 { return el_clamp(k, 1000.0f64, 20000.0f64).to_u32() } }
+    if el_gf(o, "mireds") is .Some(m) { if m >= 50.0f64 && m <= 1000.0f64 { return el_clamp(1_000_000.0f64 / m, 1000.0f64, 20000.0f64).to_u32() } }
+    fail el_bad_cmd("invalid color_temp")
+}
+priv fn el_req_hs(o: std.json.Value) -> ElHs fails { wrath_adapters.AdapterError } {
+    if el_gf(o, "hue") is .Some(h) { if el_gf(o, "saturation") is .Some(s) { if h >= 0.0f64 && h <= 360.0f64 && s >= 0.0f64 && s <= 1.0f64 { return ElHs { hue: h, sat: s } } } }
+    match el_rgb_obj(o) { .Some(c) => el_rgb_to_hs(c.r, c.g, c.b), .None => fail el_bad_cmd("invalid color") }
+}
+priv fn el_req_rgb(o: std.json.Value) -> wrath_adapters.RgbColor fails { wrath_adapters.AdapterError } {
+    match el_rgb_obj(o) { .Some(c) => c, .None => { let hs: ElHs = el_req_hs(o)?; el_hs_to_rgb(hs.hue, hs.sat) } }
+}
+
+priv fn el_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, p: str, sc: str, pl: str) { fx.push(wrath_adapters.AdapterEffect.EmitFact { path: p.clone(), schema: sc.clone(), payload_json: pl.clone(), untrusted: false }) }
+priv fn el_resp(mut fx: Vec<wrath_adapters.AdapterEffect>, c: str, ok: bool) { fx.push(wrath_adapters.AdapterEffect.Respond { correlation_id: c.clone(), ok: ok, payload_json: if ok { "{}" } else { "{\"error\":\"rejected\"}" } }) }
+priv fn el_resp_err(mut fx: Vec<wrath_adapters.AdapterEffect>, c: str, code: str) { fx.push(wrath_adapters.AdapterEffect.Respond { correlation_id: c.clone(), ok: false, payload_json: el_enc(el_o1("error", el_vs(code))) }) }
+priv fn el_timer(mut fx: Vec<wrath_adapters.AdapterEffect>, id: str, ms: u64) { fx.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: id.clone(), delay_ms: ms }) }
+priv fn el_udp(mut fx: Vec<wrath_adapters.AdapterEffect>, h: str, port: u16, move d: Vec<u8>) { fx.push(wrath_adapters.AdapterEffect.UdpSend { dst_addr: h.clone(), dst_port: port, data: move d }) }
+priv fn el_tcp(mut fx: Vec<wrath_adapters.AdapterEffect>, c: str, h: str, port: u16, move d: Vec<u8>) { fx.push(wrath_adapters.AdapterEffect.TcpSend { conn_id: c.clone(), host: h.clone(), port: port, data: move d }) }
+priv fn el_http_hdrs(mut fx: Vec<wrath_adapters.AdapterEffect>, rid: str, m: str, sc: str, h: str, port: u16, pq: str, body: str, move extra: Vec<wrath_adapters.AdapterHeader>, sh: str, sr: str) {
+    let hdrs: Vec<wrath_adapters.AdapterHeader> = move extra
+    if body.len() > 0u64 { hdrs.push(wrath_adapters.AdapterHeader { name: "Content-Type", value: "application/json" }) }
+    let has_s: bool = sh.len() > 0u64 && sr.len() > 0u64
+    let req = wrath_adapters.AdapterHttpReq {
+        method: m.clone(), scheme: sc.clone(), host: h.clone(), port: port, path_and_query: pq.clone()
+        headers: move hdrs, secret_headers: if has_s { [sh.clone()] } else { [] }, secret_refs: if has_s { [sr.clone()] } else { [] }
+        body: if body.len() > 0u64 { std.bytes.of_str(body) } else { [] }, timeout_ms: EL_HTTP_TIMEOUT_MS
+    }
+    fx.push(wrath_adapters.AdapterEffect.HttpCall { req_id: rid.clone(), req: move req })
+}
+priv fn el_http(mut fx: Vec<wrath_adapters.AdapterEffect>, rid: str, m: str, sc: str, h: str, port: u16, pq: str, body: str, sh: str, sr: str) {
+    let empty: Vec<wrath_adapters.AdapterHeader> = []
+    el_http_hdrs(mut fx, rid, m, sc, h, port, pq, body, move empty, sh, sr)
+}
+
+priv fn el_targets(st: ElState) -> Vec<ElTarget> {
+    let out: Vec<ElTarget> = []
+    for i in 0u64..st.devices.len() { if el_valid_host(st.devices[i].host) { out.push(el_tc(st.devices[i])) } }
+    for i in 0u64..st.lights.len() { if el_valid_host(st.lights[i].host) { out.push(el_tc(st.lights[i])) } }
+    if out.len() == 0u64 && el_valid_host(st.host) { out.push(ElTarget { name: st.name.clone(), host: st.host.clone(), port: st.port, device_id: st.device_id.clone(), family: st.family.clone(), dimmer: false }) }
+    out
+}
+priv fn el_find_tgt(st: ElState, h: str) -> Option<ElTarget> { let ts: Vec<ElTarget> = el_targets(st); for i in 0u64..ts.len() { if ts[i].host == h { return .Some(el_tc(ts[i])) } }; Option<ElTarget>.None }
+priv fn el_tname(st: ElState, h: str) -> str { match el_find_tgt(st, h) { .Some(t) => t.name.clone(), .None => "" } }
+priv fn el_find_by(st: ElState, mode: u8, val: str) -> Option<ElDev> {
+    for i in 0u64..st.mounted.len() {
+        let hit: bool = if mode == 0u8 { st.mounted[i].path == val } else if mode == 1u8 { st.mounted[i].host == val } else { st.mounted[i].key == val }
+        if hit { return .Some(el_dc(st.mounted[i])) }
+    }
+    Option<ElDev>.None
+}
+priv fn el_req_dev(st: ElState, p: str) -> ElDev fails { wrath_adapters.AdapterError } { match el_find_by(st, 0u8, p) { .Some(d) => d, .None => fail el_bad_cmd("unknown device") } }
+
+priv fn el_lsc(prof: str) -> Vec<str> {
+    if prof == "plug" { ["switch@1"] } else if prof == "dimmable" || prof == "mono" || prof == "dimmer" { ["switch@1", "brightness@1"] }
+    else if prof == "tunable" { ["switch@1", "brightness@1", "color_temp@1"] } else { ["switch@1", "brightness@1", "color@1", "color_temp@1"] }
+}
+priv fn el_upsert(mut st: ElState, dev: ElDev, move em: Vec<str>, move ac: Vec<str>, sf: wrath_traits.SafetyClass, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let next: Vec<ElDev> = []
+    let found: bool = false
+    for i in 0u64..st.mounted.len() {
+        if st.mounted[i].path == dev.path {
+            found = true
+            if st.mounted[i].name != dev.name { el_emit(mut fx, dev.path, "name@1", el_enc(el_o1("value", el_vs(dev.name)))) }
+            next.push(el_dc(dev))
+        } else { next.push(el_dc(st.mounted[i])) }
+    }
+    if !found {
+        fx.push(wrath_adapters.AdapterEffect.MountDevice { path: dev.path.clone(), display_name: dev.name.clone(), schemas_emitted: move em, schemas_accepted: move ac, safety: sf })
+        el_emit(mut fx, dev.path, "name@1", el_enc(el_o1("value", el_vs(dev.name))))
+        next.push(el_dc(dev))
+    }
+    st.mounted = move next
+}
+priv fn el_mount_light(mut st: ElState, dev: ElDev, prof: str, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let ac: Vec<str> = if prof == "plug" { ["switch@1"] } else if prof == "tunable" { ["switch@1", "brightness@1", "brightness.request@1", "color_temp@1"] } else if prof == "color" { ["switch@1", "brightness@1", "brightness.request@1", "color@1", "color_temp@1"] } else { ["switch@1", "brightness@1", "brightness.request@1"] }
+    el_upsert(mut st, dev, el_lsc(prof), move ac, wrath_traits.SafetyClass.Standard, mut fx)
+}
+priv fn el_unmount_missing(mut st: ElState, host: str, seen: Vec<str>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let next: Vec<ElDev> = []
+    for i in 0u64..st.mounted.len() {
+        if (host.len() == 0u64 || st.mounted[i].host == host) && !el_has_s(seen, st.mounted[i].path) { fx.push(wrath_adapters.AdapterEffect.UnmountDevice { path: st.mounted[i].path.clone() }) }
+        else { next.push(el_dc(st.mounted[i])) }
+    }
+    st.mounted = move next
+}
+
+priv fn el_tid(ad: str, p: str, f: str) -> wrath_core.ThingId {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ad.len() + p.len() + f.len() + 2u64)
+    b.push_str(ad); b.push_byte(':'); b.push_str(p); b.push_byte(0u8); b.push_str(f)
+    let sl: [u8] = b.view_of()
+    let d: [u8; 32] = std.crypto.sha256(sl)
+    wrath_core.ThingId { id: wrath_core.uuid_new((el_u32_be(d, 0u64).to_u64() << 32u64) | el_u32_be(d, 4u64).to_u64(), (el_u32_be(d, 8u64).to_u64() << 32u64) | el_u32_be(d, 12u64).to_u64()) }
+}
+priv fn el_lw_load(st: ElState) -> wrath_core.LastWord {
+    let lw: wrath_core.LastWord = wrath_core.last_word_new()
+    lw.seq = st.lw_seq
+    for i in 0u64..std.num.min<u64>(st.lw_entries.len(), wrath_core.LAST_WORD_MAX_DEVICES) {
+        let tid: wrath_core.ThingId = st.lw_entries[i].thing_id
+        let ps: u64 = st.lw_entries[i].pending_seq
+        let cs: u64 = st.lw_entries[i].confirmed_seq
+        let e = wrath_core.LastWordEntry { thing_id: tid, pending_seq: ps, confirmed_seq: cs, schema_tag: st.lw_entries[i].schema_tag.clone(), payload_hash_hex: st.lw_entries[i].payload_hash_hex.clone(), updated_at_ns: st.lw_entries[i].updated_at_ns }
+        if ps > lw.seq { lw.seq = ps }; if cs > lw.seq { lw.seq = cs }
+        lw.entries.insert(tid, move e)
+    }
+    lw
+}
+priv fn el_lw_save(mut st: ElState, lw: wrath_core.LastWord) {
+    let out: Vec<wrath_core.LastWordEntry> = []
+    lw.entries.for_each(|_t: wrath_core.ThingId, e: wrath_core.LastWordEntry| { out.push(wrath_core.LastWordEntry { thing_id: e.thing_id, pending_seq: e.pending_seq, confirmed_seq: e.confirmed_seq, schema_tag: e.schema_tag.clone(), payload_hash_hex: e.payload_hash_hex.clone(), updated_at_ns: e.updated_at_ns }) })
+    st.lw_seq = lw.seq; st.lw_entries = move out
+}
+priv fn el_lw_emit(ad: str, mut lw: wrath_core.LastWord, mut fx: Vec<wrath_adapters.AdapterEffect>, p: str, f: str, sc: str, pl: str, ns: i64) {
+    let tid: wrath_core.ThingId = el_tid(ad, p, f)
+    let h: str = std.enc.hex_32(std.crypto.sha256(pl))
+    if wrath_core.last_word_should_suppress(lw, tid, sc, h) { return }
+    el_emit(mut fx, p, sc, pl)
+    let stamp: wrath_core.WordStamp = wrath_core.last_word_command_started(mut lw, tid, ns)
+    let _ = wrath_core.last_word_confirm_fact(mut lw, tid, stamp, sc, h, ns)
+}
+priv fn el_lw_cmd(ad: str, mut lw: wrath_core.LastWord, p: str, f: str, ns: i64) { let _ = wrath_core.last_word_command_started(mut lw, el_tid(ad, p, f), ns) }
+priv fn el_cover_state(raw: str) -> str { let lo: str = std.text.ascii_lower_str(raw); if lo == "open" || lo == "closed" || lo == "opening" || lo == "closing" || lo == "stopped" { lo } else { "unknown" } }
+
+// ---- Pure RFC 7616 / RFC 2617 HTTP Digest auth helper ----
+
+@derive(Copy, Eq)
+priv enum ElDgAlg { Md5, Sha256 }
+
+priv struct ElDgChallenge {
+    realm: str, has_realm: bool
+    nonce: str, has_nonce: bool
+    opaque: str, has_opaque: bool
+    alg: ElDgAlg, has_alg: bool
+    qop: str, has_qop: bool
+}
+
+priv struct ElDgValRead { value: str, next_pos: u64 }
+
+priv fn el_dg_err(d: str) -> wrath_adapters.AdapterError { wrath_adapters.AdapterError.ProtocolError { detail: d.clone() } }
+priv fn el_dg_is_ows(b: u8) -> bool { b == 32u8 || b == 9u8 }
+
+priv fn el_dg_skip_ows(s: str, pos: u64, end: u64) -> u64 {
+    let i: u64 = pos
+    while i < end && el_dg_is_ows(s.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn el_is_tchar(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8
+        || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8
+        || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+priv fn el_is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn el_hex8(n: u64) -> str {
+    let digs: str = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let sh: u64 = 28u64
+    for _i in 0u64..8u64 {
+        let nib: u64 = (n >> sh) & 0xFu64
+        out.push_byte(digs.byte(nib))
+        if sh >= 4u64 { sh -= 4u64 }
+    }
+    let sl: [u8] = out.view_of()
+    std.text.from_utf8_lossy(sl)
+}
+
+priv fn el_dg_valid_hdr(value: str) fails { wrath_adapters.AdapterError } {
+    for i in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            fail el_dg_err("invalid control byte in HTTP header value")
+        }
+    }
+}
+
+priv fn el_dg_utf8(xs: [u8], label: str) -> str fails { wrath_adapters.AdapterError } {
+    try {
+        std.text.from_utf8_slice(xs)?
+    } catch {
+        std.Malformed { .. } => fail el_dg_err("${label} is not valid UTF-8")
+    }
+}
+
+priv fn el_dg_parse_quoted(s: str, pos: u64, end: u64) -> ElDgValRead fails { wrath_adapters.AdapterError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = pos + 1u64
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            let slice: [u8] = out.view_of()
+            let text: str = el_dg_utf8(slice, "HTTP Digest quoted parameter")?
+            return ElDgValRead { value: move text, next_pos: i + 1u64 }
+        }
+        if b == 92u8 {
+            if i + 1u64 >= end { fail el_dg_err("unterminated escape in HTTP Digest challenge") }
+            out.push_byte(s.byte(i + 1u64))
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    fail el_dg_err("unterminated quoted string in HTTP Digest challenge")
+}
+
+priv fn el_dg_parse_token_val(s: str, pos: u64, end: u64) -> ElDgValRead fails { wrath_adapters.AdapterError } {
+    let i: u64 = pos
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 44u8 || el_dg_is_ows(b) { break }
+        if b == 34u8 || b == 61u8 || b <= 32u8 || b == 127u8 { fail el_dg_err("invalid character in HTTP Digest token parameter") }
+        i += 1u64
+    }
+    if i == pos { fail el_dg_err("empty HTTP Digest parameter value") }
+    ElDgValRead { value: s[pos..i].clone(), next_pos: i }
+}
+
+priv fn el_dg_parse_alg(raw: str) -> ElDgAlg fails { wrath_adapters.AdapterError } {
+    if std.text.eq_ignore_ascii_case(raw, "MD5") { ElDgAlg.Md5 }
+    else if std.text.eq_ignore_ascii_case(raw, "SHA-256") { ElDgAlg.Sha256 }
+    else { fail el_dg_err("unsupported HTTP Digest algorithm: ${raw}") }
+}
+
+priv fn el_dg_parse_challenge(challenge: str) -> ElDgChallenge fails { wrath_adapters.AdapterError } {
+    let end: u64 = challenge.len()
+    let pos: u64 = el_dg_skip_ows(challenge, 0u64, end)
+    while end > pos && el_dg_is_ows(challenge.byte(end - 1u64)) { end -= 1u64 }
+    if end - pos < 7u64
+        || !std.text.eq_ignore_ascii_case(challenge[pos..(pos + 6u64)].clone(), "Digest")
+        || !el_dg_is_ows(challenge.byte(pos + 6u64))
+    {
+        fail el_dg_err("HTTP Digest challenge must start with 'Digest '")
+    }
+    pos = el_dg_skip_ows(challenge, pos + 7u64, end)
+    let out = ElDgChallenge {
+        realm: "", has_realm: false
+        nonce: "", has_nonce: false
+        opaque: "", has_opaque: false
+        alg: ElDgAlg.Md5, has_alg: false
+        qop: "", has_qop: false
+    }
+    while pos < end {
+        pos = el_dg_skip_ows(challenge, pos, end)
+        if pos >= end { break }
+        if challenge.byte(pos) == 44u8 { pos += 1u64; continue }
+        let kstart: u64 = pos
+        while pos < end && el_is_tchar(challenge.byte(pos)) { pos += 1u64 }
+        if pos == kstart { fail el_dg_err("invalid parameter name in HTTP Digest challenge") }
+        let key: str = challenge[kstart..pos].clone()
+        pos = el_dg_skip_ows(challenge, pos, end)
+        if pos >= end || challenge.byte(pos) != 61u8 { fail el_dg_err("expected '=' after HTTP Digest parameter ${key}") }
+        pos = el_dg_skip_ows(challenge, pos + 1u64, end)
+        if pos >= end { fail el_dg_err("missing value for HTTP Digest parameter ${key}") }
+        let vr: ElDgValRead = if challenge.byte(pos) == 34u8 {
+            el_dg_parse_quoted(challenge, pos, end)?
+        } else {
+            el_dg_parse_token_val(challenge, pos, end)?
+        }
+        let ElDgValRead { value: val, next_pos } = move vr
+        pos = el_dg_skip_ows(challenge, next_pos, end)
+        if pos < end {
+            if challenge.byte(pos) != 44u8 { fail el_dg_err("expected ',' after HTTP Digest parameter ${key}") }
+            pos += 1u64
+        }
+        if std.text.eq_ignore_ascii_case(key, "realm") {
+            if out.has_realm { fail el_dg_err("duplicate realm in HTTP Digest challenge") }
+            out.realm = move val
+            out.has_realm = true
+        } else if std.text.eq_ignore_ascii_case(key, "nonce") {
+            if out.has_nonce { fail el_dg_err("duplicate nonce in HTTP Digest challenge") }
+            out.nonce = move val
+            out.has_nonce = true
+        } else if std.text.eq_ignore_ascii_case(key, "opaque") {
+            if out.has_opaque { fail el_dg_err("duplicate opaque in HTTP Digest challenge") }
+            out.opaque = move val
+            out.has_opaque = true
+        } else if std.text.eq_ignore_ascii_case(key, "algorithm") {
+            if out.has_alg { fail el_dg_err("duplicate algorithm in HTTP Digest challenge") }
+            out.alg = el_dg_parse_alg(val)?
+            out.has_alg = true
+        } else if std.text.eq_ignore_ascii_case(key, "qop") {
+            if out.has_qop { fail el_dg_err("duplicate qop in HTTP Digest challenge") }
+            out.qop = move val
+            out.has_qop = true
+        }
+    }
+    if !out.has_realm { fail el_dg_err("HTTP Digest challenge missing realm") }
+    if !out.has_nonce || out.nonce.len() == 0u64 { fail el_dg_err("HTTP Digest challenge missing nonce") }
+    out
+}
+
+priv fn el_dg_qop_allows_auth(qop: str) -> bool {
+    let n: u64 = qop.len()
+    let start: u64 = 0u64
+    while start <= n {
+        let end: u64 = start
+        while end < n && qop.byte(end) != 44u8 { end += 1u64 }
+        let t_start: u64 = el_dg_skip_ows(qop, start, end)
+        let t_end: u64 = end
+        while t_end > t_start && el_dg_is_ows(qop.byte(t_end - 1u64)) { t_end -= 1u64 }
+        if t_end > t_start && std.text.eq_ignore_ascii_case(qop[t_start..t_end].clone(), "auth") { return true }
+        if end == n { break }
+        start = end + 1u64
+    }
+    false
+}
+
+priv fn el_dg_hash_hex(alg: ElDgAlg, data: [u8]) -> str {
+    match alg {
+        ElDgAlg.Md5 => {
+            let d: [u8; 16] = std.crypto.md5(data)
+            std.enc.hex_str(d)
+        }
+        ElDgAlg.Sha256 => {
+            let d: [u8; 32] = std.crypto.sha256(data)
+            std.enc.hex_32(d)
+        }
+    }
+}
+
+priv fn el_dg_compute_ha1(alg: ElDgAlg, username: str, realm: str, password: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(username.len() + realm.len() + password.len() + 2u64)
+    buf.push_str(username)
+    buf.push_byte(58u8)
+    buf.push_str(realm)
+    buf.push_byte(58u8)
+    buf.push_str(password)
+    defer std.bytes.Bytes.zeroize(mut buf)
+    let slice: [u8] = buf.view_of()
+    el_dg_hash_hex(alg, slice)
+}
+
+priv fn el_dg_push_quoted(mut buf: std.bytes.Bytes, value: str) {
+    buf.push_byte(34u8)
+    let n: u64 = value.len()
+    for i in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b == 34u8 || b == 92u8 { buf.push_byte(92u8) }
+        buf.push_byte(b)
+    }
+    buf.push_byte(34u8)
+}
+
+priv fn el_dg_normalize_nc(nc_hex: str) -> str fails { wrath_adapters.AdapterError } {
+    if nc_hex.len() != 8u64 { fail el_dg_err("HTTP Digest nc must be exactly 8 hex digits") }
+    for i in 0u64..8u64 {
+        if !el_is_hex(nc_hex.byte(i)) { fail el_dg_err("HTTP Digest nc contains non-hex digit") }
+    }
+    std.text.ascii_lower_str(nc_hex)
+}
+
+/// Computes an RFC 7616 / RFC 2617 HTTP Authorization header value ("Digest ...") from a
+/// WWW-Authenticate challenge. Pure mirror of wrath_net.http_digest_authorization supporting
+/// SHA-256 and MD5, qop=auth, and qop-less fallback.
+pub fn el_http_digest_authorization(
+    challenge: str,
+    method: str,
+    uri: str,
+    username: str,
+    password: str,
+    cnonce: str,
+    nc_hex: str,
+) -> str fails { wrath_adapters.AdapterError } {
+    el_dg_valid_hdr(challenge)?
+    el_dg_valid_hdr(username)?
+    el_dg_valid_hdr(password)?
+    el_dg_valid_hdr(cnonce)?
+    el_dg_valid_hdr(nc_hex)?
+    if method.len() == 0u64 { fail el_dg_err("HTTP Digest method must not be empty") }
+    for i in 0u64..method.len() {
+        if !el_is_tchar(method.byte(i)) { fail el_dg_err("invalid character in HTTP Digest method") }
+    }
+    if uri.len() == 0u64 { fail el_dg_err("HTTP Digest uri must not be empty") }
+    for i in 0u64..uri.len() {
+        let b: u8 = uri.byte(i)
+        if b <= 32u8 || b == 127u8 { fail el_dg_err("invalid character in HTTP Digest uri") }
+    }
+    let ch: ElDgChallenge = el_dg_parse_challenge(challenge)?
+    let ha1: str = el_dg_compute_ha1(ch.alg, username, ch.realm, password)
+    let ha2_in: str = "${method}:${uri}"
+    let ha2: str = el_dg_hash_hex(ch.alg, ha2_in)
+    let use_qop: bool = false
+    let nc_lower: str = ""
+    if ch.has_qop {
+        if !el_dg_qop_allows_auth(ch.qop) { fail el_dg_err("unsupported HTTP Digest qop (only 'auth' is supported)") }
+        if cnonce.len() == 0u64 { fail el_dg_err("HTTP Digest cnonce must not be empty when qop=auth") }
+        nc_lower = el_dg_normalize_nc(nc_hex)?
+        use_qop = true
+    }
+    let resp_in: str = if use_qop {
+        "${ha1}:${ch.nonce}:${nc_lower}:${cnonce}:auth:${ha2}"
+    } else {
+        "${ha1}:${ch.nonce}:${ha2}"
+    }
+    let response: str = el_dg_hash_hex(ch.alg, resp_in)
+    let alg_name: str = match ch.alg {
+        ElDgAlg.Md5 => "MD5"
+        ElDgAlg.Sha256 => "SHA-256"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("Digest username=")
+    el_dg_push_quoted(mut out, username)
+    out.push_str(", realm=")
+    el_dg_push_quoted(mut out, ch.realm)
+    out.push_str(", nonce=")
+    el_dg_push_quoted(mut out, ch.nonce)
+    out.push_str(", uri=")
+    el_dg_push_quoted(mut out, uri)
+    out.push_str(", algorithm=")
+    out.push_str(alg_name)
+    if use_qop {
+        out.push_str(", qop=auth, nc=")
+        out.push_str(nc_lower)
+        out.push_str(", cnonce=")
+        el_dg_push_quoted(mut out, cnonce)
+    }
+    out.push_str(", response=")
+    el_dg_push_quoted(mut out, response)
+    if ch.has_opaque {
+        out.push_str(", opaque=")
+        el_dg_push_quoted(mut out, ch.opaque)
+    }
+    let out_slice: [u8] = out.view_of()
+    el_dg_utf8(out_slice, "HTTP Digest authorization")?
+}
+
+priv fn el_find_digest_challenge(headers: Vec<wrath_adapters.AdapterHeader>) -> Option<str> {
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, "WWW-Authenticate") {
+            let v: str = std.text.trim(headers[i].value)
+            if v.len() >= 7u64 && std.text.eq_ignore_ascii_case(v[0u64..6u64].clone(), "Digest") && el_dg_is_ows(v.byte(6u64)) {
+                return .Some(move v)
+            }
+        }
+    }
+    Option<str>.None
+}
+
+priv fn el_dg_cache_set(mut st: ElState, host: str, challenge: str) {
+    let next: Vec<ElDigestCache> = []
+    for i in 0u64..st.shelly_digest.len() {
+        if st.shelly_digest[i].host != host { next.push(el_dg_cache_clone(st.shelly_digest[i])) }
+    }
+    if next.len() >= EL_MAX_DIGEST_HOSTS {
+        let drop_n: u64 = (next.len() - EL_MAX_DIGEST_HOSTS) + 1u64
+        let trimmed: Vec<ElDigestCache> = []
+        for i in drop_n..next.len() { trimmed.push(el_dg_cache_clone(next[i])) }
+        next = move trimmed
+    }
+    next.push(ElDigestCache { host: host.clone(), challenge: challenge.clone(), nc: 0u64 })
+    st.shelly_digest = move next
+}
+
+priv fn el_dg_cache_clear(mut st: ElState, host: str) {
+    let next: Vec<ElDigestCache> = []
+    for i in 0u64..st.shelly_digest.len() {
+        if st.shelly_digest[i].host != host { next.push(el_dg_cache_clone(st.shelly_digest[i])) }
+    }
+    st.shelly_digest = move next
+}
+
+priv fn el_dg_cache_next(mut st: ElState, host: str) -> Option<ElDigestCache> {
+    let next: Vec<ElDigestCache> = []
+    let found: Option<ElDigestCache> = Option<ElDigestCache>.None
+    for i in 0u64..st.shelly_digest.len() {
+        if st.shelly_digest[i].host == host && found is .None {
+            let upd = ElDigestCache { host: st.shelly_digest[i].host.clone(), challenge: st.shelly_digest[i].challenge.clone(), nc: st.shelly_digest[i].nc + 1u64 }
+            found = .Some(el_dg_cache_clone(upd))
+            next.push(move upd)
+        } else {
+            next.push(el_dg_cache_clone(st.shelly_digest[i]))
+        }
+    }
+    st.shelly_digest = move next
+    found
+}
+
+priv fn el_ph_put(mut st: ElState, move item: ElPendingHttp) {
+    let next: Vec<ElPendingHttp> = []
+    for i in 0u64..st.shelly_pending.len() {
+        if st.shelly_pending[i].req_id != item.req_id { next.push(el_ph_clone(st.shelly_pending[i])) }
+    }
+    if next.len() >= EL_MAX_PENDING {
+        let drop_n: u64 = (next.len() - EL_MAX_PENDING) + 1u64
+        let trimmed: Vec<ElPendingHttp> = []
+        for i in drop_n..next.len() { trimmed.push(el_ph_clone(next[i])) }
+        next = move trimmed
+    }
+    next.push(move item)
+    st.shelly_pending = move next
+}
+
+priv fn el_ph_take(mut st: ElState, rid: str) -> Option<ElPendingHttp> {
+    let next: Vec<ElPendingHttp> = []
+    let found: Option<ElPendingHttp> = Option<ElPendingHttp>.None
+    for i in 0u64..st.shelly_pending.len() {
+        if st.shelly_pending[i].req_id == rid && found is .None {
+            found = .Some(el_ph_clone(st.shelly_pending[i]))
+        } else {
+            next.push(el_ph_clone(st.shelly_pending[i]))
+        }
+    }
+    st.shelly_pending = move next
+    found
+}
+
+// ---- 1. Shelly (Gen1/Gen2/Gen3 HTTP JSON-RPC) ----
+
+priv fn el_shelly_fail_if_cmd(mut fx: Vec<wrath_adapters.AdapterEffect>, rid: str) {
+    if el_strip(rid, "shelly:cmd:") is .Some(c) { el_resp(mut fx, c, false) }
+}
+
+priv fn el_shelly_send(mut st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>, rid: str, method: str, host: str, port: u16, pq: str, retried: bool) -> bool {
+    let hdrs: Vec<wrath_adapters.AdapterHeader> = []
+    let has_pw: bool = st.password.len() > 0u64 && !std.text.starts_with(st.password, "secret://")
+    if has_pw {
+        if el_dg_cache_next(mut st, host) is .Some(entry) {
+            let seq: u64 = el_seq(mut st)
+            let nc_hex: str = el_hex8(entry.nc)
+            let c_dig: [u8; 32] = std.crypto.sha256("${host}:${entry.challenge}:${seq}:${nc_hex}")
+            let c_full: str = std.enc.hex_32(c_dig)
+            let cnonce: str = c_full[0u64..16u64].clone()
+            let user: str = el_ne(st.username, "admin")
+            let ares: Result<str, wrath_adapters.AdapterError> = try el_http_digest_authorization(entry.challenge, method, pq, user, st.password, cnonce, nc_hex)
+            match move ares {
+                Result.Ok { value: auth } => hdrs.push(wrath_adapters.AdapterHeader { name: "Authorization", value: move auth })
+                Result.Err { .. } => {
+                    el_dg_cache_clear(mut st, host)
+                    if retried { return false }
+                }
+            }
+        } else if retried {
+            return false
+        }
+    } else if retried {
+        return false
+    }
+    let pend = ElPendingHttp { req_id: rid.clone(), method: method.clone(), host: host.clone(), port: port, path_and_query: pq.clone(), retried: retried }
+    el_ph_put(mut st, move pend)
+    el_http_hdrs(mut fx, rid, method, "http", host, port, pq, "", move hdrs, "", "")
+    true
+}
+priv fn el_shelly_temp(mut lw: wrath_core.LastWord, mut fx: Vec<wrath_adapters.AdapterEffect>, p: str, o: std.json.Value, ns: i64) {
+    let tc: Option<f64> = match el_get(o, "temperature") {
+        .Some(tv) => match el_gf(tv, "tC") { .Some(v) => .Some(v), .None => if tv is std.json.Value.Number { value } { el_pf64(value.text) } else { Option<f64>.None } },
+        .None => match el_get(o, "tmp") { .Some(tv) => el_gf(tv, "tC"), .None => Option<f64>.None },
+    }
+    if tc is .Some(v) { el_lw_emit("shelly", mut lw, mut fx, p, "temperature", "temperature@1", el_f_tmp(v), ns) }
+}
+priv fn el_shelly_ch(mut st: ElState, mut lw: wrath_core.LastWord, mut fx: Vec<wrath_adapters.AdapterEffect>, host: str, port: u16, base: str, slug: str, fam: str, kind: str, ch: i64, idx: u64, s: std.json.Value, gtag: str, root: std.json.Value, mut seen: Vec<str>) {
+    let ns: i64 = (st.now_ms * 1_000_000u64).to_i64()
+    let is_out: bool = kind == "switch" && fam == "outlet"
+    let p: str = "/shelly/${slug}-${kind}-${ch}"
+    let dn: str = if idx == 0u64 { base.clone() } else { el_cname("${base} ${idx + 1u64}", base) }
+    let em: Vec<str> = if kind == "cover" { ["cover@1", "power@1", "energy@1"] } else if kind == "light" { ["switch@1", "brightness@1", "power@1", "energy@1"] } else { [if is_out { "outlet@1" } else { "switch@1" }, "power@1", "energy@1", "temperature@1"] }
+    let ac: Vec<str> = if kind == "cover" { ["cover@1"] } else if kind == "light" { ["switch@1", "brightness@1", "brightness.request@1"] } else { ["switch@1", "outlet@1"] }
+    let sf: wrath_traits.SafetyClass = if kind == "cover" { wrath_traits.SafetyClass.Critical } else if is_out { wrath_traits.SafetyClass.ProtectedLoad } else { wrath_traits.SafetyClass.Standard }
+    el_upsert(mut st, el_mk_dev(p, host, port, dn, kind, kind, ch, "", gtag), move em, move ac, sf, mut fx)
+    seen.push(p.clone())
+    if kind == "cover" {
+        let co: std.json.ObjectBuilder = std.json.object()
+        co.push("state", el_vs(el_cover_state(el_sor(el_gs(s, "state"), ""))))
+        if el_gf(s, "current_pos") is .Some(pos) { if pos >= 0.0f64 && pos <= 100.0f64 { co.push("position", el_vf(el_pct_to_unit(pos))) } }
+        el_lw_emit("shelly", mut lw, mut fx, p, "cover", "cover@1", el_enc_ob(move co), ns)
+    } else {
+        let on_o: Option<bool> = match el_gb(s, "output") { .Some(b) => .Some(b), .None => el_gb(s, "ison") }
+        if on_o is .Some(b) { el_lw_emit("shelly", mut lw, mut fx, p, "switch", if is_out { "outlet@1" } else { "switch@1" }, el_f_sw(b), ns) }
+        if kind == "light" { if el_gf(s, "brightness") is .Some(br) { el_lw_emit("shelly", mut lw, mut fx, p, "brightness", "brightness@1", el_f_bri(std.f64.clamp(br, 0.0f64, 100.0f64) / 100.0f64), ns) } }
+    }
+    let pw: Option<f64> = match el_gf(s, "apower") { .Some(w) => .Some(w), .None => el_gf(s, "power") }
+    if pw is .Some(w) { el_lw_emit("shelly", mut lw, mut fx, p, "power", "power@1", el_f_pwr(w), ns) }
+    if el_get(s, "aenergy") is .Some(ae) { if el_gf(ae, "total") is .Some(t) { if t >= 0.0f64 { el_lw_emit("shelly", mut lw, mut fx, p, "energy", "energy@1", el_f_en(t / 1000.0f64), ns) } } }
+    el_shelly_temp(mut lw, mut fx, p, s, ns)
+    if gtag == "gen1" { el_shelly_temp(mut lw, mut fx, p, root, ns) }
+}
+priv fn el_shelly_tick(mut st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    st.now_ms += 10000u64
+    let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() {
+        let _ = el_shelly_send(mut st, mut fx, "shelly:status:${ts[i].host}", "GET", ts[i].host, el_port(ts[i].port, 80u16), "/rpc/Shelly.GetStatus", false)
+    }
+    el_timer(mut fx, "shelly:poll", 10000u64)
+}
+priv fn el_shelly_http(mut st: ElState, mut lw: wrath_core.LastWord, rid: str, resp: wrath_adapters.AdapterHttpResp, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let pend_opt: Option<ElPendingHttp> = el_ph_take(mut st, rid)
+    if resp.status == 401u16 {
+        let req_opt: Option<ElPendingHttp> = match pend_opt {
+            .Some(p) => .Some(el_ph_clone(p))
+            .None => {
+                if el_strip(rid, "shelly:gen1:") is .Some(h) {
+                    let pt: u16 = match el_find_tgt(st, h) { .Some(t) => el_port(t.port, 80u16), .None => 80u16 }
+                    .Some(ElPendingHttp { req_id: rid.clone(), method: "GET", host: h.clone(), port: pt, path_and_query: "/status", retried: false })
+                } else if el_strip(rid, "shelly:status:") is .Some(h) {
+                    let pt: u16 = match el_find_tgt(st, h) { .Some(t) => el_port(t.port, 80u16), .None => 80u16 }
+                    .Some(ElPendingHttp { req_id: rid.clone(), method: "GET", host: h.clone(), port: pt, path_and_query: "/rpc/Shelly.GetStatus", retried: false })
+                } else {
+                    Option<ElPendingHttp>.None
+                }
+            }
+        }
+        if req_opt is .Some(req) {
+            if req.retried {
+                el_dg_cache_clear(mut st, req.host)
+                el_shelly_fail_if_cmd(mut fx, rid)
+                return
+            }
+            if el_find_digest_challenge(resp.headers) is .Some(ch) {
+                el_dg_cache_set(mut st, req.host, ch)
+                let has_pw: bool = st.password.len() > 0u64 && !std.text.starts_with(st.password, "secret://")
+                if has_pw {
+                    if !el_shelly_send(mut st, mut fx, req.req_id, req.method, req.host, req.port, req.path_and_query, true) {
+                        fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "shelly ${req.host}: invalid HTTP Digest challenge" })
+                        el_shelly_fail_if_cmd(mut fx, rid)
+                    }
+                    return
+                }
+                if std.text.starts_with(st.password, "secret://") || std.text.starts_with(st.password_ref, "secret://") {
+                    fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "shelly ${req.host}: HTTP Digest requires resolved password; unresolved secret:// ref cannot be hashed in pure adapter" })
+                }
+            }
+        }
+        el_shelly_fail_if_cmd(mut fx, rid)
+        return
+    }
+    if el_strip(rid, "shelly:cmd:") is .Some(c) { el_resp(mut fx, c, el_ok(resp)); return }
+    let g1: bool = std.text.starts_with(rid, "shelly:gen1:")
+    let ho: Option<str> = if g1 { el_strip(rid, "shelly:gen1:") } else { el_strip(rid, "shelly:status:") }
+    let .Some(host) = ho else { return }
+    let tgt: Option<ElTarget> = el_find_tgt(st, host)
+    let port: u16 = match tgt { .Some(t) => el_port(t.port, 80u16), .None => 80u16 }
+    if resp.status == 404u16 && !g1 { let _ = el_shelly_send(mut st, mut fx, "shelly:gen1:${host}", "GET", host, port, "/status", false); return }
+    if !el_ok(resp) { return }
+    let .Some(root) = el_parse_b(resp.body) else { return }
+    let tn: str = el_tname(st, host)
+    let fam: str = match tgt { .Some(t) => t.family.clone(), .None => "" }
+    let base: str = el_cname(tn, host)
+    let seen: Vec<str> = []
+    let idx: u64 = 0u64
+    let mac_o: Option<str> = match el_get(root, "sys") { .Some(sys) => el_gs(sys, "mac"), .None => Option<str>.None }
+    if mac_o is .Some(mac) {
+        let slug: str = el_slug(el_ne(tn, mac), "shelly")
+        if root is std.json.Value.Object { keys, values } {
+            for i in 0u64..std.num.min<u64>(keys.len(), values.len()) {
+                if el_split1(keys.get(i), ':') is .Some(pr) {
+                    if (pr.a == "switch" || pr.a == "light" || pr.a == "cover") {
+                        if el_pu64(pr.b) is .Some(ch) { let v: std.json.Value = values.get(i); if v is std.json.Value.Object { .. } { el_shelly_ch(mut st, mut lw, mut fx, host, port, base, slug, fam, pr.a, ch.to_i64(), idx, v, "gen2", root, mut seen); idx += 1u64 } }
+                    }
+                }
+            }
+        }
+        el_unmount_missing(mut st, host, seen, mut fx); return
+    }
+    let slug: str = el_slug(el_ne(tn, el_sor(el_gs(root, "mac"), host)), "shelly")
+    let ns: i64 = (st.now_ms * 1_000_000u64).to_i64()
+    if el_get(root, "relays") is .Some(rv) { if rv is std.json.Value.List { items } {
+        for i in 0u64..items.len() {
+            el_shelly_ch(mut st, mut lw, mut fx, host, port, base, slug, fam, "switch", i.to_i64(), idx, items.get(i), "gen1", root, mut seen)
+            if el_get(root, "meters") is .Some(mv) { if mv is std.json.Value.List { items: mi } { if i < mi.len() {
+                let m: std.json.Value = mi.get(i); let pth: str = "/shelly/${slug}-switch-${i}"
+                if el_gf(m, "power") is .Some(w) { el_lw_emit("shelly", mut lw, mut fx, pth, "power", "power@1", el_f_pwr(w), ns) }
+                if el_gf(m, "total") is .Some(wm) { if wm >= 0.0f64 { el_lw_emit("shelly", mut lw, mut fx, pth, "energy", "energy@1", el_f_en(wm / 60000.0f64), ns) } }
+            } } }
+            idx += 1u64
+        }
+    } }
+    if el_get(root, "rollers") is .Some(rv) { if rv is std.json.Value.List { items } { for i in 0u64..items.len() { el_shelly_ch(mut st, mut lw, mut fx, host, port, base, slug, fam, "cover", i.to_i64(), idx, items.get(i), "gen1", root, mut seen); idx += 1u64 } } }
+    if idx > 0u64 { el_unmount_missing(mut st, host, seen, mut fx) }
+}
+priv fn el_shelly_cmd(mut st: ElState, mut lw: wrath_core.LastWord, dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let ns: i64 = (st.now_ms * 1_000_000u64).to_i64()
+    let g1: bool = dev.extra == "gen1"
+    let pq: str = if (sc == "switch@1" || sc == "outlet@1") && dev.kind != "cover" {
+        let on: bool = el_req_on(obj)?; el_lw_cmd("shelly", mut lw, dev.path, "switch", ns)
+        let ts: str = if on { "on" } else { "off" }; let bs: str = if on { "true" } else { "false" }
+        if g1 { "/relay/${dev.channel}?turn=${ts}" } else if dev.kind == "light" { "/rpc/Light.Set?id=${dev.channel}&on=${bs}" } else { "/rpc/Switch.Set?id=${dev.channel}&on=${bs}" }
+    } else if el_is_bri(sc) && dev.kind == "light" {
+        let pct: u8 = el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 0.0f64, 100.0f64).to_u8()
+        let bs: str = if pct > 0u8 { "true" } else { "false" }; el_lw_cmd("shelly", mut lw, dev.path, "brightness", ns)
+        "/rpc/Light.Set?id=${dev.channel}&on=${bs}&brightness=${pct}"
+    } else if sc == "cover@1" && dev.kind == "cover" {
+        if el_get(obj, "position") is .Some(_) {
+            let .Some(pos) = el_gf(obj, "position") else { fail el_bad_cmd("invalid cover position") }
+            if pos < 0.0f64 || pos > 1.0f64 { fail el_bad_cmd("cover position must be in 0..1") }
+            el_lw_cmd("shelly", mut lw, dev.path, "cover", ns)
+            let p: u8 = el_clamp(pos * 100.0f64, 0.0f64, 100.0f64).to_u8()
+            if g1 { "/roller/${dev.channel}?go=to_pos&roller_pos=${p}" } else { "/rpc/Cover.GoToPosition?id=${dev.channel}&pos=${p}" }
+        } else {
+            let act: str = el_sor(el_gs(obj, "state"), el_sor(el_gs(obj, "action"), ""))
+            el_lw_cmd("shelly", mut lw, dev.path, "cover", ns)
+            if act == "open" { if g1 { "/roller/${dev.channel}?go=open" } else { "/rpc/Cover.Open?id=${dev.channel}" } }
+            else if act == "close" || act == "closed" { if g1 { "/roller/${dev.channel}?go=close" } else { "/rpc/Cover.Close?id=${dev.channel}" } }
+            else if act == "stop" || act == "stopped" { if g1 { "/roller/${dev.channel}?go=stop" } else { "/rpc/Cover.Stop?id=${dev.channel}" } }
+            else { fail el_bad_cmd("invalid cover action") }
+        }
+    } else { fail el_bad_cmd("unsupported shelly command") }
+    let _ = el_shelly_send(mut st, mut fx, "shelly:cmd:${corr}", "GET", dev.host, el_port(dev.port, 80u16), pq, false)
+}
+
+// ---- 2. TP-Link Kasa (XOR-autokey key=171, UDP & TCP) ----
+
+/// Encrypts plaintext using the TP-Link Kasa XOR-autokey cipher (initial key 171).
+pub fn el_kasa_encrypt(plain: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity_u8(plain.len()); let key: u8 = EL_KASA_KEY
+    for i in 0u64..plain.len() { key = key ^ plain[i]; out.push(key) }
+    out
+}
+
+/// Decrypts ciphertext using the TP-Link Kasa XOR-autokey cipher (initial key 171).
+pub fn el_kasa_decrypt(cipher: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity_u8(cipher.len()); let key: u8 = EL_KASA_KEY
+    for i in 0u64..cipher.len() { let c: u8 = cipher[i]; out.push(key ^ c); key = c }
+    out
+}
+
+/// Frames a Kasa JSON message for TCP with a 4-byte big-endian length header.
+pub fn el_kasa_tcp_frame(plain: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = el_kasa_encrypt(plain); let out: Vec<u8> = std.Vec.with_capacity_u8(4u64 + body.len())
+    out.push_u32_be(body.len().to_u32()); let sl: [u8] = body.view_of(); out.push_bytes(sl)
+    out
+}
+priv fn el_kasa_send(st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>, h: str, port: u16, json: str) {
+    if st.use_tcp || st.tcp { el_tcp(mut fx, "kasa:${h}", h, port, el_kasa_tcp_frame(json)) } else { el_udp(mut fx, h, port, el_kasa_encrypt(json)) }
+}
+priv fn el_kasa_tick(mut st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    st.now_ms += 10000u64; let ts: Vec<ElTarget> = el_targets(st)
+    if ts.len() == 0u64 && !(st.use_tcp || st.tcp) { el_kasa_send(st, mut fx, EL_BCAST, 9999u16, EL_KASA_SYSINFO) }
+    for i in 0u64..ts.len() { el_kasa_send(st, mut fx, ts[i].host, el_port(ts[i].port, 9999u16), EL_KASA_SYSINFO) }
+    el_timer(mut fx, "kasa:poll", 10000u64)
+}
+priv fn el_kasa_rx(mut st: ElState, mut lw: wrath_core.LastWord, host: str, data: Vec<u8>, tcp: bool, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let raw: [u8] = data.view_of(); if raw.len() == 0u64 { return }
+    let plain: Vec<u8> = if tcp && raw.len() >= 4u64 {
+        let fl: u64 = el_u32_be(raw, 0u64).to_u64()
+        if fl > 0u64 && 4u64 + fl <= raw.len() && (raw[4u64] ^ EL_KASA_KEY) == '{' { el_kasa_decrypt(raw[4u64..(4u64 + fl)]) } else { el_kasa_decrypt(raw) }
+    } else { el_kasa_decrypt(raw) }
+    let .Some(root) = el_parse_b(plain) else { return }
+    let .Some(sys) = el_get(root, "system") else { return }
+    let .Some(info) = el_get(sys, "get_sysinfo") else { return }
+    let did: str = el_sor(el_gs(info, "deviceId"), el_sor(el_gs(info, "mac"), "")); if did.len() == 0u64 { return }
+    let ns: i64 = (st.now_ms * 1_000_000u64).to_i64(); let tn: str = el_tname(st, host)
+    let base: str = el_cname(el_ne(tn, el_sor(el_gs(info, "alias"), did)), did); let bslug: str = el_slug(el_ne(tn, did), "kasa")
+    if el_get(info, "children") is .Some(cv) { if cv is std.json.Value.List { items } { if items.len() > 0u64 {
+        for i in 0u64..items.len() {
+            let o: std.json.Value = items.get(i); let pth: str = "/kasa/${bslug}-outlet-${i}"
+            el_upsert(mut st, el_mk_dev(pth, host, 9999u16, el_cname(el_sor(el_gs(o, "alias"), "${base} ${i + 1u64}"), base), "plug", "", i.to_i64(), el_sor(el_gs(o, "id"), "${i}"), ""), ["outlet@1"], ["outlet@1", "switch@1"], wrath_traits.SafetyClass.ProtectedLoad, mut fx)
+            if el_gi(o, "state") is .Some(sv) { el_lw_emit("kasa", mut lw, mut fx, pth, "switch", "outlet@1", el_f_sw(sv == 1i64), ns) }
+        }
+        return
+    } } }
+    let prof: str = if el_get(info, "light_state") is .Some(_) || el_sor(el_gs(info, "type"), "") == "IOT.SMARTBULB" { "bulb" } else if el_gi(info, "brightness") is .Some(_) { "dimmer" } else if std.text.contains(el_sor(el_gs(info, "feature"), ""), "ENE") { "metered" } else { "plug" }
+    let pth: str = "/kasa/${bslug}"; let lp: str = if prof == "bulb" { "color" } else { prof.clone() }
+    if prof == "metered" { el_upsert(mut st, el_mk_dev(pth, host, 9999u16, base, prof, "", -1i64, "", ""), ["switch@1", "power@1", "energy@1"], ["switch@1", "outlet@1"], wrath_traits.SafetyClass.Standard, mut fx) }
+    else { el_mount_light(mut st, el_mk_dev(pth, host, 9999u16, base, prof, "", -1i64, "", ""), lp, mut fx) }
+    let lt: std.json.Value = match el_get(info, "light_state") { .Some(v) => v, .None => info.clone() }
+    let on_i: Option<i64> = match el_gi(lt, "on_off") { .Some(v) => .Some(v), .None => el_gi(info, "relay_state") }
+    if on_i is .Some(sv) { el_lw_emit("kasa", mut lw, mut fx, pth, "switch", "switch@1", el_f_sw(sv == 1i64), ns) }
+    if prof == "bulb" || prof == "dimmer" {
+        if el_gf(lt, "brightness") is .Some(br) { el_lw_emit("kasa", mut lw, mut fx, pth, "brightness", "brightness@1", el_f_bri(std.f64.clamp(br, 0.0f64, 100.0f64) / 100.0f64), ns) }
+        let ct: i64 = el_ior(el_gi(lt, "color_temp"), 0i64)
+        if ct > 0i64 { el_lw_emit("kasa", mut lw, mut fx, pth, EL_FENCE_COLOR, "color_temp@1", el_f_ct(ct.to_u32()), ns) }
+        else if el_gf(lt, "hue") is .Some(h) { if el_gf(lt, "saturation") is .Some(sat) { el_lw_emit("kasa", mut lw, mut fx, pth, EL_FENCE_COLOR, "color@1", el_f_col(ElHs { hue: h, sat: el_pct_to_unit(sat) }), ns) } }
+    }
+    if el_get(root, "emeter") is .Some(emv) { if el_get(emv, "get_realtime") is .Some(rt) {
+        let w_o: Option<f64> = match el_gf(rt, "power_mw") { .Some(mw) => .Some(mw / 1000.0f64), .None => el_gf(rt, "power") }
+        let k_o: Option<f64> = match el_gf(rt, "total_wh") { .Some(wh) => .Some(wh / 1000.0f64), .None => el_gf(rt, "total") }
+        if w_o is .Some(w) { el_lw_emit("kasa", mut lw, mut fx, pth, "power", "power@1", el_f_pwr(w), ns) }
+        if k_o is .Some(k) { el_lw_emit("kasa", mut lw, mut fx, pth, "energy", "energy@1", el_f_en(k), ns) }
+    } }
+}
+priv fn el_kasa_cmd(st: ElState, mut lw: wrath_core.LastWord, dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let ps: std.json.ObjectBuilder = std.json.object()
+    let svc: str = "system"; let mth: str = "set_relay_state"; let fnc: str = "switch"
+    if dev.profile == "bulb" {
+        svc = "smartlife.iot.smartbulb.lightingservice"; mth = "transition_light_state"; ps.push("transition_period", el_vu(0u64))
+        if sc == "switch@1" { ps.push("on_off", el_vu(if el_req_on(obj)? { 1u64 } else { 0u64 })) }
+        else if el_is_bri(sc) { fnc = "brightness"; ps.push("on_off", el_vu(1u64)); ps.push("brightness", el_vu(el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 0.0f64, 100.0f64).to_u64())) }
+        else if sc == "color_temp@1" { fnc = EL_FENCE_COLOR; ps.push("on_off", el_vu(1u64)); ps.push("color_temp", el_vu(el_req_k(obj)?.to_u64())) }
+        else if sc == "color@1" { let hs: ElHs = el_req_hs(obj)?; fnc = EL_FENCE_COLOR; ps.push("on_off", el_vu(1u64)); ps.push("hue", el_vu(el_clamp(hs.hue, 0.0f64, 360.0f64).to_u64() % 360u64)); ps.push("saturation", el_vu(el_clamp(hs.sat * 100.0f64, 0.0f64, 100.0f64).to_u64())); ps.push("color_temp", el_vu(0u64)) }
+        else { fail el_bad_cmd("unsupported kasa bulb command") }
+    } else if el_is_bri(sc) && dev.profile == "dimmer" { svc = "smartlife.iot.dimmer"; mth = "set_brightness"; fnc = "brightness"; ps.push("brightness", el_vu(el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 0.0f64, 100.0f64).to_u64())) }
+    else if sc == "switch@1" || sc == "outlet@1" { ps.push("state", el_vu(if el_req_on(obj)? { 1u64 } else { 0u64 })) }
+    else { fail el_bad_cmd("unsupported kasa command") }
+    el_lw_cmd("kasa", mut lw, dev.path, fnc, (st.now_ms * 1_000_000u64).to_i64())
+    let top: std.json.ObjectBuilder = std.json.object()
+    top.push(svc, el_o1(mth, std.json.ObjectBuilder.finish(move ps)))
+    if dev.key.len() > 0u64 { top.push("context", el_o1("child_ids", el_l1(el_vs(dev.key)))) }
+    el_kasa_send(st, mut fx, dev.host, el_port(dev.port, 9999u16), el_enc_ob(move top))
+    el_resp(mut fx, corr, true)
+}
+
+// ---- 3. WLED (/json & /json/state, segments, authoritative discovery) ----
+
+priv fn el_wled_rgb(seg: std.json.Value) -> Option<wrath_adapters.RgbColor> {
+    if el_get(seg, "col") is .Some(cv) { if cv is std.json.Value.List { items: cols } { if cols.len() > 0u64 {
+        if cols.get(0u64) is std.json.Value.List { items: rgb } { if rgb.len() >= 3u64 {
+            if el_vu8(rgb.get(0u64)) is .Some(r) { if el_vu8(rgb.get(1u64)) is .Some(g) { if el_vu8(rgb.get(2u64)) is .Some(b) { return .Some(wrath_adapters.RgbColor { r: r, g: g, b: b }) } } }
+        } }
+    } } }
+    Option<wrath_adapters.RgbColor>.None
+}
+priv fn el_wled_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, p: str, src: std.json.Value, seg_o: Option<std.json.Value>) {
+    if el_gb(src, "on") is .Some(b) { el_emit(mut fx, p, "switch@1", el_f_sw(b)) }
+    if el_gi(src, "bri") is .Some(br) { if br >= 0i64 && br <= 255i64 { el_emit(mut fx, p, "brightness@1", el_f_bri(br.to_f64() / 255.0f64)) } }
+    let .Some(seg) = seg_o else { return }
+    if el_wled_rgb(seg) is .Some(c) { el_emit(mut fx, p, "color@1", el_f_col_rgb(el_rgb_to_hs(c.r, c.g, c.b), c)) }
+    if el_gi(seg, "cct") is .Some(c) { if c >= 0i64 && c <= 255i64 { el_emit(mut fx, p, "color_temp@1", el_f_ct(el_clamp(2000.0f64 + (4500.0f64 * c.to_f64() / 255.0f64), 2000.0f64, 6500.0f64).to_u32())) } }
+}
+priv fn el_wled_tick(st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() {
+        let h: str = ts[i].host.clone(); let full: bool = !el_has_s(st.seen_hosts, h)
+        el_http(mut fx, if full { "wled:full:${h}" } else { "wled:state:${h}" }, "GET", "http", h, el_port(ts[i].port, 80u16), if full { "/json" } else { "/json/state" }, "", "", "")
+    }
+    el_timer(mut fx, "wled:poll", 5000u64)
+}
+priv fn el_wled_http(mut st: ElState, rid: str, resp: wrath_adapters.AdapterHttpResp, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if el_strip(rid, "wled:cmd:") is .Some(c) { el_resp(mut fx, c, el_ok(resp)); return }
+    let ho: Option<str> = match el_strip(rid, "wled:full:") { .Some(h) => .Some(move h), .None => el_strip(rid, "wled:state:") }
+    let .Some(host) = ho else { return }
+    if !el_ok(resp) { return }
+    let .Some(root) = el_parse_b(resp.body) else { return }
+    let so: std.json.Value = match el_get(root, "state") { .Some(s) => s, .None => root.clone() }
+    let iname: str = match el_get(root, "info") { .Some(iv) => el_sor(el_gs(iv, "name"), ""), .None => "" }
+    let scnt: u64 = 0u64; let mseg: Option<std.json.Value> = Option<std.json.Value>.None
+    if el_gi(so, "mainseg") is .Some(ms) { if ms >= 0i64 && ms <= 63i64 { st.mainseg = ms } }
+    if el_get(so, "seg") is .Some(sv) { if sv is std.json.Value.List { items } {
+        for i in 0u64..items.len() { let it: std.json.Value = items.get(i); let sid: i64 = el_ior(el_gi(it, "id"), i.to_i64()); if sid >= 0i64 && sid <= 63i64 { scnt += 1u64; if sid == st.mainseg || mseg is .None { mseg = .Some(it.clone()) } } }
+    } }
+    if !(el_gb(so, "on") is .Some(_)) && !(el_gi(so, "bri") is .Some(_)) && scnt == 0u64 { return }
+    el_push_u(mut st.seen_hosts, host)
+    let base: str = el_cname(el_ne(el_tname(st, host), iname), host); let slug: str = el_slug(base, "wled")
+    let port: u16 = match el_find_tgt(st, host) { .Some(t) => el_port(t.port, 80u16), .None => 80u16 }
+    let seen: Vec<str> = []; let rp: str = "/wled/${slug}-strip-0"
+    el_mount_light(mut st, el_mk_dev(rp, host, port, base, "color", "", -1i64, "", ""), "color", mut fx)
+    seen.push(rp.clone()); el_wled_emit(mut fx, rp, so, mseg)
+    if scnt > 1u64 { if el_get(so, "seg") is .Some(sv) { if sv is std.json.Value.List { items } {
+        for i in 0u64..items.len() {
+            let it: std.json.Value = items.get(i); let sid: i64 = el_ior(el_gi(it, "id"), i.to_i64()); let sp: str = "/wled/${slug}-seg-${sid}"
+            if sid >= 0i64 && sid <= 63i64 && !el_has_s(seen, sp) {
+                el_mount_light(mut st, el_mk_dev(sp, host, port, el_cname("${base} segment ${sid + 1i64}", base), "color", "", sid, "", ""), "color", mut fx)
+                seen.push(sp.clone()); el_wled_emit(mut fx, sp, it, .Some(it.clone()))
+            }
+        }
+    } } }
+    el_unmount_missing(mut st, host, seen, mut fx)
+}
+priv fn el_wled_cmd(st: ElState, dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let pt: std.json.ObjectBuilder = std.json.object(); let need_seg: bool = dev.channel >= 0i64
+    if sc == "switch@1" { pt.push("on", el_vb(el_req_on(obj)?)) }
+    else if el_is_bri(sc) { pt.push("bri", el_vu(el_clamp(el_req_lvl(obj, sc)? * 255.0f64, 0.0f64, 255.0f64).to_u64())) }
+    else if sc == "color_temp@1" { pt.push("cct", el_vu(el_clamp((el_req_k(obj)?.to_f64() - 2000.0f64) * 255.0f64 / 4500.0f64, 0.0f64, 255.0f64).to_u64())); need_seg = true }
+    else if sc == "color@1" {
+        let rgb: wrath_adapters.RgbColor = el_req_rgb(obj)?
+        let c: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        c.push(el_vu(rgb.r.to_u64())); c.push(el_vu(rgb.g.to_u64())); c.push(el_vu(rgb.b.to_u64()))
+        pt.push("col", el_l1(std.json.Value.List { items: move c })); need_seg = true
+    } else { fail el_bad_cmd("unsupported wled command") }
+    let body: str = if need_seg { pt.push("id", el_vi(if dev.channel >= 0i64 { dev.channel } else { st.mainseg })); el_enc(el_o1("seg", el_l1(std.json.ObjectBuilder.finish(move pt)))) } else { el_enc_ob(move pt) }
+    el_http(mut fx, "wled:cmd:${corr}", "POST", "http", dev.host, el_port(dev.port, 80u16), "/json/state", body, "", "")
+}
+
+// ---- 4. LIFX (36-byte LE header, HSBK 0..65535, color/CT mutual exclusion) ----
+
+/// Builds a 36-byte little-endian LIFX LAN frame header followed by payload_len zero bytes.
+pub fn el_lifx_frame(msg_type: u16, target_mac: [u8], seq: u8, payload_len: u16) -> Vec<u8> {
+    let total: u16 = 36u16 + payload_len; let out: Vec<u8> = std.Vec.zeroed_u8(total.to_u64())
+    el_set16(mut out, 0u64, total); el_set16(mut out, 2u64, if target_mac.len() >= 6u64 { 0x1400u16 } else { 0x3400u16 }); el_set32(mut out, 4u64, EL_LIFX_SRC)
+    if target_mac.len() >= 6u64 { for i in 0u64..6u64 { std.bytes.set_byte(mut out, 8u64 + i, target_mac[i]) } }
+    std.bytes.set_byte(mut out, 22u64, 3u8); std.bytes.set_byte(mut out, 23u64, seq); el_set16(mut out, 32u64, msg_type)
+    out
+}
+priv fn el_lifx_hsbk(s: str) -> Option<ElHsbk> {
+    let ps: Vec<str> = std.text.split(s, ","); if ps.len() != 4u64 { return Option<ElHsbk>.None }
+    let .Some(h) = el_pu64(ps[0u64]) else { return Option<ElHsbk>.None }
+    let .Some(sat) = el_pu64(ps[1u64]) else { return Option<ElHsbk>.None }
+    let .Some(b) = el_pu64(ps[2u64]) else { return Option<ElHsbk>.None }
+    let .Some(k) = el_pu64(ps[3u64]) else { return Option<ElHsbk>.None }
+    .Some(ElHsbk { h: h.to_u16(), s: sat.to_u16(), b: b.to_u16(), k: k.to_u16() })
+}
+priv fn el_lifx_tick(mut st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let em: Vec<u8> = []; let esl: [u8] = em.view_of()
+    el_udp(mut fx, EL_BCAST, 56700u16, el_lifx_frame(2u16, esl, (el_seq(mut st) & 255u64).to_u8(), 0u16))
+    let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() { if el_find_by(st, 1u8, ts[i].host) is .None { el_udp(mut fx, ts[i].host, 56700u16, el_lifx_frame(2u16, esl, (el_seq(mut st) & 255u64).to_u8(), 0u16)) } }
+    for i in 0u64..st.mounted.len() {
+        let mh: str = st.mounted[i].key.clone(); let mhost: str = st.mounted[i].host.clone()
+        let mv: Option<Vec<u8>> = try { .Some(std.enc.hex_decode_vec(mh)?) } catch { std.Malformed { .. } => Option<Vec<u8>>.None }
+        if mv is .Some(mb) { if mb.len() == 6u64 { let msl: [u8] = mb.view_of(); el_udp(mut fx, mhost, 56700u16, el_lifx_frame(101u16, msl, (el_seq(mut st) & 255u64).to_u8(), 0u16)) } }
+    }
+    el_timer(mut fx, "lifx:poll", 15000u64)
+}
+priv fn el_lifx_udp(mut st: ElState, src: str, data: Vec<u8>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let sl: [u8] = data.view_of(); if sl.len() < 36u64 || sl.len() > 1024u64 { return }
+    let sz: u64 = el_u16_le(sl, 0u64).to_u64()
+    if sz < 36u64 || sz > sl.len() || (el_u16_le(sl, 2u64) & 0x0FFFu16) != 1024u16 || el_u32_le(sl, 4u64) != EL_LIFX_SRC { return }
+    let mac: str = std.enc.hex_str(sl[8u64..14u64]); if mac == "000000000000" { return }
+    let mt: u16 = el_u16_le(sl, 32u64); let tn: str = el_tname(st, src); let p: str = "/lifx/${el_slug(el_ne(tn, mac), mac)}"
+    if mt == 3u16 && sl.len() >= 41u64 && sl[36u64] == 1u8 {
+        if el_find_by(st, 2u8, mac) is .None { el_mount_light(mut st, el_mk_dev(p, src, 56700u16, el_cname(tn, mac), "color", "", -1i64, mac, ""), "color", mut fx) }
+        el_udp(mut fx, src, 56700u16, el_lifx_frame(101u16, sl[8u64..14u64], (el_seq(mut st) & 255u64).to_u8(), 0u16))
+    } else if mt == 107u16 && sl.len() >= 48u64 {
+        let hue: u16 = el_u16_le(sl, 36u64); let sat: u16 = el_u16_le(sl, 38u64); let bri: u16 = el_u16_le(sl, 40u64); let kel: u16 = el_u16_le(sl, 42u64)
+        let lbl: str = if sl.len() >= 80u64 { let e: u64 = 48u64; while e < 80u64 && sl[e] != 0u8 { e += 1u64 }; std.text.trim(std.text.from_utf8_lossy(sl[48u64..e])) } else { "" }
+        el_mount_light(mut st, el_mk_dev(p, src, 56700u16, el_cname(el_ne(tn, lbl), mac), "color", "", -1i64, mac, "${hue},${sat},${bri},${kel}"), "color", mut fx)
+        el_emit(mut fx, p, "switch@1", el_f_sw(el_u16_le(sl, 46u64) != 0u16))
+        el_emit(mut fx, p, "brightness@1", el_f_bri(bri.to_f64() / 65535.0f64))
+        // Emit color@1 strictly when saturation > 0, and color_temp@1 strictly when saturation == 0.
+        if sat > 0u16 { el_emit(mut fx, p, "color@1", el_f_col(ElHs { hue: el_r2(hue.to_f64() * 360.0f64 / 65535.0f64), sat: std.f64.clamp(el_r4(sat.to_f64() / 65535.0f64), 0.0f64, 1.0f64) })) }
+        else if kel > 0u16 { el_emit(mut fx, p, "color_temp@1", el_f_ct(kel.to_u32())) }
+    } else if mt == 118u16 && sl.len() >= 38u64 { if el_find_by(st, 2u8, mac) is .Some(d) { el_emit(mut fx, d.path, "switch@1", el_f_sw(el_u16_le(sl, 36u64) != 0u16)) } }
+}
+priv fn el_lifx_cmd(mut st: ElState, dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let mb: Vec<u8> = try { std.enc.hex_decode_vec(dev.key)? } catch { std.Malformed { .. } => fail wrath_adapters.AdapterError.InvalidState { detail: "invalid lifx mac" } }
+    if mb.len() != 6u64 { fail wrath_adapters.AdapterError.InvalidState { detail: "missing lifx mac" } }
+    let msl: [u8] = mb.view_of(); let seq: u8 = (el_seq(mut st) & 255u64).to_u8()
+    if sc == "switch@1" {
+        let pkt: Vec<u8> = el_lifx_frame(117u16, msl, seq, 6u16); el_set16(mut pkt, 36u64, if el_req_on(obj)? { 65535u16 } else { 0u16 }); el_set32(mut pkt, 38u64, 250u32)
+        el_udp(mut fx, dev.host, 56700u16, move pkt)
+    } else {
+        let .Some(c) = el_lifx_hsbk(dev.extra) else { fail wrath_adapters.AdapterError.InvalidState { detail: "lifx light not read yet" } }
+        if el_is_bri(sc) { c.b = el_clamp(el_req_lvl(obj, sc)? * 65535.0f64, 0.0f64, 65535.0f64).to_u16() }
+        else if sc == "color_temp@1" { c.s = 0u16; c.k = el_clamp(el_req_k(obj)?.to_f64(), 1500.0f64, 9000.0f64).to_u16() }
+        else if sc == "color@1" { let hs: ElHs = el_req_hs(obj)?; c.h = el_clamp(hs.hue * 65535.0f64 / 360.0f64, 0.0f64, 65535.0f64).to_u16(); c.s = el_clamp(hs.sat * 65535.0f64, 0.0f64, 65535.0f64).to_u16() }
+        else { fail el_bad_cmd("unsupported lifx command") }
+        let pkt: Vec<u8> = el_lifx_frame(102u16, msl, seq, 13u16); el_set16(mut pkt, 37u64, c.h); el_set16(mut pkt, 39u64, c.s); el_set16(mut pkt, 41u64, c.b); el_set16(mut pkt, 43u64, c.k); el_set32(mut pkt, 45u64, 250u32)
+        el_udp(mut fx, dev.host, 56700u16, move pkt)
+    }
+    el_resp(mut fx, corr, true)
+}
+
+// ---- 5. WiZ (UDP JSON getPilot/setPilot, dimming 10..100, 2200..6500K) ----
+
+priv fn el_wiz_tick(st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let cq: str = "{\"method\":\"getSystemConfig\",\"params\":{}}"; let pq: str = "{\"method\":\"getPilot\",\"params\":{}}"
+    el_udp(mut fx, EL_BCAST, 38899u16, std.bytes.of_str(cq))
+    let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() { el_udp(mut fx, ts[i].host, 38899u16, std.bytes.of_str(cq)); el_udp(mut fx, ts[i].host, 38899u16, std.bytes.of_str(pq)) }
+    for i in 0u64..st.mounted.len() { if el_find_tgt(st, st.mounted[i].host) is .None { el_udp(mut fx, st.mounted[i].host, 38899u16, std.bytes.of_str(pq)) } }
+    el_timer(mut fx, "wiz:poll", 5000u64)
+}
+priv fn el_wiz_udp(mut st: ElState, src: str, data: Vec<u8>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let .Some(root) = el_parse_b(data) else { return }
+    let .Some(res) = el_get(root, "result") else { return }
+    let mth: str = el_sor(el_gs(root, "method"), "")
+    if mth == "getSystemConfig" {
+        let .Some(mac) = el_gs(res, "mac") else { return }
+        let m: str = std.text.upper(el_sor(el_gs(res, "moduleName"), ""))
+        let prof: str = if std.text.contains(m, "SOCK") || std.text.contains(m, "SHSW") { "plug" } else if std.text.contains(m, "RGB") { "color" } else if std.text.contains(m, "SHTW") || std.text.contains(m, "_TW") { "tunable" } else if std.text.contains(m, "SHDW") || std.text.contains(m, "_DW") { "dimmable" } else { "color" }
+        let pfx: str = if prof == "plug" { "plug-" } else { "light-" }; let dn: str = el_cname(el_tname(st, src), "${pfx}${mac}")
+        el_mount_light(mut st, el_mk_dev("/wiz/${el_slug(dn, mac)}", src, 38899u16, dn, prof, "", -1i64, mac, ""), prof, mut fx)
+    } else if mth == "getPilot" {
+        let dev: ElDev = match el_find_by(st, 1u8, src) {
+            .Some(d) => d,
+            .None => { let mac: str = el_sor(el_gs(res, "mac"), src); let dn: str = el_cname(el_tname(st, src), "light-${mac}"); let d: ElDev = el_mk_dev("/wiz/${el_slug(dn, mac)}", src, 38899u16, dn, "color", "", -1i64, mac, ""); el_mount_light(mut st, el_dc(d), "color", mut fx); d }
+        }
+        let off: bool = false
+        if el_gb(res, "state") is .Some(b) { off = !b; el_emit(mut fx, dev.path, "switch@1", el_f_sw(b)) }
+        if dev.profile != "plug" {
+            if off { el_emit(mut fx, dev.path, "brightness@1", el_f_bri(0.0f64)) }
+            else if el_gf(res, "dimming") is .Some(dim) { el_emit(mut fx, dev.path, "brightness@1", el_f_bri(std.f64.clamp(dim, 10.0f64, 100.0f64) / 100.0f64)) }
+        }
+        let did_ct: bool = false
+        if dev.profile == "tunable" || dev.profile == "color" { if el_gf(res, "temp") is .Some(tp) { if tp >= 1000.0f64 { el_emit(mut fx, dev.path, "color_temp@1", el_f_ct(el_clamp(tp, 2200.0f64, 6500.0f64).to_u32())); did_ct = true } } }
+        if !did_ct && dev.profile == "color" { if el_rgb_obj(res) is .Some(c) { el_emit(mut fx, dev.path, "color@1", el_f_col(el_rgb_to_hs(c.r, c.g, c.b))) } }
+    }
+}
+priv fn el_wiz_cmd(dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let p: std.json.ObjectBuilder = std.json.object()
+    if sc == "switch@1" { p.push("state", el_vb(el_req_on(obj)?)) }
+    else if el_is_bri(sc) { let lvl: f64 = el_req_lvl(obj, sc)?; if lvl <= 0.0f64 { p.push("state", el_vb(false)) } else { p.push("state", el_vb(true)); p.push("dimming", el_vu(el_clamp(lvl * 100.0f64, 10.0f64, 100.0f64).to_u64())) } }
+    else if sc == "color_temp@1" { p.push("state", el_vb(true)); p.push("temp", el_vu(el_clamp(el_req_k(obj)?.to_f64(), 2200.0f64, 6500.0f64).to_u64())) }
+    else if sc == "color@1" { let c: wrath_adapters.RgbColor = el_req_rgb(obj)?; p.push("state", el_vb(true)); p.push("r", el_vu(c.r.to_u64())); p.push("g", el_vu(c.g.to_u64())); p.push("b", el_vu(c.b.to_u64())) }
+    else { fail el_bad_cmd("unsupported wiz command") }
+    el_udp(mut fx, dev.host, 38899u16, std.bytes.of_str(el_enc(el_o2("method", el_vs("setPilot"), "params", std.json.ObjectBuilder.finish(move p)))))
+    el_resp(mut fx, corr, true)
+}
+
+// ---- 6. Yeelight (TCP newline JSON-RPC) ----
+
+priv fn el_yee_at(items: buf<std.json.Value>, i: u64) -> str { if i < items.len() { if items.get(i) is std.json.Value.Str { value } { return value.clone() } }; "" }
+priv fn el_yee_tick(mut st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() {
+        let id: u64 = el_seq(mut st)
+        el_tcp(mut fx, "yeelight:${ts[i].host}", ts[i].host, el_port(ts[i].port, 55443u16), std.bytes.of_str("{\"id\":${id},\"method\":\"get_prop\",\"params\":[\"power\",\"bright\",\"ct\",\"rgb\",\"color_mode\",\"name\",\"hue\",\"sat\"]}\r\n"))
+    }
+    el_timer(mut fx, "yeelight:poll", 10000u64)
+}
+priv fn el_yee_push_pending(mut st: ElState, move item: ElPendingYee, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let next: Vec<ElPendingYee> = []
+    for i in 0u64..st.yee_pending.len() {
+        if st.yee_pending[i].corr_id != item.corr_id && st.yee_pending[i].id != item.id {
+            next.push(el_py_clone(st.yee_pending[i]))
+        }
+    }
+    if next.len() >= EL_MAX_PENDING {
+        let drop_n: u64 = (next.len() - EL_MAX_PENDING) + 1u64
+        let trimmed: Vec<ElPendingYee> = []
+        for i in 0u64..next.len() {
+            if i < drop_n { el_resp_err(mut fx, next[i].corr_id, "queue_overflow") }
+            else { trimmed.push(el_py_clone(next[i])) }
+        }
+        next = move trimmed
+    }
+    next.push(move item)
+    st.yee_pending = move next
+}
+
+priv fn el_yee_take_pending(mut st: ElState, host: str, id: u64) -> Option<ElPendingYee> {
+    let next: Vec<ElPendingYee> = []
+    let found: Option<ElPendingYee> = Option<ElPendingYee>.None
+    for i in 0u64..st.yee_pending.len() {
+        if st.yee_pending[i].host == host && st.yee_pending[i].id == id && found is .None {
+            found = .Some(el_py_clone(st.yee_pending[i]))
+        } else {
+            next.push(el_py_clone(st.yee_pending[i]))
+        }
+    }
+    st.yee_pending = move next
+    found
+}
+
+priv fn el_yee_fail_host(mut st: ElState, host: str, code: str, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let next: Vec<ElPendingYee> = []
+    for i in 0u64..st.yee_pending.len() {
+        if st.yee_pending[i].host == host { el_resp_err(mut fx, st.yee_pending[i].corr_id, code) }
+        else { next.push(el_py_clone(st.yee_pending[i])) }
+    }
+    st.yee_pending = move next
+}
+
+priv fn el_yee_line(mut st: ElState, host: str, line: str, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let .Some(root) = el_parse_sl(line) else { return }
+    if el_gi(root, "id") is .Some(rid_i) {
+        if rid_i >= 0i64 {
+            if el_yee_take_pending(mut st, host, rid_i.to_u64()) is .Some(pend) {
+                let has_err: bool = match el_get(root, "error") { .Some(ev) => !(ev is std.json.Value.Null), .None => false }
+                let has_res: bool = match el_get(root, "result") { .Some(_) => true, .None => false }
+                el_resp(mut fx, pend.corr_id, !has_err && has_res)
+                return
+            }
+        }
+    }
+    let .Some(rv) = el_get(root, "result") else { return }
+    if rv is std.json.Value.List { items } {
+        if items.len() < 6u64 { return }
+        let pwr: str = el_yee_at(items, 0u64); if pwr != "on" && pwr != "off" { return }
+        let bs: str = el_yee_at(items, 1u64); let cs: str = el_yee_at(items, 2u64); let rs: str = el_yee_at(items, 3u64); let ms: str = el_yee_at(items, 4u64)
+        let prof: str = if rs.len() > 0u64 { "color" } else if cs.len() > 0u64 { "tunable" } else { "mono" }
+        let dn: str = el_cname(el_ne(el_tname(st, host), std.text.trim(el_yee_at(items, 5u64))), "yeelight-${host}"); let p: str = "/yeelight/${el_slug(dn, host)}"
+        el_mount_light(mut st, el_mk_dev(p, host, 55443u16, dn, prof, "", -1i64, "", ""), prof, mut fx)
+        el_emit(mut fx, p, "switch@1", el_f_sw(pwr == "on"))
+        if bs.len() > 0u64 { if el_pf64(bs) is .Some(b) { el_emit(mut fx, p, "brightness@1", el_f_bri(std.f64.clamp(b, 0.0f64, 100.0f64) / 100.0f64)) } }
+        let ct: i64 = if cs.len() > 0u64 { el_ior(el_pi64(cs), 0i64) } else { 0i64 }
+        if (ms == "2" || (rs.len() == 0u64 && ct > 0i64)) && ct > 0i64 { el_emit(mut fx, p, "color_temp@1", el_f_ct(el_clamp(ct.to_f64(), 1700.0f64, 6500.0f64).to_u32())) }
+        else if ms == "3" && items.len() >= 8u64 { if el_pf64(el_yee_at(items, 6u64)) is .Some(h) { if el_pf64(el_yee_at(items, 7u64)) is .Some(s) { el_emit(mut fx, p, "color@1", el_f_col(ElHs { hue: std.f64.clamp(h, 0.0f64, 360.0f64), sat: el_pct_to_unit(s) })) } } }
+        else if rs.len() > 0u64 { if el_pi64(rs) is .Some(rgb) { if el_packed_hs(rgb) is .Some(hs) { el_emit(mut fx, p, "color@1", el_f_col(hs)) } } }
+    }
+}
+priv fn el_yee_tcp(mut st: ElState, conn: str, data: Vec<u8>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let host: str = el_sor(el_strip(conn, "yeelight:"), conn)
+    if data.len() == 0u64 {
+        st.rx_buf = ""
+        el_yee_fail_host(mut st, host, "connection_closed", mut fx)
+        fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "yeelight ${host}: TCP connection closed" })
+        return
+    }
+    let sl: [u8] = data.view_of(); let chunk: str = std.text.from_utf8_lossy(sl)
+    let comb: str = std.text.with_capacity(st.rx_buf.len() + chunk.len()); comb.push(st.rx_buf); comb.push(chunk)
+    let start: u64 = 0u64
+    for i in 0u64..comb.len() { if comb.byte(i) == 10u8 { let line: str = std.text.trim(comb[start..i].clone()); start = i + 1u64; if line.len() > 0u64 { el_yee_line(mut st, host, line, mut fx) } } }
+    st.rx_buf = if start < comb.len() && (comb.len() - start) <= 65536u64 { comb[start..comb.len()].clone() } else { "" }
+}
+priv fn el_yee_cmd(mut st: ElState, dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let id: u64 = el_seq(mut st); let ps: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let mth: str = if sc == "switch@1" { ps.push(el_vs(if el_req_on(obj)? { "on" } else { "off" })); "set_power" }
+        else if el_is_bri(sc) { ps.push(el_vu(el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 1.0f64, 100.0f64).to_u64())); "set_bright" }
+        else if sc == "color_temp@1" { ps.push(el_vu(el_clamp(el_req_k(obj)?.to_f64(), 1700.0f64, 6500.0f64).to_u64())); "set_ct_abx" }
+        else if sc == "color@1" {
+            match el_rgb_obj(obj) {
+                .Some(c) => {
+                    let packed: u64 = (c.r.to_u64() * 65536u64) + (c.g.to_u64() * 256u64) + c.b.to_u64()
+                    ps.push(el_vu(packed))
+                    "set_rgb"
+                }
+                .None => {
+                    let hs: ElHs = el_req_hs(obj)?
+                    ps.push(el_vu(el_clamp(hs.hue, 0.0f64, 360.0f64).to_u64() % 360u64))
+                    ps.push(el_vu(el_clamp(hs.sat * 100.0f64, 0.0f64, 100.0f64).to_u64()))
+                    "set_hsv"
+                }
+            }
+        }
+        else { fail el_bad_cmd("unsupported yeelight command") }
+    ps.push(el_vs("smooth")); ps.push(el_vu(300u64))
+    let enc: str = el_enc(el_o3("id", el_vu(id), "method", el_vs(mth), "params", std.json.Value.List { items: move ps }))
+    let pend = ElPendingYee { id: id, host: dev.host.clone(), corr_id: corr.clone() }
+    el_yee_push_pending(mut st, move pend, mut fx)
+    el_tcp(mut fx, "yeelight:${dev.host}", dev.host, el_port(dev.port, 55443u16), std.bytes.of_str("${enc}\r\n"))
+}
+
+// ---- 7. Govee LAN (UDP scan/devStatus/turn/brightness/colorwc) ----
+
+priv fn el_govee_msg(cmd: str, data: std.json.Value) -> Vec<u8> { std.bytes.of_str(el_enc(el_o1("msg", el_o2("cmd", el_vs(cmd), "data", data)))) }
+priv fn el_govee_tick(st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let sv: std.json.Value = el_o1("account_topic", el_vs("reserve"))
+    el_udp(mut fx, EL_BCAST, 4003u16, el_govee_msg("scan", sv))
+    let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() { el_udp(mut fx, ts[i].host, 4003u16, el_govee_msg("scan", sv)) }
+    let empty: std.json.Value = el_o0()
+    for i in 0u64..st.mounted.len() { el_udp(mut fx, st.mounted[i].host, 4003u16, el_govee_msg("devStatus", empty)) }
+    el_timer(mut fx, "govee:poll", 5000u64)
+}
+priv fn el_govee_udp(mut st: ElState, src: str, data: Vec<u8>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let sl: [u8] = data.view_of(); let host: str = src.clone()
+    let ro: Option<std.json.Value> = if src == "127.0.0.1" && sl.len() > 4u64 && sl[0u64] != '{' { host = "${sl[0u64]}.${sl[1u64]}.${sl[2u64]}.${sl[3u64]}"; el_parse_sl(sl[4u64..sl.len()]) } else { el_parse_sl(sl) }
+    let .Some(root) = ro else { return }; let .Some(msg) = el_get(root, "msg") else { return }
+    let .Some(cmd) = el_gs(msg, "cmd") else { return }; let .Some(d) = el_get(msg, "data") else { return }
+    if cmd == "scan" {
+        let .Some(did) = el_gs(d, "device") else { return }; let .Some(sku) = el_gs(d, "sku") else { return }
+        let gkey: str = "${sku}-${did}"; let gslug: str = el_slug(gkey, did)
+        el_mount_light(mut st, el_mk_dev("/govee/${gslug}", host, 4003u16, el_cname(el_ne(el_tname(st, host), sku), did), "color", "", -1i64, did, sku), "color", mut fx)
+        el_udp(mut fx, host, 4003u16, el_govee_msg("devStatus", el_o0()))
+    } else if cmd == "devStatus" {
+        let .Some(dev) = el_find_by(st, 1u8, host) else { return }
+        if el_gi(d, "onOff") is .Some(v) { if v == 0i64 || v == 1i64 { el_emit(mut fx, dev.path, "switch@1", el_f_sw(v == 1i64)) } }
+        if el_gf(d, "brightness") is .Some(br) { if br >= 0.0f64 && br <= 100.0f64 { el_emit(mut fx, dev.path, "brightness@1", el_f_bri(br / 100.0f64)) } }
+        let ct: i64 = el_ior(el_gi(d, "colorTemInKelvin"), 0i64)
+        if ct > 0i64 { el_emit(mut fx, dev.path, "color_temp@1", el_f_ct(el_clamp(ct.to_f64(), 2000.0f64, 9000.0f64).to_u32())) }
+        else if el_get(d, "color") is .Some(cv) { if el_rgb_obj(cv) is .Some(c) { el_emit(mut fx, dev.path, "color@1", el_f_col(el_rgb_to_hs(c.r, c.g, c.b))) } }
+    }
+}
+priv fn el_govee_cmd(dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let pkt: Vec<u8> = if sc == "switch@1" { el_govee_msg("turn", el_o1("value", el_vu(if el_req_on(obj)? { 1u64 } else { 0u64 }))) }
+        else if el_is_bri(sc) { el_govee_msg("brightness", el_o1("value", el_vu(el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 1.0f64, 100.0f64).to_u64()))) }
+        else if sc == "color_temp@1" { el_govee_msg("colorwc", el_o2("color", el_o3("r", el_vu(0u64), "g", el_vu(0u64), "b", el_vu(0u64)), "colorTemInKelvin", el_vu(el_clamp(el_req_k(obj)?.to_f64(), 2000.0f64, 9000.0f64).to_u64()))) }
+        else if sc == "color@1" { let c: wrath_adapters.RgbColor = el_req_rgb(obj)?; el_govee_msg("colorwc", el_o2("color", el_o3("r", el_vu(c.r.to_u64()), "g", el_vu(c.g.to_u64()), "b", el_vu(c.b.to_u64())), "colorTemInKelvin", el_vu(0u64))) }
+        else { fail el_bad_cmd("unsupported govee command") }
+    el_udp(mut fx, dev.host, 4003u16, move pkt)
+    el_resp(mut fx, corr, true)
+}
+
+// ---- 8. Govee Cloud (HTTPS periodic rediscovery & fail-closed unmount) ----
+
+priv fn el_gc_cap(caps: std.json.Value, inst: str) -> bool { if caps is std.json.Value.List { items } { for i in 0u64..items.len() { if el_sor(el_gs(items.get(i), "instance"), "") == inst { return true } } }; false }
+priv fn el_gc_body(seq: u64, dev: ElDev, cap: Option<std.json.Value>) -> str {
+    let pl: std.json.Value = match cap { .Some(cv) => el_o3("sku", el_vs(dev.extra), "device", el_vs(dev.key), "capability", cv), .None => el_o2("sku", el_vs(dev.extra), "device", el_vs(dev.key)) }
+    el_enc(el_o2("requestId", el_vs("wrath-${seq}"), "payload", pl))
+}
+priv fn el_gc_tick(mut st: ElState, tid: Option<str>, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let kref: str = el_sec_ref(st.api_key_ref, "secret://api_key")
+    let pms: u64 = if st.poll_ms > 0u64 { st.poll_ms } else { 60000u64 }; let dms: u64 = if st.discover_ms > 0u64 { st.discover_ms } else { 3600000u64 }
+    let is_dt: bool = match tid { .Some(t) => t == "govee_cloud:discover", .None => false }
+    st.now_ms += if is_dt { dms } else { pms }
+    if !st.discovered_once || is_dt || (st.now_ms >= st.last_discover_ms && (st.now_ms - st.last_discover_ms) >= dms) {
+        el_http(mut fx, "gc:devices", "GET", "https", EL_GC_HOST, 443u16, "/router/api/v1/user/devices", "", "Govee-API-Key", kref)
+    }
+    for i in 0u64..st.mounted.len() { let d: ElDev = el_dc(st.mounted[i]); el_http(mut fx, "gc:state:${d.path}", "POST", "https", EL_GC_HOST, 443u16, "/router/api/v1/device/state", el_gc_body(el_seq(mut st), d, Option<std.json.Value>.None), "Govee-API-Key", kref) }
+    el_timer(mut fx, "govee_cloud:poll", pms); el_timer(mut fx, "govee_cloud:discover", dms)
+}
+priv fn el_gc_http(mut st: ElState, rid: str, resp: wrath_adapters.AdapterHttpResp, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if el_strip(rid, "gc:cmd:") is .Some(c) { el_resp(mut fx, c, el_ok(resp)); return }
+    if rid == "gc:devices" {
+        // Fail-closed: only a complete, well-formed 200 inventory may unmount devices.
+        if !el_ok(resp) { st.discovered_once = false; return }
+        let .Some(root) = el_parse_b(resp.body) else { st.discovered_once = false; return }
+        if !(root is std.json.Value.Object { .. }) { st.discovered_once = false; return }
+        if el_get(root, "code") is .Some(cv) { if !(match el_gi(root, "code") { .Some(c) => c == 200i64, .None => false }) && !(cv is std.json.Value.Null) { st.discovered_once = false; return } }
+        let .Some(dv) = el_get(root, "data") else { st.discovered_once = false; return }
+        if !(dv is std.json.Value.List { .. }) { st.discovered_once = false; return }
+        let seen: Vec<str> = []
+        if dv is std.json.Value.List { items } {
+            for i in 0u64..items.len() { if !(items.get(i) is std.json.Value.Object { .. }) { st.discovered_once = false; return } }
+            for i in 0u64..items.len() {
+                let it: std.json.Value = items.get(i); let did: str = el_sor(el_gs(it, "device"), ""); let sku: str = el_sor(el_gs(it, "sku"), "")
+                if did.len() > 0u64 && sku.len() > 0u64 {
+                    let caps: std.json.Value = match el_get(it, "capabilities") { .Some(c) => c, .None => std.json.Value.Null }
+                    let prof: str = if el_gc_cap(caps, "colorRgb") { "color" } else if el_gc_cap(caps, "colorTemperatureK") { "tunable" } else if el_gc_cap(caps, "brightness") { "dimmable" } else if el_gc_cap(caps, "powerSwitch") { "plug" } else { "" }
+                    if prof.len() > 0u64 { let p: str = "/govee-cloud/${el_slug(did, sku)}"; el_mount_light(mut st, el_mk_dev(p, EL_GC_HOST, 443u16, el_cname(el_sor(el_gs(it, "deviceName"), did), did), prof, "", -1i64, did, sku), prof, mut fx); seen.push(move p) }
+                }
+            }
+        }
+        el_unmount_missing(mut st, "", seen, mut fx); st.discovered_once = true; st.last_discover_ms = st.now_ms
+    } else if el_strip(rid, "gc:state:") is .Some(p) {
+        if !el_ok(resp) { return }
+        let .Some(root) = el_parse_b(resp.body) else { return }; let .Some(pl) = el_get(root, "payload") else { return }
+        if el_get(pl, "capabilities") is .Some(cv) { if cv is std.json.Value.List { items } {
+            let has_ct: bool = false; let rgb_o: Option<i64> = Option<i64>.None
+            for i in 0u64..items.len() {
+                let c: std.json.Value = items.get(i); let inst: str = el_sor(el_gs(c, "instance"), "")
+                if el_get(c, "state") is .Some(so) {
+                    if inst == "powerSwitch" { if el_gi(so, "value") is .Some(v) { el_emit(mut fx, p, "switch@1", el_f_sw(v == 1i64)) } }
+                    else if inst == "brightness" { if el_gf(so, "value") is .Some(v) { el_emit(mut fx, p, "brightness@1", el_f_bri(std.f64.clamp(v, 0.0f64, 100.0f64) / 100.0f64)) } }
+                    else if inst == "colorTemperatureK" { if el_gi(so, "value") is .Some(k) { if k > 0i64 { el_emit(mut fx, p, "color_temp@1", el_f_ct(el_clamp(k.to_f64(), 2000.0f64, 9000.0f64).to_u32())); has_ct = true } } }
+                    else if inst == "colorRgb" { rgb_o = el_gi(so, "value") }
+                }
+            }
+            if !has_ct { if rgb_o is .Some(rgb) { if el_packed_hs(rgb) is .Some(hs) { el_emit(mut fx, p, "color@1", el_f_col(hs)) } } }
+        } }
+    }
+}
+priv fn el_gc_cmd(mut st: ElState, dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let cap: std.json.Value = if sc == "switch@1" { el_o3("type", el_vs("devices.capabilities.on_off"), "instance", el_vs("powerSwitch"), "value", el_vu(if el_req_on(obj)? { 1u64 } else { 0u64 })) }
+        else if el_is_bri(sc) { el_o3("type", el_vs("devices.capabilities.range"), "instance", el_vs("brightness"), "value", el_vu(el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 1.0f64, 100.0f64).to_u64())) }
+        else if sc == "color_temp@1" { el_o3("type", el_vs("devices.capabilities.color_setting"), "instance", el_vs("colorTemperatureK"), "value", el_vu(el_clamp(el_req_k(obj)?.to_f64(), 2000.0f64, 9000.0f64).to_u64())) }
+        else if sc == "color@1" { let c: wrath_adapters.RgbColor = el_req_rgb(obj)?; el_o3("type", el_vs("devices.capabilities.color_setting"), "instance", el_vs("colorRgb"), "value", el_vu((c.r.to_u64() << 16u64) | (c.g.to_u64() << 8u64) | c.b.to_u64())) }
+        else { fail el_bad_cmd("unsupported govee_cloud command") }
+    el_http(mut fx, "gc:cmd:${corr}", "POST", "https", EL_GC_HOST, 443u16, "/router/api/v1/device/control", el_gc_body(el_seq(mut st), dev, .Some(move cap)), "Govee-API-Key", el_sec_ref(st.api_key_ref, "secret://api_key"))
+}
+
+// ---- 9. Sonoff DIY / eWeLink LAN HTTP (telemetry on outlet 0 only) ----
+
+priv fn el_sonoff_env(mut fx: Vec<wrath_adapters.AdapterEffect>, p: str, d: std.json.Value) {
+    if el_gnum(d, "power") is .Some(w) {
+        if w >= 0.0f64 && w <= 100000.0f64 {
+            let po: std.json.ObjectBuilder = std.json.object()
+            po.push("watts", el_vf(w))
+            if el_gnum(d, "voltage") is .Some(v) { if v >= 0.0f64 && v <= 1000.0f64 { po.push("volts", el_vf(v)) } }
+            if el_gnum(d, "current") is .Some(a) { if a >= 0.0f64 && a <= 1000.0f64 { po.push("amps", el_vf(a)) } }
+            el_emit(mut fx, p, "power@1", el_enc_ob(move po))
+        }
+    }
+    if el_gnum(d, "temperature") is .Some(c) { if c >= -60.0f64 && c <= 125.0f64 { el_emit(mut fx, p, "temperature@1", el_f_tmp(c)) } }
+    if el_gnum(d, "humidity") is .Some(h) { if h >= 0.0f64 && h <= 100.0f64 { el_emit(mut fx, p, "humidity@1", el_f_hum(h)) } }
+}
+priv fn el_sonoff_offline(st: ElState, host: str, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    for i in 0u64..st.mounted.len() {
+        if st.mounted[i].host == host { el_emit(mut fx, st.mounted[i].path, "availability@1", el_f_avail(false)) }
+    }
+    fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "sonoff ${host}: offline" })
+}
+priv fn el_sonoff_tick(st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() { let did: str = el_ne(ts[i].device_id, st.device_id); if el_valid_id(did) { el_http(mut fx, "sonoff:info:${ts[i].host}", "POST", "http", ts[i].host, el_port(ts[i].port, 8081u16), "/zeroconf/info", el_enc(el_o2("deviceid", el_vs(did), "data", el_o0())), "", "") } }
+    el_timer(mut fx, "sonoff:poll", 15000u64)
+}
+priv fn el_sonoff_http(mut st: ElState, rid: str, resp: wrath_adapters.AdapterHttpResp, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if el_strip(rid, "sonoff:cmd:") is .Some(c) {
+        let ok: bool = el_ok(resp)
+        if ok { if el_parse_b(resp.body) is .Some(r) { if el_gi(r, "error") is .Some(ec) { if ec != 0i64 { ok = false } } } }
+        el_resp(mut fx, c, ok); return
+    }
+    let .Some(host) = el_strip(rid, "sonoff:info:") else { return }
+    if !el_ok(resp) { el_sonoff_offline(st, host, mut fx); return }
+    let .Some(root) = el_parse_b(resp.body) else { el_sonoff_offline(st, host, mut fx); return }
+    if el_gi(root, "error") is .Some(ec) { if ec != 0i64 { el_sonoff_offline(st, host, mut fx); return } }
+    let .Some(data) = el_get(root, "data") else { el_sonoff_offline(st, host, mut fx); return }
+    if !(data is std.json.Value.Object { .. }) || (match el_gb(data, "online") { .Some(b) => !b, .None => false }) { el_sonoff_offline(st, host, mut fx); return }
+    let tgt: Option<ElTarget> = el_find_tgt(st, host)
+    let port: u16 = match tgt { .Some(t) => el_port(t.port, 8081u16), .None => 8081u16 }
+    let did: str = match tgt { .Some(t) => el_ne(t.device_id, st.device_id), .None => st.device_id.clone() }
+    let base: str = el_cname(el_tname(st, host), host); let slug: str = el_slug(base, "sonoff"); let seen: Vec<str> = []
+    if el_get(data, "switches") is .Some(swv) { if swv is std.json.Value.List { items } {
+        for i in 0u64..items.len() {
+            let row: std.json.Value = items.get(i); let n: i64 = el_ior(el_gi(row, "outlet"), i.to_i64()); let p: str = "/sonoff/${slug}-outlet-${n}"
+            if n >= 0i64 && n <= 3i64 && !el_has_s(seen, p) {
+                el_upsert(mut st, el_mk_dev(p, host, port, el_cname("${base} ${n + 1i64}", base), "outlet", "", n, did, ""), if n == 0i64 { ["outlet@1", "power@1", "temperature@1", "humidity@1", "availability@1"] } else { ["outlet@1", "availability@1"] }, ["outlet@1", "switch@1"], wrath_traits.SafetyClass.ProtectedLoad, mut fx)
+                seen.push(p.clone())
+                el_emit(mut fx, p, "availability@1", el_f_avail(true))
+                if el_gon(row, "switch") is .Some(on) { el_emit(mut fx, p, "outlet@1", el_f_sw(on)) }
+                if n == 0i64 { el_sonoff_env(mut fx, p, data) }
+            }
+        }
+        el_unmount_missing(mut st, host, seen, mut fx); return
+    } }
+    let dim: bool = (match tgt { .Some(t) => t.dimmer, .None => false }) || el_gnum(data, "brightness") is .Some(_)
+    let p: str = "/sonoff/${slug}-switch-0"
+    el_upsert(mut st, el_mk_dev(p, host, port, base, if dim { "dimmer" } else { "relay" }, "", -1i64, did, ""), if dim { ["switch@1", "brightness@1", "power@1", "temperature@1", "humidity@1", "availability@1"] } else { ["switch@1", "power@1", "temperature@1", "humidity@1", "availability@1"] }, if dim { ["switch@1", "brightness@1", "brightness.request@1"] } else { ["switch@1"] }, wrath_traits.SafetyClass.Standard, mut fx)
+    seen.push(p.clone())
+    el_emit(mut fx, p, "availability@1", el_f_avail(true))
+    if el_gon(data, "switch") is .Some(on) { el_emit(mut fx, p, "switch@1", el_f_sw(on)) }
+    if dim { if el_gnum(data, "brightness") is .Some(br) { if br >= 0.0f64 && br <= 100.0f64 { el_emit(mut fx, p, "brightness@1", el_f_bri(std.f64.round(br) / 100.0f64)) } } }
+    el_sonoff_env(mut fx, p, data); el_unmount_missing(mut st, host, seen, mut fx)
+}
+priv fn el_sonoff_cmd(dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    if !el_valid_id(dev.key) { fail wrath_adapters.AdapterError.InvalidState { detail: "invalid sonoff device_id" } }
+    let pair: ElPair = if el_is_bri(sc) { ElPair { a: "dimmable", b: el_enc(el_o2("deviceid", el_vs(dev.key), "data", el_o2("switch", el_vs("on"), "brightness", el_vu(el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 0.0f64, 100.0f64).to_u64())))) } }
+        else if sc == "outlet@1" || (sc == "switch@1" && dev.channel >= 0i64) { ElPair { a: "switches", b: el_enc(el_o2("deviceid", el_vs(dev.key), "data", el_o1("switches", el_l1(el_o2("outlet", el_vi(if dev.channel >= 0i64 { dev.channel } else { 0i64 }), "switch", el_vs(if el_req_on(obj)? { "on" } else { "off" })))))) } }
+        else if sc == "switch@1" { ElPair { a: "switch", b: el_enc(el_o2("deviceid", el_vs(dev.key), "data", el_o1("switch", el_vs(if el_req_on(obj)? { "on" } else { "off" })))) } }
+        else { fail el_bad_cmd("unsupported sonoff command") }
+    el_http(mut fx, "sonoff:cmd:${corr}", "POST", "http", dev.host, el_port(dev.port, 8081u16), "/zeroconf/${pair.a}", pair.b, "", "")
+}
+
+// ---- 10. Meross (HTTP MD5/JSON Appliance.Control.ToggleX / Electricity) ----
+
+/// Computes a lowercase RFC 1321 MD5 hex messageId for a Meross LAN envelope.
+pub fn el_meross_message_id(seed: str) -> str { let d: [u8; 16] = std.crypto.md5(seed); std.enc.hex_str(d) }
+
+priv fn el_meross_env(host: str, seq: u64, topic: str, mth: str, pl: std.json.Value) -> str {
+    let h: std.json.ObjectBuilder = std.json.object()
+    h.push("namespace", el_vs("Appliance.${topic}")); h.push("method", el_vs(mth)); h.push("messageId", el_vs(el_meross_message_id("${host}:${seq}")))
+    h.push("payloadVersion", el_vu(1u64)); h.push("timestamp", el_vu(seq)); h.push("from", el_vs("/appliance/wrath/publish"))
+    el_enc(el_o2("header", std.json.ObjectBuilder.finish(move h), "payload", pl))
+}
+priv fn el_meross_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is std.json.Value.List { items } { for i in 0u64..items.len() { out.push(items.get(i).clone()) } }
+    else if v is std.json.Value.Object { .. } { out.push(v.clone()) }
+    out
+}
+priv fn el_meross_poll(mut st: ElState, h: str, port: u16, kref: str, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    el_http(mut fx, "meross:togglex:${h}", "POST", "http", h, port, "/config", el_meross_env(h, el_seq(mut st), "Control.ToggleX", "GET", el_o0()), "X-Wrath-Meross-Key", kref)
+    el_http(mut fx, "meross:elec:${h}", "POST", "http", h, port, "/config", el_meross_env(h, el_seq(mut st), "Control.Electricity", "GET", el_o1("electricity", el_o1("channel", el_vu(0u64)))), "X-Wrath-Meross-Key", kref)
+}
+priv fn el_meross_tick(mut st: ElState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let kref: str = el_sec_ref(st.key_ref, "secret://key"); let ts: Vec<ElTarget> = el_targets(st)
+    for i in 0u64..ts.len() {
+        let h: str = ts[i].host.clone(); let port: u16 = el_port(ts[i].port, 80u16)
+        if !el_has_s(st.seen_hosts, h) { el_http(mut fx, "meross:all:${h}", "POST", "http", h, port, "/config", el_meross_env(h, el_seq(mut st), "System.All", "GET", el_o0()), "X-Wrath-Meross-Key", kref) }
+        else if (match el_find_by(st, 1u8, h) { .Some(d) => d.profile.clone(), .None => "plug" }) == "bulb" { el_http(mut fx, "meross:light:${h}", "POST", "http", h, port, "/config", el_meross_env(h, el_seq(mut st), "Control.Light", "GET", el_o0()), "X-Wrath-Meross-Key", kref) }
+        else { el_meross_poll(mut st, h, port, kref, mut fx) }
+    }
+    el_timer(mut fx, "meross:poll", 15000u64)
+}
+priv fn el_meross_http(mut st: ElState, rid: str, resp: wrath_adapters.AdapterHttpResp, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    if resp.status != 200u16 { if el_strip(rid, "meross:cmd:") is .Some(c) { el_resp(mut fx, c, false) }; return }
+    let .Some(root) = el_parse_b(resp.body) else { return }; let .Some(hdr) = el_get(root, "header") else { return }; let .Some(pl) = el_get(root, "payload") else { return }
+    let ok: bool = std.text.ends_with(el_sor(el_gs(hdr, "method"), ""), "ACK") && (el_get(pl, "error") is .None)
+    if el_strip(rid, "meross:cmd:") is .Some(c) { el_resp(mut fx, c, ok); return }
+    if !ok { return }
+    let kref: str = el_sec_ref(st.key_ref, "secret://key")
+    if el_strip(rid, "meross:all:") is .Some(host) {
+        let .Some(av) = el_get(pl, "all") else { return }; let .Some(sys) = el_get(av, "system") else { return }
+        if el_get(sys, "online") is .Some(onl) { if (match el_gi(onl, "status") { .Some(v) => v == 0i64, .None => false }) { return } }
+        let hw: std.json.Value = match el_get(sys, "hardware") { .Some(v) => v, .None => std.json.Value.Null }
+        let model: str = std.text.ascii_lower_str(el_sor(el_gs(hw, "type"), "")); let uuid: str = el_sor(el_gs(hw, "uuid"), "")
+        let dig: std.json.Value = match el_get(av, "digest") { .Some(v) => v, .None => std.json.Value.Null }
+        let relays: Vec<std.json.Value> = match el_get(dig, "togglex") { .Some(v) => el_meross_items(v), .None => [] }
+        let tgt: Option<ElTarget> = el_find_tgt(st, host)
+        let fam: str = match tgt { .Some(t) => t.family.clone(), .None => "" }
+        let prof: str = el_ne(fam, if std.text.starts_with(model, "msl") || el_get(dig, "light") is .Some(_) { "bulb" } else if relays.len() > 1u64 { "outlet" } else { "plug" })
+        let base: str = el_cname(el_tname(st, host), host); let slug: str = el_slug(base, "meross"); let port: u16 = match tgt { .Some(t) => el_port(t.port, 80u16), .None => 80u16 }
+        let chs: Vec<i64> = []
+        if prof == "outlet" { for i in 0u64..relays.len() { if el_gi(relays[i], "channel") is .Some(c) { if c >= 0i64 && c < 16i64 && !el_has_i(chs, c) { chs.push(c) } } } }
+        if chs.len() == 0u64 { chs.push(0i64) }
+        let path_prefix: str = if prof == "plug" { "/meross/${slug}-switch-" } else { "/meross/${slug}-${prof}-" }
+        let multi: bool = chs.len() > 1u64
+        for i in 0u64..chs.len() {
+            let ch: i64 = chs[i]
+            let path: str = "${path_prefix}${ch}"
+            let d: ElDev = if multi {
+                el_mk_dev(path, host, port, el_cname("${base} ${ch + 1i64}", base), prof, "", ch, uuid, "")
+            } else {
+                el_mk_dev(path, host, port, base, prof, "", ch, uuid, "")
+            }
+            if prof == "bulb" { el_mount_light(mut st, d, "color", mut fx) }
+            else { el_upsert(mut st, d, [if prof == "outlet" { "outlet@1" } else { "switch@1" }, "power@1"], ["switch@1", "outlet@1"], if prof == "outlet" { wrath_traits.SafetyClass.ProtectedLoad } else { wrath_traits.SafetyClass.Standard }, mut fx) }
+        }
+        el_push_u(mut st.seen_hosts, host)
+        if prof == "bulb" { el_http(mut fx, "meross:light:${host}", "POST", "http", host, port, "/config", el_meross_env(host, el_seq(mut st), "Control.Light", "GET", el_o0()), "X-Wrath-Meross-Key", kref) }
+        else { el_meross_poll(mut st, host, port, kref, mut fx) }
+    } else if el_strip(rid, "meross:togglex:") is .Some(host) {
+        let raw: Option<std.json.Value> = match el_get(pl, "togglex") { .Some(v) => .Some(move v), .None => el_get(pl, "toggle") }
+        if raw is .Some(rv) {
+            let rows: Vec<std.json.Value> = el_meross_items(rv)
+            for i in 0u64..rows.len() {
+                let ch: i64 = el_ior(el_gi(rows[i], "channel"), 0i64)
+                if el_gon(rows[i], "onoff") is .Some(on) { for j in 0u64..st.mounted.len() { if st.mounted[j].host == host && st.mounted[j].channel == ch { el_emit(mut fx, st.mounted[j].path, if st.mounted[j].profile == "outlet" { "outlet@1" } else { "switch@1" }, el_f_sw(on)) } } }
+            }
+        }
+    } else if el_strip(rid, "meross:elec:") is .Some(host) {
+        if el_get(pl, "electricity") is .Some(ev) {
+            let rows: Vec<std.json.Value> = el_meross_items(ev)
+            if rows.len() > 0u64 { if el_gf(rows[0u64], "power") is .Some(mw) { if mw >= 0.0f64 && mw <= 30_000_000.0f64 { for j in 0u64..st.mounted.len() { if st.mounted[j].host == host && st.mounted[j].channel == 0i64 { el_emit(mut fx, st.mounted[j].path, "power@1", el_f_pwr(mw / 1000.0f64)) } } } } }
+        }
+    } else if el_strip(rid, "meross:light:") is .Some(host) {
+        if el_get(pl, "light") is .Some(lv) {
+            let rows: Vec<std.json.Value> = el_meross_items(lv)
+            if rows.len() > 0u64 { if el_find_by(st, 1u8, host) is .Some(dev) {
+                let r: std.json.Value = rows[0u64].clone()
+                if el_gon(r, "onoff") is .Some(on) { el_emit(mut fx, dev.path, "switch@1", el_f_sw(on)) }
+                if el_gf(r, "luminance") is .Some(l) { el_emit(mut fx, dev.path, "brightness@1", el_f_bri(std.f64.clamp(l, 0.0f64, 100.0f64) / 100.0f64)) }
+                let did_ct: bool = false
+                if el_gf(r, "temperature") is .Some(t) { if t > 0.0f64 && t <= 100.0f64 { el_emit(mut fx, dev.path, "color_temp@1", el_f_ct(el_clamp(2700.0f64 + t * 38.0f64, 2700.0f64, 6500.0f64).to_u32())); did_ct = true } }
+                if !did_ct { if el_gi(r, "rgb") is .Some(rgb) { if el_packed_hs(rgb) is .Some(hs) { el_emit(mut fx, dev.path, "color@1", el_f_col(hs)) } } }
+            } }
+        }
+    }
+}
+priv fn el_meross_cmd(mut st: ElState, dev: ElDev, corr: str, sc: str, obj: std.json.Value, mut fx: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let val: std.json.ObjectBuilder = std.json.object()
+    val.push("channel", el_vi(if dev.channel >= 0i64 { dev.channel } else { 0i64 }))
+    if sc == "switch@1" || sc == "outlet@1" { val.push("onoff", el_vu(if el_req_on(obj)? { 1u64 } else { 0u64 })) }
+    else if el_is_bri(sc) && dev.profile == "bulb" { let lum: u8 = el_clamp(el_req_lvl(obj, sc)? * 100.0f64, 0.0f64, 100.0f64).to_u8(); val.push("onoff", el_vu(if lum > 0u8 { 1u64 } else { 0u64 })); val.push("luminance", el_vu(lum.to_u64())) }
+    else if sc == "color_temp@1" && dev.profile == "bulb" { val.push("onoff", el_vu(1u64)); val.push("temperature", el_vu(el_clamp((el_req_k(obj)?.to_f64() - 2700.0f64) / 38.0f64, 0.0f64, 100.0f64).to_u64())) }
+    else if sc == "color@1" && dev.profile == "bulb" { let c: wrath_adapters.RgbColor = el_req_rgb(obj)?; val.push("onoff", el_vu(1u64)); val.push("rgb", el_vu((c.r.to_u64() << 16u64) | (c.g.to_u64() << 8u64) | c.b.to_u64())) }
+    else { fail el_bad_cmd("unsupported meross command") }
+    let is_b: bool = dev.profile == "bulb"
+    let body: str = el_meross_env(dev.host, el_seq(mut st), if is_b { "Control.Light" } else { "Control.ToggleX" }, "SET", el_o1(if is_b { "light" } else { "togglex" }, std.json.ObjectBuilder.finish(move val)))
+    el_http(mut fx, "meross:cmd:${corr}", "POST", "http", dev.host, el_port(dev.port, 80u16), "/config", body, "X-Wrath-Meross-Key", el_sec_ref(st.key_ref, "secret://key"))
+}

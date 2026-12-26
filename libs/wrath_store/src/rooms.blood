@@ -1,0 +1,648 @@
+namespace wrath_store
+
+/// Returns true iff a room ID is empty or whitespace-only.
+priv fn st_is_blank_room_id(id: str) -> bool {
+    id.len() == 0u64 || std.text.trim(id).len() == 0u64
+}
+
+/// Sorts rooms in ascending lexicographical order by id.
+priv fn st_sort_rooms(mut rooms: Vec<Room>) {
+    rooms.sort_by(|a: Room, b: Room| -> std.Ordering {
+        std.text.cmp(a.id, b.id)
+    })
+}
+
+/// Returns true iff xs contains target.
+priv fn st_contains_str(xs: Vec<str>, target: str) -> bool {
+    for item in xs {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes all occurrences of target from xs in place.
+priv fn st_remove_str(mut xs: Vec<str>, target: str) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            let _ = xs.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Normalizes and validates a room's effective own_name (trim + Unicode lowercase).
+/// Rejects blank names, whitespace-only explicit own_name, and reserved names "No room" / "None".
+priv fn st_room_normalized_own_name(room: Room) -> str fails { StoreError } {
+    let raw: str = if room.own_name.len() > 0u64 {
+        room.own_name.clone()
+    } else {
+        room.name.clone()
+    }
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail .InvalidRoomName { name: raw, detail: "room name must not be empty" }
+    }
+    let folded: str = std.text.lower(trimmed)
+    if folded == "no room" || folded == "none" {
+        fail .InvalidRoomName { name: trimmed, detail: "room name is reserved" }
+    }
+    folded
+}
+
+/// Validates a full room list for blank/duplicate IDs, valid unique own_names, and unique thing assignments.
+priv fn st_validate_rooms(rooms: Vec<Room>) fails { StoreError } {
+    let seen_ids: Vec<str> = Vec.new()
+    let seen_names: Vec<str> = Vec.new()
+    let seen_things: Vec<str> = Vec.new()
+    for r in rooms {
+        if st_is_blank_room_id(r.id) {
+            fail .InvalidRoomId { id: r.id.clone() }
+        }
+        if st_contains_str(seen_ids, r.id) {
+            fail .InvalidRoomId { id: r.id.clone() }
+        }
+        seen_ids.push(r.id.clone())
+        let norm_name: str = st_room_normalized_own_name(r)?
+        if st_contains_str(seen_names, norm_name) {
+            fail .DuplicateRoomName { name: norm_name }
+        }
+        seen_names.push(norm_name)
+        for tp in r.thing_paths {
+            if st_contains_str(seen_things, tp) {
+                fail .InvalidConfig { detail: "thing '$tp' is assigned to multiple rooms" }
+            }
+            seen_things.push(tp.clone())
+        }
+    }
+}
+
+/// Loads all validated rooms from paths.rooms_file (returns empty Vec if absent).
+pub fn rooms_load(paths: StorePaths) -> Vec<Room> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(raw) = st_read_file_optional(paths.rooms_file, ST_MAX_FILE_BYTES)? else {
+        return Vec.new()
+    }
+    let text = st_bytes_to_utf8(raw)?
+    let rooms: Vec<Room> = try {
+        std.json.decode<Vec<Room>>(text)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .InvalidJson { detail: st_format_json_bad(at, field, expected, found) }
+        }
+    }
+    st_validate_rooms(rooms)?
+    st_sort_rooms(mut rooms)
+    rooms
+}
+
+/// Atomically persists validated rooms sorted by ID to paths.rooms_file.
+pub fn rooms_save(paths: StorePaths, rooms: Vec<Room>) needs { std.sys.Fs } fails { StoreError } {
+    st_validate_rooms(rooms)?
+    let sorted: Vec<Room> = rooms.clone()
+    st_sort_rooms(mut sorted)
+    ensure_data_dirs(paths)?
+    let encoded = std.json.encode(sorted)
+    st_write_atomic_checked(paths.rooms_file, encoded)?
+}
+
+/// Inserts or replaces a room by ID inside the in-memory list after validating ID and own_name uniqueness.
+pub fn room_upsert(mut rooms: Vec<Room>, move room: Room) fails { StoreError } {
+    if st_is_blank_room_id(room.id) {
+        fail .InvalidRoomId { id: room.id }
+    }
+    let norm_name: str = st_room_normalized_own_name(room)?
+    let self_things: Vec<str> = Vec.new()
+    for tp in room.thing_paths {
+        if st_contains_str(self_things, tp) {
+            fail .InvalidConfig { detail: "duplicate thing '$tp' in room '${room.id}'" }
+        }
+        self_things.push(tp.clone())
+    }
+    for existing in rooms {
+        if existing.id != room.id {
+            let existing_name: str = st_room_normalized_own_name(existing)?
+            if existing_name == norm_name {
+                fail .DuplicateRoomName { name: norm_name }
+            }
+            for tp in room.thing_paths {
+                if st_contains_str(existing.thing_paths, tp) {
+                    fail .InvalidConfig { detail: "thing '$tp' is already assigned to room '${existing.id}'" }
+                }
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < rooms.len() {
+        if rooms[i].id == room.id {
+            let _ = rooms.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    rooms.push(move room)
+    st_sort_rooms(mut rooms)
+}
+
+/// Deletes a room by ID, returning true if it existed.
+pub fn room_delete(mut rooms: Vec<Room>, room_id: str) -> bool {
+    let i: u64 = 0u64
+    while i < rooms.len() {
+        if rooms[i].id == room_id {
+            let _ = rooms.try_remove(i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Assigns thing_path to room_id, removing it from any previous room.
+pub fn room_assign_thing(mut rooms: Vec<Room>, room_id: str, thing_path: str) fails { StoreError } {
+    let found: bool = false
+    for r in rooms {
+        if r.id == room_id {
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail .RoomNotFound { id: room_id.clone() }
+    }
+    for r in mut rooms {
+        if r.id != room_id {
+            st_remove_str(mut r.thing_paths, thing_path)
+        } else if !st_contains_str(r.thing_paths, thing_path) {
+            r.thing_paths.push(thing_path.clone())
+        }
+    }
+}
+
+/// Friendly-name alias mapping a Thing path to its human-readable display name.
+@derive(Eq, Show, std.Json)
+pub struct RoomFriendlyName {
+    pub path: str
+    pub name: str
+}
+
+/// Logical zone grouping multiple rooms (e.g. Upstairs, Downstairs) in rooms.toml.
+@derive(Eq, Show, std.Json)
+pub struct RoomZone {
+    pub id: str
+    pub name: str
+    pub room_ids: Vec<str>
+}
+
+/// Single `[[rooms]]` entry in rooms.toml, including its `[rooms.friendly_names]` table.
+@derive(Eq, Show, std.Json)
+pub struct RoomTomlEntry {
+    pub id: str
+    pub name: str
+    pub thing_paths: Vec<str>
+    pub friendly_names: Vec<RoomFriendlyName>
+}
+
+/// Complete representation of a Rust-wrathd `rooms.toml` document.
+@derive(Eq, Show, std.Json)
+pub struct RoomsTomlDoc {
+    pub rooms: Vec<RoomTomlEntry>
+    pub no_room: Vec<str>
+    pub zones: Vec<RoomZone>
+    pub device_names: Vec<RoomFriendlyName>
+}
+
+/// Returns an empty RoomsTomlDoc.
+pub fn rooms_toml_doc_empty() -> RoomsTomlDoc {
+    RoomsTomlDoc {
+        rooms: []
+        no_room: []
+        zones: []
+        device_names: []
+    }
+}
+
+/// Projects a RoomsTomlDoc into a Vec<Room> preserving declaration order.
+pub fn rooms_doc_to_rooms(doc: RoomsTomlDoc) -> Vec<Room> {
+    let out: Vec<Room> = Vec.with_capacity<Room>(doc.rooms.len())
+    for entry in doc.rooms {
+        out.push(Room {
+            id: entry.id.clone()
+            name: entry.name.clone()
+            own_name: ""
+            thing_paths: entry.thing_paths.clone()
+        })
+    }
+    out
+}
+
+/// Returns the uppercase ASCII hex digit for a 4-bit nibble.
+priv fn st_rt_hex_upper(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 55u8 + nibble }
+}
+
+/// Appends s as a TOML 1.0 basic quoted string into out (escaping controls including 0x7F).
+priv fn st_rt_push_quoted(mut out: str, s: str) {
+    out.push("\"")
+    let n: u64 = s.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20u8 || b == 0x7Fu8 {
+            st_toml_push_span(s, seg_start, i, mut out)
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == 0x08u8 {
+                out.push("\\b")
+            } else if b == 0x0Cu8 {
+                out.push("\\f")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                let hi: u8 = st_rt_hex_upper((b >> 4u8) & 0x0Fu8)
+                let lo: u8 = st_rt_hex_upper(b & 0x0Fu8)
+                if hi < 128u8 {
+                    std.text.push_byte(mut out, hi)
+                }
+                if lo < 128u8 {
+                    std.text.push_byte(mut out, lo)
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    st_toml_push_span(s, seg_start, n, mut out)
+    out.push("\"")
+}
+
+/// Appends a TOML string array assignment (`key = [...]`) into out.
+priv fn st_rt_push_str_array(mut out: str, key: str, items: Vec<str>) {
+    out.push(key)
+    if items.is_empty() {
+        out.push(" = []\n")
+        return
+    }
+    out.push(" = [\n")
+    for item in items {
+        out.push("    ")
+        st_rt_push_quoted(mut out, item)
+        out.push(",\n")
+    }
+    out.push("]\n")
+}
+
+/// Parses a TOML string-to-string map table into a Vec<RoomFriendlyName>.
+priv fn st_rt_parse_name_map(
+    doc: StTomlDoc,
+    val: StTomlVal,
+    label: str,
+) -> Vec<RoomFriendlyName> fails { StoreError } {
+    let ti: u64 = match val {
+        StTomlVal.Table { idx } => idx
+        StTomlVal.Str { .. }
+        | StTomlVal.Int { .. }
+        | StTomlVal.Float { .. }
+        | StTomlVal.Bool { .. }
+        | StTomlVal.Array { .. } => fail .InvalidConfig { detail: "expected table for '$label'" }
+    }
+    let n: u64 = doc.tables[ti].entries.len()
+    let out: Vec<RoomFriendlyName> = Vec.with_capacity<RoomFriendlyName>(n)
+    for i in 0u64..n {
+        let path_key = doc.tables[ti].entries[i].key.clone()
+        let v: StTomlVal = doc.tables[ti].entries[i].val
+        let display = st_toml_expect_str(doc, v, "$label.$path_key")?
+        if std.text.trim(path_key).len() == 0u64 {
+            fail .InvalidConfig { detail: "'$label' key must not be empty" }
+        }
+        out.push(RoomFriendlyName { path: path_key, name: display })
+    }
+    out
+}
+
+/// Parses a TOML string array into a Vec<str>.
+priv fn st_rt_parse_str_list(doc: StTomlDoc, val: StTomlVal, label: str) -> Vec<str> fails { StoreError } {
+    let ai: u64 = match val {
+        StTomlVal.Array { idx } => idx
+        StTomlVal.Str { .. }
+        | StTomlVal.Int { .. }
+        | StTomlVal.Float { .. }
+        | StTomlVal.Bool { .. }
+        | StTomlVal.Table { .. } => fail .InvalidConfig { detail: "expected array for '$label'" }
+    }
+    let n: u64 = doc.arrays[ai].items.len()
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let item: StTomlVal = doc.arrays[ai].items[i]
+        out.push(st_toml_expect_str(doc, item, label)?)
+    }
+    out
+}
+
+/// Parses one `[[rooms]]` table entry from a parsed rooms.toml document.
+priv fn st_rt_parse_room_entry(doc: StTomlDoc, ti: u64) -> RoomTomlEntry fails { StoreError } {
+    let id_opt: Option<str> = Option<str>.None
+    let name_opt: Option<str> = Option<str>.None
+    let thing_paths: Vec<str> = []
+    let friendly_names: Vec<RoomFriendlyName> = []
+    let n: u64 = doc.tables[ti].entries.len()
+    for i in 0u64..n {
+        let k = doc.tables[ti].entries[i].key.clone()
+        let v: StTomlVal = doc.tables[ti].entries[i].val
+        if k == "id" {
+            id_opt = Option<str>.Some(st_toml_expect_str(doc, v, "rooms.id")?)
+        } else if k == "name" {
+            name_opt = Option<str>.Some(st_toml_expect_str(doc, v, "rooms.name")?)
+        } else if k == "thing_paths" {
+            thing_paths = st_rt_parse_str_list(doc, v, "rooms.thing_paths")?
+        } else if k == "friendly_names" {
+            friendly_names = st_rt_parse_name_map(doc, v, "rooms.friendly_names")?
+        } else {
+            fail .InvalidConfig { detail: "unknown key in [[rooms]]: '$k'" }
+        }
+    }
+    let .Some(id) = id_opt else {
+        fail .InvalidConfig { detail: "[[rooms]] entry is missing required 'id' field" }
+    }
+    let .Some(name) = name_opt else {
+        fail .InvalidConfig { detail: "[[rooms]] entry '$id' is missing required 'name' field" }
+    }
+    RoomTomlEntry { id, name, thing_paths, friendly_names }
+}
+
+/// Parses one `[[zones]]` table entry from a parsed rooms.toml document.
+priv fn st_rt_parse_zone_entry(doc: StTomlDoc, ti: u64) -> RoomZone fails { StoreError } {
+    let id_opt: Option<str> = Option<str>.None
+    let name_opt: Option<str> = Option<str>.None
+    let room_ids: Vec<str> = []
+    let n: u64 = doc.tables[ti].entries.len()
+    for i in 0u64..n {
+        let k = doc.tables[ti].entries[i].key.clone()
+        let v: StTomlVal = doc.tables[ti].entries[i].val
+        if k == "id" {
+            id_opt = Option<str>.Some(st_toml_expect_str(doc, v, "zones.id")?)
+        } else if k == "name" {
+            name_opt = Option<str>.Some(st_toml_expect_str(doc, v, "zones.name")?)
+        } else if k == "room_ids" {
+            room_ids = st_rt_parse_str_list(doc, v, "zones.room_ids")?
+        } else {
+            fail .InvalidConfig { detail: "unknown key in [[zones]]: '$k'" }
+        }
+    }
+    let .Some(id) = id_opt else {
+        fail .InvalidConfig { detail: "[[zones]] entry is missing required 'id' field" }
+    }
+    let .Some(name) = name_opt else {
+        fail .InvalidConfig { detail: "[[zones]] entry '$id' is missing required 'name' field" }
+    }
+    RoomZone { id, name, room_ids }
+}
+
+/// Validates that a Thing path is non-empty and starts with `'/'` (matching Rust `ThingPath`).
+priv fn st_rt_check_thing_path(p: str, label: str) fails { StoreError } {
+    if p.len() == 0u64 || p.byte(0u64) != '/' {
+        fail .InvalidConfig { detail: "malformed thing path '$p' in $label: must start with '/'" }
+    }
+}
+
+/// Validates a RoomsTomlDoc (unique room IDs/names/thing_paths, leading-'/' Thing paths,
+/// non-empty unique zones with unique disjoint room_ids, and valid friendly_names).
+priv fn st_rt_validate_doc(doc: RoomsTomlDoc) fails { StoreError } {
+    let projected = rooms_doc_to_rooms(doc)
+    st_validate_rooms(projected)?
+    let room_ids: Vec<str> = Vec.with_capacity<str>(doc.rooms.len())
+    let seen_fn: Vec<str> = []
+    for r in doc.rooms {
+        room_ids.push(r.id.clone())
+        for tp in r.thing_paths {
+            st_rt_check_thing_path(tp, "room '${r.id}' thing_paths")?
+        }
+        seen_fn.clear()
+        for fn_entry in r.friendly_names {
+            st_rt_check_thing_path(fn_entry.path, "room '${r.id}' friendly_names")?
+            if st_contains_str(seen_fn, fn_entry.path) {
+                fail .InvalidConfig { detail: "duplicate friendly_names key '${fn_entry.path}' in room '${r.id}'" }
+            }
+            if !st_contains_str(r.thing_paths, fn_entry.path) {
+                fail .InvalidConfig { detail: "room '${r.id}' has friendly name for '${fn_entry.path}', which is not in thing_paths" }
+            }
+            if std.text.trim(fn_entry.name).len() == 0u64 {
+                fail .InvalidRoomName { name: fn_entry.name.clone(), detail: "friendly name must not be empty" }
+            }
+            seen_fn.push(fn_entry.path.clone())
+        }
+    }
+    for dn in doc.device_names {
+        st_rt_check_thing_path(dn.path, "device_names")?
+    }
+    let seen_no_room: Vec<str> = []
+    for p in doc.no_room {
+        st_rt_check_thing_path(p, "no_room")?
+        if st_contains_str(seen_no_room, p) {
+            fail .InvalidConfig { detail: "duplicate path '$p' in no_room" }
+        }
+        seen_no_room.push(p.clone())
+    }
+    let seen_zone_ids: Vec<str> = []
+    let grouped_room_ids: Vec<str> = []
+    let zone_seen_rooms: Vec<str> = []
+    for z in doc.zones {
+        if st_is_blank_room_id(z.id) || st_contains_str(seen_zone_ids, z.id) {
+            fail .InvalidConfig { detail: "invalid or duplicate zone id '${z.id}'" }
+        }
+        if std.text.trim(z.name).len() == 0u64 {
+            fail .InvalidConfig { detail: "zone '${z.id}' name must not be empty" }
+        }
+        if z.room_ids.is_empty() {
+            fail .InvalidConfig { detail: "zone '${z.id}' must group at least one room" }
+        }
+        seen_zone_ids.push(z.id.clone())
+        zone_seen_rooms.clear()
+        for rid in z.room_ids {
+            if st_contains_str(zone_seen_rooms, rid) {
+                fail .InvalidConfig { detail: "zone '${z.id}' lists room '$rid' more than once" }
+            }
+            if !st_contains_str(room_ids, rid) {
+                fail .RoomNotFound { id: rid.clone() }
+            }
+            if st_contains_str(grouped_room_ids, rid) {
+                fail .InvalidConfig { detail: "room '$rid' belongs to multiple zones" }
+            }
+            zone_seen_rooms.push(rid.clone())
+            grouped_room_ids.push(rid.clone())
+        }
+    }
+}
+
+/// Parses a full `rooms.toml` document (including `no_room`, `[device_names]`, `[rooms.friendly_names]`, and `[[zones]]`).
+pub fn rooms_load_toml_doc(text: str) -> RoomsTomlDoc fails { StoreError } {
+    let parsed = st_toml_parse(text)?
+    let out = rooms_toml_doc_empty()
+    let n: u64 = parsed.tables[0u64].entries.len()
+    for i in 0u64..n {
+        let k = parsed.tables[0u64].entries[i].key.clone()
+        let v: StTomlVal = parsed.tables[0u64].entries[i].val
+        if k == "no_room" {
+            out.no_room = st_rt_parse_str_list(parsed, v, "no_room")?
+        } else if k == "device_names" {
+            out.device_names = st_rt_parse_name_map(parsed, v, "device_names")?
+        } else if k == "rooms" {
+            let ai: u64 = match v {
+                StTomlVal.Array { idx } => idx
+                StTomlVal.Str { .. }
+                | StTomlVal.Int { .. }
+                | StTomlVal.Float { .. }
+                | StTomlVal.Bool { .. }
+                | StTomlVal.Table { .. } => fail .InvalidConfig { detail: "expected [[rooms]] array" }
+            }
+            for j in 0u64..parsed.arrays[ai].items.len() {
+                let item: StTomlVal = parsed.arrays[ai].items[j]
+                let rti: u64 = match item {
+                    StTomlVal.Table { idx } => idx
+                    StTomlVal.Str { .. }
+                    | StTomlVal.Int { .. }
+                    | StTomlVal.Float { .. }
+                    | StTomlVal.Bool { .. }
+                    | StTomlVal.Array { .. } => fail .InvalidConfig { detail: "each [[rooms]] entry must be a table" }
+                }
+                out.rooms.push(st_rt_parse_room_entry(parsed, rti)?)
+            }
+        } else if k == "zones" {
+            let ai: u64 = match v {
+                StTomlVal.Array { idx } => idx
+                StTomlVal.Str { .. }
+                | StTomlVal.Int { .. }
+                | StTomlVal.Float { .. }
+                | StTomlVal.Bool { .. }
+                | StTomlVal.Table { .. } => fail .InvalidConfig { detail: "expected [[zones]] array" }
+            }
+            for j in 0u64..parsed.arrays[ai].items.len() {
+                let item: StTomlVal = parsed.arrays[ai].items[j]
+                let zti: u64 = match item {
+                    StTomlVal.Table { idx } => idx
+                    StTomlVal.Str { .. }
+                    | StTomlVal.Int { .. }
+                    | StTomlVal.Float { .. }
+                    | StTomlVal.Bool { .. }
+                    | StTomlVal.Array { .. } => fail .InvalidConfig { detail: "each [[zones]] entry must be a table" }
+                }
+                out.zones.push(st_rt_parse_zone_entry(parsed, zti)?)
+            }
+        } else {
+            fail .InvalidConfig { detail: "unknown key in rooms.toml: '$k'" }
+        }
+    }
+    st_rt_validate_doc(out)?
+    out
+}
+
+/// Parses a `rooms.toml` string and returns its validated rooms in declaration order.
+pub fn rooms_load_toml(text: str) -> Vec<Room> fails { StoreError } {
+    let doc = rooms_load_toml_doc(text)?
+    rooms_doc_to_rooms(doc)
+}
+
+/// Serializes a RoomsTomlDoc into deterministic, round-trip-safe `rooms.toml` text.
+pub fn rooms_save_toml(doc: RoomsTomlDoc) -> str {
+    let out: str = ""
+    if doc.rooms.is_empty() {
+        out.push("rooms = []\n")
+    }
+    if !doc.no_room.is_empty() {
+        st_rt_push_str_array(mut out, "no_room", doc.no_room)
+    }
+    if !doc.device_names.is_empty() {
+        if out.len() > 0u64 {
+            out.push("\n")
+        }
+        out.push("[device_names]\n")
+        let sorted_dn: Vec<RoomFriendlyName> = doc.device_names.clone()
+        sorted_dn.sort_by(|a: RoomFriendlyName, b: RoomFriendlyName| -> std.Ordering {
+            std.text.cmp(a.path, b.path)
+        })
+        for entry in sorted_dn {
+            st_rt_push_quoted(mut out, entry.path)
+            out.push(" = ")
+            st_rt_push_quoted(mut out, entry.name)
+            out.push("\n")
+        }
+    }
+    for room in doc.rooms {
+        if out.len() > 0u64 {
+            out.push("\n")
+        }
+        out.push("[[rooms]]\n")
+        out.push("id = ")
+        st_rt_push_quoted(mut out, room.id)
+        out.push("\nname = ")
+        st_rt_push_quoted(mut out, room.name)
+        out.push("\n")
+        st_rt_push_str_array(mut out, "thing_paths", room.thing_paths)
+        if !room.friendly_names.is_empty() {
+            out.push("\n[rooms.friendly_names]\n")
+            let sorted_fn: Vec<RoomFriendlyName> = room.friendly_names.clone()
+            sorted_fn.sort_by(|a: RoomFriendlyName, b: RoomFriendlyName| -> std.Ordering {
+                std.text.cmp(a.path, b.path)
+            })
+            for entry in sorted_fn {
+                st_rt_push_quoted(mut out, entry.path)
+                out.push(" = ")
+                st_rt_push_quoted(mut out, entry.name)
+                out.push("\n")
+            }
+        }
+    }
+    for zone in doc.zones {
+        if out.len() > 0u64 {
+            out.push("\n")
+        }
+        out.push("[[zones]]\n")
+        out.push("id = ")
+        st_rt_push_quoted(mut out, zone.id)
+        out.push("\nname = ")
+        st_rt_push_quoted(mut out, zone.name)
+        out.push("\n")
+        st_rt_push_str_array(mut out, "room_ids", zone.room_ids)
+    }
+    out
+}
+
+/// Reads a `rooms.toml` file (bounded to 32 MiB, refusing symlinks), returning empty if absent.
+pub fn rooms_read_toml_file(path: str) -> RoomsTomlDoc needs { std.sys.Fs } fails { StoreError } {
+    let .Some(raw) = st_read_file_optional(path, ST_MAX_FILE_BYTES)? else {
+        return rooms_toml_doc_empty()
+    }
+    let text = st_bytes_to_utf8(raw)?
+    rooms_load_toml_doc(text)?
+}
+
+/// Encodes a RoomsTomlDoc into deterministic, TOML-escaped `rooms.toml` text.
+pub fn rooms_toml_encode(doc: RoomsTomlDoc) -> str {
+    rooms_save_toml(doc)
+}
+
+/// Validates and atomically writes a RoomsTomlDoc to path as `rooms.toml`, refusing symlinks.
+pub fn rooms_write_toml_atomic(path: str, doc: RoomsTomlDoc) needs { std.sys.Fs } fails { StoreError } {
+    st_rt_validate_doc(doc)?
+    if st_parent_dir(path) is .Some(parent) {
+        if parent.len() > 0u64 && parent != "/" {
+            st_ensure_dir(parent)?
+        }
+    }
+    let encoded = rooms_toml_encode(doc)
+    st_write_atomic_checked(path, encoded)?
+}
+
+/// Validates and atomically writes a RoomsTomlDoc to path, creating parent directories and refusing symlinks.
+pub fn rooms_toml_save(path: str, doc: RoomsTomlDoc) needs { std.sys.Fs } fails { StoreError } {
+    rooms_write_toml_atomic(path, doc)?
+}

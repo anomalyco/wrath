@@ -1,0 +1,1833 @@
+namespace wrath_adapters
+
+/// Helper converting a string literal into Vec<u8> for WsMessage fixtures.
+priv fn azwv_t_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new<u8>()
+    v.push_bytes(s)
+    v
+}
+
+/// Helper converting a Vec<u8> payload back to UTF-8 text in tests.
+priv fn azwv_t_str(data: Vec<u8>) -> str fails { std.Malformed } {
+    std.text.from_utf8(data)?
+}
+
+/// Helper building a text WsMessage AdapterInput.
+priv fn azwv_t_ws(json_text: str) -> AdapterInput {
+    AdapterInput.WsMessage {
+        conn_id: "ws-1"
+        is_text: true
+        data: azwv_t_bytes(json_text)
+    }
+}
+
+/// Helper initializing a connected Z-Wave state JSON via zwave_init + version handshake.
+priv fn azwv_t_connected_state() -> str fails { AdapterError } {
+    let init_out: AdapterOutput = zwave_init("{\"ws_host\":\"192.168.1.50\",\"ws_port\":3000}", 100i64)?
+    let ver_msg: str = "{\"type\":\"version\",\"driverVersion\":\"12.0.0\",\"serverVersion\":\"1.34.0\",\"minSchemaVersion\":0,\"maxSchemaVersion\":45}"
+    let step_out: AdapterOutput = zwave_step(init_out.state_json, azwv_t_ws(ver_msg), 200i64)?
+    step_out.state_json
+}
+
+/// Helper wrapping a JSON nodes array inside a start_listening snapshot result frame.
+priv fn azwv_t_snapshot_msg(msg_id: u64, nodes_json: str) -> str {
+    "{\"type\":\"result\",\"messageId\":${azwv_u64_to_str(msg_id)},\"success\":true,\"result\":{\"state\":{\"nodes\":${nodes_json}}}}"
+}
+
+/// Helper running a Command input and capturing any AdapterError.
+priv fn azwv_t_cmd_err(state_json: str, target_path: str, schema: str, payload_json: str) -> Option<AdapterError> {
+    try {
+        let cmd: AdapterInput = AdapterInput.Command {
+            correlation_id: "req-err"
+            path: target_path.clone()
+            schema: schema.clone()
+            payload_json: payload_json.clone()
+            deadline_ms: 5000u64
+        }
+        let _ = zwave_step(state_json, cmd, 1000i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+}
+
+/// Helper decoding the last EmitFact payload JSON matching (target_path, schema).
+priv fn azwv_t_last_fact(effects: Vec<AdapterEffect>, target_path: str, target_schema: str) -> Option<str> {
+    let found: Option<str> = Option<str>.None
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.EmitFact { path, schema, payload_json, .. } {
+            if path == target_path && schema == target_schema {
+                found = Option<str>.Some(payload_json.clone())
+            }
+        }
+    }
+    found
+}
+
+/// Helper counting MountDevice effects matching target_path.
+priv fn azwv_t_count_mounts(effects: Vec<AdapterEffect>, target_path: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.MountDevice { path, .. } {
+            if path == target_path {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Helper counting UnmountDevice effects matching target_path (or all if empty).
+priv fn azwv_t_count_unmounts(effects: Vec<AdapterEffect>, target_path: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.UnmountDevice { path } {
+            if target_path.len() == 0u64 || path == target_path {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Helper collecting all outbound WsSend text frame strings in order (asserting zero TcpSend).
+priv fn azwv_t_ws_sends(effects: Vec<AdapterEffect>) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0u64..effects.len() {
+        assert !(effects[i] is AdapterEffect.TcpSend { .. })
+        if effects[i] is AdapterEffect.WsSend { is_text, data, .. } {
+            assert is_text
+            out.push(azwv_t_str(data)?)
+        }
+    }
+    out
+}
+
+/// Helper counting Respond effects in effects.
+priv fn azwv_t_count_responds(effects: Vec<AdapterEffect>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.Respond { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Helper counting ReplaceHardware effects in effects.
+priv fn azwv_t_count_replace_hw(effects: Vec<AdapterEffect>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.ReplaceHardware { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Helper returning true iff effects contains at least one WsClose effect.
+priv fn azwv_t_has_ws_close(effects: Vec<AdapterEffect>) -> bool {
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.WsClose { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Helper asserting no EmitFact in effects targets an ephemeral schema or leaks needle.
+priv fn azwv_t_assert_no_ephemeral_emit(effects: Vec<AdapterEffect>, needle: str) {
+    for i in 0u64..effects.len() {
+        match effects[i] {
+            AdapterEffect.EmitFact { schema, payload_json, .. } => {
+                assert !zwave_is_ephemeral_schema(schema)
+                if needle.len() > 0u64 {
+                    assert !std.text.contains(payload_json, needle)
+                }
+            }
+            AdapterEffect.Log { message, .. } => {
+                if needle.len() > 0u64 {
+                    assert !std.text.contains(message, needle)
+                }
+            }
+            AdapterEffect.Respond { payload_json, .. } => {
+                if needle.len() > 0u64 {
+                    assert !std.text.contains(payload_json, needle)
+                }
+            }
+            AdapterEffect.Request { payload_json, .. } => {
+                if needle.len() > 0u64 {
+                    assert !std.text.contains(payload_json, needle)
+                }
+            }
+            AdapterEffect.MountDevice { .. }
+            | AdapterEffect.UnmountDevice { .. }
+            | AdapterEffect.ReplaceHardware { .. }
+            | AdapterEffect.HttpCall { .. }
+            | AdapterEffect.TcpSend { .. }
+            | AdapterEffect.UdpSend { .. }
+            | AdapterEffect.SerialWrite { .. }
+            | AdapterEffect.WsConnect { .. }
+            | AdapterEffect.WsSend { .. }
+            | AdapterEffect.WsClose { .. }
+            | AdapterEffect.MqttConnect { .. }
+            | AdapterEffect.MqttSubscribe { .. }
+            | AdapterEffect.MqttPublish { .. }
+            | AdapterEffect.ScheduleTimer { .. } => {}
+        }
+    }
+}
+
+test "azwv_test_meta_is_critical_local_lan_and_excludes_ephemeral_emitted" {
+    let meta: AdapterMeta = zwave_meta()
+    assert meta.id == "zwave"
+    assert meta.safety == wrath_traits.SafetyClass.Critical
+    assert meta.egress_scope == wrath_sdk.EgressScope.LocalLan
+    assert meta.form_fields.len() == 2u64
+    let has_lock_emitted: bool = false
+    let has_name_emitted: bool = false
+    let has_power_emitted: bool = false
+    let has_energy_emitted: bool = false
+    let has_occ_emitted: bool = false
+    let has_therm_emitted: bool = false
+    for i in 0u64..meta.schemas_emitted.len() {
+        let s: str = meta.schemas_emitted[i].clone()
+        assert !zwave_is_ephemeral_schema(s)
+        if s == "lock@1" { has_lock_emitted = true }
+        if s == "name@1" { has_name_emitted = true }
+        if s == "power@1" { has_power_emitted = true }
+        if s == "energy@1" { has_energy_emitted = true }
+        if s == "occupancy@1" { has_occ_emitted = true }
+        if s == "thermostat@1" { has_therm_emitted = true }
+    }
+    assert has_lock_emitted && has_name_emitted && has_power_emitted && has_energy_emitted && has_occ_emitted && has_therm_emitted
+    let has_ctrl_accepted: bool = false
+    let has_lock_accepted: bool = false
+    let has_therm_accepted: bool = false
+    for i in 0u64..meta.schemas_accepted.len() {
+        let s: str = meta.schemas_accepted[i].clone()
+        if s == "zwave.controller@1" { has_ctrl_accepted = true }
+        if s == "lock@1" { has_lock_accepted = true }
+        if s == "thermostat@1" { has_therm_accepted = true }
+    }
+    assert has_ctrl_accepted && has_lock_accepted && has_therm_accepted
+}
+
+test "azwv_test_ephemeral_schema_classification_case_insensitive" {
+    assert zwave_is_ephemeral_schema("zwave.controller@1")
+    assert zwave_is_ephemeral_schema("ZWAVE.CONTROLLER@1")
+    assert zwave_is_ephemeral_schema("Zwave.Controller@1")
+    assert zwave_is_ephemeral_schema("zwave.pin@1")
+    assert zwave_is_ephemeral_schema("zwave.DSK_PIN@1")
+    assert zwave_is_ephemeral_schema("lock.pin_code@2")
+    assert zwave_is_ephemeral_schema("zwave.user_code@1")
+    assert zwave_is_ephemeral_schema("LOCK.USER_CODE@1")
+
+    assert !zwave_is_ephemeral_schema("zwave.controller_status@1")
+    assert !zwave_is_ephemeral_schema("lock@1")
+    assert !zwave_is_ephemeral_schema("on_off@1")
+    assert !zwave_is_ephemeral_schema("zwave.sensor@1")
+    assert !zwave_is_ephemeral_schema("zwave.notification@1")
+    assert !zwave_is_ephemeral_schema("name@1")
+    assert !zwave_is_ephemeral_schema("")
+}
+
+test "azwv_test_init_valid_defaults_and_custom_port" {
+    let out_def: AdapterOutput = zwave_init("{\"ws_host\":\"127.0.0.1\"}", 10i64)?
+    let st_def: ZwaveState = std.json.decode<ZwaveState>(out_def.state_json)?
+    assert st_def.ws_host == "127.0.0.1"
+    assert st_def.ws_port == 3000u16
+    assert !st_def.connected
+    assert st_def.schema_version == 0u32
+    assert st_def.next_msg_id == 1u64
+    assert st_def.mounted
+    assert st_def.node_ids.len() == 0u64
+    assert out_def.effects.len() == 2u64
+    if out_def.effects[0u64] is AdapterEffect.MountDevice { path, safety, .. } {
+        assert path == "/zwave/controller"
+        assert safety == wrath_traits.SafetyClass.Critical
+    } else {
+        assert false
+    }
+    if out_def.effects[1u64] is AdapterEffect.ScheduleTimer { timer_id, delay_ms } {
+        assert timer_id == "connect"
+        assert delay_ms == 0u64
+    } else {
+        assert false
+    }
+
+    let out_custom: AdapterOutput = zwave_init("{\"ws_host\":\"  zwave.local  \",\"ws_port\":3456}", 20i64)?
+    let st_custom: ZwaveState = std.json.decode<ZwaveState>(out_custom.state_json)?
+    assert st_custom.ws_host == "zwave.local"
+    assert st_custom.ws_port == 3456u16
+}
+
+test "azwv_test_init_rejects_invalid_settings_and_public_ip" {
+    let bad_inputs: Vec<str> = [
+        "",
+        "not-json",
+        "[]",
+        "{}",
+        "{\"ws_host\":\"\"}",
+        "{\"ws_host\":\"   \"}",
+        "{\"ws_host\":\"ws://192.168.1.2\"}",
+        "{\"ws_host\":\"192.168.1.2/path\"}",
+        "{\"ws_host\":\"user@192.168.1.2\"}",
+        "{\"ws_host\":\"192.168.1.2\\r\\n\"}",
+        "{\"ws_host\":\"8.8.8.8\"}",
+        "{\"ws_host\":\"1.1.1.1\"}",
+        "{\"ws_host\":\"0.0.0.0\"}",
+        "{\"ws_host\":\"192.168.1.2\",\"ws_port\":0}",
+        "{\"ws_host\":\"192.168.1.2\",\"ws_port\":65536}",
+        "{\"ws_host\":\"192.168.1.2\",\"ws_port\":-1}",
+        "{\"ws_host\":\"192.168.1.2\",\"ws_port\":\"3000\"}",
+        "{\"ws_host\":\"192.168.1.2\",\"use_tls\":\"yes\"}",
+    ]
+    for i in 0u64..bad_inputs.len() {
+        let err: Option<AdapterError> = try {
+            let _ = zwave_init(bad_inputs[i], 0i64)?
+            Option<AdapterError>.None
+        } catch {
+            e => Option<AdapterError>.Some(e)
+        }
+        assert err is Option.Some(AdapterError.InvalidSettings { .. })
+    }
+}
+
+test "azwv_test_step_rejects_corrupt_state" {
+    let err: Option<AdapterError> = try {
+        let _ = zwave_step("{broken", AdapterInput.Tick { timer_id: Option<str>.None }, 0i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err is Option.Some(AdapterError.InvalidState { .. })
+
+    let err_empty_host: Option<AdapterError> = try {
+        let bad: ZwaveState = ZwaveState {
+            ws_host: ""
+            ws_port: 3000u16
+            connected: false
+            schema_version: 0u32
+            next_msg_id: 1u64
+            node_ids: []
+            mounted: true
+        }
+        let _ = zwave_step(std.json.encode(bad), AdapterInput.Tick { timer_id: Option<str>.None }, 0i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err_empty_host is Option.Some(AdapterError.InvalidState { .. })
+}
+
+test "azwv_test_version_handshake_negotiates_and_sends_initialize" {
+    let init_out: AdapterOutput = zwave_init("{\"ws_host\":\"10.0.0.12\"}", 0i64)?
+    let ver_msg: str = "{\"type\":\"version\",\"minSchemaVersion\":5,\"maxSchemaVersion\":50,\"serverVersion\":\"1.35.0\"}"
+    let out: AdapterOutput = zwave_step(init_out.state_json, azwv_t_ws(ver_msg), 10i64)?
+    let st: ZwaveState = std.json.decode<ZwaveState>(out.state_json)?
+    assert st.connected
+    assert st.schema_version == 40u32
+    assert st.next_msg_id == 2u64
+    let sends: Vec<str> = azwv_t_ws_sends(out.effects)?
+    assert sends.len() == 1u64
+    assert std.text.contains(sends[0u64], "\"command\":\"initialize\"")
+    assert std.text.contains(sends[0u64], "\"schemaVersion\":40")
+    assert std.text.contains(sends[0u64], "\"messageId\":1")
+}
+
+test "azwv_test_version_handshake_rejects_incompatible_range" {
+    let init_out: AdapterOutput = zwave_init("{\"ws_host\":\"10.0.0.12\"}", 0i64)?
+    let high_only: str = "{\"type\":\"version\",\"minSchemaVersion\":41,\"maxSchemaVersion\":50}"
+    let err1: Option<AdapterError> = try {
+        let _ = zwave_step(init_out.state_json, azwv_t_ws(high_only), 10i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err1 is Option.Some(AdapterError.ProtocolError { .. })
+
+    let inverted: str = "{\"type\":\"version\",\"minSchemaVersion\":20,\"maxSchemaVersion\":10}"
+    let err2: Option<AdapterError> = try {
+        let _ = zwave_step(init_out.state_json, azwv_t_ws(inverted), 10i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert err2 is Option.Some(AdapterError.ProtocolError { .. })
+}
+
+test "azwv_test_init_result_triggers_start_listening_and_snapshot_mounts_lock_isolated" {
+    let st_json: str = azwv_t_connected_state()?
+    let init_ok: str = "{\"type\":\"result\",\"messageId\":1,\"success\":true}"
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(init_ok), 300i64)?
+    let sends: Vec<str> = azwv_t_ws_sends(out1.effects)?
+    assert sends.len() == 1u64
+    assert std.text.contains(sends[0u64], "\"command\":\"start_listening\"")
+    assert std.text.contains(sends[0u64], "\"messageId\":2")
+
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":1,\"name\":\"Controller\",\"values\":[]},{\"nodeId\":2,\"name\":\"Front Door\",\"values\":[{\"commandClass\":98,\"property\":\"currentMode\",\"value\":255},{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":99,\"property\":\"userCode\",\"value\":\"98765\"}]},{\"nodeId\":3,\"name\":\"Porch Light\",\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":true}]}]",
+    )
+    let out2: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(snap), 400i64)?
+    let st2: ZwaveState = std.json.decode<ZwaveState>(out2.state_json)?
+    assert st2.node_ids.len() == 2u64
+    assert st2.node_ids[0u64] == 2u32
+    assert st2.node_ids[1u64] == 3u32
+    azwv_t_assert_no_ephemeral_emit(out2.effects, "98765")
+    assert !std.text.contains(out2.state_json, "98765")
+
+    let saw_lock_mount: bool = false
+    for i in 0u64..out2.effects.len() {
+        if out2.effects[i] is AdapterEffect.MountDevice { path, safety, schemas_emitted, schemas_accepted, .. } {
+            if path == "/zwave/node/2" {
+                assert safety == wrath_traits.SafetyClass.Critical
+                assert schemas_accepted.len() == 1u64
+                assert schemas_accepted[0u64] == "lock@1"
+                assert azwv_str_vec_has(schemas_emitted, "lock@1")
+                assert azwv_str_vec_has(schemas_emitted, "name@1")
+                assert !azwv_str_vec_has(schemas_emitted, "on_off@1")
+                saw_lock_mount = true
+            }
+        }
+    }
+    assert saw_lock_mount
+    if azwv_t_last_fact(out2.effects, "/zwave/node/2", "lock@1") is Option.Some(lf) {
+        assert std.text.contains(lf, "\"locked\":true") && std.text.contains(lf, "\"state\":\"locked\"")
+    } else {
+        assert false
+    }
+    assert azwv_t_last_fact(out2.effects, "/zwave/node/2", "on_off@1") is Option.None
+    assert azwv_t_last_fact(out2.effects, "/zwave/node/2", "name@1") == Option<str>.Some("{\"value\":\"Front Door\"}")
+    assert azwv_t_last_fact(out2.effects, "/zwave/node/3", "name@1") == Option<str>.Some("{\"value\":\"Porch Light\"}")
+}
+
+test "azwv_test_ws_event_value_updated_lock_switch_and_suppresses_pin" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":4,\"name\":\"Side Lock\",\"values\":[{\"commandClass\":98,\"property\":\"currentMode\",\"value\":255}]}]",
+    )
+    let mounted: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 450i64)?
+
+    let lock_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":4,\"args\":{\"commandClass\":98,\"property\":\"currentMode\",\"newValue\":0}}}"
+    let out1: AdapterOutput = zwave_step(mounted.state_json, azwv_t_ws(lock_ev), 500i64)?
+    if azwv_t_last_fact(out1.effects, "/zwave/node/4", "lock@1") is Option.Some(p) {
+        assert std.text.contains(p, "\"locked\":false") && std.text.contains(p, "\"state\":\"unlocked\"")
+    } else {
+        assert false
+    }
+
+    let jam_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":4,\"args\":{\"commandClass\":98,\"property\":\"currentMode\",\"newValue\":254}}}"
+    let out_jam: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(jam_ev), 505i64)?
+    if azwv_t_last_fact(out_jam.effects, "/zwave/node/4", "lock@1") is Option.Some(p) {
+        assert std.text.contains(p, "\"locked\":false") && std.text.contains(p, "\"state\":\"jammed\"")
+    } else {
+        assert false
+    }
+
+    let pin_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":4,\"args\":{\"commandClass\":99,\"property\":\"userCode\",\"newValue\":\"123456\"}}}"
+    let out2: AdapterOutput = zwave_step(out_jam.state_json, azwv_t_ws(pin_ev), 510i64)?
+    azwv_t_assert_no_ephemeral_emit(out2.effects, "123456")
+    assert !std.text.contains(out2.state_json, "123456")
+    for i in 0u64..out2.effects.len() {
+        assert !(out2.effects[i] is AdapterEffect.EmitFact { .. })
+    }
+
+    let ctrl_schema_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":4,\"args\":{\"schema\":\"zwave.controller@1\",\"commandClass\":37,\"property\":\"currentValue\",\"newValue\":true}}}"
+    let out3: AdapterOutput = zwave_step(out2.state_json, azwv_t_ws(ctrl_schema_ev), 520i64)?
+    for i in 0u64..out3.effects.len() {
+        assert !(out3.effects[i] is AdapterEffect.EmitFact { .. })
+    }
+}
+
+test "azwv_test_ws_event_node_removed_and_controller_status" {
+    let st_json: str = azwv_t_connected_state()?
+    let added: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"node added\",\"node\":{\"nodeId\":7,\"name\":\"Garage Sensor\",\"values\":[{\"commandClass\":128,\"property\":\"level\",\"value\":255}]}}}"
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(added), 600i64)?
+    let st1: ZwaveState = std.json.decode<ZwaveState>(out1.state_json)?
+    assert st1.node_ids.len() == 1u64
+    assert st1.node_ids[0u64] == 7u32
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/7", "battery@1") == Option<str>.Some("{\"level\":0,\"low\":true}")
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/7", "name@1") == Option<str>.Some("{\"value\":\"Garage Sensor\"}")
+
+    let pin_prompt: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"validate dsk and enter pin\",\"dsk\":\"-12345-23456-34567-45678-56789-01234-65535\"}}"
+    let out2: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(pin_prompt), 610i64)?
+    azwv_t_assert_no_ephemeral_emit(out2.effects, "")
+    if azwv_t_last_fact(out2.effects, "/zwave/controller", "zwave.controller_status@1") is Option.Some(cs_raw) {
+        let cs_doc: std.json.Value = std.json.decode_value_bytes(cs_raw, 16u64)?
+        assert azwv_obj_str(cs_doc, "phase") == Option<str>.Some("awaiting_dsk_pin")
+        assert azwv_obj_str(cs_doc, "strategy") == Option<str>.Some("default")
+        assert azwv_obj_str(cs_doc, "partial_dsk") == Option<str>.Some("-12345-23456-34567-45678-56789-01234-65535")
+        assert std.text.contains(cs_raw, "\"kind\":\"node_added\"")
+        assert std.text.contains(cs_raw, "\"node_id\":7")
+    } else {
+        assert false
+    }
+
+    let removed: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"node removed\",\"node\":{\"nodeId\":7}}}"
+    let out3: AdapterOutput = zwave_step(out2.state_json, azwv_t_ws(removed), 620i64)?
+    let st3: ZwaveState = std.json.decode<ZwaveState>(out3.state_json)?
+    assert st3.node_ids.len() == 0u64
+    assert azwv_t_count_unmounts(out3.effects, "/zwave/node/7") == 1u64
+    assert azwv_t_count_replace_hw(out3.effects) == 1u64
+}
+
+test "azwv_test_command_lock_does_not_fabricate_retained_fact" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":2,\"name\":\"Front\",\"values\":[{\"commandClass\":98,\"property\":\"currentMode\",\"value\":0}]}]",
+    )
+    let mounted: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 650i64)?
+    let cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "req-lock-1"
+        path: "/zwave/node/2"
+        schema: "lock@1"
+        payload_json: "{\"state\":\"locked\"}"
+        deadline_ms: 5000u64
+    }
+    let out: AdapterOutput = zwave_step(mounted.state_json, cmd, 700i64)?
+    let saw_send: bool = false
+    let saw_timer: bool = false
+    let sent_msg_id: u64 = 0u64
+    for i in 0u64..out.effects.len() {
+        match out.effects[i] {
+            AdapterEffect.EmitFact { .. } => assert false
+            AdapterEffect.TcpSend { .. } => assert false
+            AdapterEffect.Respond { .. } => assert false
+            AdapterEffect.WsSend { is_text, data, .. } => {
+                assert is_text
+                let body: str = azwv_t_str(data)?
+                assert std.text.contains(body, "\"command\":\"node.set_value\"")
+                assert std.text.contains(body, "\"commandClass\":98")
+                assert std.text.contains(body, "\"endpoint\":0")
+                assert std.text.contains(body, "\"property\":\"targetMode\"")
+                assert std.text.contains(body, "\"value\":255")
+                let doc: std.json.Value = std.json.decode_value_bytes(body, 16u64)?
+                sent_msg_id = azwv_obj_msg_id(doc) ?? 0u64
+                saw_send = true
+            }
+            AdapterEffect.ScheduleTimer { timer_id, .. } => {
+                if timer_id == "cmd_timeout" { saw_timer = true }
+            }
+            AdapterEffect.Request { .. }
+            | AdapterEffect.MountDevice { .. }
+            | AdapterEffect.UnmountDevice { .. }
+            | AdapterEffect.ReplaceHardware { .. }
+            | AdapterEffect.HttpCall { .. }
+            | AdapterEffect.UdpSend { .. }
+            | AdapterEffect.SerialWrite { .. }
+            | AdapterEffect.WsConnect { .. }
+            | AdapterEffect.WsClose { .. }
+            | AdapterEffect.MqttConnect { .. }
+            | AdapterEffect.MqttSubscribe { .. }
+            | AdapterEffect.MqttPublish { .. }
+            | AdapterEffect.Log { .. } => {}
+        }
+    }
+    assert saw_send && saw_timer && sent_msg_id == 2u64
+
+    let ok_res: str = "{\"type\":\"result\",\"messageId\":2,\"success\":true,\"result\":{\"status\":1}}"
+    let out_res: AdapterOutput = zwave_step(out.state_json, azwv_t_ws(ok_res), 750i64)?
+    let saw_resp: bool = false
+    for i in 0u64..out_res.effects.len() {
+        assert !(out_res.effects[i] is AdapterEffect.EmitFact { .. })
+        if out_res.effects[i] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+            assert correlation_id == "req-lock-1"
+            assert ok
+            assert std.text.contains(payload_json, "\"safety\":\"critical\"")
+            saw_resp = true
+        }
+    }
+    assert saw_resp
+}
+
+test "azwv_test_command_controller_pin_is_ephemeral_and_never_echoed" {
+    let st_json: str = azwv_t_connected_state()?
+    let prompt_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"validate dsk and enter pin\",\"dsk\":\"xxxxx-11111-22222-33333-44444-55555-60000-00001\"}}"
+    let prompted: AdapterOutput = zwave_step(st_json, azwv_t_ws(prompt_ev), 790i64)?
+    let cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "req-pin-1"
+        path: "/zwave/controller"
+        schema: "zwave.controller@1"
+        payload_json: "{\"action\":\"enter_dsk_pin\",\"pin\":\"54321\"}"
+        deadline_ms: 5000u64
+    }
+    let out: AdapterOutput = zwave_step(prompted.state_json, cmd, 800i64)?
+    assert !std.text.contains(out.state_json, "54321")
+    azwv_t_assert_no_ephemeral_emit(out.effects, "54321")
+    assert azwv_t_count_responds(out.effects) == 0u64
+    let sends: Vec<str> = azwv_t_ws_sends(out.effects)?
+    assert sends.len() == 1u64
+    assert std.text.contains(sends[0u64], "controller.validate_dsk_and_enter_pin")
+    assert std.text.contains(sends[0u64], "\"pin\":\"54321\"")
+
+    // Refusal referencing the PIN must be redacted from Respond and Log and roll back to awaiting_dsk_pin.
+    let bad_res: str = "{\"type\":\"result\",\"messageId\":2,\"success\":false,\"errorCode\":\"invalid_pin\",\"message\":\"rejected pin 54321\"}"
+    let out_ref: AdapterOutput = zwave_step(out.state_json, azwv_t_ws(bad_res), 810i64)?
+    assert !std.text.contains(out_ref.state_json, "54321")
+    azwv_t_assert_no_ephemeral_emit(out_ref.effects, "54321")
+    assert azwv_t_count_responds(out_ref.effects) == 1u64
+    if azwv_t_last_fact(out_ref.effects, "/zwave/controller", "zwave.controller_status@1") is Option.Some(cs) {
+        assert std.text.contains(cs, "\"phase\":\"awaiting_dsk_pin\"")
+        assert std.text.contains(cs, "-11111-22222-33333-44444-55555-60000-00001")
+    } else {
+        assert false
+    }
+
+    let bad_pin_err: Option<AdapterError> = azwv_t_cmd_err(
+        out_ref.state_json,
+        "/zwave/controller",
+        "zwave.controller@1",
+        "{\"action\":\"enter_dsk_pin\",\"pin\":\"123\"}",
+    )
+    assert bad_pin_err is Option.Some(AdapterError.InvalidCommand { .. })
+
+    let range_pin_err: Option<AdapterError> = azwv_t_cmd_err(
+        out_ref.state_json,
+        "/zwave/controller",
+        "zwave.controller@1",
+        "{\"action\":\"enter_dsk_pin\",\"pin\":\"65536\"}",
+    )
+    assert range_pin_err is Option.Some(AdapterError.InvalidCommand { .. })
+
+    let pin_schema_err: Option<AdapterError> = azwv_t_cmd_err(
+        out.state_json,
+        "/zwave/node/2",
+        "zwave.user_code@1",
+        "{\"code\":\"9999\"}",
+    )
+    assert pin_schema_err is Option.Some(AdapterError.PolicyDenied { .. })
+}
+
+test "azwv_test_ws_malformed_and_binary_frames_rejected_and_insecure_inclusion_gated" {
+    let st_json: str = azwv_t_connected_state()?
+    let bin_err: Option<AdapterError> = try {
+        let bin_in: AdapterInput = AdapterInput.WsMessage {
+            conn_id: "ws-1"
+            is_text: false
+            data: [1u8, 2u8, 3u8]
+        }
+        let _ = zwave_step(st_json, bin_in, 900i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert bin_err is Option.Some(AdapterError.ProtocolError { .. })
+
+    let json_err: Option<AdapterError> = try {
+        let _ = zwave_step(st_json, azwv_t_ws("{bad"), 910i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+    assert json_err is Option.Some(AdapterError.ProtocolError { .. })
+
+    let weak_err: Option<AdapterError> = azwv_t_cmd_err(
+        st_json,
+        "/zwave/controller",
+        "zwave.controller@1",
+        "{\"action\":\"begin_inclusion\",\"strategy\":\"insecure\"}",
+    )
+    assert weak_err is Option.Some(AdapterError.PolicyDenied { .. })
+}
+
+test "azwv_test_tick_and_bus_fact_noop_and_disconnected_command" {
+    let init_out: AdapterOutput = zwave_init("{\"ws_host\":\"127.0.0.1\"}", 0i64)?
+    let t1: AdapterOutput = zwave_step(init_out.state_json, AdapterInput.Tick { timer_id: .Some("connect") }, 10i64)?
+    assert t1.effects.len() == 2u64
+    if t1.effects[0u64] is AdapterEffect.WsConnect { conn_id, url, .. } {
+        assert conn_id == "zwave-ws"
+        assert url == "ws://127.0.0.1:3000"
+    } else {
+        assert false
+    }
+    if t1.effects[1u64] is AdapterEffect.ScheduleTimer { timer_id, delay_ms } {
+        assert timer_id == "connect"
+        assert delay_ms == 5000u64
+    } else {
+        assert false
+    }
+
+    let bf: AdapterInput = AdapterInput.BusFact {
+        path: "/zwave/controller"
+        schema: "zwave.controller@1"
+        payload_json: "{\"pin\":\"11111\"}"
+        timestamp_ns: 20i64
+    }
+    let b_out: AdapterOutput = zwave_step(t1.state_json, bf, 20i64)?
+    assert b_out.effects.len() == 0u64
+    assert !std.text.contains(b_out.state_json, "11111")
+
+    let disc_cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "req-disc"
+        path: "/zwave/node/2"
+        schema: "lock@1"
+        payload_json: "{\"locked\":true}"
+        deadline_ms: 1000u64
+    }
+    let d_out: AdapterOutput = zwave_step(b_out.state_json, disc_cmd, 30i64)?
+    assert d_out.effects.len() == 1u64
+    if d_out.effects[0u64] is AdapterEffect.Respond { correlation_id, ok, .. } {
+        assert correlation_id == "req-disc"
+        assert !ok
+    } else {
+        assert false
+    }
+}
+
+test "azwv_test_multi_endpoint_mount_routing_and_remove" {
+    assert azwv_parse_endpoint_path("/zwave/node/5") == Option<AzwvEndpointKey>.Some(AzwvEndpointKey { node_id: 5u32, endpoint: 0u16 })
+    assert azwv_parse_endpoint_path("/zwave/node/5/ep/2") == Option<AzwvEndpointKey>.Some(AzwvEndpointKey { node_id: 5u32, endpoint: 2u16 })
+    assert azwv_parse_endpoint_path("/zwave/node-5") is Option.None
+    assert azwv_parse_endpoint_path("/zwave/node/5/ep/0") is Option.None
+    assert azwv_parse_endpoint_path("/zwave/node/05") is Option.None
+    assert azwv_parse_endpoint_path("/zwave/node/5/") is Option.None
+    assert azwv_parse_endpoint_path("/zwave/node/5/ep/1/extra") is Option.None
+    assert azwv_parse_endpoint_path("node/5") is Option.None
+
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":5,\"name\":\"Relay\",\"values\":[{\"commandClass\":37,\"endpoint\":2,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":38,\"endpoint\":1,\"property\":\"currentValue\",\"value\":0},{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":true}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    assert azwv_t_count_mounts(out1.effects, "/zwave/node/5") == 1u64
+    assert azwv_t_count_mounts(out1.effects, "/zwave/node/5/ep/1") == 1u64
+    assert azwv_t_count_mounts(out1.effects, "/zwave/node/5/ep/2") == 1u64
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/5", "name@1") == Option<str>.Some("{\"value\":\"Relay\"}")
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/5/ep/1", "name@1") == Option<str>.Some("{\"value\":\"Relay ep 1\"}")
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/5/ep/2", "name@1") == Option<str>.Some("{\"value\":\"Relay ep 2\"}")
+
+    // Switch command on ep 2 writes CC 37 endpoint 2.
+    let cmd_sw: AdapterInput = AdapterInput.Command {
+        correlation_id: "c1"
+        path: "/zwave/node/5/ep/2"
+        schema: "on_off@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }
+    let out_sw: AdapterOutput = zwave_step(out1.state_json, cmd_sw, 310i64)?
+    let sends_sw: Vec<str> = azwv_t_ws_sends(out_sw.effects)?
+    assert sends_sw.len() == 1u64
+    assert std.text.contains(sends_sw[0u64], "\"commandClass\":37")
+    assert std.text.contains(sends_sw[0u64], "\"endpoint\":2")
+    assert std.text.contains(sends_sw[0u64], "\"value\":true")
+
+    // Switch command on dimmer ep 1 writes CC 38 targetValue 99, endpoint 1.
+    let cmd_dim_on: AdapterInput = AdapterInput.Command {
+        correlation_id: "c2"
+        path: "/zwave/node/5/ep/1"
+        schema: "switch@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }
+    let out_dim_on: AdapterOutput = zwave_step(out_sw.state_json, cmd_dim_on, 320i64)?
+    let sends_dim: Vec<str> = azwv_t_ws_sends(out_dim_on.effects)?
+    assert sends_dim.len() == 1u64
+    assert std.text.contains(sends_dim[0u64], "\"commandClass\":38")
+    assert std.text.contains(sends_dim[0u64], "\"endpoint\":1")
+    assert std.text.contains(sends_dim[0u64], "\"value\":99")
+
+    // Brightness command on ep 1 writes endpoint 1.
+    let cmd_bri: AdapterInput = AdapterInput.Command {
+        correlation_id: "c3"
+        path: "/zwave/node/5/ep/1"
+        schema: "brightness@1"
+        payload_json: "{\"level\":0.5}"
+        deadline_ms: 5000u64
+    }
+    let out_bri: AdapterOutput = zwave_step(out_dim_on.state_json, cmd_bri, 330i64)?
+    let sends_bri: Vec<str> = azwv_t_ws_sends(out_bri.effects)?
+    assert sends_bri.len() == 1u64
+    assert std.text.contains(sends_bri[0u64], "\"endpoint\":1")
+    assert std.text.contains(sends_bri[0u64], "\"value\":50")
+
+    // Live value updated on ep 2 routes strictly to /zwave/node/5/ep/2.
+    let ev_ep2: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":5,\"args\":{\"commandClass\":37,\"endpoint\":2,\"property\":\"currentValue\",\"newValue\":true}}}"
+    let out_ev: AdapterOutput = zwave_step(out_bri.state_json, azwv_t_ws(ev_ep2), 340i64)?
+    assert azwv_t_last_fact(out_ev.effects, "/zwave/node/5/ep/2", "on_off@1") == Option<str>.Some("{\"on\":true}")
+    assert azwv_t_last_fact(out_ev.effects, "/zwave/node/5", "on_off@1") is Option.None
+
+    // Removing node 5 unmounts all 3 endpoints.
+    let rem: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"node removed\",\"node\":{\"nodeId\":5}}}"
+    let out_rem: AdapterOutput = zwave_step(out_ev.state_json, azwv_t_ws(rem), 350i64)?
+    assert azwv_t_count_unmounts(out_rem.effects, "") == 3u64
+    assert azwv_t_count_unmounts(out_rem.effects, "/zwave/node/5") == 1u64
+    assert azwv_t_count_unmounts(out_rem.effects, "/zwave/node/5/ep/1") == 1u64
+    assert azwv_t_count_unmounts(out_rem.effects, "/zwave/node/5/ep/2") == 1u64
+}
+
+test "azwv_test_lock_rejects_contradictory_and_unknown_modes_and_enforces_isolation" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":4,\"name\":\"Gate Lock\",\"values\":[{\"commandClass\":37,\"endpoint\":1,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":37,\"endpoint\":2,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":49,\"endpoint\":2,\"property\":\"Air temperature\",\"value\":20.0},{\"commandClass\":98,\"endpoint\":0,\"property\":\"currentMode\",\"value\":0},{\"commandClass\":98,\"endpoint\":3,\"property\":\"currentMode\",\"value\":255}]},{\"nodeId\":6,\"name\":\"Shutter\",\"deviceClass\":{\"generic\":{\"key\":17,\"label\":\"Switch Multilevel\"},\"specific\":{\"key\":6,\"label\":\"Motor Control Class B\"}},\"values\":[{\"commandClass\":38,\"endpoint\":0,\"property\":\"currentValue\",\"value\":50}]},{\"nodeId\":8,\"name\":\"Lamp\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false}]}]",
+    )
+    let mounted: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    // Switch-only sibling ep 1 of lock node 4 is NOT mounted.
+    assert azwv_t_count_mounts(mounted.effects, "/zwave/node/4") == 1u64
+    assert azwv_t_count_mounts(mounted.effects, "/zwave/node/4/ep/1") == 0u64
+    assert azwv_t_count_mounts(mounted.effects, "/zwave/node/4/ep/2") == 1u64
+    assert azwv_t_count_mounts(mounted.effects, "/zwave/node/4/ep/3") == 1u64
+    // Sensor sibling ep 2 keeps temperature@1 and has NO switch acceptance.
+    for i in 0u64..mounted.effects.len() {
+        if mounted.effects[i] is AdapterEffect.MountDevice { path, safety, schemas_emitted, schemas_accepted, .. } {
+            if path == "/zwave/node/4/ep/2" {
+                assert azwv_str_vec_has(schemas_emitted, "temperature@1")
+                assert !azwv_str_vec_has(schemas_emitted, "on_off@1")
+                assert schemas_accepted.len() == 0u64
+            }
+            if path == "/zwave/node/6" {
+                assert safety == wrath_traits.SafetyClass.Critical
+                assert azwv_str_vec_has(schemas_emitted, "cover@1")
+                assert azwv_str_vec_has(schemas_emitted, "name@1")
+                assert schemas_accepted.len() == 0u64
+            }
+        }
+    }
+    assert azwv_t_last_fact(mounted.effects, "/zwave/node/6", "name@1") == Option<str>.Some("{\"value\":\"Shutter\"}")
+
+    // Contradictory and unknown lock payloads are rejected with InvalidCommand.
+    let bad_lock_payloads: Vec<str> = [
+        "{\"locked\":true,\"state\":\"unlocked\"}",
+        "{\"locked\":false,\"state\":\"locked\"}",
+        "{\"locked\":true,\"state\":\"unsecured\"}",
+        "{\"locked\":false,\"state\":\"SECURED\"}",
+        "{\"locked\":true,\"mode\":0}",
+        "{\"state\":\"locked\",\"mode\":\"unlocked\"}",
+        "{\"state\":\"jammed\"}",
+        "{\"state\":\"unknown\"}",
+        "{\"state\":\"ajar\"}",
+        "{\"state\":\"\"}",
+        "{\"mode\":\"half\"}",
+        "{\"mode\":42}",
+        "{\"locked\":\"yes\"}",
+        "{\"state\":1}",
+        "{}",
+    ]
+    for i in 0u64..bad_lock_payloads.len() {
+        let err: Option<AdapterError> = azwv_t_cmd_err(mounted.state_json, "/zwave/node/4", "lock@1", bad_lock_payloads[i])
+        assert err is Option.Some(AdapterError.InvalidCommand { .. })
+    }
+
+    // Consistent pair on ep 3 sends endpoint 3, value 0.
+    let ok_cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "lk-ok"
+        path: "/zwave/node/4/ep/3"
+        schema: "lock@1"
+        payload_json: "{\"locked\":false,\"state\":\"unsecured\"}"
+        deadline_ms: 5000u64
+    }
+    let out_ok: AdapterOutput = zwave_step(mounted.state_json, ok_cmd, 310i64)?
+    let sends: Vec<str> = azwv_t_ws_sends(out_ok.effects)?
+    assert sends.len() == 1u64
+    assert std.text.contains(sends[0u64], "\"endpoint\":3")
+    assert std.text.contains(sends[0u64], "\"value\":0")
+
+    // Cross-schema actuation gates.
+    assert azwv_t_cmd_err(mounted.state_json, "/zwave/node/4", "on_off@1", "{\"on\":true}") is Option.Some(AdapterError.PolicyDenied { .. })
+    assert azwv_t_cmd_err(mounted.state_json, "/zwave/node/6", "on_off@1", "{\"on\":true}") is Option.Some(AdapterError.PolicyDenied { .. })
+    assert azwv_t_cmd_err(mounted.state_json, "/zwave/node/8", "lock@1", "{\"locked\":true}") is Option.Some(AdapterError.PolicyDenied { .. })
+    assert azwv_t_cmd_err(mounted.state_json, "/zwave/node/99", "on_off@1", "{\"on\":true}") is Option.Some(AdapterError.InvalidCommand { .. })
+}
+
+test "azwv_test_retained_names_disambiguation_and_utf8_truncation" {
+    // Sanitization & control char stripping.
+    assert azwv_clean_node_name("  \tKitchen\nLamp\u{0007}\u{007F}\u{0085}  ") == "Kitchen Lamp"
+    assert azwv_clean_node_name("   \t\n  ") == ""
+
+    // UTF-8 safe 128B truncation preserving suffix and trimming trailing space before suffix.
+    let cjk_long: str = azwv_clean_node_name(std.text.repeat("灯", 80u64))
+    assert cjk_long.len() <= 128u64
+    let fmt12: str = azwv_format_endpoint_name(cjk_long, 12u32, 1u16, true)
+    let suffix12: str = " (Node 12) ep 1"
+    let cjk_prefix: str = std.text.repeat("灯", (128u64 - suffix12.len()) / 3u64)
+    let expected12: str = "${cjk_prefix}${suffix12}"
+    assert fmt12 == expected12
+    assert fmt12.len() <= 128u64
+    assert std.bytes.is_valid_utf8(fmt12)
+
+    let a122: str = std.text.repeat("a", 122u64)
+    let trail_space: str = azwv_clean_node_name("${a122} 灯")
+    assert azwv_format_endpoint_name(trail_space, 2u32, 1u16, false) == "${a122} ep 1"
+
+    // Full snapshot collision matrix (case-insensitive, unnamed vs literal, Desk ep 1 vs desk ep 1, multi-pass).
+    let st_json: str = azwv_t_connected_state()?
+    let nodes: str = "[{\"nodeId\":2,\"name\":\"Café\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":3,\"name\":\"CAFÉ\",\"values\":[{\"commandClass\":37,\"endpoint\":1,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":4,\"name\":\"Study\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":37,\"endpoint\":1,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":5,\"name\":\"\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":7,\"name\":\"node 5\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":8,\"name\":\"Desk\",\"values\":[{\"commandClass\":37,\"endpoint\":1,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":9,\"name\":\"desk ep 1\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":12,\"name\":\"Desk (Node 8) ep 1\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false}]}]"
+    let out: AdapterOutput = zwave_step(st_json, azwv_t_ws(azwv_t_snapshot_msg(2u64, nodes)), 300i64)?
+    assert azwv_t_last_fact(out.effects, "/zwave/node/2", "name@1") == Option<str>.Some("{\"value\":\"Café (Node 2)\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/3/ep/1", "name@1") == Option<str>.Some("{\"value\":\"CAFÉ (Node 3) ep 1\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/4", "name@1") == Option<str>.Some("{\"value\":\"Study\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/4/ep/1", "name@1") == Option<str>.Some("{\"value\":\"Study ep 1\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/5", "name@1") == Option<str>.Some("{\"value\":\"Node 5\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/7", "name@1") == Option<str>.Some("{\"value\":\"node 5 (Node 7)\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/8/ep/1", "name@1") == Option<str>.Some("{\"value\":\"Desk (Node 8) ep 1\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/9", "name@1") == Option<str>.Some("{\"value\":\"desk ep 1 (Node 9)\"}")
+    assert azwv_t_last_fact(out.effects, "/zwave/node/12", "name@1") == Option<str>.Some("{\"value\":\"Desk (Node 8) ep 1 (Node 12)\"}")
+
+    // Live node added colliding with Study refreshes both; removing it restores Study.
+    let add_dup: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"node added\",\"node\":{\"nodeId\":15,\"name\":\"study\",\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":false}]}}}"
+    let out_add: AdapterOutput = zwave_step(out.state_json, azwv_t_ws(add_dup), 310i64)?
+    assert azwv_t_last_fact(out_add.effects, "/zwave/node/4", "name@1") == Option<str>.Some("{\"value\":\"Study (Node 4)\"}")
+    assert azwv_t_last_fact(out_add.effects, "/zwave/node/4/ep/1", "name@1") == Option<str>.Some("{\"value\":\"Study (Node 4) ep 1\"}")
+    assert azwv_t_last_fact(out_add.effects, "/zwave/node/15", "name@1") == Option<str>.Some("{\"value\":\"study (Node 15)\"}")
+
+    let rem_dup: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"node removed\",\"node\":{\"nodeId\":15}}}"
+    let out_rem: AdapterOutput = zwave_step(out_add.state_json, azwv_t_ws(rem_dup), 320i64)?
+    assert azwv_t_last_fact(out_rem.effects, "/zwave/node/4", "name@1") == Option<str>.Some("{\"value\":\"Study\"}")
+    assert azwv_t_last_fact(out_rem.effects, "/zwave/node/4/ep/1", "name@1") == Option<str>.Some("{\"value\":\"Study ep 1\"}")
+}
+
+test "azwv_test_cached_metadata_preserves_fahrenheit_and_caps_at_256" {
+    let st_json: str = azwv_t_connected_state()?
+    let long_lbl: str = std.text.repeat("L", 120u64)
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":6,\"name\":\"Sensor\",\"values\":[{\"commandClass\":49,\"property\":\"Air temperature\",\"value\":50.0,\"metadata\":{\"unit\":\"°F\",\"label\":\"${long_lbl}\"}}]},{\"nodeId\":5,\"name\":\"Therm\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":1,\"value\":60.8,\"metadata\":{\"unit\":\"°F\"}}]},{\"nodeId\":8,\"name\":\"Meter\",\"values\":[{\"commandClass\":50,\"property\":\"value\",\"propertyKey\":66049,\"value\":1.5,\"metadata\":{\"unit\":\"kW\"}}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+
+    // Unitless live temperature update 71.6 keeps °F -> 22.0°C (NOT 71.6°C).
+    let ev_t: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":6,\"args\":{\"commandClass\":49,\"property\":\"Air temperature\",\"newValue\":71.6}}}"
+    let out_t: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(ev_t), 310i64)?
+    if azwv_t_last_fact(out_t.effects, "/zwave/node/6", "temperature@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        if azwv_obj_f64(doc, "celsius") is Option.Some(c) {
+            assert std.f64.abs(c - 22.0f64) < 0.001f64
+        } else {
+            assert false
+        }
+        assert azwv_obj_str(doc, "unit") == Option<str>.Some("°F")
+    } else {
+        assert false
+    }
+
+    // Partial metadata merge (writeable without unit) preserves °F and bounds label to 64B.
+    let ev_meta: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":6,\"args\":{\"commandClass\":49,\"property\":\"Air temperature\",\"metadata\":{\"writeable\":false}}}}"
+    let out_m: AdapterOutput = zwave_step(out_t.state_json, azwv_t_ws(ev_meta), 315i64)?
+    let st_m: AzwvFullState = std.json.decode<AzwvFullState>(out_m.state_json)?
+    let idx6: u64 = match azwv_find_endpoint(st_m.endpoints, 6u32, 0u16) {
+        Option.Some(i) => i
+        Option.None => {
+            assert false
+            0u64
+        }
+    }
+    assert st_m.endpoints[idx6].value_meta.len() == 1u64
+    assert azwv_opt_str_eq(st_m.endpoints[idx6].value_meta[0u64].unit, Option<str>.Some("°F"))
+    assert azwv_opt_bool_is(st_m.endpoints[idx6].value_meta[0u64].writeable, false)
+    if st_m.endpoints[idx6].value_meta[0u64].label is Option.Some(lbl) {
+        assert lbl.len() == 64u64
+    } else {
+        assert false
+    }
+
+    // Unitless live setpoint update 71.6 keeps °F -> 22.0°C (with string key "1" matching 1).
+    let ev_sp: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":5,\"args\":{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":\"1\",\"newValue\":71.6}}}"
+    let out_sp: AdapterOutput = zwave_step(out_m.state_json, azwv_t_ws(ev_sp), 320i64)?
+    if azwv_t_last_fact(out_sp.effects, "/zwave/node/5", "thermostat@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        if azwv_obj_f64(doc, "target_celsius") is Option.Some(tc) {
+            assert std.f64.abs(tc - 22.0f64) < 0.001f64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Unitless live meter update 2.0 keeps kW -> 2000 W.
+    let ev_pwr: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":8,\"args\":{\"commandClass\":50,\"property\":\"value\",\"propertyKey\":66049,\"newValue\":2.0}}}"
+    let out_pwr: AdapterOutput = zwave_step(out_sp.state_json, azwv_t_ws(ev_pwr), 330i64)?
+    if azwv_t_last_fact(out_pwr.effects, "/zwave/node/8", "power@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        if azwv_obj_f64(doc, "watts") is Option.Some(w) {
+            assert std.f64.abs(w - 2000.0f64) < 0.001f64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Flooding 300 unique metadata entries onto one endpoint caps cache at 256.
+    let vals_buf: str = std.text.with_capacity(16384u64)
+    vals_buf.push("[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":true}")
+    for i in 0u64..300u64 {
+        vals_buf.push(",{\"commandClass\":112,\"property\":${azwv_u64_to_str(i)},\"value\":1,\"metadata\":{\"label\":\"p${azwv_u64_to_str(i)}\"}}")
+    }
+    vals_buf.push("]")
+    let flood_snap: str = azwv_t_snapshot_msg(3u64, "[{\"nodeId\":20,\"name\":\"Flood\",\"values\":${vals_buf}}]")
+    let out_fl: AdapterOutput = zwave_step(out_pwr.state_json, azwv_t_ws(flood_snap), 340i64)?
+    let st_fl: AzwvFullState = std.json.decode<AzwvFullState>(out_fl.state_json)?
+    let idx20: u64 = match azwv_find_endpoint(st_fl.endpoints, 20u32, 0u16) {
+        Option.Some(i) => i
+        Option.None => {
+            assert false
+            0u64
+        }
+    }
+    assert st_fl.endpoints[idx20].value_meta.len() == 256u64
+    // One more live update with a fresh key must not exceed 256.
+    let ev_extra: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value added\",\"nodeId\":20,\"args\":{\"commandClass\":112,\"property\":999,\"newValue\":1,\"metadata\":{\"label\":\"extra\"}}}}"
+    let out_fl2: AdapterOutput = zwave_step(out_fl.state_json, azwv_t_ws(ev_extra), 350i64)?
+    let st_fl2: AzwvFullState = std.json.decode<AzwvFullState>(out_fl2.state_json)?
+    assert st_fl2.endpoints[idx20].value_meta.len() == 256u64
+}
+
+test "azwv_test_reconnect_reconciliation_preserves_partial_nodes_and_critical_locks" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap1: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":4,\"name\":\"Front door\",\"ready\":true,\"manufacturerId\":1,\"productType\":1,\"productId\":512,\"values\":[{\"commandClass\":98,\"property\":\"currentMode\",\"value\":255}]},{\"nodeId\":2,\"name\":\"Hall\",\"ready\":true,\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":true}]},{\"nodeId\":9,\"name\":\"Multi\",\"ready\":true,\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":true},{\"commandClass\":37,\"endpoint\":1,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":102,\"endpoint\":2,\"property\":\"currentState\",\"value\":0}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap1), 300i64)?
+    let st1: AzwvFullState = std.json.decode<AzwvFullState>(out1.state_json)?
+    let lock_gen1: u64 = match azwv_find_endpoint(st1.endpoints, 4u32, 0u16) {
+        Option.Some(i) => st1.endpoints[i].identity_gen
+        Option.None => 0u64
+    }
+    assert lock_gen1 == 1u64
+
+    // Reconnect handshake allocates a new init_msg_id (> 1) and triggers start_listening on matching result.
+    let ver2: str = "{\"type\":\"version\",\"minSchemaVersion\":0,\"maxSchemaVersion\":40}"
+    let out_v2: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(ver2), 400i64)?
+    let st_v2: AzwvFullState = std.json.decode<AzwvFullState>(out_v2.state_json)?
+    let init_id2: u64 = match st_v2.init_msg_id {
+        Option.Some(id) => id
+        Option.None => 0u64
+    }
+    assert init_id2 == 2u64
+    let res_init2: str = "{\"type\":\"result\",\"messageId\":${azwv_u64_to_str(init_id2)},\"success\":true}"
+    let out_i2: AdapterOutput = zwave_step(out_v2.state_json, azwv_t_ws(res_init2), 410i64)?
+    let sends_i2: Vec<str> = azwv_t_ws_sends(out_i2.effects)?
+    assert sends_i2.len() == 1u64
+    assert std.text.contains(sends_i2[0u64], "\"command\":\"start_listening\"")
+
+    // Partial reconnect: node 4 ready:false empty values stays; node 2 absent leaves;
+    // settled node 9 drops Standard ep 1 but keeps Critical cover ep 2!
+    let snap2: str = azwv_t_snapshot_msg(
+        3u64,
+        "[{\"nodeId\":4,\"ready\":false,\"manufacturerId\":1,\"productType\":1,\"productId\":512,\"values\":[]},{\"nodeId\":9,\"name\":\"Multi\",\"ready\":true,\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":true}]}]",
+    )
+    let out2: AdapterOutput = zwave_step(out_i2.state_json, azwv_t_ws(snap2), 420i64)?
+    assert azwv_t_count_unmounts(out2.effects, "/zwave/node/4") == 0u64
+    assert azwv_t_count_unmounts(out2.effects, "/zwave/node/2") == 1u64
+    assert azwv_t_count_unmounts(out2.effects, "/zwave/node/9") == 0u64
+    assert azwv_t_count_unmounts(out2.effects, "/zwave/node/9/ep/1") == 1u64
+    assert azwv_t_count_unmounts(out2.effects, "/zwave/node/9/ep/2") == 0u64
+    let st2: AzwvFullState = std.json.decode<AzwvFullState>(out2.state_json)?
+    let idx4: u64 = match azwv_find_endpoint(st2.endpoints, 4u32, 0u16) {
+        Option.Some(i) => i
+        Option.None => {
+            assert false
+            0u64
+        }
+    }
+    assert st2.endpoints[idx4].identity_gen == lock_gen1
+    assert st2.endpoints[idx4].is_critical
+    assert st2.endpoints[idx4].node_name == "Front door"
+
+    // Attempted downgrade of node 4 (same hardware, only CC 37) is refused without unmount.
+    let snap_down: str = azwv_t_snapshot_msg(
+        4u64,
+        "[{\"nodeId\":4,\"name\":\"Front door\",\"ready\":true,\"manufacturerId\":1,\"productType\":1,\"productId\":512,\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":9,\"name\":\"Multi\",\"ready\":true,\"values\":[{\"commandClass\":37,\"endpoint\":0,\"property\":\"currentValue\",\"value\":true}]}]",
+    )
+    let out_down: AdapterOutput = zwave_step(out2.state_json, azwv_t_ws(snap_down), 430i64)?
+    assert azwv_t_count_unmounts(out_down.effects, "/zwave/node/4") == 0u64
+    let st_down: AzwvFullState = std.json.decode<AzwvFullState>(out_down.state_json)?
+    assert st_down.endpoints[idx4].is_critical
+    assert azwv_str_vec_has(st_down.endpoints[idx4].schemas_accepted, "lock@1")
+    assert !azwv_str_vec_has(st_down.endpoints[idx4].schemas_accepted, "on_off@1")
+
+    // Genuine hardware replacement (productId changed) rotates identity_gen and unmounts/remounts.
+    let snap_swap: str = azwv_t_snapshot_msg(
+        5u64,
+        "[{\"nodeId\":4,\"name\":\"New Switch\",\"ready\":true,\"manufacturerId\":1,\"productType\":1,\"productId\":999,\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":true}]}]",
+    )
+    let out_swap: AdapterOutput = zwave_step(out_down.state_json, azwv_t_ws(snap_swap), 440i64)?
+    assert azwv_t_count_unmounts(out_swap.effects, "/zwave/node/4") == 1u64
+    assert azwv_t_count_mounts(out_swap.effects, "/zwave/node/4") == 1u64
+    assert azwv_t_count_replace_hw(out_swap.effects) >= 1u64
+    let st_swap: AzwvFullState = std.json.decode<AzwvFullState>(out_swap.state_json)?
+    assert st_swap.endpoints[0u64].identity_gen == lock_gen1 + 1u64
+    assert !st_swap.endpoints[0u64].is_critical
+}
+
+test "azwv_test_narrow_sensor_declarations_and_additive_widening" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":6,\"name\":\"Temp\",\"values\":[{\"commandClass\":49,\"property\":\"Air temperature\",\"value\":21.0}]},{\"nodeId\":7,\"name\":\"Motion\",\"values\":[{\"commandClass\":113,\"property\":\"Home Security\",\"propertyKey\":\"Motion sensor status\",\"value\":8}]},{\"nodeId\":8,\"name\":\"Tamper\",\"values\":[{\"commandClass\":113,\"property\":\"Home Security\",\"propertyKey\":\"Tampering status\",\"value\":0}]},{\"nodeId\":4,\"name\":\"Lock\",\"values\":[{\"commandClass\":98,\"property\":\"currentMode\",\"value\":255},{\"commandClass\":113,\"property\":\"Home Security\",\"propertyKey\":\"Motion sensor status\",\"value\":8}]},{\"nodeId\":10,\"name\":\"Sw\",\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    for i in 0u64..out1.effects.len() {
+        if out1.effects[i] is AdapterEffect.MountDevice { path, schemas_emitted, .. } {
+            if path == "/zwave/node/6" {
+                assert azwv_str_vec_has(schemas_emitted, "temperature@1")
+                assert azwv_str_vec_has(schemas_emitted, "zwave.sensor@1")
+                assert !azwv_str_vec_has(schemas_emitted, "humidity@1")
+                assert !azwv_str_vec_has(schemas_emitted, "occupancy@1")
+            }
+            if path == "/zwave/node/7" {
+                assert azwv_str_vec_has(schemas_emitted, "occupancy@1")
+                assert azwv_str_vec_has(schemas_emitted, "zwave.notification@1")
+            }
+            if path == "/zwave/node/8" {
+                assert azwv_str_vec_has(schemas_emitted, "zwave.notification@1")
+                assert !azwv_str_vec_has(schemas_emitted, "occupancy@1")
+            }
+            if path == "/zwave/node/4" {
+                assert !azwv_str_vec_has(schemas_emitted, "occupancy@1")
+                assert azwv_str_vec_has(schemas_emitted, "zwave.notification@1")
+            }
+        }
+    }
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/7", "occupancy@1") == Option<str>.Some("{\"occupied\":true}")
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/4", "occupancy@1") is Option.None
+
+    // Idle update (0) on node 7 emits occupied: false.
+    let ev_idle7: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":7,\"args\":{\"commandClass\":113,\"property\":\"Home Security\",\"propertyKey\":\"Motion sensor status\",\"newValue\":0}}}"
+    let out2: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(ev_idle7), 310i64)?
+    assert azwv_t_last_fact(out2.effects, "/zwave/node/7", "occupancy@1") == Option<str>.Some("{\"occupied\":false}")
+    assert azwv_t_count_mounts(out2.effects, "/zwave/node/7") == 0u64
+
+    // Late humidity on node 6 widens additively (MountDevice, NO UnmountDevice, same identity_gen).
+    let ev_hum6: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value added\",\"nodeId\":6,\"args\":{\"commandClass\":49,\"property\":\"Humidity\",\"newValue\":53.5}}}"
+    let out3: AdapterOutput = zwave_step(out2.state_json, azwv_t_ws(ev_hum6), 320i64)?
+    assert azwv_t_count_mounts(out3.effects, "/zwave/node/6") == 1u64
+    assert azwv_t_count_unmounts(out3.effects, "/zwave/node/6") == 0u64
+    if azwv_t_last_fact(out3.effects, "/zwave/node/6", "humidity@1") is Option.Some(raw) {
+        assert std.text.contains(raw, "53.5")
+    } else {
+        assert false
+    }
+
+    // Mismatched humidity on node 8 (no CC 49) and motion push on node 6 (no CC 113) or node 4 (Critical lock) are ignored.
+    let ev_hum8: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":8,\"args\":{\"commandClass\":49,\"property\":\"Humidity\",\"newValue\":30.5}}}"
+    let out4: AdapterOutput = zwave_step(out3.state_json, azwv_t_ws(ev_hum8), 330i64)?
+    assert azwv_t_last_fact(out4.effects, "/zwave/node/8", "humidity@1") is Option.None
+    assert azwv_t_count_mounts(out4.effects, "/zwave/node/8") == 0u64
+
+    let notif_lock: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"notification\",\"nodeId\":4,\"args\":{\"type\":7,\"event\":7}}}"
+    let out5: AdapterOutput = zwave_step(out4.state_json, azwv_t_ws(notif_lock), 340i64)?
+    assert azwv_t_last_fact(out5.effects, "/zwave/node/4", "occupancy@1") is Option.None
+    assert azwv_t_count_mounts(out5.effects, "/zwave/node/4") == 0u64
+
+    let notif_sens: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"notification\",\"nodeId\":6,\"args\":{\"type\":7,\"event\":6}}}"
+    let out6: AdapterOutput = zwave_step(out5.state_json, azwv_t_ws(notif_sens), 350i64)?
+    assert azwv_t_last_fact(out6.effects, "/zwave/node/6", "occupancy@1") is Option.None
+
+    // Late motion notification push (0x07 / 0x06) on node 8 widens occupancy@1 without unmount!
+    let notif_ok: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"notification\",\"nodeId\":8,\"args\":{\"type\":7,\"event\":6,\"label\":\"Home Security\",\"eventLabel\":\"Motion\"}}}"
+    let out7: AdapterOutput = zwave_step(out6.state_json, azwv_t_ws(notif_ok), 360i64)?
+    assert azwv_t_count_mounts(out7.effects, "/zwave/node/8") == 1u64
+    assert azwv_t_count_unmounts(out7.effects, "/zwave/node/8") == 0u64
+    assert azwv_t_last_fact(out7.effects, "/zwave/node/8", "occupancy@1") == Option<str>.Some("{\"occupied\":true}")
+
+    // targetValue on CC 37 never emits on_off@1, and unmounted node updates emit nothing.
+    let ev_tgt: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":10,\"args\":{\"commandClass\":37,\"property\":\"targetValue\",\"newValue\":true}}}"
+    let out8: AdapterOutput = zwave_step(out7.state_json, azwv_t_ws(ev_tgt), 370i64)?
+    assert azwv_t_last_fact(out8.effects, "/zwave/node/10", "on_off@1") is Option.None
+
+    let ev_stray: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":99,\"args\":{\"commandClass\":37,\"property\":\"currentValue\",\"newValue\":true}}}"
+    let out9: AdapterOutput = zwave_step(out8.state_json, azwv_t_ws(ev_stray), 380i64)?
+    assert out9.effects.len() == 0u64
+}
+
+test "azwv_test_meter_operating_state_and_battery_projection" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":8,\"name\":\"Plug\",\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":true},{\"commandClass\":50,\"property\":\"value\",\"propertyKey\":65537,\"value\":12.5,\"metadata\":{\"unit\":\"kWh\"}},{\"commandClass\":50,\"property\":\"value\",\"propertyKey\":66561,\"value\":120.0,\"metadata\":{\"unit\":\"V\"}}]},{\"nodeId\":10,\"name\":\"Panel\",\"values\":[{\"commandClass\":50,\"property\":\"value\",\"propertyKey\":66049,\"value\":42.0,\"metadata\":{\"unit\":\"W\"}},{\"commandClass\":50,\"property\":\"value\",\"propertyKey\":65537,\"value\":2500.0,\"metadata\":{\"unit\":\"Wh\"}}]},{\"nodeId\":11,\"name\":\"VoltsOnly\",\"values\":[{\"commandClass\":50,\"property\":\"value\",\"value\":120.0,\"metadata\":{\"unit\":\"V\"}}]},{\"nodeId\":12,\"name\":\"Therm\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":1,\"value\":21.0,\"metadata\":{\"unit\":\"°C\"}},{\"commandClass\":66,\"property\":\"state\",\"value\":1}]},{\"nodeId\":13,\"name\":\"BatLock\",\"values\":[{\"commandClass\":98,\"property\":\"currentMode\",\"value\":255},{\"commandClass\":128,\"property\":\"level\",\"value\":80}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    // Voltage-only meter mounts nothing.
+    assert azwv_t_count_mounts(out1.effects, "/zwave/node/11") == 0u64
+    // Plug gets energy@1 (not power@1 yet).
+    if azwv_t_last_fact(out1.effects, "/zwave/node/8", "energy@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_f64(doc, "kwh") == Option<f64>.Some(12.5f64)
+        assert azwv_obj_bool(doc, "cumulative") == Option<bool>.Some(true)
+    } else {
+        assert false
+    }
+    // Panel gets W -> watts and Wh / 1000 -> kwh.
+    if azwv_t_last_fact(out1.effects, "/zwave/node/10", "power@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_f64(doc, "watts") == Option<f64>.Some(42.0f64)
+    } else {
+        assert false
+    }
+    if azwv_t_last_fact(out1.effects, "/zwave/node/10", "energy@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_f64(doc, "kwh") == Option<f64>.Some(2.5f64)
+    } else {
+        assert false
+    }
+    // Thermostat operating state maps to hvac_action without overwriting mode.
+    if azwv_t_last_fact(out1.effects, "/zwave/node/12", "thermostat@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_str(doc, "mode") == Option<str>.Some("heat")
+        assert azwv_obj_str(doc, "hvac_action") == Option<str>.Some("heating")
+    } else {
+        assert false
+    }
+    assert azwv_hvac_action_name(0i64) == Option<str>.Some("idle")
+    assert azwv_hvac_action_name(2i64) == Option<str>.Some("cooling")
+    assert azwv_hvac_action_name(3i64) == Option<str>.Some("fan")
+    assert azwv_hvac_action_name(4i64) == Option<str>.Some("pending_heat")
+    assert azwv_hvac_action_name(5i64) == Option<str>.Some("pending_cool")
+    assert azwv_hvac_action_name(6i64) == Option<str>.Some("venting")
+    assert azwv_hvac_action_name(11i64) == Option<str>.Some("heating")
+    assert azwv_hvac_action_name(99i64) is Option.None
+
+    // Late kW value widens plug additively to power@1.
+    let ev_kw: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value added\",\"nodeId\":8,\"args\":{\"commandClass\":50,\"property\":\"value\",\"propertyKey\":66049,\"newValue\":1.5,\"metadata\":{\"unit\":\"kW\"}}}}"
+    let out_kw: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(ev_kw), 310i64)?
+    assert azwv_t_count_mounts(out_kw.effects, "/zwave/node/8") == 1u64
+    assert azwv_t_count_unmounts(out_kw.effects, "/zwave/node/8") == 0u64
+    if azwv_t_last_fact(out_kw.effects, "/zwave/node/8", "power@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_f64(doc, "watts") == Option<f64>.Some(1500.0f64)
+    } else {
+        assert false
+    }
+
+    // Battery on lock: 80 -> 0xFF (low: true, level: 0) -> 95 (low cleared) -> isLow: true -> invalid 150 ignored.
+    assert azwv_t_last_fact(out1.effects, "/zwave/node/13", "battery@1") == Option<str>.Some("{\"level\":80}")
+    let ev_b_low: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":13,\"args\":{\"commandClass\":128,\"property\":\"level\",\"newValue\":255}}}"
+    let out_b1: AdapterOutput = zwave_step(out_kw.state_json, azwv_t_ws(ev_b_low), 320i64)?
+    assert azwv_t_last_fact(out_b1.effects, "/zwave/node/13", "battery@1") == Option<str>.Some("{\"level\":0,\"low\":true}")
+    let ev_b_ok: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":13,\"args\":{\"commandClass\":128,\"property\":\"level\",\"newValue\":95}}}"
+    let out_b2: AdapterOutput = zwave_step(out_b1.state_json, azwv_t_ws(ev_b_ok), 330i64)?
+    assert azwv_t_last_fact(out_b2.effects, "/zwave/node/13", "battery@1") == Option<str>.Some("{\"level\":95}")
+    let ev_b_flag: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":13,\"args\":{\"commandClass\":128,\"property\":\"isLow\",\"newValue\":true}}}"
+    let out_b3: AdapterOutput = zwave_step(out_b2.state_json, azwv_t_ws(ev_b_flag), 340i64)?
+    assert azwv_t_last_fact(out_b3.effects, "/zwave/node/13", "battery@1") == Option<str>.Some("{\"level\":95,\"low\":true}")
+    let ev_b_bad: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":13,\"args\":{\"commandClass\":128,\"property\":\"level\",\"newValue\":150}}}"
+    let out_b4: AdapterOutput = zwave_step(out_b3.state_json, azwv_t_ws(ev_b_bad), 350i64)?
+    assert azwv_t_last_fact(out_b4.effects, "/zwave/node/13", "battery@1") is Option.None
+}
+
+test "azwv_test_dual_setpoints_and_writeable_false_refusal" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":7,\"name\":\"Dual\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1,\"metadata\":{\"writeable\":true}},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":1,\"value\":20.0,\"metadata\":{\"unit\":\"°C\",\"writeable\":true}},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":2,\"value\":25.0,\"metadata\":{\"unit\":\"°C\",\"writeable\":true}}]},{\"nodeId\":13,\"name\":\"ROTherm\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1,\"metadata\":{\"writeable\":false}},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":1,\"value\":20.0,\"metadata\":{\"unit\":\"°C\",\"writeable\":true}}]},{\"nodeId\":14,\"name\":\"ROCool\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1,\"metadata\":{\"writeable\":true}},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":2,\"value\":25.0,\"metadata\":{\"unit\":\"°C\",\"writeable\":false}}]},{\"nodeId\":15,\"name\":\"FTherm\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":1,\"value\":68.0,\"metadata\":{\"unit\":\"°F\"}}]},{\"nodeId\":16,\"name\":\"ROSwitch\",\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":37,\"property\":\"targetValue\",\"metadata\":{\"writeable\":false}}]},{\"nodeId\":17,\"name\":\"ROLock\",\"values\":[{\"commandClass\":98,\"property\":\"currentMode\",\"value\":0},{\"commandClass\":98,\"property\":\"targetMode\",\"metadata\":{\"writeable\":false}}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    if azwv_t_last_fact(out1.effects, "/zwave/node/7", "thermostat@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_str(doc, "mode") == Option<str>.Some("heat")
+        assert azwv_obj_f64(doc, "heat_setpoint_celsius") == Option<f64>.Some(20.0f64)
+        assert azwv_obj_f64(doc, "cool_setpoint_celsius") == Option<f64>.Some(25.0f64)
+        assert azwv_obj_f64(doc, "target_celsius") == Option<f64>.Some(20.0f64)
+    } else {
+        assert false
+    }
+
+    // Cool mode + target_celsius routes setpoint write to numeric propertyKey 2.
+    let cmd_cool: AdapterInput = AdapterInput.Command {
+        correlation_id: "t1"
+        path: "/zwave/node/7"
+        schema: "thermostat@1"
+        payload_json: "{\"mode\":\"cool\",\"target_celsius\":24.0}"
+        deadline_ms: 5000u64
+    }
+    let out_cool: AdapterOutput = zwave_step(out1.state_json, cmd_cool, 310i64)?
+    let sends_cool: Vec<str> = azwv_t_ws_sends(out_cool.effects)?
+    assert sends_cool.len() == 2u64
+    assert std.text.contains(sends_cool[0u64], "\"commandClass\":64") && std.text.contains(sends_cool[0u64], "\"value\":2")
+    assert std.text.contains(sends_cool[1u64], "\"commandClass\":67")
+        && std.text.contains(sends_cool[1u64], "\"propertyKey\":2")
+        && std.text.contains(sends_cool[1u64], "\"value\":24")
+
+    // Explicit heat_setpoint_celsius routes to propertyKey 1 regardless of mode.
+    let cmd_heat: AdapterInput = AdapterInput.Command {
+        correlation_id: "t2"
+        path: "/zwave/node/7"
+        schema: "thermostat.request@1"
+        payload_json: "{\"heat_setpoint_celsius\":19.0}"
+        deadline_ms: 5000u64
+    }
+    let out_heat: AdapterOutput = zwave_step(out_cool.state_json, cmd_heat, 320i64)?
+    let sends_heat: Vec<str> = azwv_t_ws_sends(out_heat.effects)?
+    assert sends_heat.len() == 1u64
+    assert std.text.contains(sends_heat[0u64], "\"propertyKey\":1")
+        && std.text.contains(sends_heat[0u64], "\"value\":19")
+
+    // Fahrenheit thermostat converts 22.0°C back to 71.6°F on write.
+    let cmd_f: AdapterInput = AdapterInput.Command {
+        correlation_id: "tf"
+        path: "/zwave/node/15"
+        schema: "thermostat@1"
+        payload_json: "{\"target_c\":22.0}"
+        deadline_ms: 5000u64
+    }
+    let out_f: AdapterOutput = zwave_step(out_heat.state_json, cmd_f, 325i64)?
+    let sends_f: Vec<str> = azwv_t_ws_sends(out_f.effects)?
+    assert sends_f.len() == 1u64
+    let f_doc: std.json.Value = std.json.decode_value_bytes(sends_f[0u64], 16u64)?
+    if azwv_obj_f64(f_doc, "value") is Option.Some(fv) {
+        assert std.f64.abs(fv - 71.6f64) < 0.001f64
+    } else {
+        assert false
+    }
+
+    // Switching reported mode to cool updates target_celsius to the cool setpoint (25.0).
+    let ev_mode: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":7,\"args\":{\"commandClass\":64,\"property\":\"mode\",\"newValue\":2}}}"
+    let out_m: AdapterOutput = zwave_step(out_f.state_json, azwv_t_ws(ev_mode), 330i64)?
+    if azwv_t_last_fact(out_m.effects, "/zwave/node/7", "thermostat@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_str(doc, "mode") == Option<str>.Some("cool")
+        assert azwv_obj_f64(doc, "target_celsius") == Option<f64>.Some(25.0f64)
+        assert azwv_obj_f64(doc, "heat_setpoint_celsius") == Option<f64>.Some(20.0f64)
+    } else {
+        assert false
+    }
+
+    // Validation rejections before any write.
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/7", "thermostat@1", "{}") is Option.Some(AdapterError.InvalidCommand { .. })
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/7", "thermostat@1", "{\"mode\":\"dry\"}") is Option.Some(AdapterError.InvalidCommand { .. })
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/7", "thermostat@1", "{\"target_celsius\":100.0}") is Option.Some(AdapterError.InvalidCommand { .. })
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/7", "thermostat@1", "{\"mode\":\"heat\",\"target_celsius\":20.0,\"heat_setpoint_celsius\":22.0}") is Option.Some(AdapterError.InvalidCommand { .. })
+
+    // Read-only (writeable: false) refusals emit zero writes (PolicyDenied).
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/13", "thermostat@1", "{\"mode\":\"cool\",\"target_celsius\":22.0}") is Option.Some(AdapterError.PolicyDenied { .. })
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/14", "thermostat@1", "{\"mode\":\"cool\",\"target_celsius\":22.0}") is Option.Some(AdapterError.PolicyDenied { .. })
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/16", "on_off@1", "{\"on\":true}") is Option.Some(AdapterError.PolicyDenied { .. })
+    assert azwv_t_cmd_err(out1.state_json, "/zwave/node/17", "lock@1", "{\"locked\":true}") is Option.Some(AdapterError.PolicyDenied { .. })
+}
+
+test "azwv_test_node_ready_preserves_name_and_widens_without_unmount" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":6,\"name\":\"Nursery\",\"values\":[{\"commandClass\":49,\"property\":\"Air temperature\",\"value\":20.0}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    // node ready without "name" key preserves "Nursery" and widens humidity@1 without unmount.
+    let ready: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"node ready\",\"node\":{\"nodeId\":6,\"values\":[{\"commandClass\":49,\"property\":\"Air temperature\",\"value\":20.5},{\"commandClass\":49,\"property\":\"Humidity\",\"value\":48.0}]}}}"
+    let out2: AdapterOutput = zwave_step(out1.state_json, azwv_t_ws(ready), 310i64)?
+    assert azwv_t_count_unmounts(out2.effects, "/zwave/node/6") == 0u64
+    assert azwv_t_count_mounts(out2.effects, "/zwave/node/6") == 1u64
+    assert azwv_t_last_fact(out2.effects, "/zwave/node/6", "name@1") is Option.None
+    let st2: AzwvFullState = std.json.decode<AzwvFullState>(out2.state_json)?
+    assert st2.endpoints[0u64].node_name == "Nursery"
+    assert st2.endpoints[0u64].identity_gen == 1u64
+    assert azwv_str_vec_has(st2.endpoints[0u64].schemas_emitted, "humidity@1")
+
+    // Failed set_value result (success: true with status: 254) logs a warn and emits no EmitFact.
+    let fail_res: str = "{\"type\":\"result\",\"messageId\":99,\"success\":true,\"result\":{\"status\":254}}"
+    let out3: AdapterOutput = zwave_step(out2.state_json, azwv_t_ws(fail_res), 320i64)?
+    let saw_warn: bool = false
+    for i in 0u64..out3.effects.len() {
+        assert !(out3.effects[i] is AdapterEffect.EmitFact { .. })
+        if out3.effects[i] is AdapterEffect.Log { level, .. } {
+            if level == "warn" { saw_warn = true }
+        }
+    }
+    assert saw_warn
+}
+
+test "azwv_test_full_state_roundtrip_and_legacy_zwave_state_compat" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":7,\"name\":\"Office\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":1,\"value\":21.5,\"metadata\":{\"unit\":\"°C\",\"writeable\":true}}]}]",
+    )
+    let out1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    // Extended JSON still decodes cleanly as locked ZwaveState.
+    let pub_st: ZwaveState = std.json.decode<ZwaveState>(out1.state_json)?
+    assert pub_st.ws_host == "192.168.1.50"
+    assert pub_st.node_ids.len() == 1u64
+    assert pub_st.node_ids[0u64] == 7u32
+
+    // Legacy ZwaveState JSON (without endpoints field) is accepted cleanly by zwave_step.
+    let legacy: ZwaveState = ZwaveState {
+        ws_host: "127.0.0.1"
+        ws_port: 3000u16
+        connected: false
+        schema_version: 0u32
+        next_msg_id: 1u64
+        node_ids: []
+        mounted: true
+    }
+    let out_leg: AdapterOutput = zwave_step(std.json.encode(legacy), AdapterInput.Tick { timer_id: Option<str>.None }, 10i64)?
+    let dec_leg: ZwaveState = std.json.decode<ZwaveState>(out_leg.state_json)?
+    assert dec_leg.ws_host == "127.0.0.1"
+
+    // Pre-Wave-18b AzwvV1State JSON (with endpoints and init_msg_id, without pending_cmds) decodes cleanly.
+    let v1_json: str = "{\"ws_host\":\"10.0.0.5\",\"ws_port\":3000,\"connected\":true,\"schema_version\":30,\"next_msg_id\":5,\"node_ids\":[],\"mounted\":true,\"endpoints\":[],\"init_msg_id\":null}"
+    let out_v1: AdapterOutput = zwave_step(v1_json, AdapterInput.Tick { timer_id: Option<str>.Some("heartbeat") }, 20i64)?
+    let dec_v1: AzwvFullState = std.json.decode<AzwvFullState>(out_v1.state_json)?
+    assert dec_v1.ws_host == "10.0.0.5"
+    assert dec_v1.legacy_routes
+    assert dec_v1.pending_cmds.len() == 0u64
+}
+
+test "azwv_test_ws_connect_tls_close_and_set_api_schema_fallback" {
+    let init_out: AdapterOutput = zwave_init("{\"ws_host\":\"zwave.local\",\"ws_port\":3456,\"use_tls\":true}", 0i64)?
+    let t_conn: AdapterOutput = zwave_step(init_out.state_json, AdapterInput.Tick { timer_id: .Some("connect") }, 10i64)?
+    let saw_wss: bool = false
+    for i in 0u64..t_conn.effects.len() {
+        if t_conn.effects[i] is AdapterEffect.WsConnect { url, .. } {
+            if url == "wss://zwave.local:3456" { saw_wss = true }
+        }
+    }
+    assert saw_wss
+
+    // version -> initialize -> unknown_command -> set_api_schema -> success -> start_listening.
+    let ver: str = "{\"type\":\"version\",\"minSchemaVersion\":0,\"maxSchemaVersion\":40}"
+    let o_ver: AdapterOutput = zwave_step(t_conn.state_json, azwv_t_ws(ver), 100i64)?
+    let s_ver: Vec<str> = azwv_t_ws_sends(o_ver.effects)?
+    assert s_ver.len() == 1u64 && std.text.contains(s_ver[0u64], "\"command\":\"initialize\"")
+
+    let unk: str = "{\"type\":\"result\",\"messageId\":1,\"success\":false,\"errorCode\":\"unknown_command\"}"
+    let o_fb: AdapterOutput = zwave_step(o_ver.state_json, azwv_t_ws(unk), 110i64)?
+    assert !azwv_t_has_ws_close(o_fb.effects)
+    let s_fb: Vec<str> = azwv_t_ws_sends(o_fb.effects)?
+    assert s_fb.len() == 1u64
+    assert std.text.contains(s_fb[0u64], "\"command\":\"set_api_schema\"")
+    assert std.text.contains(s_fb[0u64], "\"schemaVersion\":40")
+
+    let ok_fb: str = "{\"type\":\"result\",\"messageId\":2,\"success\":true}"
+    let o_lst: AdapterOutput = zwave_step(o_fb.state_json, azwv_t_ws(ok_fb), 120i64)?
+    let s_lst: Vec<str> = azwv_t_ws_sends(o_lst.effects)?
+    assert s_lst.len() == 1u64 && std.text.contains(s_lst[0u64], "\"command\":\"start_listening\"")
+
+    // start_listening failure closes the WebSocket and schedules reconnect.
+    let lst_fail: str = "{\"type\":\"result\",\"messageId\":3,\"success\":false,\"errorCode\":\"server_error\"}"
+    let o_fail: AdapterOutput = zwave_step(o_lst.state_json, azwv_t_ws(lst_fail), 130i64)?
+    assert azwv_t_has_ws_close(o_fail.effects)
+    let st_fail: ZwaveState = std.json.decode<ZwaveState>(o_fail.state_json)?
+    assert !st_fail.connected
+
+    // Handshake timeout closes the WebSocket.
+    let o_hb: AdapterOutput = zwave_step(o_ver.state_json, AdapterInput.Tick { timer_id: .Some("heartbeat") }, 20_000_000_000i64)?
+    assert azwv_t_has_ws_close(o_hb.effects)
+    let st_hb: ZwaveState = std.json.decode<ZwaveState>(o_hb.state_json)?
+    assert !st_hb.connected
+
+    // Reconnect on a new conn_id emits WsClose on the stale conn_id and fails pending commands.
+    let snap: str = azwv_t_snapshot_msg(3u64, "[{\"nodeId\":2,\"name\":\"Lamp\",\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false}]}]")
+    let o_sn: AdapterOutput = zwave_step(o_lst.state_json, azwv_t_ws(snap), 140i64)?
+    let cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "c-drop"
+        path: "/zwave/node/2"
+        schema: "on_off@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }
+    let o_cmd: AdapterOutput = zwave_step(o_sn.state_json, cmd, 150i64)?
+    assert azwv_t_count_responds(o_cmd.effects) == 0u64
+    let o_disc: AdapterOutput = zwave_step(o_cmd.state_json, AdapterInput.Tick { timer_id: .Some("disconnect") }, 160i64)?
+    assert azwv_t_has_ws_close(o_disc.effects)
+    assert azwv_t_count_responds(o_disc.effects) == 1u64
+    let saw_disc_resp: bool = false
+    for i in 0u64..o_disc.effects.len() {
+        if o_disc.effects[i] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+            if correlation_id == "c-drop" && !ok && std.text.contains(payload_json, "disconnected") {
+                saw_disc_resp = true
+            }
+        }
+    }
+    assert saw_disc_resp
+}
+
+test "azwv_test_s2_security_class_validation_and_downgrade_refusal" {
+    let st_json: str = azwv_t_connected_state()?
+    // begin_inclusion with security_s2 uses Z-Wave JS wire code 4 (not 2).
+    let begin_cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "inc-1"
+        path: "/zwave/controller"
+        schema: "zwave.controller@1"
+        payload_json: "{\"action\":\"begin_inclusion\",\"strategy\":\"security_s2\"}"
+        deadline_ms: 5000u64
+    }
+    let o_inc: AdapterOutput = zwave_step(st_json, begin_cmd, 300i64)?
+    assert azwv_t_count_responds(o_inc.effects) == 0u64
+    let s_inc: Vec<str> = azwv_t_ws_sends(o_inc.effects)?
+    assert s_inc.len() == 1u64
+    assert std.text.contains(s_inc[0u64], "\"strategy\":4")
+    if azwv_t_last_fact(o_inc.effects, "/zwave/controller", "zwave.controller_status@1") is Option.Some(cs) {
+        assert std.text.contains(cs, "\"phase\":\"including\"")
+        assert std.text.contains(cs, "\"strategy\":\"security_s2\"")
+    } else {
+        assert false
+    }
+
+    // Grant prompt requests S2 Unauthenticated (0), Authenticated (1), Access Control (2).
+    let grant_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"grant security classes\",\"requested\":{\"securityClasses\":[2,1,0],\"clientSideAuth\":false}}}"
+    let o_ge: AdapterOutput = zwave_step(o_inc.state_json, azwv_t_ws(grant_ev), 310i64)?
+    if azwv_t_last_fact(o_ge.effects, "/zwave/controller", "zwave.controller_status@1") is Option.Some(cs) {
+        assert std.text.contains(cs, "\"phase\":\"awaiting_grant\"")
+        assert std.text.contains(cs, "\"s2_access_control\"")
+        assert std.text.contains(cs, "\"s2_authenticated\"")
+        assert std.text.contains(cs, "\"client_side_auth\":false")
+    } else {
+        assert false
+    }
+
+    // Dropping S2 Access Control or S2 Authenticated without allow_downgrade is refused.
+    let drop_ac: Option<AdapterError> = azwv_t_cmd_err(
+        o_ge.state_json,
+        "/zwave/controller",
+        "zwave.controller@1",
+        "{\"action\":\"grant_security_classes\",\"classes\":[\"s2_unauthenticated\",\"s2_authenticated\"]}",
+    )
+    assert drop_ac is Option.Some(AdapterError.PolicyDenied { .. })
+
+    let drop_auth: Option<AdapterError> = azwv_t_cmd_err(
+        o_ge.state_json,
+        "/zwave/controller",
+        "zwave.controller@1",
+        "{\"action\":\"grant_security_classes\",\"classes\":[\"s2_unauthenticated\",\"s2_access_control\"]}",
+    )
+    assert drop_auth is Option.Some(AdapterError.PolicyDenied { .. })
+
+    // Adding an unrequested class (s0_legacy) is refused even with allow_downgrade.
+    let extra_cls: Option<AdapterError> = azwv_t_cmd_err(
+        o_ge.state_json,
+        "/zwave/controller",
+        "zwave.controller@1",
+        "{\"action\":\"grant_security_classes\",\"classes\":[\"s2_access_control\",\"s0_legacy\"],\"allow_downgrade\":true}",
+    )
+    assert extra_cls is Option.Some(AdapterError.PolicyDenied { .. })
+
+    // Unknown class name or missing classes is rejected with InvalidCommand.
+    let bad_cls: Option<AdapterError> = azwv_t_cmd_err(
+        o_ge.state_json,
+        "/zwave/controller",
+        "zwave.controller@1",
+        "{\"action\":\"grant_security_classes\",\"classes\":[\"bogus\"]}",
+    )
+    assert bad_cls is Option.Some(AdapterError.InvalidCommand { .. })
+
+    // Cancelling while awaiting_grant sends cancel_secure_bootstrap_s2 (reason 6) and drops stale prompts.
+    let stop_cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "stop-1"
+        path: "/zwave/controller"
+        schema: "zwave.controller@1"
+        payload_json: "{\"action\":\"stop_inclusion\"}"
+        deadline_ms: 5000u64
+    }
+    let o_stop: AdapterOutput = zwave_step(o_ge.state_json, stop_cmd, 320i64)?
+    let s_stop: Vec<str> = azwv_t_ws_sends(o_stop.effects)?
+    assert s_stop.len() == 1u64
+    assert std.text.contains(s_stop[0u64], "controller.cancel_secure_bootstrap_s2")
+    assert std.text.contains(s_stop[0u64], "\"reason\":6")
+    let o_stale: AdapterOutput = zwave_step(o_stop.state_json, azwv_t_ws(grant_ev), 325i64)?
+    assert azwv_t_last_fact(o_stale.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+
+    // Explicit allow_downgrade: true sends inclusionGrant with numeric wire codes and waits for result.
+    let grant_ok: AdapterInput = AdapterInput.Command {
+        correlation_id: "gr-1"
+        path: "/zwave/controller"
+        schema: "zwave.controller@1"
+        payload_json: "{\"action\":\"grant_security_classes\",\"classes\":[\"s2_unauthenticated\"],\"allow_downgrade\":true}"
+        deadline_ms: 5000u64
+    }
+    let o_gr: AdapterOutput = zwave_step(o_ge.state_json, grant_ok, 330i64)?
+    assert azwv_t_count_responds(o_gr.effects) == 0u64
+    let s_gr: Vec<str> = azwv_t_ws_sends(o_gr.effects)?
+    assert s_gr.len() == 1u64
+    assert std.text.contains(s_gr[0u64], "\"inclusionGrant\":{\"securityClasses\":[0],\"clientSideAuth\":false}")
+
+    let gr_res: str = "{\"type\":\"result\",\"messageId\":3,\"success\":true}"
+    let o_gr_res: AdapterOutput = zwave_step(o_gr.state_json, azwv_t_ws(gr_res), 340i64)?
+    let saw_gr_resp: bool = false
+    for i in 0u64..o_gr_res.effects.len() {
+        if o_gr_res.effects[i] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+            if correlation_id == "gr-1" && ok && std.text.contains(payload_json, "\"phase\":\"bootstrapping\"") {
+                saw_gr_resp = true
+            }
+        }
+    }
+    assert saw_gr_resp
+}
+
+test "azwv_test_set_value_correlation_failure_multiwrite_and_timeout" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":2,\"name\":\"Lamp\",\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false}]},{\"nodeId\":7,\"name\":\"Therm\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":2,\"value\":25.0,\"metadata\":{\"unit\":\"°C\"}}]}]",
+    )
+    let m: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+
+    // Server error result correlates to Respond { ok: false, error_code: "node_dead" }.
+    let c1: AdapterInput = AdapterInput.Command {
+        correlation_id: "sw-err"
+        path: "/zwave/node/2"
+        schema: "on_off@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }
+    let o1: AdapterOutput = zwave_step(m.state_json, c1, 400i64)?
+    assert azwv_t_count_responds(o1.effects) == 0u64
+    let r1: str = "{\"type\":\"result\",\"messageId\":2,\"success\":false,\"errorCode\":\"node_dead\",\"message\":\"node is dead\"}"
+    let o1r: AdapterOutput = zwave_step(o1.state_json, azwv_t_ws(r1), 410i64)?
+    let saw_dead: bool = false
+    for i in 0u64..o1r.effects.len() {
+        if o1r.effects[i] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+            if correlation_id == "sw-err" && !ok && std.text.contains(payload_json, "node_dead") {
+                saw_dead = true
+            }
+        }
+    }
+    assert saw_dead
+
+    // Explicit device failure (success: true, status: 254) emits Respond { ok: false }.
+    let c2: AdapterInput = AdapterInput.Command {
+        correlation_id: "sw-rej"
+        path: "/zwave/node/2"
+        schema: "on_off@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }
+    let o2: AdapterOutput = zwave_step(o1r.state_json, c2, 420i64)?
+    let r2: str = "{\"type\":\"result\",\"messageId\":3,\"success\":true,\"result\":{\"status\":254}}"
+    let o2r: AdapterOutput = zwave_step(o2.state_json, azwv_t_ws(r2), 430i64)?
+    let saw_rej: bool = false
+    for i in 0u64..o2r.effects.len() {
+        if o2r.effects[i] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+            if correlation_id == "sw-rej" && !ok && std.text.contains(payload_json, "device_rejected") {
+                saw_rej = true
+            }
+        }
+    }
+    assert saw_rej
+
+    // Multi-write thermostat waits for both messageIds (4 and 5) before emitting Respond { ok: true }.
+    let ct: AdapterInput = AdapterInput.Command {
+        correlation_id: "th-multi"
+        path: "/zwave/node/7"
+        schema: "thermostat@1"
+        payload_json: "{\"mode\":\"cool\",\"target_celsius\":23.0}"
+        deadline_ms: 5000u64
+    }
+    let ot: AdapterOutput = zwave_step(o2r.state_json, ct, 500i64)?
+    assert azwv_t_count_responds(ot.effects) == 0u64
+    let ot1: AdapterOutput = zwave_step(ot.state_json, azwv_t_ws("{\"type\":\"result\",\"messageId\":4,\"success\":true}"), 510i64)?
+    assert azwv_t_count_responds(ot1.effects) == 0u64
+    let ot2: AdapterOutput = zwave_step(ot1.state_json, azwv_t_ws("{\"type\":\"result\",\"messageId\":5,\"success\":true}"), 520i64)?
+    assert azwv_t_count_responds(ot2.effects) == 1u64
+    if ot2.effects[0u64] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+        assert correlation_id == "th-multi"
+        assert ok
+        assert std.text.contains(payload_json, "\"mode\":\"cool\"")
+    } else {
+        assert false
+    }
+
+    // Timeout sweep on cmd_timeout tick emits Respond { ok: false, error_code: "timeout" }.
+    let c3: AdapterInput = AdapterInput.Command {
+        correlation_id: "sw-to"
+        path: "/zwave/node/2"
+        schema: "on_off@1"
+        payload_json: "{\"on\":false}"
+        deadline_ms: 1000u64
+    }
+    let o3: AdapterOutput = zwave_step(ot2.state_json, c3, 1_000_000i64)?
+    let o3_early: AdapterOutput = zwave_step(o3.state_json, AdapterInput.Tick { timer_id: .Some("cmd_timeout") }, 500_000_000i64)?
+    assert azwv_t_count_responds(o3_early.effects) == 0u64
+    let o3_late: AdapterOutput = zwave_step(o3_early.state_json, AdapterInput.Tick { timer_id: .Some("cmd_timeout") }, 2_000_000_000i64)?
+    let saw_to: bool = false
+    for i in 0u64..o3_late.effects.len() {
+        if o3_late.effects[i] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+            if correlation_id == "sw-to" && !ok && std.text.contains(payload_json, "timeout") {
+                saw_to = true
+            }
+        }
+    }
+    assert saw_to
+}
+
+test "azwv_test_route_rebuild_include_sleeping_status_and_legacy_fallback" {
+    let st_json: str = azwv_t_connected_state()?
+    // Snapshot resumes controller exclusion state.
+    let snap: str = "{\"type\":\"result\",\"messageId\":2,\"success\":true,\"result\":{\"state\":{\"controller\":{\"inclusionState\":2},\"nodes\":[]}}}"
+    let o_sn: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    assert azwv_t_last_fact(o_sn.effects, "/zwave/controller", "zwave.controller_status@1") == Option<str>.Some("{\"phase\":\"excluding\"}")
+
+    let ex_stop: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"exclusion stopped\"}}"
+    let o_idle: AdapterOutput = zwave_step(o_sn.state_json, azwv_t_ws(ex_stop), 310i64)?
+    if azwv_t_last_fact(o_idle.effects, "/zwave/controller", "zwave.controller_status@1") is Option.Some(cs) {
+        assert std.text.contains(cs, "\"phase\":\"idle\"")
+        assert std.text.contains(cs, "\"kind\":\"exclusion_stopped\"")
+    } else {
+        assert false
+    }
+
+    // begin_rebuilding_routes forwards includeSleeping: true and falls back to begin_healing_network on unknown_command.
+    let rb_cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "rb-1"
+        path: "/zwave/controller"
+        schema: "zwave.controller@1"
+        payload_json: "{\"action\":\"begin_rebuilding_routes\",\"include_sleeping\":true}"
+        deadline_ms: 5000u64
+    }
+    let o_rb: AdapterOutput = zwave_step(o_idle.state_json, rb_cmd, 320i64)?
+    let s_rb: Vec<str> = azwv_t_ws_sends(o_rb.effects)?
+    assert s_rb.len() == 1u64
+    assert std.text.contains(s_rb[0u64], "controller.begin_rebuilding_routes")
+    assert std.text.contains(s_rb[0u64], "\"includeSleeping\":true")
+
+    let unk: str = "{\"type\":\"result\",\"messageId\":2,\"success\":false,\"errorCode\":\"unknown_command\"}"
+    let o_leg: AdapterOutput = zwave_step(o_rb.state_json, azwv_t_ws(unk), 330i64)?
+    assert azwv_t_count_responds(o_leg.effects) == 0u64
+    let s_leg: Vec<str> = azwv_t_ws_sends(o_leg.effects)?
+    assert s_leg.len() == 1u64 && std.text.contains(s_leg[0u64], "controller.begin_healing_network")
+
+    let prog_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"rebuild routes progress\",\"progress\":{\"3\":\"pending\",\"2\":\"done\"}}}"
+    let o_prog: AdapterOutput = zwave_step(o_leg.state_json, azwv_t_ws(prog_ev), 340i64)?
+    assert azwv_t_last_fact(o_prog.effects, "/zwave/controller", "zwave.controller_status@1")
+        == Option<str>.Some("{\"phase\":\"rebuilding_routes\",\"route_progress\":{\"2\":\"done\",\"3\":\"pending\"},\"last\":{\"kind\":\"exclusion_stopped\"}}")
+
+    let done_ev: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"rebuild routes done\",\"result\":{\"2\":\"done\",\"3\":\"failed\"}}}"
+    let o_done: AdapterOutput = zwave_step(o_prog.state_json, azwv_t_ws(done_ev), 350i64)?
+    assert azwv_t_last_fact(o_done.effects, "/zwave/controller", "zwave.controller_status@1")
+        == Option<str>.Some("{\"phase\":\"idle\",\"last\":{\"kind\":\"routes_rebuilt\",\"result\":{\"2\":\"done\",\"3\":\"failed\"}}}")
+}
+
+test "azwv_test_replace_hardware_rotates_thing_id_and_preserves_after_remove" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap1: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":4,\"name\":\"Old Plug\",\"ready\":true,\"manufacturerId\":1,\"productType\":2,\"productId\":3,\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false}]}]",
+    )
+    let o1: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap1), 300i64)?
+    assert azwv_t_count_replace_hw(o1.effects) == 0u64
+
+    // Hardware swap emits ReplaceHardware (32-hex distinct UUIDs) strictly before UnmountDevice and MountDevice.
+    let snap2: str = azwv_t_snapshot_msg(
+        3u64,
+        "[{\"nodeId\":4,\"name\":\"New Plug\",\"ready\":true,\"manufacturerId\":1,\"productType\":2,\"productId\":99,\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":true}]}]",
+    )
+    let o2: AdapterOutput = zwave_step(o1.state_json, azwv_t_ws(snap2), 310i64)?
+    let rh_idx: i64 = -1i64
+    let um_idx: i64 = -1i64
+    let mt_idx: i64 = -1i64
+    let gen2_id: str = ""
+    for i in 0u64..o2.effects.len() {
+        match o2.effects[i] {
+            AdapterEffect.ReplaceHardware { old_id, new_id } => {
+                assert old_id.len() == 32u64
+                assert new_id.len() == 32u64
+                assert old_id != new_id
+                gen2_id = new_id.clone()
+                rh_idx = i.to_i64()
+            }
+            AdapterEffect.UnmountDevice { path } => {
+                if path == "/zwave/node/4" { um_idx = i.to_i64() }
+            }
+            AdapterEffect.MountDevice { path, .. } => {
+                if path == "/zwave/node/4" { mt_idx = i.to_i64() }
+            }
+            _ => {}
+        }
+    }
+    assert rh_idx >= 0i64 && um_idx > rh_idx && mt_idx > um_idx
+
+    // node removed emits ReplaceHardware and retires gen 2; re-adding node 4 starts at identity_gen 3.
+    let rem: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"node removed\",\"nodeId\":4}}"
+    let o_rem: AdapterOutput = zwave_step(o2.state_json, azwv_t_ws(rem), 320i64)?
+    assert azwv_t_count_replace_hw(o_rem.effects) == 1u64
+    let readd: str = "{\"type\":\"event\",\"event\":{\"source\":\"controller\",\"event\":\"node added\",\"node\":{\"nodeId\":4,\"name\":\"Third Plug\",\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false}]}}}"
+    let o_re: AdapterOutput = zwave_step(o_rem.state_json, azwv_t_ws(readd), 330i64)?
+    let st_re: AzwvFullState = std.json.decode<AzwvFullState>(o_re.state_json)?
+    assert st_re.endpoints.len() == 1u64
+    assert st_re.endpoints[0u64].identity_gen == 3u64
+    assert azwv_endpoint_thing_id_hex(4u32, 0u16, 3u64) != gen2_id
+
+    // source:"node" ready event with nodeState widens without unmount or ReplaceHardware.
+    let rdy: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"ready\",\"nodeId\":4,\"nodeState\":{\"nodeId\":4,\"values\":[{\"commandClass\":37,\"property\":\"currentValue\",\"value\":false},{\"commandClass\":49,\"property\":\"Air temperature\",\"value\":22.0}]}}}"
+    let o_rdy: AdapterOutput = zwave_step(o_re.state_json, azwv_t_ws(rdy), 340i64)?
+    assert azwv_t_count_replace_hw(o_rdy.effects) == 0u64
+    assert azwv_t_count_unmounts(o_rdy.effects, "/zwave/node/4") == 0u64
+}
+
+test "azwv_test_w5a_cover_position_and_celsius_aliases" {
+    let st_json: str = azwv_t_connected_state()?
+    let snap: str = azwv_t_snapshot_msg(
+        2u64,
+        "[{\"nodeId\":20,\"name\":\"Blind\",\"values\":[{\"commandClass\":106,\"property\":\"currentValue\",\"value\":0}]},{\"nodeId\":7,\"name\":\"Therm\",\"values\":[{\"commandClass\":64,\"property\":\"mode\",\"value\":1,\"metadata\":{\"writeable\":true}},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":1,\"value\":20.0,\"metadata\":{\"unit\":\"°C\",\"writeable\":true}},{\"commandClass\":67,\"property\":\"setpoint\",\"propertyKey\":2,\"value\":25.0,\"metadata\":{\"unit\":\"°C\",\"writeable\":true}}]}]",
+    )
+    let o0: AdapterOutput = zwave_step(st_json, azwv_t_ws(snap), 300i64)?
+    if azwv_t_last_fact(o0.effects, "/zwave/node/20", "cover@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_str(doc, "state") == Option<str>.Some("closed")
+        assert azwv_obj_f64(doc, "position") == Option<f64>.Some(0.0f64)
+    } else {
+        assert false
+    }
+
+    let ev_mid: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":20,\"args\":{\"commandClass\":106,\"property\":\"currentValue\",\"newValue\":50}}}"
+    let o_mid: AdapterOutput = zwave_step(o0.state_json, azwv_t_ws(ev_mid), 310i64)?
+    if azwv_t_last_fact(o_mid.effects, "/zwave/node/20", "cover@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_str(doc, "state") == Option<str>.Some("open")
+        if azwv_obj_f64(doc, "position") is Option.Some(pv) {
+            assert std.f64.abs(pv - (50.0f64 / 99.0f64)) < 0.0001f64
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let ev_max: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":20,\"args\":{\"commandClass\":106,\"property\":\"currentValue\",\"newValue\":99}}}"
+    let o_max: AdapterOutput = zwave_step(o_mid.state_json, azwv_t_ws(ev_max), 320i64)?
+    if azwv_t_last_fact(o_max.effects, "/zwave/node/20", "cover@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_str(doc, "state") == Option<str>.Some("open")
+        assert azwv_obj_f64(doc, "position") == Option<f64>.Some(1.0f64)
+    } else {
+        assert false
+    }
+
+    let ev_100: str = "{\"type\":\"event\",\"event\":{\"source\":\"node\",\"event\":\"value updated\",\"nodeId\":20,\"args\":{\"commandClass\":106,\"property\":\"currentValue\",\"newValue\":100}}}"
+    let o_100: AdapterOutput = zwave_step(o_mid.state_json, azwv_t_ws(ev_100), 325i64)?
+    if azwv_t_last_fact(o_100.effects, "/zwave/node/20", "cover@1") is Option.Some(raw) {
+        let doc: std.json.Value = std.json.decode_value_bytes(raw, 16u64)?
+        assert azwv_obj_str(doc, "state") == Option<str>.Some("open")
+        assert azwv_obj_f64(doc, "position") == Option<f64>.Some(1.0f64)
+    } else {
+        assert false
+    }
+
+    let cmd_heat: AdapterInput = AdapterInput.Command {
+        correlation_id: "hc1"
+        path: "/zwave/node/7"
+        schema: "thermostat.request@1"
+        payload_json: "{\"heat_celsius\":19.5}"
+        deadline_ms: 5000u64
+    }
+    let oh: AdapterOutput = zwave_step(o0.state_json, cmd_heat, 330i64)?
+    let sh: Vec<str> = azwv_t_ws_sends(oh.effects)?
+    assert sh.len() == 1u64
+    assert std.text.contains(sh[0u64], "\"propertyKey\":1")
+    let hd: std.json.Value = std.json.decode_value_bytes(sh[0u64], 16u64)?
+    assert azwv_obj_f64(hd, "value") == Option<f64>.Some(19.5f64)
+
+    let cmd_cool: AdapterInput = AdapterInput.Command {
+        correlation_id: "cc1"
+        path: "/zwave/node/7"
+        schema: "thermostat.request@1"
+        payload_json: "{\"cool_celsius\":24.5}"
+        deadline_ms: 5000u64
+    }
+    let oc: AdapterOutput = zwave_step(oh.state_json, cmd_cool, 340i64)?
+    let sc: Vec<str> = azwv_t_ws_sends(oc.effects)?
+    assert sc.len() == 1u64
+    assert std.text.contains(sc[0u64], "\"propertyKey\":2")
+    let cd: std.json.Value = std.json.decode_value_bytes(sc[0u64], 16u64)?
+    assert azwv_obj_f64(cd, "value") == Option<f64>.Some(24.5f64)
+
+    assert azwv_t_cmd_err(o0.state_json, "/zwave/node/7", "thermostat@1", "{\"heat_setpoint_celsius\":19.0,\"heat_celsius\":22.0}") is Option.Some(AdapterError.InvalidCommand { .. })
+    assert azwv_t_cmd_err(o0.state_json, "/zwave/node/7", "thermostat@1", "{\"cool_celsius\":24.0,\"cool_c\":26.0}") is Option.Some(AdapterError.InvalidCommand { .. })
+}

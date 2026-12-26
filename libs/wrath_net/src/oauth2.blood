@@ -1,0 +1,306 @@
+namespace wrath_net
+
+/// Maximum OAuth2 token lifetime or refresh skew accepted (365 days in seconds).
+pub const NET_OAUTH2_MAX_LIFETIME_SECS: u64 = 31_536_000u64
+
+/// Maximum OAuth2 token lifetime or refresh skew accepted (365 days in milliseconds).
+pub const NET_OAUTH2_MAX_LIFETIME_MS: i64 = 31_536_000_000i64
+
+/// Default OAuth2 token lifetime in seconds when `expires_in` is omitted (1 hour).
+priv const NT_OA_DEFAULT_LIFETIME_SECS: u64 = 3600u64
+
+/// Milliseconds per second for OAuth2 timestamp conversions.
+priv const NT_OA_MS_PER_SEC: i64 = 1000i64
+
+/// Lower bound of the Unix-epoch-seconds detection band (2001-09-09T01:46:40Z).
+priv const NT_OA_EPOCH_SEC_MIN: i64 = 1_000_000_000i64
+
+/// Exclusive upper bound of the Unix-epoch-seconds detection band (5138-11-16T09:46:40Z).
+priv const NT_OA_EPOCH_SEC_MAX: i64 = 100_000_000_000i64
+
+/// Maximum JSON nesting depth allowed when decoding an OAuth2 token response.
+priv const NT_OA_MAX_JSON_DEPTH: u64 = 16u64
+
+/// Maximum sanitized OAuth2 error code length surfaced in `NetError.Malformed`.
+priv const NT_OA_MAX_ERR_CODE_LEN: u64 = 64u64
+
+/// Parsed OAuth2 token endpoint response. Intentionally omits `Show` to avoid leaking raw tokens.
+@derive(Eq)
+pub struct OAuthTokenResult {
+    pub access_token: str
+    pub refresh_token: Option<str>
+    pub token_type: str
+    pub scope: Option<str>
+    pub expires_in_secs: u64
+    pub expires_at_ms: i64
+}
+
+/// Converts a Unix-epoch timestamp from seconds to milliseconds when inside the seconds band.
+/// Leaves small relative test values (< 1e9) and millisecond timestamps (>= 1e11) unchanged.
+priv fn nt_oa_normalize_epoch_ms(ts: i64) -> i64 {
+    if ts >= NT_OA_EPOCH_SEC_MIN && ts < NT_OA_EPOCH_SEC_MAX {
+        ts * NT_OA_MS_PER_SEC
+    } else {
+        ts
+    }
+}
+
+/// Parses a non-negative integer ASCII `expires_in` literal, clamping huge digit strings to 365 days.
+priv fn nt_oa_parse_expires_in(raw: str) -> u64 fails { NetError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail NetError.Malformed { detail: "empty OAuth2 expires_in" }
+    }
+    let acc: u64 = 0u64
+    let saturated: bool = false
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail NetError.Malformed { detail: "invalid OAuth2 expires_in" }
+        }
+        if !saturated {
+            let d: u64 = (b - 48u8).to_u64()
+            let next: u64 = acc * 10u64 + d
+            if next >= NET_OAUTH2_MAX_LIFETIME_SECS {
+                acc = NET_OAUTH2_MAX_LIFETIME_SECS
+                saturated = true
+            } else {
+                acc = next
+            }
+        }
+    }
+    acc
+}
+
+/// Returns true if `code` is a short printable ASCII token safe to include in an error detail.
+priv fn nt_oa_is_safe_err_code(code: str) -> bool {
+    let n: u64 = code.len()
+    if n == 0u64 || n > NT_OA_MAX_ERR_CODE_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = code.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true when an OAuth2 token expiring at `expires_at_ms` should be refreshed at `now_ms`.
+/// Normalizes Unix-epoch seconds vs milliseconds safely, clamps skew and lifetime to 365 days,
+/// uses saturating arithmetic, and fails closed (`true`) on non-positive expiry or negative clock.
+pub fn oauth2_needs_refresh(expires_at_ms: i64, now_ms: i64, skew_ms: i64) -> bool {
+    if expires_at_ms <= 0i64 || now_ms < 0i64 {
+        return true
+    }
+    let norm_exp: i64 = nt_oa_normalize_epoch_ms(expires_at_ms)
+    let norm_now: i64 = nt_oa_normalize_epoch_ms(now_ms)
+    let eff_skew: i64 = if skew_ms <= 0i64 {
+        0i64
+    } else if skew_ms > NET_OAUTH2_MAX_LIFETIME_MS {
+        NET_OAUTH2_MAX_LIFETIME_MS
+    } else {
+        skew_ms
+    }
+    let max_exp: i64 = std.i64.saturating_add(norm_now, NET_OAUTH2_MAX_LIFETIME_MS)
+    let eff_exp: i64 = std.num.min<i64>(norm_exp, max_exp)
+    let refresh_at: i64 = std.i64.saturating_sub(eff_exp, eff_skew)
+    norm_now >= refresh_at
+}
+
+/// Builds an `application/x-www-form-urlencoded` OAuth2 `refresh_token` grant body.
+/// Omits `client_secret` when empty (for public/PKCE clients).
+pub fn oauth2_build_refresh_body(refresh_token: str, client_id: str, client_secret: str) -> str {
+    let cap: u64 = 56u64 + refresh_token.len() + client_id.len() + client_secret.len()
+    let out: str = std.text.with_capacity(cap)
+    out.push("grant_type=refresh_token&refresh_token=")
+    std.url.encode_form(mut out, refresh_token)
+    out.push("&client_id=")
+    std.url.encode_form(mut out, client_id)
+    if client_secret.len() > 0u64 {
+        out.push("&client_secret=")
+        std.url.encode_form(mut out, client_secret)
+    }
+    out
+}
+
+/// Parses an RFC 6749 OAuth2 JSON token response into `OAuthTokenResult`.
+/// Clamps `expires_in` to 365 days, rejects CR/LF/NUL in tokens, and never echoes raw token values.
+pub fn oauth2_parse_token_response(body: str, now_ms: i64) -> OAuthTokenResult fails { NetError } {
+    if body.len() > NET_DEFAULT_MAX_BODY_BYTES {
+        fail NetError.BodyTooLarge { len: body.len(), limit: NET_DEFAULT_MAX_BODY_BYTES }
+    }
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(body, NT_OA_MAX_JSON_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail NetError.Malformed { detail: "invalid OAuth2 token JSON" }
+    }
+    let access_token: Option<str> = Option<str>.None
+    let refresh_token: Option<str> = Option<str>.None
+    let seen_refresh: bool = false
+    let token_type: str = "Bearer"
+    let seen_token_type: bool = false
+    let scope: Option<str> = Option<str>.None
+    let seen_scope: bool = false
+    let expires_in_secs: u64 = NT_OA_DEFAULT_LIFETIME_SECS
+    let seen_expires_in: bool = false
+    let error_code: Option<str> = Option<str>.None
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "access_token" {
+                    if access_token is Option.Some { .. } {
+                        fail NetError.Malformed { detail: "duplicate OAuth2 access_token" }
+                    }
+                    match vs[i] {
+                        std.json.Value.Str { value } => {
+                            if value.len() == 0u64 || nt_has_ctl_crlf_nul(value) {
+                                fail NetError.Malformed { detail: "invalid OAuth2 access_token" }
+                            }
+                            access_token = Option<str>.Some(value.clone())
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail NetError.Malformed { detail: "OAuth2 access_token must be a string" }
+                        }
+                    }
+                } else if k == "refresh_token" {
+                    if seen_refresh {
+                        fail NetError.Malformed { detail: "duplicate OAuth2 refresh_token" }
+                    }
+                    seen_refresh = true
+                    match vs[i] {
+                        std.json.Value.Null => {}
+                        std.json.Value.Str { value } => {
+                            if value.len() > 0u64 {
+                                if nt_has_ctl_crlf_nul(value) {
+                                    fail NetError.Malformed { detail: "invalid OAuth2 refresh_token" }
+                                }
+                                refresh_token = Option<str>.Some(value.clone())
+                            }
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail NetError.Malformed { detail: "OAuth2 refresh_token must be a string or null" }
+                        }
+                    }
+                } else if k == "token_type" {
+                    if seen_token_type {
+                        fail NetError.Malformed { detail: "duplicate OAuth2 token_type" }
+                    }
+                    seen_token_type = true
+                    match vs[i] {
+                        std.json.Value.Null => {}
+                        std.json.Value.Str { value } => {
+                            if value.len() == 0u64 || nt_has_ctl_crlf_nul(value) {
+                                fail NetError.Malformed { detail: "invalid OAuth2 token_type" }
+                            }
+                            token_type = value.clone()
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail NetError.Malformed { detail: "OAuth2 token_type must be a string or null" }
+                        }
+                    }
+                } else if k == "scope" {
+                    if seen_scope {
+                        fail NetError.Malformed { detail: "duplicate OAuth2 scope" }
+                    }
+                    seen_scope = true
+                    match vs[i] {
+                        std.json.Value.Null => {}
+                        std.json.Value.Str { value } => {
+                            scope = Option<str>.Some(value.clone())
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail NetError.Malformed { detail: "OAuth2 scope must be a string or null" }
+                        }
+                    }
+                } else if k == "expires_in" {
+                    if seen_expires_in {
+                        fail NetError.Malformed { detail: "duplicate OAuth2 expires_in" }
+                    }
+                    seen_expires_in = true
+                    match vs[i] {
+                        std.json.Value.Null => {}
+                        std.json.Value.Number { value } => {
+                            expires_in_secs = nt_oa_parse_expires_in(value.text)?
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {
+                            fail NetError.Malformed { detail: "OAuth2 expires_in must be an integer" }
+                        }
+                    }
+                } else if k == "error" {
+                    match vs[i] {
+                        std.json.Value.Str { value } => {
+                            if value.len() > 0u64 {
+                                error_code = Option<str>.Some(value.clone())
+                            }
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => {}
+                    }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail NetError.Malformed { detail: "OAuth2 token response must be a JSON object" }
+        }
+    }
+    if error_code is Option.Some(code) {
+        if nt_oa_is_safe_err_code(code) {
+            fail NetError.Malformed { detail: "OAuth2 token error: ${code}" }
+        }
+        fail NetError.Malformed { detail: "OAuth2 token endpoint returned error" }
+    }
+    let tok: str = match move access_token {
+        Option.Some(t) => move t
+        Option.None => fail NetError.Malformed { detail: "missing OAuth2 access_token" }
+    }
+    let norm_now: i64 = nt_oa_normalize_epoch_ms(now_ms)
+    let lifetime_ms: i64 = expires_in_secs.to_i64() * NT_OA_MS_PER_SEC
+    let expires_at_ms: i64 = std.i64.saturating_add(norm_now, lifetime_ms)
+    OAuthTokenResult {
+        access_token: move tok
+        refresh_token: move refresh_token
+        token_type: move token_type
+        scope: move scope
+        expires_in_secs: expires_in_secs
+        expires_at_ms: expires_at_ms
+    }
+}
+
+/// Zeroizes the secret `access_token` and optional `refresh_token` fields in place.
+pub fn oauth2_token_zeroize(mut tok: OAuthTokenResult) {
+    std.text.zeroize(mut tok.access_token)
+    let old_rt: Option<str> = std.mem.replace<Option<str>>(mut tok.refresh_token, Option<str>.None)
+    match move old_rt {
+        Option.Some(rt) => std.text.zeroize(mut rt)
+        Option.None => {}
+    }
+}

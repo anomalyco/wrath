@@ -1,0 +1,941 @@
+namespace wrathd
+
+/// Applies exponential backoff to adapter at idx after a step or dispatch failure.
+priv fn dm_record_adapter_error(
+    mut state: DaemonState,
+    idx: u64,
+    adapter_id: str,
+    now_ns: i64,
+    detail: str,
+) fails { DaemonError } {
+    let inst = try {
+        state.adapters.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter index out of bounds" }
+    }
+    let bo_cfg = wrath_sdk.backoff_default()
+    let delay_ms = wrath_sdk.backoff_next_ms(mut inst.backoff, bo_cfg, now_ns.to_u64() ^ idx)
+    inst.error_count = std.u32.saturating_add(inst.error_count, 1u32)
+    let next_ns: i64 = std.i64.saturating_add(now_ns, dm_ms_to_ns(delay_ms))
+    inst.next_tick_ns = next_ns
+    try {
+        state.adapters.insert(idx, move inst)?
+    } catch {
+        std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter insert out of bounds" }
+    }
+    let retry_ms: Option<i64> = if next_ns > 0i64 {
+        Option<i64>.Some(next_ns / 1_000_000i64)
+    } else {
+        Option<i64>.None
+    }
+    dm_update_integration_status(mut state, adapter_id, "retrying", detail, retry_ms, now_ns)
+    dm_push_log(mut state, "error", adapter_id, detail)
+}
+
+/// Upserts a named one-shot timer `(adapter_id, timer_id, due_ns)` into `state.scheduled_timers`.
+priv fn dm_upsert_adapter_timer(mut state: DaemonState, adapter_id: str, timer_id: str, due_ns: i64) {
+    let empty: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
+    let prev = std.mem.replace<Vec<DmAdapterTimer>>(mut state.scheduled_timers, move empty)
+    let next: Vec<DmAdapterTimer> = Vec.with_capacity<DmAdapterTimer>(prev.len() + 1u64)
+    let replaced = false
+    for i in 0u64..prev.len() {
+        let t = prev[i]
+        if t.adapter_id == adapter_id && t.timer_id == timer_id {
+            if !replaced {
+                next.push(DmAdapterTimer {
+                    adapter_id: adapter_id.clone()
+                    timer_id: timer_id.clone()
+                    due_ns: due_ns
+                })
+                replaced = true
+            }
+        } else {
+            next.push(DmAdapterTimer {
+                adapter_id: t.adapter_id.clone()
+                timer_id: t.timer_id.clone()
+                due_ns: t.due_ns
+            })
+        }
+    }
+    if !replaced && next.len() < DM_MAX_SCHEDULED_TIMERS {
+        next.push(DmAdapterTimer {
+            adapter_id: adapter_id.clone()
+            timer_id: timer_id.clone()
+            due_ns: due_ns
+        })
+    }
+    state.scheduled_timers = move next
+}
+
+/// Returns the earliest pending `due_ns` among named timers registered for `adapter_id`, if any.
+priv fn dm_earliest_adapter_timer_ns(state: DaemonState, adapter_id: str) -> Option<i64> {
+    let best: Option<i64> = Option<i64>.None
+    for i in 0u64..state.scheduled_timers.len() {
+        let t = state.scheduled_timers[i]
+        if t.adapter_id == adapter_id {
+            match best {
+                .None => { best = Option<i64>.Some(t.due_ns) }
+                .Some(cur) => {
+                    if t.due_ns < cur {
+                        best = Option<i64>.Some(t.due_ns)
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Steps one adapter instance with `AdapterInput.Tick { timer_id: timer_id_opt }`, dispatching all
+/// effects (preserving `ScheduleTimer` effects even if a non-timer effect fails).
+priv fn dm_step_single_adapter_tick(
+    mut state: DaemonState,
+    idx: u64,
+    adapter_id: str,
+    timer_id_opt: Option<str>,
+    now_ns: i64,
+    default_delay_ns: i64,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    let state_json = state.adapters[idx].state_json.clone()
+    let tick_in = wrath_adapters.AdapterInput.Tick { timer_id: timer_id_opt.clone() }
+    let step_res: Result<wrath_adapters.AdapterOutput, DaemonError> = try dm_step_adapter_by_id(
+        adapter_id,
+        state_json,
+        tick_in,
+        now_ns,
+    )
+    match step_res {
+        Result.Err { error } => {
+            let msg = std.text.show(error)
+            dm_record_adapter_error(mut state, idx, adapter_id, now_ns, msg)?
+            dm_mark_adapter_status_from_tick(mut state, adapter_id, false, msg, now_ns)
+        }
+        Result.Ok { value: out } => {
+            let persisted_state = dm_persist_adapter_state(mut state, adapter_id, out.state_json, now_ns)
+            let inst = try {
+                state.adapters.remove(idx)?
+            } catch {
+                std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter index out of bounds" }
+            }
+            inst.state_json = move persisted_state
+            wrath_sdk.backoff_reset(mut inst.backoff, wrath_sdk.backoff_default())
+            inst.error_count = 0u32
+            inst.next_tick_ns = std.i64.saturating_add(now_ns, default_delay_ns)
+            try {
+                state.adapters.insert(idx, move inst)?
+            } catch {
+                std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter insert out of bounds" }
+            }
+            let corrs = dm_collect_batch_correlations(state, adapter_id, out.effects, now_ns)
+            let done: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+            let had_eff_err = false
+            for j in 0u64..out.effects.len() {
+                if had_eff_err && !(out.effects[j] is wrath_adapters.AdapterEffect.ScheduleTimer { .. }) {
+                    continue
+                }
+                let eff_res: Result<(), DaemonError> = try dm_dispatch_adapter_effect_step(mut state, adapter_id, out.effects, j, corrs, mut done, now_ns, 0u8)
+                match eff_res {
+                    Result.Ok { .. } => {}
+                    Result.Err { error } => {
+                        if !had_eff_err {
+                            let msg = std.text.show(error)
+                            dm_record_adapter_error(mut state, idx, adapter_id, now_ns, msg)?
+                            dm_mark_adapter_status_from_tick(mut state, adapter_id, false, msg, now_ns)
+                            had_eff_err = true
+                        }
+                    }
+                }
+            }
+            if state.adapters[idx].error_count == 0u32 {
+                let serial_missing_msg: Option<str> = if adapter_id == "insteon"
+                    && !state.config.shadow
+                    && state.insteon_serial is Option.None
+                    && state.insteon_serial_path.len() > 0u64
+                {
+                    let sp = state.insteon_serial_path.clone()
+                    match (try wrath_hw.serial_open(wrath_hw.serial_config_plm_default(sp))) {
+                        Result.Ok { value: port } => {
+                            state.insteon_serial = Option<wrath_hw.SerialPort>.Some(move port)
+                            Option<str>.None
+                        }
+                        Result.Err { error } => Option<str>.Some("could not open serial port '$sp': ${std.text.show(error)}")
+                    }
+                } else {
+                    Option<str>.None
+                }
+                match move serial_missing_msg {
+                    .Some(smsg) => {
+                        dm_record_adapter_error(mut state, idx, adapter_id, now_ns, smsg)?
+                        dm_mark_adapter_status_from_tick(mut state, adapter_id, false, smsg, now_ns)
+                    }
+                    .None => {
+                        if dm_earliest_adapter_timer_ns(state, adapter_id) is .Some(earliest) {
+                            dm_set_adapter_next_tick(mut state, adapter_id, earliest)?
+                        }
+                        dm_mark_adapter_status_from_tick(mut state, adapter_id, true, "", now_ns)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs one scheduler pass: pops and delivers every due named adapter timer with
+/// `AdapterInput.Tick { timer_id: Some(timer_id) }`, then ticks enabled adapters that have no
+/// pending named timers whose `next_tick_ns <= now_ns` with `timer_id: None`.
+priv fn dm_tick_adapters(
+    mut state: DaemonState,
+    now_ns: i64,
+) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    dm_sync_safety_profile_from_config(mut state)
+    let ticked: u64 = 0u64
+    let default_delay_ns = dm_ms_to_ns(state.config.tick_interval_ms)
+    let adapters_with_named: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let empty_timers: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
+    let all_timers = std.mem.replace<Vec<DmAdapterTimer>>(mut state.scheduled_timers, move empty_timers)
+    let due_timers: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
+    let keep_timers: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
+    for i in 0u64..all_timers.len() {
+        let t = all_timers[i]
+        let _ = adapters_with_named.insert(t.adapter_id.clone())
+        let is_enabled = match dm_find_adapter_index(state, t.adapter_id) {
+            .Some(idx) => state.adapters[idx].enabled
+            .None => false
+        }
+        let copy_t = DmAdapterTimer {
+            adapter_id: t.adapter_id.clone()
+            timer_id: t.timer_id.clone()
+            due_ns: t.due_ns
+        }
+        if is_enabled && t.due_ns <= now_ns {
+            due_timers.push(move copy_t)
+        } else if dm_find_adapter_index(state, t.adapter_id) is .Some(_) {
+            keep_timers.push(move copy_t)
+        }
+    }
+    state.scheduled_timers = move keep_timers
+
+    for i in 0u64..due_timers.len() {
+        let dt = due_timers[i]
+        if dm_find_adapter_index(state, dt.adapter_id) is .Some(idx) {
+            if state.adapters[idx].enabled {
+                ticked += 1u64
+                dm_step_single_adapter_tick(
+                    mut state,
+                    idx,
+                    dt.adapter_id,
+                    Option<str>.Some(dt.timer_id.clone()),
+                    now_ns,
+                    default_delay_ns,
+                )?
+            }
+        }
+    }
+
+    let count: u64 = state.adapters.len()
+    for i in 0u64..count {
+        let adapter_id = state.adapters[i].adapter_id.clone()
+        let inst_next: i64 = state.adapters[i].next_tick_ns
+        let retry_due: bool = state.adapters[i].error_count > 0u32 && inst_next > 0i64 && now_ns >= inst_next
+        if !state.adapters[i].enabled
+            || (!retry_due && adapters_with_named.contains(adapter_id))
+            || inst_next > now_ns
+        {
+            continue
+        }
+        ticked += 1u64
+        dm_step_single_adapter_tick(
+            mut state,
+            i,
+            adapter_id,
+            Option<str>.None,
+            now_ns,
+            default_delay_ns,
+        )?
+    }
+    ticked
+}
+/// Drains queued BusFacts to reactive adapters (`adaptive_lighting`, `sun`) and queued Commands to owners.
+priv fn dm_dispatch_pending_queues(mut state: DaemonState, now_ns: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, wrath_hw.WrathHwSys }
+{
+    dm_sync_safety_profile_from_config(mut state)
+    dm_reload_root_bearer_token(mut state)
+    dm_flush_deferred_flow_requests(mut state, now_ns)
+    if state.api.homekit_pairing_window_open || state.homekit.pairing_window_open || !state.homekit.pairings.is_empty() {
+        dm_sync_homekit_api_state_at(mut state, now_ns)
+    }
+    let empty_facts: Vec<DmPendingBusFact> = Vec.new<DmPendingBusFact>()
+    let facts = std.mem.replace<Vec<DmPendingBusFact>>(mut state.pending_bus_facts, move empty_facts)
+    for i in 0u64..facts.len() {
+        let bf = facts[i]
+        let targets: [str; 2] = ["adaptive_lighting", "sun"]
+        for t_idx in 0u64..2u64 {
+            let target_id = targets[t_idx]
+            if bf.source_id == target_id {
+                continue
+            }
+            if target_id == "sun" {
+                let is_clock_tick = bf.schema == "clock.tick@1" || bf.schema == "clock_tick@1"
+                let is_trusted_clock = bf.source_id == "clock"
+                    || bf.source_id == "/adapters/clock"
+                    || bf.source_id == "wrathd:system"
+                if !is_clock_tick || !is_trusted_clock {
+                    continue
+                }
+            }
+            if target_id == "adaptive_lighting"
+                && (bf.schema == "sun@1" || bf.schema == "sun.transition@1")
+                && bf.source_id != "sun"
+                && bf.source_id != "/adapters/sun"
+                && bf.source_id != "wrathd:system"
+            {
+                continue
+            }
+            let n_adapters: u64 = state.adapters.len()
+            for ai in 0u64..n_adapters {
+                if ai >= state.adapters.len() || state.adapters[ai].adapter_id != target_id || !state.adapters[ai].enabled {
+                    continue
+                }
+                let inp = wrath_adapters.AdapterInput.BusFact {
+                    path: bf.path.clone()
+                    schema: bf.schema.clone()
+                    payload_json: bf.payload_json.clone()
+                    timestamp_ns: bf.timestamp_ns
+                }
+                let res: Result<(), DaemonError> = try dm_deliver_adapter_reply_at(mut state, ai, inp, now_ns, 0u8)
+                match res {
+                    Result.Ok { .. } => {}
+                    Result.Err { error } => {
+                        dm_push_log(mut state, "warn", target_id, "BusFact delivery failed: ${std.text.show(error)}")
+                    }
+                }
+            }
+        }
+    }
+
+    dm_flush_deferred_flow_requests(mut state, now_ns)
+    let empty_cmds: Vec<DmPendingCommand> = Vec.new<DmPendingCommand>()
+    let cmds = std.mem.replace<Vec<DmPendingCommand>>(mut state.pending_commands, move empty_cmds)
+    if dm_is_readonly_mode(state) {
+        for i in 0u64..cmds.len() {
+            let cmd = cmds[i]
+            if cmd.correlation_id.len() > 0u64 && !state.completed_responses.contains(cmd.correlation_id) {
+                dm_reject_pending_request_system(mut state, cmd.correlation_id, "readonly_mode", "command suppressed in readonly mode", now_ns)
+            }
+        }
+        return
+    }
+    for i in 0u64..cmds.len() {
+        let cmd = cmds[i]
+        let is_disabled = dm_is_adapter_disabled(state, cmd.adapter_id)
+        let is_missing = dm_find_adapter_index(state, cmd.adapter_id) is .None && dm_js_find_index(state, cmd.adapter_id) is .None
+        if is_disabled || is_missing {
+            let err_code = if is_disabled { "adapter_disabled" } else { "adapter_not_running" }
+            let miss_msg = if is_disabled {
+                "adapter '${cmd.adapter_id}' is disabled"
+            } else {
+                "adapter '${cmd.adapter_id}' is not running"
+            }
+            if cmd.correlation_id.len() > 0u64 && !state.completed_responses.contains(cmd.correlation_id) {
+                dm_reject_pending_request_system(mut state, cmd.correlation_id, err_code, miss_msg, now_ns)
+            } else {
+                dm_push_log(mut state, "warn", cmd.adapter_id, "command dropped for ${cmd.path}: $miss_msg")
+            }
+            continue
+        }
+        let raw_cmd_path = dm_unrewrite_adapter_path(state, cmd.adapter_id, cmd.path)
+        let inp = wrath_adapters.AdapterInput.Command {
+            correlation_id: cmd.correlation_id.clone()
+            path: move raw_cmd_path
+            schema: cmd.schema.clone()
+            payload_json: cmd.payload_json.clone()
+            deadline_ms: cmd.deadline_ms
+        }
+        let res: Result<(), DaemonError> = try dm_deliver_adapter_reply(mut state, cmd.adapter_id, inp, now_ns, 0u8)
+        match res {
+            Result.Ok { .. } => {}
+            Result.Err { error } => {
+                let err_msg = std.text.show(error)
+                if cmd.correlation_id.len() > 0u64 && !state.completed_responses.contains(cmd.correlation_id) {
+                    dm_reject_pending_request_system(mut state, cmd.correlation_id, "delivery_failed", err_msg, now_ns)
+                } else {
+                    dm_push_log(mut state, "warn", cmd.adapter_id, "command delivery failed: $err_msg")
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches ordered HAP-IP PUT /characteristics writes through wrath_core and queues owner commands.
+priv fn dm_dispatch_hap_writes(
+    mut state: DaemonState,
+    writes: Vec<wrath_homekit.HapDispatchedWrite>,
+    now_ns: i64,
+) needs { std.sys.Random } {
+    if dm_is_readonly_mode(state) || writes.len() == 0u64 {
+        return
+    }
+    let _ = try dm_ensure_internal_principals(mut state, now_ns)
+    for i in 0u64..writes.len() {
+        let w = writes[i]
+        if wrath_homekit.hap_scene_id_from_path(w.path) is .Some(scene_id) {
+            let v_trim = std.text.trim(w.value_json)
+            if v_trim != "true" && v_trim != "1" {
+                continue
+            }
+            let (raw_creator, creator_epoch, creator_taint) = match state.api.flow.scenes.get_view(scene_id) {
+                .Some(scene) => {
+                    if std.text.trim(scene.created_by).len() == 0u64 {
+                        dm_push_log(mut state, "warn", "homekit", "refusing HAP scene activation for '$scene_id': missing scene or empty creator metadata")
+                        continue
+                    }
+                    (scene.created_by.clone(), scene.creator_epoch, scene.creator_taint)
+                }
+                .None => {
+                    dm_push_log(mut state, "warn", "homekit", "refusing HAP scene activation for '$scene_id': missing scene or empty creator metadata")
+                    continue
+                }
+            }
+            if w.is_critical && !state.homekit.allow_critical_control {
+                dm_push_log(mut state, "warn", "homekit", "HAP scene activation blocked for '$scene_id': critical control disabled")
+                continue
+            }
+            let scene_actor: str = match dm_validate_automation_creator(mut state, "scene", scene_id, raw_creator, creator_epoch) {
+                .Some(actor) => move actor
+                .None => continue
+            }
+            let req_uuid = match (try dm_next_csprng_uuid(mut state)) {
+                Result.Ok { value } => value
+                Result.Err { error } => {
+                    dm_push_log(mut state, "error", "homekit", "HAP scene activation skipped for '$scene_id': CSPRNG unavailable: ${std.text.show(error)}")
+                    continue
+                }
+            }
+            let req_cid = wrath_core.CorrelationId { id: req_uuid }
+            let causality = wrath_core.Causality {
+                caused_by: Option<wrath_core.EventId>.None
+                correlation_id: Option<wrath_core.CorrelationId>.Some(req_cid)
+                hop_count: 0u16
+                taint: wrath_core.Taint.UserPrompted
+            }
+            let act_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_activate_scene(
+                mut state.api.flow,
+                scene_id,
+                causality,
+            )
+            match act_res {
+                Result.Ok { value: run } => {
+                    // Preserve no kernel parent ID (flow_activate_scene synthesizes an unrecorded activation_id).
+                    let dispatch_caus = wrath_core.Causality {
+                        caused_by: Option<wrath_core.EventId>.None
+                        correlation_id: run.causality.correlation_id
+                        hop_count: run.causality.hop_count
+                        taint: run.causality.taint
+                    }
+                    let scene_taint = wrath_core.merge_taint(wrath_core.Taint.UserPrompted, creator_taint)
+                    let _ = dm_execute_flow_actions_for_actor_csprng(
+                        mut state,
+                        run.emitted_actions,
+                        dispatch_caus,
+                        "",
+                        Option<u64>.None,
+                        scene_actor,
+                        scene_taint,
+                        now_ns,
+                        state.homekit.allow_critical_control,
+                    )
+                }
+                Result.Err { error } => {
+                    dm_push_log(mut state, "warn", "homekit", "HAP scene activation failed for '$scene_id': ${std.text.show(error)}")
+                }
+            }
+            continue
+        }
+        let path_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(w.path)
+        let schema_res: Result<wrath_core.SchemaName, DaemonError> = try dm_parse_schema(w.trait_tag)
+        if path_res is Result.Ok { value: tp } {
+            if schema_res is Result.Ok { value: sc } {
+                let payload = wrath_homekit.hap_write_to_trait_payload(w)
+                let digest: [u8; 32] = std.crypto.sha256(payload)
+                let ttl_ns = if w.owner_deadline_ms > 0u64 { dm_ms_to_ns(w.owner_deadline_ms) } else { DM_DEFAULT_REQ_TTL_NS }
+                if w.is_critical && !state.homekit.allow_critical_control {
+                    let target_ok = match state.api.kernel.paths.by_path.get_cloned(tp.clone()) {
+                        .Some(tid) => match state.api.kernel.paths.by_id.get_cloned(tid) {
+                            .Some(rec) => !dm_is_adapter_disabled(state, rec.owner_id)
+                            .None => false
+                        }
+                        .None => false
+                    }
+                    if !target_ok || dm_is_principal_token_revoked(state.api, "wrathd:homekit") {
+                        dm_push_log(mut state, "warn", "homekit", "critical HAP approval skipped for ${w.path}: target missing/disabled or requester revoked")
+                        continue
+                    }
+                    let app_in = wrath_core.KernelInput.RequestApproval {
+                        actor_id: "wrathd:homekit"
+                        path: tp.clone()
+                        schema: sc.clone()
+                        payload_json: payload.clone()
+                        reason: "Apple Home requested a critical change"
+                        ttl_ns: 300_000_000_000i64
+                    }
+                    let app_res: Result<u64, DaemonError> = try dm_step_kernel_csprng(mut state, app_in, now_ns)
+                    if app_res is Result.Err { error } {
+                        dm_push_log(mut state, "warn", "homekit", "critical HAP approval request failed: ${std.text.show(error)}")
+                    }
+                } else {
+                    let req_uuid = match (try dm_next_csprng_uuid(mut state)) {
+                        Result.Ok { value } => value
+                        Result.Err { error } => {
+                            dm_push_log(mut state, "error", "homekit", "HAP write skipped for ${w.path}: CSPRNG unavailable: ${std.text.show(error)}")
+                            continue
+                        }
+                    }
+                    let req_cid = wrath_core.CorrelationId { id: req_uuid }
+                    let req_cid_str = wrath_core.uuid_to_canonical(req_uuid)
+                    let causality = wrath_core.Causality {
+                        caused_by: Option<wrath_core.EventId>.None
+                        correlation_id: Option<wrath_core.CorrelationId>.Some(req_cid)
+                        hop_count: 0u16
+                        taint: wrath_core.Taint.UserPrompted
+                    }
+                    let inp = wrath_core.KernelInput.Request {
+                        actor_id: "wrathd:homekit"
+                        path: tp.clone()
+                        schema: sc.clone()
+                        payload_json: payload.clone()
+                        payload_hash_hex: std.enc.hex_32(digest)
+                        causality: move causality
+                        ttl_ns: ttl_ns
+                    }
+                    let step_res: Result<u64, DaemonError> = try dm_step_kernel_csprng(mut state, inp, now_ns)
+                    match step_res {
+                        Result.Ok { .. } => {
+                            let before_cmds = state.pending_commands.len()
+                            match (try dm_enqueue_owner_command_with_cid(mut state, req_cid_str, w.path, w.trait_tag, payload, w.owner_deadline_ms)) {
+                                Result.Ok { .. } => {
+                                    if state.pending_commands.len() == before_cmds {
+                                        dm_push_log(mut state, "warn", "homekit", "HAP write command could not be queued for ${w.path} (${w.trait_tag})")
+                                    }
+                                }
+                                Result.Err { error } => {
+                                    let emsg = std.text.show(error)
+                                    dm_push_log(mut state, "warn", "homekit", "HAP write command rejected for ${w.path} (${w.trait_tag}): $emsg")
+                                    let ecode = if emsg.contains("disabled") { "adapter_disabled" } else { "queue_full" }
+                                    dm_reject_pending_request_system(mut state, req_cid_str, ecode, emsg, now_ns)
+                                }
+                            }
+                        }
+                        Result.Err { error } => {
+                            let detail = std.text.show(error)
+                            if std.text.contains(detail, "ApprovalRequired") {
+                                dm_push_log(mut state, "warn", "homekit", "HAP write to ${w.path} (${w.trait_tag}) requires approval")
+                                let app_in = wrath_core.KernelInput.RequestApproval {
+                                    actor_id: "wrathd:homekit"
+                                    path: tp.clone()
+                                    schema: sc.clone()
+                                    payload_json: payload.clone()
+                                    reason: "Apple Home requested a change requiring approval"
+                                    ttl_ns: 300_000_000_000i64
+                                }
+                                let app_res: Result<u64, DaemonError> = try dm_step_kernel_csprng(mut state, app_in, now_ns)
+                                if app_res is Result.Err { error: app_err } {
+                                    dm_push_log(mut state, "warn", "homekit", "HAP approval request failed for ${w.path} (${w.trait_tag}): ${std.text.show(app_err)}")
+                                }
+                            } else {
+                                dm_push_log(mut state, "warn", "homekit", "HAP write rejected by kernel for ${w.path} (${w.trait_tag}): $detail")
+                            }
+                        }
+                    }
+                }
+            } else {
+                dm_push_log(mut state, "warn", "homekit", "HAP write skipped: invalid schema '${w.trait_tag}' for ${w.path}")
+            }
+        } else {
+            dm_push_log(mut state, "warn", "homekit", "HAP write skipped: invalid path '${w.path}'")
+        }
+    }
+}
+
+/// Expires HomeKit pairing sessions at `now_ns` and closes `state.api.homekit_pairing_window_open`
+/// whenever the bridge is paired or no active HomeKit pairing session remains.
+priv fn dm_expire_homekit_pairing_window_at(mut state: DaemonState, now_ns: i64) {
+    let now_ms: i64 = if now_ns > 0i64 { now_ns / 1_000_000i64 } else { 0i64 }
+    let is_paired = !state.homekit.pairings.is_empty()
+    let has_active_hk = false
+    let sess_ids = state.pairing_sessions.keys_cloned()
+    for i in 0u64..sess_ids.len() {
+        let pid = sess_ids[i]
+        if state.pairing_sessions.get_cloned(pid) is .Some(cur) {
+            if cur.integration_id == "homekit" && (cur.status == "waiting" || cur.status == "pairing") {
+                if cur.expires_ms <= now_ms {
+                    let upd = cur
+                    upd.status = "failed"
+                    upd.error_code = Option<str>.Some("expired")
+                    upd.error_message = Option<str>.Some("Pairing session expired.")
+                    state.pairing_sessions.insert(pid.clone(), move upd)
+                } else if is_paired {
+                    let upd = cur
+                    upd.status = "done"
+                    state.pairing_sessions.insert(pid.clone(), move upd)
+                } else {
+                    has_active_hk = true
+                }
+            }
+        }
+    }
+    if is_paired || !has_active_hk {
+        if state.api.homekit_pairing_window_open || state.homekit.pairing_window_open || state.homekit.active_pair_setup {
+            wrath_homekit.hap_close_pairing_window(mut state.homekit)
+        }
+        state.api.homekit_pairing_window_open = false
+    }
+}
+
+/// Expires HomeKit pairing sessions at `now_ns` and synchronizes ApiState HomeKit pairing display fields.
+priv fn dm_sync_homekit_api_state_at(mut state: DaemonState, now_ns: i64) {
+    dm_expire_homekit_pairing_window_at(mut state, now_ns)
+    dm_sync_homekit_api_state(mut state)
+}
+
+/// Synchronizes ApiState HomeKit pairing display fields and bridge window state from `state.homekit`,
+/// revealing PIN and setup URI only while unpaired with an explicitly open pairing window.
+priv fn dm_sync_homekit_api_state(mut state: DaemonState) {
+    let is_paired = state.homekit.pairings.len() > 0u64
+    state.api.homekit_paired = is_paired
+    if is_paired {
+        if state.homekit.pairing_window_open || state.homekit.active_pair_setup {
+            wrath_homekit.hap_close_pairing_window(mut state.homekit)
+        }
+        state.api.homekit_pairing_window_open = false
+    } else if state.homekit.pairing_window_open != state.api.homekit_pairing_window_open {
+        if state.api.homekit_pairing_window_open {
+            wrath_homekit.hap_open_pairing_window(mut state.homekit)
+        } else {
+            wrath_homekit.hap_close_pairing_window(mut state.homekit)
+        }
+    }
+    state.api.homekit_locked = wrath_homekit.hap_is_locked_out(state.homekit)
+    state.api.homekit_configured = state.homekit.config.pin_code.len() > 0u64
+    let reveal_codes = !is_paired && state.api.homekit_pairing_window_open
+    if reveal_codes && state.api.homekit_configured {
+        state.api.homekit_pin_code = Option<str>.Some(state.homekit.config.pin_code.clone())
+        let uri_res: Result<str, wrath_homekit.HapError> = try wrath_homekit.hap_setup_uri(state.homekit.config)
+        state.api.homekit_setup_uri = match uri_res {
+            Result.Ok { value: uri } => Option<str>.Some(move uri)
+            Result.Err { .. } => Option<str>.None
+        }
+    } else {
+        state.api.homekit_pin_code = Option<str>.None
+        state.api.homekit_setup_uri = Option<str>.None
+    }
+}
+
+/// Syncs HomeKit pairing state, dispatches one HAP request with connection tracking, and re-syncs API fields.
+priv fn dm_hap_handle_request_synced(
+    mut state: DaemonState,
+    mut pair_state: wrath_homekit.PairState,
+    mut session: wrath_homekit.HapSession,
+    hap_req: wrath_homekit.HapHttpReq,
+    ent_view: [u8],
+    wall_ns: i64,
+    now_ms: u64,
+) -> wrath_homekit.HapRequestDispatch fails { wrath_homekit.HapError } {
+    dm_sync_homekit_api_state_at(mut state, wall_ns)
+    let cid: u64 = if session.session_id > 0u64 { session.session_id } else { 1u64 }
+    state.homekit.current_pair_conn_id = cid
+    let res: Result<wrath_homekit.HapRequestDispatch, wrath_homekit.HapError> = try wrath_homekit.hap_handle_request_with_writes(
+        mut state.homekit,
+        mut pair_state,
+        mut session,
+        hap_req,
+        ent_view,
+        now_ms,
+    )
+    state.homekit.current_pair_conn_id = 0u64
+    dm_sync_homekit_api_state(mut state)
+    match move res {
+        Result.Ok { value } => move value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Releases any active Pair-Setup lease owned by `session` and closes the HAP-IP session.
+priv fn dm_hap_close_session(mut state: DaemonState, mut session: wrath_homekit.HapSession) {
+    let cid: u64 = if session.session_id > 0u64 { session.session_id } else { 1u64 }
+    wrath_homekit.hap_pair_setup_release_conn(mut state.homekit, cid)
+    wrath_homekit.hap_session_close(mut session)
+}
+
+/// Clears HomeKit PIN, closes the pairing window, and resets API display fields on integration removal.
+priv fn dm_clear_homekit_removed(mut state: DaemonState) {
+    std.text.zeroize(mut state.homekit.config.pin_code)
+    state.homekit.config.pin_code = ""
+    wrath_homekit.hap_close_pairing_window(mut state.homekit)
+    state.api.homekit_pin_code = Option<str>.None
+    state.api.homekit_setup_uri = Option<str>.None
+    state.api.homekit_paired = false
+    state.api.homekit_pairing_window_open = false
+    state.api.homekit_configured = false
+    state.api.homekit_locked = false
+}
+
+/// Synchronizes projected devices (and optional scenes) into `state.homekit`, persisting
+/// updated AID/IID assignments, topology hash, and `c#` to `vault.bin` v2 when open.
+/// Returns true when `config_number` (`c#`) changed and mDNS should be re-advertised.
+priv fn dm_sync_homekit_accessories(mut state: DaemonState) -> bool
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let before_next_aid: u64 = state.homekit.next_aid
+    let before_aid_len: u64 = state.homekit.aid_by_thing.len()
+    let before_iid_len: u64 = state.homekit.iid_by_key.len()
+    let before_next_iid_len: u64 = state.homekit.next_iid_by_aid.len()
+    let before_label_len: u64 = state.homekit.label_by_key.len()
+    let before_scene_aid_len: u64 = state.homekit.scene_aid_by_id.len()
+    let before_config_num: u32 = state.homekit.config.config_number
+    let before_hash: str = state.homekit.last_accessories_hash.clone()
+    let devices: Vec<wrath_traits.ProjectedDevice> = Vec.new<wrath_traits.ProjectedDevice>()
+    let facts_by_device: Vec<Vec<wrath_traits.FactSnapshot>> = Vec.new<Vec<wrath_traits.FactSnapshot>>()
+    let retained_events: Vec<wrath_core.Event> = Vec.new<wrath_core.Event>()
+    state.api.kernel.retained.for_each(|_k: wrath_core.RetainedKey, ev: wrath_core.Event| {
+        retained_events.push(ev.clone())
+    })
+    let recs: Vec<wrath_core.ThingRecord> = Vec.new<wrath_core.ThingRecord>()
+    state.api.kernel.paths.by_id.for_each(|_tid: wrath_core.ThingId, rec: wrath_core.ThingRecord| {
+        recs.push(rec.clone())
+    })
+    for i in 0u64..recs.len() {
+        let rec = recs[i]
+        let dev_facts: Vec<wrath_traits.FactSnapshot> = Vec.new<wrath_traits.FactSnapshot>()
+        for j in 0u64..retained_events.len() {
+            let ev = retained_events[j]
+            if ev.path.raw == rec.path.raw {
+                dev_facts.push(wrath_traits.FactSnapshot {
+                    trait_tag: wrath_core.schema_name_text(ev.schema)
+                    payload_json: ev.payload_json.clone()
+                    timestamp_ns: ev.timestamp_ns
+                })
+            }
+        }
+        let display_name = match state.api.device_names.get_cloned(rec.path.raw) {
+            .Some(n) => n
+            .None => rec.path.raw.clone()
+        }
+        let tid_str = wrath_core.uuid_to_canonical(rec.thing_id.id)
+        let proj = wrath_traits.project_device(
+            state.api.registry,
+            tid_str,
+            rec.path.raw,
+            display_name,
+            dev_facts,
+        )
+        devices.push(move proj)
+        facts_by_device.push(move dev_facts)
+    }
+    let sync_res: Result<wrath_homekit.HapSyncResult, wrath_homekit.HapError> = try wrath_homekit.hap_sync_accessories_per_device(
+        mut state.homekit,
+        state.api.registry,
+        devices,
+        facts_by_device,
+    )
+    if sync_res is Result.Err { error } {
+        dm_push_log(mut state, "warn", "homekit", "HomeKit accessory sync failed: ${std.text.show(error)}")
+    }
+    if state.homekit.config.expose_scenes {
+        let scenes: Vec<wrath_flow.Scene> = Vec.new<wrath_flow.Scene>()
+        state.api.flow.scenes.for_each(|_k: str, sc: wrath_flow.Scene| {
+            scenes.push(sc.clone())
+        })
+        let _ = wrath_homekit.hap_sync_scenes(mut state.homekit, scenes)
+    }
+    // Compare the combined post-device + post-scene digest against `before_hash` so restarting
+    // with `expose_scenes = true` never bumps `c#` twice or when the final topology is unchanged.
+    let changed = state.homekit.last_accessories_hash != before_hash
+    if !changed {
+        state.homekit.config.config_number = before_config_num
+    } else {
+        let next_cn: u32 = if before_config_num == 0u32 || before_config_num >= 65535u32 {
+            1u32
+        } else {
+            before_config_num + 1u32
+        }
+        state.homekit.config.config_number = next_cn
+    }
+    if changed
+        || state.homekit.next_aid != before_next_aid
+        || state.homekit.aid_by_thing.len() != before_aid_len
+        || state.homekit.iid_by_key.len() != before_iid_len
+        || state.homekit.next_iid_by_aid.len() != before_next_iid_len
+        || state.homekit.label_by_key.len() != before_label_len
+        || state.homekit.scene_aid_by_id.len() != before_scene_aid_len
+        || state.homekit.config.config_number != before_config_num
+        || state.homekit.last_accessories_hash != before_hash
+    {
+        dm_persist_hap_vault(mut state)
+    }
+    dm_sync_homekit_api_state(mut state)
+    changed
+}
+
+/// Updates integration status to Running (clearing retry_at_ms) or retrying (with retry_at_ms).
+priv fn dm_mark_adapter_status_from_tick(mut state: DaemonState, adapter_id: str, ok: bool, detail: str, now_ns: i64) {
+    if ok {
+        if state.oauth_backoff.get_view(adapter_id) is .Some(bo) {
+            if bo.consecutive_failures > 0u32 {
+                return
+            }
+        }
+        dm_clear_log_dedup(mut state, adapter_id)
+        dm_update_integration_status(mut state, adapter_id, "Running", "", Option<i64>.None, now_ns)
+    } else {
+        let retry_ms = dm_adapter_retry_at_ms(state, adapter_id)
+        dm_update_integration_status(mut state, adapter_id, "retrying", detail, retry_ms, now_ns)
+    }
+}
+
+/// Checks extra daemon-level authorization rules without the unattended `family` critical gate.
+priv fn dm_check_request_target_extra_authz_base(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    eff_taint: wrath_core.Taint,
+    path_raw: str,
+    schema_tag: str,
+    payload_json: str,
+    now_ns: i64,
+) -> DmExtraAuthzDecision {
+    dm_check_request_target_extra_authz_impl(state, caller_id, agent_downgraded, eff_taint, path_raw, schema_tag, payload_json, now_ns, false)
+}
+
+/// Checks extra daemon-level authorization rules including the unattended `family` critical gate.
+priv fn dm_check_request_target_extra_authz_full(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    eff_taint: wrath_core.Taint,
+    path_raw: str,
+    schema_tag: str,
+    payload_json: str,
+    now_ns: i64,
+) -> DmExtraAuthzDecision {
+    dm_check_request_target_extra_authz_impl(state, caller_id, agent_downgraded, eff_taint, path_raw, schema_tag, payload_json, now_ns, true)
+}
+
+/// Loads the HomeKit bridge read-only from the vault or legacy config files, wiping any opened vault handle.
+priv fn dm_cli_load_homekit_bridge_ro(
+    paths: wrath_store.StorePaths,
+    full_opt: Option<wrath_store.FullHubConfig>,
+    port: u16,
+    data_dir_overridden: bool,
+) -> Option<wrath_homekit.HapBridgeState> needs { std.sys.Fs, std.sys.Random, std.sys.Env } fails { DaemonError } {
+    let bridge_name = ""
+    let setup_code = ""
+    let allow_critical = false
+    let expose_scenes = false
+    if full_opt is .Some(full) {
+        if full.homekit is .Some(hk) {
+            bridge_name = hk.bridge_name.clone()
+            setup_code = hk.setup_code.clone()
+            allow_critical = hk.allow_critical_control
+            expose_scenes = hk.expose_scenes
+        }
+    }
+    let vc_opt = dm_full_vault_cfg(full_opt)
+    let vault_path = dm_resolve_vault_path_with_override(paths, vc_opt, dm_full_config_data_dir(full_opt), data_dir_overridden)
+    let v2_opt: Option<wrath_vault.RustVaultV2> = if dm_fs_exists(vault_path)? {
+        let pass_opt = dm_resolve_vault_passphrase_opt(paths, vc_opt)?
+        let has_pass = pass_opt is .Some(_)
+        if has_pass {
+            dm_open_or_init_vault_v2(paths, vault_path, move pass_opt, false)?
+        } else {
+            Option<wrath_vault.RustVaultV2>.None
+        }
+    } else {
+        Option<wrath_vault.RustVaultV2>.None
+    }
+    let load_res: Result<Option<wrath_homekit.HapBridgeState>, DaemonError> = try dm_load_homekit_bridge_readonly(
+        paths,
+        v2_opt,
+        port,
+        bridge_name,
+        setup_code,
+        allow_critical,
+        expose_scenes,
+    )
+    match move v2_opt {
+        Option.Some(v_raw) => {
+            let v2 = v_raw
+            wrath_vault.rust_vault_wipe(mut v2)
+        }
+        Option.None => {}
+    }
+    match move load_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => fail error
+    }
+}
+
+/// Handles `wrathd homekit show`, hiding PIN and setup URI when the bridge is already paired.
+priv fn dm_cli_homekit_show(
+    shadow: bool,
+    full_opt: Option<wrath_store.FullHubConfig>,
+    paths: wrath_store.StorePaths,
+    port: u16,
+    data_dir_overridden: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { DaemonError } {
+    let bridge_opt = dm_cli_load_homekit_bridge_ro(paths, full_opt, port, data_dir_overridden)?
+    let .Some(bridge) = move bridge_opt else {
+        if shadow {
+            fail DaemonError.HomekitFailed {
+                detail: "homekit not initialized (refusing to create HomeKit identity in --shadow mode)"
+            }
+        }
+        fail DaemonError.HomekitFailed {
+            detail: "homekit not initialized; run 'wrathd homekit init'"
+        }
+    }
+    if bridge.pairings.len() > 0u64 {
+        dm_print("HomeKit bridge is already paired; pairing code hidden. Run 'wrathd homekit reset' to re-pair.\n")?
+        return 0u8
+    }
+    let uri = try {
+        wrath_homekit.hap_setup_uri(bridge.config)?
+    } catch {
+        err => fail DaemonError.HomekitFailed { detail: std.text.show(err) }
+    }
+    dm_print("Pairing code: ${bridge.config.pin_code}\nSetup URI: $uri\nNote: open a pairing window before pairing from Apple Home.\n")?
+    0u8
+}
+
+/// Handles `wrathd homekit uri`, refusing to print the setup URI when the bridge is already paired.
+priv fn dm_cli_homekit_uri(
+    full_opt: Option<wrath_store.FullHubConfig>,
+    paths: wrath_store.StorePaths,
+    port: u16,
+    data_dir_overridden: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { DaemonError } {
+    let bridge_opt = dm_cli_load_homekit_bridge_ro(paths, full_opt, port, data_dir_overridden)?
+    let .Some(bridge) = move bridge_opt else {
+        fail DaemonError.HomekitFailed {
+            detail: "homekit not initialized; run 'wrathd homekit init'"
+        }
+    }
+    if bridge.pairings.len() > 0u64 {
+        fail DaemonError.HomekitFailed {
+            detail: "HomeKit bridge is already paired; setup URI hidden."
+        }
+    }
+    let uri = try {
+        wrath_homekit.hap_setup_uri(bridge.config)?
+    } catch {
+        err => fail DaemonError.HomekitFailed { detail: std.text.show(err) }
+    }
+    dm_print("$uri\n")?
+    0u8
+}

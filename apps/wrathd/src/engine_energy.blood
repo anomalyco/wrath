@@ -1,0 +1,1120 @@
+namespace wrathd
+
+/// Returns true iff `vault` contains a non-empty secret stored under `key`.
+priv fn dm_vault_has_key(vault: wrath_vault.VaultSnapshot, key: str) -> bool {
+    for i in 0u64..vault.entries.len() {
+        if vault.entries[i].key == key && vault.entries[i].value.len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts a trimmed non-empty string field from a JSON object, or None when absent or blank.
+priv fn dm_extract_json_trimmed_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = dm_json_get_opt(obj, key) else { return Option<str>.None }
+    if v is std.json.Value.Str { value } {
+        let trimmed = std.text.trim(value)
+        if trimmed.len() > 0u64 {
+            return Option<str>.Some(move trimmed)
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true iff a JSON object carries a truthy or non-empty `error` field.
+priv fn dm_json_has_truthy_error(obj: std.json.Value) -> bool {
+    let .Some(v) = dm_json_get_opt(obj, "error") else { return false }
+    match v {
+        std.json.Value.Null => false
+        std.json.Value.Bool { value } => value
+        std.json.Value.Str { value } => std.text.trim(value).len() > 0u64
+        std.json.Value.Number { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => true
+    }
+}
+
+/// Returns true iff a parsed Sunrun refresh JSON object already declares `expires_in` or `expiresIn`.
+priv fn dm_sunrun_doc_has_expires_in(doc: std.json.Value, data_opt: Option<std.json.Value>) -> bool {
+    if dm_json_get_opt(doc, "expires_in") is .Some(_) || dm_json_get_opt(doc, "expiresIn") is .Some(_) {
+        return true
+    }
+    if data_opt is .Some(data_val) {
+        if data_val is std.json.Value.Object { .. } {
+            if dm_json_get_opt(data_val, "expires_in") is .Some(_)
+                || dm_json_get_opt(data_val, "expiresIn") is .Some(_)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Picks a Sunrun token from nested `data.{camel,snake}`, top-level `camel`, or top-level `{snake,b64}`.
+priv fn dm_pick_sunrun_token(
+    doc: std.json.Value,
+    data_opt: Option<std.json.Value>,
+    raw_json: str,
+    camel: str,
+    snake: str,
+    b64: str,
+) -> Option<str> {
+    if data_opt is .Some(data_val) {
+        if data_val is std.json.Value.Object { .. } {
+            match dm_extract_json_trimmed_str(data_val, camel) {
+                Option.Some(v) => return Option<str>.Some(move v)
+                Option.None => {}
+            }
+            match dm_extract_json_trimmed_str(data_val, snake) {
+                Option.Some(v) => return Option<str>.Some(move v)
+                Option.None => {}
+            }
+        }
+    }
+    match dm_extract_json_trimmed_str(doc, camel) {
+        Option.Some(v) => return Option<str>.Some(move v)
+        Option.None => {}
+    }
+    if dm_extract_json_secret_field(raw_json, snake, b64) is .Some(v) {
+        let trimmed = std.text.trim(v)
+        std.text.zeroize(mut v)
+        if trimmed.len() > 0u64 {
+            return Option<str>.Some(move trimmed)
+        }
+    }
+    Option<str>.None
+}
+
+/// Parses a numeric or RFC 3339 epoch expiry hint from a JSON value into epoch nanoseconds.
+priv fn dm_parse_epoch_expiry_ns(val: std.json.Value, now_ns: i64) -> Option<i64> {
+    let max_ns = std.i64.saturating_add(now_ns, std.i64.saturating_mul(DM_MAX_OAUTH_TTL_SECS, 1_000_000_000i64))
+    match val {
+        std.json.Value.Number { value } => {
+            let .Some(raw_u) = dm_parse_u64_opt(std.text.trim(value.text)) else {
+                return Option<i64>.None
+            }
+            let raw_i: i64 = if raw_u > std.i64.MAX.to_u64() { std.i64.MAX } else { raw_u.to_i64() }
+            let candidate_ns: i64 = if raw_i >= 100_000_000_000i64 {
+                std.i64.saturating_mul(raw_i, 1_000_000i64)
+            } else if raw_i >= 1_000_000_000i64 {
+                std.i64.saturating_mul(raw_i, 1_000_000_000i64)
+            } else if raw_i > 0i64 {
+                std.i64.saturating_add(now_ns, std.i64.saturating_mul(raw_i, 1_000_000_000i64))
+            } else {
+                return Option<i64>.None
+            }
+            let clamped = if candidate_ns > max_ns { max_ns } else { candidate_ns }
+            Option<i64>.Some(clamped)
+        }
+        std.json.Value.Str { value } => {
+            let ts_opt: Option<i64> = try {
+                Option<i64>.Some(std.time.parse_rfc3339(std.text.trim(value))?.ns)
+            } catch {
+                std.Malformed { .. } => Option<i64>.None
+            }
+            if ts_opt is .Some(ns) {
+                let clamped = if ns > max_ns { max_ns } else { ns }
+                return Option<i64>.Some(clamped)
+            }
+            Option<i64>.None
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => Option<i64>.None
+    }
+}
+
+/// Computes an RFC 3339 expiry string for a Sunrun / raw_get token payload.
+priv fn dm_extract_raw_token_expires_at(
+    doc: std.json.Value,
+    data_opt: Option<std.json.Value>,
+    now_ns: i64,
+) -> Option<str> {
+    let keys: [str; 4] = ["expires_in", "expiresIn", "accessTokenExp", "access_token_exp"]
+    for i in 0u64..4u64 {
+        let k = keys[i]
+        if data_opt is .Some(dv) {
+            if dv is std.json.Value.Object { .. } {
+                if dm_json_get_opt(dv, k) is .Some(v) {
+                    if dm_parse_epoch_expiry_ns(v, now_ns) is .Some(ns) {
+                        return Option<str>.Some(dm_format_rfc3339_ns(ns))
+                    }
+                }
+            }
+        }
+        if dm_json_get_opt(doc, k) is .Some(v) {
+            if dm_parse_epoch_expiry_ns(v, now_ns) is .Some(ns) {
+                return Option<str>.Some(dm_format_rfc3339_ns(ns))
+            }
+        }
+    }
+    let def_ns = std.i64.saturating_add(now_ns, std.i64.saturating_mul(DM_DEFAULT_OAUTH_TTL_SECS, 1_000_000_000i64))
+    Option<str>.Some(dm_format_rfc3339_ns(def_ns))
+}
+
+/// Reads a UTF-8 secret value from `vault` by key without logging. Callers must zeroize the returned string.
+priv fn dm_vault_get_utf8_opt(vault: wrath_vault.VaultSnapshot, key: str) -> Option<str> {
+    for i in 0u64..vault.entries.len() {
+        if vault.entries[i].key == key && vault.entries[i].value.len() > 0u64 {
+            let sl = vault.entries[i].value.view_of()
+            match (try std.text.from_utf8_slice(sl)) {
+                Result.Ok { value } => return Option<str>.Some(move value)
+                Result.Err { .. } => return Option<str>.None
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true iff `token` appears to be a compact JWT (contains two `'.'` separators).
+priv fn dm_token_looks_like_jwt(token: str) -> bool {
+    let trimmed = std.text.trim(token)
+    let raw: str = try {
+        std.text.trim(std.text.strip_prefix(trimmed, "Bearer ")?)
+    } catch {
+        std.NotFound { .. } => trimmed.clone()
+    }
+    let dots: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == '.' {
+            dots += 1u64
+        }
+    }
+    dots >= 2u64
+}
+
+/// Decodes an unverified JWT's numeric `exp` claim (Unix epoch seconds), or None if absent/invalid.
+priv fn dm_decode_jwt_exp_secs(token: str) -> Option<i64> {
+    let trimmed = std.text.trim(token)
+    let raw: str = try {
+        std.text.trim(std.text.strip_prefix(trimmed, "Bearer ")?)
+    } catch {
+        std.NotFound { .. } => trimmed.clone()
+    }
+    let dot1: Option<u64> = Option<u64>.None
+    let dot2: Option<u64> = Option<u64>.None
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == '.' {
+            if dot1 is .None {
+                dot1 = Option<u64>.Some(i)
+            } else if dot2 is .None {
+                dot2 = Option<u64>.Some(i)
+            } else {
+                return Option<i64>.None
+            }
+        }
+    }
+    let .Some(d1) = dot1 else { return Option<i64>.None }
+    let .Some(d2) = dot2 else { return Option<i64>.None }
+    if d1 == 0u64 || d2 <= d1 + 1u64 || d2 + 1u64 >= raw.len() {
+        return Option<i64>.None
+    }
+    let end_p: u64 = d2
+    while end_p > d1 + 1u64 && raw.byte(end_p - 1u64) == '=' {
+        end_p -= 1u64
+    }
+    let payload_b64 = raw[(d1 + 1u64)..end_p].clone()
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(payload_b64, std.enc.Base64.UrlNoPad)?
+    } catch {
+        std.Malformed { .. } => return Option<i64>.None
+    }
+    let dec_v = decoded.view_of()
+    let claim_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(dec_v, 8u64)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(claim_val) = claim_opt else { return Option<i64>.None }
+    if !(claim_val is std.json.Value.Object { .. }) {
+        return Option<i64>.None
+    }
+    let .Some(exp_val) = dm_json_get_opt(claim_val, "exp") else { return Option<i64>.None }
+    if exp_val is std.json.Value.Number { value } {
+        let .Some(exp_u) = dm_parse_u64_opt(std.text.trim(value.text)) else { return Option<i64>.None }
+        let exp_i: i64 = if exp_u > std.i64.MAX.to_u64() { std.i64.MAX } else { exp_u.to_i64() }
+        let secs: i64 = if exp_i >= 100_000_000_000i64 { exp_i / 1_000i64 } else { exp_i }
+        return Option<i64>.Some(secs)
+    }
+    Option<i64>.None
+}
+
+/// Computes the synthesized `expires_in` seconds for a Sunrun refresh reply lacking `expires_in`.
+/// Refuses to fabricate a TTL when the stored JWT `exp` is missing/malformed or `<= now + 60s`.
+priv fn dm_sunrun_effective_synth_ttl_secs(vault: wrath_vault.VaultSnapshot, now_ns: i64) -> Option<i64> {
+    let .Some(tok_raw) = dm_vault_get_utf8_opt(vault, DM_SLOT_SUNRUN_ACCESS) else {
+        return Option<i64>.None
+    }
+    let tok = tok_raw
+    defer std.text.zeroize(mut tok)
+    if dm_token_looks_like_jwt(tok) {
+        let .Some(exp_secs) = dm_decode_jwt_exp_secs(tok) else {
+            return Option<i64>.None
+        }
+        let now_secs: i64 = if now_ns > 0i64 { now_ns / 1_000_000_000i64 } else { 0i64 }
+        if exp_secs <= std.i64.saturating_add(now_secs, 60i64) {
+            return Option<i64>.None
+        }
+        let rem: i64 = std.i64.saturating_sub(exp_secs, now_secs)
+        let clamped: i64 = if rem > DM_MAX_OAUTH_TTL_SECS { DM_MAX_OAUTH_TTL_SECS } else { rem }
+        return Option<i64>.Some(clamped)
+    }
+    Option<i64>.Some(3600i64)
+}
+
+/// Persists rotated Sunrun access/refresh tokens to `vault.bin` v2 in Rust `PersistedOAuthBundle`
+/// `raw_get` format when not in `--shadow` mode.
+priv fn dm_persist_sunrun_tokens(
+    mut state: DaemonState,
+    new_at: str,
+    new_rt: str,
+    exp_opt: Option<str>,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Random } {
+    if state.config.shadow || state.vault_v2_path.len() == 0u64 {
+        return
+    }
+    let (v_adapter, v_name, fb_url, fb_cid, fb_hosts) = match state.adapter_oauth.get_cloned("sunrun") {
+        .Some(oref) => (
+            oref.vault_adapter.clone(),
+            oref.vault_name.clone(),
+            oref.token_url.clone(),
+            oref.client_id.clone(),
+            oref.allowed_hosts.clone(),
+        )
+        .None => {
+            let default_hosts: Vec<str> = ["gateway.sunrun.com"]
+            (
+                "/adapters/sunrun",
+                "${DM_OAUTH_BUNDLE_PREFIX}__oauth_access",
+                "https://gateway.sunrun.com/portal-auth/get-user",
+                "",
+                move default_hosts,
+            )
+        }
+    }
+    let saved_ok = dm_persist_oauth_pair_to_vault(
+        mut state,
+        v_adapter,
+        v_name,
+        fb_url,
+        "raw_get",
+        fb_cid,
+        "",
+        new_at,
+        new_rt,
+        Vec.new<str>(),
+        fb_hosts,
+        exp_opt,
+        now_ns,
+    )
+    if !saved_ok {
+        dm_push_log(mut state, "warn", "sunrun", "rotated Sunrun tokens in memory but failed to save to vault")
+    }
+}
+
+/// Checks a 2xx `sunrun_refresh` reply's headers for rotated `authorization`, `x-access-token`, or
+/// `refreshtoken` values, updating vault slots without logging header values. Returns true iff the
+/// access token slot was updated.
+priv fn dm_update_sunrun_tokens_from_headers(
+    mut state: DaemonState,
+    headers: Vec<wrath_net.NetHeader>,
+    now_ns: i64,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if dm_is_readonly_mode(state) || headers.len() == 0u64 {
+        return false
+    }
+    let access_updated = false
+    let refresh_updated = false
+    let new_at: str = ""
+    let new_rt: str = ""
+    defer std.text.zeroize(mut new_at)
+    defer std.text.zeroize(mut new_rt)
+    for i in 0u64..headers.len() {
+        let h_name = headers[i].name
+        let is_access = std.text.eq_ignore_ascii_case(h_name, "authorization")
+            || std.text.eq_ignore_ascii_case(h_name, "x-access-token")
+        let is_refresh = std.text.eq_ignore_ascii_case(h_name, "refreshtoken")
+        if !is_access && !is_refresh {
+            continue
+        }
+        let val = dm_normalize_oauth_token(headers[i].value)
+        if val.len() == 0u64 {
+            continue
+        }
+        if is_access {
+            dm_put_vault_slot_str(mut state, DM_SLOT_SUNRUN_ACCESS, val, "sunrun refresh header", now_ns)
+            std.text.zeroize(mut new_at)
+            new_at = val.clone()
+            access_updated = true
+        } else {
+            dm_put_vault_slot_str(mut state, DM_SLOT_SUNRUN_REFRESH, val, "sunrun refresh header", now_ns)
+            std.text.zeroize(mut new_rt)
+            new_rt = val.clone()
+            refresh_updated = true
+        }
+        std.text.zeroize(mut val)
+    }
+    if access_updated || refresh_updated {
+        dm_persist_sunrun_tokens(mut state, new_at, new_rt, Option<str>.None, now_ns)
+    }
+    access_updated
+}
+
+/// Inspects a raw `sunrun_refresh` 2xx body, returning `(has_error_or_invalid, has_expires_in)`.
+priv fn dm_sunrun_inspect_raw_body(body: [u8]) -> (bool, bool) {
+    if body.len() == 0u64 {
+        return (false, false)
+    }
+    let text_opt: Option<str> = try {
+        Option<str>.Some(std.text.from_utf8_slice(body)?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+    let text_buf: str = match move text_opt {
+        Option.Some(s) => s
+        Option.None => return (true, false)
+    }
+    defer std.text.zeroize(mut text_buf)
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(text_buf, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return (true, false) }
+    if !(doc is std.json.Value.Object { .. }) || dm_json_has_truthy_error(doc) {
+        return (true, false)
+    }
+    let data_opt: Option<std.json.Value> = dm_json_get_opt(doc, "data")
+    if data_opt is .Some(data_val) {
+        if data_val is std.json.Value.Object { .. } && dm_json_has_truthy_error(data_val) {
+            return (true, false)
+        }
+    }
+    (false, dm_sunrun_doc_has_expires_in(doc, data_opt))
+}
+
+/// Updates Sunrun access/refresh vault slots when a `sunrun_refresh` HTTP reply carries new tokens,
+/// persisting rotated tokens back to `vault.bin` v2 in Rust `PersistedOAuthBundle` format when not
+/// in `--shadow` mode. Returns true iff the caller should synthesize `expires_in` (omitted in body).
+priv fn dm_update_sunrun_tokens_from_body(mut state: DaemonState, body: [u8], now_ns: i64) -> bool
+    needs { std.sys.Fs, std.sys.Random }
+{
+    if dm_is_readonly_mode(state) || body.len() == 0u64 {
+        return false
+    }
+    let text_opt: Option<str> = try {
+        Option<str>.Some(std.text.from_utf8_slice(body)?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+    let text_buf: str = match move text_opt {
+        Option.Some(s) => s
+        Option.None => return false
+    }
+    defer std.text.zeroize(mut text_buf)
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(text_buf, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return false }
+    if !(doc is std.json.Value.Object { .. }) || dm_json_has_truthy_error(doc) {
+        return false
+    }
+    let data_opt: Option<std.json.Value> = dm_json_get_opt(doc, "data")
+    if data_opt is .Some(data_val) {
+        if data_val is std.json.Value.Object { .. } && dm_json_has_truthy_error(data_val) {
+            return false
+        }
+    }
+    let access_updated = false
+    let refresh_updated = false
+    let new_at: str = ""
+    let new_rt: str = ""
+    defer std.text.zeroize(mut new_at)
+    defer std.text.zeroize(mut new_rt)
+    if dm_pick_sunrun_token(doc, data_opt, text_buf, "accessToken", "access_token", "access_token_b64") is .Some(at) {
+        dm_put_vault_slot_str(mut state, DM_SLOT_SUNRUN_ACCESS, at, "sunrun refresh", now_ns)
+        new_at = at.clone()
+        std.text.zeroize(mut at)
+        access_updated = true
+    }
+    if dm_pick_sunrun_token(doc, data_opt, text_buf, "refreshToken", "refresh_token", "refresh_token_b64") is .Some(rt) {
+        dm_put_vault_slot_str(mut state, DM_SLOT_SUNRUN_REFRESH, rt, "sunrun refresh", now_ns)
+        new_rt = rt.clone()
+        std.text.zeroize(mut rt)
+        refresh_updated = true
+    }
+    if access_updated || refresh_updated {
+        let exp_opt = dm_extract_raw_token_expires_at(doc, data_opt, now_ns)
+        dm_persist_sunrun_tokens(mut state, new_at, new_rt, exp_opt, now_ns)
+    }
+    let has_session_field = dm_json_get_opt(doc, "opportunitiesWithContracts") is .Some(_)
+        || dm_json_get_opt(doc, "data") is .Some(_)
+        || dm_json_get_opt(doc, "user") is .Some(_)
+        || dm_json_get_opt(doc, "email") is .Some(_)
+        || dm_json_get_opt(doc, "prospectId") is .Some(_)
+        || dm_json_get_opt(doc, "accessTokenExp") is .Some(_)
+    let kept_valid_access = has_session_field && dm_vault_has_key(state.vault, DM_SLOT_SUNRUN_ACCESS)
+    let exp_ok = true
+    let exp_reason: str = ""
+    let now_secs: i64 = if now_ns > 0i64 { now_ns / 1_000_000_000i64 } else { 0i64 }
+    let min_exp_ns: i64 = std.i64.saturating_mul(std.i64.saturating_add(now_secs, 60i64), 1_000_000_000i64)
+    let exp_keys: [str; 2] = ["accessTokenExp", "access_token_exp"]
+    for ei in 0u64..2u64 {
+        let ek = exp_keys[ei]
+        if data_opt is .Some(dv) {
+            if dv is std.json.Value.Object { .. } {
+                if dm_json_get_opt(dv, ek) is .Some(ev) {
+                    if dm_parse_epoch_expiry_ns(ev, now_ns) is .Some(ens) && ens <= min_exp_ns {
+                        exp_ok = false
+                        let delta_s: i64 = std.i64.saturating_sub(ens / 1_000_000_000i64, now_secs)
+                        exp_reason = "accessTokenExp expired (delta_s=${delta_s})"
+                    }
+                }
+            }
+        }
+        if dm_json_get_opt(doc, ek) is .Some(ev) {
+            if dm_parse_epoch_expiry_ns(ev, now_ns) is .Some(ens) && ens <= min_exp_ns {
+                exp_ok = false
+                let delta_s: i64 = std.i64.saturating_sub(ens / 1_000_000_000i64, now_secs)
+                exp_reason = "accessTokenExp expired (delta_s=${delta_s})"
+            }
+        }
+    }
+    if exp_ok && (access_updated || kept_valid_access) {
+        let active_tok: str = if access_updated {
+            new_at.clone()
+        } else {
+            dm_vault_get_utf8_opt(state.vault, DM_SLOT_SUNRUN_ACCESS) ?? ""
+        }
+        defer std.text.zeroize(mut active_tok)
+        if dm_token_looks_like_jwt(active_tok) {
+            match dm_decode_jwt_exp_secs(active_tok) {
+                .Some(exp_secs) => {
+                    if exp_secs <= std.i64.saturating_add(now_secs, 60i64) {
+                        exp_ok = false
+                        let delta_s: i64 = std.i64.saturating_sub(exp_secs, now_secs)
+                        exp_reason = "jwt exp expired (delta_s=${delta_s})"
+                    }
+                }
+                .None => {
+                    exp_ok = false
+                    exp_reason = "jwt exp missing"
+                }
+            }
+        }
+    }
+    if kept_valid_access && !exp_ok {
+        let why: str = if exp_reason.len() > 0u64 { exp_reason.clone() } else { "jwt exp missing/expired" }
+        dm_push_log(mut state, "warn", "sunrun", "sunrun raw_get session ok but ${why}")
+    }
+    let keep_fallback = kept_valid_access && !access_updated
+    ((access_updated || kept_valid_access) && (exp_ok || keep_fallback)) && !dm_sunrun_doc_has_expires_in(doc, data_opt)
+}
+
+/// Reads an optional finite f64 field from a JSON object, defaulting to 0.0 when absent or invalid.
+priv fn dm_json_opt_f64(obj: std.json.Value, key: str) -> f64 {
+    if dm_json_get_opt(obj, key) is .Some(v) {
+        if v.as_f64() is .Some(n) {
+            if std.f64.is_finite(n) {
+                return n
+            }
+        }
+    }
+    0.0f64
+}
+
+/// Inserts or replaces an `ApiEnergyDailyRow` keyed by `(path, day_utc)`.
+priv fn dm_upsert_energy_daily_row(mut state: DaemonState, move row: wrath_api.ApiEnergyDailyRow) {
+    for i in 0u64..state.api.energy_daily.len() {
+        if state.api.energy_daily[i].path == row.path && state.api.energy_daily[i].day_utc == row.day_utc {
+            let _ = try state.api.energy_daily.remove(i)
+            let _ = try state.api.energy_daily.insert(i, move row)
+            return
+        }
+    }
+    state.api.energy_daily.push(move row)
+}
+
+/// Parses a signed decimal `i64` string, returning `Option.None` on invalid text or overflow.
+priv fn dm_parse_i64_str_opt(raw: str) -> Option<i64> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return Option<i64>.None
+    }
+    let neg = trimmed.byte(0u64) == '-'
+    let digits = if neg { trimmed[1u64..trimmed.len()].clone() } else { trimmed }
+    let .Some(u) = dm_parse_u64_opt(digits) else { return Option<i64>.None }
+    if neg {
+        if u > std.i64.MAX.to_u64() {
+            return Option<i64>.None
+        }
+        Option<i64>.Some(0i64 - u.to_i64())
+    } else {
+        if u > std.i64.MAX.to_u64() {
+            return Option<i64>.None
+        }
+        Option<i64>.Some(u.to_i64())
+    }
+}
+
+/// Encodes `(day_utc, updated_at_ns)` inside `state.pending_energy_daily[i].day_utc` so the source
+/// `updated_at` timestamp survives pending buffering and requeues (`state.api.energy_daily` always keeps
+/// the bare `day_utc`). `complete` is stored in `state.pending_energy_daily_meta[i].cumulative`.
+priv fn dm_encode_pending_energy_day(day_utc: str, updated_at_ns: i64) -> str {
+    if updated_at_ns > 0i64 {
+        "${day_utc}|${updated_at_ns}"
+    } else {
+        day_utc.clone()
+    }
+}
+
+/// Decodes a `state.pending_energy_daily[i].day_utc` entry back into `(day_utc, updated_at_ns_opt)`.
+priv fn dm_decode_pending_energy_day(raw: str) -> (str, Option<i64>) {
+    let pair_opt: Option<std.text.Pair> = try {
+        Option<std.text.Pair>.Some(std.text.split_once(raw, "|")?)
+    } catch {
+        std.NotFound { .. } => Option<std.text.Pair>.None
+    }
+    match pair_opt {
+        .Some(p) => (p.before, dm_parse_i64_str_opt(p.after))
+        .None => (raw.clone(), Option<i64>.None)
+    }
+}
+
+/// Parses an `energy_daily@1` fact payload and upserts it into `state.api.energy_daily` and the
+/// pending recorder queue while preserving source `complete`, `updated_at`, and monotonic merge rules.
+priv fn dm_upsert_energy_daily_from_fact(
+    mut state: DaemonState,
+    path: str,
+    payload_json: str,
+    ext_taint: bool,
+    llm_taint: bool,
+    fallback_ts_ns: i64,
+) {
+    if path.len() == 0u64 || payload_json.len() == 0u64 {
+        return
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return }
+    let day_utc: str = match dm_json_get_opt(doc, "day_utc") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => std.text.trim(s)
+            .None => return
+        }
+        .None => return
+    }
+    if day_utc.len() == 0u64 {
+        return
+    }
+    let import_kwh = dm_json_opt_f64(doc, "import_kwh")
+    let export_kwh = dm_json_opt_f64(doc, "export_kwh")
+    let solar_kwh = dm_json_opt_f64(doc, "solar_kwh")
+    let battery_charge_kwh = dm_json_opt_f64(doc, "battery_charge_kwh")
+    let battery_discharge_kwh = dm_json_opt_f64(doc, "battery_discharge_kwh")
+    let is_complete = dm_stat_parse_bool_flag(doc, "complete")
+    let updated_at_ns: i64 = match dm_json_opt_str_field(doc, "updated_at") {
+        .Some(ts_raw) => dm_stat_parse_rfc3339_opt(ts_raw) ?? fallback_ts_ns
+        .None => dm_stat_parse_i64_opt(doc, "updated_at_ns") ?? fallback_ts_ns
+    }
+    if state.config.shadow || !state.recorder_enabled {
+        let day_prov = day_utc.clone()
+        dm_upsert_energy_daily_row(
+            mut state,
+            wrath_api.ApiEnergyDailyRow {
+                path: path.clone()
+                day_utc: move day_utc
+                import_kwh: import_kwh
+                export_kwh: export_kwh
+                solar_kwh: solar_kwh
+                battery_charge_kwh: battery_charge_kwh
+                battery_discharge_kwh: battery_discharge_kwh
+            },
+        )
+        dm_record_energy_daily_provenance(mut state, path, day_prov, ext_taint, llm_taint)
+        return
+    }
+    while state.pending_energy_daily_meta.len() < state.pending_energy_daily.len() {
+        state.pending_energy_daily_meta.push(DmRecTaintMeta {
+            cumulative: false
+            tainted_by_external: false
+            llm_derived: false
+        })
+    }
+    let found_idx: Option<u64> = Option<u64>.None
+    for i in 0u64..state.pending_energy_daily.len() {
+        if state.pending_energy_daily[i].path == path {
+            let (existing_day, _) = dm_decode_pending_energy_day(state.pending_energy_daily[i].day_utc)
+            if existing_day == day_utc {
+                found_idx = Option<u64>.Some(i)
+                break
+            }
+        }
+    }
+    let encoded_day = dm_encode_pending_energy_day(day_utc, updated_at_ns)
+    let pending_row = wrath_api.ApiEnergyDailyRow {
+        path: path.clone()
+        day_utc: move encoded_day
+        import_kwh: import_kwh
+        export_kwh: export_kwh
+        solar_kwh: solar_kwh
+        battery_charge_kwh: battery_charge_kwh
+        battery_discharge_kwh: battery_discharge_kwh
+    }
+    let should_update_api = true
+    match found_idx {
+        Option.Some(idx) => {
+            let prev_meta = state.pending_energy_daily_meta[idx]
+            let prev_complete = prev_meta.cumulative
+            let (_, prev_upd_opt) = dm_decode_pending_energy_day(state.pending_energy_daily[idx].day_utc)
+            let prev_upd_ns = prev_upd_opt ?? 0i64
+            let tainted_provisional_over_clean = !(prev_meta.tainted_by_external || prev_meta.llm_derived)
+                && (ext_taint || llm_taint)
+                && !is_complete
+            let can_update = (!prev_complete || is_complete)
+                && (updated_at_ns >= prev_upd_ns)
+                && !tainted_provisional_over_clean
+            if can_update {
+                let _ = try state.pending_energy_daily.remove(idx)
+                let _ = try state.pending_energy_daily.insert(idx, move pending_row)
+                state.pending_energy_daily_meta[idx] = DmRecTaintMeta {
+                    cumulative: prev_complete || is_complete
+                    tainted_by_external: prev_meta.tainted_by_external || ext_taint
+                    llm_derived: prev_meta.llm_derived || llm_taint
+                }
+            } else {
+                should_update_api = false
+            }
+        }
+        Option.None => {
+            if state.pending_energy_daily.len() < DM_MAX_PENDING_HISTORY {
+                state.pending_energy_daily.push(move pending_row)
+                state.pending_energy_daily_meta.push(DmRecTaintMeta {
+                    cumulative: is_complete
+                    tainted_by_external: ext_taint
+                    llm_derived: llm_taint
+                })
+            }
+        }
+    }
+    if should_update_api {
+        let day_prov = day_utc.clone()
+        dm_upsert_energy_daily_row(
+            mut state,
+            wrath_api.ApiEnergyDailyRow {
+                path: path.clone()
+                day_utc: move day_utc
+                import_kwh: import_kwh
+                export_kwh: export_kwh
+                solar_kwh: solar_kwh
+                battery_charge_kwh: battery_charge_kwh
+                battery_discharge_kwh: battery_discharge_kwh
+            },
+        )
+        dm_record_energy_daily_provenance(mut state, path, day_prov, ext_taint, llm_taint)
+    }
+}
+
+/// Registers `schema_tag` when absent and emits a retained fact with `taint` iff no retained entry
+/// exists for `(path, schema)`.
+priv fn dm_emit_retained_fact_if_missing(
+    mut state: DaemonState,
+    actor_id: str,
+    path: wrath_core.ThingPath,
+    schema_tag: str,
+    payload_json: str,
+    taint: wrath_core.Taint,
+    now_ns: i64,
+) needs { std.sys.Random } {
+    let _ = try dm_ensure_system_principal(mut state, now_ns)
+    let schema_res: Result<wrath_core.SchemaName, DaemonError> = try dm_ensure_schema_registered(
+        mut state,
+        schema_tag,
+        now_ns,
+    )
+    let Result.Ok { value: schema } = schema_res else { return }
+    let rkey = wrath_core.RetainedKey {
+        path: path.clone()
+        schema: schema.clone()
+    }
+    if state.api.kernel.retained.contains(rkey) {
+        return
+    }
+    let digest: [u8; 32] = std.crypto.sha256(payload_json)
+    let inp = wrath_core.KernelInput.Emit {
+        actor_id: actor_id.clone()
+        path: path.clone()
+        schema: move schema
+        payload_json: payload_json.clone()
+        payload_hash_hex: std.enc.hex_32(digest)
+        causality: wrath_core.Causality {
+            caused_by: Option<wrath_core.EventId>.None
+            correlation_id: Option<wrath_core.CorrelationId>.None
+            hop_count: 0u16
+            taint: taint
+        }
+    }
+    let _ = try dm_step_kernel_csprng(mut state, inp, now_ns)
+}
+
+/// Reads cached/persisted/pending `(tainted_by_external, llm_derived, has_meta, complete, updated_at_ns)`
+/// provenance for `(path, day_utc)` so Sunrun reseeding never drops taint or finalization flags.
+/// Fails closed (`tainted_by_external = true`) on lookup/decode failure or when no provenance is found.
+priv fn dm_lookup_energy_daily_provenance(
+    mut state: DaemonState,
+    path: str,
+    day_utc: str,
+) -> (bool, bool, bool, bool, i64) needs { wrath_hw.WrathHwSys } {
+    let ext_taint = false
+    let llm_taint = false
+    let has_meta = false
+    let found_prov = false
+    let lookup_failed = false
+    let is_complete = false
+    let updated_at_ns: i64 = 0i64
+    let prov_key = dm_energy_daily_prov_key(path, day_utc)
+    if state.energy_daily_provenance.get_cloned(prov_key) is .Some(pm) {
+        ext_taint = ext_taint || pm.tainted_by_external
+        llm_taint = llm_taint || pm.llm_derived
+        found_prov = true
+    }
+    for i in 0u64..state.pending_energy_daily.len() {
+        if state.pending_energy_daily[i].path == path {
+            let (clean_day, upd_opt) = dm_decode_pending_energy_day(state.pending_energy_daily[i].day_utc)
+            if clean_day == day_utc {
+                if i < state.pending_energy_daily_meta.len() {
+                    let m = state.pending_energy_daily_meta[i]
+                    ext_taint = ext_taint || m.tainted_by_external
+                    llm_taint = llm_taint || m.llm_derived
+                    is_complete = is_complete || m.cumulative
+                    has_meta = true
+                    found_prov = true
+                }
+                if upd_opt is .Some(u) {
+                    if u > updated_at_ns {
+                        updated_at_ns = u
+                    }
+                    has_meta = true
+                }
+            }
+        }
+    }
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.recorder_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let pw: std.json.Writer = std.json.Writer.new()
+            pw.begin_array()
+            pw.str(path)
+            pw.str(day_utc)
+            pw.end_array()
+            let has_tainted = false
+            let has_llm = false
+            let pragma_res: Result<str, wrath_hw.SqliteError> = try wrath_hw.sql_query_json(
+                mut db,
+                "PRAGMA table_info(energy_daily)",
+                "[]",
+            )
+            match pragma_res {
+                Result.Ok { value: p_raw } => {
+                    let p_doc: Option<std.json.Value> = try {
+                        Option<std.json.Value>.Some(std.json.decode_value_bytes(p_raw, std.json.MAX_DEPTH)?)
+                    } catch {
+                        std.json.Bad { .. } => Option<std.json.Value>.None
+                    }
+                    if p_doc is .Some(std.json.Value.List { items: cols }) {
+                        for ci in 0u64..cols.len() {
+                            if dm_json_opt_str_field(cols.get(ci), "name") is .Some(cname) {
+                                if cname == "tainted_by_external" {
+                                    has_tainted = true
+                                } else if cname == "llm_derived" {
+                                    has_llm = true
+                                }
+                            }
+                        }
+                    } else {
+                        has_tainted = true
+                        has_llm = true
+                    }
+                }
+                Result.Err { .. } => {
+                    has_tainted = true
+                    has_llm = true
+                }
+            }
+            let sql: str = "SELECT complete, updated_at_ns"
+            if has_tainted {
+                sql.push(", tainted_by_external")
+            }
+            if has_llm {
+                sql.push(", llm_derived")
+            }
+            sql.push(" FROM energy_daily WHERE path = ? AND date = ? ORDER BY updated_at_ns DESC LIMIT 1")
+            let q_res: Result<str, wrath_hw.SqliteError> = try wrath_hw.sql_query_json(
+                mut db,
+                sql,
+                pw.finish(),
+            )
+            state.recorder_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            match q_res {
+                Result.Ok { value: raw_rows } => {
+                    let doc_opt: Option<std.json.Value> = try {
+                        Option<std.json.Value>.Some(std.json.decode_value_bytes(raw_rows, std.json.MAX_DEPTH)?)
+                    } catch {
+                        std.json.Bad { .. } => Option<std.json.Value>.None
+                    }
+                    match doc_opt {
+                        .Some(std.json.Value.List { items }) => {
+                            if items.len() > 0u64 {
+                                let r0 = items.get(0u64)
+                                ext_taint = ext_taint || dm_stat_parse_bool_flag(r0, "tainted_by_external")
+                                llm_taint = llm_taint || dm_stat_parse_bool_flag(r0, "llm_derived")
+                                is_complete = is_complete || dm_stat_parse_bool_flag(r0, "complete")
+                                if dm_stat_parse_i64_opt(r0, "updated_at_ns") is .Some(u) {
+                                    if u > updated_at_ns {
+                                        updated_at_ns = u
+                                    }
+                                }
+                                has_meta = true
+                                found_prov = true
+                            }
+                        }
+                        .Some(_) | .None => {
+                            lookup_failed = true
+                        }
+                    }
+                }
+                Result.Err { error } => {
+                    dm_push_log(mut state, "warn", "recorder", "energy_daily provenance lookup failed for $path ($day_utc): ${std.text.show(error)}")
+                    lookup_failed = true
+                }
+            }
+        }
+        Option.None => {}
+    }
+    if lookup_failed || !found_prov {
+        ext_taint = true
+    }
+    (ext_taint, llm_taint, has_meta, is_complete, updated_at_ns)
+}
+
+/// Seeds the latest imported `energy_daily` row plus `availability@1` and `name@1` when Sunrun mounts,
+/// preserving persisted taint provenance (`tainted_by_external`, `llm_derived`), `complete`, and `updated_at`.
+priv fn dm_seed_sunrun_energy_daily_fact(
+    mut state: DaemonState,
+    move parsed_path: wrath_core.ThingPath,
+    now_ns: i64,
+) needs { std.sys.Random, wrath_hw.WrathHwSys } {
+    let best_idx: Option<u64> = Option<u64>.None
+    let best_day: str = ""
+    for i in 0u64..state.api.energy_daily.len() {
+        let row = state.api.energy_daily[i]
+        if row.path != parsed_path.raw {
+            continue
+        }
+        let is_newer = match best_idx {
+            .None => true
+            .Some(_) => std.text.cmp(row.day_utc, best_day) is std.Ordering.Greater
+        }
+        if is_newer {
+            best_idx = Option<u64>.Some(i)
+            best_day = row.day_utc.clone()
+        }
+    }
+    let .Some(idx) = best_idx else { return }
+    let best_day_str = state.api.energy_daily[idx].day_utc.clone()
+    let best_solar = state.api.energy_daily[idx].solar_kwh
+    let best_import = state.api.energy_daily[idx].import_kwh
+    let best_export = state.api.energy_daily[idx].export_kwh
+    let best_bat_c = state.api.energy_daily[idx].battery_charge_kwh
+    let best_bat_d = state.api.energy_daily[idx].battery_discharge_kwh
+    let (ext_taint, llm_taint, has_meta, is_complete, updated_at_ns) = dm_lookup_energy_daily_provenance(
+        mut state,
+        parsed_path.raw,
+        best_day_str,
+    )
+    let seed_taint = wrath_core.Taint.Clean
+    if llm_taint {
+        seed_taint = wrath_core.merge_taint(seed_taint, wrath_core.Taint.LlmGenerated)
+    }
+    if ext_taint {
+        seed_taint = wrath_core.merge_taint(seed_taint, wrath_core.Taint.ExternalUntrusted)
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("day_utc", best_day_str)
+    w.field_str("device_kind", "sensor")
+    w.field_f64("solar_kwh", best_solar)
+    w.field_f64("import_kwh", best_import)
+    w.field_f64("export_kwh", best_export)
+    w.field_f64("battery_charge_kwh", best_bat_c)
+    w.field_f64("battery_discharge_kwh", best_bat_d)
+    if has_meta {
+        w.field_bool("complete", is_complete)
+        if updated_at_ns > 0i64 {
+            w.field_str("updated_at", dm_format_rfc3339_ns(updated_at_ns))
+        }
+    }
+    w.end_object()
+    let payload_json = w.finish()
+    let actor_id = if state.api.kernel.principals.contains("sunrun") {
+        "sunrun"
+    } else {
+        "wrathd:system"
+    }
+    dm_emit_retained_fact_if_missing(mut state, actor_id, parsed_path.clone(), "energy_daily@1", payload_json, seed_taint, now_ns)
+    dm_emit_retained_fact_if_missing(mut state, "wrathd:system", parsed_path.clone(), "availability@1", "{\"available\":true}", wrath_core.Taint.Clean, now_ns)
+    dm_emit_retained_fact_if_missing(mut state, "wrathd:system", parsed_path, "name@1", "{\"name\":\"Sunrun Solar\"}", wrath_core.Taint.Clean, now_ns)
+}
+
+/// Returns true iff a projected device JSON object is a Sunrun device whose `kind` is not `"sensor"`.
+priv fn dm_sunrun_device_needs_sensor_kind(obj: std.json.Value) -> bool {
+    let is_sunrun = match dm_json_get_opt(obj, "integration") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s == "sunrun"
+            .None => false
+        }
+        .None => false
+    }
+    if !is_sunrun {
+        let path_match = match dm_json_get_opt(obj, "path") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.starts_with("/sunrun/")
+                .None => false
+            }
+            .None => false
+        }
+        if !path_match {
+            return false
+        }
+    }
+    match dm_json_get_opt(obj, "kind") {
+        .Some(v) => match v.as_str() {
+            .Some(k) => k != "sensor"
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// Writes one projected device JSON object to `w`, overriding `kind` to `"sensor"` when requested.
+priv fn dm_write_device_obj_with_kind(mut w: std.json.Writer, obj: std.json.Value, force_sensor: bool) {
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            w.begin_object()
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k = keys.get(i).clone()
+                if force_sensor && k == "kind" {
+                    w.field_str("kind", "sensor")
+                } else {
+                    let v = values.get(i).clone()
+                    let enc = std.json.encode<std.json.Value>(v)
+                    let raw_ok: bool = try {
+                        w.field_raw(k, enc)?
+                        true
+                    } catch {
+                        std.json.Bad { .. } => false
+                    }
+                    if !raw_ok {
+                        w.field_null(k)
+                    }
+                }
+            }
+            w.end_object()
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            w.begin_object()
+            w.end_object()
+        }
+    }
+}
+
+/// Normalizes Sunrun device entries in `GET /v1/devices` / `GET /v1/devices/{id}` to `kind = "sensor"`.
+priv fn dm_rewrite_sunrun_devices_body(body: str, is_list: bool) -> str {
+    if !std.text.contains(body, "sunrun") {
+        return body.clone()
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(body, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return body.clone() }
+    if !is_list {
+        if !dm_sunrun_device_needs_sensor_kind(doc.clone()) {
+            return body.clone()
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        dm_write_device_obj_with_kind(mut w, doc, true)
+        return w.finish()
+    }
+    let .Some(devs_val) = dm_json_get_opt(doc, "devices") else { return body.clone() }
+    match devs_val {
+        std.json.Value.List { items } => {
+            let any_change = false
+            for i in 0u64..items.len() {
+                let elem: std.json.Value = items.get(i).clone()
+                if !(elem is std.json.Value.Object { .. }) {
+                    return body.clone()
+                }
+                if dm_sunrun_device_needs_sensor_kind(elem) {
+                    any_change = true
+                }
+            }
+            if !any_change {
+                return body.clone()
+            }
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.key("devices")
+            w.begin_array()
+            for i in 0u64..items.len() {
+                let elem: std.json.Value = items.get(i).clone()
+                let force = dm_sunrun_device_needs_sensor_kind(elem.clone())
+                dm_write_device_obj_with_kind(mut w, elem, force)
+            }
+            w.end_array()
+            if doc is std.json.Value.Object { keys, values } {
+                let dn = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..dn {
+                    let dk = keys.get(i).clone()
+                    if dk != "devices" {
+                        let dv = values.get(i).clone()
+                        let enc = std.json.encode<std.json.Value>(dv)
+                        let raw_ok: bool = try {
+                            w.field_raw(dk, enc)?
+                            true
+                        } catch {
+                            std.json.Bad { .. } => false
+                        }
+                        if !raw_ok {
+                            w.field_null(dk)
+                        }
+                    }
+                }
+            }
+            w.end_object()
+            w.finish()
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => body.clone()
+    }
+}
+

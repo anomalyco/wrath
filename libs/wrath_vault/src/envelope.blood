@@ -1,0 +1,236 @@
+namespace wrath_vault
+
+priv const VT_SALT_LEN: u64 = 16u64
+priv const VT_NONCE_LEN: u64 = 12u64
+priv const VT_TAG_LEN: u64 = 16u64
+priv const VT_DEFAULT_MEM_KIB: u32 = 65536u32
+priv const VT_DEFAULT_ITERATIONS: u32 = 3u32
+priv const VT_DEFAULT_PARALLELISM: u32 = 1u32
+priv const VT_MAX_MEM_KIB: u32 = 1048576u32
+priv const VT_MAX_ITERATIONS: u32 = 1024u32
+priv const VT_ARGON2_MAX_PARALLELISM: u32 = 0x00ff_ffffu32
+
+/// Rejects empty or all-zero passphrases using a constant-time byte fold.
+priv fn vt_validate_passphrase(passphrase: [u8]) fails { VaultError } {
+    let n: u64 = passphrase.len()
+    if n == 0u64 {
+        fail VaultError.InvalidPassphrase
+    }
+    let acc: u8 = 0u8
+    for i in 0u64..n {
+        acc = acc | passphrase[i]
+    }
+    if acc == 0u8 {
+        fail VaultError.InvalidPassphrase
+    }
+}
+
+priv fn vt_build_combined_aad(header: EnvelopeHeader, aad: [u8]) -> std.bytes.Bytes {
+    let header_json: str = std.json.encode<EnvelopeHeader>(header)
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(header_json.len() + 1u64 + aad.len())
+    combined.push_str(header_json)
+    combined.push_byte(0u8)
+    combined.push_bytes(aad)
+    combined
+}
+
+/// Returns safe default Argon2id parameters (64 MiB, 3 iterations, 1 lane).
+pub fn kdf_params_interactive() -> KdfParams {
+    KdfParams {
+        mem_kib: VT_DEFAULT_MEM_KIB
+        iterations: VT_DEFAULT_ITERATIONS
+        parallelism: VT_DEFAULT_PARALLELISM
+    }
+}
+
+/// Validates Argon2id parameters against minimum security and maximum memory caps.
+pub fn kdf_params_validate(params: KdfParams) fails { VaultError } {
+    if params.iterations < 1u32 {
+        fail VaultError.InvalidKdfParams { detail: "iterations must be >= 1" }
+    }
+    if params.iterations > VT_MAX_ITERATIONS {
+        fail VaultError.InvalidKdfParams { detail: "iterations exceeds 1024 limit" }
+    }
+    if params.parallelism < 1u32 {
+        fail VaultError.InvalidKdfParams { detail: "parallelism must be >= 1" }
+    }
+    if params.parallelism > VT_ARGON2_MAX_PARALLELISM {
+        fail VaultError.InvalidKdfParams { detail: "parallelism exceeds argon2 maximum" }
+    }
+    let min_mem: u64 = 8u64 * params.parallelism.to_u64()
+    if params.mem_kib.to_u64() < min_mem {
+        fail VaultError.InvalidKdfParams { detail: "mem_kib must be >= 8 * parallelism" }
+    }
+    if params.mem_kib > VT_MAX_MEM_KIB {
+        fail VaultError.InvalidKdfParams { detail: "mem_kib exceeds 1048576 KiB limit" }
+    }
+}
+
+/// Derives a 32-byte key from passphrase and 16-byte salt using Argon2id.
+pub fn derive_key_argon2id(passphrase: [u8], salt: [u8; 16], params: KdfParams) -> [u8; 32] fails { VaultError } {
+    kdf_params_validate(params)?
+    vt_validate_passphrase(passphrase)?
+    let key: [u8; 32] = [0u8; 32]
+    let res: Result<(), std.crypto.Argon2Error> = try std.crypto.argon2id_into(
+        passphrase,
+        salt,
+        params.mem_kib,
+        params.iterations,
+        params.parallelism,
+        mut key,
+    )
+    match res {
+        Result.Ok { .. } => key
+        Result.Err { error } => {
+            std.mem.volatile_zero(mut key)
+            fail VaultError.CryptoFailed { detail: "argon2id failed: $error" }
+        }
+    }
+}
+
+/// Pure deterministic seal using caller-supplied salt and nonce (reusable from caps: [.Fs]).
+pub fn seal_envelope_with_nonce(
+    passphrase: [u8],
+    plaintext: [u8],
+    aad: [u8],
+    params: KdfParams,
+    salt: [u8; 16],
+    nonce: [u8; 12],
+) -> SealedEnvelope fails { VaultError } {
+    let key_raw: [u8; 32] = derive_key_argon2id(passphrase, salt, params)?
+    defer std.mem.volatile_zero(mut key_raw)
+    let key_sec: std.crypto.Secret<[u8; 32]> = std.crypto.Secret.from_mut<[u8; 32]>(mut key_raw)
+    defer std.crypto.Secret.wipe<[u8; 32]>(move key_sec)
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let key_slice: [u8] = key_sec.expose_bytes()
+    let _ = std.slice.copy_bytes(mut key, key_slice)
+
+    let header = EnvelopeHeader {
+        version: ENVELOPE_VERSION
+        alg: ENVELOPE_ALG
+        kdf: params
+        salt_hex: std.enc.hex_str(salt)
+        nonce_hex: std.enc.hex_str(nonce)
+    }
+    let combined_aad: std.bytes.Bytes = vt_build_combined_aad(header, aad)
+    let combined_slice: [u8] = combined_aad.view_of()
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plaintext.len() + VT_TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, combined_slice, plaintext, mut out)?
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => {
+            fail VaultError.CryptoFailed { detail: "aead input too long" }
+        }
+    }
+    SealedEnvelope {
+        header: header
+        ciphertext: std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+/// Seals plaintext with fresh OS randomness for salt (16B) and nonce (12B).
+pub fn seal_envelope(
+    passphrase: [u8],
+    plaintext: [u8],
+    aad: [u8],
+    params: KdfParams,
+) -> SealedEnvelope needs { std.sys.Random } fails { VaultError } {
+    kdf_params_validate(params)?
+    vt_validate_passphrase(passphrase)?
+    let salt_vec: Vec<u8> = try {
+        std.sys.Random.bytes(VT_SALT_LEN)?
+    } catch {
+        std.os.Errno { code } => fail VaultError.CryptoFailed { detail: "random salt failed: errno $code" }
+    }
+    if salt_vec.len() != VT_SALT_LEN {
+        fail VaultError.CryptoFailed { detail: "random salt returned unexpected length" }
+    }
+    let nonce_vec: Vec<u8> = try {
+        std.sys.Random.bytes(VT_NONCE_LEN)?
+    } catch {
+        std.os.Errno { code } => fail VaultError.CryptoFailed { detail: "random nonce failed: errno $code" }
+    }
+    if nonce_vec.len() != VT_NONCE_LEN {
+        fail VaultError.CryptoFailed { detail: "random nonce returned unexpected length" }
+    }
+    let salt: [u8; 16] = [0u8; 16]
+    let nonce: [u8; 12] = [0u8; 12]
+    let _ = std.slice.copy_bytes(mut salt, salt_vec.view_of())
+    let _ = std.slice.copy_bytes(mut nonce, nonce_vec.view_of())
+    seal_envelope_with_nonce(passphrase, plaintext, aad, params, salt, nonce)?
+}
+
+/// Verifies and decrypts a SealedEnvelope, failing AuthenticationFailed on bad tag/passphrase.
+pub fn open_envelope(passphrase: [u8], envelope: SealedEnvelope, aad: [u8]) -> Vec<u8> fails { VaultError } {
+    if envelope.header.version != ENVELOPE_VERSION {
+        fail VaultError.UnsupportedVersion { version: envelope.header.version }
+    }
+    if !std.crypto.ct_eq(envelope.header.alg, ENVELOPE_ALG) {
+        fail VaultError.InvalidEnvelope { detail: "unsupported envelope algorithm" }
+    }
+    if envelope.header.salt_hex.len() != VT_SALT_LEN * 2u64 {
+        fail VaultError.InvalidEnvelope { detail: "invalid salt_hex length" }
+    }
+    let salt: [u8; 16] = [0u8; 16]
+    let salt_n: u64 = try {
+        std.enc.hex_decode(envelope.header.salt_hex, mut salt)?
+    } catch {
+        std.Malformed { .. } => fail VaultError.InvalidEnvelope { detail: "invalid salt_hex encoding" }
+    }
+    if salt_n != VT_SALT_LEN {
+        fail VaultError.InvalidEnvelope { detail: "invalid salt_hex length" }
+    }
+
+    if envelope.header.nonce_hex.len() != VT_NONCE_LEN * 2u64 {
+        fail VaultError.InvalidEnvelope { detail: "invalid nonce_hex length" }
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let nonce_n: u64 = try {
+        std.enc.hex_decode(envelope.header.nonce_hex, mut nonce)?
+    } catch {
+        std.Malformed { .. } => fail VaultError.InvalidEnvelope { detail: "invalid nonce_hex encoding" }
+    }
+    if nonce_n != VT_NONCE_LEN {
+        fail VaultError.InvalidEnvelope { detail: "invalid nonce_hex length" }
+    }
+
+    let key_raw: [u8; 32] = derive_key_argon2id(passphrase, salt, envelope.header.kdf)?
+    defer std.mem.volatile_zero(mut key_raw)
+    let key_sec: std.crypto.Secret<[u8; 32]> = std.crypto.Secret.from_mut<[u8; 32]>(mut key_raw)
+    defer std.crypto.Secret.wipe<[u8; 32]>(move key_sec)
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let key_slice: [u8] = key_sec.expose_bytes()
+    let _ = std.slice.copy_bytes(mut key, key_slice)
+
+    let combined_aad: std.bytes.Bytes = vt_build_combined_aad(envelope.header, aad)
+    let combined_slice: [u8] = combined_aad.view_of()
+
+    let ct_len: u64 = envelope.ciphertext.len()
+    if ct_len < VT_TAG_LEN {
+        fail VaultError.AuthenticationFailed
+    }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ct_len - VT_TAG_LEN)
+    let ct_slice: [u8] = envelope.ciphertext.view_of()
+    try {
+        std.crypto.chacha20_poly1305_open(key, nonce, combined_slice, ct_slice, mut plain)?
+    } catch {
+        std.crypto.AeadOpenError.BadTag => {
+            std.bytes.Bytes.zeroize(mut plain)
+            fail VaultError.AuthenticationFailed
+        }
+        std.crypto.AeadOpenError.InputTooLong => {
+            std.bytes.Bytes.zeroize(mut plain)
+            fail VaultError.AuthenticationFailed
+        }
+    }
+    std.bytes.Bytes.into_vec(move plain)
+}
+
+/// Volatile-zeroes every byte of buf and clears its length.
+pub fn wipe_bytes(mut buf: Vec<u8>) {
+    std.Vec.zeroize(mut buf)
+    buf.clear()
+}

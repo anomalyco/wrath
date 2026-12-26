@@ -1,0 +1,1077 @@
+namespace wrath_homekit
+
+priv fn hc_t_fill_bytes(len: u64, start: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        let b: u8 = ((start.to_u64() + i) & 0xFFu64).to_u8()
+        out.push(b)
+    }
+    out
+}
+
+priv fn hc_t_unwrap_vec(opt: Option<Vec<u8>>) -> Vec<u8> {
+    match opt {
+        Option.Some { value: v } => v.clone()
+        Option.None => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn hc_t_x25519_shared(sk: [u8; 32], pk: [u8; 32]) -> [u8; 32] fails { HapError } {
+    try {
+        std.crypto.x25519_shared(sk, pk)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail HapError.CryptoFailed { detail: "low-order point" }
+    }
+}
+
+priv fn hc_t_utf8(bytes: [u8]) -> str fails { HapError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail HapError.InvalidValue { detail: "invalid utf-8" }
+    }
+}
+
+priv fn hc_t_make_cfg(pin: str, setup_id: str, category_id: u16, max_pairings: u32) -> HapBridgeConfig {
+    HapBridgeConfig {
+        name: "Wrath Test Bridge"
+        device_id: "11:22:33:44:55:66"
+        pin_code: pin.clone()
+        setup_id: setup_id.clone()
+        model: "Wrath-v2"
+        manufacturer: "Wrath"
+        firmware_revision: "0.2.0"
+        category_id: category_id
+        port: 51827u16
+        config_number: 7u32
+        expose_scenes: false
+        max_pairings: max_pairings
+    }
+}
+
+priv fn hc_t_make_bridge(pin: str, max_pairings: u32) -> (HapBridgeState, [u8; 32]) {
+    let acc_seed: [u8; 32] = [0x11u8; 32]
+    let acc_pk: [u8; 32] = std.crypto.ed25519_public(acc_seed)
+    let cfg: HapBridgeConfig = hc_t_make_cfg(pin, "WRTH", HAP_BRIDGE_CATEGORY_ID, max_pairings)
+    let bridge: HapBridgeState = hap_bridge_state_empty(
+        move cfg,
+        std.enc.hex_str(acc_seed),
+        std.enc.hex_str(acc_pk),
+    )
+    // Open the pairing window for existing fixture callers (leaving window_gen = 0 for synthetic M3/M5 tests);
+    // hap_bridge_state_empty itself stays fail-closed (pairing_window_open = false).
+    bridge.pairing_window_open = true
+    (bridge, acc_pk)
+}
+
+priv fn hc_t_client_srp_k(
+    username: str,
+    pin: str,
+    salt: [u8],
+    client_priv_hex: str,
+    client_pub_hex: str,
+    server_pub_hex: str,
+) -> Vec<u8> fails { HapError } {
+    let n_hex: str = srp6a_prime_n_hex()
+    let n_bi: std.bigint.BigInt = hc_parse_unsigned_hex(n_hex)?
+    let inner_h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    inner_h.update(username)
+    inner_h.update(":")
+    inner_h.update(pin)
+    let inner_d: [u8; 64] = inner_h.finish()
+    let outer_h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    outer_h.update(salt)
+    outer_h.update(inner_d)
+    let x_d: [u8; 64] = outer_h.finish()
+    let x_hex: str = std.enc.hex_str(x_d)
+    let x_bi: std.bigint.BigInt = hc_parse_unsigned_hex(x_hex)?
+    let v_hex: str = srp6a_modpow_hex("5", x_hex, n_hex)?
+    let v_bi: std.bigint.BigInt = hc_parse_unsigned_hex(v_hex)?
+    let k_hex: str = srp6a_compute_k_hex()?
+    let k_bi: std.bigint.BigInt = hc_parse_unsigned_hex(k_hex)?
+    let a_pad: Vec<u8> = hc_hex_to_padded_bytes(client_pub_hex, hc_SRP_N_LEN)?
+    let b_pad: Vec<u8> = hc_hex_to_padded_bytes(server_pub_hex, hc_SRP_N_LEN)?
+    let u_h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    u_h.update(a_pad.view_of())
+    u_h.update(b_pad.view_of())
+    let u_d: [u8; 64] = u_h.finish()
+    let u_bi: std.bigint.BigInt = hc_parse_unsigned_hex(std.enc.hex_str(u_d))?
+    let b_bi: std.bigint.BigInt = hc_parse_unsigned_hex(server_pub_hex)?
+    let a_bi: std.bigint.BigInt = hc_parse_unsigned_hex(client_priv_hex)?
+
+    let kv: std.bigint.BigInt = hc_bi_rem(k_bi.mul(v_bi), n_bi)?
+    let base_bi: std.bigint.BigInt = hc_bi_rem(b_bi.add(n_bi).sub(kv), n_bi)?
+    let exp_bi: std.bigint.BigInt = a_bi.add(u_bi.mul(x_bi))
+    let s_hex: str = srp6a_modpow_hex(base_bi.to_str_radix(16u32), exp_bi.to_str_radix(16u32), n_hex)?
+    let s_pad: Vec<u8> = hc_hex_to_padded_bytes(s_hex, hc_SRP_N_LEN)?
+    let k_digest: [u8; 64] = std.crypto.sha512(s_pad.view_of())
+    hc_array64_to_vec(k_digest)
+}
+
+test "hc_test_tlv8_encode_decode_empty_and_small" {
+    let items: Vec<TlvItem> = Vec.new<TlvItem>()
+    let empty_item = TlvItem { tag: 0x06u8, value: Vec.new<u8>() }
+    items.push(move empty_item)
+    let small_item = TlvItem { tag: 0x01u8, value: [0x41u8, 0x42u8, 0x43u8] }
+    items.push(move small_item)
+
+    let wire: Vec<u8> = tlv8_encode(items)
+    assert wire.len() == 7u64
+    assert wire[0u64] == 0x06u8
+    assert wire[1u64] == 0x00u8
+    assert wire[2u64] == 0x01u8
+    assert wire[3u64] == 0x03u8
+
+    let dec: Vec<TlvItem> = tlv8_decode(wire.view_of())?
+    assert dec.len() == 2u64
+    assert dec[0u64].tag == 0x06u8
+    assert dec[0u64].value.len() == 0u64
+    assert dec[1u64].tag == 0x01u8
+    assert dec[1u64].value.len() == 3u64
+    assert dec[1u64].value[2u64] == 0x43u8
+
+    let empty_wire: Vec<u8> = tlv8_encode(Vec.new<TlvItem>())
+    assert empty_wire.len() == 0u64
+    let empty_dec: Vec<TlvItem> = tlv8_decode(empty_wire.view_of())?
+    assert empty_dec.len() == 0u64
+}
+
+test "hc_test_tlv8_fragment_and_coalesce_over_255" {
+    let payload_255: Vec<u8> = hc_t_fill_bytes(255u64, 1u8)
+    let payload_256: Vec<u8> = hc_t_fill_bytes(256u64, 2u8)
+    let payload_600: Vec<u8> = hc_t_fill_bytes(600u64, 3u8)
+
+    let items: Vec<TlvItem> = Vec.new<TlvItem>()
+    let i1 = TlvItem { tag: 0x01u8, value: payload_255.clone() }
+    let i2 = TlvItem { tag: 0x02u8, value: payload_256.clone() }
+    let i3 = TlvItem { tag: 0x03u8, value: payload_600.clone() }
+    items.push(move i1)
+    items.push(move i2)
+    items.push(move i3)
+
+    let wire: Vec<u8> = tlv8_encode(items)
+    // 255 -> 1 chunk (2+255), 256 -> 2 chunks (4+256), 600 -> 3 chunks (6+600)
+    assert wire.len() == 257u64 + 260u64 + 606u64
+
+    let dec: Vec<TlvItem> = tlv8_decode(wire.view_of())?
+    assert dec.len() == 3u64
+    assert dec[0u64].value == payload_255
+    assert dec[1u64].value == payload_256
+    assert dec[2u64].value == payload_600
+}
+
+test "hc_test_tlv8_separator_prevents_coalescing" {
+    let v10: Vec<u8> = [0x10u8]
+    let v20: Vec<u8> = [0x20u8]
+    let items: Vec<TlvItem> = Vec.new<TlvItem>()
+    let a = TlvItem { tag: 0x01u8, value: v10.clone() }
+    let sep = TlvItem { tag: 0xFFu8, value: Vec.new<u8>() }
+    let b = TlvItem { tag: 0x01u8, value: v20.clone() }
+    items.push(move a)
+    items.push(move sep)
+    items.push(move b)
+
+    let wire: Vec<u8> = tlv8_encode(items)
+    let dec: Vec<TlvItem> = tlv8_decode(wire.view_of())?
+    assert dec.len() == 3u64
+    assert dec[0u64].tag == 0x01u8
+    assert dec[0u64].value == v10
+    assert dec[1u64].tag == 0xFFu8
+    assert dec[1u64].value.len() == 0u64
+    assert dec[2u64].tag == 0x01u8
+    assert dec[2u64].value == v20
+}
+
+test "hc_test_tlv8_rejects_truncated_and_nonzero_separator" {
+    let trunc_hdr: [u8; 1] = [0x06u8]
+    assert (try tlv8_decode(trunc_hdr)) is Result.Err { error: HapError.InvalidTlv { .. } }
+
+    let trunc_val: [u8; 3] = [0x06u8, 0x04u8, 0x01u8]
+    assert (try tlv8_decode(trunc_val)) is Result.Err { error: HapError.InvalidTlv { .. } }
+
+    let bad_sep: [u8; 3] = [0xFFu8, 0x01u8, 0x00u8]
+    assert (try tlv8_decode(bad_sep)) is Result.Err { error: HapError.InvalidTlv { .. } }
+}
+
+test "hc_test_tlv8_find_and_find_u8" {
+    let ab: [u8; 2] = [0xAAu8, 0xBBu8]
+    let ab_vec: Vec<u8> = [0xAAu8, 0xBBu8]
+    let items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut items, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut items, 0x01u8, ab)
+
+    assert tlv8_find_u8(items, 0x06u8) is Option.Some { value: 0x03u8 }
+    assert tlv8_find_u8(items, 0x01u8) is Option.None
+    assert tlv8_find_u8(items, 0x07u8) is Option.None
+    let found: Vec<u8> = hc_t_unwrap_vec(tlv8_find(items, 0x01u8))
+    assert found == ab_vec
+    assert tlv8_find(items, 0x99u8) is Option.None
+}
+
+test "hc_test_srp6a_prime_n_and_modpow_boundaries" {
+    let n_hex: str = srp6a_prime_n_hex()
+    assert n_hex.len() == 768u64
+
+    // 2^10 mod 1000 = 24 (0x18); 1000 = 0x3e8
+    assert srp6a_modpow_hex("2", "a", "3e8")? == "18"
+    // Uppercase hex and leading zeros accepted, output lowercase without leading zeros
+    assert srp6a_modpow_hex("0002", "0A", "03E8")? == "18"
+    // x^0 mod m = 1
+    assert srp6a_modpow_hex("ff", "0", "11")? == "1"
+    // 0^5 mod 13 = 0
+    assert srp6a_modpow_hex("0", "5", "d")? == "0"
+    // m <= 1 rejected
+    assert (try srp6a_modpow_hex("2", "3", "0")) is Result.Err { error: HapError.CryptoFailed { .. } }
+    assert (try srp6a_modpow_hex("2", "3", "1")) is Result.Err { error: HapError.CryptoFailed { .. } }
+    // Empty and invalid hex rejected
+    assert (try srp6a_modpow_hex("", "3", "5")) is Result.Err { error: HapError.CryptoFailed { .. } }
+    assert (try srp6a_modpow_hex("2", "-1", "5")) is Result.Err { error: HapError.CryptoFailed { .. } }
+    assert (try srp6a_modpow_hex("2", "3", "0x5")) is Result.Err { error: HapError.CryptoFailed { .. } }
+}
+
+test "hc_test_srp6a_rejects_zero_mod_n_and_zero_priv" {
+    let n_hex: str = srp6a_prime_n_hex()
+    assert (try srp6a_server_ephemeral_hex("1234", "0")) is Result.Err { error: HapError.CryptoFailed { .. } }
+    assert (try srp6a_server_ephemeral_hex("1234", "0000")) is Result.Err { error: HapError.CryptoFailed { .. } }
+
+    assert (try srp6a_server_session_key("0", "1234", "5678", "9abc")) is Result.Err { error: HapError.AuthFailed { .. } }
+    assert (try srp6a_server_session_key(n_hex, "1234", "5678", "9abc")) is Result.Err { error: HapError.AuthFailed { .. } }
+}
+
+test "hc_test_srp6a_compute_k_and_verifier_deterministic" {
+    let k1: str = srp6a_compute_k_hex()?
+    let k2: str = srp6a_compute_k_hex()?
+    assert k1.len() == 128u64
+    assert k1 == k2
+
+    let salt: [u8; 16] = [0x22u8; 16]
+    let v1: str = srp6a_verifier_hex("Pair-Setup", "031-45-154", salt)?
+    let v2: str = srp6a_verifier_hex("Pair-Setup", "031-45-154", salt)?
+    let v3: str = srp6a_verifier_hex("Pair-Setup", "031-45-155", salt)?
+    assert v1 == v2
+    assert v1 != v3
+}
+
+test "hc_test_pair_setup_m1_guards" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", HAP_DEFAULT_MAX_PAIRINGS)
+    let state: PairState = pair_state_idle()
+    let m1_items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m1_items, 0x00u8, 0x00u8)
+    hc_tlv_push_u8(mut m1_items, 0x06u8, 0x01u8)
+    let m1_wire: Vec<u8> = tlv8_encode(m1_items)
+    let entropy: Vec<u8> = hc_t_fill_bytes(48u64, 0x01u8)
+
+    // Short entropy fails CryptoFailed
+    let short_ent: Vec<u8> = hc_t_fill_bytes(47u64, 0x01u8)
+    assert (try pair_setup_step(mut state, mut bridge, m1_wire.view_of(), short_ent.view_of())) is Result.Err { error: HapError.CryptoFailed { .. } }
+
+    // failed_attempts >= 100 returns kTLVError_MaxTries (0x05)
+    state.failed_attempts = 100u32
+    let r_tries: HapPairReply = pair_setup_step(mut state, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert r_tries.stage is PairStage.Failed
+    let d_tries: Vec<TlvItem> = tlv8_decode(r_tries.response_tlv.view_of())?
+    assert tlv8_find_u8(d_tries, 0x07u8) is Option.Some { value: 0x05u8 }
+
+    // Already paired returns kTLVError_Unavailable (0x06)
+    state.failed_attempts = 0u32
+    let dummy_pk: [u8; 32] = [0x33u8; 32]
+    let existing = HapPairing {
+        controller_id: "CTRL-1"
+        ltpk_hex: std.enc.hex_str(dummy_pk)
+        permissions: HAP_PERM_ADMIN
+    }
+    bridge.pairings.push(move existing)
+    let r_paired: HapPairReply = pair_setup_step(mut state, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert r_paired.stage is PairStage.Failed
+    let d_paired: Vec<TlvItem> = tlv8_decode(r_paired.response_tlv.view_of())?
+    assert tlv8_find_u8(d_paired, 0x07u8) is Option.Some { value: 0x06u8 }
+}
+
+test "hc_test_pair_setup_and_verify_full_roundtrip" {
+    let pin: str = "031-45-154"
+    let (bridge, acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge(pin, HAP_DEFAULT_MAX_PAIRINGS)
+    let state: PairState = pair_state_idle()
+    let setup_entropy: Vec<u8> = hc_t_fill_bytes(48u64, 0x05u8)
+
+    // M1 -> M2
+    let m1_items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m1_items, 0x00u8, 0x00u8)
+    hc_tlv_push_u8(mut m1_items, 0x06u8, 0x01u8)
+    let m2_reply: HapPairReply = pair_setup_step(mut state, mut bridge, tlv8_encode(m1_items).view_of(), setup_entropy.view_of())?
+    assert !m2_reply.completed
+    let m2_tlv: Vec<TlvItem> = tlv8_decode(m2_reply.response_tlv.view_of())?
+    assert tlv8_find_u8(m2_tlv, 0x06u8) is Option.Some { value: 0x02u8 }
+    let salt: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m2_tlv, 0x02u8))
+    let b_pub_bytes: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m2_tlv, 0x03u8))
+    assert salt.len() == 16u64
+    assert b_pub_bytes.len() == 384u64
+    let b_pub_hex: str = std.enc.hex_str(b_pub_bytes.view_of())
+
+    // Client computes A, K, M1
+    let a_priv_hex: str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    let a_pub_hex: str = srp6a_modpow_hex("5", a_priv_hex, srp6a_prime_n_hex())?
+    let a_pub_bytes: Vec<u8> = hc_hex_to_padded_bytes(a_pub_hex, hc_SRP_N_LEN)?
+    let k_client: Vec<u8> = hc_t_client_srp_k("Pair-Setup", pin, salt.view_of(), a_priv_hex, a_pub_hex, b_pub_hex)?
+    let m1_proof: Vec<u8> = srp6a_compute_m1("Pair-Setup", salt.view_of(), a_pub_hex, b_pub_hex, k_client.view_of())?
+
+    // M3 -> M4
+    let m3_items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m3_items, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut m3_items, 0x03u8, a_pub_bytes.view_of())
+    hc_tlv_push_bytes(mut m3_items, 0x04u8, m1_proof.view_of())
+    let m4_reply: HapPairReply = pair_setup_step(mut state, mut bridge, tlv8_encode(m3_items).view_of(), "")?
+    assert !m4_reply.completed
+    let m4_tlv: Vec<TlvItem> = tlv8_decode(m4_reply.response_tlv.view_of())?
+    assert tlv8_find_u8(m4_tlv, 0x06u8) is Option.Some { value: 0x04u8 }
+    let m2_proof: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m4_tlv, 0x04u8))
+    let expected_m2: Vec<u8> = srp6a_compute_m2(a_pub_hex, m1_proof.view_of(), k_client.view_of())?
+    assert m2_proof == expected_m2
+
+    // M5 -> M6
+    let ctrl_seed: [u8; 32] = [0x44u8; 32]
+    let ctrl_pk: [u8; 32] = std.crypto.ed25519_public(ctrl_seed)
+    let ctrl_id: str = "IOS-CTRL-001"
+    let enc_key: [u8; 32] = hc_hkdf_sha512_32(k_client.view_of(), "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")?
+    let ctrl_x: [u8; 32] = hc_hkdf_sha512_32(k_client.view_of(), "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info")?
+    let ctrl_info: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctrl_info.push_bytes(ctrl_x)
+    ctrl_info.push_str(ctrl_id)
+    ctrl_info.push_bytes(ctrl_pk)
+    let ctrl_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(ctrl_seed, ctrl_info.view_of())
+
+    let m5_sub: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_bytes(mut m5_sub, 0x01u8, ctrl_id)
+    hc_tlv_push_bytes(mut m5_sub, 0x03u8, ctrl_pk)
+    hc_tlv_push_bytes(mut m5_sub, 0x0Au8, ctrl_sig)
+    let m5_enc: Vec<u8> = hc_aead_seal(enc_key, hc_label_nonce("PS-Msg05"), "", tlv8_encode(m5_sub).view_of())?
+
+    let m5_items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m5_items, 0x06u8, 0x05u8)
+    hc_tlv_push_bytes(mut m5_items, 0x05u8, m5_enc.view_of())
+    let m6_reply: HapPairReply = pair_setup_step(mut state, mut bridge, tlv8_encode(m5_items).view_of(), "")?
+    assert m6_reply.completed
+    assert !bridge.pairing_window_open
+    assert m6_reply.stage is PairStage.Established
+    assert bridge.pairings.len() == 1u64
+    assert bridge.pairings[0u64].controller_id == ctrl_id
+    assert bridge.pairings[0u64].permissions == HAP_PERM_ADMIN
+
+    let m6_tlv: Vec<TlvItem> = tlv8_decode(m6_reply.response_tlv.view_of())?
+    assert tlv8_find_u8(m6_tlv, 0x06u8) is Option.Some { value: 0x06u8 }
+    let m6_enc: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m6_tlv, 0x05u8))
+    let m6_plain: Vec<u8> = hc_t_unwrap_vec(hc_aead_open(enc_key, hc_label_nonce("PS-Msg06"), "", m6_enc.view_of()))
+    let m6_sub: Vec<TlvItem> = tlv8_decode(m6_plain.view_of())?
+    let acc_x: [u8; 32] = hc_hkdf_sha512_32(k_client.view_of(), "Pair-Setup-Accessory-Sign-Salt", "Pair-Setup-Accessory-Sign-Info")?
+    let acc_info: std.bytes.Bytes = std.bytes.Bytes.new()
+    acc_info.push_bytes(acc_x)
+    acc_info.push_str(bridge.config.device_id)
+    acc_info.push_bytes(acc_pk)
+    let m6_sig: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m6_sub, 0x0Au8))
+    assert std.crypto.ed25519_verify_bytes(acc_pk, acc_info.view_of(), m6_sig.view_of()) is std.crypto.SignatureCheck.Valid
+
+    // Pair-Verify M1 -> M2
+    let pv_state: PairState = pair_state_idle()
+    let session: HapSession = hap_session_new(1u64, "", false, "", "")?
+    let c_xsk: [u8; 32] = [0x55u8; 32]
+    let c_xpk: [u8; 32] = std.crypto.x25519_public(c_xsk)
+    let pv_entropy: [u8; 32] = [0x66u8; 32]
+
+    let pv_m1: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut pv_m1, 0x06u8, 0x01u8)
+    hc_tlv_push_bytes(mut pv_m1, 0x03u8, c_xpk)
+    let pv_m2_reply: HapPairReply = pair_verify_step(mut pv_state, mut bridge, mut session, tlv8_encode(pv_m1).view_of(), pv_entropy)?
+    assert !pv_m2_reply.completed
+    let pv_m2_tlv: Vec<TlvItem> = tlv8_decode(pv_m2_reply.response_tlv.view_of())?
+    let s_xpk_vec: Vec<u8> = hc_t_unwrap_vec(tlv8_find(pv_m2_tlv, 0x03u8))
+    let s_xpk: [u8; 32] = hc_slice_to_array32(s_xpk_vec.view_of(), "s_xpk")?
+    let shared: [u8; 32] = hc_t_x25519_shared(c_xsk, s_xpk)?
+    let pv_key: [u8; 32] = hc_hkdf_sha512_32(shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")?
+    let pv_m2_enc: Vec<u8> = hc_t_unwrap_vec(tlv8_find(pv_m2_tlv, 0x05u8))
+    let pv_m2_plain: Vec<u8> = hc_t_unwrap_vec(hc_aead_open(pv_key, hc_label_nonce("PV-Msg02"), "", pv_m2_enc.view_of()))
+    let pv_m2_sub: Vec<TlvItem> = tlv8_decode(pv_m2_plain.view_of())?
+    let pv_acc_info: std.bytes.Bytes = std.bytes.Bytes.new()
+    pv_acc_info.push_bytes(s_xpk)
+    pv_acc_info.push_str(bridge.config.device_id)
+    pv_acc_info.push_bytes(c_xpk)
+    let pv_acc_sig: Vec<u8> = hc_t_unwrap_vec(tlv8_find(pv_m2_sub, 0x0Au8))
+    assert std.crypto.ed25519_verify_bytes(acc_pk, pv_acc_info.view_of(), pv_acc_sig.view_of()) is std.crypto.SignatureCheck.Valid
+
+    // Pair-Verify M3 -> M4
+    let pv_ctrl_info: std.bytes.Bytes = std.bytes.Bytes.new()
+    pv_ctrl_info.push_bytes(c_xpk)
+    pv_ctrl_info.push_str(ctrl_id)
+    pv_ctrl_info.push_bytes(s_xpk)
+    let pv_ctrl_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(ctrl_seed, pv_ctrl_info.view_of())
+    let pv_m3_sub: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_bytes(mut pv_m3_sub, 0x01u8, ctrl_id)
+    hc_tlv_push_bytes(mut pv_m3_sub, 0x0Au8, pv_ctrl_sig)
+    let pv_m3_enc: Vec<u8> = hc_aead_seal(pv_key, hc_label_nonce("PV-Msg03"), "", tlv8_encode(pv_m3_sub).view_of())?
+    let pv_m3: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut pv_m3, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut pv_m3, 0x05u8, pv_m3_enc.view_of())
+    let pv_m4_reply: HapPairReply = pair_verify_step(mut pv_state, mut bridge, mut session, tlv8_encode(pv_m3).view_of(), "")?
+    assert pv_m4_reply.completed
+    assert pv_m4_reply.stage is PairStage.Established
+    assert session.verified
+    assert session.is_admin
+    assert session.controller_id == ctrl_id
+    assert session.c2a_nonce == 0u64
+    assert session.a2c_nonce == 0u64
+    assert session.c2a_key.len() == 32u64
+    assert session.a2c_key.len() == 32u64
+    assert session.c2a_key != session.a2c_key
+
+    // Verify encrypted frame round-trip between accessory session and mirrored client session
+    let client_sess: HapSession = hap_session_new(2u64, ctrl_id, true, session.a2c_key.view_of(), session.c2a_key.view_of())?
+    let wire_a2c: Vec<u8> = hap_session_encrypt(mut session, "hello controller")?
+    let dec_a2c: HapDecodedFrame = hap_session_decrypt(mut client_sess, wire_a2c.view_of())?
+    assert dec_a2c.consumed == wire_a2c.len()
+    assert hc_t_utf8(dec_a2c.plaintext.view_of())? == "hello controller"
+}
+
+test "hc_test_pair_setup_m3_rejects_wrong_proof_and_zero_a" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", HAP_DEFAULT_MAX_PAIRINGS)
+    let state: PairState = pair_state_idle()
+    let entropy: Vec<u8> = hc_t_fill_bytes(48u64, 0x09u8)
+    let m1: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m1, 0x00u8, 0x00u8)
+    hc_tlv_push_u8(mut m1, 0x06u8, 0x01u8)
+    bridge.current_pair_now_ms = 10_000u64
+    let _ = pair_setup_step(mut state, mut bridge, tlv8_encode(m1).view_of(), entropy.view_of())?
+
+    // Zero A rejected with kTLVError_Authentication (0x02) and increments failed_attempts
+    let zero_a: [u8; 384] = [0u8; 384]
+    let proof_aa: [u8; 64] = [0xAAu8; 64]
+    let m3_zero: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m3_zero, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut m3_zero, 0x03u8, zero_a)
+    hc_tlv_push_bytes(mut m3_zero, 0x04u8, proof_aa)
+    let r_zero: HapPairReply = pair_setup_step(mut state, mut bridge, tlv8_encode(m3_zero).view_of(), "")?
+    assert r_zero.stage is PairStage.Failed
+    assert state.failed_attempts == 1u32
+    let d_zero: Vec<TlvItem> = tlv8_decode(r_zero.response_tlv.view_of())?
+    assert tlv8_find_u8(d_zero, 0x07u8) is Option.Some { value: 0x02u8 }
+
+    // Bad proof rejected
+    bridge.current_pair_now_ms = 13_000u64
+    let _ = pair_setup_step(mut state, mut bridge, tlv8_encode(m1).view_of(), entropy.view_of())?
+    let proof_bb: [u8; 64] = [0xBBu8; 64]
+    let m3_bad: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m3_bad, 0x06u8, 0x03u8)
+    let a_bytes: Vec<u8> = hc_t_fill_bytes(384u64, 0x01u8)
+    hc_tlv_push_bytes(mut m3_bad, 0x03u8, a_bytes.view_of())
+    hc_tlv_push_bytes(mut m3_bad, 0x04u8, proof_bb)
+    let r_bad: HapPairReply = pair_setup_step(mut state, mut bridge, tlv8_encode(m3_bad).view_of(), "")?
+    assert r_bad.stage is PairStage.Failed
+    assert state.failed_attempts == 2u32
+}
+
+test "hc_test_pair_setup_m5_rejects_tampered_ciphertext" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", HAP_DEFAULT_MAX_PAIRINGS)
+    let state: PairState = pair_state_idle()
+    state.stage = PairStage.SetupM5
+    state.is_setup = true
+    state.session_key = hc_t_fill_bytes(64u64, 0x10u8)
+
+    let enc_key: [u8; 32] = hc_hkdf_sha512_32(state.session_key.view_of(), "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")?
+    let ct: Vec<u8> = hc_aead_seal(enc_key, hc_label_nonce("PS-Msg05"), "", "dummy")?
+    let bad_ct: Vec<u8> = hc_t_fill_bytes(ct.len(), 0xEEu8)
+    let m5: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m5, 0x06u8, 0x05u8)
+    hc_tlv_push_bytes(mut m5, 0x05u8, bad_ct.view_of())
+    let reply: HapPairReply = pair_setup_step(mut state, mut bridge, tlv8_encode(m5).view_of(), "")?
+    assert !reply.completed
+    assert reply.stage is PairStage.Failed
+    assert bridge.pairings.is_empty()
+    let dec: Vec<TlvItem> = tlv8_decode(reply.response_tlv.view_of())?
+    assert tlv8_find_u8(dec, 0x07u8) is Option.Some { value: 0x02u8 }
+}
+
+test "hc_test_pair_verify_rejects_unknown_controller" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", HAP_DEFAULT_MAX_PAIRINGS)
+    let pv_state: PairState = pair_state_idle()
+    let session: HapSession = hap_session_new(1u64, "", false, "", "")?
+    let c_xsk: [u8; 32] = [0x71u8; 32]
+    let c_xpk: [u8; 32] = std.crypto.x25519_public(c_xsk)
+    let pv_entropy: [u8; 32] = [0x72u8; 32]
+
+    let pv_m1: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut pv_m1, 0x06u8, 0x01u8)
+    hc_tlv_push_bytes(mut pv_m1, 0x03u8, c_xpk)
+    let m2_reply: HapPairReply = pair_verify_step(mut pv_state, mut bridge, mut session, tlv8_encode(pv_m1).view_of(), pv_entropy)?
+    let m2_tlv: Vec<TlvItem> = tlv8_decode(m2_reply.response_tlv.view_of())?
+    let s_xpk_vec: Vec<u8> = hc_t_unwrap_vec(tlv8_find(m2_tlv, 0x03u8))
+    let s_xpk: [u8; 32] = hc_slice_to_array32(s_xpk_vec.view_of(), "s_xpk")?
+    let shared: [u8; 32] = hc_t_x25519_shared(c_xsk, s_xpk)?
+    let pv_key: [u8; 32] = hc_hkdf_sha512_32(shared, "Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info")?
+
+    let fake_sig: [u8; 64] = [0x99u8; 64]
+    let m3_sub: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_bytes(mut m3_sub, 0x01u8, "UNKNOWN-CTRL")
+    hc_tlv_push_bytes(mut m3_sub, 0x0Au8, fake_sig)
+    let m3_enc: Vec<u8> = hc_aead_seal(pv_key, hc_label_nonce("PV-Msg03"), "", tlv8_encode(m3_sub).view_of())?
+    let m3: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m3, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut m3, 0x05u8, m3_enc.view_of())
+    let m4_reply: HapPairReply = pair_verify_step(mut pv_state, mut bridge, mut session, tlv8_encode(m3).view_of(), "")?
+    assert !m4_reply.completed
+    assert m4_reply.stage is PairStage.Failed
+    assert !session.verified
+    let m4_tlv: Vec<TlvItem> = tlv8_decode(m4_reply.response_tlv.view_of())?
+    assert tlv8_find_u8(m4_tlv, 0x07u8) is Option.Some { value: 0x02u8 }
+}
+
+test "hc_test_pairings_crud_and_permissions_and_cap" {
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", 2u32)
+    let admin_seed: [u8; 32] = [0xA1u8; 32]
+    let admin_pk: [u8; 32] = std.crypto.ed25519_public(admin_seed)
+    let user_seed: [u8; 32] = [0xA2u8; 32]
+    let user_pk: [u8; 32] = std.crypto.ed25519_public(user_seed)
+    let extra_seed: [u8; 32] = [0xA3u8; 32]
+    let extra_pk: [u8; 32] = std.crypto.ed25519_public(extra_seed)
+    let sk1: [u8; 32] = [1u8; 32]
+    let sk2: [u8; 32] = [2u8; 32]
+
+    let admin_p = HapPairing {
+        controller_id: "ADMIN"
+        ltpk_hex: std.enc.hex_str(admin_pk)
+        permissions: HAP_PERM_ADMIN
+    }
+    bridge.pairings.push(move admin_p)
+
+    let unverified: HapSession = hap_session_new(1u64, "ADMIN", true, "", "")?
+    let non_admin: HapSession = hap_session_new(2u64, "USER", false, sk1, sk2)?
+    let admin_sess: HapSession = hap_session_new(3u64, "ADMIN", true, sk1, sk2)?
+
+    let list_req: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut list_req, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut list_req, 0x00u8, 0x05u8)
+    let list_wire: Vec<u8> = tlv8_encode(list_req)
+
+    assert (try pairings_handle(mut bridge, unverified, list_wire.view_of())) is Result.Err { error: HapError.PermissionDenied { .. } }
+    assert (try pairings_handle(mut bridge, non_admin, list_wire.view_of())) is Result.Err { error: HapError.PermissionDenied { .. } }
+
+    // Add regular user
+    let add_user: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut add_user, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut add_user, 0x00u8, 0x03u8)
+    hc_tlv_push_bytes(mut add_user, 0x01u8, "USER")
+    hc_tlv_push_bytes(mut add_user, 0x03u8, user_pk)
+    hc_tlv_push_u8(mut add_user, 0x0Bu8, 0x00u8)
+    let add_resp_wire: Vec<u8> = pairings_handle(mut bridge, admin_sess, tlv8_encode(add_user).view_of())?
+    let add_resp: Vec<TlvItem> = tlv8_decode(add_resp_wire.view_of())?
+    assert tlv8_find_u8(add_resp, 0x07u8) is Option.None
+    assert bridge.pairings.len() == 2u64
+
+    // Reject same identifier with mismatched key
+    let bad_upd: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut bad_upd, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut bad_upd, 0x00u8, 0x03u8)
+    hc_tlv_push_bytes(mut bad_upd, 0x01u8, "USER")
+    hc_tlv_push_bytes(mut bad_upd, 0x03u8, extra_pk)
+    hc_tlv_push_u8(mut bad_upd, 0x0Bu8, 0x00u8)
+    let bad_upd_wire: Vec<u8> = pairings_handle(mut bridge, admin_sess, tlv8_encode(bad_upd).view_of())?
+    let bad_upd_dec: Vec<TlvItem> = tlv8_decode(bad_upd_wire.view_of())?
+    assert tlv8_find_u8(bad_upd_dec, 0x07u8) is Option.Some { value: 0x01u8 }
+
+    // Exceeding max_pairings (2) returns kTLVError_MaxPeers (0x04)
+    let add_extra: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut add_extra, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut add_extra, 0x00u8, 0x03u8)
+    hc_tlv_push_bytes(mut add_extra, 0x01u8, "EXTRA")
+    hc_tlv_push_bytes(mut add_extra, 0x03u8, extra_pk)
+    hc_tlv_push_u8(mut add_extra, 0x0Bu8, 0x00u8)
+    let full_wire: Vec<u8> = pairings_handle(mut bridge, admin_sess, tlv8_encode(add_extra).view_of())?
+    let full_resp: Vec<TlvItem> = tlv8_decode(full_wire.view_of())?
+    assert tlv8_find_u8(full_resp, 0x07u8) is Option.Some { value: 0x04u8 }
+
+    // ListPairings contains separator 0xFF between 2 pairings
+    let list_resp_wire: Vec<u8> = pairings_handle(mut bridge, admin_sess, list_wire.view_of())?
+    let list_resp: Vec<TlvItem> = tlv8_decode(list_resp_wire.view_of())?
+    let sep_count: u64 = 0u64
+    for i in 0u64..list_resp.len() {
+        if list_resp[i].tag == 0xFFu8 {
+            sep_count += 1u64
+        }
+    }
+    assert sep_count == 1u64
+
+    // Removing the last admin clears remaining non-admin pairings
+    let rem_admin: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut rem_admin, 0x06u8, 0x01u8)
+    hc_tlv_push_u8(mut rem_admin, 0x00u8, 0x04u8)
+    hc_tlv_push_bytes(mut rem_admin, 0x01u8, "ADMIN")
+    let _ = pairings_handle(mut bridge, admin_sess, tlv8_encode(rem_admin).view_of())?
+    assert bridge.pairings.is_empty()
+}
+
+test "hc_test_session_new_validation_and_exhaustion" {
+    let k1: [u8; 32] = [1u8; 32]
+    let k2: [u8; 32] = [2u8; 32]
+    let short1: [u8; 16] = [1u8; 16]
+    let short2: [u8; 16] = [2u8; 16]
+    let dummy_ct: [u8; 20] = [0u8; 20]
+
+    let unv: HapSession = hap_session_new(10u64, "", false, "", "")?
+    assert !unv.verified
+    assert !hap_session_is_exhausted(unv)
+
+    assert (try hap_session_new(11u64, "c", true, k1, "")) is Result.Err { error: HapError.CryptoFailed { .. } }
+    assert (try hap_session_new(12u64, "c", true, short1, short2)) is Result.Err { error: HapError.CryptoFailed { .. } }
+
+    let s: HapSession = hap_session_new(13u64, "c", true, k1, k2)?
+    assert s.verified
+    s.a2c_nonce = std.u64.MAX
+    assert hap_session_is_exhausted(s)
+    assert (try hap_session_encrypt(mut s, "hi")) is Result.Err { error: HapError.NonceExhausted }
+
+    s.a2c_nonce = 0u64
+    s.c2a_nonce = std.u64.MAX
+    assert hap_session_is_exhausted(s)
+    assert (try hap_session_decrypt(mut s, dummy_ct)) is Result.Err { error: HapError.NonceExhausted }
+}
+
+test "hc_test_session_encrypt_decrypt_multiframe_1024" {
+    let k1: [u8; 32] = [0x12u8; 32]
+    let k2: [u8; 32] = [0x34u8; 32]
+    let tx: HapSession = hap_session_new(1u64, "c", true, k2, k1)?
+    let rx: HapSession = hap_session_new(2u64, "c", true, k1, k2)?
+
+    let msg: Vec<u8> = hc_t_fill_bytes(2500u64, 0x07u8)
+    let wire: Vec<u8> = hap_session_encrypt(mut tx, msg.view_of())?
+    // 2500 = 1024 + 1024 + 452 -> 3 frames
+    assert tx.a2c_nonce == 3u64
+    assert wire.len() == 2500u64 + 3u64 * 18u64
+
+    // Feed first frame + partial second frame
+    let wire_slice: [u8] = wire.view_of()
+    let partial_len: u64 = 1024u64 + 18u64 + 10u64
+    let first: HapDecodedFrame = hap_session_decrypt(mut rx, wire_slice[0u64..partial_len])?
+    assert first.consumed == 1042u64
+    assert first.plaintext.len() == 1024u64
+    assert rx.c2a_nonce == 1u64
+
+    // Feed remainder starting at first.consumed
+    let rest: HapDecodedFrame = hap_session_decrypt(mut rx, wire_slice[first.consumed..wire.len()])?
+    assert rest.consumed == wire.len() - first.consumed
+    assert rest.plaintext.len() == 1476u64
+    assert rx.c2a_nonce == 3u64
+
+    let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2500u64)
+    joined.push_bytes(first.plaintext.view_of())
+    joined.push_bytes(rest.plaintext.view_of())
+    assert std.bytes.Bytes.into_vec(move joined) == msg
+}
+
+test "hc_test_session_rejects_tampered_tag_and_oversized_frame" {
+    let k: [u8; 32] = [0x5Au8; 32]
+    let tx: HapSession = hap_session_new(1u64, "c", true, k, k)?
+    let rx: HapSession = hap_session_new(2u64, "c", true, k, k)?
+
+    let wire: Vec<u8> = hap_session_encrypt(mut tx, "secret payload")?
+    let tampered_v: Vec<u8> = wire.clone()
+    let tampered_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move tampered_v)
+    let last_idx: u64 = tampered_b.len() - 1u64
+    tampered_b.set(last_idx, tampered_b.byte(last_idx) ^ 0xFFu8)
+    assert (try hap_session_decrypt(mut rx, tampered_b.view_of())) is Result.Err { error: HapError.AuthFailed { .. } }
+
+    // Oversized frame header: 1025 = 0x0401 -> LE [0x01, 0x04]
+    let big_hdr: [u8; 2] = [0x01u8, 0x04u8]
+    assert (try hap_session_decrypt(mut rx, big_hdr)) is Result.Err { error: HapError.FrameTooLarge { .. } }
+
+    // Unverified session rejected
+    let unv: HapSession = hap_session_new(3u64, "", false, "", "")?
+    assert (try hap_session_encrypt(mut unv, "x")) is Result.Err { error: HapError.InvalidState { .. } }
+}
+
+test "hc_test_session_empty_encrypt_and_tampered_ciphertext" {
+    let k: [u8; 32] = [0x6Bu8; 32]
+    let tx: HapSession = hap_session_new(1u64, "c", true, k, k)?
+    let rx: HapSession = hap_session_new(2u64, "c", true, k, k)?
+
+    let empty_wire: Vec<u8> = hap_session_encrypt(mut tx, "")?
+    assert empty_wire.is_empty()
+    assert tx.a2c_nonce == 0u64
+
+    let wire: Vec<u8> = hap_session_encrypt(mut tx, "abcd")?
+    let tampered_v: Vec<u8> = wire.clone()
+    let tampered_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move tampered_v)
+    tampered_b.set(2u64, tampered_b.byte(2u64) ^ 0x01u8)
+    assert (try hap_session_decrypt(mut rx, tampered_b.view_of())) is Result.Err { error: HapError.AuthFailed { .. } }
+    assert rx.c2a_nonce == 0u64
+}
+
+test "hc_test_mdns_pin_validation_and_trivial_pins" {
+    assert (try hap_validate_pin("031-45-154")) is Result.Ok
+    assert (try hap_validate_pin("101-48-005")) is Result.Ok
+    assert (try hap_validate_pin("111-22-333")) is Result.Ok
+
+    let trivial: Vec<str> = [
+        "000-00-000", "111-11-111", "222-22-222", "333-33-333", "444-44-444",
+        "555-55-555", "666-66-666", "777-77-777", "888-88-888", "999-99-999",
+        "123-45-678", "876-54-321",
+    ]
+    for i in 0u64..trivial.len() {
+        assert (try hap_validate_pin(trivial[i])) is Result.Err { error: HapError.InvalidPin { .. } }
+    }
+
+    assert (try hap_validate_pin("03145154")) is Result.Err { error: HapError.InvalidPin { .. } }
+    assert (try hap_validate_pin("031_45_154")) is Result.Err { error: HapError.InvalidPin { .. } }
+    assert (try hap_validate_pin("03a-45-154")) is Result.Err { error: HapError.InvalidPin { .. } }
+    assert (try hap_validate_pin("031-45-1540")) is Result.Err { error: HapError.InvalidPin { .. } }
+}
+
+test "hc_test_mdns_setup_hash_txt_and_uri_vectors" {
+    let sh1: str = hap_setup_hash("WRTH", "11:22:33:44:55:66")?
+    let sh2: str = hap_setup_hash("WRTH", "11:22:33:44:55:66")?
+    assert sh1 == sh2
+    // Base64 of 4 bytes is 8 chars with "==" padding
+    assert sh1.len() == 8u64
+
+    assert (try hap_setup_hash("wrth", "11:22:33:44:55:66")) is Result.Err { error: HapError.InvalidValue { .. } }
+    assert (try hap_setup_hash("WRT", "11:22:33:44:55:66")) is Result.Err { error: HapError.InvalidValue { .. } }
+    assert (try hap_setup_hash("WRTH", "")) is Result.Err { error: HapError.InvalidValue { .. } }
+
+    // Known published Apple HomeKit ADK vector: cat=5, IP (2), PIN 101-48-005, setup_id ABCD
+    let cfg_light: HapBridgeConfig = hc_t_make_cfg("101-48-005", "ABCD", 5u16, 16u32)
+    assert hap_setup_uri(cfg_light)? == "X-HM://00526N5B9ABCD"
+
+    // Bridge vector: cat=2, IP (2), PIN 031-45-154, setup_id WRTH
+    let cfg_bridge: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", 2u16, 16u32)
+    assert hap_setup_uri(cfg_bridge)? == "X-HM://0023ISYWYWRTH"
+
+    // Invalid category (> 255) and trivial PIN rejected
+    let cfg_bad_cat: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", 256u16, 16u32)
+    assert (try hap_setup_uri(cfg_bad_cat)) is Result.Err { error: HapError.InvalidValue { .. } }
+    let cfg_bad_pin: HapBridgeConfig = hc_t_make_cfg("123-45-678", "WRTH", 2u16, 16u32)
+    assert (try hap_setup_uri(cfg_bad_pin)) is Result.Err { error: HapError.InvalidPin { .. } }
+
+    // TXT records canonical sorted order and sf flag toggle
+    let (bridge, _acc_pk): (HapBridgeState, [u8; 32]) = hc_t_make_bridge("031-45-154", 16u32)
+    let txt_unpaired: Vec<str> = hap_mdns_txt_records(bridge)?
+    assert txt_unpaired.len() == 9u64
+    assert txt_unpaired[0u64] == "c#=7"
+    assert txt_unpaired[1u64] == "ci=2"
+    assert txt_unpaired[2u64] == "ff=0"
+    assert txt_unpaired[3u64] == "id=11:22:33:44:55:66"
+    assert txt_unpaired[4u64] == "md=Wrath-v2"
+    assert txt_unpaired[5u64] == "pv=1.1"
+    assert txt_unpaired[6u64] == "s#=1"
+    assert txt_unpaired[7u64] == "sf=1"
+
+    let c1_pk: [u8; 32] = [0x01u8; 32]
+    let p = HapPairing {
+        controller_id: "C1"
+        ltpk_hex: std.enc.hex_str(c1_pk)
+        permissions: HAP_PERM_ADMIN
+    }
+    bridge.pairings.push(move p)
+    let txt_paired: Vec<str> = hap_mdns_txt_records(bridge)?
+    assert txt_paired[7u64] == "sf=0"
+}
+
+test "hc_test_b06_pairing_window_lease_and_m1_rate_limit" {
+    let acc_seed: [u8; 32] = [0x11u8; 32]
+    let acc_pk: [u8; 32] = std.crypto.ed25519_public(acc_seed)
+    let cfg: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let bridge: HapBridgeState = hap_bridge_state_empty(move cfg, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    assert !bridge.pairing_window_open
+    assert !hap_is_locked_out(bridge)
+
+    let entropy: Vec<u8> = hc_t_fill_bytes(48u64, 0x15u8)
+    let m1_items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m1_items, 0x00u8, 0x00u8)
+    hc_tlv_push_u8(mut m1_items, 0x06u8, 0x01u8)
+    let m1_wire: Vec<u8> = tlv8_encode(m1_items)
+
+    let zero_a: [u8; 384] = [0u8; 384]
+    let proof_aa: [u8; 64] = [0xAAu8; 64]
+    let m3_items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m3_items, 0x06u8, 0x03u8)
+    hc_tlv_push_bytes(mut m3_items, 0x03u8, zero_a)
+    hc_tlv_push_bytes(mut m3_items, 0x04u8, proof_aa)
+    let m3_wire: Vec<u8> = tlv8_encode(m3_items)
+
+    let m5_items: Vec<TlvItem> = Vec.new<TlvItem>()
+    hc_tlv_push_u8(mut m5_items, 0x06u8, 0x05u8)
+    let m5_wire: Vec<u8> = tlv8_encode(m5_items)
+
+    // Closed window rejects M1, M3, and M5 with kTLVError_Unavailable (0x06).
+    let ps_closed: PairState = pair_state_idle()
+    let r_c1: HapPairReply = pair_setup_step(mut ps_closed, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert r_c1.stage is PairStage.Failed
+    let d_c1: Vec<TlvItem> = tlv8_decode(r_c1.response_tlv.view_of())?
+    assert tlv8_find_u8(d_c1, 0x06u8) is Option.Some { value: 0x02u8 }
+    assert tlv8_find_u8(d_c1, 0x07u8) is Option.Some { value: 0x06u8 }
+
+    let r_c3: HapPairReply = pair_setup_step(mut ps_closed, mut bridge, m3_wire.view_of(), "")?
+    let d_c3: Vec<TlvItem> = tlv8_decode(r_c3.response_tlv.view_of())?
+    assert tlv8_find_u8(d_c3, 0x06u8) is Option.Some { value: 0x04u8 }
+    assert tlv8_find_u8(d_c3, 0x07u8) is Option.Some { value: 0x06u8 }
+
+    let r_c5: HapPairReply = pair_setup_step(mut ps_closed, mut bridge, m5_wire.view_of(), "")?
+    let d_c5: Vec<TlvItem> = tlv8_decode(r_c5.response_tlv.view_of())?
+    assert tlv8_find_u8(d_c5, 0x06u8) is Option.Some { value: 0x06u8 }
+    assert tlv8_find_u8(d_c5, 0x07u8) is Option.Some { value: 0x06u8 }
+
+    // Open window: conn 1 acquires the active Pair-Setup lease; conn 2 gets kTLVError_Busy (0x07).
+    hap_open_pairing_window(mut bridge)
+    assert bridge.pairing_window_open
+    let ps1: PairState = pair_state_idle()
+    bridge.current_pair_conn_id = 1u64
+    bridge.current_pair_now_ms = 10_000u64
+    let r_m1: HapPairReply = pair_setup_step(mut ps1, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert r_m1.stage is PairStage.SetupM3
+    assert bridge.active_pair_setup_conn_id == 1u64
+
+    let ps2: PairState = pair_state_idle()
+    bridge.current_pair_conn_id = 2u64
+    bridge.current_pair_now_ms = 15_000u64
+    let r_busy: HapPairReply = pair_setup_step(mut ps2, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_busy.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    assert bridge.active_pair_setup_conn_id == 1u64
+
+    // Closing and re-opening the window advances window_gen and invalidates conn 1's in-flight M3.
+    hap_close_pairing_window(mut bridge)
+    assert !bridge.pairing_window_open
+    assert bridge.active_pair_setup_conn_id == 0u64
+    hap_open_pairing_window(mut bridge)
+    bridge.current_pair_conn_id = 1u64
+    bridge.current_pair_now_ms = 20_000u64
+    let r_stale: HapPairReply = pair_setup_step(mut ps1, mut bridge, m3_wire.view_of(), "")?
+    assert tlv8_find_u8(tlv8_decode(r_stale.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x06u8 }
+
+    // Releasing the lease on disconnect lets a new connection start Pair-Setup.
+    let ps10: PairState = pair_state_idle()
+    bridge.current_pair_conn_id = 10u64
+    bridge.current_pair_now_ms = 100_000u64
+    let r_10: HapPairReply = pair_setup_step(mut ps10, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert r_10.stage is PairStage.SetupM3
+    let ps11: PairState = pair_state_idle()
+    bridge.current_pair_conn_id = 11u64
+    bridge.current_pair_now_ms = 103_000u64
+    let r_11_busy: HapPairReply = pair_setup_step(mut ps11, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_11_busy.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    hap_pair_setup_release_conn(mut bridge, 10u64)
+    let r_11_ok: HapPairReply = pair_setup_step(mut ps11, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert r_11_ok.stage is PairStage.SetupM3
+    assert bridge.active_pair_setup_conn_id == 11u64
+
+    // Rapid M1 within 2 seconds is rejected with kTLVError_Busy (0x07).
+    bridge.current_pair_conn_id = 11u64
+    bridge.current_pair_now_ms = 104_000u64
+    let r_gap: HapPairReply = pair_setup_step(mut ps11, mut bridge, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_gap.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+
+    // Failed M3 releases the active lease so a subsequent connection can retry.
+    bridge.current_pair_conn_id = 11u64
+    bridge.current_pair_now_ms = 106_000u64
+    let r_m3_fail: HapPairReply = pair_setup_step(mut ps11, mut bridge, m3_wire.view_of(), "")?
+    assert tlv8_find_u8(tlv8_decode(r_m3_fail.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x02u8 }
+    assert bridge.active_pair_setup_conn_id == 0u64
+
+    // More than 10 M1 requests within 60 seconds are rejected with 0x07 until the window rolls over.
+    let cfg_rl: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_rl: HapBridgeState = hap_bridge_state_empty(move cfg_rl, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_rl)
+    for i in 0u64..10u64 {
+        let ps_i: PairState = pair_state_idle()
+        br_rl.current_pair_conn_id = 1u64
+        br_rl.current_pair_now_ms = 200_000u64 + i * 2_500u64
+        let ri: HapPairReply = pair_setup_step(mut ps_i, mut br_rl, m1_wire.view_of(), entropy.view_of())?
+        assert ri.stage is PairStage.SetupM3
+    }
+    let ps_over: PairState = pair_state_idle()
+    br_rl.current_pair_conn_id = 1u64
+    br_rl.current_pair_now_ms = 225_000u64
+    let r_over: HapPairReply = pair_setup_step(mut ps_over, mut br_rl, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_over.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    let ps_next: PairState = pair_state_idle()
+    br_rl.current_pair_conn_id = 1u64
+    br_rl.current_pair_now_ms = 260_000u64
+    let r_next: HapPairReply = pair_setup_step(mut ps_next, mut br_rl, m1_wire.view_of(), entropy.view_of())?
+    assert r_next.stage is PairStage.SetupM3
+
+    // Lockout helper reflects bridge-wide failed setup attempts.
+    hap_set_failed_setup_attempts(mut br_rl, HAP_MAX_PAIR_ATTEMPTS)
+    assert hap_is_locked_out(br_rl)
+}
+
+test "hc_test_b06_zero_clock_rollback_u64_max_and_zero_conn_id" {
+    let acc_seed: [u8; 32] = [0x11u8; 32]
+    let acc_pk: [u8; 32] = std.crypto.ed25519_public(acc_seed)
+    let entropy: Vec<u8> = hc_t_fill_bytes(48u64, 0x41u8)
+    let m1_items: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m1_items, 0x00u8, 0x00u8)
+    hc_tlv_push_u8(mut m1_items, 0x06u8, 0x01u8)
+    let m1_wire: Vec<u8> = tlv8_encode(m1_items)
+    let m3_items: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m3_items, 0x06u8, 0x03u8)
+    let zero_a: [u8; 384] = [0u8; 384]
+    let proof_aa: [u8; 64] = [0xAAu8; 64]
+    hc_tlv_push_bytes(mut m3_items, 0x03u8, zero_a)
+    hc_tlv_push_bytes(mut m3_items, 0x04u8, proof_aa)
+    let m3_wire: Vec<u8> = tlv8_encode(m3_items)
+    let m5_items: Vec<TlvItem> = []
+    hc_tlv_push_u8(mut m5_items, 0x06u8, 0x05u8)
+    let bad_ct: [u8; 16] = [0xEEu8; 16]
+    hc_tlv_push_bytes(mut m5_items, 0x05u8, bad_ct)
+    let m5_wire: Vec<u8> = tlv8_encode(m5_items)
+
+    // Zero timestamp allows 1 M1 and rejects the 2nd with kTLVError_Busy (0x07).
+    let cfg_z: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_z: HapBridgeState = hap_bridge_state_empty(move cfg_z, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_z)
+    let ps_z1: PairState = pair_state_idle()
+    let r_z1: HapPairReply = pair_setup_step(mut ps_z1, mut br_z, m1_wire.view_of(), entropy.view_of())?
+    assert r_z1.stage is PairStage.SetupM3
+    assert br_z.pair_setup_m1_seen
+    assert br_z.active_pair_setup
+    assert br_z.pair_setup_m1_count == 1u32
+    let ps_z2: PairState = pair_state_idle()
+    let r_z2: HapPairReply = pair_setup_step(mut ps_z2, mut br_z, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_z2.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    let ps_z3: PairState = pair_state_idle()
+    br_z.current_pair_now_ms = 1u64
+    let r_z3: HapPairReply = pair_setup_step(mut ps_z3, mut br_z, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_z3.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    assert br_z.pair_setup_m1_count == 1u32
+    // conn_id == 0 holds a real active lease that blocks conn_id == 42 even after min gap.
+    let ps_z42: PairState = pair_state_idle()
+    br_z.current_pair_conn_id = 42u64
+    br_z.current_pair_now_ms = 5_000u64
+    let r_z42: HapPairReply = pair_setup_step(mut ps_z42, mut br_z, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_z42.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    assert br_z.active_pair_setup && br_z.active_pair_setup_conn_id == 0u64
+    hap_pair_setup_release_conn(mut br_z, 0u64)
+    assert !br_z.active_pair_setup
+
+    // Clock rollback (including rollback to 0) returns BUSY without resetting count or last timestamp.
+    let cfg_rb: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_rb: HapBridgeState = hap_bridge_state_empty(move cfg_rb, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_rb)
+    let ps_rb1: PairState = pair_state_idle()
+    br_rb.current_pair_conn_id = 1u64
+    br_rb.current_pair_now_ms = 100_000u64
+    let r_rb1: HapPairReply = pair_setup_step(mut ps_rb1, mut br_rb, m1_wire.view_of(), entropy.view_of())?
+    assert r_rb1.stage is PairStage.SetupM3
+    hap_pair_setup_release_conn(mut br_rb, 1u64)
+    let ps_rb2: PairState = pair_state_idle()
+    br_rb.current_pair_conn_id = 2u64
+    br_rb.current_pair_now_ms = 50_000u64
+    let r_rb2: HapPairReply = pair_setup_step(mut ps_rb2, mut br_rb, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_rb2.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    assert br_rb.last_pair_setup_m1_ms == 100_000u64
+    assert br_rb.pair_setup_m1_count == 1u32
+    let ps_rb0: PairState = pair_state_idle()
+    br_rb.current_pair_conn_id = 2u64
+    br_rb.current_pair_now_ms = 0u64
+    let r_rb0: HapPairReply = pair_setup_step(mut ps_rb0, mut br_rb, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_rb0.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    assert br_rb.last_pair_setup_m1_ms == 100_000u64
+
+    // Repeated M1 at std.u64.MAX returns BUSY and near-MAX window does not spuriously reset.
+    let cfg_mx: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_mx: HapBridgeState = hap_bridge_state_empty(move cfg_mx, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_mx)
+    for i in 0u64..10u64 {
+        let ps_i: PairState = pair_state_idle()
+        br_mx.current_pair_conn_id = 1u64
+        br_mx.current_pair_now_ms = std.u64.MAX - 25_000u64 + i * 2_500u64
+        let ri: HapPairReply = pair_setup_step(mut ps_i, mut br_mx, m1_wire.view_of(), entropy.view_of())?
+        assert ri.stage is PairStage.SetupM3
+    }
+    hap_pair_setup_release_conn(mut br_mx, 1u64)
+    let ps_mx_over: PairState = pair_state_idle()
+    br_mx.current_pair_conn_id = 2u64
+    br_mx.current_pair_now_ms = std.u64.MAX
+    let r_mx_over: HapPairReply = pair_setup_step(mut ps_mx_over, mut br_mx, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_mx_over.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    let cfg_mx2: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_mx2: HapBridgeState = hap_bridge_state_empty(move cfg_mx2, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_mx2)
+    let ps_mxa: PairState = pair_state_idle()
+    br_mx2.current_pair_conn_id = 1u64
+    br_mx2.current_pair_now_ms = std.u64.MAX
+    let r_mxa: HapPairReply = pair_setup_step(mut ps_mxa, mut br_mx2, m1_wire.view_of(), entropy.view_of())?
+    assert r_mxa.stage is PairStage.SetupM3
+    assert br_mx2.active_pair_setup_started_ms == std.u64.MAX
+    hap_pair_setup_release_conn(mut br_mx2, 1u64)
+    let ps_mxb: PairState = pair_state_idle()
+    br_mx2.current_pair_conn_id = 2u64
+    br_mx2.current_pair_now_ms = std.u64.MAX
+    let r_mxb: HapPairReply = pair_setup_step(mut ps_mxb, mut br_mx2, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_mxb.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+
+    // conn_id == 0 is rejected while active_pair_setup_conn_id == 42 on M1, M3, and M5; lease expires after 60s.
+    let cfg_c: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_c: HapBridgeState = hap_bridge_state_empty(move cfg_c, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_c)
+    let ps_42: PairState = pair_state_idle()
+    br_c.current_pair_conn_id = 42u64
+    br_c.current_pair_now_ms = 10_000u64
+    let r_42: HapPairReply = pair_setup_step(mut ps_42, mut br_c, m1_wire.view_of(), entropy.view_of())?
+    assert r_42.stage is PairStage.SetupM3
+    assert br_c.active_pair_setup_conn_id == 42u64
+    assert br_c.active_pair_setup_started_ms == 10_000u64
+    let ps_0m1: PairState = pair_state_idle()
+    br_c.current_pair_conn_id = 0u64
+    br_c.current_pair_now_ms = 15_000u64
+    let r_0m1: HapPairReply = pair_setup_step(mut ps_0m1, mut br_c, m1_wire.view_of(), entropy.view_of())?
+    assert tlv8_find_u8(tlv8_decode(r_0m1.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x07u8 }
+    assert br_c.active_pair_setup_conn_id == 42u64
+    let ps_0m3: PairState = pair_state_idle()
+    ps_0m3.stage = PairStage.SetupM3
+    ps_0m3.is_setup = true
+    ps_0m3.window_gen = br_c.pairing_window_gen
+    let r_0m3: HapPairReply = pair_setup_step(mut ps_0m3, mut br_c, m3_wire.view_of(), "")?
+    assert tlv8_find_u8(tlv8_decode(r_0m3.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x06u8 }
+    assert br_c.active_pair_setup_conn_id == 42u64
+    let ps_0m5: PairState = pair_state_idle()
+    ps_0m5.stage = PairStage.SetupM5
+    ps_0m5.is_setup = true
+    ps_0m5.window_gen = br_c.pairing_window_gen
+    let r_0m5: HapPairReply = pair_setup_step(mut ps_0m5, mut br_c, m5_wire.view_of(), "")?
+    assert tlv8_find_u8(tlv8_decode(r_0m5.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x06u8 }
+    assert br_c.active_pair_setup_conn_id == 42u64
+    let ps_99: PairState = pair_state_idle()
+    br_c.current_pair_conn_id = 99u64
+    br_c.current_pair_now_ms = 70_001u64
+    let r_99: HapPairReply = pair_setup_step(mut ps_99, mut br_c, m1_wire.view_of(), entropy.view_of())?
+    assert r_99.stage is PairStage.SetupM3
+    assert br_c.active_pair_setup
+    assert br_c.active_pair_setup_conn_id == 99u64
+    assert br_c.active_pair_setup_started_ms == 70_001u64
+
+    // M3 clock rollback (started=5000 -> now=4999, and started=std.u64.MAX -> now=0) rejects with UNAVAILABLE (0x06) and clears lease.
+    let cfg_m3r: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_m3r: HapBridgeState = hap_bridge_state_empty(move cfg_m3r, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_m3r)
+    let ps_m3r: PairState = pair_state_idle()
+    br_m3r.current_pair_conn_id = 7u64
+    br_m3r.current_pair_now_ms = 5_000u64
+    let _ = pair_setup_step(mut ps_m3r, mut br_m3r, m1_wire.view_of(), entropy.view_of())?
+    assert br_m3r.active_pair_setup
+    br_m3r.current_pair_now_ms = 4_999u64
+    let r_m3r: HapPairReply = pair_setup_step(mut ps_m3r, mut br_m3r, m3_wire.view_of(), "")?
+    assert r_m3r.stage is PairStage.Failed
+    assert tlv8_find_u8(tlv8_decode(r_m3r.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x06u8 }
+    assert !br_m3r.active_pair_setup
+
+    let cfg_m3x: HapBridgeConfig = hc_t_make_cfg("031-45-154", "WRTH", HAP_BRIDGE_CATEGORY_ID, HAP_DEFAULT_MAX_PAIRINGS)
+    let br_m3x: HapBridgeState = hap_bridge_state_empty(move cfg_m3x, std.enc.hex_str(acc_seed), std.enc.hex_str(acc_pk))
+    hap_open_pairing_window(mut br_m3x)
+    let ps_m3x: PairState = pair_state_idle()
+    br_m3x.current_pair_conn_id = 0u64
+    br_m3x.current_pair_now_ms = std.u64.MAX
+    let _ = pair_setup_step(mut ps_m3x, mut br_m3x, m1_wire.view_of(), entropy.view_of())?
+    assert br_m3x.active_pair_setup
+    br_m3x.current_pair_now_ms = 0u64
+    let r_m3x: HapPairReply = pair_setup_step(mut ps_m3x, mut br_m3x, m3_wire.view_of(), "")?
+    assert r_m3x.stage is PairStage.Failed
+    assert tlv8_find_u8(tlv8_decode(r_m3x.response_tlv.view_of())?, 0x07u8) is Option.Some { value: 0x06u8 }
+    assert !br_m3x.active_pair_setup
+}

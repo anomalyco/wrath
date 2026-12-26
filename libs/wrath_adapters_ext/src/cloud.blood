@@ -1,0 +1,1170 @@
+/// Pure deterministic cloud adapters for locks, gates, covers, HVAC, irrigation, doorbells, and vehicles.
+/// Covers: august_yale, nuki, schlage, came_connect, somfy_tahoma, ecobee, rachio, ring, tesla.
+namespace wrath_adapters_ext
+
+priv const EC_MAX_BODY_BYTES: u64 = 2097152u64
+priv const EC_MAX_ID_LEN: u64 = 128u64
+priv const EC_MAX_HOST_LEN: u64 = 253u64
+priv const EC_MAX_SEEN_DINGS: u64 = 64u64
+priv const EC_HTTPS_PORT: u16 = 443u16
+priv const EC_POLL_15S_MS: u64 = 15000u64
+priv const EC_POLL_30S_MS: u64 = 30000u64
+priv const EC_POLL_60S_MS: u64 = 60000u64
+priv const EC_RACHIO_DEF_S: u64 = 300u64
+priv const EC_RACHIO_MAX_S: u64 = 10800u64
+priv const EC_CMD_PREFIX: str = "cmd:"
+priv const EC_COMMANDS_PREFIX: str = "commands:"
+priv const EC_SECRET_PREFIX: str = "secret://"
+
+priv struct EcConfig { host: str, port: u16, scheme: str, secret_header: str, secret_ref: str }
+priv struct EcDevice { path: str, raw_id: str, parent_id: str, kind: str }
+priv struct EcState {
+    host: str, port: u16, scheme: str, mode: str, secret_header: str, secret_ref: str, person_id: str,
+    now_ms: i64, last_poll_ms: i64, last_event_ms: i64, devices: Vec<EcDevice>, seen_ding_ids: Vec<str>,
+}
+
+@derive(Copy, Eq)
+priv enum EcLockAction { Lock, Unlock }
+@derive(Copy, Eq)
+priv enum EcCoverAction { Open, Close, Stop }
+@derive(Copy)
+priv struct EcSomfyCmd { action: Option<EcCoverAction>, position: Option<f64> }
+priv struct EcThermostatCmd { mode: Option<str>, target_c: Option<f64> }
+@derive(Copy)
+priv struct EcValveCmd { open: bool, duration_s: u64 }
+
+/// Returns the 9 cloud adapter IDs handled by `ec_step`.
+pub fn ec_ids() -> Vec<str> { ["august_yale", "nuki", "schlage", "came_connect", "somfy_tahoma", "ecobee", "rachio", "ring", "tesla"] }
+
+/// Steps one cloud adapter by ID. Returns `None` if `id` is not handled by this module.
+/// Accepts `""` or `"{}"` as an empty initial state; malformed state JSON fails `InvalidState`.
+pub fn ec_step(
+    id: str, state_json: str, input: wrath_adapters.AdapterInput,
+) -> Option<wrath_adapters.AdapterOutput> fails { wrath_adapters.AdapterError } {
+    let cfg: EcConfig = match ec_default_config(id) {
+        .Some(c) => move c
+        .None => return Option<wrath_adapters.AdapterOutput>.None
+    }
+    let state: EcState = ec_decode_state(state_json, cfg)?
+    let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.BusFact { timestamp_ns, .. } => { if timestamp_ns > 0i64 { state.now_ms = timestamp_ns / 1000000i64 } }
+        wrath_adapters.AdapterInput.Tick { .. } => ec_dispatch_tick(id, mut state, mut effects)
+        wrath_adapters.AdapterInput.HttpReply { req_id, resp } => {
+            if std.text.starts_with(req_id, EC_CMD_PREFIX) {
+                let corr: str = req_id[EC_CMD_PREFIX.len()..req_id.len()].clone()
+                let ok: bool = resp.status >= 200u16 && resp.status < 300u16
+                effects.push(wrath_adapters.AdapterEffect.Respond {
+                    correlation_id: move corr, ok: ok, payload_json: ec_u64_json("status", resp.status.to_u64()),
+                })
+            } else { ec_dispatch_http(id, mut state, req_id, resp, mut effects)? }
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, path, schema, payload_json, deadline_ms } => {
+            ec_dispatch_command(id, state, correlation_id, path, schema, payload_json, deadline_ms, mut effects)?
+        }
+        wrath_adapters.AdapterInput.SseEvent { .. } | wrath_adapters.AdapterInput.WsMessage { .. }
+        | wrath_adapters.AdapterInput.TcpData { .. } | wrath_adapters.AdapterInput.UdpDatagram { .. }
+        | wrath_adapters.AdapterInput.SerialBytes { .. } | wrath_adapters.AdapterInput.MqttMessage { .. } => ()
+    }
+    Option<wrath_adapters.AdapterOutput>.Some(wrath_adapters.AdapterOutput {
+        state_json: ec_encode_state(state), effects: move effects,
+    })
+}
+
+priv fn ec_cfg(host: str, header: str, secret_ref: str) -> EcConfig {
+    EcConfig { host: host.clone(), port: EC_HTTPS_PORT, scheme: "https", secret_header: header.clone(), secret_ref: secret_ref.clone() }
+}
+
+priv fn ec_default_config(id: str) -> Option<EcConfig> {
+    if id == "august_yale" { return .Some(ec_cfg("api-production.august.com", "x-august-access-token", "secret://august_yale_token")) }
+    if id == "nuki" { return .Some(ec_cfg("api.nuki.io", "authorization", "secret://nuki_token")) }
+    if id == "schlage" { return .Some(ec_cfg("api.allegion.yonomi.cloud", "authorization", "secret://schlage_token")) }
+    if id == "came_connect" { return .Some(ec_cfg("app.cameconnect.net", "authorization", "secret://came_connect_token")) }
+    if id == "somfy_tahoma" { return .Some(ec_cfg("ha101-1.overkiz.com", "authorization", "secret://somfy_tahoma_token")) }
+    if id == "ecobee" { return .Some(ec_cfg("api.ecobee.com", "authorization", "secret://ecobee_token")) }
+    if id == "rachio" { return .Some(ec_cfg("api.rach.io", "authorization", "secret://rachio_token")) }
+    if id == "ring" { return .Some(ec_cfg("api.ring.com", "authorization", "secret://ring_token")) }
+    if id == "tesla" { return .Some(ec_cfg("fleet-api.prd.na.vn.cloud.tesla.com", "authorization", "secret://tesla_token")) }
+    Option<EcConfig>.None
+}
+
+// --- Shared error, formatting, HTTP, JSON, validation, and discovery helpers ---
+priv fn ec_proto(detail: str) -> wrath_adapters.AdapterError { wrath_adapters.AdapterError.ProtocolError { detail: detail.clone() } }
+priv fn ec_bad_cmd(detail: str) -> wrath_adapters.AdapterError { wrath_adapters.AdapterError.InvalidCommand { detail: detail.clone() } }
+priv fn ec_bad_state(detail: str) -> wrath_adapters.AdapterError { wrath_adapters.AdapterError.InvalidState { detail: detail.clone() } }
+priv fn ec_fmt_u64(n: u64) -> str { std.json.encode(n) }
+priv fn ec_fmt_i64(n: i64) -> str { std.json.encode(n) }
+priv fn ec_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(s)
+    out
+}
+priv fn ec_is_alnum(b: u8) -> bool { (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) }
+priv fn ec_is_valid_host(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.len() > EC_MAX_HOST_LEN { return false }
+    for i in 0u64..raw.len() { if !ec_is_alnum(raw.byte(i)) && raw.byte(i) != 45u8 && raw.byte(i) != 46u8 && raw.byte(i) != 58u8 { return false } }
+    true
+}
+priv fn ec_is_valid_secret_ref(raw: str) -> bool {
+    if !std.text.starts_with(raw, EC_SECRET_PREFIX) || raw.len() <= EC_SECRET_PREFIX.len() || raw.len() > EC_MAX_ID_LEN { return false }
+    for i in EC_SECRET_PREFIX.len()..raw.len() { if raw.byte(i) <= 32u8 || raw.byte(i) >= 127u8 { return false } }
+    true
+}
+priv fn ec_is_safe_url_seg(raw: str) -> bool {
+    if raw.len() == 0u64 || raw.len() > EC_MAX_ID_LEN || raw == "." || raw == ".." { return false }
+    for i in 0u64..raw.len() { if !ec_is_alnum(raw.byte(i)) && raw.byte(i) != 45u8 && raw.byte(i) != 95u8 && raw.byte(i) != 46u8 && raw.byte(i) != 58u8 { return false } }
+    true
+}
+priv fn ec_slug_id(raw: str) -> str fails { wrath_adapters.AdapterError } {
+    let slug: str = wrath_sdk.slugify_segment(raw, 95u8)
+    if slug.len() == 0u64 { fail ec_proto("device id produced empty path slug") }
+    slug
+}
+priv fn ec_dev_path(prefix: str, raw_id: str) -> str fails { wrath_adapters.AdapterError } {
+    let slug: str = ec_slug_id(raw_id)?
+    "${prefix}/${slug}"
+}
+priv fn ec_display_name(raw_opt: Option<str>, fallback: str) -> str {
+    if raw_opt is .Some(raw) {
+        let clean: str = wrath_sdk.sanitize_name(raw, wrath_sdk.MAX_NAME_BYTES)
+        if clean.len() > 0u64 { return clean }
+    }
+    wrath_sdk.sanitize_name(fallback, wrath_sdk.MAX_NAME_BYTES)
+}
+priv fn ec_cap_timeout(deadline_ms: u64) -> u64 {
+    let def: u64 = wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    if deadline_ms == 0u64 || deadline_ms > def { def } else { deadline_ms }
+}
+priv fn ec_http_req(state: EcState, method: str, move pq: str, move body: Vec<u8>, timeout_ms: u64) -> wrath_adapters.AdapterHttpReq {
+    let headers: Vec<wrath_adapters.AdapterHeader> = [wrath_adapters.AdapterHeader { name: "accept", value: "application/json" }]
+    if body.len() > 0u64 { headers.push(wrath_adapters.AdapterHeader { name: "content-type", value: "application/json" }) }
+    wrath_adapters.AdapterHttpReq {
+        method: method.clone(), scheme: state.scheme.clone(), host: state.host.clone(), port: state.port,
+        path_and_query: move pq, headers: move headers, secret_headers: [state.secret_header.clone()],
+        secret_refs: [state.secret_ref.clone()], body: move body, timeout_ms: ec_cap_timeout(timeout_ms),
+    }
+}
+priv fn ec_push_get(mut effects: Vec<wrath_adapters.AdapterEffect>, state: EcState, move req_id: str, move pq: str) {
+    let empty: Vec<u8> = []
+    effects.push(wrath_adapters.AdapterEffect.HttpCall { req_id: move req_id, req: ec_http_req(state, "GET", move pq, move empty, 0u64) })
+}
+priv fn ec_tick_poll(mut effects: Vec<wrath_adapters.AdapterEffect>, state: EcState, move pq: str, delay_ms: u64) {
+    ec_push_get(mut effects, state, "poll", move pq)
+    effects.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: "poll", delay_ms: delay_ms })
+}
+priv fn ec_push_cmd(
+    mut effects: Vec<wrath_adapters.AdapterEffect>, state: EcState, corr_id: str,
+    method: str, move pq: str, body_json: str, deadline_ms: u64,
+) {
+    let req_id: str = "cmd:${corr_id}"
+    let body: Vec<u8> = if body_json.len() > 0u64 { ec_str_bytes(body_json) } else { [] }
+    effects.push(wrath_adapters.AdapterEffect.HttpCall { req_id: move req_id, req: ec_http_req(state, method, move pq, move body, deadline_ms) })
+}
+priv fn ec_push_fact(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, schema: str, move payload_json: str) {
+    effects.push(wrath_adapters.AdapterEffect.EmitFact { path: path.clone(), schema: schema.clone(), payload_json: move payload_json, untrusted: false })
+}
+priv fn ec_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found: Option<std.json.Value> = Option<std.json.Value>.None
+            for i in 0u64..n { if keys.get(i) == key { found = .Some(values.get(i).clone()) } }
+            found
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => Option<std.json.Value>.None
+    }
+}
+priv fn ec_obj_first_get(obj: std.json.Value, names: Vec<str>) -> Option<std.json.Value> {
+    for i in 0u64..names.len() { if ec_obj_get(obj, names[i]) is .Some(v) { return .Some(move v) } }
+    Option<std.json.Value>.None
+}
+priv fn ec_obj_str(obj: std.json.Value, key: str) -> Option<str> {
+    if ec_obj_get(obj, key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            let t: str = std.text.trim(s)
+            if t.len() > 0u64 { return .Some(move t) }
+        }
+    }
+    Option<str>.None
+}
+priv fn ec_obj_first_str(obj: std.json.Value, names: Vec<str>) -> Option<str> {
+    for i in 0u64..names.len() { if ec_obj_str(obj, names[i]) is .Some(s) { return .Some(move s) } }
+    Option<str>.None
+}
+priv fn ec_obj_id(obj: std.json.Value, key: str) -> Option<str> {
+    if ec_obj_get(obj, key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            let t: str = std.text.trim(s)
+            if t.len() > 0u64 { return .Some(move t) }
+        } else if v.as_u64() is .Some(u) { return .Some(ec_fmt_u64(u)) }
+        else if v.as_i64() is .Some(iv) { return .Some(ec_fmt_i64(iv)) }
+    }
+    Option<str>.None
+}
+priv fn ec_obj_first_id(obj: std.json.Value, names: Vec<str>) -> Option<str> {
+    for i in 0u64..names.len() { if ec_obj_id(obj, names[i]) is .Some(s) { return .Some(move s) } }
+    Option<str>.None
+}
+priv fn ec_obj_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    if ec_obj_get(obj, key) is .Some(v) { return v.as_bool() }
+    Option<bool>.None
+}
+priv fn ec_num_f64(v: std.json.Value) -> Option<f64> {
+    if v is std.json.Value.Number { .. } { if v.as_f64() is .Some(n) { if std.f64.is_finite(n) { return .Some(n) } } }
+    Option<f64>.None
+}
+priv fn ec_any_finite_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { .. } => ec_num_f64(v)
+        .Str { value } => {
+            let t: str = std.text.trim(value)
+            if t.len() == 0u64 { return Option<f64>.None }
+            try {
+                let n: f64 = std.num.parse_f64(t)?
+                if std.f64.is_finite(n) { Option<f64>.Some(n) } else { Option<f64>.None }
+            } catch { std.Malformed { .. } => Option<f64>.None }
+        }
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } => Option<f64>.None
+    }
+}
+priv fn ec_battery_pct(v: std.json.Value) -> Option<u64> {
+    if ec_any_finite_f64(v) is .Some(n) { if n >= 0.0f64 && n <= 100.0f64 { return .Some(std.f64.round(n).to_u64()) } }
+    Option<u64>.None
+}
+priv fn ec_emit_bat_pct(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, pct: u64, chg: Option<bool>, low: Option<bool>) {
+    let out: str = "{\"level\":${ec_fmt_u64(pct)}"
+    if chg is .Some(c) { out.push(",\"charging\":${std.json.encode(c)}") }
+    if low is .Some(l) { out.push(",\"low\":${std.json.encode(l)}") }
+    out.push("}")
+    ec_push_fact(mut effects, path, "battery@1", move out)
+}
+priv fn ec_emit_bat_key(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, obj: std.json.Value, key: str) {
+    if ec_obj_get(obj, key) is .Some(bv) {
+        if !(bv is std.json.Value.Null) { if ec_battery_pct(bv) is .Some(pct) { ec_emit_bat_pct(mut effects, path, pct, Option<bool>.None, .Some(pct <= 20u64)) } }
+    }
+}
+priv fn ec_as_list(v: std.json.Value, msg: str) -> Vec<std.json.Value> fails { wrath_adapters.AdapterError } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() { out.push(items.get(i).clone()) }
+            out
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail ec_proto(msg)
+    }
+}
+priv fn ec_list_root_or(doc: std.json.Value, keys: Vec<str>, msg: str) -> Vec<std.json.Value> fails { wrath_adapters.AdapterError } {
+    if doc is std.json.Value.List { .. } { return ec_as_list(doc, msg)? }
+    let .Some(inner) = ec_obj_first_get(doc, keys) else { fail ec_proto(msg) }
+    ec_as_list(inner, msg)?
+}
+priv fn ec_item_id(it: std.json.Value, keys: Vec<str>, label: str) -> str fails { wrath_adapters.AdapterError } {
+    if !(it is std.json.Value.Object { .. }) { fail ec_proto("${label} entry must be an object") }
+    let .Some(rid) = ec_obj_first_id(it, keys) else { fail ec_proto("${label} entry missing id") }
+    rid
+}
+priv fn ec_item_url_id(it: std.json.Value, keys: Vec<str>, label: str) -> str fails { wrath_adapters.AdapterError } {
+    let rid: str = ec_item_id(it, keys, label)?
+    if !ec_is_safe_url_seg(rid) { fail ec_proto("${label} invalid id") }
+    rid
+}
+priv fn ec_parse_resp_json(resp: wrath_adapters.AdapterHttpResp) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    if resp.body.len() > EC_MAX_BODY_BYTES { fail ec_proto("response body exceeds size limit") }
+    let body_view: [u8] = resp.body.view_of()
+    try { std.json.decode_value_bytes(body_view, std.json.MAX_DEPTH)? } catch { std.json.Bad { .. } => fail ec_proto("response body is not valid JSON") }
+}
+priv fn ec_require_poll_200(adapter_id: str, resp: wrath_adapters.AdapterHttpResp) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    if resp.status != 200u16 { fail ec_proto("${adapter_id} poll failed with HTTP ${ec_fmt_u64(resp.status.to_u64())}") }
+    ec_parse_resp_json(resp)?
+}
+priv fn ec_parse_cmd_obj(payload_json: str) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = try { std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)? } catch {
+        std.json.Bad { .. } => fail ec_bad_cmd("command payload is not valid JSON")
+    }
+    if !(doc is std.json.Value.Object { .. }) { fail ec_bad_cmd("command payload must be a JSON object") }
+    doc
+}
+priv fn ec_is_partial_reply(doc: std.json.Value) -> bool {
+    ec_obj_bool(doc, "partial") == .Some(true) || ec_obj_bool(doc, "truncated") == .Some(true)
+        || ec_obj_bool(doc, "incomplete") == .Some(true) || ec_obj_bool(doc, "hasMore") == .Some(true)
+}
+priv fn ec_find_device_idx(devices: Vec<EcDevice>, path: str) -> Option<u64> {
+    for i in 0u64..devices.len() { if devices[i].path == path { return .Some(i) } }
+    Option<u64>.None
+}
+priv fn ec_require_device(state: EcState, path: str) -> EcDevice fails { wrath_adapters.AdapterError } {
+    let .Some(i) = ec_find_device_idx(state.devices, path) else { fail ec_bad_cmd("unknown device path: ${path}") }
+    EcDevice {
+        path: state.devices[i].path.clone(), raw_id: state.devices[i].raw_id.clone(),
+        parent_id: state.devices[i].parent_id.clone(), kind: state.devices[i].kind.clone(),
+    }
+}
+priv fn ec_register(
+    state: EcState, mut next_devs: Vec<EcDevice>, mut effects: Vec<wrath_adapters.AdapterEffect>,
+    move dev: EcDevice, display_name: str, move emitted: Vec<str>, move accepted: Vec<str>,
+    safety: wrath_traits.SafetyClass,
+) {
+    let p: str = dev.path.clone()
+    if ec_find_device_idx(next_devs, p) is .Some(_) { return }
+    if ec_find_device_idx(state.devices, p) is .None {
+        effects.push(wrath_adapters.AdapterEffect.MountDevice {
+            path: p.clone(), display_name: display_name.clone(),
+            schemas_emitted: move emitted, schemas_accepted: move accepted, safety: safety,
+        })
+    }
+    effects.push(wrath_adapters.AdapterEffect.EmitFact {
+        path: move p, schema: "name@1", payload_json: ec_str_json("value", display_name), untrusted: false,
+    })
+    next_devs.push(move dev)
+}
+/// Authoritative discovery: unmounts devices absent from a complete poll; merges without unmount on partial replies.
+priv fn ec_commit_discovery(
+    mut state: EcState, move next_devs: Vec<EcDevice>, partial: bool, mut effects: Vec<wrath_adapters.AdapterEffect>,
+) {
+    if partial {
+        for i in 0u64..next_devs.len() {
+            let p: str = next_devs[i].path.clone()
+            if ec_find_device_idx(state.devices, p) is .None {
+                state.devices.push(EcDevice {
+                    path: move p, raw_id: next_devs[i].raw_id.clone(),
+                    parent_id: next_devs[i].parent_id.clone(), kind: next_devs[i].kind.clone(),
+                })
+            }
+        }
+        return
+    }
+    for i in 0u64..state.devices.len() {
+        let old_p: str = state.devices[i].path.clone()
+        if ec_find_device_idx(next_devs, old_p) is .None { effects.push(wrath_adapters.AdapterEffect.UnmountDevice { path: move old_p }) }
+    }
+    state.devices = move next_devs
+}
+priv fn ec_str_json(k: str, v: str) -> str { "{\"${k}\":${std.json.encode(v)}}" }
+priv fn ec_u64_json(k: str, v: u64) -> str { "{\"${k}\":${ec_fmt_u64(v)}}" }
+priv fn ec_bool_json(k: str, v: bool) -> str { "{\"${k}\":${std.json.encode(v)}}" }
+priv fn ec_f64_json(k: str, v: f64) -> str { "{\"${k}\":${std.json.encode(v)}}" }
+/// Emits canonical `lock@1` JSON. Jammed and unknown states never emit `locked: false`.
+priv fn ec_emit_lock(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, lock_state: str) {
+    ec_push_fact(mut effects, path, "lock@1", ec_str_json("state", lock_state))
+}
+priv fn ec_cover_json(cover_state: str, pos_unit: Option<f64>) -> str {
+    let out: str = "{\"state\":${std.json.encode(cover_state)}"
+    if pos_unit is .Some(p) { if std.f64.is_finite(p) { out.push(",\"position\":${std.json.encode(p)}") } }
+    out.push("}")
+    out
+}
+priv fn ec_thermostat_json(mode: str, current_c: Option<f64>, target_c: Option<f64>) -> str {
+    let out: str = "{\"mode\":${std.json.encode(mode)}"
+    if current_c is .Some(c) { if std.f64.is_finite(c) { out.push(",\"current_celsius\":${std.json.encode(c)}") } }
+    if target_c is .Some(t) { if std.f64.is_finite(t) { out.push(",\"target_celsius\":${std.json.encode(t)}") } }
+    out.push("}")
+    out
+}
+priv fn ec_valve_json(open: bool, duration_s: Option<u64>) -> str {
+    let b: str = std.json.encode(open)
+    if duration_s is .Some(d) { return "{\"open\":${b},\"duration_seconds\":${ec_fmt_u64(d)}}" }
+    "{\"open\":${b}}"
+}
+/// Converts Ecobee tenths-of-F to Celsius, rejecting NaN/Inf, -5002 sentinel, and implausible bounds.
+priv fn ec_tenths_f_to_c(tenths_f: f64) -> Option<f64> {
+    if !std.f64.is_finite(tenths_f) || tenths_f == -5002.0f64 { return Option<f64>.None }
+    let c: f64 = wrath_traits.fahrenheit_to_celsius(tenths_f / 10.0f64)
+    if !std.f64.is_finite(c) || c < -273.15f64 || c > 200.0f64 { return Option<f64>.None }
+    .Some(c)
+}
+/// Normalizes a 0..100 open percentage into 0..1, rejecting non-finite or out-of-bounds values.
+priv fn ec_pct_to_unit(pct: f64) -> Option<f64> {
+    if !std.f64.is_finite(pct) || pct < 0.0f64 || pct > 100.0f64 { return Option<f64>.None }
+    let u: f64 = pct / 100.0f64
+    if !std.f64.is_finite(u) || u < 0.0f64 || u > 1.0f64 { return Option<f64>.None }
+    .Some(u)
+}
+/// Normalizes a 0..100 closure percentage (0=open, 100=closed) into 0..1 open position.
+priv fn ec_closure_to_unit(closure_pct: f64) -> Option<f64> {
+    if !std.f64.is_finite(closure_pct) || closure_pct < 0.0f64 || closure_pct > 100.0f64 { return Option<f64>.None }
+    ec_pct_to_unit(100.0f64 - closure_pct)
+}
+
+// --- Command parsers ---
+priv fn ec_parse_lock_cmd(payload_json: str) -> EcLockAction fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_parse_cmd_obj(payload_json)?
+    let st: Option<EcLockAction> = Option<EcLockAction>.None
+    if ec_obj_get(doc, "state") is .Some(sv) {
+        let .Some(raw) = sv.as_str() else { fail ec_bad_cmd("lock@1 state must be a string") }
+        let low: str = std.text.ascii_lower_str(raw)
+        if low == "locked" || low == "secured" { st = .Some(EcLockAction.Lock) }
+        else if low == "unlocked" || low == "unsecured" { st = .Some(EcLockAction.Unlock) }
+        else { fail ec_bad_cmd("lock@1 state must be locked or unlocked") }
+    }
+    let fb: Option<EcLockAction> = Option<EcLockAction>.None
+    if ec_obj_get(doc, "locked") is .Some(bv) {
+        let .Some(b) = bv.as_bool() else { fail ec_bad_cmd("lock@1 locked must be a boolean") }
+        fb = .Some(if b { EcLockAction.Lock } else { EcLockAction.Unlock })
+    }
+    match st {
+        .Some(sa) => {
+            if fb is .Some(ba) { if sa != ba { fail ec_bad_cmd("lock@1 state contradicts locked") } }
+            sa
+        }
+        .None => match fb { .Some(ba) => ba, .None => fail ec_bad_cmd("lock@1 requires state or locked") }
+    }
+}
+priv fn ec_cover_action_str(act: EcCoverAction) -> str {
+    match act { EcCoverAction.Open => "open", EcCoverAction.Close => "close", EcCoverAction.Stop => "stop" }
+}
+priv fn ec_parse_cover_field(doc: std.json.Value, key: str) -> Option<EcCoverAction> fails { wrath_adapters.AdapterError } {
+    if ec_obj_get(doc, key) is .Some(v) {
+        let .Some(s) = v.as_str() else { fail ec_bad_cmd("cover@1 ${key} must be a string") }
+        let low: str = std.text.ascii_lower_str(s)
+        if low == "open" { return .Some(EcCoverAction.Open) }
+        if low == "close" || low == "closed" { return .Some(EcCoverAction.Close) }
+        if low == "stop" || low == "stopped" { return .Some(EcCoverAction.Stop) }
+        fail ec_bad_cmd("cover@1 unsupported ${key}")
+    }
+    Option<EcCoverAction>.None
+}
+priv fn ec_parse_cover_cmd(doc: std.json.Value) -> Option<EcCoverAction> fails { wrath_adapters.AdapterError } {
+    let st: Option<EcCoverAction> = ec_parse_cover_field(doc, "state")?
+    let ac: Option<EcCoverAction> = ec_parse_cover_field(doc, "action")?
+    if st is .Some(sa) {
+        if ac is .Some(aa) { if sa != aa { fail ec_bad_cmd("cover@1 state contradicts action") } }
+        return .Some(sa)
+    }
+    ac
+}
+priv fn ec_parse_somfy_cmd(payload_json: str) -> EcSomfyCmd fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_parse_cmd_obj(payload_json)?
+    let pos: Option<f64> = Option<f64>.None
+    if ec_obj_get(doc, "position") is .Some(pv) {
+        let .Some(p) = ec_num_f64(pv) else { fail ec_bad_cmd("cover@1 position must be a finite number") }
+        if p < 0.0f64 || p > 1.0f64 { fail ec_bad_cmd("cover@1 position must be in 0..1") }
+        pos = .Some(p)
+    }
+    let act: Option<EcCoverAction> = ec_parse_cover_cmd(doc)?
+    if act is .None && pos is .None { fail ec_bad_cmd("cover@1 requires state, action, or position") }
+    EcSomfyCmd { action: act, position: pos }
+}
+priv fn ec_parse_thermostat_cmd(payload_json: str, min_c: f64, max_c: f64) -> EcThermostatCmd fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_parse_cmd_obj(payload_json)?
+    let mode: Option<str> = Option<str>.None
+    if ec_obj_get(doc, "mode") is .Some(mv) {
+        let .Some(s) = mv.as_str() else { fail ec_bad_cmd("thermostat mode must be a string") }
+        let low: str = std.text.ascii_lower_str(s)
+        if low == "heat" || low == "cool" || low == "auto" || low == "off" { mode = .Some(move low) }
+        else if low == "heat_cool" || low == "heatcool" || low == "heat-cool" { mode = .Some("auto") }
+        else { fail ec_bad_cmd("thermostat mode must be heat, cool, auto, or off") }
+    }
+    let target_c: Option<f64> = Option<f64>.None
+    if ec_obj_first_get(doc, ["target_celsius", "target_c"]) is .Some(tv) {
+        let .Some(c) = ec_num_f64(tv) else { fail ec_bad_cmd("thermostat target_celsius must be a finite number") }
+        if c < min_c || c > max_c { fail ec_bad_cmd("thermostat target_celsius out of bounds") }
+        target_c = .Some(c)
+    }
+    if mode is .None && target_c is .None { fail ec_bad_cmd("thermostat command requires mode or target_celsius") }
+    EcThermostatCmd { mode: move mode, target_c: target_c }
+}
+priv fn ec_parse_valve_cmd(payload_json: str) -> EcValveCmd fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_parse_cmd_obj(payload_json)?
+    let .Some(ov) = ec_obj_get(doc, "open") else { fail ec_bad_cmd("valve@1 requires boolean open") }
+    let .Some(open) = ov.as_bool() else { fail ec_bad_cmd("valve@1 open must be a boolean") }
+    let dur: u64 = EC_RACHIO_DEF_S
+    if ec_obj_first_get(doc, ["duration_seconds", "duration"]) is .Some(dv) {
+        let .Some(raw_d) = ec_num_f64(dv) else { fail ec_bad_cmd("valve@1 duration must be a finite number") }
+        if raw_d < 1.0f64 || raw_d > EC_RACHIO_MAX_S.to_f64() { fail ec_bad_cmd("valve@1 duration must be 1..10800 seconds") }
+        dur = std.f64.round(raw_d).to_u64()
+    }
+    EcValveCmd { open: open, duration_s: dur }
+}
+
+// --- State JSON encode/decode ---
+priv fn ec_state_opt_str(doc: std.json.Value, key: str) -> Option<str> fails { wrath_adapters.AdapterError } {
+    if ec_obj_get(doc, key) is .Some(v) {
+        let .Some(s) = v.as_str() else { fail ec_bad_state("state.${key} must be a string") }
+        return .Some(move s)
+    }
+    Option<str>.None
+}
+priv fn ec_state_opt_i64(doc: std.json.Value, key: str) -> Option<i64> fails { wrath_adapters.AdapterError } {
+    if ec_obj_get(doc, key) is .Some(v) {
+        let .Some(n) = v.as_i64() else { fail ec_bad_state("state.${key} must be an integer") }
+        return .Some(n)
+    }
+    Option<i64>.None
+}
+priv fn ec_decode_state(state_json: str, cfg: EcConfig) -> EcState fails { wrath_adapters.AdapterError } {
+    let state = EcState {
+        host: cfg.host.clone(), port: cfg.port, scheme: cfg.scheme.clone(), mode: "cloud",
+        secret_header: cfg.secret_header.clone(), secret_ref: cfg.secret_ref.clone(), person_id: "",
+        now_ms: 0i64, last_poll_ms: 0i64, last_event_ms: 0i64, devices: [], seen_ding_ids: [],
+    }
+    if std.text.trim(state_json).len() == 0u64 { return state }
+    let doc: std.json.Value = try { std.json.decode_value_bytes(state_json, std.json.MAX_DEPTH)? } catch {
+        std.json.Bad { .. } => fail ec_bad_state("state_json is not valid JSON")
+    }
+    if !(doc is std.json.Value.Object { .. }) { fail ec_bad_state("state_json must be a JSON object") }
+    if ec_state_opt_str(doc, "host")? is .Some(h) {
+        if !ec_is_valid_host(h) { fail ec_bad_state("state.host is invalid") }
+        state.host = std.text.ascii_lower_str(h)
+    }
+    if ec_obj_get(doc, "port") is .Some(pv) {
+        let .Some(p) = pv.as_u64() else { fail ec_bad_state("state.port must be an integer") }
+        if p == 0u64 || p > 65535u64 { fail ec_bad_state("state.port out of range") }
+        state.port = p.to_u16()
+    }
+    if ec_state_opt_str(doc, "scheme")? is .Some(s) {
+        if s != "https" && s != "http" { fail ec_bad_state("state.scheme must be https or http") }
+        state.scheme = move s
+    }
+    if ec_state_opt_str(doc, "mode")? is .Some(m) { state.mode = move m }
+    if ec_state_opt_str(doc, "secret_ref")? is .Some(r) {
+        if !ec_is_valid_secret_ref(r) { fail ec_bad_state("state.secret_ref must start with secret://") }
+        state.secret_ref = move r
+    }
+    if ec_state_opt_str(doc, "person_id")? is .Some(pid) {
+        if pid.len() > 0u64 && !ec_is_safe_url_seg(pid) { fail ec_bad_state("state.person_id is invalid") }
+        state.person_id = move pid
+    }
+    if ec_state_opt_i64(doc, "now_ms")? is .Some(n) { state.now_ms = n }
+    else if ec_state_opt_i64(doc, "now_ns")? is .Some(ns) { state.now_ms = ns / 1000000i64 }
+    if ec_state_opt_i64(doc, "last_poll_ms")? is .Some(n) { state.last_poll_ms = n }
+    if ec_state_opt_i64(doc, "last_event_ms")? is .Some(n) { state.last_event_ms = n }
+    if ec_obj_get(doc, "devices") is .Some(dv) {
+        if !(dv is std.json.Value.List { .. }) { fail ec_bad_state("state.devices must be an array") }
+        let items: Vec<std.json.Value> = ec_as_list(dv, "state.devices must be an array")?
+        for i in 0u64..items.len() {
+            let .Some(dp) = ec_obj_str(items[i], "path") else { fail ec_bad_state("state.devices entry missing path") }
+            let rid: str = match ec_obj_str(items[i], "raw_id") { .Some(r) => move r, .None => dp.clone() }
+            let par: str = match ec_obj_str(items[i], "parent_id") { .Some(r) => move r, .None => "" }
+            let knd: str = match ec_obj_str(items[i], "kind") { .Some(r) => move r, .None => "" }
+            state.devices.push(EcDevice { path: move dp, raw_id: move rid, parent_id: move par, kind: move knd })
+        }
+    }
+    if ec_obj_get(doc, "seen_ding_ids") is .Some(sdv) {
+        if !(sdv is std.json.Value.List { .. }) { fail ec_bad_state("state.seen_ding_ids must be an array") }
+        let items: Vec<std.json.Value> = ec_as_list(sdv, "state.seen_ding_ids must be an array")?
+        for i in 0u64..items.len() { if items[i].as_str() is .Some(s) { state.seen_ding_ids.push(move s) } }
+    }
+    state
+}
+priv fn ec_encode_state(state: EcState) -> str {
+    let out: str = "{\"host\":${std.json.encode(state.host)},\"port\":${ec_fmt_u64(state.port.to_u64())},\"scheme\":${std.json.encode(state.scheme)},\"mode\":${std.json.encode(state.mode)},\"secret_ref\":${std.json.encode(state.secret_ref)},\"now_ms\":${ec_fmt_i64(state.now_ms)},\"last_poll_ms\":${ec_fmt_i64(state.last_poll_ms)},\"last_event_ms\":${ec_fmt_i64(state.last_event_ms)}"
+    if state.person_id.len() > 0u64 { out.push(",\"person_id\":${std.json.encode(state.person_id)}") }
+    out.push(",\"devices\":[")
+    for i in 0u64..state.devices.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"path\":${std.json.encode(state.devices[i].path)},\"raw_id\":${std.json.encode(state.devices[i].raw_id)}")
+        if state.devices[i].parent_id.len() > 0u64 { out.push(",\"parent_id\":${std.json.encode(state.devices[i].parent_id)}") }
+        if state.devices[i].kind.len() > 0u64 { out.push(",\"kind\":${std.json.encode(state.devices[i].kind)}") }
+        out.push("}")
+    }
+    out.push("],\"seen_ding_ids\":${std.json.encode(state.seen_ding_ids)}}")
+    out
+}
+
+// --- Dispatchers ---
+priv fn ec_dispatch_tick(id: str, mut state: EcState, mut effects: Vec<wrath_adapters.AdapterEffect>) {
+    if id == "august_yale" { ec_tick_poll(mut effects, state, "/users/locks/mine", EC_POLL_30S_MS) }
+    else if id == "nuki" {
+        let p: str = if state.mode == "bridge" { "/list" } else { "/smartlock" }
+        ec_tick_poll(mut effects, state, move p, EC_POLL_30S_MS)
+    } else if id == "schlage" { ec_tick_poll(mut effects, state, "/v1/devices", EC_POLL_30S_MS) }
+    else if id == "came_connect" { ec_tick_poll(mut effects, state, "/domo/openings", EC_POLL_30S_MS) }
+    else if id == "somfy_tahoma" { ec_tick_poll(mut effects, state, "/enduser-mobile-web/enduserAPI/setup/devices", EC_POLL_30S_MS) }
+    else if id == "ecobee" { ec_tick_poll(mut effects, state, "/1/thermostat?format=json", EC_POLL_60S_MS) }
+    else if id == "rachio" {
+        if state.person_id.len() > 0u64 { ec_tick_poll(mut effects, state, "/1/public/person/${state.person_id}", EC_POLL_60S_MS) }
+        else { ec_tick_poll(mut effects, state, "/1/public/person/self", EC_POLL_60S_MS) }
+    } else if id == "ring" {
+        state.last_poll_ms = state.now_ms
+        ec_push_get(mut effects, state, "dings", "/clients_api/dings/active")
+        ec_tick_poll(mut effects, state, "/clients_api/ring_devices", EC_POLL_15S_MS)
+    } else if id == "tesla" { ec_tick_poll(mut effects, state, "/api/1/vehicles", EC_POLL_60S_MS) }
+}
+priv fn ec_dispatch_http(
+    id: str, mut state: EcState, req_id: str, resp: wrath_adapters.AdapterHttpResp,
+    mut effects: Vec<wrath_adapters.AdapterEffect>,
+) fails { wrath_adapters.AdapterError } {
+    if id == "august_yale" && req_id == "poll" { ec_august_poll(mut state, resp, mut effects)? }
+    else if id == "nuki" && req_id == "poll" { ec_nuki_poll(mut state, resp, mut effects)? }
+    else if id == "schlage" && req_id == "poll" { ec_schlage_poll(mut state, resp, mut effects)? }
+    else if id == "came_connect" && req_id == "poll" { ec_came_poll(mut state, resp, mut effects)? }
+    else if id == "came_connect" && (req_id == "commands" || std.text.starts_with(req_id, EC_COMMANDS_PREFIX)) {
+        ec_came_commands_reply(resp, mut effects)?
+    } else if id == "somfy_tahoma" && req_id == "poll" { ec_somfy_poll(mut state, resp, mut effects)? }
+    else if id == "ecobee" && req_id == "poll" { ec_ecobee_poll(mut state, resp, mut effects)? }
+    else if id == "rachio" && req_id == "poll" { ec_rachio_poll(mut state, resp, mut effects)? }
+    else if id == "ring" && req_id == "poll" { ec_ring_poll(mut state, resp, mut effects)? }
+    else if id == "ring" && req_id == "dings" { ec_ring_dings_reply(mut state, resp, mut effects)? }
+    else if id == "tesla" && req_id == "poll" { ec_tesla_poll(mut state, resp, mut effects)? }
+}
+priv fn ec_dispatch_command(
+    id: str, state: EcState, corr_id: str, path: str, schema: str, payload_json: str, deadline_ms: u64,
+    mut effects: Vec<wrath_adapters.AdapterEffect>,
+) fails { wrath_adapters.AdapterError } {
+    let dev: EcDevice = ec_require_device(state, path)?
+    if id == "august_yale" {
+        if schema != "lock@1" { fail ec_bad_cmd("august_yale accepts only lock@1") }
+        let op: str = if ec_parse_lock_cmd(payload_json)? == EcLockAction.Lock { "lock" } else { "unlock" }
+        ec_push_cmd(mut effects, state, corr_id, "PUT", "/remoteoperate/${dev.raw_id}/${op}", "", deadline_ms)
+    } else if id == "nuki" {
+        if schema != "lock@1" { fail ec_bad_cmd("nuki accepts only lock@1") }
+        let act: EcLockAction = ec_parse_lock_cmd(payload_json)?
+        if state.mode == "bridge" {
+            let code: str = if act == EcLockAction.Lock { "2" } else { "1" }
+            ec_push_cmd(mut effects, state, corr_id, "GET", "/lockAction?nukiId=${dev.raw_id}&action=${code}", "", deadline_ms)
+        } else {
+            let op: str = if act == EcLockAction.Lock { "lock" } else { "unlock" }
+            ec_push_cmd(mut effects, state, corr_id, "POST", "/smartlock/${dev.raw_id}/action/${op}", "", deadline_ms)
+        }
+    } else if id == "schlage" {
+        if schema != "lock@1" { fail ec_bad_cmd("schlage accepts only lock@1") }
+        let code: str = if ec_parse_lock_cmd(payload_json)? == EcLockAction.Lock { "1" } else { "0" }
+        ec_push_cmd(mut effects, state, corr_id, "PUT", "/v1/devices/${dev.raw_id}", "{\"attributes\":{\"lockState\":${code}}}", deadline_ms)
+    } else if id == "came_connect" {
+        if schema != "cover@1" { fail ec_bad_cmd("came_connect accepts only cover@1") }
+        let doc: std.json.Value = ec_parse_cmd_obj(payload_json)?
+        let .Some(act) = ec_parse_cover_cmd(doc)? else { fail ec_bad_cmd("cover@1 requires state or action") }
+        ec_push_cmd(mut effects, state, corr_id, "POST", "/domo/openings/${dev.raw_id}/command", ec_str_json("command", ec_cover_action_str(act)), deadline_ms)
+    } else if id == "somfy_tahoma" {
+        if schema != "cover@1" { fail ec_bad_cmd("somfy_tahoma accepts only cover@1") }
+        let cmd: EcSomfyCmd = ec_parse_somfy_cmd(payload_json)?
+        let url_q: str = std.json.encode(dev.raw_id)
+        let cmd_json: str = if cmd.position is .Some(pos) {
+            let cl: str = ec_fmt_u64(std.f64.round((1.0f64 - pos) * 100.0f64).to_u64())
+            "{\"name\":\"setClosure\",\"parameters\":[${cl}]}"
+        } else if cmd.action is .Some(act) {
+            let cn: str = ec_cover_action_str(act)
+            "{\"name\":\"${cn}\"}"
+        } else { fail ec_bad_cmd("cover@1 requires action or position") }
+        let body: str = "{\"label\":\"wrath\",\"actions\":[{\"deviceURL\":${url_q},\"commands\":[${cmd_json}]}]}"
+        ec_push_cmd(mut effects, state, corr_id, "POST", "/enduser-mobile-web/enduserAPI/exec/apply", body, deadline_ms)
+    } else if id == "ecobee" {
+        if dev.kind != "thermostat" { fail ec_bad_cmd("ecobee remote sensors are read-only") }
+        if schema != "thermostat@1" && schema != "thermostat.request@1" { fail ec_bad_cmd("ecobee accepts thermostat schemas only") }
+        let cmd: EcThermostatCmd = ec_parse_thermostat_cmd(payload_json, -40.0f64, 60.0f64)?
+        let id_q: str = std.json.encode(dev.raw_id)
+        let body: str = "{\"selection\":{\"selectionType\":\"thermostats\",\"selectionMatch\":${id_q}}"
+        if cmd.mode is .Some(m) {
+            let mq: str = std.json.encode(m)
+            body.push(",\"thermostat\":{\"settings\":{\"hvacMode\":${mq}}}")
+        }
+        if cmd.target_c is .Some(c) {
+            let tf: str = ec_fmt_i64(std.f64.round(wrath_traits.celsius_to_fahrenheit(c) * 10.0f64).to_i64())
+            body.push(",\"holdTempTenthsF\":${tf}")
+        }
+        body.push("}")
+        ec_push_cmd(mut effects, state, corr_id, "POST", "/1/thermostat?format=json", body, deadline_ms)
+    } else if id == "rachio" {
+        if schema != "valve@1" { fail ec_bad_cmd("rachio accepts only valve@1") }
+        let cmd: EcValveCmd = ec_parse_valve_cmd(payload_json)?
+        if cmd.open {
+            let id_q: str = std.json.encode(dev.raw_id)
+            let ds: str = ec_fmt_u64(cmd.duration_s)
+            ec_push_cmd(mut effects, state, corr_id, "PUT", "/1/public/zone/start", "{\"id\":${id_q},\"duration\":${ds}}", deadline_ms)
+        } else {
+            let body: str = if dev.parent_id.len() > 0u64 { ec_str_json("id", dev.parent_id) } else { ec_str_json("id", dev.raw_id) }
+            ec_push_cmd(mut effects, state, corr_id, "PUT", "/1/public/device/stop_water", body, deadline_ms)
+        }
+    } else if id == "ring" {
+        fail ec_bad_cmd("ring devices do not accept commands")
+    } else if id == "tesla" {
+        if schema == "lock@1" {
+            let op: str = if ec_parse_lock_cmd(payload_json)? == EcLockAction.Lock { "door_lock" } else { "door_unlock" }
+            ec_push_cmd(mut effects, state, corr_id, "POST", "/api/1/vehicles/${dev.raw_id}/command/${op}", "{}", deadline_ms)
+        } else if schema == "thermostat@1" || schema == "thermostat.request@1" {
+            let cmd: EcThermostatCmd = ec_parse_thermostat_cmd(payload_json, 10.0f64, 35.0f64)?
+            if cmd.target_c is .Some(c) {
+                let ct: str = std.json.encode(c)
+                ec_push_cmd(mut effects, state, corr_id, "POST", "/api/1/vehicles/${dev.raw_id}/command/set_temps", "{\"driver_temp\":${ct},\"passenger_temp\":${ct}}", deadline_ms)
+            } else if cmd.mode is .Some(m) {
+                let op: str = if m == "off" { "auto_conditioning_stop" } else { "auto_conditioning_start" }
+                ec_push_cmd(mut effects, state, corr_id, "POST", "/api/1/vehicles/${dev.raw_id}/command/${op}", "{}", deadline_ms)
+            }
+        } else { fail ec_bad_cmd("tesla accepts lock@1 or thermostat@1") }
+    }
+}
+
+// --- 1. august_yale ---
+priv fn ec_august_nested(obj: std.json.Value, sub_key: str, fallback_keys: Vec<str>) -> Option<std.json.Value> {
+    if ec_obj_get(obj, "LockStatus") is .Some(ls) { if ec_obj_get(ls, sub_key) is .Some(v) { return .Some(move v) } }
+    ec_obj_first_get(obj, fallback_keys)
+}
+priv fn ec_map_lock_str(s: str) -> str {
+    let low: str = std.text.ascii_lower_str(std.text.trim(s))
+    if low == "locked" || low == "secured" || low == "kauglockstate_locked" || low == "kauglockstate_secured" { return "locked" }
+    if low == "unlocked" || low == "unsecured" || low == "unlatched" || low == "kauglockstate_unlocked" { return "unlocked" }
+    if low == "jammed" || low == "motor_blocked" || low == "obstruction" || low == "kauglockstate_jammed" { return "jammed" }
+    "unknown"
+}
+priv fn ec_august_map_lock(raw_opt: Option<std.json.Value>) -> str {
+    let .Some(v) = raw_opt else { return "unknown" }
+    if v.as_bool() is .Some(b) { return if b { "locked" } else { "unlocked" } }
+    if v.as_str() is .Some(s) { return ec_map_lock_str(s) }
+    "unknown"
+}
+priv fn ec_august_emit_one(
+    state: EcState, mut next_devs: Vec<EcDevice>, mut effects: Vec<wrath_adapters.AdapterEffect>, raw_id: str, obj: std.json.Value,
+) fails { wrath_adapters.AdapterError } {
+    if !ec_is_safe_url_seg(raw_id) { fail ec_proto("august_yale invalid lock id") }
+    let path: str = ec_dev_path("/august_yale/locks", raw_id)?
+    let label: str = ec_display_name(ec_obj_first_str(obj, ["LockName", "name"]), raw_id)
+    ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: raw_id.clone(), parent_id: "", kind: "lock" },
+        label, ["lock@1", "battery@1", "contact@1", "name@1"], ["lock@1"], wrath_traits.SafetyClass.Critical)
+    ec_emit_lock(mut effects, path, ec_august_map_lock(ec_august_nested(obj, "status", ["status", "state"])))
+    if ec_august_nested(obj, "doorState", ["doorState"]) is .Some(dv) {
+        if dv.as_str() is .Some(ds) {
+            let low: str = std.text.ascii_lower_str(std.text.trim(ds))
+            if low == "open" || low == "opened" || low == "kauglockdoorstate_open" { ec_push_fact(mut effects, path, "contact@1", ec_bool_json("open", true)) }
+            else if low == "closed" || low == "kauglockdoorstate_closed" { ec_push_fact(mut effects, path, "contact@1", ec_bool_json("open", false)) }
+        }
+    }
+    if ec_obj_get(obj, "battery") is .Some(bv) {
+        if ec_any_finite_f64(bv) is .Some(b) {
+            if b >= 0.0f64 && b <= 100.0f64 {
+                let pct: u64 = if b <= 1.0f64 { std.f64.round(b * 100.0f64).to_u64() } else { std.f64.round(b).to_u64() }
+                ec_emit_bat_pct(mut effects, path, pct, Option<bool>.None, .Some(pct <= 20u64))
+            }
+        }
+    } else { ec_emit_bat_key(mut effects, path, obj, "batteryLevel") }
+}
+priv fn ec_august_container(
+    state: EcState, mut next_devs: Vec<EcDevice>, mut effects: Vec<wrath_adapters.AdapterEffect>, container: std.json.Value,
+) fails { wrath_adapters.AdapterError } {
+    match container {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                let rid: str = ec_item_url_id(items.get(i), ["LockID", "lockId", "id"], "august_yale")?
+                ec_august_emit_one(state, mut next_devs, mut effects, rid, items.get(i))?
+            }
+        }
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let it: std.json.Value = values.get(i)
+                if !(it is std.json.Value.Object { .. }) { fail ec_proto("august_yale map value must be an object") }
+                if ec_obj_first_get(it, ["LockStatus", "LockName", "status", "state", "lockId"]) is .None {
+                    fail ec_proto("august_yale map value missing lock fields")
+                }
+                ec_august_emit_one(state, mut next_devs, mut effects, std.text.trim(keys.get(i)), it)?
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => fail ec_proto("august_yale reply must be an object or array")
+    }
+}
+priv fn ec_august_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("august_yale", resp)?
+    let partial: bool = ec_is_partial_reply(doc)
+    let next_devs: Vec<EcDevice> = []
+    if ec_obj_get(doc, "locks") is .Some(inner) { ec_august_container(state, mut next_devs, mut effects, inner)? }
+    else { ec_august_container(state, mut next_devs, mut effects, doc)? }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+}
+
+// --- 2. nuki ---
+priv fn ec_nuki_map_state(raw_opt: Option<std.json.Value>) -> str {
+    let .Some(v) = raw_opt else { return "unknown" }
+    if v.as_i64() is .Some(code) {
+        if code == 1i64 { return "locked" }
+        if code == 3i64 || code == 5i64 { return "unlocked" }
+        return if code == 254i64 { "jammed" } else { "unknown" }
+    }
+    if v.as_str() is .Some(s) { return ec_map_lock_str(s) }
+    "unknown"
+}
+priv fn ec_nuki_emit_state(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, src: std.json.Value) {
+    ec_emit_lock(mut effects, path, ec_nuki_map_state(ec_obj_get(src, "state")))
+    if ec_obj_get(src, "batteryChargeState") is .Some(bv) {
+        if ec_battery_pct(bv) is .Some(pct) { ec_emit_bat_pct(mut effects, path, pct, ec_obj_bool(src, "batteryCharging"), ec_obj_bool(src, "batteryCritical")) }
+    }
+}
+priv fn ec_nuki_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("nuki", resp)?
+    let partial: bool = ec_is_partial_reply(doc)
+    let items: Vec<std.json.Value> = ec_list_root_or(doc, ["smartlocks", "devices"], "nuki reply must contain smartlocks array")?
+    let next_devs: Vec<EcDevice> = []
+    for i in 0u64..items.len() {
+        let rid: str = ec_item_url_id(items[i], ["smartlockId", "nukiId", "id"], "nuki")?
+        let path: str = ec_dev_path("/nuki/locks", rid)?
+        let label: str = ec_display_name(ec_obj_str(items[i], "name"), rid)
+        ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: move rid, parent_id: "", kind: "lock" },
+            label, ["lock@1", "battery@1", "name@1"], ["lock@1"], wrath_traits.SafetyClass.Critical)
+        let st_obj: Option<std.json.Value> = match ec_obj_get(items[i], "state") {
+            .Some(sv) => if sv is std.json.Value.Object { .. } { .Some(move sv) } else { Option<std.json.Value>.None }
+            .None => ec_obj_get(items[i], "lastKnownState")
+        }
+        if st_obj is .Some(so) { ec_nuki_emit_state(mut effects, path, so) }
+        else { ec_nuki_emit_state(mut effects, path, items[i]) }
+    }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+}
+
+// --- 3. schlage ---
+priv fn ec_schlage_map_state(raw_opt: Option<std.json.Value>) -> str {
+    let .Some(v) = raw_opt else { return "unknown" }
+    if v.as_i64() is .Some(code) {
+        if code == 1i64 { return "locked" }
+        if code == 0i64 { return "unlocked" }
+        return if code == 2i64 { "jammed" } else { "unknown" }
+    }
+    if v.as_str() is .Some(s) { return ec_map_lock_str(s) }
+    "unknown"
+}
+priv fn ec_schlage_emit_attrs(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, attrs: std.json.Value) {
+    ec_emit_lock(mut effects, path, ec_schlage_map_state(ec_obj_first_get(attrs, ["lockState", "state"])))
+    ec_emit_bat_key(mut effects, path, attrs, "batteryLevel")
+}
+priv fn ec_schlage_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("schlage", resp)?
+    let partial: bool = ec_is_partial_reply(doc)
+    let items: Vec<std.json.Value> = ec_list_root_or(doc, ["devices", "locks"], "schlage reply must contain devices array")?
+    let next_devs: Vec<EcDevice> = []
+    for i in 0u64..items.len() {
+        let rid: str = ec_item_url_id(items[i], ["deviceId", "id"], "schlage")?
+        let path: str = ec_dev_path("/schlage/locks", rid)?
+        let label: str = ec_display_name(ec_obj_first_str(items[i], ["name", "label"]), rid)
+        ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: move rid, parent_id: "", kind: "lock" },
+            label, ["lock@1", "battery@1", "name@1"], ["lock@1"], wrath_traits.SafetyClass.Critical)
+        if ec_obj_get(items[i], "attributes") is .Some(av) { ec_schlage_emit_attrs(mut effects, path, av) }
+        else { ec_schlage_emit_attrs(mut effects, path, items[i]) }
+    }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+}
+
+// --- 4. came_connect ---
+priv fn ec_came_map_status(raw_opt: Option<std.json.Value>) -> str {
+    let .Some(v) = raw_opt else { return "unknown" }
+    if v.as_i64() is .Some(code) {
+        if code == 0i64 { return "closed" }
+        if code == 1i64 { return "open" }
+        if code == 2i64 { return "opening" }
+        if code == 3i64 { return "closing" }
+        if code == 4i64 { return "stopped" }
+        return "unknown"
+    }
+    if v.as_str() is .Some(s) {
+        let low: str = std.text.ascii_lower_str(std.text.trim(s))
+        if low == "open" || low == "closed" || low == "opening" || low == "closing" || low == "stopped" { return low }
+    }
+    "unknown"
+}
+priv fn ec_came_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("came_connect", resp)?
+    let partial: bool = ec_is_partial_reply(doc)
+    let items: Vec<std.json.Value> = ec_list_root_or(doc, ["openings", "devices"], "came_connect reply must contain openings array")?
+    let next_devs: Vec<EcDevice> = []
+    let gate_ids: Vec<str> = []
+    for i in 0u64..items.len() {
+        let rid: str = ec_item_url_id(items[i], ["open_act_id", "id"], "came_connect")?
+        let path: str = ec_dev_path("/came_connect/gates", rid)?
+        let label: str = ec_display_name(ec_obj_str(items[i], "name"), rid)
+        gate_ids.push(rid.clone())
+        ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: move rid, parent_id: "", kind: "gate" },
+            label, ["cover@1", "name@1"], ["cover@1"], wrath_traits.SafetyClass.Critical)
+        ec_push_fact(mut effects, path, "cover@1", ec_cover_json(ec_came_map_status(ec_obj_first_get(items[i], ["status", "state"])), Option<f64>.None))
+    }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+    for i in 0u64..gate_ids.len() {
+        let gid: str = gate_ids[i].clone()
+        ec_push_get(mut effects, state, "commands:${gid}", "/domo/openings/${gid}/commands")
+    }
+}
+/// Came Connect command-list reply: 200 validates JSON, 404 skips cleanly, all other statuses fail closed.
+priv fn ec_came_commands_reply(resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    if resp.status == 404u16 {
+        effects.push(wrath_adapters.AdapterEffect.Log { level: "debug", message: "came_connect command list 404; skipping" })
+        return
+    }
+    if resp.status != 200u16 { fail ec_proto("came_connect command list failed with HTTP ${ec_fmt_u64(resp.status.to_u64())}") }
+    let doc: std.json.Value = ec_parse_resp_json(resp)?
+    let _ = ec_list_root_or(doc, ["commands"], "came_connect command list must be an array or contain commands")?
+}
+
+// --- 5. somfy_tahoma ---
+priv fn ec_somfy_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("somfy_tahoma", resp)?
+    let partial: bool = ec_is_partial_reply(doc)
+    let items: Vec<std.json.Value> = ec_list_root_or(doc, ["devices"], "somfy_tahoma reply must contain devices array")?
+    let next_devs: Vec<EcDevice> = []
+    for i in 0u64..items.len() {
+        let rid: str = ec_item_id(items[i], ["deviceURL", "id"], "somfy_tahoma")?
+        let path: str = ec_dev_path("/somfy_tahoma/covers", rid)?
+        let label: str = ec_display_name(ec_obj_first_str(items[i], ["label", "name"]), rid)
+        ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: move rid, parent_id: "", kind: "cover" },
+            label, ["cover@1", "name@1"], ["cover@1"], wrath_traits.SafetyClass.Critical)
+        let pos_unit: Option<f64> = Option<f64>.None
+        let cstate: str = "unknown"
+        if ec_obj_get(items[i], "states") is .Some(stv) {
+            if stv is std.json.Value.List { .. } {
+                let st_items: Vec<std.json.Value> = ec_as_list(stv, "somfy states")?
+                for j in 0u64..st_items.len() {
+                    let .Some(sn) = ec_obj_str(st_items[j], "name") else { continue }
+                    let .Some(sv) = ec_obj_get(st_items[j], "value") else { continue }
+                    if sn == "core:ClosureState" {
+                        pos_unit = match ec_any_finite_f64(sv) { .Some(n) => ec_closure_to_unit(n), .None => Option<f64>.None }
+                    } else if sn == "core:DeploymentState" || sn == "position" {
+                        pos_unit = match ec_any_finite_f64(sv) { .Some(n) => ec_pct_to_unit(n), .None => Option<f64>.None }
+                    } else if sn == "core:OpenClosedState" || sn == "core:OpenClosedPedestrianState" {
+                        if sv.as_str() is .Some(ws) {
+                            let lw: str = std.text.ascii_lower_str(ws)
+                            if lw == "open" || lw == "pedestrian" { cstate = "open" }
+                            else if lw == "closed" { cstate = "closed" }
+                        }
+                    }
+                }
+            }
+        }
+        if pos_unit is .None {
+            if ec_obj_get(items[i], "closure") is .Some(cv) {
+                if ec_any_finite_f64(cv) is .Some(n) { pos_unit = ec_closure_to_unit(n) }
+            } else if ec_obj_get(items[i], "position") is .Some(pv) { if ec_any_finite_f64(pv) is .Some(n) { pos_unit = ec_pct_to_unit(n) } }
+        }
+        if cstate == "unknown" { if pos_unit is .Some(u) { cstate = if u <= 0.0f64 { "closed" } else { "open" } } }
+        ec_push_fact(mut effects, path, "cover@1", ec_cover_json(cstate, pos_unit))
+    }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+}
+
+// --- 6. ecobee ---
+priv fn ec_ecobee_temp(obj: std.json.Value, key: str) -> Option<f64> {
+    if ec_obj_get(obj, key) is .Some(v) { if ec_any_finite_f64(v) is .Some(n) { return ec_tenths_f_to_c(n) } }
+    Option<f64>.None
+}
+priv fn ec_ecobee_emit_sensor(
+    state: EcState, mut next_devs: Vec<EcDevice>, mut effects: Vec<wrath_adapters.AdapterEffect>,
+    th_slug: str, th_raw_id: str, rs: std.json.Value,
+) fails { wrath_adapters.AdapterError } {
+    let sid: str = ec_item_id(rs, ["id"], "ecobee remoteSensor")?
+    let sslug: str = ec_slug_id(sid)?
+    let spath: str = "/ecobee/sensors/${th_slug}_${sslug}"
+    let slabel: str = ec_display_name(ec_obj_str(rs, "name"), sid)
+    ec_register(state, mut next_devs, mut effects, EcDevice { path: spath.clone(), raw_id: move sid, parent_id: th_raw_id.clone(), kind: "sensor" },
+        slabel, ["temperature@1", "occupancy@1", "name@1"], [], wrath_traits.SafetyClass.Standard)
+    let .Some(cap_v) = ec_obj_get(rs, "capability") else { return }
+    if !(cap_v is std.json.Value.List { .. }) { return }
+    let caps: Vec<std.json.Value> = ec_as_list(cap_v, "ecobee capability")?
+    for k in 0u64..caps.len() {
+        let .Some(ctype) = ec_obj_str(caps[k], "type") else { continue }
+        let .Some(cval) = ec_obj_get(caps[k], "value") else { continue }
+        if ctype == "temperature" {
+            if ec_any_finite_f64(cval) is .Some(tf10) {
+                if ec_tenths_f_to_c(tf10) is .Some(c) { ec_push_fact(mut effects, spath, "temperature@1", ec_f64_json("celsius", c)) }
+            }
+        } else if ctype == "occupancy" {
+            if cval.as_bool() is .Some(ob) { ec_push_fact(mut effects, spath, "occupancy@1", ec_bool_json("occupied", ob)) }
+            else if cval.as_str() is .Some(os) {
+                if std.text.eq_ignore_ascii_case(os, "true") { ec_push_fact(mut effects, spath, "occupancy@1", ec_bool_json("occupied", true)) }
+                else if std.text.eq_ignore_ascii_case(os, "false") { ec_push_fact(mut effects, spath, "occupancy@1", ec_bool_json("occupied", false)) }
+            }
+        }
+    }
+}
+priv fn ec_ecobee_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("ecobee", resp)?
+    if !(doc is std.json.Value.Object { .. }) { fail ec_proto("ecobee reply must be a JSON object") }
+    if ec_obj_get(doc, "status") is .Some(sv) {
+        if ec_obj_get(sv, "code") is .Some(cv) {
+            if cv.as_i64() is .Some(code) { if code != 0i64 { fail ec_proto("ecobee API returned status code ${ec_fmt_i64(code)}") } }
+        }
+    }
+    let .Some(lv) = ec_obj_get(doc, "thermostatList") else { fail ec_proto("ecobee reply missing thermostatList") }
+    let items: Vec<std.json.Value> = ec_as_list(lv, "ecobee thermostatList must be an array")?
+    let partial: bool = ec_is_partial_reply(doc)
+    let next_devs: Vec<EcDevice> = []
+    for i in 0u64..items.len() {
+        let rid: str = ec_item_id(items[i], ["identifier", "id"], "ecobee thermostat")?
+        let slug: str = ec_slug_id(rid)?
+        let path: str = "/ecobee/thermostats/${slug}"
+        let label: str = ec_display_name(ec_obj_str(items[i], "name"), rid)
+        ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: rid.clone(), parent_id: "", kind: "thermostat" },
+            label, ["thermostat@1", "name@1"], ["thermostat.request@1", "thermostat@1"], wrath_traits.SafetyClass.ProtectedLoad)
+        let mode: str = "off"
+        if ec_obj_get(items[i], "settings") is .Some(set_v) {
+            if ec_obj_str(set_v, "hvacMode") is .Some(hm) {
+                let lm: str = std.text.ascii_lower_str(hm)
+                mode = if lm == "auxheatonly" { "heat" } else { move lm }
+            }
+        }
+        let cur_c: Option<f64> = Option<f64>.None
+        let tgt_c: Option<f64> = Option<f64>.None
+        if ec_obj_get(items[i], "runtime") is .Some(rt) {
+            cur_c = ec_ecobee_temp(rt, "actualTemperature")
+            let hc: Option<f64> = ec_ecobee_temp(rt, "desiredHeat")
+            let cc: Option<f64> = ec_ecobee_temp(rt, "desiredCool")
+            if mode == "cool" { tgt_c = cc }
+            else if mode == "heat" { tgt_c = hc }
+            else if mode == "auto" {
+                tgt_c = match hc {
+                    .Some(h) => match cc { .Some(c) => .Some((h + c) / 2.0f64), .None => .Some(h) }
+                    .None => cc
+                }
+            }
+        }
+        ec_push_fact(mut effects, path, "thermostat@1", ec_thermostat_json(mode, cur_c, tgt_c))
+        if ec_obj_get(items[i], "remoteSensors") is .Some(rs_v) {
+            let rs_items: Vec<std.json.Value> = ec_as_list(rs_v, "ecobee remoteSensors must be an array")?
+            for j in 0u64..rs_items.len() { ec_ecobee_emit_sensor(state, mut next_devs, mut effects, slug, rid, rs_items[j])? }
+        }
+    }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+}
+
+// --- 7. rachio ---
+priv fn ec_rachio_emit_zone(
+    state: EcState, mut next_devs: Vec<EcDevice>, mut effects: Vec<wrath_adapters.AdapterEffect>, z: std.json.Value, parent_id: str,
+) fails { wrath_adapters.AdapterError } {
+    let zid: str = ec_item_id(z, ["id"], "rachio zone")?
+    let path: str = ec_dev_path("/rachio/zones", zid)?
+    let label: str = ec_display_name(ec_obj_str(z, "name"), zid)
+    ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: move zid, parent_id: parent_id.clone(), kind: "zone" },
+        label, ["valve@1", "name@1"], ["valve@1"], wrath_traits.SafetyClass.Critical)
+    let running: bool = ec_obj_bool(z, "running") == .Some(true) || ec_obj_bool(z, "inCycle") == .Some(true)
+    let dur: Option<u64> = Option<u64>.None
+    if running { if ec_obj_first_get(z, ["remainingDuration", "duration"]) is .Some(dv) { if dv.as_u64() is .Some(d) { dur = .Some(d) } } }
+    ec_push_fact(mut effects, path, "valve@1", ec_valve_json(running, dur))
+}
+priv fn ec_rachio_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("rachio", resp)?
+    let partial: bool = ec_is_partial_reply(doc)
+    let next_devs: Vec<EcDevice> = []
+    if ec_obj_get(doc, "zones") is .Some(zv) {
+        let zones: Vec<std.json.Value> = ec_as_list(zv, "rachio zones must be an array")?
+        let pid: str = match ec_obj_id(doc, "id") { .Some(s) => move s, .None => "" }
+        for i in 0u64..zones.len() { ec_rachio_emit_zone(state, mut next_devs, mut effects, zones[i], pid)? }
+    } else {
+        let devs: Vec<std.json.Value> = ec_list_root_or(doc, ["devices"], "rachio reply must contain devices or zones")?
+        for i in 0u64..devs.len() {
+            let did: str = ec_item_id(devs[i], ["id"], "rachio device")?
+            let .Some(zv) = ec_obj_get(devs[i], "zones") else { fail ec_proto("rachio device missing zones") }
+            let zones: Vec<std.json.Value> = ec_as_list(zv, "rachio device zones must be an array")?
+            for j in 0u64..zones.len() { ec_rachio_emit_zone(state, mut next_devs, mut effects, zones[j], did)? }
+        }
+    }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+}
+
+// --- 8. ring ---
+priv fn ec_ring_emit_one(
+    state: EcState, mut next_devs: Vec<EcDevice>, mut effects: Vec<wrath_adapters.AdapterEffect>, it: std.json.Value, kind: str,
+) fails { wrath_adapters.AdapterError } {
+    let rid: str = ec_item_id(it, ["id"], "ring device")?
+    let path: str = ec_dev_path("/ring/devices", rid)?
+    let label: str = ec_display_name(ec_obj_first_str(it, ["description", "name"]), rid)
+    let emitted: Vec<str> = if kind == "doorbell" { ["motion@1", "doorbell_ring@1", "battery@1", "name@1"] }
+        else { ["motion@1", "battery@1", "name@1"] }
+    ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: move rid, parent_id: "", kind: kind.clone() },
+        label, move emitted, [], wrath_traits.SafetyClass.Standard)
+    ec_emit_bat_key(mut effects, path, it, "battery_life")
+}
+priv fn ec_ring_add_group(
+    state: EcState, mut next_devs: Vec<EcDevice>, mut effects: Vec<wrath_adapters.AdapterEffect>, gv: std.json.Value, kind: str,
+) fails { wrath_adapters.AdapterError } {
+    let items: Vec<std.json.Value> = ec_as_list(gv, "ring device list must be an array")?
+    for i in 0u64..items.len() { ec_ring_emit_one(state, mut next_devs, mut effects, items[i], kind)? }
+}
+priv fn ec_ring_record_seen(mut seen: Vec<str>, ding_id: str) -> bool {
+    for i in 0u64..seen.len() { if seen[i] == ding_id { return false } }
+    seen.push(ding_id.clone())
+    if seen.len() > EC_MAX_SEEN_DINGS {
+        let trimmed: Vec<str> = []
+        for i in (seen.len() - EC_MAX_SEEN_DINGS)..seen.len() { trimmed.push(seen[i].clone()) }
+        seen = move trimmed
+    }
+    true
+}
+priv fn ec_ring_ding_expiry_ms(d: std.json.Value) -> i64 {
+    if ec_obj_get(d, "expires_at_ms") is .Some(ev) { if ev.as_i64() is .Some(n) { return n } }
+    let .Some(cv) = ec_obj_get(d, "created_at") else { return 0i64 }
+    let .Some(xiv) = ec_obj_get(d, "expires_in") else { return 0i64 }
+    let .Some(cs) = cv.as_i64() else { return 0i64 }
+    let .Some(xs) = xiv.as_i64() else { return 0i64 }
+    if cs >= 0i64 && cs <= 4102444800i64 && xs >= 0i64 && xs <= 86400i64 { (cs + xs) * 1000i64 } else { 0i64 }
+}
+/// Processes Ring active dings using deterministic `state.now_ms` (ctx timestamp), never a wall clock.
+priv fn ec_ring_apply_dings(mut state: EcState, items: Vec<std.json.Value>, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    for i in 0u64..items.len() {
+        if !(items[i] is std.json.Value.Object { .. }) { fail ec_proto("ring ding entry must be an object") }
+        let .Some(doorbot_id) = ec_obj_id(items[i], "doorbot_id") else { continue }
+        let path: str = ec_dev_path("/ring/devices", doorbot_id)?
+        if ec_find_device_idx(state.devices, path) is .None { continue }
+        if state.now_ms > 0i64 {
+            let exp_ms: i64 = ec_ring_ding_expiry_ms(items[i])
+            if exp_ms > 0i64 && state.now_ms > exp_ms { continue }
+        }
+        if ec_obj_first_id(items[i], ["id_str", "id"]) is .Some(did) { if !ec_ring_record_seen(mut state.seen_ding_ids, did) { continue } }
+        if ec_obj_str(items[i], "kind") is .Some(k) {
+            let lk: str = std.text.ascii_lower_str(k)
+            if lk == "motion" {
+                ec_push_fact(mut effects, path, "motion@1", ec_bool_json("detected", true))
+                state.last_event_ms = state.now_ms
+            } else if lk == "ding" || lk == "ring" {
+                ec_push_fact(mut effects, path, "doorbell_ring@1", ec_bool_json("pressed", true))
+                state.last_event_ms = state.now_ms
+            }
+        }
+    }
+}
+priv fn ec_ring_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("ring", resp)?
+    if !(doc is std.json.Value.Object { .. }) { fail ec_proto("ring reply must be a JSON object") }
+    let partial: bool = ec_is_partial_reply(doc)
+    let next_devs: Vec<EcDevice> = []
+    let saw: bool = false
+    let keys: Vec<str> = ["doorbots", "authorized_doorbots", "stickup_cams"]
+    for i in 0u64..keys.len() {
+        if ec_obj_get(doc, keys[i]) is .Some(v) {
+            saw = true
+            let kind: str = if i == 2u64 { "camera" } else { "doorbell" }
+            ec_ring_add_group(state, mut next_devs, mut effects, v, kind)?
+        }
+    }
+    if !saw { fail ec_proto("ring reply missing doorbots or stickup_cams") }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+    if ec_obj_get(doc, "dings") is .Some(dv) { ec_ring_apply_dings(mut state, ec_as_list(dv, "ring dings must be an array")?, mut effects)? }
+}
+priv fn ec_ring_dings_reply(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("ring", resp)?
+    ec_ring_apply_dings(mut state, ec_list_root_or(doc, ["dings"], "ring dings reply must be an array")?, mut effects)?
+}
+
+// --- 9. tesla ---
+priv fn ec_tesla_poll(mut state: EcState, resp: wrath_adapters.AdapterHttpResp, mut effects: Vec<wrath_adapters.AdapterEffect>) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = ec_require_poll_200("tesla", resp)?
+    let partial: bool = ec_is_partial_reply(doc)
+    let .Some(lv) = ec_obj_first_get(doc, ["response", "vehicles"]) else { fail ec_proto("tesla reply missing response array") }
+    let items: Vec<std.json.Value> = ec_as_list(lv, "tesla response must be an array")?
+    let next_devs: Vec<EcDevice> = []
+    for i in 0u64..items.len() {
+        let rid: str = ec_item_url_id(items[i], ["vin", "id_s", "id"], "tesla")?
+        let path: str = ec_dev_path("/tesla/vehicles", rid)?
+        let label: str = ec_display_name(ec_obj_first_str(items[i], ["display_name", "name"]), rid)
+        ec_register(state, mut next_devs, mut effects, EcDevice { path: path.clone(), raw_id: move rid, parent_id: "", kind: "vehicle" },
+            label, ["lock@1", "battery@1", "thermostat@1", "name@1"],
+            ["lock@1", "thermostat.request@1", "thermostat@1"], wrath_traits.SafetyClass.Critical)
+        if ec_obj_get(items[i], "vehicle_state") is .Some(vs) {
+            if ec_obj_get(vs, "locked") is .Some(lk) {
+                if lk.as_bool() is .Some(b) { ec_emit_lock(mut effects, path, if b { "locked" } else { "unlocked" }) }
+                else { ec_emit_lock(mut effects, path, "unknown") }
+            }
+        }
+        if ec_obj_get(items[i], "charge_state") is .Some(cs) {
+            if ec_obj_get(cs, "battery_level") is .Some(bv) {
+                if ec_battery_pct(bv) is .Some(pct) {
+                    let chg: Option<bool> = match ec_obj_str(cs, "charging_state") {
+                        .Some(s) => .Some(std.text.eq_ignore_ascii_case(s, "Charging"))
+                        .None => Option<bool>.None
+                    }
+                    ec_emit_bat_pct(mut effects, path, pct, chg, .Some(pct <= 20u64))
+                }
+            }
+        }
+        if ec_obj_get(items[i], "climate_state") is .Some(cl) {
+            let on_opt: Option<bool> = ec_obj_bool(cl, "is_climate_on")
+            let cur_c: Option<f64> = match ec_obj_get(cl, "inside_temp") { .Some(tv) => ec_num_f64(tv), .None => Option<f64>.None }
+            let tgt_c: Option<f64> = match ec_obj_get(cl, "driver_temp_setting") { .Some(tv) => ec_num_f64(tv), .None => Option<f64>.None }
+            if on_opt is .Some(_) || cur_c is .Some(_) || tgt_c is .Some(_) {
+                ec_push_fact(mut effects, path, "thermostat@1", ec_thermostat_json(if on_opt == .Some(true) { "auto" } else { "off" }, cur_c, tgt_c))
+            }
+        }
+    }
+    ec_commit_discovery(mut state, move next_devs, partial, mut effects)
+}

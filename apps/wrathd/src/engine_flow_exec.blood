@@ -1,0 +1,1471 @@
+namespace wrathd
+
+/// Returns true iff an outbound WebSocket message is side-effecting and must be suppressed in readonly mode.
+priv fn dm_is_actuation_ws(adapter_id: str, is_text: bool, data: [u8]) -> bool {
+    if !is_text || adapter_id != "ha_bridge" {
+        return true
+    }
+    let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(data, std.json.MAX_DEPTH)
+    let Result.Ok { value: doc } = parsed_res else { return true }
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            if keys.len() != values.len() {
+                return true
+            }
+            let seen_type = false
+            for i in 0u64..keys.len() {
+                let k = keys.get(i)
+                if k == "type" {
+                    if seen_type {
+                        return true
+                    }
+                    seen_type = true
+                    let v = values.get(i)
+                    match v {
+                        std.json.Value.Str { value } => {
+                            if value != "auth"
+                                && value != "subscribe_events"
+                                && value != "get_states"
+                                && value != "ping"
+                            {
+                                return true
+                            }
+                        }
+                        _ => return true
+                    }
+                }
+            }
+            !seen_type
+        }
+        _ => true
+    }
+}
+
+/// Records an `AdapterEffect.Respond` in `state.completed_responses` and resolves its matching
+/// in-flight `PendingRequest` inside `state.api.kernel` strictly after validating responder ownership
+/// (no `wrathd:system` retry fallback and no caching of unauthorized/unknown correlation IDs).
+priv fn dm_record_adapter_response(
+    mut state: DaemonState,
+    adapter_id: str,
+    correlation_id: str,
+    ok: bool,
+    payload_json: str,
+    now_ns: i64,
+) {
+    if correlation_id.len() == 0u64 || adapter_id.len() == 0u64 {
+        return
+    }
+    let eff_payload = if payload_json.len() > 0u64 {
+        payload_json.clone()
+    } else if ok {
+        "{\"ok\":true}"
+    } else {
+        "{\"ok\":false}"
+    }
+    let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(correlation_id)
+    let Result.Ok { value: cid_u } = cid_res else {
+        if !ok {
+            dm_log_failed_adapter_response(mut state, adapter_id, "", false, eff_payload)
+        }
+        return
+    }
+    let cid_key: str = wrath_core.uuid_to_canonical(cid_u)
+    let cid = wrath_core.CorrelationId { id: cid_u }
+    let .Some(req) = state.api.kernel.pending_requests.get_cloned(cid) else {
+        if !ok {
+            dm_log_failed_adapter_response(mut state, adapter_id, "", false, eff_payload)
+        }
+        return
+    }
+    if req.deadline_ns <= now_ns || !dm_can_adapter_respond_to_request(state, adapter_id, req) {
+        dm_push_log(mut state, "warn", adapter_id, "ignoring unauthorized or expired response on ${req.target_path.raw}")
+        return
+    }
+    let schema_tag = if ok { wrath_core.schema_name_text(req.schema) } else { "adapter.error@1" }
+    let origin = if adapter_id == "wrathd:system" {
+        wrath_core.EventOrigin.System
+    } else {
+        wrath_core.EventOrigin.Local
+    }
+    let ev = dm_build_response_event(
+        mut state,
+        wrath_core.EventKind.Response,
+        req.target_path.raw,
+        schema_tag,
+        eff_payload,
+        Option<wrath_core.CorrelationId>.Some(cid),
+        adapter_id,
+        origin,
+        now_ns,
+    )
+    let resolved_opt = wrath_core.resolve_pending_request(mut state.api.kernel, cid, move ev)
+    let .Some(eff) = resolved_opt else {
+        dm_push_log(mut state, "warn", adapter_id, "kernel rejected response on ${req.target_path.raw}")
+        return
+    }
+    if !ok {
+        dm_log_failed_adapter_response(
+            mut state,
+            adapter_id,
+            req.target_path.raw,
+            req.requester_id == "wrathd:homekit",
+            eff_payload,
+        )
+    }
+    let cid_for_bridge = cid_key.clone()
+    let payload_for_bridge = eff_payload.clone()
+    let schema_for_bridge = schema_tag.clone()
+    dm_store_completed_response(mut state, DmCompletedResponse {
+        correlation_id: move cid_key
+        ok: ok
+        payload_json: move eff_payload
+        schema: move schema_tag
+    })
+    let _ = try dm_dispatch_kernel_effect(mut state, eff, now_ns)
+    dm_propagate_toggle_bridge_response(mut state, cid_for_bridge, ok, payload_for_bridge, schema_for_bridge, req.target_path.raw, now_ns)
+}
+
+/// Queues an outbound adapter command targeting the mounted owner of `path_raw` (unless readonly mode),
+/// requiring a non-empty caller-supplied correlation ID. Fails explicitly when the correlation ID is empty,
+/// the adapter is disabled, or the 256-entry command queue is full.
+priv fn dm_enqueue_owner_command_with_cid(
+    mut state: DaemonState,
+    corr_id: str,
+    path_raw: str,
+    schema_tag: str,
+    payload_json: str,
+    deadline_ms: u64,
+) fails { DaemonError } {
+    if dm_is_readonly_mode(state) {
+        return
+    }
+    if corr_id.len() == 0u64 {
+        fail DaemonError.CoreFailed { detail: "missing correlation_id for owner command" }
+    }
+    let parsed_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(path_raw)
+    let Result.Ok { value: tp } = parsed_res else { return }
+    let .Some(tid) = state.api.kernel.paths.by_path.get_cloned(tp) else { return }
+    let .Some(rec) = state.api.kernel.paths.by_id.get_cloned(tid) else { return }
+    if rec.owner_id == DM_DEFERRED_FLOW_REQ_ADAPTER {
+        fail DaemonError.AdapterFailed { detail: "reserved internal adapter id" }
+    }
+    if dm_is_adapter_disabled(state, rec.owner_id) {
+        fail DaemonError.AdapterFailed { detail: "adapter '${rec.owner_id}' is disabled" }
+    }
+    if state.pending_commands.len() >= DM_MAX_PENDING_COMMANDS {
+        fail DaemonError.AdapterFailed { detail: "command queue full (${DM_MAX_PENDING_COMMANDS} pending)" }
+    }
+    let corr = corr_id.clone()
+    state.pending_commands.push(DmPendingCommand {
+        adapter_id: rec.owner_id.clone()
+        correlation_id: move corr
+        path: path_raw.clone()
+        schema: schema_tag.clone()
+        payload_json: payload_json.clone()
+        deadline_ms: deadline_ms
+    })
+}
+
+/// Links a newly minted flow `Request` or `EmitFact` correlation ID onto the parent causal root action
+/// budget so follow-up events carrying `req_cid` inherit the remaining `FLOW_MAX_ACTIONS_PER_ROOT` cap.
+priv fn dm_link_flow_request_budget(
+    mut state: DaemonState,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+    req_cid: wrath_core.CorrelationId,
+) {
+    wrath_flow.flow_link_root_correlation(mut state.api.flow, causality, req_cid)
+    if root_budget_key.len() > 0u64 {
+        wrath_flow.flow_link_root_key_correlation(mut state.api.flow, root_budget_key, req_cid)
+    }
+}
+
+/// Returns the remaining action budget across `(causality, root_budget_key)` out of `FLOW_MAX_ACTIONS_PER_ROOT`.
+priv fn dm_flow_remaining_budget_for(
+    flow: wrath_flow.FlowState,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+) -> u64 {
+    let rem = wrath_flow.flow_remaining_root_budget(flow, causality)
+    if root_budget_key.len() > 0u64 {
+        for i in 0u64..flow.root_budgets.len() {
+            let b = flow.root_budgets[i]
+            if b.root_key == root_budget_key || dm_vec_contains_str(b.alias_keys, root_budget_key) {
+                let krem = std.u64.saturating_sub(wrath_flow.FLOW_MAX_ACTIONS_PER_ROOT, b.action_count)
+                if krem < rem {
+                    return krem
+                }
+                break
+            }
+        }
+    }
+    rem
+}
+
+/// Records emitted action count into `state.api.flow.root_budgets` under `root_key` so follow-up
+/// `Request`/`EmitFact` chains share the `FLOW_MAX_ACTIONS_PER_ROOT` cap.
+priv fn dm_record_sun_root_budget(mut state: DaemonState, root_key: str, action_count: u64) {
+    if root_key.len() == 0u64 {
+        return
+    }
+    for i in 0u64..state.api.flow.root_budgets.len() {
+        if state.api.flow.root_budgets[i].root_key == root_key
+            || dm_vec_contains_str(state.api.flow.root_budgets[i].alias_keys, root_key)
+        {
+            let b = state.api.flow.root_budgets[i].clone()
+            b.action_count = std.u64.saturating_add(b.action_count, action_count)
+            state.api.flow.root_budgets[i] = move b
+            return
+        }
+    }
+    while state.api.flow.root_budgets.len() >= wrath_flow.DEFAULT_MAX_ROOT_BUDGETS {
+        let removed: bool = try {
+            let _ = state.api.flow.root_budgets.remove(0u64)?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        if !removed {
+            break
+        }
+    }
+    state.api.flow.root_budgets.push(wrath_flow.FlowRootBudget {
+        root_key: root_key.clone()
+        action_count: action_count
+    })
+}
+
+/// Debits `count` actions from the root budget entry matching `(causality, root_budget_key)`.
+priv fn dm_debit_flow_root_budget(
+    mut state: DaemonState,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+    count: u64,
+) {
+    if count == 0u64 {
+        return
+    }
+    let ckey: str = match causality.correlation_id {
+        .Some(corr) => "c:${wrath_core.uuid_to_hex(corr.id)}"
+        .None => ""
+    }
+    let cb_hex: str = match causality.caused_by {
+        .Some(cb) => wrath_core.uuid_to_hex(cb.id)
+        .None => ""
+    }
+    let matched_rkey = false
+    let matched_caus = false
+    for i in 0u64..state.api.flow.root_budgets.len() {
+        let b = state.api.flow.root_budgets[i]
+        let is_rkey = root_budget_key.len() > 0u64
+            && (b.root_key == root_budget_key || dm_vec_contains_str(b.alias_keys, root_budget_key))
+        let is_caus = (ckey.len() > 0u64 && (b.root_key == ckey || dm_vec_contains_str(b.alias_keys, ckey)))
+            || (cb_hex.len() > 0u64 && dm_vec_contains_str(b.event_ids, cb_hex))
+        if is_rkey || is_caus {
+            if is_rkey { matched_rkey = true }
+            if is_caus { matched_caus = true }
+            let upd = b.clone()
+            upd.action_count = std.u64.saturating_add(upd.action_count, count)
+            state.api.flow.root_budgets[i] = move upd
+        }
+    }
+    if root_budget_key.len() > 0u64 && !matched_rkey {
+        dm_record_sun_root_budget(mut state, root_budget_key, count)
+    }
+    if !matched_caus && ckey.len() > 0u64 && ckey != root_budget_key {
+        if root_budget_key.len() > 0u64 {
+            if causality.correlation_id is .Some(corr) {
+                wrath_flow.flow_link_root_key_correlation(mut state.api.flow, root_budget_key, corr)
+            }
+        } else {
+            dm_record_sun_root_budget(mut state, ckey, count)
+        }
+    }
+}
+
+/// Returns an existing non-pending `CorrelationId` alias attached to `root_key` (if any) so `EmitFact`
+/// descendants share the root budget without colliding with an in-flight `PendingRequest`.
+priv fn dm_find_existing_root_budget_cid(state: DaemonState, root_key: str) -> Option<wrath_core.CorrelationId> {
+    if root_key.len() == 0u64 {
+        return Option<wrath_core.CorrelationId>.None
+    }
+    for i in 0u64..state.api.flow.root_budgets.len() {
+        let b = state.api.flow.root_budgets[i]
+        if b.root_key == root_key || dm_vec_contains_str(b.alias_keys, root_key) {
+            if b.root_key.starts_with("c:") && b.root_key.len() == 34u64 {
+                if (try dm_parse_uuid(b.root_key[2u64..34u64].clone())) is Result.Ok { value: u } {
+                    let cid = wrath_core.CorrelationId { id: u }
+                    if !state.api.kernel.pending_requests.contains(cid) {
+                        return Option<wrath_core.CorrelationId>.Some(cid)
+                    }
+                }
+            }
+            for j in 0u64..b.alias_keys.len() {
+                let ak = b.alias_keys[j]
+                if ak.starts_with("c:") && ak.len() == 34u64 {
+                    if (try dm_parse_uuid(ak[2u64..34u64].clone())) is Result.Ok { value: u } {
+                        let cid = wrath_core.CorrelationId { id: u }
+                        if !state.api.kernel.pending_requests.contains(cid) {
+                            return Option<wrath_core.CorrelationId>.Some(cid)
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+    Option<wrath_core.CorrelationId>.None
+}
+
+/// Derives a deterministic SHA-256 UUID from `root_key` for pure-path `EmitFact` budget propagation.
+priv fn dm_derive_root_budget_cid(root_key: str) -> wrath_core.CorrelationId {
+    let digest: [u8; 32] = std.crypto.sha256("wrathd.root_budget:${root_key}")
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0u64..8u64 {
+        hi = (hi << 8u64) | digest[i].to_u64()
+        lo = (lo << 8u64) | digest[i + 8u64].to_u64()
+    }
+    wrath_core.CorrelationId { id: wrath_core.uuid_new(hi, lo) }
+}
+
+/// Resolves and links a root `CorrelationId` for a CSPRNG-path `EmitFact` so Cron/Sun/hold descendants
+/// inherit `root_budget_key`'s 32-action cap.
+priv fn dm_resolve_emit_corr_csprng(
+    mut state: DaemonState,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+) -> Option<wrath_core.CorrelationId> needs { std.sys.Random } fails { DaemonError } {
+    if root_budget_key.len() == 0u64 {
+        return causality.correlation_id
+    }
+    dm_record_sun_root_budget(mut state, root_budget_key, 0u64)
+    if causality.correlation_id is .Some(existing) {
+        dm_link_flow_request_budget(mut state, causality, root_budget_key, existing)
+        return Option<wrath_core.CorrelationId>.Some(existing)
+    }
+    if dm_find_existing_root_budget_cid(state, root_budget_key) is .Some(reused) {
+        return Option<wrath_core.CorrelationId>.Some(reused)
+    }
+    let cid = wrath_core.CorrelationId { id: dm_next_csprng_uuid(mut state)? }
+    dm_link_flow_request_budget(mut state, causality, root_budget_key, cid)
+    Option<wrath_core.CorrelationId>.Some(cid)
+}
+
+/// Encodes `wrath_core.Taint` as a canonical wire tag for deferred flow requests.
+priv fn dm_taint_to_tag(t: wrath_core.Taint) -> str {
+    match t {
+        wrath_core.Taint.Clean => "clean"
+        wrath_core.Taint.UserPrompted => "user_prompted"
+        wrath_core.Taint.LlmGenerated => "llm_generated"
+        wrath_core.Taint.ExternalUntrusted => "external_untrusted"
+    }
+}
+
+/// Decodes a deferred flow request taint tag, failing closed to `ExternalUntrusted`.
+priv fn dm_taint_from_tag(s: str) -> wrath_core.Taint {
+    if s == "clean" {
+        wrath_core.Taint.Clean
+    } else if s == "user_prompted" {
+        wrath_core.Taint.UserPrompted
+    } else if s == "llm_generated" {
+        wrath_core.Taint.LlmGenerated
+    } else {
+        wrath_core.Taint.ExternalUntrusted
+    }
+}
+
+/// Serializes a flow `Request` action so pure callers without `std.sys.Random` (such as JS `bus.emit`)
+/// defer dispatch until `dm_flush_deferred_flow_requests` mints a CSPRNG correlation ID.
+priv fn dm_encode_deferred_flow_request(
+    actor_id: str,
+    actor_epoch: u64,
+    actor_taint: wrath_core.Taint,
+    root_budget_key: str,
+    causality: wrath_core.Causality,
+    allow_critical: bool,
+    payload_json: str,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("actor_id", actor_id)
+    w.field_u64("actor_epoch", actor_epoch)
+    w.field_str("taint", dm_taint_to_tag(actor_taint))
+    w.field_str("root_budget_key", root_budget_key)
+    let cb_str: str = match causality.caused_by {
+        .Some(ev) => wrath_core.uuid_to_canonical(ev.id)
+        .None => ""
+    }
+    let cid_str: str = match causality.correlation_id {
+        .Some(c) => wrath_core.uuid_to_canonical(c.id)
+        .None => ""
+    }
+    w.field_str("caused_by", cb_str)
+    w.field_str("correlation_id", cid_str)
+    w.field_u64("hop_count", causality.hop_count.to_u64())
+    w.field_str("caus_taint", dm_taint_to_tag(causality.taint))
+    w.field_bool("allow_critical", allow_critical)
+    w.field_str("payload_json", payload_json)
+    w.end_object()
+    w.finish()
+}
+
+/// Drains deferred flow `Request` entries through `dm_execute_single_flow_action_csprng` so every
+/// correlation ID is minted via `dm_next_csprng_uuid` (failing closed on OS entropy errors).
+priv fn dm_flush_deferred_flow_requests(mut state: DaemonState, now_ns: i64) needs { std.sys.Random } {
+    let has_deferred = false
+    for i in 0u64..state.pending_commands.len() {
+        if state.pending_commands[i].adapter_id == DM_DEFERRED_FLOW_REQ_ADAPTER {
+            has_deferred = true
+            break
+        }
+    }
+    if !has_deferred {
+        return
+    }
+    let empty_cmds: Vec<DmPendingCommand> = Vec.new<DmPendingCommand>()
+    let all_cmds = std.mem.replace<Vec<DmPendingCommand>>(mut state.pending_commands, move empty_cmds)
+    let deferred: Vec<DmPendingCommand> = Vec.new<DmPendingCommand>()
+    let kept: Vec<DmPendingCommand> = Vec.new<DmPendingCommand>()
+    for i in 0u64..all_cmds.len() {
+        if all_cmds[i].adapter_id == DM_DEFERRED_FLOW_REQ_ADAPTER {
+            deferred.push(all_cmds[i].clone())
+        } else {
+            kept.push(all_cmds[i].clone())
+        }
+    }
+    state.pending_commands = move kept
+    let limit = if deferred.len() < DM_MAX_PENDING_COMMANDS { deferred.len() } else { DM_MAX_PENDING_COMMANDS }
+    for i in 0u64..limit {
+        let cmd = deferred[i]
+        if dm_is_readonly_mode(state) {
+            continue
+        }
+        let doc_opt: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(std.json.decode_value_bytes(cmd.payload_json, std.json.MAX_DEPTH)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Value>.None
+        }
+        let .Some(doc) = doc_opt else {
+            dm_push_log(mut state, "warn", "flow", "dropping malformed deferred flow request")
+            continue
+        }
+        let .Some(actor_id) = dm_json_opt_str_field(doc, "actor_id") else { continue }
+        let epoch_opt: Option<u64> = match dm_json_get_opt(doc, "actor_epoch") {
+            .Some(v) => dm_json_value_u64(v)
+            .None => Option<u64>.None
+        }
+        let .Some(actor_epoch) = epoch_opt else { continue }
+        if actor_id.len() == 0u64 || wrath_core.grant_current_epoch(state.api.kernel.grants, actor_id) != actor_epoch {
+            dm_push_log(mut state, "warn", "flow", "deferred flow request rejected: actor '$actor_id' epoch changed")
+            continue
+        }
+        let .Some(taint_tag) = dm_json_opt_str_field(doc, "taint") else { continue }
+        let .Some(root_budget_key) = dm_json_opt_str_field(doc, "root_budget_key") else { continue }
+        let .Some(cb_str) = dm_json_opt_str_field(doc, "caused_by") else { continue }
+        let .Some(cid_str) = dm_json_opt_str_field(doc, "correlation_id") else { continue }
+        let .Some(caus_taint_tag) = dm_json_opt_str_field(doc, "caus_taint") else { continue }
+        let .Some(inner_payload) = dm_json_opt_str_field(doc, "payload_json") else { continue }
+        let allow_critical = dm_json_opt_bool_default(doc, "allow_critical", false)
+        let hop_u64: u64 = match dm_json_get_opt(doc, "hop_count") {
+            .Some(v) => dm_json_value_u64(v) ?? 0u64
+            .None => 0u64
+        }
+        let hop_count: u16 = if hop_u64 <= 65535u64 { hop_u64.to_u16() } else { 65535u16 }
+        let caused_by: Option<wrath_core.EventId> = if cb_str.len() > 0u64 {
+            match (try dm_parse_uuid(cb_str)) {
+                Result.Ok { value: u } => Option<wrath_core.EventId>.Some(wrath_core.EventId { id: u })
+                Result.Err { .. } => continue
+            }
+        } else {
+            Option<wrath_core.EventId>.None
+        }
+        let corr_opt: Option<wrath_core.CorrelationId> = if cid_str.len() > 0u64 {
+            match (try dm_parse_uuid(cid_str)) {
+                Result.Ok { value: u } => Option<wrath_core.CorrelationId>.Some(wrath_core.CorrelationId { id: u })
+                Result.Err { .. } => continue
+            }
+        } else {
+            Option<wrath_core.CorrelationId>.None
+        }
+        let path_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(cmd.path)
+        let Result.Ok { value: path } = path_res else { continue }
+        let schema_res: Result<wrath_core.SchemaName, DaemonError> = try dm_parse_schema(cmd.schema)
+        let Result.Ok { value: schema } = schema_res else { continue }
+        let caus = wrath_core.Causality {
+            caused_by: caused_by
+            correlation_id: corr_opt
+            hop_count: hop_count
+            taint: dm_taint_from_tag(caus_taint_tag)
+        }
+        let act = wrath_flow.FlowAction.Request {
+            path: move path
+            schema: move schema
+            payload_json: move inner_payload
+            deadline_ms: cmd.deadline_ms
+        }
+        let _ = dm_execute_single_flow_action_csprng(
+            mut state,
+            act,
+            caus,
+            root_budget_key,
+            actor_id,
+            dm_taint_from_tag(taint_tag),
+            now_ns,
+            allow_critical,
+        )
+    }
+}
+
+/// Validates and returns the authorizing creator principal for a flow rule or nested scene, failing
+/// closed on empty `created_by`, revoked/unregistered creator, or stale `creator_epoch`.
+priv fn dm_validate_automation_creator(
+    mut state: DaemonState,
+    kind: str,
+    item_id: str,
+    raw_created_by: str,
+    creator_epoch: u64,
+) -> Option<str> {
+    let trimmed = std.text.trim(raw_created_by)
+    let actor_id = dm_resolve_legacy_or_creator_actor(state.api, raw_created_by)
+    if actor_id.len() == 0u64 {
+        dm_push_log(mut state, "warn", "flow", "flow action rejected: $kind '$item_id' has empty created_by")
+        return Option<str>.None
+    }
+    if dm_is_principal_token_revoked(state.api, actor_id)
+        || (trimmed != actor_id && dm_is_principal_token_revoked(state.api, trimmed))
+    {
+        dm_push_log(mut state, "warn", "flow", "flow action rejected: $kind '$item_id' creator '$actor_id' is revoked")
+        return Option<str>.None
+    }
+    if !dm_principal_is_system(state.api, actor_id) && !state.api.kernel.principals.contains(actor_id) {
+        dm_push_log(mut state, "warn", "flow", "flow action rejected: $kind '$item_id' creator '$actor_id' is not registered")
+        return Option<str>.None
+    }
+    let cur_epoch = wrath_core.grant_current_epoch(state.api.kernel.grants, actor_id)
+    let raw_epoch = if trimmed != actor_id {
+        wrath_core.grant_current_epoch(state.api.kernel.grants, trimmed)
+    } else {
+        cur_epoch
+    }
+    if creator_epoch != cur_epoch || creator_epoch != raw_epoch {
+        dm_push_log(mut state, "warn", "flow", "flow action rejected: $kind '$item_id' creator epoch mismatch ($kind=${creator_epoch}, current=${cur_epoch})")
+        return Option<str>.None
+    }
+    Option<str>.Some(move actor_id)
+}
+
+/// Validates and returns the authorizing creator principal for `rule`, failing closed on empty
+/// `created_by`, revoked/unregistered creator, or stale `creator_epoch`.
+priv fn dm_resolve_rule_run_actor(mut state: DaemonState, rid: str, rule: wrath_flow.FlowRule) -> Option<str> {
+    dm_validate_automation_creator(mut state, "rule", rid, rule.created_by, rule.creator_epoch)
+}
+
+/// Finalizes a kernel-stepped flow `Request` action by queuing its owner command strictly when pending.
+priv fn dm_finalize_flow_request_step(
+    mut state: DaemonState,
+    step_res: Result<u64, DaemonError>,
+    req_cid: wrath_core.CorrelationId,
+    cid_str: str,
+    path_raw: str,
+    tag: str,
+    payload_json: str,
+    eff_deadline_ms: u64,
+    now_ns: i64,
+) -> (u64, u64) {
+    match step_res {
+        Result.Ok { .. } => {
+            if state.api.kernel.pending_requests.contains(req_cid) {
+                match (try dm_enqueue_owner_command_with_cid(mut state, cid_str, path_raw, tag, payload_json, eff_deadline_ms)) {
+                    Result.Ok { .. } => (1u64, 0u64)
+                    Result.Err { error } => {
+                        let emsg = std.text.show(error)
+                        dm_push_log(mut state, "warn", "flow", "flow request to ${path_raw} (${tag}) could not be queued: $emsg")
+                        dm_reject_pending_request_system(mut state, cid_str, "queue_full", emsg, now_ns)
+                        (0u64, 1u64)
+                    }
+                }
+            } else {
+                (0u64, 1u64)
+            }
+        }
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", "flow", "flow request to ${path_raw} (${tag}) rejected by kernel: ${std.text.show(error)}")
+            (0u64, 1u64)
+        }
+    }
+}
+
+/// Validates a nested scene's creator (`created_by`, revocation, registration, and `creator_epoch`)
+/// and resolves the authorizing `(actor, base_taint)`. Fails closed on empty/invalid creators.
+priv fn dm_resolve_scene_sub_actor(
+    mut state: DaemonState,
+    scene: wrath_flow.Scene,
+    actor_id: str,
+    eff_taint: wrath_core.Taint,
+) -> Option<(str, wrath_core.Taint)> {
+    let .Some(scene_creator) = dm_validate_automation_creator(
+        mut state,
+        "scene",
+        scene.id,
+        scene.created_by,
+        scene.creator_epoch,
+    ) else {
+        return Option<(str, wrath_core.Taint)>.None
+    }
+    let sub_taint = wrath_core.merge_taint(eff_taint, scene.creator_taint)
+    let sub_actor = if scene_creator != actor_id
+        && dm_is_root_or_admin_actor(state.api, actor_id, false)
+        && !dm_is_root_or_admin_actor(state.api, scene_creator, false)
+    {
+        move scene_creator
+    } else {
+        actor_id.clone()
+    }
+    Option<(str, wrath_core.Taint)>.Some((move sub_actor, sub_taint))
+}
+
+/// Downgrades `Allow` to `Ask` when a non-downgraded `family` (`ask_first`) principal targets a critical device or schema.
+priv fn dm_apply_family_critical_gate(
+    state: DaemonState,
+    caller_id: str,
+    agent_downgraded: bool,
+    path_raw: str,
+    schema: wrath_core.SchemaName,
+    schema_tag: str,
+    move dec: DmExtraAuthzDecision,
+) -> DmExtraAuthzDecision {
+    if (dec is DmExtraAuthzDecision.Allow)
+        && !agent_downgraded
+        && !dm_principal_is_system(state.api, caller_id)
+        && !dm_principal_is_agent_or_llm(state.api, caller_id, false)
+        && !dm_principal_is_guest(state.api, caller_id)
+        && dm_principal_token_role_opt(state.api, caller_id) == Option<str>.Some("family")
+        && dm_is_target_critical(state, path_raw, schema, schema_tag)
+    {
+        DmExtraAuthzDecision.Ask { message: "Controlling that critical device requires approval." }
+    } else {
+        move dec
+    }
+}
+
+/// Executes a single `FlowAction` authorized strictly under `(actor_id, actor_taint)` for callers
+/// without `std.sys.Random` (deferring `Request` actions until `dm_flush_deferred_flow_requests`
+/// mints a CSPRNG correlation ID). Returns `(dispatched, rejected)`.
+priv fn dm_execute_single_flow_action(
+    mut state: DaemonState,
+    action: wrath_flow.FlowAction,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+    actor_id: str,
+    actor_taint: wrath_core.Taint,
+    now_ns: i64,
+    allow_critical: bool,
+) -> (u64, u64) {
+    if state.flow_exec_depth >= DM_MAX_FLOW_EXEC_DEPTH {
+        return (0u64, 0u64)
+    }
+    if actor_id.len() == 0u64 || dm_is_principal_token_revoked(state.api, actor_id) {
+        dm_push_log(mut state, "warn", "flow", "flow action rejected: creator principal is missing or revoked")
+        return (0u64, 1u64)
+    }
+    let eff_taint = wrath_core.merge_taint(causality.taint, actor_taint)
+    if dm_principal_is_agent_or_llm(state.api, actor_id, false) {
+        eff_taint = wrath_core.merge_taint(eff_taint, wrath_core.Taint.LlmGenerated)
+    }
+    state.flow_exec_depth += 1u8
+    let result: (u64, u64) = match action {
+        wrath_flow.FlowAction.EmitFact { path, schema, payload_json } => {
+            let emit_corr: Option<wrath_core.CorrelationId> = if root_budget_key.len() > 0u64 {
+                dm_record_sun_root_budget(mut state, root_budget_key, 0u64)
+                match causality.correlation_id {
+                    .Some(existing) => {
+                        dm_link_flow_request_budget(mut state, causality, root_budget_key, existing)
+                        Option<wrath_core.CorrelationId>.Some(existing)
+                    }
+                    .None => if causality.caused_by is Option.None {
+                        match dm_find_existing_root_budget_cid(state, root_budget_key) {
+                            .Some(reused) => Option<wrath_core.CorrelationId>.Some(reused)
+                            .None => {
+                                let derived = dm_derive_root_budget_cid(root_budget_key)
+                                dm_link_flow_request_budget(mut state, causality, root_budget_key, derived)
+                                Option<wrath_core.CorrelationId>.Some(derived)
+                            }
+                        }
+                    } else {
+                        Option<wrath_core.CorrelationId>.None
+                    }
+                }
+            } else {
+                causality.correlation_id
+            }
+            let digest: [u8; 32] = std.crypto.sha256(payload_json)
+            let inp = wrath_core.KernelInput.Emit {
+                actor_id: actor_id.clone()
+                path: path.clone()
+                schema: schema.clone()
+                payload_json: payload_json.clone()
+                payload_hash_hex: std.enc.hex_32(digest)
+                causality: wrath_core.Causality {
+                    caused_by: causality.caused_by
+                    correlation_id: emit_corr
+                    hop_count: causality.hop_count
+                    taint: eff_taint
+                }
+            }
+            match (try dm_step_kernel(mut state, inp, now_ns)) {
+                Result.Ok { .. } => (1u64, 0u64)
+                Result.Err { error } => {
+                    dm_push_log(mut state, "warn", "flow", "flow emit to ${path.raw} rejected: ${std.text.show(error)}")
+                    (0u64, 1u64)
+                }
+            }
+        }
+        wrath_flow.FlowAction.Request { path, schema, payload_json, deadline_ms } => {
+            let tag = wrath_core.schema_name_text(schema)
+            if !allow_critical && dm_is_target_critical(state, path.raw, schema, tag) {
+                dm_push_log(mut state, "warn", "flow", "flow request to ${path.raw} blocked: critical control disabled")
+                (0u64, 1u64)
+            } else if dm_is_readonly_mode(state) {
+                dm_push_log(mut state, "info", "shadow", "suppressed flow request to ${path.raw}")
+                (0u64, 0u64)
+            } else {
+                match dm_check_request_target_extra_authz_full(state, actor_id, false, eff_taint, path.raw, tag, payload_json, now_ns) {
+                    DmExtraAuthzDecision.Deny { message } => {
+                        dm_push_log(mut state, "warn", "flow", "flow request to ${path.raw} (${tag}) denied: $message")
+                        (0u64, 1u64)
+                    }
+                    DmExtraAuthzDecision.Ask { message } => {
+                        dm_push_log(mut state, "warn", "flow", "flow request to ${path.raw} (${tag}) requires approval: $message")
+                        (0u64, 1u64)
+                    }
+                    DmExtraAuthzDecision.Allow => {
+                        if state.pending_commands.len() >= DM_MAX_PENDING_COMMANDS {
+                            dm_push_log(mut state, "warn", "flow", "flow request to ${path.raw} (${tag}) dropped: deferred command queue full")
+                            (0u64, 1u64)
+                        } else {
+                            let eff_deadline_ms = if deadline_ms > 0u64 { deadline_ms } else { 10_000u64 }
+                            let actor_epoch = wrath_core.grant_current_epoch(state.api.kernel.grants, actor_id)
+                            let env_json = dm_encode_deferred_flow_request(
+                                actor_id,
+                                actor_epoch,
+                                eff_taint,
+                                root_budget_key,
+                                causality,
+                                allow_critical,
+                                payload_json,
+                            )
+                            state.pending_commands.push(DmPendingCommand {
+                                adapter_id: DM_DEFERRED_FLOW_REQ_ADAPTER
+                                correlation_id: ""
+                                path: path.raw.clone()
+                                schema: move tag
+                                payload_json: move env_json
+                                deadline_ms: eff_deadline_ms
+                            })
+                            (1u64, 0u64)
+                        }
+                    }
+                }
+            }
+        }
+        wrath_flow.FlowAction.ActivateScene { scene_id } => {
+            match state.api.flow.scenes.get_cloned(scene_id) {
+                .None => (0u64, 1u64)
+                .Some(scene) => {
+                    match dm_resolve_scene_sub_actor(mut state, scene, actor_id, eff_taint) {
+                        .None => (0u64, 1u64)
+                        .Some((sub_actor, base_sub_taint)) => {
+                            let act_caus = wrath_core.Causality {
+                                caused_by: causality.caused_by
+                                correlation_id: causality.correlation_id
+                                hop_count: causality.hop_count
+                                taint: eff_taint
+                            }
+                            let act_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_activate_scene(
+                                mut state.api.flow,
+                                scene_id,
+                                act_caus,
+                            )
+                            match act_res {
+                                Result.Ok { value: scene_run } => {
+                                    let sub_taint = wrath_core.merge_taint(base_sub_taint, scene_run.causality.taint)
+                                    let sub_caus = wrath_core.Causality {
+                                        caused_by: act_caus.caused_by
+                                        correlation_id: scene_run.causality.correlation_id
+                                        hop_count: scene_run.causality.hop_count
+                                        taint: scene_run.causality.taint
+                                    }
+                                    if root_budget_key.len() > 0u64 {
+                                        dm_record_sun_root_budget(mut state, root_budget_key, 0u64)
+                                    }
+                                    if sub_caus.correlation_id is .Some(sc_cid) {
+                                        dm_link_flow_request_budget(mut state, causality, root_budget_key, sc_cid)
+                                    }
+                                    let rem_cap = dm_flow_remaining_budget_for(state.api.flow, causality, root_budget_key)
+                                    dm_execute_flow_actions_for_actor(
+                                        mut state,
+                                        scene_run.emitted_actions,
+                                        sub_caus,
+                                        root_budget_key,
+                                        Option<u64>.Some(rem_cap),
+                                        sub_actor,
+                                        sub_taint,
+                                        now_ns,
+                                        allow_critical,
+                                    )
+                                }
+                                Result.Err { error } => {
+                                    dm_push_log(mut state, "warn", "flow", "scene '$scene_id' activation failed: ${std.text.show(error)}")
+                                    (0u64, 1u64)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state.flow_exec_depth -= 1u8
+    result
+}
+
+/// CSPRNG-backed variant of `dm_execute_single_flow_action` that mints request correlation IDs
+/// directly via `dm_next_csprng_uuid` and fails closed when OS entropy is unavailable.
+priv fn dm_execute_single_flow_action_csprng(
+    mut state: DaemonState,
+    action: wrath_flow.FlowAction,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+    actor_id: str,
+    actor_taint: wrath_core.Taint,
+    now_ns: i64,
+    allow_critical: bool,
+) -> (u64, u64) needs { std.sys.Random } {
+    if state.flow_exec_depth >= DM_MAX_FLOW_EXEC_DEPTH {
+        return (0u64, 0u64)
+    }
+    if actor_id.len() == 0u64 || dm_is_principal_token_revoked(state.api, actor_id) {
+        dm_push_log(mut state, "warn", "flow", "flow action rejected: creator principal is missing or revoked")
+        return (0u64, 1u64)
+    }
+    let eff_taint = wrath_core.merge_taint(causality.taint, actor_taint)
+    if dm_principal_is_agent_or_llm(state.api, actor_id, false) {
+        eff_taint = wrath_core.merge_taint(eff_taint, wrath_core.Taint.LlmGenerated)
+    }
+    state.flow_exec_depth += 1u8
+    let result: (u64, u64) = match action {
+        wrath_flow.FlowAction.EmitFact { path, schema, payload_json } => {
+            let corr_res: Result<Option<wrath_core.CorrelationId>, DaemonError> = try dm_resolve_emit_corr_csprng(
+                mut state,
+                causality,
+                root_budget_key,
+            )
+            match corr_res {
+                Result.Err { error } => {
+                    dm_push_log(mut state, "error", "flow", "flow emit to ${path.raw} skipped: CSPRNG unavailable: ${std.text.show(error)}")
+                    (0u64, 1u64)
+                }
+                Result.Ok { value: emit_corr } => {
+                    let digest: [u8; 32] = std.crypto.sha256(payload_json)
+                    let inp = wrath_core.KernelInput.Emit {
+                        actor_id: actor_id.clone()
+                        path: path.clone()
+                        schema: schema.clone()
+                        payload_json: payload_json.clone()
+                        payload_hash_hex: std.enc.hex_32(digest)
+                        causality: wrath_core.Causality {
+                            caused_by: causality.caused_by
+                            correlation_id: emit_corr
+                            hop_count: causality.hop_count
+                            taint: eff_taint
+                        }
+                    }
+                    match (try dm_step_kernel_csprng(mut state, inp, now_ns)) {
+                        Result.Ok { .. } => (1u64, 0u64)
+                        Result.Err { error } => {
+                            dm_push_log(mut state, "warn", "flow", "flow emit to ${path.raw} rejected: ${std.text.show(error)}")
+                            (0u64, 1u64)
+                        }
+                    }
+                }
+            }
+        }
+        wrath_flow.FlowAction.Request { path, schema, payload_json, deadline_ms } => {
+            let tag = wrath_core.schema_name_text(schema)
+            if !allow_critical && dm_is_target_critical(state, path.raw, schema, tag) {
+                dm_push_log(mut state, "warn", "flow", "flow request to ${path.raw} blocked: critical control disabled")
+                (0u64, 1u64)
+            } else if dm_is_readonly_mode(state) {
+                dm_push_log(mut state, "info", "shadow", "suppressed flow request to ${path.raw}")
+                (0u64, 0u64)
+            } else {
+                match dm_check_request_target_extra_authz_full(state, actor_id, false, eff_taint, path.raw, tag, payload_json, now_ns) {
+                    DmExtraAuthzDecision.Deny { message } => {
+                        dm_push_log(mut state, "warn", "flow", "flow request to ${path.raw} (${tag}) denied: $message")
+                        (0u64, 1u64)
+                    }
+                    DmExtraAuthzDecision.Ask { message } => {
+                        dm_push_log(mut state, "warn", "flow", "flow request to ${path.raw} (${tag}) requires approval: $message")
+                        (0u64, 1u64)
+                    }
+                    DmExtraAuthzDecision.Allow => {
+                        let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_next_csprng_uuid(mut state)
+                        match cid_res {
+                            Result.Err { error } => {
+                                dm_push_log(mut state, "error", "flow", "flow request to ${path.raw} skipped: CSPRNG unavailable: ${std.text.show(error)}")
+                                (0u64, 1u64)
+                            }
+                            Result.Ok { value: req_uuid } => {
+                                let digest: [u8; 32] = std.crypto.sha256(payload_json)
+                                let eff_deadline_ms = if deadline_ms > 0u64 { deadline_ms } else { 10_000u64 }
+                                let req_cid = wrath_core.CorrelationId { id: req_uuid }
+                                let cid_str = wrath_core.uuid_to_canonical(req_uuid)
+                                if root_budget_key.len() > 0u64 {
+                                    dm_record_sun_root_budget(mut state, root_budget_key, 0u64)
+                                }
+                                dm_link_flow_request_budget(mut state, causality, root_budget_key, req_cid)
+                                let inp = wrath_core.KernelInput.Request {
+                                    actor_id: actor_id.clone()
+                                    path: path.clone()
+                                    schema: schema.clone()
+                                    payload_json: payload_json.clone()
+                                    payload_hash_hex: std.enc.hex_32(digest)
+                                    causality: wrath_core.Causality {
+                                        caused_by: causality.caused_by
+                                        correlation_id: Option<wrath_core.CorrelationId>.Some(req_cid)
+                                        hop_count: causality.hop_count
+                                        taint: eff_taint
+                                    }
+                                    ttl_ns: DM_DEFAULT_REQ_TTL_NS
+                                }
+                                let step_res: Result<u64, DaemonError> = try dm_step_kernel_csprng(mut state, inp, now_ns)
+                                dm_finalize_flow_request_step(mut state, step_res, req_cid, cid_str, path.raw, tag, payload_json, eff_deadline_ms, now_ns)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        wrath_flow.FlowAction.ActivateScene { scene_id } => {
+            match state.api.flow.scenes.get_cloned(scene_id) {
+                .None => (0u64, 1u64)
+                .Some(scene) => {
+                    match dm_resolve_scene_sub_actor(mut state, scene, actor_id, eff_taint) {
+                        .None => (0u64, 1u64)
+                        .Some((sub_actor, base_sub_taint)) => {
+                            let act_caus = wrath_core.Causality {
+                                caused_by: causality.caused_by
+                                correlation_id: causality.correlation_id
+                                hop_count: causality.hop_count
+                                taint: eff_taint
+                            }
+                            let act_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_activate_scene(
+                                mut state.api.flow,
+                                scene_id,
+                                act_caus,
+                            )
+                            match act_res {
+                                Result.Ok { value: scene_run } => {
+                                    let sub_taint = wrath_core.merge_taint(base_sub_taint, scene_run.causality.taint)
+                                    let sub_caus = wrath_core.Causality {
+                                        caused_by: act_caus.caused_by
+                                        correlation_id: scene_run.causality.correlation_id
+                                        hop_count: scene_run.causality.hop_count
+                                        taint: scene_run.causality.taint
+                                    }
+                                    if root_budget_key.len() > 0u64 {
+                                        dm_record_sun_root_budget(mut state, root_budget_key, 0u64)
+                                    }
+                                    if sub_caus.correlation_id is .Some(sc_cid) {
+                                        dm_link_flow_request_budget(mut state, causality, root_budget_key, sc_cid)
+                                    }
+                                    let rem_cap = dm_flow_remaining_budget_for(state.api.flow, causality, root_budget_key)
+                                    dm_execute_flow_actions_for_actor_csprng(
+                                        mut state,
+                                        scene_run.emitted_actions,
+                                        sub_caus,
+                                        root_budget_key,
+                                        Option<u64>.Some(rem_cap),
+                                        sub_actor,
+                                        sub_taint,
+                                        now_ns,
+                                        allow_critical,
+                                    )
+                                }
+                                Result.Err { error } => {
+                                    dm_push_log(mut state, "warn", "flow", "scene '$scene_id' activation failed: ${std.text.show(error)}")
+                                    (0u64, 1u64)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state.flow_exec_depth -= 1u8
+    result
+}
+
+/// Executes a list of `FlowAction`s authorized under `(actor_id, actor_taint)` (pure variant),
+/// debiting each expanded action from the shared root budget when `max_actions_opt` is `Some`.
+/// Returns `(dispatched, rejected)`.
+priv fn dm_execute_flow_actions_for_actor(
+    mut state: DaemonState,
+    actions: Vec<wrath_flow.FlowAction>,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+    max_actions_opt: Option<u64>,
+    actor_id: str,
+    actor_taint: wrath_core.Taint,
+    now_ns: i64,
+    allow_critical: bool,
+) -> (u64, u64) {
+    if state.flow_exec_depth >= DM_MAX_FLOW_EXEC_DEPTH || actions.len() == 0u64 {
+        return (0u64, 0u64)
+    }
+    let dispatched: u64 = 0u64
+    let rejected: u64 = 0u64
+    for i in 0u64..actions.len() {
+        if max_actions_opt is .Some(cap) {
+            if i >= cap || dm_flow_remaining_budget_for(state.api.flow, causality, root_budget_key) == 0u64 {
+                rejected += 1u64
+                continue
+            }
+            dm_debit_flow_root_budget(mut state, causality, root_budget_key, 1u64)
+        }
+        let (d, r) = dm_execute_single_flow_action(
+            mut state,
+            actions[i],
+            causality,
+            root_budget_key,
+            actor_id,
+            actor_taint,
+            now_ns,
+            allow_critical,
+        )
+        dispatched += d
+        rejected += r
+    }
+    (dispatched, rejected)
+}
+
+/// CSPRNG-backed variant of `dm_execute_flow_actions_for_actor`, debiting each expanded action
+/// from the shared root budget when `max_actions_opt` is `Some`. Returns `(dispatched, rejected)`.
+priv fn dm_execute_flow_actions_for_actor_csprng(
+    mut state: DaemonState,
+    actions: Vec<wrath_flow.FlowAction>,
+    causality: wrath_core.Causality,
+    root_budget_key: str,
+    max_actions_opt: Option<u64>,
+    actor_id: str,
+    actor_taint: wrath_core.Taint,
+    now_ns: i64,
+    allow_critical: bool,
+) -> (u64, u64) needs { std.sys.Random } {
+    if state.flow_exec_depth >= DM_MAX_FLOW_EXEC_DEPTH || actions.len() == 0u64 {
+        return (0u64, 0u64)
+    }
+    let dispatched: u64 = 0u64
+    let rejected: u64 = 0u64
+    for i in 0u64..actions.len() {
+        if max_actions_opt is .Some(cap) {
+            if i >= cap || dm_flow_remaining_budget_for(state.api.flow, causality, root_budget_key) == 0u64 {
+                rejected += 1u64
+                continue
+            }
+            dm_debit_flow_root_budget(mut state, causality, root_budget_key, 1u64)
+        }
+        let (d, r) = dm_execute_single_flow_action_csprng(
+            mut state,
+            actions[i],
+            causality,
+            root_budget_key,
+            actor_id,
+            actor_taint,
+            now_ns,
+            allow_critical,
+        )
+        dispatched += d
+        rejected += r
+    }
+    (dispatched, rejected)
+}
+
+/// Evaluates `Trigger.Event` rules one by one when multiple rules match `(event.path, event.schema)`
+/// so each emitted action carries its exact owning `rule_id` without greedy equality matching.
+priv fn dm_eval_event_with_owners(
+    mut flow: wrath_flow.FlowState,
+    event: wrath_core.Event,
+    max_hops: u16,
+) -> (wrath_flow.FlowRunResult, Vec<str>) fails { wrath_flow.FlowError } {
+    let entries = flow.rules.entries_cloned()
+    let matching: Vec<(str, wrath_flow.FlowRule)> = Vec.new<(str, wrath_flow.FlowRule)>()
+    for i in 0u64..entries.len() {
+        let r = entries[i].1
+        if !r.enabled || r.has_opaque_spec {
+            continue
+        }
+        if r.trigger is wrath_flow.Trigger.Event { path_glob, schema } {
+            if wrath_core.glob_matches(path_glob, event.path)
+                && wrath_core.schema_pattern_matches(schema, event.schema)
+            {
+                matching.push((entries[i].0.clone(), r.clone()))
+            }
+        }
+    }
+    if matching.len() <= 1u64 {
+        let run = wrath_flow.flow_eval_event_mut(mut flow, event, max_hops)?
+        let owners: Vec<str> = Vec.with_capacity<str>(run.emitted_actions.len())
+        if run.matched_rule_ids.len() == 1u64 {
+            for _i in 0u64..run.emitted_actions.len() {
+                owners.push(run.matched_rule_ids[0u64].clone())
+            }
+        }
+        return (move run, move owners)
+    }
+    let saved_holds = flow.pending_holds.clone()
+    let saved_marks = flow.last_exact_minute.clone()
+    let saved_budgets = flow.root_budgets.clone()
+    let empty_rules: std.BTreeMap<str, wrath_flow.FlowRule> = std.BTreeMap.new<str, wrath_flow.FlowRule>()
+    let saved_rules = std.mem.replace<std.BTreeMap<str, wrath_flow.FlowRule>>(mut flow.rules, move empty_rules)
+    let is_unlinked_root = (event.causality.correlation_id is Option.None) && (event.causality.caused_by is Option.None)
+    let unlinked_rkey: str = "e:${wrath_core.uuid_to_hex(event.id.id)}"
+    let accum_unlinked: u64 = 0u64
+    let has_unlinked = false
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<wrath_flow.FlowAction> = Vec.new<wrath_flow.FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let owners: Vec<str> = Vec.new<str>()
+    let out_rkey: str = ""
+    let has_caus = false
+    let out_causality = wrath_core.Causality {
+        caused_by: event.causality.caused_by
+        correlation_id: event.causality.correlation_id
+        hop_count: event.causality.hop_count
+        taint: event.causality.taint
+    }
+    let err_opt: Option<wrath_flow.FlowError> = Option<wrath_flow.FlowError>.None
+    for i in 0u64..matching.len() {
+        let rid = matching[i].0.clone()
+        let rule = matching[i].1.clone()
+        let one_map: std.BTreeMap<str, wrath_flow.FlowRule> = std.BTreeMap.new<str, wrath_flow.FlowRule>()
+        one_map.insert(rid.clone(), move rule)
+        flow.rules = move one_map
+        let one_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_eval_event_mut(
+            mut flow,
+            event,
+            max_hops,
+        )
+        match move one_res {
+            Result.Err { error } => {
+                err_opt = Option<wrath_flow.FlowError>.Some(move error)
+                break
+            }
+            Result.Ok { value: one } => {
+                if !has_caus {
+                    out_causality = one.causality.clone()
+                    has_caus = true
+                } else {
+                    out_causality.taint = wrath_core.merge_taint(out_causality.taint, one.causality.taint)
+                }
+                if out_rkey.len() == 0u64 && one.root_budget_key.len() > 0u64 {
+                    out_rkey = one.root_budget_key.clone()
+                }
+                let take_n: u64 = if is_unlinked_root {
+                    let rem = std.u64.saturating_sub(wrath_flow.FLOW_MAX_ACTIONS_PER_ROOT, accum_unlinked)
+                    let k = one.emitted_actions.len()
+                    let t = if k < rem { k } else { rem }
+                    accum_unlinked = std.u64.saturating_add(accum_unlinked, t)
+                    has_unlinked = true
+                    t
+                } else {
+                    one.emitted_actions.len()
+                }
+                for ai in 0u64..take_n {
+                    emitted.push(one.emitted_actions[ai].clone())
+                    let ac = if ai < one.action_causalities.len() {
+                        one.action_causalities[ai].clone()
+                    } else {
+                        one.causality.clone()
+                    }
+                    action_causalities.push(move ac)
+                    owners.push(rid.clone())
+                }
+                if take_n > 0u64 || (one.matched_rule_ids.len() > 0u64 && one.emitted_actions.len() == 0u64) {
+                    matched.push(rid.clone())
+                }
+            }
+        }
+    }
+    flow.rules = move saved_rules
+    match move err_opt {
+        Option.Some(err) => {
+            flow.pending_holds = move saved_holds
+            flow.last_exact_minute = move saved_marks
+            flow.root_budgets = move saved_budgets
+            fail err
+        }
+        Option.None => {}
+    }
+    if has_unlinked {
+        for bi in 0u64..flow.root_budgets.len() {
+            if flow.root_budgets[bi].root_key == unlinked_rkey {
+                let b = flow.root_budgets[bi].clone()
+                b.action_count = accum_unlinked
+                flow.root_budgets[bi] = move b
+                break
+            }
+        }
+    }
+    let out_run = wrath_flow.FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: move out_causality
+        action_causalities: move action_causalities
+        root_budget_key: move out_rkey
+    }
+    (move out_run, move owners)
+}
+
+/// Evaluates each due `PendingHold` individually so every emitted action carries its exact owning
+/// `rule_id` and `root_budget_key` (preventing cross-hold attribution on simultaneous budget caps).
+priv fn dm_tick_holds_with_owners(
+    mut flow: wrath_flow.FlowState,
+    now_ns: i64,
+) -> (wrath_flow.FlowRunResult, Vec<str>, Vec<str>) {
+    let empty_holds: Vec<wrath_flow.PendingHold> = Vec.new<wrath_flow.PendingHold>()
+    let orig_holds = std.mem.replace<Vec<wrath_flow.PendingHold>>(mut flow.pending_holds, move empty_holds)
+    let kept_holds: Vec<wrath_flow.PendingHold> = Vec.with_capacity<wrath_flow.PendingHold>(orig_holds.len())
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<wrath_flow.FlowAction> = Vec.new<wrath_flow.FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let owners: Vec<str> = Vec.new<str>()
+    let action_rkeys: Vec<str> = Vec.new<str>()
+    let out_causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.None
+        hop_count: 0u16
+        taint: wrath_core.Taint.Clean
+    }
+    for i in 0u64..orig_holds.len() {
+        let h = orig_holds[i].clone()
+        let h_rule_id = h.rule_id.clone()
+        let single: Vec<wrath_flow.PendingHold> = Vec.with_capacity<wrath_flow.PendingHold>(1u64)
+        single.push(move h)
+        flow.pending_holds = move single
+        let one_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_tick_holds(
+            mut flow,
+            now_ns,
+        )
+        let empty_rem: Vec<wrath_flow.PendingHold> = Vec.new<wrath_flow.PendingHold>()
+        let rem = std.mem.replace<Vec<wrath_flow.PendingHold>>(mut flow.pending_holds, move empty_rem)
+        for ri in 0u64..rem.len() {
+            kept_holds.push(rem[ri].clone())
+        }
+        if one_res is Result.Ok { value: one } {
+            for mi in 0u64..one.matched_rule_ids.len() {
+                matched.push(one.matched_rule_ids[mi].clone())
+            }
+            for ai in 0u64..one.emitted_actions.len() {
+                emitted.push(one.emitted_actions[ai].clone())
+                let ac = if ai < one.action_causalities.len() {
+                    one.action_causalities[ai].clone()
+                } else {
+                    one.causality.clone()
+                }
+                action_causalities.push(move ac)
+                owners.push(h_rule_id.clone())
+                action_rkeys.push(one.root_budget_key.clone())
+            }
+            out_causality.taint = wrath_core.merge_taint(out_causality.taint, one.causality.taint)
+            if one.causality.hop_count > out_causality.hop_count {
+                out_causality.hop_count = one.causality.hop_count
+            }
+        }
+    }
+    flow.pending_holds = move kept_holds
+    let out_run = wrath_flow.FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: move out_causality
+        action_causalities: move action_causalities
+        root_budget_key: ""
+    }
+    (move out_run, move owners, move action_rkeys)
+}
+
+/// Evaluates `Trigger.Cron` rules individually (with `pending_holds` temporarily separated) so each
+/// emitted Cron action carries its exact owning `rule_id` and `cron_key`.
+priv fn dm_tick_cron_with_owners(
+    mut flow: wrath_flow.FlowState,
+    tick: wrath_flow.ClockTick,
+    cron_key: str,
+) -> (wrath_flow.FlowRunResult, Vec<str>, Vec<str>) {
+    let empty_holds: Vec<wrath_flow.PendingHold> = Vec.new<wrath_flow.PendingHold>()
+    let saved_holds = std.mem.replace<Vec<wrath_flow.PendingHold>>(mut flow.pending_holds, move empty_holds)
+    let matched: Vec<str> = Vec.new<str>()
+    let emitted: Vec<wrath_flow.FlowAction> = Vec.new<wrath_flow.FlowAction>()
+    let action_causalities: Vec<wrath_core.Causality> = Vec.new<wrath_core.Causality>()
+    let owners: Vec<str> = Vec.new<str>()
+    let action_rkeys: Vec<str> = Vec.new<str>()
+    let out_causality = wrath_core.Causality {
+        caused_by: Option<wrath_core.EventId>.None
+        correlation_id: Option<wrath_core.CorrelationId>.None
+        hop_count: 0u16
+        taint: wrath_core.Taint.Clean
+    }
+    let entries = flow.rules.entries_cloned()
+    let cron_rules: Vec<(str, wrath_flow.FlowRule)> = Vec.new<(str, wrath_flow.FlowRule)>()
+    for i in 0u64..entries.len() {
+        let r = entries[i].1
+        if r.enabled && !r.has_opaque_spec && (r.trigger is wrath_flow.Trigger.Cron { .. }) {
+            cron_rules.push((entries[i].0.clone(), r.clone()))
+        }
+    }
+    if cron_rules.len() > 0u64 {
+        let empty_rules: std.BTreeMap<str, wrath_flow.FlowRule> = std.BTreeMap.new<str, wrath_flow.FlowRule>()
+        let saved_rules = std.mem.replace<std.BTreeMap<str, wrath_flow.FlowRule>>(mut flow.rules, move empty_rules)
+        for i in 0u64..cron_rules.len() {
+            let rid = cron_rules[i].0.clone()
+            let rule = cron_rules[i].1.clone()
+            let one_map: std.BTreeMap<str, wrath_flow.FlowRule> = std.BTreeMap.new<str, wrath_flow.FlowRule>()
+            one_map.insert(rid.clone(), move rule)
+            flow.rules = move one_map
+            let one_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> = try wrath_flow.flow_on_tick(
+                mut flow,
+                tick,
+            )
+            match one_res {
+                Result.Ok { value: one } => {
+                    for mi in 0u64..one.matched_rule_ids.len() {
+                        matched.push(one.matched_rule_ids[mi].clone())
+                    }
+                    for ai in 0u64..one.emitted_actions.len() {
+                        emitted.push(one.emitted_actions[ai].clone())
+                        let ac = if ai < one.action_causalities.len() {
+                            one.action_causalities[ai].clone()
+                        } else {
+                            one.causality.clone()
+                        }
+                        action_causalities.push(move ac)
+                        owners.push(rid.clone())
+                        action_rkeys.push(cron_key.clone())
+                    }
+                    out_causality.taint = wrath_core.merge_taint(out_causality.taint, one.causality.taint)
+                }
+                Result.Err { .. } => break
+            }
+        }
+        flow.rules = move saved_rules
+    }
+    flow.pending_holds = move saved_holds
+    let out_run = wrath_flow.FlowRunResult {
+        matched_rule_ids: move matched
+        emitted_actions: move emitted
+        causality: move out_causality
+        action_causalities: move action_causalities
+        root_budget_key: cron_key.clone()
+    }
+    (move out_run, move owners, move action_rkeys)
+}
+
+/// Executes a `FlowRunResult` (pure variant), authorizing each action under its explicit parallel
+/// `owners[i]` rule's verified `created_by`, `creator_epoch`, and `creator_taint`, preserving
+/// per-action causality and capping execution at `FLOW_MAX_ACTIONS_PER_ROOT`.
+priv fn dm_execute_flow_run_with_owners(
+    mut state: DaemonState,
+    run: wrath_flow.FlowRunResult,
+    owners: Vec<str>,
+    action_root_keys: Vec<str>,
+    fallback_root_key: str,
+    now_ns: i64,
+) {
+    if state.flow_exec_depth >= DM_MAX_FLOW_EXEC_DEPTH || run.emitted_actions.len() == 0u64 {
+        return
+    }
+    for i in 0u64..run.emitted_actions.len() {
+        if i >= wrath_flow.FLOW_MAX_ACTIONS_PER_ROOT {
+            dm_push_log(mut state, "warn", "flow", "flow run action cap (${wrath_flow.FLOW_MAX_ACTIONS_PER_ROOT}) reached")
+            break
+        }
+        let rid: str = if i < owners.len() { owners[i].clone() } else { "" }
+        if rid.len() == 0u64 {
+            dm_push_log(mut state, "warn", "flow", "flow action rejected: unable to attribute owning rule")
+            continue
+        }
+        let act_caus = if i < run.action_causalities.len() {
+            run.action_causalities[i].clone()
+        } else {
+            run.causality.clone()
+        }
+        match state.api.flow.rules.get_cloned(rid) {
+            .Some(rule) => {
+                if dm_resolve_rule_run_actor(mut state, rid, rule) is .Some(actor_id) {
+                    if i < action_root_keys.len() && action_root_keys[i].len() > 0u64 {
+                        let _ = dm_execute_single_flow_action(mut state, run.emitted_actions[i], act_caus, action_root_keys[i], actor_id, rule.creator_taint, now_ns, true)
+                    } else if run.root_budget_key.len() > 0u64 {
+                        let _ = dm_execute_single_flow_action(mut state, run.emitted_actions[i], act_caus, run.root_budget_key, actor_id, rule.creator_taint, now_ns, true)
+                    } else if fallback_root_key.len() > 0u64 && (act_caus.caused_by is Option.None) && (act_caus.correlation_id is Option.None) {
+                        let _ = dm_execute_single_flow_action(mut state, run.emitted_actions[i], act_caus, fallback_root_key, actor_id, rule.creator_taint, now_ns, true)
+                    } else {
+                        let _ = dm_execute_single_flow_action(mut state, run.emitted_actions[i], act_caus, "", actor_id, rule.creator_taint, now_ns, true)
+                    }
+                }
+            }
+            .None => {
+                dm_push_log(mut state, "warn", "flow", "flow action rejected: rule '$rid' no longer exists")
+            }
+        }
+    }
+}
+
+/// CSPRNG-backed variant of `dm_execute_flow_run_with_owners`.
+priv fn dm_execute_flow_run_csprng_with_owners(
+    mut state: DaemonState,
+    run: wrath_flow.FlowRunResult,
+    owners: Vec<str>,
+    action_root_keys: Vec<str>,
+    fallback_root_key: str,
+    now_ns: i64,
+) needs { std.sys.Random } {
+    if state.flow_exec_depth >= DM_MAX_FLOW_EXEC_DEPTH || run.emitted_actions.len() == 0u64 {
+        return
+    }
+    for i in 0u64..run.emitted_actions.len() {
+        if i >= wrath_flow.FLOW_MAX_ACTIONS_PER_ROOT {
+            dm_push_log(mut state, "warn", "flow", "flow run action cap (${wrath_flow.FLOW_MAX_ACTIONS_PER_ROOT}) reached")
+            break
+        }
+        let rid: str = if i < owners.len() { owners[i].clone() } else { "" }
+        if rid.len() == 0u64 {
+            dm_push_log(mut state, "warn", "flow", "flow action rejected: unable to attribute owning rule")
+            continue
+        }
+        let act_caus = if i < run.action_causalities.len() {
+            run.action_causalities[i].clone()
+        } else {
+            run.causality.clone()
+        }
+        match state.api.flow.rules.get_cloned(rid) {
+            .Some(rule) => {
+                if dm_resolve_rule_run_actor(mut state, rid, rule) is .Some(actor_id) {
+                    if i < action_root_keys.len() && action_root_keys[i].len() > 0u64 {
+                        let _ = dm_execute_single_flow_action_csprng(mut state, run.emitted_actions[i], act_caus, action_root_keys[i], actor_id, rule.creator_taint, now_ns, true)
+                    } else if run.root_budget_key.len() > 0u64 {
+                        let _ = dm_execute_single_flow_action_csprng(mut state, run.emitted_actions[i], act_caus, run.root_budget_key, actor_id, rule.creator_taint, now_ns, true)
+                    } else if fallback_root_key.len() > 0u64 && (act_caus.caused_by is Option.None) && (act_caus.correlation_id is Option.None) {
+                        let _ = dm_execute_single_flow_action_csprng(mut state, run.emitted_actions[i], act_caus, fallback_root_key, actor_id, rule.creator_taint, now_ns, true)
+                    } else {
+                        let _ = dm_execute_single_flow_action_csprng(mut state, run.emitted_actions[i], act_caus, "", actor_id, rule.creator_taint, now_ns, true)
+                    }
+                }
+            }
+            .None => {
+                dm_push_log(mut state, "warn", "flow", "flow action rejected: rule '$rid' no longer exists")
+            }
+        }
+    }
+}
+

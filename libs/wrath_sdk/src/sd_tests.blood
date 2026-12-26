@@ -1,0 +1,914 @@
+namespace wrath_sdk
+
+priv fn sd_thing(lo: u64) -> wrath_core.ThingId {
+    wrath_core.ThingId { id: wrath_core.uuid_new(0u64, lo) }
+}
+
+priv fn sd_empty_policy() -> EgressPolicy {
+    EgressPolicy {
+        rules: std.Vec.new<wrath_core.EgressRule>()
+        allow_localhost_name: false
+        allow_loopback: false
+        max_hosts: 0u32
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS
+        request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS
+    }
+}
+
+// --- names.blood tests ---
+
+test "sd_sanitize_name_controls_and_whitespace" {
+    assert sanitize_name("  Living   Room\t\nLamp  ", 128u64) == "Living Room Lamp"
+    assert sanitize_name("A\u{0}B\u{7}C\u{1f}D\u{7f}", 128u64) == "ABCD"
+    assert sanitize_name("   \t\r\n  ", 128u64) == ""
+    assert sanitize_name("", 128u64) == ""
+    assert sanitize_name("hello", 0u64) == ""
+    assert sanitize_name("hello world", 6u64) == "hello"
+    assert sanitize_name("hello world", 5u64) == "hello"
+}
+
+test "sd_sanitize_name_utf8_boundaries" {
+    // 2-byte 'é', 3-byte '€', 4-byte '😀'
+    assert sanitize_name("café", 4u64) == "caf"
+    assert sanitize_name("café", 5u64) == "café"
+    assert sanitize_name("a€b", 3u64) == "a"
+    assert sanitize_name("a€b", 4u64) == "a€"
+    assert sanitize_name("a😀b", 4u64) == "a"
+    assert sanitize_name("a😀b", 5u64) == "a😀"
+    assert sanitize_name("a 😀", 4u64) == "a"
+}
+
+test "sd_fit_name_preserves_suffix_and_utf8" {
+    assert fit_name("Kitchen Light", " (2)", 17u64) == "Kitchen Light (2)"
+    assert fit_name("Kitchen Light", " (2)", 11u64) == "Kitchen (2)"
+    assert fit_name("café", " (2)", 8u64) == "caf (2)"
+    assert fit_name("ignored", " (2)", 4u64) == " (2)"
+    assert fit_name("ignored", "€€", 4u64) == "€"
+    assert fit_name("ignored", " (2)", 0u64) == ""
+}
+
+test "sd_slugify_segment_basic" {
+    assert slugify_segment("  Hello, World!  ", 45u8) == "hello-world"
+    assert slugify_segment("Living_Room 2", 95u8) == "living_room_2"
+    assert slugify_segment("---___---", 45u8) == ""
+    assert slugify_segment("ABC123", 45u8) == "abc123"
+    assert slugify_segment("", 45u8) == ""
+}
+
+test "sd_name_registry_claim_disambiguate_and_release" {
+    let reg: NameRegistry = name_registry_new()
+    let t1: wrath_core.ThingId = sd_thing(1u64)
+    let t2: wrath_core.ThingId = sd_thing(2u64)
+    let t3: wrath_core.ThingId = sd_thing(3u64)
+
+    let e1: NameEntry = name_registry_claim(mut reg, t1, "  Lamp  ")?
+    assert e1.assigned_name == "Lamp"
+    assert e1.base_name == "Lamp"
+    assert e1.suffix_num == 1u32
+
+    let e2: NameEntry = name_registry_claim(mut reg, t2, "Lamp")?
+    assert e2.assigned_name == "Lamp (2)"
+    assert e2.suffix_num == 2u32
+
+    assert name_registry_release(mut reg, t1)
+    assert !name_registry_release(mut reg, t1)
+
+    let e3: NameEntry = name_registry_claim(mut reg, t3, "Lamp")?
+    assert e3.assigned_name == "Lamp"
+    assert e3.suffix_num == 1u32
+
+    // Re-claiming for t3 releases its old name first.
+    let e3b: NameEntry = name_registry_claim(mut reg, t3, "Lamp")?
+    assert e3b.assigned_name == "Lamp"
+    assert e3b.suffix_num == 1u32
+}
+
+test "sd_name_registry_128b_utf8_collision_and_empty" {
+    let reg: NameRegistry = name_registry_new()
+    let long_name: str = std.text.repeat("€", 50u64)
+    let t1: wrath_core.ThingId = sd_thing(10u64)
+    let t2: wrath_core.ThingId = sd_thing(11u64)
+
+    let e1: NameEntry = name_registry_claim(mut reg, t1, long_name)?
+    assert e1.assigned_name.len() <= MAX_NAME_BYTES
+    assert std.text.is_char_boundary(e1.assigned_name, e1.assigned_name.len())
+
+    let e2: NameEntry = name_registry_claim(mut reg, t2, long_name)?
+    assert e2.assigned_name.len() <= MAX_NAME_BYTES
+    assert std.text.ends_with(e2.assigned_name, " (2)")
+    assert e2.assigned_name != e1.assigned_name
+    assert e2.suffix_num == 2u32
+
+    let err: Option<SdkError> = try {
+        let _ = name_registry_claim(mut reg, t1, "   \u{0}  ")?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert err is Option.Some(SdkError.EmptyName)
+    // Failed claim must not release existing name of t1.
+    assert name_registry_release(mut reg, t1)
+}
+
+// --- redact.blood tests ---
+
+test "sd_redact_text_longest_first_and_no_re_redact" {
+    let secrets: Vec<str> = std.Vec.new<str>()
+    secrets.push("")
+    secrets.push("sec")
+    secrets.push("secret123")
+    secrets.push("RED")
+    assert redact_text("use secret123 and sec now", secrets) == "use [REDACTED] and [REDACTED] now"
+    assert redact_text("plain text", secrets) == "plain text"
+    let empty: Vec<str> = std.Vec.new<str>()
+    assert redact_text("unchanged", empty) == "unchanged"
+}
+
+test "sd_redact_url_userinfo_and_query" {
+    let u1: str = redact_url("https://user:p@ss@example.com/a@b?x=1&token=abc&API_KEY=xyz&ok=2#frag")
+    assert u1 == "https://[REDACTED]@example.com/a@b?x=1&token=[REDACTED]&API_KEY=[REDACTED]&ok=2#frag"
+    let u2: str = redact_url("https://example.com/path?access_token=1&refresh_token=2&secret=3&password=4&sig=5&signature=6&auth=7&key=8&apikey=9")
+    assert u2 == "https://example.com/path?access_token=[REDACTED]&refresh_token=[REDACTED]&secret=[REDACTED]&password=[REDACTED]&sig=[REDACTED]&signature=[REDACTED]&auth=[REDACTED]&key=[REDACTED]&apikey=[REDACTED]"
+    let u3: str = redact_url("https://example.com/path?flag&other=token")
+    assert u3 == "https://example.com/path?flag&other=token"
+    assert redact_url("/rel?token=abc") == "/rel?token=[REDACTED]"
+}
+
+test "sd_redact_json_fields_recursive_and_invalid" {
+    let keys: Vec<str> = std.Vec.new<str>()
+    keys.push("token")
+    keys.push("password")
+    keys.push("")
+    let input: str = "{\"TOKEN\":\"abc\",\"nested\":{\"password\":\"pw\",\"count\":42},\"arr\":[{\"token\":\"t2\"}],\"ok\":\"yes\"}"
+    let out: str = redact_json_fields(input, keys)
+    let val: std.json.Value = std.json.decode_value_bytes(out, 64u64)?
+    assert val.get("TOKEN")? == std.json.Value.Str { value: "[REDACTED]" }
+    assert val.get("ok")? == std.json.Value.Str { value: "yes" }
+    assert val.get("nested")?.get("password")? == std.json.Value.Str { value: "[REDACTED]" }
+    assert val.get("arr")?.at(0u64)?.get("token")? == std.json.Value.Str { value: "[REDACTED]" }
+
+    let bad: str = "{not valid json"
+    assert redact_json_fields(bad, keys) == bad
+}
+
+// --- backoff.blood tests ---
+
+test "sd_backoff_default_determinism_and_bounds" {
+    let cfg: BackoffConfig = backoff_default()
+    assert cfg.initial_ms == 5000u64
+    assert cfg.max_ms == 300000u64
+    assert cfg.factor_num == 2u64
+    assert cfg.factor_den == 1u64
+
+    let s1: BackoffState = backoff_new(cfg)
+    let s2: BackoffState = backoff_new(cfg)
+    let d1: u64 = backoff_next_ms(mut s1, cfg, 42u64)
+    let d2: u64 = backoff_next_ms(mut s2, cfg, 42u64)
+    assert d1 == d2
+    assert d1 >= 3750u64 && d1 <= 6250u64
+    assert s1.attempt == 1u32
+    assert s1.current_ms == 10000u64
+
+    for _i in 0u64..20u64 {
+        let d: u64 = backoff_next_ms(mut s1, cfg, 99u64)
+        assert d >= 1u64 && d <= cfg.max_ms
+    }
+    assert s1.current_ms == cfg.max_ms
+
+    backoff_reset(mut s1, cfg)
+    assert s1.attempt == 0u32
+    assert s1.current_ms == cfg.initial_ms
+}
+
+test "sd_backoff_zero_max_and_saturation" {
+    let zero_cfg: BackoffConfig = BackoffConfig {
+        initial_ms: 100u64
+        max_ms: 0u64
+        factor_num: 2u64
+        factor_den: 0u64
+    }
+    let sz: BackoffState = backoff_new(zero_cfg)
+    assert backoff_next_ms(mut sz, zero_cfg, 1u64) == 0u64
+    assert sz.attempt == 1u32
+
+    let huge_cfg: BackoffConfig = BackoffConfig {
+        initial_ms: std.u64.MAX
+        max_ms: std.u64.MAX
+        factor_num: 10u64
+        factor_den: 1u64
+    }
+    let sh: BackoffState = backoff_new(huge_cfg)
+    let dh: u64 = backoff_next_ms(mut sh, huge_cfg, 7u64)
+    assert dh >= 1u64 && dh <= std.u64.MAX
+    assert sh.current_ms == std.u64.MAX
+}
+
+// --- egress_policy.blood tests ---
+
+test "sd_parse_ip4_and_cidr4" {
+    assert parse_ip4("0.0.0.0")?.bits == 0u32
+    assert parse_ip4("255.255.255.255")?.bits == 0xFFFF_FFFFu32
+    assert parse_ip4("127.0.0.1")?.bits == 0x7F00_0001u32
+
+    let bad_ips: Vec<str> = std.Vec.new<str>()
+    bad_ips.push("")
+    bad_ips.push("01.2.3.4")
+    bad_ips.push("256.0.0.0")
+    bad_ips.push("1.2.3")
+    bad_ips.push("1.2.3.4.5")
+    bad_ips.push("1.2.3.")
+    bad_ips.push(" 1.2.3.4")
+    for i in 0u64..bad_ips.len() {
+        let e: Option<SdkError> = try {
+            let _ = parse_ip4(bad_ips[i])?
+            Option<SdkError>.None
+        } catch {
+            err => Option<SdkError>.Some(err)
+        }
+        assert e is Option.Some(SdkError.InvalidIp { .. })
+    }
+
+    let c0: Cidr4 = parse_cidr4("0.0.0.0/0")?
+    let c24: Cidr4 = parse_cidr4("192.168.1.5/24")?
+    let c32: Cidr4 = parse_cidr4("10.0.0.1/32")?
+    assert ip4_in_cidr(parse_ip4("8.8.8.8")?, c0)
+    assert ip4_in_cidr(parse_ip4("192.168.1.250")?, c24)
+    assert !ip4_in_cidr(parse_ip4("192.168.2.1")?, c24)
+    assert ip4_in_cidr(parse_ip4("10.0.0.1")?, c32)
+    assert !ip4_in_cidr(parse_ip4("10.0.0.2")?, c32)
+
+    let bad_cidr: Option<SdkError> = try {
+        let _ = parse_cidr4("10.0.0.0/33")?
+        Option<SdkError>.None
+    } catch {
+        err => Option<SdkError>.Some(err)
+    }
+    assert bad_cidr is Option.Some(SdkError.InvalidCidr { .. })
+
+    let bad_cidr_lead: Option<SdkError> = try {
+        let _ = parse_cidr4("10.0.0.0/08")?
+        Option<SdkError>.None
+    } catch {
+        err => Option<SdkError>.Some(err)
+    }
+    assert bad_cidr_lead is Option.Some(SdkError.InvalidCidr { .. })
+}
+
+test "sd_non_public_ip4_and_loopback" {
+    assert is_non_public_ip4(parse_ip4("0.0.0.1")?)
+    assert is_non_public_ip4(parse_ip4("10.1.2.3")?)
+    assert is_non_public_ip4(parse_ip4("100.64.0.1")?)
+    assert !is_non_public_ip4(parse_ip4("100.63.255.255")?)
+    assert !is_non_public_ip4(parse_ip4("100.128.0.0")?)
+    assert is_non_public_ip4(parse_ip4("127.0.0.1")?)
+    assert is_non_public_ip4(parse_ip4("169.254.1.1")?)
+    assert is_non_public_ip4(parse_ip4("172.16.0.1")?)
+    assert is_non_public_ip4(parse_ip4("172.31.255.255")?)
+    assert !is_non_public_ip4(parse_ip4("172.32.0.1")?)
+    assert is_non_public_ip4(parse_ip4("192.168.0.1")?)
+    assert is_non_public_ip4(parse_ip4("224.0.0.1")?)
+    assert is_non_public_ip4(parse_ip4("240.0.0.1")?)
+    assert !is_non_public_ip4(parse_ip4("8.8.8.8")?)
+    assert !is_non_public_ip4(parse_ip4("1.1.1.1")?)
+
+    assert is_loopback_host("127.0.0.1", false)
+    assert is_loopback_host("127.255.0.1", false)
+    assert is_loopback_host("::1", false)
+    assert is_loopback_host("[::1]", false)
+    assert !is_loopback_host("localhost", false)
+    assert is_loopback_host("LocalHost", true)
+    assert !is_loopback_host("example.com", true)
+}
+
+test "sd_egress_triangle_and_deadline" {
+    let mixed: EgressPolicy = sd_empty_policy()
+    mixed.max_hosts = 1u32
+    mixed.rules.push(wrath_core.EgressRule {
+        host: wrath_core.HostPattern.LocalLan
+        port: 80u16
+        scheme: "http"
+    })
+    mixed.rules.push(wrath_core.EgressRule {
+        host: wrath_core.HostPattern.Exact { host: "api.example.com" }
+        port: 443u16
+        scheme: "https"
+    })
+    let err: Option<SdkError> = try {
+        egress_policy_check_triangle(mixed, true, true, true)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    match err {
+        Option.Some(SdkError.EgressPolicyRejected { violations }) => {
+            assert violations.len() == 4u64
+        }
+        _ => assert false
+    }
+
+    let lan_only: EgressPolicy = sd_empty_policy()
+    lan_only.rules.push(wrath_core.EgressRule {
+        host: wrath_core.HostPattern.LocalLan
+        port: 80u16
+        scheme: "http"
+    })
+    lan_only.rules.push(wrath_core.EgressRule {
+        host: wrath_core.HostPattern.Cidr { addr: "10.0.0.0", prefix_len: 8u8 }
+        port: 80u16
+        scheme: "http"
+    })
+    egress_policy_check_triangle(lan_only, true, false, false)?
+
+    assert effective_deadline_ms(0u64, 15000u64) == 15000u64
+    assert effective_deadline_ms(5000u64, 0u64) == 5000u64
+    assert effective_deadline_ms(0u64, 0u64) == 0u64
+    assert effective_deadline_ms(3000u64, 15000u64) == 3000u64
+    assert effective_deadline_ms(30000u64, 15000u64) == 15000u64
+}
+
+test "sd_egress_policy_check_host" {
+    let pol: EgressPolicy = sd_empty_policy()
+    pol.allow_localhost_name = true
+    pol.allow_loopback = false
+    pol.rules.push(wrath_core.EgressRule {
+        host: wrath_core.HostPattern.Ip { addr: "127.0.0.1" }
+        port: 8080u16
+        scheme: "http"
+    })
+    pol.rules.push(wrath_core.EgressRule {
+        host: wrath_core.HostPattern.LocalLan
+        port: 80u16
+        scheme: "http"
+    })
+    pol.rules.push(wrath_core.EgressRule {
+        host: wrath_core.HostPattern.Exact { host: "api.example.com" }
+        port: 443u16
+        scheme: "https"
+    })
+
+    let denied_lb: Option<SdkError> = try {
+        let _ = egress_policy_check_host(pol, "127.0.0.1", 8080u16, "http")?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert denied_lb is Option.Some(SdkError.EgressDenied { .. })
+
+    pol.allow_loopback = true
+    assert egress_policy_check_host(pol, "127.0.0.1", 8080u16, "http")? == EgressScope.Loopback
+    assert egress_policy_check_host(pol, "192.168.1.10", 80u16, "http")? == EgressScope.LocalLan
+    assert egress_policy_check_host(pol, "api.example.com", 443u16, "https")? == EgressScope.Cloud
+
+    let denied_unlisted: Option<SdkError> = try {
+        let _ = egress_policy_check_host(pol, "evil.example.com", 443u16, "https")?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert denied_unlisted is Option.Some(SdkError.EgressDenied { .. })
+}
+
+// --- critical.blood tests ---
+
+test "sd_critical_budget_isolation_and_barrier" {
+    let def: CriticalBudget = critical_budget_default()
+    assert budget_available(def, PermitKind.Standard) == 56u32
+    assert budget_available(def, PermitKind.Critical) == 8u32
+
+    let b: CriticalBudget = critical_budget_new(1u32, 2u32)
+    let t1: wrath_core.ThingId = sd_thing(1u64)
+    let t2: wrath_core.ThingId = sd_thing(2u64)
+
+    // Standard pool exhausted does not block critical pool.
+    let ps: CriticalPermit = budget_acquire(mut b, wrath_traits.SafetyClass.Standard, t1)?
+    assert ps.kind == PermitKind.Standard
+    assert budget_available(b, PermitKind.Standard) == 0u32
+    let std_full: Option<SdkError> = try {
+        let _ = budget_acquire(mut b, wrath_traits.SafetyClass.ProtectedLoad, t2)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert std_full is Option.Some(SdkError.BudgetExhausted { .. })
+
+    // Critical permit for t1 succeeds, second concurrent for t1 fails CriticalThingBusy.
+    let pc1: CriticalPermit = budget_acquire(mut b, wrath_traits.SafetyClass.Critical, t1)?
+    assert pc1.kind == PermitKind.Critical
+    assert budget_available(b, PermitKind.Critical) == 1u32
+    let busy: Option<SdkError> = try {
+        let _ = budget_acquire(mut b, wrath_traits.SafetyClass.Critical, t1)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert busy is Option.Some(SdkError.CriticalThingBusy { .. })
+
+    // Different thing t2 can still acquire remaining critical permit.
+    let pc2: CriticalPermit = budget_acquire(mut b, wrath_traits.SafetyClass.Critical, t2)?
+    assert budget_available(b, PermitKind.Critical) == 0u32
+
+    // Forged permit fails UnknownPermit.
+    let forged: CriticalPermit = CriticalPermit {
+        token: pc1.token
+        kind: PermitKind.Standard
+        thing_id: t1
+    }
+    let bad_rel: Option<SdkError> = try {
+        budget_release(mut b, forged)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert bad_rel is Option.Some(SdkError.UnknownPermit { .. })
+
+    // Release frees barrier and pool; double release fails UnknownPermit.
+    budget_release(mut b, pc1)?
+    assert budget_available(b, PermitKind.Critical) == 1u32
+    let dbl_rel: Option<SdkError> = try {
+        budget_release(mut b, pc1)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert dbl_rel is Option.Some(SdkError.UnknownPermit { .. })
+
+    let pc1_again: CriticalPermit = budget_acquire(mut b, wrath_traits.SafetyClass.Critical, t1)?
+    budget_release(mut b, pc1_again)?
+    budget_release(mut b, pc2)?
+    budget_release(mut b, ps)?
+    assert budget_available(b, PermitKind.Standard) == 1u32
+    assert budget_available(b, PermitKind.Critical) == 2u32
+}
+
+// --- Wave 4 hardening regression tests ---
+
+priv fn sd_rule(move host: wrath_core.HostPattern, port: u16, scheme: str) -> wrath_core.EgressRule {
+    wrath_core.EgressRule {
+        host: move host
+        port: port
+        scheme: scheme.clone()
+    }
+}
+
+priv fn sd_triangle_rejected(pol: EgressPolicy) -> bool {
+    let res: Option<SdkError> = try {
+        egress_policy_check_triangle(pol, false, false, false)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    res is Option.Some(SdkError.EgressPolicyRejected { .. })
+}
+
+priv fn sd_host_denied(pol: EgressPolicy, host: str, port: u16, scheme: str) -> bool {
+    let res: Option<SdkError> = try {
+        let _ = egress_policy_check_host(pol, host, port, scheme)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    res is Option.Some(SdkError.EgressDenied { .. })
+}
+
+test "sd_ipv4_mapped_ipv6_unmapping_and_loopback" {
+    assert is_loopback_host("::ffff:127.0.0.1", false)
+    assert is_loopback_host("[::ffff:127.0.0.1]", false)
+    assert is_loopback_host("::FFFF:127.255.0.1", false)
+    assert is_loopback_host("::ffff:7f00:1", false)
+    assert is_loopback_host("::ffff:7f00:0001", false)
+    assert is_loopback_host("[::ffff:7f00:1]", false)
+    assert is_loopback_host("0:0:0:0:0:ffff:127.0.0.1", false)
+    assert is_loopback_host("0:0:0:0:0:ffff:7f00:1", false)
+    assert is_loopback_host("0:0:0:0:0:0:0:1", false)
+    assert is_loopback_host("[::1%lo0]", false)
+    assert is_loopback_host("localhost.", true)
+    assert is_loopback_host("sub.localhost", true)
+    assert !is_loopback_host("::ffff:8.8.8.8", false)
+    assert !is_loopback_host("::ffff:192.168.1.1", false)
+    assert !is_loopback_host("::ffff:0.0.0.0", false)
+    assert !is_loopback_host("::ffff:1:2:3:4", false)
+
+    assert is_non_public_host("::ffff:127.0.0.1")
+    assert is_non_public_host("::ffff:7f00:1")
+    assert is_non_public_host("::ffff:169.254.169.254")
+    assert is_non_public_host("::ffff:a9fe:a9fe")
+    assert is_non_public_host("::ffff:10.0.0.1")
+    assert is_non_public_host("::ffff:a00:1")
+    assert is_non_public_host("::ffff:192.168.1.1")
+    assert is_non_public_host("::ffff:c0a8:101")
+    assert is_non_public_host("::ffff:100.64.0.1")
+    assert is_non_public_host("::ffff:6440:1")
+    assert is_non_public_host("::ffff:0.0.0.0")
+    assert is_non_public_host("::ffff:0:0")
+    assert is_non_public_host("::")
+    assert is_non_public_host("[fe80::1%eth0]")
+    assert !is_non_public_host("::ffff:8.8.8.8")
+    assert !is_non_public_host("::ffff:808:808")
+    assert !is_non_public_host("2606:4700::1")
+    assert !is_non_public_host("fc00:notanip")
+    assert !is_non_public_host("example.com")
+
+    let pol: EgressPolicy = sd_empty_policy()
+    pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:127.0.0.1" }, 80u16, "http"))
+    pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:169.254.169.254" }, 80u16, "http"))
+    pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:0.0.0.0" }, 80u16, "http"))
+    pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:10.0.0.1" }, 80u16, "http"))
+    pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:192.168.1.1" }, 80u16, "http"))
+    pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:100.64.0.1" }, 80u16, "http"))
+    pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:8.8.8.8" }, 80u16, "http"))
+    pol.rules.push(sd_rule(wrath_core.HostPattern.LocalLan, 80u16, "http"))
+
+    assert sd_host_denied(pol, "::ffff:127.0.0.1", 80u16, "http")
+    assert sd_host_denied(pol, "::ffff:7f00:1", 80u16, "http")
+    assert sd_host_denied(pol, "::ffff:169.254.169.254", 80u16, "http")
+    assert sd_host_denied(pol, "::ffff:a9fe:a9fe", 80u16, "http")
+    assert sd_host_denied(pol, "169.254.169.254", 80u16, "http")
+    assert sd_host_denied(pol, "::ffff:0.0.0.0", 80u16, "http")
+    assert sd_host_denied(pol, "::ffff:0:0", 80u16, "http")
+    assert egress_policy_check_host(pol, "::ffff:10.0.0.1", 80u16, "http")? == EgressScope.LocalLan
+    assert egress_policy_check_host(pol, "::ffff:192.168.1.1", 80u16, "http")? == EgressScope.LocalLan
+    assert egress_policy_check_host(pol, "::ffff:100.64.0.1", 80u16, "http")? == EgressScope.LocalLan
+    assert egress_policy_check_host(pol, "::ffff:8.8.8.8", 80u16, "http")? == EgressScope.Cloud
+
+    pol.allow_loopback = true
+    assert egress_policy_check_host(pol, "::ffff:7f00:1", 80u16, "http")? == EgressScope.Loopback
+}
+
+test "sd_ipv4_mapped_ipv6_triangle_isolation" {
+    let mapped_addrs: Vec<str> = std.Vec.new<str>()
+    mapped_addrs.push("::ffff:10.0.0.1")
+    mapped_addrs.push("::ffff:a00:1")
+    mapped_addrs.push("::ffff:192.168.1.1")
+    mapped_addrs.push("::ffff:c0a8:101")
+    mapped_addrs.push("::ffff:100.64.0.1")
+    mapped_addrs.push("::ffff:169.254.169.254")
+    mapped_addrs.push("::ffff:0.0.0.0")
+    for i in 0u64..mapped_addrs.len() {
+        let pol: EgressPolicy = sd_empty_policy()
+        pol.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: mapped_addrs[i].clone() }, 80u16, "http"))
+        pol.rules.push(sd_rule(wrath_core.HostPattern.Exact { host: "api.example.com" }, 443u16, "https"))
+        assert sd_triangle_rejected(pol)
+    }
+
+    let meta_only: EgressPolicy = sd_empty_policy()
+    meta_only.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:169.254.169.254" }, 80u16, "http"))
+    assert sd_triangle_rejected(meta_only)
+
+    let unspec_only: EgressPolicy = sd_empty_policy()
+    unspec_only.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:0:0" }, 80u16, "http"))
+    assert sd_triangle_rejected(unspec_only)
+
+    let pub_mapped: EgressPolicy = sd_empty_policy()
+    pub_mapped.rules.push(sd_rule(wrath_core.HostPattern.Ip { addr: "::ffff:8.8.8.8" }, 443u16, "https"))
+    pub_mapped.rules.push(sd_rule(wrath_core.HostPattern.Exact { host: "api.example.com" }, 443u16, "https"))
+    egress_policy_check_triangle(pub_mapped, false, false, false)?
+}
+
+test "sd_wildcard_and_broad_cidr_rejected" {
+    assert is_local_cidr("10.0.0.0", 8u8)
+    assert is_local_cidr("172.16.0.0", 12u8)
+    assert is_local_cidr("192.168.1.0", 24u8)
+    assert is_local_cidr("fc00::", 7u8)
+    assert is_local_cidr("fd12:3456::", 32u8)
+    assert is_local_cidr("::ffff:192.168.1.0", 120u8)
+
+    assert !is_local_cidr("0.0.0.0", 0u8)
+    assert !is_local_cidr("::", 0u8)
+    assert !is_local_cidr("192.168.0.0", 0u8)
+    assert !is_local_cidr("::ffff:0:0", 96u8)
+    assert !is_local_cidr("10.0.0.0", 7u8)
+    assert !is_local_cidr("192.168.0.0", 15u8)
+    assert !is_local_cidr("0.0.0.0", 1u8)
+    assert !is_local_cidr("128.0.0.0", 1u8)
+    assert !is_local_cidr("100.64.0.0", 10u8)
+    assert !is_local_cidr("169.254.0.0", 16u8)
+    assert !is_local_cidr("0.0.0.0", 8u8)
+    assert !is_local_cidr("fe80::", 7u8)
+    assert !is_local_cidr("fe80::", 10u8)
+    assert !is_local_cidr("fc00::", 6u8)
+    assert !is_local_cidr("::ffff:10.0.0.0", 103u8)
+    assert !is_local_cidr("fc00:notanip", 7u8)
+
+    let wc4: EgressPolicy = sd_empty_policy()
+    wc4.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "0.0.0.0", prefix_len: 0u8 }, 80u16, "http"))
+    assert sd_triangle_rejected(wc4)
+    assert sd_host_denied(wc4, "192.168.1.1", 80u16, "http")
+    assert sd_host_denied(wc4, "8.8.8.8", 80u16, "http")
+
+    let wc6: EgressPolicy = sd_empty_policy()
+    wc6.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "::", prefix_len: 0u8 }, 80u16, "http"))
+    assert sd_triangle_rejected(wc6)
+    assert sd_host_denied(wc6, "2606:4700::1", 80u16, "http")
+
+    let mapped_all: EgressPolicy = sd_empty_policy()
+    mapped_all.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "::ffff:0:0", prefix_len: 96u8 }, 80u16, "http"))
+    assert sd_triangle_rejected(mapped_all)
+    assert sd_host_denied(mapped_all, "::ffff:10.0.0.1", 80u16, "http")
+
+    let span7: EgressPolicy = sd_empty_policy()
+    span7.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "10.0.0.0", prefix_len: 7u8 }, 80u16, "http"))
+    assert sd_triangle_rejected(span7)
+    assert sd_host_denied(span7, "10.0.0.1", 80u16, "http")
+
+    let fe80_7: EgressPolicy = sd_empty_policy()
+    fe80_7.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "fe80::", prefix_len: 7u8 }, 80u16, "http"))
+    assert sd_triangle_rejected(fe80_7)
+
+    let pub_cidr: EgressPolicy = sd_empty_policy()
+    pub_cidr.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "8.8.8.0", prefix_len: 24u8 }, 443u16, "https"))
+    pub_cidr.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "2606:4700::", prefix_len: 32u8 }, 443u16, "https"))
+    egress_policy_check_triangle(pub_cidr, false, false, false)?
+
+    let ula_cidr: EgressPolicy = sd_empty_policy()
+    ula_cidr.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "fc00::", prefix_len: 7u8 }, 80u16, "http"))
+    ula_cidr.rules.push(sd_rule(wrath_core.HostPattern.Cidr { addr: "192.168.0.0", prefix_len: 16u8 }, 80u16, "http"))
+    egress_policy_check_triangle(ula_cidr, false, false, false)?
+}
+
+test "sd_critical_budget_56_8_isolation_and_fifo_queue" {
+    let b: CriticalBudget = critical_budget_default()
+    let std_permits: Vec<CriticalPermit> = std.Vec.new<CriticalPermit>()
+    for i in 0u64..56u64 {
+        let p: CriticalPermit = budget_acquire(mut b, wrath_traits.SafetyClass.Standard, sd_thing(i + 1u64))?
+        assert p.kind == PermitKind.Standard
+        std_permits.push(p)
+    }
+    assert budget_available(b, PermitKind.Standard) == 0u32
+    assert budget_available(b, PermitKind.Critical) == 8u32
+
+    // Queueing standard requests up to DEFAULT_CRITICAL_QUEUE_CAP leaves critical pool and queue untouched.
+    let q_tickets: Vec<u64> = std.Vec.new<u64>()
+    for i in 0u64..64u64 {
+        let out: AcquireOutcome = budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.ProtectedLoad, sd_thing(100u64 + i))?
+        match out {
+            AcquireOutcome.Queued { ticket, position } => {
+                assert position == i.to_u32()
+                q_tickets.push(ticket)
+            }
+            AcquireOutcome.Granted { .. } => assert false,
+        }
+    }
+    assert budget_queue_len(b, PermitKind.Standard) == 64u32
+    assert budget_queue_len(b, PermitKind.Critical) == 0u32
+    assert budget_available(b, PermitKind.Critical) == 8u32
+
+    let overflow: Option<SdkError> = try {
+        let _ = budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.Standard, sd_thing(999u64))?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert overflow == Option<SdkError>.Some(SdkError.QueueFull { kind: PermitKind.Standard, limit: 64u32 })
+
+    // Releasing one standard permit promotes only the first queued standard waiter (FIFO).
+    budget_release(mut b, std_permits[0u64])?
+    assert budget_queue_len(b, PermitKind.Standard) == 63u32
+    assert budget_pending_granted_len(b) == 1u32
+    assert budget_claim_ticket(mut b, q_tickets[1u64]) is Option.None
+    let promoted: Option<CriticalPermit> = budget_claim_ticket(mut b, q_tickets[0u64])
+    assert promoted is Option.Some(_)
+
+    // Zero-capacity critical tier fails BudgetExhausted instead of queuing forever.
+    let zero_crit: CriticalBudget = critical_budget_with_queue_cap(1u32, 0u32, 4u32)
+    let zerr: Option<SdkError> = try {
+        let _ = budget_acquire_or_queue(mut zero_crit, wrath_traits.SafetyClass.Critical, sd_thing(1u64))?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert zerr == Option<SdkError>.Some(SdkError.BudgetExhausted { kind: PermitKind.Critical })
+}
+
+priv fn sd_expect_granted(out: AcquireOutcome) -> CriticalPermit fails { SdkError } {
+    match out {
+        AcquireOutcome.Granted { permit } => permit,
+        AcquireOutcome.Queued { .. } => fail .Unwired,
+    }
+}
+
+priv fn sd_expect_queued(out: AcquireOutcome, want_pos: u32) -> u64 fails { SdkError } {
+    match out {
+        AcquireOutcome.Queued { ticket, position } => {
+            assert position == want_pos
+            ticket
+        }
+        AcquireOutcome.Granted { .. } => fail .Unwired,
+    }
+}
+
+priv fn sd_expect_permit(opt: Option<CriticalPermit>) -> CriticalPermit fails { SdkError } {
+    match opt {
+        Option.Some(permit) => permit,
+        Option.None => fail .Unwired,
+    }
+}
+
+test "sd_critical_budget_per_thing_fifo_no_hol_and_cancel" {
+    let b: CriticalBudget = critical_budget_with_queue_cap(2u32, 2u32, 3u32)
+    let t1: wrath_core.ThingId = sd_thing(1u64)
+    let t2: wrath_core.ThingId = sd_thing(2u64)
+    let t3: wrath_core.ThingId = sd_thing(3u64)
+
+    let p1: CriticalPermit = sd_expect_granted(
+        budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.Critical, t1)?,
+    )?
+    // Two waiters for busy t1 queue in FIFO order.
+    let w1: u64 = sd_expect_queued(
+        budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.Critical, t1)?,
+        0u32,
+    )?
+    let w2: u64 = sd_expect_queued(
+        budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.Critical, t1)?,
+        1u32,
+    )?
+    // Unrelated t2 is not head-of-line blocked while a critical slot remains free.
+    let p2: CriticalPermit = sd_expect_granted(
+        budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.Critical, t2)?,
+    )?
+    // Pool is now full (2/2); t3 enters queue position 2.
+    let w3: u64 = sd_expect_queued(
+        budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.Critical, t3)?,
+        2u32,
+    )?
+    // Queue cap 3 reached -> QueueFull.
+    let qfull: Option<SdkError> = try {
+        let _ = budget_acquire_or_queue(mut b, wrath_traits.SafetyClass.Critical, t3)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert qfull == Option<SdkError>.Some(SdkError.QueueFull { kind: PermitKind.Critical, limit: 3u32 })
+
+    // Releasing t2 skips t1 waiters (t1 still active) and promotes t3 immediately.
+    budget_release(mut b, p2)?
+    assert budget_claim_ticket(mut b, w1) is Option.None
+    let p3: CriticalPermit = sd_expect_permit(budget_claim_ticket(mut b, w3))?
+    assert p3.thing_id == t3
+    assert budget_claim_ticket(mut b, w3) is Option.None
+
+    // Releasing t1 promotes w1 (not w2), and blocks non-blocking barging.
+    budget_release(mut b, p1)?
+    assert budget_claim_ticket(mut b, w2) is Option.None
+    let barge: Option<SdkError> = try {
+        let _ = budget_acquire(mut b, wrath_traits.SafetyClass.Critical, t1)?
+        Option<SdkError>.None
+    } catch {
+        e => Option<SdkError>.Some(e)
+    }
+    assert barge is Option.Some(SdkError.CriticalThingBusy { .. })
+
+    // Cancelling unclaimed promoted w1 cascades promotion to w2 (FIFO).
+    assert budget_cancel_ticket(mut b, w1)
+    assert !budget_cancel_ticket(mut b, w1)
+    let pw2: CriticalPermit = sd_expect_permit(budget_claim_ticket(mut b, w2))?
+    assert pw2.thing_id == t1
+    budget_release(mut b, pw2)?
+    budget_release(mut b, p3)?
+    assert budget_available(b, PermitKind.Critical) == 2u32
+    assert budget_queue_len(b, PermitKind.Critical) == 0u32
+
+    // Token wraparound skips active issued tokens.
+    let wb: CriticalBudget = critical_budget_new(2u32, 1u32)
+    let first: CriticalPermit = budget_acquire(mut wb, wrath_traits.SafetyClass.Standard, t1)?
+    wb.next_token = first.token
+    let second: CriticalPermit = budget_acquire(mut wb, wrath_traits.SafetyClass.Standard, t2)?
+    assert second.token != first.token
+}
+
+test "sd_redact_text_auth_kv_json_and_encoded" {
+    let empty: Vec<str> = std.Vec.new<str>()
+    assert redact_text("Authorization: Bearer abc", empty) == "Authorization: Bearer [REDACTED]"
+    assert redact_text("Authorization: Bearer a", empty) == "Authorization: Bearer [REDACTED]"
+    assert redact_text("Authorization: Basic dXNlcjpwYXNz==", empty) == "Authorization: Basic [REDACTED]"
+    assert redact_text("Proxy-Authorization: basic xyz", empty) == "Proxy-Authorization: Basic [REDACTED]"
+    assert redact_text("Authorization: rawtok ok", empty) == "Authorization: [REDACTED] ok"
+    assert redact_text("Authorization: Token abc ok", empty) == "Authorization: [REDACTED] ok"
+    assert redact_text("Authorization: Digest username=\"a\", response=\"b\"\r\nHost: h", empty)
+        == "Authorization: [REDACTED]\r\nHost: h"
+    assert redact_text("X-Api-Key: k123", empty) == "X-Api-Key: [REDACTED]"
+    assert redact_text("authorization=Bearer abc", empty) == "authorization=Bearer [REDACTED]"
+    assert redact_text("password=p&token=t&api_key=k&secret=s&db_password=dp&ok=1", empty)
+        == "password=[REDACTED]&token=[REDACTED]&api_key=[REDACTED]&secret=[REDACTED]&db_password=[REDACTED]&ok=1"
+    assert redact_text("{\"password\":\"p\\\"w\",\"token\":\"a\",\"api_key\":\"k\",\"secret\":123,\"authorization\":\"Bearer x\",\"ok\":true}", empty)
+        == "{\"password\":\"[REDACTED]\",\"token\":\"[REDACTED]\",\"api_key\":\"[REDACTED]\",\"secret\":\"[REDACTED]\",\"authorization\":\"[REDACTED]\",\"ok\":true}"
+    assert redact_text("{\"payload\":\"{\\\"password\\\":\\\"hunter2\\\"}\"}", empty)
+        == "{\"payload\":\"{\\\"password\\\":\\\"[REDACTED]\\\"}\"}"
+    assert redact_text("{\"\\u0070assword\":\"hunter2\"}", empty)
+        == "{\"\\u0070assword\":\"[REDACTED]\"}"
+    assert redact_text("Authorization%3A%20Bearer%20abc%26ok%3D1", empty)
+        == "Authorization%3A%20Bearer%20[REDACTED]%26ok%3D1"
+    assert redact_text("Basic%20YWJj%3D%3D&ok=1", empty) == "Basic%20[REDACTED]&ok=1"
+    assert redact_text("token%3Dabc%26%70assword%3Dxyz%26ok%3D1", empty)
+        == "token%3D[REDACTED]%26%70assword%3D[REDACTED]%26ok%3D1"
+    assert redact_text("authorization=Bearer+abc&ok=1", empty) == "authorization=Bearer+[REDACTED]&ok=1"
+    assert redact_text("cupbearer stayed token_type=bearer secret://hue_key", empty)
+        == "cupbearer stayed token_type=bearer secret://hue_key"
+    assert redact_text("Error: missing token:\nnext", empty) == "Error: missing token:\nnext"
+
+    let once: str = redact_text("Authorization: Bearer abc token=\"x\"", empty)
+    assert redact_text(once, empty) == once
+}
+
+test "sd_redact_text_explicit_variants_url_and_json" {
+    let secrets: Vec<str> = std.Vec.new<str>()
+    secrets.push("a\"b")
+    secrets.push("a/b")
+    assert redact_text("raw=a\"b esc=a\\\"b pct=a%22b slash=a%2fb", secrets)
+        == "raw=[REDACTED] esc=[REDACTED] pct=[REDACTED] slash=[REDACTED]"
+
+    assert redact_url("https://example.com/cb?%74oken=abc&api%5Fkey=xyz&authorization=Bearer%201&ok=2#access_token=def&state=s")
+        == "https://example.com/cb?%74oken=[REDACTED]&api%5Fkey=[REDACTED]&authorization=[REDACTED]&ok=2#access_token=[REDACTED]&state=s"
+    assert redact_url("https://example.com/cb#plain-frag") == "https://example.com/cb#plain-frag"
+
+    let no_keys: Vec<str> = std.Vec.new<str>()
+    let jout: str = redact_json_fields(
+        "{\"api_key\":\"k\",\"authorization\":\"Bearer abc\",\"secret\":99,\"token\":[\"a\",\"b\"],\"msg\":\"Bearer xyz\",\"ok\":1}",
+        no_keys,
+    )
+    let jval: std.json.Value = std.json.decode_value_bytes(jout, 64u64)?
+    assert jval.get("api_key")? == std.json.Value.Str { value: "[REDACTED]" }
+    assert jval.get("authorization")? == std.json.Value.Str { value: "[REDACTED]" }
+    assert jval.get("secret")? == std.json.Value.Str { value: "[REDACTED]" }
+    assert jval.get("token")?.at(0u64)? == std.json.Value.Str { value: "[REDACTED]" }
+    assert jval.get("token")?.at(1u64)? == std.json.Value.Str { value: "[REDACTED]" }
+    assert jval.get("msg")? == std.json.Value.Str { value: "Bearer [REDACTED]" }
+
+    assert redact_json_fields("{\"password\":\"hunter2\", broken", no_keys)
+        == "{\"password\":\"[REDACTED]\", broken"
+}
+
+test "sd_name_registry_case_insensitive_and_128b_truncation" {
+    assert sanitize_name("A\u{0085}B\u{009f}C", 128u64) == "ABC"
+    assert fit_name("Kitchen Light", " (2)", 12u64) == "Kitchen (2)"
+    assert fit_name("a 😀", " (2)", 9u64) == "a (2)"
+
+    let reg: NameRegistry = name_registry_new()
+    let t1: wrath_core.ThingId = sd_thing(1u64)
+    let t2: wrath_core.ThingId = sd_thing(2u64)
+    let t3: wrath_core.ThingId = sd_thing(3u64)
+    let t4: wrath_core.ThingId = sd_thing(4u64)
+
+    let e1: NameEntry = name_registry_claim(mut reg, t1, "Lamp")?
+    let e2: NameEntry = name_registry_claim(mut reg, t2, "lamp")?
+    let e3: NameEntry = name_registry_claim(mut reg, t3, "LAMP (2)")?
+    assert e1.assigned_name == "Lamp"
+    assert e2.assigned_name == "lamp (2)"
+    assert e2.suffix_num == 2u32
+    assert e3.assigned_name == "LAMP (2) (2)"
+    assert e3.suffix_num == 2u32
+
+    // Pre-claimed "lamp (3)" causes "LAMP" to skip directly to "LAMP (4)".
+    let t5: wrath_core.ThingId = sd_thing(5u64)
+    let _ = name_registry_claim(mut reg, t4, "lamp (3)")?
+    let e5: NameEntry = name_registry_claim(mut reg, t5, "LAMP")?
+    assert e5.assigned_name == "LAMP (4)"
+    assert e5.suffix_num == 4u32
+
+    // Re-claiming same thing with different case preserves suffix_num 1.
+    let e1b: NameEntry = name_registry_claim(mut reg, t1, "LAMP")?
+    assert e1b.assigned_name == "LAMP"
+    assert e1b.suffix_num == 1u32
+
+    // Unicode case folding.
+    let u1: NameEntry = name_registry_claim(mut reg, sd_thing(20u64), "Café")?
+    let u2: NameEntry = name_registry_claim(mut reg, sd_thing(21u64), "café")?
+    assert u1.assigned_name == "Café"
+    assert u2.assigned_name == "café (2)"
+
+    // 128-byte UTF-8 collision checks final formatted labels case-insensitively.
+    let long_lo: str = std.text.repeat("a", 128u64)
+    let long_hi: str = std.text.repeat("A", 128u64)
+    let head124: str = std.text.repeat("a", 124u64)
+    let pre_suf: str = "${head124} (2)"
+    let l1: NameEntry = name_registry_claim(mut reg, sd_thing(30u64), long_lo)?
+    let l2: NameEntry = name_registry_claim(mut reg, sd_thing(31u64), long_hi)?
+    let l3: NameEntry = name_registry_claim(mut reg, sd_thing(32u64), pre_suf)?
+    assert l1.assigned_name.len() == MAX_NAME_BYTES
+    assert l2.assigned_name.len() == MAX_NAME_BYTES
+    assert std.text.ends_with(l2.assigned_name, " (2)")
+    assert l3.assigned_name.len() == MAX_NAME_BYTES
+    assert std.text.ends_with(l3.assigned_name, " (3)")
+    assert l3.suffix_num == 3u32
+}
+
+test "sd_ipv6_6to4_and_teredo_non_public" {
+    // 6to4 (2002::/16) is treated as non-public regardless of embedded IPv4.
+    assert is_non_public_host("2002::")
+    assert is_non_public_host("2002:a9fe:a9fe::")
+    assert is_non_public_host("2002:7f00:0001::1")
+    assert is_non_public_host("2002:0a00:0001::1")
+    assert is_non_public_host("2002:0808:0808::1")
+    assert is_non_public_host("[2002:c0a8:0101::1]")
+
+    // Teredo (2001:0000::/32) is treated as non-public fail-closed.
+    assert is_non_public_host("2001::")
+    assert is_non_public_host("2001:0000:4136:e378:8000:63bf:3fff:fdd2")
+    assert is_non_public_host("2001:0:53aa:64c:0:1234:5601:5601")
+    assert is_non_public_host("[2001:0:4136:e378::1]")
+
+    // Neighboring global unicast IPv6 ranges remain public.
+    assert !is_non_public_host("2001:0001::1")
+    assert !is_non_public_host("2001:4860:4860::8888")
+    assert !is_non_public_host("2003::1")
+    assert !is_non_public_host("2606:4700::1")
+}

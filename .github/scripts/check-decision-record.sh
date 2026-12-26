@@ -14,7 +14,7 @@ set -euo pipefail
 base=${1-}
 head=${2:?usage: check-decision-record.sh <base> <head>}
 
-guarded=(crates/wrath-core/src/kernel.rs crates/wrath-core/src/grant.rs)
+guarded=(libs/wrath_core/src/step.blood libs/wrath_core/src/grant.blood libs/wrath_core/src/delivery.blood libs/wrath_core/src/approval.blood)
 
 if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
     base=$(git merge-base origin/dev "$head" 2>/dev/null || git rev-list --max-parents=0 "$head" | tail -n 1)

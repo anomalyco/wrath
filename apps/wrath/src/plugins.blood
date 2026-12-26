@@ -1,0 +1,958 @@
+namespace wrath
+
+priv const cl_LEGACY_PLUGIN_SETTINGS_DIR: str = "plugin-settings"
+
+/// Maps a wrath_plugins.PluginError into a CliError without losing diagnostic context.
+priv fn cl_plugin_err(err: wrath_plugins.PluginError) -> CliError {
+    match err {
+        wrath_plugins.PluginError.IoFailed { detail } => CliError.IoFailed { detail: detail.clone() }
+        other => CliError.InvalidArgs { detail: wrath_plugins.pl_error_message(other) }
+    }
+}
+
+/// Maps a wrath_store.StoreError into a CliError with a path label.
+priv fn cl_plugin_store_err(err: wrath_store.StoreError, label: str) -> CliError {
+    CliError.InvalidArgs { detail: "failed to read $label: ${std.text.show(err)}" }
+}
+
+/// Calls std.sys.Fs.lstat on path, returning None on NotFound.
+priv fn cl_plugin_lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { CliError } {
+    try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: ik, path: ep } => {
+            if ik is std.sys.IoKind.NotFound {
+                Option<std.sys.Stat>.None
+            } else {
+                fail CliError.IoFailed { detail: "$ep: ${ik.message()}" }
+            }
+        }
+    }
+}
+
+/// Writes bytes atomically to path, mapping IoError to CliError.IoFailed.
+priv fn cl_write_plugin_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind: ik, path: ep } => {
+            fail CliError.IoFailed { detail: "$ep: ${ik.message()}" }
+        }
+    }
+}
+
+/// Formats a boolean as "true" or "false".
+priv fn cl_plugin_fmt_bool(val: bool) -> str {
+    if val { "true" } else { "false" }
+}
+
+/// Writes an array of strings as a named JSON field.
+priv fn cl_write_str_array_field(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    for i in 0u64..items.len() {
+        w.str(items[i])
+    }
+    w.end_array()
+}
+
+/// Writes an optional string as a JSON string or null field.
+priv fn cl_write_opt_str_field(mut w: std.json.Writer, key: str, val: Option<str>) {
+    match val {
+        .Some(s) => w.field_str(key, s)
+        .None => w.field_null(key)
+    }
+}
+
+/// Writes a raw JSON field when valid, falling back to a JSON string if malformed.
+priv fn cl_write_raw_or_str_field(mut w: std.json.Writer, key: str, raw: str) {
+    try {
+        w.field_raw(key, raw)?
+    } catch {
+        std.json.Bad { .. } => w.field_str(key, raw)
+    }
+}
+
+/// Writes a plugin's profiles map as `{ "<name>": ["trait", ...] }`.
+priv fn cl_write_profiles_field(
+    mut w: std.json.Writer,
+    key: str,
+    profiles: Vec<wrath_plugins.PluginProfile>,
+) {
+    w.key(key)
+    w.begin_object()
+    for i in 0u64..profiles.len() {
+        cl_write_str_array_field(mut w, profiles[i].name, profiles[i].traits)
+    }
+    w.end_object()
+}
+
+/// Writes recorded offline fixture facts as a JSON array.
+priv fn cl_write_facts_field(
+    mut w: std.json.Writer,
+    key: str,
+    facts: Vec<wrath_plugins.PluginRecordedFact>,
+) {
+    w.key(key)
+    w.begin_array()
+    for i in 0u64..facts.len() {
+        let fact = facts[i]
+        w.begin_object()
+        w.field_str("device", fact.device)
+        w.field_str("schema", fact.schema)
+        cl_write_raw_or_str_field(mut w, "payload", fact.payload_json)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Resolves the hub data directory from an explicit --data-dir flag or config/environment.
+priv fn cl_resolve_plugin_data_dir(opts: CliOptions, explicit: Option<str>) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { CliError }
+{
+    match explicit {
+        .Some(d) => d.clone()
+        .None => cl_resolve_env_and_config(opts)?.data_dir
+    }
+}
+
+/// Loads and validates a plugin directory through wrath_plugins.pl_load_folder.
+priv fn cl_load_plugin_for_cli(
+    dir: str,
+    expected_id: Option<str>,
+    reject_bundled: bool,
+) -> wrath_plugins.PluginRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { CliError } {
+    if dir.len() == 0u64 || cl_contains_ctl(dir) {
+        fail CliError.InvalidArgs { detail: "invalid plugin directory path" }
+    }
+    try {
+        wrath_plugins.pl_load_folder(dir, expected_id, reject_bundled)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+}
+
+/// Inspects a plugin directory's format metadata through wrath_plugins.pl_detect_folder.
+priv fn cl_detect_plugin_for_cli(dir: str) -> wrath_plugins.PluginFolderInfo
+    needs { std.sys.Fs, wrath_hw.WrathHwSys }
+    fails { CliError }
+{
+    if dir.len() == 0u64 || cl_contains_ctl(dir) {
+        fail CliError.InvalidArgs { detail: "invalid plugin directory path" }
+    }
+    try {
+        wrath_plugins.pl_detect_folder(dir)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+}
+
+/// Returns deterministic capability summary lines for a validated PluginSpec.
+priv fn cl_describe_capabilities(spec: wrath_plugins.PluginSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("transport: ${wrath_plugins.pl_transport_name(spec.transport)}")
+    if spec.port is .Some(p) {
+        out.push("port: $p")
+    }
+    if spec.tls {
+        out.push("tls: true")
+    }
+    if spec.cleartext {
+        out.push("cleartext: true")
+    }
+    for i in 0u64..spec.egress_hosts.len() {
+        out.push("host: ${spec.egress_hosts[i]}")
+    }
+    if spec.topic_field is .Some(tf) {
+        out.push("topic_field: $tf")
+    }
+    for i in 0u64..spec.fields.len() {
+        if spec.fields[i].kind == wrath_traits.FormFieldKind.Secret {
+            out.push("secret field: ${spec.fields[i].key}")
+        }
+    }
+    for i in 0u64..spec.custom_traits.len() {
+        out.push("custom trait: ${spec.custom_traits[i].name}@${spec.custom_traits[i].version}")
+    }
+    out
+}
+
+/// Returns true when a pl_capability_diff entry widens or alters privileges rather than shrinking them.
+priv fn cl_capability_is_expansion(line: str) -> bool {
+    if std.text.starts_with(line, "host removed: ")
+        || std.text.starts_with(line, "topic_field removed: ")
+        || std.text.starts_with(line, "secret field removed: ")
+        || std.text.starts_with(line, "custom trait removed: ")
+        || line == "tls changed: false -> true"
+        || line == "cleartext changed: true -> false"
+    {
+        false
+    } else {
+        true
+    }
+}
+
+/// Classifies a registry refusal message into a stable machine-readable code.
+priv fn cl_refusal_code(message: str) -> str {
+    let prefix = "${wrath_plugins.PL_UNSUPPORTED_RUNTIME_PREFIX}:"
+    if std.text.starts_with(message, prefix) {
+        wrath_plugins.PL_UNSUPPORTED_RUNTIME_PREFIX
+    } else if std.text.contains(message, "bundled integration and cannot be overridden") {
+        "bundled_conflict"
+    } else {
+        "plugin_refused"
+    }
+}
+
+/// Returns true if toml_path exists and configures integration `id` (optionally matching data_dir).
+priv fn cl_toml_has_integration(
+    toml_path: str,
+    id: str,
+    expected_data_dir: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    if cl_plugin_lstat_optional(toml_path)? is .None {
+        return false
+    }
+    let text = cl_read_file_nofollow(toml_path, cl_MAX_CONFIG_BYTES)?
+    let env_pairs = cl_collect_toml_env(text)
+    let full = try {
+        wrath_store.hub_toml_parse(text, env_pairs)?
+    } catch {
+        err => fail cl_plugin_store_err(err, toml_path)
+    }
+    if expected_data_dir is .Some(want_dd) {
+        let defaults = wrath_store.daemon_cfg_default()
+        let cfg_dd = full.daemon.data_dir.clone()
+        if cfg_dd == defaults.data_dir {
+            if cl_extra_toml_str(full.extra_sections, "data_dir") is .Some(fd) {
+                if std.text.trim(fd).len() > 0u64 {
+                    cfg_dd = fd
+                }
+            }
+        }
+        if wrath_store.store_paths_for(cfg_dd).data_dir != want_dd {
+            return false
+        }
+    }
+    for i in 0u64..full.integrations.len() {
+        if full.integrations[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if a legacy config.json file exists and lists integration `id`.
+priv fn cl_json_config_has_integration(config_path: str, id: str) -> bool
+    needs { std.sys.Fs }
+    fails { CliError }
+{
+    if cl_plugin_lstat_optional(config_path)? is .None {
+        return false
+    }
+    let text = cl_read_file_nofollow(config_path, cl_MAX_CONFIG_BYTES)?
+    let val = cl_parse_json_value(text, config_path)?
+    let .Some(list_val) = cl_json_obj_get(val, "integrations") else {
+        return false
+    }
+    match list_val {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                let item = items.get(i).clone()
+                if cl_json_str_field(item, "id", "") == id {
+                    return true
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Returns true when plugin `id` still has saved integration settings or config in data_dir / config.
+priv fn cl_plugin_is_still_added(
+    paths: wrath_store.StorePaths,
+    id: str,
+    config_opt: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    if cl_plugin_lstat_optional(cl_join_path(paths.integrations_dir, "$id.toml"))? is .Some(_) {
+        return true
+    }
+    let legacy_settings = cl_join_path(cl_join_path(paths.data_dir, cl_LEGACY_PLUGIN_SETTINGS_DIR), "$id.json")
+    if cl_plugin_lstat_optional(legacy_settings)? is .Some(_) {
+        return true
+    }
+    let managed = try {
+        wrath_store.managed_integrations_load(paths.integrations_dir)?
+    } catch {
+        err => fail cl_plugin_store_err(err, paths.integrations_dir)
+    }
+    for i in 0u64..managed.len() {
+        if managed[i].id == id {
+            return true
+        }
+    }
+    if cl_toml_has_integration(paths.toml_config_file, id, Option<str>.None)? {
+        return true
+    }
+    if cl_json_config_has_integration(paths.config_file, id)? {
+        return true
+    }
+    if config_opt is .Some(cp) {
+        if cp != paths.toml_config_file {
+            if cl_toml_has_integration(cp, id, Option<str>.Some(paths.data_dir.clone()))? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Renders the live Wrath plugin contract specification from wrath_plugins and wrath_traits.
+priv fn cl_render_plugin_spec(as_json: bool) -> str needs { wrath_hw.WrathHwSys } {
+    let reg = wrath_traits.registry_default()
+    let js_ok: bool = wrath_plugins.pl_js_runtime_available()
+    let js_status: str = if js_ok { "supported" } else { wrath_plugins.PL_UNSUPPORTED_RUNTIME_PREFIX }
+    let js_note: str = if js_ok {
+        "Declarative plugin.json manifests and sandboxed QuickJS-NG index.js plugins are active."
+    } else {
+        "Declarative plugin.json manifests are active. Single-file index.js execution is unavailable on this platform."
+    }
+    let trait_tags = wrath_traits.registry_tags(reg)
+    let bundled_ids = wrath_plugins.pl_bundled_ids()
+    let transports: Vec<str> = [
+        wrath_plugins.pl_transport_name(wrath_plugins.PluginTransport.LanHttp),
+        wrath_plugins.pl_transport_name(wrath_plugins.PluginTransport.CloudHttp),
+        wrath_plugins.pl_transport_name(wrath_plugins.PluginTransport.Tcp),
+        wrath_plugins.pl_transport_name(wrath_plugins.PluginTransport.Udp),
+        wrath_plugins.pl_transport_name(wrath_plugins.PluginTransport.Mqtt),
+    ]
+    let field_kinds: Vec<str> = [
+        "text", "secret", "host", "port", "number", "toggle", "select", "group", "duration", "path",
+    ]
+    if as_json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("spec_version", "1")
+        w.field_str("manifest_file", wrath_plugins.PL_MANIFEST_FILE)
+        w.field_str("script_file", wrath_plugins.PL_SCRIPT_FILE)
+        w.field_str("blood_file", wrath_plugins.PL_BLOOD_FILE)
+        w.field_str("fixture_file", wrath_plugins.PL_FIXTURE_FILE)
+        w.field_str("install_dir", "<data_dir>/plugins/<id>")
+        w.field_str("rollback_dir", "<data_dir>/plugins/.prev/<id>")
+        w.field_str("state_dir", "<data_dir>/plugin-state/<id>")
+        w.key("runtime")
+        w.begin_object()
+        w.field_str("manifest", "supported")
+        w.field_str("index_js", js_status)
+        w.field_str("note", js_note)
+        w.end_object()
+        cl_write_str_array_field(mut w, "transports", transports)
+        cl_write_str_array_field(mut w, "scaffold_kinds", transports)
+        cl_write_str_array_field(mut w, "field_kinds", field_kinds)
+        w.key("limits")
+        w.begin_object()
+        w.field_u64("max_id_bytes", wrath_plugins.PL_MAX_ID_LEN)
+        w.field_u64("max_file_bytes", wrath_plugins.PL_MAX_FILE_BYTES)
+        w.field_u64("max_fixture_bytes", wrath_plugins.PL_MAX_FIXTURE_BYTES)
+        w.field_u64("max_fixture_items", wrath_plugins.PL_MAX_FIXTURE_ITEMS)
+        w.field_u64("max_mqtt_bytes", wrath_plugins.PL_MAX_MQTT_BYTES)
+        w.field_u64("max_mqtt_topic_bytes", wrath_plugins.PL_MAX_MQTT_TOPIC_BYTES)
+        w.field_u64("max_egress_hosts", wrath_plugins.PL_MAX_EGRESS_HOSTS)
+        w.field_u64("max_fields", wrath_plugins.PL_MAX_FIELDS)
+        w.field_u64("max_profiles", wrath_plugins.PL_MAX_PROFILES)
+        let max_poll: u32 = wrath_plugins.PL_MAX_POLL_SECS
+        w.field_u64("max_poll_secs", max_poll.to_u64())
+        w.field_u64("max_refusal_msg_bytes", wrath_plugins.PL_MAX_REFUSAL_MSG_BYTES)
+        w.end_object()
+        w.key("security")
+        w.begin_object()
+        w.field_bool("symlinks_allowed", false)
+        w.field_bool("single_transport_only", true)
+        w.field_bool("critical_custom_traits_allowed", false)
+        w.field_bool("bundled_override_allowed", false)
+        w.field_bool("mqtt_wildcards_allowed", false)
+        w.field_str("egress", "deny-by-default; cloud-http requires explicit exact HTTPS egress_hosts")
+        w.end_object()
+        w.field_u64("bundled_count", bundled_ids.len())
+        cl_write_str_array_field(mut w, "traits", trait_tags)
+        w.end_object()
+        return w.finish()
+    }
+    let out: str = ""
+    out.push("# Wrath Plugin Specification (v1)\n\n")
+    out.push("- Layout: `<data_dir>/plugins/<id>/`\n")
+    out.push("- Rollback backup: `<data_dir>/plugins/.prev/<id>/`\n")
+    out.push("- Persistent state: `<data_dir>/plugin-state/<id>/`\n")
+    out.push("- Manifest: `plugin.json` (supported declarative format)\n")
+    if js_ok {
+        out.push("- Script: `index.js` (`supported`: sandboxed QuickJS-NG runtime)\n")
+    } else {
+        out.push("- Script: `index.js` (`unsupported_runtime`: unavailable on this platform)\n")
+    }
+    out.push("- Default fixture: `tests/fixture.json`\n")
+    out.push("- Transports (choose exactly one): `lan-http`, `cloud-http`, `tcp`, `udp`, `mqtt`\n")
+    out.push("- ID rules: 1..=64 bytes matching `[a-z0-9][a-z0-9_-]*`; reserved and ${bundled_ids.len()} bundled IDs are refused\n")
+    out.push("- Limits: file <= ${wrath_plugins.PL_MAX_FILE_BYTES} B, fixture <= ${wrath_plugins.PL_MAX_FIXTURE_BYTES} B, MQTT frame <= ${wrath_plugins.PL_MAX_MQTT_BYTES} B, poll <= ${wrath_plugins.PL_MAX_POLL_SECS} s\n")
+    out.push("- Security: no symlinks, no mixed legacy/new folders, no MQTT wildcards, no SafetyClass.Critical custom traits, deny-by-default egress\n")
+    out.push("- Standard traits: ${trait_tags.len()} (run `wrath plugins spec --json` for the full list)\n")
+    out
+}
+
+/// Runs `wrath plugins spec` offline.
+priv fn cl_exec_plugins_spec(as_json: bool) -> str needs { wrath_hw.WrathHwSys } {
+    cl_render_plugin_spec(as_json)
+}
+
+/// Runs `wrath plugins list` offline against `<data_dir>/plugins`.
+priv fn cl_exec_plugins_list(
+    data_dir: str,
+    config_opt: Option<str>,
+    as_json: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { CliError } {
+    let paths = wrath_store.store_paths_for(data_dir)
+    let plugins_dir = paths.plugins_dir.clone()
+    let reg = wrath_plugins.pl_registry_new()
+    wrath_plugins.pl_registry_scan(mut reg, plugins_dir)
+    let records = wrath_plugins.pl_registry_all(reg)
+    let refusals = wrath_plugins.pl_registry_refusals(reg)
+    let bundled_ids = wrath_plugins.pl_bundled_ids()
+    if as_json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("plugins_dir", plugins_dir)
+        w.key("plugins")
+        w.begin_array()
+        for i in 0u64..records.len() {
+            let rec = records[i]
+            let added = cl_plugin_is_still_added(paths, rec.id, config_opt)?
+            let info_opt: Option<wrath_plugins.PluginFolderInfo> = if !rec.bundled && rec.folder.len() > 0u64 {
+                match (try wrath_plugins.pl_detect_folder(rec.folder)) {
+                    Result.Ok { value: info } => Option<wrath_plugins.PluginFolderInfo>.Some(move info)
+                    Result.Err { .. } => Option<wrath_plugins.PluginFolderInfo>.None
+                }
+            } else {
+                Option<wrath_plugins.PluginFolderInfo>.None
+            }
+            let fmt_label = match info_opt {
+                .Some(info) => wrath_plugins.pl_folder_format_name(info.format)
+                .None => if rec.bundled { "bundled" } else { wrath_plugins.PL_MANIFEST_FILE }
+            }
+            let unsup = match info_opt {
+                .Some(info) => info.unsupported_runtime
+                .None => false
+            }
+            let notice: Option<str> = match info_opt {
+                .Some(info) => info.runtime_notice.clone()
+                .None => Option<str>.None
+            }
+            w.begin_object()
+            w.field_str("id", rec.id)
+            w.field_str("name", rec.spec.name)
+            w.field_str("summary", rec.spec.summary)
+            w.field_str("category", rec.spec.category)
+            w.field_str("transport", wrath_plugins.pl_transport_name(rec.spec.transport))
+            w.field_str("format", fmt_label)
+            w.field_bool("bundled", rec.bundled)
+            w.field_str("source", if rec.bundled { "bundled" } else { "installed" })
+            w.field_bool("added", added)
+            w.field_str("digest_sha256", rec.digest_sha256)
+            w.field_bool("unsupported_runtime", unsup)
+            cl_write_opt_str_field(mut w, "runtime_notice", notice)
+            w.end_object()
+        }
+        w.end_array()
+        cl_write_str_array_field(mut w, "bundled", bundled_ids)
+        w.field_u64("bundled_count", bundled_ids.len())
+        w.key("plugin_errors")
+        w.begin_array()
+        for i in 0u64..refusals.len() {
+            let r = refusals[i]
+            let code = cl_refusal_code(r.message)
+            let safe_leaf = r.id != "plugins"
+                && r.id.len() > 0u64
+                && r.id != "."
+                && r.id != ".."
+                && !std.text.contains(r.id, "/")
+                && !std.text.contains(r.id, "\\")
+            let err_info: Option<wrath_plugins.PluginFolderInfo> = if safe_leaf {
+                match (try wrath_plugins.pl_detect_folder(cl_join_path(plugins_dir, r.id))) {
+                    Result.Ok { value: info } => Option<wrath_plugins.PluginFolderInfo>.Some(move info)
+                    Result.Err { .. } => Option<wrath_plugins.PluginFolderInfo>.None
+                }
+            } else {
+                Option<wrath_plugins.PluginFolderInfo>.None
+            }
+            let fmt_opt: Option<str> = match err_info {
+                .Some(info) => Option<str>.Some(wrath_plugins.pl_folder_format_name(info.format))
+                .None => Option<str>.None
+            }
+            let err_unsup = match err_info {
+                .Some(info) => info.unsupported_runtime
+                .None => false
+            }
+            let unsup = code == wrath_plugins.PL_UNSUPPORTED_RUNTIME_PREFIX || err_unsup
+            w.begin_object()
+            w.field_str("id", r.id)
+            w.field_str("code", code)
+            w.field_str("message", r.message)
+            cl_write_opt_str_field(mut w, "format", fmt_opt)
+            w.field_bool("unsupported_runtime", unsup)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return w.finish()
+    }
+    if records.len() == 0u64 && refusals.len() == 0u64 {
+        return "no plugins installed in $plugins_dir (${bundled_ids.len()} bundled)\n"
+    }
+    let out: str = ""
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        let added = cl_plugin_is_still_added(paths, rec.id, config_opt)?
+        let info_opt: Option<wrath_plugins.PluginFolderInfo> = if !rec.bundled && rec.folder.len() > 0u64 {
+            match (try wrath_plugins.pl_detect_folder(rec.folder)) {
+                Result.Ok { value: info } => Option<wrath_plugins.PluginFolderInfo>.Some(move info)
+                Result.Err { .. } => Option<wrath_plugins.PluginFolderInfo>.None
+            }
+        } else {
+            Option<wrath_plugins.PluginFolderInfo>.None
+        }
+        let fmt_label = match info_opt {
+            .Some(info) => wrath_plugins.pl_folder_format_name(info.format)
+            .None => if rec.bundled { "bundled" } else { wrath_plugins.PL_MANIFEST_FILE }
+        }
+        let unsup = match info_opt {
+            .Some(info) => info.unsupported_runtime
+            .None => false
+        }
+        let source = if rec.bundled { "bundled" } else { "installed" }
+        let status = if added && unsup {
+            "added,unsupported_runtime"
+        } else if added {
+            "added"
+        } else if unsup {
+            "ok,unsupported_runtime"
+        } else {
+            "ok"
+        }
+        let transport = wrath_plugins.pl_transport_name(rec.spec.transport)
+        out.push("${rec.id}\t$transport\t$fmt_label\t$source\t$status\n")
+    }
+    for i in 0u64..refusals.len() {
+        let r = refusals[i]
+        let code = cl_refusal_code(r.message)
+        out.push("${r.id}\terror\t$code\t${cl_sanitize_tsv_cell(r.message)}\n")
+    }
+    out
+}
+
+/// Runs `wrath plugins new <id> --kind <kind> [--out <dir>]` offline using wrath_plugins.
+priv fn cl_exec_plugins_new(
+    id: str,
+    kind: str,
+    out_opt: Option<str>,
+    as_json: bool,
+) -> str needs { std.sys.Fs } fails { CliError } {
+    let (manifest_json, fixture_json): (str, str) = try {
+        wrath_plugins.pl_scaffold_json(id, kind)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+    let _ = try {
+        wrath_plugins.pl_parse_spec_json(manifest_json)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+    let _ = try {
+        wrath_plugins.pl_parse_fixture_json(fixture_json)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+    let parent = match out_opt {
+        .Some(d) => {
+            if d.len() == 0u64 || cl_contains_ctl(d) {
+                fail CliError.InvalidArgs { detail: "invalid output directory" }
+            }
+            d.clone()
+        }
+        .None => "."
+    }
+    if cl_plugin_lstat_optional(parent)? is .Some(pst) {
+        match pst.kind {
+            std.sys.FileKind.Dir => {}
+            std.sys.FileKind.Symlink => {
+                fail CliError.InvalidArgs { detail: "refusing to scaffold into symlink directory: $parent" }
+            }
+            std.sys.FileKind.File | std.sys.FileKind.Other => {
+                fail CliError.InvalidArgs { detail: "output path is not a directory: $parent" }
+            }
+        }
+    }
+    let target_dir = cl_join_path(parent, id)
+    if cl_plugin_lstat_optional(target_dir)? is .Some(_) {
+        fail CliError.InvalidArgs { detail: "destination already exists: $target_dir" }
+    }
+    let write_err: Option<CliError> = try {
+        let tests_dir = cl_join_path(target_dir, "tests")
+        try {
+            std.sys.Fs.make_dir_all(tests_dir)?
+        } catch {
+            std.sys.IoError { kind: ik, path: ep } => {
+                fail CliError.IoFailed { detail: "$ep: ${ik.message()}" }
+            }
+        }
+        cl_write_plugin_file(cl_join_path(target_dir, wrath_plugins.PL_MANIFEST_FILE), manifest_json)?
+        cl_write_plugin_file(cl_join_path(target_dir, wrath_plugins.PL_FIXTURE_FILE), fixture_json)?
+        Option<CliError>.None
+    } catch {
+        err => Option<CliError>.Some(err)
+    }
+    if write_err is .Some(err) {
+        let _ = try std.sys.Fs.remove_tree(target_dir)
+        fail err
+    }
+    let files: Vec<str> = [wrath_plugins.PL_MANIFEST_FILE, wrath_plugins.PL_FIXTURE_FILE]
+    let note: Option<str> = if kind == "udp" {
+        Option<str>.Some("UDP plugins are compile-only offline until the UDP fixture harness is implemented.")
+    } else {
+        Option<str>.None
+    }
+    if as_json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", id)
+        w.field_str("kind", kind)
+        w.field_str("dir", target_dir)
+        w.field_bool("created", true)
+        w.field_bool("fixture", true)
+        cl_write_str_array_field(mut w, "files", files)
+        cl_write_opt_str_field(mut w, "note", note)
+        w.end_object()
+        return w.finish()
+    }
+    let out: str = "created plugin '$id' ($kind) at $target_dir (${wrath_plugins.PL_MANIFEST_FILE}, ${wrath_plugins.PL_FIXTURE_FILE})\n"
+    if note is .Some(n) {
+        out.push("note: $n\n")
+    }
+    out.push("next:\n")
+    out.push("  wrath plugins test $target_dir\n")
+    out.push("  wrath plugins install $target_dir\n")
+    out
+}
+
+/// Runs `wrath plugins test [dir] [--fixture <file>]` offline and returns `(output, exit_code)`.
+priv fn cl_exec_plugins_test(
+    path: str,
+    fixture_opt: Option<str>,
+    as_json: bool,
+) -> (str, u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { CliError } {
+    let info = cl_detect_plugin_for_cli(path)?
+    let rec = cl_load_plugin_for_cli(path, Option<str>.None, true)?
+    let fixture_path: Option<str> = match fixture_opt {
+        .Some(fp) => {
+            if fp.len() == 0u64 || cl_contains_ctl(fp) {
+                fail CliError.InvalidArgs { detail: "invalid fixture file path" }
+            }
+            Option<str>.Some(fp.clone())
+        }
+        .None => {
+            let def_path = cl_join_path(path, wrath_plugins.PL_FIXTURE_FILE)
+            if cl_plugin_lstat_optional(def_path)? is .Some(_) {
+                Option<str>.Some(move def_path)
+            } else {
+                Option<str>.None
+            }
+        }
+    }
+    let report: wrath_plugins.PluginFixtureReport = match fixture_path {
+        .Some(fp) => {
+            let fx_text = cl_read_file_nofollow(fp, wrath_plugins.PL_MAX_FIXTURE_BYTES)?
+            if info.has_script && !info.has_manifest && wrath_plugins.pl_js_runtime_available() {
+                let script_text = cl_read_file_nofollow(
+                    cl_join_path(path, wrath_plugins.PL_SCRIPT_FILE),
+                    wrath_plugins.PL_MAX_FILE_BYTES,
+                )?
+                let kit_text = wrath_plugins.pl_js_read_kit_optional()
+                wrath_plugins.pl_js_run_fixture_report(kit_text, script_text, rec.id, fx_text)
+            } else {
+                match (try wrath_plugins.pl_parse_fixture_json(fx_text)) {
+                    Result.Ok { .. } => wrath_plugins.pl_run_fixture(rec.spec, fx_text)
+                    Result.Err { error: err } => {
+                        wrath_plugins.PluginFixtureReport {
+                            compiled: true
+                            executed: false
+                            passed: false
+                            mounts: []
+                            facts: []
+                            failures: [wrath_plugins.pl_error_message(err)]
+                            logs: []
+                        }
+                    }
+                }
+            }
+        }
+        .None => {
+            wrath_plugins.PluginFixtureReport {
+                compiled: true
+                executed: false
+                passed: true
+                mounts: []
+                facts: []
+                failures: []
+                logs: []
+            }
+        }
+    }
+    let caps = cl_describe_capabilities(rec.spec)
+    let transport = wrath_plugins.pl_transport_name(rec.spec.transport)
+    let fmt_label = wrath_plugins.pl_folder_format_name(info.format)
+    let rc: u8 = if report.passed { 0u8 } else { 1u8 }
+    if as_json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", rec.id)
+        w.field_str("name", rec.spec.name)
+        w.field_str("format", fmt_label)
+        w.field_str("transport", transport)
+        w.field_str("digest_sha256", rec.digest_sha256)
+        w.field_bool("unsupported_runtime", info.unsupported_runtime)
+        cl_write_opt_str_field(mut w, "runtime_notice", info.runtime_notice)
+        cl_write_str_array_field(mut w, "capabilities", caps)
+        cl_write_profiles_field(mut w, "profiles", rec.spec.profiles)
+        cl_write_opt_str_field(mut w, "fixture", fixture_path)
+        w.field_bool("compiled", report.compiled)
+        w.field_bool("executed", report.executed)
+        w.field_bool("passed", report.passed)
+        w.field_bool("ok", report.passed)
+        cl_write_str_array_field(mut w, "mounts", report.mounts)
+        cl_write_facts_field(mut w, "facts", report.facts)
+        cl_write_str_array_field(mut w, "failures", report.failures)
+        cl_write_str_array_field(mut w, "logs", report.logs)
+        w.end_object()
+        return (w.finish(), rc)
+    }
+    let out: str = "${rec.spec.name} (${rec.id}) [$transport] format=$fmt_label\n"
+    if info.runtime_notice is .Some(note) {
+        out.push("notice: $note\n")
+    }
+    out.push("digest: ${rec.digest_sha256}\n")
+    for i in 0u64..caps.len() {
+        out.push("  ${caps[i]}\n")
+    }
+    let compile_word = if report.compiled { "ok" } else { "failed" }
+    out.push("compile: $compile_word\n")
+    match fixture_path {
+        .Some(fp) => {
+            out.push("fixture: $fp executed=${cl_plugin_fmt_bool(report.executed)} passed=${cl_plugin_fmt_bool(report.passed)} mounts=${report.mounts.len()} facts=${report.facts.len()}\n")
+        }
+        .None => {
+            out.push("fixture: none (validation only)\n")
+        }
+    }
+    for i in 0u64..report.failures.len() {
+        out.push("failure: ${report.failures[i]}\n")
+    }
+    for i in 0u64..report.logs.len() {
+        out.push("log: ${report.logs[i]}\n")
+    }
+    (move out, rc)
+}
+
+/// Runs `wrath plugins install <src> [--data-dir <dir>] [--yes]` offline using pl_install_with_rollback.
+/// Returns `(output, 2u8)` without modifying disk when an upgrade expands capabilities and `--yes` is absent.
+priv fn cl_exec_plugins_install(
+    data_dir: str,
+    source: str,
+    yes: bool,
+    as_json: bool,
+) -> (str, u8) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { CliError } {
+    let info = cl_detect_plugin_for_cli(source)?
+    let new_rec = cl_load_plugin_for_cli(source, Option<str>.None, true)?
+    let paths = wrath_store.store_paths_for(data_dir)
+    let plugins_dir = paths.plugins_dir.clone()
+    let target = cl_join_path(plugins_dir, new_rec.id)
+    let updating = false
+    let changes: Vec<str> = []
+    let expanded: Vec<str> = []
+    match cl_plugin_lstat_optional(target)? {
+        .Some(tst) => {
+            match tst.kind {
+                std.sys.FileKind.Symlink => {
+                    fail CliError.InvalidArgs { detail: "refusing to overwrite symlink plugin '${new_rec.id}'" }
+                }
+                std.sys.FileKind.Dir => {
+                    updating = true
+                    match (try wrath_plugins.pl_load_folder(target, Option<str>.Some(new_rec.id.clone()), false)) {
+                        Result.Ok { value: old_rec } => {
+                            let diff_lines = wrath_plugins.pl_capability_diff(old_rec.spec, new_rec.spec)
+                            for i in 0u64..diff_lines.len() {
+                                let line = diff_lines[i].clone()
+                                if cl_capability_is_expansion(line) {
+                                    expanded.push(line.clone())
+                                }
+                                changes.push(move line)
+                            }
+                        }
+                        Result.Err { error: err } => {
+                            changes.push("previous installation could not be loaded: ${wrath_plugins.pl_error_message(err)}")
+                            let caps = cl_describe_capabilities(new_rec.spec)
+                            if caps.len() == 0u64 {
+                                expanded.push("replace unreadable existing plugin")
+                            } else {
+                                for i in 0u64..caps.len() {
+                                    expanded.push(caps[i].clone())
+                                }
+                            }
+                        }
+                    }
+                }
+                std.sys.FileKind.File | std.sys.FileKind.Other => {
+                    fail CliError.IoFailed { detail: "$target: exists and is not a directory" }
+                }
+            }
+        }
+        .None => {
+            changes = cl_describe_capabilities(new_rec.spec)
+        }
+    }
+    if updating && expanded.len() > 0u64 && !yes {
+        if as_json {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("installed", false)
+            w.field_bool("updated", true)
+            w.field_bool("needs_yes", true)
+            w.field_str("id", new_rec.id)
+            w.field_str("name", new_rec.spec.name)
+            w.field_str("path", target)
+            w.field_str("error", "needs_yes")
+            w.field_str("message", "plugin '${new_rec.id}' expands capabilities; re-run with --yes to confirm")
+            cl_write_str_array_field(mut w, "changes", changes)
+            cl_write_str_array_field(mut w, "expanded", expanded)
+            w.end_object()
+            return (w.finish(), 2u8)
+        }
+        let out: str = "plugin '${new_rec.id}' expands capabilities compared to the installed copy:\n"
+        for i in 0u64..expanded.len() {
+            out.push("  + ${expanded[i]}\n")
+        }
+        out.push("re-run with --yes to confirm installation\n")
+        return (move out, 2u8)
+    }
+    let installed = try {
+        wrath_plugins.pl_install_with_rollback(source, plugins_dir)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+    let fmt_label = wrath_plugins.pl_folder_format_name(info.format)
+    let transport = wrath_plugins.pl_transport_name(installed.spec.transport)
+    if as_json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("installed", true)
+        w.field_bool("updated", updating)
+        w.field_bool("needs_yes", false)
+        w.field_str("id", installed.id)
+        w.field_str("name", installed.spec.name)
+        w.field_str("transport", transport)
+        w.field_str("format", fmt_label)
+        w.field_str("digest_sha256", installed.digest_sha256)
+        w.field_str("path", installed.folder)
+        w.field_bool("unsupported_runtime", info.unsupported_runtime)
+        cl_write_opt_str_field(mut w, "runtime_notice", info.runtime_notice)
+        cl_write_str_array_field(mut w, "changes", changes)
+        cl_write_str_array_field(mut w, "expanded", expanded)
+        w.end_object()
+        return (w.finish(), 0u8)
+    }
+    let verb = if updating { "updated" } else { "installed" }
+    let out: str = "$verb plugin '${installed.id}' ($transport) to ${installed.folder}\n"
+    for i in 0u64..changes.len() {
+        let prefix = if cl_capability_is_expansion(changes[i]) { "+" } else { "-" }
+        out.push("  $prefix ${changes[i]}\n")
+    }
+    if info.runtime_notice is .Some(note) {
+        out.push("notice: $note\n")
+    }
+    (move out, 0u8)
+}
+
+/// Runs `wrath plugins remove <id> [--data-dir <dir>] [--yes]` offline.
+/// Refuses removal with `still_added` when the integration is still configured unless `--yes` is set.
+priv fn cl_exec_plugins_remove(
+    data_dir: str,
+    id: str,
+    yes: bool,
+    config_opt: Option<str>,
+    as_json: bool,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    try {
+        wrath_plugins.pl_validate_id(id)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+    let paths = wrath_store.store_paths_for(data_dir)
+    let target = cl_join_path(paths.plugins_dir, id)
+    let .Some(st) = cl_plugin_lstat_optional(target)? else {
+        fail CliError.InvalidArgs { detail: "plugin '$id' is not installed" }
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail CliError.InvalidArgs { detail: "refusing to remove symlink plugin '$id'" }
+    }
+    let still_added = cl_plugin_is_still_added(paths, id, config_opt)?
+    if still_added && !yes {
+        fail CliError.InvalidArgs {
+            detail: "still_added: plugin '$id' is still configured/added on the hub; remove it first or pass --yes"
+        }
+    }
+    try {
+        match st.kind {
+            std.sys.FileKind.Dir => std.sys.Fs.remove_tree(target)?
+            std.sys.FileKind.File | std.sys.FileKind.Other => std.sys.Fs.remove(target)?
+            std.sys.FileKind.Symlink => {}
+        }
+    } catch {
+        std.sys.IoError { kind: ik, path: ep } => {
+            fail CliError.IoFailed { detail: "$ep: ${ik.message()}" }
+        }
+    }
+    if as_json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("removed", true)
+        w.field_str("id", id)
+        w.field_bool("forced", still_added)
+        w.end_object()
+        return w.finish()
+    }
+    "removed plugin '$id'\n"
+}
+
+/// Runs `wrath plugins rollback <id> [--data-dir <dir>]` offline using wrath_plugins.pl_rollback.
+priv fn cl_exec_plugins_rollback(
+    data_dir: str,
+    id: str,
+    as_json: bool,
+) -> str needs { std.sys.Fs } fails { CliError } {
+    let paths = wrath_store.store_paths_for(data_dir)
+    let plugins_dir = paths.plugins_dir.clone()
+    try {
+        wrath_plugins.pl_rollback(plugins_dir, id)?
+    } catch {
+        err => fail cl_plugin_err(err)
+    }
+    let restored = cl_join_path(plugins_dir, id)
+    if as_json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("rolled_back", true)
+        w.field_str("id", id)
+        w.field_str("path", restored)
+        w.end_object()
+        return w.finish()
+    }
+    "rolled back plugin '$id' in $plugins_dir\n"
+}

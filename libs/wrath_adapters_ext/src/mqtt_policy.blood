@@ -1,0 +1,272 @@
+namespace wrath_adapters_ext
+
+/// Returns true iff `s` contains NUL, CR, or LF control bytes.
+priv fn mqtt_has_bad_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff concrete `topic` strictly matches MQTT 3.1.1 `filter`, allowing bare
+/// `"#"`/`"+"` only when `allow_root_wc` is true (used for deny-list matching).
+priv fn mqtt_topic_matches_filter_impl(topic: str, filter: str, allow_root_wc: bool) -> bool {
+    if topic.len() == 0u64 || filter.len() == 0u64 {
+        return false
+    }
+    if mqtt_has_bad_ctrl(topic) || mqtt_has_bad_ctrl(filter) {
+        return false
+    }
+    if !allow_root_wc && (filter == "#" || filter == "+") {
+        return false
+    }
+    if std.text.contains(topic, "+") || std.text.contains(topic, "#") {
+        return false
+    }
+    let f_parts: Vec<str> = std.text.split(filter, "/")
+    let fn_len: u64 = f_parts.len()
+    let has_wc: bool = false
+    for i in 0u64..fn_len {
+        if f_parts[i] == "#" {
+            if i + 1u64 != fn_len {
+                return false
+            }
+            has_wc = true
+        } else if f_parts[i] == "+" {
+            has_wc = true
+        } else if std.text.contains(f_parts[i], "#") || std.text.contains(f_parts[i], "+") {
+            return false
+        }
+    }
+    if has_wc && topic.byte(0u64) == 36u8 {
+        return false
+    }
+    let t_parts: Vec<str> = std.text.split(topic, "/")
+    let tn: u64 = t_parts.len()
+    let i: u64 = 0u64
+    while i < fn_len {
+        if f_parts[i] == "#" {
+            return true
+        }
+        if i >= tn {
+            return false
+        }
+        if f_parts[i] != "+" && f_parts[i] != t_parts[i] {
+            return false
+        }
+        i += 1u64
+    }
+    i == tn
+}
+
+/// Returns true iff concrete `topic` strictly matches MQTT 3.1.1 `filter`.
+/// Rejects empty values, NUL/CR/LF, wildcards in `topic`, bare `"#"`/`"+"`,
+/// malformed wildcard segments, and `$`-prefixed topics matching wildcard filters.
+pub fn mqtt_topic_matches_filter(topic: str, filter: str) -> bool {
+    mqtt_topic_matches_filter_impl(topic, filter, false)
+}
+
+/// Returns true iff `topic` is permitted as a command topic under `allowed` and `denied` filters.
+/// Fails closed when `allowed` is empty, `topic` is invalid or `$`-prefixed, or any `denied` filter matches.
+pub fn mqtt_topic_allowed_by_policy(topic: str, allowed: Vec<str>, denied: Vec<str>) -> bool {
+    if topic.len() == 0u64 || mqtt_has_bad_ctrl(topic) || topic.byte(0u64) == 36u8 {
+        return false
+    }
+    if std.text.contains(topic, "+") || std.text.contains(topic, "#") {
+        return false
+    }
+    for i in 0u64..denied.len() {
+        if mqtt_topic_matches_filter_impl(topic, denied[i], true) {
+            return false
+        }
+    }
+    if allowed.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..allowed.len() {
+        if mqtt_topic_matches_filter_impl(topic, allowed[i], false) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff `component` is a safety-critical Home Assistant MQTT discovery component.
+priv fn emqt_is_critical_component(component: str) -> bool {
+    component == "lock"
+        || component == "cover"
+        || component == "alarm_control_panel"
+        || component == "valve"
+        || component == "siren"
+}
+
+/// Returns true iff `e` carries a critical component or accepted critical schema.
+priv fn emqt_entity_is_critical(e: EmqtEntity) -> bool {
+    emqt_is_critical_component(e.component)
+        || emqt_has_str(e.accepted, "lock@1")
+        || emqt_has_str(e.accepted, "cover@1")
+        || emqt_has_str(e.accepted, "alarm@1")
+        || emqt_has_str(e.accepted, "security_system@1")
+        || emqt_has_str(e.accepted, "alarm.control@1")
+        || emqt_has_str(e.accepted, "valve@1")
+        || emqt_has_str(e.accepted, "siren@1")
+}
+
+/// Returns true iff `e` configures `topic` on any command-topic slot.
+priv fn emqt_entity_uses_cmd_topic(e: EmqtEntity, topic: str) -> bool {
+    e.command_topic == topic
+        || e.brightness_command_topic == topic
+        || e.color_temp_command_topic == topic
+        || e.set_position_topic == topic
+        || e.percentage_command_topic == topic
+        || e.mode_command_topic == topic
+        || e.temp_command_topic == topic
+}
+
+/// Returns true iff another critical entity already uses `topic` as a command topic.
+priv fn emqt_topic_used_by_other_critical(entities: Vec<EmqtEntity>, self_uid: str, topic: str) -> bool {
+    if topic.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..entities.len() {
+        if entities[i].unique_id != self_uid
+            && emqt_entity_is_critical(entities[i])
+            && emqt_entity_uses_cmd_topic(entities[i], topic)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a discovered command topic against policy and critical-entity overlap, returning `""` on rejection.
+priv fn emqt_filter_disc_topic(
+    st: EmqtState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    component: str,
+    uid: str,
+    topic: str,
+) -> str {
+    if topic.len() == 0u64 {
+        return ""
+    }
+    let allowed: bool = mqtt_topic_allowed_by_policy(topic, st.allowed_command_topics, st.denied_command_topics)
+    let overlap: bool = !emqt_is_critical_component(component) && emqt_topic_used_by_other_critical(st.entities, uid, topic)
+    if !allowed || overlap {
+        fx.push(wrath_adapters.AdapterEffect.Log {
+            level: "warn"
+            message: "mqtt discovery rejected disallowed command topic '$topic' for '$uid'"
+        })
+        return ""
+    }
+    topic.clone()
+}
+
+/// Returns true iff non-critical entity `e` still has a command topic backing writable `schema`.
+priv fn emqt_schema_has_cmd_topic(e: EmqtEntity, schema: str) -> bool {
+    if schema == "on_off@1" || schema == "switch@1" {
+        return e.command_topic.len() > 0u64
+    }
+    if schema == "brightness@1" {
+        return e.brightness_command_topic.len() > 0u64 || (e.payload_schema == "json" && e.command_topic.len() > 0u64)
+    }
+    if schema == "color_temp@1" {
+        return e.color_temp_command_topic.len() > 0u64 || (e.payload_schema == "json" && e.command_topic.len() > 0u64)
+    }
+    if schema == "fan@1" {
+        return e.command_topic.len() > 0u64 || e.percentage_command_topic.len() > 0u64
+    }
+    if schema == "thermostat@1" || schema == "thermostat.request@1" {
+        return e.mode_command_topic.len() > 0u64 || e.temp_command_topic.len() > 0u64
+    }
+    false
+}
+
+/// Clears command-topic slots on existing non-critical entities that overlap `crit`,
+/// dropping any writable schemas in `accepted` whose backing topic was emptied and re-mounting them.
+priv fn emqt_strip_topics_from_non_critical(
+    mut st: EmqtState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    crit: EmqtEntity,
+) {
+    if !emqt_entity_is_critical(crit) {
+        return
+    }
+    let next: Vec<EmqtEntity> = Vec.with_capacity<EmqtEntity>(st.entities.len())
+    for i in 0u64..st.entities.len() {
+        let e: EmqtEntity = st.entities[i].clone()
+        if e.unique_id != crit.unique_id && !emqt_entity_is_critical(e) {
+            let changed: bool = false
+            if e.command_topic.len() > 0u64 && emqt_entity_uses_cmd_topic(crit, e.command_topic) {
+                e.command_topic = ""
+                changed = true
+            }
+            if e.brightness_command_topic.len() > 0u64 && emqt_entity_uses_cmd_topic(crit, e.brightness_command_topic) {
+                e.brightness_command_topic = ""
+                changed = true
+            }
+            if e.color_temp_command_topic.len() > 0u64 && emqt_entity_uses_cmd_topic(crit, e.color_temp_command_topic) {
+                e.color_temp_command_topic = ""
+                changed = true
+            }
+            if e.set_position_topic.len() > 0u64 && emqt_entity_uses_cmd_topic(crit, e.set_position_topic) {
+                e.set_position_topic = ""
+                changed = true
+            }
+            if e.percentage_command_topic.len() > 0u64 && emqt_entity_uses_cmd_topic(crit, e.percentage_command_topic) {
+                e.percentage_command_topic = ""
+                changed = true
+            }
+            if e.mode_command_topic.len() > 0u64 && emqt_entity_uses_cmd_topic(crit, e.mode_command_topic) {
+                e.mode_command_topic = ""
+                changed = true
+            }
+            if e.temp_command_topic.len() > 0u64 && emqt_entity_uses_cmd_topic(crit, e.temp_command_topic) {
+                e.temp_command_topic = ""
+                changed = true
+            }
+            if changed {
+                let kept: Vec<str> = Vec.with_capacity<str>(e.accepted.len())
+                for j in 0u64..e.accepted.len() {
+                    if emqt_schema_has_cmd_topic(e, e.accepted[j]) {
+                        kept.push(e.accepted[j].clone())
+                    }
+                }
+                e.accepted = move kept
+                fx.push(wrath_adapters.AdapterEffect.UnmountDevice { path: e.path.clone() })
+                fx.push(wrath_adapters.AdapterEffect.MountDevice {
+                    path: e.path.clone()
+                    display_name: e.name.clone()
+                    schemas_emitted: e.emitted.clone()
+                    schemas_accepted: e.accepted.clone()
+                    safety: if e.is_tasmota { wrath_traits.SafetyClass.Standard } else { emqt_safety_for(e.component) }
+                })
+            }
+        }
+        next.push(move e)
+    }
+    st.entities = move next
+}
+
+/// Re-checks command topic policy and critical-entity ownership before publishing an outbound MQTT command.
+priv fn emqt_pub_cmd(
+    st: EmqtState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    entity_uid: str,
+    entity_component: str,
+    topic: str,
+    qos: u8,
+    retain: bool,
+    body: str,
+) fails { wrath_adapters.AdapterError } {
+    if !mqtt_topic_allowed_by_policy(topic, st.allowed_command_topics, st.denied_command_topics) {
+        fail .InvalidCommand { detail: "command topic denied by policy" }
+    }
+    if !emqt_is_critical_component(entity_component) && emqt_topic_used_by_other_critical(st.entities, entity_uid, topic) {
+        fail .InvalidCommand { detail: "command topic owned by critical entity" }
+    }
+    emqt_pub(mut fx, topic, qos, retain, body)
+}

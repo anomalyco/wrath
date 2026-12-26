@@ -1,0 +1,332 @@
+namespace wrath_vault
+
+priv const VT_VAULT_AAD: str = "wrath-vault-v1"
+priv const VT_MAX_VAULT_BYTES: u64 = 16_777_216u64
+priv const VT_MAX_KEY_LEN: u64 = 128u64
+priv const VT_VAULT_FILE_MODE: u32 = 384u32
+
+priv fn vt_is_valid_key(key: str) -> bool {
+    let n: u64 = key.len()
+    if n == 0u64 || n > VT_MAX_KEY_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = key.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Rejects empty paths or paths containing NUL bytes.
+priv fn vt_check_path(path: str) fails { VaultError } {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        fail VaultError.IoFailed { detail: "vault path must not be empty" }
+    }
+    for i in 0u64..n {
+        if path.byte(i) == 0u8 {
+            fail VaultError.IoFailed { detail: "vault path must not contain NUL byte" }
+        }
+    }
+}
+
+/// Wipes every secret byte buffer stored inside snap.
+priv fn vt_wipe_snapshot(mut snap: VaultSnapshot) {
+    loop {
+        match snap.entries.try_pop() {
+            Option.Some { value: item } => {
+                wipe_bytes(mut item.value)
+            }
+            Option.None => break
+        }
+    }
+}
+
+priv fn vt_check_save_target(path: str) needs { std.sys.Fs } fails { VaultError } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match st_res {
+        Result.Ok { value: st } => {
+            if st.kind is std.sys.FileKind.Symlink {
+                fail VaultError.IoFailed { detail: "symlink refused" }
+            }
+            if !(st.kind is std.sys.FileKind.File) {
+                fail VaultError.IoFailed { detail: "vault path is not a regular file" }
+            }
+        }
+        Result.Err { error } => {
+            if !(error.kind is std.sys.IoKind.NotFound) {
+                fail VaultError.IoFailed { detail: "stat failed: $error" }
+            }
+        }
+    }
+}
+
+/// Returns an empty VaultSnapshot at the current version.
+pub fn vault_empty() -> VaultSnapshot {
+    VaultSnapshot {
+        version: ENVELOPE_VERSION
+        entries: Vec.new<SecretEntry>()
+    }
+}
+
+/// Inserts or replaces a secret entry by key.
+pub fn vault_set_secret(
+    mut snap: VaultSnapshot,
+    key: str,
+    move value: Vec<u8>,
+    description: str,
+    now_ns: i64,
+) fails { VaultError } {
+    if !vt_is_valid_key(key) {
+        let dropped: Vec<u8> = move value
+        wipe_bytes(mut dropped)
+        fail VaultError.InvalidKey { key: key.clone() }
+    }
+    let n: u64 = snap.entries.len()
+    for i in 0u64..n {
+        if std.crypto.ct_eq(snap.entries[i].key, key) {
+            let old: SecretEntry = try {
+                snap.entries.remove(i)?
+            } catch {
+                std.NotFound { .. } => {
+                    let dropped: Vec<u8> = move value
+                    wipe_bytes(mut dropped)
+                    fail VaultError.IoFailed { detail: "vault remove out of bounds" }
+                }
+            }
+            wipe_bytes(mut old.value)
+            let entry = SecretEntry {
+                key: key.clone()
+                value: move value
+                description: description.clone()
+                updated_at_ns: now_ns
+            }
+            try {
+                snap.entries.insert(i, move entry)?
+            } catch {
+                std.NotFound { .. } => fail VaultError.IoFailed { detail: "vault insert out of bounds" }
+            }
+            return
+        }
+    }
+    let insert_at: u64 = n
+    for i in 0u64..n {
+        if std.text.cmp(snap.entries[i].key, key) is std.Ordering.Greater {
+            insert_at = i
+            break
+        }
+    }
+    let entry = SecretEntry {
+        key: key.clone()
+        value: move value
+        description: description.clone()
+        updated_at_ns: now_ns
+    }
+    try {
+        snap.entries.insert(insert_at, move entry)?
+    } catch {
+        std.NotFound { .. } => fail VaultError.IoFailed { detail: "vault insert out of bounds" }
+    }
+}
+
+/// Deletes a secret entry by key, wiping its bytes. Returns true if removed.
+pub fn vault_delete_secret(mut snap: VaultSnapshot, key: str) -> bool {
+    let n: u64 = snap.entries.len()
+    for i in 0u64..n {
+        if std.crypto.ct_eq(snap.entries[i].key, key) {
+            let removed_opt: Option<SecretEntry> = snap.entries.try_remove(i)
+            match removed_opt {
+                Option.Some { value: removed } => {
+                    wipe_bytes(mut removed.value)
+                    return true
+                }
+                Option.None => return false
+            }
+        }
+    }
+    false
+}
+
+/// Lists non-secret metadata sorted by key.
+pub fn vault_list_meta(snap: VaultSnapshot) -> Vec<SecretMeta> {
+    let n: u64 = snap.entries.len()
+    let out: Vec<SecretMeta> = Vec.with_capacity<SecretMeta>(n)
+    for i in 0u64..n {
+        let meta = SecretMeta {
+            key: snap.entries[i].key.clone()
+            description: snap.entries[i].description.clone()
+            updated_at_ns: snap.entries[i].updated_at_ns
+        }
+        out.push(move meta)
+    }
+    out.sort_by(|a: SecretMeta, b: SecretMeta| -> std.Ordering { std.text.cmp(a.key, b.key) })
+    out
+}
+
+priv fn vt_vault_save_with_limit(
+    path: str,
+    snap: VaultSnapshot,
+    passphrase: [u8],
+    params: KdfParams,
+    max_bytes: u64,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    vt_check_path(path)?
+    kdf_params_validate(params)?
+    vt_validate_passphrase(passphrase)?
+    vt_check_save_target(path)?
+
+    let snap_json: str = std.json.encode<VaultSnapshot>(snap)
+    defer std.text.zeroize(mut snap_json)
+    if snap_json.len() > max_bytes {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+    let envelope: SealedEnvelope = seal_envelope(passphrase, snap_json, VT_VAULT_AAD, params)?
+    let env_json: str = std.json.encode<SealedEnvelope>(envelope)
+    if env_json.len() > max_bytes {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, VT_VAULT_FILE_MODE)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            fail VaultError.IoFailed { detail: "create temp file failed: $msg" }
+        }
+    }
+    let (tmp, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move af)
+
+    let notsup_kind: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+    let mode_res: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, VT_VAULT_FILE_MODE)
+    match mode_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            if error.kind != notsup_kind {
+                std.sys.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove_os(tmp)
+                fail VaultError.IoFailed { detail: "set_file_mode failed: $error" }
+            }
+        }
+    }
+
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, env_json)
+    match write_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            std.sys.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail VaultError.IoFailed { detail: "write temp file failed: $error" }
+        }
+    }
+
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    match close_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail VaultError.IoFailed { detail: "close temp file failed: $error" }
+        }
+    }
+
+    let check_res: Result<(), VaultError> = try vt_check_save_target(path)
+    match check_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail error
+        }
+    }
+
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(path)
+    let rename_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename_os(tmp.clone(), target_os)
+    match rename_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail VaultError.IoFailed { detail: "rename failed: $error" }
+        }
+    }
+}
+
+/// Atomically writes an encrypted vault file at path with mode 0600 (refusing envelopes > 16 MiB).
+pub fn vault_save(
+    path: str,
+    snap: VaultSnapshot,
+    passphrase: [u8],
+    params: KdfParams,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    vt_vault_save_with_limit(path, snap, passphrase, params, VT_MAX_VAULT_BYTES)?
+}
+
+priv fn vt_vault_load_with_limit(
+    path: str,
+    passphrase: [u8],
+    max_bytes: u64,
+) -> VaultSnapshot needs { std.sys.Fs } fails { VaultError } {
+    vt_check_path(path)?
+    vt_validate_passphrase(passphrase)?
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            fail VaultError.IoFailed { detail: "stat failed: $msg" }
+        }
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail VaultError.IoFailed { detail: "symlink refused" }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail VaultError.IoFailed { detail: "vault path is not a regular file" }
+    }
+    if st.len > max_bytes {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            fail VaultError.IoFailed { detail: "read failed: $msg" }
+        }
+    }
+    if raw.len() > max_bytes {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+    let raw_slice: [u8] = raw.view_of()
+    let envelope: SealedEnvelope = try {
+        std.json.decode_bytes<SealedEnvelope>(raw_slice)?
+    } catch {
+        std.json.Bad { .. } => fail VaultError.InvalidEnvelope { detail: "invalid sealed envelope json" }
+    }
+
+    let plain: Vec<u8> = open_envelope(passphrase, envelope, VT_VAULT_AAD)?
+    defer wipe_bytes(mut plain)
+
+    let plain_slice: [u8] = plain.view_of()
+    let snap: VaultSnapshot = try {
+        std.json.decode_bytes<VaultSnapshot>(plain_slice)?
+    } catch {
+        std.json.Bad { .. } => fail VaultError.InvalidEnvelope { detail: "invalid vault snapshot json" }
+    }
+    if snap.version != ENVELOPE_VERSION {
+        let bad_ver: u16 = snap.version
+        vt_wipe_snapshot(mut snap)
+        fail VaultError.UnsupportedVersion { version: bad_ver }
+    }
+    snap
+}
+
+/// Reads and decrypts a vault file from path (rejecting symlinks and files > 16 MiB).
+pub fn vault_load(path: str, passphrase: [u8]) -> VaultSnapshot needs { std.sys.Fs } fails { VaultError } {
+    vt_vault_load_with_limit(path, passphrase, VT_MAX_VAULT_BYTES)?
+}

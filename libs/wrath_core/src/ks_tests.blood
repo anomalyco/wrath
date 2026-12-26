@@ -1,0 +1,434 @@
+namespace wrath_core
+
+priv fn ks_thing(n: u64) -> ThingId {
+    ThingId { id: uuid_new(0u64, n) }
+}
+
+priv fn ks_event_id(n: u64) -> EventId {
+    EventId { id: uuid_new(0u64, n) }
+}
+
+priv fn ks_corr_id(n: u64) -> CorrelationId {
+    CorrelationId { id: uuid_new(0u64, n) }
+}
+
+priv fn ks_route_id(n: u64) -> RouteId {
+    RouteId { id: uuid_new(0u64, n) }
+}
+
+priv fn ks_principal(id: str, cls: SubscriberClass, allow_new_critical: bool) -> Principal {
+    Principal {
+        id: id.clone()
+        kind: PrincipalKind.Plugin
+        subscriber_class: cls
+        policy_active: false
+        allow_new_critical: allow_new_critical
+        allow_acting_for: false
+    }
+}
+
+priv fn ks_event(
+    path: str,
+    schema_name: str,
+    major: u16,
+    kind: EventKind,
+    origin: EventOrigin,
+    physical_control: bool,
+) -> Event {
+    Event {
+        id: ks_event_id(1u64)
+        bus_id: BusId { id: uuid_new(0u64, 1u64) }
+        kind: kind
+        path: ThingPath { raw: path.clone() }
+        thing_id: ks_thing(1u64)
+        schema: SchemaName { name: schema_name.clone(), major: major }
+        payload_json: "{}"
+        payload_hash_hex: "00"
+        timestamp_ns: 100i64
+        causality: Causality {
+            caused_by: Option<EventId>.None
+            correlation_id: Option<CorrelationId>.None
+            hop_count: 0u16
+            taint: Taint.Clean
+        }
+        provenance: Provenance {
+            principal_id: "actor"
+            origin: origin
+            physical_control: physical_control
+        }
+    }
+}
+
+priv fn ks_route(id: u64, subscriber_id: str, glob: str, schema: SchemaPattern) -> Route {
+    Route {
+        id: ks_route_id(id)
+        subscriber_id: subscriber_id.clone()
+        path_glob: PathGlob { raw: glob.clone() }
+        schema: schema.clone()
+    }
+}
+
+test "ks_taint_lattice_all_pairs" {
+    let c = Taint.Clean
+    let u = Taint.UserPrompted
+    let l = Taint.LlmGenerated
+    let e = Taint.ExternalUntrusted
+
+    assert !taint_is_untrusted(c)
+    assert taint_is_untrusted(u)
+    assert taint_is_untrusted(l)
+    assert taint_is_untrusted(e)
+
+    assert merge_taint(c, c) == c
+    assert merge_taint(c, u) == u
+    assert merge_taint(c, l) == l
+    assert merge_taint(c, e) == e
+
+    assert merge_taint(u, c) == u
+    assert merge_taint(u, u) == u
+    assert merge_taint(u, l) == l
+    assert merge_taint(u, e) == e
+
+    assert merge_taint(l, c) == l
+    assert merge_taint(l, u) == l
+    assert merge_taint(l, l) == l
+    assert merge_taint(l, e) == e
+
+    assert merge_taint(e, c) == e
+    assert merge_taint(e, u) == e
+    assert merge_taint(e, l) == e
+    assert merge_taint(e, e) == e
+}
+
+test "ks_causality_check_and_next" {
+    let root = Causality {
+        caused_by: Option<EventId>.None
+        correlation_id: Option<CorrelationId>.None
+        hop_count: 0u16
+        taint: Taint.Clean
+    }
+    check_causality(root, 0u16)?
+    check_causality(root, 16u16)?
+
+    let cid = ks_corr_id(42u64)
+    let ev1 = ks_event_id(10u64)
+    let c1 = next_causality(root, ev1, .Some(cid), Taint.UserPrompted)?
+    assert c1.hop_count == 1u16
+    assert c1.caused_by == .Some(ev1)
+    assert c1.correlation_id == .Some(cid)
+    assert c1.taint == Taint.UserPrompted
+
+    check_causality(c1, 1u16)?
+    let over = try {
+        check_causality(c1, 0u16)?
+        false
+    } catch {
+        CoreError.HopLimitExceeded { hops, max_hops } => hops == 1u16 && max_hops == 0u16,
+        _ => ?,
+    }
+    assert over
+
+    let ev2 = ks_event_id(11u64)
+    let c2 = next_causality(c1, ev2, Option<CorrelationId>.None, Taint.Clean)?
+    assert c2.hop_count == 2u16
+    assert c2.caused_by == .Some(ev2)
+    assert c2.correlation_id is .None
+    assert c2.taint == Taint.UserPrompted
+
+    let at_max = Causality {
+        caused_by: .Some(ev2)
+        correlation_id: Option<CorrelationId>.None
+        hop_count: 65535u16
+        taint: Taint.LlmGenerated
+    }
+    check_causality(at_max, 65535u16)?
+    let overflowed = try {
+        let _ = next_causality(at_max, ks_event_id(12u64), Option<CorrelationId>.None, Taint.Clean)?
+        false
+    } catch {
+        CoreError.HopLimitExceeded { hops, max_hops } => hops == 65535u16 && max_hops == 65535u16,
+        _ => ?,
+    }
+    assert overflowed
+}
+
+test "ks_route_allows_subscriber_classes" {
+    let trusted = ks_principal("t", SubscriberClass.Trusted, false)
+    let std_no = ks_principal("sn", SubscriberClass.Standard, false)
+    let std_yes = ks_principal("sy", SubscriberClass.Standard, true)
+    let restricted = ks_principal("r", SubscriberClass.Restricted, true)
+    let untrusted = ks_principal("u", SubscriberClass.Untrusted, true)
+
+    let local_fact = ks_event("/a/b", "on_off", 1u16, EventKind.Fact, EventOrigin.Local, false)
+    let ext_fact = ks_event("/a/b", "weather", 1u16, EventKind.Fact, EventOrigin.ExternalUntrusted, false)
+    let sys_kind = ks_event("/a/b", "clock_tick", 1u16, EventKind.System, EventOrigin.Local, false)
+    let sys_origin = ks_event("/a/b", "clock_tick", 1u16, EventKind.Fact, EventOrigin.System, false)
+    let phys_origin = ks_event("/a/b", "on_off", 1u16, EventKind.Fact, EventOrigin.Physical, false)
+    let phys_flag = ks_event("/a/b", "on_off", 1u16, EventKind.Fact, EventOrigin.Local, true)
+
+    assert route_allows_subscriber(trusted, local_fact, true)
+    assert route_allows_subscriber(trusted, ext_fact, true)
+    assert route_allows_subscriber(trusted, sys_kind, true)
+    assert route_allows_subscriber(trusted, phys_origin, true)
+
+    assert route_allows_subscriber(std_no, local_fact, false)
+    assert !route_allows_subscriber(std_no, local_fact, true)
+    assert route_allows_subscriber(std_yes, local_fact, true)
+
+    assert route_allows_subscriber(restricted, local_fact, false)
+    assert route_allows_subscriber(restricted, sys_kind, false)
+    assert route_allows_subscriber(restricted, phys_origin, false)
+    assert !route_allows_subscriber(restricted, local_fact, true)
+    assert !route_allows_subscriber(restricted, ext_fact, false)
+
+    assert route_allows_subscriber(untrusted, local_fact, false)
+    assert route_allows_subscriber(untrusted, ext_fact, false)
+    assert !route_allows_subscriber(untrusted, local_fact, true)
+    assert !route_allows_subscriber(untrusted, sys_kind, false)
+    assert !route_allows_subscriber(untrusted, sys_origin, false)
+    assert !route_allows_subscriber(untrusted, phys_origin, false)
+    assert !route_allows_subscriber(untrusted, phys_flag, false)
+}
+
+test "ks_route_matches_and_matching_ids" {
+    let ev = ks_event("/home/lamp", "on_off", 1u16, EventKind.Fact, EventOrigin.Local, false)
+
+    let r_any = ks_route(4u64, "std_yes", "/home/*", SchemaPattern.Any)
+    let r_exact = ks_route(1u64, "trusted", "/home/lamp", SchemaPattern.Exact { schema: SchemaName { name: "on_off", major: 1u16 } })
+    let r_fam = ks_route(2u64, "std_no", "/home/**", SchemaPattern.Family { name: "on_off" })
+    let r_missing = ks_route(3u64, "nobody", "/home/*", SchemaPattern.Any)
+    let r_bad_path = ks_route(5u64, "trusted", "/garage/*", SchemaPattern.Any)
+    let r_bad_schema = ks_route(6u64, "trusted", "/home/*", SchemaPattern.Prefix { prefix: "lock" })
+
+    assert route_matches(r_any, ev)
+    assert route_matches(r_exact, ev)
+    assert route_matches(r_fam, ev)
+    assert !route_matches(r_bad_path, ev)
+    assert !route_matches(r_bad_schema, ev)
+
+    let routes = std.BTreeMap.new<RouteId, Route>()
+    routes.insert(ks_route_id(4u64), move r_any)
+    routes.insert(ks_route_id(6u64), move r_bad_schema)
+    routes.insert(ks_route_id(2u64), move r_fam)
+    routes.insert(ks_route_id(3u64), move r_missing)
+    routes.insert(ks_route_id(1u64), move r_exact)
+    routes.insert(ks_route_id(5u64), move r_bad_path)
+
+    let principals = std.BTreeMap.new<str, Principal>()
+    let p_trusted = ks_principal("trusted", SubscriberClass.Trusted, false)
+    let p_std_no = ks_principal("std_no", SubscriberClass.Standard, false)
+    let p_std_yes = ks_principal("std_yes", SubscriberClass.Standard, true)
+    principals.insert("trusted", move p_trusted)
+    principals.insert("std_no", move p_std_no)
+    principals.insert("std_yes", move p_std_yes)
+
+    let normal = matching_route_ids(routes, principals, ev, false)
+    assert normal.len() == 3u64
+    assert normal[0] == ks_route_id(1u64)
+    assert normal[1] == ks_route_id(2u64)
+    assert normal[2] == ks_route_id(4u64)
+
+    let crit = matching_route_ids(routes, principals, ev, true)
+    assert crit.len() == 2u64
+    assert crit[0] == ks_route_id(1u64)
+    assert crit[1] == ks_route_id(4u64)
+}
+
+test "ks_causality_ring_bounded_eviction" {
+    let empty = causality_ring_new(0u64)
+    causality_ring_record(mut empty, ks_event_id(1u64))
+    assert !causality_ring_contains(empty, ks_event_id(1u64))
+    assert empty.order.len() == 0u64
+
+    let ring = causality_ring_new(3u64)
+    causality_ring_record(mut ring, ks_event_id(1u64))
+    causality_ring_record(mut ring, ks_event_id(2u64))
+    causality_ring_record(mut ring, ks_event_id(1u64))
+    assert ring.order.len() == 2u64
+
+    causality_ring_record(mut ring, ks_event_id(3u64))
+    assert ring.order.len() == 3u64
+    assert causality_ring_contains(ring, ks_event_id(1u64))
+    assert causality_ring_contains(ring, ks_event_id(2u64))
+    assert causality_ring_contains(ring, ks_event_id(3u64))
+
+    causality_ring_record(mut ring, ks_event_id(4u64))
+    assert ring.order.len() == 3u64
+    assert !causality_ring_contains(ring, ks_event_id(1u64))
+    assert causality_ring_contains(ring, ks_event_id(2u64))
+    assert causality_ring_contains(ring, ks_event_id(3u64))
+    assert causality_ring_contains(ring, ks_event_id(4u64))
+
+    causality_ring_record(mut ring, ks_event_id(1u64))
+    assert !causality_ring_contains(ring, ks_event_id(2u64))
+    assert causality_ring_contains(ring, ks_event_id(1u64))
+}
+
+test "ks_causality_ring_hops_and_eviction" {
+    let empty = causality_ring_new(0u64)
+    causality_ring_record_hop(mut empty, ks_event_id(1u64), 3u16)
+    assert causality_ring_hop(empty, ks_event_id(1u64)) is .None
+    assert empty.hops.len() == 0u64
+
+    let ring = causality_ring_new(2u64)
+    causality_ring_record_hop(mut ring, ks_event_id(1u64), 0u16)
+    causality_ring_record_hop(mut ring, ks_event_id(2u64), 5u16)
+    // Duplicate recording is a no-op and preserves the original hop count.
+    causality_ring_record_hop(mut ring, ks_event_id(1u64), 9u16)
+    assert causality_ring_hop(ring, ks_event_id(1u64)) == .Some(0u16)
+    assert causality_ring_hop(ring, ks_event_id(2u64)) == .Some(5u16)
+
+    // Evicting the oldest entry removes its hop entry too.
+    causality_ring_record_hop(mut ring, ks_event_id(3u64), 6u16)
+    assert !causality_ring_contains(ring, ks_event_id(1u64))
+    assert causality_ring_hop(ring, ks_event_id(1u64)) is .None
+    assert causality_ring_hop(ring, ks_event_id(2u64)) == .Some(5u16)
+    assert causality_ring_hop(ring, ks_event_id(3u64)) == .Some(6u16)
+    assert ring.hops.len() == 2u64
+}
+
+test "ks_causality_ring_taints_and_eviction" {
+    let empty = causality_ring_new(0u64)
+    ks_causality_ring_record_meta(mut empty, ks_event_id(1u64), 1u16, Taint.LlmGenerated)
+    assert ks_causality_ring_taint(empty, ks_event_id(1u64)) is .None
+    assert empty.taints.len() == 0u64
+
+    let ring = causality_ring_new(2u64)
+    ks_causality_ring_record_meta(mut ring, ks_event_id(1u64), 0u16, Taint.LlmGenerated)
+    ks_causality_ring_record_meta(mut ring, ks_event_id(2u64), 2u16, Taint.ExternalUntrusted)
+    // Duplicate recording is a no-op and preserves original hop and taint.
+    ks_causality_ring_record_meta(mut ring, ks_event_id(1u64), 0u16, Taint.Clean)
+    assert ks_causality_ring_taint(ring, ks_event_id(1u64)) == .Some(Taint.LlmGenerated)
+    assert ks_causality_ring_taint(ring, ks_event_id(2u64)) == .Some(Taint.ExternalUntrusted)
+
+    ks_causality_ring_record_meta(mut ring, ks_event_id(3u64), 3u16, Taint.UserPrompted)
+    assert ks_causality_ring_taint(ring, ks_event_id(1u64)) is .None
+    assert causality_ring_hop(ring, ks_event_id(1u64)) is .None
+    assert ks_causality_ring_taint(ring, ks_event_id(3u64)) == .Some(Taint.UserPrompted)
+    assert ring.taints.len() == 2u64
+}
+
+test "ks_correlation_ring_seen_or_insert" {
+    let zero = correlation_ring_new(0u64)
+    assert !correlation_ring_seen_or_insert(mut zero, ks_corr_id(1u64))
+    assert zero.order.len() == 0u64
+
+    let ring = correlation_ring_new(2u64)
+    assert !correlation_ring_seen_or_insert(mut ring, ks_corr_id(1u64))
+    assert correlation_ring_seen_or_insert(mut ring, ks_corr_id(1u64))
+    assert !correlation_ring_seen_or_insert(mut ring, ks_corr_id(2u64))
+    assert correlation_ring_seen_or_insert(mut ring, ks_corr_id(1u64))
+    assert ring.order.len() == 2u64
+
+    assert !correlation_ring_seen_or_insert(mut ring, ks_corr_id(3u64))
+    assert !correlation_ring_seen_or_insert(mut ring, ks_corr_id(1u64))
+    assert !correlation_ring_seen_or_insert(mut ring, ks_corr_id(2u64))
+}
+
+test "ks_rate_limiter_fixed_window" {
+    let rl = rate_limiter_new()
+    let g1 = uuid_new(0u64, 1u64)
+    let g2 = uuid_new(0u64, 2u64)
+
+    assert !rate_limiter_allow(mut rl, g1, 0u32, 1000i64, 10i64)
+    assert !rate_limiter_allow(mut rl, g1, 0u32, 0i64, 10i64)
+
+    assert rate_limiter_allow(mut rl, g1, 2u32, 100i64, 1000i64)
+    assert rate_limiter_allow(mut rl, g1, 2u32, 100i64, 1050i64)
+    assert !rate_limiter_allow(mut rl, g1, 2u32, 100i64, 1099i64)
+
+    // Separate grant is unaffected.
+    assert rate_limiter_allow(mut rl, g2, 1u32, 100i64, 1050i64)
+    assert !rate_limiter_allow(mut rl, g2, 1u32, 100i64, 1060i64)
+
+    // Backwards clock does not reset current window.
+    assert !rate_limiter_allow(mut rl, g1, 2u32, 100i64, 900i64)
+
+    // Exact boundary resets window.
+    assert rate_limiter_allow(mut rl, g1, 2u32, 100i64, 1100i64)
+
+    // Non-positive window always resets when max_per_window > 0.
+    assert rate_limiter_allow(mut rl, g2, 1u32, 0i64, 1060i64)
+    assert rate_limiter_allow(mut rl, g2, 1u32, -5i64, 1060i64)
+
+    // Extreme i64 spans do not trap on subtraction overflow.
+    let g3 = uuid_new(0u64, 3u64)
+    assert rate_limiter_allow(mut rl, g3, 1u32, 10i64, std.i64.MIN)
+    assert rate_limiter_allow(mut rl, g3, 1u32, 10i64, std.i64.MAX)
+    assert !rate_limiter_allow(mut rl, g3, 1u32, 10i64, std.i64.MIN)
+}
+
+test "ks_last_word_fence_and_suppression" {
+    let lw = last_word_new()
+    let t = ks_thing(7u64)
+    assert last_word_len(lw) == 0u64
+    assert !last_word_should_suppress(lw, t, "on_off@1", "aa")
+    assert !last_word_confirm_fact(mut lw, t, WordStamp { seq: 1u64 }, "on_off@1", "aa", 10i64)
+
+    let s1 = last_word_command_started(mut lw, t, 10i64)
+    assert s1.seq == 1u64
+    assert last_word_len(lw) == 1u64
+    // Unconfirmed command never suppresses retries.
+    assert !last_word_should_suppress(lw, t, "on_off@1", "aa")
+
+    assert last_word_confirm_fact(mut lw, t, s1, "on_off@1", "aa", 20i64)
+    assert last_word_should_suppress(lw, t, "on_off@1", "aa")
+    assert !last_word_should_suppress(lw, t, "on_off@1", "bb")
+    assert !last_word_should_suppress(lw, t, "lock@1", "aa")
+
+    // Re-confirming the same stamp is rejected as stale.
+    assert !last_word_confirm_fact(mut lw, t, s1, "on_off@1", "aa", 25i64)
+
+    // Starting a new command preserves confirmed_seq and lifts suppression.
+    let s2 = last_word_command_started(mut lw, t, 30i64)
+    assert s2.seq == 2u64
+    assert !last_word_should_suppress(lw, t, "on_off@1", "aa")
+
+    // Stale stamp from before s2 is rejected and never restores suppression.
+    assert !last_word_confirm_fact(mut lw, t, s1, "on_off@1", "aa", 35i64)
+    assert !last_word_should_suppress(lw, t, "on_off@1", "aa")
+
+    // Confirming current stamp restores suppression.
+    assert last_word_confirm_fact(mut lw, t, s2, "on_off@1", "bb", 40i64)
+    assert last_word_should_suppress(lw, t, "on_off@1", "bb")
+    assert !last_word_should_suppress(lw, t, "on_off@1", "aa")
+}
+
+test "ks_last_word_eviction_at_cap_and_tiebreak" {
+    let lw = last_word_new()
+    let ts: i64 = 1000i64
+    for i in 0u64..LAST_WORD_MAX_DEVICES {
+        let tid = ks_thing(i + 1u64)
+        let stamp_ts: i64 = if i == 2u64 {
+            50i64
+        } else if i == 0u64 || i == 1u64 {
+            100i64
+        } else {
+            ts
+        }
+        ts += 1i64
+        let st = last_word_command_started(mut lw, tid, stamp_ts)
+        if i <= 2u64 {
+            assert last_word_confirm_fact(mut lw, tid, st, "s@1", "h", stamp_ts)
+        }
+    }
+    assert last_word_len(lw) == LAST_WORD_MAX_DEVICES
+
+    // Updating an existing entry at capacity does not evict anyone.
+    let _ = last_word_command_started(mut lw, ks_thing(10u64), 9000i64)
+    assert last_word_len(lw) == LAST_WORD_MAX_DEVICES
+    assert last_word_should_suppress(lw, ks_thing(3u64), "s@1", "h")
+
+    // Inserting a new entry evicts strictly smallest updated_at_ns (thing 3 at 50).
+    let _ = last_word_command_started(mut lw, ks_thing(5000u64), 20000i64)
+    assert last_word_len(lw) == LAST_WORD_MAX_DEVICES
+    assert !last_word_should_suppress(lw, ks_thing(3u64), "s@1", "h")
+    assert last_word_should_suppress(lw, ks_thing(1u64), "s@1", "h")
+    assert last_word_should_suppress(lw, ks_thing(2u64), "s@1", "h")
+
+    // Tie at updated_at_ns == 100 evicts smallest ThingId (thing 1 before thing 2).
+    let _ = last_word_command_started(mut lw, ks_thing(5001u64), 20001i64)
+    assert last_word_len(lw) == LAST_WORD_MAX_DEVICES
+    assert !last_word_should_suppress(lw, ks_thing(1u64), "s@1", "h")
+    assert last_word_should_suppress(lw, ks_thing(2u64), "s@1", "h")
+}

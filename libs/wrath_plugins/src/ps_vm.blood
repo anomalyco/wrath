@@ -1,0 +1,489 @@
+/// Pure-Blood PsychoScript sandboxed VM wrapper for Wrath single-file JS plugins.
+///
+/// Replaces the vendored QuickJS-NG C runtime with `pkg/psychoscript` (`caps: []`, zero FFI).
+/// Each `PlPsVm` owns a persistent `ps.Runtime` session and a bounded outbox of JSON messages
+/// posted synchronously by JS via `__wrath_host_post`. Cryptographic randomness flows through
+/// `__wrath_random_hex` backed directly by `std.sys.Random`.
+namespace wrath_plugins
+
+pub const PL_PS_MEM_MIN_BYTES: u64 = 1_048_576u64
+pub const PL_PS_MEM_DEFAULT_BYTES: u64 = 8_388_608u64
+pub const PL_PS_MEM_MAX_BYTES: u64 = 16_777_216u64
+pub const PL_PS_MAX_PLUGIN_SRC_BYTES: u64 = 262_144u64
+pub const PL_PS_MAX_SRC_BYTES: u64 = 524_288u64
+pub const PL_PS_MAX_RESULT_BYTES: u64 = 262_144u64
+pub const PL_PS_MAX_OUTBOX_BYTES: u64 = 1_048_576u64
+pub const PL_PS_MAX_OUTBOX_ITEMS: u64 = 1024u64
+pub const PL_PS_MAX_INBOX_BYTES: u64 = 1_048_576u64
+pub const PL_PS_MAX_STEPS: u64 = 5_000_000u64
+pub const PL_PS_MAX_OBJECTS: u64 = 65_536u64
+pub const PL_PS_MAX_STRINGS: u64 = 65_536u64
+pub const PL_PS_MAX_VALUE_DEPTH: u32 = 32u32
+
+// PsychoScript `Diagnostic.kind` codes (from `pkg/psychoscript/src/diagnostic.blood`).
+priv const PL_PS_DIAG_TIMEOUT: u8 = 3u8
+priv const PL_PS_DIAG_SLICE: u8 = 4u8
+priv const PL_PS_DIAG_MEMORY: u8 = 5u8
+priv const PL_PS_DIAG_STEP: u8 = 6u8
+priv const PL_PS_DIAG_OBJECT_LIMIT: u8 = 10u8
+priv const PL_PS_DIAG_STRING_LIMIT: u8 = 11u8
+priv const PL_PS_DIAG_RESULT_LIMIT: u8 = 12u8
+
+/// Owned handle to a confined PsychoScript VM session and its buffered JSON outbox.
+pub struct PlPsVm {
+    priv rt: Option<ps.Runtime> = Option<ps.Runtime>.None
+    priv outbox: Vec<str> = []
+    priv outbox_bytes: u64 = 0u64
+    priv outbox_overflow: bool = false
+    priv plan_mode: bool = false
+    pub mem_limit_bytes: u64 = PL_PS_MEM_DEFAULT_BYTES
+    pub is_open: bool = false
+}
+
+priv struct PlPsOutboxState {
+    items: Vec<str>
+    bytes: u64
+    overflow: bool
+}
+
+priv service PlPsOutbox {
+    fn post(msg: str) -> bool
+    fn take_all() -> PlPsOutboxState
+}
+
+priv fn pl_ps_ob_post(store: std.sync.Shared<std.sync.Mutex<PlPsOutboxState>>, msg: str) -> bool {
+    std.sync.Shared.with_mutex<PlPsOutboxState, bool>(store, |mut st: PlPsOutboxState| -> bool {
+        let next = std.u64.saturating_add(st.bytes, std.u64.saturating_add(msg.len(), 1u64))
+        if st.items.len() >= PL_PS_MAX_OUTBOX_ITEMS || next > PL_PS_MAX_OUTBOX_BYTES {
+            st.overflow = true
+            return false
+        }
+        st.items.push(msg.clone())
+        st.bytes = next
+        true
+    })
+}
+
+priv fn pl_ps_ob_take(store: std.sync.Shared<std.sync.Mutex<PlPsOutboxState>>) -> PlPsOutboxState {
+    std.sync.Shared.with_mutex<PlPsOutboxState, PlPsOutboxState>(store, |mut st: PlPsOutboxState| -> PlPsOutboxState {
+        let items = std.mem.take(mut st.items)
+        let bytes = st.bytes
+        let overflow = st.overflow
+        st.bytes = 0u64
+        st.overflow = false
+        PlPsOutboxState { items: move items, bytes: bytes, overflow: overflow }
+    })
+}
+
+priv layer PlPsMemOutbox(): PlPsOutbox {
+    let store: std.sync.Shared<std.sync.Mutex<PlPsOutboxState>> = std.sync.Shared.new_mutex<PlPsOutboxState>(
+        PlPsOutboxState { items: [], bytes: 0u64, overflow: false }
+    )
+    fn post(msg: str) -> bool { pl_ps_ob_post(store, msg) }
+    fn take_all() -> PlPsOutboxState { pl_ps_ob_take(store) }
+}
+
+priv layer PlPsHost: ps.Host needs { PlPsOutbox, std.sys.Random } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "__wrath_host_post" {
+            if args.len() != 1u64 {
+                return ps.Return.Fail { failure: ps.failure("TypeError", "__wrath_host_post requires 1 argument") }
+            }
+            let .Str { value, .. } = args[0u64] else {
+                return ps.Return.Fail { failure: ps.failure("TypeError", "__wrath_host_post argument must be a JSON string") }
+            }
+            if value.len() == 0u64 || value.contains("\u{0}") {
+                return ps.Return.Fail { failure: ps.failure("TypeError", "__wrath_host_post argument must be non-empty NUL-free JSON") }
+            }
+            match (try std.json.decode_value_bytes(value, PL_PS_MAX_VALUE_DEPTH.to_u64())) {
+                Result.Ok { value: std.json.Value.Object { .. } } => {}
+                Result.Ok { .. } | Result.Err { .. } => {
+                    return ps.Return.Fail { failure: ps.failure("TypeError", "__wrath_host_post argument must be a single JSON object") }
+                }
+            }
+            if !PlPsOutbox.post(value) {
+                return ps.Return.Fail { failure: ps.failure("RangeError", "outbox capacity exceeded") }
+            }
+            return ps.Return.Value { value: ps.Value.Undefined }
+        }
+        if name == "__wrath_random_hex" {
+            if args.len() != 1u64 {
+                return ps.Return.Fail { failure: ps.failure("TypeError", "__wrath_random_hex requires 1 argument") }
+            }
+            let .Number { value } = args[0u64] else {
+                return ps.Return.Fail { failure: ps.failure("TypeError", "__wrath_random_hex length must be a number") }
+            }
+            if value < 1.0f64 || value > 1024.0f64 {
+                return ps.Return.Fail { failure: ps.failure("RangeError", "__wrath_random_hex length must be in 1..1024") }
+            }
+            let n: u64 = value.to_u64()
+            if n.to_f64() != value {
+                return ps.Return.Fail { failure: ps.failure("RangeError", "__wrath_random_hex length must be an integer") }
+            }
+            let raw_res = try std.sys.Random.bytes(n)
+            let raw = match move raw_res {
+                Result.Ok { value: bs } => move bs
+                Result.Err { .. } => {
+                    return ps.Return.Fail { failure: ps.failure("HostFailure", "CSPRNG unavailable") }
+                }
+            }
+            let hex = std.enc.hex_str(raw.view_of())
+            return ps.Return.Value { value: ps.str(hex) }
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unknown host function: ${name}") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("ReferenceError", "host namespaces are disabled") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ReferenceError", "module imports are disabled") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+priv fn pl_ps_clamp_mem(req: u64) -> u64 {
+    if req == 0u64 {
+        return PL_PS_MEM_DEFAULT_BYTES
+    }
+    if req < PL_PS_MEM_MIN_BYTES {
+        return PL_PS_MEM_MIN_BYTES
+    }
+    if req > PL_PS_MEM_MAX_BYTES {
+        return PL_PS_MEM_MAX_BYTES
+    }
+    req
+}
+
+priv fn pl_ps_make_limits(mem_bytes: u64, timeout_ms: u64) -> ps.VmLimits {
+    let eff_timeout: u64 = if timeout_ms == 0u64 { 500u64 } else { timeout_ms }
+    let lim: ps.VmLimits = ps.diag_limits_default()
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = mem_bytes
+    lim.max_array_length = mem_bytes / 16u64
+    lim.max_source_bytes = PL_PS_MAX_SRC_BYTES
+    lim.has_max_result_bytes = true
+    lim.max_result_bytes = PL_PS_MAX_RESULT_BYTES
+    lim.has_max_output_bytes = true
+    lim.max_output_bytes = 0u64
+    lim.has_timeout_ms = true
+    lim.timeout_ms = eff_timeout
+    lim.has_slice_ms = true
+    lim.slice_ms = eff_timeout
+    lim.has_max_steps = true
+    lim.max_steps = PL_PS_MAX_STEPS
+    lim.has_max_objects = true
+    lim.max_objects = PL_PS_MAX_OBJECTS
+    lim.has_max_strings = true
+    lim.max_strings = PL_PS_MAX_STRINGS
+    lim.max_value_depth = PL_PS_MAX_VALUE_DEPTH
+    lim
+}
+
+priv fn pl_ps_apply_limits(
+    mut rt: ps.Runtime,
+    mem_bytes: u64,
+    timeout_ms: u64,
+    plugin_id: str,
+) fails { PluginError } {
+    if ps.rt_set_limits(mut rt, pl_ps_make_limits(mem_bytes, timeout_ms)) is .Some(msg) {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: invalid VM limits: ${msg}" }
+    }
+}
+
+priv fn pl_ps_remaining_ms(start_ns: u64, budget_ms: u64, plugin_id: str) -> u64
+    needs { std.sys.Clock }
+    fails { PluginError }
+{
+    let budget_ns: u64 = std.u64.saturating_mul(budget_ms, 1_000_000u64)
+    let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), start_ns)
+    if elapsed_ns >= budget_ns {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS timeout: budget exceeded" }
+    }
+    let rem_ms: u64 = (budget_ns - elapsed_ns) / 1_000_000u64
+    if rem_ms == 0u64 { 1u64 } else { rem_ms }
+}
+
+priv fn pl_ps_map_outcome_err(out: ps.OutcomeData, plugin_id: str) -> PluginError {
+    let k = out.error.kind
+    let msg = out.error.message
+    if k == PL_PS_DIAG_TIMEOUT || k == PL_PS_DIAG_SLICE || k == PL_PS_DIAG_STEP {
+        return PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS timeout: ${msg}" }
+    }
+    if k == PL_PS_DIAG_MEMORY
+        || k == PL_PS_DIAG_OBJECT_LIMIT
+        || k == PL_PS_DIAG_STRING_LIMIT
+        || k == PL_PS_DIAG_RESULT_LIMIT
+        || msg.contains("array length")
+        || msg.contains("Array length")
+        || msg.contains("Invalid array length")
+        || msg.contains("out of memory")
+        || msg.contains("memory limit")
+    {
+        return PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS out of memory: ${msg}" }
+    }
+    PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS exception: ${msg}" }
+}
+
+priv fn pl_ps_clear_outbox(mut vm: PlPsVm) {
+    vm.outbox = []
+    vm.outbox_bytes = 0u64
+    vm.outbox_overflow = false
+}
+
+priv fn pl_ps_merge_outbox(mut vm: PlPsVm, batch: PlPsOutboxState) {
+    if batch.overflow {
+        vm.outbox_overflow = true
+        return
+    }
+    for item in batch.items {
+        let next = std.u64.saturating_add(vm.outbox_bytes, std.u64.saturating_add(item.len(), 1u64))
+        if vm.outbox.len() >= PL_PS_MAX_OUTBOX_ITEMS || next > PL_PS_MAX_OUTBOX_BYTES {
+            vm.outbox_overflow = true
+            break
+        }
+        vm.outbox.push(item.clone())
+        vm.outbox_bytes = next
+    }
+}
+
+priv fn pl_ps_new_inner(mem_limit_bytes: u64, plan_mode: bool) -> PlPsVm
+    needs { std.sys.Clock }
+    fails { PluginError }
+{
+    let mem = pl_ps_clamp_mem(mem_limit_bytes)
+    let rt: ps.Runtime = ps.rt_new()
+    pl_ps_apply_limits(mut rt, mem, 500u64, "vm")?
+    ps.rt_set_modules_enabled(mut rt, false)
+    if plan_mode {
+        ps.rt_set_plan_mode(
+            mut rt,
+            true,
+            "clock disabled during spec extraction",
+            "random disabled during spec extraction",
+        )
+    } else {
+        ps.rt_register_host_fn(mut rt, "__wrath_host_post", 1u32, ps.HOST_FLAG_SYNC | ps.HOST_FLAG_BLOOD, 0u64, 0u64)
+        ps.rt_register_host_fn(mut rt, "__wrath_random_hex", 1u32, ps.HOST_FLAG_SYNC | ps.HOST_FLAG_BLOOD, 0u64, 0u64)
+    }
+    PlPsVm {
+        rt: Option<ps.Runtime>.Some(move rt)
+        outbox: []
+        outbox_bytes: 0u64
+        outbox_overflow: false
+        plan_mode: plan_mode
+        mem_limit_bytes: mem
+        is_open: true
+    }
+}
+
+/// Allocates a new closed-session PsychoScript VM with bounded heap, array, and output limits.
+pub fn pl_ps_new(mem_limit_bytes: u64) -> PlPsVm needs { std.sys.Clock } fails { PluginError } {
+    pl_ps_new_inner(mem_limit_bytes, false)?
+}
+
+/// Allocates a deterministic plan-mode PsychoScript VM with no host functions, clock, or RNG.
+pub fn pl_ps_new_plan(mem_limit_bytes: u64) -> PlPsVm needs { std.sys.Clock } fails { PluginError } {
+    pl_ps_new_inner(mem_limit_bytes, true)?
+}
+
+/// Lowers ES module syntax to CommonJS via PsychoScript's AST lowerer, rejecting any imports.
+priv fn pl_ps_lower_plugin_module(src: str, plugin_id: str) -> str fails { PluginError } {
+    if src.len() > PL_PS_MAX_PLUGIN_SRC_BYTES || src.contains("\u{0}") {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS source invalid or exceeds limit" }
+    }
+    let lowered = ps.ps_lower_esm_to_cjs(src, false, PL_PS_MAX_SRC_BYTES)
+    if !lowered.ok {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS exception: ${lowered.error}" }
+    }
+    if lowered.deps.len() > 0u64 {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS exception: module imports are not allowed (${lowered.deps[0u64].specifier})" }
+    }
+    if lowered.code.len() > PL_PS_MAX_SRC_BYTES {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS lowered source exceeds limit" }
+    }
+    lowered.code
+}
+
+/// Starts the persistent PsychoScript session from `source`, removes sensitive ambient globals
+/// before invoking `init()`, and discards any outbox entries emitted during startup.
+priv fn pl_ps_start_session(
+    mut vm: PlPsVm,
+    source: str,
+    timeout_ms: u64,
+    plugin_id: str,
+) needs { std.sys.Clock, std.sys.Random } fails { PluginError } {
+    if !vm.is_open {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS VM is closed" }
+    }
+    if source.len() > PL_PS_MAX_SRC_BYTES || source.contains("\u{0}") {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS session source invalid or exceeds limit" }
+    }
+    let eff_budget: u64 = if timeout_ms == 0u64 { 500u64 } else { timeout_ms }
+    let start_ns: u64 = std.sys.Clock.now()
+    let rt_opt = std.mem.take(mut vm.rt)
+    let Option.Some(rt_raw) = move rt_opt else {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS VM runtime missing" }
+    }
+    let rt = move rt_raw
+    match (try pl_ps_apply_limits(mut rt, vm.mem_limit_bytes, eff_budget, plugin_id)) {
+        Result.Ok { .. } => {}
+        Result.Err { error: err } => {
+            vm.rt = Option<ps.Runtime>.Some(move rt)
+            fail err
+        }
+    }
+    let out: ps.OutcomeData = if vm.plan_mode {
+        provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            ps.rt_session_start(mut rt, source)
+        }
+    } else {
+        provide { PlPsMemOutbox, PlPsHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            let r = ps.rt_session_start(mut rt, source)
+            let _ = PlPsOutbox.take_all()
+            r
+        }
+    }
+    ps.rt_clear_global(mut rt, "__wrath_host_post")
+    ps.rt_clear_global(mut rt, "__wrath_random_hex")
+    ps.rt_clear_global(mut rt, "require")
+    ps.rt_clear_global(mut rt, "__ps_module")
+    ps.rt_clear_global(mut rt, "console")
+    ps.rt_clear_global(mut rt, "crypto")
+    if !out.ok {
+        vm.rt = Option<ps.Runtime>.Some(move rt)
+        pl_ps_clear_outbox(mut vm)
+        fail pl_ps_map_outcome_err(out, plugin_id)
+    }
+    let rem_ms: u64 = match (try pl_ps_remaining_ms(start_ns, eff_budget, plugin_id)) {
+        Result.Ok { value } => value
+        Result.Err { error: err } => {
+            vm.rt = Option<ps.Runtime>.Some(move rt)
+            pl_ps_clear_outbox(mut vm)
+            fail err
+        }
+    }
+    match (try pl_ps_apply_limits(mut rt, vm.mem_limit_bytes, rem_ms, plugin_id)) {
+        Result.Ok { .. } => {}
+        Result.Err { error: err } => {
+            vm.rt = Option<ps.Runtime>.Some(move rt)
+            pl_ps_clear_outbox(mut vm)
+            fail err
+        }
+    }
+    let init_out: ps.OutcomeData = if vm.plan_mode {
+        provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            ps.rt_session_call(mut rt, "init", "[]")
+        }
+    } else {
+        provide { PlPsMemOutbox, PlPsHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            let r = ps.rt_session_call(mut rt, "init", "[]")
+            let _ = PlPsOutbox.take_all()
+            r
+        }
+    }
+    vm.rt = Option<ps.Runtime>.Some(move rt)
+    if !init_out.ok {
+        pl_ps_clear_outbox(mut vm)
+        fail pl_ps_map_outcome_err(init_out, plugin_id)
+    }
+}
+
+/// Invokes a named exported session function with a JSON array of arguments and returns `value_json`.
+priv fn pl_ps_call(
+    mut vm: PlPsVm,
+    fn_name: str,
+    args_json: str,
+    timeout_ms: u64,
+    plugin_id: str,
+) -> str needs { std.sys.Clock, std.sys.Random } fails { PluginError } {
+    if !vm.is_open {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS VM is closed" }
+    }
+    let rt_opt = std.mem.take(mut vm.rt)
+    let Option.Some(rt_raw) = move rt_opt else {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS VM runtime missing" }
+    }
+    let rt = move rt_raw
+    match (try pl_ps_apply_limits(mut rt, vm.mem_limit_bytes, timeout_ms, plugin_id)) {
+        Result.Ok { .. } => {}
+        Result.Err { error: err } => {
+            vm.rt = Option<ps.Runtime>.Some(move rt)
+            fail err
+        }
+    }
+    let out: ps.OutcomeData = if vm.plan_mode {
+        provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            ps.rt_session_call(mut rt, fn_name, args_json)
+        }
+    } else {
+        provide { PlPsMemOutbox, PlPsHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            let r = ps.rt_session_call(mut rt, fn_name, args_json)
+            let batch = PlPsOutbox.take_all()
+            if r.ok {
+                pl_ps_merge_outbox(mut vm, batch)
+            } else {
+                pl_ps_clear_outbox(mut vm)
+            }
+            r
+        }
+    }
+    vm.rt = Option<ps.Runtime>.Some(move rt)
+    if !out.ok {
+        pl_ps_clear_outbox(mut vm)
+        fail pl_ps_map_outcome_err(out, plugin_id)
+    }
+    out.value_json
+}
+
+/// Delivers `inbox_json` to the session's `deliver` export, checks for deferred async failures,
+/// and drains all buffered outbox messages as a JSON array within a single `timeout_ms` budget.
+priv fn pl_ps_step(
+    mut vm: PlPsVm,
+    inbox_json: str,
+    timeout_ms: u64,
+    plugin_id: str,
+) -> str needs { std.sys.Clock, std.sys.Random } fails { PluginError } {
+    if inbox_json.len() > PL_PS_MAX_INBOX_BYTES || inbox_json.contains("\u{0}") {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS inbox invalid or exceeds limit" }
+    }
+    let eff_budget: u64 = if timeout_ms == 0u64 { 500u64 } else { timeout_ms }
+    let start_ns: u64 = std.sys.Clock.now()
+    let args: str = "[${std.json.encode<str>(inbox_json)}]"
+    let _ = pl_ps_call(mut vm, "deliver", args, eff_budget, plugin_id)?
+    let rem_ms: u64 = match (try pl_ps_remaining_ms(start_ns, eff_budget, plugin_id)) {
+        Result.Ok { value } => value
+        Result.Err { error: err } => {
+            pl_ps_clear_outbox(mut vm)
+            fail err
+        }
+    }
+    let _ = pl_ps_call(mut vm, "check", "[]", rem_ms, plugin_id)?
+    let items = std.mem.take(mut vm.outbox)
+    let overflow = vm.outbox_overflow
+    vm.outbox_bytes = 0u64
+    vm.outbox_overflow = false
+    if overflow {
+        fail PluginError.InvalidSpec { detail: "plugin ${plugin_id}: JS outbox overflow" }
+    }
+    if items.len() == 0u64 {
+        return "[]"
+    }
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+/// Closes `vm` and releases its underlying `ps.Runtime` and outbox (idempotent).
+pub fn pl_ps_free(mut vm: PlPsVm) {
+    vm.rt = Option<ps.Runtime>.None
+    pl_ps_clear_outbox(mut vm)
+    vm.is_open = false
+}

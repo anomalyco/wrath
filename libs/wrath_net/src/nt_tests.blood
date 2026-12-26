@@ -1,0 +1,1530 @@
+namespace wrath_net
+
+/// Builds a minimal default-deny EgressPolicy with the given rules.
+priv fn nt_test_policy(
+    move rules: Vec<wrath_core.EgressRule>,
+    allow_loopback: bool,
+    allow_localhost_name: bool,
+) -> wrath_sdk.EgressPolicy {
+    wrath_sdk.EgressPolicy {
+        rules: move rules
+        allow_localhost_name: allow_localhost_name
+        allow_loopback: allow_loopback
+        max_hosts: 0u32
+        connect_timeout_ms: 2000u64
+        request_timeout_ms: 2000u64
+    }
+}
+
+/// Builds an EgressRule matching an exact host, port, and scheme.
+priv fn nt_rule_exact(host: str, port: u16, scheme: str) -> wrath_core.EgressRule {
+    wrath_core.EgressRule {
+        host: wrath_core.HostPattern.Exact { host: host.clone() }
+        port: port
+        scheme: scheme.clone()
+    }
+}
+
+/// Builds an EgressRule matching an IP literal, port, and scheme.
+priv fn nt_rule_ip(addr: str, port: u16, scheme: str) -> wrath_core.EgressRule {
+    wrath_core.EgressRule {
+        host: wrath_core.HostPattern.Ip { addr: addr.clone() }
+        port: port
+        scheme: scheme.clone()
+    }
+}
+
+/// Builds a basic PluginNetPolicy for triangle guard tests.
+priv fn nt_plugin_policy(
+    move transports: Vec<TransportKind>,
+    move egress: wrath_sdk.EgressPolicy,
+    uses_secrets: bool,
+    subscribes_bus: bool,
+    move mqtt_prefixes: Vec<str>,
+    has_custom_tls: bool,
+    has_host_pinned_spki: bool,
+) -> PluginNetPolicy {
+    PluginNetPolicy {
+        plugin_id: "test-plugin"
+        transports: move transports
+        egress: move egress
+        uses_secrets: uses_secrets
+        subscribes_bus: subscribes_bus
+        mqtt_publish_prefixes: move mqtt_prefixes
+        has_custom_tls: has_custom_tls
+        has_host_pinned_spki: has_host_pinned_spki
+    }
+}
+
+/// Builds a simple GET NetRequest with empty headers and body.
+priv fn nt_get_req(scheme: str, host: str, port: u16, path: str) -> NetRequest {
+    NetRequest {
+        method: NetMethod.Get
+        scheme: scheme.clone()
+        host: host.clone()
+        port: port
+        path_and_query: path.clone()
+        headers: Vec.new<NetHeader>()
+        secret_headers: Vec.new<str>()
+        secret_refs: Vec.new<str>()
+        body: Vec.new<u8>()
+        timeout_ms: 0u64
+        max_response_bytes: 0u64
+    }
+}
+
+/// Converts a str into an owned Vec<u8> for test fixtures.
+priv fn nt_str_vec(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    out.push_bytes(s)
+    out
+}
+
+/// Shared mutable state for the deterministic in-memory NtFakeNet test layer.
+priv struct NtFakeNetState {
+    reply: Vec<u8>
+    reply_pos: u64
+    sent: Vec<u8>
+    last_addr: u32
+    last_port: u16
+    open_fds: i32
+    next_fd: i32
+    chunk_limit: u64
+    would_block_once: bool
+    recv_stall: bool
+    send_wb_once: bool
+    send_stall: bool
+    connect_calls: u32
+    last_connect_timeout_ms: u64
+}
+
+/// Creates a fresh empty NtFakeNetState.
+priv fn nt_fake_state_new() -> NtFakeNetState {
+    NtFakeNetState {
+        reply: Vec.new<u8>()
+        reply_pos: 0u64
+        sent: Vec.new<u8>()
+        last_addr: 0u32
+        last_port: 0u16
+        open_fds: 0i32
+        next_fd: 200i32
+        chunk_limit: 0u64
+        would_block_once: false
+        recv_stall: false
+        send_wb_once: false
+        send_stall: false
+        connect_calls: 0u32
+        last_connect_timeout_ms: 0u64
+    }
+}
+
+/// Control service paired with NtFakeNet for deterministic offline transport tests.
+priv shareable service NtFakeCtrl {
+    fn reset_reply(data: Vec<u8>, chunk_limit: u64)
+    fn arm_would_block()
+    fn arm_recv_stall()
+    fn arm_send_would_block()
+    fn arm_send_stall()
+    fn record_connect_timeout(timeout_ms: u64)
+    fn alloc_fd(addr: u32, port: u16) -> i32
+    fn release_fd()
+    fn record_send(bytes: [u8], addr: u32, port: u16)
+    fn write_next(bytes: [u8]) -> u64 fails { std.sys.IoError }
+    fn send_dgram(bytes: [u8], addr: u32, port: u16) -> u64 fails { std.sys.IoError }
+    fn read_next(max_bytes: u64) -> Vec<u8> fails { std.sys.IoError }
+    fn sent_bytes() -> Vec<u8>
+    fn peer_addr() -> u32
+    fn peer_port() -> u16
+    fn open_count() -> i32
+    fn connect_count() -> u32
+    fn connect_timeout_ms() -> u64
+}
+
+priv fn nt_fake_reset_reply(
+    store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>,
+    data: Vec<u8>,
+    chunk_limit: u64,
+) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.reply = data.clone()
+        st.reply_pos = 0u64
+        st.sent = Vec.new<u8>()
+        st.chunk_limit = chunk_limit
+        st.would_block_once = false
+        st.recv_stall = false
+        st.send_wb_once = false
+        st.send_stall = false
+        st.connect_calls = 0u32
+        st.last_connect_timeout_ms = 0u64
+    })
+}
+
+priv fn nt_fake_arm_wb(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.would_block_once = true
+    })
+}
+
+priv fn nt_fake_arm_recv_stall(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.recv_stall = true
+    })
+}
+
+priv fn nt_fake_arm_send_wb(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.send_wb_once = true
+    })
+}
+
+priv fn nt_fake_arm_send_stall(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.send_stall = true
+    })
+}
+
+priv fn nt_fake_record_connect_timeout(
+    store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>,
+    timeout_ms: u64,
+) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.connect_calls += 1u32
+        st.last_connect_timeout_ms = timeout_ms
+    })
+}
+
+priv fn nt_fake_alloc_fd(
+    store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>,
+    addr: u32,
+    port: u16,
+) -> i32 {
+    std.sync.Shared.with_mutex<NtFakeNetState, i32>(store, |mut st: NtFakeNetState| -> i32 {
+        let fd: i32 = st.next_fd
+        st.next_fd += 1i32
+        st.open_fds += 1i32
+        if addr != 0u32 {
+            st.last_addr = addr
+        }
+        if port != 0u16 {
+            st.last_port = port
+        }
+        fd
+    })
+}
+
+priv fn nt_fake_release_fd(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.open_fds -= 1i32
+    })
+}
+
+priv fn nt_fake_record_send(
+    store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>,
+    bytes: [u8],
+    addr: u32,
+    port: u16,
+) {
+    std.sync.Shared.with_mutex<NtFakeNetState, ()>(store, |mut st: NtFakeNetState| {
+        st.sent.push_bytes(bytes)
+        if addr != 0u32 {
+            st.last_addr = addr
+        }
+        if port != 0u16 {
+            st.last_port = port
+        }
+    })
+}
+
+priv fn nt_fake_read_next(
+    store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<NtFakeNetState, Option<Vec<u8>>>(
+        store,
+        |mut st: NtFakeNetState| -> Option<Vec<u8>> {
+            if st.recv_stall {
+                return Option<Vec<u8>>.None
+            }
+            if st.would_block_once {
+                st.would_block_once = false
+                return Option<Vec<u8>>.None
+            }
+            if st.reply_pos >= st.reply.len() || max_bytes == 0u64 {
+                return Option<Vec<u8>>.Some(Vec.new<u8>())
+            }
+            let avail: u64 = st.reply.len() - st.reply_pos
+            let take: u64 = std.num.min<u64>(avail, max_bytes)
+            if st.chunk_limit > 0u64 && take > st.chunk_limit {
+                take = st.chunk_limit
+            }
+            let slice: [u8] = st.reply.view_of()
+            let out: Vec<u8> = nt_slice_to_vec(slice[st.reply_pos..(st.reply_pos + take)])
+            st.reply_pos += take
+            Option<Vec<u8>>.Some(out)
+        },
+    )
+}
+
+priv fn nt_fake_sent(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) -> Vec<u8> {
+    std.sync.Shared.with_mutex<NtFakeNetState, Vec<u8>>(store, |mut st: NtFakeNetState| -> Vec<u8> {
+        st.sent.clone()
+    })
+}
+
+priv fn nt_fake_peer_addr(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) -> u32 {
+    std.sync.Shared.with_mutex<NtFakeNetState, u32>(store, |mut st: NtFakeNetState| -> u32 {
+        st.last_addr
+    })
+}
+
+priv fn nt_fake_peer_port(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) -> u16 {
+    std.sync.Shared.with_mutex<NtFakeNetState, u16>(store, |mut st: NtFakeNetState| -> u16 {
+        st.last_port
+    })
+}
+
+priv fn nt_fake_write_next(
+    store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>,
+    bytes: [u8],
+) -> Option<u64> {
+    std.sync.Shared.with_mutex<NtFakeNetState, Option<u64>>(
+        store,
+        |mut st: NtFakeNetState| -> Option<u64> {
+            if st.send_stall {
+                return Option<u64>.None
+            }
+            if st.send_wb_once {
+                st.send_wb_once = false
+                return Option<u64>.None
+            }
+            let take: u64 = if st.chunk_limit > 0u64 && st.chunk_limit < bytes.len() {
+                st.chunk_limit
+            } else {
+                bytes.len()
+            }
+            st.sent.push_bytes(bytes[0u64..take])
+            Option<u64>.Some(take)
+        },
+    )
+}
+
+priv fn nt_fake_send_dgram(
+    store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>,
+    bytes: [u8],
+    addr: u32,
+    port: u16,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex<NtFakeNetState, Option<u64>>(
+        store,
+        |mut st: NtFakeNetState| -> Option<u64> {
+            if st.send_stall {
+                return Option<u64>.None
+            }
+            if st.send_wb_once {
+                st.send_wb_once = false
+                return Option<u64>.None
+            }
+            st.sent.push_bytes(bytes)
+            if addr != 0u32 {
+                st.last_addr = addr
+            }
+            if port != 0u16 {
+                st.last_port = port
+            }
+            Option<u64>.Some(bytes.len())
+        },
+    )
+}
+
+priv fn nt_fake_open_count(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) -> i32 {
+    std.sync.Shared.with_mutex<NtFakeNetState, i32>(store, |mut st: NtFakeNetState| -> i32 {
+        st.open_fds
+    })
+}
+
+priv fn nt_fake_connect_count(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) -> u32 {
+    std.sync.Shared.with_mutex<NtFakeNetState, u32>(store, |mut st: NtFakeNetState| -> u32 {
+        st.connect_calls
+    })
+}
+
+priv fn nt_fake_connect_timeout_ms(store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>>) -> u64 {
+    std.sync.Shared.with_mutex<NtFakeNetState, u64>(store, |mut st: NtFakeNetState| -> u64 {
+        st.last_connect_timeout_ms
+    })
+}
+
+priv layer NtFakeStore(): NtFakeCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<NtFakeNetState>> = std.sync.Shared.new_mutex<NtFakeNetState>(nt_fake_state_new())
+    fn reset_reply(data: Vec<u8>, chunk_limit: u64) { nt_fake_reset_reply(store, data, chunk_limit) }
+    fn arm_would_block() { nt_fake_arm_wb(store) }
+    fn arm_recv_stall() { nt_fake_arm_recv_stall(store) }
+    fn arm_send_would_block() { nt_fake_arm_send_wb(store) }
+    fn arm_send_stall() { nt_fake_arm_send_stall(store) }
+    fn record_connect_timeout(timeout_ms: u64) { nt_fake_record_connect_timeout(store, timeout_ms) }
+    fn alloc_fd(addr: u32, port: u16) -> i32 { nt_fake_alloc_fd(store, addr, port) }
+    fn release_fd() { nt_fake_release_fd(store) }
+    fn record_send(bytes: [u8], addr: u32, port: u16) { nt_fake_record_send(store, bytes, addr, port) }
+    fn write_next(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        match nt_fake_write_next(store, bytes) {
+            Option.Some(n) => n
+            Option.None => fail std.sys.io(std.sys.IoKind.WouldBlock, "fake-net")
+        }
+    }
+    fn send_dgram(bytes: [u8], addr: u32, port: u16) -> u64 fails { std.sys.IoError } {
+        match nt_fake_send_dgram(store, bytes, addr, port) {
+            Option.Some(n) => n
+            Option.None => fail std.sys.io(std.sys.IoKind.WouldBlock, "fake-net")
+        }
+    }
+    fn read_next(max_bytes: u64) -> Vec<u8> fails { std.sys.IoError } {
+        match nt_fake_read_next(store, max_bytes) {
+            Option.Some(chunk) => chunk
+            Option.None => fail std.sys.io(std.sys.IoKind.WouldBlock, "fake-net")
+        }
+    }
+    fn sent_bytes() -> Vec<u8> { nt_fake_sent(store) }
+    fn peer_addr() -> u32 { nt_fake_peer_addr(store) }
+    fn peer_port() -> u16 { nt_fake_peer_port(store) }
+    fn open_count() -> i32 { nt_fake_open_count(store) }
+    fn connect_count() -> u32 { nt_fake_connect_count(store) }
+    fn connect_timeout_ms() -> u64 { nt_fake_connect_timeout_ms(store) }
+}
+
+priv fn nt_fake_v4_bits(addr: std.sys.SocketAddr) -> u32 {
+    match addr {
+        std.sys.SocketAddr.V4 { ip, .. } => ip.bits()
+        std.sys.SocketAddr.V6 { .. } => 0u32
+    }
+}
+
+priv layer NtFakeNet: std.sys.Net needs { NtFakeCtrl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(NtFakeCtrl.alloc_fd(0u32, 0u16))
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect(sock_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let addr: u32 = nt_fake_v4_bits(sock_addr)
+        let port: u16 = sock_addr.port()
+        let ms: u64 = match timeout {
+            Option.Some(ts) => {
+                if ts.sec < 0i64 {
+                    0u64
+                } else if ts.sec > 2_000_000i64 {
+                    2_000_000_000u64
+                } else {
+                    ts.sec.to_u64() * 1000u64 + (ts.nsec / 1000000i64).to_u64()
+                }
+            }
+            Option.None => std.u64.MAX
+        }
+        NtFakeCtrl.record_connect_timeout(ms)
+        std.os.from_raw(NtFakeCtrl.alloc_fd(addr, port))
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 41234u16 }
+    fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        NtFakeCtrl.record_send(bytes, 0u32, 0u16)
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let end: u64 = tx.len()
+        if from > end {
+            fail std.sys.io(std.sys.IoKind.Invalid, "fake-net")
+        }
+        if from == end {
+            return 0u64
+        }
+        let tx_slice: [u8] = tx.view_of()
+        NtFakeCtrl.write_next(tx_slice[from..end])?
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        Option<u64>.None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        Option<std.sys.NativeSocketFd>.None
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let chunk: Vec<u8> = NtFakeCtrl.read_next(max_bytes)?
+        let slice: [u8] = chunk.view_of()
+        into.push_bytes(slice)
+        chunk.len()
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        NtFakeCtrl.send_dgram(bytes, nt_fake_v4_bits(addr), addr.port())?
+    }
+    fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let chunk: Vec<u8> = NtFakeCtrl.read_next(max)?
+        let slice: [u8] = chunk.view_of()
+        into.push_bytes(slice)
+        std.sys.DatagramInfo {
+            addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(NtFakeCtrl.peer_addr()), NtFakeCtrl.peer_port())
+            len: chunk.len()
+        }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        NtFakeCtrl.release_fd()
+    }
+}
+
+// --- triangle.blood tests ---
+
+test "nt_default_config_and_effective_timeout" {
+    let cfg: HttpClientConfig = http_client_config_default()
+    assert cfg.connect_timeout_ms == 5000u64
+    assert cfg.request_timeout_ms == 15000u64
+    assert cfg.max_body_bytes == NET_DEFAULT_MAX_BODY_BYTES
+    assert cfg.max_headers == NET_DEFAULT_MAX_HEADERS
+    assert !cfg.allow_insecure_http
+    assert cfg.user_agent == "wrath/0.2"
+
+    assert effective_timeout_ms(0u64, 0u64) == wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    assert effective_timeout_ms(0u64, 3000u64) == 3000u64
+    assert effective_timeout_ms(4000u64, 0u64) == 4000u64
+    assert effective_timeout_ms(2000u64, 5000u64) == 2000u64
+    assert effective_timeout_ms(8000u64, 5000u64) == 5000u64
+}
+
+test "nt_triangle_rejects_mixed_lan_and_cloud_and_allows_single_scope" {
+    let egress_lan = nt_test_policy([nt_rule_ip("192.168.1.10", 80u16, "http")], false, false)
+    let ok_lan = nt_plugin_policy([TransportKind.LanHttp], move egress_lan, false, true, [], false, false)
+    assert (try check_plugin_net_policy(ok_lan)) is Result.Ok
+
+    let egress_cloud = nt_test_policy([nt_rule_exact("api.example.com", 443u16, "https")], false, false)
+    let ok_cloud = nt_plugin_policy([TransportKind.CloudHttp], move egress_cloud, true, true, [], false, false)
+    assert (try check_plugin_net_policy(ok_cloud)) is Result.Ok
+
+    let egress_mix = nt_test_policy([nt_rule_ip("192.168.1.10", 80u16, "http")], false, false)
+    let bad_mix = nt_plugin_policy(
+        [TransportKind.LanHttp, TransportKind.CloudHttp],
+        move egress_mix,
+        false,
+        false,
+        [],
+        false,
+        false,
+    )
+    assert (try check_plugin_net_policy(bad_mix)) is Result.Err { error: NetError.TriangleRejected { .. } }
+}
+
+test "nt_triangle_mqtt_prefixes_and_unpinned_tls" {
+    assert (try validate_mqtt_publish_prefixes(["home/lights/", "home/climate/"])) is Result.Ok
+    assert (try validate_mqtt_publish_prefixes(["home/#"])) is Result.Err { error: NetError.TriangleRejected { .. } }
+    assert (try validate_mqtt_publish_prefixes(["home/+/set"])) is Result.Err { error: NetError.TriangleRejected { .. } }
+    assert (try validate_mqtt_publish_prefixes([""])) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    let too_many: Vec<str> = Vec.new<str>()
+    for i in 0u64..17u64 {
+        too_many.push("topic/$i/")
+    }
+    assert (try validate_mqtt_publish_prefixes(too_many)) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    let mqtt_egress = nt_test_policy([nt_rule_ip("192.168.1.20", 1883u16, "tcp")], false, false)
+    let bad_broad = nt_plugin_policy([TransportKind.Mqtt], move mqtt_egress, true, false, [], false, false)
+    assert (try check_plugin_net_policy(bad_broad)) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    let mqtt_egress2 = nt_test_policy([nt_rule_ip("192.168.1.20", 1883u16, "tcp")], false, false)
+    let bad_bus = nt_plugin_policy([TransportKind.Mqtt], move mqtt_egress2, false, true, [], false, false)
+    assert (try check_plugin_net_policy(bad_bus)) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    let mqtt_egress3 = nt_test_policy([nt_rule_ip("192.168.1.20", 1883u16, "tcp")], false, false)
+    let ok_scoped = nt_plugin_policy([TransportKind.Mqtt], move mqtt_egress3, true, true, ["wrath/out/"], false, false)
+    assert (try check_plugin_net_policy(ok_scoped)) is Result.Ok
+
+    let tls_egress = nt_test_policy([nt_rule_ip("192.168.1.30", 8443u16, "https")], false, false)
+    let bad_tls = nt_plugin_policy([TransportKind.LanHttp], move tls_egress, true, false, [], true, false)
+    assert (try check_plugin_net_policy(bad_tls)) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    let tls_egress2 = nt_test_policy([nt_rule_ip("192.168.1.30", 8443u16, "https")], false, false)
+    let ok_tls = nt_plugin_policy([TransportKind.LanHttp], move tls_egress2, true, false, [], true, true)
+    assert (try check_plugin_net_policy(ok_tls)) is Result.Ok
+}
+
+// --- http_codec.blood tests ---
+
+test "nt_http_methods_roundtrip_and_reject_invalid" {
+    assert net_method_str(NetMethod.Get) == "GET"
+    assert net_method_str(NetMethod.Post) == "POST"
+    assert net_method_str(NetMethod.Put) == "PUT"
+    assert net_method_str(NetMethod.Patch) == "PATCH"
+    assert net_method_str(NetMethod.Delete) == "DELETE"
+    assert net_method_str(NetMethod.Head) == "HEAD"
+    assert net_method_str(NetMethod.Options) == "OPTIONS"
+
+    assert parse_net_method("GET")? == NetMethod.Get
+    assert parse_net_method("POST")? == NetMethod.Post
+    assert parse_net_method("OPTIONS")? == NetMethod.Options
+    assert (try parse_net_method("get")) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try parse_net_method("TRACE")) is Result.Err { error: NetError.Malformed { .. } }
+}
+
+test "nt_http_encode_request_and_injection_guards" {
+    let req = nt_get_req("http", "127.0.0.1", 8787u16, "/v1/hub?x=1")
+    req.method = NetMethod.Post
+    req.body = nt_str_vec("{\"ok\":true}")
+    let hdr = NetHeader { name: "Content-Type", value: "application/json" }
+    req.headers.push(move hdr)
+    let extra: Vec<NetHeader> = Vec.new<NetHeader>()
+    let auth = NetHeader { name: "Authorization", value: "Bearer tok" }
+    extra.push(move auth)
+
+    let wire: Vec<u8> = http_encode_request(req, extra, "wrath/0.2")?
+    let wire_slice: [u8] = wire.view_of()
+    let dec: DecodedHttpRequest = http_decode_request(wire_slice, 1024u64, 32u32)?
+    assert dec.method == NetMethod.Post
+    assert dec.target == "/v1/hub?x=1"
+    assert dec.consumed == wire.len()
+    assert http_find_header(dec.headers, "host") == Option<str>.Some("127.0.0.1:8787")
+    assert http_find_header(dec.headers, "user-agent") == Option<str>.Some("wrath/0.2")
+    assert http_find_header(dec.headers, "connection") == Option<str>.Some("close")
+    assert http_find_header(dec.headers, "content-length") == Option<str>.Some("11")
+    assert http_find_header(dec.headers, "authorization") == Option<str>.Some("Bearer tok")
+    let body_slice: [u8] = dec.body.view_of()
+    assert std.text.from_utf8_slice(body_slice)? == "{\"ok\":true}"
+
+    let bad_path = nt_get_req("http", "127.0.0.1", 80u16, "no-slash")
+    assert (try http_encode_request(bad_path, [], "wrath/0.2")) is Result.Err { error: NetError.Malformed { .. } }
+
+    let bad_crlf_path = nt_get_req("http", "127.0.0.1", 80u16, "/ok\r\nEvil: 1")
+    assert (try http_encode_request(bad_crlf_path, [], "wrath/0.2")) is Result.Err { error: NetError.Malformed { .. } }
+
+    let bad_hdr_val = nt_get_req("http", "127.0.0.1", 80u16, "/ok")
+    let evil = NetHeader { name: "X-Test", value: "a\nb" }
+    bad_hdr_val.headers.push(move evil)
+    assert (try http_encode_request(bad_hdr_val, [], "wrath/0.2")) is Result.Err { error: NetError.Malformed { .. } }
+
+    let bad_hdr_name = nt_get_req("http", "127.0.0.1", 80u16, "/ok")
+    let evil_n = NetHeader { name: "X-Bad:Name", value: "v" }
+    bad_hdr_name.headers.push(move evil_n)
+    assert (try http_encode_request(bad_hdr_name, [], "wrath/0.2")) is Result.Err { error: NetError.Malformed { .. } }
+
+    let bad_ua = nt_get_req("http", "127.0.0.1", 80u16, "/ok")
+    assert (try http_encode_request(bad_ua, [], "ua\r\nX: 1")) is Result.Err { error: NetError.Malformed { .. } }
+}
+
+test "nt_http_response_chunked_and_smuggling" {
+    let resp = NetResponse {
+        status: 201u16
+        reason: "Created"
+        headers: [NetHeader { name: "X-One", value: "two" }]
+        body: nt_str_vec("hello")
+    }
+    let encoded: Vec<u8> = http_encode_response(resp)?
+    let enc_slice: [u8] = encoded.view_of()
+    let dec: DecodedHttpResponse = http_decode_response(enc_slice, 1024u64, 16u32)?
+    assert dec.response.status == 201u16
+    assert dec.response.reason == "Created"
+    assert http_find_header(dec.response.headers, "x-one") == Option<str>.Some("two")
+    let dec_body: [u8] = dec.response.body.view_of()
+    assert std.text.from_utf8_slice(dec_body)? == "hello"
+
+    let chunked_wire: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Tr: ok\r\n\r\n"
+    let dec_ch: DecodedHttpResponse = http_decode_response(chunked_wire, 64u64, 16u32)?
+    let ch_body: [u8] = dec_ch.response.body.view_of()
+    assert std.text.from_utf8_slice(ch_body)? == "hello world"
+    assert dec_ch.consumed == chunked_wire.len()
+
+    let eof_wire: str = "HTTP/1.0 200 OK\r\n\r\nabc"
+    let dec_eof: DecodedHttpResponse = http_decode_response(eof_wire, 16u64, 16u32)?
+    let eof_body: [u8] = dec_eof.response.body.view_of()
+    assert std.text.from_utf8_slice(eof_body)? == "abc"
+
+    let smuggle: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+    assert (try http_decode_response(smuggle, 64u64, 16u32)) is Result.Err { error: NetError.Malformed { .. } }
+
+    let too_big: str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789"
+    assert (try http_decode_response(too_big, 4u64, 16u32)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+
+    let too_many_hdrs: str = "HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n"
+    assert (try http_decode_response(too_many_hdrs, 64u64, 1u32)) is Result.Err { error: NetError.Malformed { .. } }
+
+    assert (try http_decode_chunked(b"5\r\nhi", 64u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try http_decode_chunked(b"5\r\nhelloXX0\r\n\r\n", 64u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try http_decode_chunked(b"zz\r\n\r\n", 64u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try http_decode_chunked(b"4\r\nabcd\r\n0\r\n\r\n", 3u64)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+}
+
+// --- sse_ws.blood tests ---
+
+test "nt_sse_parse_messages_frames_comments_and_partial" {
+    let stream: str = ": keepalive\n\nid: 7\nevent: update\nretry: 2500\ndata: line1\ndata:  line2\n\ndata:plain\r\n\r\ndata: partial"
+    let res: SseParseResult = sse_parse_messages(stream, 1024u64)?
+    assert res.messages.len() == 2u64
+    assert res.messages[0u64].id == Option<str>.Some("7")
+    assert res.messages[0u64].event_name == "update"
+    assert res.messages[0u64].retry_ms == Option<u64>.Some(2500u64)
+    assert res.messages[0u64].data == "line1\n line2"
+    assert res.messages[1u64].id == Option<str>.None
+    assert res.messages[1u64].event_name == "message"
+    assert res.messages[1u64].data == "plain"
+    assert stream[res.consumed..stream.len()] == "data: partial"
+
+    let bad_retry: SseParseResult = sse_parse_messages("retry: abc\ndata: ok\n\n", 1024u64)?
+    assert bad_retry.messages.len() == 1u64
+    assert bad_retry.messages[0u64].retry_ms == Option<u64>.None
+
+    assert (try sse_parse_messages("data: 1234567890\n\n", 5u64)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+}
+
+test "nt_ws_frame_codec_roundtrip_and_guards" {
+    assert ws_opcode_from_u8(0x1u8)? == WsOpcode.Text
+    assert ws_opcode_to_u8(WsOpcode.Pong) == 0xAu8
+    assert (try ws_opcode_from_u8(0x3u8)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try ws_apply_mask(b"abc", b"12")) is Result.Err { error: NetError.Malformed { .. } }
+
+    let masked_frame = WsFrame {
+        fin: true
+        opcode: WsOpcode.Text
+        masked: true
+        mask_key: [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+        payload: nt_str_vec("Hello")
+    }
+    let wire_m: Vec<u8> = ws_encode_frame(masked_frame)?
+    let wire_m_slice: [u8] = wire_m.view_of()
+    let dec_m: WsDecodedFrame = ws_decode_frame(wire_m_slice, 1024u64)?
+    assert dec_m.consumed == wire_m.len()
+    assert dec_m.frame.fin
+    assert dec_m.frame.opcode == WsOpcode.Text
+    assert dec_m.frame.masked
+    let pm_slice: [u8] = dec_m.frame.payload.view_of()
+    assert std.text.from_utf8_slice(pm_slice)? == "Hello"
+
+    let big_payload: Vec<u8> = Vec.with_capacity<u8>(300u64)
+    for i in 0u64..300u64 {
+        big_payload.push((i & 0xFFu64).to_u8())
+    }
+    let f16 = WsFrame {
+        fin: false
+        opcode: WsOpcode.Binary
+        masked: false
+        mask_key: Vec.new<u8>()
+        payload: big_payload.clone()
+    }
+    let wire_16: Vec<u8> = ws_encode_frame(f16)?
+    let w16_slice: [u8] = wire_16.view_of()
+    let dec_16: WsDecodedFrame = ws_decode_frame(w16_slice, 1024u64)?
+    assert !dec_16.frame.fin
+    assert dec_16.frame.payload == big_payload
+    assert dec_16.consumed == 304u64
+
+    let bad_rsv: [u8; 2] = [0xC1u8, 0x00u8]
+    assert (try ws_decode_frame(bad_rsv, 1024u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try ws_decode_frame([0x81u8], 1024u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try ws_decode_frame([0x81u8, 0x05u8, 0x61u8], 1024u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try ws_decode_frame([0x81u8, 0x05u8, 1u8, 2u8, 3u8, 4u8, 5u8], 3u64)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+
+    let bad_enc = WsFrame {
+        fin: true
+        opcode: WsOpcode.Text
+        masked: false
+        mask_key: [1u8, 2u8, 3u8, 4u8]
+        payload: Vec.new<u8>()
+    }
+    assert (try ws_encode_frame(bad_enc)) is Result.Err { error: NetError.Malformed { .. } }
+}
+
+// --- client.blood tests (MemDns, FakeNet, and real loopback UDP) ---
+
+test "nt_resolve_and_pin_host_enforces_all_or_nothing" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("hub.local", ["192.168.1.10", "192.168.1.11"])
+        std.sys.DnsTable.set("rebind.local", ["192.168.1.10", "93.184.216.34"])
+        std.sys.DnsTable.set("empty.local", Vec.new<str>())
+
+        let policy = nt_test_policy(
+            [
+                nt_rule_exact("hub.local", 80u16, "http"),
+                nt_rule_exact("rebind.local", 80u16, "http"),
+                nt_rule_exact("empty.local", 80u16, "http"),
+                nt_rule_exact("missing.local", 80u16, "http"),
+                wrath_core.EgressRule {
+                    host: wrath_core.HostPattern.LocalLan
+                    port: 80u16
+                    scheme: "http"
+                },
+            ],
+            false,
+            false,
+        )
+
+        let pinned: Vec<str> = resolve_and_pin_host(policy, "hub.local", 80u16, "http")?
+        assert pinned.len() == 2u64
+        assert pinned[0u64] == "192.168.1.10"
+
+        assert (try resolve_and_pin_host(policy, "rebind.local", 80u16, "http")) is Result.Err {
+            error: NetError.EgressDenied { .. }
+        }
+        assert (try resolve_and_pin_host(policy, "denied.local", 80u16, "http")) is Result.Err {
+            error: NetError.EgressDenied { .. }
+        }
+        assert (try resolve_and_pin_host(policy, "empty.local", 80u16, "http")) is Result.Err {
+            error: NetError.DnsFailed { .. }
+        }
+        assert (try resolve_and_pin_host(policy, "missing.local", 80u16, "http")) is Result.Err {
+            error: NetError.DnsFailed { .. }
+        }
+    }
+}
+
+test "nt_http_execute_guards_redirect_and_broker" {
+    provide { NtFakeStore, NtFakeNet, std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        std.sys.DnsTable.set("lan.local", ["192.168.1.50"])
+
+        let cfg: HttpClientConfig = http_client_config_default()
+        let lo_policy = nt_test_policy([nt_rule_ip("127.0.0.1", 8787u16, "http")], true, false)
+
+        let https_req = nt_get_req("https", "127.0.0.1", 8787u16, "/")
+        assert (try http_execute(cfg, lo_policy, https_req)) is Result.Err { error: NetError.TlsUnsupported { .. } }
+
+        let lan_policy = nt_test_policy([nt_rule_exact("lan.local", 80u16, "http")], false, false)
+        let lan_req = nt_get_req("http", "lan.local", 80u16, "/")
+        assert (try http_execute(cfg, lan_policy, lan_req)) is Result.Err { error: NetError.EgressDenied { .. } }
+
+        let sec_req = nt_get_req("http", "127.0.0.1", 8787u16, "/")
+        sec_req.secret_headers.push("Authorization")
+        sec_req.secret_refs.push("secret://tok")
+        assert (try http_execute(cfg, lo_policy, sec_req)) is Result.Err { error: NetError.VaultFailed { .. } }
+
+        NtFakeCtrl.reset_reply(
+            nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"),
+            3u64,
+        )
+        NtFakeCtrl.arm_would_block()
+        let ok_req = nt_get_req("http", "127.0.0.1", 8787u16, "/ping")
+        let resp: NetResponse = http_execute(cfg, lo_policy, ok_req)?
+        assert resp.status == 200u16
+        let rb: [u8] = resp.body.view_of()
+        assert std.text.from_utf8_slice(rb)? == "pong"
+        assert NtFakeCtrl.peer_addr() == 0x7F00_0001u32
+        assert NtFakeCtrl.peer_port() == 8787u16
+        assert NtFakeCtrl.open_count() == 0i32
+
+        NtFakeCtrl.reset_reply(
+            nt_str_vec("HTTP/1.1 302 Found\r\nLocation: http://evil.example/\r\nContent-Length: 0\r\n\r\n"),
+            0u64,
+        )
+        let redir_req = nt_get_req("http", "127.0.0.1", 8787u16, "/old")
+        assert (try http_execute(cfg, lo_policy, redir_req)) is Result.Err {
+            error: NetError.RedirectForbidden { .. }
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        let broker: wrath_vault.EgressBroker = wrath_vault.broker_new()
+        let b_rule = wrath_vault.BrokerRule {
+            secret_key: "tok"
+            host_pattern: wrath_core.HostPattern.Ip { addr: "127.0.0.1" }
+            port: 8787u16
+            scheme: "http"
+            allowed_headers: ["Authorization"]
+        }
+        wrath_vault.broker_add_rule(mut broker, move b_rule)
+        let entry = wrath_vault.SecretEntry {
+            key: "tok"
+            value: nt_str_vec("Bearer supersecret")
+            description: "test"
+            updated_at_ns: 0i64
+        }
+        let snap = wrath_vault.VaultSnapshot { version: 1u16, entries: [move entry] }
+
+        NtFakeCtrl.reset_reply(
+            nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            0u64,
+        )
+        let b_req = nt_get_req("http", "127.0.0.1", 8787u16, "/auth")
+        b_req.secret_headers.push("Authorization")
+        b_req.secret_refs.push("secret://tok")
+        let b_resp: NetResponse = http_execute_with_broker(cfg, lo_policy, broker, snap, b_req)?
+        assert b_resp.status == 200u16
+        let sent: Vec<u8> = NtFakeCtrl.sent_bytes()
+        let sent_slice: [u8] = sent.view_of()
+        let sent_str: str = std.text.from_utf8_slice(sent_slice)?
+        assert std.text.contains(sent_str, "Authorization: Bearer supersecret\r\n")
+        assert NtFakeCtrl.open_count() == 0i32
+
+        let bad_broker_req = nt_get_req("http", "127.0.0.1", 8787u16, "/auth")
+        bad_broker_req.secret_headers.push("Authorization")
+        bad_broker_req.secret_refs.push("secret://unknown")
+        assert (try http_execute_with_broker(cfg, lo_policy, broker, snap, bad_broker_req)) is Result.Err {
+            error: NetError.VaultFailed { .. }
+        }
+    }
+}
+
+test "nt_sse_fetch_and_tcp_udp_exchanges" {
+    provide { NtFakeStore, NtFakeNet, std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let cfg: HttpClientConfig = http_client_config_default()
+        let http_pol = nt_test_policy([nt_rule_ip("127.0.0.1", 8787u16, "http")], true, false)
+
+        NtFakeCtrl.reset_reply(
+            nt_str_vec("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: one\n\ndata: two\n\ndata: three\n\n"),
+            7u64,
+        )
+        let sse_req = nt_get_req("http", "127.0.0.1", 8787u16, "/v1/events")
+        let evs: Vec<SseMessage> = sse_fetch_events(cfg, http_pol, sse_req, 2u32)?
+        assert evs.len() == 2u64
+        assert evs[0u64].data == "one"
+        assert evs[1u64].data == "two"
+        let sse_sent: Vec<u8> = NtFakeCtrl.sent_bytes()
+        let sse_sent_slice: [u8] = sse_sent.view_of()
+        assert std.text.contains(std.text.from_utf8_slice(sse_sent_slice)?, "Accept: text/event-stream\r\n")
+        assert NtFakeCtrl.open_count() == 0i32
+
+        let tcp_pol = nt_test_policy([nt_rule_ip("127.0.0.1", 9000u16, "tcp")], true, false)
+        NtFakeCtrl.reset_reply(nt_str_vec("world\nextra"), 4u64)
+        let nl_reply: Vec<u8> = tcp_exchange(cfg, tcp_pol, "127.0.0.1", 9000u16, b"hello", TcpFrameCodec.Newline)?
+        let nl_slice: [u8] = nl_reply.view_of()
+        assert std.text.from_utf8_slice(nl_slice)? == "world"
+        assert NtFakeCtrl.open_count() == 0i32
+
+        NtFakeCtrl.reset_reply([0u8, 0u8, 0u8, 3u8, 97u8, 98u8, 99u8], 2u64)
+        let lp_reply: Vec<u8> = tcp_exchange(cfg, tcp_pol, "127.0.0.1", 9000u16, b"xy", TcpFrameCodec.LengthU32Be)?
+        let lp_slice: [u8] = lp_reply.view_of()
+        assert std.text.from_utf8_slice(lp_slice)? == "abc"
+        let lp_sent: Vec<u8> = NtFakeCtrl.sent_bytes()
+        assert lp_sent == [0u8, 0u8, 0u8, 2u8, 120u8, 121u8]
+        assert NtFakeCtrl.open_count() == 0i32
+
+        NtFakeCtrl.reset_reply([0u8, 1u8, 0u8, 0u8], 0u64)
+        let small_cfg = HttpClientConfig {
+            connect_timeout_ms: 1000u64
+            request_timeout_ms: 1000u64
+            max_body_bytes: 16u64
+            max_headers: 16u32
+            allow_insecure_http: false
+            user_agent: "wrath/0.2"
+        }
+        assert (try tcp_exchange(small_cfg, tcp_pol, "127.0.0.1", 9000u16, b"x", TcpFrameCodec.LengthU32Be)) is Result.Err {
+            error: NetError.BodyTooLarge { .. }
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        let udp_pol = nt_test_policy([nt_rule_ip("127.0.0.1", 9001u16, "udp")], true, false)
+        NtFakeCtrl.reset_reply(nt_str_vec("ack"), 0u64)
+        let u_reply: Vec<u8> = udp_exchange(cfg, udp_pol, "127.0.0.1", 9001u16, b"syn", 64u64)?
+        let u_slice: [u8] = u_reply.view_of()
+        assert std.text.from_utf8_slice(u_slice)? == "ack"
+        assert NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+test "nt_udp_exchange_real_loopback_send" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let srv: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move srv)
+        let port: u16 = std.sys.Net.local_port(srv)?
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", port, "udp")], true, false)
+        let cfg: HttpClientConfig = http_client_config_default()
+
+        let empty_reply: Vec<u8> = udp_exchange(cfg, pol, "127.0.0.1", port, b"loopback-udp", 0u64)?
+        assert empty_reply.len() == 0u64
+
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(srv, mut rx, 64u64)?
+        assert info.len == 12u64
+        let rx_slice: [u8] = rx.view_of()
+        assert std.text.from_utf8_slice(rx_slice)? == "loopback-udp"
+    }
+}
+
+priv fn nt_rule_cidr(addr: str, prefix_len: u8, port: u16, scheme: str) -> wrath_core.EgressRule {
+    wrath_core.EgressRule {
+        host: wrath_core.HostPattern.Cidr { addr: addr.clone(), prefix_len: prefix_len }
+        port: port
+        scheme: scheme.clone()
+    }
+}
+
+priv fn nt_rule_local_lan(port: u16, scheme: str) -> wrath_core.EgressRule {
+    wrath_core.EgressRule {
+        host: wrath_core.HostPattern.LocalLan
+        port: port
+        scheme: scheme.clone()
+    }
+}
+
+priv fn nt_rule_wildcard(suffix: str, port: u16, scheme: str) -> wrath_core.EgressRule {
+    wrath_core.EgressRule {
+        host: wrath_core.HostPattern.WildcardSubdomain { suffix: suffix.clone() }
+        port: port
+        scheme: scheme.clone()
+    }
+}
+
+priv fn nt_make_policy(
+    move transports: Vec<TransportKind>,
+    move rules: Vec<wrath_core.EgressRule>,
+) -> PluginNetPolicy {
+    let eg: wrath_sdk.EgressPolicy = nt_test_policy(move rules, false, false)
+    nt_plugin_policy(move transports, move eg, false, false, [], false, false)
+}
+
+test "nt_triangle_rejects_wildcard_cidrs_and_lan_cloud_mix" {
+    // 0.0.0.0/0, ::/0, and ::ffff:0:0/96 are forbidden in both local and cloud policies.
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.LanHttp],
+        [nt_rule_cidr("0.0.0.0", 0u8, 80u16, "http")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.LanHttp],
+        [nt_rule_cidr("::", 0u8, 80u16, "http")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.CloudHttp],
+        [nt_rule_cidr("0.0.0.0", 0u8, 443u16, "https")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.CloudHttp],
+        [nt_rule_cidr("::", 0u8, 443u16, "https")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.CloudHttp],
+        [nt_rule_cidr("::ffff:0:0", 96u8, 443u16, "https")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    // LanHttp cannot pair with cloud hosts; CloudHttp cannot pair with LocalLan; rules cannot mix.
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.LanHttp],
+        [nt_rule_exact("api.example.com", 443u16, "https")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.CloudHttp],
+        [nt_rule_local_lan(80u16, "http")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.Tcp],
+        [nt_rule_local_lan(80u16, "tcp"), nt_rule_exact("api.example.com", 443u16, "tcp")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    // IPv4-mapped IPv6 LAN address is classified as LocalLan and cannot mix with CloudHttp or cloud hosts.
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.CloudHttp],
+        [nt_rule_ip("::ffff:192.168.1.10", 80u16, "http")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.Tcp],
+        [nt_rule_ip("::ffff:192.168.1.10", 80u16, "tcp"), nt_rule_ip("93.184.216.34", 443u16, "tcp")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    // Spanning, link-local, and reserved documentation CIDRs are rejected; pure RFC1918/ULA and global unicast CIDRs are allowed.
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.LanHttp],
+        [nt_rule_cidr("10.0.0.0", 4u8, 80u16, "http")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.LanHttp],
+        [nt_rule_cidr("fe80::", 7u8, 80u16, "http")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.LanHttp],
+        [nt_rule_cidr("fe80::", 10u8, 80u16, "http")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.CloudHttp],
+        [nt_rule_cidr("2001:db8::", 32u8, 443u16, "https")],
+    ))) is Result.Err { error: NetError.TriangleRejected { .. } }
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.LanHttp],
+        [nt_rule_local_lan(80u16, "http"), nt_rule_cidr("192.168.1.0", 24u8, 80u16, "http"), nt_rule_cidr("fc00::", 7u8, 80u16, "http")],
+    ))) is Result.Ok
+
+    assert (try check_plugin_net_policy(nt_make_policy(
+        [TransportKind.CloudHttp],
+        [nt_rule_cidr("2606:4700::", 32u8, 443u16, "https")],
+    ))) is Result.Ok
+}
+
+test "nt_resolve_and_pin_rejects_ipv4_mapped_v6_and_wildcard_cidrs" {
+    provide { NtFakeStore, NtFakeNet, std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        std.sys.DnsTable.set("mapped-lo.local", ["::ffff:127.0.0.1"])
+        std.sys.DnsTable.set("mapped-lo-hex.local", ["::ffff:7f00:1"])
+        std.sys.DnsTable.set("mapped-lo-full.local", ["0:0:0:0:0:ffff:127.0.0.1"])
+        std.sys.DnsTable.set("mapped-lo-brk.local", ["[::ffff:127.0.0.1]"])
+        std.sys.DnsTable.set("v6-lo-full.local", ["0:0:0:0:0:0:0:1"])
+        std.sys.DnsTable.set("mapped-pub.local", ["::ffff:93.184.216.34"])
+        std.sys.DnsTable.set("mapped-imds.local", ["::ffff:169.254.169.254"])
+        std.sys.DnsTable.set("mixed-mapped.local", ["192.168.1.10", "::ffff:127.0.0.1"])
+        std.sys.DnsTable.set("unspec-v4.local", ["0.0.0.0"])
+        std.sys.DnsTable.set("unspec-v6.local", ["::"])
+        std.sys.DnsTable.set("unspec-mapped.local", ["::ffff:0.0.0.0"])
+        std.sys.DnsTable.set("non-ip.local", ["non-ip.local"])
+        std.sys.DnsTable.set("mapped-lan.local", ["::ffff:192.168.1.10"])
+        std.sys.DnsTable.set("any.example", ["93.184.216.34"])
+
+        let lan_pol = nt_test_policy(
+            [
+                nt_rule_exact("mapped-lo.local", 80u16, "http"),
+                nt_rule_exact("mapped-lo-hex.local", 80u16, "http"),
+                nt_rule_exact("mapped-lo-full.local", 80u16, "http"),
+                nt_rule_exact("mapped-lo-brk.local", 80u16, "http"),
+                nt_rule_exact("v6-lo-full.local", 80u16, "http"),
+                nt_rule_exact("mapped-pub.local", 80u16, "http"),
+                nt_rule_exact("mixed-mapped.local", 80u16, "http"),
+                nt_rule_exact("unspec-v4.local", 80u16, "http"),
+                nt_rule_exact("unspec-v6.local", 80u16, "http"),
+                nt_rule_exact("unspec-mapped.local", 80u16, "http"),
+                nt_rule_exact("non-ip.local", 80u16, "http"),
+                nt_rule_exact("mapped-lan.local", 80u16, "http"),
+                nt_rule_cidr("::ffff:127.0.0.0", 104u8, 80u16, "http"),
+                nt_rule_ip("0:0:0:0:0:0:0:1", 80u16, "http"),
+                nt_rule_local_lan(80u16, "http"),
+            ],
+            false,
+            false,
+        )
+
+        assert (try resolve_and_pin_host(lan_pol, "mapped-lo.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "mapped-lo-hex.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "mapped-lo-full.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "mapped-lo-brk.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "v6-lo-full.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "mapped-pub.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "mixed-mapped.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "unspec-v4.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "unspec-v6.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "unspec-mapped.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "non-ip.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(lan_pol, "mapped-lan.local", 0u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+
+        let cloud_pol = nt_test_policy(
+            [nt_rule_exact("mapped-imds.local", 80u16, "http"), nt_rule_ip("93.184.216.34", 80u16, "http")],
+            false,
+            false,
+        )
+        assert (try resolve_and_pin_host(cloud_pol, "mapped-imds.local", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+
+        // Wildcard CIDRs are rejected directly inside resolve_and_pin_host.
+        let wild_v4 = nt_test_policy([nt_rule_exact("any.example", 80u16, "http"), nt_rule_cidr("0.0.0.0", 0u8, 80u16, "http")], false, false)
+        assert (try resolve_and_pin_host(wild_v4, "any.example", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+        let wild_v6 = nt_test_policy([nt_rule_exact("any.example", 80u16, "http"), nt_rule_cidr("::", 0u8, 80u16, "http")], false, false)
+        assert (try resolve_and_pin_host(wild_v6, "any.example", 80u16, "http")) is Result.Err { error: NetError.EgressDenied { .. } }
+
+        // Authorized ::ffff:192.168.1.10 passes and http_execute dials the unwrapped pinned IPv4 192.168.1.10.
+        let pinned: Vec<str> = resolve_and_pin_host(lan_pol, "mapped-lan.local", 80u16, "http")?
+        assert pinned.len() == 1u64
+        let cfg = http_client_config_default()
+        cfg.allow_insecure_http = true
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), 0u64)
+        let resp: NetResponse = http_execute(cfg, lan_pol, nt_get_req("http", "mapped-lan.local", 80u16, "/"))?
+        assert resp.status == 200u16
+        assert NtFakeCtrl.peer_addr() == 0xC0A8_010Au32
+    }
+}
+
+test "nt_resolve_and_pin_cloud_hostname_deny_classes_and_local_cidr" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("api.met.no", ["93.184.216.34"])
+        std.sys.DnsTable.set("dual.met.no", ["93.184.216.34", "2606:4700::1"])
+        std.sys.DnsTable.set("sub.cloud.example", ["93.184.216.34"])
+        std.sys.DnsTable.set("93.184.216.34", ["93.184.216.34"])
+        std.sys.DnsTable.set("cloud.example", ["93.184.216.34"])
+        std.sys.DnsTable.set("other.example", ["93.184.216.34"])
+
+        std.sys.DnsTable.set("exact-lo.example", ["127.0.0.1"])
+        std.sys.DnsTable.set("exact-imds.example", ["169.254.169.254"])
+        std.sys.DnsTable.set("exact-priv.example", ["10.0.0.1"])
+        std.sys.DnsTable.set("exact-mapped.example", ["::ffff:127.0.0.1"])
+
+        std.sys.DnsTable.set("unspec4.cloud.example", ["0.0.0.0"])
+        std.sys.DnsTable.set("unspec4b.cloud.example", ["0.1.2.3"])
+        std.sys.DnsTable.set("lo4.cloud.example", ["127.0.0.1"])
+        std.sys.DnsTable.set("lo6.cloud.example", ["::1"])
+        std.sys.DnsTable.set("unspec6.cloud.example", ["::"])
+        std.sys.DnsTable.set("ll4.cloud.example", ["169.254.1.1"])
+        std.sys.DnsTable.set("imds4.cloud.example", ["169.254.169.254"])
+        std.sys.DnsTable.set("rfc10.cloud.example", ["10.0.0.1"])
+        std.sys.DnsTable.set("rfc172.cloud.example", ["172.16.0.1"])
+        std.sys.DnsTable.set("rfc192.cloud.example", ["192.168.1.1"])
+        std.sys.DnsTable.set("cgnat.cloud.example", ["100.64.0.1"])
+        std.sys.DnsTable.set("imds-ali.cloud.example", ["100.100.100.200"])
+        std.sys.DnsTable.set("mcast4.cloud.example", ["224.0.0.1"])
+        std.sys.DnsTable.set("ula.cloud.example", ["fc00::1"])
+        std.sys.DnsTable.set("imds6.cloud.example", ["fd00:ec2::254"])
+        std.sys.DnsTable.set("ll6.cloud.example", ["fe80::1"])
+        std.sys.DnsTable.set("mcast6.cloud.example", ["ff02::1"])
+        std.sys.DnsTable.set("map-lo.cloud.example", ["::ffff:127.0.0.1"])
+        std.sys.DnsTable.set("map-lo-hex.cloud.example", ["::ffff:7f00:1"])
+        std.sys.DnsTable.set("map-lo-brk.cloud.example", ["[::ffff:127.0.0.1]"])
+        std.sys.DnsTable.set("map-imds.cloud.example", ["::ffff:169.254.169.254"])
+        std.sys.DnsTable.set("map-priv.cloud.example", ["::ffff:10.0.0.1"])
+        std.sys.DnsTable.set("map-cgnat.cloud.example", ["::ffff:100.64.0.1"])
+        std.sys.DnsTable.set("map-unspec.cloud.example", ["::ffff:0.0.0.0"])
+        std.sys.DnsTable.set("map-mcast.cloud.example", ["::ffff:224.0.0.1"])
+        std.sys.DnsTable.set("xlat-lo.cloud.example", ["::ffff:0:127.0.0.1"])
+        std.sys.DnsTable.set("compat-lo.cloud.example", ["::127.0.0.1"])
+        std.sys.DnsTable.set("nat64-priv.cloud.example", ["64:ff9b::10.0.0.1"])
+        std.sys.DnsTable.set("doc6.cloud.example", ["2001:db8::1"])
+        std.sys.DnsTable.set("mixed-bad.cloud.example", ["93.184.216.34", "10.0.0.1"])
+        std.sys.DnsTable.set("mixed-map.cloud.example", ["93.184.216.34", "::ffff:127.0.0.1"])
+        std.sys.DnsTable.set("nonip.cloud.example", ["not-an-ip"])
+
+        std.sys.DnsTable.set("hub-pub.local", ["93.184.216.34"])
+        std.sys.DnsTable.set("hub-ok.local", ["192.168.1.20"])
+        std.sys.DnsTable.set("hub-other-lan.local", ["10.0.0.1"])
+        std.sys.DnsTable.set("hub6-pub.local", ["93.184.216.34"])
+        std.sys.DnsTable.set("hub6-ok.local", ["fd12:3456::1"])
+
+        // (a) Cloud hostname rules (no IP/CIDR rule) succeed for public IPs; direct IP literal stays denied.
+        let cloud_pol = nt_test_policy(
+            [
+                nt_rule_exact("api.met.no", 0u16, "https"),
+                nt_rule_exact("dual.met.no", 443u16, "https"),
+                nt_rule_exact("exact-lo.example", 443u16, "https"),
+                nt_rule_exact("exact-imds.example", 443u16, "https"),
+                nt_rule_exact("exact-priv.example", 443u16, "https"),
+                nt_rule_exact("exact-mapped.example", 443u16, "https"),
+                nt_rule_wildcard("cloud.example", 443u16, "https"),
+            ],
+            false,
+            false,
+        )
+        let ok_exact: Vec<str> = resolve_and_pin_host(cloud_pol, "api.met.no", 443u16, "https")?
+        assert ok_exact.len() == 1u64
+        assert ok_exact[0u64] == "93.184.216.34"
+        let ok_dual: Vec<str> = resolve_and_pin_host(cloud_pol, "dual.met.no", 443u16, "https")?
+        assert ok_dual.len() == 2u64
+        assert ok_dual[1u64] == "2606:4700::1"
+        let ok_wild: Vec<str> = resolve_and_pin_host(cloud_pol, "sub.cloud.example", 443u16, "https")?
+        assert ok_wild.len() == 1u64
+        assert ok_wild[0u64] == "93.184.216.34"
+
+        assert (try resolve_and_pin_host(cloud_pol, "93.184.216.34", 443u16, "https")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(cloud_pol, "cloud.example", 443u16, "https")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(cloud_pol, "other.example", 443u16, "https")) is Result.Err { error: NetError.EgressDenied { .. } }
+
+        // (b) Cloud hostnames resolving to any deny class fail with EgressDenied.
+        let denied_hosts: Vec<str> = [
+            "exact-lo.example",
+            "exact-imds.example",
+            "exact-priv.example",
+            "exact-mapped.example",
+            "unspec4.cloud.example",
+            "unspec4b.cloud.example",
+            "lo4.cloud.example",
+            "lo6.cloud.example",
+            "unspec6.cloud.example",
+            "ll4.cloud.example",
+            "imds4.cloud.example",
+            "rfc10.cloud.example",
+            "rfc172.cloud.example",
+            "rfc192.cloud.example",
+            "cgnat.cloud.example",
+            "imds-ali.cloud.example",
+            "mcast4.cloud.example",
+            "ula.cloud.example",
+            "imds6.cloud.example",
+            "ll6.cloud.example",
+            "mcast6.cloud.example",
+            "map-lo.cloud.example",
+            "map-lo-hex.cloud.example",
+            "map-lo-brk.cloud.example",
+            "map-imds.cloud.example",
+            "map-priv.cloud.example",
+            "map-cgnat.cloud.example",
+            "map-unspec.cloud.example",
+            "map-mcast.cloud.example",
+            "xlat-lo.cloud.example",
+            "compat-lo.cloud.example",
+            "nat64-priv.cloud.example",
+            "doc6.cloud.example",
+            "mixed-bad.cloud.example",
+            "mixed-map.cloud.example",
+            "nonip.cloud.example",
+        ]
+        for i in 0u64..denied_hosts.len() {
+            assert (try resolve_and_pin_host(cloud_pol, denied_hosts[i], 443u16, "https")) is Result.Err {
+                error: NetError.EgressDenied { .. }
+            }
+        }
+
+        let cloud_lo_pol = nt_test_policy(
+            [nt_rule_exact("exact-lo.example", 443u16, "https")],
+            true,
+            false,
+        )
+        assert (try resolve_and_pin_host(cloud_lo_pol, "exact-lo.example", 443u16, "https")) is Result.Err {
+            error: NetError.EgressDenied { .. }
+        }
+
+        // (c) LocalOnly / local-CIDR policies still require every resolved IP to match the allowed local rule.
+        let local_lan_pol = nt_test_policy(
+            [
+                nt_rule_exact("hub-pub.local", 443u16, "https"),
+                nt_rule_exact("hub-ok.local", 443u16, "https"),
+                nt_rule_local_lan(443u16, "https"),
+            ],
+            false,
+            false,
+        )
+        assert (try resolve_and_pin_host(local_lan_pol, "hub-pub.local", 443u16, "https")) is Result.Err { error: NetError.EgressDenied { .. } }
+        let ok_lan: Vec<str> = resolve_and_pin_host(local_lan_pol, "hub-ok.local", 443u16, "https")?
+        assert ok_lan.len() == 1u64
+        assert ok_lan[0u64] == "192.168.1.20"
+
+        let local_cidr_pol = nt_test_policy(
+            [
+                nt_rule_exact("hub-pub.local", 443u16, "https"),
+                nt_rule_exact("hub-other-lan.local", 443u16, "https"),
+                nt_rule_exact("hub-ok.local", 443u16, "https"),
+                nt_rule_cidr("192.168.1.0", 24u8, 443u16, "https"),
+            ],
+            false,
+            false,
+        )
+        assert (try resolve_and_pin_host(local_cidr_pol, "hub-pub.local", 443u16, "https")) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try resolve_and_pin_host(local_cidr_pol, "hub-other-lan.local", 443u16, "https")) is Result.Err { error: NetError.EgressDenied { .. } }
+        let ok_cidr: Vec<str> = resolve_and_pin_host(local_cidr_pol, "hub-ok.local", 443u16, "https")?
+        assert ok_cidr.len() == 1u64
+        assert ok_cidr[0u64] == "192.168.1.20"
+
+        let local_cidr6_pol = nt_test_policy(
+            [
+                nt_rule_exact("hub6-pub.local", 443u16, "https"),
+                nt_rule_exact("hub6-ok.local", 443u16, "https"),
+                nt_rule_cidr("fd12:3456::", 32u8, 443u16, "https"),
+            ],
+            false,
+            false,
+        )
+        assert (try resolve_and_pin_host(local_cidr6_pol, "hub6-pub.local", 443u16, "https")) is Result.Err { error: NetError.EgressDenied { .. } }
+        let ok_cidr6: Vec<str> = resolve_and_pin_host(local_cidr6_pol, "hub6-ok.local", 443u16, "https")?
+        assert ok_cidr6.len() == 1u64
+        assert ok_cidr6[0u64] == "fd12:3456::1"
+    }
+}
+
+test "nt_anti_dns_rebinding_and_localhost_insecure_guard" {
+    provide { NtFakeStore, NtFakeNet, std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        std.sys.DnsTable.set("localhost", ["192.168.1.10"])
+        std.sys.DnsTable.set("rebind.example", ["93.184.216.34", "::ffff:127.0.0.1"])
+        let cfg = http_client_config_default()
+        let pol = nt_test_policy(
+            [nt_rule_exact("localhost", 80u16, "http"), nt_rule_local_lan(80u16, "http")],
+            true,
+            true,
+        )
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), 0u64)
+        assert (try http_execute(cfg, pol, nt_get_req("http", "localhost", 80u16, "/"))) is Result.Err {
+            error: NetError.EgressDenied { .. }
+        }
+        assert NtFakeCtrl.connect_count() == 0u32
+
+        // http_execute_with_broker fails EgressDenied before touching broker when DNS fails policy.
+        let cfg_insec = http_client_config_default()
+        cfg_insec.allow_insecure_http = true
+        let r_pol = nt_test_policy(
+            [nt_rule_exact("rebind.example", 80u16, "http"), nt_rule_ip("93.184.216.34", 80u16, "http")],
+            false,
+            false,
+        )
+        let broker: wrath_vault.EgressBroker = wrath_vault.broker_new()
+        let snap: wrath_vault.VaultSnapshot = wrath_vault.vault_empty()
+        let req = nt_get_req("http", "rebind.example", 80u16, "/secret")
+        req.secret_headers.push("Authorization")
+        req.secret_refs.push("secret://missing")
+        assert (try http_execute_with_broker(cfg_insec, r_pol, broker, snap, req)) is Result.Err {
+            error: NetError.EgressDenied { .. }
+        }
+        assert NtFakeCtrl.connect_count() == 0u32
+    }
+}
+
+test "nt_redirects_disabled_no_replay_and_all_3xx" {
+    provide { NtFakeStore, NtFakeNet, std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let cfg = http_client_config_default()
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 8787u16, "http")], true, false)
+
+        let replies: Vec<str> = [
+            "HTTP/1.1 300 Multiple Choices\r\nLocation: http://evil.example/\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: http://evil.example/\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 303 See Other\r\nLocation: http://evil.example/\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 305 Use Proxy\r\nLocation: http://proxy.example/\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 307 Temporary Redirect\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 308 Permanent Redirect\r\nLocation: http://evil.example/\r\nContent-Length: 0\r\n\r\n",
+        ]
+        for i in 0u64..replies.len() {
+            NtFakeCtrl.reset_reply(nt_str_vec(replies[i]), 0u64)
+            let req = nt_get_req("http", "127.0.0.1", 8787u16, "/auth")
+            req.headers.push(NetHeader { name: "Authorization", value: "Bearer topsecret" })
+            assert (try http_execute(cfg, pol, req)) is Result.Err {
+                error: NetError.RedirectForbidden { .. }
+            }
+            assert NtFakeCtrl.connect_count() == 1u32
+            assert NtFakeCtrl.open_count() == 0i32
+        }
+
+        // 304 Not Modified without Location is accepted without waiting for EOF.
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n"), 0u64)
+        let nm: NetResponse = http_execute(cfg, pol, nt_get_req("http", "127.0.0.1", 8787u16, "/item"))?
+        assert nm.status == 304u16
+        assert nm.body.is_empty()
+    }
+}
+
+test "nt_finite_timeouts_connect_read_write" {
+    assert effective_timeout_ms(std.u64.MAX, 0u64) == NT_MAX_TIMEOUT_MS
+    assert effective_timeout_ms(std.u64.MAX, std.u64.MAX) == NT_MAX_TIMEOUT_MS
+
+    provide { NtFakeStore, NtFakeNet, std.sys.Dns.Memory, std.sys.Clock.Test } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let cfg = HttpClientConfig {
+            connect_timeout_ms: 0u64
+            request_timeout_ms: 0u64
+            max_body_bytes: NET_DEFAULT_MAX_BODY_BYTES
+            max_headers: NET_DEFAULT_MAX_HEADERS
+            allow_insecure_http: false
+            user_agent: "wrath/0.2"
+        }
+        let pol = wrath_sdk.EgressPolicy {
+            rules: [nt_rule_ip("127.0.0.1", 8787u16, "http"), nt_rule_ip("127.0.0.1", 9000u16, "tcp")]
+            allow_localhost_name: false
+            allow_loopback: true
+            max_hosts: 0u32
+            connect_timeout_ms: 0u64
+            request_timeout_ms: 0u64
+        }
+
+        // Write stall times out with operation "send" and closes fd.
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), 0u64)
+        NtFakeCtrl.arm_send_stall()
+        let send_req = nt_get_req("http", "127.0.0.1", 8787u16, "/stall")
+        send_req.timeout_ms = 5u64
+        let send_res: Result<NetResponse, NetError> = try http_execute(cfg, pol, send_req)
+        match send_res {
+            Result.Err { error: NetError.Timeout { operation, .. } } => assert operation == "send"
+            _ => assert false
+        }
+        assert NtFakeCtrl.connect_timeout_ms() == 5u64
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Read stall times out with operation "recv" and closes fd.
+        NtFakeCtrl.reset_reply(nt_str_vec(""), 0u64)
+        NtFakeCtrl.arm_recv_stall()
+        let recv_req = nt_get_req("http", "127.0.0.1", 8787u16, "/stall")
+        recv_req.timeout_ms = 5u64
+        let recv_res: Result<NetResponse, NetError> = try http_execute(cfg, pol, recv_req)
+        match recv_res {
+            Result.Err { error: NetError.Timeout { operation, .. } } => assert operation == "recv"
+            _ => assert false
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Transient send WouldBlock retries and succeeds; zero connect timeout falls back to 5000ms.
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), 0u64)
+        NtFakeCtrl.arm_send_would_block()
+        let ok_resp: NetResponse = http_execute(cfg, pol, nt_get_req("http", "127.0.0.1", 8787u16, "/ok"))?
+        assert ok_resp.status == 200u16
+        assert NtFakeCtrl.connect_timeout_ms() == wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // TCP exchange write stall also times out cleanly.
+        let short_cfg = http_client_config_default()
+        short_cfg.request_timeout_ms = 5u64
+        NtFakeCtrl.reset_reply(nt_str_vec("ok\n"), 0u64)
+        NtFakeCtrl.arm_send_stall()
+        let tcp_res: Result<Vec<u8>, NetError> = try tcp_exchange(short_cfg, pol, "127.0.0.1", 9000u16, b"hi", TcpFrameCodec.Newline)
+        match tcp_res {
+            Result.Err { error: NetError.Timeout { operation, .. } } => assert operation == "send"
+            _ => assert false
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+test "nt_response_size_caps_chunked_and_header_hardening" {
+    // Chunked transfer encoding rejects leading whitespace, overflow, bare LF, and clamps at 2 MiB.
+    assert (try http_decode_chunked(b" 5\r\nhello\r\n0\r\n\r\n", 64u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try http_decode_chunked(b"10000000000000000\r\n", 64u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try http_decode_chunked(b"5;a=1\nb=2\r\nhello\r\n0\r\n\r\n", 64u64)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try http_decode_chunked(b"200001\r\n", std.u64.MAX)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+
+    // Duplicate Transfer-Encoding rejected; Content-Length clamped at 2 MiB even when u64.MAX is passed.
+    let dup_te: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    assert (try http_decode_response(dup_te, 64u64, 16u32)) is Result.Err { error: NetError.Malformed { .. } }
+    let huge_cl: str = "HTTP/1.1 200 OK\r\nContent-Length: 2097153\r\n\r\n"
+    assert (try http_decode_response(huge_cl, std.u64.MAX, 16u32)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+
+    // Oversized HTTP header block (> 64 KiB) rejected.
+    let big_hdr: str = std.text.repeat("a", 65540u64)
+    let big_resp: str = "HTTP/1.1 200 OK\r\nX-Big: ${big_hdr}\r\n\r\n"
+    assert (try http_decode_response(big_resp, 64u64, 16u32)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+
+    // SSE parse clamps u64.MAX at 64 KiB.
+    let big_sse: str = std.text.repeat("x", 65537u64)
+    assert (try sse_parse_messages("data: ${big_sse}\n\n", std.u64.MAX)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+
+    // WebSocket decode clamps u64.MAX at 1 MiB, rejects non-canonical lengths and invalid control frames.
+    let ws_over: [u8; 10] = [0x82u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8, 0u8, 1u8]
+    assert (try ws_decode_frame(ws_over, std.u64.MAX)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+    let ws_noncanon16: [u8; 4] = [0x82u8, 126u8, 0u8, 10u8]
+    assert (try ws_decode_frame(ws_noncanon16, 1024u64)) is Result.Err { error: NetError.Malformed { .. } }
+    let ws_noncanon64: [u8; 10] = [0x82u8, 127u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 100u8]
+    assert (try ws_decode_frame(ws_noncanon64, 1024u64)) is Result.Err { error: NetError.Malformed { .. } }
+    let ws_frag_ping: [u8; 2] = [0x09u8, 0x00u8]
+    assert (try ws_decode_frame(ws_frag_ping, 1024u64)) is Result.Err { error: NetError.Malformed { .. } }
+    let ws_big_ping: [u8; 4] = [0x89u8, 126u8, 0u8, 126u8]
+    assert (try ws_decode_frame(ws_big_ping, 1024u64)) is Result.Err { error: NetError.Malformed { .. } }
+
+    // Request-line space and authority '@' injection rejected.
+    assert (try http_encode_request(nt_get_req("http", "127.0.0.1", 80u16, "/a HTTP/1.0"), [], "ua")) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try http_encode_request(nt_get_req("http", "127.0.0.1@evil", 80u16, "/a"), [], "ua")) is Result.Err { error: NetError.Malformed { .. } }
+
+    // SSE fetch rejects oversized Content-Length and comment-only streams exceeding max_body; forbidden outbound headers rejected.
+    provide { NtFakeStore, NtFakeNet, std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let cfg = http_client_config_default()
+        cfg.max_body_bytes = 16u64
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 8787u16, "http")], true, false)
+
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"), 0u64)
+        assert (try sse_fetch_events(cfg, pol, nt_get_req("http", "127.0.0.1", 8787u16, "/ev"), 4u32)) is Result.Err {
+            error: NetError.BodyTooLarge { .. }
+        }
+
+        let comments: str = std.text.repeat(":\n", 16u64)
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\n\r\n${comments}"), 4u64)
+        assert (try sse_fetch_events(cfg, pol, nt_get_req("http", "127.0.0.1", 8787u16, "/ev"), 4u32)) is Result.Err {
+            error: NetError.BodyTooLarge { .. }
+        }
+
+        let spoof_host = nt_get_req("http", "127.0.0.1", 8787u16, "/")
+        spoof_host.headers.push(NetHeader { name: "Host", value: "evil.internal" })
+        assert (try http_execute(cfg, pol, spoof_host)) is Result.Err { error: NetError.Malformed { .. } }
+
+        let proxy_hdr = nt_get_req("http", "127.0.0.1", 8787u16, "/")
+        proxy_hdr.headers.push(NetHeader { name: "Proxy-Authorization", value: "Basic x" })
+        assert (try http_execute(cfg, pol, proxy_hdr)) is Result.Err { error: NetError.Malformed { .. } }
+    }
+}

@@ -1,0 +1,573 @@
+namespace wrath_hw
+
+/// Canonical standard base64 length of a 32-byte SHA-256 digest (padded with '=').
+priv const HW_SPKI_PIN_B64_LEN: u64 = 44u64
+
+/// Length in bytes of a raw SHA-256 digest.
+priv const HW_SPKI_DIGEST_LEN: u64 = 32u64
+
+/// Maximum PEM block body size accepted before base64 decoding (1 MiB).
+priv const HW_MAX_PEM_BLOCK_BYTES: u64 = 1_048_576u64
+
+/// Maximum SNI / host length strictly less than C buffer size (256 bytes including NUL).
+priv const HW_TLS_MAX_HOST_LEN: u64 = 255u64
+
+/// Maximum IP literal length strictly less than C buffer size (128 bytes including NUL).
+priv const HW_TLS_MAX_IP_LEN: u64 = 127u64
+
+/// Maximum PEM file path length strictly less than C buffer size (4096 bytes including NUL).
+priv const HW_TLS_MAX_PATH_LEN: u64 = 4095u64
+
+/// Returns true if s contains ASCII control bytes, whitespace, or DEL.
+priv fn hw_has_ctl_or_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a non-empty filesystem path option (no NUL byte, bounded length).
+priv fn hw_validate_tls_path(path: str, label: str) fails { TlsCompatError } {
+    if path.len() == 0u64 {
+        fail TlsCompatError.ConfigRejected { detail: "${label} must not be empty" }
+    }
+    if path.len() > HW_TLS_MAX_PATH_LEN {
+        fail TlsCompatError.ConfigRejected { detail: "${label} exceeds 4095 byte limit" }
+    }
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 {
+            fail TlsCompatError.ConfigRejected { detail: "${label} must not contain NUL byte" }
+        }
+    }
+}
+
+/// Returns true if label is a non-empty printable ASCII PEM encapsulation label.
+priv fn hw_is_valid_pem_label(label: str) -> bool {
+    let n: u64 = label.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = label.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if pos begins at start-of-string or immediately after LF.
+priv fn hw_is_line_start(s: str, pos: u64) -> bool {
+    pos == 0u64 || s.byte(pos - 1u64) == 10u8
+}
+
+/// Returns true if pos points to CR or LF inside s.
+priv fn hw_is_line_end(s: str, pos: u64) -> bool {
+    pos < s.len() && (s.byte(pos) == 10u8 || s.byte(pos) == 13u8)
+}
+
+/// Formats a PEM encapsulation boundary line marker such as "-----BEGIN LABEL-----".
+priv fn hw_pem_marker(prefix: str, label: str) -> str {
+    let out: str = std.text.with_capacity(prefix.len() + label.len() + 5u64)
+    out.push(prefix)
+    out.push(label)
+    out.push("-----")
+    out
+}
+
+/// Returns the cloned string inside opt, or "" when None.
+priv fn hw_opt_str_or_empty(opt: Option<str>) -> str {
+    match opt {
+        Option.Some(v) => v.clone()
+        Option.None => ""
+    }
+}
+
+/// Strips ASCII whitespace from pem[start..end] and decodes strict standard base64.
+priv fn hw_decode_pem_body(pem: str, start: u64, end: u64) -> Vec<u8> fails { TlsCompatError } {
+    if end < start || end - start > HW_MAX_PEM_BLOCK_BYTES {
+        fail TlsCompatError.InvalidPem { detail: "PEM block exceeds size limit" }
+    }
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = pem.byte(i)
+        if !std.text.is_ascii_space(b) {
+            cleaned.push_byte(b)
+        }
+        i += 1u64
+    }
+    let slice: [u8] = cleaned.view_of()
+    if slice.len() == 0u64 {
+        fail TlsCompatError.InvalidPem { detail: "PEM block body is empty" }
+    }
+    try {
+        std.enc.base64_decode_vec(slice, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail TlsCompatError.InvalidPem { detail: "invalid base64 in PEM block" }
+    }
+}
+
+/// Extracts and base64-decodes the first PEM block matching label (e.g. "PUBLIC KEY" or "CERTIFICATE").
+pub fn pem_extract_der(pem: str, label: str) -> Vec<u8> fails { TlsCompatError } {
+    if !hw_is_valid_pem_label(label) {
+        fail TlsCompatError.InvalidPem { detail: "PEM label must be non-empty printable ASCII" }
+    }
+    let begin_marker: str = hw_pem_marker("-----BEGIN ", label)
+    let end_marker: str = hw_pem_marker("-----END ", label)
+    let n: u64 = pem.len()
+    let begin_pos: u64 = match std.text.find_sub_in(pem, 0u64, n, begin_marker) {
+        Option.Some(pos) => pos
+        Option.None => fail TlsCompatError.InvalidPem { detail: "missing PEM BEGIN marker" }
+    }
+    let body_start: u64 = begin_pos + begin_marker.len()
+    if !hw_is_line_start(pem, begin_pos) || !hw_is_line_end(pem, body_start) {
+        fail TlsCompatError.InvalidPem { detail: "PEM BEGIN marker must sit on its own line" }
+    }
+    let end_pos: u64 = match std.text.find_sub_in(pem, body_start, n, end_marker) {
+        Option.Some(pos) => pos
+        Option.None => fail TlsCompatError.InvalidPem { detail: "missing PEM END marker" }
+    }
+    if !hw_is_line_start(pem, end_pos) {
+        fail TlsCompatError.InvalidPem { detail: "PEM END marker must sit at start of line" }
+    }
+    hw_decode_pem_body(pem, body_start, end_pos)?
+}
+
+/// Extracts and base64-decodes all PEM blocks matching label in document order.
+pub fn pem_extract_all_der(pem: str, label: str) -> Vec<Vec<u8>> fails { TlsCompatError } {
+    if !hw_is_valid_pem_label(label) {
+        fail TlsCompatError.InvalidPem { detail: "PEM label must be non-empty printable ASCII" }
+    }
+    let begin_marker: str = hw_pem_marker("-----BEGIN ", label)
+    let end_marker: str = hw_pem_marker("-----END ", label)
+    let out: Vec<Vec<u8>> = std.Vec.new<Vec<u8>>()
+    let n: u64 = pem.len()
+    let cursor: u64 = 0u64
+    while cursor < n {
+        match std.text.find_sub_in(pem, cursor, n, begin_marker) {
+            Option.None => break
+            Option.Some(begin_pos) => {
+                let body_start: u64 = begin_pos + begin_marker.len()
+                if !hw_is_line_start(pem, begin_pos) || !hw_is_line_end(pem, body_start) {
+                    fail TlsCompatError.InvalidPem { detail: "PEM BEGIN marker must sit on its own line" }
+                }
+                let end_pos: u64 = match std.text.find_sub_in(pem, body_start, n, end_marker) {
+                    Option.Some(pos) => pos
+                    Option.None => fail TlsCompatError.InvalidPem { detail: "missing PEM END marker" }
+                }
+                if !hw_is_line_start(pem, end_pos) {
+                    fail TlsCompatError.InvalidPem { detail: "PEM END marker must sit at start of line" }
+                }
+                let der: Vec<u8> = hw_decode_pem_body(pem, body_start, end_pos)?
+                out.push(move der)
+                cursor = end_pos + end_marker.len()
+            }
+        }
+    }
+    out
+}
+
+/// Reads one strict DER TLV header inside `buf[pos..end]`, returning `(tag, val_start, next_pos)`.
+priv fn hw_der_read_tlv(buf: [u8], pos: u64, end: u64) -> (u8, u64, u64) fails { TlsCompatError } {
+    if end > buf.len() || pos > end || end - pos < 2u64 {
+        fail TlsCompatError.InvalidPem { detail: "truncated DER TLV header" }
+    }
+    let tag: u8 = buf[pos]
+    let lb: u8 = buf[pos + 1u64]
+    if lb == 0x80u8 {
+        fail TlsCompatError.InvalidPem { detail: "indefinite DER length" }
+    }
+    let val_len: u64 = 0u64
+    let val_start: u64 = pos + 2u64
+    if lb < 0x80u8 {
+        val_len = lb.to_u64()
+    } else {
+        let nbytes: u64 = (lb & 0x7Fu8).to_u64()
+        if nbytes < 1u64 || nbytes > 4u64 || end - val_start < nbytes {
+            fail TlsCompatError.InvalidPem { detail: "invalid DER length" }
+        }
+        if buf[val_start] == 0u8 {
+            fail TlsCompatError.InvalidPem { detail: "non-minimal DER length" }
+        }
+        let i: u64 = 0u64
+        while i < nbytes {
+            val_len = (val_len << 8u64) | buf[val_start + i].to_u64()
+            i += 1u64
+        }
+        if val_len < 128u64 {
+            fail TlsCompatError.InvalidPem { detail: "non-minimal DER length" }
+        }
+        val_start = val_start + nbytes
+    }
+    if val_len > end - val_start {
+        fail TlsCompatError.InvalidPem { detail: "truncated DER TLV value" }
+    }
+    (tag, val_start, val_start + val_len)
+}
+
+/// Extracts the DER-encoded SubjectPublicKeyInfo TLV from an X.509 certificate.
+pub fn x509_cert_extract_spki_der(cert_der: [u8]) -> Vec<u8> fails { TlsCompatError } {
+    let (tag, c_start, c_end) = hw_der_read_tlv(cert_der, 0u64, cert_der.len())?
+    if tag != 0x30u8 || c_end != cert_der.len() {
+        fail TlsCompatError.InvalidPem { detail: "expected DER X.509 certificate SEQUENCE" }
+    }
+    let (tbs_tag, t_start, t_end) = hw_der_read_tlv(cert_der, c_start, c_end)?
+    if tbs_tag != 0x30u8 {
+        fail TlsCompatError.InvalidPem { detail: "expected DER tbsCertificate SEQUENCE" }
+    }
+    let cur: u64 = t_start
+    let (f0_tag, _f0_vs, f0_next) = hw_der_read_tlv(cert_der, cur, t_end)?
+    if f0_tag == 0xA0u8 {
+        cur = f0_next
+    }
+    for _i in 0u64..5u64 {
+        let (_st, _sv, next_cur) = hw_der_read_tlv(cert_der, cur, t_end)?
+        cur = next_cur
+    }
+    let spki_start: u64 = cur
+    let (spki_tag, _spki_vs, spki_end) = hw_der_read_tlv(cert_der, cur, t_end)?
+    if spki_tag != 0x30u8 {
+        fail TlsCompatError.InvalidPem { detail: "expected DER subjectPublicKeyInfo SEQUENCE" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(spki_end - spki_start)
+    let i: u64 = spki_start
+    while i < spki_end {
+        out.push_byte(cert_der[i])
+        i += 1u64
+    }
+    out.into_vec()
+}
+
+/// Computes the standard-base64 SHA-256 digest of DER-encoded SPKI bytes.
+pub fn spki_pin_compute_b64(spki_der: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(spki_der)
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// Extracts SubjectPublicKeyInfo from a DER X.509 certificate and returns its SHA-256 base64 pin.
+pub fn spki_pin_from_cert_der(cert_der: [u8]) -> str fails { TlsCompatError } {
+    let spki: Vec<u8> = x509_cert_extract_spki_der(cert_der)?
+    spki_pin_compute_b64(spki.view_of())
+}
+
+/// Constructs an SpkiPin for host from DER-encoded SPKI bytes.
+pub fn spki_pin_from_der(host: str, spki_der: [u8]) -> SpkiPin fails { TlsCompatError } {
+    if host.len() == 0u64 || hw_has_ctl_or_ws(host) {
+        fail TlsCompatError.InvalidPin { detail: "pin host must be non-empty without whitespace or control chars" }
+    }
+    if spki_der.len() == 0u64 {
+        fail TlsCompatError.InvalidPin { detail: "spki_der must not be empty" }
+    }
+    SpkiPin {
+        host: std.text.ascii_lower_str(host)
+        sha256_b64: spki_pin_compute_b64(spki_der)
+    }
+}
+
+/// Verifies spki_der against expected pin using constant-time std.crypto.ct_eq (fixed 44-byte digest loop).
+pub fn spki_pin_verify(expected: SpkiPin, spki_der: [u8]) fails { TlsCompatError } {
+    let actual: str = spki_pin_compute_b64(spki_der)
+    let eq: bool = std.crypto.ct_eq(actual, expected.sha256_b64)
+    if spki_der.len() == 0u64 || !eq {
+        fail TlsCompatError.PinMismatch {
+            host: expected.host.clone()
+            expected: expected.sha256_b64.clone()
+            actual: move actual
+        }
+    }
+}
+
+/// Constant-time verification of a pre-encoded base64 SHA-256 digest against host-bound pins.
+priv fn hw_spki_verify_any_b64(
+    host: str,
+    pins: Vec<SpkiPin>,
+    move actual: str,
+    allow_match: bool,
+) -> str fails { TlsCompatError } {
+    if host.len() == 0u64 || hw_has_ctl_or_ws(host) {
+        fail TlsCompatError.InvalidPin { detail: "pin host must be non-empty without whitespace or control chars" }
+    }
+    let matched_host: bool = false
+    let matched_digest: Option<str> = Option<str>.None
+    let last_expected: str = ""
+    let i: u64 = 0u64
+    while i < pins.len() {
+        if pins[i].host.len() > 0u64 && std.text.eq_ignore_ascii_case(pins[i].host, host) {
+            matched_host = true
+            let eq: bool = std.crypto.ct_eq(actual, pins[i].sha256_b64)
+            if allow_match && eq && matched_digest is Option.None {
+                matched_digest = Option<str>.Some(pins[i].sha256_b64.clone())
+            }
+            last_expected = pins[i].sha256_b64.clone()
+        }
+        i += 1u64
+    }
+    if matched_digest is Option.Some(digest) {
+        return digest.clone()
+    }
+    if !matched_host {
+        fail TlsCompatError.InvalidPin { detail: "no SPKI pins configured for host" }
+    }
+    fail TlsCompatError.PinMismatch {
+        host: host.clone()
+        expected: move last_expected
+        actual: move actual
+    }
+}
+
+/// Verifies spki_der matches at least one pin bound to host (case-insensitive) and returns the matched digest.
+pub fn spki_pin_verify_any(host: str, pins: Vec<SpkiPin>, spki_der: [u8]) -> str fails { TlsCompatError } {
+    let actual: str = spki_pin_compute_b64(spki_der)
+    hw_spki_verify_any_b64(host, pins, move actual, spki_der.len() > 0u64)?
+}
+
+/// Verifies a raw 32-byte SPKI SHA-256 digest (without re-hashing) against host-bound pins.
+pub fn spki_pin_verify_any_digest(host: str, pins: Vec<SpkiPin>, sha256_digest: [u8]) -> str fails { TlsCompatError } {
+    if sha256_digest.len() != HW_SPKI_DIGEST_LEN {
+        fail TlsCompatError.InvalidPin { detail: "SPKI SHA-256 digest must be 32 bytes" }
+    }
+    let actual: str = std.enc.base64_str(sha256_digest, std.enc.Base64.Standard)
+    hw_spki_verify_any_b64(host, pins, move actual, true)?
+}
+
+/// Returns true if pins contains at least one entry bound to host (case-insensitive).
+priv fn hw_has_pin_for_host(host: str, pins: Vec<SpkiPin>) -> bool {
+    for i in 0u64..pins.len() {
+        if pins[i].host.len() > 0u64 && std.text.eq_ignore_ascii_case(pins[i].host, host) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates TlsCompatConfig (requires min_version_minor in 3..=4, valid host/port, and pins, CA, or system roots).
+pub fn tls_compat_validate_config(cfg: TlsCompatConfig) fails { TlsCompatError } {
+    if cfg.host.len() == 0u64 || hw_has_ctl_or_ws(cfg.host) || cfg.host.len() > HW_TLS_MAX_HOST_LEN {
+        fail TlsCompatError.ConfigRejected { detail: "host must be 1..=255 bytes without whitespace or control chars" }
+    }
+    if cfg.port == 0u16 {
+        fail TlsCompatError.ConfigRejected { detail: "port must be > 0" }
+    }
+    if cfg.min_version_minor < 3u8 || cfg.min_version_minor > 4u8 {
+        fail TlsCompatError.ConfigRejected { detail: "min_version_minor must be 3 (TLS 1.2) or 4 (TLS 1.3)" }
+    }
+    if cfg.connect_timeout_ms == 0u64 {
+        fail TlsCompatError.ConfigRejected { detail: "connect_timeout_ms must be > 0" }
+    }
+    if cfg.spki_pins.is_empty() && cfg.ca_pem_path is Option.None && !cfg.use_system_roots {
+        fail TlsCompatError.ConfigRejected { detail: "either spki_pins, ca_pem_path, or use_system_roots must be configured" }
+    }
+    if cfg.connect_ip is Option.Some(ip) {
+        if ip.len() == 0u64 || hw_has_ctl_or_ws(ip) || ip.len() > HW_TLS_MAX_IP_LEN {
+            fail TlsCompatError.ConfigRejected { detail: "connect_ip must be 1..=127 bytes without whitespace or control chars" }
+        }
+    }
+    if cfg.ca_pem_path is Option.Some(ca_path) {
+        hw_validate_tls_path(ca_path, "ca_pem_path")?
+    }
+    let has_cert: bool = cfg.client_cert_pem_path is Option.Some
+    let has_key: bool = cfg.client_key_pem_path is Option.Some
+    if has_cert != has_key {
+        fail TlsCompatError.ConfigRejected { detail: "client_cert_pem_path and client_key_pem_path must both be set" }
+    }
+    if cfg.client_cert_pem_path is Option.Some(cert_path) {
+        hw_validate_tls_path(cert_path, "client_cert_pem_path")?
+    }
+    if cfg.client_key_pem_path is Option.Some(key_path) {
+        hw_validate_tls_path(key_path, "client_key_pem_path")?
+    }
+    for i in 0u64..cfg.spki_pins.len() {
+        if cfg.spki_pins[i].host.len() == 0u64 || hw_has_ctl_or_ws(cfg.spki_pins[i].host) {
+            fail TlsCompatError.ConfigRejected { detail: "spki_pin host is invalid" }
+        }
+        if cfg.spki_pins[i].sha256_b64.len() != HW_SPKI_PIN_B64_LEN {
+            fail TlsCompatError.ConfigRejected { detail: "spki_pin sha256_b64 must be 44 base64 characters" }
+        }
+    }
+}
+
+/// Maps a negative TLS connect error code from wrath_hw_shim.c to TlsCompatError.
+priv fn hw_tls_connect_error(rc: i32) -> TlsCompatError {
+    if hw_ffi_errno_abs_i64(rc.to_i64()) == std.os.ENOSYS.to_i64() {
+        return TlsCompatError.UnsupportedOnPlatform { detail: "TLS 1.2/1.3/mTLS OpenSSL 3 shim is only available on Linux" }
+    }
+    if rc == HW_TLS_ERR_BAD_ARG {
+        TlsCompatError.ConfigRejected { detail: "TLS connect rejected invalid argument (target IP must be a literal IPv4/IPv6)" }
+    } else if rc == HW_TLS_ERR_TCP_FAIL {
+        TlsCompatError.IoFailed { detail: "TLS TCP connect failed" }
+    } else if rc == HW_TLS_ERR_CTX_FAIL {
+        TlsCompatError.HandshakeFailed { detail: "failed to initialize OpenSSL TLS context" }
+    } else if rc == HW_TLS_ERR_CA_FAIL {
+        TlsCompatError.ConfigRejected { detail: "failed to load TLS CA verification bundle" }
+    } else if rc == HW_TLS_ERR_CERT_FAIL {
+        TlsCompatError.ConfigRejected { detail: "failed to load or verify TLS client certificate/key" }
+    } else if rc == HW_TLS_ERR_HANDSHAKE {
+        TlsCompatError.HandshakeFailed { detail: "TLS handshake failed" }
+    } else if rc == HW_TLS_ERR_VERIFY {
+        TlsCompatError.HandshakeFailed { detail: "TLS peer certificate verification failed" }
+    } else if rc == HW_TLS_ERR_TABLE_FULL {
+        TlsCompatError.IoFailed { detail: "TLS connection table full (max 256 active connections)" }
+    } else if rc == HW_TLS_ERR_TIMEOUT {
+        TlsCompatError.IoFailed { detail: "TLS connect or handshake timed out" }
+    } else if rc == HW_TLS_ERR_SNI_FAIL {
+        TlsCompatError.ConfigRejected { detail: "failed to configure TLS SNI or hostname verification" }
+    } else if rc == HW_TLS_ERR_SPKI_FAIL {
+        TlsCompatError.HandshakeFailed { detail: "failed to extract peer leaf SPKI SHA-256 digest" }
+    } else {
+        TlsCompatError.IoFailed { detail: "TLS connect failed (code ${rc})" }
+    }
+}
+
+/// Returns true when the native OpenSSL 3 TLS 1.2/1.3/mTLS backend is available (Linux).
+pub fn tls_compat_available() -> bool needs { WrathHwSys } {
+    hw_ffi_tls_available() != 0i32
+}
+
+/// Returns true when host is a non-empty hostname (not an IPv4/IPv6 literal) eligible for TLS SNI (RFC 6066 section 3).
+pub fn tls_compat_should_send_sni(host: str) -> bool needs { WrathHwSys } {
+    hw_ffi_tls_should_send_sni(host) != 0i32
+}
+
+/// Validates config, connects directly to the target IP via the OpenSSL 3 shim, and verifies SPKI pins.
+/// Closes the native TLS handle immediately if SPKI pin verification fails.
+pub fn tls_compat_connect(cfg: TlsCompatConfig) -> TlsCompatConn needs { WrathHwSys } fails { TlsCompatError } {
+    tls_compat_validate_config(cfg)?
+    if !tls_compat_available() {
+        fail TlsCompatError.UnsupportedOnPlatform { detail: "TLS 1.2/1.3/mTLS OpenSSL 3 shim is only available on Linux" }
+    }
+    let has_pins: bool = !cfg.spki_pins.is_empty()
+    if has_pins && !hw_has_pin_for_host(cfg.host, cfg.spki_pins) {
+        fail TlsCompatError.InvalidPin { detail: "no SPKI pins configured for host" }
+    }
+    let target_ip: str = match cfg.connect_ip {
+        Option.Some(ip) => ip.clone()
+        Option.None => cfg.host.clone()
+    }
+    let ca_str: str = hw_opt_str_or_empty(cfg.ca_pem_path)
+    let cert_str: str = hw_opt_str_or_empty(cfg.client_cert_pem_path)
+    let key_str: str = hw_opt_str_or_empty(cfg.client_key_pem_path)
+    let insecure_pin_only: u8 = if ca_str.len() == 0u64 && !cfg.use_system_roots && has_pins {
+        1u8
+    } else {
+        0u8
+    }
+    let spki_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(HW_SPKI_DIGEST_LEN)
+    let negotiated_minor: u16 = 0u16
+    let handle: i32 = hw_ffi_tls_connect_v2(
+        target_ip,
+        cfg.port,
+        cfg.host,
+        ca_str,
+        cert_str,
+        key_str,
+        insecure_pin_only,
+        cfg.min_version_minor,
+        mut spki_buf,
+        mut negotiated_minor,
+        hw_ffi_clamp_timeout_ms(cfg.connect_timeout_ms),
+    )
+    if handle < 0i32 {
+        fail hw_tls_connect_error(handle)
+    }
+    if negotiated_minor < cfg.min_version_minor.to_u16() || negotiated_minor > 255u16 {
+        let _ = hw_ffi_tls_close(handle)
+        fail TlsCompatError.HandshakeFailed { detail: "TLS peer negotiated unsupported or downgraded protocol version" }
+    }
+    let verified: str = if has_pins {
+        let spki_view: [u8] = spki_buf.view_of()
+        try {
+            spki_pin_verify_any_digest(cfg.host, cfg.spki_pins, spki_view)?
+        } catch {
+            err => {
+                let _ = hw_ffi_tls_close(handle)
+                fail err
+            }
+        }
+    } else {
+        ""
+    }
+    TlsCompatConn {
+        config: cfg.clone()
+        negotiated_minor: negotiated_minor.to_u8()
+        verified_pin_b64: move verified
+        is_open: true
+        handle: handle
+    }
+}
+
+/// Writes plaintext bytes to an established TLS connection within timeout_ms; returns bytes written.
+pub fn tls_compat_write(mut conn: TlsCompatConn, data: [u8], timeout_ms: u64) -> u64 needs { WrathHwSys } fails { TlsCompatError } {
+    if !conn.is_open || conn.handle < 0i32 {
+        fail TlsCompatError.IoFailed { detail: "TLS connection is closed" }
+    }
+    if data.len() == 0u64 {
+        return 0u64
+    }
+    let rc: i64 = hw_ffi_tls_write(conn.handle, data, hw_ffi_clamp_timeout_ms(timeout_ms))
+    if rc < 0i64 {
+        if hw_ffi_errno_abs_i64(rc) == std.os.ENOSYS.to_i64() {
+            fail TlsCompatError.UnsupportedOnPlatform { detail: "TLS 1.2/1.3/mTLS OpenSSL 3 shim is only available on Linux" }
+        }
+        if rc == HW_TLS_ERR_EOF {
+            conn.is_open = false
+            fail TlsCompatError.IoFailed { detail: "TLS peer closed connection" }
+        }
+        if rc == HW_TLS_ERR_TIMEOUT.to_i64() {
+            conn.is_open = false
+            fail TlsCompatError.IoFailed { detail: "TLS write timed out" }
+        }
+        if rc == HW_TLS_ERR_CLOSED.to_i64() {
+            conn.is_open = false
+            fail TlsCompatError.IoFailed { detail: "TLS connection is closed" }
+        }
+        if rc == HW_TLS_ERR_IO.to_i64() {
+            conn.is_open = false
+        }
+        fail TlsCompatError.IoFailed { detail: "TLS write failed (code ${rc})" }
+    }
+    rc.to_u64()
+}
+
+/// Reads up to max_bytes from an established TLS connection within timeout_ms.
+/// Returns `Some(bytes)` on data, `Some([])` on timeout/would-block, and `None` on clean EOF.
+pub fn tls_compat_read(mut conn: TlsCompatConn, max_bytes: u64, timeout_ms: u64) -> Option<Vec<u8>> needs { WrathHwSys } fails { TlsCompatError } {
+    if !conn.is_open || conn.handle < 0i32 {
+        fail TlsCompatError.IoFailed { detail: "TLS connection is closed" }
+    }
+    if max_bytes == 0u64 {
+        return Option<Vec<u8>>.Some(std.Vec.new<u8>())
+    }
+    let want: u64 = std.num.min<u64>(max_bytes, HW_TLS_MAX_READ_BYTES)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(want)
+    let rc: i64 = hw_ffi_tls_read(conn.handle, mut buf, want, hw_ffi_clamp_timeout_ms(timeout_ms))
+    if rc == HW_TLS_ERR_EOF {
+        return Option<Vec<u8>>.None
+    }
+    if rc < 0i64 {
+        if hw_ffi_errno_abs_i64(rc) == std.os.ENOSYS.to_i64() {
+            fail TlsCompatError.UnsupportedOnPlatform { detail: "TLS 1.2/1.3/mTLS OpenSSL 3 shim is only available on Linux" }
+        }
+        if rc == HW_TLS_ERR_CLOSED.to_i64() {
+            fail TlsCompatError.IoFailed { detail: "TLS connection is closed" }
+        }
+        fail TlsCompatError.IoFailed { detail: "TLS read failed (code ${rc})" }
+    }
+    if rc == 0i64 {
+        return Option<Vec<u8>>.Some(std.Vec.new<u8>())
+    }
+    buf.truncate(rc.to_u64())
+    Option<Vec<u8>>.Some(buf.into_vec())
+}
+
+/// Closes an established TLS connection handle and marks TlsCompatConn closed.
+pub fn tls_compat_close(mut conn: TlsCompatConn) needs { WrathHwSys } {
+    if conn.handle >= 0i32 {
+        let _ = hw_ffi_tls_close(conn.handle)
+        conn.handle = -1i32
+    }
+    conn.is_open = false
+}

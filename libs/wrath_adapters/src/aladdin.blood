@@ -1,0 +1,2294 @@
+namespace wrath_adapters
+
+priv const AAL_ADAPTER_ID: str = "aladdin"
+priv const AAL_SCHEMA_COVER: str = "cover@1"
+priv const AAL_SCHEMA_NAME: str = "name@1"
+priv const AAL_MODE_OAUTH2: str = "GenieOAuth2"
+priv const AAL_MODE_MOBILE: str = "GenieMobile"
+priv const AAL_DEFAULT_API_HOST: str = "api.aladdinconnect.example.com"
+priv const AAL_AUTH_HEADER: str = "Authorization"
+priv const AAL_OAUTH_REF: str = "secret://aladdin_oauth"
+priv const AAL_API_KEY_HEADER: str = "x-api-key"
+priv const AAL_API_KEY_REF: str = "secret://aladdin_api_key"
+priv const AAL_DEVICES_PATH: str = "/devices"
+priv const AAL_MAX_BASE_PATH_LEN: u64 = 256u64
+priv const AAL_DOORS_PREFIX: str = "/doors/"
+priv const AAL_CMD_REQ_PREFIX: str = "cmd:"
+priv const AAL_REQ_POLL: str = "poll"
+priv const AAL_REQ_CONFIRM: str = "confirm"
+priv const AAL_TIMER_POLL: str = "poll"
+priv const AAL_TIMER_CONFIRM: str = "confirm"
+priv const AAL_HTTPS_PORT: u16 = 443u16
+priv const AAL_HTTP_BAD_REQUEST: u16 = 400u16
+priv const AAL_POLL_INTERVAL_MS: u64 = 30000u64
+priv const AAL_CONFIRM_POLL_INTERVAL_MS: u64 = 2000u64
+priv const AAL_DEFAULT_CONFIRM_TIMEOUT_SECS: u64 = 45u64
+priv const AAL_DEFAULT_STARTUP_GRACE_SECS: u64 = 25u64
+priv const AAL_MAX_DOOR_NUMBER: u32 = 99u32
+priv const AAL_MAX_HOST_LEN: u64 = 253u64
+priv const AAL_MAX_BODY_BYTES: u64 = 1048576u64
+priv const AAL_MAX_SECRET_NAME_LEN: u64 = 128u64
+priv const AAL_SECRET_PREFIX: str = "secret://"
+priv const AAL_OPEN_TIMEOUT: str = "open_timeout"
+priv const AAL_CLOSED_TIMEOUT: str = "closed_timeout"
+
+@derive(Copy, Eq)
+priv enum AalAction {
+    Open
+    Close
+    Stop
+}
+
+priv struct AalExtraState {
+    pub pending_target: Option<AalAction>
+    pub pending_started_ns: i64
+    pub pending_rejected: bool
+    pub startup_grace_secs: u64
+    pub confirm_timeout_secs: u64
+    pub confirm_poll_interval_ms: u64
+    pub api_key_ref: str
+    pub auth_ref: str
+    pub api_base_path: str
+    pub door_names: Vec<wrath_traits.KeyValue>
+}
+
+/// Validated opaque secret:// references extracted from settings JSON.
+priv struct AalSecretRefs {
+    pub api_key_ref: str
+    pub generic_auth_ref: Option<str>
+    pub oauth_ref: Option<str>
+    pub mobile_ref: Option<str>
+}
+
+/// Returns default internal confirmation-tracking and timing state.
+priv fn aal_default_extra() -> AalExtraState {
+    AalExtraState {
+        pending_target: Option<AalAction>.None
+        pending_started_ns: 0i64
+        pending_rejected: false
+        startup_grace_secs: AAL_DEFAULT_STARTUP_GRACE_SECS
+        confirm_timeout_secs: AAL_DEFAULT_CONFIRM_TIMEOUT_SECS
+        confirm_poll_interval_ms: AAL_CONFIRM_POLL_INTERVAL_MS
+        api_key_ref: AAL_API_KEY_REF
+        auth_ref: AAL_OAUTH_REF
+        api_base_path: ""
+        door_names: []
+    }
+}
+
+/// Multiplies two `u64` values, saturating at `std.u64.MAX` on overflow.
+priv fn aal_sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+/// Returns elapsed whole milliseconds between `start_ns` and `now_ns`, clamped at 0.
+priv fn aal_elapsed_ms(start_ns: i64, now_ns: i64) -> u64 {
+    if now_ns <= start_ns { return 0u64 }
+    let diff_ns: u64 = if start_ns >= 0i64 || now_ns < 0i64 {
+        (now_ns - start_ns).to_u64()
+    } else if start_ns == std.i64.MIN {
+        9223372036854775808u64 + now_ns.to_u64()
+    } else {
+        let neg_part: u64 = (0i64 - start_ns).to_u64()
+        let pos_part: u64 = now_ns.to_u64()
+        if std.u64.MAX - neg_part < pos_part { std.u64.MAX } else { neg_part + pos_part }
+    }
+    diff_ns / 1000000u64
+}
+
+priv struct AalDoorRef {
+    pub device_id: str
+    pub door_number: u32
+}
+
+priv struct AalCoverData {
+    pub state: str
+    pub position: Option<f64>
+    pub obstructed: bool
+    pub fault: Option<str>
+    pub link_status: Option<str>
+    pub battery_level: Option<u64>
+}
+
+priv struct AalParsedDoor {
+    pub door_id: str
+    pub display_name: str
+    pub explicit_name: Option<str>
+    pub cover: AalCoverData
+}
+
+priv struct AalPollDecode {
+    pub doors: Vec<AalParsedDoor>
+    pub complete: bool
+}
+
+/// Formats an unsigned 64-bit integer as base-10 ASCII.
+priv fn aal_fmt_u64(n: u64) -> str {
+    let out: str = std.text.with_capacity(24u64)
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Formats a signed 64-bit integer as base-10 ASCII.
+priv fn aal_fmt_i64(n: i64) -> str {
+    let out: str = std.text.with_capacity(24u64)
+    std.text.push_i64(mut out, n)
+    out
+}
+
+/// Copies a UTF-8 string into an owned byte vector.
+priv fn aal_str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(s)
+    out
+}
+
+/// Clones an optional string without moving the borrowed value.
+priv fn aal_clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone())
+        .None => Option<str>.None
+    }
+}
+
+/// Returns true iff `items` contains `needle`.
+priv fn aal_vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+/// Returns true iff `doors` contains an entry matching `door_id`.
+priv fn aal_doors_contain(doors: Vec<AalParsedDoor>, door_id: str) -> bool {
+    for i in 0u64..doors.len() {
+        if doors[i].door_id == door_id { return true }
+    }
+    false
+}
+
+/// Returns true iff `mode` is one of the two supported Genie auth modes.
+priv fn aal_is_supported_auth_mode(mode: str) -> bool {
+    mode == AAL_MODE_OAUTH2 || mode == AAL_MODE_MOBILE
+}
+
+/// Returns true iff `host` parses as a non-public IPv4 literal (including RFC 5737/2544/6890).
+priv fn aal_is_non_public_ip4(host: str) -> bool {
+    let res: Result<wrath_sdk.Ip4, wrath_sdk.SdkError> = try wrath_sdk.parse_ip4(host)
+    match res {
+        Result.Ok { value } => {
+            if wrath_sdk.is_non_public_ip4(value) { return true }
+            let a: u32 = (value.bits >> 24u32) & 0xFFu32
+            let b: u32 = (value.bits >> 16u32) & 0xFFu32
+            let c: u32 = (value.bits >> 8u32) & 0xFFu32
+            (a == 192u32 && b == 0u32 && (c == 0u32 || c == 2u32))
+                || (a == 198u32 && (b == 18u32 || b == 19u32))
+                || (a == 198u32 && b == 51u32 && c == 100u32)
+                || (a == 203u32 && b == 0u32 && c == 113u32)
+        }
+        Result.Err { .. } => false
+    }
+}
+
+/// Returns true iff `b` is a lowercase ASCII hexadecimal digit or decimal digit.
+priv fn aal_is_ascii_hex(b: u8) -> bool {
+    std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+/// Returns true iff a lowercased DNS name is single-label, private/local, or uses a numeric/hex TLD.
+priv fn aal_is_local_or_numeric_domain(lower: str) -> bool {
+    let n: u64 = lower.len()
+    let last_dot: Option<u64> = Option<u64>.None
+    for i in 0u64..n {
+        if lower.byte(i) == '.' { last_dot = .Some(i) }
+    }
+    let .Some(dot_pos) = last_dot else { return true }
+    if dot_pos + 1u64 >= n { return true }
+    let tld: str = lower[(dot_pos + 1u64)..n].clone()
+    let all_digits: bool = true
+    for i in 0u64..tld.len() {
+        if !std.text.is_ascii_digit(tld.byte(i)) {
+            all_digits = false
+            break
+        }
+    }
+    if all_digits { return true }
+    if tld.len() > 2u64 && tld.byte(0u64) == '0' && tld.byte(1u64) == 'x' {
+        let all_hex: bool = true
+        for i in 2u64..tld.len() {
+            if !aal_is_ascii_hex(tld.byte(i)) {
+                all_hex = false
+                break
+            }
+        }
+        if all_hex { return true }
+    }
+    lower == "localhost"
+        || std.text.ends_with(lower, ".localhost")
+        || lower == "local"
+        || std.text.ends_with(lower, ".local")
+        || lower == "internal"
+        || std.text.ends_with(lower, ".internal")
+        || lower == "localdomain"
+        || std.text.ends_with(lower, ".localdomain")
+        || lower == "home.arpa"
+        || std.text.ends_with(lower, ".home.arpa")
+}
+
+/// Validates a cloud API hostname (no scheme, port, userinfo, path, whitespace, or loopback/private IP).
+priv fn aal_is_valid_api_host(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 || n > AAL_MAX_HOST_LEN { return false }
+    if host.byte(0u64) == '.' || host.byte(n - 1u64) == '.' { return false }
+    let prev_dot: bool = false
+    for i in 0u64..n {
+        let b: u8 = host.byte(i)
+        if b == '.' {
+            if prev_dot { return false }
+            prev_dot = true
+        } else if std.text.is_ascii_alnum(b) || b == '-' {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    let lower: str = std.text.ascii_lower_str(host)
+    if wrath_sdk.is_loopback_host(lower, true) || aal_is_non_public_ip4(lower) {
+        return false
+    }
+    let pat_res: Result<wrath_core.HostPattern, wrath_core.CoreError> = try wrath_core.parse_host_pattern(lower)
+    match pat_res {
+        Result.Ok { value } => match value {
+            wrath_core.HostPattern.Exact { .. } => !aal_is_local_or_numeric_domain(lower)
+            wrath_core.HostPattern.Ip { .. } => true
+            wrath_core.HostPattern.WildcardSubdomain { .. }
+            | wrath_core.HostPattern.Cidr { .. }
+            | wrath_core.HostPattern.LocalLan => false
+        }
+        Result.Err { .. } => false
+    }
+}
+
+/// Returns true iff `seg` is a single safe path segment ([A-Za-z0-9_-], non-empty).
+priv fn aal_is_valid_id_segment(seg: str) -> bool {
+    let n: u64 = seg.len()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        let b: u8 = seg.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+/// Formats `<device_id>-<door_number>` for a validated Genie door.
+priv fn aal_door_key(device_id: str, door_number: u32) -> str {
+    let out: str = std.text.with_capacity(device_id.len() + 4u64)
+    out.push(device_id)
+    out.push("-")
+    std.text.push_u64(mut out, door_number.to_u64())
+    out
+}
+
+/// Builds an InvalidSettings or InvalidState error depending on `is_state`.
+priv fn aal_cfg_err(detail: str, is_state: bool) -> AdapterError {
+    if is_state {
+        AdapterError.InvalidState { detail: detail.clone() }
+    } else {
+        AdapterError.InvalidSettings { detail: detail.clone() }
+    }
+}
+
+/// Normalizes an optional URL path prefix (e.g. "/v1/" -> "/v1", "" or "/" -> "").
+priv fn aal_normalize_base_path(raw: str, is_state: bool) -> str fails { AdapterError } {
+    let trimmed: str = std.text.trim(raw)
+    let n: u64 = trimmed.len()
+    if n == 0u64 { return "" }
+    if n > AAL_MAX_BASE_PATH_LEN {
+        fail aal_cfg_err("api_base_path exceeds maximum length", is_state)
+    }
+    if trimmed.byte(0u64) != '/' {
+        fail aal_cfg_err("api_base_path must start with '/'", is_state)
+    }
+    let end: u64 = n
+    while end > 0u64 && trimmed.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let clean: str = trimmed[0u64..end].clone()
+    let seg_start: u64 = 1u64
+    let i: u64 = 1u64
+    let cn: u64 = clean.len()
+    while i <= cn {
+        if i == cn || clean.byte(i) == '/' {
+            if i == seg_start {
+                fail aal_cfg_err("api_base_path must not contain empty path segments", is_state)
+            }
+            let seg: str = clean[seg_start..i].clone()
+            if seg == "." || seg == ".." {
+                fail aal_cfg_err("api_base_path must not contain dot segments", is_state)
+            }
+            seg_start = i + 1u64
+        } else {
+            let b: u8 = clean.byte(i)
+            let ok: bool = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~'
+            if !ok {
+                fail aal_cfg_err("api_base_path contains invalid URL path character", is_state)
+            }
+        }
+        i += 1u64
+    }
+    clean
+}
+
+/// Joins a normalized `api_base_path` ("" or "/v1") with a leading-slash route suffix.
+priv fn aal_join_path(base_path: str, suffix: str) -> str {
+    if base_path.len() == 0u64 { return suffix.clone() }
+    let out: str = std.text.with_capacity(base_path.len() + suffix.len())
+    out.push(base_path)
+    out.push(suffix)
+    out
+}
+
+/// Builds a canonical device path `/doors/<door_id>`.
+priv fn aal_door_path(door_id: str) -> str {
+    let out: str = std.text.with_capacity(AAL_DOORS_PREFIX.len() + door_id.len())
+    out.push(AAL_DOORS_PREFIX)
+    out.push(door_id)
+    out
+}
+
+/// Looks up the last emitted display name for `door_id`.
+priv fn aal_get_door_name(names: Vec<wrath_traits.KeyValue>, door_id: str) -> Option<str> {
+    for i in 0u64..names.len() {
+        if names[i].key == door_id { return .Some(names[i].value.clone()) }
+    }
+    Option<str>.None
+}
+
+/// Inserts or updates the cached display name for `door_id`.
+priv fn aal_set_door_name(mut names: Vec<wrath_traits.KeyValue>, door_id: str, display_name: str) {
+    for i in 0u64..names.len() {
+        if names[i].key == door_id {
+            names[i] = wrath_traits.KeyValue { key: door_id.clone(), value: display_name.clone() }
+            return
+        }
+    }
+    names.push(wrath_traits.KeyValue { key: door_id.clone(), value: display_name.clone() })
+}
+
+/// Removes the cached display name entry for `door_id`, if present.
+priv fn aal_remove_door_name(mut names: Vec<wrath_traits.KeyValue>, door_id: str) {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i].key == door_id {
+            let _ = names.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Encodes a canonical `name@1` payload (`{"name":"..."}`).
+priv fn aal_encode_name_json(display_name: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", display_name)
+    w.end_object()
+    w.finish()
+}
+
+/// Parses a `<device_id>-<door_number>` segment into a validated `AalDoorRef`.
+priv fn aal_parse_door_ref(segment: str) -> Option<AalDoorRef> {
+    if !aal_is_valid_id_segment(segment) { return Option<AalDoorRef>.None }
+    let n: u64 = segment.len()
+    let dash_idx: Option<u64> = Option<u64>.None
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        if segment.byte(idx) == '-' {
+            dash_idx = .Some(idx)
+            break
+        }
+    }
+    let .Some(pos) = dash_idx else { return Option<AalDoorRef>.None }
+    if pos == 0u64 || pos + 1u64 >= n { return Option<AalDoorRef>.None }
+    let dev: str = segment[0u64..pos].clone()
+    let num_str: str = segment[(pos + 1u64)..n].clone()
+    let num_len: u64 = num_str.len()
+    if !aal_is_valid_id_segment(dev) || num_len == 0u64 || num_len > 2u64 {
+        return Option<AalDoorRef>.None
+    }
+    if num_len > 1u64 && num_str.byte(0u64) == '0' { return Option<AalDoorRef>.None }
+    let num: u32 = 0u32
+    for i in 0u64..num_len {
+        let b: u8 = num_str.byte(i)
+        if !std.text.is_ascii_digit(b) { return Option<AalDoorRef>.None }
+        num = num * 10u32 + (b - '0').to_u32()
+    }
+    if num == 0u32 || num > AAL_MAX_DOOR_NUMBER { return Option<AalDoorRef>.None }
+    .Some(AalDoorRef { device_id: move dev, door_number: num })
+}
+
+/// Last-key-wins lookup on a JSON object, returning a cloned value when present.
+priv fn aal_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found: Option<std.json.Value> = Option<std.json.Value>.None
+            for i in 0u64..n {
+                if keys.get(i) == key { found = .Some(values.get(i).clone()) }
+            }
+            found
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Returns true iff `v` is a JSON object containing at least one member with key `key`.
+priv fn aal_obj_has_key(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys.get(i) == key { return true }
+            }
+            false
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false
+    }
+}
+
+/// Reads the first present string value among candidate keys in a JSON object.
+priv fn aal_obj_first_str(obj: std.json.Value, names: Vec<str>) -> Option<str> {
+    for i in 0u64..names.len() {
+        if aal_obj_get(obj, names[i]) is .Some(v) {
+            if v.as_str() is .Some(s) { return .Some(s) }
+        }
+    }
+    Option<str>.None
+}
+
+/// Reads the first present u64 value among candidate keys in a JSON object.
+priv fn aal_obj_first_u64(obj: std.json.Value, names: Vec<str>) -> Option<u64> {
+    for i in 0u64..names.len() {
+        if aal_obj_get(obj, names[i]) is .Some(v) {
+            if v.as_u64() is .Some(n) { return .Some(n) }
+        }
+    }
+    Option<u64>.None
+}
+
+/// Reads an optional battery percentage (0..=100) from a Genie door JSON object.
+priv fn aal_obj_battery(obj: std.json.Value) -> Option<u64> {
+    match aal_obj_first_u64(obj, ["battery_level", "batteryLevel"]) {
+        .Some(v) => if v <= 100u64 { .Some(v) } else { Option<u64>.None }
+        .None => Option<u64>.None
+    }
+}
+
+/// Returns true iff `obj` contains at least one key listed in `names`.
+priv fn aal_obj_has_any_key(obj: std.json.Value, names: Vec<str>) -> bool {
+    for i in 0u64..names.len() {
+        if aal_obj_has_key(obj, names[i]) { return true }
+    }
+    false
+}
+
+/// Sanitizes an optional vendor display name, returning `None` when absent or empty.
+priv fn aal_sanitize_opt_name(raw_opt: Option<str>) -> Option<str> {
+    match raw_opt {
+        .Some(raw) => {
+            let clean: str = wrath_sdk.sanitize_name(raw, wrath_sdk.MAX_NAME_BYTES)
+            if clean.len() > 0u64 { .Some(move clean) } else { Option<str>.None }
+        }
+        .None => Option<str>.None
+    }
+}
+
+/// Returns true iff `key` is an adapter-owned safety field forbidden on incoming commands.
+priv fn aal_is_forbidden_cmd_key(key: str) -> bool {
+    std.text.eq_ignore_ascii_case(key, "obstruction")
+        || std.text.eq_ignore_ascii_case(key, "obstructed")
+        || std.text.eq_ignore_ascii_case(key, "fault")
+        || std.text.eq_ignore_ascii_case(key, "confirmed")
+}
+
+/// Scans a parsed JSON value recursively for forbidden adapter-owned safety keys.
+priv fn aal_find_forbidden_key(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k: str = keys.get(i)
+                if aal_is_forbidden_cmd_key(k) { return .Some(k.clone()) }
+                if aal_find_forbidden_key(values.get(i)) is .Some(nested) { return .Some(nested) }
+            }
+            Option<str>.None
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if aal_find_forbidden_key(items.get(i)) is .Some(nested) { return .Some(nested) }
+            }
+            Option<str>.None
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Option<str>.None
+    }
+}
+
+/// Parses a `cover@1` action string without allowing surrounding whitespace.
+priv fn aal_parse_action_word(raw: str) -> Option<AalAction> {
+    if raw == "open" {
+        .Some(AalAction.Open)
+    } else if raw == "close" {
+        .Some(AalAction.Close)
+    } else if raw == "stop" {
+        .Some(AalAction.Stop)
+    } else {
+        Option<AalAction>.None
+    }
+}
+
+/// Parses a `cover@1` state string into its target action.
+priv fn aal_parse_state_word(raw: str) -> Option<AalAction> {
+    if raw == "open" {
+        .Some(AalAction.Open)
+    } else if raw == "closed" {
+        .Some(AalAction.Close)
+    } else if raw == "stopped" {
+        .Some(AalAction.Stop)
+    } else {
+        Option<AalAction>.None
+    }
+}
+
+/// Parses and validates a `cover@1` command payload, returning its resolved action.
+priv fn aal_resolve_command_action(payload_json: str) -> AalAction fails { AdapterError } {
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidCommand { detail: "command payload is not valid JSON" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail AdapterError.InvalidCommand { detail: "command payload must be a JSON object" }
+    }
+    if aal_find_forbidden_key(doc) is .Some(bad_key) {
+        fail AdapterError.InvalidCommand { detail: "command payload must not contain '${bad_key}'" }
+    }
+    if aal_obj_get(doc, "tilt") is .Some(tilt_v) {
+        if !(tilt_v is std.json.Value.Null) {
+            fail AdapterError.InvalidCommand { detail: "garage doors do not support tilt actuation" }
+        }
+    }
+
+    let pos_action: Option<AalAction> = Option<AalAction>.None
+    if aal_obj_get(doc, "position") is .Some(pos_v) {
+        if !(pos_v is std.json.Value.Null) {
+            let .Some(pos) = pos_v.as_f64() else {
+                fail AdapterError.InvalidCommand { detail: "cover position must be a finite number" }
+            }
+            if !std.f64.is_finite(pos) || pos < 0.0f64 || pos > 100.0f64 {
+                fail AdapterError.InvalidCommand { detail: "cover position must be within 0..=100" }
+            }
+            let open_pos: bool = if pos > 1.0f64 { pos >= 50.0f64 } else { pos >= 0.5f64 }
+            pos_action = if open_pos { .Some(AalAction.Open) } else { .Some(AalAction.Close) }
+        }
+    }
+
+    let verb_action: Option<AalAction> = Option<AalAction>.None
+    if aal_obj_get(doc, "action") is .Some(act_v) {
+        if !(act_v is std.json.Value.Null) {
+            let .Some(act_s) = act_v.as_str() else {
+                fail AdapterError.InvalidCommand { detail: "cover action must be a string" }
+            }
+            let .Some(parsed) = aal_parse_action_word(act_s) else {
+                fail AdapterError.InvalidCommand { detail: "unsupported cover action; expected open, close, or stop" }
+            }
+            verb_action = .Some(parsed)
+        }
+    }
+
+    let state_action: Option<AalAction> = Option<AalAction>.None
+    if aal_obj_get(doc, "state") is .Some(st_v) {
+        if !(st_v is std.json.Value.Null) {
+            let .Some(st_s) = st_v.as_str() else {
+                fail AdapterError.InvalidCommand { detail: "cover state must be a string" }
+            }
+            let .Some(parsed) = aal_parse_state_word(st_s) else {
+                fail AdapterError.InvalidCommand { detail: "unsupported cover state; expected open, closed, or stopped" }
+            }
+            state_action = .Some(parsed)
+        }
+    }
+
+    let target_action: Option<AalAction> = Option<AalAction>.None
+    if aal_obj_get(doc, "target_state") is .Some(ts_v) {
+        if !(ts_v is std.json.Value.Null) {
+            if ts_v.as_i64() is .Some(ts_i) {
+                if ts_i == 0i64 {
+                    target_action = .Some(AalAction.Open)
+                } else if ts_i == 1i64 {
+                    target_action = .Some(AalAction.Close)
+                } else {
+                    fail AdapterError.InvalidCommand { detail: "unsupported cover target_state; expected 0, 1, open, or closed" }
+                }
+            } else if ts_v.as_str() is .Some(ts_s) {
+                if ts_s == "open" {
+                    target_action = .Some(AalAction.Open)
+                } else if ts_s == "closed" {
+                    target_action = .Some(AalAction.Close)
+                } else {
+                    fail AdapterError.InvalidCommand { detail: "unsupported cover target_state; expected 0, 1, open, or closed" }
+                }
+            } else {
+                fail AdapterError.InvalidCommand { detail: "cover target_state must be an integer (0 or 1) or string (open or closed)" }
+            }
+        }
+    }
+
+    let chosen: Option<AalAction> = match verb_action {
+        .Some(v) => .Some(v)
+        .None => match state_action {
+            .Some(s) => .Some(s)
+            .None => match target_action {
+                .Some(t) => .Some(t)
+                .None => pos_action
+            }
+        }
+    }
+    let .Some(final_act) = chosen else {
+        fail AdapterError.InvalidCommand { detail: "cover command must specify action, state, target_state, or position" }
+    }
+    if verb_action is .Some(va) {
+        if state_action is .Some(sa) {
+            if va != sa {
+                fail AdapterError.InvalidCommand { detail: "contradictory cover command: action and state disagree" }
+            }
+        }
+    }
+    if target_action is .Some(ta) {
+        if verb_action is .Some(va) {
+            if va != ta {
+                fail AdapterError.InvalidCommand { detail: "contradictory cover command: action and target_state disagree" }
+            }
+        }
+        if state_action is .Some(sa) {
+            if sa != ta {
+                fail AdapterError.InvalidCommand { detail: "contradictory cover command: state and target_state disagree" }
+            }
+        }
+    }
+    if pos_action is .Some(pa) {
+        if final_act != AalAction.Stop && final_act != pa {
+            fail AdapterError.InvalidCommand { detail: "contradictory cover command: action and position disagree" }
+        }
+    }
+    final_act
+}
+
+/// Returns true iff `raw` is an opaque `secret://<name>` reference with a safe vault secret name.
+priv fn aal_is_valid_secret_ref(raw: str) -> bool {
+    if !std.text.starts_with(raw, AAL_SECRET_PREFIX) { return false }
+    let prefix_len: u64 = AAL_SECRET_PREFIX.len()
+    let name: str = raw[prefix_len..raw.len()].clone()
+    let n: u64 = name.len()
+    if n == 0u64 || n > AAL_MAX_SECRET_NAME_LEN { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns true iff `key` names an API-key setting field mapped to the `x-api-key` header.
+priv fn aal_is_api_key_setting_key(key: str) -> bool {
+    std.text.eq_ignore_ascii_case(key, "api_key")
+        || std.text.eq_ignore_ascii_case(key, "x_api_key")
+        || std.text.eq_ignore_ascii_case(key, "x-api-key")
+        || std.text.eq_ignore_ascii_case(key, "aladdin_api_key")
+        || std.text.eq_ignore_ascii_case(key, "api_key_secret_handle")
+        || std.text.eq_ignore_ascii_case(key, "api_key_ref")
+}
+
+/// Returns true iff `key` names a non-API-key credential setting that must use a `secret://` handle.
+priv fn aal_is_other_secret_setting_key(key: str) -> bool {
+    std.text.eq_ignore_ascii_case(key, "secret_handle")
+        || std.text.eq_ignore_ascii_case(key, "secret_ref")
+        || std.text.eq_ignore_ascii_case(key, "aladdin_oauth")
+        || std.text.eq_ignore_ascii_case(key, "aladdin_mobile_token")
+        || std.text.eq_ignore_ascii_case(key, "token")
+        || std.text.eq_ignore_ascii_case(key, "access_token")
+        || std.text.eq_ignore_ascii_case(key, "refresh_token")
+        || std.text.eq_ignore_ascii_case(key, "oauth_token")
+        || std.text.eq_ignore_ascii_case(key, "bearer_token")
+        || std.text.eq_ignore_ascii_case(key, "password")
+        || std.text.eq_ignore_ascii_case(key, "client_secret")
+        || std.text.eq_ignore_ascii_case(key, "authorization")
+}
+
+/// Returns true iff `key` names a mode-agnostic bearer-auth secret setting field.
+priv fn aal_is_generic_auth_setting_key(key: str) -> bool {
+    std.text.eq_ignore_ascii_case(key, "secret_handle")
+        || std.text.eq_ignore_ascii_case(key, "secret_ref")
+        || std.text.eq_ignore_ascii_case(key, "token")
+        || std.text.eq_ignore_ascii_case(key, "access_token")
+        || std.text.eq_ignore_ascii_case(key, "oauth_token")
+        || std.text.eq_ignore_ascii_case(key, "bearer_token")
+        || std.text.eq_ignore_ascii_case(key, "authorization")
+}
+
+/// Records `value` into `slot`, rejecting conflicting secret:// references for the same header.
+priv fn aal_record_secret_slot(mut slot: Option<str>, value: str, label: str) fails { AdapterError } {
+    let already_set: bool = match slot {
+        .Some(prev) => {
+            if prev != value {
+                fail AdapterError.InvalidSettings {
+                    detail: "conflicting ${label} secret:// references in settings"
+                }
+            }
+            true
+        }
+        .None => false
+    }
+    if !already_set { slot = .Some(value.clone()) }
+}
+
+/// Validates every credential member (including duplicates) in settings JSON and returns secret:// refs.
+priv fn aal_validate_settings_secrets(doc: std.json.Value) -> AalSecretRefs fails { AdapterError } {
+    let chosen_api_key: Option<str> = Option<str>.None
+    let chosen_generic_auth: Option<str> = Option<str>.None
+    let chosen_oauth: Option<str> = Option<str>.None
+    let chosen_mobile: Option<str> = Option<str>.None
+    match doc {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                let k: str = keys.get(i).clone()
+                let is_api: bool = aal_is_api_key_setting_key(k)
+                let is_other: bool = !is_api && aal_is_other_secret_setting_key(k)
+                if !is_api && !is_other { continue }
+                let val: std.json.Value = values.get(i).clone()
+                match val {
+                    .Null => ()
+                    .Str { value } => {
+                        if !aal_is_valid_secret_ref(value) {
+                            fail AdapterError.InvalidSettings {
+                                detail: "field '${k}' must be a valid opaque secret:// reference, never a raw credential"
+                            }
+                        }
+                        if is_api {
+                            aal_record_secret_slot(mut chosen_api_key, value, "x-api-key")?
+                        } else if std.text.eq_ignore_ascii_case(k, "aladdin_oauth") {
+                            aal_record_secret_slot(mut chosen_oauth, value, "Authorization")?
+                        } else if std.text.eq_ignore_ascii_case(k, "aladdin_mobile_token") {
+                            aal_record_secret_slot(mut chosen_mobile, value, "Authorization")?
+                        } else if aal_is_generic_auth_setting_key(k) {
+                            aal_record_secret_slot(mut chosen_generic_auth, value, "Authorization")?
+                        }
+                    }
+                    .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                        fail AdapterError.InvalidSettings { detail: "field '${k}' must be a secret:// string" }
+                    }
+                }
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => ()
+    }
+    let api_key_ref: str = match chosen_api_key {
+        .Some(ref_str) => ref_str.clone()
+        .None => AAL_API_KEY_REF
+    }
+    AalSecretRefs {
+        api_key_ref: move api_key_ref
+        generic_auth_ref: move chosen_generic_auth
+        oauth_ref: move chosen_oauth
+        mobile_ref: move chosen_mobile
+    }
+}
+
+/// Resolves the active Authorization secret:// ref for `auth_mode`, defaulting to `secret://aladdin_oauth`.
+priv fn aal_resolve_auth_ref(refs: AalSecretRefs, auth_mode: str) -> str fails { AdapterError } {
+    let mode_ref: Option<str> = if auth_mode == AAL_MODE_MOBILE {
+        aal_clone_opt_str(refs.mobile_ref)
+    } else {
+        aal_clone_opt_str(refs.oauth_ref)
+    }
+    match refs.generic_auth_ref {
+        .Some(gen_ref) => {
+            if mode_ref is .Some(mr) {
+                if mr != gen_ref {
+                    fail AdapterError.InvalidSettings {
+                        detail: "conflicting Authorization secret:// references in settings"
+                    }
+                }
+            }
+            gen_ref.clone()
+        }
+        .None => match mode_ref {
+            .Some(mr) => mr.clone()
+            .None => AAL_OAUTH_REF
+        }
+    }
+}
+
+/// Reads an optional non-negative integer setting (`None` if absent or `null`).
+priv fn aal_parse_opt_u64_setting(doc: std.json.Value, key: str) -> Option<u64> fails { AdapterError } {
+    if aal_obj_get(doc, key) is .Some(v) {
+        if v is std.json.Value.Null { return Option<u64>.None }
+        let .Some(n) = v.as_u64() else {
+            fail AdapterError.InvalidSettings { detail: "field '${key}' must be a non-negative integer" }
+        }
+        return .Some(n)
+    }
+    Option<u64>.None
+}
+
+/// Encodes `AladdinState` together with internal confirmation-tracking fields (skipped by `decode<AladdinState>`).
+priv fn aal_encode_state(state: AladdinState, extra: AalExtraState) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("api_host", state.api_host)
+    w.field_str("auth_mode", state.auth_mode)
+    w.key("door_ids")
+    w.begin_array()
+    for i in 0u64..state.door_ids.len() {
+        w.str(state.door_ids[i])
+    }
+    w.end_array()
+    match state.pending_corr_id {
+        .Some(s) => w.field_str("pending_corr_id", s)
+        .None => w.field_null("pending_corr_id")
+    }
+    match state.pending_door_id {
+        .Some(s) => w.field_str("pending_door_id", s)
+        .None => w.field_null("pending_door_id")
+    }
+    w.field_bool("pending_poll_only", state.pending_poll_only)
+    w.field_bool("mounted", state.mounted)
+    if extra.pending_target is .Some(tgt) {
+        match tgt {
+            AalAction.Open => w.field_str("_pending_target", "open")
+            AalAction.Close => w.field_str("_pending_target", "close")
+            AalAction.Stop => w.field_null("_pending_target")
+        }
+    } else {
+        w.field_null("_pending_target")
+    }
+    w.field_i64("_pending_started_ns", extra.pending_started_ns)
+    w.field_bool("_pending_rejected", extra.pending_rejected)
+    w.field_u64("_startup_grace_secs", extra.startup_grace_secs)
+    w.field_u64("_confirm_timeout_secs", extra.confirm_timeout_secs)
+    w.field_u64("_confirm_poll_interval_ms", extra.confirm_poll_interval_ms)
+    w.field_str("_api_key_ref", extra.api_key_ref)
+    w.field_str("_auth_ref", extra.auth_ref)
+    if extra.api_base_path.len() > 0u64 {
+        w.field_str("_api_base_path", extra.api_base_path)
+    }
+    if extra.door_names.len() > 0u64 {
+        w.key("_door_names")
+        w.begin_array()
+        for i in 0u64..extra.door_names.len() {
+            w.begin_object()
+            w.field_str("k", extra.door_names[i].key)
+            w.field_str("v", extra.door_names[i].value)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes and validates optional internal tracking fields persisted alongside `AladdinState`.
+priv fn aal_decode_extra_state(state_json: str) -> AalExtraState fails { AdapterError } {
+    let extra: AalExtraState = aal_default_extra()
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(state_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidState { detail: "state_json is not a valid JSON object" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail AdapterError.InvalidState { detail: "state_json must be a JSON object" }
+    }
+    if aal_obj_get(doc, "_pending_target") is .Some(tv) {
+        if !(tv is std.json.Value.Null) {
+            let .Some(ts) = tv.as_str() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _pending_target must be a string" }
+            }
+            if ts == "open" {
+                extra.pending_target = .Some(AalAction.Open)
+            } else if ts == "close" {
+                extra.pending_target = .Some(AalAction.Close)
+            } else {
+                fail AdapterError.InvalidState { detail: "AladdinState _pending_target must be open or close" }
+            }
+        }
+    }
+    if aal_obj_get(doc, "_pending_started_ns") is .Some(sv) {
+        if !(sv is std.json.Value.Null) {
+            let .Some(sn) = sv.as_i64() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _pending_started_ns must be an integer" }
+            }
+            extra.pending_started_ns = sn
+        }
+    }
+    if aal_obj_get(doc, "_pending_rejected") is .Some(rv) {
+        if !(rv is std.json.Value.Null) {
+            let .Some(rb) = rv.as_bool() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _pending_rejected must be a boolean" }
+            }
+            extra.pending_rejected = rb
+        }
+    }
+    if aal_obj_get(doc, "_startup_grace_secs") is .Some(gv) {
+        if !(gv is std.json.Value.Null) {
+            let .Some(gn) = gv.as_u64() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _startup_grace_secs must be a non-negative integer" }
+            }
+            extra.startup_grace_secs = gn
+        }
+    }
+    if aal_obj_get(doc, "_confirm_timeout_secs") is .Some(cv) {
+        if !(cv is std.json.Value.Null) {
+            let .Some(cn) = cv.as_u64() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _confirm_timeout_secs must be a non-negative integer" }
+            }
+            extra.confirm_timeout_secs = cn
+        }
+    }
+    if aal_obj_get(doc, "_confirm_poll_interval_ms") is .Some(pv) {
+        if !(pv is std.json.Value.Null) {
+            let .Some(pn) = pv.as_u64() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _confirm_poll_interval_ms must be a non-negative integer" }
+            }
+            extra.confirm_poll_interval_ms = pn
+        }
+    }
+    if aal_obj_get(doc, "_api_key_ref") is .Some(kv) {
+        if !(kv is std.json.Value.Null) {
+            let .Some(ks) = kv.as_str() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _api_key_ref must be a string" }
+            }
+            if !aal_is_valid_secret_ref(ks) {
+                fail AdapterError.InvalidState { detail: "AladdinState _api_key_ref must be a valid secret:// reference" }
+            }
+            extra.api_key_ref = move ks
+        }
+    }
+    if aal_obj_get(doc, "_auth_ref") is .Some(av) {
+        if !(av is std.json.Value.Null) {
+            let .Some(as_str) = av.as_str() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _auth_ref must be a string" }
+            }
+            if !aal_is_valid_secret_ref(as_str) {
+                fail AdapterError.InvalidState { detail: "AladdinState _auth_ref must be a valid secret:// reference" }
+            }
+            extra.auth_ref = move as_str
+        }
+    }
+    if aal_obj_get(doc, "_api_base_path") is .Some(bpv) {
+        if !(bpv is std.json.Value.Null) {
+            let .Some(bps) = bpv.as_str() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _api_base_path must be a string" }
+            }
+            extra.api_base_path = aal_normalize_base_path(bps, true)?
+        }
+    }
+    if aal_obj_get(doc, "_door_names") is .Some(dnv) {
+        if !(dnv is std.json.Value.Null) {
+            match dnv {
+                .List { items } => {
+                    for i in 0u64..items.len() {
+                        let item: std.json.Value = items.get(i)
+                        if !(item is std.json.Value.Object { .. }) {
+                            fail AdapterError.InvalidState { detail: "AladdinState _door_names entry must be an object" }
+                        }
+                        let .Some(dk) = aal_obj_first_str(item, ["k"]) else {
+                            fail AdapterError.InvalidState { detail: "AladdinState _door_names entry missing k" }
+                        }
+                        let .Some(dv) = aal_obj_first_str(item, ["v"]) else {
+                            fail AdapterError.InvalidState { detail: "AladdinState _door_names entry missing v" }
+                        }
+                        aal_set_door_name(mut extra.door_names, dk, dv)
+                    }
+                }
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                    fail AdapterError.InvalidState { detail: "AladdinState _door_names must be an array" }
+                }
+            }
+        }
+    }
+    if extra.confirm_timeout_secs == 0u64 {
+        fail AdapterError.InvalidState { detail: "AladdinState confirm_timeout_secs must be greater than zero" }
+    }
+    if extra.startup_grace_secs >= extra.confirm_timeout_secs {
+        fail AdapterError.InvalidState { detail: "AladdinState startup_grace_secs must be less than confirm_timeout_secs" }
+    }
+    let timeout_ms: u64 = aal_sat_mul_u64(extra.confirm_timeout_secs, 1000u64)
+    if extra.confirm_poll_interval_ms == 0u64 || extra.confirm_poll_interval_ms > timeout_ms {
+        fail AdapterError.InvalidState { detail: "AladdinState confirm_poll_interval_ms must be within 1..=confirm_timeout_ms" }
+    }
+    extra
+}
+
+/// Builds a GET <api_base_path>/devices poll request with `Authorization` and `x-api-key` via `secret://`.
+priv fn aal_build_poll_req(api_host: str, api_base_path: str, auth_ref: str, api_key_ref: str) -> AdapterHttpReq {
+    AdapterHttpReq {
+        method: "GET"
+        scheme: "https"
+        host: api_host.clone()
+        port: AAL_HTTPS_PORT
+        path_and_query: aal_join_path(api_base_path, AAL_DEVICES_PATH)
+        headers: [AdapterHeader { name: "accept", value: "application/json" }]
+        secret_headers: [AAL_AUTH_HEADER, AAL_API_KEY_HEADER]
+        secret_refs: [auth_ref.clone(), api_key_ref.clone()]
+        body: []
+        timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+    }
+}
+
+/// Builds a POST command request for either GenieOAuth2 or GenieMobile.
+priv fn aal_build_command_req(
+    api_host: str,
+    api_base_path: str,
+    auth_mode: str,
+    auth_ref: str,
+    api_key_ref: str,
+    door: AalDoorRef,
+    action: AalAction,
+    deadline_ms: u64,
+) -> AdapterHttpReq fails { AdapterError } {
+    let dev: str = door.device_id.clone()
+    let num_txt: str = aal_fmt_u64(door.door_number.to_u64())
+    let path: str = ""
+    let body_json: str = ""
+    let w: std.json.Writer = std.json.Writer.new()
+    if auth_mode == AAL_MODE_OAUTH2 {
+        let cmd_word: str = match action {
+            AalAction.Open => "open"
+            AalAction.Close => "close"
+            AalAction.Stop => fail AdapterError.InvalidCommand { detail: "GenieOAuth2 accepts only open and close" }
+        }
+        path = aal_join_path(api_base_path, "/devices/${dev}/doors/${num_txt}/command")
+        w.begin_object()
+        w.field_str("command", cmd_word)
+        w.end_object()
+        body_json = w.finish()
+    } else if auth_mode == AAL_MODE_MOBILE {
+        let cmd_key: str = match action {
+            AalAction.Open => "OpenDoor"
+            AalAction.Close => "CloseDoor"
+            AalAction.Stop => fail AdapterError.InvalidCommand { detail: "GenieMobile accepts only open and close" }
+        }
+        path = aal_join_path(api_base_path, "/devices/${dev}/door/${num_txt}/command")
+        w.begin_object()
+        w.field_str("command_key", cmd_key)
+        w.end_object()
+        body_json = w.finish()
+    } else {
+        let _ = w.finish()
+        fail AdapterError.InvalidState { detail: "unsupported auth_mode in state" }
+    }
+    AdapterHttpReq {
+        method: "POST"
+        scheme: "https"
+        host: api_host.clone()
+        port: AAL_HTTPS_PORT
+        path_and_query: move path
+        headers: [
+            AdapterHeader { name: "content-type", value: "application/json" }
+            AdapterHeader { name: "accept", value: "application/json" }
+        ]
+        secret_headers: [AAL_AUTH_HEADER, AAL_API_KEY_HEADER]
+        secret_refs: [auth_ref.clone(), api_key_ref.clone()]
+        body: aal_str_to_bytes(body_json)
+        timeout_ms: wrath_sdk.effective_deadline_ms(deadline_ms, wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS)
+    }
+}
+
+/// Normalizes an optional link status word to lowercase ASCII.
+priv fn aal_lower_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(std.text.ascii_lower_str(s))
+        .None => Option<str>.None
+    }
+}
+
+/// Maps a Genie Partner API status word onto canonical `AalCoverData`.
+priv fn aal_genie_status_to_cover(
+    raw_status: str,
+    link_status: Option<str>,
+    battery_level: Option<u64>,
+) -> AalCoverData {
+    let lower: str = std.text.ascii_lower_str(raw_status)
+    let state: str = "unknown"
+    let position: Option<f64> = Option<f64>.None
+    let fault: Option<str> = Option<str>.None
+    if lower == "open" {
+        state = "open"
+        position = .Some(1.0f64)
+    } else if lower == "closed" {
+        state = "closed"
+        position = .Some(0.0f64)
+    } else if lower == "opening" || lower == "closing" || lower == "stopped" {
+        state = lower.clone()
+        position = .Some(0.5f64)
+    } else if lower == "timeout_opening" || lower == AAL_OPEN_TIMEOUT {
+        state = AAL_OPEN_TIMEOUT
+        fault = .Some(AAL_OPEN_TIMEOUT)
+    } else if lower == "timeout_closing" || lower == AAL_CLOSED_TIMEOUT {
+        state = AAL_CLOSED_TIMEOUT
+        fault = .Some(AAL_CLOSED_TIMEOUT)
+    } else if lower != "unknown" && lower.len() <= 64u64 && aal_is_valid_id_segment(lower) {
+        state = lower.clone()
+    }
+    AalCoverData {
+        state: move state
+        position: position
+        obstructed: false
+        fault: move fault
+        link_status: aal_lower_opt(link_status)
+        battery_level: battery_level
+    }
+}
+
+/// Maps an Aladdin Connect mobile gateway integer status and fault code onto `AalCoverData`.
+priv fn aal_mobile_status_to_cover(
+    door_status: i64,
+    fault_code: i64,
+    obstructed: bool,
+    link_status: Option<str>,
+    battery_level: Option<u64>,
+) -> AalCoverData {
+    let state: str = "unknown"
+    let position: Option<f64> = Option<f64>.None
+    let fault: Option<str> = Option<str>.None
+    if door_status == 1i64 {
+        state = "open"
+        position = .Some(1.0f64)
+    } else if door_status == 2i64 {
+        state = "opening"
+        position = .Some(0.5f64)
+    } else if door_status == 3i64 {
+        state = AAL_OPEN_TIMEOUT
+        fault = .Some(AAL_OPEN_TIMEOUT)
+    } else if door_status == 4i64 {
+        state = "closed"
+        position = .Some(0.0f64)
+    } else if door_status == 5i64 {
+        state = "closing"
+        position = .Some(0.5f64)
+    } else if door_status == 6i64 {
+        state = AAL_CLOSED_TIMEOUT
+        fault = .Some(AAL_CLOSED_TIMEOUT)
+    }
+    // Numeric vendor fault codes are never inferred to be obstructions.
+    if fault_code != 0i64 {
+        let code_txt: str = aal_fmt_i64(fault_code)
+        fault = .Some("device reported fault code ${code_txt}")
+    }
+    AalCoverData {
+        state: move state
+        position: position
+        obstructed: obstructed
+        fault: move fault
+        link_status: aal_lower_opt(link_status)
+        battery_level: battery_level
+    }
+}
+
+/// Encodes `AalCoverData` into compact `cover@1` JSON.
+priv fn aal_encode_cover_json(cover: AalCoverData) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", cover.state)
+    if cover.position is .Some(pos) { w.field_f64("position", pos) }
+    if cover.obstructed { w.field_bool("obstructed", true) }
+    if cover.fault is .Some(f) { w.field_str("fault", f) }
+    if cover.link_status is .Some(ls) { w.field_str("link_status", ls) }
+    if cover.battery_level is .Some(bl) { w.field_u64("battery_level", bl) }
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes and appends one `GenieOAuth2` door JSON object, returning true when valid.
+priv fn aal_decode_and_push_genie_door(
+    mut doors: Vec<AalParsedDoor>,
+    device_id: str,
+    door_num_u64: u64,
+    status: str,
+    door_obj: std.json.Value,
+    fallback_name: Option<str>,
+) -> bool {
+    if !aal_is_valid_id_segment(device_id) || door_num_u64 == 0u64 || door_num_u64 > AAL_MAX_DOOR_NUMBER.to_u64() {
+        return false
+    }
+    let door_id: str = aal_door_key(device_id, door_num_u64.to_u32())
+    if aal_doors_contain(doors, door_id) { return false }
+    let nm: Option<str> = aal_obj_first_str(door_obj, ["name"])
+    let explicit_name: Option<str> = match aal_sanitize_opt_name(nm) {
+        .Some(clean) => .Some(move clean)
+        .None => aal_sanitize_opt_name(fallback_name)
+    }
+    let disp: str = match explicit_name {
+        .Some(clean) => clean.clone()
+        .None => door_id.clone()
+    }
+    let ls: Option<str> = aal_obj_first_str(door_obj, ["link_status", "linkStatus"])
+    let bl: Option<u64> = aal_obj_battery(door_obj)
+    let cover: AalCoverData = aal_genie_status_to_cover(status, ls, bl)
+    doors.push(AalParsedDoor {
+        door_id: move door_id
+        display_name: move disp
+        explicit_name: move explicit_name
+        cover: move cover
+    })
+    true
+}
+
+/// Decodes a `GenieOAuth2` JSON poll payload (device list, flat door list, or single door).
+priv fn aal_decode_oauth2_poll(doc: std.json.Value) -> AalPollDecode fails { AdapterError } {
+    let doors: Vec<AalParsedDoor> = []
+    let complete: bool = true
+    let dev_id_keys: Vec<str> = ["id", "device_id", "deviceId", "serial_number"]
+    let door_num_keys: Vec<str> = ["index", "door_number", "doorNumber", "door_index", "door_id"]
+    if aal_obj_get(doc, "devices") is .Some(devs_v) {
+        match devs_v {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let dev: std.json.Value = items.get(i)
+                    let .Some(dev_id) = aal_obj_first_str(dev, dev_id_keys) else {
+                        complete = false
+                        continue
+                    }
+                    let dev_st: str = match aal_obj_first_str(dev, ["status"]) {
+                        .Some(s) => s
+                        .None => "unknown"
+                    }
+                    let dev_name: Option<str> = aal_obj_first_str(dev, ["name"])
+                    let .Some(dev_doors_v) = aal_obj_get(dev, "doors") else {
+                        complete = false
+                        continue
+                    }
+                    match dev_doors_v {
+                        .List { items: d_items } => {
+                            let use_dev_name: bool = d_items.len() == 1u64
+                            for j in 0u64..d_items.len() {
+                                let d: std.json.Value = d_items.get(j)
+                                let .Some(num) = aal_obj_first_u64(d, door_num_keys) else {
+                                    complete = false
+                                    continue
+                                }
+                                let st_opt: Option<str> = aal_obj_first_str(d, ["status"])
+                                let fb: Option<str> = if use_dev_name {
+                                    aal_clone_opt_str(dev_name)
+                                } else {
+                                    Option<str>.None
+                                }
+                                if st_opt is .Some(s) {
+                                    if !aal_decode_and_push_genie_door(mut doors, dev_id, num, s, d, fb) {
+                                        complete = false
+                                    }
+                                } else if !aal_decode_and_push_genie_door(mut doors, dev_id, num, dev_st, d, fb) {
+                                    complete = false
+                                }
+                            }
+                        }
+                        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => complete = false
+                    }
+                }
+                return AalPollDecode { doors: move doors, complete: complete }
+            }
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                fail AdapterError.ProtocolError { detail: "Genie devices field must be an array" }
+            }
+        }
+    }
+
+    let flat_dev_keys: Vec<str> = ["device_id", "deviceId", "id", "serial_number"]
+    let flat_num_keys: Vec<str> = ["door_number", "index", "doorNumber", "door_index", "door_id"]
+    if aal_obj_get(doc, "doors") is .Some(doors_v) {
+        match doors_v {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let d: std.json.Value = items.get(i)
+                    let .Some(dev_id) = aal_obj_first_str(d, flat_dev_keys) else {
+                        complete = false
+                        continue
+                    }
+                    let .Some(num) = aal_obj_first_u64(d, flat_num_keys) else {
+                        complete = false
+                        continue
+                    }
+                    let .Some(st) = aal_obj_first_str(d, ["status"]) else {
+                        complete = false
+                        continue
+                    }
+                    if !aal_decode_and_push_genie_door(mut doors, dev_id, num, st, d, Option<str>.None) {
+                        complete = false
+                    }
+                }
+                return AalPollDecode { doors: move doors, complete: complete }
+            }
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+                fail AdapterError.ProtocolError { detail: "Genie doors field must be an array" }
+            }
+        }
+    }
+
+    if aal_obj_has_any_key(doc, flat_dev_keys) && aal_obj_has_any_key(doc, flat_num_keys) {
+        let .Some(dev_id) = aal_obj_first_str(doc, flat_dev_keys) else {
+            fail AdapterError.ProtocolError { detail: "single door device_id must be a string" }
+        }
+        let .Some(num) = aal_obj_first_u64(doc, flat_num_keys) else {
+            fail AdapterError.ProtocolError { detail: "single door door_number must be an integer" }
+        }
+        let .Some(st) = aal_obj_first_str(doc, ["status"]) else {
+            fail AdapterError.ProtocolError { detail: "single door status must be a string" }
+        }
+        if !aal_decode_and_push_genie_door(mut doors, dev_id, num, st, doc, Option<str>.None) {
+            fail AdapterError.ProtocolError { detail: "single door response carries an invalid door reference" }
+        }
+        return AalPollDecode { doors: move doors, complete: false }
+    }
+
+    fail AdapterError.ProtocolError { detail: "body is not a Genie device list, door list, or door status" }
+}
+
+/// Decodes a `GenieMobile` JSON device-list poll payload.
+priv fn aal_decode_mobile_poll(doc: std.json.Value) -> AalPollDecode fails { AdapterError } {
+    let .Some(devs_v) = aal_obj_get(doc, "devices") else {
+        fail AdapterError.ProtocolError { detail: "GenieMobile response missing devices array" }
+    }
+    match devs_v {
+        .List { items } => {
+            let doors: Vec<AalParsedDoor> = []
+            let complete: bool = true
+            for i in 0u64..items.len() {
+                let dev: std.json.Value = items.get(i)
+                let .Some(dev_id) = aal_obj_first_str(dev, ["device_id"]) else {
+                    complete = false
+                    continue
+                }
+                if !aal_is_valid_id_segment(dev_id) {
+                    complete = false
+                    continue
+                }
+                let dev_name: Option<str> = aal_obj_first_str(dev, ["name"])
+                let .Some(dev_doors_v) = aal_obj_get(dev, "doors") else {
+                    complete = false
+                    continue
+                }
+                match dev_doors_v {
+                    .List { items: d_items } => {
+                        let use_dev_name: bool = d_items.len() == 1u64
+                        for j in 0u64..d_items.len() {
+                            let d: std.json.Value = d_items.get(j)
+                            let .Some(num) = aal_obj_first_u64(d, ["door_number"]) else {
+                                complete = false
+                                continue
+                            }
+                            if num == 0u64 || num > AAL_MAX_DOOR_NUMBER.to_u64() {
+                                complete = false
+                                continue
+                            }
+                            let .Some(st_v) = aal_obj_get(d, "door_status") else {
+                                complete = false
+                                continue
+                            }
+                            let .Some(st_code) = st_v.as_i64() else {
+                                complete = false
+                                continue
+                            }
+                            let fault_code: i64 = 0i64
+                            let fault_flag: bool = false
+                            if aal_obj_get(d, "fault") is .Some(fv) {
+                                if fv.as_i64() is .Some(fc) {
+                                    fault_code = fc
+                                } else if fv.as_bool() == .Some(true) {
+                                    fault_flag = true
+                                } else if fv.as_str() is .Some(fs) {
+                                    if std.text.trim(fs).len() > 0u64 {
+                                        fault_flag = true
+                                    }
+                                }
+                            }
+                            let obs1: bool = match aal_obj_get(d, "obstruction") {
+                                .Some(ov) => ov.as_bool() == .Some(true)
+                                .None => false
+                            }
+                            let obs2: bool = match aal_obj_get(d, "obstructed") {
+                                .Some(ov) => ov.as_bool() == .Some(true)
+                                .None => false
+                            }
+                            let door_id: str = aal_door_key(dev_id, num.to_u32())
+                            if aal_doors_contain(doors, door_id) {
+                                complete = false
+                                continue
+                            }
+                            let nm: Option<str> = aal_obj_first_str(d, ["name"])
+                            let fb_name: Option<str> = if use_dev_name {
+                                aal_clone_opt_str(dev_name)
+                            } else {
+                                Option<str>.None
+                            }
+                            let explicit_name: Option<str> = match aal_sanitize_opt_name(nm) {
+                                .Some(clean) => .Some(move clean)
+                                .None => aal_sanitize_opt_name(fb_name)
+                            }
+                            let disp: str = match explicit_name {
+                                .Some(clean) => clean.clone()
+                                .None => door_id.clone()
+                            }
+                            let ls: Option<str> = aal_obj_first_str(d, ["link_status", "linkStatus"])
+                            let bl: Option<u64> = aal_obj_battery(d)
+                            let cover: AalCoverData = aal_mobile_status_to_cover(st_code, fault_code, obs1 || obs2, ls, bl)
+                            if fault_flag && fault_code == 0i64 {
+                                cover.fault = .Some("device reported fault")
+                            }
+                            doors.push(AalParsedDoor {
+                                door_id: move door_id
+                                display_name: move disp
+                                explicit_name: move explicit_name
+                                cover: move cover
+                            })
+                        }
+                    }
+                    .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => complete = false
+                }
+            }
+            AalPollDecode { doors: move doors, complete: complete }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+            fail AdapterError.ProtocolError { detail: "GenieMobile devices field must be an array" }
+        }
+    }
+}
+
+/// Encodes a JSON response payload for command outcomes without echoing raw vendor bodies.
+priv fn aal_err_respond_json(code: str, fault_opt: Option<str>, status_opt: Option<u16>, poll_only_opt: Option<bool>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", code)
+    if fault_opt is .Some(f) { w.field_str("fault", f) }
+    if status_opt is .Some(st) { w.field_u64("status", st.to_u64()) }
+    if poll_only_opt is .Some(po) { w.field_bool("poll_only", po) }
+    w.field_bool("confirmed", false)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a confirmed cover state response JSON payload.
+priv fn aal_ok_respond_json(state_word: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", state_word)
+    w.field_bool("confirmed", true)
+    w.end_object()
+    w.finish()
+}
+
+/// Clears any pending command tracking fields on `state` and `extra`.
+priv fn aal_clear_pending(mut state: AladdinState, mut extra: AalExtraState) {
+    state.pending_corr_id = Option<str>.None
+    state.pending_door_id = Option<str>.None
+    state.pending_poll_only = false
+    extra.pending_target = Option<AalAction>.None
+    extra.pending_started_ns = 0i64
+    extra.pending_rejected = false
+}
+
+/// Fails and clears a pending command if its confirmation window has elapsed; returns true if timed out.
+priv fn aal_fail_if_timed_out(
+    mut state: AladdinState,
+    mut extra: AalExtraState,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) -> bool {
+    let corr_id: str = match state.pending_corr_id {
+        .Some(s) => s.clone()
+        .None => return false
+    }
+    let elapsed_ms: u64 = aal_elapsed_ms(extra.pending_started_ns, now_ns)
+    let timeout_ms: u64 = aal_sat_mul_u64(extra.confirm_timeout_secs, 1000u64)
+    if elapsed_ms <= timeout_ms { return false }
+    let was_poll_only: bool = state.pending_poll_only
+    aal_clear_pending(mut state, mut extra)
+    effects.push(AdapterEffect.Respond {
+        correlation_id: move corr_id
+        ok: false
+        payload_json: aal_err_respond_json(
+            "confirmation_timeout",
+            Option<str>.None,
+            Option<u16>.None,
+            .Some(was_poll_only),
+        )
+    })
+    true
+}
+
+/// Handles an `HttpReply` for a `cmd:<correlation_id>` request.
+priv fn aal_handle_command_reply(
+    mut state: AladdinState,
+    mut extra: AalExtraState,
+    req_id: str,
+    resp: AdapterHttpResp,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) {
+    let prefix_len: u64 = AAL_CMD_REQ_PREFIX.len()
+    let reply_corr: str = req_id[prefix_len..req_id.len()].clone()
+    let pending_corr: str = match state.pending_corr_id {
+        .Some(s) => s.clone()
+        .None => return
+    }
+    if pending_corr != reply_corr { return }
+
+    if resp.status == AAL_HTTP_BAD_REQUEST {
+        // HTTP 400 may mean the door is already at its target; switch to poll-only and NEVER resend.
+        // A rejected command gets zero startup grace during verification.
+        let already_poll_only: bool = state.pending_poll_only
+        state.pending_poll_only = true
+        extra.pending_rejected = true
+        effects.push(AdapterEffect.Log {
+            level: "warn"
+            message: "aladdin command received HTTP 400; switching to poll-only without resending"
+        })
+        if !already_poll_only {
+            if now_ns > extra.pending_started_ns {
+                extra.pending_started_ns = now_ns
+            }
+            effects.push(AdapterEffect.HttpCall {
+                req_id: AAL_REQ_CONFIRM
+                req: aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+            })
+        }
+        effects.push(AdapterEffect.ScheduleTimer {
+            timer_id: AAL_TIMER_CONFIRM
+            delay_ms: extra.confirm_poll_interval_ms
+        })
+        return
+    }
+
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        // Cloud acceptance is not physical confirmation; poll GET /devices without resending.
+        let already_poll_only: bool = state.pending_poll_only
+        state.pending_poll_only = true
+        if !already_poll_only {
+            extra.pending_rejected = false
+            if now_ns > extra.pending_started_ns {
+                extra.pending_started_ns = now_ns
+            }
+        }
+        effects.push(AdapterEffect.ScheduleTimer {
+            timer_id: AAL_TIMER_CONFIRM
+            delay_ms: extra.confirm_poll_interval_ms
+        })
+        return
+    }
+
+    aal_clear_pending(mut state, mut extra)
+    let status_txt: str = aal_fmt_u64(resp.status.to_u64())
+    effects.push(AdapterEffect.Log {
+        level: "warn"
+        message: "aladdin command failed with HTTP ${status_txt}"
+    })
+    effects.push(AdapterEffect.Respond {
+        correlation_id: move pending_corr
+        ok: false
+        payload_json: aal_err_respond_json("http_error", Option<str>.None, .Some(resp.status), Option<bool>.None)
+    })
+}
+
+/// Evaluates whether a freshly decoded poll resolves an active pending command.
+/// Only confirms when the door reaches the requested terminal state (`open` for Open, `closed` for Close).
+priv fn aal_resolve_pending_from_poll(
+    mut state: AladdinState,
+    mut extra: AalExtraState,
+    doors: Vec<AalParsedDoor>,
+    is_confirm_reply: bool,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) {
+    let corr_id: str = match state.pending_corr_id {
+        .Some(s) => s.clone()
+        .None => return
+    }
+    let target_id: str = match state.pending_door_id {
+        .Some(s) => s.clone()
+        .None => return
+    }
+    let found_idx: Option<u64> = Option<u64>.None
+    for i in 0u64..doors.len() {
+        if doors[i].door_id == target_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        if aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) { return }
+        if is_confirm_reply || state.pending_poll_only {
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: AAL_TIMER_CONFIRM
+                delay_ms: extra.confirm_poll_interval_ms
+            })
+        }
+        return
+    }
+    if doors[idx].cover.obstructed {
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: false
+            payload_json: aal_err_respond_json("obstruction", Option<str>.None, Option<u16>.None, Option<bool>.None)
+        })
+        return
+    }
+    let st: str = doors[idx].cover.state.clone()
+    let is_stopped: bool = st == AAL_OPEN_TIMEOUT || st == AAL_CLOSED_TIMEOUT
+    let fault_opt: Option<str> = aal_clone_opt_str(doors[idx].cover.fault)
+    let has_distinct_fault: bool = match fault_opt {
+        .Some(f) => !is_stopped || f != st
+        .None => false
+    }
+    if has_distinct_fault {
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: false
+            payload_json: aal_err_respond_json("device_fault", fault_opt, Option<u16>.None, Option<bool>.None)
+        })
+        return
+    }
+    let is_not_config: bool = match doors[idx].cover.link_status {
+        .Some(ls) => ls == "not_config"
+        .None => false
+    }
+    if is_not_config {
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: false
+            payload_json: aal_err_respond_json("device_not_configured", Option<str>.None, Option<u16>.None, Option<bool>.None)
+        })
+        return
+    }
+
+    let elapsed_ms: u64 = aal_elapsed_ms(extra.pending_started_ns, now_ns)
+    let grace_ms: u64 = aal_sat_mul_u64(extra.startup_grace_secs, 1000u64)
+    let timeout_ms: u64 = aal_sat_mul_u64(extra.confirm_timeout_secs, 1000u64)
+
+    if is_stopped {
+        if extra.pending_rejected {
+            aal_clear_pending(mut state, mut extra)
+            effects.push(AdapterEffect.Respond {
+                correlation_id: move corr_id
+                ok: false
+                payload_json: aal_err_respond_json(
+                    "unexpected_status",
+                    Option<str>.None,
+                    .Some(AAL_HTTP_BAD_REQUEST),
+                    .Some(true),
+                )
+            })
+            return
+        }
+        if elapsed_ms > grace_ms {
+            let was_poll_only: bool = state.pending_poll_only
+            aal_clear_pending(mut state, mut extra)
+            effects.push(AdapterEffect.Respond {
+                correlation_id: move corr_id
+                ok: false
+                payload_json: aal_err_respond_json(st, .Some(st.clone()), Option<u16>.None, .Some(was_poll_only))
+            })
+            return
+        }
+        if elapsed_ms > timeout_ms {
+            let was_poll_only: bool = state.pending_poll_only
+            aal_clear_pending(mut state, mut extra)
+            effects.push(AdapterEffect.Respond {
+                correlation_id: move corr_id
+                ok: false
+                payload_json: aal_err_respond_json("confirmation_timeout", Option<str>.None, Option<u16>.None, .Some(was_poll_only))
+            })
+            return
+        }
+        if is_confirm_reply || state.pending_poll_only {
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: AAL_TIMER_CONFIRM
+                delay_ms: extra.confirm_poll_interval_ms
+            })
+        }
+        return
+    }
+
+    let has_target: bool = false
+    let terminal: str = ""
+    let opposite: str = ""
+    let moving_toward: bool = false
+    if extra.pending_target is .Some(tgt) {
+        match tgt {
+            AalAction.Open => {
+                has_target = true
+                terminal = "open"
+                opposite = "closed"
+                moving_toward = st == "opening"
+            }
+            AalAction.Close => {
+                has_target = true
+                terminal = "closed"
+                opposite = "open"
+                moving_toward = st == "closing"
+            }
+            AalAction.Stop => ()
+        }
+    }
+    if has_target && st == terminal {
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: true
+            payload_json: aal_ok_respond_json(st)
+        })
+        return
+    }
+    if extra.pending_rejected && !moving_toward {
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: false
+            payload_json: aal_err_respond_json(
+                "unexpected_status",
+                Option<str>.None,
+                .Some(AAL_HTTP_BAD_REQUEST),
+                .Some(true),
+            )
+        })
+        return
+    }
+    if has_target && st == opposite && elapsed_ms > grace_ms {
+        let was_poll_only: bool = state.pending_poll_only
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: false
+            payload_json: aal_err_respond_json("door_reversed", Option<str>.None, Option<u16>.None, .Some(was_poll_only))
+        })
+        return
+    }
+    if elapsed_ms > timeout_ms {
+        let was_poll_only: bool = state.pending_poll_only
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: false
+            payload_json: aal_err_respond_json("confirmation_timeout", Option<str>.None, Option<u16>.None, .Some(was_poll_only))
+        })
+        return
+    }
+    if is_confirm_reply || state.pending_poll_only {
+        effects.push(AdapterEffect.ScheduleTimer {
+            timer_id: AAL_TIMER_CONFIRM
+            delay_ms: extra.confirm_poll_interval_ms
+        })
+    }
+}
+
+/// Handles an `HttpReply` for a `poll` or `confirm` GET /devices request.
+priv fn aal_handle_poll_reply(
+    mut state: AladdinState,
+    mut extra: AalExtraState,
+    req_id: str,
+    resp: AdapterHttpResp,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) fails { AdapterError } {
+    let is_confirm: bool = req_id == AAL_REQ_CONFIRM
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let status_txt: str = aal_fmt_u64(resp.status.to_u64())
+        effects.push(AdapterEffect.Log {
+            level: "warn"
+            message: "aladdin poll failed with HTTP ${status_txt}"
+        })
+        if is_confirm && state.pending_corr_id is .Some(_) {
+            if resp.status != 429u16 && resp.status < 500u16 {
+                let corr_id: str = match state.pending_corr_id {
+                    .Some(s) => s.clone()
+                    .None => ""
+                }
+                let was_poll_only: bool = state.pending_poll_only
+                aal_clear_pending(mut state, mut extra)
+                effects.push(AdapterEffect.Respond {
+                    correlation_id: move corr_id
+                    ok: false
+                    payload_json: aal_err_respond_json("http_error", Option<str>.None, .Some(resp.status), .Some(was_poll_only))
+                })
+            } else if !aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) {
+                effects.push(AdapterEffect.ScheduleTimer {
+                    timer_id: AAL_TIMER_CONFIRM
+                    delay_ms: extra.confirm_poll_interval_ms
+                })
+            }
+        } else if !is_confirm {
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: AAL_TIMER_POLL
+                delay_ms: AAL_POLL_INTERVAL_MS
+            })
+        }
+        return
+    }
+
+    if resp.body.len() > AAL_MAX_BODY_BYTES {
+        fail AdapterError.ProtocolError { detail: "poll response exceeds size limit" }
+    }
+    let body_view: [u8] = resp.body.view_of()
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(body_view, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.ProtocolError { detail: "poll response is not valid JSON" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail AdapterError.ProtocolError { detail: "poll response must be a JSON object" }
+    }
+    let decoded: AalPollDecode = if state.auth_mode == AAL_MODE_OAUTH2 {
+        aal_decode_oauth2_poll(doc)?
+    } else {
+        aal_decode_mobile_poll(doc)?
+    }
+
+    for i in 0u64..decoded.doors.len() {
+        let door_id: str = decoded.doors[i].door_id.clone()
+        let path: str = aal_door_path(door_id)
+        let is_new: bool = !aal_vec_contains_str(state.door_ids, door_id)
+        if is_new {
+            effects.push(AdapterEffect.MountDevice {
+                path: path.clone()
+                display_name: decoded.doors[i].display_name.clone()
+                schemas_emitted: [AAL_SCHEMA_COVER, AAL_SCHEMA_NAME]
+                schemas_accepted: [AAL_SCHEMA_COVER]
+                safety: wrath_traits.SafetyClass.Critical
+            })
+        }
+        let explicit_opt: Option<str> = aal_clone_opt_str(decoded.doors[i].explicit_name)
+        if explicit_opt is .Some(nm) {
+            if !std.text.eq_ignore_ascii_case(std.text.trim(nm), "my door") {
+                let prev_name: Option<str> = aal_get_door_name(extra.door_names, door_id)
+                let name_changed: bool = match prev_name {
+                    .Some(prev) => prev != nm
+                    .None => true
+                }
+                if is_new || name_changed {
+                    aal_set_door_name(mut extra.door_names, door_id, nm)
+                    effects.push(AdapterEffect.EmitFact {
+                        path: path.clone()
+                        schema: AAL_SCHEMA_NAME
+                        payload_json: aal_encode_name_json(nm)
+                        untrusted: false
+                    })
+                }
+            }
+        }
+        let payload: str = aal_encode_cover_json(decoded.doors[i].cover)
+        effects.push(AdapterEffect.EmitFact {
+            path: move path
+            schema: AAL_SCHEMA_COVER
+            payload_json: move payload
+            untrusted: false
+        })
+    }
+
+    if resp.status == 200u16 && decoded.complete && decoded.doors.len() > 0u64 {
+        for i in 0u64..state.door_ids.len() {
+            let old_id: str = state.door_ids[i].clone()
+            if !aal_doors_contain(decoded.doors, old_id) {
+                aal_remove_door_name(mut extra.door_names, old_id)
+                effects.push(AdapterEffect.UnmountDevice { path: aal_door_path(old_id) })
+            }
+        }
+        let next_ids: Vec<str> = []
+        for i in 0u64..decoded.doors.len() {
+            next_ids.push(decoded.doors[i].door_id.clone())
+        }
+        state.door_ids = move next_ids
+    } else {
+        for i in 0u64..decoded.doors.len() {
+            let id: str = decoded.doors[i].door_id.clone()
+            if !aal_vec_contains_str(state.door_ids, id) {
+                state.door_ids.push(move id)
+            }
+        }
+    }
+    state.mounted = state.door_ids.len() > 0u64
+
+    aal_resolve_pending_from_poll(mut state, mut extra, decoded.doors, is_confirm, now_ns, mut effects)
+    if !is_confirm {
+        effects.push(AdapterEffect.ScheduleTimer {
+            timer_id: AAL_TIMER_POLL
+            delay_ms: AAL_POLL_INTERVAL_MS
+        })
+    }
+}
+
+/// Builds a declarative setup `FormField` with empty defaults for unused numeric/IP bounds.
+priv fn aal_form_field(
+    key: str,
+    label: str,
+    kind: wrath_traits.FormFieldKind,
+    required: bool,
+    move default_json: Option<str>,
+    move options: Vec<wrath_traits.SelectOption>,
+    move only_when: Vec<wrath_traits.OnlyWhen>,
+    move credential_scope: Option<wrath_traits.CredentialScope>,
+    help: str,
+) -> wrath_traits.FormField {
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: kind
+        required: required
+        default_json: move default_json
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: move options
+        only_when: move only_when
+        credential_scope: move credential_scope
+        help: help.clone()
+    }
+}
+
+/// Returns declarative metadata for the Genie Aladdin Connect critical garage-door adapter.
+pub fn aladdin_meta() -> AdapterMeta {
+    let f_mode = aal_form_field(
+        "auth_mode",
+        "API Mode",
+        wrath_traits.FormFieldKind.Select,
+        true,
+        move .Some("\"GenieOAuth2\""),
+        move [
+            wrath_traits.SelectOption { value: "GenieOAuth2", label: "Genie Partner API (OAuth2)" }
+            wrath_traits.SelectOption { value: "GenieMobile", label: "Aladdin Connect Mobile Gateway" }
+        ],
+        move [],
+        move Option<wrath_traits.CredentialScope>.None,
+        "Select the Genie cloud protocol. Legacy REST is disabled.",
+    )
+    let f_host = aal_form_field(
+        "api_host",
+        "API Host",
+        wrath_traits.FormFieldKind.Host,
+        false,
+        move .Some("\"api.aladdinconnect.example.com\""),
+        move [],
+        move [],
+        move Option<wrath_traits.CredentialScope>.None,
+        "HTTPS hostname for the Genie API endpoint.",
+    )
+    let f_api_key = aal_form_field(
+        "aladdin_api_key",
+        "API Key",
+        wrath_traits.FormFieldKind.Secret,
+        true,
+        move Option<str>.None,
+        move [],
+        move [],
+        move .Some(wrath_traits.CredentialScope.TopLevel),
+        "Stored in the vault and injected as x-api-key via secret://aladdin_api_key.",
+    )
+    let f_oauth = aal_form_field(
+        "aladdin_oauth",
+        "OAuth2 Credential",
+        wrath_traits.FormFieldKind.Secret,
+        true,
+        move Option<str>.None,
+        move [],
+        move [wrath_traits.OnlyWhen { field: "auth_mode", equals_json: "\"GenieOAuth2\"" }],
+        move .Some(wrath_traits.CredentialScope.TopLevel),
+        "Vault-brokered OAuth2 credential for Genie Partner API requests.",
+    )
+    let f_mobile = aal_form_field(
+        "aladdin_mobile_token",
+        "Mobile Bearer Token",
+        wrath_traits.FormFieldKind.Secret,
+        true,
+        move Option<str>.None,
+        move [],
+        move [wrath_traits.OnlyWhen { field: "auth_mode", equals_json: "\"GenieMobile\"" }],
+        move .Some(wrath_traits.CredentialScope.TopLevel),
+        "Vault-brokered bearer token for GenieMobile gateway requests.",
+    )
+    let f_base_path = aal_form_field(
+        "api_base_path",
+        "API Base Path",
+        wrath_traits.FormFieldKind.Text,
+        false,
+        move .Some("\"\""),
+        move [],
+        move [],
+        move Option<wrath_traits.CredentialScope>.None,
+        "Optional URL path prefix (for example /v1) prepended to Genie API paths.",
+    )
+    AdapterMeta {
+        id: AAL_ADAPTER_ID
+        display_name: "Genie Aladdin Connect"
+        safety: wrath_traits.SafetyClass.Critical
+        egress_scope: wrath_sdk.EgressScope.Cloud
+        schemas_emitted: [AAL_SCHEMA_COVER, AAL_SCHEMA_NAME]
+        schemas_accepted: [AAL_SCHEMA_COVER]
+        form_fields: [move f_mode, move f_host, move f_base_path, move f_api_key, move f_oauth, move f_mobile]
+    }
+}
+
+/// Validates Aladdin Connect settings (GenieOAuth2 or GenieMobile; rejects legacy_rest).
+pub fn aladdin_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let _ = now_ns
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidSettings { detail: "settings_json is not valid JSON" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail AdapterError.InvalidSettings { detail: "settings_json must be a JSON object" }
+    }
+
+    let secret_refs: AalSecretRefs = aal_validate_settings_secrets(doc)?
+    let api_key_ref: str = secret_refs.api_key_ref.clone()
+
+    let .Some(mode_v) = aal_obj_get(doc, "auth_mode") else {
+        fail AdapterError.InvalidSettings { detail: "auth_mode is required (GenieOAuth2 or GenieMobile)" }
+    }
+    let .Some(auth_mode) = mode_v.as_str() else {
+        fail AdapterError.InvalidSettings { detail: "auth_mode must be a string" }
+    }
+    if std.text.eq_ignore_ascii_case(auth_mode, "LegacyRest")
+        || std.text.eq_ignore_ascii_case(auth_mode, "legacy_rest")
+    {
+        fail AdapterError.InvalidSettings { detail: "LegacyRest auth_mode is rejected; use GenieOAuth2 or GenieMobile" }
+    }
+    if !aal_is_supported_auth_mode(auth_mode) {
+        fail AdapterError.InvalidSettings { detail: "unsupported auth_mode; expected GenieOAuth2 or GenieMobile" }
+    }
+    let auth_ref: str = aal_resolve_auth_ref(secret_refs, auth_mode)?
+
+    let api_host: str = AAL_DEFAULT_API_HOST
+    if aal_obj_get(doc, "api_host") is .Some(host_v) {
+        if !(host_v is std.json.Value.Null) {
+            let .Some(raw_host) = host_v.as_str() else {
+                fail AdapterError.InvalidSettings { detail: "api_host must be a string" }
+            }
+            if !aal_is_valid_api_host(raw_host) {
+                fail AdapterError.InvalidSettings { detail: "api_host must be a valid public hostname" }
+            }
+            api_host = std.text.ascii_lower_str(raw_host)
+        }
+    }
+
+    let api_base_path: str = ""
+    if aal_obj_get(doc, "api_base_path") is .Some(bp_v) {
+        if !(bp_v is std.json.Value.Null) {
+            let .Some(raw_bp) = bp_v.as_str() else {
+                fail AdapterError.InvalidSettings { detail: "api_base_path must be a string" }
+            }
+            api_base_path = aal_normalize_base_path(raw_bp, false)?
+        }
+    }
+
+    let confirm_timeout_secs: u64 = match aal_parse_opt_u64_setting(doc, "confirm_timeout_secs")? {
+        .Some(v) => v
+        .None => AAL_DEFAULT_CONFIRM_TIMEOUT_SECS
+    }
+    if confirm_timeout_secs == 0u64 {
+        fail AdapterError.InvalidSettings { detail: "confirm_timeout_secs must be greater than zero" }
+    }
+    let startup_grace_secs: u64 = match aal_parse_opt_u64_setting(doc, "startup_grace_secs")? {
+        .Some(v) => v
+        .None => AAL_DEFAULT_STARTUP_GRACE_SECS
+    }
+    if startup_grace_secs >= confirm_timeout_secs {
+        fail AdapterError.InvalidSettings {
+            detail: "startup_grace_secs must be less than confirm_timeout_secs so there is time to confirm the door moved"
+        }
+    }
+    let timeout_ms: u64 = aal_sat_mul_u64(confirm_timeout_secs, 1000u64)
+    let confirm_poll_interval_ms: u64 = match aal_parse_opt_u64_setting(doc, "confirm_poll_interval_ms")? {
+        .Some(v) => {
+            if v == 0u64 {
+                fail AdapterError.InvalidSettings { detail: "confirm_poll_interval_ms must be greater than zero" }
+            }
+            if v > timeout_ms {
+                fail AdapterError.InvalidSettings { detail: "confirm_poll_interval_ms must not exceed confirm_timeout_secs" }
+            }
+            v
+        }
+        .None => if AAL_CONFIRM_POLL_INTERVAL_MS > timeout_ms { timeout_ms } else { AAL_CONFIRM_POLL_INTERVAL_MS }
+    }
+
+    let state = AladdinState {
+        api_host: api_host.clone()
+        auth_mode: move auth_mode
+        door_ids: []
+        pending_corr_id: Option<str>.None
+        pending_door_id: Option<str>.None
+        pending_poll_only: false
+        mounted: false
+    }
+    let extra = AalExtraState {
+        pending_target: Option<AalAction>.None
+        pending_started_ns: 0i64
+        pending_rejected: false
+        startup_grace_secs: startup_grace_secs
+        confirm_timeout_secs: confirm_timeout_secs
+        confirm_poll_interval_ms: confirm_poll_interval_ms
+        api_key_ref: api_key_ref.clone()
+        auth_ref: auth_ref.clone()
+        api_base_path: api_base_path.clone()
+        door_names: []
+    }
+    let effects: Vec<AdapterEffect> = [
+        AdapterEffect.HttpCall {
+            req_id: AAL_REQ_POLL
+            req: aal_build_poll_req(api_host, api_base_path, auth_ref, api_key_ref)
+        }
+        AdapterEffect.ScheduleTimer { timer_id: AAL_TIMER_POLL, delay_ms: AAL_POLL_INTERVAL_MS }
+    ]
+    AdapterOutput {
+        state_json: aal_encode_state(state, extra)
+        effects: move effects
+    }
+}
+
+/// Advances Aladdin Connect polling and commands (x-api-key via secret://; never resends on HTTP 400).
+pub fn aladdin_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: AladdinState = try {
+        std.json.decode<AladdinState>(state_json)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidState { detail: "state_json is not a valid AladdinState" }
+    }
+    let extra: AalExtraState = aal_decode_extra_state(state_json)?
+    if !aal_is_supported_auth_mode(state.auth_mode) {
+        fail AdapterError.InvalidState { detail: "AladdinState contains unsupported auth_mode" }
+    }
+    if !aal_is_valid_api_host(state.api_host) {
+        fail AdapterError.InvalidState { detail: "AladdinState contains invalid api_host" }
+    }
+    if state.pending_corr_id is .Some(_) {
+        match state.pending_door_id {
+            .Some(did) => {
+                if aal_parse_door_ref(did) is .None {
+                    fail AdapterError.InvalidState { detail: "AladdinState contains invalid pending_door_id" }
+                }
+            }
+            .None => fail AdapterError.InvalidState { detail: "AladdinState missing pending_door_id for pending command" }
+        }
+    } else if state.pending_poll_only {
+        fail AdapterError.InvalidState { detail: "AladdinState cannot set pending_poll_only without pending_corr_id" }
+    }
+
+    let effects: Vec<AdapterEffect> = []
+    match input {
+        AdapterInput.Tick { timer_id } => {
+            if timer_id is .Some(tid) {
+                if tid == AAL_TIMER_CONFIRM {
+                    if state.pending_corr_id is .Some(_) || state.pending_poll_only {
+                        if !aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) {
+                            effects.push(AdapterEffect.HttpCall {
+                                req_id: AAL_REQ_CONFIRM
+                                req: aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+                            })
+                        }
+                    }
+                } else if tid == AAL_TIMER_POLL {
+                    effects.push(AdapterEffect.HttpCall {
+                        req_id: AAL_REQ_POLL
+                        req: aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+                    })
+                }
+            } else {
+                let _ = aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects)
+                let req_id: str = if state.pending_poll_only { AAL_REQ_CONFIRM } else { AAL_REQ_POLL }
+                effects.push(AdapterEffect.HttpCall {
+                    req_id: move req_id
+                    req: aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+                })
+            }
+        }
+        AdapterInput.Command { correlation_id, path, schema, payload_json, deadline_ms } => {
+            if schema != AAL_SCHEMA_COVER {
+                fail AdapterError.InvalidCommand { detail: "aladdin accepts only cover@1 commands" }
+            }
+            if correlation_id.len() == 0u64 {
+                fail AdapterError.InvalidCommand { detail: "correlation_id must not be empty" }
+            }
+            if !std.text.starts_with(path, AAL_DOORS_PREFIX) {
+                fail AdapterError.InvalidCommand { detail: "door command path must start with /doors/" }
+            }
+            let prefix_len: u64 = AAL_DOORS_PREFIX.len()
+            let door_seg: str = path[prefix_len..path.len()].clone()
+            let .Some(door_ref) = aal_parse_door_ref(door_seg) else {
+                fail AdapterError.InvalidCommand { detail: "invalid door identifier in command path" }
+            }
+            let action: AalAction = aal_resolve_command_action(payload_json)?
+            if action == AalAction.Stop {
+                fail AdapterError.InvalidCommand { detail: "Genie API accepts only open and close" }
+            }
+            if state.pending_corr_id is .Some(_) || state.pending_poll_only {
+                effects.push(AdapterEffect.Respond {
+                    correlation_id: correlation_id.clone()
+                    ok: false
+                    payload_json: aal_err_respond_json(
+                        "command_pending",
+                        Option<str>.None,
+                        Option<u16>.None,
+                        .Some(state.pending_poll_only),
+                    )
+                })
+            } else {
+                let req: AdapterHttpReq = aal_build_command_req(
+                    state.api_host,
+                    extra.api_base_path,
+                    state.auth_mode,
+                    extra.auth_ref,
+                    extra.api_key_ref,
+                    door_ref,
+                    action,
+                    deadline_ms,
+                )?
+                let req_id: str = std.text.with_capacity(AAL_CMD_REQ_PREFIX.len() + correlation_id.len())
+                req_id.push(AAL_CMD_REQ_PREFIX)
+                req_id.push(correlation_id)
+                state.pending_corr_id = .Some(correlation_id.clone())
+                state.pending_door_id = .Some(move door_seg)
+                state.pending_poll_only = false
+                extra.pending_target = .Some(action)
+                extra.pending_started_ns = now_ns
+                extra.pending_rejected = false
+                effects.push(AdapterEffect.HttpCall { req_id: move req_id, req: move req })
+            }
+        }
+        AdapterInput.HttpReply { req_id, resp } => {
+            if std.text.starts_with(req_id, AAL_CMD_REQ_PREFIX) {
+                aal_handle_command_reply(mut state, mut extra, req_id, resp, now_ns, mut effects)
+            } else if req_id == AAL_REQ_POLL || req_id == AAL_REQ_CONFIRM {
+                aal_handle_poll_reply(mut state, mut extra, req_id, resp, now_ns, mut effects)?
+            }
+        }
+        AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.TcpData { .. }
+        | AdapterInput.UdpDatagram { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.MqttMessage { .. }
+        | AdapterInput.BusFact { .. } => ()
+    }
+
+    AdapterOutput {
+        state_json: aal_encode_state(state, extra)
+        effects: move effects
+    }
+}
+
+/// Rejects cover@1 command payloads that attempt to assert obstruction, fault, or confirmed status fields.
+pub fn aladdin_validate_command_payload(payload_json: str) fails { AdapterError } {
+    let _ = aal_resolve_command_action(payload_json)?
+}

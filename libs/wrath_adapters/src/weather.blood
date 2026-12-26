@@ -1,0 +1,1382 @@
+namespace wrath_adapters
+
+priv const AWX_ADAPTER_ID: str = "weather"
+priv const AWX_DEVICE_PATH: str = "/services/weather"
+priv const AWX_SCHEMA_WEATHER: str = "weather@1"
+priv const AWX_PROVIDER_METNO: str = "metno"
+priv const AWX_PROVIDER_NWS: str = "nws"
+priv const AWX_METNO_HOST: str = "api.met.no"
+priv const AWX_METNO_PATH: str = "/weatherapi/locationforecast/2.0/compact"
+priv const AWX_NWS_HOST: str = "api.weather.gov"
+priv const AWX_NWS_HOST_PORT: str = "api.weather.gov:443"
+priv const AWX_HTTPS_SCHEME: str = "https"
+priv const AWX_HTTPS_PORT: u16 = 443u16
+priv const AWX_DEFAULT_USER_AGENT: str = "wrath-weather/0.1"
+priv const AWX_REQ_METNO: str = "weather-metno-fetch"
+priv const AWX_REQ_NWS_POINTS: str = "weather-nws-points"
+priv const AWX_REQ_NWS_FORECAST: str = "weather-nws-forecast"
+priv const AWX_TIMER_POLL: str = "weather-poll"
+priv const AWX_POLL_INTERVAL_MS: u64 = 600000u64
+priv const AWX_MAX_BODY_BYTES: u64 = 1048576u64
+priv const AWX_MAX_FORECAST_PATH_BYTES: u64 = 256u64
+priv const AWX_MAX_USER_AGENT_BYTES: u64 = 200u64
+priv const AWX_MAX_TEXT_BYTES: u64 = 64u64
+priv const AWX_MAX_MESSAGE_BYTES: u64 = 200u64
+priv const AWX_MAX_WIND_NUMBERS: u64 = 8u64
+priv const AWX_MIN_TEMP_C: f64 = -100.0f64
+priv const AWX_MAX_TEMP_C: f64 = 80.0f64
+priv const AWX_MAX_HUMIDITY_PCT: f64 = 100.0f64
+priv const AWX_MAX_WIND_MPS: f64 = 120.0f64
+priv const AWX_MAX_PRECIP_MM: f64 = 500.0f64
+priv const AWX_MAX_HOURLY_ENTRIES: u64 = 48u64
+priv const AWX_MAX_NWS_PERIODS: u64 = 96u64
+priv const AWX_MAX_TIME_BYTES: u64 = 32u64
+priv const AWX_MAX_TIME_FRACTION_DIGITS: u64 = 6u64
+priv const AWX_MIN_INSTANT_YEAR: u32 = 1970u32
+priv const AWX_MAX_INSTANT_YEAR: u32 = 2200u32
+priv const AWX_MPH_TO_MPS: f64 = 0.44704f64
+priv const AWX_KNOT_TO_MPS: f64 = 0.514444f64
+priv const AWX_KMH_DIV: f64 = 3.6f64
+
+/// One normalized forecast entry projected into weather@1 hourly_forecast (omits Eq due to f64).
+priv struct AwxHourlyForecast {
+    time: str
+    condition: str
+    temperature_c: Option<f64>
+    precip_mm: Option<f64>
+}
+
+/// Normalized weather reading matching canonical weather@1 fields (omits Eq due to f64).
+priv struct AwxReading {
+    condition: str
+    temperature_c: f64
+    humidity_pct: Option<f64>
+    wind_mps: Option<f64>
+    precip_mm: Option<f64>
+    valid_time: Option<str>
+    hourly_forecast: Vec<AwxHourlyForecast>
+}
+
+/// Returns true iff byte is an ASCII control character or DEL.
+priv fn awx_is_ctrl(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7Fu8
+}
+
+/// Returns true iff byte is an ASCII decimal digit.
+priv fn awx_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Returns true iff byte is an ASCII letter or decimal digit.
+priv fn awx_is_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Returns true iff s contains any ASCII control byte or DEL.
+priv fn awx_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if awx_is_ctrl(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff s contains percent-encoded dot, slash, backslash, or NUL escapes.
+priv fn awx_has_unsafe_pct_escape(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 3u64 {
+        return false
+    }
+    for i in 0u64..(n - 2u64) {
+        if s.byte(i) == '%' {
+            let b1: u8 = std.text.ascii_lower(s.byte(i + 1u64))
+            let b2: u8 = std.text.ascii_lower(s.byte(i + 2u64))
+            if b1 == '2' && (b2 == 'e' || b2 == 'f') {
+                return true
+            }
+            if b1 == '5' && b2 == 'c' {
+                return true
+            }
+            if b1 == '0' && b2 == '0' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Clamps a finite f64 into [lo, hi], returning None for NaN or infinity.
+priv fn awx_clamp_finite(v: f64, lo: f64, hi: f64) -> Option<f64> {
+    if !std.f64.is_finite(v) {
+        return Option<f64>.None
+    }
+    if v < lo {
+        return .Some(lo)
+    }
+    if v > hi {
+        return .Some(hi)
+    }
+    .Some(v)
+}
+
+/// Formats a finite coordinate rounded to 4 decimal places without "-0.0000".
+priv fn awx_format_coord4(v: f64) -> str {
+    let scaled: f64 = v * 10000.0f64
+    let rounded: i64 = if scaled >= 0.0f64 {
+        (scaled + 0.5f64).to_i64()
+    } else {
+        (scaled - 0.5f64).to_i64()
+    }
+    if rounded == 0i64 {
+        return "0.0000"
+    }
+    let neg: bool = rounded < 0i64
+    let abs_u: u64 = if neg {
+        (0i64 - rounded).to_u64()
+    } else {
+        rounded.to_u64()
+    }
+    let whole: u64 = abs_u / 10000u64
+    let frac: u64 = abs_u % 10000u64
+    let out: str = std.text.with_capacity(16u64)
+    if neg {
+        out.push("-")
+    }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 1000u64 {
+        out.push("0")
+    }
+    if frac < 100u64 {
+        out.push("0")
+    }
+    if frac < 10u64 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+/// Looks up a field inside a JSON object, returning None if absent or not an object.
+priv fn awx_json_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(obj.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Looks up element idx inside a JSON array, returning None if absent or out of bounds.
+priv fn awx_json_at(arr: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(arr.at(idx)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Extracts an owned string from a JSON value when it is Value.Str.
+priv fn awx_json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone())
+        std.json.Value.Null => Option<str>.None
+        std.json.Value.Bool { .. } => Option<str>.None
+        std.json.Value.Number { .. } => Option<str>.None
+        std.json.Value.List { .. } => Option<str>.None
+        std.json.Value.Object { .. } => Option<str>.None
+    }
+}
+
+/// Extracts a finite f64 from a JSON value when it is Value.Number.
+priv fn awx_json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let parsed: Option<f64> = try {
+                Option<f64>.Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => Option<f64>.None
+            }
+            if parsed is .Some(n) {
+                if std.f64.is_finite(n) {
+                    .Some(n)
+                } else {
+                    Option<f64>.None
+                }
+            } else {
+                Option<f64>.None
+            }
+        }
+        std.json.Value.Null => Option<f64>.None
+        std.json.Value.Bool { .. } => Option<f64>.None
+        std.json.Value.Str { .. } => Option<f64>.None
+        std.json.Value.List { .. } => Option<f64>.None
+        std.json.Value.Object { .. } => Option<f64>.None
+    }
+}
+
+/// Reads an optional string field from an optional JSON object.
+priv fn awx_obj_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = awx_json_get(obj, key) else {
+        return Option<str>.None
+    }
+    awx_json_as_str(v)
+}
+
+/// Reads an optional finite f64 field from a JSON object.
+priv fn awx_obj_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = awx_json_get(obj, key) else {
+        return Option<f64>.None
+    }
+    awx_json_as_f64(v)
+}
+
+/// Lowercases ASCII alphanumerics, collapses non-alphanumerics to spaces, drops controls, caps length.
+priv fn awx_condition_tokens(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending_space: bool = false
+    let kept: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if kept >= AWX_MAX_TEXT_BYTES {
+            break
+        }
+        let b: u8 = raw.byte(i)
+        if awx_is_ctrl(b) {
+            continue
+        }
+        if !awx_is_alnum(b) {
+            if out.len() > 0u64 {
+                pending_space = true
+            }
+            continue
+        }
+        if pending_space {
+            out.push_byte(32u8)
+            pending_space = false
+        }
+        out.push_byte(std.text.ascii_lower(b))
+        kept += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Returns true iff word appears as a complete space-separated token in text.
+priv fn awx_has_word(text: str, word: str) -> bool {
+    let n: u64 = text.len()
+    let wlen: u64 = word.len()
+    if wlen == 0u64 || wlen > n {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || text.byte(i) == 32u8 {
+            if i - start == wlen && text[start..i].clone() == word {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Maps free-form Met.no symbol_code or NWS forecast text onto the closed condition vocabulary.
+priv fn awx_normalize_condition(raw: str) -> str {
+    let text: str = awx_condition_tokens(raw)
+    if std.text.contains(text, "thunder") {
+        return "thunderstorm"
+    }
+    if std.text.contains(text, "heavysnow")
+        || std.text.contains(text, "heavy snow")
+        || std.text.contains(text, "blizzard")
+    {
+        return "heavy_snow"
+    }
+    if std.text.contains(text, "snow") || std.text.contains(text, "flurr") {
+        return "snow"
+    }
+    if std.text.contains(text, "sleet")
+        || std.text.contains(text, "freezing rain")
+        || std.text.contains(text, "wintry")
+        || std.text.contains(text, "ice pellet")
+        || awx_has_word(text, "ice")
+    {
+        return "sleet"
+    }
+    if std.text.contains(text, "heavyrain")
+        || std.text.contains(text, "heavy rain")
+        || std.text.contains(text, "torrential")
+        || std.text.contains(text, "downpour")
+    {
+        return "heavy_rain"
+    }
+    if std.text.contains(text, "lightrain")
+        || std.text.contains(text, "light rain")
+        || std.text.contains(text, "light shower")
+        || std.text.contains(text, "drizzle")
+        || std.text.contains(text, "sprinkle")
+    {
+        return "drizzle"
+    }
+    if std.text.contains(text, "rain") || std.text.contains(text, "shower") {
+        return "rain"
+    }
+    if std.text.contains(text, "fog")
+        || std.text.contains(text, "mist")
+        || std.text.contains(text, "haze")
+    {
+        return "fog"
+    }
+    if std.text.contains(text, "windy")
+        || std.text.contains(text, "breezy")
+        || std.text.contains(text, "blustery")
+        || std.text.contains(text, "gusty")
+        || awx_has_word(text, "wind")
+        || awx_has_word(text, "winds")
+    {
+        return "windy"
+    }
+    if std.text.contains(text, "partlycloudy")
+        || std.text.contains(text, "partly cloudy")
+        || std.text.contains(text, "partly sunny")
+        || std.text.contains(text, "scattered cloud")
+        || std.text.contains(text, "few cloud")
+    {
+        return "partly_cloudy"
+    }
+    if std.text.contains(text, "cloud") || std.text.contains(text, "overcast") {
+        return "cloudy"
+    }
+    if std.text.contains(text, "clearsky")
+        || std.text.contains(text, "clear")
+        || std.text.contains(text, "sunny")
+        || std.text.contains(text, "fair")
+    {
+        return "clear"
+    }
+    "unknown"
+}
+
+/// Parses an NWS windSpeed string (e.g. "5 to 10 mph", "Calm") into clamped metres per second.
+priv fn awx_parse_wind_speed(raw: str) -> Option<f64> {
+    let lower_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        if lower_bytes.len() >= AWX_MAX_MESSAGE_BYTES {
+            break
+        }
+        let b: u8 = raw.byte(i)
+        if !awx_is_ctrl(b) {
+            lower_bytes.push_byte(std.text.ascii_lower(b))
+        }
+    }
+    let text: str = lower_bytes.into_str_lossy()
+    if std.text.contains(text, "calm") {
+        return .Some(0.0f64)
+    }
+    let n: u64 = text.len()
+    let count: u64 = 0u64
+    let min_v: f64 = 0.0f64
+    let max_v: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < n && count < AWX_MAX_WIND_NUMBERS {
+        let b: u8 = text.byte(i)
+        if awx_is_digit(b) || b == '.' {
+            let start: u64 = i
+            while i < n && (awx_is_digit(text.byte(i)) || text.byte(i) == '.') {
+                i += 1u64
+            }
+            let tok: str = text[start..i].clone()
+            let parsed: Option<f64> = try {
+                Option<f64>.Some(std.num.parse_f64(tok)?)
+            } catch {
+                std.Malformed { .. } => Option<f64>.None
+            }
+            if parsed is .Some(num) {
+                if std.f64.is_finite(num) {
+                    if count == 0u64 {
+                        min_v = num
+                        max_v = num
+                    } else {
+                        if num < min_v {
+                            min_v = num
+                        }
+                        if num > max_v {
+                            max_v = num
+                        }
+                    }
+                    count += 1u64
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if count == 0u64 {
+        return Option<f64>.None
+    }
+    let factor: f64 = if std.text.contains(text, "mph") {
+        AWX_MPH_TO_MPS
+    } else if std.text.contains(text, "km/h") || std.text.contains(text, "kmh") {
+        1.0f64 / AWX_KMH_DIV
+    } else if std.text.contains(text, "knot") || std.text.contains(text, "kt") {
+        AWX_KNOT_TO_MPS
+    } else if std.text.contains(text, "m/s") {
+        1.0f64
+    } else {
+        return Option<f64>.None
+    }
+    let mps: f64 = ((min_v + max_v) / 2.0f64) * factor
+    awx_clamp_finite(mps, 0.0f64, AWX_MAX_WIND_MPS)
+}
+
+/// Validates and normalizes a relative path (starting with single '/') and optional query string.
+priv fn awx_normalize_rel_path(rel: str, orig_url: str) -> str fails { AdapterError } {
+    let n: u64 = rel.len()
+    if n == 0u64 || rel.byte(0u64) != '/' {
+        fail AdapterError.OriginRejected {
+            url: orig_url.clone()
+            detail: "forecast path must start with '/'"
+        }
+    }
+    if n >= 2u64 && rel.byte(1u64) == '/' {
+        fail AdapterError.OriginRejected {
+            url: orig_url.clone()
+            detail: "protocol-relative forecast paths are not allowed"
+        }
+    }
+    let q_pos: u64 = n
+    for i in 0u64..n {
+        if rel.byte(i) == '?' {
+            q_pos = i
+            break
+        }
+    }
+    let path_part: str = rel[0u64..q_pos].clone()
+    let query_part: str = rel[q_pos..n].clone()
+    if awx_has_unsafe_pct_escape(path_part) {
+        fail AdapterError.OriginRejected {
+            url: orig_url.clone()
+            detail: "forecast path contains forbidden percent-escape sequence"
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let plen: u64 = path_part.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= plen {
+        if i == plen || path_part.byte(i) == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 1u64 && path_part.byte(seg_start) == '.' {
+                // Skip redundant current-directory segment.
+            } else if seg_len == 2u64
+                && path_part.byte(seg_start) == '.'
+                && path_part.byte(seg_start + 1u64) == '.'
+            {
+                fail AdapterError.OriginRejected {
+                    url: orig_url.clone()
+                    detail: "forecast path must not contain '..'"
+                }
+            } else if seg_len > 0u64 {
+                out.push_byte('/')
+                for k in seg_start..i {
+                    out.push_byte(path_part.byte(k))
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        out.push_byte('/')
+    }
+    for j in 0u64..query_part.len() {
+        out.push_byte(query_part.byte(j))
+    }
+    let norm: str = out.into_str_lossy()
+    if norm.len() > AWX_MAX_FORECAST_PATH_BYTES {
+        fail AdapterError.OriginRejected {
+            url: orig_url.clone()
+            detail: "forecast path exceeds maximum length of 256 bytes"
+        }
+    }
+    if std.text.contains(norm, "..") {
+        fail AdapterError.OriginRejected {
+            url: orig_url.clone()
+            detail: "forecast path must not contain '..'"
+        }
+    }
+    norm
+}
+
+/// Builds a standard MountDevice effect for the read-only weather service thing.
+priv fn awx_mount_effect() -> AdapterEffect {
+    AdapterEffect.MountDevice {
+        path: AWX_DEVICE_PATH
+        display_name: "Weather"
+        schemas_emitted: [AWX_SCHEMA_WEATHER]
+        schemas_accepted: []
+        safety: wrath_traits.SafetyClass.Standard
+    }
+}
+
+/// Builds the recurring poll ScheduleTimer effect.
+priv fn awx_poll_timer_effect() -> AdapterEffect {
+    AdapterEffect.ScheduleTimer {
+        timer_id: AWX_TIMER_POLL
+        delay_ms: AWX_POLL_INTERVAL_MS
+    }
+}
+
+/// Builds an unauthenticated HTTPS GET request to api.weather.gov.
+priv fn awx_nws_http_call(req_id: str, path_and_query: str, user_agent: str) -> AdapterEffect {
+    let headers: Vec<AdapterHeader> = []
+    headers.push(AdapterHeader { name: "User-Agent", value: user_agent.clone() })
+    headers.push(AdapterHeader { name: "Accept", value: "application/geo+json" })
+    AdapterEffect.HttpCall {
+        req_id: req_id.clone()
+        req: AdapterHttpReq {
+            method: "GET"
+            scheme: AWX_HTTPS_SCHEME
+            host: AWX_NWS_HOST
+            port: AWX_HTTPS_PORT
+            path_and_query: path_and_query.clone()
+            headers: move headers
+            secret_headers: []
+            secret_refs: []
+            body: []
+            timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+        }
+    }
+}
+
+/// Builds the next outbound HttpCall effect for the adapter's current provider and state.
+priv fn awx_build_fetch_effect(state: WeatherState) -> AdapterEffect {
+    let lat_s: str = awx_format_coord4(state.latitude)
+    let lon_s: str = awx_format_coord4(state.longitude)
+    if state.provider == AWX_PROVIDER_METNO {
+        let headers: Vec<AdapterHeader> = []
+        headers.push(AdapterHeader { name: "User-Agent", value: state.user_agent.clone() })
+        headers.push(AdapterHeader { name: "Accept", value: "application/json" })
+        return AdapterEffect.HttpCall {
+            req_id: AWX_REQ_METNO
+            req: AdapterHttpReq {
+                method: "GET"
+                scheme: AWX_HTTPS_SCHEME
+                host: AWX_METNO_HOST
+                port: AWX_HTTPS_PORT
+                path_and_query: "${AWX_METNO_PATH}?lat=${lat_s}&lon=${lon_s}"
+                headers: move headers
+                secret_headers: []
+                secret_refs: []
+                body: []
+                timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+            }
+        }
+    }
+    if state.nws_forecast_path is .Some(rel_path) {
+        return awx_nws_http_call(AWX_REQ_NWS_FORECAST, rel_path, state.user_agent)
+    }
+    awx_nws_http_call(AWX_REQ_NWS_POINTS, "/points/${lat_s},${lon_s}", state.user_agent)
+}
+
+/// Writes a finite f64 field, normalizing -0.0 to 0.0.
+priv fn awx_write_f64(mut w: std.json.Writer, key: str, v: f64) {
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    w.field_f64(key, clean)
+}
+
+/// Consumes count ASCII digits from s starting at `at`.
+priv fn awx_take_digits(s: str, mut at: u64, count: u64) -> bool {
+    if at > s.len() || count > s.len() - at {
+        return false
+    }
+    for k in 0u64..count {
+        if !awx_is_digit(s.byte(at + k)) {
+            return false
+        }
+    }
+    at += count
+    true
+}
+
+/// Consumes one literal ASCII byte from s at `at`.
+priv fn awx_take_byte(s: str, mut at: u64, ch: u8) -> bool {
+    if at < s.len() && s.byte(at) == ch {
+        at += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns raw when it matches YYYY-MM-DDTHH:MM[:SS[.f{1,6}]](Z|±HH:MM) with year in 1970..=2200.
+priv fn awx_valid_instant(raw: str) -> Option<str> {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > AWX_MAX_TIME_BYTES {
+        return Option<str>.None
+    }
+    let at: u64 = 0u64
+    if !awx_take_digits(raw, mut at, 4u64) { return Option<str>.None }
+    if !awx_take_byte(raw, mut at, '-') { return Option<str>.None }
+    if !awx_take_digits(raw, mut at, 2u64) { return Option<str>.None }
+    if !awx_take_byte(raw, mut at, '-') { return Option<str>.None }
+    if !awx_take_digits(raw, mut at, 2u64) { return Option<str>.None }
+    if !awx_take_byte(raw, mut at, 'T') { return Option<str>.None }
+    if !awx_take_digits(raw, mut at, 2u64) { return Option<str>.None }
+    if !awx_take_byte(raw, mut at, ':') { return Option<str>.None }
+    if !awx_take_digits(raw, mut at, 2u64) { return Option<str>.None }
+    let year: u32 = (raw.byte(0u64) - '0').to_u32() * 1000u32
+        + (raw.byte(1u64) - '0').to_u32() * 100u32
+        + (raw.byte(2u64) - '0').to_u32() * 10u32
+        + (raw.byte(3u64) - '0').to_u32()
+    if year < AWX_MIN_INSTANT_YEAR || year > AWX_MAX_INSTANT_YEAR {
+        return Option<str>.None
+    }
+    if at < n && raw.byte(at) == ':' {
+        at += 1u64
+        if !awx_take_digits(raw, mut at, 2u64) {
+            return Option<str>.None
+        }
+        if at < n && raw.byte(at) == '.' {
+            at += 1u64
+            let start: u64 = at
+            while at < n && awx_is_digit(raw.byte(at)) {
+                at += 1u64
+            }
+            let frac: u64 = at - start
+            if frac == 0u64 || frac > AWX_MAX_TIME_FRACTION_DIGITS {
+                return Option<str>.None
+            }
+        }
+    }
+    if at >= n {
+        return Option<str>.None
+    }
+    let tz: u8 = raw.byte(at)
+    if tz == 'Z' {
+        at += 1u64
+    } else if tz == '+' || tz == '-' {
+        at += 1u64
+        if !awx_take_digits(raw, mut at, 2u64) { return Option<str>.None }
+        if !awx_take_byte(raw, mut at, ':') { return Option<str>.None }
+        if !awx_take_digits(raw, mut at, 2u64) { return Option<str>.None }
+    } else {
+        return Option<str>.None
+    }
+    if at == n {
+        .Some(raw.clone())
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Encodes a normalized AwxReading into a strict canonical weather@1 JSON object string.
+priv fn awx_encode_reading(reading: AwxReading) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("condition", reading.condition)
+    awx_write_f64(mut w, "temperature_c", reading.temperature_c)
+    if reading.humidity_pct is .Some(h) {
+        awx_write_f64(mut w, "humidity_pct", h)
+    }
+    if reading.wind_mps is .Some(ws) {
+        awx_write_f64(mut w, "wind_mps", ws)
+    }
+    if reading.precip_mm is .Some(pm) {
+        awx_write_f64(mut w, "precip_mm", pm)
+    }
+    if reading.valid_time is .Some(vt) {
+        w.field_str("valid_time", vt)
+    }
+    w.key("hourly_forecast")
+    w.begin_array()
+    for i in 0u64..reading.hourly_forecast.len() {
+        w.begin_object()
+        w.field_str("time", reading.hourly_forecast[i].time)
+        w.field_str("condition", reading.hourly_forecast[i].condition)
+        if reading.hourly_forecast[i].temperature_c is .Some(tc) {
+            awx_write_f64(mut w, "temperature_c", tc)
+        }
+        if reading.hourly_forecast[i].precip_mm is .Some(pm) {
+            awx_write_f64(mut w, "precip_mm", pm)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Wraps a weather@1 payload in an EmitFact always marked untrusted: true.
+priv fn awx_emit_weather_fact(reading: AwxReading) -> AdapterEffect {
+    AdapterEffect.EmitFact {
+        path: AWX_DEVICE_PATH
+        schema: AWX_SCHEMA_WEATHER
+        payload_json: awx_encode_reading(reading)
+        untrusted: true
+    }
+}
+
+/// Parses bounded JSON bytes into a JSON object root.
+priv fn awx_parse_reply_object(body: [u8]) -> std.json.Value fails { AdapterError } {
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(body, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail AdapterError.ProtocolError {
+            detail: "invalid weather JSON at byte ${at}: expected ${expected}"
+        }
+    }
+    if !(root is std.json.Value.Object { .. }) {
+        fail AdapterError.ProtocolError { detail: "weather response must be a JSON object" }
+    }
+    root
+}
+
+/// Picks the most specific horizon block (next_1_hours, next_6_hours, next_12_hours) from Met.no data.
+priv fn awx_metno_horizon_block(data: std.json.Value) -> Option<std.json.Value> {
+    let keys: Vec<str> = ["next_1_hours", "next_6_hours", "next_12_hours"]
+    for i in 0u64..keys.len() {
+        if awx_json_get(data, keys[i]) is .Some(block) {
+            if block is std.json.Value.Object { .. } {
+                return .Some(block)
+            }
+        }
+    }
+    Option<std.json.Value>.None
+}
+
+/// Extracts the summary.symbol_code from the first present Met.no horizon block.
+priv fn awx_metno_horizon_symbol(data: std.json.Value) -> str {
+    if awx_metno_horizon_block(data) is .Some(block) {
+        if awx_json_get(block, "summary") is .Some(summary) {
+            if awx_obj_str(summary, "symbol_code") is .Some(sym) {
+                return sym
+            }
+        }
+    }
+    ""
+}
+
+/// Extracts clamped details.precipitation_amount (mm) from the first present Met.no horizon block.
+priv fn awx_metno_horizon_precip(data: std.json.Value) -> Option<f64> {
+    if awx_metno_horizon_block(data) is .Some(block) {
+        if awx_json_get(block, "details") is .Some(det) {
+            if awx_obj_f64(det, "precipitation_amount") is .Some(p) {
+                return awx_clamp_finite(p, 0.0f64, AWX_MAX_PRECIP_MM)
+            }
+        }
+    }
+    Option<f64>.None
+}
+
+/// Extracts clamped data.instant.details.air_temperature (C) from a Met.no timeseries entry.
+priv fn awx_metno_entry_temp_c(entry: std.json.Value) -> Option<f64> {
+    if awx_json_get(entry, "data") is .Some(ed) {
+        if awx_json_get(ed, "instant") is .Some(inst) {
+            if awx_json_get(inst, "details") is .Some(det) {
+                if awx_obj_f64(det, "air_temperature") is .Some(t) {
+                    return awx_clamp_finite(t, AWX_MIN_TEMP_C, AWX_MAX_TEMP_C)
+                }
+            }
+        }
+    }
+    Option<f64>.None
+}
+
+/// Decodes a Met.no Locationforecast 2.0 compact response into AwxReading.
+priv fn awx_decode_metno(root: std.json.Value) -> AwxReading fails { AdapterError } {
+    let .Some(props) = awx_json_get(root, "properties") else {
+        fail AdapterError.ProtocolError { detail: "Met.no response missing properties" }
+    }
+    if !(props is std.json.Value.Object { .. }) {
+        fail AdapterError.ProtocolError { detail: "Met.no properties must be an object" }
+    }
+    let .Some(series) = awx_json_get(props, "timeseries") else {
+        fail AdapterError.ProtocolError { detail: "Met.no response missing properties.timeseries" }
+    }
+    let series_len: u64 = match series {
+        std.json.Value.List { items } => items.len()
+        _ => fail AdapterError.ProtocolError { detail: "Met.no properties.timeseries must be an array" }
+    }
+    let .Some(current) = awx_json_at(series, 0u64) else {
+        fail AdapterError.ProtocolError { detail: "Met.no properties.timeseries is empty" }
+    }
+    let .Some(data) = awx_json_get(current, "data") else {
+        fail AdapterError.ProtocolError { detail: "Met.no timeseries entry missing data" }
+    }
+    let .Some(instant) = awx_json_get(data, "instant") else {
+        fail AdapterError.ProtocolError { detail: "Met.no entry missing data.instant" }
+    }
+    let .Some(details) = awx_json_get(instant, "details") else {
+        fail AdapterError.ProtocolError { detail: "Met.no entry missing data.instant.details" }
+    }
+    let .Some(raw_temp) = awx_obj_f64(details, "air_temperature") else {
+        fail AdapterError.ProtocolError { detail: "Met.no entry missing finite air_temperature" }
+    }
+    let .Some(temp_c) = awx_clamp_finite(raw_temp, AWX_MIN_TEMP_C, AWX_MAX_TEMP_C) else {
+        fail AdapterError.ProtocolError { detail: "Met.no air_temperature is not finite" }
+    }
+    let humidity: Option<f64> = if awx_obj_f64(details, "relative_humidity") is .Some(h) {
+        awx_clamp_finite(h, 0.0f64, AWX_MAX_HUMIDITY_PCT)
+    } else {
+        Option<f64>.None
+    }
+    let wind: Option<f64> = if awx_obj_f64(details, "wind_speed") is .Some(ws) {
+        awx_clamp_finite(ws, 0.0f64, AWX_MAX_WIND_MPS)
+    } else {
+        Option<f64>.None
+    }
+    let precip: Option<f64> = awx_metno_horizon_precip(data)
+    let valid_time: Option<str> = if awx_obj_str(current, "time") is .Some(rt) {
+        awx_valid_instant(rt)
+    } else {
+        Option<str>.None
+    }
+    let symbol: str = awx_metno_horizon_symbol(data)
+    let hourly: Vec<AwxHourlyForecast> = []
+    for i in 1u64..series_len {
+        if hourly.len() >= AWX_MAX_HOURLY_ENTRIES {
+            break
+        }
+        if awx_json_at(series, i) is .Some(entry) {
+            if awx_obj_str(entry, "time") is .Some(raw_t) {
+                if awx_valid_instant(raw_t) is .Some(valid_t) {
+                    let entry_cond: str = if awx_json_get(entry, "data") is .Some(ed) {
+                        awx_normalize_condition(awx_metno_horizon_symbol(ed))
+                    } else {
+                        "unknown"
+                    }
+                    let entry_precip: Option<f64> = if awx_json_get(entry, "data") is .Some(ed) {
+                        awx_metno_horizon_precip(ed)
+                    } else {
+                        Option<f64>.None
+                    }
+                    hourly.push(AwxHourlyForecast {
+                        time: move valid_t
+                        condition: move entry_cond
+                        temperature_c: awx_metno_entry_temp_c(entry)
+                        precip_mm: entry_precip
+                    })
+                }
+            }
+        }
+    }
+    AwxReading {
+        condition: awx_normalize_condition(symbol)
+        temperature_c: temp_c
+        humidity_pct: humidity
+        wind_mps: wind
+        precip_mm: precip
+        valid_time: move valid_time
+        hourly_forecast: move hourly
+    }
+}
+
+/// Extracts and validates the forecast URL from an NWS /points response.
+priv fn awx_decode_nws_points(root: std.json.Value) -> str fails { AdapterError } {
+    let .Some(props) = awx_json_get(root, "properties") else {
+        fail AdapterError.ProtocolError { detail: "NWS points response missing properties" }
+    }
+    if !(props is std.json.Value.Object { .. }) {
+        fail AdapterError.ProtocolError { detail: "NWS points properties must be an object" }
+    }
+    let raw_url: Option<str> = if awx_obj_str(props, "forecast") is .Some(u) {
+        .Some(u)
+    } else {
+        awx_obj_str(props, "forecastHourly")
+    }
+    let .Some(url) = raw_url else {
+        fail AdapterError.ProtocolError { detail: "NWS points response missing properties.forecast" }
+    }
+    weather_validate_nws_forecast_url(url)?
+}
+
+/// Extracts optional clamped Celsius temperature from an NWS forecast period.
+priv fn awx_nws_period_temp_c(period: std.json.Value) -> Option<f64> {
+    if awx_obj_f64(period, "temperature") is .Some(raw_t) {
+        if awx_obj_str(period, "temperatureUnit") is .Some(u_raw) {
+            let u: str = std.text.trim(u_raw)
+            if std.text.eq_ignore_ascii_case(u, "C") {
+                return awx_clamp_finite(raw_t, AWX_MIN_TEMP_C, AWX_MAX_TEMP_C)
+            } else if std.text.eq_ignore_ascii_case(u, "F") {
+                return awx_clamp_finite(wrath_traits.fahrenheit_to_celsius(raw_t), AWX_MIN_TEMP_C, AWX_MAX_TEMP_C)
+            }
+        }
+    }
+    Option<f64>.None
+}
+
+/// Extracts normalized condition from an NWS forecast period.
+priv fn awx_nws_period_condition(period: std.json.Value) -> str {
+    let raw: str = if awx_obj_str(period, "shortForecast") is .Some(sf) {
+        sf
+    } else if awx_obj_str(period, "detailedForecast") is .Some(df) {
+        df
+    } else {
+        ""
+    }
+    awx_normalize_condition(raw)
+}
+
+/// Decodes an NWS /gridpoints/.../forecast response into AwxReading.
+priv fn awx_decode_nws_forecast(root: std.json.Value) -> AwxReading fails { AdapterError } {
+    let .Some(props) = awx_json_get(root, "properties") else {
+        fail AdapterError.ProtocolError { detail: "NWS forecast response missing properties" }
+    }
+    if !(props is std.json.Value.Object { .. }) {
+        fail AdapterError.ProtocolError { detail: "NWS forecast properties must be an object" }
+    }
+    let .Some(periods) = awx_json_get(props, "periods") else {
+        fail AdapterError.ProtocolError { detail: "NWS forecast response missing properties.periods" }
+    }
+    let periods_len: u64 = match periods {
+        std.json.Value.List { items } => items.len()
+        _ => fail AdapterError.ProtocolError { detail: "NWS properties.periods must be an array" }
+    }
+    let .Some(current) = awx_json_at(periods, 0u64) else {
+        fail AdapterError.ProtocolError { detail: "NWS properties.periods is empty" }
+    }
+    let .Some(raw_temp) = awx_obj_f64(current, "temperature") else {
+        fail AdapterError.ProtocolError { detail: "NWS period missing finite temperature" }
+    }
+    let .Some(unit_raw) = awx_obj_str(current, "temperatureUnit") else {
+        fail AdapterError.ProtocolError { detail: "NWS period missing temperatureUnit" }
+    }
+    let unit: str = std.text.trim(unit_raw)
+    let celsius: f64 = if std.text.eq_ignore_ascii_case(unit, "C") {
+        raw_temp
+    } else if std.text.eq_ignore_ascii_case(unit, "F") {
+        wrath_traits.fahrenheit_to_celsius(raw_temp)
+    } else {
+        fail AdapterError.ProtocolError { detail: "NWS period has unsupported temperatureUnit" }
+    }
+    let .Some(temp_c) = awx_clamp_finite(celsius, AWX_MIN_TEMP_C, AWX_MAX_TEMP_C) else {
+        fail AdapterError.ProtocolError { detail: "NWS temperature is not finite" }
+    }
+    let wind: Option<f64> = if awx_obj_str(current, "windSpeed") is .Some(ws) {
+        awx_parse_wind_speed(ws)
+    } else {
+        Option<f64>.None
+    }
+    let humidity: Option<f64> = if awx_json_get(current, "relativeHumidity") is .Some(rh) {
+        let raw_h: Option<f64> = match rh {
+            std.json.Value.Object { .. } => awx_obj_f64(rh, "value")
+            std.json.Value.Number { .. } => awx_json_as_f64(rh)
+            std.json.Value.Null => Option<f64>.None
+            std.json.Value.Bool { .. } => Option<f64>.None
+            std.json.Value.Str { .. } => Option<f64>.None
+            std.json.Value.List { .. } => Option<f64>.None
+        }
+        if raw_h is .Some(h) {
+            awx_clamp_finite(h, 0.0f64, AWX_MAX_HUMIDITY_PCT)
+        } else {
+            Option<f64>.None
+        }
+    } else {
+        Option<f64>.None
+    }
+    let valid_time: Option<str> = if awx_obj_str(current, "startTime") is .Some(rt) {
+        awx_valid_instant(rt)
+    } else {
+        Option<str>.None
+    }
+    let limit: u64 = std.num.min<u64>(periods_len, AWX_MAX_NWS_PERIODS)
+    let hourly: Vec<AwxHourlyForecast> = []
+    for i in 1u64..limit {
+        if hourly.len() >= AWX_MAX_HOURLY_ENTRIES {
+            break
+        }
+        if awx_json_at(periods, i) is .Some(period) {
+            if awx_obj_str(period, "startTime") is .Some(raw_t) {
+                if awx_valid_instant(raw_t) is .Some(valid_t) {
+                    hourly.push(AwxHourlyForecast {
+                        time: move valid_t
+                        condition: awx_nws_period_condition(period)
+                        temperature_c: awx_nws_period_temp_c(period)
+                        precip_mm: Option<f64>.None
+                    })
+                }
+            }
+        }
+    }
+    AwxReading {
+        condition: awx_nws_period_condition(current)
+        temperature_c: temp_c
+        humidity_pct: humidity
+        wind_mps: wind
+        precip_mm: Option<f64>.None
+        valid_time: move valid_time
+        hourly_forecast: move hourly
+    }
+}
+
+/// Validates a persisted WeatherState decoded from state_json.
+priv fn awx_validate_state(state: WeatherState) fails { AdapterError } {
+    if state.provider != AWX_PROVIDER_METNO && state.provider != AWX_PROVIDER_NWS {
+        fail AdapterError.InvalidState { detail: "unknown weather provider in state" }
+    }
+    if !std.f64.is_finite(state.latitude) || state.latitude < -90.0f64 || state.latitude > 90.0f64 {
+        fail AdapterError.InvalidState { detail: "weather latitude out of range in state" }
+    }
+    if !std.f64.is_finite(state.longitude) || state.longitude < -180.0f64 || state.longitude > 180.0f64 {
+        fail AdapterError.InvalidState { detail: "weather longitude out of range in state" }
+    }
+    if state.user_agent.len() == 0u64
+        || state.user_agent.len() > AWX_MAX_USER_AGENT_BYTES
+        || awx_has_ctrl(state.user_agent)
+    {
+        fail AdapterError.InvalidState { detail: "invalid weather user_agent in state" }
+    }
+    if state.nws_forecast_path is .Some(p) {
+        let _ = try {
+            weather_validate_nws_forecast_url(p)?
+        } catch {
+            err => {
+                let enc: str = std.json.encode(err)
+                fail AdapterError.InvalidState {
+                    detail: "invalid nws_forecast_path in state: ${enc}"
+                }
+            }
+        }
+    }
+}
+
+/// Returns declarative metadata for the Met.no / NWS weather adapter (zero command schemas).
+pub fn weather_meta() -> AdapterMeta {
+    let fields: Vec<wrath_traits.FormField> = []
+    fields.push(wrath_traits.FormField {
+        key: "provider"
+        label: "Weather provider"
+        kind: wrath_traits.FormFieldKind.Select
+        required: true
+        default_json: .Some("\"metno\"")
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: [
+            wrath_traits.SelectOption { value: "metno", label: "Met.no (Global)" }
+            wrath_traits.SelectOption { value: "nws", label: "NWS (United States)" }
+        ]
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Public unauthenticated forecast service to poll."
+    })
+    fields.push(wrath_traits.FormField {
+        key: "latitude"
+        label: "Latitude"
+        kind: wrath_traits.FormFieldKind.Number
+        required: true
+        default_json: Option<str>.None
+        bounds: .Some(wrath_traits.Bounds { min: -90.0f64, max: 90.0f64 })
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Latitude in decimal degrees (-90 to 90)."
+    })
+    fields.push(wrath_traits.FormField {
+        key: "longitude"
+        label: "Longitude"
+        kind: wrath_traits.FormFieldKind.Number
+        required: true
+        default_json: Option<str>.None
+        bounds: .Some(wrath_traits.Bounds { min: -180.0f64, max: 180.0f64 })
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Longitude in decimal degrees (-180 to 180)."
+    })
+    fields.push(wrath_traits.FormField {
+        key: "user_agent"
+        label: "User-Agent"
+        kind: wrath_traits.FormFieldKind.Text
+        required: false
+        default_json: .Some("\"wrath-weather/0.1\"")
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Identifying User-Agent header sent to the weather provider."
+    })
+    AdapterMeta {
+        id: AWX_ADAPTER_ID
+        display_name: "Weather"
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.Cloud
+        schemas_emitted: [AWX_SCHEMA_WEATHER]
+        schemas_accepted: []
+        form_fields: move fields
+    }
+}
+
+/// Validates provider ("metno" or "nws"), coordinates, and User-Agent; returns initial WeatherState.
+pub fn weather_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let _ = now_ns
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail AdapterError.InvalidSettings {
+            detail: "invalid settings JSON at byte ${at}: expected ${expected}"
+        }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail AdapterError.InvalidSettings { detail: "settings must be a JSON object" }
+    }
+    let .Some(provider_raw) = awx_obj_str(doc, "provider") else {
+        fail AdapterError.InvalidSettings { detail: "missing or non-string provider" }
+    }
+    let provider: str = std.text.ascii_lower_str(std.text.trim(provider_raw))
+    if provider != AWX_PROVIDER_METNO && provider != AWX_PROVIDER_NWS {
+        fail AdapterError.InvalidSettings { detail: "provider must be 'metno' or 'nws'" }
+    }
+    let .Some(lat) = awx_obj_f64(doc, "latitude") else {
+        fail AdapterError.InvalidSettings { detail: "missing or invalid latitude" }
+    }
+    if lat < -90.0f64 || lat > 90.0f64 {
+        fail AdapterError.InvalidSettings { detail: "latitude must be within -90..=90" }
+    }
+    let .Some(lon) = awx_obj_f64(doc, "longitude") else {
+        fail AdapterError.InvalidSettings { detail: "missing or invalid longitude" }
+    }
+    if lon < -180.0f64 || lon > 180.0f64 {
+        fail AdapterError.InvalidSettings { detail: "longitude must be within -180..=180" }
+    }
+    let user_agent: str = AWX_DEFAULT_USER_AGENT
+    if awx_json_get(doc, "user_agent") is .Some(ua_val) {
+        if !(ua_val is std.json.Value.Null) {
+            let .Some(ua_raw) = awx_json_as_str(ua_val) else {
+                fail AdapterError.InvalidSettings { detail: "user_agent must be a string" }
+            }
+            if awx_has_ctrl(ua_raw) {
+                fail AdapterError.InvalidSettings { detail: "user_agent must not contain control characters" }
+            }
+            let ua_trimmed: str = std.text.trim(ua_raw)
+            if ua_trimmed.len() == 0u64 {
+                fail AdapterError.InvalidSettings { detail: "user_agent must not be empty" }
+            }
+            if ua_trimmed.len() > AWX_MAX_USER_AGENT_BYTES {
+                fail AdapterError.InvalidSettings { detail: "user_agent exceeds maximum length" }
+            }
+            user_agent = move ua_trimmed
+        }
+    }
+    let nws_path: Option<str> = Option<str>.None
+    if awx_json_get(doc, "nws_forecast_path") is .Some(np_val) {
+        if !(np_val is std.json.Value.Null) {
+            let .Some(np_raw) = awx_json_as_str(np_val) else {
+                fail AdapterError.InvalidSettings { detail: "nws_forecast_path must be a string" }
+            }
+            let validated: str = try {
+                weather_validate_nws_forecast_url(np_raw)?
+            } catch {
+                err => match err {
+                    AdapterError.OriginRejected { detail, .. } => fail AdapterError.InvalidSettings {
+                        detail: "invalid nws_forecast_path: ${detail}"
+                    }
+                    other => {
+                        let enc: str = std.json.encode(other)
+                        fail AdapterError.InvalidSettings {
+                            detail: "invalid nws_forecast_path: ${enc}"
+                        }
+                    }
+                }
+            }
+            nws_path = .Some(move validated)
+        }
+    }
+    let state: WeatherState = WeatherState {
+        provider: move provider
+        latitude: lat
+        longitude: lon
+        user_agent: move user_agent
+        nws_forecast_path: move nws_path
+        last_fetch_ns: 0i64
+        mounted: true
+    }
+    let effects: Vec<AdapterEffect> = []
+    effects.push(awx_mount_effect())
+    effects.push(awx_build_fetch_effect(state))
+    effects.push(awx_poll_timer_effect())
+    let state_json: str = std.json.encode(state)
+    AdapterOutput {
+        state_json: move state_json
+        effects: move effects
+    }
+}
+
+/// Advances the weather adapter, emitting weather@1 facts marked untrusted: true.
+pub fn weather_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: WeatherState = try {
+        std.json.decode<WeatherState>(state_json)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail AdapterError.InvalidState {
+            detail: "invalid weather state JSON at byte ${at}: expected ${expected}"
+        }
+    }
+    awx_validate_state(state)?
+    match input {
+        AdapterInput.Command { .. } => fail AdapterError.PolicyDenied {
+            detail: "weather adapter is read-only and accepts no commands"
+        }
+        AdapterInput.Tick { timer_id: _ } => {
+            let effects: Vec<AdapterEffect> = []
+            if !state.mounted {
+                effects.push(awx_mount_effect())
+                state.mounted = true
+            }
+            effects.push(awx_build_fetch_effect(state))
+            effects.push(awx_poll_timer_effect())
+            AdapterOutput {
+                state_json: std.json.encode(state)
+                effects: move effects
+            }
+        }
+        AdapterInput.HttpReply { req_id, resp } => {
+            if resp.body.len() > AWX_MAX_BODY_BYTES {
+                fail AdapterError.ProtocolError {
+                    detail: "weather response body exceeds maximum allowed size"
+                }
+            }
+            let status: u16 = resp.status
+            if status < 200u16 || status >= 300u16 {
+                fail AdapterError.ProtocolError {
+                    detail: "weather provider returned HTTP ${status}"
+                }
+            }
+            let body_slice: [u8] = resp.body.view_of()
+            let root: std.json.Value = awx_parse_reply_object(body_slice)?
+            let effects: Vec<AdapterEffect> = []
+            if state.provider == AWX_PROVIDER_METNO {
+                if req_id != AWX_REQ_METNO {
+                    fail AdapterError.InvalidInput { detail: "unexpected HTTP reply req_id for metno" }
+                }
+                let reading: AwxReading = awx_decode_metno(root)?
+                if !state.mounted {
+                    effects.push(awx_mount_effect())
+                    state.mounted = true
+                }
+                effects.push(awx_emit_weather_fact(reading))
+                state.last_fetch_ns = now_ns
+                return AdapterOutput {
+                    state_json: std.json.encode(state)
+                    effects: move effects
+                }
+            }
+            if req_id == AWX_REQ_NWS_POINTS {
+                let rel_path: str = awx_decode_nws_points(root)?
+                state.nws_forecast_path = .Some(rel_path.clone())
+                effects.push(awx_nws_http_call(AWX_REQ_NWS_FORECAST, rel_path, state.user_agent))
+                return AdapterOutput {
+                    state_json: std.json.encode(state)
+                    effects: move effects
+                }
+            }
+            if req_id == AWX_REQ_NWS_FORECAST {
+                let reading: AwxReading = awx_decode_nws_forecast(root)?
+                if !state.mounted {
+                    effects.push(awx_mount_effect())
+                    state.mounted = true
+                }
+                effects.push(awx_emit_weather_fact(reading))
+                state.last_fetch_ns = now_ns
+                return AdapterOutput {
+                    state_json: std.json.encode(state)
+                    effects: move effects
+                }
+            }
+            fail AdapterError.InvalidInput { detail: "unexpected HTTP reply req_id for nws" }
+        }
+        AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.TcpData { .. }
+        | AdapterInput.UdpDatagram { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.MqttMessage { .. }
+        | AdapterInput.BusFact { .. } => AdapterOutput {
+            state_json: std.json.encode(state)
+            effects: []
+        }
+    }
+}
+
+/// Validates that an NWS /points forecast URL stays on https://api.weather.gov and returns its relative path.
+pub fn weather_validate_nws_forecast_url(url: str) -> str fails { AdapterError } {
+    let n: u64 = url.len()
+    if n == 0u64 {
+        fail AdapterError.OriginRejected {
+            url: url.clone()
+            detail: "forecast URL must not be empty"
+        }
+    }
+    for i in 0u64..n {
+        let b: u8 = url.byte(i)
+        if awx_is_ctrl(b) || b == ' ' || b == '\\' {
+            fail AdapterError.OriginRejected {
+                url: url.clone()
+                detail: "forecast URL contains forbidden control, space, or backslash character"
+            }
+        }
+        if b == '@' {
+            fail AdapterError.OriginRejected {
+                url: url.clone()
+                detail: "forecast URL must not contain userinfo '@'"
+            }
+        }
+        if b == '#' {
+            fail AdapterError.OriginRejected {
+                url: url.clone()
+                detail: "forecast URL must not contain fragment '#'"
+            }
+        }
+    }
+    if std.text.contains(url, "..") {
+        fail AdapterError.OriginRejected {
+            url: url.clone()
+            detail: "forecast URL must not contain '..'"
+        }
+    }
+    if url.byte(0u64) == '/' {
+        return awx_normalize_rel_path(url, url)?
+    }
+    if std.text.find_sub_in(url, 0u64, n, "://") is .Some(scheme_end) {
+        let scheme: str = url[0u64..scheme_end].clone()
+        if !std.text.eq_ignore_ascii_case(scheme, AWX_HTTPS_SCHEME) {
+            fail AdapterError.OriginRejected {
+                url: url.clone()
+                detail: "forecast URL must use https scheme"
+            }
+        }
+        let after_scheme: u64 = scheme_end + 3u64
+        let auth_end: u64 = n
+        for i in after_scheme..n {
+            let b: u8 = url.byte(i)
+            if b == '/' || b == '?' {
+                auth_end = i
+                break
+            }
+        }
+        let authority: str = url[after_scheme..auth_end].clone()
+        if !std.text.eq_ignore_ascii_case(authority, AWX_NWS_HOST)
+            && !std.text.eq_ignore_ascii_case(authority, AWX_NWS_HOST_PORT)
+        {
+            fail AdapterError.OriginRejected {
+                url: url.clone()
+                detail: "forecast URL host must be api.weather.gov"
+            }
+        }
+        if auth_end >= n || url.byte(auth_end) != '/' {
+            fail AdapterError.OriginRejected {
+                url: url.clone()
+                detail: "forecast URL must include a path starting with '/'"
+            }
+        }
+        let rel: str = url[auth_end..n].clone()
+        return awx_normalize_rel_path(rel, url)?
+    }
+    fail AdapterError.OriginRejected {
+        url: url.clone()
+        detail: "forecast URL must start with 'https://api.weather.gov/' or '/'"
+    }
+}

@@ -1,0 +1,190 @@
+namespace wrath_homekit
+
+/// Soft upper cap in milliseconds for scaled per-owner batch write deadlines.
+priv const HS_MAX_OWNER_DEADLINE_MS: u64 = 60000u64
+
+/// Divisor applied to base_ms to determine the per-extra-item deadline increment.
+priv const HS_DEADLINE_STEP_DIVISOR: u64 = 4u64
+
+/// Clones an optional string without relying on derived Clone.
+priv fn hs_clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone())
+        .None => Option<str>.None
+    }
+}
+
+/// Clones a HapWriteItem into an owned copy.
+priv fn hs_clone_write_item(item: HapWriteItem) -> HapWriteItem {
+    HapWriteItem {
+        aid: item.aid
+        iid: item.iid
+        value_json: hs_clone_opt_str(item.value_json)
+        ev: item.ev
+        remote: item.remote
+        owner_id: item.owner_id.clone()
+        write_order: item.write_order
+        is_critical: item.is_critical
+        response_policy: item.response_policy
+        is_direct_door: item.is_direct_door
+    }
+}
+
+/// Returns true iff write item a strictly follows b by (write_order, aid, iid).
+priv fn hs_write_item_gt(a: HapWriteItem, b: HapWriteItem) -> bool {
+    if a.write_order != b.write_order {
+        return a.write_order > b.write_order
+    }
+    if a.aid != b.aid {
+        return a.aid > b.aid
+    }
+    a.iid > b.iid
+}
+
+/// Formats an unsigned 64-bit integer as base-10 ASCII text.
+priv fn hs_u64_to_str(n: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+/// Computes the scaled batch deadline in milliseconds for owner_id given item_count writes.
+pub fn hap_scale_owner_deadline_ms(item_count: u64, base_ms: u64) -> u64 {
+    if item_count <= 1u64 {
+        return base_ms
+    }
+    let cap = if base_ms > HS_MAX_OWNER_DEADLINE_MS {
+        base_ms
+    } else {
+        HS_MAX_OWNER_DEADLINE_MS
+    }
+    let step = base_ms / HS_DEADLINE_STEP_DIVISOR
+    if step == 0u64 {
+        return base_ms
+    }
+    let extra_items = item_count - 1u64
+    let headroom = cap - base_ms
+    if extra_items > headroom / step {
+        return cap
+    }
+    base_ms + extra_items * step
+}
+
+/// Sorts PUT /characteristics writes mode-before-level (write_order ascending) and computes owner deadlines.
+pub fn hap_plan_writes(items: Vec<HapWriteItem>, base_ms: u64) -> HapWritePlan {
+    let ordered: Vec<HapWriteItem> = []
+    let has_direct_door = false
+    for i in 0u64..items.len() {
+        if items[i].is_direct_door {
+            has_direct_door = true
+        }
+        let cloned = hs_clone_write_item(items[i])
+        ordered.push(move cloned)
+    }
+
+    // Stable insertion sort by (write_order, aid, iid) ascending.
+    let n = ordered.len()
+    if n > 1u64 {
+        for i in 1u64..n {
+            let j = i
+            while j > 0u64 {
+                if hs_write_item_gt(ordered[j - 1u64], ordered[j]) {
+                    ordered.swap(j - 1u64, j)
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    for i in 0u64..ordered.len() {
+        let cur: u64 = match counts.get_cloned(ordered[i].owner_id) {
+            .Some(c) => c
+            .None => 0u64
+        }
+        counts.insert(ordered[i].owner_id.clone(), cur + 1u64)
+    }
+
+    let entries: Vec<(str, u64)> = counts.entries_cloned()
+    let owner_deadlines_ms: Vec<wrath_traits.KeyValue> = []
+    let total_deadline_ms: u64 = 0u64
+    for entry in entries {
+        let deadline = hap_scale_owner_deadline_ms(entry.1, base_ms)
+        if deadline > total_deadline_ms {
+            total_deadline_ms = deadline
+        }
+        let kv = wrath_traits.KeyValue {
+            key: entry.0.clone()
+            value: hs_u64_to_str(deadline)
+        }
+        owner_deadlines_ms.push(move kv)
+    }
+    if owner_deadlines_ms.is_empty() {
+        total_deadline_ms = base_ms
+    }
+
+    let door_window_ms: u64 = if has_direct_door {
+        HAP_DIRECT_DOOR_WINDOW_MS
+    } else {
+        0u64
+    }
+
+    HapWritePlan {
+        ordered: move ordered
+        owner_deadlines_ms: move owner_deadlines_ms
+        door_window_ms: door_window_ms
+        total_deadline_ms: total_deadline_ms
+    }
+}
+
+/// Records or reconciles a DirectDoor target write within the 45s confirmation window; returns early_ack.
+pub fn hap_reconcile_door_target(
+    mut bridge: HapBridgeState,
+    aid: u64,
+    path: str,
+    target_state: u8,
+    now_ms: u64,
+) -> bool {
+    let expires_at: u64 = if now_ms > std.u64.MAX - HAP_DIRECT_DOOR_WINDOW_MS {
+        std.u64.MAX
+    } else {
+        now_ms + HAP_DIRECT_DOOR_WINDOW_MS
+    }
+
+    let kept: Vec<HapDoorPending> = []
+    for i in 0u64..bridge.door_pending.len() {
+        if bridge.door_pending[i].expires_at_ms > now_ms && bridge.door_pending[i].aid != aid {
+            let existing = HapDoorPending {
+                aid: bridge.door_pending[i].aid
+                path: bridge.door_pending[i].path.clone()
+                target_state: bridge.door_pending[i].target_state
+                started_at_ms: bridge.door_pending[i].started_at_ms
+                expires_at_ms: bridge.door_pending[i].expires_at_ms
+            }
+            kept.push(move existing)
+        }
+    }
+
+    let entry = HapDoorPending {
+        aid: aid
+        path: path.clone()
+        target_state: target_state
+        started_at_ms: now_ms
+        expires_at_ms: expires_at
+    }
+    kept.push(move entry)
+    bridge.door_pending = move kept
+    true
+}
+
+/// Returns true if aid currently has an active unexpired DirectDoor confirmation window at now_ms.
+pub fn hap_door_ack_window_active(bridge: HapBridgeState, aid: u64, now_ms: u64) -> bool {
+    for i in 0u64..bridge.door_pending.len() {
+        if bridge.door_pending[i].aid == aid && bridge.door_pending[i].expires_at_ms > now_ms {
+            return true
+        }
+    }
+    false
+}

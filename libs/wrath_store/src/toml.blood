@@ -1,0 +1,637 @@
+namespace wrath_store
+
+/// Maximum nesting depth for TOML arrays, inline tables, and JSON conversion.
+priv const ST_TOML_MAX_DEPTH: u64 = 32u64
+
+/// Maximum number of segments in a TOML dotted key or table header.
+priv const ST_TOML_MAX_KEY_SEGS: u64 = 32u64
+
+/// Maximum length of an environment variable name inside ${ENV_VAR}.
+priv const ST_TOML_MAX_ENV_NAME: u64 = 256u64
+
+/// Copy-able handle to a parsed TOML value stored inside StTomlDoc.
+@derive(Copy)
+priv enum StTomlVal {
+    Str { idx: u64 }
+    Int { value: i64 }
+    Float { value: f64 }
+    Bool { value: bool }
+    Array { idx: u64 }
+    Table { idx: u64 }
+}
+
+/// One key/value binding inside a TOML table.
+priv struct StTomlEntry {
+    key: str
+    val: StTomlVal
+}
+
+/// One TOML table stored in StTomlDoc.tables.
+priv struct StTomlTable {
+    entries: Vec<StTomlEntry>
+    explicit_header: bool
+    dotted_defined: bool
+    is_inline: bool
+}
+
+/// One TOML array (inline or array-of-tables) stored in StTomlDoc.arrays.
+priv struct StTomlArray {
+    items: Vec<StTomlVal>
+    is_aot: bool
+}
+
+/// Flat arena holding a parsed TOML document without recursive enums.
+priv struct StTomlDoc {
+    tables: Vec<StTomlTable>
+    arrays: Vec<StTomlArray>
+    strings: Vec<str>
+    string_is_basic: Vec<bool>
+}
+
+/// Mutable cursor over a TOML source string.
+priv struct StTomlParser {
+    src: str
+    pos: u64
+    line: u64
+    doc: StTomlDoc
+}
+
+/// Creates an empty StTomlDoc with root table at index 0.
+priv fn st_toml_doc_new() -> StTomlDoc {
+    let tables: Vec<StTomlTable> = [
+        StTomlTable {
+            entries: Vec.new()
+            explicit_header: false
+            dotted_defined: false
+            is_inline: false
+        }
+    ]
+    StTomlDoc {
+        tables: move tables
+        arrays: Vec.new()
+        strings: Vec.new()
+        string_is_basic: Vec.new()
+    }
+}
+
+/// Fails with an InvalidConfig error annotated with the parser's current line number.
+priv fn st_toml_err(line: u64, msg: str) -> StoreError {
+    .InvalidConfig { detail: "TOML line $line: $msg" }
+}
+
+/// Allocates a new table inside doc and returns its table index.
+priv fn st_toml_new_table(
+    mut doc: StTomlDoc,
+    explicit_header: bool,
+    dotted_defined: bool,
+    is_inline: bool,
+) -> u64 {
+    let idx: u64 = doc.tables.len()
+    doc.tables.push(StTomlTable {
+        entries: Vec.new()
+        explicit_header
+        dotted_defined
+        is_inline
+    })
+    idx
+}
+
+/// Allocates a new array inside doc and returns its array index.
+priv fn st_toml_new_array(mut doc: StTomlDoc, is_aot: bool) -> u64 {
+    let idx: u64 = doc.arrays.len()
+    doc.arrays.push(StTomlArray {
+        items: Vec.new()
+        is_aot
+    })
+    idx
+}
+
+/// Stores a string value inside doc and returns its string index.
+priv fn st_toml_add_string(mut doc: StTomlDoc, move value: str, is_basic: bool) -> u64 {
+    let idx: u64 = doc.strings.len()
+    doc.strings.push(move value)
+    doc.string_is_basic.push(is_basic)
+    idx
+}
+
+/// Looks up key in table ti, returning its StTomlVal if present.
+priv fn st_toml_table_get(doc: StTomlDoc, ti: u64, key: str) -> Option<StTomlVal> {
+    let n: u64 = doc.tables[ti].entries.len()
+    for i in 0u64..n {
+        if doc.tables[ti].entries[i].key == key {
+            let v: StTomlVal = doc.tables[ti].entries[i].val
+            return Option<StTomlVal>.Some(v)
+        }
+    }
+    Option<StTomlVal>.None
+}
+
+/// Returns true iff byte b is horizontal TOML whitespace (space or tab).
+priv fn st_toml_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Returns true iff byte b is valid in a TOML bare key.
+priv fn st_toml_is_bare_key(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+/// Returns true iff byte b terminates an unquoted TOML scalar token.
+priv fn st_toml_is_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '#' || b == ',' || b == ']' || b == '}'
+}
+
+/// Returns true iff byte b is a disallowed raw control character in TOML.
+priv fn st_toml_is_bad_ctrl(b: u8) -> bool {
+    (b < 0x20u8 && b != '\t') || b == 0x7Fu8
+}
+
+/// Skips spaces and tabs on the current line.
+priv fn st_toml_skip_ws(mut p: StTomlParser) {
+    let n: u64 = p.src.len()
+    while p.pos < n && st_toml_is_ws(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+/// Skips a comment starting at '#' through (but not consuming) the newline or EOF.
+priv fn st_toml_skip_comment(mut p: StTomlParser) fails { StoreError } {
+    let n: u64 = p.src.len()
+    p.pos += 1u64
+    while p.pos < n {
+        let b: u8 = p.src.byte(p.pos)
+        if b == '\n' || b == '\r' {
+            return
+        }
+        if st_toml_is_bad_ctrl(b) {
+            fail st_toml_err(p.line, "control character in comment")
+        }
+        p.pos += 1u64
+    }
+}
+
+/// Consumes one LF or CRLF newline if present, returning true iff consumed.
+priv fn st_toml_eat_newline(mut p: StTomlParser) -> bool fails { StoreError } {
+    let n: u64 = p.src.len()
+    if p.pos >= n {
+        return false
+    }
+    let b: u8 = p.src.byte(p.pos)
+    if b == '\n' {
+        p.pos += 1u64
+        p.line += 1u64
+        return true
+    }
+    if b == '\r' {
+        if p.pos + 1u64 >= n || p.src.byte(p.pos + 1u64) != '\n' {
+            fail st_toml_err(p.line, "bare carriage return is not allowed")
+        }
+        p.pos += 2u64
+        p.line += 1u64
+        return true
+    }
+    false
+}
+
+/// Skips spaces, tabs, newlines, and '#' comments (used between statements and inside arrays).
+priv fn st_toml_skip_ws_and_comments(mut p: StTomlParser) fails { StoreError } {
+    let n: u64 = p.src.len()
+    while p.pos < n {
+        let b: u8 = p.src.byte(p.pos)
+        if st_toml_is_ws(b) {
+            p.pos += 1u64
+        } else if b == '#' {
+            st_toml_skip_comment(mut p)?
+        } else if st_toml_eat_newline(mut p)? {
+            // Line counter already incremented.
+        } else {
+            return
+        }
+    }
+}
+
+/// Requires optional horizontal whitespace, optional '#' comment, and then newline or EOF.
+priv fn st_toml_expect_eol(mut p: StTomlParser) fails { StoreError } {
+    st_toml_skip_ws(mut p)
+    let n: u64 = p.src.len()
+    if p.pos >= n {
+        return
+    }
+    if p.src.byte(p.pos) == '#' {
+        st_toml_skip_comment(mut p)?
+    }
+    if p.pos >= n {
+        return
+    }
+    if !st_toml_eat_newline(mut p)? {
+        fail st_toml_err(p.line, "unexpected trailing token on line")
+    }
+}
+
+/// Parses count hexadecimal digits into a Unicode scalar and validates it is not a surrogate.
+priv fn st_toml_parse_unicode_escape(mut p: StTomlParser, count: u64) -> u32 fails { StoreError } {
+    let n: u64 = p.src.len()
+    if p.pos + count > n {
+        fail st_toml_err(p.line, "incomplete unicode escape sequence")
+    }
+    let cp: u32 = 0u32
+    for _i in 0u64..count {
+        let b: u8 = p.src.byte(p.pos)
+        let .Some(d) = std.enc.hex_nibble(b) else {
+            fail st_toml_err(p.line, "invalid hex digit in unicode escape")
+        }
+        cp = (cp << 4u32) | d.to_u32()
+        p.pos += 1u64
+    }
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        fail st_toml_err(p.line, "invalid unicode scalar in escape sequence")
+    }
+    cp
+}
+
+/// Parses one escape sequence after '\' inside a basic string and appends it to out.
+priv fn st_toml_parse_escape(mut p: StTomlParser, mut out: str) fails { StoreError } {
+    let n: u64 = p.src.len()
+    if p.pos >= n {
+        fail st_toml_err(p.line, "unterminated escape sequence")
+    }
+    let esc: u8 = p.src.byte(p.pos)
+    p.pos += 1u64
+    if esc == '"' {
+        out.push("\"")
+    } else if esc == '\\' {
+        out.push("\\")
+    } else if esc == 'b' {
+        std.text.push_scalar(mut out, 0x08u32)
+    } else if esc == 'f' {
+        std.text.push_scalar(mut out, 0x0Cu32)
+    } else if esc == 'n' {
+        out.push("\n")
+    } else if esc == 'r' {
+        out.push("\r")
+    } else if esc == 't' {
+        out.push("\t")
+    } else if esc == 'u' {
+        let cp = st_toml_parse_unicode_escape(mut p, 4u64)?
+        std.text.push_scalar(mut out, cp)
+    } else if esc == 'U' {
+        let cp = st_toml_parse_unicode_escape(mut p, 8u64)?
+        std.text.push_scalar(mut out, cp)
+    } else {
+        fail st_toml_err(p.line, "invalid escape sequence in string")
+    }
+}
+
+/// Appends the ASCII-bounded slice p.src[from..to] to out.
+priv fn st_toml_push_span(src: str, from: u64, to: u64, mut out: str) {
+    if to > from {
+        let chunk: view str = src[from..to]
+        out.push(chunk)
+    }
+}
+
+/// Parses a single-line basic string starting at '"'.
+priv fn st_toml_parse_basic_single(mut p: StTomlParser) -> str fails { StoreError } {
+    let n: u64 = p.src.len()
+    p.pos += 1u64
+    let out: str = ""
+    let seg_start: u64 = p.pos
+    while p.pos < n {
+        let b: u8 = p.src.byte(p.pos)
+        if b == '"' {
+            st_toml_push_span(p.src, seg_start, p.pos, mut out)
+            p.pos += 1u64
+            return out
+        } else if b == '\\' {
+            st_toml_push_span(p.src, seg_start, p.pos, mut out)
+            p.pos += 1u64
+            st_toml_parse_escape(mut p, mut out)?
+            seg_start = p.pos
+        } else if st_toml_is_bad_ctrl(b) {
+            fail st_toml_err(p.line, "unescaped control character or newline in basic string")
+        } else {
+            p.pos += 1u64
+        }
+    }
+    fail st_toml_err(p.line, "unterminated basic string")
+}
+
+/// Parses a multi-line basic string starting at '"""'.
+priv fn st_toml_parse_basic_multi(mut p: StTomlParser) -> str fails { StoreError } {
+    let n: u64 = p.src.len()
+    p.pos += 3u64
+    let _ = st_toml_eat_newline(mut p)?
+    let out: str = ""
+    let seg_start: u64 = p.pos
+    while p.pos < n {
+        let b: u8 = p.src.byte(p.pos)
+        if b == '"' {
+            let q: u64 = 0u64
+            while p.pos + q < n && p.src.byte(p.pos + q) == '"' {
+                q += 1u64
+            }
+            if q >= 3u64 {
+                if q > 5u64 {
+                    fail st_toml_err(p.line, "too many quotes closing multiline basic string")
+                }
+                st_toml_push_span(p.src, seg_start, p.pos, mut out)
+                let extra: u64 = q - 3u64
+                for _i in 0u64..extra {
+                    out.push("\"")
+                }
+                p.pos += q
+                return out
+            }
+            p.pos += q
+        } else if b == '\\' {
+            st_toml_push_span(p.src, seg_start, p.pos, mut out)
+            p.pos += 1u64
+            let trim_pos: u64 = p.pos
+            while trim_pos < n && st_toml_is_ws(p.src.byte(trim_pos)) {
+                trim_pos += 1u64
+            }
+            if trim_pos < n && (p.src.byte(trim_pos) == '\n' || p.src.byte(trim_pos) == '\r') {
+                p.pos = trim_pos
+                while p.pos < n {
+                    if st_toml_is_ws(p.src.byte(p.pos)) {
+                        p.pos += 1u64
+                    } else if !st_toml_eat_newline(mut p)? {
+                        break
+                    }
+                }
+            } else {
+                st_toml_parse_escape(mut p, mut out)?
+            }
+            seg_start = p.pos
+        } else if b == '\n' || b == '\r' {
+            let _ = st_toml_eat_newline(mut p)?
+        } else if st_toml_is_bad_ctrl(b) {
+            fail st_toml_err(p.line, "unescaped control character in multiline basic string")
+        } else {
+            p.pos += 1u64
+        }
+    }
+    fail st_toml_err(p.line, "unterminated multiline basic string")
+}
+
+/// Parses a single-line literal string starting at '\''.
+priv fn st_toml_parse_literal_single(mut p: StTomlParser) -> str fails { StoreError } {
+    let n: u64 = p.src.len()
+    p.pos += 1u64
+    let start: u64 = p.pos
+    while p.pos < n {
+        let b: u8 = p.src.byte(p.pos)
+        if b == '\'' {
+            let out: str = p.src[start..p.pos].clone()
+            p.pos += 1u64
+            return out
+        } else if st_toml_is_bad_ctrl(b) {
+            fail st_toml_err(p.line, "control character or newline in literal string")
+        }
+        p.pos += 1u64
+    }
+    fail st_toml_err(p.line, "unterminated literal string")
+}
+
+/// Parses a multi-line literal string starting at '\'\'\''.
+priv fn st_toml_parse_literal_multi(mut p: StTomlParser) -> str fails { StoreError } {
+    let n: u64 = p.src.len()
+    p.pos += 3u64
+    let _ = st_toml_eat_newline(mut p)?
+    let start: u64 = p.pos
+    while p.pos < n {
+        let b: u8 = p.src.byte(p.pos)
+        if b == '\'' {
+            let q: u64 = 0u64
+            while p.pos + q < n && p.src.byte(p.pos + q) == '\'' {
+                q += 1u64
+            }
+            if q >= 3u64 {
+                if q > 5u64 {
+                    fail st_toml_err(p.line, "too many quotes closing multiline literal string")
+                }
+                let out: str = p.src[start..(p.pos + (q - 3u64))].clone()
+                p.pos += q
+                return out
+            }
+            p.pos += q
+        } else if b == '\n' || b == '\r' {
+            let _ = st_toml_eat_newline(mut p)?
+        } else if st_toml_is_bad_ctrl(b) {
+            fail st_toml_err(p.line, "control character in multiline literal string")
+        } else {
+            p.pos += 1u64
+        }
+    }
+    fail st_toml_err(p.line, "unterminated multiline literal string")
+}
+
+/// Returns true iff p.src has three consecutive copies of quote at p.pos.
+priv fn st_toml_is_triple(src: str, pos: u64, quote: u8) -> bool {
+    pos + 2u64 < src.len()
+        && src.byte(pos) == quote
+        && src.byte(pos + 1u64) == quote
+        && src.byte(pos + 2u64) == quote
+}
+
+/// Parses a single key segment (bare or single-line quoted).
+priv fn st_toml_parse_key_segment(mut p: StTomlParser) -> str fails { StoreError } {
+    let n: u64 = p.src.len()
+    if p.pos >= n {
+        fail st_toml_err(p.line, "expected key")
+    }
+    let b: u8 = p.src.byte(p.pos)
+    if b == '"' {
+        if st_toml_is_triple(p.src, p.pos, '"') {
+            fail st_toml_err(p.line, "multiline string is not allowed as a key")
+        }
+        return st_toml_parse_basic_single(mut p)?
+    }
+    if b == '\'' {
+        if st_toml_is_triple(p.src, p.pos, '\'') {
+            fail st_toml_err(p.line, "multiline string is not allowed as a key")
+        }
+        return st_toml_parse_literal_single(mut p)?
+    }
+    let start: u64 = p.pos
+    while p.pos < n && st_toml_is_bare_key(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+    if p.pos == start {
+        fail st_toml_err(p.line, "invalid or missing key")
+    }
+    p.src[start..p.pos].clone()
+}
+
+/// Parses a simple or dotted TOML key (e.g. a, a.b."c").
+priv fn st_toml_parse_key_path(mut p: StTomlParser) -> Vec<str> fails { StoreError } {
+    let segs: Vec<str> = Vec.new()
+    loop {
+        if segs.len() >= ST_TOML_MAX_KEY_SEGS {
+            fail st_toml_err(p.line, "dotted key exceeds maximum segment count")
+        }
+        st_toml_skip_ws(mut p)
+        let seg = st_toml_parse_key_segment(mut p)?
+        segs.push(move seg)
+        st_toml_skip_ws(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == '.' {
+            p.pos += 1u64
+        } else {
+            return segs
+        }
+    }
+}
+
+/// Returns true iff byte b is a valid digit for radix (2, 8, 10, or 16).
+priv fn st_toml_is_radix_digit(b: u8, radix: u8) -> bool {
+    if radix == 2u8 {
+        b == '0' || b == '1'
+    } else if radix == 8u8 {
+        b >= '0' && b <= '7'
+    } else if radix == 10u8 {
+        std.text.is_ascii_digit(b)
+    } else {
+        std.text.is_ascii_hexdigit(b)
+    }
+}
+
+/// Scans a non-empty run of digits in radix with single underscores strictly between digits,
+/// appending the raw digits (without underscores) into clean.
+priv fn st_toml_scan_digits(
+    tok: str,
+    start: u64,
+    radix: u8,
+    allow_leading_zero: bool,
+    mut clean: str,
+) -> Option<u64> {
+    let n: u64 = tok.len()
+    let i: u64 = start
+    let count: u64 = 0u64
+    let prev_under: bool = false
+    while i < n {
+        let b: u8 = tok.byte(i)
+        if st_toml_is_radix_digit(b, radix) {
+            if b < 128u8 {
+                std.text.push_byte(mut clean, b)
+            }
+            count += 1u64
+            prev_under = false
+            i += 1u64
+        } else if b == '_' {
+            if count == 0u64 || prev_under {
+                return Option<u64>.None
+            }
+            prev_under = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if count == 0u64 || prev_under {
+        return Option<u64>.None
+    }
+    if !allow_leading_zero && count > 1u64 && tok.byte(start) == '0' {
+        return Option<u64>.None
+    }
+    Option<u64>.Some(i)
+}
+
+/// Parses an ASCII TOML integer or float token.
+priv fn st_toml_parse_number(line: u64, tok: str) -> StTomlVal fails { StoreError } {
+    let n: u64 = tok.len()
+    if n == 0u64 {
+        fail st_toml_err(line, "empty number token")
+    }
+    // Prefixed integers: 0x, 0o, 0b (no sign permitted in TOML 1.0).
+    if n >= 3u64 && tok.byte(0u64) == '0' {
+        let pfx: u8 = tok.byte(1u64)
+        if pfx == 'x' || pfx == 'o' || pfx == 'b' {
+            let radix: u8 = if pfx == 'x' { 16u8 } else if pfx == 'o' { 8u8 } else { 2u8 }
+            let clean: str = ""
+            let .Some(end_i) = st_toml_scan_digits(tok, 2u64, radix, true, mut clean) else {
+                fail st_toml_err(line, "invalid integer literal: $tok")
+            }
+            if end_i != n {
+                fail st_toml_err(line, "invalid integer literal: $tok")
+            }
+            let uval: u64 = try {
+                if radix == 16u8 {
+                    std.num.parse_u64_radix(clean, 16u8)?
+                } else if radix == 8u8 {
+                    std.num.parse_u64_radix(clean, 8u8)?
+                } else {
+                    std.num.parse_u64_radix(clean, 2u8)?
+                }
+            } catch {
+                std.Malformed { .. } => fail st_toml_err(line, "invalid integer literal: $tok")
+                std.Overflow {} => fail st_toml_err(line, "integer out of range: $tok")
+            }
+            if uval > 9_223_372_036_854_775_807u64 {
+                fail st_toml_err(line, "integer exceeds i64 range: $tok")
+            }
+            return StTomlVal.Int { value: uval.to_i64() }
+        }
+    }
+    let clean: str = ""
+    let i: u64 = 0u64
+    let b0: u8 = tok.byte(0u64)
+    if b0 == '-' {
+        clean.push("-")
+        i = 1u64
+    } else if b0 == '+' {
+        i = 1u64
+    }
+    let .Some(after_int) = st_toml_scan_digits(tok, i, 10u8, false, mut clean) else {
+        fail st_toml_err(line, "invalid number literal: $tok")
+    }
+    i = after_int
+    if i == n {
+        let ival: i64 = try {
+            std.num.parse_i64(clean)?
+        } catch {
+            std.Malformed { .. } => fail st_toml_err(line, "invalid integer literal: $tok")
+            std.Overflow {} => fail st_toml_err(line, "integer out of range: $tok")
+        }
+        return StTomlVal.Int { value: ival }
+    }
+    let is_float: bool = false
+    if i < n && tok.byte(i) == '.' {
+        is_float = true
+        clean.push(".")
+        i += 1u64
+        let .Some(after_frac) = st_toml_scan_digits(tok, i, 10u8, true, mut clean) else {
+            fail st_toml_err(line, "invalid float fraction: $tok")
+        }
+        i = after_frac
+    }
+    if i < n && (tok.byte(i) == 'e' || tok.byte(i) == 'E') {
+        is_float = true
+        clean.push("e")
+        i += 1u64
+        if i < n {
+            let eb: u8 = tok.byte(i)
+            if eb == '-' {
+                clean.push("-")
+                i += 1u64
+            } else if eb == '+' {
+                i += 1u64
+            }
+        }
+        let .Some(after_exp) = st_toml_scan_digits(tok, i, 10u8, true, mut clean) else {
+            fail st_toml_err(line, "invalid float exponent: $tok")
+        }
+        i = after_exp
+    }
+    if !is_float || i != n {
+        fail st_toml_err(line, "invalid number literal: $tok")
+    }
+    let fval: f64 = try {
+        std.num.parse_f64(clean)?
+    } catch {
+        std.Malformed { .. } => fail st_toml_err(line, "invalid float literal: $tok")
+    }
+    if !std.f64.is_finite(fval) {
+        fail st_toml_err(line, "float literal must be finite: $tok")
+    }
+    StTomlVal.Float { value: fval }
+}

@@ -12,7 +12,7 @@ dist=$(posix "$2")
 v=${WRATH_VERSION:?Set WRATH_VERSION}
 macos_signed=${WRATH_MACOS_SIGNED:-false}
 
-expected_targets=(linux-x64 linux-arm64 macos-arm64 macos-x64)
+expected_targets=(linux-x64 linux-arm64 macos-arm64)
 expected_files=()
 for target in "${expected_targets[@]}"; do
   expected_files+=("wrath-${v}-${target}.tar.gz")
@@ -36,8 +36,7 @@ for file in "$in"/*/*; do
   case "$name" in
     "wrath-${v}-linux-x64.tar.gz" | \
     "wrath-${v}-linux-arm64.tar.gz" | \
-    "wrath-${v}-macos-arm64.tar.gz" | \
-    "wrath-${v}-macos-x64.tar.gz")
+    "wrath-${v}-macos-arm64.tar.gz")
       ;;
     "wrath-${v}-macos-arm64.dmg" | \
     "wrath-${v}-macos-arm64.zip")

@@ -1,0 +1,976 @@
+namespace wrathd
+
+/// Normalizes a persisted `TokenAuthMethod` string to `"body"`, `"basic"`, or `"raw_get"`.
+priv fn dm_normalize_token_auth(raw: str) -> str {
+    let lo = std.text.ascii_lower_str(std.text.trim(raw))
+    if lo == "basic" {
+        "basic"
+    } else if lo == "raw_get" || lo == "rawget" {
+        "raw_get"
+    } else {
+        "body"
+    }
+}
+
+/// Builds Rust's exact `SecretKind::OAuthToken` compact tagged JSON (`{"kind":"o_auth_token",...}`).
+priv fn dm_oauth_kind_json(token_url: str, scopes: Vec<str>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "o_auth_token")
+    w.field_str("token_url", token_url)
+    w.key("scopes")
+    w.begin_array()
+    for i in 0u64..scopes.len() {
+        w.str(scopes[i])
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Splits a vault record name into `(__oauth_bundle:<bare>, <bare>)`.
+priv fn dm_oauth_bundle_and_bare_names(vault_name: str) -> (str, str) {
+    if vault_name.starts_with(DM_OAUTH_BUNDLE_PREFIX) {
+        let bare = vault_name[DM_OAUTH_BUNDLE_PREFIX.len()..vault_name.len()].clone()
+        (vault_name.clone(), move bare)
+    } else {
+        ("${DM_OAUTH_BUNDLE_PREFIX}${vault_name}", vault_name.clone())
+    }
+}
+
+/// Returns true when `key` is a canonical or legacy plaintext OAuth bundle field.
+priv fn dm_is_known_oauth_bundle_key(key: str) -> bool {
+    key == "token_url"
+        || key == "token_auth"
+        || key == "pkce_bootstrap"
+        || key == "client_id"
+        || key == "client_secret_b64"
+        || key == "access_token_b64"
+        || key == "refresh_token_b64"
+        || key == "scopes"
+        || key == "allowed_hosts"
+        || key == "expires_at"
+        || key == "access_token"
+        || key == "refresh_token"
+        || key == "client_secret"
+        || key == "token_type"
+        || key == "expires_at_ms"
+}
+
+/// Serializes Rust `wrath-adapter-vault` `PersistedOAuthBundle` JSON with standard padded base64
+/// secret fields, preserving `pkce_bootstrap` and any unknown/optional fields from `prev_json`.
+priv fn dm_encode_persisted_oauth_bundle(
+    prev_json: str,
+    token_url: str,
+    token_auth: str,
+    client_id: str,
+    client_secret: str,
+    access_token: str,
+    refresh_token: str,
+    scopes: Vec<str>,
+    allowed_hosts: Vec<str>,
+    expires_at_opt: Option<str>,
+) -> str {
+    let prev_doc_opt: Option<std.json.Value> = if prev_json.len() > 0u64 {
+        try {
+            Option<std.json.Value>.Some(std.json.decode_value_bytes(prev_json, std.json.MAX_DEPTH)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Value>.None
+        }
+    } else {
+        Option<std.json.Value>.None
+    }
+    let pkce_opt: Option<std.json.Value> = match prev_doc_opt {
+        .Some(pd) => dm_json_get_opt(pd, "pkce_bootstrap")
+        .None => Option<std.json.Value>.None
+    }
+    let norm_auth = dm_normalize_token_auth(token_auth)
+    let at_b64: str = std.enc.base64_str(access_token, std.enc.Base64.Standard)
+    defer std.text.zeroize(mut at_b64)
+    let rt_b64: str = if refresh_token.len() > 0u64 {
+        std.enc.base64_str(refresh_token, std.enc.Base64.Standard)
+    } else {
+        ""
+    }
+    defer std.text.zeroize(mut rt_b64)
+    let cs_b64: str = if client_secret.len() > 0u64 {
+        std.enc.base64_str(client_secret, std.enc.Base64.Standard)
+    } else {
+        ""
+    }
+    defer std.text.zeroize(mut cs_b64)
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("token_url", token_url)
+    w.field_str("token_auth", norm_auth)
+    dm_write_field_val_opt_or_null(mut w, "pkce_bootstrap", pkce_opt)
+    w.field_str("client_id", client_id)
+    if cs_b64.len() > 0u64 {
+        w.field_str("client_secret_b64", cs_b64)
+    } else {
+        w.field_null("client_secret_b64")
+    }
+    w.field_str("access_token_b64", at_b64)
+    if rt_b64.len() > 0u64 {
+        w.field_str("refresh_token_b64", rt_b64)
+    } else {
+        w.field_null("refresh_token_b64")
+    }
+    w.key("scopes")
+    w.begin_array()
+    for i in 0u64..scopes.len() {
+        w.str(scopes[i])
+    }
+    w.end_array()
+    w.key("allowed_hosts")
+    w.begin_array()
+    for i in 0u64..allowed_hosts.len() {
+        w.str(allowed_hosts[i])
+    }
+    w.end_array()
+    match expires_at_opt {
+        .Some(ts) => w.field_str("expires_at", ts)
+        .None => w.field_null("expires_at")
+    }
+    if prev_doc_opt is .Some(pd) {
+        if pd is std.json.Value.Object { keys, values } {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if !dm_is_known_oauth_bundle_key(k) {
+                    dm_write_field_raw_or_null(mut w, k, std.json.encode<std.json.Value>(vs[i]))
+                }
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Persists both `__oauth_bundle:<name>` (Rust `PersistedOAuthBundle` JSON) and bare `<name>`
+/// (raw access token) into `state.vault_v2` in a single atomic `rust_vault_put_batch_with_meta`
+/// call guarded by compare-and-swap on the previous bundle bytes, preserving prior bundle
+/// metadata and unknown fields. Never writes in `--shadow` mode.
+priv fn dm_persist_oauth_pair_to_vault(
+    mut state: DaemonState,
+    vault_adapter: str,
+    vault_name: str,
+    fallback_token_url: str,
+    fallback_token_auth: str,
+    fallback_client_id: str,
+    fallback_client_secret: str,
+    new_access_token: str,
+    new_refresh_token: str,
+    fallback_scopes: Vec<str>,
+    fallback_hosts: Vec<str>,
+    expires_at_opt: Option<str>,
+    now_ns: i64,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if state.config.shadow || state.vault_v2_path.len() == 0u64 {
+        return true
+    }
+    let v2_path = state.vault_v2_path.clone()
+    let (bundle_name, bare_name) = dm_oauth_bundle_and_bare_names(vault_name)
+    let v2_holder = std.Option.take<wrath_vault.RustVaultV2>(mut state.vault_v2)
+    match move v2_holder {
+        Option.None => false
+        Option.Some(v2_raw) => {
+            let v2 = v2_raw
+            let prev_json: str = ""
+            defer std.text.zeroize(mut prev_json)
+            let prev_kind_json: str = ""
+            let prev_meta_hosts: Vec<str> = Vec.new<str>()
+            let has_prev_bundle = false
+            let prev_bundle_bytes: Vec<u8> = Vec.new<u8>()
+            let prev_rec_opt = wrath_vault.rust_vault_get(v2, vault_adapter, bundle_name)
+            if prev_rec_opt is .Some(brec) {
+                has_prev_bundle = true
+                prev_bundle_bytes = brec.value_bytes.clone()
+            } else if bare_name.len() > 0u64 {
+                prev_rec_opt = wrath_vault.rust_vault_get(v2, vault_adapter, bare_name)
+            }
+            if prev_rec_opt is .Some(rec) {
+                prev_json = if rec.value_str.len() > 0u64 { rec.value_str.clone() } else { rec.value_json.clone() }
+                prev_kind_json = rec.kind_json.clone()
+                prev_meta_hosts = rec.allowed_hosts.clone()
+            }
+            let eff_url: str = match dm_extract_json_str_field(prev_json, "token_url") {
+                .Some(u) => u
+                .None => match dm_extract_json_str_field(prev_kind_json, "token_url") {
+                    .Some(u) => u
+                    .None => fallback_token_url.clone()
+                }
+            }
+            let eff_auth: str = match dm_extract_json_str_field(prev_json, "token_auth") {
+                .Some(a) => dm_normalize_token_auth(a)
+                .None => dm_normalize_token_auth(fallback_token_auth)
+            }
+            let eff_cid: str = match dm_extract_json_str_field(prev_json, "client_id") {
+                .Some(c) => c
+                .None => fallback_client_id.clone()
+            }
+            let eff_cs: str = if fallback_client_secret.len() > 0u64 {
+                fallback_client_secret.clone()
+            } else {
+                match dm_extract_json_secret_field(prev_json, "client_secret", "client_secret_b64") {
+                    .Some(cs) => cs
+                    .None => ""
+                }
+            }
+            defer std.text.zeroize(mut eff_cs)
+            let eff_at: str = if new_access_token.len() > 0u64 {
+                new_access_token.clone()
+            } else {
+                match dm_extract_json_secret_field(prev_json, "access_token", "access_token_b64") {
+                    .Some(at) => at
+                    .None => ""
+                }
+            }
+            defer std.text.zeroize(mut eff_at)
+            let eff_rt: str = if new_refresh_token.len() > 0u64 {
+                new_refresh_token.clone()
+            } else {
+                match dm_extract_json_secret_field(prev_json, "refresh_token", "refresh_token_b64") {
+                    .Some(rt) => rt
+                    .None => ""
+                }
+            }
+            defer std.text.zeroize(mut eff_rt)
+            let prev_scopes = dm_extract_json_str_list_field(prev_json, "scopes")
+            let eff_scopes: Vec<str> = if prev_scopes.len() > 0u64 {
+                move prev_scopes
+            } else if fallback_scopes.len() > 0u64 {
+                fallback_scopes.clone()
+            } else {
+                dm_extract_json_str_list_field(prev_kind_json, "scopes")
+            }
+            let prev_bundle_hosts = dm_extract_json_str_list_field(prev_json, "allowed_hosts")
+            let eff_hosts: Vec<str> = if prev_meta_hosts.len() > 0u64 {
+                move prev_meta_hosts
+            } else if prev_bundle_hosts.len() > 0u64 {
+                move prev_bundle_hosts
+            } else {
+                fallback_hosts.clone()
+            }
+            let eff_exp: Option<str> = match expires_at_opt {
+                .Some(ts) => Option<str>.Some(ts.clone())
+                .None => dm_extract_json_str_field(prev_json, "expires_at")
+            }
+            let bundle_json = dm_encode_persisted_oauth_bundle(
+                prev_json,
+                eff_url,
+                eff_auth,
+                eff_cid,
+                eff_cs,
+                eff_at,
+                eff_rt,
+                eff_scopes,
+                eff_hosts,
+                eff_exp,
+            )
+            defer std.text.zeroize(mut bundle_json)
+            let kind_json = dm_oauth_kind_json(eff_url, eff_scopes)
+            let clamped_now = if now_ns < 0i64 { 0i64 } else { now_ns }
+            let now_rfc3339 = dm_format_rfc3339_ns(clamped_now)
+            let batch: Vec<wrath_vault.RustVaultPutItem> = Vec.new<wrath_vault.RustVaultPutItem>()
+            let bundle_item = wrath_vault.RustVaultPutItem {
+                adapter: vault_adapter.clone()
+                name: bundle_name.clone()
+                kind_json_or_tag: kind_json.clone()
+                allowed_hosts: eff_hosts.clone()
+                plaintext: std.bytes.of_str(bundle_json)
+                expires_at: eff_exp.clone()
+            }
+            batch.push(move bundle_item)
+            if bare_name.len() > 0u64 && bare_name != bundle_name {
+                let bare_item = wrath_vault.RustVaultPutItem {
+                    adapter: vault_adapter.clone()
+                    name: bare_name.clone()
+                    kind_json_or_tag: kind_json.clone()
+                    allowed_hosts: eff_hosts.clone()
+                    plaintext: std.bytes.of_str(eff_at)
+                    expires_at: eff_exp.clone()
+                }
+                batch.push(move bare_item)
+            }
+            let cas_key: (str, str) = (vault_adapter.clone(), bundle_name.clone())
+            let cas_key_opt: Option<(str, str)> = Option<(str, str)>.Some(move cas_key)
+            let cas_val_opt: Option<Vec<u8>> = if has_prev_bundle {
+                Option<Vec<u8>>.Some(move prev_bundle_bytes)
+            } else {
+                Option<Vec<u8>>.None
+            }
+            let r_batch: Result<(), wrath_vault.VaultError> = try wrath_vault.rust_vault_put_batch_with_meta(
+                mut v2,
+                batch,
+                now_rfc3339,
+                cas_key_opt,
+                cas_val_opt,
+                v2_path,
+            )
+            loop {
+                match batch.try_pop() {
+                    Option.Some { value: item } => {
+                        std.Vec.zeroize(mut item.plaintext)
+                    }
+                    Option.None => break
+                }
+            }
+            match move cas_val_opt {
+                Option.Some(ev_raw) => {
+                    let ev_buf = ev_raw
+                    std.Vec.zeroize(mut ev_buf)
+                }
+                Option.None => {}
+            }
+            state.vault_v2 = Option<wrath_vault.RustVaultV2>.Some(move v2)
+            r_batch is Result.Ok { .. }
+        }
+    }
+}
+
+/// Returns exponential backoff parameters for failed OAuth2 token refresh attempts (1 s .. 5 min).
+priv fn dm_oauth_backoff_config() -> wrath_sdk.BackoffConfig {
+    wrath_sdk.BackoffConfig {
+        initial_ms: DM_OAUTH_BACKOFF_INITIAL_MS
+        max_ms: DM_OAUTH_BACKOFF_MAX_MS
+        factor_num: 2u64
+        factor_den: 1u64
+    }
+}
+
+/// Returns true iff `adapter_id` is currently within an OAuth2 refresh backoff window at `now_ns`.
+priv fn dm_oauth_is_backed_off(state: DaemonState, adapter_id: str, now_ns: i64) -> bool {
+    match state.oauth_backoff.get_cloned(adapter_id) {
+        .Some(bo) => now_ns < bo.next_allowed_ns
+        .None => false
+    }
+}
+
+/// Advances per-adapter OAuth2 exponential backoff and emits `message` at most once per
+/// `failure_class` within `DM_OAUTH_LOG_WINDOW_NS`.
+priv fn dm_oauth_record_failure_and_log(
+    mut state: DaemonState,
+    adapter_id: str,
+    failure_class: str,
+    message: str,
+    now_ns: i64,
+) -> u64 {
+    let cfg = dm_oauth_backoff_config()
+    let bo: DmOAuthBackoff = match state.oauth_backoff.get_cloned(adapter_id) {
+        .Some(existing) => existing
+        .None => DmOAuthBackoff {
+            backoff: wrath_sdk.backoff_new(cfg)
+            next_allowed_ns: 0i64
+            consecutive_failures: 0u32
+            last_logged_class: ""
+            last_logged_ns: 0i64
+        }
+    }
+    let prev_failures = bo.consecutive_failures
+    let delay_ms = wrath_sdk.backoff_next_ms(mut bo.backoff, cfg, now_ns.to_u64() ^ prev_failures.to_u64())
+    bo.consecutive_failures = std.u32.saturating_add(prev_failures, 1u32)
+    bo.next_allowed_ns = std.i64.saturating_add(now_ns, dm_ms_to_ns(delay_ms))
+    let should_log = prev_failures == 0u32
+        || bo.last_logged_class != failure_class
+        || std.i64.saturating_sub(now_ns, bo.last_logged_ns) >= DM_OAUTH_LOG_WINDOW_NS
+    if should_log {
+        bo.last_logged_class = failure_class.clone()
+        bo.last_logged_ns = now_ns
+    }
+    state.oauth_backoff.insert(adapter_id.clone(), move bo)
+    if should_log {
+        dm_push_log(mut state, "warn", adapter_id, message)
+    }
+    delay_ms
+}
+
+/// Clears per-adapter OAuth2 backoff and warn/error log deduplication markers after a successful refresh.
+priv fn dm_oauth_reset_backoff(mut state: DaemonState, adapter_id: str) {
+    let _ = state.oauth_backoff.remove(adapter_id.clone())
+    dm_clear_log_dedup(mut state, adapter_id)
+}
+
+/// Returns true iff `raw_json` contains a non-null `pkce_bootstrap` field.
+priv fn dm_oauth_bundle_has_pkce(raw_json: str) -> bool {
+    if raw_json.len() == 0u64 {
+        return false
+    }
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(raw_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if doc_opt is .Some(doc) {
+        if dm_json_get_opt(doc, "pkce_bootstrap") is .Some(pv) {
+            return !(pv is std.json.Value.Null)
+        }
+    }
+    false
+}
+
+/// Builds an outbound OAuth refresh HTTP request respecting `token_auth` (`body`, `basic`, `raw_get`).
+/// Mirrors Rust `wrath-adapter-vault/src/oauth.rs:526-541`: when `client_id` and `client_secret` are
+/// empty and `has_pkce` is false (under `body` auth), POSTs JSON `{"refresh_token": ...}` with
+/// `Content-Type: application/json` instead of form-urlencoded.
+priv fn dm_build_oauth_refresh_request_with_pkce(
+    token_auth: str,
+    scheme: str,
+    host: str,
+    port: u16,
+    path_and_query: str,
+    access_token: str,
+    refresh_token: str,
+    client_id: str,
+    client_secret: str,
+    has_pkce: bool,
+) -> Option<wrath_net.NetRequest> {
+    let norm_auth = dm_normalize_token_auth(token_auth)
+    if norm_auth == "raw_get" {
+        let headers: Vec<wrath_net.NetHeader> = [
+            wrath_net.NetHeader { name: "Accept", value: "application/json" }
+            wrath_net.NetHeader { name: "User-Agent", value: "wrath/0.1.0" }
+            wrath_net.NetHeader { name: "RefreshToken", value: refresh_token.clone() }
+        ]
+        if access_token.len() > 0u64 {
+            headers.push(wrath_net.NetHeader { name: "Authorization", value: access_token.clone() })
+        }
+        return Option<wrath_net.NetRequest>.Some(wrath_net.NetRequest {
+            method: wrath_net.NetMethod.Get
+            scheme: scheme.clone()
+            host: host.clone()
+            port: port
+            path_and_query: path_and_query.clone()
+            headers: move headers
+            secret_headers: Vec.new<str>()
+            secret_refs: Vec.new<str>()
+            body: Vec.new<u8>()
+            timeout_ms: 15_000u64
+            max_response_bytes: 65_536u64
+        })
+    }
+    let is_clientless_json = norm_auth != "basic"
+        && std.text.trim(client_id).len() == 0u64
+        && client_secret.len() == 0u64
+        && !has_pkce
+    let content_type = if is_clientless_json {
+        "application/json"
+    } else {
+        "application/x-www-form-urlencoded"
+    }
+    let headers: Vec<wrath_net.NetHeader> = [
+        wrath_net.NetHeader { name: "Content-Type", value: content_type }
+        wrath_net.NetHeader { name: "Accept", value: "application/json" }
+        wrath_net.NetHeader { name: "User-Agent", value: "wrath/0.1.0" }
+    ]
+    let form_body: str = std.text.with_capacity(64u64 + refresh_token.len() + client_id.len() + client_secret.len())
+    defer std.text.zeroize(mut form_body)
+    if norm_auth == "basic" {
+        if std.text.trim(client_id).len() == 0u64 {
+            return Option<wrath_net.NetRequest>.None
+        }
+        let user_enc: str = ""
+        let pass_enc: str = ""
+        defer std.text.zeroize(mut user_enc)
+        defer std.text.zeroize(mut pass_enc)
+        std.url.encode_form(mut user_enc, client_id)
+        std.url.encode_form(mut pass_enc, client_secret)
+        let pair_raw: str = std.text.with_capacity(user_enc.len() + pass_enc.len() + 1u64)
+        defer std.text.zeroize(mut pair_raw)
+        pair_raw.push(user_enc)
+        pair_raw.push(":")
+        pair_raw.push(pass_enc)
+        let basic_b64: str = std.enc.base64_str(pair_raw, std.enc.Base64.Standard)
+        defer std.text.zeroize(mut basic_b64)
+        headers.push(wrath_net.NetHeader { name: "Authorization", value: "Basic $basic_b64" })
+        form_body.push("grant_type=refresh_token&refresh_token=")
+        std.url.encode_form(mut form_body, refresh_token)
+    } else if is_clientless_json {
+        let jw: std.json.Writer = std.json.Writer.new()
+        jw.begin_object()
+        jw.field_str("refresh_token", refresh_token)
+        jw.end_object()
+        form_body = jw.finish()
+    } else if client_id.len() > 0u64 {
+        form_body = wrath_net.oauth2_build_refresh_body(refresh_token, client_id, client_secret)
+    } else {
+        form_body.push("grant_type=refresh_token&refresh_token=")
+        std.url.encode_form(mut form_body, refresh_token)
+        if client_secret.len() > 0u64 {
+            form_body.push("&client_secret=")
+            std.url.encode_form(mut form_body, client_secret)
+        }
+    }
+    let body_bytes: Vec<u8> = std.bytes.of_str(form_body)
+    Option<wrath_net.NetRequest>.Some(wrath_net.NetRequest {
+        method: wrath_net.NetMethod.Post
+        scheme: scheme.clone()
+        host: host.clone()
+        port: port
+        path_and_query: path_and_query.clone()
+        headers: move headers
+        secret_headers: Vec.new<str>()
+        secret_refs: Vec.new<str>()
+        body: move body_bytes
+        timeout_ms: 15_000u64
+        max_response_bytes: 65_536u64
+    })
+}
+
+/// Builds an outbound OAuth refresh HTTP request respecting `token_auth` (`body`, `basic`, `raw_get`).
+priv fn dm_build_oauth_refresh_request(
+    token_auth: str,
+    scheme: str,
+    host: str,
+    port: u16,
+    path_and_query: str,
+    access_token: str,
+    refresh_token: str,
+    client_id: str,
+    client_secret: str,
+) -> Option<wrath_net.NetRequest> {
+    dm_build_oauth_refresh_request_with_pkce(
+        token_auth,
+        scheme,
+        host,
+        port,
+        path_and_query,
+        access_token,
+        refresh_token,
+        client_id,
+        client_secret,
+        false,
+    )
+}
+
+/// Attempts an OAuth2 refresh-token exchange on HTTP 401 and persists the refreshed bundle
+/// and bare access record to `vault.bin` v2 in Rust `PersistedOAuthBundle` format.
+/// Returns `false` immediately in `--shadow` mode without issuing any network call or mutating state.
+priv fn dm_try_refresh_oauth_for_adapter(
+    mut state: DaemonState,
+    adapter_id: str,
+    now_ns: i64,
+) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    dm_sync_safety_profile_from_config(mut state)
+    if dm_is_readonly_mode(state) {
+        dm_log_shadow_oauth_skip_once(mut state, adapter_id)
+        return false
+    }
+    if adapter_id == "sunrun" {
+        return false
+    }
+    if dm_oauth_is_backed_off(state, adapter_id, now_ns) {
+        return false
+    }
+    let .Some(oref) = state.adapter_oauth.get_cloned(adapter_id) else {
+        return false
+    }
+    let taken_v2 = std.Option.take<wrath_vault.RustVaultV2>(mut state.vault_v2)
+    let current_access: str = ""
+    let refresh_token: str = ""
+    let client_id: str = oref.client_id.clone()
+    let client_secret: str = ""
+    let token_auth: str = "body"
+    let token_url: str = oref.token_url.clone()
+    let has_pkce: bool = false
+    let scopes: Vec<str> = Vec.new<str>()
+    let allowed_hosts: Vec<str> = oref.allowed_hosts.clone()
+    if taken_v2 is .Some(v2) {
+        if wrath_vault.rust_vault_get(v2, oref.vault_adapter, oref.vault_name) is .Some(rec) {
+            let txt = if rec.value_str.len() > 0u64 { rec.value_str.clone() } else { rec.value_json.clone() }
+            if dm_extract_json_secret_field(txt, "access_token", "access_token_b64") is .Some(at) {
+                current_access = at
+            }
+            if dm_extract_json_secret_field(txt, "refresh_token", "refresh_token_b64") is .Some(rt) {
+                refresh_token = rt
+            }
+            if dm_extract_json_str_field(txt, "client_id") is .Some(cid) {
+                client_id = cid
+            }
+            if dm_extract_json_secret_field(txt, "client_secret", "client_secret_b64") is .Some(cs) {
+                client_secret = cs
+            }
+            if dm_extract_json_str_field(txt, "token_auth") is .Some(ta) {
+                token_auth = dm_normalize_token_auth(ta)
+            }
+            if dm_extract_json_str_field(txt, "token_url") is .Some(tu) {
+                if token_url.len() == 0u64 {
+                    token_url = tu
+                }
+            }
+            has_pkce = dm_oauth_bundle_has_pkce(txt)
+            let sc = dm_extract_json_str_list_field(txt, "scopes")
+            if sc.len() > 0u64 {
+                scopes = move sc
+            } else {
+                scopes = dm_extract_json_str_list_field(rec.kind_json, "scopes")
+            }
+            if allowed_hosts.len() == 0u64 {
+                if rec.allowed_hosts.len() > 0u64 {
+                    allowed_hosts = rec.allowed_hosts.clone()
+                } else {
+                    let bh = dm_extract_json_str_list_field(txt, "allowed_hosts")
+                    if bh.len() > 0u64 {
+                        allowed_hosts = move bh
+                    }
+                }
+            }
+            std.text.zeroize(mut txt)
+        }
+    }
+    state.vault_v2 = move taken_v2
+    defer std.text.zeroize(mut current_access)
+    defer std.text.zeroize(mut refresh_token)
+    defer std.text.zeroize(mut client_secret)
+    if token_url.len() == 0u64 || refresh_token.len() == 0u64 {
+        return false
+    }
+    let .Some((scheme, host, port, path_and_query)) = dm_parse_http_url(token_url) else {
+        return false
+    }
+    let is_loopback_host = host == "127.0.0.1" || host == "[::1]" || host == "::1"
+    let has_userinfo_or_frag = std.text.contains(host, "@") || std.text.contains(token_url, "#")
+    if has_userinfo_or_frag || (scheme != "https" && !(scheme == "http" && is_loopback_host)) {
+        let _ = dm_oauth_record_failure_and_log(
+            mut state,
+            adapter_id,
+            "insecure_token_url",
+            "OAuth2 token_url must use https:// without userinfo or fragment (or loopback 127.0.0.1 http://)",
+            now_ns,
+        )
+        if dm_find_adapter_index(state, adapter_id) is .Some(aidx) {
+            let _ = try dm_record_adapter_error(mut state, aidx, adapter_id, now_ns, "OAuth2 token_url rejected")
+        }
+        return false
+    }
+    // Match Rust wrath-adapter-vault (oauth.rs is_allowed_token_url): allowed_hosts lists the API hosts
+    // where bearer tokens are injected, while OAuth2 token_url is a vault-sealed IdP endpoint (e.g. Cognito
+    // for Aladdin, oauth2.googleapis.com for Nest). Only raw_get sends the API token to token_url directly.
+    if token_auth == "raw_get" && allowed_hosts.len() > 0u64 {
+        let host_ok = false
+        for i in 0u64..allowed_hosts.len() {
+            if std.text.eq_ignore_ascii_case(allowed_hosts[i], host) {
+                host_ok = true
+                break
+            }
+        }
+        if !host_ok {
+            let _ = dm_oauth_record_failure_and_log(
+                mut state,
+                adapter_id,
+                "token_host_denied",
+                "OAuth2 raw_get token_url host is not in allowed_hosts",
+                now_ns,
+            )
+            if dm_find_adapter_index(state, adapter_id) is .Some(aidx) {
+                let _ = try dm_record_adapter_error(mut state, aidx, adapter_id, now_ns, "OAuth2 raw_get token_url host is not in allowed_hosts")
+            }
+            return false
+        }
+    }
+    let .Some(req) = dm_build_oauth_refresh_request_with_pkce(
+        token_auth,
+        scheme,
+        host,
+        port,
+        path_and_query,
+        current_access,
+        refresh_token,
+        client_id,
+        client_secret,
+        has_pkce,
+    ) else {
+        let _ = dm_oauth_record_failure_and_log(
+            mut state,
+            adapter_id,
+            "missing_client_creds",
+            "OAuth2 refresh missing required client credentials",
+            now_ns,
+        )
+        return false
+    }
+    let allow_plain_http = scheme == "http" && is_loopback_host
+    let token_policy = dm_build_adapter_egress(wrath_sdk.EgressScope.Cloud, [host.clone()], [], allow_plain_http)
+    if is_loopback_host {
+        token_policy.allow_loopback = true
+    }
+    let resp_res: Result<wrath_net.NetResponse, wrath_net.NetError> = if allow_plain_http {
+        let http_cfg = wrath_net.http_client_config_default()
+        http_cfg.allow_insecure_http = true
+        try wrath_net.http_execute(http_cfg, token_policy, req)
+    } else {
+        let tls_opts = wrath_net.tls_request_opts_default()
+        tls_opts.require_tls = true
+        try wrath_net.http_execute_tls(req, token_policy, tls_opts)
+    }
+    dm_wipe_net_req_headers(mut req)
+    let Result.Ok { value: resp } = resp_res else {
+        let _ = dm_oauth_record_failure_and_log(
+            mut state,
+            adapter_id,
+            "transport_failed",
+            "OAuth2 token refresh request failed",
+            now_ns,
+        )
+        return false
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let err_code: str = match (try std.text.from_utf8(resp.body)) {
+            Result.Ok { value: body_txt } => dm_extract_json_str_field(body_txt, "error") ?? ""
+            Result.Err { .. } => ""
+        }
+        let msg = if err_code.len() > 0u64 && err_code.len() <= 64u64 {
+            "OAuth2 token refresh returned HTTP ${resp.status} (${err_code})"
+        } else {
+            "OAuth2 token refresh returned HTTP ${resp.status}"
+        }
+        let _ = dm_oauth_record_failure_and_log(
+            mut state,
+            adapter_id,
+            "http_${resp.status}",
+            msg,
+            now_ns,
+        )
+        let oauth_retry_ms: Option<i64> = match state.oauth_backoff.get_cloned(adapter_id) {
+            .Some(bo) => if bo.next_allowed_ns > 0i64 {
+                Option<i64>.Some(bo.next_allowed_ns / 1_000_000i64)
+            } else {
+                Option<i64>.None
+            }
+            .None => Option<i64>.None
+        }
+        if dm_find_adapter_index(state, adapter_id) is .Some(aidx) {
+            let _ = try dm_record_adapter_error(mut state, aidx, adapter_id, now_ns, msg)
+        }
+        dm_update_integration_status(mut state, adapter_id, "retrying", msg, oauth_retry_ms, now_ns)
+        return false
+    }
+    let resp_text_opt: Option<str> = try {
+        Option<str>.Some(std.text.from_utf8(resp.body)?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+    let .Some(resp_text) = resp_text_opt else {
+        let _ = dm_oauth_record_failure_and_log(
+            mut state,
+            adapter_id,
+            "invalid_utf8",
+            "OAuth2 token refresh response was not valid UTF-8",
+            now_ns,
+        )
+        return false
+    }
+    defer std.text.zeroize(mut resp_text)
+
+    let next_access: str = ""
+    let next_refresh: str = refresh_token.clone()
+    let exp_opt: Option<str> = Option<str>.None
+    defer std.text.zeroize(mut next_access)
+    defer std.text.zeroize(mut next_refresh)
+
+    if token_auth == "raw_get" {
+        let doc_opt: Option<std.json.Value> = try {
+            Option<std.json.Value>.Some(std.json.decode_value_bytes(resp_text, std.json.MAX_DEPTH)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Value>.None
+        }
+        let .Some(doc) = doc_opt else {
+            let _ = dm_oauth_record_failure_and_log(
+                mut state,
+                adapter_id,
+                "malformed_raw_get",
+                "OAuth2 raw_get refresh response was malformed",
+                now_ns,
+            )
+            return false
+        }
+        let data_opt: Option<std.json.Value> = dm_json_get_opt(doc, "data")
+        if dm_pick_sunrun_token(doc, data_opt, resp_text, "accessToken", "access_token", "access_token_b64") is .Some(at) {
+            next_access = at.clone()
+            std.text.zeroize(mut at)
+        } else if current_access.len() > 0u64 {
+            next_access = current_access.clone()
+        }
+        if dm_pick_sunrun_token(doc, data_opt, resp_text, "refreshToken", "refresh_token", "refresh_token_b64") is .Some(rt) {
+            if rt.len() > 0u64 {
+                next_refresh = rt.clone()
+            }
+            std.text.zeroize(mut rt)
+        }
+        if next_access.len() == 0u64 {
+            let _ = dm_oauth_record_failure_and_log(
+                mut state,
+                adapter_id,
+                "missing_access_token",
+                "OAuth2 raw_get refresh response missing access token",
+                now_ns,
+            )
+            return false
+        }
+        exp_opt = dm_extract_raw_token_expires_at(doc, data_opt, now_ns)
+    } else {
+        let now_ms: i64 = if now_ns > 0i64 { now_ns / 1_000_000i64 } else { 0i64 }
+        let parsed_res: Result<wrath_net.OAuthTokenResult, wrath_net.NetError> = try wrath_net.oauth2_parse_token_response(
+            resp_text,
+            now_ms,
+        )
+        let Result.Ok { value: tok } = parsed_res else {
+            let _ = dm_oauth_record_failure_and_log(
+                mut state,
+                adapter_id,
+                "malformed_response",
+                "OAuth2 token refresh response was malformed",
+                now_ns,
+            )
+            return false
+        }
+        defer wrath_net.oauth2_token_zeroize(mut tok)
+        next_access = tok.access_token.clone()
+        if tok.refresh_token is .Some(rt) {
+            if rt.len() > 0u64 {
+                next_refresh = rt.clone()
+            }
+        }
+        if tok.expires_at_ms > 0i64 {
+            let exp_ns = std.i64.saturating_mul(tok.expires_at_ms, 1_000_000i64)
+            exp_opt = Option<str>.Some(dm_format_rfc3339_ns(exp_ns))
+        }
+    }
+
+    dm_put_vault_slot_str(mut state, oref.secret_key, next_access, "$adapter_id refreshed", now_ns)
+    dm_oauth_reset_backoff(mut state, adapter_id)
+    if state.api.integrations.get_view(adapter_id) is .Some(cur_it) && cur_it.status == "retrying" {
+        dm_update_integration_status(mut state, adapter_id, "Running", "", Option<i64>.None, now_ns)
+    }
+
+    let has_v2_path = state.vault_v2_path.len() > 0u64
+    let put_ok = dm_persist_oauth_pair_to_vault(
+        mut state,
+        oref.vault_adapter,
+        oref.vault_name,
+        token_url,
+        token_auth,
+        client_id,
+        client_secret,
+        next_access,
+        next_refresh,
+        scopes,
+        allowed_hosts,
+        exp_opt,
+        now_ns,
+    )
+    if !put_ok && has_v2_path {
+        dm_push_log(mut state, "warn", adapter_id, "refreshed OAuth2 token in memory but failed to save to vault")
+    } else {
+        dm_push_log(mut state, "info", adapter_id, "refreshed OAuth2 access token and updated vault")
+    }
+    true
+}
+
+/// Returns the configured TlsRequestOpts for adapter_id, or default system-roots options.
+priv fn dm_tls_opts_for_adapter(state: DaemonState, adapter_id: str) -> wrath_net.TlsRequestOpts {
+    match state.adapter_tls.get_cloned(adapter_id) {
+        .Some(opts) => opts
+        .None => wrath_net.tls_request_opts_default()
+    }
+}
+
+/// Returns the scheduled retry timestamp in Unix epoch milliseconds for `adapter_id`
+/// when it is currently backed off after at least one failure.
+priv fn dm_adapter_retry_at_ms(state: DaemonState, adapter_id: str) -> Option<i64> {
+    match dm_find_adapter_index(state, adapter_id) {
+        .Some(idx) => {
+            let next_ns: i64 = state.adapters[idx].next_tick_ns
+            if state.adapters[idx].error_count > 0u32 && next_ns > 0i64 {
+                Option<i64>.Some(next_ns / 1_000_000i64)
+            } else {
+                Option<i64>.None
+            }
+        }
+        .None => Option<i64>.None
+    }
+}
+
+/// Updates an existing `ApiIntegration` status entry in `state.api.integrations` (and emits
+/// `integration.status@1` when wire state, detail, or `retry_at_ms` changes).
+priv fn dm_update_integration_status(
+    mut state: DaemonState,
+    adapter_id: str,
+    status: str,
+    detail: str,
+    retry_at_ms: Option<i64>,
+    now_ns: i64,
+) {
+    if state.api.integrations.get_cloned(adapter_id) is .Some(existing) {
+        let enabled = existing.enabled
+        let prev_wire = wrath_api.normalize_integration_state(existing.status, enabled)
+        let next_wire = wrath_api.normalize_integration_state(status, enabled)
+        let secrets = dm_collect_redaction_secrets(state)
+        let safe_detail = wrath_sdk.redact_text(detail, secrets)
+        if prev_wire == next_wire && existing.detail == safe_detail && existing.retry_at_ms == retry_at_ms {
+            return
+        }
+        let name = existing.name.clone()
+        let source = existing.source.clone()
+        let saved_keys = existing.saved_secret_keys.clone()
+        let settings_json = existing.settings_json.clone()
+        let prev_since = existing.since_ms
+        dm_record_integration_status_with_retry(
+            mut state,
+            adapter_id,
+            name,
+            status,
+            safe_detail,
+            enabled,
+            source,
+            saved_keys,
+            retry_at_ms,
+            now_ns,
+        )
+        if state.api.integrations.get_cloned(adapter_id) is .Some(cur) {
+            let keep_since: i64 = if prev_wire == next_wire && prev_since > 0i64 { prev_since } else { cur.since_ms }
+            if settings_json != "{}" || keep_since != cur.since_ms {
+                state.api.integrations.insert(adapter_id.clone(), wrath_api.ApiIntegration {
+                    id: cur.id
+                    name: cur.name
+                    status: cur.status
+                    detail: cur.detail
+                    enabled: cur.enabled
+                    source: cur.source
+                    settings_json: move settings_json
+                    saved_secret_keys: cur.saved_secret_keys
+                    since_ms: keep_since
+                    retry_at_ms: cur.retry_at_ms
+                })
+            }
+        }
+    }
+}
+/// Delivers a synthetic HTTP 200 reply to the `hue` adapter when its CLIP v2 SSE stream opens so
+/// `sse_connected` and immediate resync happen on stream connect instead of waiting for the first frame.
+priv fn dm_notify_hue_sse_open(mut state: DaemonState, req_id: str, now_ns: i64, depth: u8)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    let open_headers: Vec<wrath_adapters.AdapterHeader> = [
+        wrath_adapters.AdapterHeader { name: "Content-Type", value: "text/event-stream" }
+    ]
+    let open_resp = wrath_adapters.AdapterHttpResp {
+        status: 200u16
+        headers: move open_headers
+        body: Vec.new<u8>()
+    }
+    let open_in = wrath_adapters.AdapterInput.HttpReply {
+        req_id: req_id.clone()
+        resp: move open_resp
+    }
+    let open_res: Result<(), DaemonError> = try dm_deliver_adapter_reply(mut state, "hue", open_in, now_ns, depth)
+    if open_res is Result.Err { error } {
+        dm_push_log(mut state, "warn", "hue", "Hue SSE open notification failed: ${std.text.show(error)}")
+    }
+}
+

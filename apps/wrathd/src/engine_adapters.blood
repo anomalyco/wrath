@@ -1,0 +1,1240 @@
+namespace wrathd
+
+/// Parses a thing path via wrath_core, mapping CoreError into DaemonError.CoreFailed.
+priv fn dm_parse_path(raw: str) -> wrath_core.ThingPath fails { DaemonError } {
+    try {
+        wrath_core.parse_thing_path(raw)?
+    } catch {
+        err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+    }
+}
+
+/// Parses a schema name via wrath_core, mapping CoreError into DaemonError.CoreFailed.
+priv fn dm_parse_schema(raw: str) -> wrath_core.SchemaName fails { DaemonError } {
+    try {
+        wrath_core.parse_schema_name(raw)?
+    } catch {
+        err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+    }
+}
+
+/// Parses a canonical or 32-hex-digit Uuid128 string.
+priv fn dm_parse_uuid(raw: str) -> wrath_core.Uuid128 fails { DaemonError } {
+    if raw.len() == 32u64 {
+        try {
+            wrath_core.uuid_from_hex(raw)?
+        } catch {
+            err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+        }
+    } else {
+        try {
+            wrath_core.uuid_from_canonical(raw)?
+        } catch {
+            err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+        }
+    }
+}
+
+/// Parses a list of schema name strings into validated wrath_core.SchemaName values.
+priv fn dm_parse_schema_list(items: Vec<str>) -> Vec<wrath_core.SchemaName> fails { DaemonError } {
+    let out: Vec<wrath_core.SchemaName> = Vec.new<wrath_core.SchemaName>()
+    for i in 0u64..items.len() {
+        let parsed = dm_parse_schema(items[i])?
+        out.push(move parsed)
+    }
+    out
+}
+
+/// Returns the index of the first AdapterInstance matching adapter_id, if present.
+priv fn dm_find_adapter_index(state: DaemonState, adapter_id: str) -> Option<u64> {
+    for i in 0u64..state.adapters.len() {
+        if state.adapters[i].adapter_id == adapter_id {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Returns a cloned EgressPolicy for adapter_id, failing closed when the adapter is not registered.
+priv fn dm_find_adapter_egress(state: DaemonState, adapter_id: str) -> wrath_sdk.EgressPolicy fails { DaemonError } {
+    match dm_find_adapter_index(state, adapter_id) {
+        .Some(idx) => state.adapters[idx].egress.clone()
+        .None => fail DaemonError.AdapterFailed { detail: "unknown adapter '$adapter_id' has no egress policy" }
+    }
+}
+
+/// Updates next_tick_ns on the AdapterInstance matching adapter_id, if registered.
+priv fn dm_set_adapter_next_tick(mut state: DaemonState, adapter_id: str, next_ns: i64) fails { DaemonError } {
+    let .Some(idx) = dm_find_adapter_index(state, adapter_id) else { return }
+    let inst = try {
+        state.adapters.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter index out of bounds" }
+    }
+    inst.next_tick_ns = next_ns
+    try {
+        state.adapters.insert(idx, move inst)?
+    } catch {
+        std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter insert out of bounds" }
+    }
+}
+
+/// Updates state_json on the AdapterInstance at index `idx`.
+priv fn dm_set_adapter_state_json_at(mut state: DaemonState, idx: u64, state_json: str) fails { DaemonError } {
+    let inst = try {
+        state.adapters.remove(idx)?
+    } catch {
+        std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter index out of bounds" }
+    }
+    inst.state_json = state_json.clone()
+    try {
+        state.adapters.insert(idx, move inst)?
+    } catch {
+        std.NotFound { .. } => fail DaemonError.AdapterFailed { detail: "adapter insert out of bounds" }
+    }
+}
+
+/// Updates state_json on the AdapterInstance matching adapter_id, if registered.
+priv fn dm_set_adapter_state_json(mut state: DaemonState, adapter_id: str, state_json: str) fails { DaemonError } {
+    let .Some(idx) = dm_find_adapter_index(state, adapter_id) else { return }
+    dm_set_adapter_state_json_at(mut state, idx, state_json)?
+}
+
+/// Returns the static AdapterMeta descriptor for a canonical built-in adapter ID.
+priv fn dm_adapter_meta_by_id(adapter_id: str) -> wrath_adapters.AdapterMeta fails { DaemonError } {
+    let base = dm_adapter_base_id(adapter_id)
+    if base == "sun" {
+        wrath_adapters.sun_meta()
+    } else if base == "weather" {
+        wrath_adapters.weather_meta()
+    } else if base == "sunrun" {
+        wrath_adapters.sunrun_meta()
+    } else if base == "aladdin" {
+        wrath_adapters.aladdin_meta()
+    } else if base == "nest" {
+        wrath_adapters.nest_meta()
+    } else if base == "adaptive_lighting" {
+        wrath_adapters.adaptive_lighting_meta()
+    } else if base == "discovery" {
+        wrath_adapters.discovery_meta()
+    } else if base == "hue" {
+        wrath_adapters.hue_meta()
+    } else if base == "lutron" {
+        wrath_adapters.lutron_meta()
+    } else if base == "insteon" {
+        wrath_adapters.insteon_meta()
+    } else if base == "appletv" {
+        wrath_adapters.appletv_meta()
+    } else if base == "mqtt_dsmr" {
+        wrath_adapters.mqtt_dsmr_meta()
+    } else if base == "zwave" {
+        wrath_adapters.zwave_meta()
+    } else if base == "backup" {
+        wrath_adapters.backup_meta()
+    } else if dm_is_ext_adapter_id(base) {
+        match wrath_adapters_ext.ext_meta(base) {
+            .Some(meta) => meta
+            .None => fail DaemonError.AdapterFailed { detail: "missing metadata for adapter '$adapter_id'" }
+        }
+    } else {
+        fail DaemonError.AdapterFailed { detail: "unknown adapter '$adapter_id'" }
+    }
+}
+
+/// Initializes a canonical built-in adapter from its JSON settings object.
+priv fn dm_init_adapter_by_id(
+    adapter_id: str,
+    settings_json: str,
+    now_ns: i64,
+) -> wrath_adapters.AdapterOutput needs { std.sys.Random } fails { DaemonError } {
+    let base = dm_adapter_base_id(adapter_id)
+    try {
+        if base == "sun" {
+            wrath_adapters.sun_init(settings_json, now_ns)?
+        } else if base == "weather" {
+            wrath_adapters.weather_init(settings_json, now_ns)?
+        } else if base == "sunrun" {
+            wrath_adapters.sunrun_init(settings_json, now_ns)?
+        } else if base == "aladdin" {
+            wrath_adapters.aladdin_init(settings_json, now_ns)?
+        } else if base == "nest" {
+            wrath_adapters.nest_init(settings_json, now_ns)?
+        } else if base == "adaptive_lighting" {
+            wrath_adapters.adaptive_lighting_init(settings_json, now_ns)?
+        } else if base == "discovery" {
+            wrath_adapters.discovery_init(settings_json, now_ns)?
+        } else if base == "hue" {
+            wrath_adapters.hue_init(settings_json, now_ns)?
+        } else if base == "lutron" {
+            wrath_adapters.lutron_init(settings_json, now_ns)?
+        } else if base == "insteon" {
+            wrath_adapters.insteon_init(settings_json, now_ns)?
+        } else if base == "appletv" {
+            fail wrath_adapters.AdapterError.Unsupported { detail: "Apple TV Companion protocol (SRP-6a/HAP/OPACK) is not yet supported" }
+        } else if base == "mqtt_dsmr" {
+            wrath_adapters.mqtt_dsmr_init(settings_json, now_ns)?
+        } else if base == "zwave" {
+            wrath_adapters.zwave_init(settings_json, now_ns)?
+        } else if base == "backup" {
+            wrath_adapters.backup_init(settings_json, now_ns)?
+        } else if dm_is_ext_adapter_id(base) {
+            let trimmed = std.text.trim(settings_json)
+            let init_json = if trimmed.len() == 0u64 { "{}" } else { settings_json.clone() }
+            if base == "esphome" {
+                wrath_adapters_ext.em_esphome_step_with_random(
+                    init_json,
+                    wrath_adapters.AdapterInput.Tick { timer_id: Option<str>.None },
+                )?
+            } else {
+                match wrath_adapters_ext.ext_init(base, init_json)? {
+                    .Some(out) => out
+                    .None => fail wrath_adapters.AdapterError.Unsupported { detail: "unknown adapter '$adapter_id'" }
+                }
+            }
+        } else {
+            fail wrath_adapters.AdapterError.Unsupported { detail: "unknown adapter '$adapter_id'" }
+        }
+    } catch {
+        err => fail DaemonError.AdapterFailed { detail: std.text.show(err) }
+    }
+}
+
+/// Appends standard http/https/tcp/udp egress rules matching host on any port.
+priv fn dm_push_scheme_rules(mut rules: Vec<wrath_core.EgressRule>, host: wrath_core.HostPattern) {
+    let schemes: [str; 4] = ["http", "https", "tcp", "udp"]
+    for i in 0u64..4u64 {
+        rules.push(wrath_core.EgressRule {
+            host: host.clone()
+            port: 0u16
+            scheme: schemes[i].clone()
+        })
+    }
+}
+
+/// Builds a fail-closed default EgressPolicy derived from an adapter's declared EgressScope.
+priv fn dm_egress_policy_for_scope(scope: wrath_sdk.EgressScope) -> wrath_sdk.EgressPolicy {
+    let rules: Vec<wrath_core.EgressRule> = Vec.new<wrath_core.EgressRule>()
+    match scope {
+        wrath_sdk.EgressScope.None => wrath_sdk.EgressPolicy {
+            rules: move rules
+            allow_localhost_name: false
+            allow_loopback: false
+            max_hosts: 0u32
+            connect_timeout_ms: wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+            request_timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+        }
+        wrath_sdk.EgressScope.LocalLan => {
+            dm_push_scheme_rules(mut rules, wrath_core.HostPattern.LocalLan)
+            wrath_sdk.EgressPolicy {
+                rules: move rules
+                allow_localhost_name: false
+                allow_loopback: false
+                max_hosts: 64u32
+                connect_timeout_ms: wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+                request_timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+            }
+        }
+        wrath_sdk.EgressScope.Loopback => {
+            dm_push_scheme_rules(mut rules, wrath_core.HostPattern.Ip { addr: "127.0.0.1" })
+            wrath_sdk.EgressPolicy {
+                rules: move rules
+                allow_localhost_name: true
+                allow_loopback: true
+                max_hosts: 4u32
+                connect_timeout_ms: wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+                request_timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+            }
+        }
+        wrath_sdk.EgressScope.Cloud => wrath_sdk.EgressPolicy {
+            rules: move rules
+            allow_localhost_name: false
+            allow_loopback: false
+            max_hosts: 0u32
+            connect_timeout_ms: wrath_sdk.DEFAULT_CONNECT_TIMEOUT_MS
+            request_timeout_ms: wrath_sdk.DEFAULT_REQUEST_TIMEOUT_MS
+        }
+    }
+}
+
+/// Returns the declared default cloud API hostname for an extended cloud adapter, if known.
+priv fn dm_ext_cloud_default_host(adapter_id: str) -> Option<str> {
+    if adapter_id == "august_yale" {
+        Option<str>.Some("api-production.august.com")
+    } else if adapter_id == "nuki" {
+        Option<str>.Some("api.nuki.io")
+    } else if adapter_id == "schlage" {
+        Option<str>.Some("api.allegion.yonomi.cloud")
+    } else if adapter_id == "came_connect" {
+        Option<str>.Some("app.cameconnect.net")
+    } else if adapter_id == "somfy_tahoma" {
+        Option<str>.Some("ha101-1.overkiz.com")
+    } else if adapter_id == "ecobee" {
+        Option<str>.Some("api.ecobee.com")
+    } else if adapter_id == "rachio" {
+        Option<str>.Some("api.rach.io")
+    } else if adapter_id == "ring" {
+        Option<str>.Some("api.ring.com")
+    } else if adapter_id == "tesla" {
+        Option<str>.Some("fleet-api.prd.na.vn.cloud.tesla.com")
+    } else if adapter_id == "govee_cloud" {
+        Option<str>.Some("developer-api.govee.com")
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Extracts explicitly configured hostnames (and default extended cloud host when none override `host`)
+/// from an adapter's JSON settings document for cloud egress policy construction.
+priv fn dm_extract_egress_hosts_from_settings(adapter_id: str, settings_json: str) -> Vec<str> {
+    let hosts: Vec<str> = Vec.new<str>()
+    let has_explicit_host = false
+    let doc_opt: Option<std.json.Value> = if std.text.trim(settings_json).len() > 0u64 {
+        try {
+            Option<std.json.Value>.Some(std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Value>.None
+        }
+    } else {
+        Option<std.json.Value>.None
+    }
+    if doc_opt is .Some(doc) {
+        let host_keys: [str; 4] = ["host", "api_host", "bridge_host", "sdm_host"]
+        for i in 0u64..4u64 {
+            if dm_json_get_opt(doc, host_keys[i]) is .Some(hv) {
+                if hv is std.json.Value.Str { value } {
+                    let trimmed = std.text.trim(value)
+                    if trimmed.len() > 0u64 {
+                        if !dm_vec_contains_str(hosts, trimmed) {
+                            hosts.push(trimmed.clone())
+                        }
+                        if host_keys[i] == "host" || host_keys[i] == "api_host" {
+                            has_explicit_host = true
+                        }
+                    }
+                }
+            }
+        }
+        let url_keys: [str; 4] = ["base_url", "api_base_url", "url", "token_url"]
+        for i in 0u64..4u64 {
+            if dm_json_get_opt(doc, url_keys[i]) is .Some(uv) {
+                if uv is std.json.Value.Str { value } {
+                    let extracted = dm_extract_host_from_url(value)
+                    if extracted.len() > 0u64 && !dm_vec_contains_str(hosts, extracted) {
+                        hosts.push(move extracted)
+                    }
+                }
+            }
+        }
+        if dm_json_get_opt(doc, "allowed_hosts") is .Some(ahv) {
+            if ahv is std.json.Value.List { items } {
+                for i in 0u64..items.len() {
+                    let elem = items.get(i)
+                    if elem is std.json.Value.Str { value } {
+                        let trimmed = std.text.trim(value)
+                        if trimmed.len() > 0u64 && !dm_vec_contains_str(hosts, trimmed) {
+                            hosts.push(move trimmed)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !has_explicit_host {
+        if dm_ext_cloud_default_host(adapter_id) is .Some(def_host) {
+            if !dm_vec_contains_str(hosts, def_host) {
+                hosts.push(move def_host)
+            }
+        }
+    }
+    hosts
+}
+
+/// Builds an EgressPolicy for `adapter_id`, populating explicit configured (and default extended)
+/// cloud hosts via `dm_build_adapter_egress` so `EgressScope.Cloud` never remains stuck at `max_hosts: 0`
+/// when explicit hosts are present, while remaining fail-closed when no hosts are configured.
+priv fn dm_egress_policy_for_adapter(
+    adapter_id: str,
+    scope: wrath_sdk.EgressScope,
+    settings_json: str,
+) -> wrath_sdk.EgressPolicy {
+    if scope is wrath_sdk.EgressScope.Cloud {
+        let hosts = dm_extract_egress_hosts_from_settings(adapter_id, settings_json)
+        let policy = dm_build_adapter_egress(scope, hosts, Vec.new<str>(), false)
+        if policy.rules.len() > 0u64 && policy.max_hosts == 0u32 {
+            policy.max_hosts = 64u32
+        }
+        return policy
+    }
+    dm_egress_policy_for_scope(scope)
+}
+
+/// Returns true iff needle appears in items.
+priv fn dm_vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0u64..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Ensures the daemon's bootstrap system principal exists in the kernel.
+priv fn dm_ensure_system_principal(mut state: DaemonState, now_ns: i64) fails { DaemonError } {
+    if state.api.kernel.principals.contains("wrathd:system") {
+        return
+    }
+    let sys_p = try {
+        wrath_core.make_principal(
+            "wrathd:system",
+            wrath_core.PrincipalKind.System,
+            wrath_core.SubscriberClass.Trusted,
+        )?
+    } catch {
+        err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+    }
+    let _ = dm_step_kernel(
+        mut state,
+        wrath_core.KernelInput.RegisterPrincipal { principal: move sys_p },
+        now_ns,
+    )?
+}
+
+/// Ensures schema tag is registered in state.api.kernel using trait registry metadata when present.
+priv fn dm_ensure_schema_registered(
+    mut state: DaemonState,
+    tag: str,
+    now_ns: i64,
+) -> wrath_core.SchemaName fails { DaemonError } {
+    let parsed = dm_parse_schema(tag)?
+    if wrath_core.schema_exists(state.api.kernel.schemas, parsed) {
+        return parsed
+    }
+    let retention = wrath_traits.Retention.Retained
+    let untrusted = false
+    if wrath_traits.registry_get(state.api.registry, tag) is .Some(spec) {
+        retention = spec.retention
+        untrusted = spec.untrusted_origin
+    }
+    let safety = match wrath_traits.registry_safety(state.api.registry, tag) {
+        .Some(s) => s
+        .None => wrath_traits.SafetyClass.Standard
+    }
+    let entry = wrath_core.SchemaEntry {
+        schema: parsed.clone()
+        retention: retention
+        safety: safety
+        untrusted_origin: untrusted
+    }
+    let _ = dm_step_kernel(
+        mut state,
+        wrath_core.KernelInput.RegisterSchema {
+            actor_id: "wrathd:system"
+            entry: move entry
+        },
+        now_ns,
+    )?
+    parsed
+}
+
+/// Issues a single Allow grant scoped to schema_pat for adapter_id on behalf of wrathd:system.
+priv fn dm_add_adapter_grant(
+    mut state: DaemonState,
+    adapter_id: str,
+    action: wrath_core.BusAction,
+    schema_pat: wrath_core.SchemaPattern,
+    now_ns: i64,
+) fails { DaemonError } {
+    let gid = wrath_core.idgen_next(mut state.api.kernel.ids)
+    let constraints = wrath_core.GrantConstraints {
+        max_per_window: Option<u32>.None
+        window_ns: Option<i64>.None
+        deny_tainted: false
+        payload_hash_hex: Option<str>.None
+        max_hops: Option<u16>.None
+    }
+    let grant = wrath_core.Grant {
+        id: gid
+        principal_id: adapter_id.clone()
+        issued_by: "wrathd:system"
+        parent_grant: Option<wrath_core.Uuid128>.None
+        effect: wrath_core.GrantEffect.Allow
+        action: action
+        path: wrath_core.PathGlob { raw: "/**" }
+        schema: schema_pat.clone()
+        expires_at_ns: Option<i64>.None
+        constraints: move constraints
+    }
+    let _ = dm_step_kernel(mut state, wrath_core.KernelInput.AddGrant { grant: move grant }, now_ns)?
+}
+
+/// Returns additional runtime schemas emitted or accepted by mesh extended adapters beyond `ext_meta`.
+priv fn dm_extra_ext_schemas(adapter_id: str) -> Vec<str> {
+    if adapter_id == "esphome" {
+        [
+            "availability@1",
+            "esphome.node_info@1",
+            "sensor@1",
+            "binary_sensor@1",
+            "text_sensor@1",
+            "select@1",
+            "valve@1",
+            "button.press@1",
+        ]
+    } else if adapter_id == "ha_bridge" {
+        [
+            "availability@1",
+            "ha.confirmation@1",
+            "ha.error@1",
+            "media_player@1",
+            "vacuum@1",
+            "humidifier@1",
+            "valve@1",
+            "button@1",
+            "number@1",
+            "select@1",
+            "scene@1",
+        ]
+    } else if adapter_id == "zigbee2mqtt" {
+        [
+            "availability@1",
+            "outlet@1",
+            "blind@1",
+            "co@1",
+            "identify.request@1",
+            "permit_join@1",
+            "zigbee.permit_join@1",
+        ]
+    } else if adapter_id == "ble" {
+        [
+            "battery@1",
+            "co2@1",
+            "moisture@1",
+            "pressure@1",
+        ]
+    } else {
+        Vec.new<str>()
+    }
+}
+
+/// Registers an adapter principal, its declared schemas, and least-privilege Mount/Emit grants.
+priv fn dm_register_adapter_kernel_access(
+    mut state: DaemonState,
+    adapter_id: str,
+    meta: wrath_adapters.AdapterMeta,
+    now_ns: i64,
+) fails { DaemonError } {
+    dm_ensure_system_principal(mut state, now_ns)?
+    let seen: Vec<str> = Vec.new<str>()
+    let schemas: Vec<wrath_core.SchemaName> = Vec.new<wrath_core.SchemaName>()
+    for i in 0u64..meta.schemas_emitted.len() {
+        let tag = meta.schemas_emitted[i]
+        if !dm_vec_contains_str(seen, tag) {
+            seen.push(tag.clone())
+            schemas.push(dm_ensure_schema_registered(mut state, tag, now_ns)?)
+        }
+    }
+    for i in 0u64..meta.schemas_accepted.len() {
+        let tag = meta.schemas_accepted[i]
+        if !dm_vec_contains_str(seen, tag) {
+            seen.push(tag.clone())
+            schemas.push(dm_ensure_schema_registered(mut state, tag, now_ns)?)
+        }
+    }
+    let extra_tags = dm_extra_ext_schemas(adapter_id)
+    for i in 0u64..extra_tags.len() {
+        let tag = extra_tags[i]
+        if !dm_vec_contains_str(seen, tag) {
+            seen.push(tag.clone())
+            schemas.push(dm_ensure_schema_registered(mut state, tag, now_ns)?)
+        }
+    }
+    if !state.api.kernel.principals.contains(adapter_id) {
+        let ad_p = try {
+            wrath_core.make_principal(
+                adapter_id,
+                wrath_core.PrincipalKind.Adapter,
+                wrath_core.SubscriberClass.Standard,
+            )?
+        } catch {
+            err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+        }
+        let _ = dm_step_kernel(
+            mut state,
+            wrath_core.KernelInput.RegisterPrincipal { principal: move ad_p },
+            now_ns,
+        )?
+    }
+    if schemas.len() == 0u64 {
+        dm_add_adapter_grant(mut state, adapter_id, wrath_core.BusAction.Mount, wrath_core.SchemaPattern.Any, now_ns)?
+        if dm_is_ext_adapter_id(adapter_id) {
+            dm_add_adapter_grant(mut state, adapter_id, wrath_core.BusAction.Emit, wrath_core.SchemaPattern.Any, now_ns)?
+        }
+        return
+    }
+    // Allow mounting schema-less container/controller nodes (e.g. /insteon/plm), probed via mount@1 in wrath_core.
+    dm_add_adapter_grant(
+        mut state,
+        adapter_id,
+        wrath_core.BusAction.Mount,
+        wrath_core.SchemaPattern.Exact { schema: wrath_core.SchemaName { name: "mount", major: 1u16 } },
+        now_ns,
+    )?
+    for i in 0u64..schemas.len() {
+        let sc_m = schemas[i].clone()
+        dm_add_adapter_grant(
+            mut state,
+            adapter_id,
+            wrath_core.BusAction.Mount,
+            wrath_core.SchemaPattern.Exact { schema: move sc_m },
+            now_ns,
+        )?
+        let sc_e = schemas[i].clone()
+        dm_add_adapter_grant(
+            mut state,
+            adapter_id,
+            wrath_core.BusAction.Emit,
+            wrath_core.SchemaPattern.Exact { schema: move sc_e },
+            now_ns,
+        )?
+    }
+    if meta.id == "adaptive_lighting"
+        || adapter_id == "adaptive_lighting"
+        || adapter_id.starts_with("adaptive_lighting:")
+    {
+        let req_tags: [str; 2] = ["brightness@1", "color_temp@1"]
+        for i in 0u64..2u64 {
+            let req_sc = dm_ensure_schema_registered(mut state, req_tags[i], now_ns)?
+            dm_add_adapter_grant(
+                mut state,
+                adapter_id,
+                wrath_core.BusAction.Request,
+                wrath_core.SchemaPattern.Exact { schema: move req_sc },
+                now_ns,
+            )?
+        }
+    }
+}
+
+/// Loads all enabled built-in integrations from hub_cfg into state.adapters and dispatches init effects.
+/// Skips disabled entries, the "homekit" bridge entry, duplicates, and logs per-adapter init errors.
+priv fn dm_load_configured_adapters(
+    mut state: DaemonState,
+    hub_cfg: wrath_store.HubConfig,
+    now_ns: i64,
+) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    let loaded: u64 = 0u64
+    let order: Vec<u64> = Vec.new<u64>()
+    let deferred_al: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..hub_cfg.integrations.len() {
+        if std.text.ascii_lower_str(hub_cfg.integrations[i].id) == "adaptive_lighting" {
+            deferred_al.push(i)
+        } else {
+            order.push(i)
+        }
+    }
+    for i in 0u64..deferred_al.len() {
+        order.push(deferred_al[i])
+    }
+    for oi in 0u64..order.len() {
+        let entry = hub_cfg.integrations[order[oi]]
+        if !entry.enabled {
+            continue
+        }
+        let adapter_id = std.text.ascii_lower_str(entry.id)
+        if adapter_id == "homekit" {
+            continue
+        }
+        if dm_find_adapter_index(state, adapter_id) is .Some(_) {
+            continue
+        }
+        let meta_res: Result<wrath_adapters.AdapterMeta, DaemonError> = try dm_adapter_meta_by_id(adapter_id)
+        let meta = match meta_res {
+            Result.Ok { value } => value
+            Result.Err { error } => {
+                dm_push_log(mut state, "error", adapter_id, std.text.show(error))
+                continue
+            }
+        }
+        let init_res: Result<wrath_adapters.AdapterOutput, DaemonError> = try dm_init_adapter_by_id(
+            adapter_id,
+            entry.settings_json,
+            now_ns,
+        )
+        let init_out = match init_res {
+            Result.Ok { value } => value
+            Result.Err { error } => {
+                dm_push_log(mut state, "error", adapter_id, std.text.show(error))
+                continue
+            }
+        }
+        let reg_res: Result<(), DaemonError> = try dm_register_adapter_kernel_access(mut state, adapter_id, meta, now_ns)
+        match reg_res {
+            Result.Ok { .. } => {}
+            Result.Err { error } => {
+                dm_push_log(mut state, "error", adapter_id, std.text.show(error))
+                continue
+            }
+        }
+        if dm_adapter_base_id(adapter_id) == "mqtt" {
+            dm_sync_mqtt_policy_from_settings(mut state, entry.settings_json)
+        }
+        let persisted_init_state = dm_persist_adapter_state(mut state, adapter_id, init_out.state_json, now_ns)
+        let inst_idx = state.adapters.len()
+        let inst = AdapterInstance {
+            adapter_id: adapter_id.clone()
+            enabled: true
+            state_json: move persisted_init_state
+            egress: dm_egress_policy_for_adapter(adapter_id, meta.egress_scope, entry.settings_json)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: now_ns
+            error_count: 0u32
+        }
+        state.adapters.push(move inst)
+        loaded += 1u64
+        let eff_res: Result<(), DaemonError> = try dm_dispatch_adapter_effect_batch(
+            mut state,
+            adapter_id,
+            init_out.effects,
+            now_ns,
+            0u8,
+        )
+        if eff_res is Result.Err { error } {
+            dm_record_adapter_error(mut state, inst_idx, adapter_id, now_ns, std.text.show(error))?
+        }
+    }
+    if deferred_al.len() > 0u64 {
+        dm_al_reseed_from_retained(mut state, now_ns)
+    }
+    loaded
+}
+
+/// Dispatches an AdapterInput to the matching adapter state machine by canonical ID.
+priv fn dm_step_adapter_by_id(
+    adapter_id: str,
+    state_json: str,
+    input: wrath_adapters.AdapterInput,
+    now_ns: i64,
+) -> wrath_adapters.AdapterOutput needs { std.sys.Random } fails { DaemonError } {
+    let base = dm_adapter_base_id(adapter_id)
+    try {
+        if base == "sun" {
+            wrath_adapters.sun_step(state_json, input, now_ns)?
+        } else if base == "weather" {
+            wrath_adapters.weather_step(state_json, input, now_ns)?
+        } else if base == "sunrun" {
+            wrath_adapters.sunrun_step(state_json, input, now_ns)?
+        } else if base == "aladdin" {
+            wrath_adapters.aladdin_step(state_json, input, now_ns)?
+        } else if base == "nest" {
+            wrath_adapters.nest_step(state_json, input, now_ns)?
+        } else if base == "adaptive_lighting" {
+            wrath_adapters.adaptive_lighting_step(state_json, input, now_ns)?
+        } else if base == "discovery" {
+            wrath_adapters.discovery_step(state_json, input, now_ns)?
+        } else if base == "hue" {
+            wrath_adapters.hue_step(state_json, input, now_ns)?
+        } else if base == "lutron" {
+            wrath_adapters.lutron_step(state_json, input, now_ns)?
+        } else if base == "insteon" {
+            wrath_adapters.insteon_step(state_json, input, now_ns)?
+        } else if base == "appletv" {
+            wrath_adapters.appletv_step(state_json, input, now_ns)?
+        } else if base == "mqtt_dsmr" {
+            wrath_adapters.mqtt_dsmr_step(state_json, input, now_ns)?
+        } else if base == "zwave" {
+            wrath_adapters.zwave_step(state_json, input, now_ns)?
+        } else if base == "backup" {
+            wrath_adapters.backup_step(state_json, input, now_ns)?
+        } else if dm_is_ext_adapter_id(base) {
+            if base == "esphome" {
+                wrath_adapters_ext.em_esphome_step_with_random(state_json, input)?
+            } else {
+                match wrath_adapters_ext.ext_step(base, state_json, input)? {
+                    .Some(out) => out
+                    .None => fail wrath_adapters.AdapterError.Unsupported { detail: "unknown adapter '$adapter_id'" }
+                }
+            }
+        } else {
+            fail wrath_adapters.AdapterError.Unsupported { detail: "unknown adapter '$adapter_id'" }
+        }
+    } catch {
+        err => fail DaemonError.AdapterFailed { detail: std.text.show(err) }
+    }
+}
+
+/// Converts an AdapterHttpReq into a wrath_net.NetRequest without copying raw secrets.
+priv fn dm_adapter_req_to_net(req: wrath_adapters.AdapterHttpReq) -> wrath_net.NetRequest fails { DaemonError } {
+    let method = try {
+        wrath_net.parse_net_method(req.method)?
+    } catch {
+        err => fail DaemonError.NetFailed { detail: std.text.show(err) }
+    }
+    let headers: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    for i in 0u64..req.headers.len() {
+        headers.push(wrath_net.NetHeader {
+            name: req.headers[i].name.clone()
+            value: req.headers[i].value.clone()
+        })
+    }
+    wrath_net.NetRequest {
+        method: method
+        scheme: req.scheme.clone()
+        host: req.host.clone()
+        port: req.port
+        path_and_query: req.path_and_query.clone()
+        headers: move headers
+        secret_headers: req.secret_headers.clone()
+        secret_refs: req.secret_refs.clone()
+        body: req.body.clone()
+        timeout_ms: req.timeout_ms
+        max_response_bytes: wrath_net.NET_DEFAULT_MAX_BODY_BYTES
+    }
+}
+
+/// Converts a wrath_net.NetResponse into a wrath_adapters.AdapterHttpResp.
+priv fn dm_net_resp_to_adapter(resp: wrath_net.NetResponse) -> wrath_adapters.AdapterHttpResp {
+    let headers: Vec<wrath_adapters.AdapterHeader> = Vec.new<wrath_adapters.AdapterHeader>()
+    for i in 0u64..resp.headers.len() {
+        headers.push(wrath_adapters.AdapterHeader {
+            name: resp.headers[i].name.clone()
+            value: resp.headers[i].value.clone()
+        })
+    }
+    wrath_adapters.AdapterHttpResp {
+        status: resp.status
+        headers: move headers
+        body: resp.body.clone()
+    }
+}
+
+/// Atomically writes a non-secret JSON text file after creating parent directories and refusing symlinks.
+priv fn dm_write_json_file_atomic(path: str, content: str) needs { std.sys.Fs } fails { DaemonError } {
+    dm_ensure_parent_dir(path)?
+    dm_reject_symlink(path)?
+    try {
+        std.sys.Fs.write_atomic(path, content)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail DaemonError.IoFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+}
+
+/// Persists validated Lutron LAP/mTLS PEM credentials to vault v2 (when open) and mode-0600 files
+/// under `<data_dir>/.tls-cache/`, updating `state.adapter_tls["lutron"]`. Returns true when at least
+/// one backing store succeeded so callers only clear pending credentials after durable persistence.
+priv fn dm_persist_lutron_lap_creds(
+    mut state: DaemonState,
+    move creds: wrath_adapters.LutronLapCredentials,
+    now_ns: i64,
+) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let wrath_adapters.LutronLapCredentials { client_cert_pem, client_key_pem, ca_cert_pem } = move creds
+    defer std.text.zeroize(mut client_cert_pem)
+    defer std.text.zeroize(mut client_key_pem)
+    defer std.text.zeroize(mut ca_cert_pem)
+    let saved_any = false
+    let v2_path = state.vault_v2_path.clone()
+    let v2_holder = std.Option.take<wrath_vault.RustVaultV2>(mut state.vault_v2)
+    match move v2_holder {
+        Option.Some(v2_raw) => {
+            let v2 = v2_raw
+            if v2_path.len() > 0u64 {
+                let clamped_now = if now_ns < 0i64 { 0i64 } else { now_ns }
+                let now_rfc3339 = dm_format_rfc3339_ns(clamped_now)
+                let batch: Vec<wrath_vault.RustVaultPutItem> = [
+                    wrath_vault.RustVaultPutItem {
+                        adapter: "/adapters/lutron"
+                        name: "ca_cert"
+                        kind_json_or_tag: "{\"kind\":\"static_token\"}"
+                        allowed_hosts: Vec.new<str>()
+                        plaintext: std.bytes.of_str(ca_cert_pem)
+                        expires_at: Option<str>.None
+                    },
+                    wrath_vault.RustVaultPutItem {
+                        adapter: "/adapters/lutron"
+                        name: "client_cert"
+                        kind_json_or_tag: "{\"kind\":\"static_token\"}"
+                        allowed_hosts: Vec.new<str>()
+                        plaintext: std.bytes.of_str(client_cert_pem)
+                        expires_at: Option<str>.None
+                    },
+                    wrath_vault.RustVaultPutItem {
+                        adapter: "/adapters/lutron"
+                        name: "client_key"
+                        kind_json_or_tag: "{\"kind\":\"static_token\"}"
+                        allowed_hosts: Vec.new<str>()
+                        plaintext: std.bytes.of_str(client_key_pem)
+                        expires_at: Option<str>.None
+                    },
+                ]
+                let vr: Result<(), wrath_vault.VaultError> = try wrath_vault.rust_vault_put_batch_with_meta(
+                    mut v2,
+                    batch,
+                    now_rfc3339,
+                    Option<(str, str)>.None,
+                    Option<Vec<u8>>.None,
+                    v2_path,
+                )
+                loop {
+                    match batch.try_pop() {
+                        Option.Some { value: item } => {
+                            std.Vec.zeroize(mut item.plaintext)
+                        }
+                        Option.None => break
+                    }
+                }
+                match vr {
+                    Result.Ok { .. } => { saved_any = true }
+                    Result.Err { error } => {
+                        dm_push_log(mut state, "warn", "lutron", "failed saving Lutron LAP PEMs to vault: ${std.text.show(error)}")
+                    }
+                }
+            }
+            state.vault_v2 = Option<wrath_vault.RustVaultV2>.Some(move v2)
+        }
+        Option.None => {}
+    }
+    if state.config.data_dir.len() > 0u64 {
+        let cache_dir = dm_join_path(state.config.data_dir, ".tls-cache")
+        let ca_path = dm_join_path(cache_dir, "lutron-ca.pem")
+        let cert_path = dm_join_path(cache_dir, "lutron-client.pem")
+        let key_path = dm_join_path(cache_dir, "lutron-client.key")
+        let disk_res: Result<(), DaemonError> = try {
+            dm_ensure_parent_dir(ca_path)?
+            dm_write_secret_file_checked(ca_path, ca_cert_pem)?
+            dm_write_secret_file_checked(cert_path, client_cert_pem)?
+            dm_write_secret_file_checked(key_path, client_key_pem)?
+            Result<(), DaemonError>.Ok { value: () }
+        } catch {
+            err => Result<(), DaemonError>.Err { error: err }
+        }
+        match disk_res {
+            Result.Ok { .. } => {
+                saved_any = true
+                let tls = match state.adapter_tls.get_cloned("lutron") {
+                    .Some(existing) => existing
+                    .None => wrath_net.tls_request_opts_default()
+                }
+                tls.ca_pem_path = move ca_path
+                tls.cert_pem_path = move cert_path
+                tls.key_pem_path = move key_path
+                state.adapter_tls.insert("lutron", move tls)
+            }
+            Result.Err { error } => {
+                dm_push_log(mut state, "warn", "lutron", "failed saving Lutron LAP PEMs to disk: ${std.text.show(error)}")
+            }
+        }
+    }
+    saved_any
+}
+
+/// Persists dirty durable adapter state (`hue-paths.json`, `insteon-catalog.json`, Lutron LAP PEMs)
+/// outside `--shadow` mode. Returns the (possibly cleared) `state_json` to keep in `AdapterInstance`.
+priv fn dm_persist_adapter_state(
+    mut state: DaemonState,
+    adapter_id: str,
+    state_json: str,
+    now_ns: i64,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+    if state.config.shadow {
+        return state_json.clone()
+    }
+    if adapter_id == "hue" && state.config.data_dir.len() > 0u64 {
+        let rev_res: Result<u64, wrath_adapters.AdapterError> = try wrath_adapters.hue_allocations_revision(state_json)
+        if rev_res is Result.Ok { value: rev } {
+            if rev > state.hue_saved_alloc_rev {
+                let exp_res: Result<str, wrath_adapters.AdapterError> = try wrath_adapters.hue_export_paths_json(state_json)
+                if exp_res is Result.Ok { value: json_text } {
+                    let target = dm_join_path(state.config.data_dir, "hue-paths.json")
+                    let wr: Result<(), DaemonError> = try dm_write_json_file_atomic(target, json_text)
+                    match wr {
+                        Result.Ok { .. } => { state.hue_saved_alloc_rev = rev }
+                        Result.Err { error } => {
+                            dm_push_log(mut state, "warn", "hue", "failed saving hue-paths.json: ${std.text.show(error)}")
+                        }
+                    }
+                }
+            }
+        }
+    } else if adapter_id == "insteon" && state.config.data_dir.len() > 0u64 {
+        let dirty_res: Result<bool, wrath_adapters.AdapterError> = try wrath_adapters.insteon_catalog_dirty(state_json)
+        if dirty_res is Result.Ok { value: is_dirty } {
+            if is_dirty {
+                let exp_res: Result<str, wrath_adapters.AdapterError> = try wrath_adapters.insteon_export_catalog_json(state_json)
+                if exp_res is Result.Ok { value: json_text } {
+                    let target = dm_join_path(state.config.data_dir, "insteon-catalog.json")
+                    let wr: Result<(), DaemonError> = try dm_write_json_file_atomic(target, json_text)
+                    match wr {
+                        Result.Ok { .. } => {
+                            let clr_res: Result<str, wrath_adapters.AdapterError> = try wrath_adapters.insteon_clear_catalog_dirty(state_json)
+                            if clr_res is Result.Ok { value: cleared } {
+                                return cleared
+                            }
+                        }
+                        Result.Err { error } => {
+                            dm_push_log(mut state, "warn", "insteon", "failed saving insteon-catalog.json: ${std.text.show(error)}")
+                        }
+                    }
+                }
+            }
+        }
+    } else if adapter_id == "lutron" {
+        let has_res: Result<bool, wrath_adapters.AdapterError> = try wrath_adapters.lutron_has_pending_lap_credentials(state_json)
+        if has_res is Result.Ok { value: has_creds } {
+            if has_creds {
+                let take_res: Result<wrath_adapters.LutronLapTakeResult, wrath_adapters.AdapterError> = try wrath_adapters.lutron_take_pending_lap_credentials(state_json)
+                if take_res is Result.Ok { value: taken } {
+                    let wrath_adapters.LutronLapTakeResult { state_json: next_state, credentials: creds_opt } = move taken
+                    match move creds_opt {
+                        Option.Some(creds) => {
+                            if dm_persist_lutron_lap_creds(mut state, move creds, now_ns) {
+                                return next_state
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+        }
+    }
+    state_json.clone()
+}
+
+/// Feeds a follow-up AdapterInput back into the adapter instance at `idx` when depth < DM_MAX_DISPATCH_DEPTH.
+priv fn dm_deliver_adapter_reply_at(
+    mut state: DaemonState,
+    idx: u64,
+    input: wrath_adapters.AdapterInput,
+    now_ns: i64,
+    depth: u8,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if idx >= state.adapters.len() {
+        return
+    }
+    let adapter_id = state.adapters[idx].adapter_id.clone()
+    if !state.adapters[idx].enabled {
+        if input is wrath_adapters.AdapterInput.Command { .. } {
+            fail DaemonError.AdapterFailed { detail: "adapter '$adapter_id' is disabled" }
+        }
+        return
+    }
+    if depth >= DM_MAX_DISPATCH_DEPTH {
+        dm_push_log(mut state, "warn", adapter_id, "adapter reply dispatch depth limit reached")
+        return
+    }
+    let state_json = state.adapters[idx].state_json.clone()
+    let is_al_cmd = adapter_id == "adaptive_lighting" && (input is wrath_adapters.AdapterInput.Command { .. })
+    let old_al_state: str = if is_al_cmd { state_json.clone() } else { "" }
+    let out = dm_step_adapter_by_id(adapter_id, state_json, input, now_ns)?
+    let next_state = dm_persist_adapter_state(mut state, adapter_id, out.state_json, now_ns)
+    dm_set_adapter_state_json_at(mut state, idx, next_state)?
+    if is_al_cmd && !state.config.shadow && state.config.data_dir.len() > 0u64 {
+        dm_maybe_persist_adaptive_lighting(mut state, old_al_state, idx)
+    }
+    dm_dispatch_adapter_effect_batch(mut state, adapter_id, out.effects, now_ns, depth + 1u8)?
+}
+
+/// Feeds a follow-up AdapterInput back into adapter_id when depth < DM_MAX_DISPATCH_DEPTH.
+priv fn dm_deliver_adapter_reply(
+    mut state: DaemonState,
+    adapter_id: str,
+    input: wrath_adapters.AdapterInput,
+    now_ns: i64,
+    depth: u8,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if depth >= DM_MAX_DISPATCH_DEPTH {
+        dm_push_log(mut state, "warn", adapter_id, "adapter reply dispatch depth limit reached")
+        return
+    }
+    match dm_find_adapter_index(state, adapter_id) {
+        .Some(idx) => dm_deliver_adapter_reply_at(mut state, idx, input, now_ns, depth)?
+        .None => dm_js_deliver_adapter_input(mut state, adapter_id, input)
+    }
+}
+
+/// Returns true iff an outbound HTTP request is an actuation/mutation that must be suppressed in --shadow mode.
+priv fn dm_is_actuation_http(req_id: str, method: wrath_net.NetMethod, path_and_query: str) -> bool {
+    if req_id.starts_with("cmd:") || req_id.contains("_cmd") {
+        return true
+    }
+    match method {
+        wrath_net.NetMethod.Get | wrath_net.NetMethod.Head | wrath_net.NetMethod.Options => false
+        wrath_net.NetMethod.Put | wrath_net.NetMethod.Patch | wrath_net.NetMethod.Delete => true
+        wrath_net.NetMethod.Post => {
+            if path_and_query.ends_with(":pull") || path_and_query.ends_with("/token") || req_id.contains("refresh") {
+                false
+            } else {
+                true
+            }
+        }
+    }
+}
+
+/// Returns true iff a raw TCP payload (e.g. Lutron LEAP NDJSON) contains a mutating command.
+priv fn dm_is_actuation_tcp(data: [u8]) -> bool {
+    let text_opt: Option<str> = try {
+        Option<str>.Some(std.text.from_utf8_slice(data)?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+    let .Some(text) = text_opt else { return true }
+    text.contains("CreateRequest")
+        || text.contains("UpdateRequest")
+        || text.contains("DeleteRequest")
+        || text.contains("GoToLevel")
+}
+
+/// Clones a NetRequest (preserving secret_headers/secret_refs for potential 401 retry).
+priv fn dm_clone_net_req(req: wrath_net.NetRequest) -> wrath_net.NetRequest {
+    let headers: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    for i in 0u64..req.headers.len() {
+        headers.push(wrath_net.NetHeader {
+            name: req.headers[i].name.clone()
+            value: req.headers[i].value.clone()
+        })
+    }
+    wrath_net.NetRequest {
+        method: req.method
+        scheme: req.scheme.clone()
+        host: req.host.clone()
+        port: req.port
+        path_and_query: req.path_and_query.clone()
+        headers: move headers
+        secret_headers: req.secret_headers.clone()
+        secret_refs: req.secret_refs.clone()
+        body: req.body.clone()
+        timeout_ms: req.timeout_ms
+        max_response_bytes: req.max_response_bytes
+    }
+}
+
+/// Removes internal transport-only headers (e.g. x-wrath-spki-pin) before sending on the wire.
+priv fn dm_strip_internal_headers(mut req: wrath_net.NetRequest) {
+    let kept: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    for i in 0u64..req.headers.len() {
+        let h = req.headers[i]
+        if std.text.eq_ignore_ascii_case(h.name, "x-wrath-spki-pin") {
+            continue
+        }
+        kept.push(wrath_net.NetHeader {
+            name: h.name.clone()
+            value: h.value.clone()
+        })
+    }
+    req.headers = move kept
+}
+
+/// Zeroizes any sensitive header values attached to `req` after executing a request.
+priv fn dm_wipe_net_req_headers(mut req: wrath_net.NetRequest) {
+    let empty: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    let old = std.mem.replace<Vec<wrath_net.NetHeader>>(mut req.headers, move empty)
+    loop {
+        match old.try_pop() {
+            Option.Some { value: item } => {
+                std.text.zeroize(mut item.value)
+            }
+            Option.None => break
+        }
+    }
+}
+
+/// Ensures Sunrun requests carry `User-Agent: wrath/0.1.0` and rewrites `sunrun_refresh` to RawGet headers.
+priv fn dm_prepare_sunrun_net_req(
+    vault: wrath_vault.VaultSnapshot,
+    req_id: str,
+    mut req: wrath_net.NetRequest,
+) {
+    let has_ua = false
+    for i in 0u64..req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, "User-Agent") {
+            has_ua = true
+            break
+        }
+    }
+    if !has_ua {
+        req.headers.push(wrath_net.NetHeader {
+            name: "User-Agent"
+            value: "wrath/0.1.0"
+        })
+    }
+    if req_id == "sunrun_refresh" && dm_vault_has_key(vault, DM_SLOT_SUNRUN_REFRESH) {
+        let sh: Vec<str> = Vec.new<str>()
+        let sr: Vec<str> = Vec.new<str>()
+        sh.push("RefreshToken")
+        sr.push("secret://$DM_SLOT_SUNRUN_REFRESH")
+        if dm_vault_has_key(vault, DM_SLOT_SUNRUN_ACCESS) {
+            sh.push("Authorization")
+            sr.push("secret://$DM_SLOT_SUNRUN_ACCESS")
+        }
+        req.secret_headers = move sh
+        req.secret_refs = move sr
+    }
+}
+
+/// Injects `req.secret_headers` / `req.secret_refs` via `EgressBroker` into `req.headers`
+/// and clears the placeholder vectors so `wrath_net.http_execute_tls` / `tls_sse_stream_connect` accepts it.
+priv fn dm_inject_net_secrets(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    adapter_id: str,
+    mut req: wrath_net.NetRequest,
+) fails { DaemonError } {
+    if req.secret_refs.len() == 0u64 && req.secret_headers.len() == 0u64 {
+        return
+    }
+    if std.text.trim(adapter_id).len() == 0u64 {
+        fail DaemonError.VaultFailed { detail: "missing caller_adapter for secret injection" }
+    }
+    let breq = wrath_vault.BrokerRequest {
+        host: req.host.clone()
+        port: req.port
+        scheme: req.scheme.clone()
+        headers: req.secret_headers.clone()
+        secret_refs: req.secret_refs.clone()
+        caller_adapter: adapter_id.clone()
+    }
+    let inj = try {
+        wrath_vault.broker_inject(broker, vault, breq)?
+    } catch {
+        err => fail DaemonError.VaultFailed { detail: std.text.show(err) }
+    }
+    for i in 0u64..inj.headers.len() {
+        let hname = inj.headers[i].name.clone()
+        let hval = inj.headers[i].value.clone()
+        let final_val = if adapter_id != "sunrun"
+            && std.text.eq_ignore_ascii_case(hname, "authorization")
+            && !std.text.contains(hval, " ")
+            && hval.len() > 0u64
+        {
+            "Bearer $hval"
+        } else {
+            hval.clone()
+        }
+        std.text.zeroize(mut hval)
+        req.headers.push(wrath_net.NetHeader {
+            name: move hname
+            value: move final_val
+        })
+    }
+    let inj_headers = inj.headers
+    loop {
+        match inj_headers.try_pop() {
+            Option.Some { value: item } => {
+                std.text.zeroize(mut item.value)
+            }
+            Option.None => break
+        }
+    }
+    req.secret_headers = Vec.new<str>()
+    req.secret_refs = Vec.new<str>()
+}
+

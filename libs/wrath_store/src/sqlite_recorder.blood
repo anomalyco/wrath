@@ -1,0 +1,653 @@
+namespace wrath_store
+
+/// Maximum number of statistics bucket rows returned by a single query (matches Rust `MAX_QUERY_LIMIT`).
+priv const ST_REC_MAX_QUERY_LIMIT: u64 = 10_000u64
+
+/// Maximum accepted absolute magnitude for a statistics metric sample (matches Rust `MAX_METRIC_MAGNITUDE`).
+priv const ST_REC_MAX_METRIC_MAGNITUDE: f64 = 1.0e150
+
+/// Normalizes a recorder `thing_id` to Rust `ThingId::Display` (`<uuid>#<generation>`),
+/// returning `tid` unchanged when empty or already containing `#`, and appending `#1` otherwise.
+pub fn st_rec_normalize_thing_id(tid: str) -> str {
+    if tid.len() == 0u64 || std.text.contains(tid, "#") {
+        tid.clone()
+    } else {
+        "${tid}#1"
+    }
+}
+
+/// Resolves a statistics table name or resolution alias through a closed allowlist of SQLite tables.
+/// Accepts `"statistics_short_term"`/`"short_term"`/`"5m"`, `"statistics_hourly"`/`"hourly"`/`"1h"`,
+/// and `"statistics_daily"`/`"daily"`/`"1d"`.
+priv fn st_rec_resolve_stat_table(name: str) -> str fails { StoreError } {
+    if name == "statistics_short_term" || name == "short_term" || name == "5m" {
+        "statistics_short_term"
+    } else if name == "statistics_hourly" || name == "hourly" || name == "1h" {
+        "statistics_hourly"
+    } else if name == "statistics_daily" || name == "daily" || name == "1d" {
+        "statistics_daily"
+    } else {
+        fail .InvalidConfig { detail: "unknown statistics table or bucket '${name}'" }
+    }
+}
+
+/// Appends one `WHERE` or `AND` predicate to `sql` and returns `true`.
+priv fn st_rec_push_clause(mut sql: str, has_where: bool, clause: str) -> bool {
+    if has_where {
+        sql.push(" AND ")
+    } else {
+        sql.push(" WHERE ")
+    }
+    sql.push(clause)
+    true
+}
+
+/// Creates (and migrates, when a legacy schema exists) one allowlisted statistics rollup table and its 4 Rust-compatible indexes.
+/// Legacy tables lacking `recorded_at_ns` are dropped before creation; tables lacking `cumulative` receive
+/// `ALTER TABLE ... ADD COLUMN cumulative INTEGER NOT NULL DEFAULT 0` (matching Rust `recorder/src/store.rs`).
+priv fn st_rec_create_stat_table(mut db: wrath_hw.SqliteDb, table: str)
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let cols: Vec<std.json.Value> = st_sql_query_rows(
+        mut db,
+        "PRAGMA table_info(${table})",
+        "[]",
+        "recorder inspect ${table}",
+        table,
+    )?
+    let existed: bool = cols.len() > 0u64
+    let has_recorded_at: bool = false
+    let has_cumulative: bool = false
+    let has_tainted: bool = false
+    let has_llm: bool = false
+    for col in cols {
+        let cname: str = im_req_str(col, "name", table)?
+        if cname == "recorded_at_ns" {
+            has_recorded_at = true
+        } else if cname == "cumulative" {
+            has_cumulative = true
+        } else if cname == "tainted_by_external" {
+            has_tainted = true
+        } else if cname == "llm_derived" {
+            has_llm = true
+        }
+    }
+    if existed && !has_recorded_at {
+        st_sql_exec(mut db, "DROP TABLE ${table};", "recorder drop legacy ${table}")?
+        existed = false
+        has_cumulative = false
+        has_tainted = false
+        has_llm = false
+    }
+    let ddl: str = "CREATE TABLE IF NOT EXISTS ${table} (thing_id TEXT NOT NULL, path TEXT NOT NULL, schema_name TEXT NOT NULL, metric_key TEXT NOT NULL, bucket_start_ns INTEGER NOT NULL, recorded_at_ns INTEGER NOT NULL, sample_count INTEGER NOT NULL, \"sum\" REAL NOT NULL, \"min\" REAL NOT NULL, \"max\" REAL NOT NULL, mean REAL NOT NULL, tainted_by_external INTEGER NOT NULL DEFAULT 0, llm_derived INTEGER NOT NULL DEFAULT 0, cumulative INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thing_id, path, schema_name, metric_key, bucket_start_ns)); CREATE INDEX IF NOT EXISTS idx_${table}_recorded ON ${table} (recorded_at_ns); CREATE INDEX IF NOT EXISTS idx_${table}_bucket ON ${table} (bucket_start_ns); CREATE INDEX IF NOT EXISTS idx_${table}_path_bucket ON ${table} (path, schema_name, bucket_start_ns); CREATE INDEX IF NOT EXISTS idx_${table}_thing_schema_metric_bucket ON ${table} (thing_id, schema_name, metric_key, bucket_start_ns);"
+    st_sql_exec(mut db, ddl, "recorder init ${table}")?
+    if existed && !has_tainted {
+        st_sql_exec(
+            mut db,
+            "ALTER TABLE ${table} ADD COLUMN tainted_by_external INTEGER NOT NULL DEFAULT 0;",
+            "recorder add tainted_by_external ${table}",
+        )?
+    }
+    if existed && !has_llm {
+        st_sql_exec(
+            mut db,
+            "ALTER TABLE ${table} ADD COLUMN llm_derived INTEGER NOT NULL DEFAULT 0;",
+            "recorder add llm_derived ${table}",
+        )?
+    }
+    if existed && !has_cumulative {
+        st_sql_exec(
+            mut db,
+            "ALTER TABLE ${table} ADD COLUMN cumulative INTEGER NOT NULL DEFAULT 0;",
+            "recorder add cumulative ${table}",
+        )?
+    }
+}
+
+/// Configures writable `recorder.db` pragmas (`synchronous = NORMAL`, `journal_size_limit = 1048576`)
+/// and creates all 6 Rust-compatible `recorder.db` tables and their 18 indexes.
+priv fn st_rec_init_schema(mut db: wrath_hw.SqliteDb)
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    st_sql_exec(mut db, "PRAGMA synchronous = NORMAL;", "recorder pragma synchronous")?
+    st_sql_exec(mut db, "PRAGMA journal_size_limit = 1048576;", "recorder pragma journal_size_limit")?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS recorded_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, thing_id TEXT NOT NULL, path TEXT NOT NULL, schema_name TEXT NOT NULL, timestamp_ns INTEGER NOT NULL, recorded_at_ns INTEGER NOT NULL, event_json TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_events_ts_seq ON recorded_events (timestamp_ns, seq); CREATE INDEX IF NOT EXISTS idx_events_recorded_seq ON recorded_events (recorded_at_ns, seq); CREATE INDEX IF NOT EXISTS idx_events_thing_ts ON recorded_events (thing_id, timestamp_ns, seq); CREATE INDEX IF NOT EXISTS idx_events_path_ts ON recorded_events (path, timestamp_ns, seq); CREATE INDEX IF NOT EXISTS idx_events_schema_ts ON recorded_events (schema_name, timestamp_ns, seq);",
+        "recorder init recorded_events",
+    )?
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS statistics_series (thing_id TEXT NOT NULL, path TEXT NOT NULL, schema_name TEXT NOT NULL, metric_key TEXT NOT NULL, first_seen_ns INTEGER NOT NULL, PRIMARY KEY (thing_id, path, schema_name, metric_key));",
+        "recorder init statistics_series",
+    )?
+    st_rec_create_stat_table(mut db, "statistics_short_term")?
+    st_rec_create_stat_table(mut db, "statistics_hourly")?
+    st_rec_create_stat_table(mut db, "statistics_daily")?
+    let ed_cols: Vec<std.json.Value> = st_sql_query_rows(
+        mut db,
+        "PRAGMA table_info(energy_daily)",
+        "[]",
+        "recorder inspect energy_daily",
+        "energy_daily",
+    )?
+    let ed_existed: bool = ed_cols.len() > 0u64
+    let ed_has_tainted: bool = false
+    let ed_has_llm: bool = false
+    for col in ed_cols {
+        let cname: str = im_req_str(col, "name", "energy_daily")?
+        if cname == "tainted_by_external" {
+            ed_has_tainted = true
+        } else if cname == "llm_derived" {
+            ed_has_llm = true
+        }
+    }
+    st_sql_exec(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS energy_daily (thing_id TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, date TEXT NOT NULL, timezone TEXT NOT NULL, starts_at_ns INTEGER NOT NULL, ends_at_ns INTEGER NOT NULL, cadence TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at_ns INTEGER NOT NULL, solar_kwh REAL, consumption_kwh REAL, grid_import_kwh REAL, grid_export_kwh REAL, self_consumed_kwh REAL, battery_charge_kwh REAL, battery_discharge_kwh REAL, tainted_by_external INTEGER NOT NULL DEFAULT 0, llm_derived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thing_id, date)); CREATE INDEX IF NOT EXISTS idx_energy_daily_path_date ON energy_daily (path, date);",
+        "recorder init energy_daily",
+    )?
+    if ed_existed && !ed_has_tainted {
+        st_sql_exec(
+            mut db,
+            "ALTER TABLE energy_daily ADD COLUMN tainted_by_external INTEGER NOT NULL DEFAULT 0;",
+            "recorder add tainted_by_external energy_daily",
+        )?
+    }
+    if ed_existed && !ed_has_llm {
+        st_sql_exec(
+            mut db,
+            "ALTER TABLE energy_daily ADD COLUMN llm_derived INTEGER NOT NULL DEFAULT 0;",
+            "recorder add llm_derived energy_daily",
+        )?
+    }
+}
+
+/// Opens a Rust-compatible `recorder.db` SQLite database; when writable, sets `PRAGMA synchronous = NORMAL`
+/// and `PRAGMA journal_size_limit = 1048576` and creates its tables and indexes.
+/// Closes the native handle if schema initialization fails.
+pub fn sql_rec_open_and_init(path: str, readonly: bool) -> wrath_hw.SqliteDb
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let db: wrath_hw.SqliteDb = st_sql_open(path, readonly, "recorder open")?
+    if !readonly {
+        match (try st_rec_init_schema(mut db)) {
+            Result.Ok { .. } => {}
+            Result.Err { error: err } => {
+                wrath_hw.sql_close(mut db)
+                fail err
+            }
+        }
+    }
+    db
+}
+
+/// Loads up to `limit` rows from `energy_daily` ordered by `date DESC` (clamped to 100,000 rows).
+/// Nullable kWh columns default to `0.0`.
+pub fn sql_rec_load_energy_daily(mut db: wrath_hw.SqliteDb, limit: u64) -> Vec<EnergyDailyRow>
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let ed_cols: Vec<std.json.Value> = st_sql_query_rows(
+        mut db,
+        "PRAGMA table_info(energy_daily)",
+        "[]",
+        "recorder inspect energy_daily",
+        "energy_daily",
+    )?
+    let has_tainted: bool = false
+    let has_llm: bool = false
+    for col in ed_cols {
+        let cname: str = im_req_str(col, "name", "energy_daily")?
+        if cname == "tainted_by_external" {
+            has_tainted = true
+        } else if cname == "llm_derived" {
+            has_llm = true
+        }
+    }
+    let sql: str = "SELECT path, date, grid_import_kwh, grid_export_kwh, solar_kwh, battery_charge_kwh, battery_discharge_kwh"
+    if has_tainted {
+        sql.push(", tainted_by_external")
+    }
+    if has_llm {
+        sql.push(", llm_derived")
+    }
+    sql.push(" FROM energy_daily ORDER BY date DESC, path ASC, thing_id ASC LIMIT ?")
+    let bounded: u64 = std.num.min<u64>(limit, ST_SQL_LIST_LIMIT)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.i64(bounded.to_i64())
+    w.end_array()
+    let rows: Vec<std.json.Value> = st_sql_query_rows(
+        mut db,
+        sql,
+        w.finish(),
+        "recorder load energy_daily",
+        "energy_daily",
+    )?
+    let out: Vec<EnergyDailyRow> = Vec.with_capacity<EnergyDailyRow>(rows.len())
+    for row in rows {
+        let path: str = im_req_nonempty_str(row, "path", "energy_daily")?
+        let day_utc: str = im_req_nonempty_str(row, "date", "energy_daily")?
+        let import_kwh: f64 = st_sql_opt_f64_or_zero(row, "grid_import_kwh", "energy_daily")?
+        let export_kwh: f64 = st_sql_opt_f64_or_zero(row, "grid_export_kwh", "energy_daily")?
+        let solar_kwh: f64 = st_sql_opt_f64_or_zero(row, "solar_kwh", "energy_daily")?
+        let battery_charge_kwh: f64 = st_sql_opt_f64_or_zero(row, "battery_charge_kwh", "energy_daily")?
+        let battery_discharge_kwh: f64 = st_sql_opt_f64_or_zero(row, "battery_discharge_kwh", "energy_daily")?
+        let tainted_by_external: bool = im_opt_bool(row, "tainted_by_external", "energy_daily")?
+        let llm_derived: bool = im_opt_bool(row, "llm_derived", "energy_daily")?
+        out.push(EnergyDailyRow {
+            path: move path
+            day_utc: move day_utc
+            import_kwh: import_kwh
+            export_kwh: export_kwh
+            solar_kwh: solar_kwh
+            battery_charge_kwh: battery_charge_kwh
+            battery_discharge_kwh: battery_discharge_kwh
+            tainted_by_external: tainted_by_external
+            llm_derived: llm_derived
+        })
+    }
+    out
+}
+
+/// Inserts or updates a row in `energy_daily` keyed by `(thing_id, date)` with explicit taint flags.
+/// Enforces a monotonic conflict guard so provisional rows cannot overwrite finalized rows, older
+/// timestamps cannot overwrite newer rows, and tainted/LLM provisional rows cannot overwrite clean rows.
+/// Bitwise-ORs `tainted_by_external` and `llm_derived` when an update applies.
+pub fn sql_rec_upsert_energy_daily_opts(
+    mut db: wrath_hw.SqliteDb,
+    thing_id: str,
+    path: str,
+    source: str,
+    date: str,
+    tz: str,
+    starts_at_ns: i64,
+    ends_at_ns: i64,
+    cadence: str,
+    complete: bool,
+    updated_at_ns: i64,
+    solar: Option<f64>,
+    consumption: Option<f64>,
+    imp: Option<f64>,
+    exp: Option<f64>,
+    self_c: Option<f64>,
+    bat_c: Option<f64>,
+    bat_d: Option<f64>,
+    tainted_by_external: bool,
+    llm_derived: bool,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(thing_id, "energy_daily.thing_id")?
+    st_sql_require_nonempty(path, "energy_daily.path")?
+    st_sql_require_nonempty(date, "energy_daily.date")?
+    let norm_tid: str = st_rec_normalize_thing_id(thing_id)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(norm_tid)
+    w.str(path)
+    w.str(source)
+    w.str(date)
+    w.str(tz)
+    w.i64(starts_at_ns)
+    w.i64(ends_at_ns)
+    w.str(cadence)
+    w.i64(if complete { 1i64 } else { 0i64 })
+    w.i64(updated_at_ns)
+    st_sql_write_opt_f64(mut w, solar, "energy_daily.solar_kwh")?
+    st_sql_write_opt_f64(mut w, consumption, "energy_daily.consumption_kwh")?
+    st_sql_write_opt_f64(mut w, imp, "energy_daily.grid_import_kwh")?
+    st_sql_write_opt_f64(mut w, exp, "energy_daily.grid_export_kwh")?
+    st_sql_write_opt_f64(mut w, self_c, "energy_daily.self_consumed_kwh")?
+    st_sql_write_opt_f64(mut w, bat_c, "energy_daily.battery_charge_kwh")?
+    st_sql_write_opt_f64(mut w, bat_d, "energy_daily.battery_discharge_kwh")?
+    w.i64(if tainted_by_external { 1i64 } else { 0i64 })
+    w.i64(if llm_derived { 1i64 } else { 0i64 })
+    w.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT INTO energy_daily (thing_id, path, source, date, timezone, starts_at_ns, ends_at_ns, cadence, complete, updated_at_ns, solar_kwh, consumption_kwh, grid_import_kwh, grid_export_kwh, self_consumed_kwh, battery_charge_kwh, battery_discharge_kwh, tainted_by_external, llm_derived) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thing_id, date) DO UPDATE SET path = excluded.path, source = excluded.source, timezone = excluded.timezone, starts_at_ns = excluded.starts_at_ns, ends_at_ns = excluded.ends_at_ns, cadence = excluded.cadence, complete = excluded.complete, updated_at_ns = excluded.updated_at_ns, solar_kwh = excluded.solar_kwh, consumption_kwh = excluded.consumption_kwh, grid_import_kwh = excluded.grid_import_kwh, grid_export_kwh = excluded.grid_export_kwh, self_consumed_kwh = excluded.self_consumed_kwh, battery_charge_kwh = excluded.battery_charge_kwh, battery_discharge_kwh = excluded.battery_discharge_kwh, tainted_by_external = (energy_daily.tainted_by_external | excluded.tainted_by_external), llm_derived = (energy_daily.llm_derived | excluded.llm_derived) WHERE (energy_daily.complete = 0 OR excluded.complete = 1) AND excluded.updated_at_ns >= energy_daily.updated_at_ns AND NOT (energy_daily.tainted_by_external = 0 AND energy_daily.llm_derived = 0 AND (excluded.tainted_by_external != 0 OR excluded.llm_derived != 0) AND excluded.complete = 0)",
+        w.finish(),
+        "recorder upsert energy_daily",
+    )?
+}
+
+/// Inserts or updates a row in `energy_daily` keyed by `(thing_id, date)` with clean taint flags.
+/// Preserves existing taint flags and enforces monotonic conflict rules via `sql_rec_upsert_energy_daily_opts`.
+pub fn sql_rec_upsert_energy_daily(
+    mut db: wrath_hw.SqliteDb,
+    thing_id: str,
+    path: str,
+    source: str,
+    date: str,
+    tz: str,
+    starts_at_ns: i64,
+    ends_at_ns: i64,
+    cadence: str,
+    complete: bool,
+    updated_at_ns: i64,
+    solar: Option<f64>,
+    consumption: Option<f64>,
+    imp: Option<f64>,
+    exp: Option<f64>,
+    self_c: Option<f64>,
+    bat_c: Option<f64>,
+    bat_d: Option<f64>,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    sql_rec_upsert_energy_daily_opts(
+        mut db,
+        thing_id,
+        path,
+        source,
+        date,
+        tz,
+        starts_at_ns,
+        ends_at_ns,
+        cadence,
+        complete,
+        updated_at_ns,
+        solar,
+        consumption,
+        imp,
+        exp,
+        self_c,
+        bat_c,
+        bat_d,
+        false,
+        false,
+    )?
+}
+
+/// Inserts an event into `recorded_events` with `INSERT OR IGNORE`, returning `true` when newly inserted.
+pub fn sql_rec_insert_event(
+    mut db: wrath_hw.SqliteDb,
+    event_id: str,
+    thing_id: str,
+    path: str,
+    schema_name: str,
+    timestamp_ns: i64,
+    recorded_at_ns: i64,
+    event_json: str,
+) -> bool needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(event_id, "recorded_events.event_id")?
+    st_sql_require_nonempty(thing_id, "recorded_events.thing_id")?
+    st_sql_require_nonempty(path, "recorded_events.path")?
+    st_sql_require_nonempty(schema_name, "recorded_events.schema_name")?
+    let norm_tid: str = st_rec_normalize_thing_id(thing_id)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    w.str(event_id)
+    w.str(norm_tid)
+    w.str(path)
+    w.str(schema_name)
+    w.i64(timestamp_ns)
+    w.i64(recorded_at_ns)
+    w.str(event_json)
+    w.end_array()
+    st_sql_exec_params(
+        mut db,
+        "INSERT OR IGNORE INTO recorded_events (event_id, thing_id, path, schema_name, timestamp_ns, recorded_at_ns, event_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        w.finish(),
+        "recorder insert event",
+    )? > 0u64
+}
+
+/// Registers `(thing_id, path, schema_name, metric_key)` in `statistics_series` and folds `value`
+/// into the allowlisted statistics rollup table with explicit `cumulative`, `tainted_by_external`,
+/// and `llm_derived` flags. Bitwise-ORs taint flags and takes `MIN` on `cumulative` on conflict.
+/// Rejects non-finite values and magnitudes above `1e150`.
+pub fn sql_rec_upsert_stat_bucket_opts(
+    mut db: wrath_hw.SqliteDb,
+    table: str,
+    thing_id: str,
+    path: str,
+    schema_name: str,
+    metric_key: str,
+    bucket_start_ns: i64,
+    recorded_at_ns: i64,
+    value: f64,
+    cumulative: bool,
+    tainted_by_external: bool,
+    llm_derived: bool,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    let resolved: str = st_rec_resolve_stat_table(table)?
+    st_sql_require_nonempty(thing_id, "statistics.thing_id")?
+    st_sql_require_nonempty(path, "statistics.path")?
+    st_sql_require_nonempty(schema_name, "statistics.schema_name")?
+    st_sql_require_nonempty(metric_key, "statistics.metric_key")?
+    if !std.f64.is_finite(value) || std.f64.abs(value) > ST_REC_MAX_METRIC_MAGNITUDE {
+        fail .InvalidConfig { detail: "sqlite statistics value must be finite and within 1e150" }
+    }
+
+    let norm_tid: str = st_rec_normalize_thing_id(thing_id)
+    let cum_flag: i64 = if cumulative { 1i64 } else { 0i64 }
+    let taint_flag: i64 = if tainted_by_external { 1i64 } else { 0i64 }
+    let llm_flag: i64 = if llm_derived { 1i64 } else { 0i64 }
+
+    let sw: std.json.Writer = std.json.Writer.new()
+    sw.begin_array()
+    sw.str(norm_tid)
+    sw.str(path)
+    sw.str(schema_name)
+    sw.str(metric_key)
+    sw.i64(recorded_at_ns)
+    sw.end_array()
+    let _ = st_sql_exec_params(
+        mut db,
+        "INSERT OR IGNORE INTO statistics_series (thing_id, path, schema_name, metric_key, first_seen_ns) VALUES (?, ?, ?, ?, ?)",
+        sw.finish(),
+        "recorder upsert statistics_series",
+    )?
+
+    let bw: std.json.Writer = std.json.Writer.new()
+    bw.begin_array()
+    bw.str(norm_tid)
+    bw.str(path)
+    bw.str(schema_name)
+    bw.str(metric_key)
+    bw.i64(bucket_start_ns)
+    bw.i64(recorded_at_ns)
+    bw.f64(value)
+    bw.f64(value)
+    bw.f64(value)
+    bw.f64(value)
+    bw.i64(taint_flag)
+    bw.i64(llm_flag)
+    bw.i64(cum_flag)
+    bw.end_array()
+    let sql: str = "INSERT INTO ${resolved} (thing_id, path, schema_name, metric_key, bucket_start_ns, recorded_at_ns, sample_count, \"sum\", \"min\", \"max\", mean, tainted_by_external, llm_derived, cumulative) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thing_id, path, schema_name, metric_key, bucket_start_ns) DO UPDATE SET sample_count = sample_count + 1, \"sum\" = \"sum\" + excluded.\"sum\", \"min\" = MIN(\"min\", excluded.\"min\"), \"max\" = MAX(\"max\", excluded.\"max\"), mean = (\"sum\" + excluded.\"sum\") / CAST(sample_count + 1 AS REAL), recorded_at_ns = MAX(recorded_at_ns, excluded.recorded_at_ns), tainted_by_external = (${resolved}.tainted_by_external | excluded.tainted_by_external), llm_derived = (${resolved}.llm_derived | excluded.llm_derived), cumulative = MIN(cumulative, excluded.cumulative)"
+    let _ = st_sql_exec_params(mut db, sql, bw.finish(), "recorder upsert ${resolved}")?
+}
+
+/// Registers `(thing_id, path, schema_name, metric_key)` in `statistics_series` and folds `value`
+/// into the allowlisted statistics rollup table (`statistics_short_term`, `statistics_hourly`, or
+/// `statistics_daily`, also accepting `short_term`/`hourly`/`daily` and `5m`/`1h`/`1d`).
+/// Defaults `cumulative` to `schema_name == "energy@1"` and taint flags to `false`.
+pub fn sql_rec_upsert_stat_bucket(
+    mut db: wrath_hw.SqliteDb,
+    table: str,
+    thing_id: str,
+    path: str,
+    schema_name: str,
+    metric_key: str,
+    bucket_start_ns: i64,
+    recorded_at_ns: i64,
+    value: f64,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    sql_rec_upsert_stat_bucket_opts(
+        mut db,
+        table,
+        thing_id,
+        path,
+        schema_name,
+        metric_key,
+        bucket_start_ns,
+        recorded_at_ns,
+        value,
+        schema_name == "energy@1",
+        false,
+        false,
+    )?
+}
+
+/// Queries the allowlisted statistics rollup table (`bucket`: `5m`/`short_term`/`statistics_short_term`,
+/// `1h`/`hourly`/`statistics_hourly`, `1d`/`daily`/`statistics_daily`) and returns a JSON array of
+/// bucket row objects ordered by `(bucket_start_ns, thing_id, schema_name, metric_key)` (limit 10,000).
+/// Empty `path`, `Option.None` / empty `schema_filter` or `metric_filter`, and `<= 0` `from_ns` or
+/// `to_ns` omit the corresponding predicate.
+pub fn sql_rec_query_statistics(
+    mut db: wrath_hw.SqliteDb,
+    path: str,
+    schema_filter: Option<str>,
+    metric_filter: Option<str>,
+    bucket: str,
+    from_ns: i64,
+    to_ns: i64,
+) -> str needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    let table: str = st_rec_resolve_stat_table(bucket)?
+    let cols: Vec<std.json.Value> = st_sql_query_rows(
+        mut db,
+        "PRAGMA table_info(${table})",
+        "[]",
+        "recorder inspect ${table}",
+        table,
+    )?
+    let has_tainted: bool = false
+    let has_llm: bool = false
+    let has_cumulative: bool = false
+    for col in cols {
+        let cname: str = im_req_str(col, "name", table)?
+        if cname == "tainted_by_external" {
+            has_tainted = true
+        } else if cname == "llm_derived" {
+            has_llm = true
+        } else if cname == "cumulative" {
+            has_cumulative = true
+        }
+    }
+    let sql: str = "SELECT thing_id, path, schema_name, metric_key, bucket_start_ns, recorded_at_ns, sample_count, \"sum\", \"min\", \"max\", mean"
+    if has_tainted {
+        sql.push(", tainted_by_external")
+    } else {
+        sql.push(", 0 AS tainted_by_external")
+    }
+    if has_llm {
+        sql.push(", llm_derived")
+    } else {
+        sql.push(", 0 AS llm_derived")
+    }
+    if has_cumulative {
+        sql.push(", cumulative")
+    } else {
+        sql.push(", 0 AS cumulative")
+    }
+    sql.push(" FROM ${table}")
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    let has_where: bool = false
+    if path.len() > 0u64 {
+        has_where = st_rec_push_clause(mut sql, has_where, "path = ?")
+        w.str(path)
+    }
+    if schema_filter is .Some(sf) {
+        if sf.len() > 0u64 {
+            has_where = st_rec_push_clause(mut sql, has_where, "schema_name = ?")
+            w.str(sf)
+        }
+    }
+    if metric_filter is .Some(mf) {
+        if mf.len() > 0u64 {
+            has_where = st_rec_push_clause(mut sql, has_where, "metric_key = ?")
+            w.str(mf)
+        }
+    }
+    if from_ns > 0i64 {
+        has_where = st_rec_push_clause(mut sql, has_where, "bucket_start_ns >= ?")
+        w.i64(from_ns)
+    }
+    if to_ns > 0i64 {
+        let _ = st_rec_push_clause(mut sql, has_where, "bucket_start_ns <= ?")
+        w.i64(to_ns)
+    }
+    sql.push(" ORDER BY bucket_start_ns ASC, thing_id ASC, schema_name ASC, metric_key ASC LIMIT ${ST_REC_MAX_QUERY_LIMIT}")
+    w.end_array()
+    st_sql_query_json(mut db, sql, w.finish(), "recorder query ${table}")?
+}
+
+/// Enforces rolling retention on `recorded_events` (by `max_age_days` and `max_events`) and on
+/// `statistics_short_term` (by `max_age_days`), matching Rust `RecorderStore` retention semantics.
+/// Never deletes `energy_daily`, `statistics_hourly`, or `statistics_daily`. Runs
+/// `PRAGMA wal_checkpoint(TRUNCATE)` when at least one row was removed.
+pub fn sql_rec_prune(
+    mut db: wrath_hw.SqliteDb,
+    now_ns: i64,
+    max_age_days: u64,
+    max_events: u64,
+) -> u64 needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    if db.readonly || now_ns <= 0i64 {
+        return 0u64
+    }
+    let deleted: u64 = 0u64
+    let day_ns: i64 = 86_400_000_000_000i64
+    if max_age_days > 0u64 {
+        let clamped_days: i64 = if max_age_days > 36_500u64 { 36_500i64 } else { max_age_days.to_i64() }
+        let span_ns: i64 = std.i64.saturating_mul(clamped_days, day_ns)
+        let cutoff_ns: i64 = std.i64.saturating_sub(now_ns, span_ns)
+        let w1: std.json.Writer = std.json.Writer.new()
+        w1.begin_array()
+        w1.i64(cutoff_ns)
+        w1.end_array()
+        let d_ev = st_sql_exec_params(
+            mut db,
+            "DELETE FROM recorded_events WHERE recorded_at_ns < ?",
+            w1.finish(),
+            "recorder prune events by age",
+        )?
+        deleted = std.u64.saturating_add(deleted, d_ev)
+        let w2: std.json.Writer = std.json.Writer.new()
+        w2.begin_array()
+        w2.i64(cutoff_ns)
+        w2.end_array()
+        let d_st = st_sql_exec_params(
+            mut db,
+            "DELETE FROM statistics_short_term WHERE recorded_at_ns < ?",
+            w2.finish(),
+            "recorder prune short_term stats by age",
+        )?
+        deleted = std.u64.saturating_add(deleted, d_st)
+    }
+    if max_events > 0u64 {
+        let rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT count(*) AS cnt FROM recorded_events",
+            "[]",
+            "recorder count events",
+            "recorded_events",
+        )?
+        let total: u64 = if rows.len() > 0u64 {
+            im_req_u64(rows[0u64], "cnt", "recorded_events")?
+        } else {
+            0u64
+        }
+        if total > max_events {
+            let excess: u64 = total - max_events
+            let w3: std.json.Writer = std.json.Writer.new()
+            w3.begin_array()
+            w3.u64(excess)
+            w3.end_array()
+            let d_ex = st_sql_exec_params(
+                mut db,
+                "DELETE FROM recorded_events WHERE seq IN (SELECT seq FROM recorded_events ORDER BY recorded_at_ns ASC, seq ASC LIMIT ?)",
+                w3.finish(),
+                "recorder prune events by max_events",
+            )?
+            deleted = std.u64.saturating_add(deleted, d_ex)
+        }
+    }
+    if deleted > 0u64 {
+        let _ = try wrath_hw.sql_exec(mut db, "PRAGMA wal_checkpoint(TRUNCATE);")
+    }
+    deleted
+}

@@ -5,7 +5,7 @@
   <img src="docs/images/home-light.png" alt="The Wrath app showing rooms in the sidebar, an approval banner at the top asking whether an assistant may unlock the front lock, and room cards with controls for fans, blinds, lights, sprinklers, the thermostat, the alarm and sensors.">
 </picture>
 
-One place to run and automate your smart home. A single local Rust hub (`wrathd`), a web and macOS app, a CLI (`wrath`), local routines and scenes, an Apple Home Bridge, and an MCP server (`wrath-mcp`) with MCP events.
+One place to run and automate your smart home. A single local Blood hub (`wrathd`), a web and macOS app, a CLI (`wrath`), local routines and scenes, an Apple Home Bridge, and an MCP server (`wrath-mcp`) with MCP events.
 
 > **Experimental.** Wrath is early software (0.1.0). Philips Hue, Lutron Caseta, Insteon, Home Assistant, Weather, Sunrise and sunset, Apple Home, Apple TV, Genie Aladdin Connect, Google Nest and Sunrun have run on real hardware; the rest are protocol-tested. Open an issue if something misbehaves with your gear.
 

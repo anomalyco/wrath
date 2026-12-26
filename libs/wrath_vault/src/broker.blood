@@ -1,0 +1,298 @@
+namespace wrath_vault
+
+priv const VT_SECRET_PREFIX: str = "secret://"
+
+priv fn vt_parse_secret_ref(raw: str) -> str fails { VaultError } {
+    let key: str = try {
+        std.text.strip_prefix(raw, VT_SECRET_PREFIX)?
+    } catch {
+        std.NotFound { .. } => fail VaultError.InvalidPlaceholder { raw: raw.clone() }
+    }
+    if key.len() == 0u64 {
+        fail VaultError.InvalidPlaceholder { raw: raw.clone() }
+    }
+    key
+}
+
+priv fn vt_has_ctl_crlf_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vt_is_valid_header_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 58u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vt_is_valid_broker_host(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = host.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 64u8 || b == 47u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vt_v6_prefix_matches(a: [u8; 16], b: [u8; 16], prefix_len: u8) -> bool {
+    let full: u64 = (prefix_len / 8u8).to_u64()
+    let rem: u8 = prefix_len % 8u8
+    for i in 0u64..full {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    if rem > 0u8 {
+        let shift: u8 = 8u8 - rem
+        if (a[full] >> shift) != (b[full] >> shift) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vt_is_valid_broker_cidr(addr: str, prefix_len: u8) -> bool {
+    if prefix_len == 0u8 || !vt_is_valid_broker_host(addr) {
+        return false
+    }
+    let ip_opt: Option<std.sys.IpAddr> = try {
+        Option<std.sys.IpAddr>.Some(std.sys.IpAddr.parse(addr)?)
+    } catch {
+        std.Malformed { .. } => Option<std.sys.IpAddr>.None
+    }
+    match ip_opt {
+        Option.None => false
+        Option.Some(std.sys.IpAddr.V4(_)) => prefix_len <= 32u8
+        Option.Some(std.sys.IpAddr.V6(v6)) => {
+            if prefix_len > 128u8 {
+                return false
+            }
+            if prefix_len <= 96u8 {
+                let o: [u8; 16] = v6.octets()
+                let mapped: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8]
+                if vt_v6_prefix_matches(o, mapped, prefix_len) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn vt_is_valid_broker_pattern(pattern: wrath_core.HostPattern) -> bool {
+    match pattern {
+        wrath_core.HostPattern.Exact { host } => vt_is_valid_broker_host(host)
+        wrath_core.HostPattern.WildcardSubdomain { suffix } => vt_is_valid_broker_host(suffix)
+        wrath_core.HostPattern.Ip { addr } => vt_is_valid_broker_host(addr)
+        wrath_core.HostPattern.Cidr { addr, prefix_len } => vt_is_valid_broker_cidr(addr, prefix_len)
+        wrath_core.HostPattern.LocalLan => true
+    }
+}
+
+priv fn vt_headers_contain_ci(allowed: Vec<str>, header: str) -> bool {
+    if !vt_is_valid_header_name(header) {
+        return false
+    }
+    let n: u64 = allowed.len()
+    for i in 0u64..n {
+        if vt_is_valid_header_name(allowed[i]) && std.text.eq_ignore_ascii_case(allowed[i], header) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vt_broker_allows(
+    broker: EgressBroker,
+    key: str,
+    host: str,
+    port: u16,
+    scheme: str,
+    header: str,
+    caller_adapter: str,
+) -> bool {
+    if !vt_is_valid_broker_host(host)
+        || port == 0u16
+        || scheme.len() == 0u64
+        || vt_has_ctl_crlf_nul(scheme)
+        || !vt_is_valid_header_name(header)
+    {
+        return false
+    }
+    let n: u64 = broker.rules.len()
+    for i in 0u64..n {
+        if !std.crypto.ct_eq(broker.rules[i].secret_key, key) {
+            continue
+        }
+        if broker.rules[i].owner_adapter.len() > 0u64
+            && (caller_adapter.len() == 0u64 || broker.rules[i].owner_adapter != caller_adapter)
+        {
+            continue
+        }
+        if broker.rules[i].port != 0u16 && broker.rules[i].port != port {
+            continue
+        }
+        if broker.rules[i].exact_port > 0u16 && port != broker.rules[i].exact_port {
+            continue
+        }
+        if broker.rules[i].scheme.len() == 0u64
+            || !std.text.eq_ignore_ascii_case(broker.rules[i].scheme, scheme)
+        {
+            continue
+        }
+        if !vt_headers_contain_ci(broker.rules[i].allowed_headers, header) {
+            continue
+        }
+        if !vt_is_valid_broker_pattern(broker.rules[i].host_pattern) {
+            continue
+        }
+        if wrath_core.host_pattern_matches(broker.rules[i].host_pattern, host) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vt_lookup_secret_utf8(snap: VaultSnapshot, key: str) -> str fails { VaultError } {
+    let n: u64 = snap.entries.len()
+    for i in 0u64..n {
+        if std.crypto.ct_eq(snap.entries[i].key, key) {
+            let val_slice: [u8] = snap.entries[i].value.view_of()
+            let decoded: str = try {
+                std.text.from_utf8_slice(val_slice)?
+            } catch {
+                std.Malformed { .. } => fail VaultError.InvalidEnvelope { detail: "secret value is not valid utf-8" }
+            }
+            if vt_has_ctl_crlf_nul(decoded) {
+                std.text.zeroize(mut decoded)
+                fail VaultError.InvalidEnvelope { detail: "secret value contains CR/LF/NUL" }
+            }
+            return decoded
+        }
+    }
+    fail VaultError.SecretNotFound { key: key.clone() }
+}
+
+priv fn vt_wipe_injected(mut headers: Vec<InjectedHeader>) {
+    loop {
+        match headers.try_pop() {
+            Option.Some { value: item } => {
+                std.text.zeroize(mut item.value)
+            }
+            Option.None => break
+        }
+    }
+}
+
+priv fn vt_str_list_contains(list: Vec<str>, target: str) -> bool {
+    let n: u64 = list.len()
+    for i in 0u64..n {
+        if std.crypto.ct_eq(list[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Creates an empty EgressBroker with no allowed injections.
+pub fn broker_new() -> EgressBroker {
+    EgressBroker {
+        rules: Vec.new<BrokerRule>()
+    }
+}
+
+/// Registers an authorized host/header injection rule.
+pub fn broker_add_rule(mut broker: EgressBroker, move rule: BrokerRule) {
+    broker.rules.push(move rule)
+}
+
+/// Substitutes secret://<key> placeholders only when host, port, scheme, and header match a rule.
+pub fn broker_inject(
+    broker: EgressBroker,
+    snap: VaultSnapshot,
+    req: BrokerRequest,
+) -> BrokerInjection fails { VaultError } {
+    let n: u64 = req.headers.len()
+    if n != req.secret_refs.len() {
+        fail VaultError.InvalidPlaceholder { raw: "headers and secret_refs length mismatch" }
+    }
+    // Authorize every requested placeholder before reading any secret bytes from snap.
+    let keys: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let key: str = vt_parse_secret_ref(req.secret_refs[i])?
+        if !vt_broker_allows(broker, key, req.host, req.port, req.scheme, req.headers[i], req.caller_adapter) {
+            fail VaultError.BrokerDenied {
+                secret_key: key
+                host: req.host.clone()
+                header: req.headers[i].clone()
+            }
+        }
+        keys.push(move key)
+    }
+    let injected: Vec<InjectedHeader> = Vec.with_capacity<InjectedHeader>(n)
+    for i in 0u64..n {
+        let val_res: Result<str, VaultError> = try vt_lookup_secret_utf8(snap, keys[i])
+        let val: str = match val_res {
+            Result.Ok { value } => value
+            Result.Err { error } => {
+                vt_wipe_injected(mut injected)
+                fail error
+            }
+        }
+        let hdr = InjectedHeader {
+            name: req.headers[i].clone()
+            value: val
+        }
+        injected.push(move hdr)
+    }
+    BrokerInjection {
+        headers: move injected
+    }
+}
+
+/// Removes all declared secret field keys from a JSON object string before passing to an adapter.
+pub fn broker_strip_secret_keys(settings_json: str, secret_keys: Vec<str>) -> str fails { VaultError } {
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail VaultError.InvalidEnvelope { detail: "invalid settings json" }
+    }
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let out: std.json.ObjectBuilder = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                if !vt_str_list_contains(secret_keys, ks[i]) {
+                    out.push(ks[i], vs[i])
+                }
+            }
+            let cleaned: std.json.Value = std.json.ObjectBuilder.finish(move out)
+            std.json.encode<std.json.Value>(cleaned)
+        }
+        std.json.Value.Null => fail VaultError.InvalidEnvelope { detail: "settings json must be an object" }
+        std.json.Value.Bool { .. } => fail VaultError.InvalidEnvelope { detail: "settings json must be an object" }
+        std.json.Value.Number { .. } => fail VaultError.InvalidEnvelope { detail: "settings json must be an object" }
+        std.json.Value.Str { .. } => fail VaultError.InvalidEnvelope { detail: "settings json must be an object" }
+        std.json.Value.List { .. } => fail VaultError.InvalidEnvelope { detail: "settings json must be an object" }
+    }
+}

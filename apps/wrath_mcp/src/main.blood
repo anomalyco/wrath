@@ -1,0 +1,797 @@
+namespace wrath_mcp_bin
+
+/// Semantic version reported by wrath-mcp --version.
+pub const WRATH_MCP_VERSION: str = "0.1.0"
+
+priv const WM_DEFAULT_HOST: str = "127.0.0.1"
+priv const WM_DEFAULT_PORT: u16 = 8787u16
+priv const WM_HTTP_DEFAULT_PORT: u16 = 80u16
+priv const WM_HTTPS_DEFAULT_PORT: u16 = 443u16
+priv const WM_HTTP_SCHEME_LEN: u64 = 7u64
+priv const WM_HTTPS_SCHEME_LEN: u64 = 8u64
+priv const WM_MAX_PORT: u64 = 65535u64
+priv const WM_DEFAULT_TIMEOUT_MS: u64 = 60_000u64
+priv const WM_MAX_LINE_BYTES: u64 = 1_048_576u64
+priv const WM_MAX_CONFIG_BYTES: u64 = 33_554_432u64
+priv const WM_MISSING_TOKEN_MSG: str = "missing agent access token; set WRATH_AGENT_TOKEN or pass --token (the hub's own root/access token is never used)"
+priv const WM_V6_PLAIN_HTTP_MSG: str = "IPv6 literal '[::1]' is not supported for plain http:// (use 127.0.0.1 or localhost)"
+
+/// Parsed CLI options for the standalone wrath-mcp stdio bridge.
+@derive(Eq, Show)
+priv struct WmOptions {
+    host: str
+    port: u16
+    use_tls: bool = false
+    allow_insecure_http: bool = false
+    url: Option<str>
+    token: Option<str>
+    config_path: Option<str>
+    timeout_ms: u64
+    has_url: bool
+    has_token: bool
+    allow_privileged_dev: bool
+    enable_raw_bus: bool
+    show_version: bool
+    show_help: bool
+}
+
+/// Structured startup and stdio loop errors for wrath-mcp.
+@derive(Eq, Show)
+priv enum WmError {
+    InvalidArgs { detail: str }
+    ConfigFailed { detail: str }
+    IoFailed { detail: str }
+}
+
+/// Returns default connection options (http://127.0.0.1:8787, 60s timeout).
+priv fn wm_default_options() -> WmOptions {
+    WmOptions {
+        host: WM_DEFAULT_HOST
+        port: WM_DEFAULT_PORT
+        use_tls: false
+        allow_insecure_http: false
+        url: Option<str>.None
+        token: Option<str>.None
+        config_path: Option<str>.None
+        timeout_ms: WM_DEFAULT_TIMEOUT_MS
+        has_url: false
+        has_token: false
+        allow_privileged_dev: false
+        enable_raw_bus: false
+        show_version: false
+        show_help: false
+    }
+}
+
+/// Returns true if s contains CR, LF, or NUL bytes.
+priv fn wm_contains_ctl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if s contains ASCII whitespace bytes.
+priv fn wm_contains_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 || b == 32u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the first index of target byte in s, or None.
+priv fn wm_find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Parses a strict non-empty unsigned base-10 integer.
+priv fn wm_parse_u64_strict(raw: str, label: str) -> u64 fails { WmError } {
+    if raw.len() == 0u64 {
+        fail WmError.InvalidArgs { detail: "empty value for $label" }
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail WmError.InvalidArgs { detail: "invalid integer for $label: $raw" }
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail WmError.InvalidArgs { detail: "integer overflow for $label: $raw" }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Parses a TCP port in 1..=65535.
+priv fn wm_parse_port(raw: str, label: str) -> u16 fails { WmError } {
+    let p = wm_parse_u64_strict(raw, label)?
+    if p == 0u64 || p > WM_MAX_PORT {
+        fail WmError.InvalidArgs { detail: "port must be between 1 and 65535 for $label" }
+    }
+    p.to_u16()
+}
+
+/// Returns true if s starts with ASCII case-insensitive `prefix` (ASCII-only prefix).
+priv fn wm_starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let n = prefix.len()
+    if s.len() < n {
+        return false
+    }
+    for i in 0u64..n {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    std.text.eq_ignore_ascii_case(s[0u64..n].clone(), prefix)
+}
+
+/// Parses a bare IPv4 or IPv6 literal without failing.
+priv fn wm_try_parse_ip(raw: str) -> Option<std.sys.IpAddr> {
+    if raw.len() == 0u64 {
+        return Option<std.sys.IpAddr>.None
+    }
+    try {
+        .Some(std.sys.IpAddr.parse(raw)?)
+    } catch {
+        std.Malformed { .. } => Option<std.sys.IpAddr>.None
+    }
+}
+
+/// Returns true iff `v6` is the IPv6 loopback address `::1`.
+priv fn wm_is_v6_loopback_addr(v6: std.sys.Ipv6Addr) -> bool {
+    let o: [u8; 16] = v6.octets()
+    for i in 0u64..15u64 {
+        if o[i] != 0u8 {
+            return false
+        }
+    }
+    o[15u64] == 1u8
+}
+
+/// Trims whitespace, strips matching `[...]` brackets, and unwraps strictly IPv4-mapped
+/// IPv6 literals (`::ffff:0:0/96`) to canonical dotted-quad IPv4 text.
+priv fn wm_unwrap_host(host: str) -> str {
+    let trimmed = std.text.trim(host)
+    if trimmed.len() == 0u64 {
+        return ""
+    }
+    let inner: str = if std.text.starts_with(trimmed, "[") && std.text.ends_with(trimmed, "]") {
+        if trimmed.len() < 3u64 {
+            return trimmed
+        }
+        trimmed[1u64..trimmed.len() - 1u64].clone()
+    } else {
+        trimmed.clone()
+    }
+    match wm_try_parse_ip(inner) {
+        .Some(std.sys.IpAddr.V6(v6)) => {
+            let o: [u8; 16] = v6.octets()
+            let zero_prefix = true
+            for i in 0u64..10u64 {
+                if o[i] != 0u8 {
+                    zero_prefix = false
+                    break
+                }
+            }
+            if zero_prefix && o[10u64] == 0xFFu8 && o[11u64] == 0xFFu8 {
+                let v4 = std.sys.Ipv4Addr.from_octets([o[12u64], o[13u64], o[14u64], o[15u64]])
+                return v4.text()
+            }
+            inner
+        }
+        .Some(std.sys.IpAddr.V4(_)) | .None => inner
+    }
+}
+
+/// Returns true iff `host` (with optional `[...]` brackets) is the IPv6 loopback literal `::1`.
+priv fn wm_is_v6_loopback(host: str) -> bool {
+    let inner = wm_unwrap_host(host)
+    match wm_try_parse_ip(inner) {
+        .Some(std.sys.IpAddr.V6(v6)) => wm_is_v6_loopback_addr(v6)
+        .Some(std.sys.IpAddr.V4(_)) | .None => false
+    }
+}
+
+/// Returns true iff host is a literal loopback IP address (127.0.0.0/8, unwrapped
+/// ::ffff:127.0.0.0/8, or ::1), never a hostname such as localhost or a non-loopback mapped IP.
+priv fn wm_is_literal_loopback(host: str) -> bool {
+    let inner = wm_unwrap_host(host)
+    match wm_try_parse_ip(inner) {
+        .Some(std.sys.IpAddr.V4(v4)) => {
+            let o: [u8; 4] = v4.octets()
+            o[0u64] == 127u8
+        }
+        .Some(std.sys.IpAddr.V6(v6)) => wm_is_v6_loopback_addr(v6)
+        .None => false
+    }
+}
+
+/// Reads RUST_LOG (when set, non-empty, and free of control bytes) or falls back to "warn".
+/// Never fails on unrecognized directives, matching Rust's tracing_subscriber EnvFilter default.
+priv fn wm_resolve_rust_log() -> str needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("RUST_LOG") else {
+        return "warn"
+    }
+    if wm_contains_ctl(raw) {
+        return "warn"
+    }
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 || trimmed.len() > 256u64 {
+        return "warn"
+    }
+    std.text.ascii_lower_str(trimmed)
+}
+
+/// Normalizes wildcard bind hosts (0.0.0.0, :: -> 127.0.0.1) and unwraps IPv4-mapped IPv6 hosts.
+priv fn wm_normalize_connect_host(host: str) -> str {
+    let bare = wm_unwrap_host(host)
+    if bare == "0.0.0.0" || bare == "::" {
+        "127.0.0.1"
+    } else {
+        bare
+    }
+}
+
+/// Splits a host[:port] or [ipv6][:port] authority string.
+priv fn wm_split_authority(auth: str, default_port: u16, label: str) -> (str, u16) fails { WmError } {
+    let trimmed = std.text.trim(auth)
+    if trimmed.len() == 0u64 {
+        fail WmError.InvalidArgs { detail: "$label must include a host" }
+    }
+    if wm_contains_ctl(trimmed) || wm_contains_ws(trimmed) {
+        fail WmError.InvalidArgs { detail: "$label contains invalid whitespace or control characters" }
+    }
+    if trimmed.byte(0u64) == 91u8 {
+        let .Some(close) = wm_find_byte(trimmed, 93u8) else {
+            fail WmError.InvalidArgs { detail: "$label IPv6 host is missing closing bracket" }
+        }
+        let host_raw = trimmed[1u64..close].clone()
+        if host_raw.len() == 0u64 || wm_find_byte(host_raw, 91u8) is .Some(_) {
+            fail WmError.InvalidArgs { detail: "invalid IPv6 host in $label" }
+        }
+        let port_val: u16 = if close + 1u64 < trimmed.len() {
+            if trimmed.byte(close + 1u64) != 58u8 {
+                fail WmError.InvalidArgs { detail: "invalid port delimiter in $label" }
+            }
+            wm_parse_port(trimmed[close + 2u64..trimmed.len()].clone(), label)?
+        } else {
+            default_port
+        }
+        return (move host_raw, port_val)
+    }
+    if wm_find_byte(trimmed, 91u8) is .Some(_) || wm_find_byte(trimmed, 93u8) is .Some(_) {
+        fail WmError.InvalidArgs { detail: "unexpected bracket in $label" }
+    }
+    match wm_find_byte(trimmed, 58u8) {
+        .Some(colon) => {
+            let host_raw = trimmed[0u64..colon].clone()
+            if host_raw.len() == 0u64 {
+                fail WmError.InvalidArgs { detail: "$label must include a host" }
+            }
+            let port_val = wm_parse_port(trimmed[colon + 1u64..trimmed.len()].clone(), label)?
+            (move host_raw, port_val)
+        }
+        .None => (trimmed, default_port)
+    }
+}
+
+/// Validates an https:// or http:// origin URL and writes host, port, use_tls, and url into opts.
+priv fn wm_apply_url(mut opts: WmOptions, raw: str, label: str) fails { WmError } {
+    if raw.len() == 0u64 {
+        fail WmError.InvalidArgs { detail: "$label must not be empty" }
+    }
+    if wm_contains_ctl(raw) || wm_contains_ws(raw) {
+        fail WmError.InvalidArgs { detail: "$label contains invalid whitespace or control characters" }
+    }
+    let use_tls = false
+    let scheme_len: u64 = 0u64
+    let default_port: u16 = WM_HTTP_DEFAULT_PORT
+    if wm_starts_with_ascii_ci(raw, "https://") {
+        use_tls = true
+        scheme_len = WM_HTTPS_SCHEME_LEN
+        default_port = WM_HTTPS_DEFAULT_PORT
+    } else if wm_starts_with_ascii_ci(raw, "http://") {
+        use_tls = false
+        scheme_len = WM_HTTP_SCHEME_LEN
+        default_port = WM_HTTP_DEFAULT_PORT
+    } else {
+        fail WmError.InvalidArgs { detail: "$label must start with https:// or http://" }
+    }
+    let rest = raw[scheme_len..raw.len()].clone()
+    if wm_find_byte(rest, 63u8) is .Some(_)
+        || wm_find_byte(rest, 35u8) is .Some(_)
+        || wm_find_byte(rest, 92u8) is .Some(_)
+    {
+        fail WmError.InvalidArgs { detail: "$label must not include query, fragment, or backslash" }
+    }
+    let auth = match wm_find_byte(rest, 47u8) {
+        .Some(slash) => {
+            if slash + 1u64 != rest.len() {
+                fail WmError.InvalidArgs { detail: "$label must not include a path" }
+            }
+            rest[0u64..slash].clone()
+        }
+        .None => rest.clone()
+    }
+    if wm_find_byte(auth, 64u8) is .Some(_) {
+        fail WmError.InvalidArgs { detail: "$label must not contain embedded credentials; use --token" }
+    }
+    let (host_raw, port_val) = wm_split_authority(auth, default_port, label)?
+    opts.host = wm_unwrap_host(host_raw)
+    opts.port = port_val
+    opts.use_tls = use_tls
+    opts.url = .Some(raw.clone())
+}
+
+/// Validates and stores a bearer token without echoing its value in errors.
+priv fn wm_apply_token(mut opts: WmOptions, raw: str, label: str) fails { WmError } {
+    if wm_contains_ctl(raw) {
+        fail WmError.InvalidArgs { detail: "$label contains invalid control characters" }
+    }
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail WmError.InvalidArgs { detail: "$label must not be empty" }
+    }
+    opts.token = .Some(move trimmed)
+}
+
+/// Reads the next argv element for a value-taking flag.
+priv fn wm_next_arg(args: Vec<str>, idx: u64, flag: str) -> str fails { WmError } {
+    if idx + 1u64 >= args.len() {
+        fail WmError.InvalidArgs { detail: "missing value for $flag" }
+    }
+    args[idx + 1u64].clone()
+}
+
+/// Parses CLI argv (excluding argv[0]) into WmOptions.
+priv fn wm_parse_args(args: Vec<str>) -> WmOptions fails { WmError } {
+    let opts = wm_default_options()
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let tok = args[i].clone()
+        if tok == "--version" || tok == "-V" {
+            opts.show_version = true
+            i += 1u64
+        } else if tok == "--help" || tok == "-h" {
+            opts.show_help = true
+            i += 1u64
+        } else if tok == "--url" {
+            let val = wm_next_arg(args, i, "--url")?
+            wm_apply_url(mut opts, val, "--url")?
+            opts.has_url = true
+            i += 2u64
+        } else if std.text.starts_with(tok, "--url=") {
+            wm_apply_url(mut opts, tok[6u64..tok.len()].clone(), "--url")?
+            opts.has_url = true
+            i += 1u64
+        } else if tok == "--token" {
+            let val = wm_next_arg(args, i, "--token")?
+            wm_apply_token(mut opts, val, "--token")?
+            opts.has_token = true
+            i += 2u64
+        } else if std.text.starts_with(tok, "--token=") {
+            wm_apply_token(mut opts, tok[8u64..tok.len()].clone(), "--token")?
+            opts.has_token = true
+            i += 1u64
+        } else if tok == "--config" {
+            let val = wm_next_arg(args, i, "--config")?
+            if val.len() == 0u64 || wm_contains_ctl(val) {
+                fail WmError.InvalidArgs { detail: "invalid --config path" }
+            }
+            opts.config_path = .Some(move val)
+            i += 2u64
+        } else if std.text.starts_with(tok, "--config=") {
+            let val = tok[9u64..tok.len()].clone()
+            if val.len() == 0u64 || wm_contains_ctl(val) {
+                fail WmError.InvalidArgs { detail: "invalid --config path" }
+            }
+            opts.config_path = .Some(move val)
+            i += 1u64
+        } else if tok == "--timeout-ms" {
+            let val = wm_next_arg(args, i, "--timeout-ms")?
+            opts.timeout_ms = wm_parse_u64_strict(val, "--timeout-ms")?
+            i += 2u64
+        } else if std.text.starts_with(tok, "--timeout-ms=") {
+            opts.timeout_ms = wm_parse_u64_strict(tok[13u64..tok.len()].clone(), "--timeout-ms")?
+            i += 1u64
+        } else if tok == "--allow-insecure-http" {
+            opts.allow_insecure_http = true
+            i += 1u64
+        } else if tok == "--allow-privileged-dev" {
+            opts.allow_privileged_dev = true
+            i += 1u64
+        } else if tok == "--enable-raw-bus" {
+            opts.enable_raw_bus = true
+            i += 1u64
+        } else if std.text.starts_with(tok, "-") {
+            fail WmError.InvalidArgs { detail: "unknown flag: $tok" }
+        } else {
+            pos.push(move tok)
+            i += 1u64
+        }
+    }
+    if !opts.show_help && pos.len() > 0u64 {
+        fail WmError.InvalidArgs { detail: "unexpected argument: ${pos[0u64]}" }
+    }
+    if opts.timeout_ms == 0u64 {
+        opts.timeout_ms = WM_DEFAULT_TIMEOUT_MS
+    }
+    opts
+}
+
+/// Returns true only for explicitly allowlisted env vars permitted during wrath.toml interpolation.
+priv fn wm_is_allowed_config_env(name: str) -> bool {
+    name == "HOME"
+        || name == "XDG_CONFIG_HOME"
+        || name == "XDG_DATA_HOME"
+        || name == "WRATH_HOST"
+        || name == "WRATH_PORT"
+        || name == "WRATH_BIND_ADDR"
+        || name == "WRATH_URL"
+        || name == "WRATH_DATA_DIR"
+        || name == "WRATH_CONFIG"
+}
+
+/// Collects env values for all ${VAR} and ${VAR:-default} placeholders in text via
+/// `wrath_store.hub_toml_collect_env_names` (unset or non-allowlisted vars map to "").
+priv fn wm_collect_toml_env(text: str) -> Vec<(str, str)> needs { std.sys.Env } {
+    let names = wrath_store.hub_toml_collect_env_names(text)
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(names.len())
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let val = if !wm_is_allowed_config_env(name) {
+            ""
+        } else {
+            match std.sys.Env.var(name) {
+                .Some(v) => v
+                .None => ""
+            }
+        }
+        let k = name.clone()
+        out.push((move k, move val))
+    }
+    out
+}
+
+/// Reads a bounded regular non-symlink UTF-8 file via std.sys.Fs.
+priv fn wm_read_file_nofollow(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { WmError } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail WmError.ConfigFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail WmError.ConfigFailed { detail: "symlink refused: $path" }
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            fail WmError.ConfigFailed { detail: "$ep: ${kind.message()}" }
+        }
+    }
+    if raw.len() > max_bytes {
+        fail WmError.ConfigFailed { detail: "$path exceeds $max_bytes byte limit" }
+    }
+    try {
+        std.bytes.Bytes.into_str(move raw)?
+    } catch {
+        std.Malformed { at } => {
+            fail WmError.ConfigFailed { detail: "$path is not valid UTF-8 at byte $at" }
+        }
+    }
+}
+
+/// Probes trusted default wrath.toml locations for hub address discovery only (never reads tokens
+/// and never loads `./wrath.toml` from CWD to prevent bearer exfiltration in untrusted checkouts).
+priv fn wm_discover_config_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let cands: Vec<str> = ["/etc/wrath/wrath.toml"]
+    if std.sys.Env.var("HOME") is .Some(home_raw) {
+        let home = std.text.trim(home_raw)
+        if home.len() > 0u64 && home.byte(0u64) == '/' {
+            cands.push(wm_join_path(home, ".config/wrath/wrath.toml"))
+        }
+    }
+    for i in 0u64..cands.len() {
+        let p = cands[i].clone()
+        let exists = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            return .Some(move p)
+        }
+    }
+    Option<str>.None
+}
+
+/// Joins a directory and leaf name without duplicate slashes.
+priv fn wm_join_path(dir: str, leaf: str) -> str {
+    let end = dir.len()
+    while end > 1u64 && dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        leaf.clone()
+    } else {
+        let base = dir[0u64..end].clone()
+        if base == "/" { "/$leaf" } else { "$base/$leaf" }
+    }
+}
+
+/// Decodes a JSON-encoded string from FullHubConfig.extra_sections if present.
+priv fn wm_extra_str(extras: Vec<wrath_store.ConfigKv>, key: str) -> Option<str> {
+    let .Some(encoded) = wrath_store.hub_kv_get(extras, key) else {
+        return Option<str>.None
+    }
+    try {
+        .Some(std.json.decode<str>(encoded)?)
+    } catch {
+        std.json.Bad { .. } => Option<str>.None
+    }
+}
+
+/// Applies --token/WRATH_AGENT_TOKEN (required), WRATH_URL, and address-only config discovery.
+/// Never reads WRATH_TOKEN, WRATH_BEARER_TOKEN, WRATH_ROOT_TOKEN, or hub root/access tokens.
+priv fn wm_resolve_options(base: WmOptions) -> WmOptions needs { std.sys.Fs, std.sys.Env } fails { WmError } {
+    let opts = base.clone()
+    let env_has_url = false
+
+    if !opts.has_token {
+        if std.sys.Env.var("WRATH_AGENT_TOKEN") is .Some(env_tok) {
+            if wm_contains_ctl(env_tok) {
+                fail WmError.InvalidArgs { detail: "WRATH_AGENT_TOKEN contains invalid control characters" }
+            }
+            let trimmed = std.text.trim(env_tok)
+            if trimmed.len() > 0u64 {
+                wm_apply_token(mut opts, trimmed, "WRATH_AGENT_TOKEN")?
+            }
+        }
+    }
+
+    let has_valid_token = match opts.token {
+        .Some(tok) => std.text.trim(tok).len() > 0u64
+        .None => false
+    }
+    if !has_valid_token {
+        fail WmError.InvalidArgs { detail: WM_MISSING_TOKEN_MSG }
+    }
+
+    if !opts.has_url {
+        if std.sys.Env.var("WRATH_URL") is .Some(env_url) {
+            let trimmed = std.text.trim(env_url)
+            if trimmed.len() > 0u64 {
+                wm_apply_url(mut opts, trimmed, "WRATH_URL")?
+                env_has_url = true
+            }
+        }
+    }
+
+    let explicit_cfg: Option<str> = match opts.config_path {
+        .Some(p) => .Some(p.clone())
+        .None => match std.sys.Env.var("WRATH_CONFIG") {
+            .Some(p) => {
+                let t = std.text.trim(p)
+                if t.len() > 0u64 { .Some(move t) } else { Option<str>.None }
+            }
+            .None => Option<str>.None
+        }
+    }
+    let cfg_path_opt: Option<str> = match explicit_cfg {
+        .Some(p) => .Some(move p)
+        .None => {
+            if !opts.has_url && !env_has_url {
+                wm_discover_config_path()
+            } else {
+                Option<str>.None
+            }
+        }
+    }
+
+    if cfg_path_opt is .Some(cfg_path) {
+        let text = wm_read_file_nofollow(cfg_path, WM_MAX_CONFIG_BYTES)?
+        let env_pairs = wm_collect_toml_env(text)
+        let full = try {
+            wrath_store.hub_toml_parse(text, env_pairs)?
+        } catch {
+            err => fail WmError.ConfigFailed { detail: "failed to parse $cfg_path: ${std.text.show(err)}" }
+        }
+        let defaults = wrath_store.daemon_cfg_default()
+        let bind_raw = full.daemon.bind_addr.clone()
+        if bind_raw == defaults.bind_addr {
+            if wm_extra_str(full.extra_sections, "bind_addr") is .Some(fb) {
+                if std.text.trim(fb).len() > 0u64 {
+                    bind_raw = fb
+                }
+            }
+        }
+        if !opts.has_url && !env_has_url {
+            let (raw_host, port_val) = wm_split_authority(bind_raw, WM_DEFAULT_PORT, "daemon.bind_addr")?
+            opts.host = wm_normalize_connect_host(raw_host)
+            opts.port = port_val
+        }
+    }
+
+    let norm_host = wm_unwrap_host(opts.host)
+    opts.host = move norm_host
+    if !opts.use_tls && wm_is_v6_loopback(opts.host) {
+        fail WmError.InvalidArgs { detail: WM_V6_PLAIN_HTTP_MSG }
+    }
+    if !opts.use_tls && !wrath_sdk.is_loopback_host(opts.host, true) && !opts.allow_insecure_http {
+        fail WmError.InvalidArgs {
+            detail: "refusing plaintext http:// to non-loopback host '${opts.host}'; use https:// or pass --allow-insecure-http"
+        }
+    }
+
+    if (opts.allow_privileged_dev || opts.enable_raw_bus) && !wm_is_literal_loopback(opts.host) {
+        fail WmError.InvalidArgs {
+            detail: "developer flags require a literal loopback hub address"
+        }
+    }
+
+    opts
+}
+
+/// Returns formatted usage text for wrath-mcp.
+priv fn wm_usage_text() -> str {
+    let out: str = ""
+    out.push("Usage: wrath-mcp [OPTIONS]\n")
+    out.push("\n")
+    out.push("Options:\n")
+    out.push("  --url <url>          Hub base URL (or WRATH_URL, default: http://127.0.0.1:8787)\n")
+    out.push("  --token <token>      Agent bearer token (or WRATH_AGENT_TOKEN; required)\n")
+    out.push("  --config <path>      Path to wrath.toml (address/bind_addr discovery only)\n")
+    out.push("  --timeout-ms <ms>    HTTP request timeout in ms (default: 60000)\n")
+    out.push("  --allow-insecure-http\n")
+    out.push("                       Allow plaintext http:// to non-loopback hub hosts\n")
+    out.push("  --allow-privileged-dev\n")
+    out.push("                       Ask a loopback-only hub to run an Admin/Family token as an isolated agent\n")
+    out.push("  --enable-raw-bus     Enable technical bus tools on a literal loopback hub (agent permissions still apply)\n")
+    out.push("  -V, --version        Print version and exit\n")
+    out.push("  -h, --help           Print this help text and exit\n")
+    out
+}
+
+/// Maps WmError to Rust wrath-mcp's exit codes (2 usage/config/missing-token, 1 runtime/I/O).
+priv fn wm_exit_code_for_error(err: WmError) -> u8 {
+    match err {
+        WmError.InvalidArgs { .. }
+        | WmError.ConfigFailed { .. } => 2u8
+        WmError.IoFailed { .. } => 1u8
+    }
+}
+
+/// Formats WmError into a single concise stderr line.
+priv fn wm_format_error(err: WmError) -> str {
+    let raw = match err {
+        WmError.InvalidArgs { detail } => detail.clone()
+        WmError.ConfigFailed { detail } => detail.clone()
+        WmError.IoFailed { detail } => detail.clone()
+    }
+    let clean = std.text.trim(std.text.replace(std.text.replace(raw, "\r", " "), "\n", " "))
+    "wrath-mcp: $clean"
+}
+
+/// Writes text to stdout, mapping I/O errors to WmError.IoFailed.
+priv fn wm_write_stdout(text: str) needs { std.sys.Stdio } fails { WmError } {
+    if text.len() == 0u64 {
+        return
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail WmError.IoFailed { detail: "stdout error: ${kind.message()}" }
+        }
+    }
+}
+
+/// Collects all CLI arguments after argv[0].
+priv fn wm_collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(a) {
+        out.push(move a)
+        i += 1u64
+    }
+    out
+}
+
+/// Runs the newline-delimited JSON-RPC 2.0 stdio loop against WmHub.
+priv fn wm_serve_stdio(mut sess: WmSession) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, WmHub }
+    fails { WmError }
+{
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(WM_MAX_LINE_BYTES))
+    while true {
+        let next_line: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                fail WmError.IoFailed { detail: "stdin error on $path: ${kind.message()}" }
+            }
+            std.Malformed { at } => {
+                fail WmError.IoFailed { detail: "invalid UTF-8 on stdin at byte $at" }
+            }
+            std.io.TooLong { .. } => {
+                fail WmError.IoFailed { detail: "stdin line exceeds 1 MiB limit" }
+            }
+        }
+        let .Some(line) = next_line else { break }
+        let trimmed = std.text.trim(line)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        if wm_handle_line(mut sess, trimmed, now_ns) is .Some(reply) {
+            wm_write_stdout(reply)?
+            wm_write_stdout("\n")?
+        }
+    }
+    0u8
+}
+
+/// Runs wrath-mcp using the provided host services and WmHub transport.
+priv fn wm_run_entry() -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, WmHub }
+{
+    let raw_args = wm_collect_args()
+    try {
+        let parsed = wm_parse_args(raw_args)?
+        if parsed.show_help {
+            wm_write_stdout(wm_usage_text())?
+            return 0u8
+        }
+        if parsed.show_version {
+            wm_write_stdout("wrath-mcp $WRATH_MCP_VERSION\n")?
+            return 0u8
+        }
+        let resolved = wm_resolve_options(parsed)?
+        let _log_filter = wm_resolve_rust_log()
+        let sess = wm_session_new(resolved.host, resolved.port, resolved.token, resolved.timeout_ms)
+        sess.use_tls = resolved.use_tls
+        sess.allow_insecure_http = resolved.allow_insecure_http
+        sess.allow_privileged_dev = resolved.allow_privileged_dev
+        sess.enable_raw_bus = resolved.enable_raw_bus
+        wm_serve_stdio(mut sess)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln(wm_format_error(err))
+            wm_exit_code_for_error(err)
+        }
+    }
+}
+
+/// Native standalone wrath-mcp binary entry point.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        wrath_hw.WrathHwSys,
+        WmNetHub,
+    } {
+        wm_run_entry()
+    }
+}

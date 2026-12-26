@@ -1,0 +1,782 @@
+namespace wrath_core
+
+priv fn kg_t_id(n: u64) -> Uuid128 {
+    uuid_new(0u64, n)
+}
+
+priv fn kg_t_thing_id(n: u64) -> ThingId {
+    ThingId { id: kg_t_id(n) }
+}
+
+priv fn kg_t_path(raw: str) -> ThingPath {
+    ThingPath { raw: raw.clone() }
+}
+
+priv fn kg_t_glob(raw: str) -> PathGlob {
+    PathGlob { raw: raw.clone() }
+}
+
+priv fn kg_t_schema(name: str, major: u16) -> SchemaName {
+    SchemaName { name: name.clone(), major: major }
+}
+
+priv fn kg_t_empty_constraints() -> GrantConstraints {
+    GrantConstraints {
+        max_per_window: Option<u32>.None
+        window_ns: Option<i64>.None
+        deny_tainted: false
+        payload_hash_hex: Option<str>.None
+        max_hops: Option<u16>.None
+    }
+}
+
+priv fn kg_t_grant(
+    id: u64,
+    principal: str,
+    effect: GrantEffect,
+    action: BusAction,
+    path: str,
+    move schema: SchemaPattern,
+    expires_at_ns: Option<i64>,
+) -> Grant {
+    Grant {
+        id: kg_t_id(id)
+        principal_id: principal.clone()
+        issued_by: "system"
+        parent_grant: Option<Uuid128>.None
+        effect: effect
+        action: action
+        path: kg_t_glob(path)
+        schema: move schema
+        expires_at_ns: expires_at_ns
+        constraints: kg_t_empty_constraints()
+    }
+}
+
+priv fn kg_t_record(id: u64, owner: str, path: str) -> ThingRecord {
+    ThingRecord {
+        thing_id: kg_t_thing_id(id)
+        owner_id: owner.clone()
+        path: kg_t_path(path)
+        aliases: Vec.new<ThingPath>()
+        schemas_emitted: Vec.new<SchemaName>()
+        schemas_accepted: Vec.new<SchemaName>()
+        mounted_at_ns: 100i64
+    }
+}
+
+// --- SchemaState tests ---
+
+test "kg_schema_state_register_get_and_critical" {
+    let ss = schema_state_new()
+    let on_off = kg_t_schema("on_off", 1u16)
+    let lock = kg_t_schema("lock", 1u16)
+    assert !schema_exists(ss, on_off)
+    assert schema_get(ss, on_off) is .None
+    assert !schema_is_critical(ss, lock)
+
+    let e1 = SchemaEntry {
+        schema: on_off.clone()
+        retention: wrath_traits.Retention.Retained
+        safety: wrath_traits.SafetyClass.Standard
+        untrusted_origin: false
+    }
+    schema_register(mut ss, move e1)?
+    assert schema_exists(ss, on_off)
+    assert !schema_is_critical(ss, on_off)
+    assert schema_get(ss, on_off) is .Some(v) && v.safety == wrath_traits.SafetyClass.Standard
+
+    let e2 = SchemaEntry {
+        schema: lock.clone()
+        retention: wrath_traits.Retention.Retained
+        safety: wrath_traits.SafetyClass.Critical
+        untrusted_origin: false
+    }
+    schema_register(mut ss, move e2)?
+    assert schema_is_critical(ss, lock)
+
+    let dup = SchemaEntry {
+        schema: lock.clone()
+        retention: wrath_traits.Retention.Transient
+        safety: wrath_traits.SafetyClass.Standard
+        untrusted_origin: false
+    }
+    let dup_err: Option<CoreError> = try {
+        schema_register(mut ss, move dup)?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert dup_err is .Some(CoreError.DuplicateSchema { .. })
+    assert schema_is_critical(ss, lock)
+}
+
+// --- PathState tests ---
+
+test "kg_path_state_mount_alias_rename_unmount" {
+    let ps = path_state_new()
+    let r1 = kg_t_record(1u64, "adapter-a", "/room/lamp")
+    path_mount(mut ps, move r1)?
+
+    assert path_get(ps, kg_t_path("/room/lamp")) is .Some(v) && v.thing_id == kg_t_thing_id(1u64)
+    assert path_resolve_id(ps, kg_t_thing_id(1u64)) is .Some(v) && v.path.raw == "/room/lamp"
+
+    // Duplicate path rejected.
+    let r_dup_path = kg_t_record(2u64, "adapter-a", "/room/lamp")
+    let e_dp: Option<CoreError> = try {
+        path_mount(mut ps, move r_dup_path)?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert e_dp is .Some(CoreError.PathAlreadyMounted { .. })
+
+    // Duplicate thing_id rejected.
+    let r_dup_id = kg_t_record(1u64, "adapter-a", "/room/other")
+    let e_di: Option<CoreError> = try {
+        path_mount(mut ps, move r_dup_id)?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert e_di is .Some(CoreError.PathAlreadyMounted { .. })
+    assert path_get(ps, kg_t_path("/room/other")) is .None
+
+    // Alias mount and lookup.
+    path_mount_alias(mut ps, kg_t_thing_id(1u64), kg_t_path("/aliases/lamp"))?
+    assert path_get(ps, kg_t_path("/aliases/lamp")) is .Some(v) && v.thing_id == kg_t_thing_id(1u64)
+
+    // Alias for unknown thing rejected.
+    let e_nf: Option<CoreError> = try {
+        path_mount_alias(mut ps, kg_t_thing_id(99u64), kg_t_path("/aliases/x"))?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert e_nf is .Some(CoreError.ThingNotFound { .. })
+
+    // Rename primary path; alias still resolves to updated record.
+    path_rename(mut ps, kg_t_path("/room/lamp"), kg_t_path("/living/lamp"))?
+    assert path_get(ps, kg_t_path("/room/lamp")) is .None
+    assert path_get(ps, kg_t_path("/living/lamp")) is .Some(v) && v.path.raw == "/living/lamp"
+    assert path_get(ps, kg_t_path("/aliases/lamp")) is .Some(v) && v.path.raw == "/living/lamp"
+
+    // Rename alias path.
+    path_rename(mut ps, kg_t_path("/aliases/lamp"), kg_t_path("/aliases/main"))?
+    assert path_get(ps, kg_t_path("/aliases/lamp")) is .None
+    assert path_get(ps, kg_t_path("/aliases/main")) is .Some(v) && v.thing_id == kg_t_thing_id(1u64)
+
+    // Rename to occupied path fails without mutation.
+    let e_occ: Option<CoreError> = try {
+        path_rename(mut ps, kg_t_path("/living/lamp"), kg_t_path("/aliases/main"))?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert e_occ is .Some(CoreError.PathAlreadyMounted { .. })
+    assert path_get(ps, kg_t_path("/living/lamp")) is .Some(_)
+
+    // Unmount via alias removes primary and all aliases.
+    let removed = path_unmount(mut ps, kg_t_path("/aliases/main"))?
+    assert removed.thing_id == kg_t_thing_id(1u64)
+    assert removed.path.raw == "/living/lamp"
+    assert path_get(ps, kg_t_path("/living/lamp")) is .None
+    assert path_get(ps, kg_t_path("/aliases/main")) is .None
+    assert path_resolve_id(ps, kg_t_thing_id(1u64)) is .None
+}
+
+test "kg_path_state_unmount_owned_by_sorted" {
+    let ps = path_state_new()
+    let r1 = kg_t_record(1u64, "owner-a", "/z/lamp")
+    let r2 = kg_t_record(2u64, "owner-b", "/m/lock")
+    let r3 = kg_t_record(3u64, "owner-a", "/a/fan")
+    path_mount(mut ps, move r1)?
+    path_mount(mut ps, move r2)?
+    path_mount(mut ps, move r3)?
+    path_mount_alias(mut ps, kg_t_thing_id(1u64), kg_t_path("/alias/z"))?
+
+    let removed = path_unmount_owned_by(mut ps, "owner-a")
+    assert removed.len() == 2u64
+    assert removed[0].path.raw == "/a/fan"
+    assert removed[1].path.raw == "/z/lamp"
+    assert path_get(ps, kg_t_path("/alias/z")) is .None
+    assert path_get(ps, kg_t_path("/m/lock")) is .Some(_)
+}
+
+test "kg_path_state_mount_with_conflicting_aliases_is_atomic" {
+    let ps = path_state_new()
+    let r1 = kg_t_record(1u64, "a", "/existing")
+    path_mount(mut ps, move r1)?
+
+    let r2 = kg_t_record(2u64, "a", "/new")
+    let ok_alias = kg_t_path("/new-alias")
+    let bad_alias = kg_t_path("/existing")
+    r2.aliases.push(move ok_alias)
+    r2.aliases.push(move bad_alias)
+
+    let err_opt: Option<CoreError> = try {
+        path_mount(mut ps, move r2)?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert err_opt is .Some(CoreError.PathAlreadyMounted { .. })
+    assert path_get(ps, kg_t_path("/new")) is .None
+    assert path_get(ps, kg_t_path("/new-alias")) is .None
+}
+
+// --- GrantState tests ---
+
+test "kg_grant_add_expiry_and_duplicate" {
+    let gs = grant_state_new()
+    let g1 = kg_t_grant(1u64, "alice", GrantEffect.Allow, BusAction.Emit, "/home/*", SchemaPattern.Any, .Some(500i64))
+    grant_add(mut gs, move g1, 100i64)?
+
+    // Duplicate rejected.
+    let dup = kg_t_grant(1u64, "alice", GrantEffect.Allow, BusAction.Emit, "/home/*", SchemaPattern.Any, .Some(500i64))
+    let e_dup: Option<CoreError> = try {
+        grant_add(mut gs, move dup, 100i64)?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert e_dup is .Some(CoreError.DuplicateGrant { .. })
+
+    // Already expired (equal to now_ns) rejected.
+    let exp = kg_t_grant(2u64, "alice", GrantEffect.Allow, BusAction.Emit, "/home/*", SchemaPattern.Any, .Some(100i64))
+    let e_exp: Option<CoreError> = try {
+        grant_add(mut gs, move exp, 100i64)?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert e_exp is .Some(CoreError.GrantExpired { .. })
+}
+
+test "kg_grant_evaluate_precedence_expiry_and_taint" {
+    let gs = grant_state_new()
+    let p = kg_t_path("/home/lamp")
+    let s = kg_t_schema("on_off", 1u16)
+
+    // Default deny.
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 100i64) == GrantEffect.Deny
+
+    // Allow with deny_tainted = true.
+    let g_allow = kg_t_grant(1u64, "alice", GrantEffect.Allow, BusAction.Request, "/home/**", SchemaPattern.Any, .Some(1000i64))
+    g_allow.constraints.deny_tainted = true
+    grant_add(mut gs, move g_allow, 100i64)?
+
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 500i64) == GrantEffect.Allow
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.ExternalUntrusted, 500i64) == GrantEffect.Deny
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 1000i64) == GrantEffect.Deny
+
+    // Ask overrides Allow.
+    let g_ask = kg_t_grant(2u64, "alice", GrantEffect.Ask, BusAction.Request, "/home/*", SchemaPattern.Family { name: "on_off" }, Option<i64>.None)
+    grant_add(mut gs, move g_ask, 100i64)?
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 500i64) == GrantEffect.Ask
+
+    // Deny overrides Ask and Allow even when tainted and deny_tainted is true.
+    let g_deny = kg_t_grant(3u64, "alice", GrantEffect.Deny, BusAction.Request, "/home/lamp", SchemaPattern.Exact { schema: s.clone() }, .Some(600i64))
+    g_deny.constraints.deny_tainted = true
+    grant_add(mut gs, move g_deny, 100i64)?
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 500i64) == GrantEffect.Deny
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.LlmGenerated, 500i64) == GrantEffect.Deny
+
+    // Once Deny expires at 600, Ask applies again.
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 600i64) == GrantEffect.Ask
+}
+
+test "kg_grant_delegate_monotonic_attenuation" {
+    let gs = grant_state_new()
+    let parent = kg_t_grant(10u64, "alice", GrantEffect.Allow, BusAction.Request, "/home/**", SchemaPattern.Prefix { prefix: "light" }, .Some(1000i64))
+    parent.constraints.deny_tainted = true
+    parent.constraints.max_hops = .Some(4u16)
+    parent.constraints.max_per_window = .Some(20u32)
+    grant_add(mut gs, move parent, 100i64)?
+
+    // Valid attenuated child (parent_grant left None -> filled in).
+    let child = kg_t_grant(20u64, "bob", GrantEffect.Ask, BusAction.Request, "/home/lamp", SchemaPattern.Exact { schema: kg_t_schema("light.dim", 1u16) }, .Some(800i64))
+    child.constraints.deny_tainted = true
+    child.constraints.max_hops = .Some(2u16)
+    child.constraints.max_per_window = .Some(10u32)
+    grant_delegate(mut gs, kg_t_id(10u64), move child, 100i64)?
+    assert gs.by_id.get_view(kg_t_id(20u64)) is .Some(v) && v.parent_grant == .Some(kg_t_id(10u64))
+
+    // Escalation: Ask -> Allow.
+    let bad_eff = kg_t_grant(21u64, "carol", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Exact { schema: kg_t_schema("light.dim", 1u16) }, .Some(700i64))
+    bad_eff.constraints.deny_tainted = true
+    bad_eff.constraints.max_hops = .Some(2u16)
+    bad_eff.constraints.max_per_window = .Some(10u32)
+    let e1: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(20u64), move bad_eff, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e1 is .Some(CoreError.GrantEscalation { .. })
+
+    // Escalation: different action.
+    let bad_act = kg_t_grant(22u64, "bob", GrantEffect.Allow, BusAction.Emit, "/home/lamp", SchemaPattern.Prefix { prefix: "light" }, .Some(800i64))
+    bad_act.constraints.deny_tainted = true
+    bad_act.constraints.max_hops = .Some(4u16)
+    bad_act.constraints.max_per_window = .Some(20u32)
+    let e2: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_act, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e2 is .Some(CoreError.GrantEscalation { .. })
+
+    // Escalation: wider path.
+    let bad_path = kg_t_grant(23u64, "bob", GrantEffect.Allow, BusAction.Request, "/**", SchemaPattern.Prefix { prefix: "light" }, .Some(800i64))
+    bad_path.constraints.deny_tainted = true
+    bad_path.constraints.max_hops = .Some(4u16)
+    bad_path.constraints.max_per_window = .Some(20u32)
+    let e3: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_path, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e3 is .Some(CoreError.GrantEscalation { .. })
+
+    // Escalation: wider schema.
+    let bad_schema = kg_t_grant(24u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Any, .Some(800i64))
+    bad_schema.constraints.deny_tainted = true
+    bad_schema.constraints.max_hops = .Some(4u16)
+    bad_schema.constraints.max_per_window = .Some(20u32)
+    let e4: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_schema, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e4 is .Some(CoreError.GrantEscalation { .. })
+
+    // Escalation: expiry exceeds parent or omitted.
+    let bad_exp = kg_t_grant(25u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Prefix { prefix: "light" }, .Some(1001i64))
+    bad_exp.constraints.deny_tainted = true
+    bad_exp.constraints.max_hops = .Some(4u16)
+    bad_exp.constraints.max_per_window = .Some(20u32)
+    let e5: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_exp, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e5 is .Some(CoreError.GrantEscalation { .. })
+
+    let bad_no_exp = kg_t_grant(26u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Prefix { prefix: "light" }, Option<i64>.None)
+    bad_no_exp.constraints.deny_tainted = true
+    bad_no_exp.constraints.max_hops = .Some(4u16)
+    bad_no_exp.constraints.max_per_window = .Some(20u32)
+    let e6: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_no_exp, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e6 is .Some(CoreError.GrantEscalation { .. })
+
+    // Escalation: dropping deny_tainted.
+    let bad_taint = kg_t_grant(27u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Prefix { prefix: "light" }, .Some(800i64))
+    bad_taint.constraints.max_hops = .Some(4u16)
+    bad_taint.constraints.max_per_window = .Some(20u32)
+    let e7: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_taint, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e7 is .Some(CoreError.GrantEscalation { .. })
+
+    // Escalation: max_hops / max_per_window looser.
+    let bad_hops = kg_t_grant(28u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Prefix { prefix: "light" }, .Some(800i64))
+    bad_hops.constraints.deny_tainted = true
+    bad_hops.constraints.max_hops = .Some(5u16)
+    bad_hops.constraints.max_per_window = .Some(20u32)
+    let e8: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_hops, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e8 is .Some(CoreError.GrantEscalation { .. })
+
+    let bad_rate = kg_t_grant(29u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Prefix { prefix: "light" }, .Some(800i64))
+    bad_rate.constraints.deny_tainted = true
+    bad_rate.constraints.max_hops = .Some(4u16)
+    bad_rate.constraints.max_per_window = Option<u32>.None
+    let e9: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(10u64), move bad_rate, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e9 is .Some(CoreError.GrantEscalation { .. })
+
+    // Cannot delegate from Deny grant.
+    let deny_root = kg_t_grant(30u64, "alice", GrantEffect.Deny, BusAction.Request, "/home/**", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move deny_root, 100i64)?
+    let from_deny = kg_t_grant(31u64, "bob", GrantEffect.Deny, BusAction.Request, "/home/lamp", SchemaPattern.Any, Option<i64>.None)
+    let e10: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(30u64), move from_deny, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e10 is .Some(CoreError.GrantEscalation { .. })
+}
+
+test "kg_grant_cascading_revoke_and_revoke_all_for" {
+    let gs = grant_state_new()
+    let g1 = kg_t_grant(5u64, "alice", GrantEffect.Allow, BusAction.Emit, "/**", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move g1, 0i64)?
+    let g2 = kg_t_grant(2u64, "bob", GrantEffect.Allow, BusAction.Emit, "/a/**", SchemaPattern.Any, Option<i64>.None)
+    grant_delegate(mut gs, kg_t_id(5u64), move g2, 0i64)?
+    let g3 = kg_t_grant(9u64, "carol", GrantEffect.Allow, BusAction.Emit, "/a/b", SchemaPattern.Any, Option<i64>.None)
+    grant_delegate(mut gs, kg_t_id(2u64), move g3, 0i64)?
+    let unrelated = kg_t_grant(1u64, "dave", GrantEffect.Allow, BusAction.Emit, "/x", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move unrelated, 0i64)?
+
+    let removed = grant_revoke(mut gs, kg_t_id(5u64))?
+    assert removed.len() == 3u64
+    assert removed[0] == kg_t_id(2u64)
+    assert removed[1] == kg_t_id(5u64)
+    assert removed[2] == kg_t_id(9u64)
+    assert gs.by_id.len() == 1u64
+    assert gs.by_id.contains(kg_t_id(1u64))
+
+    let nf: Option<CoreError> = try { let _ = grant_revoke(mut gs, kg_t_id(5u64))?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert nf is .Some(CoreError.GrantNotFound { .. })
+
+    let child_of_dave = kg_t_grant(7u64, "eve", GrantEffect.Allow, BusAction.Emit, "/x", SchemaPattern.Any, Option<i64>.None)
+    grant_delegate(mut gs, kg_t_id(1u64), move child_of_dave, 0i64)?
+    let all_dave = grant_revoke_all_for(mut gs, "dave")
+    assert all_dave.len() == 2u64
+    assert all_dave[0] == kg_t_id(1u64)
+    assert all_dave[1] == kg_t_id(7u64)
+    assert gs.by_id.is_empty()
+}
+
+test "kg_grant_add_revoking_deny" {
+    let gs = grant_state_new()
+    let g_sub = kg_t_grant(1u64, "alice", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move g_sub, 0i64)?
+    let g_desc = kg_t_grant(2u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Any, Option<i64>.None)
+    grant_delegate(mut gs, kg_t_id(1u64), move g_desc, 0i64)?
+    let g_broader = kg_t_grant(3u64, "alice", GrantEffect.Allow, BusAction.Request, "/**", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move g_broader, 0i64)?
+    let g_other_act = kg_t_grant(4u64, "alice", GrantEffect.Allow, BusAction.Emit, "/home/lamp", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move g_other_act, 0i64)?
+
+    // Non-Deny rejected.
+    let bad = kg_t_grant(50u64, "alice", GrantEffect.Allow, BusAction.Request, "/home/**", SchemaPattern.Any, Option<i64>.None)
+    let e_bad: Option<CoreError> = try { let _ = grant_add_revoking_deny(mut gs, move bad, 0i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e_bad is .Some(CoreError.GrantEscalation { .. })
+
+    let deny = kg_t_grant(10u64, "alice", GrantEffect.Deny, BusAction.Request, "/home/**", SchemaPattern.Any, Option<i64>.None)
+    let removed = grant_add_revoking_deny(mut gs, move deny, 0i64)?
+    assert removed.len() == 2u64
+    assert removed[0] == kg_t_id(1u64)
+    assert removed[1] == kg_t_id(2u64)
+    assert gs.by_id.contains(kg_t_id(3u64))
+    assert gs.by_id.contains(kg_t_id(4u64))
+    assert gs.by_id.contains(kg_t_id(10u64))
+}
+
+// --- HostPattern / EgressRule tests ---
+
+test "kg_host_pattern_parse_and_text_roundtrip" {
+    let p_lan = parse_host_pattern("  LOCAL-LAN ")?
+    assert p_lan == HostPattern.LocalLan
+    assert host_pattern_text(p_lan) == "local-lan"
+
+    let p_wc = parse_host_pattern("*.Example.COM")?
+    assert host_pattern_text(p_wc) == "*.example.com"
+    assert host_pattern_matches(p_wc, "api.example.com")
+    assert host_pattern_matches(p_wc, "a.b.EXAMPLE.com")
+    assert !host_pattern_matches(p_wc, "example.com")
+    assert !host_pattern_matches(p_wc, "badexample.com")
+    assert !host_pattern_matches(p_wc, ".example.com")
+
+    let p_exact = parse_host_pattern("Hub-01.Local")?
+    assert host_pattern_text(p_exact) == "hub-01.local"
+    assert host_pattern_matches(p_exact, "hub-01.local")
+    assert host_pattern_matches(p_exact, "HUB-01.LOCAL")
+    assert !host_pattern_matches(p_exact, "a.hub-01.local")
+
+    let p_v4 = parse_host_pattern("192.168.1.10")?
+    assert p_v4 == HostPattern.Ip { addr: "192.168.1.10" }
+    assert host_pattern_matches(p_v4, "192.168.1.10")
+    assert !host_pattern_matches(p_v4, "192.168.1.11")
+
+    let p_v6 = parse_host_pattern("2001:DB8::1")?
+    assert host_pattern_text(p_v6) == "2001:db8::1"
+    assert host_pattern_matches(p_v6, "2001:0db8:0000:0000:0000:0000:0000:0001")
+}
+
+test "kg_host_pattern_cidr_and_local_lan" {
+    let c4 = parse_host_pattern("10.20.0.0/16")?
+    assert host_pattern_matches(c4, "10.20.0.1")
+    assert host_pattern_matches(c4, "10.20.255.254")
+    assert !host_pattern_matches(c4, "10.21.0.1")
+    assert !host_pattern_matches(c4, "fe80::1")
+
+    let c6 = parse_host_pattern("fe80::/10")?
+    assert host_pattern_matches(c6, "fe80::1")
+    assert host_pattern_matches(c6, "febf::ffff")
+    assert !host_pattern_matches(c6, "fec0::1")
+
+    let lan = HostPattern.LocalLan
+    assert host_pattern_matches(lan, "10.0.0.1")
+    assert host_pattern_matches(lan, "172.16.0.1")
+    assert host_pattern_matches(lan, "172.31.255.255")
+    assert host_pattern_matches(lan, "192.168.1.50")
+    assert host_pattern_matches(lan, "169.254.1.2")
+    assert host_pattern_matches(lan, "fe80::1234")
+    assert !host_pattern_matches(lan, "172.15.255.255")
+    assert !host_pattern_matches(lan, "172.32.0.1")
+    assert !host_pattern_matches(lan, "8.8.8.8")
+    // Loopback explicitly excluded.
+    assert !host_pattern_matches(lan, "127.0.0.1")
+    assert !host_pattern_matches(lan, "127.255.255.254")
+    assert !host_pattern_matches(lan, "::1")
+    assert !host_pattern_matches(lan, "localhost")
+    assert !host_pattern_matches(lan, "LOCALHOST")
+}
+
+test "kg_host_pattern_rejects_invalid" {
+    let bad_inputs: Vec<str> = [
+        "",
+        "   ",
+        "*.",
+        "*..com",
+        "*.*.example.com",
+        "*.1.2.3",
+        "example.com:443",
+        "https://example.com",
+        "bad host.com",
+        "-bad.com",
+        "bad-.com",
+        "bad..com",
+        "bad.com.",
+        "999.999.999.999",
+        "10.0.0.0/33",
+        "fe80::/129",
+        "10.0.0.0/08",
+        "10.0.0.0/8/16",
+        "example.com/24",
+    ]
+    for raw in bad_inputs {
+        let err_opt: Option<CoreError> = try {
+            let _ = parse_host_pattern(raw)?
+            Option<CoreError>.None
+        } catch {
+            err => Option<CoreError>.Some(move err)
+        }
+        assert err_opt is .Some(CoreError.InvalidHostPattern { .. })
+    }
+}
+
+test "kg_egress_rule_allows" {
+    let rule = EgressRule {
+        host: parse_host_pattern("*.api.example.com")?
+        port: 443u16
+        scheme: "HTTPS"
+    }
+    assert egress_rule_allows(rule, "v1.api.example.com", 443u16, "https")
+    assert !egress_rule_allows(rule, "v1.api.example.com", 8443u16, "https")
+    assert !egress_rule_allows(rule, "v1.api.example.com", 443u16, "http")
+    assert !egress_rule_allows(rule, "api.example.com", 443u16, "https")
+
+    let any_port = EgressRule {
+        host: HostPattern.LocalLan
+        port: 0u16
+        scheme: "http"
+    }
+    assert egress_rule_allows(any_port, "192.168.1.20", 8080u16, "HTTP")
+    assert !egress_rule_allows(any_port, "127.0.0.1", 8080u16, "http")
+}
+
+test "kg_grant_delegate_window_ns_and_empty_issuer" {
+    let gs = grant_state_new()
+    let parent = kg_t_grant(100u64, "alice", GrantEffect.Allow, BusAction.Request, "/home/**", SchemaPattern.Any, .Some(1000i64))
+    parent.constraints.max_per_window = .Some(10u32)
+    parent.constraints.window_ns = .Some(1000i64)
+    grant_add(mut gs, move parent, 100i64)?
+
+    // Equal and longer windows are at least as restrictive and succeed.
+    let ok_eq = kg_t_grant(101u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/a", SchemaPattern.Any, .Some(900i64))
+    ok_eq.constraints.max_per_window = .Some(10u32)
+    ok_eq.constraints.window_ns = .Some(1000i64)
+    grant_delegate(mut gs, kg_t_id(100u64), move ok_eq, 100i64)?
+
+    let ok_long = kg_t_grant(102u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/b", SchemaPattern.Any, .Some(900i64))
+    ok_long.constraints.max_per_window = .Some(5u32)
+    ok_long.constraints.window_ns = .Some(2000i64)
+    grant_delegate(mut gs, kg_t_id(100u64), move ok_long, 100i64)?
+
+    // Shorter, zero, negative, or omitted window_ns widens the rate limit and fails.
+    let bad_short = kg_t_grant(103u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/c", SchemaPattern.Any, .Some(900i64))
+    bad_short.constraints.max_per_window = .Some(5u32)
+    bad_short.constraints.window_ns = .Some(999i64)
+    let e_short: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(100u64), move bad_short, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e_short is .Some(CoreError.GrantEscalation { .. })
+
+    let bad_zero = kg_t_grant(104u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/c", SchemaPattern.Any, .Some(900i64))
+    bad_zero.constraints.max_per_window = .Some(5u32)
+    bad_zero.constraints.window_ns = .Some(0i64)
+    let e_zero: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(100u64), move bad_zero, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e_zero is .Some(CoreError.GrantEscalation { .. })
+
+    let bad_neg = kg_t_grant(105u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/c", SchemaPattern.Any, .Some(900i64))
+    bad_neg.constraints.max_per_window = .Some(5u32)
+    bad_neg.constraints.window_ns = .Some(-5i64)
+    let e_neg: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(100u64), move bad_neg, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e_neg is .Some(CoreError.GrantEscalation { .. })
+
+    let bad_none = kg_t_grant(106u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/c", SchemaPattern.Any, .Some(900i64))
+    bad_none.constraints.max_per_window = .Some(5u32)
+    let e_none: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(100u64), move bad_none, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e_none is .Some(CoreError.GrantEscalation { .. })
+
+    // Parent with max_per_window and implicit default window (60s) rejects shorter explicit window.
+    let p_def = kg_t_grant(110u64, "alice", GrantEffect.Allow, BusAction.Request, "/home/**", SchemaPattern.Any, .Some(1000i64))
+    p_def.constraints.max_per_window = .Some(10u32)
+    grant_add(mut gs, move p_def, 100i64)?
+
+    let bad_def = kg_t_grant(111u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/d", SchemaPattern.Any, .Some(900i64))
+    bad_def.constraints.max_per_window = .Some(10u32)
+    bad_def.constraints.window_ns = .Some(1000i64)
+    let e_def: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(110u64), move bad_def, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e_def is .Some(CoreError.GrantEscalation { .. })
+
+    let ok_def = kg_t_grant(112u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/e", SchemaPattern.Any, .Some(900i64))
+    ok_def.constraints.max_per_window = .Some(10u32)
+    ok_def.constraints.window_ns = .Some(120000000000i64)
+    grant_delegate(mut gs, kg_t_id(110u64), move ok_def, 100i64)?
+
+    // Empty issued_by is rejected.
+    let bad_iss = kg_t_grant(113u64, "bob", GrantEffect.Allow, BusAction.Request, "/home/f", SchemaPattern.Any, .Some(900i64))
+    bad_iss.issued_by = ""
+    bad_iss.constraints.max_per_window = .Some(5u32)
+    bad_iss.constraints.window_ns = .Some(1000i64)
+    let e_iss: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(100u64), move bad_iss, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert e_iss is .Some(CoreError.GrantEscalation { .. })
+}
+
+test "kg_host_pattern_bare_star_and_apex_hardening" {
+    let rejected: Vec<str> = [
+        "*",
+        " * ",
+        "*.*",
+        "*example.com",
+        "example.*",
+        "a.*.example.com",
+        "*.example.com.",
+    ]
+    for raw in rejected {
+        let err_opt: Option<CoreError> = try {
+            let _ = parse_host_pattern(raw)?
+            Option<CoreError>.None
+        } catch {
+            err => Option<CoreError>.Some(move err)
+        }
+        assert err_opt is .Some(CoreError.InvalidHostPattern { .. })
+    }
+
+    // Directly constructed wildcard/malformed patterns cover nothing.
+    let exact_star = HostPattern.Exact { host: "*" }
+    assert !host_pattern_matches(exact_star, "*")
+    assert !host_pattern_matches(exact_star, "example.com")
+    assert !host_pattern_matches(exact_star, "")
+
+    let wc_empty = HostPattern.WildcardSubdomain { suffix: "" }
+    assert !host_pattern_matches(wc_empty, "example.com.")
+    assert !host_pattern_matches(wc_empty, "a.")
+    assert !host_pattern_matches(wc_empty, "example.com")
+
+    let wc_star = HostPattern.WildcardSubdomain { suffix: "*" }
+    assert !host_pattern_matches(wc_star, "a.*")
+    assert !host_pattern_matches(wc_star, "*")
+    assert !host_pattern_matches(wc_star, "example.com")
+
+    let wc_dot = HostPattern.WildcardSubdomain { suffix: ".example.com" }
+    assert !host_pattern_matches(wc_dot, "a..example.com")
+    assert !host_pattern_matches(wc_dot, "a.example.com")
+
+    let wc_nested = HostPattern.WildcardSubdomain { suffix: "*.example.com" }
+    assert !host_pattern_matches(wc_nested, "a.b.example.com")
+
+    let ip_star = HostPattern.Ip { addr: "*" }
+    assert !host_pattern_matches(ip_star, "*")
+    assert !host_pattern_matches(ip_star, "1.2.3.4")
+
+    // *.example.com covers subdomains only, never apex or trailing-dot variants.
+    let wc = parse_host_pattern("*.example.com")?
+    assert host_pattern_matches(wc, "api.example.com")
+    assert host_pattern_matches(wc, "a.b.example.com")
+    assert !host_pattern_matches(wc, "example.com")
+    assert !host_pattern_matches(wc, "EXAMPLE.COM")
+    assert !host_pattern_matches(wc, "example.com.")
+    assert !host_pattern_matches(wc, ".example.com")
+    assert !host_pattern_matches(wc, "*.example.com")
+    assert !host_pattern_matches(wc, "evil-example.com")
+    assert !host_pattern_matches(wc, "badexample.com")
+}
+
+test "kg_w20_deny_tainted_llm_and_delegation" {
+    let gs = grant_state_new()
+    let p = kg_t_path("/home/lamp")
+    let s = kg_t_schema("switch", 1u16)
+
+    let g = kg_t_grant(101u64, "/principals/agent", GrantEffect.Allow, BusAction.Request, "/home/**", SchemaPattern.Family { name: "switch" }, .Some(1000i64))
+    g.constraints.deny_tainted_llm = true
+    grant_add(mut gs, move g, 100i64)?
+
+    // deny_tainted_llm permits Clean, UserPrompted, and LlmGenerated, and blocks only ExternalUntrusted.
+    assert grant_evaluate(gs, "/principals/agent", BusAction.Request, p, s, Taint.Clean, 200i64) == GrantEffect.Allow
+    assert grant_evaluate(gs, "/principals/agent", BusAction.Request, p, s, Taint.UserPrompted, 200i64) == GrantEffect.Allow
+    assert grant_evaluate(gs, "/principals/agent", BusAction.Request, p, s, Taint.LlmGenerated, 200i64) == GrantEffect.Allow
+    assert grant_evaluate(gs, "/principals/agent", BusAction.Request, p, s, Taint.ExternalUntrusted, 200i64) == GrantEffect.Deny
+
+    // Delegating without preserving deny_tainted_llm is rejected as escalation.
+    let bad_child = kg_t_grant(102u64, "/principals/sub", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Exact { schema: s.clone() }, .Some(800i64))
+    let bad_err: Option<CoreError> = try {
+        grant_delegate(mut gs, kg_t_id(101u64), move bad_child, 200i64)?
+        Option<CoreError>.None
+    } catch {
+        err => Option<CoreError>.Some(move err)
+    }
+    assert bad_err is .Some(CoreError.GrantEscalation { .. })
+
+    // Preserving deny_tainted_llm succeeds.
+    let ok_child = kg_t_grant(103u64, "/principals/sub", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Exact { schema: s }, .Some(800i64))
+    ok_child.constraints.deny_tainted_llm = true
+    grant_delegate(mut gs, kg_t_id(101u64), move ok_child, 200i64)?
+    assert gs.by_id.contains(kg_t_id(103u64))
+}
+
+test "kg_w23_expired_revoking_deny_exact_allow_and_empty_revoke_epoch" {
+    let gs = grant_state_new()
+    let p = kg_t_path("/home/lamp")
+    let s = kg_t_schema("on_off", 1u16)
+
+    let live = kg_t_grant(201u64, "alice", GrantEffect.Allow, BusAction.Request, "/home/lamp", SchemaPattern.Exact { schema: s.clone() }, Option<i64>.None)
+    grant_add(mut gs, move live, 10i64)?
+    let ep_before = grant_current_epoch(gs, "alice")
+
+    // Already-expired revoking Deny (strictly before and equal to now_ns) is rejected without revoking live grant.
+    let exp_deny1 = kg_t_grant(202u64, "alice", GrantEffect.Deny, BusAction.Request, "/home/**", SchemaPattern.Any, .Some(50i64))
+    let r1: Option<CoreError> = try { let _ = grant_add_revoking_deny(mut gs, move exp_deny1, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert r1 is .Some(CoreError.GrantExpired { .. })
+    let exp_deny2 = kg_t_grant(203u64, "alice", GrantEffect.Deny, BusAction.Request, "/home/**", SchemaPattern.Any, .Some(100i64))
+    let r2: Option<CoreError> = try { let _ = grant_add_revoking_deny(mut gs, move exp_deny2, 100i64)?; Option<CoreError>.None } catch { err => Option<CoreError>.Some(move err) }
+    assert r2 is .Some(CoreError.GrantExpired { .. })
+    assert gs.by_id.contains(kg_t_id(201u64))
+    assert !gs.by_id.contains(kg_t_id(202u64))
+    assert !gs.by_id.contains(kg_t_id(203u64))
+    assert grant_current_epoch(gs, "alice") == ep_before
+
+    // Exact-path Allow is not vetoed by a broader wildcard Ask.
+    let wild_ask = kg_t_grant(204u64, "alice", GrantEffect.Ask, BusAction.Request, "/home/*", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move wild_ask, 100i64)?
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 100i64) == GrantEffect.Allow
+    assert grant_evaluate(gs, "alice", BusAction.Request, kg_t_path("/home/fan"), s, Taint.Clean, 100i64) == GrantEffect.Ask
+
+    // Equal-specificity exact-path Ask still beats exact-path Allow.
+    let exact_ask = kg_t_grant(205u64, "alice", GrantEffect.Ask, BusAction.Request, "/home/lamp", SchemaPattern.Exact { schema: s.clone() }, Option<i64>.None)
+    grant_add(mut gs, move exact_ask, 100i64)?
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 100i64) == GrantEffect.Ask
+
+    // Broad Deny always beats exact-path Allow and Ask.
+    let broad_deny = kg_t_grant(206u64, "alice", GrantEffect.Deny, BusAction.Request, "/**", SchemaPattern.Any, Option<i64>.None)
+    grant_add(mut gs, move broad_deny, 100i64)?
+    assert grant_evaluate(gs, "alice", BusAction.Request, p, s, Taint.Clean, 100i64) == GrantEffect.Deny
+
+    // Revoking all grants for a principal with 0 grants still advances its epoch.
+    let ghost_ep0 = grant_current_epoch(gs, "ghost")
+    let none_removed = grant_revoke_all_for(mut gs, "ghost")
+    assert none_removed.is_empty()
+    assert grant_current_epoch(gs, "ghost") > ghost_ep0
+}
+
+test "kg_w23c_delegate_attenuation_and_missing_parent" {
+    let gs = grant_state_new()
+    let parent_id = kg_t_id(301u64)
+    let parent = kg_t_grant(301u64, "pol", GrantEffect.Allow, BusAction.Request, "/lights/**", SchemaPattern.Any, .Some(500i64))
+    grant_add(mut gs, move parent, 100i64)?
+
+    // Missing parent fails GrantNotFound.
+    let orphan = kg_t_grant(302u64, "u1", GrantEffect.Allow, BusAction.Request, "/lights/a", SchemaPattern.Any, .Some(400i64))
+    let r_miss: Option<CoreError> = try { grant_delegate(mut gs, kg_t_id(999u64), move orphan, 200i64)?; Option<CoreError>.None } catch { err => .Some(move err) }
+    assert r_miss is .Some(CoreError.GrantNotFound { .. })
+
+    // Widening path glob fails GrantEscalation.
+    let wide = kg_t_grant(303u64, "u1", GrantEffect.Allow, BusAction.Request, "/**", SchemaPattern.Any, .Some(400i64))
+    let r_wide: Option<CoreError> = try { grant_delegate(mut gs, parent_id, move wide, 200i64)?; Option<CoreError>.None } catch { err => .Some(move err) }
+    assert r_wide is .Some(CoreError.GrantEscalation { .. })
+
+    // Expired parent fails GrantExpired.
+    let late = kg_t_grant(304u64, "u1", GrantEffect.Allow, BusAction.Request, "/lights/a", SchemaPattern.Any, .Some(500i64))
+    let r_exp: Option<CoreError> = try { grant_delegate(mut gs, parent_id, move late, 500i64)?; Option<CoreError>.None } catch { err => .Some(move err) }
+    assert r_exp is .Some(CoreError.GrantExpired { .. })
+
+    // Valid attenuated child with explicit matching parent_grant succeeds.
+    let ok = kg_t_grant(305u64, "u1", GrantEffect.Allow, BusAction.Request, "/lights/a", SchemaPattern.Any, .Some(400i64))
+    ok.parent_grant = .Some(parent_id)
+    grant_delegate(mut gs, parent_id, move ok, 200i64)?
+    assert gs.by_id.get_view(kg_t_id(305u64)) is .Some(v) && v.parent_grant == .Some(parent_id)
+}

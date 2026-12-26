@@ -1,0 +1,818 @@
+namespace wrath_adapters
+
+/// Returns true iff |a - b| <= eps.
+priv fn amqt_test_approx(a: f64, b: f64, eps: f64) -> bool {
+    let diff: f64 = a - b
+    let mag: f64 = if diff < 0.0f64 { 0.0f64 - diff } else { diff }
+    mag <= eps
+}
+
+/// Converts a test string into an owned Vec<u8>.
+priv fn amqt_test_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity_u8(s.len())
+    out.push_bytes(s)
+    out
+}
+
+/// Runs mqtt_dsmr_init and captures any AdapterError.
+priv fn amqt_test_init_err(settings: str) -> Option<AdapterError> {
+    try {
+        let _ = mqtt_dsmr_init(settings, 1000i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+}
+
+/// Runs mqtt_dsmr_step and captures any AdapterError.
+priv fn amqt_test_step_err(state_json: str, input: AdapterInput) -> Option<AdapterError> {
+    try {
+        let _ = mqtt_dsmr_step(state_json, input, 2000i64)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+}
+
+/// Runs mqtt_dsmr_parse_telegram and captures any AdapterError.
+priv fn amqt_test_parse_err(raw: str) -> Option<AdapterError> {
+    try {
+        let _ = mqtt_dsmr_parse_telegram(raw)?
+        Option<AdapterError>.None
+    } catch {
+        e => Option<AdapterError>.Some(e)
+    }
+}
+
+/// Decodes a single MQTT 3.1.1 packet from a TcpSend effect, asserting exact broker target and full consumption.
+priv fn amqt_test_expect_tcp_packet(eff: AdapterEffect, host: str, port: u16) -> AmqtPacket {
+    match eff {
+        AdapterEffect.TcpSend { conn_id, host: h, port: p, data } => {
+            assert conn_id == "mqtt"
+            assert h == host
+            assert p == port
+            let res: Option<AmqtDecodeOutcome> = try {
+                Option<AmqtDecodeOutcome>.Some(amqt_decode_buf(data)?)
+            } catch {
+                err => {
+                    let _ = err
+                    assert false
+                    Option<AmqtDecodeOutcome>.None
+                }
+            }
+            match res {
+                Option.Some(AmqtDecodeOutcome.Packet { packet, consumed }) => {
+                    assert consumed == data.len()
+                    return packet
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    AmqtPacket.PingReq
+}
+
+/// Encodes a broker-to-client CONNACK packet for test harnesses.
+priv fn amqt_test_connack(session_present: bool, return_code: u8) -> Vec<u8> {
+    let f: u8 = if session_present { 1u8 } else { 0u8 }
+    [0x20u8, 0x02u8, f, return_code]
+}
+
+/// Encodes a broker-to-client SUBACK packet for test harnesses.
+priv fn amqt_test_suback(packet_id: u16, codes: Vec<u8>) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x90u8)
+    b.push_byte((2u64 + codes.len()).to_u8())
+    b.push_u16_be(packet_id)
+    for i in 0u64..codes.len() {
+        b.push_byte(codes[i])
+    }
+    b.into_vec()
+}
+
+/// Encodes a raw PUBLISH packet without enforcing the 8192-byte cap (for testing inbound drop behavior).
+priv fn amqt_test_raw_publish(topic: str, qos: u8, packet_id: u16, payload: [u8]) -> Vec<u8> {
+    let pid_bytes: u64 = if qos > 0u8 { 2u64 } else { 0u64 }
+    let rem: u64 = 2u64 + topic.len() + pid_bytes + payload.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + rem)
+    b.push_byte(0x30u8 | (qos << 1u8))
+    let x: u64 = rem
+    let done: bool = false
+    while !done {
+        let enc: u8 = (x % 128u64).to_u8()
+        x = x / 128u64
+        if x > 0u64 {
+            b.push_byte(enc | 0x80u8)
+        } else {
+            b.push_byte(enc)
+            done = true
+        }
+    }
+    b.push_u16_be(topic.len().to_u16())
+    b.push_str(topic)
+    if qos > 0u8 {
+        b.push_u16_be(packet_id)
+    }
+    if payload.len() > 0u64 {
+        b.push_bytes(payload)
+    }
+    b.into_vec()
+}
+/// Builds the canonical full DSMR 5.0 test telegram ending with the given 4-char CRC.
+priv fn amqt_test_full_telegram(crc_hex: str) -> str {
+    let s: str = std.text.with_capacity(320u64)
+    s.push("/XMX5LGBBFFB231158062\r\n")
+    s.push("\r\n")
+    s.push("1-3:0.2.8(50)\r\n")
+    s.push("0-0:1.0.0(261220120000W)\r\n")
+    s.push("1-0:1.8.1(001234.567*kWh)\r\n")
+    s.push("1-0:1.8.2(002345.678*kWh)\r\n")
+    s.push("1-0:2.8.1(000111.222*kWh)\r\n")
+    s.push("1-0:2.8.2(000333.444*kWh)\r\n")
+    s.push("1-0:1.7.0(01.250*kW)\r\n")
+    s.push("1-0:2.7.0(00.500*kW)\r\n")
+    s.push("0-1:24.2.1(261220115500W)(00456.789*m3)\r\n")
+    s.push("!")
+    s.push(crc_hex)
+    s.push("\r\n")
+    s
+}
+
+test "amqt_meta_contract" {
+    let meta: AdapterMeta = mqtt_dsmr_meta()
+    assert meta.id == "mqtt_dsmr"
+    assert meta.safety == wrath_traits.SafetyClass.Standard
+    assert meta.egress_scope == wrath_sdk.EgressScope.LocalLan
+    assert meta.schemas_emitted.len() == 4u64
+    assert meta.schemas_emitted[0u64] == "mqtt.message@1"
+    assert meta.schemas_emitted[1u64] == "dsmr.reading@1"
+    assert meta.schemas_emitted[2u64] == "power@1"
+    assert meta.schemas_emitted[3u64] == "energy@1"
+    assert meta.schemas_accepted.len() == 1u64
+    assert meta.schemas_accepted[0u64] == "mqtt.publish@1"
+    assert meta.form_fields.len() == 4u64
+    assert meta.form_fields[0u64].key == "broker_host"
+    assert meta.form_fields[0u64].required
+    assert meta.form_fields[1u64].key == "broker_port"
+    assert !meta.form_fields[1u64].required
+    assert std.json.encode(meta).len() > 0u64
+}
+
+test "amqt_init_valid_defaults_and_effects" {
+    let out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"192.168.1.10\",\"client_id\":\"wrath-1\"}",
+        1000i64,
+    )?
+    let st: MqttDsmrState = std.json.decode<MqttDsmrState>(out.state_json)?
+    assert st.broker_host == "192.168.1.10"
+    assert st.broker_port == 1883u16
+    assert st.client_id == "wrath-1"
+    assert st.subscribe_topics.len() == 0u64
+    assert st.publish_prefixes.len() == 0u64
+    assert st.dsmr_topic is Option.None
+    assert !st.connected
+    assert st.mounted
+    assert out.effects.len() == 3u64
+    assert out.effects[0u64] is AdapterEffect.MountDevice { .. }
+    assert amqt_test_expect_tcp_packet(out.effects[1u64], "192.168.1.10", 1883u16) == AmqtPacket.Connect {
+        client_id: "wrath-1"
+        keep_alive_s: 30u16
+        clean_session: true
+    }
+    assert out.effects[2u64] is AdapterEffect.ScheduleTimer { .. }
+}
+
+test "amqt_init_full_with_dsmr_and_dedup" {
+    let settings: str = "{\"broker_host\":\"broker.local\",\"broker_port\":8883,\"client_id\":\"wrath-2\",\"subscribe_topics\":[\"home/+/state\",\"meter/p1\"],\"publish_prefixes\":[\"home/cmd/\"],\"dsmr_topic\":\"meter/p1\"}"
+    let out: AdapterOutput = mqtt_dsmr_init(settings, 1000i64)?
+    let st: MqttDsmrState = std.json.decode<MqttDsmrState>(out.state_json)?
+    assert st.broker_port == 8883u16
+    assert st.dsmr_topic == Option<str>.Some("meter/p1")
+    // 2 mounts (bridge + meter) + 1 CONNECT + 1 timer = 4; CONNACK emits deduped SUBSCRIBE.
+    assert out.effects.len() == 4u64
+    assert out.effects[0u64] is AdapterEffect.MountDevice { .. }
+    assert out.effects[1u64] is AdapterEffect.MountDevice { .. }
+    assert amqt_test_expect_tcp_packet(out.effects[2u64], "broker.local", 8883u16) is AmqtPacket.Connect { .. }
+    assert out.effects[3u64] is AdapterEffect.ScheduleTimer { .. }
+    let ca1: AdapterOutput = mqtt_dsmr_step(
+        out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: amqt_test_connack(false, 0u8) },
+        1001i64,
+    )?
+    assert ca1.effects.len() == 1u64
+    assert amqt_test_expect_tcp_packet(ca1.effects[0u64], "broker.local", 8883u16) == AmqtPacket.Subscribe {
+        packet_id: 1u16
+        topics: ["home/+/state", "meter/p1"]
+        qos_list: [1u8, 1u8]
+    }
+
+    // Distinct dsmr_topic gets subscribed automatically on CONNACK.
+    let s2: str = "{\"broker_host\":\"broker.local\",\"client_id\":\"wrath-3\",\"subscribe_topics\":[\"sensors/#\"],\"dsmr_topic\":\"meter/raw\"}"
+    let out2: AdapterOutput = mqtt_dsmr_init(s2, 1000i64)?
+    let ca2: AdapterOutput = mqtt_dsmr_step(
+        out2.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: amqt_test_connack(false, 0u8) },
+        1001i64,
+    )?
+    assert amqt_test_expect_tcp_packet(ca2.effects[0u64], "broker.local", 1883u16) == AmqtPacket.Subscribe {
+        packet_id: 1u16
+        topics: ["sensors/#", "meter/raw"]
+        qos_list: [1u8, 1u8]
+    }
+}
+
+test "amqt_init_allows_exact_16_publish_prefixes" {
+    let p: str = "\"p0/\",\"p1/\",\"p2/\",\"p3/\",\"p4/\",\"p5/\",\"p6/\",\"p7/\",\"p8/\",\"p9/\",\"p10/\",\"p11/\",\"p12/\",\"p13/\",\"p14/\",\"p15/\""
+    let settings: str = "{\"broker_host\":\"10.0.0.5\",\"client_id\":\"c1\",\"publish_prefixes\":[${p}]}"
+    let out: AdapterOutput = mqtt_dsmr_init(settings, 0i64)?
+    let st: MqttDsmrState = std.json.decode<MqttDsmrState>(out.state_json)?
+    assert st.publish_prefixes.len() == 16u64
+}
+
+test "amqt_init_rejects_invalid_settings" {
+    let p17: str = "\"p0/\",\"p1/\",\"p2/\",\"p3/\",\"p4/\",\"p5/\",\"p6/\",\"p7/\",\"p8/\",\"p9/\",\"p10/\",\"p11/\",\"p12/\",\"p13/\",\"p14/\",\"p15/\",\"p16/\""
+    let bad_cases: Vec<str> = [
+        "{",
+        "[]",
+        "{}",
+        "{\"broker_host\":\"\",\"client_id\":\"c\"}",
+        "{\"broker_host\":\"bad host\",\"client_id\":\"c\"}",
+        "{\"broker_host\":\"http://a\",\"client_id\":\"c\"}",
+        "{\"broker_host\":\"u@host\",\"client_id\":\"c\"}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"\"}",
+        "{\"broker_host\":\"10.0.0.1\"}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"broker_port\":0}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"broker_port\":65536}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"broker_port\":1883.5}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"publish_prefixes\":[\"home/#\"]}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"publish_prefixes\":[\"home/+/set\"]}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"publish_prefixes\":[\"\"]}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"publish_prefixes\":[${p17}]}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"dsmr_topic\":\"\"}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"dsmr_topic\":\"meter/#\"}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"dsmr_topic\":\"meter/+\"}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"subscribe_topics\":[\"\"]}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"subscribe_topics\":[\"a/#/b\"]}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"subscribe_topics\":[\"a+b\"]}",
+        "{\"broker_host\":\"10.0.0.1\",\"client_id\":\"c\",\"subscribe_topics\":\"not-a-list\"}",
+    ]
+    for i in 0u64..bad_cases.len() {
+        let err: Option<AdapterError> = amqt_test_init_err(bad_cases[i])
+        assert err is Option.Some(AdapterError.InvalidSettings { .. })
+    }
+}
+
+test "amqt_topic_allowed_rules_and_wildcards" {
+    let prefixes: Vec<str> = ["home/cmd/", "office/light"]
+    assert mqtt_dsmr_topic_allowed(prefixes, "home/cmd/lamp/set")
+    assert mqtt_dsmr_topic_allowed(prefixes, "office/light")
+    assert mqtt_dsmr_topic_allowed(prefixes, "office/light/on")
+    assert !mqtt_dsmr_topic_allowed(prefixes, "home/state/lamp")
+    assert !mqtt_dsmr_topic_allowed(prefixes, "")
+    assert !mqtt_dsmr_topic_allowed(prefixes, "home/cmd/#")
+    assert !mqtt_dsmr_topic_allowed(prefixes, "home/cmd/+/set")
+    assert !mqtt_dsmr_topic_allowed(prefixes, "home/cmd/a\nb")
+    assert !mqtt_dsmr_topic_allowed(prefixes, "home/cmd/a\u{0}b")
+
+    let empty: Vec<str> = []
+    assert !mqtt_dsmr_topic_allowed(empty, "home/cmd/lamp")
+    assert !mqtt_dsmr_topic_allowed(["home/#"], "home/cmd/lamp")
+    assert !mqtt_dsmr_topic_allowed(["home/+/"], "home/a/lamp")
+    assert !mqtt_dsmr_topic_allowed([""], "home/cmd/lamp")
+    // Any invalid wildcard prefix fails closed even if an earlier prefix matches.
+    assert !mqtt_dsmr_topic_allowed(["home/cmd/", "bad/#"], "home/cmd/lamp")
+}
+
+test "amqt_parse_telegram_full_valid_crc" {
+    let raw: str = amqt_test_full_telegram("8527")
+    let r: DsmrReading = mqtt_dsmr_parse_telegram(raw)?
+    assert r.crc_valid
+    assert r.meter_id == "XMX5LGBBFFB231158062"
+    assert r.version == "50"
+    assert amqt_test_approx(r.import_t1_kwh, 1234.567f64, 0.0001f64)
+    assert amqt_test_approx(r.import_t2_kwh, 2345.678f64, 0.0001f64)
+    assert amqt_test_approx(r.export_t1_kwh, 111.222f64, 0.0001f64)
+    assert amqt_test_approx(r.export_t2_kwh, 333.444f64, 0.0001f64)
+    assert amqt_test_approx(r.power_import_w, 1250.0f64, 0.01f64)
+    assert amqt_test_approx(r.power_export_w, 500.0f64, 0.01f64)
+    match r.gas_m3 {
+        .Some(g) => assert amqt_test_approx(g, 456.789f64, 0.0001f64)
+        .None => assert false
+    }
+}
+
+test "amqt_parse_telegram_lowercase_crc_and_minimal" {
+    let raw: str = "/METER\r\n\r\n1-0:1.7.0(001.230*kW)\r\n1-0:1.8.1(002.345*kWh)\r\n!3e3c"
+    let r: DsmrReading = mqtt_dsmr_parse_telegram(raw)?
+    assert r.crc_valid
+    assert r.meter_id == "METER"
+    assert r.version == ""
+    assert amqt_test_approx(r.power_import_w, 1230.0f64, 0.01f64)
+    assert amqt_test_approx(r.import_t1_kwh, 2.345f64, 0.0001f64)
+    assert amqt_test_approx(r.power_export_w, 0.0f64, 0.0001f64)
+    assert r.gas_m3 is Option.None
+}
+
+test "amqt_parse_telegram_lf_and_single_group_gas" {
+    let raw: str = "\r\n/ISK5\\2M550E-1012\n1-3:0.2.8(42)\n0-1:24.2.1(0123.450*m3)\n!08F8\n"
+    let r: DsmrReading = mqtt_dsmr_parse_telegram(raw)?
+    assert r.crc_valid
+    assert r.meter_id == "ISK5\\2M550E-1012"
+    assert r.version == "42"
+    match r.gas_m3 {
+        .Some(g) => assert amqt_test_approx(g, 123.45f64, 0.0001f64)
+        .None => assert false
+    }
+
+    let empty_r: DsmrReading = mqtt_dsmr_parse_telegram("/EMPTY\r\n!41F9")?
+    assert empty_r.crc_valid
+    assert empty_r.meter_id == "EMPTY"
+    assert empty_r.gas_m3 is Option.None
+}
+
+test "amqt_parse_telegram_bad_crc_returns_false" {
+    let r1: DsmrReading = mqtt_dsmr_parse_telegram(amqt_test_full_telegram("8526"))?
+    assert !r1.crc_valid
+    assert r1.meter_id == "XMX5LGBBFFB231158062"
+    assert amqt_test_approx(r1.power_import_w, 1250.0f64, 0.01f64)
+
+    let r2: DsmrReading = mqtt_dsmr_parse_telegram(amqt_test_full_telegram("0000"))?
+    assert !r2.crc_valid
+}
+
+test "amqt_parse_telegram_malformed_fails_protocol_error" {
+    let bad: Vec<str> = [
+        "",
+        "   ",
+        "NO_SLASH\r\n!0000",
+        "junk/METER\r\n!0000",
+        "/METER\r\n1-0:1.7.0(001.000*kW)\r\n",
+        "/METER\r\n!\r\n",
+        "/METER\r\n!12\r\n",
+        "/METER\r\n!12345\r\n",
+        "/METER\r\n!ZZZZ\r\n",
+        "/METER\r\n1-0:1.7.0(001.000*kWh)\r\n!0000",
+        "/METER\r\n1-0:1.7.0(abc*kW)\r\n!0000",
+        "/METER\r\n1-0:1.8.1(12.*kWh)\r\n!0000",
+        "/METER\r\n1-0:1.8.1(.5*kWh)\r\n!0000",
+        "/METER\r\n1-0:1.7.0(1.0*kW)(2.0*kW)\r\n!0000",
+        "/METER\r\n0-1:24.2.1(0123.450*kWh)\r\n!0000",
+    ]
+    for i in 0u64..bad.len() {
+        let err: Option<AdapterError> = amqt_test_parse_err(bad[i])
+        assert err is Option.Some(AdapterError.ProtocolError { .. })
+    }
+}
+
+test "amqt_step_corrupt_state_and_tick" {
+    let bad: Option<AdapterError> = amqt_test_step_err("{broken", AdapterInput.Tick { timer_id: Option<str>.None })
+    assert bad is Option.Some(AdapterError.InvalidState { .. })
+
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"client_id\":\"c\",\"subscribe_topics\":[\"a/b\"]}",
+        0i64,
+    )?
+    // Disconnected tick emits CONNECT and reschedules timer.
+    let t1: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.Tick { timer_id: Option<str>.Some("mqtt_keepalive") },
+        30000i64,
+    )?
+    assert t1.effects.len() == 2u64
+    assert amqt_test_expect_tcp_packet(t1.effects[0u64], "10.0.0.2", 1883u16) is AmqtPacket.Connect { .. }
+    assert t1.effects[1u64] is AdapterEffect.ScheduleTimer { .. }
+
+    // Unmounted + connected legacy state tick mounts bridge, subscribes pending topics, and schedules timer.
+    let custom_st: MqttDsmrState = MqttDsmrState {
+        broker_host: "10.0.0.2"
+        broker_port: 1883u16
+        client_id: "c"
+        subscribe_topics: ["a/b"]
+        publish_prefixes: []
+        dsmr_topic: Option<str>.None
+        connected: true
+        mounted: false
+    }
+    let t2: AdapterOutput = mqtt_dsmr_step(
+        std.json.encode(custom_st),
+        AdapterInput.Tick { timer_id: Option<str>.None },
+        60000i64,
+    )?
+    assert t2.effects.len() == 3u64
+    assert t2.effects[0u64] is AdapterEffect.MountDevice { .. }
+    assert amqt_test_expect_tcp_packet(t2.effects[1u64], "10.0.0.2", 1883u16) is AmqtPacket.Subscribe { .. }
+    assert t2.effects[2u64] is AdapterEffect.ScheduleTimer { .. }
+    let st2: MqttDsmrState = std.json.decode<MqttDsmrState>(t2.state_json)?
+    assert st2.mounted
+}
+
+test "amqt_step_mqtt_message_dsmr_valid_and_bad_crc" {
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"client_id\":\"c\",\"dsmr_topic\":\"meter/Raw\"}",
+        0i64,
+    )?
+    let valid_payload: Vec<u8> = amqt_test_bytes("/METER\r\n1-0:1.7.0(002.500*kW)\r\n1-0:2.7.0(000.400*kW)\r\n!D7E7\r\n")
+    let out: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.MqttMessage { topic: "meter/Raw", payload: move valid_payload },
+        1000i64,
+    )?
+    let st: MqttDsmrState = std.json.decode<MqttDsmrState>(out.state_json)?
+    assert st.connected
+    assert out.effects.len() == 3u64
+    match out.effects[0u64] {
+        AdapterEffect.EmitFact { path, schema, untrusted, .. } => {
+            assert path == "/adapters/mqtt_dsmr/meter"
+            assert schema == "dsmr.reading@1"
+            assert untrusted
+        }
+        _ => assert false
+    }
+    match out.effects[1u64] {
+        AdapterEffect.EmitFact { schema, payload_json, untrusted, .. } => {
+            assert schema == "power@1"
+            assert untrusted
+            assert std.text.contains(payload_json, "2100")
+        }
+        _ => assert false
+    }
+    match out.effects[2u64] {
+        AdapterEffect.EmitFact { schema, untrusted, .. } => {
+            assert schema == "energy@1"
+            assert untrusted
+        }
+        _ => assert false
+    }
+
+    // Bad CRC drops facts and emits a single warn log.
+    let bad_crc: Vec<u8> = amqt_test_bytes("/METER\r\n1-0:1.7.0(002.500*kW)\r\n1-0:2.7.0(000.400*kW)\r\n!0000\r\n")
+    let out_bad: AdapterOutput = mqtt_dsmr_step(
+        out.state_json,
+        AdapterInput.MqttMessage { topic: "meter/Raw", payload: move bad_crc },
+        2000i64,
+    )?
+    assert out_bad.effects.len() == 1u64
+    assert out_bad.effects[0u64] is AdapterEffect.Log { .. }
+
+    // Malformed telegram drops facts and emits a single warn log.
+    let bad_fmt: Vec<u8> = amqt_test_bytes("garbage")
+    let out_fmt: AdapterOutput = mqtt_dsmr_step(
+        out.state_json,
+        AdapterInput.MqttMessage { topic: "meter/Raw", payload: move bad_fmt },
+        3000i64,
+    )?
+    assert out_fmt.effects.len() == 1u64
+    assert out_fmt.effects[0u64] is AdapterEffect.Log { .. }
+}
+
+test "amqt_step_mqtt_message_generic_utf8_and_binary" {
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"client_id\":\"c\",\"subscribe_topics\":[\"home/temp\"]}",
+        0i64,
+    )?
+    let out: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.MqttMessage { topic: "home/temp", payload: amqt_test_bytes("21.5") },
+        1000i64,
+    )?
+    assert out.effects.len() == 1u64
+    match out.effects[0u64] {
+        AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+            assert path == "/adapters/mqtt_dsmr"
+            assert schema == "mqtt.message@1"
+            assert untrusted
+            assert std.text.contains(payload_json, "\"utf8\"")
+            assert std.text.contains(payload_json, "21.5")
+        }
+        _ => assert false
+    }
+
+    let raw_bin: Vec<u8> = [0xFFu8, 0x00u8, 0xABu8]
+    let out_bin: AdapterOutput = mqtt_dsmr_step(
+        out.state_json,
+        AdapterInput.MqttMessage { topic: "home/bin", payload: move raw_bin },
+        2000i64,
+    )?
+    assert out_bin.effects.len() == 1u64
+    match out_bin.effects[0u64] {
+        AdapterEffect.EmitFact { schema, payload_json, untrusted, .. } => {
+            assert schema == "mqtt.message@1"
+            assert untrusted
+            assert std.text.contains(payload_json, "\"hex\"")
+            assert std.text.contains(payload_json, "ff00ab")
+        }
+        _ => assert false
+    }
+}
+
+test "amqt_step_command_publish_allowed_and_denied" {
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"client_id\":\"c\",\"publish_prefixes\":[\"home/cmd/\"]}",
+        0i64,
+    )?
+    let ok_cmd: AdapterInput = AdapterInput.Command {
+        correlation_id: "req-1"
+        path: "/adapters/mqtt_dsmr"
+        schema: "mqtt.publish@1"
+        payload_json: "{\"topic\":\"home/cmd/lamp\",\"payload\":\"ON\",\"qos\":1,\"retain\":true}"
+        deadline_ms: 5000u64
+    }
+    let out: AdapterOutput = mqtt_dsmr_step(init_out.state_json, ok_cmd, 1000i64)?
+    assert out.effects.len() == 2u64
+    assert amqt_test_expect_tcp_packet(out.effects[0u64], "10.0.0.2", 1883u16) == AmqtPacket.Publish {
+        dup: false
+        qos: 1u8
+        retain: true
+        topic: "home/cmd/lamp"
+        packet_id: 1u16
+        payload: amqt_test_bytes("ON")
+    }
+    match out.effects[1u64] {
+        AdapterEffect.Respond { correlation_id, ok, payload_json } => {
+            assert correlation_id == "req-1"
+            assert ok
+            assert std.text.contains(payload_json, "home/cmd/lamp")
+        }
+        _ => assert false
+    }
+
+    // Disallowed prefix and wildcard publish topics fail PolicyDenied.
+    let denied_payloads: Vec<str> = [
+        "{\"topic\":\"other/lamp\",\"payload\":\"ON\"}",
+        "{\"topic\":\"home/cmd/#\",\"payload\":\"ON\"}",
+        "{\"topic\":\"home/cmd/+/set\",\"payload\":\"ON\"}",
+        "{\"topic\":\"\",\"payload\":\"ON\"}",
+    ]
+    for i in 0u64..denied_payloads.len() {
+        let cmd: AdapterInput = AdapterInput.Command {
+            correlation_id: "req-deny"
+            path: "/adapters/mqtt_dsmr"
+            schema: "mqtt.publish@1"
+            payload_json: denied_payloads[i].clone()
+            deadline_ms: 5000u64
+        }
+        let err: Option<AdapterError> = amqt_test_step_err(init_out.state_json, cmd)
+        assert err is Option.Some(AdapterError.PolicyDenied { .. })
+    }
+
+    // Unsupported schema and malformed command payloads fail InvalidCommand.
+    let bad_schema: AdapterInput = AdapterInput.Command {
+        correlation_id: "req-bad"
+        path: "/adapters/mqtt_dsmr"
+        schema: "on_off@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }
+    assert amqt_test_step_err(init_out.state_json, bad_schema) is Option.Some(AdapterError.InvalidCommand { .. })
+
+    let bad_qos: AdapterInput = AdapterInput.Command {
+        correlation_id: "req-bad2"
+        path: "/adapters/mqtt_dsmr"
+        schema: "mqtt.publish@1"
+        payload_json: "{\"topic\":\"home/cmd/x\",\"qos\":3}"
+        deadline_ms: 5000u64
+    }
+    assert amqt_test_step_err(init_out.state_json, bad_qos) is Option.Some(AdapterError.InvalidCommand { .. })
+
+    let missing_topic: AdapterInput = AdapterInput.Command {
+        correlation_id: "req-bad3"
+        path: "/adapters/mqtt_dsmr"
+        schema: "mqtt.publish@1"
+        payload_json: "{\"payload\":\"hi\"}"
+        deadline_ms: 5000u64
+    }
+    assert amqt_test_step_err(init_out.state_json, missing_topic) is Option.Some(AdapterError.InvalidCommand { .. })
+}
+
+test "amqt_step_ignores_unrelated_inputs" {
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"client_id\":\"c\"}",
+        0i64,
+    )?
+    let out: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.BusFact {
+            path: "/services/sun"
+            schema: "sun@1"
+            payload_json: "{}"
+            timestamp_ns: 123i64
+        },
+        1000i64,
+    )?
+    assert out.state_json == init_out.state_json
+    assert out.effects.len() == 0u64
+}
+
+test "amqt_enforces_8192_byte_payload_and_dsmr_cap" {
+    // Exact 8192-byte DSMR telegram ("/" + 8184 'A' + "\r\n!F972") succeeds with valid CRC.
+    let body_ok: str = std.text.with_capacity(8192u64)
+    body_ok.push("/")
+    body_ok.push(std.text.repeat("A", 8184u64))
+    body_ok.push("\r\n!F972")
+    assert body_ok.len() == 8192u64
+    let r_ok: DsmrReading = mqtt_dsmr_parse_telegram(body_ok)?
+    assert r_ok.crc_valid
+
+    // 8193-byte DSMR telegram is rejected (NOT 16384!).
+    let body_big: str = std.text.with_capacity(8193u64)
+    body_big.push("/")
+    body_big.push(std.text.repeat("A", 8185u64))
+    body_big.push("\r\n!9C00")
+    assert body_big.len() == 8193u64
+    assert amqt_test_parse_err(body_big) is Option.Some(AdapterError.ProtocolError { .. })
+
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"client_id\":\"c\",\"dsmr_topic\":\"meter/p1\",\"publish_prefixes\":[\"home/\"]}",
+        0i64,
+    )?
+
+    // Inbound MqttMessage DSMR 8193 bytes -> dropped with warn log, zero facts.
+    let drop_dsmr: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.MqttMessage { topic: "meter/p1", payload: amqt_test_bytes(body_big) },
+        10i64,
+    )?
+    assert drop_dsmr.effects.len() == 1u64
+    assert drop_dsmr.effects[0u64] is AdapterEffect.Log { .. }
+
+    // Inbound MqttMessage generic 8193 bytes -> dropped with warn log, zero facts.
+    let big_generic: str = std.text.repeat("x", 8193u64)
+    let drop_gen: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.MqttMessage { topic: "home/blob", payload: amqt_test_bytes(big_generic) },
+        11i64,
+    )?
+    assert drop_gen.effects.len() == 1u64
+    assert drop_gen.effects[0u64] is AdapterEffect.Log { .. }
+
+    // Inbound TCP PUBLISH 8193 bytes (and 12000 bytes) -> dropped cleanly with warn log, zero facts.
+    let tcp_big: Vec<u8> = amqt_test_raw_publish("home/blob", 1u8, 7u16, big_generic)
+    let drop_tcp: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: move tcp_big },
+        12i64,
+    )?
+    assert drop_tcp.effects.len() == 1u64
+    assert drop_tcp.effects[0u64] is AdapterEffect.Log { .. }
+
+    // Outbound Command publish 8193 bytes -> rejected with InvalidCommand.
+    let cmd_big: AdapterInput = AdapterInput.Command {
+        correlation_id: "big-1"
+        path: "/adapters/mqtt_dsmr"
+        schema: "mqtt.publish@1"
+        payload_json: "{\"topic\":\"home/blob\",\"payload\":\"${big_generic}\"}"
+        deadline_ms: 5000u64
+    }
+    assert amqt_test_step_err(init_out.state_json, cmd_big) is Option.Some(AdapterError.InvalidCommand { .. })
+}
+
+test "amqt_rejects_wildcard_and_empty_concrete_inbound_topics" {
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"client_id\":\"c\"}",
+        0i64,
+    )?
+    let bad_topics: Vec<str> = ["", "home/#", "home/+/temp", "a\nb"]
+    for i in 0u64..bad_topics.len() {
+        let out: AdapterOutput = mqtt_dsmr_step(
+            init_out.state_json,
+            AdapterInput.MqttMessage { topic: bad_topics[i].clone(), payload: amqt_test_bytes("1") },
+            10i64,
+        )?
+        assert out.effects.len() == 1u64
+        assert out.effects[0u64] is AdapterEffect.Log { .. }
+        let st: MqttDsmrState = std.json.decode<MqttDsmrState>(out.state_json)?
+        assert !st.connected
+    }
+    // Wildcard topic arriving in TCP PUBLISH is also dropped with warn log (no EmitFact, no PUBACK).
+    let wire_wild: Vec<u8> = amqt_test_raw_publish("home/+/x", 1u8, 3u16, "hi")
+    let out_w: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: move wire_wild },
+        20i64,
+    )?
+    assert out_w.effects.len() == 1u64
+    assert out_w.effects[0u64] is AdapterEffect.Log { .. }
+}
+
+test "amqt_tcp_packet_driver_lifecycle_ping_and_reconnect_resubscribe" {
+    let init_out: AdapterOutput = mqtt_dsmr_init(
+        "{\"broker_host\":\"10.0.0.2\",\"broker_port\":1883,\"client_id\":\"wrath-tcp\",\"subscribe_topics\":[\"home/temp\"],\"dsmr_topic\":\"meter/p1\"}",
+        0i64,
+    )?
+    // init: 2 mounts + CONNECT + timer = 4.
+    assert init_out.effects.len() == 4u64
+    let conn_pkt: AmqtPacket = amqt_test_expect_tcp_packet(init_out.effects[2u64], "10.0.0.2", 1883u16)
+    assert conn_pkt == AmqtPacket.Connect { client_id: "wrath-tcp", keep_alive_s: 30u16, clean_session: true }
+
+    // Deliver split CONNACK across two TCP chunks.
+    let ca: Vec<u8> = amqt_test_connack(false, 0u8)
+    let p1: AdapterOutput = mqtt_dsmr_step(
+        init_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: [ca[0u64], ca[1u64]] },
+        1i64,
+    )?
+    assert p1.effects.len() == 0u64
+    let p2: AdapterOutput = mqtt_dsmr_step(
+        p1.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: [ca[2u64], ca[3u64]] },
+        2i64,
+    )?
+    assert p2.effects.len() == 1u64
+    let sub_pkt: AmqtPacket = amqt_test_expect_tcp_packet(p2.effects[0u64], "10.0.0.2", 1883u16)
+    assert sub_pkt == AmqtPacket.Subscribe {
+        packet_id: 1u16
+        topics: ["home/temp", "meter/p1"]
+        qos_list: [1u8, 1u8]
+    }
+    let st_conn: AmqtState = std.json.decode<AmqtState>(p2.state_json)?
+    assert st_conn.connected
+    assert !st_conn.subscribed
+
+    // Deliver SUBACK granting QoS 1 for both topics.
+    let sa_out: AdapterOutput = mqtt_dsmr_step(
+        p2.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: amqt_test_suback(1u16, [1u8, 1u8]) },
+        3i64,
+    )?
+    assert sa_out.effects.len() == 0u64
+    let st_sub: AmqtState = std.json.decode<AmqtState>(sa_out.state_json)?
+    assert st_sub.subscribed
+
+    // Deliver QoS 1 PUBLISH over TCP -> emits EmitFact + PUBACK(42).
+    let pub_wire: Vec<u8> = amqt_test_raw_publish("home/temp", 1u8, 42u16, "22.5")
+    let pub_out: AdapterOutput = mqtt_dsmr_step(
+        sa_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: move pub_wire },
+        4i64,
+    )?
+    assert pub_out.effects.len() == 2u64
+    assert pub_out.effects[0u64] is AdapterEffect.EmitFact { .. }
+    assert amqt_test_expect_tcp_packet(pub_out.effects[1u64], "10.0.0.2", 1883u16) == AmqtPacket.PubAck { packet_id: 42u16 }
+
+    // Connected tick sends PINGREQ; PINGRESP clears ping_outstanding.
+    let ping_out: AdapterOutput = mqtt_dsmr_step(
+        pub_out.state_json,
+        AdapterInput.Tick { timer_id: Option<str>.Some("mqtt_keepalive") },
+        30i64,
+    )?
+    assert amqt_test_expect_tcp_packet(ping_out.effects[0u64], "10.0.0.2", 1883u16) == AmqtPacket.PingReq
+    let st_ping: AmqtState = std.json.decode<AmqtState>(ping_out.state_json)?
+    assert st_ping.ping_outstanding
+
+    let pong_out: AdapterOutput = mqtt_dsmr_step(
+        ping_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: [0xD0u8, 0x00u8] },
+        31i64,
+    )?
+    let st_pong: AmqtState = std.json.decode<AmqtState>(pong_out.state_json)?
+    assert !st_pong.ping_outstanding
+
+    // Missing PINGRESP on next keepalive tick triggers reconnect (CONNECT) and resubscribe on CONNACK.
+    let ping2: AdapterOutput = mqtt_dsmr_step(
+        pong_out.state_json,
+        AdapterInput.Tick { timer_id: Option<str>.Some("mqtt_keepalive") },
+        60i64,
+    )?
+    let timeout_out: AdapterOutput = mqtt_dsmr_step(
+        ping2.state_json,
+        AdapterInput.Tick { timer_id: Option<str>.Some("mqtt_keepalive") },
+        90i64,
+    )?
+    assert timeout_out.effects.len() == 3u64
+    assert timeout_out.effects[0u64] is AdapterEffect.Log { .. }
+    assert amqt_test_expect_tcp_packet(timeout_out.effects[1u64], "10.0.0.2", 1883u16) is AmqtPacket.Connect { .. }
+    let st_re: AmqtState = std.json.decode<AmqtState>(timeout_out.state_json)?
+    assert !st_re.connected
+    assert !st_re.subscribed
+
+    let resub_out: AdapterOutput = mqtt_dsmr_step(
+        timeout_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: amqt_test_connack(false, 0u8) },
+        91i64,
+    )?
+    assert amqt_test_expect_tcp_packet(resub_out.effects[0u64], "10.0.0.2", 1883u16) == AmqtPacket.Subscribe {
+        packet_id: 2u16
+        topics: ["home/temp", "meter/p1"]
+        qos_list: [1u8, 1u8]
+    }
+
+    // Empty TcpData (EOF) also disconnects and emits fresh CONNECT.
+    let eof_out: AdapterOutput = mqtt_dsmr_step(
+        resub_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: std.Vec.new<u8>() },
+        92i64,
+    )?
+    assert eof_out.effects[0u64] is AdapterEffect.Log { .. }
+    assert amqt_test_expect_tcp_packet(eof_out.effects[1u64], "10.0.0.2", 1883u16) is AmqtPacket.Connect { .. }
+
+    // CONNACK refusal (rc=5) stays disconnected and logs error.
+    let ref_out: AdapterOutput = mqtt_dsmr_step(
+        eof_out.state_json,
+        AdapterInput.TcpData { conn_id: "mqtt", data: amqt_test_connack(false, 5u8) },
+        93i64,
+    )?
+    let st_ref: AmqtState = std.json.decode<AmqtState>(ref_out.state_json)?
+    assert !st_ref.connected
+    assert ref_out.effects[0u64] is AdapterEffect.Log { .. }
+}

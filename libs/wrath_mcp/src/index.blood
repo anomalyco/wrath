@@ -1,0 +1,199 @@
+namespace wrath_mcp
+
+/// Deterministic ordering for indexed devices: ascending path, then ascending thing_id.
+priv fn mc_device_less(a: IndexedDevice, b: IndexedDevice) -> bool {
+    match std.text.cmp(a.path, b.path) {
+        Ordering.Less => true
+        Ordering.Greater => false
+        Ordering.Equal => match std.text.cmp(a.thing_id, b.thing_id) {
+            Ordering.Less => true
+            Ordering.Equal | Ordering.Greater => false
+        }
+    }
+}
+
+/// Stable in-place insertion sort of indexed devices by mc_device_less.
+priv fn mc_sort_devices(mut list: Vec<IndexedDevice>) {
+    let n = list.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && mc_device_less(list[j], list[j - 1u64]) {
+            list.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Returns true if any trait tag on device contains the substring needle.
+priv fn mc_device_has_trait(device: IndexedDevice, needle: str) -> bool {
+    for i in 0u64..device.traits.len() {
+        if std.text.contains(device.traits[i], needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Creates an empty McpIndex in state McpIndexState.Empty.
+pub fn mcp_index_new() -> McpIndex {
+    McpIndex {
+        state: McpIndexState.Empty
+        devices: []
+        by_path: std.BTreeMap.new<str, u64>()
+        by_id: std.BTreeMap.new<str, u64>()
+        revision: 0u64
+        last_invalidation_reason: Option<str>.None
+    }
+}
+
+/// Rebuilds the index deterministically from projected devices, sorted by path.
+pub fn mcp_index_rebuild(mut index: McpIndex, devices: Vec<wrath_traits.ProjectedDevice>, revision: u64) {
+    let entries: Vec<IndexedDevice> = []
+    for i in 0u64..devices.len() {
+        let src = devices[i]
+        entries.push(IndexedDevice {
+            thing_id: src.thing_id.clone()
+            path: src.path.clone()
+            display_name: src.display_name.clone()
+            kind: src.kind
+            summary: src.summary.clone()
+            traits: src.traits.clone()
+            abilities: src.abilities.clone()
+            has_critical: src.has_critical
+            hazard: if src.has_critical { "critical" } else { "normal" }
+        })
+    }
+    mc_sort_devices(mut entries)
+
+    let by_path = std.BTreeMap.new<str, u64>()
+    let by_id = std.BTreeMap.new<str, u64>()
+    for i in 0u64..entries.len() {
+        by_path.insert(entries[i].path.clone(), i)
+        by_id.insert(entries[i].thing_id.clone(), i)
+    }
+
+    index.devices = move entries
+    index.by_path = move by_path
+    index.by_id = move by_id
+    index.state = McpIndexState.Ready
+    index.revision = revision
+    index.last_invalidation_reason = Option<str>.None
+}
+
+/// Immediately invalidates the index, clearing cached devices and marking it Stale.
+pub fn mcp_index_invalidate(mut index: McpIndex) {
+    mcp_index_invalidate_reason(mut index, "invalidated")
+}
+
+/// Immediately invalidates the index with a reason, clearing cached devices and marking it Stale.
+pub fn mcp_index_invalidate_reason(mut index: McpIndex, reason: str) {
+    index.devices = []
+    index.by_path = std.BTreeMap.new<str, u64>()
+    index.by_id = std.BTreeMap.new<str, u64>()
+    index.state = McpIndexState.Stale
+    index.last_invalidation_reason = Option<str>.Some(reason.clone())
+}
+
+/// Handles a transport error by immediately invalidating the index and failing TransportFailed.
+pub fn mcp_on_transport_error(mut index: McpIndex, detail: str) fails { McpError } {
+    mcp_index_invalidate_reason(mut index, detail)
+    fail .TransportFailed { detail: detail.clone() }
+}
+
+/// Runs a transport operation and immediately invalidates the index if it fails TransportFailed.
+pub fn mcp_with_transport<T>(
+    mut index: McpIndex,
+    op: || -> Result<T, McpError>,
+) -> T fails { McpError } {
+    match op() {
+        .Ok { value } => value
+        .Err { error } => match error {
+            McpError.TransportFailed { detail } => {
+                let msg = detail.clone()
+                mcp_index_invalidate_reason(mut index, msg)
+                fail McpError.TransportFailed { detail: move msg }
+            }
+            other => fail other
+        }
+    }
+}
+
+/// Verifies index.state == Ready, failing IndexUnavailable for Empty or Stale states.
+pub fn mcp_index_require_ready(index: McpIndex) fails { McpError } {
+    if index.state != McpIndexState.Ready {
+        let reason = match index.last_invalidation_reason {
+            .Some(r) => r.clone()
+            .None => match index.state {
+                McpIndexState.Empty => "index not yet populated"
+                McpIndexState.Stale => "index is stale"
+                McpIndexState.Ready => ""
+            }
+        }
+        fail .IndexUnavailable { state: index.state, reason: move reason }
+    }
+}
+
+/// Finds a device by exact thing_id, exact path, or case-insensitive display name.
+/// Fails IndexUnavailable unless index.state == Ready.
+pub fn mcp_index_find(index: McpIndex, query: str) -> view IndexedDevice from { index } fails { McpError } {
+    mcp_index_require_ready(index)?
+    if query.len() == 0u64 {
+        fail .DeviceNotFound { query: query.clone() }
+    }
+    if index.by_id.get_cloned(query) is .Some(i) {
+        if i < index.devices.len() {
+            return index.devices[i]
+        }
+    }
+    if index.by_path.get_cloned(query) is .Some(i) {
+        if i < index.devices.len() {
+            return index.devices[i]
+        }
+    }
+
+    let matched_idx: u64 = 0u64
+    let matches: Vec<str> = []
+    for i in 0u64..index.devices.len() {
+        if std.text.eq_ignore_ascii_case(index.devices[i].display_name, query) {
+            if matches.len() == 0u64 {
+                matched_idx = i
+            }
+            matches.push(index.devices[i].path.clone())
+        }
+    }
+    if matches.len() == 1u64 {
+        return index.devices[matched_idx]
+    }
+    if matches.len() > 1u64 {
+        fail .AmbiguousDevice { query: query.clone(), matches: move matches }
+    }
+    fail .DeviceNotFound { query: query.clone() }
+}
+
+/// Lists indexed devices, optionally filtered by DeviceKind or trait tag substring.
+/// Fails IndexUnavailable unless index.state == Ready.
+pub fn mcp_index_list(
+    index: McpIndex,
+    kind_filter: Option<wrath_traits.DeviceKind>,
+    trait_filter: Option<str>,
+) -> Vec<IndexedDevice> fails { McpError } {
+    mcp_index_require_ready(index)?
+    let out: Vec<IndexedDevice> = []
+    for i in 0u64..index.devices.len() {
+        let dev = index.devices[i]
+        let kind_ok = match kind_filter {
+            .None => true
+            .Some(k) => dev.kind == k
+        }
+        let trait_ok = match trait_filter {
+            .None => true
+            .Some(tf) => if tf.len() == 0u64 { true } else { mc_device_has_trait(dev, tf) }
+        }
+        if kind_ok && trait_ok {
+            out.push(dev.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,2387 @@
+namespace wrath_vault
+
+// Bit-for-bit Rust `wrath-adapter-vault` v2 (`vault.bin`) reader and writer.
+// Format: JSON `VaultFileDisk` with Argon2id (v0x13) KDF, optional `key_check`
+// bound to raw decoded salt bytes, and per-record ChaCha20-Poly1305 AEAD whose
+// AAD is compact `serde_json` of `(adapter_id, secret_name, allowed_hosts, kind, expires_at)`.
+
+priv const RV2_FORMAT_VERSION: u64 = 2u64
+priv const RV2_KDF_ARGON2ID: str = "argon2id"
+priv const RV2_KEY_CHECK_TEXT: str = "wrath vault key check v1"
+priv const RV2_MIN_SALT_LEN: u64 = 16u64
+priv const RV2_NONCE_LEN: u64 = 12u64
+priv const RV2_TAG_LEN: u64 = 16u64
+priv const RV2_MIN_MEMORY_KIB: u64 = 1024u64
+priv const RV2_MAX_MEMORY_KIB: u64 = 524_288u64
+priv const RV2_MIN_ITERATIONS: u64 = 1u64
+priv const RV2_MAX_ITERATIONS: u64 = 64u64
+priv const RV2_MIN_PARALLELISM: u64 = 1u64
+priv const RV2_MAX_PARALLELISM: u64 = 16u64
+priv const RV2_EPOCH_RFC3339: str = "1970-01-01T00:00:00Z"
+
+/// Argon2id parameters from Rust `BackupKdfParams` (`memory_kib`, `iterations`, `parallelism`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct RustVaultKdfParams {
+    pub memory_kib: u32
+    pub iterations: u32
+    pub parallelism: u32
+}
+
+/// Optional key-verification proof from Rust `KeyCheckDisk` (standard base64).
+@derive(Eq, Show, std.Json)
+pub struct RustVaultKeyCheck {
+    pub nonce_b64: str
+    pub ciphertext_b64: str
+}
+
+/// Tagged secret classification matching Rust `SecretKind` (`#[serde(tag = "kind", rename_all = "snake_case")]`).
+@derive(Eq, Show)
+pub enum RustVaultSecretKind {
+    StaticToken
+    CloudToken
+    RadioKey { protocol: str }
+    HmacSigningKey
+    OAuthToken { token_url: str, scopes: Vec<str> }
+}
+
+/// Unsealed Rust v2 vault record with exact `SecretMetadata` fields and plaintext views.
+/// Intentionally omits `Show` and `Copy` so raw secret bytes are never printed or implicitly copied.
+/// `value_str` is empty for empty or non-UTF-8 secrets; `value_json` holds raw UTF-8 when valid
+/// JSON, a JSON-encoded string when valid non-JSON UTF-8 (including `""` for zero-byte non-OAuth
+/// records so callers distinguish present empty records from absent ones), or empty for zero-byte
+/// `oauth_token` and non-UTF-8 secrets (`value_bytes` always holds the exact unsealed bytes, and
+/// `has_empty_value` is `true` iff `value_bytes` is empty).
+pub struct RustVaultRecord {
+    pub adapter: str
+    pub name: str
+    pub kind: str
+    pub kind_json: str
+    pub allowed_hosts: Vec<str>
+    pub expires_at: Option<str>
+    pub created_at: str
+    pub updated_at: str
+    pub value_bytes: Vec<u8>
+    pub value_json: str
+    pub value_str: str
+    pub metadata_json: str
+    pub has_empty_value: bool = false
+}
+
+/// Non-secret metadata snapshot for a Rust v2 vault record (omits all plaintext bytes).
+@derive(Eq, Show, std.Json)
+pub struct RustVaultRecordMeta {
+    pub adapter: str
+    pub name: str
+    pub kind: str
+    pub kind_json: str
+    pub allowed_hosts: Vec<str>
+    pub expires_at: Option<str>
+    pub created_at: str
+    pub updated_at: str
+    pub metadata_json: str
+}
+
+/// Single record mutation passed to `rust_vault_put_batch_with_meta`.
+/// Intentionally omits `Show` and `Copy` so raw secret bytes are never printed or implicitly copied.
+pub struct RustVaultPutItem {
+    pub adapter: str
+    pub name: str
+    pub kind_json_or_tag: str
+    pub allowed_hosts: Vec<str>
+    pub plaintext: Vec<u8>
+    pub expires_at: Option<str>
+}
+
+priv struct Rv2PutMeta {
+    expires_at: Option<str>
+    now_rfc3339: str
+}
+
+priv struct Rv2RawKdf {
+    memory_kib: u64
+    iterations: u64
+    parallelism: u64
+}
+
+priv struct Rv2Metadata {
+    adapter_id: str
+    secret_name: str
+    allowed_hosts: Vec<str>
+    kind: RustVaultSecretKind
+    expires_at: Option<str>
+    created_at: str
+    updated_at: str
+}
+
+priv struct Rv2Entry {
+    metadata: Rv2Metadata
+    nonce_b64: str
+    ciphertext_b64: str
+    value_bytes: Vec<u8>
+    value_str: str
+    value_json: str
+    metadata_json: str
+}
+
+priv struct Rv2StagedEntry {
+    rec_id: str
+    entry: Rv2Entry
+}
+
+/// Opened Rust `vault.bin` v2 handle holding the derived 32-byte key and sealed/unsealed records.
+/// Intentionally omits `Show` and `Copy`. Call `rust_vault_wipe` when finished.
+pub struct RustVaultV2 {
+    priv derived_key: [u8; 32]
+    priv salt_bytes: Vec<u8>
+    pub salt_b64: str
+    pub kdf_params: RustVaultKdfParams
+    pub key_check: Option<RustVaultKeyCheck>
+    priv records: std.BTreeMap<str, Rv2Entry>
+    pub wiped: bool
+}
+
+priv fn rv2_kind_label(kind: RustVaultSecretKind) -> str {
+    match kind {
+        RustVaultSecretKind.StaticToken => "static_token"
+        RustVaultSecretKind.CloudToken => "cloud_token"
+        RustVaultSecretKind.RadioKey { .. } => "radio_key"
+        RustVaultSecretKind.HmacSigningKey => "hmac_signing_key"
+        RustVaultSecretKind.OAuthToken { .. } => "oauth_token"
+    }
+}
+
+priv fn rv2_clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let n: u64 = src.len()
+    let out: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn rv2_clone_kind(kind: RustVaultSecretKind) -> RustVaultSecretKind {
+    match kind {
+        RustVaultSecretKind.StaticToken => RustVaultSecretKind.StaticToken
+        RustVaultSecretKind.CloudToken => RustVaultSecretKind.CloudToken
+        RustVaultSecretKind.HmacSigningKey => RustVaultSecretKind.HmacSigningKey
+        RustVaultSecretKind.RadioKey { protocol } => {
+            RustVaultSecretKind.RadioKey { protocol: protocol.clone() }
+        }
+        RustVaultSecretKind.OAuthToken { token_url, scopes } => {
+            RustVaultSecretKind.OAuthToken {
+                token_url: token_url.clone()
+                scopes: rv2_clone_str_vec(scopes)
+            }
+        }
+    }
+}
+
+priv fn rv2_clone_opt_str(opt: Option<str>) -> Option<str> {
+    if opt is Option.Some(s) {
+        return Option<str>.Some(s.clone())
+    }
+    Option<str>.None
+}
+
+priv fn rv2_copy_bytes(src: [u8]) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    buf.push_bytes(src)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn rv2_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rv2_check_record_key(adapter: str, name: str) fails { VaultError } {
+    if adapter.len() == 0u64 || rv2_has_nul(adapter) || std.text.contains(adapter, "::") {
+        fail VaultError.InvalidKey { key: adapter.clone() }
+    }
+    if name.len() == 0u64 || rv2_has_nul(name) {
+        fail VaultError.InvalidKey { key: name.clone() }
+    }
+}
+
+/// Validates and normalizes an RFC 3339 timestamp to UTC (`Z`) with fractional seconds
+/// matching Rust Chrono `DateTime<Utc>::to_rfc3339_opts(SecondsFormat::AutoSi, true)`
+/// (0, 3, 6, or 9 digits).
+priv fn rv2_normalize_rfc3339_utc_autosi(ts: str) -> str fails { VaultError } {
+    if ts.len() == 0u64 || rv2_has_nul(ts) {
+        fail VaultError.InvalidEnvelope { detail: "invalid rfc3339 timestamp" }
+    }
+    let parsed: std.time.Timestamp = try {
+        std.time.parse_rfc3339(ts)?
+    } catch {
+        std.Malformed { .. } => fail VaultError.InvalidEnvelope { detail: "invalid rfc3339 timestamp" }
+    }
+    let raw: str = std.time.format_rfc3339(parsed)
+    let n: u64 = raw.len()
+    if n == 20u64 && raw.byte(19u64) == 'Z' {
+        return raw
+    }
+    if n < 22u64 || raw.byte(19u64) != '.' || raw.byte(n - 1u64) != 'Z' {
+        fail VaultError.InvalidEnvelope { detail: "invalid rfc3339 timestamp" }
+    }
+    let frac_end: u64 = n - 1u64
+    while frac_end > 20u64 && raw.byte(frac_end - 1u64) == '0' {
+        frac_end = frac_end - 1u64
+    }
+    let frac_len: u64 = frac_end - 20u64
+    let target: u64 = if frac_len == 0u64 {
+        0u64
+    } else if frac_len <= 3u64 {
+        3u64
+    } else if frac_len <= 6u64 {
+        6u64
+    } else {
+        9u64
+    }
+    if frac_len == target && frac_end == n - 1u64 {
+        return raw
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(30u64)
+    for i in 0u64..19u64 {
+        out.push_byte(raw.byte(i))
+    }
+    if target > 0u64 {
+        out.push_byte('.')
+        let keep: u64 = std.num.min<u64>(frac_len, 9u64)
+        for i in 0u64..keep {
+            out.push_byte(raw.byte(20u64 + i))
+        }
+        let pad: u64 = target - keep
+        while pad > 0u64 {
+            out.push_byte('0')
+            pad = pad - 1u64
+        }
+    }
+    out.push_byte('Z')
+    rv2_bytes_to_str(move out)?
+}
+
+priv fn rv2_record_id(adapter: str, name: str) -> str {
+    let out: str = std.text.with_capacity(adapter.len() + 2u64 + name.len())
+    out.push(adapter)
+    out.push("::")
+    out.push(name)
+    out
+}
+
+priv fn rv2_push_u64(mut out: std.bytes.Bytes, n: u64) {
+    let tmp: str = ""
+    std.text.push_u64(mut tmp, n)
+    out.push_str(tmp)
+}
+
+priv fn rv2_bytes_to_str(move buf: std.bytes.Bytes) -> str fails { VaultError } {
+    try {
+        std.bytes.Bytes.into_str(move buf)?
+    } catch {
+        std.Malformed { .. } => fail VaultError.CryptoFailed { detail: "encoded json is not valid utf-8" }
+    }
+}
+
+priv fn rv2_wipe_entry(mut entry: Rv2Entry) {
+    wipe_bytes(mut entry.value_bytes)
+    std.text.zeroize(mut entry.value_str)
+    entry.value_str = ""
+    std.text.zeroize(mut entry.value_json)
+    entry.value_json = ""
+    std.text.zeroize(mut entry.metadata_json)
+    entry.metadata_json = ""
+    std.text.zeroize(mut entry.nonce_b64)
+    entry.nonce_b64 = ""
+    std.text.zeroize(mut entry.ciphertext_b64)
+    entry.ciphertext_b64 = ""
+}
+
+priv fn rv2_wipe_records(mut records: std.BTreeMap<str, Rv2Entry>) {
+    loop {
+        match records.pop_first() {
+            Option.Some { value: pair } => {
+                let (k, entry): (str, Rv2Entry) = move pair
+                std.text.zeroize(mut k)
+                rv2_wipe_entry(mut entry)
+            }
+            Option.None => break
+        }
+    }
+}
+
+priv fn rv2_wipe_staged(mut staged: Vec<Rv2StagedEntry>) {
+    loop {
+        match staged.try_pop() {
+            Option.Some { value: item } => {
+                let Rv2StagedEntry { rec_id, entry } = move item
+                std.text.zeroize(mut rec_id)
+                rv2_wipe_entry(mut entry)
+            }
+            Option.None => break
+        }
+    }
+}
+
+priv fn rv2_apply_staged(
+    mut target: std.BTreeMap<str, Rv2Entry>,
+    mut staged: Vec<Rv2StagedEntry>,
+) {
+    loop {
+        match staged.try_pop() {
+            Option.Some { value: item } => {
+                let Rv2StagedEntry { rec_id, entry } = move item
+                match target.replace(move rec_id, move entry) {
+                    Option.Some { value: old_entry } => rv2_wipe_entry(mut old_entry)
+                    Option.None => {}
+                }
+            }
+            Option.None => break
+        }
+    }
+}
+
+priv fn rv2_emit_str_array_compact(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn rv2_emit_kind_compact(mut out: std.bytes.Bytes, kind: RustVaultSecretKind) {
+    match kind {
+        RustVaultSecretKind.StaticToken => out.push_str("{\"kind\":\"static_token\"}")
+        RustVaultSecretKind.CloudToken => out.push_str("{\"kind\":\"cloud_token\"}")
+        RustVaultSecretKind.HmacSigningKey => out.push_str("{\"kind\":\"hmac_signing_key\"}")
+        RustVaultSecretKind.RadioKey { protocol } => {
+            out.push_str("{\"kind\":\"radio_key\",\"protocol\":")
+            std.json.push_str(mut out, protocol)
+            out.push_byte('}')
+        }
+        RustVaultSecretKind.OAuthToken { token_url, scopes } => {
+            out.push_str("{\"kind\":\"o_auth_token\",\"token_url\":")
+            std.json.push_str(mut out, token_url)
+            out.push_str(",\"scopes\":")
+            rv2_emit_str_array_compact(mut out, scopes)
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn rv2_kind_compact_str(kind: RustVaultSecretKind) -> str fails { VaultError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    rv2_emit_kind_compact(mut out, kind)
+    rv2_bytes_to_str(move out)?
+}
+
+priv fn rv2_metadata_compact_str(meta: Rv2Metadata) -> str fails { VaultError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"adapter_id\":")
+    std.json.push_str(mut out, meta.adapter_id)
+    out.push_str(",\"secret_name\":")
+    std.json.push_str(mut out, meta.secret_name)
+    out.push_str(",\"allowed_hosts\":")
+    rv2_emit_str_array_compact(mut out, meta.allowed_hosts)
+    out.push_str(",\"kind\":")
+    rv2_emit_kind_compact(mut out, meta.kind)
+    if meta.expires_at is Option.Some(ts) {
+        out.push_str(",\"expires_at\":")
+        std.json.push_str(mut out, ts)
+    }
+    out.push_str(",\"created_at\":")
+    std.json.push_str(mut out, meta.created_at)
+    out.push_str(",\"updated_at\":")
+    std.json.push_str(mut out, meta.updated_at)
+    out.push_byte('}')
+    rv2_bytes_to_str(move out)?
+}
+
+/// Builds the exact Rust `EncryptedFileVault::build_aad` bytes:
+/// compact `serde_json::to_vec(&(adapter_id, secret_name, &allowed_hosts, &kind, &expires_at))`.
+priv fn rv2_build_aad(meta: Rv2Metadata) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('[')
+    std.json.push_str(mut out, meta.adapter_id)
+    out.push_byte(',')
+    std.json.push_str(mut out, meta.secret_name)
+    out.push_byte(',')
+    rv2_emit_str_array_compact(mut out, meta.allowed_hosts)
+    out.push_byte(',')
+    rv2_emit_kind_compact(mut out, meta.kind)
+    out.push_byte(',')
+    if meta.expires_at is Option.Some(ts) {
+        std.json.push_str(mut out, ts)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte(']')
+    out
+}
+
+priv fn rv2_emit_str_array_pretty(
+    mut out: std.bytes.Bytes,
+    xs: Vec<str>,
+    item_indent: str,
+    close_indent: str,
+) {
+    if xs.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte('\n')
+        out.push_str(item_indent)
+        std.json.push_str(mut out, xs[i])
+    }
+    out.push_byte('\n')
+    out.push_str(close_indent)
+    out.push_byte(']')
+}
+
+priv fn rv2_emit_kind_pretty(mut out: std.bytes.Bytes, kind: RustVaultSecretKind) {
+    match kind {
+        RustVaultSecretKind.StaticToken => {
+            out.push_str("{\n          \"kind\": \"static_token\"\n        }")
+        }
+        RustVaultSecretKind.CloudToken => {
+            out.push_str("{\n          \"kind\": \"cloud_token\"\n        }")
+        }
+        RustVaultSecretKind.HmacSigningKey => {
+            out.push_str("{\n          \"kind\": \"hmac_signing_key\"\n        }")
+        }
+        RustVaultSecretKind.RadioKey { protocol } => {
+            out.push_str("{\n          \"kind\": \"radio_key\",\n          \"protocol\": ")
+            std.json.push_str(mut out, protocol)
+            out.push_str("\n        }")
+        }
+        RustVaultSecretKind.OAuthToken { token_url, scopes } => {
+            out.push_str("{\n          \"kind\": \"o_auth_token\",\n          \"token_url\": ")
+            std.json.push_str(mut out, token_url)
+            out.push_str(",\n          \"scopes\": ")
+            rv2_emit_str_array_pretty(mut out, scopes, "            ", "          ")
+            out.push_str("\n        }")
+        }
+    }
+}
+
+priv fn rv2_emit_pretty_header(
+    mut out: std.bytes.Bytes,
+    salt_b64: str,
+    kdf_params: RustVaultKdfParams,
+    key_check: Option<RustVaultKeyCheck>,
+) {
+    out.push_str("{\n  \"version\": 2,\n  \"kdf\": \"argon2id\",\n  \"kdf_params\": {\n    \"memory_kib\": ")
+    rv2_push_u64(mut out, kdf_params.memory_kib.to_u64())
+    out.push_str(",\n    \"iterations\": ")
+    rv2_push_u64(mut out, kdf_params.iterations.to_u64())
+    out.push_str(",\n    \"parallelism\": ")
+    rv2_push_u64(mut out, kdf_params.parallelism.to_u64())
+    out.push_str("\n  },\n  \"salt_b64\": ")
+    std.json.push_str(mut out, salt_b64)
+    if key_check is Option.Some(kc) {
+        out.push_str(",\n  \"key_check\": {\n    \"nonce_b64\": ")
+        std.json.push_str(mut out, kc.nonce_b64)
+        out.push_str(",\n    \"ciphertext_b64\": ")
+        std.json.push_str(mut out, kc.ciphertext_b64)
+        out.push_str("\n  }")
+    }
+    out.push_str(",\n  \"records\": ")
+}
+
+priv fn rv2_emit_pretty_record_item(
+    mut out: std.bytes.Bytes,
+    rec_key: str,
+    entry: Rv2Entry,
+    first: bool,
+) {
+    if !first {
+        out.push_byte(',')
+    }
+    out.push_str("\n    ")
+    std.json.push_str(mut out, rec_key)
+    out.push_str(": {\n      \"metadata\": {\n        \"adapter_id\": ")
+    std.json.push_str(mut out, entry.metadata.adapter_id)
+    out.push_str(",\n        \"secret_name\": ")
+    std.json.push_str(mut out, entry.metadata.secret_name)
+    out.push_str(",\n        \"allowed_hosts\": ")
+    rv2_emit_str_array_pretty(mut out, entry.metadata.allowed_hosts, "          ", "        ")
+    out.push_str(",\n        \"kind\": ")
+    rv2_emit_kind_pretty(mut out, entry.metadata.kind)
+    if entry.metadata.expires_at is Option.Some(ts) {
+        out.push_str(",\n        \"expires_at\": ")
+        std.json.push_str(mut out, ts)
+    }
+    out.push_str(",\n        \"created_at\": ")
+    std.json.push_str(mut out, entry.metadata.created_at)
+    out.push_str(",\n        \"updated_at\": ")
+    std.json.push_str(mut out, entry.metadata.updated_at)
+    out.push_str("\n      },\n      \"nonce_b64\": ")
+    std.json.push_str(mut out, entry.nonce_b64)
+    out.push_str(",\n      \"ciphertext_b64\": ")
+    std.json.push_str(mut out, entry.ciphertext_b64)
+    out.push_str("\n    }")
+}
+
+priv fn rv2_serialize_disk(v: RustVaultV2) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    rv2_emit_pretty_header(mut out, v.salt_b64, v.kdf_params, v.key_check)
+    if v.records.is_empty() {
+        out.push_str("{}\n}")
+        return out
+    }
+    out.push_byte('{')
+    let first: bool = true
+    v.records.for_each(|k: str, entry: Rv2Entry| {
+        rv2_emit_pretty_record_item(mut out, k, entry, first)
+        first = false
+    })
+    out.push_str("\n  }\n}")
+    out
+}
+
+priv fn rv2_serialize_disk_with(
+    salt_b64: str,
+    kdf_params: RustVaultKdfParams,
+    key_check: Option<RustVaultKeyCheck>,
+    records: std.BTreeMap<str, Rv2Entry>,
+    override_id: str,
+    override_entry: Rv2Entry,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    rv2_emit_pretty_header(mut out, salt_b64, kdf_params, key_check)
+    out.push_byte('{')
+    let first: bool = true
+    let inserted: bool = false
+    records.for_each(|k: str, entry: Rv2Entry| {
+        if !inserted {
+            let ord: std.Ordering = std.text.cmp(k, override_id)
+            if ord is std.Ordering.Equal {
+                rv2_emit_pretty_record_item(mut out, override_id, override_entry, first)
+                first = false
+                inserted = true
+            } else {
+                if ord is std.Ordering.Greater {
+                    rv2_emit_pretty_record_item(mut out, override_id, override_entry, first)
+                    first = false
+                    inserted = true
+                }
+                rv2_emit_pretty_record_item(mut out, k, entry, first)
+                first = false
+            }
+        } else {
+            rv2_emit_pretty_record_item(mut out, k, entry, first)
+            first = false
+        }
+    })
+    if !inserted {
+        rv2_emit_pretty_record_item(mut out, override_id, override_entry, first)
+    }
+    out.push_str("\n  }\n}")
+    out
+}
+
+priv fn rv2_serialize_disk_with_batch(
+    salt_b64: str,
+    kdf_params: RustVaultKdfParams,
+    key_check: Option<RustVaultKeyCheck>,
+    records: std.BTreeMap<str, Rv2Entry>,
+    staged: Vec<Rv2StagedEntry>,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    rv2_emit_pretty_header(mut out, salt_b64, kdf_params, key_check)
+    let sn: u64 = staged.len()
+    if records.is_empty() && sn == 0u64 {
+        out.push_str("{}\n}")
+        return out
+    }
+    out.push_byte('{')
+    let first: bool = true
+    let si: u64 = 0u64
+    records.for_each(|k: str, entry: Rv2Entry| {
+        let overridden: bool = false
+        let scanning: bool = true
+        while si < sn && scanning {
+            let ord: std.Ordering = std.text.cmp(staged[si].rec_id, k)
+            if ord is std.Ordering.Less {
+                rv2_emit_pretty_record_item(mut out, staged[si].rec_id, staged[si].entry, first)
+                first = false
+                si = si + 1u64
+            } else if ord is std.Ordering.Equal {
+                rv2_emit_pretty_record_item(mut out, staged[si].rec_id, staged[si].entry, first)
+                first = false
+                si = si + 1u64
+                overridden = true
+                scanning = false
+            } else {
+                scanning = false
+            }
+        }
+        if !overridden {
+            rv2_emit_pretty_record_item(mut out, k, entry, first)
+            first = false
+        }
+    })
+    while si < sn {
+        rv2_emit_pretty_record_item(mut out, staged[si].rec_id, staged[si].entry, first)
+        first = false
+        si = si + 1u64
+    }
+    out.push_str("\n  }\n}")
+    out
+}
+
+priv fn rv2_expect_str(v: std.json.Value, detail: str) -> str fails { VaultError } {
+    if v.as_str() is Option.Some(s) {
+        return s.clone()
+    }
+    fail VaultError.InvalidEnvelope { detail: detail.clone() }
+}
+
+priv fn rv2_expect_u64(v: std.json.Value, detail: str) -> u64 fails { VaultError } {
+    if v.as_u64() is Option.Some(n) {
+        return n
+    }
+    fail VaultError.InvalidEnvelope { detail: detail.clone() }
+}
+
+priv fn rv2_parse_str_list(v: std.json.Value, detail: str) -> Vec<str> fails { VaultError } {
+    match v {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            let elems: [std.json.Value] = items.slice(0u64, n)
+            let out: Vec<str> = Vec.with_capacity<str>(n)
+            for i in 0u64..n {
+                let s: str = rv2_expect_str(elems[i], detail)?
+                out.push(move s)
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail VaultError.InvalidEnvelope { detail: detail.clone() }
+        }
+    }
+}
+
+priv fn rv2_parse_raw_kdf(v: std.json.Value) -> Rv2RawKdf fails { VaultError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let mem_opt: Option<u64> = Option<u64>.None
+            let iter_opt: Option<u64> = Option<u64>.None
+            let par_opt: Option<u64> = Option<u64>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "memory_kib" {
+                    if mem_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate kdf_params.memory_kib" }
+                    }
+                    mem_opt = Option<u64>.Some(rv2_expect_u64(vs[i], "invalid kdf_params.memory_kib")?)
+                } else if k == "iterations" {
+                    if iter_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate kdf_params.iterations" }
+                    }
+                    iter_opt = Option<u64>.Some(rv2_expect_u64(vs[i], "invalid kdf_params.iterations")?)
+                } else if k == "parallelism" {
+                    if par_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate kdf_params.parallelism" }
+                    }
+                    par_opt = Option<u64>.Some(rv2_expect_u64(vs[i], "invalid kdf_params.parallelism")?)
+                }
+            }
+            let .Some(memory_kib) = mem_opt else { fail VaultError.InvalidEnvelope { detail: "missing kdf_params.memory_kib" } }
+            let .Some(iterations) = iter_opt else { fail VaultError.InvalidEnvelope { detail: "missing kdf_params.iterations" } }
+            let .Some(parallelism) = par_opt else { fail VaultError.InvalidEnvelope { detail: "missing kdf_params.parallelism" } }
+            Rv2RawKdf {
+                memory_kib: memory_kib
+                iterations: iterations
+                parallelism: parallelism
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "kdf_params must be an object" }
+        }
+    }
+}
+
+priv fn rv2_validate_kdf(raw: Rv2RawKdf) -> RustVaultKdfParams fails { VaultError } {
+    if raw.memory_kib < RV2_MIN_MEMORY_KIB || raw.memory_kib > RV2_MAX_MEMORY_KIB {
+        fail VaultError.InvalidKdfParams { detail: "memory_kib must be in 1024..=524288" }
+    }
+    if raw.iterations < RV2_MIN_ITERATIONS || raw.iterations > RV2_MAX_ITERATIONS {
+        fail VaultError.InvalidKdfParams { detail: "iterations must be in 1..=64" }
+    }
+    if raw.parallelism < RV2_MIN_PARALLELISM || raw.parallelism > RV2_MAX_PARALLELISM {
+        fail VaultError.InvalidKdfParams { detail: "parallelism must be in 1..=16" }
+    }
+    if raw.memory_kib < 8u64 * raw.parallelism {
+        fail VaultError.InvalidKdfParams { detail: "memory_kib must be >= 8 * parallelism" }
+    }
+    RustVaultKdfParams {
+        memory_kib: raw.memory_kib.to_u32()
+        iterations: raw.iterations.to_u32()
+        parallelism: raw.parallelism.to_u32()
+    }
+}
+
+priv fn rv2_parse_key_check(v: std.json.Value) -> Option<RustVaultKeyCheck> fails { VaultError } {
+    match v {
+        std.json.Value.Null => Option<RustVaultKeyCheck>.None
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let nonce_opt: Option<str> = Option<str>.None
+            let ct_opt: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "nonce_b64" {
+                    if nonce_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate key_check.nonce_b64" }
+                    }
+                    nonce_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid key_check.nonce_b64")?)
+                } else if k == "ciphertext_b64" {
+                    if ct_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate key_check.ciphertext_b64" }
+                    }
+                    ct_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid key_check.ciphertext_b64")?)
+                }
+            }
+            let .Some(nonce_b64) = nonce_opt else { fail VaultError.InvalidEnvelope { detail: "missing key_check.nonce_b64" } }
+            let .Some(ciphertext_b64) = ct_opt else { fail VaultError.InvalidEnvelope { detail: "missing key_check.ciphertext_b64" } }
+            Option<RustVaultKeyCheck>.Some(RustVaultKeyCheck {
+                nonce_b64: nonce_b64
+                ciphertext_b64: ciphertext_b64
+            })
+        }
+        std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "key_check must be an object or null" }
+        }
+    }
+}
+
+priv fn rv2_parse_kind_value(v: std.json.Value) -> RustVaultSecretKind fails { VaultError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let tag_opt: Option<str> = Option<str>.None
+            let proto_opt: Option<str> = Option<str>.None
+            let url_opt: Option<str> = Option<str>.None
+            let scopes_opt: Option<Vec<str>> = Option<Vec<str>>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "kind" {
+                    if tag_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate kind tag" }
+                    }
+                    tag_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid kind tag")?)
+                } else if k == "protocol" {
+                    if proto_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate kind.protocol" }
+                    }
+                    proto_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid kind.protocol")?)
+                } else if k == "token_url" {
+                    if url_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate kind.token_url" }
+                    }
+                    url_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid kind.token_url")?)
+                } else if k == "scopes" {
+                    if scopes_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate kind.scopes" }
+                    }
+                    scopes_opt = Option<Vec<str>>.Some(rv2_parse_str_list(vs[i], "invalid kind.scopes")?)
+                }
+            }
+            let .Some(tag) = tag_opt else { fail VaultError.InvalidEnvelope { detail: "missing kind tag" } }
+            if tag == "static_token" {
+                RustVaultSecretKind.StaticToken
+            } else if tag == "cloud_token" {
+                RustVaultSecretKind.CloudToken
+            } else if tag == "hmac_signing_key" {
+                RustVaultSecretKind.HmacSigningKey
+            } else if tag == "radio_key" {
+                let .Some(protocol) = proto_opt else { fail VaultError.InvalidEnvelope { detail: "missing kind.protocol" } }
+                RustVaultSecretKind.RadioKey { protocol: protocol }
+            } else if tag == "o_auth_token" || tag == "oauth_token" {
+                let .Some(token_url) = url_opt else { fail VaultError.InvalidEnvelope { detail: "missing kind.token_url" } }
+                let scopes: Vec<str> = if scopes_opt is Option.Some(s) {
+                    rv2_clone_str_vec(s)
+                } else {
+                    Vec.new<str>()
+                }
+                RustVaultSecretKind.OAuthToken {
+                    token_url: token_url
+                    scopes: move scopes
+                }
+            } else {
+                fail VaultError.InvalidEnvelope { detail: "unsupported secret kind" }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "metadata.kind must be an object" }
+        }
+    }
+}
+
+priv fn rv2_parse_kind_arg(
+    kind: str,
+    existing: Option<RustVaultSecretKind>,
+) -> RustVaultSecretKind fails { VaultError } {
+    let trimmed: str = std.text.trim(kind)
+    if std.text.starts_with(trimmed, "{") {
+        let val: std.json.Value = try {
+            std.json.decode_value_bytes(trimmed, std.json.MAX_VALUE_DEPTH)?
+        } catch {
+            std.json.Bad { .. } => fail VaultError.InvalidEnvelope { detail: "invalid secret kind json" }
+        }
+        return rv2_parse_kind_value(val)?
+    }
+    if trimmed == "static_token" {
+        return RustVaultSecretKind.StaticToken
+    }
+    if trimmed == "cloud_token" {
+        return RustVaultSecretKind.CloudToken
+    }
+    if trimmed == "hmac_signing_key" {
+        return RustVaultSecretKind.HmacSigningKey
+    }
+    if trimmed == "radio_key" {
+        if existing is Option.Some(prev) {
+            if prev is RustVaultSecretKind.RadioKey { protocol } {
+                return RustVaultSecretKind.RadioKey { protocol: protocol.clone() }
+            }
+        }
+        return RustVaultSecretKind.RadioKey { protocol: "" }
+    }
+    if trimmed == "o_auth_token" || trimmed == "oauth_token" {
+        if existing is Option.Some(prev) {
+            if prev is RustVaultSecretKind.OAuthToken { token_url, scopes } {
+                return RustVaultSecretKind.OAuthToken {
+                    token_url: token_url.clone()
+                    scopes: rv2_clone_str_vec(scopes)
+                }
+            }
+        }
+        return RustVaultSecretKind.OAuthToken {
+            token_url: ""
+            scopes: Vec.new<str>()
+        }
+    }
+    fail VaultError.InvalidEnvelope { detail: "unsupported secret kind" }
+}
+
+priv fn rv2_parse_metadata(v: std.json.Value) -> Rv2Metadata fails { VaultError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let adapter_opt: Option<str> = Option<str>.None
+            let name_opt: Option<str> = Option<str>.None
+            let hosts_opt: Option<Vec<str>> = Option<Vec<str>>.None
+            let kind_opt: Option<RustVaultSecretKind> = Option<RustVaultSecretKind>.None
+            let has_expires: bool = false
+            let expires_opt: Option<str> = Option<str>.None
+            let created_opt: Option<str> = Option<str>.None
+            let updated_opt: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "adapter_id" {
+                    if adapter_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate metadata.adapter_id" }
+                    }
+                    adapter_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid metadata.adapter_id")?)
+                } else if k == "secret_name" {
+                    if name_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate metadata.secret_name" }
+                    }
+                    name_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid metadata.secret_name")?)
+                } else if k == "allowed_hosts" {
+                    if hosts_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate metadata.allowed_hosts" }
+                    }
+                    hosts_opt = Option<Vec<str>>.Some(rv2_parse_str_list(vs[i], "invalid metadata.allowed_hosts")?)
+                } else if k == "kind" {
+                    if kind_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate metadata.kind" }
+                    }
+                    kind_opt = Option<RustVaultSecretKind>.Some(rv2_parse_kind_value(vs[i])?)
+                } else if k == "expires_at" {
+                    if has_expires {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate metadata.expires_at" }
+                    }
+                    has_expires = true
+                    if !(vs[i] is std.json.Value.Null) {
+                        expires_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid metadata.expires_at")?)
+                    }
+                } else if k == "created_at" {
+                    if created_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate metadata.created_at" }
+                    }
+                    created_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid metadata.created_at")?)
+                } else if k == "updated_at" {
+                    if updated_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate metadata.updated_at" }
+                    }
+                    updated_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid metadata.updated_at")?)
+                }
+            }
+            let .Some(adapter_id) = adapter_opt else { fail VaultError.InvalidEnvelope { detail: "missing metadata.adapter_id" } }
+            let .Some(secret_name) = name_opt else { fail VaultError.InvalidEnvelope { detail: "missing metadata.secret_name" } }
+            if adapter_id.len() == 0u64 || secret_name.len() == 0u64 {
+                fail VaultError.InvalidEnvelope { detail: "empty adapter_id or secret_name" }
+            }
+            let .Some(allowed_hosts) = hosts_opt else { fail VaultError.InvalidEnvelope { detail: "missing metadata.allowed_hosts" } }
+            let .Some(kind) = kind_opt else { fail VaultError.InvalidEnvelope { detail: "missing metadata.kind" } }
+            let .Some(created_at) = created_opt else { fail VaultError.InvalidEnvelope { detail: "missing metadata.created_at" } }
+            let .Some(updated_at) = updated_opt else { fail VaultError.InvalidEnvelope { detail: "missing metadata.updated_at" } }
+            Rv2Metadata {
+                adapter_id: adapter_id
+                secret_name: secret_name
+                allowed_hosts: move allowed_hosts
+                kind: move kind
+                expires_at: move expires_opt
+                created_at: created_at
+                updated_at: updated_at
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "record.metadata must be an object" }
+        }
+    }
+}
+
+priv fn rv2_parse_sealed_record(v: std.json.Value) -> (Rv2Metadata, str, str) fails { VaultError } {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let meta_opt: Option<Rv2Metadata> = Option<Rv2Metadata>.None
+            let nonce_opt: Option<str> = Option<str>.None
+            let ct_opt: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "metadata" {
+                    if meta_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate record.metadata" }
+                    }
+                    meta_opt = Option<Rv2Metadata>.Some(rv2_parse_metadata(vs[i])?)
+                } else if k == "nonce_b64" {
+                    if nonce_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate record.nonce_b64" }
+                    }
+                    nonce_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid record.nonce_b64")?)
+                } else if k == "ciphertext_b64" {
+                    if ct_opt is Option.Some { .. } {
+                        fail VaultError.InvalidEnvelope { detail: "duplicate record.ciphertext_b64" }
+                    }
+                    ct_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid record.ciphertext_b64")?)
+                }
+            }
+            let .Some(meta) = meta_opt else { fail VaultError.InvalidEnvelope { detail: "missing record.metadata" } }
+            let .Some(nonce_b64) = nonce_opt else { fail VaultError.InvalidEnvelope { detail: "missing record.nonce_b64" } }
+            let .Some(ciphertext_b64) = ct_opt else { fail VaultError.InvalidEnvelope { detail: "missing record.ciphertext_b64" } }
+            (move meta, nonce_b64, ciphertext_b64)
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "record entry must be an object" }
+        }
+    }
+}
+
+priv fn rv2_derive_key(
+    passphrase: str,
+    salt: [u8],
+    params: RustVaultKdfParams,
+) -> [u8; 32] fails { VaultError } {
+    let key: [u8; 32] = [0u8; 32]
+    let res: Result<(), std.crypto.Argon2Error> = try std.crypto.argon2id_into(
+        passphrase,
+        salt,
+        params.memory_kib,
+        params.iterations,
+        params.parallelism,
+        mut key,
+    )
+    match res {
+        Result.Ok { .. } => key
+        Result.Err { error } => {
+            std.mem.volatile_zero(mut key)
+            fail VaultError.CryptoFailed { detail: "argon2id failed: $error" }
+        }
+    }
+}
+
+priv fn rv2_aead_open(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+) -> Vec<u8> fails { VaultError } {
+    if sealed.len() < RV2_TAG_LEN {
+        fail VaultError.AuthenticationFailed
+    }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len() - RV2_TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut plain)?
+    } catch {
+        std.crypto.AeadOpenError.BadTag => {
+            std.bytes.Bytes.zeroize(mut plain)
+            fail VaultError.AuthenticationFailed
+        }
+        std.crypto.AeadOpenError.InputTooLong => {
+            std.bytes.Bytes.zeroize(mut plain)
+            fail VaultError.AuthenticationFailed
+        }
+    }
+    std.bytes.Bytes.into_vec(move plain)
+}
+
+priv fn rv2_aead_seal(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    plaintext: [u8],
+) -> std.bytes.Bytes fails { VaultError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plaintext.len() + RV2_TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, aad, plaintext, mut out)?
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => {
+            fail VaultError.CryptoFailed { detail: "aead input too long" }
+        }
+    }
+    out
+}
+
+priv fn rv2_opens_key_check(key: [u8; 32], kc: RustVaultKeyCheck, salt: [u8]) -> bool {
+    let nonce_res: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(kc.nonce_b64, std.enc.Base64.Standard)
+    let nonce_vec: Vec<u8> = match nonce_res {
+        Result.Ok { value } => value
+        Result.Err { .. } => return false
+    }
+    if nonce_vec.len() != RV2_NONCE_LEN {
+        return false
+    }
+    let ct_res: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(kc.ciphertext_b64, std.enc.Base64.Standard)
+    let ct_vec: Vec<u8> = match ct_res {
+        Result.Ok { value } => value
+        Result.Err { .. } => return false
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let nonce_slice: [u8] = nonce_vec.view_of()
+    let _ = std.slice.copy_bytes(mut nonce, nonce_slice)
+    let ct_slice: [u8] = ct_vec.view_of()
+    let open_res: Result<Vec<u8>, VaultError> = try rv2_aead_open(key, nonce, salt, ct_slice)
+    match open_res {
+        Result.Ok { value: plain } => {
+            let plain_slice: [u8] = plain.view_of()
+            let ok: bool = std.crypto.ct_eq(plain_slice, RV2_KEY_CHECK_TEXT)
+            wipe_bytes(mut plain)
+            ok
+        }
+        Result.Err { .. } => false
+    }
+}
+
+priv fn rv2_decode_value_views_for_kind(plain: [u8], kind: RustVaultSecretKind) -> (str, str) {
+    if plain.len() == 0u64 {
+        if kind is RustVaultSecretKind.OAuthToken { .. } {
+            return ("", "")
+        }
+        return ("", "\"\"")
+    }
+    rv2_decode_value_views(plain)
+}
+
+priv fn rv2_decode_value_views(plain: [u8]) -> (str, str) {
+    if plain.len() == 0u64 {
+        return ("", "")
+    }
+    let utf8_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(plain)
+    match utf8_res {
+        Result.Err { .. } => ("", "")
+        Result.Ok { value: text } => {
+            let json_res: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(plain, std.json.MAX_VALUE_DEPTH)
+            let value_json: str = match json_res {
+                Result.Ok { .. } => text.clone()
+                Result.Err { .. } => std.json.encode<str>(text)
+            }
+            (text, value_json)
+        }
+    }
+}
+
+priv fn rv2_decrypt_all_records(
+    key: [u8; 32],
+    records_val: std.json.Value,
+    mut records: std.BTreeMap<str, Rv2Entry>,
+) fails { VaultError } {
+    match records_val {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let rec_key: str = ks[i]
+                if records.contains(rec_key) {
+                    fail VaultError.InvalidEnvelope { detail: "duplicate record key" }
+                }
+                let (meta, nonce_b64, ciphertext_b64): (Rv2Metadata, str, str) = rv2_parse_sealed_record(vs[i])?
+                let expected_id: str = rv2_record_id(meta.adapter_id, meta.secret_name)
+                if rec_key != expected_id {
+                    fail VaultError.AuthenticationFailed
+                }
+                let nonce_raw: Vec<u8> = try {
+                    std.enc.base64_decode_vec(nonce_b64, std.enc.Base64.Standard)?
+                } catch {
+                    std.Malformed { .. } => fail VaultError.CryptoFailed { detail: "invalid nonce_b64" }
+                }
+                if nonce_raw.len() != RV2_NONCE_LEN {
+                    fail VaultError.CryptoFailed { detail: "invalid nonce length" }
+                }
+                let ct_raw: Vec<u8> = try {
+                    std.enc.base64_decode_vec(ciphertext_b64, std.enc.Base64.Standard)?
+                } catch {
+                    std.Malformed { .. } => fail VaultError.CryptoFailed { detail: "invalid ciphertext_b64" }
+                }
+                let nonce: [u8; 12] = [0u8; 12]
+                let nonce_slice: [u8] = nonce_raw.view_of()
+                let _ = std.slice.copy_bytes(mut nonce, nonce_slice)
+                let aad: std.bytes.Bytes = rv2_build_aad(meta)
+                let aad_slice: [u8] = aad.view_of()
+                let ct_slice: [u8] = ct_raw.view_of()
+                let plain: Vec<u8> = rv2_aead_open(key, nonce, aad_slice, ct_slice)?
+                let plain_slice: [u8] = plain.view_of()
+                let (value_str, value_json): (str, str) = rv2_decode_value_views_for_kind(plain_slice, meta.kind)
+                let meta_res: Result<str, VaultError> = try rv2_metadata_compact_str(meta)
+                let metadata_json: str = match meta_res {
+                    Result.Ok { value } => value
+                    Result.Err { error } => {
+                        wipe_bytes(mut plain)
+                        std.text.zeroize(mut value_str)
+                        std.text.zeroize(mut value_json)
+                        fail error
+                    }
+                }
+                let entry = Rv2Entry {
+                    metadata: move meta
+                    nonce_b64: nonce_b64
+                    ciphertext_b64: ciphertext_b64
+                    value_bytes: move plain
+                    value_str: value_str
+                    value_json: value_json
+                    metadata_json: metadata_json
+                }
+                records.insert(move expected_id, move entry)
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "records must be an object" }
+        }
+    }
+}
+
+priv fn rv2_random_nonce() -> [u8; 12] needs { std.sys.Random } fails { VaultError } {
+    let nonce_vec: Vec<u8> = try {
+        std.sys.Random.bytes(RV2_NONCE_LEN)?
+    } catch {
+        std.os.Errno { code } => fail VaultError.CryptoFailed { detail: "random nonce failed: errno $code" }
+    }
+    if nonce_vec.len() != RV2_NONCE_LEN {
+        fail VaultError.CryptoFailed { detail: "random nonce returned unexpected length" }
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let nonce_slice: [u8] = nonce_vec.view_of()
+    let _ = std.slice.copy_bytes(mut nonce, nonce_slice)
+    nonce
+}
+
+priv fn rv2_write_atomic(path: str, payload: [u8]) needs { std.sys.Fs } fails { VaultError } {
+    vt_check_path(path)?
+    vt_check_save_target(path)?
+    if payload.len() > VT_MAX_VAULT_BYTES {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, VT_VAULT_FILE_MODE)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            fail VaultError.IoFailed { detail: "create temp file failed: $msg" }
+        }
+    }
+    let (tmp, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move af)
+    let notsup_kind: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+
+    let mode_res: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, VT_VAULT_FILE_MODE)
+    match mode_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            if error.kind != notsup_kind {
+                std.sys.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove_os(tmp)
+                fail VaultError.IoFailed { detail: "set_file_mode failed: $error" }
+            }
+        }
+    }
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, payload)
+    match write_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            std.sys.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail VaultError.IoFailed { detail: "write temp file failed: $error" }
+        }
+    }
+    let sync_res: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)
+    match sync_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            if error.kind != notsup_kind {
+                std.sys.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove_os(tmp)
+                fail VaultError.IoFailed { detail: "sync temp file failed: $error" }
+            }
+        }
+    }
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    match close_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail VaultError.IoFailed { detail: "close temp file failed: $error" }
+        }
+    }
+    let check_res: Result<(), VaultError> = try vt_check_save_target(path)
+    match check_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail error
+        }
+    }
+    let target_os: std.path.OsPath = std.path.OsPath.from_str(path)
+    let rename_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename_os(tmp.clone(), target_os)
+    match rename_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail VaultError.IoFailed { detail: "rename failed: $error" }
+        }
+    }
+}
+
+priv struct Rv2DiskHeader {
+    kdf_params: RustVaultKdfParams
+    salt_b64: str
+    key_check: Option<RustVaultKeyCheck>
+    records_idx: u64
+}
+
+priv struct Rv2RefreshedDisk {
+    key_check: Option<RustVaultKeyCheck>
+    records: std.BTreeMap<str, Rv2Entry>
+}
+
+priv fn rv2_parse_root_fields(
+    ks: [str],
+    vs: [std.json.Value],
+    n: u64,
+) -> Rv2DiskHeader fails { VaultError } {
+    let version_opt: Option<u64> = Option<u64>.None
+    let kdf_opt: Option<str> = Option<str>.None
+    let raw_kdf_opt: Option<Rv2RawKdf> = Option<Rv2RawKdf>.None
+    let salt_b64_opt: Option<str> = Option<str>.None
+    let has_key_check: bool = false
+    let key_check: Option<RustVaultKeyCheck> = Option<RustVaultKeyCheck>.None
+    let records_idx_opt: Option<u64> = Option<u64>.None
+    for i in 0u64..n {
+        let k: str = ks[i]
+        if k == "version" {
+            if version_opt is Option.Some { .. } {
+                fail VaultError.InvalidEnvelope { detail: "duplicate version" }
+            }
+            version_opt = Option<u64>.Some(rv2_expect_u64(vs[i], "invalid version")?)
+        } else if k == "kdf" {
+            if kdf_opt is Option.Some { .. } {
+                fail VaultError.InvalidEnvelope { detail: "duplicate kdf" }
+            }
+            kdf_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid kdf")?)
+        } else if k == "kdf_params" {
+            if raw_kdf_opt is Option.Some { .. } {
+                fail VaultError.InvalidEnvelope { detail: "duplicate kdf_params" }
+            }
+            raw_kdf_opt = Option<Rv2RawKdf>.Some(rv2_parse_raw_kdf(vs[i])?)
+        } else if k == "salt_b64" {
+            if salt_b64_opt is Option.Some { .. } {
+                fail VaultError.InvalidEnvelope { detail: "duplicate salt_b64" }
+            }
+            salt_b64_opt = Option<str>.Some(rv2_expect_str(vs[i], "invalid salt_b64")?)
+        } else if k == "key_check" {
+            if has_key_check {
+                fail VaultError.InvalidEnvelope { detail: "duplicate key_check" }
+            }
+            has_key_check = true
+            key_check = rv2_parse_key_check(vs[i])?
+        } else if k == "records" {
+            if records_idx_opt is Option.Some { .. } {
+                fail VaultError.InvalidEnvelope { detail: "duplicate records" }
+            }
+            records_idx_opt = Option<u64>.Some(i)
+        }
+    }
+
+    let .Some(version) = version_opt else { fail VaultError.InvalidEnvelope { detail: "missing version" } }
+    if version != RV2_FORMAT_VERSION {
+        let v_u16: u16 = if version > 65535u64 { 65535u16 } else { version.to_u16() }
+        fail VaultError.UnsupportedVersion { version: v_u16 }
+    }
+    let .Some(kdf) = kdf_opt else { fail VaultError.InvalidEnvelope { detail: "missing kdf" } }
+    if kdf != RV2_KDF_ARGON2ID {
+        fail VaultError.InvalidEnvelope { detail: "unsupported vault kdf" }
+    }
+    let .Some(raw_kdf) = raw_kdf_opt else { fail VaultError.InvalidEnvelope { detail: "missing kdf_params" } }
+    let kdf_params: RustVaultKdfParams = rv2_validate_kdf(raw_kdf)?
+    let .Some(salt_b64) = salt_b64_opt else { fail VaultError.InvalidEnvelope { detail: "missing salt_b64" } }
+    let .Some(records_idx) = records_idx_opt else { fail VaultError.InvalidEnvelope { detail: "missing records" } }
+    Rv2DiskHeader {
+        kdf_params: kdf_params
+        salt_b64: salt_b64
+        key_check: move key_check
+        records_idx: records_idx
+    }
+}
+
+priv fn rv2_lock_parent_dir(path: str) -> str fails { VaultError } {
+    let last: u8 = path.byte(path.len() - 1u64)
+    if last == '/' || (std.os.target() is .Windows && last == 92u8) {
+        fail VaultError.IoFailed { detail: "vault path is not a regular file" }
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let parent_res: Result<str, std.NotFound> = try std.path.parent_in(flavor, path)
+    match parent_res {
+        Result.Ok { value } => {
+            if value.len() == 0u64 {
+                "."
+            } else {
+                value
+            }
+        }
+        Result.Err { .. } => {
+            fail VaultError.IoFailed { detail: "vault path is not a regular file" }
+        }
+    }
+}
+
+priv fn rv2_ensure_parent_dir(parent: str) needs { std.sys.Fs } fails { VaultError } {
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            fail VaultError.IoFailed { detail: "create vault directory failed: $msg" }
+        }
+    }
+}
+
+// Matches Rust `VaultWriter::acquire`: exclusive `flock` on the containing directory on Unix
+// (survives atomic rename and leaves no extra file), or on `<path>.lock` on Windows.
+priv fn rv2_acquire_writer_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { VaultError } {
+    let parent: str = rv2_lock_parent_dir(path)?
+    let expect_dir: bool = !(std.os.target() is .Windows)
+    let fd: std.os.Fd = if expect_dir {
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result<std.os.Fd, std.sys.IoError>.Ok {
+                value: std.sys.Fs.open(parent, std.sys.OpenHow.Read)?
+            }
+        } catch {
+            err => Result<std.os.Fd, std.sys.IoError>.Err { error: err }
+        }
+        match open_res {
+            Result.Ok { value } => value
+            Result.Err { error } => {
+                if error.kind is std.sys.IoKind.NotFound {
+                    rv2_ensure_parent_dir(parent)?
+                    try {
+                        std.sys.Fs.open(parent, std.sys.OpenHow.Read)?
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            let msg: str = std.sys.IoKind.message(kind)
+                            fail VaultError.IoFailed { detail: "open vault lock failed: $msg" }
+                        }
+                    }
+                } else {
+                    let msg: str = std.sys.IoKind.message(error.kind)
+                    fail VaultError.IoFailed { detail: "open vault lock failed: $msg" }
+                }
+            }
+        }
+    } else {
+        rv2_ensure_parent_dir(parent)?
+        let lock_path: str = std.text.with_capacity(path.len() + 5u64)
+        lock_path.push(path)
+        lock_path.push(".lock")
+        try {
+            std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let msg: str = std.sys.IoKind.message(kind)
+                fail VaultError.IoFailed { detail: "open vault lock failed: $msg" }
+            }
+        }
+    }
+    let lock_err: Option<VaultError> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        let kind_ok: bool = if expect_dir {
+            st.kind is std.sys.FileKind.Dir
+        } else {
+            st.kind is std.sys.FileKind.File
+        }
+        if !kind_ok {
+            let detail: str = if expect_dir {
+                "vault parent is not a directory"
+            } else {
+                "vault lock path is not a regular file"
+            }
+            Option<VaultError>.Some(VaultError.IoFailed { detail: detail })
+        } else {
+            std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+            Option<VaultError>.None
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            Option<VaultError>.Some(VaultError.IoFailed { detail: "lock vault failed: $msg" })
+        }
+    }
+    match lock_err {
+        Option.Some { value: err } => {
+            std.sys.close_quiet(move fd)
+            fail err
+        }
+        Option.None => {}
+    }
+    fd
+}
+
+priv fn rv2_release_writer_lock(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+    std.sys.close_quiet(move fd)
+}
+
+priv fn rv2_read_existing_nofollow(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { VaultError } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match st_res {
+        Result.Ok { value: st } => {
+            if st.kind is std.sys.FileKind.Symlink {
+                fail VaultError.IoFailed { detail: "symlink refused" }
+            }
+            if !(st.kind is std.sys.FileKind.File) {
+                fail VaultError.IoFailed { detail: "vault path is not a regular file" }
+            }
+            if st.len > VT_MAX_VAULT_BYTES {
+                fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+            }
+        }
+        Result.Err { error } => {
+            if error.kind is std.sys.IoKind.NotFound {
+                return Option<std.bytes.Bytes>.None
+            }
+            let msg: str = std.sys.IoKind.message(error.kind)
+            fail VaultError.IoFailed { detail: "stat failed: $msg" }
+        }
+    }
+    let read_res: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(path, VT_MAX_VAULT_BYTES)
+    match read_res {
+        Result.Ok { value } => Option<std.bytes.Bytes>.Some(move value)
+        Result.Err { error } => {
+            if error.kind is std.sys.IoKind.NotFound {
+                return Option<std.bytes.Bytes>.None
+            }
+            let msg: str = std.sys.IoKind.message(error.kind)
+            fail VaultError.IoFailed { detail: "read failed: $msg" }
+        }
+    }
+}
+
+priv fn rv2_refresh_disk_bytes(
+    raw: [u8],
+    expected_salt_b64: str,
+    expected_kdf: RustVaultKdfParams,
+    expected_has_key_check: bool,
+    derived_key: [u8; 32],
+    salt_bytes: [u8],
+) -> Rv2RefreshedDisk fails { VaultError } {
+    if raw.len() > VT_MAX_VAULT_BYTES {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(raw, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail VaultError.InvalidEnvelope { detail: "invalid vault json" }
+    }
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let hdr: Rv2DiskHeader = rv2_parse_root_fields(ks, vs, n)?
+            let Rv2DiskHeader { kdf_params, salt_b64, key_check, records_idx } = move hdr
+            if salt_b64 != expected_salt_b64
+                || kdf_params.memory_kib != expected_kdf.memory_kib
+                || kdf_params.iterations != expected_kdf.iterations
+                || kdf_params.parallelism != expected_kdf.parallelism
+            {
+                fail VaultError.IoFailed { detail: "vault file was replaced by another vault while open" }
+            }
+            let has_disk_kc: bool = false
+            if key_check is Option.Some(kc) {
+                has_disk_kc = true
+                let ok: bool = rv2_opens_key_check(derived_key, kc, salt_bytes)
+                if !ok {
+                    fail VaultError.AuthenticationFailed
+                }
+            }
+            if expected_has_key_check && !has_disk_kc {
+                fail VaultError.InvalidEnvelope { detail: "vault key_check was removed while open" }
+            }
+            let records: std.BTreeMap<str, Rv2Entry> = std.BTreeMap.new<str, Rv2Entry>()
+            let dec_res: Result<(), VaultError> = try rv2_decrypt_all_records(derived_key, vs[records_idx], mut records)
+            match dec_res {
+                Result.Ok { .. } => {}
+                Result.Err { error } => {
+                    rv2_wipe_records(mut records)
+                    fail error
+                }
+            }
+            Rv2RefreshedDisk {
+                key_check: move key_check
+                records: move records
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "vault root must be an object" }
+        }
+    }
+}
+
+/// Parses, verifies, and decrypts a Rust `vault.bin` v2 JSON payload from raw bytes.
+pub fn rust_vault_open_bytes(raw: [u8], passphrase: str) -> RustVaultV2 fails { VaultError } {
+    if raw.len() > VT_MAX_VAULT_BYTES {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+    if passphrase.len() == 0u64 {
+        fail VaultError.InvalidPassphrase
+    }
+    let root: std.json.Value = try {
+        std.json.decode_value_bytes(raw, std.json.MAX_VALUE_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail VaultError.InvalidEnvelope { detail: "invalid vault json" }
+    }
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let hdr: Rv2DiskHeader = rv2_parse_root_fields(ks, vs, n)?
+            let Rv2DiskHeader { kdf_params, salt_b64, key_check, records_idx } = move hdr
+
+            let salt_bytes: Vec<u8> = try {
+                std.enc.base64_decode_vec(salt_b64, std.enc.Base64.Standard)?
+            } catch {
+                std.Malformed { .. } => fail VaultError.InvalidEnvelope { detail: "invalid vault salt_b64" }
+            }
+            if salt_bytes.len() < RV2_MIN_SALT_LEN {
+                wipe_bytes(mut salt_bytes)
+                fail VaultError.InvalidEnvelope { detail: "vault salt too short" }
+            }
+
+            let salt_slice0: [u8] = salt_bytes.view_of()
+            let key_res: Result<[u8; 32], VaultError> = try rv2_derive_key(passphrase, salt_slice0, kdf_params)
+            let key: [u8; 32] = match key_res {
+                Result.Ok { value } => value
+                Result.Err { error } => {
+                    wipe_bytes(mut salt_bytes)
+                    fail error
+                }
+            }
+            if key_check is Option.Some(kc) {
+                let salt_slice: [u8] = salt_bytes.view_of()
+                let ok: bool = rv2_opens_key_check(key, kc, salt_slice)
+                if !ok {
+                    std.mem.volatile_zero(mut key)
+                    wipe_bytes(mut salt_bytes)
+                    fail VaultError.AuthenticationFailed
+                }
+            }
+
+            let records: std.BTreeMap<str, Rv2Entry> = std.BTreeMap.new<str, Rv2Entry>()
+            let dec_res: Result<(), VaultError> = try rv2_decrypt_all_records(key, vs[records_idx], mut records)
+            match dec_res {
+                Result.Ok { .. } => {}
+                Result.Err { error } => {
+                    rv2_wipe_records(mut records)
+                    std.mem.volatile_zero(mut key)
+                    wipe_bytes(mut salt_bytes)
+                    fail error
+                }
+            }
+
+            let out_key: [u8; 32] = [0u8; 32]
+            let _ = std.slice.copy_bytes(mut out_key, key)
+            std.mem.volatile_zero(mut key)
+            RustVaultV2 {
+                derived_key: out_key
+                salt_bytes: move salt_bytes
+                salt_b64: salt_b64
+                kdf_params: kdf_params
+                key_check: move key_check
+                records: move records
+                wiped: false
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail VaultError.InvalidEnvelope { detail: "vault root must be an object" }
+        }
+    }
+}
+
+/// Reads and opens a Rust `vault.bin` v2 file from disk (rejecting symlinks and files > 16 MiB).
+pub fn rust_vault_open(
+    path: str,
+    passphrase: str,
+) -> RustVaultV2 needs { std.sys.Fs } fails { VaultError } {
+    vt_check_path(path)?
+    if passphrase.len() == 0u64 {
+        fail VaultError.InvalidPassphrase
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            fail VaultError.IoFailed { detail: "stat failed: $msg" }
+        }
+    }
+    if st.kind is std.sys.FileKind.Symlink {
+        fail VaultError.IoFailed { detail: "symlink refused" }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail VaultError.IoFailed { detail: "vault path is not a regular file" }
+    }
+    if st.len > VT_MAX_VAULT_BYTES {
+        fail VaultError.IoFailed { detail: "vault file exceeds 16 MiB limit" }
+    }
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, VT_MAX_VAULT_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            fail VaultError.IoFailed { detail: "read failed: $msg" }
+        }
+    }
+    let raw_slice: [u8] = raw.view_of()
+    rust_vault_open_bytes(raw_slice, passphrase)?
+}
+
+/// Looks up a decoded record by `(adapter, name)`, returning `Option.None` if absent or wiped.
+pub fn rust_vault_get(v: RustVaultV2, adapter: str, name: str) -> Option<RustVaultRecord> {
+    if v.wiped {
+        return Option<RustVaultRecord>.None
+    }
+    let rec_id: str = rv2_record_id(adapter, name)
+    if v.records.get_view(rec_id) is Option.Some(entry) {
+        let kj_res: Result<str, VaultError> = try rv2_kind_compact_str(entry.metadata.kind)
+        let kind_json: str = match kj_res {
+            Result.Ok { value } => value
+            Result.Err { .. } => return Option<RustVaultRecord>.None
+        }
+        let val_slice: [u8] = entry.value_bytes.view_of()
+        let rec = RustVaultRecord {
+            adapter: entry.metadata.adapter_id.clone()
+            name: entry.metadata.secret_name.clone()
+            kind: rv2_kind_label(entry.metadata.kind)
+            kind_json: kind_json
+            allowed_hosts: rv2_clone_str_vec(entry.metadata.allowed_hosts)
+            expires_at: rv2_clone_opt_str(entry.metadata.expires_at)
+            created_at: entry.metadata.created_at.clone()
+            updated_at: entry.metadata.updated_at.clone()
+            value_bytes: rv2_copy_bytes(val_slice)
+            value_json: entry.value_json.clone()
+            value_str: entry.value_str.clone()
+            metadata_json: entry.metadata_json.clone()
+            has_empty_value: entry.value_bytes.len() == 0u64
+        }
+        return Option<RustVaultRecord>.Some(move rec)
+    }
+    Option<RustVaultRecord>.None
+}
+
+/// Looks up non-secret metadata for `(adapter, name)` without copying or exposing plaintext bytes.
+/// Returns `Option.None` if absent or wiped.
+pub fn rust_vault_get_record_meta(
+    v: RustVaultV2,
+    adapter: str,
+    name: str,
+) -> Option<RustVaultRecordMeta> {
+    if v.wiped {
+        return Option<RustVaultRecordMeta>.None
+    }
+    let rec_id: str = rv2_record_id(adapter, name)
+    if v.records.get_view(rec_id) is Option.Some(entry) {
+        let kj_res: Result<str, VaultError> = try rv2_kind_compact_str(entry.metadata.kind)
+        let kind_json: str = match kj_res {
+            Result.Ok { value } => value
+            Result.Err { .. } => return Option<RustVaultRecordMeta>.None
+        }
+        let meta = RustVaultRecordMeta {
+            adapter: entry.metadata.adapter_id.clone()
+            name: entry.metadata.secret_name.clone()
+            kind: rv2_kind_label(entry.metadata.kind)
+            kind_json: kind_json
+            allowed_hosts: rv2_clone_str_vec(entry.metadata.allowed_hosts)
+            expires_at: rv2_clone_opt_str(entry.metadata.expires_at)
+            created_at: entry.metadata.created_at.clone()
+            updated_at: entry.metadata.updated_at.clone()
+            metadata_json: entry.metadata_json.clone()
+        }
+        return Option<RustVaultRecordMeta>.Some(move meta)
+    }
+    Option<RustVaultRecordMeta>.None
+}
+
+priv fn rv2_seal_new_entry(
+    derived_key: [u8; 32],
+    adapter: str,
+    name: str,
+    kind: str,
+    allowed_hosts: Vec<str>,
+    plaintext: [u8],
+    meta_override: Option<Rv2PutMeta>,
+    rec_id: str,
+    base_records: std.BTreeMap<str, Rv2Entry>,
+) -> Rv2Entry needs { std.sys.Random } fails { VaultError } {
+    let existing_kind: Option<RustVaultSecretKind> = Option<RustVaultSecretKind>.None
+    let expires_at: Option<str> = Option<str>.None
+    let created_at: str = RV2_EPOCH_RFC3339
+    let updated_at: str = RV2_EPOCH_RFC3339
+    let had_prev: bool = false
+    if base_records.get_view(rec_id) is Option.Some(prev) {
+        had_prev = true
+        existing_kind = Option<RustVaultSecretKind>.Some(rv2_clone_kind(prev.metadata.kind))
+        expires_at = rv2_clone_opt_str(prev.metadata.expires_at)
+        created_at = prev.metadata.created_at.clone()
+        updated_at = prev.metadata.updated_at.clone()
+    }
+    if meta_override is Option.Some(ov) {
+        expires_at = if ov.expires_at is Option.Some(ts) {
+            Option<str>.Some(rv2_normalize_rfc3339_utc_autosi(ts)?)
+        } else {
+            Option<str>.None
+        }
+        let norm_now: str = rv2_normalize_rfc3339_utc_autosi(ov.now_rfc3339)?
+        if had_prev {
+            let norm_created: str = rv2_normalize_rfc3339_utc_autosi(created_at)?
+            created_at = norm_created
+        } else {
+            created_at = norm_now.clone()
+        }
+        updated_at = norm_now
+    }
+
+    let parsed_kind: RustVaultSecretKind = rv2_parse_kind_arg(kind, existing_kind)?
+    let meta = Rv2Metadata {
+        adapter_id: adapter.clone()
+        secret_name: name.clone()
+        allowed_hosts: rv2_clone_str_vec(allowed_hosts)
+        kind: move parsed_kind
+        expires_at: move expires_at
+        created_at: created_at
+        updated_at: updated_at
+    }
+    let metadata_json: str = rv2_metadata_compact_str(meta)?
+    let aad: std.bytes.Bytes = rv2_build_aad(meta)
+    let aad_slice: [u8] = aad.view_of()
+    let nonce: [u8; 12] = rv2_random_nonce()?
+    let sealed: std.bytes.Bytes = rv2_aead_seal(derived_key, nonce, aad_slice, plaintext)?
+    let sealed_slice: [u8] = sealed.view_of()
+    let nonce_b64: str = std.enc.base64_str(nonce, std.enc.Base64.Standard)
+    let ciphertext_b64: str = std.enc.base64_str(sealed_slice, std.enc.Base64.Standard)
+
+    let value_bytes: Vec<u8> = rv2_copy_bytes(plaintext)
+    let (value_str, value_json): (str, str) = rv2_decode_value_views_for_kind(plaintext, meta.kind)
+    Rv2Entry {
+        metadata: move meta
+        nonce_b64: nonce_b64
+        ciphertext_b64: ciphertext_b64
+        value_bytes: move value_bytes
+        value_str: value_str
+        value_json: value_json
+        metadata_json: metadata_json
+    }
+}
+
+priv fn rv2_seal_and_write(
+    salt_b64: str,
+    kdf_params: RustVaultKdfParams,
+    key_check: Option<RustVaultKeyCheck>,
+    derived_key: [u8; 32],
+    adapter: str,
+    name: str,
+    kind: str,
+    allowed_hosts: Vec<str>,
+    plaintext: [u8],
+    meta_override: Option<Rv2PutMeta>,
+    path: str,
+    rec_id: str,
+    base_records: std.BTreeMap<str, Rv2Entry>,
+) -> Rv2Entry needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let new_entry: Rv2Entry = rv2_seal_new_entry(
+        derived_key,
+        adapter,
+        name,
+        kind,
+        allowed_hosts,
+        plaintext,
+        meta_override,
+        rec_id,
+        base_records,
+    )?
+    let disk_bytes: std.bytes.Bytes = rv2_serialize_disk_with(
+        salt_b64,
+        kdf_params,
+        key_check,
+        base_records,
+        rec_id,
+        new_entry,
+    )
+    let disk_slice: [u8] = disk_bytes.view_of()
+    let write_res: Result<(), VaultError> = try rv2_write_atomic(path, disk_slice)
+    match write_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            rv2_wipe_entry(mut new_entry)
+            fail error
+        }
+    }
+    new_entry
+}
+
+priv fn rv2_put_locked(
+    mut v: RustVaultV2,
+    adapter: str,
+    name: str,
+    kind: str,
+    allowed_hosts: Vec<str>,
+    plaintext: [u8],
+    meta_override: Option<Rv2PutMeta>,
+    path: str,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let rec_id: str = rv2_record_id(adapter, name)
+    let existing_opt: Option<std.bytes.Bytes> = rv2_read_existing_nofollow(path)?
+    match existing_opt {
+        Option.Some { value: raw } => {
+            let raw_slice: [u8] = raw.view_of()
+            let salt_slice: [u8] = v.salt_bytes.view_of()
+            let has_kc: bool = v.key_check is Option.Some { .. }
+            let refreshed: Rv2RefreshedDisk = rv2_refresh_disk_bytes(
+                raw_slice,
+                v.salt_b64,
+                v.kdf_params,
+                has_kc,
+                v.derived_key,
+                salt_slice,
+            )?
+            let Rv2RefreshedDisk { key_check: disk_kc, records: fresh_records } = move refreshed
+            let entry_res: Result<Rv2Entry, VaultError> = try rv2_seal_and_write(
+                v.salt_b64,
+                v.kdf_params,
+                disk_kc,
+                v.derived_key,
+                adapter,
+                name,
+                kind,
+                allowed_hosts,
+                plaintext,
+                meta_override,
+                path,
+                rec_id,
+                fresh_records,
+            )
+            match entry_res {
+                Result.Ok { value: new_entry } => {
+                    match fresh_records.replace(move rec_id, move new_entry) {
+                        Option.Some { value: old_entry } => rv2_wipe_entry(mut old_entry)
+                        Option.None => {}
+                    }
+                    rv2_wipe_records(mut v.records)
+                    v.records = move fresh_records
+                    v.key_check = move disk_kc
+                }
+                Result.Err { error } => {
+                    rv2_wipe_records(mut fresh_records)
+                    fail error
+                }
+            }
+        }
+        Option.None => {
+            let new_entry: Rv2Entry = rv2_seal_and_write(
+                v.salt_b64,
+                v.kdf_params,
+                v.key_check,
+                v.derived_key,
+                adapter,
+                name,
+                kind,
+                allowed_hosts,
+                plaintext,
+                meta_override,
+                path,
+                rec_id,
+                v.records,
+            )?
+            match v.records.replace(move rec_id, move new_entry) {
+                Option.Some { value: old_entry } => rv2_wipe_entry(mut old_entry)
+                Option.None => {}
+            }
+        }
+    }
+}
+
+priv fn rv2_put_common(
+    mut v: RustVaultV2,
+    adapter: str,
+    name: str,
+    kind: str,
+    allowed_hosts: Vec<str>,
+    plaintext: [u8],
+    meta_override: Option<Rv2PutMeta>,
+    path: str,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    if v.wiped {
+        fail VaultError.CryptoFailed { detail: "vault key has been wiped" }
+    }
+    rv2_check_record_key(adapter, name)?
+    vt_check_path(path)?
+    let _ = rv2_parse_kind_arg(kind, Option<RustVaultSecretKind>.None)?
+    let norm_meta_override: Option<Rv2PutMeta> = Option<Rv2PutMeta>.None
+    if meta_override is Option.Some(ov) {
+        let norm_now: str = rv2_normalize_rfc3339_utc_autosi(ov.now_rfc3339)?
+        let norm_exp: Option<str> = if ov.expires_at is Option.Some(ts) {
+            Option<str>.Some(rv2_normalize_rfc3339_utc_autosi(ts)?)
+        } else {
+            Option<str>.None
+        }
+        let nm = Rv2PutMeta {
+            expires_at: move norm_exp
+            now_rfc3339: norm_now
+        }
+        norm_meta_override = Option<Rv2PutMeta>.Some(move nm)
+    }
+    vt_check_save_target(path)?
+
+    let lock_fd: std.os.Fd = rv2_acquire_writer_lock(path)?
+    let put_res: Result<(), VaultError> = try rv2_put_locked(
+        mut v,
+        adapter,
+        name,
+        kind,
+        allowed_hosts,
+        plaintext,
+        norm_meta_override,
+        path,
+    )
+    rv2_release_writer_lock(move lock_fd)
+    match put_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => fail error
+    }
+}
+
+priv fn rv2_check_cas(
+    records: std.BTreeMap<str, Rv2Entry>,
+    expected_key_id: Option<str>,
+    expected_prev_value: Option<Vec<u8>>,
+) fails { VaultError } {
+    if expected_key_id is Option.Some(key_id) {
+        let matched: bool = if records.get_view(key_id) is Option.Some(cur) {
+            if expected_prev_value is Option.Some(want) {
+                let cur_slice: [u8] = cur.value_bytes.view_of()
+                let want_slice: [u8] = want.view_of()
+                std.crypto.ct_eq(want_slice, cur_slice)
+            } else {
+                false
+            }
+        } else {
+            expected_prev_value is Option.None
+        }
+        if !matched {
+            fail VaultError.IoFailed { detail: "vault record changed concurrently" }
+        }
+    }
+}
+
+priv fn rv2_seal_and_write_batch(
+    salt_b64: str,
+    kdf_params: RustVaultKdfParams,
+    key_check: Option<RustVaultKeyCheck>,
+    derived_key: [u8; 32],
+    items: Vec<RustVaultPutItem>,
+    rec_ids: Vec<str>,
+    metas: Vec<Rv2PutMeta>,
+    path: str,
+    base_records: std.BTreeMap<str, Rv2Entry>,
+) -> Vec<Rv2StagedEntry> needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let n: u64 = items.len()
+    let staged: Vec<Rv2StagedEntry> = Vec.with_capacity<Rv2StagedEntry>(n)
+    for i in 0u64..n {
+        let plain_slice: [u8] = items[i].plaintext.view_of()
+        let meta_copy = Rv2PutMeta {
+            expires_at: rv2_clone_opt_str(metas[i].expires_at)
+            now_rfc3339: metas[i].now_rfc3339.clone()
+        }
+        let meta_opt: Option<Rv2PutMeta> = Option<Rv2PutMeta>.Some(move meta_copy)
+        let entry_res: Result<Rv2Entry, VaultError> = try rv2_seal_new_entry(
+            derived_key,
+            items[i].adapter,
+            items[i].name,
+            items[i].kind_json_or_tag,
+            items[i].allowed_hosts,
+            plain_slice,
+            meta_opt,
+            rec_ids[i],
+            base_records,
+        )
+        match entry_res {
+            Result.Ok { value: new_entry } => {
+                let se = Rv2StagedEntry {
+                    rec_id: rec_ids[i].clone()
+                    entry: move new_entry
+                }
+                staged.push(move se)
+            }
+            Result.Err { error } => {
+                rv2_wipe_staged(mut staged)
+                fail error
+            }
+        }
+    }
+    if n > 1u64 {
+        for i in 1u64..n {
+            let j: u64 = i
+            while j > 0u64 {
+                let ord: std.Ordering = std.text.cmp(staged[j - 1u64].rec_id, staged[j].rec_id)
+                if ord is std.Ordering.Greater {
+                    staged.swap(j - 1u64, j)
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let disk_bytes: std.bytes.Bytes = rv2_serialize_disk_with_batch(
+        salt_b64,
+        kdf_params,
+        key_check,
+        base_records,
+        staged,
+    )
+    let disk_slice: [u8] = disk_bytes.view_of()
+    let write_res: Result<(), VaultError> = try rv2_write_atomic(path, disk_slice)
+    match write_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            rv2_wipe_staged(mut staged)
+            fail error
+        }
+    }
+    staged
+}
+
+priv fn rv2_put_batch_locked(
+    mut v: RustVaultV2,
+    items: Vec<RustVaultPutItem>,
+    rec_ids: Vec<str>,
+    metas: Vec<Rv2PutMeta>,
+    expected_key_id: Option<str>,
+    expected_prev_value: Option<Vec<u8>>,
+    path: str,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let existing_opt: Option<std.bytes.Bytes> = rv2_read_existing_nofollow(path)?
+    match existing_opt {
+        Option.Some { value: raw } => {
+            let raw_slice: [u8] = raw.view_of()
+            let salt_slice: [u8] = v.salt_bytes.view_of()
+            let has_kc: bool = v.key_check is Option.Some { .. }
+            let refreshed: Rv2RefreshedDisk = rv2_refresh_disk_bytes(
+                raw_slice,
+                v.salt_b64,
+                v.kdf_params,
+                has_kc,
+                v.derived_key,
+                salt_slice,
+            )?
+            let Rv2RefreshedDisk { key_check: disk_kc, records: fresh_records } = move refreshed
+            let cas_res: Result<(), VaultError> = try rv2_check_cas(
+                fresh_records,
+                expected_key_id,
+                expected_prev_value,
+            )
+            match cas_res {
+                Result.Ok { .. } => {}
+                Result.Err { error } => {
+                    rv2_wipe_records(mut fresh_records)
+                    fail error
+                }
+            }
+            let staged_res: Result<Vec<Rv2StagedEntry>, VaultError> = try rv2_seal_and_write_batch(
+                v.salt_b64,
+                v.kdf_params,
+                disk_kc,
+                v.derived_key,
+                items,
+                rec_ids,
+                metas,
+                path,
+                fresh_records,
+            )
+            match staged_res {
+                Result.Ok { value: staged } => {
+                    rv2_apply_staged(mut fresh_records, mut staged)
+                    rv2_wipe_records(mut v.records)
+                    v.records = move fresh_records
+                    v.key_check = move disk_kc
+                }
+                Result.Err { error } => {
+                    rv2_wipe_records(mut fresh_records)
+                    fail error
+                }
+            }
+        }
+        Option.None => {
+            if expected_key_id is Option.Some { .. } {
+                if expected_prev_value is Option.Some { .. } {
+                    fail VaultError.IoFailed { detail: "vault record changed concurrently" }
+                }
+            }
+            let staged: Vec<Rv2StagedEntry> = rv2_seal_and_write_batch(
+                v.salt_b64,
+                v.kdf_params,
+                v.key_check,
+                v.derived_key,
+                items,
+                rec_ids,
+                metas,
+                path,
+                v.records,
+            )?
+            rv2_apply_staged(mut v.records, mut staged)
+        }
+    }
+}
+
+/// Acquires the exclusive writer lock (parent directory on Unix, matching Rust `VaultWriter`, or
+/// `<path>.lock` on Windows), refreshes `path` nofollow when it exists (refusing external salt,
+/// KDF, or `key_check` changes), seals or updates `(adapter, name)` with a fresh random 12-byte
+/// nonce merged into the refreshed records (re-emitting untouched sealed fields unchanged), and
+/// atomically writes `path` (mode `0600`) in Rust `vault.bin` v2 format before updating `v`.
+/// `kind` accepts a `SecretKind` label (`"static_token"`, `"cloud_token"`, `"radio_key"`,
+/// `"hmac_signing_key"`, `"oauth_token"`) or a tagged JSON object `{"kind":...}`. Updating an
+/// existing record with a bare `"oauth_token"` or `"radio_key"` label preserves its stored
+/// `token_url`/`scopes` or `protocol`, and preserves `expires_at`, `created_at`, and `updated_at`.
+pub fn rust_vault_put(
+    mut v: RustVaultV2,
+    adapter: str,
+    name: str,
+    kind: str,
+    allowed_hosts: Vec<str>,
+    plaintext: [u8],
+    path: str,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let no_meta: Option<Rv2PutMeta> = Option<Rv2PutMeta>.None
+    rv2_put_common(mut v, adapter, name, kind, allowed_hosts, plaintext, no_meta, path)?
+}
+
+/// Like `rust_vault_put`, while explicitly setting `expires_at` (or clearing it when `None`),
+/// preserving an existing record's `created_at` (or initializing it to `now_rfc3339` on insert),
+/// and updating `updated_at = now_rfc3339`. `kind_json_or_tag` accepts either a tagged Rust
+/// `SecretKind` JSON object (e.g. `{"kind":"o_auth_token","token_url":"...","scopes":[...]}`
+/// or `{"kind":"radio_key","protocol":"homekit"}`) or a legacy tag string, keeping Rust's
+/// `SecretKind` and AEAD AAD bit-for-bit identical. Strings auto-borrow to `plaintext: [u8]`.
+pub fn rust_vault_put_with_meta(
+    mut v: RustVaultV2,
+    adapter: str,
+    name: str,
+    kind_json_or_tag: str,
+    allowed_hosts: Vec<str>,
+    plaintext: [u8],
+    expires_at: Option<str>,
+    now_rfc3339: str,
+    path: str,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let meta = Rv2PutMeta {
+        expires_at: rv2_clone_opt_str(expires_at)
+        now_rfc3339: now_rfc3339.clone()
+    }
+    let meta_opt: Option<Rv2PutMeta> = Option<Rv2PutMeta>.Some(move meta)
+    rv2_put_common(mut v, adapter, name, kind_json_or_tag, allowed_hosts, plaintext, meta_opt, path)?
+}
+
+/// Writes one or more records under a single exclusive writer lock, optional compare-and-swap
+/// check, and single atomic replacement of `path` (mode `0600`).
+/// When `expected_prev_key` is `Some((adapter, name))`, re-reads `path` under the lock and checks
+/// that record's decrypted on-disk bytes in constant time against `expected_prev_value` (`None`
+/// requires the record to be absent), failing with `VaultError.IoFailed` on mismatch without
+/// modifying disk or `v`. When `expected_prev_key` is `None`, `expected_prev_value` must also be
+/// `None` and the write is unconditional. All `expires_at`, `created_at`, and `updated_at`
+/// timestamps are normalized to canonical UTC RFC 3339 (`AutoSi`, trailing `Z`).
+pub fn rust_vault_put_batch_with_meta(
+    mut v: RustVaultV2,
+    items: Vec<RustVaultPutItem>,
+    now_rfc3339: str,
+    expected_prev_key: Option<(str, str)>,
+    expected_prev_value: Option<Vec<u8>>,
+    path: str,
+) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    if v.wiped {
+        fail VaultError.CryptoFailed { detail: "vault key has been wiped" }
+    }
+    let n: u64 = items.len()
+    if n == 0u64 {
+        fail VaultError.InvalidEnvelope { detail: "batch put requires at least one record" }
+    }
+    vt_check_path(path)?
+    let norm_now: str = rv2_normalize_rfc3339_utc_autosi(now_rfc3339)?
+    let exp_key_id: Option<str> = match expected_prev_key {
+        Option.Some((exp_adapter, exp_name)) => {
+            rv2_check_record_key(exp_adapter, exp_name)?
+            Option<str>.Some(rv2_record_id(exp_adapter, exp_name))
+        }
+        Option.None => {
+            if expected_prev_value is Option.Some { .. } {
+                fail VaultError.InvalidEnvelope { detail: "expected_prev_value requires expected_prev_key" }
+            }
+            Option<str>.None
+        }
+    }
+    let rec_ids: Vec<str> = Vec.with_capacity<str>(n)
+    let metas: Vec<Rv2PutMeta> = Vec.with_capacity<Rv2PutMeta>(n)
+    for i in 0u64..n {
+        rv2_check_record_key(items[i].adapter, items[i].name)?
+        let _ = rv2_parse_kind_arg(items[i].kind_json_or_tag, Option<RustVaultSecretKind>.None)?
+        let norm_exp: Option<str> = if items[i].expires_at is Option.Some(ts) {
+            Option<str>.Some(rv2_normalize_rfc3339_utc_autosi(ts)?)
+        } else {
+            Option<str>.None
+        }
+        let rec_id: str = rv2_record_id(items[i].adapter, items[i].name)
+        for j in 0u64..i {
+            if rec_ids[j] == rec_id {
+                fail VaultError.InvalidKey { key: rec_id.clone() }
+            }
+        }
+        rec_ids.push(move rec_id)
+        let meta = Rv2PutMeta {
+            expires_at: move norm_exp
+            now_rfc3339: norm_now.clone()
+        }
+        metas.push(move meta)
+    }
+    vt_check_save_target(path)?
+
+    let lock_fd: std.os.Fd = rv2_acquire_writer_lock(path)?
+    let put_res: Result<(), VaultError> = try rv2_put_batch_locked(
+        mut v,
+        items,
+        rec_ids,
+        metas,
+        exp_key_id,
+        expected_prev_value,
+        path,
+    )
+    rv2_release_writer_lock(move lock_fd)
+    match put_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => fail error
+    }
+}
+
+/// Lists `(adapter, name, kind)` for every record in sorted key order without exposing values.
+pub fn rust_vault_list(v: RustVaultV2) -> Vec<(str, str, str)> {
+    if v.wiped {
+        return Vec.new<(str, str, str)>()
+    }
+    let out: Vec<(str, str, str)> = Vec.with_capacity<(str, str, str)>(v.records.len())
+    v.records.for_each(|_k: str, entry: Rv2Entry| {
+        let item: (str, str, str) = (
+            entry.metadata.adapter_id.clone(),
+            entry.metadata.secret_name.clone(),
+            rv2_kind_label(entry.metadata.kind),
+        )
+        out.push(move item)
+    })
+    out
+}
+
+/// Volatile-zeroes the derived key and all cached plaintext buffers inside `v` and marks it wiped.
+pub fn rust_vault_wipe(mut v: RustVaultV2) {
+    std.mem.volatile_zero(mut v.derived_key)
+    wipe_bytes(mut v.salt_bytes)
+    std.text.zeroize(mut v.salt_b64)
+    v.salt_b64 = ""
+    v.key_check = Option<RustVaultKeyCheck>.None
+    rv2_wipe_records(mut v.records)
+    v.wiped = true
+}

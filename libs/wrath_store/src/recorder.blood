@@ -1,0 +1,434 @@
+namespace wrath_store
+
+/// Maximum size (16 MiB) of the active history.jsonl file before size rotation.
+priv const ST_HISTORY_MAX_BYTES: u64 = 16_777_216u64
+
+/// Number of rotated history files retained (history.jsonl.1 .. history.jsonl.3).
+priv const ST_HISTORY_MAX_ROTATIONS: u64 = 3u64
+
+/// Returns the path of rotated history generation gen (1 = newest rotated segment).
+priv fn st_history_rotated_path(history_file: str, gen: u64) -> str {
+    "$history_file.$gen"
+}
+
+/// Returns true iff kind indicates an ELOOP / symlink refusal on open.
+priv fn st_is_eloop_kind(kind: std.sys.IoKind) -> bool {
+    let eloop_kind: std.sys.IoKind = std.sys.io_of(std.os.ELOOP, "").kind
+    kind == eloop_kind
+}
+
+/// Removes path if it exists, ignoring NotFound.
+priv fn st_remove_if_exists(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let .Some(_) = st_lstat_optional(path)? else {
+        return
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+        }
+    }
+}
+
+/// Rotates history_file -> .1 -> ... -> .max_rotations, dropping segments past max_rotations.
+priv fn st_rotate_history(history_file: str, max_rotations: u64) needs { std.sys.Fs } fails { StoreError } {
+    if max_rotations == 0u64 {
+        st_reject_symlink_if_exists(history_file)?
+        st_remove_if_exists(history_file)?
+        return
+    }
+    let oldest = st_history_rotated_path(history_file, max_rotations)
+    st_remove_if_exists(oldest)?
+    let gen: u64 = max_rotations
+    while gen > 1u64 {
+        let from = st_history_rotated_path(history_file, gen - 1u64)
+        let to = st_history_rotated_path(history_file, gen)
+        if st_lstat_optional(from)? is .Some(st) {
+            if st.kind is std.sys.FileKind.Symlink {
+                fail .SymlinkRefused { path: from }
+            }
+            st_reject_symlink_if_exists(to)?
+            try {
+                std.sys.Fs.rename(from, to)?
+            } catch {
+                std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+        }
+        gen -= 1u64
+    }
+    if st_lstat_optional(history_file)? is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: history_file.clone() }
+        }
+        let first = st_history_rotated_path(history_file, 1u64)
+        st_reject_symlink_if_exists(first)?
+        try {
+            std.sys.Fs.rename(history_file, first)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: st_format_io(kind, ep) }
+        }
+    }
+}
+
+/// Opens path with O_NOFOLLOW (ReadWriteCreateNoFollow) and appends bytes via write_at under flock.
+/// Returns true without writing when allow_rotate is true and appending would exceed max_bytes.
+priv fn st_try_append_nofollow(
+    path: str,
+    bytes: [u8],
+    max_bytes: u64,
+    allow_rotate: bool,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if st_is_eloop_kind(kind) || st_lstat_is_symlink(path) {
+                fail .SymlinkRefused { path: path.clone() }
+            }
+            fail .IoFailed { detail: st_format_io(kind, ep) }
+        }
+    }
+    let locked: bool = false
+    let needs_rotate: bool = false
+    let op_err: Option<StoreError> = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is std.sys.FileKind.File) {
+            Option<StoreError>.Some(.IoFailed { detail: "$path: not a regular file" })
+        } else {
+            std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+            locked = true
+            let locked_st = std.sys.Fs.stat_fd(fd)?
+            let cur_len: u64 = locked_st.len
+            if allow_rotate && cur_len > 0u64 && (cur_len > max_bytes || bytes.len() > max_bytes - cur_len) {
+                needs_rotate = true
+                Option<StoreError>.None
+            } else {
+                let written: u64 = std.sys.Fs.write_at(fd, cur_len, bytes)?
+                if written != bytes.len() {
+                    Option<StoreError>.Some(.IoFailed { detail: "$path: short write" })
+                } else {
+                    Option<StoreError>.None
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+        }
+    }
+    if locked {
+        let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+    }
+    let close_err: Option<StoreError> = try {
+        std.sys.Fs.close(move fd)?
+        Option<StoreError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+        }
+    }
+    if op_err is .Some(e) {
+        fail e
+    }
+    if close_err is .Some(e) {
+        fail e
+    }
+    needs_rotate
+}
+
+/// Appends serialized history samples with configurable rotation threshold and retention count.
+priv fn st_recorder_append_with_limit(
+    paths: StorePaths,
+    samples: Vec<HistorySample>,
+    max_bytes: u64,
+    max_rotations: u64,
+) needs { std.sys.Fs } fails { StoreError } {
+    st_reject_symlink_if_exists(paths.history_file)?
+    if samples.is_empty() {
+        return
+    }
+    ensure_data_dirs(paths)?
+    let out: str = ""
+    for sample in samples {
+        out.push(std.json.encode(sample))
+        out.push("\n")
+    }
+    if out.len() > ST_MAX_FILE_BYTES {
+        fail .FileTooLarge { path: paths.history_file.clone(), limit: ST_MAX_FILE_BYTES }
+    }
+    let rotate = st_try_append_nofollow(paths.history_file, out, max_bytes, true)?
+    if rotate {
+        st_rotate_history(paths.history_file, max_rotations)?
+        let _ = st_try_append_nofollow(paths.history_file, out, max_bytes, false)?
+    }
+}
+
+/// Returns true iff byte b is ASCII whitespace for JSONL line trimming.
+priv fn st_is_jsonl_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+/// Reads matching HistorySample rows from one JSONL file, skipping a single torn trailing line.
+priv fn st_read_history_file_into(
+    path: str,
+    path_filter: Option<str>,
+    since_ns: i64,
+    limit: u64,
+    allow_torn_trailing: bool,
+    mut out: Vec<HistorySample>,
+) needs { std.sys.Fs } fails { StoreError } {
+    let .Some(raw) = st_read_file_optional(path, ST_MAX_FILE_BYTES)? else {
+        return
+    }
+    let raw_len: u64 = raw.len()
+    let raw_view: [u8] = raw.view_of()
+    // Collect (start, end) byte bounds of non-empty lines so a torn UTF-8/JSON tail is detected safely.
+    let starts: Vec<u64> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < raw_len {
+        let line_start: u64 = pos
+        while pos < raw_len && raw_view[pos] != '\n' {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < raw_len && raw_view[pos] == '\n' {
+            pos += 1u64
+        }
+        let s: u64 = line_start
+        while s < line_end && st_is_jsonl_ws(raw_view[s]) {
+            s += 1u64
+        }
+        let e: u64 = line_end
+        while e > s && st_is_jsonl_ws(raw_view[e - 1u64]) {
+            e -= 1u64
+        }
+        if e > s {
+            starts.push(s)
+            ends.push(e)
+        }
+    }
+    let count: u64 = starts.len()
+    for i in 0u64..count {
+        let is_last: bool = i + 1u64 == count
+        let slice: [u8] = raw_view[starts[i]..ends[i]]
+        let text_opt: Option<str> = try {
+            Option<str>.Some(std.text.from_utf8_slice(slice)?)
+        } catch {
+            std.Malformed { .. } => {
+                if allow_torn_trailing && is_last {
+                    Option<str>.None
+                } else {
+                    fail .InvalidJson { detail: "$path: invalid UTF-8 in history line" }
+                }
+            }
+        }
+        let .Some(line_text) = text_opt else {
+            continue
+        }
+        let sample_opt: Option<HistorySample> = try {
+            Option<HistorySample>.Some(std.json.decode<HistorySample>(line_text)?)
+        } catch {
+            std.json.Bad { at, field, expected, found } => {
+                if allow_torn_trailing && is_last {
+                    Option<HistorySample>.None
+                } else {
+                    fail .InvalidJson { detail: st_format_json_bad(at, field, expected, found) }
+                }
+            }
+        }
+        let .Some(sample) = sample_opt else {
+            continue
+        }
+        if sample.timestamp_ns < since_ns {
+            continue
+        }
+        if path_filter is .Some(want) {
+            if sample.path != want {
+                continue
+            }
+        }
+        out.push(move sample)
+        if limit > 0u64 && out.len() >= limit {
+            return
+        }
+    }
+}
+
+/// Looks up a field inside a JSON object, returning None if absent or not an object.
+priv fn st_json_get_value(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        Option<std.json.Value>.Some(obj.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Converts a finite JSON number value to f64, returning None for non-numbers or non-finite values.
+priv fn st_json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => {
+            let parsed: Option<f64> = try {
+                Option<f64>.Some(std.num.parse_f64(value.text)?)
+            } catch {
+                std.Malformed { .. } => Option<f64>.None
+            }
+            if parsed is .Some(n) {
+                if std.f64.is_finite(n) { Option<f64>.Some(n) } else { Option<f64>.None }
+            } else {
+                Option<f64>.None
+            }
+        }
+        std.json.Value.Null => Option<f64>.None
+        std.json.Value.Bool { .. } => Option<f64>.None
+        std.json.Value.Str { .. } => Option<f64>.None
+        std.json.Value.List { .. } => Option<f64>.None
+        std.json.Value.Object { .. } => Option<f64>.None
+    }
+}
+
+/// Returns true iff flag_field exists in obj and is boolean true.
+priv fn st_json_flag_true(obj: std.json.Value, flag_field: str) -> bool {
+    let .Some(v) = st_json_get_value(obj, flag_field) else {
+        return false
+    }
+    match v {
+        std.json.Value.Bool { value } => value
+        std.json.Value.Null => false
+        std.json.Value.Number { .. } => false
+        std.json.Value.Str { .. } => false
+        std.json.Value.List { .. } => false
+        std.json.Value.Object { .. } => false
+    }
+}
+
+/// Extracts a field's numeric value from payload using canonical name first, then aliases.
+priv fn st_extract_field_f64(payload: std.json.Value, canonical: str, aliases: Vec<str>) -> Option<f64> {
+    if st_json_get_value(payload, canonical) is .Some(v) {
+        return st_json_as_f64(v)
+    }
+    for alias in aliases {
+        if st_json_get_value(payload, alias) is .Some(v) {
+            return st_json_as_f64(v)
+        }
+    }
+    Option<f64>.None
+}
+
+/// Sorts daily energy rows by (day_utc, path) ascending.
+priv fn st_sort_energy_rows(mut rows: Vec<EnergyDailyRow>) {
+    rows.sort_by(|a: EnergyDailyRow, b: EnergyDailyRow| -> std.Ordering {
+        std.text.cmp(a.day_utc, b.day_utc).then(std.text.cmp(a.path, b.path))
+    })
+}
+
+/// Appends history samples as JSONL lines to paths.history_file using O_NOFOLLOW and size rotation.
+pub fn recorder_append_samples(paths: StorePaths, samples: Vec<HistorySample>) needs { std.sys.Fs } fails { StoreError } {
+    st_recorder_append_with_limit(paths, samples, ST_HISTORY_MAX_BYTES, ST_HISTORY_MAX_ROTATIONS)?
+}
+
+/// Reads recorded history samples across rotated and active segments matching path and since_ns.
+pub fn recorder_read_samples(
+    paths: StorePaths,
+    path_filter: Option<str>,
+    since_ns: i64,
+    limit: u64,
+) -> Vec<HistorySample> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<HistorySample> = Vec.new()
+    let gen: u64 = ST_HISTORY_MAX_ROTATIONS
+    while gen >= 1u64 {
+        let seg = st_history_rotated_path(paths.history_file, gen)
+        st_read_history_file_into(seg, path_filter, since_ns, limit, true, mut out)?
+        if limit > 0u64 && out.len() >= limit {
+            return out
+        }
+        gen -= 1u64
+    }
+    st_read_history_file_into(paths.history_file, path_filter, since_ns, limit, true, mut out)?
+    out
+}
+
+/// Extracts recordable HistorySample rows from a retained fact using FieldSpec.history.
+pub fn recorder_extract_samples(
+    reg: wrath_traits.TraitRegistry,
+    path: str,
+    fact: wrath_traits.FactSnapshot,
+) -> Vec<HistorySample> {
+    let out: Vec<HistorySample> = Vec.new()
+    let .Some(spec) = wrath_traits.registry_get(reg, fact.trait_tag) else {
+        return out
+    }
+    let payload: std.json.Value = try {
+        std.json.decode_value_bytes(fact.payload_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => return out
+    }
+    for field in spec.fields {
+        let recordable: bool = match field.history {
+            wrath_traits.HistoryKind.None => false
+            wrath_traits.HistoryKind.Gauge => true
+            wrath_traits.HistoryKind.Counter => true
+            wrath_traits.HistoryKind.CounterIf { flag_field } => st_json_flag_true(payload, flag_field)
+            wrath_traits.HistoryKind.DailyKey => true
+            wrath_traits.HistoryKind.DailyMetric => true
+        }
+        if !recordable {
+            continue
+        }
+        if st_extract_field_f64(payload, field.canonical, field.aliases) is .Some(val) {
+            out.push(HistorySample {
+                timestamp_ns: fact.timestamp_ns
+                path: path.clone()
+                trait_tag: fact.trait_tag.clone()
+                field: field.canonical.clone()
+                value: val
+            })
+        }
+    }
+    out
+}
+
+/// Upserts a daily energy row keyed by (path, day_utc), OR-ing existing taint flags on conflict.
+pub fn energy_daily_upsert(paths: StorePaths, move row: EnergyDailyRow) needs { std.sys.Fs } fails { StoreError } {
+    let rows = energy_daily_load(paths)?
+    let next_row: EnergyDailyRow = move row
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].path == next_row.path && rows[i].day_utc == next_row.day_utc {
+            if rows[i].tainted_by_external {
+                next_row.tainted_by_external = true
+            }
+            if rows[i].llm_derived {
+                next_row.llm_derived = true
+            }
+            let _ = rows.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    rows.push(move next_row)
+    st_sort_energy_rows(mut rows)
+    ensure_data_dirs(paths)?
+    let encoded = std.json.encode(rows)
+    st_write_atomic_checked(paths.energy_daily_file, encoded)?
+}
+
+/// Loads daily energy rows sorted by (day_utc, path).
+pub fn energy_daily_load(paths: StorePaths) -> Vec<EnergyDailyRow> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(raw) = st_read_file_optional(paths.energy_daily_file, ST_MAX_FILE_BYTES)? else {
+        return Vec.new()
+    }
+    let text = st_bytes_to_utf8(raw)?
+    let rows: Vec<EnergyDailyRow> = try {
+        std.json.decode<Vec<EnergyDailyRow>>(text)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .InvalidJson { detail: st_format_json_bad(at, field, expected, found) }
+        }
+    }
+    st_sort_energy_rows(mut rows)
+    rows
+}

@@ -1,0 +1,820 @@
+namespace wrath_net
+
+/// Maximum HTTP header block size accepted on decode (64 KiB).
+priv const NT_MAX_HEADER_BYTES: u64 = 65536u64
+
+/// Maximum single chunk size or trailer line length accepted in chunked transfer encoding (8 KiB).
+priv const NT_MAX_CHUNK_LINE_BYTES: u64 = 8192u64
+
+/// Maximum number of non-empty chunks accepted in a single chunked transfer body.
+priv const NT_MAX_CHUNKS: u64 = 131072u64
+
+/// Maximum trailer lines accepted after the terminating zero-length HTTP chunk.
+priv const NT_MAX_CHUNK_TRAILERS: u32 = 128u32
+
+/// Maximum consecutive interim 1xx HTTP responses skipped before a final response.
+priv const NT_MAX_INTERIM_RESPONSES: u32 = 8u32
+
+/// Internal result of decoding a chunked HTTP/1.1 body with exact consumed byte count.
+priv struct NtChunkedDecoded {
+    body: Vec<u8>
+    consumed: u64
+}
+
+/// Internal result of decoding an HTTP/1.1 response status line and headers.
+priv struct NtResponseHead {
+    status: u16
+    reason: str
+    headers: Vec<NetHeader>
+    body_start: u64
+}
+
+/// Internal result of decoding HTTP/1.1 header framing metadata.
+priv struct NtBodyFraming {
+    has_chunked: bool
+    has_content_length: bool
+    content_length: u64
+}
+
+/// Copies a byte slice into a newly allocated Vec<u8>.
+priv fn nt_slice_to_vec(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(xs.len())
+    out.push_bytes(xs)
+    out
+}
+
+/// Returns true if s contains CR, LF, or NUL bytes.
+priv fn nt_has_ctl_crlf_nul(s: str) -> bool {
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if xs contains CR, LF, or NUL bytes.
+priv fn nt_bytes_has_ctl_crlf_nul(xs: [u8]) -> bool {
+    for i in 0u64..xs.len() {
+        let b: u8 = xs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if b is an RFC 9110 HTTP token character (tchar).
+priv fn nt_is_tchar(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 33u8
+        || b == 35u8
+        || b == 36u8
+        || b == 37u8
+        || b == 38u8
+        || b == 39u8
+        || b == 42u8
+        || b == 43u8
+        || b == 45u8
+        || b == 46u8
+        || b == 94u8
+        || b == 95u8
+        || b == 96u8
+        || b == 124u8
+        || b == 126u8
+}
+
+/// Returns true if s contains the given ASCII byte.
+priv fn nt_str_has_byte(s: str, target: u8) -> bool {
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates an HTTP header name against RFC 9110 tchar tokens.
+priv fn nt_validate_header_name(name: str) fails { NetError } {
+    if name.len() == 0u64 {
+        fail NetError.Malformed { detail: "empty HTTP header name" }
+    }
+    for i in 0u64..name.len() {
+        if !nt_is_tchar(name.byte(i)) {
+            fail NetError.Malformed { detail: "invalid character in HTTP header name" }
+        }
+    }
+}
+
+/// Validates an HTTP header value against CR/LF/NUL and ASCII control character injection.
+priv fn nt_validate_header_value(value: str) fails { NetError } {
+    for i in 0u64..value.len() {
+        let b: u8 = value.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 || b == 127u8 || (b < 32u8 && b != 9u8) {
+            fail NetError.Malformed { detail: "invalid control byte in HTTP header value" }
+        }
+    }
+}
+
+/// Returns true if HTTP status code carries no message body by RFC 9110.
+priv fn nt_status_has_no_body(status: u16) -> bool {
+    (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+}
+
+/// Returns true if status is an interim 1xx response (excluding 101 Switching Protocols) to skip.
+priv fn nt_status_is_interim(status: u16) -> bool {
+    status >= 100u16 && status < 200u16 && status != 101u16
+}
+
+/// Returns true if name is a routing, framing, or proxy header managed exclusively by the codec.
+priv fn nt_is_forbidden_header_name(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "Host")
+        || std.text.eq_ignore_ascii_case(name, "Transfer-Encoding")
+        || std.text.eq_ignore_ascii_case(name, "Content-Length")
+        || std.text.eq_ignore_ascii_case(name, "Proxy-Authorization")
+        || std.text.eq_ignore_ascii_case(name, "Proxy-Connection")
+}
+
+/// Returns true if headers contain an entry matching name ASCII case-insensitively.
+priv fn nt_has_header_ci(headers: Vec<NetHeader>, name: str) -> bool {
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the first occurrence of target byte in xs starting at from.
+priv fn nt_find_byte(xs: [u8], from: u64, target: u8) -> Option<u64> {
+    let n: u64 = xs.len()
+    for i in from..n {
+        if xs[i] == target {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds the first CRLF sequence in xs starting at from.
+priv fn nt_find_crlf(xs: [u8], from: u64) -> Option<u64> {
+    let n: u64 = xs.len()
+    if n < 2u64 || from > n - 2u64 {
+        return Option<u64>.None
+    }
+    let limit: u64 = n - 1u64
+    for i in from..limit {
+        if xs[i] == 13u8 && xs[i + 1u64] == 10u8 {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds the first CRLFCRLF header terminator in xs starting at from.
+priv fn nt_find_header_end(xs: [u8], from: u64) -> Option<u64> {
+    let n: u64 = xs.len()
+    if n < 4u64 || from > n - 4u64 {
+        return Option<u64>.None
+    }
+    let limit: u64 = n - 3u64
+    for i in from..limit {
+        if xs[i] == 13u8
+            && xs[i + 1u64] == 10u8
+            && xs[i + 2u64] == 13u8
+            && xs[i + 3u64] == 10u8
+        {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Decodes a UTF-8 byte slice or fails NetError.Malformed.
+priv fn nt_utf8_or_malformed(xs: [u8], label: str) -> str fails { NetError } {
+    try {
+        std.text.from_utf8_slice(xs)?
+    } catch {
+        std.Malformed { .. } => fail NetError.Malformed { detail: "$label is not valid UTF-8" }
+    }
+}
+
+/// Trims optional ASCII whitespace (SP and HTAB) from both ends of a byte slice.
+priv fn nt_trim_ows_bytes(xs: [u8]) -> [u8] from { xs } {
+    let start: u64 = 0u64
+    let end: u64 = xs.len()
+    while start < end && (xs[start] == 32u8 || xs[start] == 9u8) {
+        start += 1u64
+    }
+    while end > start && (xs[end - 1u64] == 32u8 || xs[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    xs[start..end]
+}
+
+/// Trims trailing optional ASCII whitespace (SP and HTAB) without stripping leading whitespace.
+priv fn nt_trim_trailing_ows_bytes(xs: [u8]) -> [u8] from { xs } {
+    let end: u64 = xs.len()
+    while end > 0u64 && (xs[end - 1u64] == 32u8 || xs[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    xs[0u64..end]
+}
+
+/// Parses a strict non-empty unsigned ASCII decimal u64.
+priv fn nt_parse_dec_u64(raw: str) -> u64 fails { NetError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail NetError.Malformed { detail: "empty unsigned integer" }
+    }
+    let acc: u64 = 0u64
+    let max_div10: u64 = std.u64.MAX / 10u64
+    let max_mod10: u64 = std.u64.MAX % 10u64
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail NetError.Malformed { detail: "invalid decimal digit" }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > max_mod10) {
+            fail NetError.Malformed { detail: "decimal integer overflow" }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Parses a strict non-empty unsigned ASCII hexadecimal u64 from bytes.
+priv fn nt_parse_hex_u64_bytes(xs: [u8]) -> u64 fails { NetError } {
+    let n: u64 = xs.len()
+    if n == 0u64 {
+        fail NetError.Malformed { detail: "empty hex chunk size" }
+    }
+    let acc: u64 = 0u64
+    let max_div16: u64 = std.u64.MAX / 16u64
+    for i in 0u64..n {
+        let b: u8 = xs[i]
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else {
+            fail NetError.Malformed { detail: "invalid hex digit in chunk size" }
+        }
+        if acc > max_div16 {
+            fail NetError.Malformed { detail: "chunk size overflow" }
+        }
+        acc = (acc << 4u64) | d
+    }
+    acc
+}
+
+/// Parses HTTP/1.x header lines between start and end (exclusive), enforcing max_headers.
+priv fn nt_parse_headers(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    max_headers: u32,
+) -> Vec<NetHeader> fails { NetError } {
+    let headers: Vec<NetHeader> = Vec.new<NetHeader>()
+    let pos: u64 = start
+    let limit: u64 = max_headers.to_u64()
+    while pos < end {
+        let line_end: u64 = match nt_find_crlf(raw, pos) {
+            Option.Some(idx) => {
+                if idx < end { idx } else { end }
+            }
+            Option.None => end
+        }
+        if headers.len() >= limit {
+            fail NetError.Malformed { detail: "too many HTTP headers" }
+        }
+        let line: [u8] = raw[pos..line_end]
+        let colon: u64 = match nt_find_byte(line, 0u64, 58u8) {
+            Option.Some(c) => c
+            Option.None => fail NetError.Malformed { detail: "HTTP header missing colon" }
+        }
+        if colon == 0u64 {
+            fail NetError.Malformed { detail: "empty HTTP header name" }
+        }
+        let name: str = nt_utf8_or_malformed(line[0u64..colon], "HTTP header name")?
+        nt_validate_header_name(name)?
+        let val_bytes: [u8] = nt_trim_ows_bytes(line[(colon + 1u64)..line.len()])
+        let value: str = nt_utf8_or_malformed(val_bytes, "HTTP header value")?
+        nt_validate_header_value(value)?
+        let hdr = NetHeader { name: name, value: value }
+        headers.push(move hdr)
+        if line_end + 2u64 <= end {
+            pos = line_end + 2u64
+        } else {
+            pos = end
+        }
+    }
+    headers
+}
+
+/// Extracts and validates Transfer-Encoding and Content-Length headers.
+priv fn nt_inspect_framing(headers: Vec<NetHeader>) -> NtBodyFraming fails { NetError } {
+    let has_chunked: bool = false
+    let has_cl: bool = false
+    let content_length: u64 = 0u64
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, "Transfer-Encoding") {
+            if has_chunked {
+                fail NetError.Malformed { detail: "duplicate Transfer-Encoding header" }
+            }
+            if std.text.eq_ignore_ascii_case(headers[i].value, "chunked") {
+                has_chunked = true
+            } else {
+                fail NetError.Malformed { detail: "unsupported Transfer-Encoding" }
+            }
+        } else if std.text.eq_ignore_ascii_case(headers[i].name, "Content-Length") {
+            let parsed: u64 = nt_parse_dec_u64(headers[i].value)?
+            if has_cl && parsed != content_length {
+                fail NetError.Malformed { detail: "conflicting Content-Length headers" }
+            }
+            has_cl = true
+            content_length = parsed
+        }
+    }
+    if has_chunked && has_cl {
+        fail NetError.Malformed {
+            detail: "conflicting Transfer-Encoding and Content-Length headers"
+        }
+    }
+    NtBodyFraming {
+        has_chunked: has_chunked
+        has_content_length: has_cl
+        content_length: content_length
+    }
+}
+
+/// Decodes an HTTP/1.1 response status line and headers without decoding the body.
+priv fn nt_decode_response_head(
+    raw: [u8],
+    max_headers: u32,
+) -> NtResponseHead fails { NetError } {
+    let header_end: u64 = match nt_find_header_end(raw, 0u64) {
+        Option.Some(idx) => idx
+        Option.None => {
+            if raw.len() > NT_MAX_HEADER_BYTES {
+                fail NetError.BodyTooLarge { len: raw.len(), limit: NT_MAX_HEADER_BYTES }
+            }
+            fail NetError.Malformed { detail: "missing HTTP response header terminator" }
+        }
+    }
+    if header_end > NT_MAX_HEADER_BYTES {
+        fail NetError.BodyTooLarge { len: header_end, limit: NT_MAX_HEADER_BYTES }
+    }
+    let first_crlf: u64 = match nt_find_crlf(raw, 0u64) {
+        Option.Some(idx) => {
+            if idx <= header_end { idx } else { header_end }
+        }
+        Option.None => header_end
+    }
+    let status_line: [u8] = raw[0u64..first_crlf]
+    if status_line.len() < 12u64 {
+        fail NetError.Malformed { detail: "truncated HTTP status line" }
+    }
+    if status_line[0u64] != 72u8
+        || status_line[1u64] != 84u8
+        || status_line[2u64] != 84u8
+        || status_line[3u64] != 80u8
+        || status_line[4u64] != 47u8
+        || status_line[5u64] != 49u8
+        || status_line[6u64] != 46u8
+        || (status_line[7u64] != 48u8 && status_line[7u64] != 49u8)
+        || status_line[8u64] != 32u8
+    {
+        fail NetError.Malformed { detail: "invalid HTTP version prefix" }
+    }
+    let d0: u8 = status_line[9u64]
+    let d1: u8 = status_line[10u64]
+    let d2: u8 = status_line[11u64]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        fail NetError.Malformed { detail: "invalid HTTP status code" }
+    }
+    let status: u16 = (d0 - 48u8).to_u16() * 100u16
+        + (d1 - 48u8).to_u16() * 10u16
+        + (d2 - 48u8).to_u16()
+    if status < 100u16 || status > 599u16 {
+        fail NetError.Malformed { detail: "HTTP status code out of range" }
+    }
+    let reason: str = ""
+    if status_line.len() > 12u64 {
+        if status_line[12u64] != 32u8 {
+            fail NetError.Malformed { detail: "expected space after HTTP status code" }
+        }
+        reason = nt_utf8_or_malformed(status_line[13u64..status_line.len()], "HTTP reason")?
+        nt_validate_header_value(reason)?
+    }
+    let hdr_start: u64 = if first_crlf < header_end { first_crlf + 2u64 } else { header_end }
+    let headers: Vec<NetHeader> = nt_parse_headers(raw, hdr_start, header_end, max_headers)?
+    NtResponseHead {
+        status: status
+        reason: reason
+        headers: headers
+        body_start: header_end + 4u64
+    }
+}
+
+/// Decodes a chunked HTTP/1.1 body and returns both decoded bytes and wire bytes consumed.
+priv fn nt_decode_chunked_inner(
+    raw: [u8],
+    max_body_bytes: u64,
+) -> NtChunkedDecoded fails { NetError } {
+    let limit: u64 = std.num.min<u64>(max_body_bytes, NET_OPTIN_MAX_BODY_BYTES)
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let chunks: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let crlf: u64 = match nt_find_crlf(raw, pos) {
+            Option.Some(idx) => idx
+            Option.None => fail NetError.Malformed { detail: "unterminated chunk size line" }
+        }
+        let line: [u8] = raw[pos..crlf]
+        if line.len() > NT_MAX_CHUNK_LINE_BYTES {
+            fail NetError.Malformed { detail: "chunk size line too long" }
+        }
+        if nt_bytes_has_ctl_crlf_nul(line) {
+            fail NetError.Malformed { detail: "invalid control byte in chunk size line" }
+        }
+        let semi: u64 = match nt_find_byte(line, 0u64, 59u8) {
+            Option.Some(idx) => idx
+            Option.None => line.len()
+        }
+        let size_bytes: [u8] = nt_trim_trailing_ows_bytes(line[0u64..semi])
+        let chunk_size: u64 = nt_parse_hex_u64_bytes(size_bytes)?
+        pos = crlf + 2u64
+        if chunk_size == 0u64 {
+            let trailers: u32 = 0u32
+            let trailer_bytes: u64 = 0u64
+            loop {
+                let t_crlf: u64 = match nt_find_crlf(raw, pos) {
+                    Option.Some(idx) => idx
+                    Option.None => fail NetError.Malformed { detail: "unterminated chunked trailer" }
+                }
+                if t_crlf == pos {
+                    return NtChunkedDecoded {
+                        body: std.bytes.Bytes.into_vec(move out)
+                        consumed: pos + 2u64
+                    }
+                }
+                let t_line: [u8] = raw[pos..t_crlf]
+                if t_line.len() > NT_MAX_CHUNK_LINE_BYTES {
+                    fail NetError.Malformed { detail: "chunked trailer line too long" }
+                }
+                if nt_bytes_has_ctl_crlf_nul(t_line) {
+                    fail NetError.Malformed { detail: "invalid control byte in chunked trailer" }
+                }
+                if trailers >= NT_MAX_CHUNK_TRAILERS {
+                    fail NetError.Malformed { detail: "too many chunked trailers" }
+                }
+                if t_line.len() > NT_MAX_HEADER_BYTES - trailer_bytes {
+                    fail NetError.Malformed { detail: "chunked trailers exceed size limit" }
+                }
+                trailer_bytes += t_line.len()
+                trailers += 1u32
+                pos = t_crlf + 2u64
+            }
+        }
+        if chunks >= NT_MAX_CHUNKS {
+            fail NetError.Malformed { detail: "too many HTTP chunks" }
+        }
+        chunks += 1u64
+        if chunk_size > limit {
+            fail NetError.BodyTooLarge { len: chunk_size, limit: limit }
+        }
+        let cur_len: u64 = out.len()
+        if chunk_size > limit - cur_len {
+            fail NetError.BodyTooLarge { len: cur_len + chunk_size, limit: limit }
+        }
+        if chunk_size > n - pos || (n - pos) - chunk_size < 2u64 {
+            fail NetError.Malformed { detail: "truncated chunk payload" }
+        }
+        out.push_bytes(raw[pos..(pos + chunk_size)])
+        pos += chunk_size
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            fail NetError.Malformed { detail: "missing CRLF after chunk payload" }
+        }
+        pos += 2u64
+    }
+}
+
+/// Converts a NetMethod to its uppercase ASCII HTTP token.
+pub fn net_method_str(method: NetMethod) -> str {
+    match method {
+        NetMethod.Get => "GET"
+        NetMethod.Post => "POST"
+        NetMethod.Put => "PUT"
+        NetMethod.Patch => "PATCH"
+        NetMethod.Delete => "DELETE"
+        NetMethod.Head => "HEAD"
+        NetMethod.Options => "OPTIONS"
+    }
+}
+
+/// Parses an uppercase ASCII HTTP method token.
+pub fn parse_net_method(raw: str) -> NetMethod fails { NetError } {
+    if raw == "GET" {
+        NetMethod.Get
+    } else if raw == "POST" {
+        NetMethod.Post
+    } else if raw == "PUT" {
+        NetMethod.Put
+    } else if raw == "PATCH" {
+        NetMethod.Patch
+    } else if raw == "DELETE" {
+        NetMethod.Delete
+    } else if raw == "HEAD" {
+        NetMethod.Head
+    } else if raw == "OPTIONS" {
+        NetMethod.Options
+    } else {
+        fail NetError.Malformed { detail: "invalid HTTP method" }
+    }
+}
+
+/// Encodes an outbound HTTP/1.1 request with Host, Content-Length, and Connection: close.
+pub fn http_encode_request(
+    req: NetRequest,
+    extra_headers: Vec<NetHeader>,
+    user_agent: str,
+) -> Vec<u8> fails { NetError } {
+    if req.path_and_query.len() == 0u64 || req.path_and_query.byte(0u64) != 47u8 {
+        fail NetError.Malformed { detail: "HTTP request path must start with '/'" }
+    }
+    for i in 0u64..req.path_and_query.len() {
+        let b: u8 = req.path_and_query.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail NetError.Malformed { detail: "HTTP request path contains whitespace or control byte" }
+        }
+    }
+    if !nt_is_valid_host_chars(req.host) {
+        fail NetError.Malformed { detail: "invalid HTTP request host" }
+    }
+    nt_validate_header_value(user_agent)?
+    for i in 0u64..req.headers.len() {
+        nt_validate_header_name(req.headers[i].name)?
+        nt_validate_header_value(req.headers[i].value)?
+        if nt_is_forbidden_header_name(req.headers[i].name) {
+            fail NetError.Malformed { detail: "forbidden framing or routing HTTP header" }
+        }
+    }
+    for i in 0u64..extra_headers.len() {
+        nt_validate_header_name(extra_headers[i].name)?
+        nt_validate_header_value(extra_headers[i].value)?
+        if nt_is_forbidden_header_name(extra_headers[i].name) {
+            fail NetError.Malformed { detail: "forbidden framing or routing HTTP header" }
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(net_method_str(req.method))
+    buf.push_byte(32u8)
+    buf.push_str(req.path_and_query)
+    buf.push_str(" HTTP/1.1\r\n")
+    buf.push_str("Host: ")
+    let bracket: bool = nt_str_has_byte(req.host, 58u8) && req.host.byte(0u64) != 91u8
+    if bracket {
+        buf.push_byte(91u8)
+        buf.push_str(req.host)
+        buf.push_byte(93u8)
+    } else {
+        buf.push_str(req.host)
+    }
+    let is_default_port: bool = req.port == 0u16
+        || (std.text.eq_ignore_ascii_case(req.scheme, "http") && req.port == 80u16)
+        || (std.text.eq_ignore_ascii_case(req.scheme, "https") && req.port == 443u16)
+    if !is_default_port {
+        buf.push_byte(58u8)
+        buf.push_u64(req.port.to_u64())
+    }
+    buf.push_str("\r\n")
+    if user_agent.len() > 0u64
+        && !nt_has_header_ci(req.headers, "User-Agent")
+        && !nt_has_header_ci(extra_headers, "User-Agent")
+    {
+        buf.push_str("User-Agent: ")
+        buf.push_str(user_agent)
+        buf.push_str("\r\n")
+    }
+    if !nt_has_header_ci(req.headers, "Connection")
+        && !nt_has_header_ci(extra_headers, "Connection")
+    {
+        buf.push_str("Connection: close\r\n")
+    }
+    let needs_cl: bool = req.body.len() > 0u64
+        || (req.method is NetMethod.Post | NetMethod.Put | NetMethod.Patch)
+    if needs_cl {
+        buf.push_str("Content-Length: ")
+        buf.push_u64(req.body.len())
+        buf.push_str("\r\n")
+    }
+    for i in 0u64..req.headers.len() {
+        buf.push_str(req.headers[i].name)
+        buf.push_str(": ")
+        buf.push_str(req.headers[i].value)
+        buf.push_str("\r\n")
+    }
+    for i in 0u64..extra_headers.len() {
+        buf.push_str(extra_headers[i].name)
+        buf.push_str(": ")
+        buf.push_str(extra_headers[i].value)
+        buf.push_str("\r\n")
+    }
+    buf.push_str("\r\n")
+    let body_slice: [u8] = req.body.view_of()
+    buf.push_bytes(body_slice)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes an HTTP/1.1 response from raw wire bytes (handling Content-Length and chunked encoding).
+pub fn http_decode_response(
+    raw: [u8],
+    max_body_bytes: u64,
+    max_headers: u32,
+) -> DecodedHttpResponse fails { NetError } {
+    let body_limit: u64 = std.num.min<u64>(max_body_bytes, NET_OPTIN_MAX_BODY_BYTES)
+    let offset: u64 = 0u64
+    let interim_count: u32 = 0u32
+    loop {
+        let cur: [u8] = raw[offset..raw.len()]
+        let head: NtResponseHead = nt_decode_response_head(cur, max_headers)?
+        let abs_body_start: u64 = offset + head.body_start
+        if nt_status_is_interim(head.status) {
+            let _ = nt_inspect_framing(head.headers)?
+            interim_count += 1u32
+            if interim_count > NT_MAX_INTERIM_RESPONSES {
+                fail NetError.Malformed { detail: "too many interim 1xx HTTP responses" }
+            }
+            offset = abs_body_start
+            continue
+        }
+        let framing: NtBodyFraming = nt_inspect_framing(head.headers)?
+        let rest: [u8] = cur[head.body_start..cur.len()]
+        let body: Vec<u8> = Vec.new<u8>()
+        let consumed: u64 = abs_body_start
+        if nt_status_has_no_body(head.status) {
+            consumed = abs_body_start
+        } else if framing.has_chunked {
+            let dec: NtChunkedDecoded = nt_decode_chunked_inner(rest, body_limit)?
+            body = dec.body
+            consumed = abs_body_start + dec.consumed
+        } else if framing.has_content_length {
+            if framing.content_length > body_limit {
+                fail NetError.BodyTooLarge { len: framing.content_length, limit: body_limit }
+            }
+            if rest.len() < framing.content_length {
+                fail NetError.Malformed { detail: "truncated HTTP response body" }
+            }
+            body = nt_slice_to_vec(rest[0u64..framing.content_length])
+            consumed = abs_body_start + framing.content_length
+        } else {
+            if rest.len() > body_limit {
+                fail NetError.BodyTooLarge { len: rest.len(), limit: body_limit }
+            }
+            body = nt_slice_to_vec(rest)
+            consumed = raw.len()
+        }
+        return DecodedHttpResponse {
+            response: NetResponse {
+                status: head.status
+                reason: head.reason
+                headers: head.headers
+                body: body
+            }
+            consumed: consumed
+        }
+    }
+}
+
+/// Decodes an HTTP/1.1 Transfer-Encoding: chunked payload up to max_body_bytes.
+pub fn http_decode_chunked(raw: [u8], max_body_bytes: u64) -> Vec<u8> fails { NetError } {
+    nt_decode_chunked_inner(raw, max_body_bytes)?.body
+}
+
+/// Encodes an HTTP/1.1 response (for loopback daemon and test fixtures).
+pub fn http_encode_response(resp: NetResponse) -> Vec<u8> fails { NetError } {
+    if nt_has_ctl_crlf_nul(resp.reason) {
+        fail NetError.Malformed { detail: "HTTP reason phrase contains CR/LF/NUL" }
+    }
+    for i in 0u64..resp.headers.len() {
+        nt_validate_header_name(resp.headers[i].name)?
+        nt_validate_header_value(resp.headers[i].value)?
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("HTTP/1.1 ")
+    buf.push_u64(resp.status.to_u64())
+    buf.push_byte(32u8)
+    buf.push_str(resp.reason)
+    buf.push_str("\r\n")
+    for i in 0u64..resp.headers.len() {
+        buf.push_str(resp.headers[i].name)
+        buf.push_str(": ")
+        buf.push_str(resp.headers[i].value)
+        buf.push_str("\r\n")
+    }
+    if !nt_has_header_ci(resp.headers, "Content-Length") {
+        buf.push_str("Content-Length: ")
+        buf.push_u64(resp.body.len())
+        buf.push_str("\r\n")
+    }
+    buf.push_str("\r\n")
+    let body_slice: [u8] = resp.body.view_of()
+    buf.push_bytes(body_slice)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Decodes a single inbound HTTP/1.1 request up to max_body_bytes and max_headers.
+pub fn http_decode_request(
+    raw: [u8],
+    max_body_bytes: u64,
+    max_headers: u32,
+) -> DecodedHttpRequest fails { NetError } {
+    let body_limit: u64 = std.num.min<u64>(max_body_bytes, NET_OPTIN_MAX_BODY_BYTES)
+    let header_end: u64 = match nt_find_header_end(raw, 0u64) {
+        Option.Some(idx) => idx
+        Option.None => {
+            if raw.len() > NT_MAX_HEADER_BYTES {
+                fail NetError.BodyTooLarge { len: raw.len(), limit: NT_MAX_HEADER_BYTES }
+            }
+            fail NetError.Malformed { detail: "missing HTTP request header terminator" }
+        }
+    }
+    if header_end > NT_MAX_HEADER_BYTES {
+        fail NetError.BodyTooLarge { len: header_end, limit: NT_MAX_HEADER_BYTES }
+    }
+    let first_crlf: u64 = match nt_find_crlf(raw, 0u64) {
+        Option.Some(idx) => {
+            if idx <= header_end { idx } else { header_end }
+        }
+        Option.None => header_end
+    }
+    let req_line: [u8] = raw[0u64..first_crlf]
+    let sp1: u64 = match nt_find_byte(req_line, 0u64, 32u8) {
+        Option.Some(idx) => idx
+        Option.None => fail NetError.Malformed { detail: "malformed HTTP request line" }
+    }
+    let sp2: u64 = match nt_find_byte(req_line, sp1 + 1u64, 32u8) {
+        Option.Some(idx) => idx
+        Option.None => fail NetError.Malformed { detail: "malformed HTTP request line" }
+    }
+    if sp1 == 0u64 || sp2 == sp1 + 1u64 {
+        fail NetError.Malformed { detail: "empty HTTP method or target" }
+    }
+    let method_str: str = nt_utf8_or_malformed(req_line[0u64..sp1], "HTTP method")?
+    let method: NetMethod = parse_net_method(method_str)?
+    let target: str = nt_utf8_or_malformed(req_line[(sp1 + 1u64)..sp2], "HTTP target")?
+    if nt_has_ctl_crlf_nul(target) {
+        fail NetError.Malformed { detail: "HTTP target contains CR/LF/NUL" }
+    }
+    let ver_str: str = nt_utf8_or_malformed(req_line[(sp2 + 1u64)..req_line.len()], "HTTP version")?
+    if ver_str != "HTTP/1.1" && ver_str != "HTTP/1.0" {
+        fail NetError.Malformed { detail: "unsupported HTTP request version" }
+    }
+    let hdr_start: u64 = if first_crlf < header_end { first_crlf + 2u64 } else { header_end }
+    let headers: Vec<NetHeader> = nt_parse_headers(raw, hdr_start, header_end, max_headers)?
+    let framing: NtBodyFraming = nt_inspect_framing(headers)?
+    if framing.has_chunked {
+        fail NetError.Malformed { detail: "chunked inbound HTTP request unsupported" }
+    }
+    let body_start: u64 = header_end + 4u64
+    let rest: [u8] = raw[body_start..raw.len()]
+    let body: Vec<u8> = Vec.new<u8>()
+    let consumed: u64 = body_start
+    if framing.has_content_length {
+        if framing.content_length > body_limit {
+            fail NetError.BodyTooLarge { len: framing.content_length, limit: body_limit }
+        }
+        if rest.len() < framing.content_length {
+            fail NetError.Malformed { detail: "truncated HTTP request body" }
+        }
+        body = nt_slice_to_vec(rest[0u64..framing.content_length])
+        consumed = body_start + framing.content_length
+    }
+    DecodedHttpRequest {
+        method: method
+        target: target
+        headers: headers
+        body: body
+        consumed: consumed
+    }
+}
+
+/// Looks up the first HTTP header matching name ASCII case-insensitively.
+pub fn http_find_header(headers: Vec<NetHeader>, name: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].name, name) {
+            return Option<str>.Some(headers[i].value.clone())
+        }
+    }
+    Option<str>.None
+}

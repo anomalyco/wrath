@@ -1,0 +1,425 @@
+namespace wrath_net
+
+/// Builds a closed stub `TlsCompatConn` for offline stream buffering and watchdog tests.
+priv fn nt_w5_closed_conn(host: str, port: u16) -> wrath_hw.TlsCompatConn {
+    let cfg = wrath_hw.TlsCompatConfig {
+        host: host.clone()
+        port: port
+        min_version_minor: 3u8
+        spki_pins: Vec.new<wrath_hw.SpkiPin>()
+        has_client_cert: false
+        ca_pem_path: Option<str>.None
+        connect_timeout_ms: 1000u64
+        connect_ip: Option<str>.Some("192.168.1.10")
+        client_cert_pem_path: Option<str>.None
+        client_key_pem_path: Option<str>.None
+        use_system_roots: true
+    }
+    wrath_hw.TlsCompatConn {
+        config: move cfg
+        negotiated_minor: 3u8
+        verified_pin_b64: ""
+        is_open: false
+        handle: -1i32
+    }
+}
+
+/// Builds a valid 44-char base64 SHA-256 SPKI pin from a sample label.
+priv fn nt_w5_pin(host: str, seed: str) -> wrath_hw.SpkiPin {
+    let digest: [u8; 32] = std.crypto.sha256(seed)
+    wrath_hw.SpkiPin {
+        host: host.clone()
+        sha256_b64: std.enc.base64_str(digest, std.enc.Base64.Standard)
+    }
+}
+
+// --- OAuth2 tests ---
+
+test "nt_w5_oauth2_needs_refresh_epochs_and_caps" {
+    // Non-positive expiry or negative clock fails closed.
+    assert oauth2_needs_refresh(0i64, 0i64, 0i64)
+    assert oauth2_needs_refresh(-1i64, 1000i64, 0i64)
+    assert oauth2_needs_refresh(1_700_000_000_000i64, -1i64, 0i64)
+
+    // Small relative ms timestamps are not mistakenly multiplied by 1000.
+    assert !oauth2_needs_refresh(10_000i64, 5_000i64, 1_000i64)
+    assert oauth2_needs_refresh(10_000i64, 9_000i64, 1_000i64)
+    assert oauth2_needs_refresh(10_000i64, 9_500i64, 1_000i64)
+    assert !oauth2_needs_refresh(100i64, 0i64, 50i64)
+    assert oauth2_needs_refresh(100i64, 50i64, 50i64)
+
+    // Millisecond epoch timestamps.
+    let now: i64 = 1_700_000_000_000i64
+    assert !oauth2_needs_refresh(now + 120_000i64, now, 60_000i64)
+    assert oauth2_needs_refresh(now + 60_000i64, now, 60_000i64)
+    assert oauth2_needs_refresh(now + 30_000i64, now, 60_000i64)
+
+    // Mixed seconds vs milliseconds epoch timestamps normalize safely.
+    assert !oauth2_needs_refresh(1_700_000_120i64, now, 60_000i64)
+    assert oauth2_needs_refresh(1_700_000_060i64, now, 60_000i64)
+    assert !oauth2_needs_refresh(now + 120_000i64, 1_700_000_000i64, 60_000i64)
+    assert !oauth2_needs_refresh(1_700_000_120i64, 1_700_000_000i64, 60_000i64)
+    assert oauth2_needs_refresh(1_700_000_030i64, 1_700_000_000i64, 60_000i64)
+
+    // Negative skew clamps to 0; huge skew and lifetime clamp to 365 days without overflow.
+    assert !oauth2_needs_refresh(now + 5_000i64, now, -5_000i64)
+    assert oauth2_needs_refresh(now, now, -5_000i64)
+    assert !oauth2_needs_refresh(std.i64.MAX, now, 0i64)
+    assert !oauth2_needs_refresh(std.i64.MAX, now, NET_OAUTH2_MAX_LIFETIME_MS - 1i64)
+    assert oauth2_needs_refresh(std.i64.MAX, now, NET_OAUTH2_MAX_LIFETIME_MS)
+    assert oauth2_needs_refresh(std.i64.MAX, now, std.i64.MAX)
+}
+
+test "nt_w5_oauth2_build_refresh_body_encodes_form" {
+    let with_secret: str = oauth2_build_refresh_body("rt+1/2=3&x", "client id", "sec%ret!")
+    assert with_secret == "grant_type=refresh_token&refresh_token=rt%2B1%2F2%3D3%26x&client_id=client+id&client_secret=sec%25ret%21"
+
+    let public_client: str = oauth2_build_refresh_body("abc", "cid-1", "")
+    assert public_client == "grant_type=refresh_token&refresh_token=abc&client_id=cid-1"
+}
+
+test "nt_w5_oauth2_parse_token_response_and_guards" {
+    let now: i64 = 1_700_000_000_000i64
+    let body: str = r#"{"access_token":"ya29.tok","refresh_token":"1//ref","token_type":"Bearer","expires_in":3600,"scope":"sdm.service","id_token":"ignored"}"#
+    let tok: OAuthTokenResult = oauth2_parse_token_response(body, now)?
+    assert tok.access_token == "ya29.tok"
+    assert tok.refresh_token == Option<str>.Some("1//ref")
+    assert tok.token_type == "Bearer"
+    assert tok.scope == Option<str>.Some("sdm.service")
+    assert tok.expires_in_secs == 3600u64
+    assert tok.expires_at_ms == now + 3_600_000i64
+
+    // Zeroize clears secret token strings in place.
+    oauth2_token_zeroize(mut tok)
+    assert tok.access_token.len() == 0u64
+    assert tok.refresh_token is Option.None
+
+    // Minimal response defaults token_type to Bearer and expires_in to 3600s; Unix-sec now_ms normalizes.
+    let min_tok: OAuthTokenResult = oauth2_parse_token_response(r#"{"access_token":"t1","refresh_token":null}"#, 1_700_000_000i64)?
+    assert min_tok.token_type == "Bearer"
+    assert min_tok.refresh_token is Option.None
+    assert min_tok.expires_in_secs == 3600u64
+    assert min_tok.expires_at_ms == now + 3_600_000i64
+
+    // Huge expires_in clamps to 365 days without overflow; 0 is accepted as already-expired.
+    let huge_tok: OAuthTokenResult = oauth2_parse_token_response(r#"{"access_token":"t2","expires_in":99999999999999999999999}"#, now)?
+    assert huge_tok.expires_in_secs == NET_OAUTH2_MAX_LIFETIME_SECS
+    assert huge_tok.expires_at_ms == now + NET_OAUTH2_MAX_LIFETIME_MS
+    let zero_tok: OAuthTokenResult = oauth2_parse_token_response(r#"{"access_token":"t3","expires_in":0}"#, now)?
+    assert zero_tok.expires_in_secs == 0u64
+    assert zero_tok.expires_at_ms == now
+
+    // Error responses, invalid JSON, missing/empty/CRLF access_token, bad expires_in, and duplicates fail.
+    let err_res: Result<OAuthTokenResult, NetError> = try oauth2_parse_token_response(r#"{"error":"invalid_grant"}"#, now)
+    let err_ok: bool = match move err_res {
+        Result.Ok { .. } => false
+        Result.Err { error } => match error {
+            NetError.Malformed { detail } => std.text.contains(detail, "invalid_grant")
+            NetError.Unwired
+            | NetError.EgressDenied { .. }
+            | NetError.TriangleRejected { .. }
+            | NetError.Timeout { .. }
+            | NetError.DnsFailed { .. }
+            | NetError.Io { .. }
+            | NetError.BodyTooLarge { .. }
+            | NetError.RedirectForbidden { .. }
+            | NetError.TlsUnsupported { .. }
+            | NetError.VaultFailed { .. } => false
+        }
+    }
+    assert err_ok
+    assert (try oauth2_parse_token_response("not json", now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response("[]", now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response("{}", now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response(r#"{"access_token":""}"#, now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response("{\"access_token\":\"a\\r\\nb\"}", now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response(r#"{"access_token":"ok","expires_in":-5}"#, now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response(r#"{"access_token":"ok","expires_in":12.5}"#, now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response(r#"{"access_token":"ok","expires_in":"3600"}"#, now)) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try oauth2_parse_token_response(r#"{"access_token":"a","access_token":"b"}"#, now)) is Result.Err { error: NetError.Malformed { .. } }
+}
+
+// --- TLS config, URL normalization, SPKI, and 8 MiB decoder tests ---
+
+test "nt_w5_tls_normalize_and_config_builder" {
+    // Full URL in host with empty scheme.
+    let url_req = nt_get_req("", "HTTPS://API.Example.COM:8443/v1/items?a=1", 0u16, "")
+    let norm: NetRequest = nt_tls_normalize_request(url_req)?
+    assert norm.scheme == "https"
+    assert norm.host == "api.example.com"
+    assert norm.port == 8443u16
+    assert norm.path_and_query == "/v1/items?a=1"
+
+    // Default ports applied when port is 0.
+    let def_https: NetRequest = nt_tls_normalize_request(nt_get_req("https", "example.com", 0u16, "/"))?
+    assert def_https.port == 443u16
+    let def_http: NetRequest = nt_tls_normalize_request(nt_get_req("HTTP", "[::1]", 0u16, "/"))?
+    assert def_http.scheme == "http"
+    assert def_http.host == "::1"
+    assert def_http.port == 80u16
+
+    // Rejects userinfo, fragment, bad scheme, host:port smuggling, and mismatched brackets.
+    assert (try nt_tls_normalize_request(nt_get_req("", "https://u:p@example.com/", 0u16, ""))) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try nt_tls_normalize_request(nt_get_req("", "https://@example.com/", 0u16, ""))) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try nt_tls_normalize_request(nt_get_req("", "https://example.com/#frag", 0u16, ""))) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try nt_tls_normalize_request(nt_get_req("ftp", "example.com", 21u16, "/"))) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try nt_tls_normalize_request(nt_get_req("https", "example.com:8080", 443u16, "/"))) is Result.Err { error: NetError.Malformed { .. } }
+    assert (try nt_tls_normalize_request(nt_get_req("https", "[::1", 443u16, "/"))) is Result.Err { error: NetError.Malformed { .. } }
+
+    // Default opts map to system roots; insecure_pin_only requires pins and rejects ca_pem_path.
+    let def_opts: TlsRequestOpts = tls_request_opts_default()
+    let sys_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config("example.com", "93.184.216.34", 443u16, def_opts, 3000u64)?
+    assert sys_cfg.use_system_roots
+    assert sys_cfg.min_version_minor == 3u8
+    assert sys_cfg.connect_ip == Option<str>.Some("93.184.216.34")
+
+    let pin: wrath_hw.SpkiPin = nt_w5_pin("hub.local", "key-1")
+    let pin_only_opts = TlsRequestOpts {
+        ca_pem_path: ""
+        cert_pem_path: ""
+        key_pem_path: ""
+        spki_pins: [pin.clone()]
+        insecure_pin_only: true
+        timeout_ms: 2000u32
+    }
+    let po_cfg: wrath_hw.TlsCompatConfig = nt_tls_build_config("hub.local", "192.168.1.5", 443u16, pin_only_opts, 2000u64)?
+    assert !po_cfg.use_system_roots
+
+    let bad_po = tls_request_opts_default()
+    bad_po.insecure_pin_only = true
+    assert (try nt_tls_build_config("hub.local", "192.168.1.5", 443u16, bad_po, 1000u64)) is Result.Err { error: NetError.Malformed { .. } }
+
+    let bad_po_ca = TlsRequestOpts {
+        ca_pem_path: "/etc/ca.pem"
+        cert_pem_path: ""
+        key_pem_path: ""
+        spki_pins: [pin.clone()]
+        insecure_pin_only: true
+        timeout_ms: 1000u32
+    }
+    assert (try nt_tls_build_config("hub.local", "192.168.1.5", 443u16, bad_po_ca, 1000u64)) is Result.Err { error: NetError.Malformed { .. } }
+
+    let cert_only = tls_request_opts_default()
+    cert_only.cert_pem_path = "/etc/client.pem"
+    assert (try nt_tls_build_config("hub.local", "192.168.1.5", 8081u16, cert_only, 1000u64)) is Result.Err { error: NetError.Malformed { .. } }
+
+    // Defense-in-depth SPKI pin check (case-insensitive host, constant-time digest).
+    let wrong_pin: wrath_hw.SpkiPin = nt_w5_pin("hub.local", "key-wrong")
+    let pins: Vec<wrath_hw.SpkiPin> = [wrong_pin.clone(), pin.clone()]
+    nt_tls_verify_conn_pin("HUB.LOCAL", pins, pin.sha256_b64)?
+    assert (try nt_tls_verify_conn_pin("other.local", pins, pin.sha256_b64)) is Result.Err { error: NetError.Io { .. } }
+    assert (try nt_tls_verify_conn_pin("hub.local", pins, "")) is Result.Err { error: NetError.Io { .. } }
+    let other_pin: wrath_hw.SpkiPin = nt_w5_pin("hub.local", "key-other")
+    assert (try nt_tls_verify_conn_pin("hub.local", pins, other_pin.sha256_b64)) is Result.Err { error: NetError.Io { .. } }
+}
+
+test "nt_w5_tls_decode_8mib_cap_and_chunked" {
+    // Above 2 MiB and within 8 MiB is accepted (header-only check via exact 2 MiB + 1 body).
+    let over_2m: u64 = NET_OPTIN_MAX_BODY_BYTES + 1u64
+    let body_str: str = std.text.repeat("a", over_2m)
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Length: ${over_2m}\r\n\r\n${body_str}"
+    let dec: DecodedHttpResponse = nt_tls_decode_response(raw, NET_TLS_MAX_BODY_BYTES, 16u32)?
+    assert dec.response.status == 200u16
+    assert dec.response.body.len() == over_2m
+
+    // 8 MiB + 1 is rejected even when u64.MAX is passed.
+    let over_8m: u64 = NET_TLS_MAX_BODY_BYTES + 1u64
+    let huge_cl: str = "HTTP/1.1 200 OK\r\nContent-Length: ${over_8m}\r\n\r\n"
+    assert (try nt_tls_decode_response(huge_cl, std.u64.MAX, 16u32)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+    assert (try nt_tls_decode_chunked("800001\r\n", std.u64.MAX)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+
+    // Chunked completion helper detects terminating 0\r\n\r\n and ignores incomplete chunks.
+    let chunked_ok: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    let bstart: u64 = 47u64
+    assert nt_tls_chunked_ready(chunked_ok, bstart, NET_TLS_MAX_BODY_BYTES)
+    let chunked_part: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe\r\n\r\n"
+    assert !nt_tls_chunked_ready(chunked_part, bstart, NET_TLS_MAX_BODY_BYTES)
+    let cdec: DecodedHttpResponse = nt_tls_decode_response(chunked_ok, NET_TLS_MAX_BODY_BYTES, 16u32)?
+    assert cdec.response.body == nt_str_vec("hello")
+}
+
+// --- Stream (TlsLineStream & TlsSseStream) buffering and watchdog tests ---
+
+test "nt_w5_line_stream_framing_and_bounds" {
+    provide { std.sys.Clock.Test } {
+        let conn: wrath_hw.TlsCompatConn = nt_w5_closed_conn("192.168.1.20", 8081u16)
+        let st: TlsLineStream = tls_line_stream_from_conn(move conn, 16u64)
+        assert st.eof
+
+        // Split LF and CRLF lines parse cleanly, stripping optional CR.
+        nt_st_line_feed(mut st, "{\"a\":1}")
+        assert nt_st_line_pop(mut st)? is Option.None
+        nt_st_line_feed(mut st, "\n{\"b\":2}\r\n")
+        assert nt_st_line_pop(mut st)? == Option<str>.Some("{\"a\":1}")
+        assert nt_st_line_pop(mut st)? == Option<str>.Some("{\"b\":2}")
+        assert nt_st_line_pop(mut st)? is Option.None
+
+        // Oversized line (17 bytes > 16) is rejected even before LF arrives.
+        nt_st_line_feed(mut st, "0123456789abcdefX")
+        assert (try nt_st_line_pop(mut st)) is Result.Err { error: NetError.BodyTooLarge { .. } }
+    }
+}
+
+test "nt_w5_sse_stream_chunked_utf8_and_idle_watchdog" {
+    provide { std.sys.Clock.Test } {
+        let conn: wrath_hw.TlsCompatConn = nt_w5_closed_conn("192.168.1.30", 443u16)
+        conn.is_open = true
+        let st: TlsSseStream = nt_st_sse_new(move conn, true, Option<u64>.None, 0u64, 0u64)
+        assert st.idle_timeout_ms == NET_TLS_SSE_IDLE_TIMEOUT_MS
+        assert !tls_sse_stream_is_idle_expired(st)
+
+        // Chunked SSE with a 2-byte UTF-8 sequence split across two chunks and a comment keepalive.
+        nt_st_sse_feed_raw(mut st, "b\r\nid: 7\ndata:\r\n")
+        nt_st_sse_drain_buffers(mut st)?
+        assert nt_st_sse_pop_queued(mut st) is Option.None
+
+        let part_utf8: [u8; 8] = [51u8, 13u8, 10u8, 32u8, 0xC3u8, 0xA9u8, 13u8, 10u8]
+        nt_st_sse_feed_raw(mut st, part_utf8[0u64..5u64])
+        nt_st_sse_drain_buffers(mut st)?
+        assert nt_st_sse_pop_queued(mut st) is Option.None
+
+        nt_st_sse_feed_raw(mut st, part_utf8[5u64..8u64])
+        nt_st_sse_feed_raw(mut st, "2\r\n\n\n\r\n")
+        nt_st_sse_drain_buffers(mut st)?
+        let ev: Option<SseMessage> = nt_st_sse_pop_queued(mut st)
+        match move ev {
+            Option.Some(m) => {
+                assert m.id == Option<str>.Some("7")
+                assert m.data == "é"
+            }
+            Option.None => assert false
+        }
+        assert st.last_event_id == Option<str>.Some("7")
+
+        // Advance 59s: not expired yet. Comment keepalive resets the raw-byte watchdog to 59s.
+        std.sys.Clock.Test.advance(std.time.seconds(59i64))
+        assert !tls_sse_stream_is_idle_expired(st)
+        nt_st_sse_feed_raw(mut st, "6\r\n: hi\n\n\r\n")
+        nt_st_sse_drain_buffers(mut st)?
+        assert nt_st_sse_pop_queued(mut st) is Option.None
+        assert st.sse_buf.is_empty()
+
+        // Advance another 59s (118s total, 59s since last raw byte): still alive.
+        std.sys.Clock.Test.advance(std.time.seconds(59i64))
+        assert !tls_sse_stream_is_idle_expired(st)
+
+        // Advance 1s more (60s since last raw byte): expired.
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        assert tls_sse_stream_is_idle_expired(st)
+
+        // Terminating chunk marks EOF.
+        nt_st_sse_feed_raw(mut st, "0\r\n\r\n")
+        nt_st_sse_drain_buffers(mut st)?
+        assert st.eof
+    }
+}
+
+// --- End-to-end http_execute_tls tests (delegation, egress/rebinding, redirects, options) ---
+
+test "nt_w5_http_execute_tls_delegates_http_and_guards_egress" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        std.sys.DnsTable.set("rebind.example", ["93.184.216.34", "::ffff:127.0.0.1"])
+        std.sys.DnsTable.set("lan.local", ["192.168.1.50"])
+
+        let lo_policy = nt_test_policy(
+            [nt_rule_ip("127.0.0.1", 8787u16, "http"), nt_rule_ip("127.0.0.1", 8443u16, "https")],
+            true,
+            false,
+        )
+        let cloud_policy = nt_test_policy(
+            [
+                nt_rule_exact("rebind.example", 443u16, "https"),
+                nt_rule_ip("93.184.216.34", 443u16, "https"),
+            ],
+            false,
+            false,
+        )
+        let opts: TlsRequestOpts = tls_request_opts_default()
+
+        // Plain http:// delegates via pinned TCP to NtFakeNet.
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"), 0u64)
+        let req = nt_get_req("http", "127.0.0.1", 8787u16, "/ping")
+        let resp: NetResponse = http_execute_tls(req, lo_policy, opts)?
+        assert resp.status == 200u16
+        assert resp.body == nt_str_vec("pong")
+        assert NtFakeCtrl.peer_port() == 8787u16
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // 3xx redirects are never followed.
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n"), 0u64)
+        let redir_req = nt_get_req("http", "127.0.0.1", 8787u16, "/redir")
+        assert (try http_execute_tls(redir_req, lo_policy, opts)) is Result.Err { error: NetError.RedirectForbidden { .. } }
+
+        // DNS returning ::ffff:127.0.0.1 alongside an allowed public IP is rejected.
+        let rebind_req = nt_get_req("https", "rebind.example", 443u16, "/secret")
+        assert (try http_execute_tls(rebind_req, cloud_policy, opts)) is Result.Err { error: NetError.EgressDenied { .. } }
+
+        // Secret refs and non-close Connection header are rejected.
+        let sec_req = nt_get_req("https", "127.0.0.1", 8443u16, "/")
+        sec_req.secret_refs.push("secret://tok")
+        assert (try http_execute_tls(sec_req, lo_policy, opts)) is Result.Err { error: NetError.VaultFailed { .. } }
+        let ka_req = nt_get_req("https", "127.0.0.1", 8443u16, "/")
+        let ka_hdr = NetHeader { name: "Connection", value: "keep-alive" }
+        ka_req.headers.push(move ka_hdr)
+        assert (try http_execute_tls(ka_req, lo_policy, opts)) is Result.Err { error: NetError.Malformed { .. } }
+
+        // HTTPS with an invalid CA path fails cleanly without touching a live server.
+        let tls_req = nt_get_req("https", "127.0.0.1", 8443u16, "/")
+        let bad_ca_opts = TlsRequestOpts {
+            ca_pem_path: "/nonexistent/wrath_net_w5_ca.pem"
+            cert_pem_path: ""
+            key_pem_path: ""
+            spki_pins: Vec.new<wrath_hw.SpkiPin>()
+            insecure_pin_only: false
+            timeout_ms: 100u32
+        }
+        let tls_res: Result<NetResponse, NetError> = try http_execute_tls(tls_req, lo_policy, bad_ca_opts)
+        assert if wrath_hw.tls_compat_available() {
+            tls_res is Result.Err { error: NetError.Io { .. } }
+                || tls_res is Result.Err { error: NetError.Malformed { .. } }
+        } else {
+            tls_res is Result.Err { error: NetError.TlsUnsupported { .. } }
+        }
+
+        // Stream connect rejects port 0, non-https SSE scheme, and denied egress without dialing.
+        assert (try tls_line_stream_connect("127.0.0.1", 0u16, lo_policy, opts)) is Result.Err { error: NetError.Malformed { .. } }
+        assert (try tls_line_stream_connect("lan.local", 8081u16, lo_policy, opts)) is Result.Err { error: NetError.EgressDenied { .. } }
+        assert (try tls_sse_stream_connect(nt_get_req("http", "127.0.0.1", 8787u16, "/ev"), lo_policy, opts, 0u64)) is Result.Err { error: NetError.Malformed { .. } }
+        assert (try tls_sse_stream_connect(nt_get_req("https", "rebind.example", 443u16, "/ev"), cloud_policy, opts, 0u64)) is Result.Err { error: NetError.EgressDenied { .. } }
+    }
+}
+
+test "nt_w5_stream_poll_eof_and_sse_idle_timeout" {
+    provide { std.sys.Clock.Test, wrath_hw.WrathHwSys } {
+        // Closed line stream drains buffered line then yields Eof; closed send fails Io.
+        let lconn: wrath_hw.TlsCompatConn = nt_w5_closed_conn("192.168.1.20", 8081u16)
+        let lst: TlsLineStream = tls_line_stream_from_conn(move lconn, 64u64)
+        nt_st_line_feed(mut lst, "hello\n")
+        assert tls_line_stream_read_line(mut lst, 0u64)? == TlsLinePoll.Line { line: "hello" }
+        assert tls_line_stream_read_line(mut lst, 0u64)? == TlsLinePoll.Eof
+        assert (try tls_line_stream_send_line(mut lst, "x", 100u64)) is Result.Err { error: NetError.Io { .. } }
+        tls_line_stream_close(mut lst)
+
+        // Open SSE stream with 60s elapsed and zero raw bytes fails Timeout(sse_idle) before reading.
+        let sconn: wrath_hw.TlsCompatConn = nt_w5_closed_conn("192.168.1.30", 443u16)
+        sconn.is_open = true
+        let sst: TlsSseStream = nt_st_sse_new(move sconn, false, Option<u64>.None, 0u64, 0u64)
+        std.sys.Clock.Test.advance(std.time.seconds(60i64))
+        assert (try tls_sse_stream_poll(mut sst, 0u64)) is Result.Err { error: NetError.Timeout { .. } }
+        tls_sse_stream_close(mut sst)
+        assert sst.eof
+        assert tls_sse_stream_poll(mut sst, 0u64)? == TlsSsePoll.Eof
+
+        // Closed chunked SSE stream truncated before 0-chunk fails Malformed.
+        let tconn: wrath_hw.TlsCompatConn = nt_w5_closed_conn("192.168.1.30", 443u16)
+        let tst: TlsSseStream = nt_st_sse_new(move tconn, true, Option<u64>.None, 0u64, 0u64)
+        assert (try tls_sse_stream_poll(mut tst, 0u64)) is Result.Err { error: NetError.Malformed { .. } }
+    }
+}

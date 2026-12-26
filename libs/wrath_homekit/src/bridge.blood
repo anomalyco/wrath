@@ -1,0 +1,1025 @@
+namespace wrath_homekit
+
+/// Uppercase hexadecimal alphabet used for deterministic Rust-compatible HAP serial numbers.
+priv const HM_HEX_UPPER: str = "0123456789ABCDEF"
+
+/// Prefix identifying virtual scene switch accessories in `thing_id` and `aid_by_thing`.
+priv const HM_SCENE_KEY_PREFIX: str = "scene:"
+
+/// Canonical synthetic bus path prefix emitted for `expose_scenes` virtual switches (`/scenes/{id}`).
+/// Daemon write routing maps writes on this prefix (with `trait_tag == "scene@1"`) to scene activation.
+pub const HAP_SCENE_PATH_PREFIX: str = "/scenes/"
+
+/// Extracts the scene ID from a virtual exposed scene switch path (`/scenes/{id}`), or None.
+pub fn hap_scene_id_from_path(path: str) -> Option<str> {
+    let plen: u64 = HAP_SCENE_PATH_PREFIX.len()
+    if path.len() <= plen || !std.text.starts_with(path, HAP_SCENE_PATH_PREFIX) {
+        return Option<str>.None
+    }
+    let sid: str = path[plen..path.len()].clone()
+    for i in 0u64..sid.len() {
+        if sid.byte(i) == '/' {
+            return Option<str>.None
+        }
+    }
+    Option<str>.Some(move sid)
+}
+
+/// Sort key pairing an input slice index with a deterministic string ordering key.
+priv struct HmIndexedKey {
+    idx: u64
+    key: str
+}
+
+/// Returns true if an accessory represents an exposed virtual scene switch.
+priv fn hm_is_scene_accessory(acc: HapAccessory) -> bool {
+    match acc.thing_id {
+        .Some(tid) => std.text.starts_with(tid, HM_SCENE_KEY_PREFIX)
+        .None => false
+    }
+}
+
+/// Increments HAP `c#` configuration number, wrapping strictly within `1..=65535`.
+priv fn hm_bump_config_number(cur: u32) -> u32 {
+    if cur == 0u32 || cur >= 65535u32 { 1u32 } else { cur + 1u32 }
+}
+
+/// Sorts indexed keys by ascending `key`, breaking ties by ascending `idx`.
+priv fn hm_sort_indexed_keys(mut items: Vec<HmIndexedKey>) {
+    items.sort_by(|a: HmIndexedKey, b: HmIndexedKey| -> std.Ordering {
+        let ord: std.Ordering = std.text.cmp(a.key, b.key)
+        if ord != std.Ordering.Equal {
+            return ord
+        }
+        if a.idx < b.idx {
+            std.Ordering.Less
+        } else if a.idx > b.idx {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+}
+
+/// Sorts accessories by ascending AID.
+priv fn hm_sort_accessories(mut accs: Vec<HapAccessory>) {
+    accs.sort_by(|a: HapAccessory, b: HapAccessory| -> std.Ordering {
+        if a.aid < b.aid {
+            std.Ordering.Less
+        } else if a.aid > b.aid {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+}
+
+/// Writes a finite f64 field compactly (exact safe integers without `.0`).
+priv fn hm_write_opt_f64_field(mut w: std.json.Writer, key: str, opt: Option<f64>) {
+    let .Some(v) = opt else {
+        return
+    }
+    if !std.f64.is_finite(v) {
+        return
+    }
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    if clean == std.f64.trunc(clean) && clean >= -9007199254740991.0f64 && clean <= 9007199254740991.0f64 {
+        w.field_i64(key, clean.to_i64())
+    } else {
+        w.field_f64(key, clean)
+    }
+}
+
+/// Sort key pairing an accessory slice index with its AID.
+priv struct HmAccDigestKey {
+    idx: u64
+    aid: u64
+}
+
+/// Sort key pairing a service slice index with canonical structural ordering fields.
+priv struct HmSvcDigestKey {
+    idx: u64
+    iid: u64
+    svc_type: str
+    primary: bool
+    hidden: bool
+}
+
+/// Sort key pairing a characteristic slice index with canonical structural ordering fields.
+priv struct HmCharDigestKey {
+    idx: u64
+    iid: u64
+    char_type: str
+    format: str
+}
+
+/// Compares two `u64` values in ascending order.
+priv fn hm_cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Compares two `i32` values in ascending order.
+priv fn hm_cmp_i32(a: i32, b: i32) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+/// Compares two booleans with `false < true`.
+priv fn hm_cmp_bool(a: bool, b: bool) -> std.Ordering {
+    if a == b {
+        std.Ordering.Equal
+    } else if !a {
+        std.Ordering.Less
+    } else {
+        std.Ordering.Greater
+    }
+}
+
+/// Serializes one characteristic's canonical structural metadata using caller-owned scratch buffers.
+priv fn hm_write_char_digest(
+    mut w: std.json.Writer,
+    ch: HapCharacteristic,
+    char_type: str,
+    mut perms_buf: Vec<str>,
+    mut valid_buf: Vec<i32>,
+) {
+    w.begin_object()
+    w.field_u64("iid", ch.iid)
+    w.field_str("type", char_type)
+    perms_buf.clear()
+    for p in ch.perms {
+        perms_buf.push(p.clone())
+    }
+    perms_buf.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    w.key("perms")
+    w.begin_array()
+    for p in perms_buf {
+        w.str(p)
+    }
+    w.end_array()
+    w.field_str("format", ch.format)
+    if ch.unit is .Some(u) {
+        w.field_str("unit", u)
+    }
+    hm_write_opt_f64_field(mut w, "min", ch.min_value)
+    hm_write_opt_f64_field(mut w, "max", ch.max_value)
+    hm_write_opt_f64_field(mut w, "step", ch.min_step)
+    valid_buf.clear()
+    for vv in ch.valid_values {
+        valid_buf.push(vv)
+    }
+    valid_buf.sort_by(|a: i32, b: i32| -> std.Ordering { hm_cmp_i32(a, b) })
+    w.key("valid")
+    w.begin_array()
+    for vv in valid_buf {
+        w.i64(vv.to_i64())
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serializes one service's canonical structural metadata with sorted characteristics.
+priv fn hm_write_service_digest(
+    mut w: std.json.Writer,
+    svc: HapService,
+    svc_type: str,
+    mut ch_order: Vec<HmCharDigestKey>,
+    mut perms_buf: Vec<str>,
+    mut valid_buf: Vec<i32>,
+) {
+    w.begin_object()
+    w.field_u64("iid", svc.iid)
+    w.field_str("type", svc_type)
+    w.field_bool("primary", svc.primary)
+    w.field_bool("hidden", svc.hidden)
+    ch_order.clear()
+    for ci in 0u64..svc.characteristics.len() {
+        if svc.characteristics.get_view(ci) is .Some(ch) {
+            ch_order.push(HmCharDigestKey {
+                idx: ci
+                iid: ch.iid
+                char_type: hm_full_uuid_or_upper(std.text.trim(ch.char_type))
+                format: ch.format.clone()
+            })
+        }
+    }
+    ch_order.sort_by(|a: HmCharDigestKey, b: HmCharDigestKey| -> std.Ordering {
+        let o1: std.Ordering = hm_cmp_u64(a.iid, b.iid)
+        if o1 != std.Ordering.Equal { return o1 }
+        let o2: std.Ordering = std.text.cmp(a.char_type, b.char_type)
+        if o2 != std.Ordering.Equal { return o2 }
+        let o3: std.Ordering = std.text.cmp(a.format, b.format)
+        if o3 != std.Ordering.Equal { return o3 }
+        hm_cmp_u64(a.idx, b.idx)
+    })
+    w.key("characteristics")
+    w.begin_array()
+    for ck in ch_order {
+        if svc.characteristics.get_view(ck.idx) is .Some(ch) {
+            hm_write_char_digest(mut w, ch, ck.char_type, mut perms_buf, mut valid_buf)
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Computes a deterministic SHA-256 hex digest strictly over sorted topology fields:
+/// `(aid, service_iid, service_type, primary, hidden, char_iid, char_type, perms, format,
+/// unit, min_value, max_value, min_step, valid_values)`. Omits live values, labels, serials,
+/// firmware versions, timestamps, and unsorted iteration order.
+priv fn hm_structural_digest(accessories: Vec<HapAccessory>) -> str {
+    let acc_order: Vec<HmAccDigestKey> = []
+    for ai in 0u64..accessories.len() {
+        if accessories.get_view(ai) is .Some(acc) {
+            acc_order.push(HmAccDigestKey { idx: ai, aid: acc.aid })
+        }
+    }
+    acc_order.sort_by(|a: HmAccDigestKey, b: HmAccDigestKey| -> std.Ordering {
+        let ord: std.Ordering = hm_cmp_u64(a.aid, b.aid)
+        if ord != std.Ordering.Equal { return ord }
+        hm_cmp_u64(a.idx, b.idx)
+    })
+    let svc_order: Vec<HmSvcDigestKey> = []
+    let ch_order: Vec<HmCharDigestKey> = []
+    let perms_buf: Vec<str> = []
+    let valid_buf: Vec<i32> = []
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for ak in acc_order {
+        if accessories.get_view(ak.idx) is .Some(acc) {
+            w.begin_object()
+            w.field_u64("aid", acc.aid)
+            svc_order.clear()
+            for si in 0u64..acc.services.len() {
+                if acc.services.get_view(si) is .Some(svc) {
+                    svc_order.push(HmSvcDigestKey {
+                        idx: si
+                        iid: svc.iid
+                        svc_type: hm_full_uuid_or_upper(std.text.trim(svc.service_type))
+                        primary: svc.primary
+                        hidden: svc.hidden
+                    })
+                }
+            }
+            svc_order.sort_by(|a: HmSvcDigestKey, b: HmSvcDigestKey| -> std.Ordering {
+                let o1: std.Ordering = hm_cmp_u64(a.iid, b.iid)
+                if o1 != std.Ordering.Equal { return o1 }
+                let o2: std.Ordering = std.text.cmp(a.svc_type, b.svc_type)
+                if o2 != std.Ordering.Equal { return o2 }
+                let o3: std.Ordering = hm_cmp_bool(a.primary, b.primary)
+                if o3 != std.Ordering.Equal { return o3 }
+                let o4: std.Ordering = hm_cmp_bool(a.hidden, b.hidden)
+                if o4 != std.Ordering.Equal { return o4 }
+                hm_cmp_u64(a.idx, b.idx)
+            })
+            w.key("services")
+            w.begin_array()
+            for sk in svc_order {
+                if acc.services.get_view(sk.idx) is .Some(svc) {
+                    hm_write_service_digest(mut w, svc, sk.svc_type, mut ch_order, mut perms_buf, mut valid_buf)
+                }
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+    w.end_array()
+    let encoded: str = w.finish()
+    let digest: [u8; 32] = std.crypto.sha256(encoded)
+    std.enc.hex_32(digest)
+}
+
+/// Compares `digest` against `bridge.last_accessories_hash` (trimmed, case-insensitive hex),
+/// updating `last_accessories_hash` and bumping `c#` once when the topology differs.
+/// On first boot with an empty or legacy Rust `topology_hash`, updates to Blood's deterministic
+/// hash with at most one bump so subsequent warm restarts with identical topology perform zero bumps.
+priv fn hm_commit_digest(mut bridge: HapBridgeState, move digest: str) -> HapSyncResult {
+    let prev_norm: str = std.text.ascii_lower_str(std.text.trim(bridge.last_accessories_hash))
+    let changed: bool = digest != prev_norm
+    if changed {
+        bridge.config.config_number = hm_bump_config_number(bridge.config.config_number)
+        bridge.last_accessories_hash = digest.clone()
+    }
+    HapSyncResult {
+        config_number: bridge.config.config_number
+        changed: changed
+        accessory_count: bridge.accessories.len()
+        accessories_hash: move digest
+    }
+}
+
+/// Derives a deterministic uppercase hex HAP serial number `"${prefix}${part1}-${part2}"`
+/// matching Rust `labels::serial_number` (`SHA-256(thing_id.id.as_bytes())[..5]`).
+/// Empty `prefix` falls back to `HAP_DEFAULT_SERIAL_PREFIX` (`"WRT-"`). When `seed` is a
+/// canonical UUID string (`8-4-4-4-12`), hashes its 16 big-endian bytes; otherwise hashes `seed` UTF-8 bytes.
+pub fn hap_serial_number_with_prefix(prefix: str, seed: str) -> str {
+    let uuid_res: Result<wrath_core.Uuid128, wrath_core.CoreError> =
+        try wrath_core.uuid_from_canonical(seed)
+    let digest: [u8; 32] = match uuid_res {
+        Result.Ok { value: uid } => {
+            let raw: [u8; 16] = [
+                ((uid.hi >> 56u64) & 0xFFu64).to_u8(),
+                ((uid.hi >> 48u64) & 0xFFu64).to_u8(),
+                ((uid.hi >> 40u64) & 0xFFu64).to_u8(),
+                ((uid.hi >> 32u64) & 0xFFu64).to_u8(),
+                ((uid.hi >> 24u64) & 0xFFu64).to_u8(),
+                ((uid.hi >> 16u64) & 0xFFu64).to_u8(),
+                ((uid.hi >> 8u64) & 0xFFu64).to_u8(),
+                (uid.hi & 0xFFu64).to_u8(),
+                ((uid.lo >> 56u64) & 0xFFu64).to_u8(),
+                ((uid.lo >> 48u64) & 0xFFu64).to_u8(),
+                ((uid.lo >> 40u64) & 0xFFu64).to_u8(),
+                ((uid.lo >> 32u64) & 0xFFu64).to_u8(),
+                ((uid.lo >> 24u64) & 0xFFu64).to_u8(),
+                ((uid.lo >> 16u64) & 0xFFu64).to_u8(),
+                ((uid.lo >> 8u64) & 0xFFu64).to_u8(),
+                (uid.lo & 0xFFu64).to_u8(),
+            ]
+            std.crypto.sha256(raw)
+        }
+        Result.Err { .. } => std.crypto.sha256(seed)
+    }
+    let use_custom: bool = prefix.len() > 0u64
+    let cap: u64 = if use_custom {
+        prefix.len() + 11u64
+    } else {
+        HAP_DEFAULT_SERIAL_PREFIX.len() + 11u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    if use_custom {
+        out.push_str(prefix)
+    } else {
+        out.push_str(HAP_DEFAULT_SERIAL_PREFIX)
+    }
+    for i in 0u64..10u64 {
+        if i == 5u64 {
+            out.push_byte('-')
+        }
+        let b: u8 = digest[i / 2u64]
+        let nib: u64 = if (i & 1u64) == 0u64 {
+            ((b >> 4u8) & 0x0Fu8).to_u64()
+        } else {
+            (b & 0x0Fu8).to_u64()
+        }
+        out.push_byte(std.text.byte(HM_HEX_UPPER, nib))
+    }
+    out.into_str_lossy()
+}
+
+/// Derives a deterministic "TTM-XXXXX-XXXXX" uppercase hex HAP serial number matching Rust
+/// `labels::serial_number` (`SHA-256(thing_id.id.as_bytes())[..5]`).
+pub fn hap_serial_number(seed: str) -> str {
+    hap_serial_number_with_prefix("TTM-", seed)
+}
+
+/// Builds the mandatory AID = 1 bridge root HapAccessory (AccessoryInformation + ProtocolInformation).
+/// Matches Rust `BridgeState::new` (`serial_number = pairing_id`, fallback `"WRATH-BRIDGE-0001"`).
+pub fn hap_build_bridge_root(cfg: HapBridgeConfig) -> HapAccessory {
+    let serial: str = if cfg.device_id.len() > 0u64 {
+        cfg.device_id.clone()
+    } else {
+        "WRATH-BRIDGE-0001"
+    }
+    let model: str = if cfg.model.len() > 0u64 {
+        cfg.model.clone()
+    } else {
+        HAP_DEFAULT_MODEL
+    }
+    let info_svc: HapService = hm_build_info_service(
+        1u64, cfg.name, cfg.manufacturer, model, serial, cfg.firmware_revision,
+    )
+    let c_ver: HapCharacteristic = hm_make_char(
+        9u64, "37", "string", ["pr"], .Some("\"1.1.0\""),
+        Option<str>.None, .Some("Version"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        wrath_traits.ResponsePolicy.Allow, 10u8, "protocol_info@1", "version",
+    )
+    let proto_svc: HapService = HapService {
+        iid: 8u64
+        service_type: "A2"
+        primary: false
+        hidden: false
+        linked: []
+        characteristics: [move c_ver]
+    }
+    HapAccessory {
+        aid: HAP_BRIDGE_AID
+        thing_id: Option<str>.None
+        path: "/bridge"
+        display_name: cfg.name.clone()
+        serial_number: move serial
+        manufacturer: cfg.manufacturer.clone()
+        model: move model
+        firmware_revision: cfg.firmware_revision.clone()
+        services: [move info_svc, move proto_svc]
+    }
+}
+
+/// Returns true if any scene member targets a critical trait family (lock, cover, alarm, valve).
+priv fn hm_scene_has_critical_member(scene: wrath_flow.Scene) -> bool {
+    for m in scene.members {
+        if hm_is_critical_trait(m.schema.name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a virtual momentary Switch (0x49) accessory representing a Wrath scene.
+priv fn hm_build_scene_accessory(
+    aid: u64,
+    key: str,
+    scene: wrath_flow.Scene,
+    firmware: str,
+    serial_prefix: str,
+) -> HapAccessory {
+    let label: str = if scene.name.len() > 0u64 {
+        scene.name.clone()
+    } else {
+        scene.id.clone()
+    }
+    let serial: str = hap_serial_number_with_prefix(serial_prefix, key)
+    let info_svc: HapService = hm_build_info_service(
+        1u64, label, "Wrath", "Scene", serial, firmware,
+    )
+    let sc_policy: wrath_traits.ResponsePolicy = if hm_scene_has_critical_member(scene) {
+        wrath_traits.ResponsePolicy.SuppressIfCritical
+    } else {
+        wrath_traits.ResponsePolicy.Allow
+    }
+    let c_on: HapCharacteristic = hm_make_char(
+        9u64, "25", "bool", ["pr", "pw", "ev"], .Some("false"),
+        Option<str>.None, .Some("On"),
+        Option<f64>.None, Option<f64>.None, Option<f64>.None, [],
+        sc_policy, 10u8, "scene@1", "active",
+    )
+    let sw_svc: HapService = HapService {
+        iid: 8u64
+        service_type: "49"
+        primary: true
+        hidden: false
+        linked: []
+        characteristics: [move c_on]
+    }
+    HapAccessory {
+        aid: aid
+        thing_id: .Some(key.clone())
+        path: "/scenes/${scene.id}"
+        display_name: move label
+        serial_number: move serial
+        manufacturer: "Wrath"
+        model: "Scene"
+        firmware_revision: firmware.clone()
+        services: [move info_svc, move sw_svc]
+    }
+}
+
+/// Formats the canonical stable IID lookup key for (aid, service_uuid, service_instance, char_uuid).
+pub fn hap_iid_key(
+    aid: u64,
+    service_uuid: str,
+    service_instance: u64,
+    char_uuid: Option<str>,
+) -> str {
+    let svc_full: str = hm_full_uuid_or_upper(std.text.trim(service_uuid))
+    match char_uuid {
+        .Some(cu) => {
+            let ch_full: str = hm_full_uuid_or_upper(std.text.trim(cu))
+            "c|${aid}|${svc_full}|${service_instance}|${ch_full}"
+        }
+        .None => "s|${aid}|${svc_full}|${service_instance}"
+    }
+}
+
+/// Looks up the persisted IID for (aid, service_uuid, service_instance, char_uuid), if assigned.
+pub fn hap_lookup_iid(
+    bridge: HapBridgeState,
+    aid: u64,
+    service_uuid: str,
+    service_instance: u64,
+    char_uuid: Option<str>,
+) -> Option<u64> {
+    let key: str = hap_iid_key(aid, service_uuid, service_instance, char_uuid)
+    bridge.iid_by_key.get_cloned(key)
+}
+
+/// Extracts the numeric AID segment from a canonical `hap_iid_key` (`s|<aid>|...` or `c|<aid>|...`).
+priv fn hm_iid_key_aid(key: str) -> Option<u64> {
+    if key.len() < 4u64 {
+        return Option<u64>.None
+    }
+    let kind: u8 = key.byte(0u64)
+    if (kind != 's' && kind != 'c') || key.byte(1u64) != '|' {
+        return Option<u64>.None
+    }
+    let end: u64 = 2u64
+    while end < key.len() && key.byte(end) != '|' {
+        let b: u8 = key.byte(end)
+        if b < '0' || b > '9' {
+            return Option<u64>.None
+        }
+        end += 1u64
+    }
+    if end == 2u64 || end >= key.len() {
+        return Option<u64>.None
+    }
+    let aid_str: str = key[2u64..end].clone()
+    try {
+        .Some(std.text.parse_u64(aid_str)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None
+        std.Overflow {} => Option<u64>.None
+    }
+}
+
+/// Persisted scene ID to AID pair collected while scanning `aid_by_thing`.
+priv struct HmSceneAidPair {
+    id: str
+    aid: u64
+}
+
+/// Replaces persisted AID/IID allocation maps and structural digest on `bridge`, clamping
+/// `next_aid` and `next_iid_by_aid` above every restored ID (including `scene_aid_by_id`)
+/// so future syncs never collide, and preserving existing `label_by_key` entries.
+pub fn hap_restore_id_state(
+    mut bridge: HapBridgeState,
+    move aid_by_thing: std.BTreeMap<str, u64>,
+    next_aid: u64,
+    move iid_by_key: std.BTreeMap<str, u64>,
+    move next_iid_by_aid: std.BTreeMap<u64, u64>,
+    last_accessories_hash: str,
+) {
+    let floor_aid: u64 = if next_aid < 2u64 { 2u64 } else { next_aid }
+    let prefix_len: u64 = HM_SCENE_KEY_PREFIX.len()
+    let restored_scenes: Vec<HmSceneAidPair> = []
+    aid_by_thing.for_each(|k: str, aid: u64| {
+        let after: u64 = if aid < std.u64.MAX { aid + 1u64 } else { std.u64.MAX }
+        if after > floor_aid {
+            floor_aid = after
+        }
+        if aid >= 2u64 && k.len() > prefix_len && std.text.starts_with(k, HM_SCENE_KEY_PREFIX) {
+            restored_scenes.push(HmSceneAidPair {
+                id: k[prefix_len..k.len()].clone()
+                aid: aid
+            })
+        }
+    })
+    while restored_scenes.try_pop() is .Some(sp) {
+        if !bridge.scene_aid_by_id.contains(sp.id) {
+            let sid: str = sp.id.clone()
+            bridge.scene_aid_by_id.insert(move sid, sp.aid)
+        }
+    }
+    bridge.scene_aid_by_id.for_each(|_k: str, aid: u64| {
+        let after: u64 = if aid < std.u64.MAX { aid + 1u64 } else { std.u64.MAX }
+        if after > floor_aid {
+            floor_aid = after
+        }
+    })
+    let iid_floors: std.BTreeMap<u64, u64> = move next_iid_by_aid
+    iid_by_key.for_each(|key: str, iid: u64| {
+        if hm_iid_key_aid(key) is .Some(aid) {
+            let after: u64 = if iid < std.u64.MAX { iid + 1u64 } else { std.u64.MAX }
+            let cur: u64 = iid_floors.get_cloned(aid) ?? 1u64
+            if after > cur {
+                iid_floors.insert(aid, after)
+            }
+        }
+    })
+    bridge.aid_by_thing = move aid_by_thing
+    bridge.next_aid = floor_aid
+    bridge.iid_by_key = move iid_by_key
+    bridge.next_iid_by_aid = move iid_floors
+    bridge.last_accessories_hash = last_accessories_hash.clone()
+}
+
+/// Allocates or retrieves a stable IID for `key` within `aid` (never reusing deleted IIDs).
+priv fn hm_alloc_or_get_iid(mut bridge: HapBridgeState, aid: u64, key: str) -> u64 {
+    if bridge.iid_by_key.get_cloned(key) is .Some(existing) {
+        return existing
+    }
+    let next_val: u64 = bridge.next_iid_by_aid.get_cloned(aid) ?? 1u64
+    let assigned: u64 = if next_val == 0u64 { 1u64 } else { next_val }
+    let after: u64 = if assigned < std.u64.MAX { assigned + 1u64 } else { std.u64.MAX }
+    bridge.next_iid_by_aid.insert(aid, after)
+    let key_copy: str = key.clone()
+    bridge.iid_by_key.insert(move key_copy, assigned)
+    assigned
+}
+
+/// Assigns stable persisted IIDs to every service and characteristic of `acc`, remapping `linked` IIDs.
+priv fn hm_assign_stable_iids(mut bridge: HapBridgeState, mut acc: HapAccessory) {
+    let aid: u64 = acc.aid
+    let svc_counts: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let old_to_new: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    for svc in mut acc.services {
+        let svc_full: str = hm_full_uuid_or_upper(std.text.trim(svc.service_type))
+        let svc_inst: u64 = svc_counts.get_cloned(svc_full) ?? 0u64
+        let svc_full_k: str = svc_full.clone()
+        svc_counts.insert(move svc_full_k, svc_inst + 1u64)
+        let svc_key: str = hap_iid_key(aid, svc_full, svc_inst, Option<str>.None)
+        let old_svc_iid: u64 = svc.iid
+        let new_svc_iid: u64 = hm_alloc_or_get_iid(mut bridge, aid, svc_key)
+        svc.iid = new_svc_iid
+        if old_svc_iid != 0u64 {
+            old_to_new.insert(old_svc_iid, new_svc_iid)
+        }
+        let ch_counts: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+        for ch in mut svc.characteristics {
+            let ch_full: str = hm_full_uuid_or_upper(std.text.trim(ch.char_type))
+            let ch_inst: u64 = ch_counts.get_cloned(ch_full) ?? 0u64
+            let ch_full_k: str = ch_full.clone()
+            ch_counts.insert(move ch_full_k, ch_inst + 1u64)
+            let base_key: str = hap_iid_key(aid, svc_full, svc_inst, .Some(move ch_full))
+            let ch_key: str = if ch_inst == 0u64 { base_key.clone() } else { "${base_key}#${ch_inst}" }
+            ch.iid = hm_alloc_or_get_iid(mut bridge, aid, ch_key)
+        }
+    }
+    if !old_to_new.is_empty() {
+        for svc in mut acc.services {
+            if !svc.linked.is_empty() {
+                let remapped: Vec<u64> = []
+                for i in 0u64..svc.linked.len() {
+                    let lid: u64 = svc.linked[i]
+                    let mapped: u64 = old_to_new.get_cloned(lid) ?? lid
+                    remapped.push(mapped)
+                }
+                svc.linked = move remapped
+            }
+        }
+    }
+}
+
+/// Advances `bridge.next_aid` above `HAP_BRIDGE_AID` and every AID in `aid_by_thing` or `scene_aid_by_id`.
+priv fn hm_clamp_next_aid(mut bridge: HapBridgeState) {
+    let floor: u64 = if bridge.next_aid < 2u64 { 2u64 } else { bridge.next_aid }
+    bridge.aid_by_thing.for_each(|_k: str, aid: u64| {
+        let after: u64 = if aid < std.u64.MAX { aid + 1u64 } else { std.u64.MAX }
+        if after > floor {
+            floor = after
+        }
+    })
+    bridge.scene_aid_by_id.for_each(|_k: str, aid: u64| {
+        let after: u64 = if aid < std.u64.MAX { aid + 1u64 } else { std.u64.MAX }
+        if after > floor {
+            floor = after
+        }
+    })
+    bridge.next_aid = floor
+}
+
+/// Allocates or retrieves a stable AID for `key` in `bridge.aid_by_thing`.
+priv fn hm_assign_aid(mut bridge: HapBridgeState, key: str) -> u64 {
+    if bridge.aid_by_thing.get_cloned(key) is .Some(existing) {
+        if existing >= 2u64 {
+            return existing
+        }
+    }
+    hm_clamp_next_aid(mut bridge)
+    let assigned: u64 = bridge.next_aid
+    if bridge.next_aid < std.u64.MAX {
+        bridge.next_aid += 1u64
+    }
+    let key_copy: str = key.clone()
+    bridge.aid_by_thing.insert(move key_copy, assigned)
+    assigned
+}
+
+/// Allocates or retrieves a stable AID for `scene_id`, keeping `scene_aid_by_id` and `aid_by_thing` in sync.
+priv fn hm_assign_scene_aid(mut bridge: HapBridgeState, scene_id: str, key: str) -> u64 {
+    if bridge.scene_aid_by_id.get_cloned(scene_id) is .Some(existing) {
+        if existing >= 2u64 {
+            if bridge.aid_by_thing.get_cloned(key) != .Some(existing) {
+                let key_copy: str = key.clone()
+                bridge.aid_by_thing.insert(move key_copy, existing)
+            }
+            let after: u64 = if existing < std.u64.MAX { existing + 1u64 } else { std.u64.MAX }
+            if after > bridge.next_aid {
+                bridge.next_aid = after
+            }
+            return existing
+        }
+    }
+    if bridge.aid_by_thing.get_cloned(key) is .Some(existing) {
+        if existing >= 2u64 {
+            let id_copy: str = scene_id.clone()
+            bridge.scene_aid_by_id.insert(move id_copy, existing)
+            let after: u64 = if existing < std.u64.MAX { existing + 1u64 } else { std.u64.MAX }
+            if after > bridge.next_aid {
+                bridge.next_aid = after
+            }
+            return existing
+        }
+    }
+    let assigned: u64 = hm_assign_aid(mut bridge, key)
+    let id_copy: str = scene_id.clone()
+    bridge.scene_aid_by_id.insert(move id_copy, assigned)
+    assigned
+}
+
+/// Encodes a Rust-compatible `PersistedLabel` JSON object (`{"name","manufacturer","model"}`).
+priv fn hm_encode_persisted_label(name: str, manufacturer: str, model: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("manufacturer", manufacturer)
+    w.field_str("model", model)
+    w.end_object()
+    w.finish()
+}
+
+/// Returns device indices sorted by stable identity key (`thing_id`, falling back to `path`).
+priv fn hm_build_device_order(devices: Vec<wrath_traits.ProjectedDevice>) -> Vec<HmIndexedKey> {
+    let order: Vec<HmIndexedKey> = []
+    for i in 0u64..devices.len() {
+        if devices.get_view(i) is .Some(dev) {
+            let k: str = if dev.thing_id.len() > 0u64 {
+                dev.thing_id.clone()
+            } else {
+                dev.path.clone()
+            }
+            order.push(HmIndexedKey { idx: i, key: move k })
+        }
+    }
+    hm_sort_indexed_keys(mut order)
+    order
+}
+
+/// Maps one projected device and its scoped facts into a staged HapAccessory (AID assigned on commit).
+priv fn hm_stage_device(
+    reg: wrath_traits.TraitRegistry,
+    dev: wrath_traits.ProjectedDevice,
+    key: str,
+    facts: Vec<wrath_traits.FactSnapshot>,
+    serial_prefix: str,
+) -> HapAccessory fails { HapError } {
+    let (manufacturer, model): (str, str) = hm_resolve_device_maker(dev.kind, facts)
+    let services: Vec<HapService> = hm_map_device_to_services_with_prefix(reg, dev, facts, serial_prefix)?
+    let label: str = if dev.display_name.len() > 0u64 {
+        dev.display_name.clone()
+    } else {
+        dev.path.clone()
+    }
+    HapAccessory {
+        aid: 0u64
+        thing_id: .Some(key.clone())
+        path: dev.path.clone()
+        display_name: move label
+        serial_number: hap_serial_number_with_prefix(serial_prefix, key)
+        manufacturer: move manufacturer
+        model: move model
+        firmware_revision: "0.2.0"
+        services: move services
+    }
+}
+
+/// Commits staged accessories into bridge, preserving stable AIDs/IIDs and bumping c# on structural change.
+priv fn hm_commit_staged_accessories(
+    mut bridge: HapBridgeState,
+    reg: wrath_traits.TraitRegistry,
+    move staged: Vec<HapAccessory>,
+) -> HapSyncResult fails { HapError } {
+    let staged_buf: Vec<HapAccessory> = move staged
+    let root_acc: HapAccessory = hap_build_bridge_root(bridge.config)
+    hm_enforce_services_critical_policy(reg, mut root_acc.services, false)
+    hap_check_service_critical_policies(reg, root_acc.services)?
+    hm_assign_stable_iids(mut bridge, mut root_acc)
+    let next_accs: Vec<HapAccessory> = [move root_acc]
+    let rev_staged: Vec<HapAccessory> = []
+    while staged_buf.try_pop() is .Some(acc) {
+        rev_staged.push(move acc)
+    }
+    while rev_staged.try_pop() is .Some(acc) {
+        let local_acc: HapAccessory = move acc
+        let key: str = match local_acc.thing_id {
+            .Some(tid) => tid.clone()
+            .None => local_acc.path.clone()
+        }
+        local_acc.aid = hm_assign_aid(mut bridge, key)
+        if !bridge.label_by_key.contains(key) {
+            let lbl_key: str = key.clone()
+            let lbl_json: str = hm_encode_persisted_label(
+                local_acc.display_name,
+                local_acc.manufacturer,
+                local_acc.model,
+            )
+            bridge.label_by_key.insert(move lbl_key, move lbl_json)
+        }
+        hm_assign_stable_iids(mut bridge, mut local_acc)
+        next_accs.push(move local_acc)
+    }
+
+    let keep_scenes_flag: bool = bridge.config.expose_scenes
+    while bridge.accessories.try_pop() is .Some(acc) {
+        if keep_scenes_flag && hm_is_scene_accessory(acc) {
+            next_accs.push(move acc)
+        }
+    }
+    hm_sort_accessories(mut next_accs)
+    bridge.accessories = move next_accs
+
+    let digest: str = hm_structural_digest(bridge.accessories)
+    hm_commit_digest(mut bridge, move digest)
+}
+
+/// Synchronizes projected devices into bridge, preserving stable AIDs and bumping c# on schema/set change.
+pub fn hap_sync_accessories(
+    mut bridge: HapBridgeState,
+    reg: wrath_traits.TraitRegistry,
+    devices: Vec<wrath_traits.ProjectedDevice>,
+    facts: Vec<wrath_traits.FactSnapshot>,
+) -> HapSyncResult fails { HapError } {
+    let order: Vec<HmIndexedKey> = hm_build_device_order(devices)
+    // Map every device before mutating bridge so a failure leaves bridge state untouched.
+    let staged: Vec<HapAccessory> = []
+    let serial_prefix: str = bridge.config.serial_prefix.clone()
+    for entry in order {
+        if devices.get_view(entry.idx) is .Some(dev) {
+            let acc: HapAccessory = hm_stage_device(reg, dev, entry.key, facts, serial_prefix)?
+            staged.push(move acc)
+        }
+    }
+    hm_commit_staged_accessories(mut bridge, reg, move staged)?
+}
+
+/// Synchronizes projected devices using per-device fact lists aligned by index with `devices`.
+pub fn hap_sync_accessories_per_device(
+    mut bridge: HapBridgeState,
+    reg: wrath_traits.TraitRegistry,
+    devices: Vec<wrath_traits.ProjectedDevice>,
+    facts_by_device: Vec<Vec<wrath_traits.FactSnapshot>>,
+) -> HapSyncResult fails { HapError } {
+    let order: Vec<HmIndexedKey> = hm_build_device_order(devices)
+    // Map every device before mutating bridge so a failure leaves bridge state untouched.
+    let staged: Vec<HapAccessory> = []
+    let empty_facts: Vec<wrath_traits.FactSnapshot> = []
+    let serial_prefix: str = bridge.config.serial_prefix.clone()
+    for entry in order {
+        if devices.get_view(entry.idx) is .Some(dev) {
+            let acc: HapAccessory = if facts_by_device.get_view(entry.idx) is .Some(dev_facts) {
+                hm_stage_device(reg, dev, entry.key, dev_facts, serial_prefix)?
+            } else {
+                hm_stage_device(reg, dev, entry.key, empty_facts, serial_prefix)?
+            }
+            staged.push(move acc)
+        }
+    }
+    hm_commit_staged_accessories(mut bridge, reg, move staged)?
+}
+
+/// Renders the HAP GET /accessories JSON document for all accessories currently in bridge.
+pub fn hap_accessories_json(bridge: HapBridgeState) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("accessories")
+    w.begin_array()
+    for acc in bridge.accessories {
+        w.begin_object()
+        w.field_u64("aid", acc.aid)
+        w.key("services")
+        w.begin_array()
+        for svc in acc.services {
+            w.begin_object()
+            w.field_u64("iid", svc.iid)
+            w.field_str("type", hm_full_uuid_or_upper(svc.service_type))
+            w.key("characteristics")
+            w.begin_array()
+            for ch in svc.characteristics {
+                w.begin_object()
+                w.field_u64("iid", ch.iid)
+                w.field_str("type", hm_full_uuid_or_upper(ch.char_type))
+                w.key("perms")
+                w.begin_array()
+                for p in ch.perms {
+                    w.str(p)
+                }
+                w.end_array()
+                w.field_str("format", ch.format)
+                if hm_str_vec_has(ch.perms, "pr") {
+                    if ch.value_json is .Some(vj) {
+                        if hm_try_parse_json(vj) is .Some(pv) {
+                            w.field("value", pv)
+                        }
+                    }
+                }
+                if ch.ev {
+                    w.field_bool("ev", true)
+                }
+                if ch.unit is .Some(u) {
+                    w.field_str("unit", u)
+                }
+                if ch.description is .Some(d) {
+                    w.field_str("description", d)
+                }
+                hm_write_opt_f64_field(mut w, "minValue", ch.min_value)
+                hm_write_opt_f64_field(mut w, "maxValue", ch.max_value)
+                hm_write_opt_f64_field(mut w, "minStep", ch.min_step)
+                if !ch.valid_values.is_empty() {
+                    w.key("valid-values")
+                    w.begin_array()
+                    for vv in ch.valid_values {
+                        w.i64(vv.to_i64())
+                    }
+                    w.end_array()
+                }
+                w.end_object()
+            }
+            w.end_array()
+            if svc.primary {
+                w.field_bool("primary", true)
+            }
+            if svc.hidden {
+                w.field_bool("hidden", true)
+            }
+            if !svc.linked.is_empty() {
+                w.key("linked")
+                w.begin_array()
+                for lid in svc.linked {
+                    w.u64(lid)
+                }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Appends or updates virtual stateless switch accessories for scenes when cfg.expose_scenes is true.
+pub fn hap_sync_scenes(
+    mut bridge: HapBridgeState,
+    scenes: Vec<wrath_flow.Scene>,
+) -> HapSyncResult {
+    let kept: Vec<HapAccessory> = []
+    let removed_scenes: u64 = 0u64
+    while bridge.accessories.try_pop() is .Some(acc) {
+        if hm_is_scene_accessory(acc) {
+            removed_scenes += 1u64
+        } else {
+            kept.push(move acc)
+        }
+    }
+    if !bridge.config.expose_scenes {
+        hm_sort_accessories(mut kept)
+        bridge.accessories = move kept
+        if removed_scenes == 0u64 {
+            return HapSyncResult {
+                config_number: bridge.config.config_number
+                changed: false
+                accessory_count: bridge.accessories.len()
+                accessories_hash: bridge.last_accessories_hash.clone()
+            }
+        }
+        let digest: str = hm_structural_digest(bridge.accessories)
+        return hm_commit_digest(mut bridge, move digest)
+    }
+
+    let order: Vec<HmIndexedKey> = []
+    for i in 0u64..scenes.len() {
+        if scenes.get_view(i) is .Some(sc) {
+            order.push(HmIndexedKey { idx: i, key: sc.id.clone() })
+        }
+    }
+    hm_sort_indexed_keys(mut order)
+
+    let sp: str = bridge.config.serial_prefix.clone()
+    for entry in order {
+        if scenes.get_view(entry.idx) is .Some(sc) {
+            let key: str = "${HM_SCENE_KEY_PREFIX}${sc.id}"
+            let aid: u64 = hm_assign_scene_aid(mut bridge, sc.id, key)
+            let fw: str = bridge.config.firmware_revision.clone()
+            let sc_acc: HapAccessory = hm_build_scene_accessory(aid, key, sc, fw, sp)
+            if !bridge.label_by_key.contains(key) {
+                let lbl_key: str = key.clone()
+                let lbl_json: str = hm_encode_persisted_label(
+                    sc_acc.display_name,
+                    sc_acc.manufacturer,
+                    sc_acc.model,
+                )
+                bridge.label_by_key.insert(move lbl_key, move lbl_json)
+            }
+            hm_assign_stable_iids(mut bridge, mut sc_acc)
+            kept.push(move sc_acc)
+        }
+    }
+    hm_sort_accessories(mut kept)
+    bridge.accessories = move kept
+
+    let digest: str = hm_structural_digest(bridge.accessories)
+    hm_commit_digest(mut bridge, move digest)
+}
