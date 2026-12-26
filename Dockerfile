@@ -36,6 +36,7 @@ RUN apt-get update \
 WORKDIR /build
 COPY blood-toolchain.txt ./
 COPY scripts/install-blood.sh scripts/sync-pkg.sh ./scripts/
+COPY scripts/patches ./scripts/patches
 RUN test "$(tr -d ' \t\r\n' < blood-toolchain.txt)" = "${BLOOD_VERSION}" \
     && bash scripts/install-blood.sh /opt/blood \
     && bash scripts/sync-pkg.sh

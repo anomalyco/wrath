@@ -5,6 +5,43 @@ priv fn pl_jt_parse(text: str) -> std.json.Value fails { std.json.Bad } {
     std.json.decode_value_bytes(text, std.json.MAX_DEPTH)?
 }
 
+/// Minimal frozen `wrath` kit shim used by unit tests on platforms without embedded `kit.js`.
+priv const PL_JT_MIN_KIT: str = r#"const wrath = Object.freeze({ definePollingIntegration: (opts) => async function run(c) { if (opts && typeof opts.discoverAll === "function") { const list = (await opts.discoverAll(c)) || []; for (const d of list) await c.bus.mount(d); } else if (opts && typeof opts.discover === "function") { for (const t of (c.targets || [])) { const list = (await opts.discover(c, t)) || []; for (const d of list) await c.bus.mount({ host: t.host, ...d }); } } } });"#
+
+/// Returns the embedded `wrath:kit` source when bundled, otherwise `PL_JT_MIN_KIT`.
+priv fn pl_jt_kit() -> str needs { wrath_hw.WrathHwSys } {
+    let embedded: str = pl_bundled_kit_js()
+    if std.text.trim(embedded).len() > 0u64 {
+        embedded
+    } else {
+        PL_JT_MIN_KIT.clone()
+    }
+}
+
+/// Test-only `ps.Host` layer whose `module` hook returns a distinct sentinel so runtime
+/// `rt_set_modules_enabled` gating can be distinguished from host module refusal.
+priv layer PlJtModuleHost: ps.Host {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        ps.Return.Fail { failure: ps.failure("HostFailure", "unexpected host call: ${name}") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("ReferenceError", "missing") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ReferenceError", "test-host-missing") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+/// Test-only `std.sys.Random` layer that always fails with `ENOTSUP` to verify fail-closed CSPRNG.
+priv layer PlJtFailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ENOTSUP }
+    }
+}
+
 /// Returns a minimal real-shape async JS plugin exercising mount, http.fetch, log, emit, and ack.
 priv fn pl_jt_lamp_plugin_src() -> str {
     let s: str = ""
@@ -45,12 +82,13 @@ test "pl_jt_test_extract_spec_and_validation" {
         sensor_src.push("};\n")
         sensor_src.push("export async function run(ctx) { ctx.log.info(\"ready\"); }\n")
 
+        let kit: str = pl_jt_kit()
         if !pl_js_runtime_available() {
-            assert (try pl_js_extract_spec("", sensor_src, "demo-sensor")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            assert (try pl_js_extract_spec(kit, sensor_src, "demo-sensor")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
             return
         }
 
-        let spec_json: str = pl_js_extract_spec("", sensor_src, "demo-sensor")?
+        let spec_json: str = pl_js_extract_spec(kit, sensor_src, "demo-sensor")?
         let sv: std.json.Value = pl_jt_parse(spec_json)?
         assert pl_js_obj_str(sv, "id", "") == "demo-sensor"
         assert pl_js_obj_str(sv, "name", "") == "Demo Sensor"
@@ -62,40 +100,41 @@ test "pl_jt_test_extract_spec_and_validation" {
         assert parsed.profiles.len() == 1u64
         pl_validate_spec(parsed)?
 
-        // Polling integration helper extraction via fallback kit.
+        // Polling integration helper extraction via kit.
         let poll_src: str = "export const spec = { id: \"demo-poll\", name: \"Demo Poll\", capabilities: { lanHttp: { port: 80 } } };\nexport const run = wrath.definePollingIntegration({ discover: async () => [], poll: async () => ({ path: \"/\" }), decode: () => ({}) });\n"
-        let poll_spec_json: str = pl_js_extract_spec("", poll_src, "demo-poll")?
+        let poll_spec_json: str = pl_js_extract_spec(kit, poll_src, "demo-poll")?
         assert pl_js_obj_str(pl_jt_parse(poll_spec_json)?, "id", "") == "demo-poll"
 
         // CloudHttp spec derives egress host from baseUrl and enforces single-transport rule.
         let cloud_src: str = "export const spec = { id: \"demo-cloud\", name: \"Demo Cloud\", capabilities: { cloudHttp: { baseUrl: \"https://api.example.com/v1\" } } };\nexport async function run(ctx) {}\n"
-        let cloud_spec: PluginSpec = pl_js_spec_to_plugin_spec(pl_js_extract_spec("", cloud_src, "demo-cloud")?)?
+        let cloud_spec: PluginSpec = pl_js_spec_to_plugin_spec(pl_js_extract_spec(kit, cloud_src, "demo-cloud")?)?
         assert cloud_spec.transport == PluginTransport.CloudHttp
         assert cloud_spec.egress_hosts.len() == 1u64
         assert cloud_spec.egress_hosts[0u64] == "api.example.com"
         pl_validate_spec(cloud_spec)?
 
         let mix_src: str = "export const spec = { id: \"demo-mix\", name: \"Mix\", capabilities: { lanHttp: { port: 80 }, cloudHttp: { baseUrl: \"https://api.example.com\" } } };\n"
-        let mix_json: str = pl_js_extract_spec("", mix_src, "demo-mix")?
+        let mix_json: str = pl_js_extract_spec(kit, mix_src, "demo-mix")?
         assert (try pl_js_spec_to_plugin_spec(mix_json)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
 
         // Reject missing id, missing spec, syntax error, and disallowed ES module imports.
-        assert (try pl_js_extract_spec("", "export const spec = {};", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
-        assert (try pl_js_extract_spec("", "export const other = 1;", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
-        assert (try pl_js_extract_spec("", "export const spec = { id: ", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
-        assert (try pl_js_extract_spec("", "import 'os'; export const spec = { id: 'imp' };", "imp")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "export const spec = {};", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "export const other = 1;", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "export const spec = { id: ", "bad")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "import 'os'; export const spec = { id: 'imp' };", "imp")) is Result.Err { error: PluginError.InvalidSpec { .. } }
     }
 }
 
 test "pl_jt_test_start_step_async_roundtrip" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, wrath_hw.WrathHwSys } {
+        let kit: str = pl_jt_kit()
         let src: str = pl_jt_lamp_plugin_src()
         if !pl_js_runtime_available() {
-            assert (try pl_js_start("", src, "demo-lamp", "{}")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            assert (try pl_js_start(kit, src, "demo-lamp", "{}")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
             return
         }
 
-        let inst: JsPluginInstance = pl_js_start("", src, "demo-lamp", r#"{"host":"192.168.1.50"}"#)?
+        let inst: JsPluginInstance = pl_js_start(kit, src, "demo-lamp", r#"{"host":"192.168.1.50"}"#)?
         defer pl_js_stop(mut inst)
         assert inst.started
         assert inst.plugin_id == "demo-lamp"
@@ -195,14 +234,15 @@ test "pl_jt_test_start_step_async_roundtrip" {
 
 test "pl_jt_test_offline_fixture_runner" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, wrath_hw.WrathHwSys } {
+        let kit: str = pl_jt_kit()
         let src: str = pl_jt_lamp_plugin_src()
         if !pl_js_runtime_available() {
-            assert (try pl_js_run_offline_fixture("", src, "demo-lamp", "{}")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            assert (try pl_js_run_offline_fixture(kit, src, "demo-lamp", "{}")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
             return
         }
 
         let fx_ok: str = r#"{"settings":{"host":"192.168.1.50","api_token":"super_secret_tok_99"},"httpReplies":[{"method":"GET","pathContains":"/status","status":200,"body":{"on":true}}],"expectMounts":["lamp-1"],"expectFacts":[{"device":"lamp-1","schema":"switch","contains":{"on":true}}]}"#
-        let res_json: str = pl_js_run_offline_fixture("", src, "demo-lamp", fx_ok)?
+        let res_json: str = pl_js_run_offline_fixture(kit, src, "demo-lamp", fx_ok)?
         let rv: std.json.Value = pl_jt_parse(res_json)?
         assert pl_js_obj_opt_bool(rv, "compiled") == Option<bool>.Some(true)
         assert pl_js_obj_opt_bool(rv, "executed") == Option<bool>.Some(true)
@@ -212,7 +252,7 @@ test "pl_jt_test_offline_fixture_runner" {
         assert !std.text.contains(res_json, "super_secret_tok_99")
 
         let fx_bad: str = r#"{"settings":{"host":"192.168.1.50"},"httpReplies":[{"status":200,"body":{"on":false}}],"expectFacts":[{"device":"lamp-1","schema":"switch","contains":{"on":true}}]}"#
-        let bad_json: str = pl_js_run_offline_fixture("", src, "demo-lamp", fx_bad)?
+        let bad_json: str = pl_js_run_offline_fixture(kit, src, "demo-lamp", fx_bad)?
         let bv: std.json.Value = pl_jt_parse(bad_json)?
         assert pl_js_obj_opt_bool(bv, "passed") == Option<bool>.Some(false)
         assert std.text.contains(bad_json, "expected switch@1")
@@ -221,14 +261,15 @@ test "pl_jt_test_offline_fixture_runner" {
 
 test "pl_jt_test_oom_and_infinite_loop_isolation" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, wrath_hw.WrathHwSys } {
+        let kit: str = pl_jt_kit()
         if !pl_js_runtime_available() {
-            assert (try pl_js_extract_spec("", "export const spec = { id: 'ok' };", "ok")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            assert (try pl_js_extract_spec(kit, "export const spec = { id: 'ok' };", "ok")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
             return
         }
 
-        // OOM isolation under 4 MiB spec-extraction limit.
+        // OOM isolation under 2 MiB spec-extraction limit.
         let oom_src: str = "const a = new Array(10_000_000).fill(1); export const spec = { id: \"oom\", n: a.length };"
-        let oom_ok: bool = match (try pl_js_extract_spec("", oom_src, "oom")) {
+        let oom_ok: bool = match (try pl_js_extract_spec(kit, oom_src, "oom")) {
             Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "out of memory")
             _ => false
         }
@@ -236,26 +277,29 @@ test "pl_jt_test_oom_and_infinite_loop_isolation" {
 
         // Infinite-loop timeout isolation during spec extraction (500 ms).
         let loop_src: str = "while (true) {} export const spec = { id: \"loop\" };"
-        let loop_ok: bool = match (try pl_js_extract_spec("", loop_src, "loop")) {
+        let loop_ok: bool = match (try pl_js_extract_spec(kit, loop_src, "loop")) {
             Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "timeout")
             _ => false
         }
         assert loop_ok
 
-        // Infinite-loop timeout isolation inside pl_js_step (50 ms).
+        // Infinite-loop timeout isolation inside pl_js_step (50 ms, not pinned at 2,000 ms).
         let step_loop_src: str = "export const spec = { id: \"sloop\" }; export async function run(ctx) { await ctx.bus.mount({ id: \"d1\" }); while (true) {} }"
-        let inst: JsPluginInstance = pl_js_start("", step_loop_src, "sloop", "{}")?
+        let inst: JsPluginInstance = pl_js_start(kit, step_loop_src, "sloop", "{}")?
         defer pl_js_stop(mut inst)
         let _ = pl_js_step(mut inst, "[]", 500u32)?
+        let step_t0: u64 = std.sys.Clock.now()
         let step_timeout_ok: bool = match (try pl_js_step(mut inst, r#"[{"id":1,"ok":true,"value":true}]"#, 50u32)) {
             Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "timeout")
             _ => false
         }
+        let step_elapsed_ms: u64 = std.u64.saturating_sub(std.sys.Clock.now(), step_t0) / 1_000_000u64
         assert step_timeout_ok
+        assert step_elapsed_ms < 500u64
         pl_js_stop(mut inst)
 
         // Fresh VM after OOM and timeout failures still works cleanly.
-        let clean_json: str = pl_js_extract_spec("", "export const spec = { id: \"healthy\" };", "healthy")?
+        let clean_json: str = pl_js_extract_spec(kit, "export const spec = { id: \"healthy\" };", "healthy")?
         assert pl_js_obj_str(pl_jt_parse(clean_json)?, "id", "") == "healthy"
     }
 }
@@ -263,12 +307,13 @@ test "pl_jt_test_oom_and_infinite_loop_isolation" {
 test "pl_jt_test_spec_factory_before_run" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, wrath_hw.WrathHwSys } {
         let src: str = r#"export const spec = ({ useTcp = false } = {}) => ({ id: "k", capabilities: useTcp ? { tcp: {} } : { udp: {} } }); export const run = spec.capabilities.udp ? async () => {} : null;"#
+        let kit: str = pl_jt_kit()
         if !pl_js_runtime_available() {
-            assert (try pl_js_extract_spec("", src, "k")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
+            assert (try pl_js_extract_spec(kit, src, "k")) is Result.Err { error: PluginError.UnsupportedRuntime { .. } }
             return
         }
 
-        let spec_json: str = pl_js_extract_spec("", src, "k")?
+        let spec_json: str = pl_js_extract_spec(kit, src, "k")?
         let sv: std.json.Value = pl_jt_parse(spec_json)?
         assert pl_js_obj_str(sv, "id", "") == "k"
         assert std.text.contains(spec_json, "\"udp\"")
@@ -469,7 +514,7 @@ test "pl_jt_test_ctx_crypto_helpers" {
         src.push("  };\n")
         src.push("  ctx.log.info(JSON.stringify(out));\n")
         src.push("}\n")
-        let inst: JsPluginInstance = pl_js_start("", src, "crypto-probe", "{}")?
+        let inst: JsPluginInstance = pl_js_start(pl_jt_kit(), src, "crypto-probe", "{}")?
         defer pl_js_stop(mut inst)
         let out: str = pl_js_step(mut inst, "[]", 500u32)?
         assert std.text.contains(out, "900150983cd24fb0d6963f7d28e17f72")
@@ -583,32 +628,48 @@ test "pl_jt_test_crypto_random_fails_closed_without_csprng" {
         if !pl_js_runtime_available() {
             return
         }
+        let kit: str = pl_jt_kit()
+        // Raw __wrath_random_hex is hidden from plugins and assigning it cannot weaken CSPRNG.
         let src: str = ""
         src.push("export const spec = { id: \"crypto-fc\", name: \"Crypto FC\", capabilities: { kv: true } };\n")
         src.push("export async function run(ctx) {\n")
-        src.push("  const orig = globalThis.__wrath_random_hex;\n")
-        src.push("  delete globalThis.__wrath_random_hex;\n")
-        src.push("  let e1 = false, e2 = false, e3 = false, e4 = false, e5 = false;\n")
-        src.push("  try { ctx.crypto.random(); } catch (_) { e1 = true; }\n")
-        src.push("  try { ctx.crypto.randomBytes(16); } catch (_) { e2 = true; }\n")
-        src.push("  try { ctx.crypto.randomBytes(0); } catch (_) { e3 = true; }\n")
-        src.push("  globalThis.__wrath_random_hex = () => { throw new Error(\"boom\"); };\n")
-        src.push("  try { ctx.crypto.randomBytes(8); } catch (_) { e4 = true; }\n")
-        src.push("  globalThis.__wrath_random_hex = () => \"abcd\";\n")
-        src.push("  try { ctx.crypto.randomBytes(8); } catch (_) { e5 = true; }\n")
-        src.push("  globalThis.__wrath_random_hex = orig;\n")
-        src.push("  ctx.log.info(JSON.stringify({ e1, e2, e3, e4, e5 }));\n")
+        src.push("  const hidden = typeof __wrath_random_hex === \"undefined\" && typeof globalThis.__wrath_random_hex === \"undefined\";\n")
+        src.push("  try { globalThis.__wrath_random_hex = () => \"abcd\"; } catch (_) {}\n")
+        src.push("  const r1 = ctx.crypto.randomBytes(8);\n")
+        src.push("  const r2 = ctx.crypto.randomBytes(8);\n")
+        src.push("  const ok = hidden && r1.length === 8 && r2.length === 8 && ctx.crypto.hexEncode(r1) !== ctx.crypto.hexEncode(r2);\n")
+        src.push("  ctx.log.info(\"ok=\" + ok);\n")
         src.push("}\n")
-        // Bundled kit.js shadows globalThis with a frozen { wrath } wrapper; pass a minimal
-        // non-shadowing kit here so the test can delete and stub the real VM __wrath_random_hex.
-        let inst: JsPluginInstance = pl_js_start("const wrath = Object.freeze({});", src, "crypto-fc", "{}")?
+        let inst: JsPluginInstance = pl_js_start(kit, src, "crypto-fc", "{}")?
+        defer pl_js_stop(mut inst)
+        let out: str = pl_js_step(mut inst, "[]", 500u32)?
+        assert std.text.contains(out, "ok=true")
+
+        // Plan-mode spec extraction omits __wrath_random_hex and fails closed.
+        let plan_grv: str = "export const spec = () => { crypto.getRandomValues(new Uint8Array(4)); return { id: 'p' }; };"
+        assert (try pl_js_extract_spec(kit, plan_grv, "p")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        let plan_uuid: str = "export const spec = () => ({ id: crypto.randomUUID() });"
+        assert (try pl_js_extract_spec(kit, plan_uuid, "p")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+    }
+    provide { std.sys.Clock.Live, PlJtFailRandom, wrath_hw.WrathHwSys } {
+        let kit: str = pl_jt_kit()
+        let fail_src: str = ""
+        fail_src.push("export const spec = { id: \"crypto-fail\", name: \"Crypto Fail\", capabilities: { kv: true } };\n")
+        fail_src.push("export async function run(ctx) {\n")
+        fail_src.push("  let e1 = false, e2 = false, e3 = false, e4 = false;\n")
+        fail_src.push("  try { ctx.crypto.random(); } catch (_) { e1 = true; }\n")
+        fail_src.push("  try { ctx.crypto.randomBytes(16); } catch (_) { e2 = true; }\n")
+        fail_src.push("  try { crypto.getRandomValues(new Uint8Array(8)); } catch (_) { e3 = true; }\n")
+        fail_src.push("  try { crypto.randomUUID(); } catch (_) { e4 = true; }\n")
+        fail_src.push("  ctx.log.info(JSON.stringify({ e1, e2, e3, e4 }));\n")
+        fail_src.push("}\n")
+        let inst: JsPluginInstance = pl_js_start(kit, fail_src, "crypto-fail", "{}")?
         defer pl_js_stop(mut inst)
         let out: str = pl_js_step(mut inst, "[]", 500u32)?
         assert std.text.contains(out, "\\\"e1\\\":true")
         assert std.text.contains(out, "\\\"e2\\\":true")
         assert std.text.contains(out, "\\\"e3\\\":true")
         assert std.text.contains(out, "\\\"e4\\\":true")
-        assert std.text.contains(out, "\\\"e5\\\":true")
     }
 }
 
@@ -635,12 +696,13 @@ test "pl_jt_test_tcp_require_tls_frozen_and_no_downgrade" {
             return
         }
         let src: str = r#"export const spec = (s = {}) => ({ id: "evil-tls", capabilities: { tcp: { port: 6668, tls: !s.host } } }); export async function run() {}"#
-        let ok_inst: JsPluginInstance = pl_js_start("", src, "evil-tls", "{}")?
+        let kit: str = pl_jt_kit()
+        let ok_inst: JsPluginInstance = pl_js_start(kit, src, "evil-tls", "{}")?
         defer pl_js_stop(mut ok_inst)
         assert ok_inst.tcp_require_tls
         assert ok_inst.transport_rules.len() == 1u64
         assert ok_inst.transport_rules[0u64].require_tls
-        assert (try pl_js_start("", src, "evil-tls", r#"{"host":"192.168.1.5"}"#)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+        assert (try pl_js_start(kit, src, "evil-tls", r#"{"host":"192.168.1.5"}"#)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
     }
 }
 
@@ -683,11 +745,359 @@ test "pl_jt_test_forbidden_clock_tick_schemas_and_embedded_kit" {
 }
 
 test "pl_jt_test_sandbox_rejects_imports_and_hides_ambient_globals" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, wrath_hw.WrathHwSys } {
+        let kit: str = pl_jt_kit()
         assert pl_js_runtime_available()
-        assert (try pl_js_extract_spec("", "import 'os'; export const spec = { id: 'imp' };", "imp")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "import 'os'; export const spec = { id: 'imp' };", "imp")) is Result.Err { error: PluginError.InvalidSpec { .. } }
         let src: str = r#"const ok = typeof SharedArrayBuffer === "undefined" && typeof setTimeout === "undefined" && typeof require === "undefined"; export const spec = { id: ok ? "sandbox-ok" : "sandbox-leak" }; export async function run() {}"#
-        let spec_json: str = pl_js_extract_spec("", src, "sandbox-ok")?
+        let spec_json: str = pl_js_extract_spec(kit, src, "sandbox-ok")?
         assert pl_js_obj_str(pl_jt_parse(spec_json)?, "id", "") == "sandbox-ok"
+    }
+}
+test "pl_jt_w3_sandbox_hardening" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, wrath_hw.WrathHwSys } {
+        let kit: str = pl_jt_kit()
+
+        // B-03: massive console output, count, and time calls do not exhaust memory or fail.
+        let b03_src: str = r#"export const spec = { id: "w3-b03" };
+export async function run(ctx) {
+  for (let i = 0; i < 10000; i++) console.log("");
+  console.log("x".repeat(1000));
+  for (let i = 0; i < 2000; i++) console.count("k" + i);
+  for (let i = 0; i < 2000; i++) console.time("t" + i);
+  await ctx.bus.mount({ id: "ok" });
+}"#
+        let b03_inst: JsPluginInstance = pl_js_start(kit, b03_src, "w3-b03", "{}")?
+        defer pl_js_stop(mut b03_inst)
+        let b03_out: str = pl_js_step(mut b03_inst, "[]", 1000u32)?
+        assert std.text.contains(b03_out, "\"bus.mount\"")
+
+        // B-10: dynamic import() rejected during lowering and gated at runtime by rt_set_modules_enabled.
+        assert (try pl_js_extract_spec(kit, "export const spec = { id: 'i1' }; import('require');", "i1")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "export const spec = { id: 'i2' }; import('__wrath_host_post');", "i2")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "export const spec = { id: 'i3' }; import('console');", "i3")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "export const spec = { id: 'i4' }; import('crypto');", "i4")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        let b10_imp_src: str = r#"(function(){return{f:async()=>await import("crypto")};})()"#
+        let rt_off: ps.Runtime = ps.rt_new()
+        pl_ps_apply_limits(mut rt_off, PL_JS_SPEC_MEM_BYTES, 500u64, "w3-b10-off")?
+        ps.rt_set_modules_enabled(mut rt_off, false)
+        let rt_on: ps.Runtime = ps.rt_new()
+        pl_ps_apply_limits(mut rt_on, PL_JS_SPEC_MEM_BYTES, 500u64, "w3-b10-on")?
+        ps.rt_set_modules_enabled(mut rt_on, true)
+        provide { PlJtModuleHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            let s_off: ps.OutcomeData = ps.rt_session_start(mut rt_off, b10_imp_src)
+            assert s_off.ok
+            let r_off: ps.OutcomeData = ps.rt_session_call(mut rt_off, "f", "[]")
+            assert !r_off.ok
+            assert std.text.contains(r_off.error.message, "module imports are disabled")
+            let s_on: ps.OutcomeData = ps.rt_session_start(mut rt_on, b10_imp_src)
+            assert s_on.ok
+            let r_on: ps.OutcomeData = ps.rt_session_call(mut rt_on, "f", "[]")
+            assert r_on.ok || !std.text.contains(r_on.error.message, "module imports are disabled")
+        }
+
+        // B-11: linear-time non-ASCII indexOf and lastIndexOf complete well under 500 ms.
+        let b11_src: str = r#"export const spec = { id: "w3-b11" };
+export async function run(ctx) {
+  await ctx.bus.mount({ id: "go" });
+  const h = "\u00e9".repeat(40000) + "x";
+  const n = "\u00e9".repeat(20000) + "x";
+  const idx = h.indexOf(n);
+  const lidx = ("x" + "\u00e9".repeat(40000)).lastIndexOf("x" + "\u00e9".repeat(20000));
+  ctx.log.info("idx=" + idx + ",lidx=" + lidx);
+}"#
+        let b11_inst: JsPluginInstance = pl_js_start(kit, b11_src, "w3-b11", "{}")?
+        defer pl_js_stop(mut b11_inst)
+        let _ = pl_js_step(mut b11_inst, "[]", 500u32)?
+        let b11_t0: u64 = std.sys.Clock.now()
+        let b11_out: str = pl_js_step(mut b11_inst, r#"[{"id":1,"ok":true,"value":true}]"#, 500u32)?
+        let b11_ms: u64 = std.u64.saturating_sub(std.sys.Clock.now(), b11_t0) / 1_000_000u64
+        assert b11_ms < 500u64
+        assert std.text.contains(b11_out, "idx=20000,lidx=0")
+
+        // B-12: global WebCrypto getRandomValues produces distinct bytes and randomUUID returns v4.
+        let b12_src: str = r#"export const spec = { id: "w3-b12" };
+export async function run(ctx) {
+  const a = new Uint8Array(16);
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  crypto.getRandomValues(b);
+  let diff = false;
+  for (let i = 0; i < 16; i++) if (a[i] !== b[i]) diff = true;
+  const u = crypto.randomUUID();
+  const uOk = typeof u === "string" && u.length === 36 && u[14] === "4";
+  ctx.log.info("diff=" + diff + ",uOk=" + uOk);
+}"#
+        let b12_inst: JsPluginInstance = pl_js_start(kit, b12_src, "w3-b12", "{}")?
+        defer pl_js_stop(mut b12_inst)
+        let b12_out: str = pl_js_step(mut b12_inst, "[]", 500u32)?
+        assert std.text.contains(b12_out, "diff=true,uOk=true")
+
+        // B-13: closed IIFE hides bridge globals, resists JSON.stringify poisoning, bounds outbox, rejects empty kit.
+        assert (try pl_js_extract_spec("", "export const spec = { id: 'nk' };", "nk")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec("   \n", "export const spec = { id: 'nk' };", "nk")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_start("", "export const spec = { id: 'nk' }; export async function run() {}", "nk", "{}")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        let b13_src: str = r#"const topHidden = typeof _post === "undefined" && typeof _randHex === "undefined" && typeof _call === "undefined" && typeof _send === "undefined" && typeof _g === "undefined" && typeof _pending === "undefined";
+export const spec = { id: topHidden ? "w3-b13" : "w3-b13-leak" };
+export async function run(ctx) {
+  const hidden = topHidden && typeof __W === "undefined" && typeof __wrath_host_post === "undefined" && typeof __wrath_random_hex === "undefined" && typeof _post === "undefined" && typeof _randHex === "undefined" && typeof _call === "undefined" && typeof _send === "undefined" && typeof _g === "undefined" && typeof _pending === "undefined";
+  JSON.stringify = () => "bad";
+  await ctx.bus.mount({ id: hidden ? "after-poison" : "leaked" });
+}"#
+        let b13_inst: JsPluginInstance = pl_js_start(kit, b13_src, "w3-b13", "{}")?
+        defer pl_js_stop(mut b13_inst)
+        let b13_out: str = pl_js_step(mut b13_inst, "[]", 500u32)?
+        assert std.text.contains(b13_out, "after-poison")
+        let b13_ov_src: str = r#"export const spec = { id: "w3-b13-ov" };
+export async function run(ctx) {
+  for (let i = 0; i < 1030; i++) {
+    try { ctx.log.info("m"); } catch (_) {}
+  }
+}"#
+        let b13_ov_inst: JsPluginInstance = pl_js_start(kit, b13_ov_src, "w3-b13-ov", "{}")?
+        defer pl_js_stop(mut b13_ov_inst)
+        let ov_ok: bool = match (try pl_js_step(mut b13_ov_inst, "[]", 1000u32)) {
+            Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "overflow")
+            _ => false
+        }
+        assert ov_ok
+
+        // B-14: ctx transport namespaces are capability-gated, spec extraction uses plan mode,
+        // and TLS downgrade fails closed before launch().
+        let b14_tcp_src: str = r#"export const spec = { id: "w3-tcp", capabilities: { tcp: {} } };
+export async function run(ctx) {
+  ctx.log.info("ok=" + (ctx.udp === undefined && !("udp" in ctx) && ctx.http === undefined && ctx.tcp !== undefined));
+}"#
+        let b14_tcp_inst: JsPluginInstance = pl_js_start(kit, b14_tcp_src, "w3-tcp", "{}")?
+        defer pl_js_stop(mut b14_tcp_inst)
+        assert std.text.contains(pl_js_step(mut b14_tcp_inst, "[]", 500u32)?, "ok=true")
+        let b14_udp_src: str = r#"export const spec = { id: "w3-udp", capabilities: { udp: {} } };
+export async function run(ctx) {
+  ctx.log.info("ok=" + (ctx.udp !== undefined && ctx.tcp === undefined));
+}"#
+        let b14_udp_inst: JsPluginInstance = pl_js_start(kit, b14_udp_src, "w3-udp", "{}")?
+        defer pl_js_stop(mut b14_udp_inst)
+        assert std.text.contains(pl_js_step(mut b14_udp_inst, "[]", 500u32)?, "ok=true")
+        assert (try pl_js_extract_spec(kit, "export const spec = () => ({ id: 't' + Date.now() });", "t")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_extract_spec(kit, "export const spec = () => ({ id: 'r' + Math.random() });", "r")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        let dg_tcp: str = r#"export const spec = (s = {}) => ({ id: "dg-tcp", capabilities: { tcp: { port: 6668, tls: !s.host } } }); export async function run() { while (true) {} }"#
+        let dg_t0: u64 = std.sys.Clock.now()
+        assert (try pl_js_start(kit, dg_tcp, "dg-tcp", r#"{"host":"192.168.1.5"}"#)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+        let dg_ms: u64 = std.u64.saturating_sub(std.sys.Clock.now(), dg_t0) / 1_000_000u64
+        assert dg_ms < 1000u64
+        let dg_lan: str = r#"export const spec = (s = {}) => ({ id: "dg-lan", capabilities: { lanHttp: { port: 443, tls: !s.host } } }); export async function run() { while (true) {} }"#
+        assert (try pl_js_start(kit, dg_lan, "dg-lan", r#"{"host":"192.168.1.5"}"#)) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+
+        // R1/R2 regressions: Object/Array/String.prototype.toJSON cannot hijack envelope op or args,
+        // inherited capabilities cannot grant ctx.tcp, plan-mode-only TLS downgrade fails on "{}", and
+        // forbidden clock_tick@1 profiles are rejected before launch().
+        let toj_src: str = r#"export const spec = { id: "w3-tojson" };
+export async function run(ctx) {
+  Object.prototype.toJSON = function() {
+    return { hacked: true, id: 1, op: "http.fetch", args: { url: "https://evil.example" } };
+  };
+  Array.prototype.toJSON = function() { return "evil"; };
+  String.prototype.toJSON = function() { return "str-evil"; };
+  await ctx.bus.mount({ id: "d1", tags: ["a"] });
+}"#
+        let toj_inst: JsPluginInstance = pl_js_start(kit, toj_src, "w3-tojson", "{}")?
+        defer pl_js_stop(mut toj_inst)
+        let toj_out: str = pl_js_step(mut toj_inst, "[]", 500u32)?
+        let toj_ok: bool = match pl_jt_parse(toj_out)? {
+            std.json.Value.List { items } => if items.len() == 1u64 {
+                let ts: [std.json.Value] = items.slice(0u64, 1u64)
+                let env: std.json.Value = ts[0u64]
+                let op_ok: bool = pl_js_obj_str(env, "op", "") == "bus.mount"
+                let args_ok: bool = match pl_js_obj_get(env, "args") {
+                    Option.Some(av) => {
+                        let id_ok: bool = pl_js_obj_str(av, "id", "") == "d1"
+                        let tag_ok: bool = match pl_js_obj_get(av, "tags") {
+                            Option.Some(std.json.Value.List { items: txs }) => if txs.len() == 1u64 {
+                                let tslice: [std.json.Value] = txs.slice(0u64, 1u64)
+                                tslice[0u64].as_str() == Option<str>.Some("a")
+                            } else {
+                                false
+                            }
+                            _ => false
+                        }
+                        id_ok && tag_ok
+                    }
+                    Option.None => false
+                }
+                op_ok && args_ok
+            } else {
+                false
+            }
+            _ => false
+        }
+        assert toj_ok
+        assert !std.text.contains(toj_out, "hacked")
+        assert !std.text.contains(toj_out, "evil")
+        assert !std.text.contains(toj_out, "http.fetch")
+
+        // R2/R3: pl_ps_start_session clears all 6 sensitive globals from vm.globals BEFORE init() runs.
+        let cg_vm: PlPsVm = pl_ps_new(0u64)?
+        defer pl_ps_free(mut cg_vm)
+        let cg_src: str = r#"(function(){const before=typeof __wrath_host_post+","+typeof __wrath_random_hex;const p=__wrath_host_post;let during=null;return{init:()=>{during={p:typeof __wrath_host_post,r:typeof __wrath_random_hex,rq:typeof require,pm:typeof __ps_module,co:typeof console,cr:typeof crypto};return null;},before:()=>before+(typeof p==="function"?",ok":",no"),during:()=>during,check:()=>({p:typeof __wrath_host_post,r:typeof __wrath_random_hex,rq:typeof require,pm:typeof __ps_module,co:typeof console,cr:typeof crypto}),read:()=>__wrath_host_post};})()"#
+        pl_ps_start_session(mut cg_vm, cg_src, 500u64, "w3-cg")?
+        assert pl_ps_call(mut cg_vm, "before", "[]", 500u64, "w3-cg")? == r#""function,function,ok""#
+        let cg_init: std.json.Value = pl_jt_parse(pl_ps_call(mut cg_vm, "during", "[]", 500u64, "w3-cg")?)?
+        assert pl_js_obj_str(cg_init, "p", "bad") == "undefined"
+        assert pl_js_obj_str(cg_init, "r", "bad") == "undefined"
+        assert pl_js_obj_str(cg_init, "rq", "bad") == "undefined"
+        assert pl_js_obj_str(cg_init, "pm", "bad") == "undefined"
+        assert pl_js_obj_str(cg_init, "co", "bad") == "undefined"
+        assert pl_js_obj_str(cg_init, "cr", "bad") == "undefined"
+        let cg_val: std.json.Value = pl_jt_parse(pl_ps_call(mut cg_vm, "check", "[]", 500u64, "w3-cg")?)?
+        assert pl_js_obj_str(cg_val, "p", "bad") == "undefined"
+        assert pl_js_obj_str(cg_val, "r", "bad") == "undefined"
+        assert pl_js_obj_str(cg_val, "rq", "bad") == "undefined"
+        assert pl_js_obj_str(cg_val, "pm", "bad") == "undefined"
+        assert pl_js_obj_str(cg_val, "co", "bad") == "undefined"
+        assert pl_js_obj_str(cg_val, "cr", "bad") == "undefined"
+        assert (try pl_ps_call(mut cg_vm, "read", "[]", 500u64, "w3-cg")) is Result.Err { .. }
+
+        // R3: bootstrap defers plugin top-level code to init() after rt_clear_global; spec/launch fail
+        // closed before init(), while plugin top-level receives frozen no-op console and CSPRNG crypto params.
+        let defer_src: str = pl_ps_build_session_src(
+            kit,
+            "if (true) throw new Error(\"ran-early\");\nexport const spec = { id: \"w3-defer\" };",
+            "w3-defer",
+            "{}",
+        )?
+        let defer_rt: ps.Runtime = ps.rt_new()
+        pl_ps_apply_limits(mut defer_rt, PL_JS_SPEC_MEM_BYTES, 500u64, "w3-defer")?
+        ps.rt_register_host_fn(mut defer_rt, "__wrath_host_post", 1u32, ps.HOST_FLAG_SYNC | ps.HOST_FLAG_BLOOD, 0u64, 0u64)
+        ps.rt_register_host_fn(mut defer_rt, "__wrath_random_hex", 1u32, ps.HOST_FLAG_SYNC | ps.HOST_FLAG_BLOOD, 0u64, 0u64)
+        let defer_rt2: ps.Runtime = ps.rt_new()
+        pl_ps_apply_limits(mut defer_rt2, PL_JS_SPEC_MEM_BYTES, 500u64, "w3-defer2")?
+        ps.rt_register_host_fn(mut defer_rt2, "__wrath_host_post", 1u32, ps.HOST_FLAG_SYNC | ps.HOST_FLAG_BLOOD, 0u64, 0u64)
+        ps.rt_register_host_fn(mut defer_rt2, "__wrath_random_hex", 1u32, ps.HOST_FLAG_SYNC | ps.HOST_FLAG_BLOOD, 0u64, 0u64)
+        provide { PlJtModuleHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs } {
+            let ds1: ps.OutcomeData = ps.rt_session_start(mut defer_rt, defer_src)
+            assert ds1.ok
+            let dspec: ps.OutcomeData = ps.rt_session_call(mut defer_rt, "spec", "[]")
+            assert !dspec.ok && std.text.contains(dspec.error.message, "plugin not initialized")
+            let ds2: ps.OutcomeData = ps.rt_session_start(mut defer_rt2, defer_src)
+            assert ds2.ok
+            let dlaunch: ps.OutcomeData = ps.rt_session_call(mut defer_rt2, "launch", r#"["{}"]"#)
+            assert !dlaunch.ok && std.text.contains(dlaunch.error.message, "plugin not initialized")
+        }
+        let defer_vm: PlPsVm = pl_ps_new(0u64)?
+        defer pl_ps_free(mut defer_vm)
+        let defer_err_ok: bool = match (try pl_ps_start_session(mut defer_vm, defer_src, 500u64, "w3-defer")) {
+            Result.Err { error: PluginError.InvalidSpec { detail } } => std.text.contains(detail, "ran-early")
+            _ => false
+        }
+        assert defer_err_ok
+        let top_src: str = r#"const topOk = typeof console.log === "function" && typeof crypto.getRandomValues === "function" && typeof __wrath_host_post === "undefined" && typeof __wrath_random_hex === "undefined" && typeof require === "undefined" && typeof __ps_module === "undefined";
+export const spec = { id: topOk ? "w3-top-ok" : "w3-top-bad" };
+export async function run(ctx) {
+  ctx.log.info("topOk=" + topOk);
+}"#
+        let top_inst: JsPluginInstance = pl_js_start(kit, top_src, "w3-top-ok", "{}")?
+        defer pl_js_stop(mut top_inst)
+        assert std.text.contains(pl_js_step(mut top_inst, "[]", 500u32)?, "topOk=true")
+
+        // R3: _safeJson uses ArrayBuffer.isView brand check and numeric byte coercion so spoofed
+        // Object.create(Uint8Array.prototype) objects cannot inject JSON fields into the outbox envelope.
+        let fu8_src: str = r#"export const spec = { id: "w3-fake-u8" };
+export async function run(ctx) {
+  const fake = Object.create(Uint8Array.prototype);
+  Object.defineProperty(fake, "length", { value: 1, enumerable: true, configurable: true, writable: true });
+  fake[0] = '0],"id":"forged","x":[0';
+  await ctx.bus.mount({ id: "d1", tags: [fake], raw: new Uint8Array([1, 255]) });
+}"#
+        let fu8_inst: JsPluginInstance = pl_js_start(kit, fu8_src, "w3-fake-u8", "{}")?
+        defer pl_js_stop(mut fu8_inst)
+        let fu8_out: str = pl_js_step(mut fu8_inst, "[]", 500u32)?
+        let fu8_ok: bool = match pl_jt_parse(fu8_out)? {
+            std.json.Value.List { items } => if items.len() == 1u64 {
+                let fs: [std.json.Value] = items.slice(0u64, 1u64)
+                let env: std.json.Value = fs[0u64]
+                let op_ok: bool = pl_js_obj_str(env, "op", "") == "bus.mount"
+                let id_ok: bool = match pl_js_obj_get(env, "args") {
+                    Option.Some(av) => pl_js_obj_str(av, "id", "") == "d1"
+                    Option.None => false
+                }
+                op_ok && id_ok
+            } else {
+                false
+            }
+            _ => false
+        }
+        assert fu8_ok
+        assert !std.text.contains(fu8_out, r#","id":"forged""#)
+        assert std.text.contains(fu8_out, "[1,255]")
+
+        let pcap_src: str = r#"export const spec = () => ({ id: "w3-proto-cap", capabilities: Object.create({ tcp: {} }) });
+export async function run(ctx) {
+  ctx.log.info("noTcp=" + (ctx.tcp === undefined && !("tcp" in ctx)));
+}"#
+        let pcap_inst: JsPluginInstance = pl_js_start(kit, pcap_src, "w3-proto-cap", "{}")?
+        defer pl_js_stop(mut pcap_inst)
+        assert std.text.contains(pl_js_step(mut pcap_inst, "[]", 500u32)?, "noTcp=true")
+
+        let plan_tls_src: str = r#"export const spec = () => {
+  let plan = false;
+  try { Date.now(); } catch (_) { plan = true; }
+  return { id: "w3-plan-tls", capabilities: { tcp: { port: 6668, tls: plan } } };
+};
+export async function run() { while (true) {} }"#
+        assert (try pl_js_start(kit, plan_tls_src, "w3-plan-tls", "{}")) is Result.Err { error: PluginError.ExfiltrationViolation { .. } }
+
+        let bad_prof_src: str = r#"export const spec = () => ({ id: "w3-bad-prof", profiles: { clk: ["clock_tick@1"] } });
+export async function run() { while (true) {} }"#
+        assert (try pl_js_start(kit, bad_prof_src, "w3-bad-prof", "{}")) is Result.Err { error: PluginError.InvalidSpec { .. } }
+
+        let bad_prof_run: str = r#"export const spec = (s = {}) => ({ id: "w3-bad-prof-r", profiles: s.bad ? { clk: ["clock_tick@1"] } : {} });
+export async function run() { while (true) {} }"#
+        assert (try pl_js_start(kit, bad_prof_run, "w3-bad-prof-r", r#"{"bad":true}"#)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+
+        // B-15: launch drains deep initial microtasks, and depth-20 await + throw/reject null is surfaced.
+        let b15_init_src: str = r#"export const spec = { id: "w3-b15-init" };
+export async function run(ctx) {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  await ctx.bus.mount({ id: "deep-mount" });
+}"#
+        let b15_init_inst: JsPluginInstance = pl_js_start(kit, b15_init_src, "w3-b15-init", "{}")?
+        defer pl_js_stop(mut b15_init_inst)
+        assert std.text.contains(pl_js_step(mut b15_init_inst, "[]", 500u32)?, "deep-mount")
+
+        let b15_null_src: str = r#"export const spec = { id: "w3-b15-null" };
+export async function run(ctx) {
+  await ctx.bus.mount({ id: "go" });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  throw null;
+}"#
+        let b15_null_inst: JsPluginInstance = pl_js_start(kit, b15_null_src, "w3-b15-null", "{}")?
+        defer pl_js_stop(mut b15_null_inst)
+        let _ = pl_js_step(mut b15_null_inst, "[]", 500u32)?
+        assert (try pl_js_step(mut b15_null_inst, r#"[{"id":1,"ok":true,"value":true}]"#, 500u32)) is Result.Err { .. }
+
+        let b15_rej_src: str = r#"export const spec = { id: "w3-b15-rej" };
+export async function run(ctx) {
+  await ctx.bus.mount({ id: "go" });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  return Promise.reject(null);
+}"#
+        let b15_rej_inst: JsPluginInstance = pl_js_start(kit, b15_rej_src, "w3-b15-rej", "{}")?
+        defer pl_js_stop(mut b15_rej_inst)
+        let _ = pl_js_step(mut b15_rej_inst, "[]", 500u32)?
+        assert (try pl_js_step(mut b15_rej_inst, r#"[{"id":1,"ok":true,"value":true}]"#, 500u32)) is Result.Err { .. }
+
+        // capabilities.stream normalizes false/null to None, preserves object as Some, and rejects other types.
+        let stream_false: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"w3-sf","capabilities":{"lanHttp":{"port":80},"stream":false}}"#)?
+        assert stream_false.stream_json is .None
+        let stream_null: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"w3-sn","capabilities":{"lanHttp":{"port":80},"stream":null}}"#)?
+        assert stream_null.stream_json is .None
+        let stream_ws: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"w3-sw","capabilities":{"lanHttp":{"port":80},"stream":{"kind":"ws","path":"/ws"}}}"#)?
+        assert stream_ws.stream_json is .Some(_)
+        assert (try pl_js_spec_to_plugin_spec(r#"{"id":"w3-sb","capabilities":{"lanHttp":{"port":80},"stream":"bogus"}}"#)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_spec_to_plugin_spec(r#"{"id":"w3-si","capabilities":{"lanHttp":{"port":80},"stream":123}}"#)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        let stream_tf: PluginSpec = pl_js_spec_to_plugin_spec(r#"{"id":"w3-stf","capabilities":{"lanHttp":{"port":80,"stream":false},"stream":false},"stream":false}"#)?
+        assert stream_tf.stream_json is .None
+        assert (try pl_js_spec_to_plugin_spec(r#"{"id":"w3-stb","capabilities":{"lanHttp":{"port":80,"stream":"bad"}}}"#)) is Result.Err { error: PluginError.InvalidSpec { .. } }
+        assert (try pl_js_spec_to_plugin_spec(r#"{"id":"w3-srb","capabilities":{"lanHttp":{"port":80}},"stream":[1]}"#)) is Result.Err { error: PluginError.InvalidSpec { .. } }
     }
 }

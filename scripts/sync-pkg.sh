@@ -7,13 +7,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 PS_REPO_URL="https://github.com/anomalyco/psychoscript.git"
-PS_SHA="430022e57b26604c9ea329e3c05abd0f8b3e83ba"
+PS_SHA="336a8a58be83523a3045b5095ba48cc81cdfa249"
+PATCH_FILE="$ROOT/scripts/patches/psychoscript-w3.patch"
+if command -v sha256sum >/dev/null 2>&1; then
+  PATCH_SHA="$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
+else
+  PATCH_SHA="$(shasum -a 256 "$PATCH_FILE" | awk '{print $1}')"
+fi
 
 BL_REPO_URL="https://github.com/anomalyco/blood.git"
 BL_TAG="v0.0.21"
 BL_SHA="37743b769c9addf5c6ed0357caede6d6e8979992"
 
-STAMP="psychoscript=${PS_SHA} blood=${BL_SHA}"
+STAMP="psychoscript=${PS_SHA} ps_patch=${PATCH_SHA} blood=${BL_SHA}"
 if [ -f pkg/.pins ] && [ "$(cat pkg/.pins)" = "$STAMP" ] \
    && [ -f pkg/psychoscript/package.blood ] \
    && [ -f pkg/regex/package.blood ] \
@@ -57,6 +63,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/ps"
 git -C "$PS_SRC" archive "$PS_SHA" blood/psychoscript | tar -xf - -C "$STAGE/ps"
 mv "$STAGE/ps/blood/psychoscript" "$STAGE/psychoscript"
+(cd "$STAGE/psychoscript" && git init -q && git apply "$PATCH_FILE" && rm -rf .git && grep -q 'rt_set_modules_enabled' src/runtime.blood)
 
 git -C "$BL_SRC" archive "$BL_SHA" pkg/regex pkg/verify | tar -xf - -C "$STAGE"
 mv "$STAGE/pkg/regex" "$STAGE/regex"

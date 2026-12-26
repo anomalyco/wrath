@@ -707,7 +707,8 @@ priv fn dm_js_transport_requires_tls(
 /// Returns true iff the plugin declared the `stream` capability in its manifest.
 priv fn dm_js_has_stream_cap(plug: DmJsPlugin, spec_opt: Option<wrath_plugins.PluginSpec>) -> bool {
     match spec_opt {
-        Option.Some(spec) => spec.stream_json is .Some(_)
+        Option.Some(spec) => match spec.stream_json { Option.Some(sj) => { let st = std.text.trim(sj)
+             st == "true" || st.starts_with("{") }, Option.None => false }
         Option.None => plug.instance.stream_kind.len() > 0u64 || plug.instance.stream_path.len() > 0u64
     }
 }
@@ -1436,20 +1437,7 @@ priv fn dm_js_boot_script_source(
     let display_name = if std.text.trim(spec.name).len() > 0u64 { spec.name.clone() } else { plugin_id.clone() }
     let egress = dm_js_egress_from_spec(spec)
     dm_js_append_auth_token_egress(spec, mut egress)
-    let default_port: u16 = match spec.port {
-        .Some(p) => p
-        .None => if spec.transport == wrath_plugins.PluginTransport.Tcp
-            || spec.transport == wrath_plugins.PluginTransport.Udp
-            || spec.transport == wrath_plugins.PluginTransport.Mqtt
-            || spec.transport == wrath_plugins.PluginTransport.None
-        {
-            0u16
-        } else if spec.tls || spec.transport == wrath_plugins.PluginTransport.CloudHttp {
-            443u16
-        } else {
-            80u16
-        }
-    }
+    let default_port: u16 = dm_js_default_port(spec.transport, spec.port, spec.tls)
     let frozen_tcp_require_tls: bool = wrath_plugins.pl_transport_requires_tls(spec, wrath_plugins.PluginTransport.Tcp)
     let frozen_lan_require_tls: bool = wrath_plugins.pl_transport_requires_tls(spec, wrath_plugins.PluginTransport.LanHttp)
     let default_tls: bool = wrath_plugins.pl_transport_requires_tls(spec, spec.transport)
@@ -1481,14 +1469,7 @@ priv fn dm_js_boot_script_source(
         .None => ""
     }
     let udp_broadcast: bool = spec.discovery_broadcast
-    let stream_kind: str = ""
-    let stream_path: str = ""
-    if spec.stream_json is .Some(sjson) {
-        if (try std.json.decode_value_bytes(sjson, std.json.MAX_DEPTH)) is Result.Ok { value: sv } {
-            stream_kind = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(sv, "kind", "")))
-            stream_path = std.text.trim(dm_js_obj_str(sv, "path", ""))
-        }
-    }
+    let (stream_kind, stream_path) = dm_js_parse_stream_meta(spec.stream_json)
     let empty_profiles: Vec<wrath_plugins.PluginProfile> = Vec.new<wrath_plugins.PluginProfile>()
     let profiles: Vec<wrath_plugins.PluginProfile> = std.mem.replace<Vec<wrath_plugins.PluginProfile>>(
         mut spec.profiles,
@@ -1521,18 +1502,32 @@ priv fn dm_js_boot_script_source(
             fail DaemonError.AdapterFailed { detail: wrath_plugins.pl_error_message(err) }
         }
     }
-    let run_spec_opt: Option<wrath_plugins.PluginSpec> = if std.text.trim(inst.spec_json).len() > 0u64 {
-        match (try wrath_plugins.pl_js_spec_to_plugin_spec(inst.spec_json)) {
-            Result.Ok { value: rs } => Option<wrath_plugins.PluginSpec>.Some(move rs)
-            Result.Err { .. } => Option<wrath_plugins.PluginSpec>.None
+    let run_spec_opt: Option<wrath_plugins.PluginSpec> = match dm_js_parse_validated_run_spec(inst.spec_json) {
+        Result.Ok { value: rs } => Option<wrath_plugins.PluginSpec>.Some(move rs)
+        Result.Err { error } => {
+            wrath_plugins.pl_js_stop(mut inst)
+            let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, plugin_id)
+            fail DaemonError.AdapterFailed { detail: error }
         }
-    } else { Option<wrath_plugins.PluginSpec>.None }
+    }
     if dm_js_run_spec_downgraded(run_spec_opt, frozen_tcp_require_tls, frozen_lan_require_tls) || (frozen_tcp_require_tls && !inst.tcp_require_tls) {
         wrath_plugins.pl_js_stop(mut inst)
         let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, plugin_id)
         fail DaemonError.AdapterFailed { detail: "plugin spec factory cannot downgrade mandatory TLS with runtime settings" }
     }
-    let (http_base_url, http_headers_json, http_query_json, http_auth_json) = match dm_js_resolve_runtime_http_cfg(spec, run_spec_opt, default_tls, egress) {
+    let adopted_opt = match dm_js_adopt_runtime_transport(spec, transport, extra_transports, frozen_rules, frozen_tcp_require_tls, frozen_lan_require_tls, run_spec_opt) {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            wrath_plugins.pl_js_stop(mut inst)
+            let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, plugin_id)
+            fail DaemonError.AdapterFailed { detail: error }
+        }
+    }
+    let http_cfg_res = match adopted_opt {
+        Option.Some(at) => dm_js_resolve_runtime_http_cfg(spec, run_spec_opt, at.default_tls, at.egress)
+        Option.None => dm_js_resolve_runtime_http_cfg(spec, run_spec_opt, default_tls, egress)
+    }
+    let (http_base_url, http_headers_json, http_query_json, http_auth_json) = match move http_cfg_res {
         Result.Ok { value: cfg } => cfg
         Result.Err { error } => {
             wrath_plugins.pl_js_stop(mut inst)
@@ -1541,7 +1536,9 @@ priv fn dm_js_boot_script_source(
         }
     }
     dm_js_register_spec_broker_rules(mut state, plugin_id, spec, frozen_rules, default_tls, transport, eff_settings)
-    inst.spec_json = move spec_json
+    let keep_run_spec: bool = (adopted_opt is Option.Some(_)) && std.text.trim(inst.spec_json).len() > 0u64
+    let next_spec_json: str = if keep_run_spec { inst.spec_json.clone() } else { move spec_json }
+    inst.spec_json = move next_spec_json
     inst.transport_rules = move frozen_rules
     inst.tcp_require_tls = frozen_tcp_require_tls || inst.tcp_require_tls
     inst.extra_transports = move extra_transports
@@ -1550,6 +1547,7 @@ priv fn dm_js_boot_script_source(
     inst.udp_broadcast = udp_broadcast
     inst.stream_kind = move stream_kind
     inst.stream_path = move stream_path
+    dm_js_apply_adopted_transport(move adopted_opt, mut inst, mut transport, mut default_tls, mut default_port, mut egress)
     let non_secret_settings = dm_js_clean_settings_json(state, plugin_id, spec, settings_json)
     state.js_plugins.push(DmJsPlugin {
         instance: move inst

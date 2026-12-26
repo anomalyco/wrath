@@ -502,6 +502,444 @@ priv fn dm_js_append_auth_token_egress(spec: wrath_plugins.PluginSpec, mut egres
     egress.max_hosts = egress.rules.len().to_u32()
 }
 
+/// Validated runtime transport configuration adopted from a JS plugin's settings-resolved spec.
+priv struct DmJsAdoptedTransport {
+    transport: wrath_plugins.PluginTransport
+    default_tls: bool
+    default_port: u16
+    tcp_require_tls: bool
+    transport_rules: Vec<wrath_plugins.PluginTransportRule>
+    extra_transports: Vec<wrath_plugins.PluginTransport>
+    tcp_raw: bool
+    tcp_framing: str
+    udp_broadcast: bool
+    stream_kind: str
+    stream_path: str
+    egress: wrath_sdk.EgressPolicy
+}
+
+/// Returns the effective default port for `transport`, `port`, and `tls`.
+priv fn dm_js_default_port(transport: wrath_plugins.PluginTransport, port: Option<u16>, tls: bool) -> u16 {
+    match port {
+        Option.Some(p) => p
+        Option.None => if transport == wrath_plugins.PluginTransport.Tcp
+            || transport == wrath_plugins.PluginTransport.Udp
+            || transport == wrath_plugins.PluginTransport.Mqtt
+            || transport == wrath_plugins.PluginTransport.None
+        {
+            0u16
+        } else if tls || transport == wrath_plugins.PluginTransport.CloudHttp {
+            443u16
+        } else {
+            80u16
+        }
+    }
+}
+
+/// Extracts normalized `(kind, path)` from an optional serialized stream capability JSON object.
+priv fn dm_js_parse_stream_meta(stream_json: Option<str>) -> (str, str) {
+    let kind: str = ""
+    let path: str = ""
+    if stream_json is Option.Some(sjson) {
+        if (try std.json.decode_value_bytes(sjson, std.json.MAX_DEPTH)) is Result.Ok { value: sv } {
+            kind = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(sv, "kind", "")))
+            path = std.text.trim(dm_js_obj_str(sv, "path", ""))
+        }
+    }
+    (move kind, move path)
+}
+
+/// Parses and validates `spec_json` returned by a started JS plugin instance.
+priv fn dm_js_parse_validated_run_spec(spec_json: str) -> Result<wrath_plugins.PluginSpec, str> {
+    let rs = match (try wrath_plugins.pl_js_spec_to_plugin_spec(spec_json)) {
+        Result.Ok { value } => move value
+        Result.Err { error } => return Result<wrath_plugins.PluginSpec, str>.Err { error: wrath_plugins.pl_error_message(error) }
+    }
+    if (try wrath_plugins.pl_validate_spec(rs)) is Result.Err { error } {
+        return Result<wrath_plugins.PluginSpec, str>.Err { error: wrath_plugins.pl_error_message(error) }
+    }
+    Result<wrath_plugins.PluginSpec, str>.Ok { value: move rs }
+}
+
+/// Returns a cloned copy of `src` transport entries.
+priv fn dm_js_clone_transports(src: Vec<wrath_plugins.PluginTransport>) -> Vec<wrath_plugins.PluginTransport> {
+    let out: Vec<wrath_plugins.PluginTransport> = Vec.with_capacity<wrath_plugins.PluginTransport>(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+/// Returns true iff `a` and `b` contain the exact same transport sequence.
+priv fn dm_js_transports_eq(a: Vec<wrath_plugins.PluginTransport>, b: Vec<wrath_plugins.PluginTransport>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Returns true iff `a` and `b` contain equal `Option<str>` values.
+priv fn dm_js_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        Option.Some(sa) => match b {
+            Option.Some(sb) => sa == sb
+            Option.None => false
+        }
+        Option.None => b is Option.None
+    }
+}
+
+/// Returns true iff `a` and `b` contain the exact same string sequence.
+priv fn dm_js_str_vecs_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Returns true iff `a` and `b` contain equal `PluginTransportRule` sequences.
+priv fn dm_js_rules_eq(
+    a: Vec<wrath_plugins.PluginTransportRule>,
+    b: Vec<wrath_plugins.PluginTransportRule>,
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].transport != b[i].transport
+            || a[i].port != b[i].port
+            || a[i].tls != b[i].tls
+            || a[i].cleartext != b[i].cleartext
+            || a[i].require_tls != b[i].require_tls
+            || !dm_js_str_vecs_eq(a[i].allowed_cidrs, b[i].allowed_cidrs)
+            || !dm_js_str_vecs_eq(a[i].egress_hosts, b[i].egress_hosts)
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `target` appears in `primary`, `extra`, or `rules`.
+priv fn dm_js_has_transport_in(
+    primary: wrath_plugins.PluginTransport,
+    extra: Vec<wrath_plugins.PluginTransport>,
+    rules: Vec<wrath_plugins.PluginTransportRule>,
+    target: wrath_plugins.PluginTransport,
+) -> bool {
+    if primary == target || wrath_plugins.pl_transports_contains(extra, target) { return true }
+    for i in 0u64..rules.len() {
+        if rules[i].transport == target { return true }
+    }
+    false
+}
+
+/// Returns true iff `primary`, `extra`, or `rules` includes any local-network transport.
+priv fn dm_js_has_local_transport_in(
+    primary: wrath_plugins.PluginTransport,
+    extra: Vec<wrath_plugins.PluginTransport>,
+    rules: Vec<wrath_plugins.PluginTransportRule>,
+) -> bool {
+    dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.LanHttp)
+        || dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.Tcp)
+        || dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.Udp)
+        || dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.Mqtt)
+}
+
+/// Returns true iff `primary`, `extra`, `rules`, or `stream_json` includes any direct socket transport (excludes `None` and `Mqtt`).
+priv fn dm_js_has_socket_transport_in(
+    primary: wrath_plugins.PluginTransport,
+    extra: Vec<wrath_plugins.PluginTransport>,
+    rules: Vec<wrath_plugins.PluginTransportRule>,
+    stream_json: Option<str>,
+) -> bool {
+    if stream_json is Option.Some(sj) {
+        let st = std.text.trim(sj)
+        if st == "true" || st.starts_with("{") { return true }
+    }
+    dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.LanHttp)
+        || dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.CloudHttp)
+        || dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.Tcp)
+        || dm_js_has_transport_in(primary, extra, rules, wrath_plugins.PluginTransport.Udp)
+}
+
+/// Returns true iff trimmed `needle` matches an entry in `xs` ASCII case-insensitively.
+priv fn dm_js_str_list_contains_ci(xs: Vec<str>, needle: str) -> bool {
+    let want = std.text.trim(needle)
+    for i in 0u64..xs.len() {
+        if std.text.eq_ignore_ascii_case(std.text.trim(xs[i]), want) { return true }
+    }
+    false
+}
+
+/// Returns the static CIDR allowlist bounding `target` when static rules restrict it, or empty if unrestricted.
+priv fn dm_js_static_cidrs_for(
+    spec: wrath_plugins.PluginSpec,
+    static_rules: Vec<wrath_plugins.PluginTransportRule>,
+    target: wrath_plugins.PluginTransport,
+) -> Vec<str> {
+    for i in 0u64..static_rules.len() {
+        if static_rules[i].transport == target { return static_rules[i].allowed_cidrs.clone() }
+    }
+    let all_cidrs: Vec<str> = Vec.new<str>()
+    for i in 0u64..spec.allowed_cidrs.len() { all_cidrs.push(spec.allowed_cidrs[i].clone()) }
+    for ri in 0u64..static_rules.len() {
+        let st = static_rules[ri].transport
+        if st == wrath_plugins.PluginTransport.LanHttp
+            || st == wrath_plugins.PluginTransport.Tcp
+            || st == wrath_plugins.PluginTransport.Udp
+        {
+            if static_rules[ri].allowed_cidrs.len() == 0u64 { return Vec.new<str>() }
+            for ci in 0u64..static_rules[ri].allowed_cidrs.len() {
+                all_cidrs.push(static_rules[ri].allowed_cidrs[ci].clone())
+            }
+        }
+    }
+    all_cidrs
+}
+
+/// Rejects runtime cloud egress hosts absent from static `CloudHttp` rules.
+priv fn dm_js_check_runtime_cloud_hosts(
+    static_rules: Vec<wrath_plugins.PluginTransportRule>,
+    rs: wrath_plugins.PluginSpec,
+    adopted_rules: Vec<wrath_plugins.PluginTransportRule>,
+) -> Result<(), str> {
+    let static_hosts: Vec<str> = Vec.new<str>()
+    for ri in 0u64..static_rules.len() {
+        if static_rules[ri].transport == wrath_plugins.PluginTransport.CloudHttp {
+            for hi in 0u64..static_rules[ri].egress_hosts.len() {
+                dm_push_host_unique(mut static_hosts, static_rules[ri].egress_hosts[hi])
+            }
+        }
+    }
+    for i in 0u64..rs.egress_hosts.len() {
+        let h = rs.egress_hosts[i]
+        if !dm_host_matches_allowed_list(static_hosts, h) {
+            return Result<(), str>.Err { error: "plugin spec factory cannot add egress host '$h' with runtime settings" }
+        }
+    }
+    for ri in 0u64..adopted_rules.len() {
+        for hi in 0u64..adopted_rules[ri].egress_hosts.len() {
+            let h = adopted_rules[ri].egress_hosts[hi]
+            if !dm_host_matches_allowed_list(static_hosts, h) {
+                return Result<(), str>.Err { error: "plugin spec factory cannot add egress host '$h' with runtime settings" }
+            }
+        }
+    }
+    Result<(), str>.Ok { value: () }
+}
+
+/// Adopts validated runtime transport, framing, and egress from `run_spec_opt` when it differs from
+/// the static spec without widening privileges (no TLS downgrade, no network/cloud/LAN/MQTT
+/// introduction, no new cloud egress hosts, and no widening past static `allowed_cidrs`).
+priv fn dm_js_adopt_runtime_transport(
+    spec: wrath_plugins.PluginSpec,
+    static_transport: wrath_plugins.PluginTransport,
+    static_extra: Vec<wrath_plugins.PluginTransport>,
+    static_rules: Vec<wrath_plugins.PluginTransportRule>,
+    frozen_tcp_require_tls: bool,
+    frozen_lan_require_tls: bool,
+    run_spec_opt: Option<wrath_plugins.PluginSpec>,
+) -> Result<Option<DmJsAdoptedTransport>, str> {
+    let Option.Some(rs) = run_spec_opt else {
+        return Result<Option<DmJsAdoptedTransport>, str>.Ok { value: Option<DmJsAdoptedTransport>.None }
+    }
+    let changed: bool = rs.transport != static_transport
+        || rs.port != spec.port
+        || !dm_js_opt_str_eq(rs.tcp_framing, spec.tcp_framing)
+        || rs.tcp_raw != spec.tcp_raw
+        || rs.discovery_broadcast != spec.discovery_broadcast
+        || !dm_js_transports_eq(rs.extra_transports, static_extra)
+        || !dm_js_opt_str_eq(rs.stream_json, spec.stream_json)
+        || rs.tls != spec.tls
+        || (rs.transport_rules.len() > 0u64 && !dm_js_rules_eq(rs.transport_rules, static_rules))
+    if !changed {
+        return Result<Option<DmJsAdoptedTransport>, str>.Ok { value: Option<DmJsAdoptedTransport>.None }
+    }
+    if dm_js_run_spec_downgraded(run_spec_opt, frozen_tcp_require_tls, frozen_lan_require_tls) {
+        return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot downgrade mandatory TLS with runtime settings" }
+    }
+    let static_is_none: bool = static_transport == wrath_plugins.PluginTransport.None
+        && static_extra.len() == 0u64
+        && static_rules.len() == 0u64
+    let run_has_net: bool = rs.transport != wrath_plugins.PluginTransport.None
+        || rs.extra_transports.len() > 0u64
+        || rs.transport_rules.len() > 0u64
+    if static_is_none && run_has_net {
+        return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot introduce network transport with runtime settings" }
+    }
+    let static_has_socket: bool = dm_js_has_socket_transport_in(static_transport, static_extra, static_rules, spec.stream_json)
+    let run_has_socket: bool = dm_js_has_socket_transport_in(rs.transport, rs.extra_transports, rs.transport_rules, rs.stream_json)
+    if !static_has_socket && run_has_socket {
+        return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot introduce socket transport with runtime settings" }
+    }
+    let static_has_cloud: bool = dm_js_has_transport_in(static_transport, static_extra, static_rules, wrath_plugins.PluginTransport.CloudHttp)
+    let run_has_cloud: bool = dm_js_has_transport_in(rs.transport, rs.extra_transports, rs.transport_rules, wrath_plugins.PluginTransport.CloudHttp)
+    if run_has_cloud && !static_has_cloud {
+        return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot introduce cloud-http transport with runtime settings" }
+    }
+    if static_has_cloud && dm_js_has_local_transport_in(rs.transport, rs.extra_transports, rs.transport_rules) {
+        return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot switch from cloud-http to local transport with runtime settings" }
+    }
+    let static_has_mqtt: bool = dm_js_has_transport_in(static_transport, static_extra, static_rules, wrath_plugins.PluginTransport.Mqtt)
+    let run_has_mqtt: bool = dm_js_has_transport_in(rs.transport, rs.extra_transports, rs.transport_rules, wrath_plugins.PluginTransport.Mqtt)
+    if run_has_mqtt && !static_has_mqtt {
+        return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot introduce mqtt transport with runtime settings" }
+    }
+    let adopted_rules: Vec<wrath_plugins.PluginTransportRule> = Vec.new<wrath_plugins.PluginTransportRule>()
+    for i in 0u64..rs.transport_rules.len() {
+        let r = rs.transport_rules[i].clone()
+        let force_tls: bool = r.transport == wrath_plugins.PluginTransport.CloudHttp
+            || (r.transport == wrath_plugins.PluginTransport.Tcp && frozen_tcp_require_tls)
+            || (r.transport == wrath_plugins.PluginTransport.LanHttp && frozen_lan_require_tls)
+        if force_tls {
+            r.require_tls = true
+            r.tls = true
+            r.cleartext = false
+        }
+        adopted_rules.push(move r)
+    }
+    if adopted_rules.len() == 0u64 && rs.transport != wrath_plugins.PluginTransport.None {
+        let req_tls: bool = wrath_plugins.pl_transport_requires_tls(rs, rs.transport)
+            || rs.transport == wrath_plugins.PluginTransport.CloudHttp
+            || (rs.transport == wrath_plugins.PluginTransport.Tcp && frozen_tcp_require_tls)
+            || (rs.transport == wrath_plugins.PluginTransport.LanHttp && frozen_lan_require_tls)
+        adopted_rules.push(wrath_plugins.PluginTransportRule {
+            transport: rs.transport
+            port: rs.port
+            tls: rs.tls || req_tls
+            cleartext: if req_tls { false } else { rs.cleartext }
+            require_tls: req_tls
+            allowed_cidrs: rs.allowed_cidrs.clone()
+            egress_hosts: rs.egress_hosts.clone()
+        })
+    }
+    if frozen_lan_require_tls || frozen_tcp_require_tls {
+        let static_allows_plain_lan: bool = false
+        let static_allows_plain_tcp: bool = false
+        let static_allows_udp: bool = dm_js_has_transport_in(static_transport, static_extra, static_rules, wrath_plugins.PluginTransport.Udp)
+        for i in 0u64..static_rules.len() {
+            let st = static_rules[i].transport
+            let sr_plain: bool = !static_rules[i].require_tls && !(static_rules[i].tls && !static_rules[i].cleartext)
+            if st == wrath_plugins.PluginTransport.LanHttp && sr_plain {
+                static_allows_plain_lan = true
+            } else if st == wrath_plugins.PluginTransport.Tcp && sr_plain {
+                static_allows_plain_tcp = true
+            } else if st == wrath_plugins.PluginTransport.Udp {
+                static_allows_udp = true
+            }
+        }
+        for i in 0u64..adopted_rules.len() {
+            let at = adopted_rules[i].transport
+            let is_lan_sock: bool = at == wrath_plugins.PluginTransport.Tcp
+                || at == wrath_plugins.PluginTransport.LanHttp
+                || at == wrath_plugins.PluginTransport.Udp
+            if is_lan_sock && (!adopted_rules[i].require_tls || at == wrath_plugins.PluginTransport.Udp) {
+                let permitted: bool = (at == wrath_plugins.PluginTransport.Tcp && static_allows_plain_tcp)
+                    || (at == wrath_plugins.PluginTransport.LanHttp && static_allows_plain_lan)
+                    || (at == wrath_plugins.PluginTransport.Udp && static_allows_udp)
+                if !permitted {
+                    return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot introduce plaintext transport when baseline requires TLS" }
+                }
+            }
+        }
+        if !static_allows_udp && dm_js_has_transport_in(rs.transport, rs.extra_transports, adopted_rules, wrath_plugins.PluginTransport.Udp) {
+            return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot introduce plaintext transport when baseline requires TLS" }
+        }
+    }
+    if static_has_cloud {
+        if dm_js_check_runtime_cloud_hosts(static_rules, rs, adopted_rules) is Result.Err { error } {
+            return Result<Option<DmJsAdoptedTransport>, str>.Err { error }
+        }
+    }
+    for ri in 0u64..adopted_rules.len() {
+        let rt = adopted_rules[ri].transport
+        if rt == wrath_plugins.PluginTransport.LanHttp
+            || rt == wrath_plugins.PluginTransport.Tcp
+            || rt == wrath_plugins.PluginTransport.Udp
+        {
+            let allowed_cidrs = dm_js_static_cidrs_for(spec, static_rules, rt)
+            if allowed_cidrs.len() > 0u64 {
+                if adopted_rules[ri].allowed_cidrs.len() == 0u64 {
+                    return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot widen allowed_cidrs to unrestricted LAN" }
+                }
+                for ci in 0u64..adopted_rules[ri].allowed_cidrs.len() {
+                    let c = adopted_rules[ri].allowed_cidrs[ci]
+                    if !dm_js_str_list_contains_ci(allowed_cidrs, c) {
+                        return Result<Option<DmJsAdoptedTransport>, str>.Err { error: "plugin spec factory cannot add allowed CIDR '$c' with runtime settings" }
+                    }
+                }
+            }
+        }
+    }
+    let eff_tls: bool = rs.tls
+        || rs.transport == wrath_plugins.PluginTransport.CloudHttp
+        || (rs.transport == wrath_plugins.PluginTransport.Tcp && frozen_tcp_require_tls)
+        || (rs.transport == wrath_plugins.PluginTransport.LanHttp && frozen_lan_require_tls)
+    let eff_spec = wrath_plugins.pl_empty_spec(rs.id, rs.name, rs.transport)
+    eff_spec.extra_transports = dm_js_clone_transports(rs.extra_transports)
+    eff_spec.transport_rules = adopted_rules.clone()
+    eff_spec.port = rs.port
+    eff_spec.tls = eff_tls
+    eff_spec.cleartext = if eff_tls { false } else { rs.cleartext }
+    eff_spec.allowed_cidrs = rs.allowed_cidrs.clone()
+    eff_spec.egress_hosts = rs.egress_hosts.clone()
+    eff_spec.stream_json = match rs.stream_json {
+        Option.Some(s) => Option<str>.Some(s.clone())
+        Option.None => Option<str>.None
+    }
+    let new_egress = dm_js_egress_from_spec(eff_spec)
+    dm_js_append_auth_token_egress(spec, mut new_egress)
+    let new_default_port: u16 = dm_js_default_port(eff_spec.transport, eff_spec.port, eff_spec.tls)
+    let new_default_tls: bool = wrath_plugins.pl_transport_requires_tls(eff_spec, eff_spec.transport)
+    let new_tcp_require_tls: bool = frozen_tcp_require_tls
+        || wrath_plugins.pl_transport_requires_tls(eff_spec, wrath_plugins.PluginTransport.Tcp)
+    let new_tcp_framing: str = match rs.tcp_framing {
+        Option.Some(fr) => std.text.ascii_lower_str(std.text.trim(fr))
+        Option.None => ""
+    }
+    let (new_stream_kind, new_stream_path) = dm_js_parse_stream_meta(rs.stream_json)
+    Result<Option<DmJsAdoptedTransport>, str>.Ok {
+        value: Option<DmJsAdoptedTransport>.Some(DmJsAdoptedTransport {
+            transport: rs.transport
+            default_tls: new_default_tls
+            default_port: new_default_port
+            tcp_require_tls: new_tcp_require_tls
+            transport_rules: move adopted_rules
+            extra_transports: dm_js_clone_transports(rs.extra_transports)
+            tcp_raw: rs.tcp_raw
+            tcp_framing: move new_tcp_framing
+            udp_broadcast: rs.discovery_broadcast
+            stream_kind: move new_stream_kind
+            stream_path: move new_stream_path
+            egress: move new_egress
+        })
+    }
+}
+
+/// Applies an adopted runtime transport configuration onto `inst` and its live runtime fields.
+priv fn dm_js_apply_adopted_transport(
+    move adopted_opt: Option<DmJsAdoptedTransport>,
+    mut inst: wrath_plugins.JsPluginInstance,
+    mut transport: wrath_plugins.PluginTransport,
+    mut default_tls: bool,
+    mut default_port: u16,
+    mut egress: wrath_sdk.EgressPolicy,
+) {
+    let Option.Some(at) = move adopted_opt else { return }
+    let DmJsAdoptedTransport { transport: rt_tr, default_tls: rt_dtls, default_port: rt_dport, tcp_require_tls: rt_ttls, transport_rules: rt_rules, extra_transports: rt_extra, tcp_raw: rt_raw, tcp_framing: rt_fr, udp_broadcast: rt_bc, stream_kind: rt_sk, stream_path: rt_sp, egress: rt_eg } = move at
+    inst.transport_rules = move rt_rules
+    inst.extra_transports = move rt_extra
+    inst.tcp_raw = rt_raw
+    inst.tcp_framing = move rt_fr
+    inst.udp_broadcast = rt_bc
+    inst.stream_kind = move rt_sk
+    inst.stream_path = move rt_sp
+    inst.tcp_require_tls = inst.tcp_require_tls || rt_ttls
+    transport = rt_tr
+    default_tls = rt_dtls
+    default_port = rt_dport
+    egress = move rt_eg
+}
+
 /// Returns true iff a settings-resolved `run_spec` downgrades mandatory TCP or LAN HTTP TLS.
 priv fn dm_js_run_spec_downgraded(
     run_spec_opt: Option<wrath_plugins.PluginSpec>,
