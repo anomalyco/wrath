@@ -224,13 +224,25 @@ pub fn day_label(day: Day, today: Day) -> String {
 
 /// `true` for the hub's own bookkeeping: integration status, health and other system reports.
 /// They belong in Settings, not in what happened at home.
+///
+/// An integration reports on itself at `<integration>/status` (`cast.status@1` at
+/// `/cast/status`). The path has to say so too: `camera.status@1` or `irrigation.status@1` at a
+/// device's own path is that device's state.
 pub fn is_hub_housekeeping(path: &str, schema: &str) -> bool {
+    let family = schema.split('@').next().unwrap_or(schema);
     path == "/system"
         || path.starts_with("/system/")
+        || (path.ends_with("/status") && (family.ends_with(".status") || family.ends_with(".health")))
         || matches!(
             schema,
             "integration.status@1" | "adapter.health@1" | "adapter.error@1" | "heartbeat@1"
         )
+}
+
+/// `true` for a camera saying its still picture was refreshed. It comes with every poll and
+/// says nothing happened; motion, detections and rings are events of their own.
+pub fn is_snapshot_refresh(schema: &str) -> bool {
+    schema == "camera.snapshot@1"
 }
 
 #[cfg(test)]
@@ -314,6 +326,9 @@ mod tests {
     fn hub_housekeeping_is_told_apart_from_home_activity() {
         assert!(is_hub_housekeeping("/system/integrations/hue", "integration.status@1"));
         assert!(is_hub_housekeeping("/adapters/hue", "adapter.health@1"));
+        assert!(is_hub_housekeeping("/cast/status", "cast.status@1"));
         assert!(!is_hub_housekeeping("/home/entry/front-door", "contact@1"));
+        assert!(!is_hub_housekeeping("/home/porch/camera", "camera.status@1"));
+        assert!(!is_hub_housekeeping("/home/hall/status", "switch@1"));
     }
 }

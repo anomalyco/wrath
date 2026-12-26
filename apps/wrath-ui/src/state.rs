@@ -4461,7 +4461,8 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
     }
 
-    if !skip_timeline_dup {
+    // A refreshed still updates the camera's own view above, but takes no place in Activity.
+    if !skip_timeline_dup && !crate::activity::is_snapshot_refresh(&event.schema) {
         if state.events.len() >= MAX_EVENTS {
             state.events.pop_front();
         }
@@ -8655,6 +8656,31 @@ mod tests {
                 .all(|ev| !is_management_traffic(&ev.path, &ev.schema))
         );
         assert!(s.last_error.is_none());
+    }
+
+    #[test]
+    fn a_refreshed_camera_still_updates_the_camera_but_takes_no_place_in_activity() {
+        let mut s = State::default();
+        let before = s.events.len();
+        let path = "/frigate/cameras/front-door";
+        let payload = json!({ "camera": "front-door", "observed_at": "2026-12-01T19:00:00Z" });
+        let mut still = management_event("ev-still", "camera.snapshot@1", payload.clone());
+        still.path = path.to_owned();
+        still.kind = EventKind::Fact;
+        let mut motion = still.clone();
+        motion.id = "ev-motion".to_owned();
+        motion.schema = "motion@1".to_owned();
+        motion.payload = json!({ "detected": true });
+
+        let _ = update(&mut s, Msg::EventReceived(Box::new(still)));
+        assert_eq!(s.events.len(), before);
+        assert_eq!(
+            s.values.get(&(path.to_owned(), "camera.snapshot@1".to_owned())),
+            Some(&payload)
+        );
+
+        let _ = update(&mut s, Msg::EventReceived(Box::new(motion)));
+        assert!(s.filtered_events().iter().any(|ev| ev.id == "ev-motion"));
     }
 
     #[test]
