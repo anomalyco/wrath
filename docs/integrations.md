@@ -337,7 +337,15 @@ Envoy uses HTTPS on port 443 with a trusted certificate. Enter the access
 token in the app. For an older gateway without authentication, set `scheme`
 to `http` for port 80. SunSpec reads integer models on port 502, starting
 at register 40000 on unit 1. Set `sunspec_base`, `unit_id` and `meter_role`
-if needed. The meter role defaults to `grid`. DSMR reads complete P1
+if needed. The meter role defaults to `grid`. On SolarEdge inverters
+(detected from SunSpec common model 1), each meter's preceding model 1 `Opt`
+string selects its role (`production`, `consumption`, or `grid` for export,
+import or `FeedIn`) ahead of `meter_role`, and grid meter watts are negated
+so positive values mean import and negative values mean export. Battery charge
+is read from SunSpec model 713 when non-zero; when a battery (or a separate
+production meter) is present, the inverter's AC output moves to
+`<name>-inverter` without a `solar` role instead of `<name>-production`.
+Negative inverter standby draw at night is clamped to zero. DSMR reads complete P1
 telegrams on port 1502. For an MQTT reader, enable the hub's `[mqtt]` broker
 connection, then set `transport = "mqtt"` and the exact `topic` carrying raw
 telegrams on the first meter entry. When the first meter uses MQTT, the hub

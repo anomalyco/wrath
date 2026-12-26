@@ -106,6 +106,29 @@ function scaled(reg, index, sf, wide = false) {
   if (value === (wide ? 0xffffffff : -32768) || Math.abs(scale) > 10) return;
   return value * 10 ** scale;
 }
+function unsignedScaled(reg, index, sf) {
+  const value = reg[index];
+  const scale = signed(reg[sf]);
+  if (value === 0xffff || Math.abs(scale) > 10) return;
+  return value * 10 ** scale;
+}
+function sunspecText(regs, start, count) {
+  const bytes = [];
+  for (let i = start; i < start + count; i++) {
+    const hi = regs[i] >> 8, lo = regs[i] & 255;
+    if (!hi) break;
+    if (hi >= 32 && hi <= 126) bytes.push(hi);
+    if (!lo) break;
+    if (lo >= 32 && lo <= 126) bytes.push(lo);
+  }
+  return bytes.length ? new TextDecoder().decode(new Uint8Array(bytes)).trim() : "";
+}
+function solarEdgeMeterRole(opt) {
+  const normalized = opt.replace(/[\s_-]+/g, "");
+  if (normalized.includes("production")) return "production";
+  if (normalized.includes("consumption")) return "consumption";
+  if (normalized.includes("export") || normalized.includes("import") || normalized.includes("feedin")) return "grid";
+}
 
 async function sunspec(tcp, config) {
   const unit = config.unit_id ?? 1;
@@ -126,17 +149,45 @@ async function sunspec(tcp, config) {
   if (signature[0] !== 0x5375 || signature[1] !== 0x6e53) throw Error("Missing SunSpec signature");
   address += 2;
   const out = {};
+  let isSolarEdge = false, lastOpt = "", hasBattery = false, inverter;
+  let hasProductionMeter = false;
   for (let i = 0; i < 32; i++) {
     const [id, length] = await read(address, 2);
-    if (id === 65535) return out;
-    if (!length || length === 65535) throw Error("Invalid model");
-    if (id >= 101 && id <= 103 && length >= 37) {
-      const regs = await read(address + 2, 37);
-      record(out, "production", scaled(regs, 12, 13), scaled(regs, 22, 24, true));
+    if (id === 65535) {
+      if (inverter) record(out, hasBattery || hasProductionMeter ? "inverter" : "production", inverter.watts, inverter.wh);
+      return out;
     }
-    if (id >= 201 && id <= 204 && length >= 53) {
+    if (!length || length === 65535) throw Error("Invalid model");
+    if (id === 1) {
+      // SunSpec common model: Mn (0..16), Md (16..32), Opt (32..40).
+      lastOpt = "";
+      if (length >= 40) {
+        const regs = await read(address + 2, 40);
+        if (sunspecText(regs, 0, 16).toLowerCase().includes("solaredge")) isSolarEdge = true;
+        lastOpt = sunspecText(regs, 32, 8).toLowerCase();
+      }
+    } else if (id >= 101 && id <= 103 && length >= 37) {
+      const regs = await read(address + 2, 37);
+      let watts = scaled(regs, 12, 13);
+      // Clamp negative inverter standby draw (for example at night) to 0 W.
+      if (watts < 0 && watts >= -1e7) watts = 0;
+      inverter = { watts, wh: scaled(regs, 22, 24, true) };
+    } else if (id >= 201 && id <= 204 && length >= 53) {
       const regs = await read(address + 2, 53);
-      meter(out, config.meter_role ?? "grid", scaled(regs, 16, 20), scaled(regs, 44, 52, true), scaled(regs, 36, 52, true));
+      const role = (isSolarEdge ? solarEdgeMeterRole(lastOpt) : undefined) ?? config.meter_role ?? "grid";
+      if (role === "production") hasProductionMeter = true;
+      let watts = scaled(regs, 16, 20);
+      // SolarEdge grid meters report export as positive and import as negative.
+      if (isSolarEdge && role === "grid" && Number.isFinite(watts)) watts = watts ? -watts : 0;
+      meter(out, role, watts, scaled(regs, 44, 52, true), scaled(regs, 36, 52, true));
+    } else if (id === 713 && length >= 7) {
+      // SunSpec DER storage capacity: WHRtg(0), WHAvail(1), SoC(2), SoH(3), Sta(4), WH_SF(5), Pct_SF(6).
+      const regs = await read(address + 2, 7);
+      const soc = unsignedScaled(regs, 2, 6);
+      if (soc > 0 && soc <= 100) {
+        hasBattery = true;
+        record(out, "battery", undefined, undefined, soc);
+      }
     }
     address += length + 2;
   }

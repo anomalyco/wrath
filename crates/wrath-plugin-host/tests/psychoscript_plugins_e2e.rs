@@ -598,6 +598,302 @@ async fn lan_solar_reads_only_the_integer_sunspec_model_and_its_scale_factors() 
     hub.shutdown();
 }
 
+fn sunspec_common(manufacturer: &str, options: &str) -> Vec<u16> {
+    fn put_ascii(regs: &mut [u16], start: usize, text: &str) {
+        for (i, chunk) in text.as_bytes().chunks(2).enumerate() {
+            regs[start + i] = u16::from_be_bytes([chunk[0], chunk.get(1).copied().unwrap_or(0)]);
+        }
+    }
+    let mut regs = vec![0u16; 65];
+    put_ascii(&mut regs, 0, manufacturer);
+    put_ascii(&mut regs, 32, options);
+    regs
+}
+
+async fn spawn_sunspec_server(models: Vec<(u16, Vec<u16>)>) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut map = vec![0x5375u16, 0x6e53];
+    for (id, body) in models {
+        map.push(id);
+        map.push(body.len() as u16);
+        map.extend(body);
+    }
+    let end_addr = 40000usize + map.len();
+    map.extend([65535u16, 0]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut seq = 0u16;
+        let mut saw_end = false;
+        loop {
+            let mut request = [0u8; 12];
+            match stream.read_exact(&mut request).await {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(err) => panic!("unexpected modbus read error: {err}"),
+            }
+            seq += 1;
+            let start = u16::from_be_bytes([request[8], request[9]]) as usize;
+            let count = u16::from_be_bytes([request[10], request[11]]) as usize;
+            assert_eq!(u16::from_be_bytes([request[0], request[1]]), seq);
+            assert_eq!(request[2..8], [0, 0, 0, 6, 1, 3]);
+            assert!(count <= 125);
+            let offset = start.checked_sub(40000).expect("address below 40000");
+            let regs = &map[offset..offset + count];
+            let byte_len = (count * 2) as u8;
+            let mut reply = vec![
+                request[0],
+                request[1],
+                0,
+                0,
+                0,
+                byte_len + 3,
+                1,
+                3,
+                byte_len,
+            ];
+            reply.extend(regs.iter().copied().flat_map(u16::to_be_bytes));
+            stream.write_all(&reply).await.unwrap();
+            if start == end_addr && count == 2 {
+                saw_end = true;
+                break;
+            }
+        }
+        assert!(saw_end, "client stopped before reading SunSpec end model");
+    });
+    (port, server)
+}
+
+#[tokio::test]
+async fn lan_solar_solaredge_maps_meters_flips_grid_and_reads_battery() {
+    let mut inverter = vec![0u16; 50];
+    inverter[12] = 3200;
+    inverter[23] = 42000;
+    let mut production = vec![0u16; 105];
+    production[16] = 2400;
+    production[37] = 18500;
+    let mut grid = vec![0u16; 105];
+    grid[16] = 1500;
+    grid[37] = 9100;
+    grid[45] = 3200;
+    let mut consumption = vec![0u16; 105];
+    consumption[16] = 900;
+    let battery = vec![0, 0, 785, 0, 0, 0, (-1i16) as u16];
+    let (port, server) = spawn_sunspec_server(vec![
+        (1, sunspec_common("SolarEdge ", "")),
+        (101, inverter),
+        (1, sunspec_common("WattNode", "Production")),
+        (201, production),
+        (1, sunspec_common("WattNode", "Export+Import")),
+        (201, grid),
+        (1, sunspec_common("SolarEdge", "Consumption")),
+        (201, consumption),
+        (713, battery),
+    ])
+    .await;
+    let source = script_source("solar");
+    let hub = mount_script_with(
+        &source,
+        json!({"transport": "sunspec", "port": port}),
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"Roof","host":"127.0.0.1","dialect":"sunspec","meter_role":"consumption"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-production", "power@1").await,
+        json!({"watts": 2400, "role": "solar"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-production", "energy@1").await,
+        json!({"kwh": 18.5, "role": "solar", "cumulative": true})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-grid-export", "power@1").await,
+        json!({"watts": 1500, "role": "grid_export"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-grid-import", "power@1").await,
+        json!({"watts": 0, "role": "grid_import"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-grid-net", "power@1").await,
+        json!({"watts": -1500, "role": "grid_net"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-grid-export", "energy@1").await,
+        json!({"kwh": 9.1, "role": "grid_export", "cumulative": true})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-grid-import", "energy@1").await,
+        json!({"kwh": 3.2, "role": "grid_import", "cumulative": true})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-consumption", "power@1").await,
+        json!({"watts": 900})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-battery", "battery@1").await,
+        json!({"level": 78.5, "percent": 78.5})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-inverter", "power@1").await,
+        json!({"watts": 3200})
+    );
+    server.await.unwrap();
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_solar_ignores_zero_soc_and_keeps_non_solaredge_grid_sign() {
+    let mut inverter = vec![0u16; 50];
+    inverter[12] = (-15i16) as u16;
+    let mut grid = vec![0u16; 105];
+    grid[16] = 650;
+    let empty_battery = vec![0, 0, 0, 0, 0, 0, (-1i16) as u16];
+    let (port, server) = spawn_sunspec_server(vec![
+        (1, sunspec_common("Fronius", "")),
+        (101, inverter),
+        (1, sunspec_common("Fronius", "Production")),
+        (201, grid),
+        (713, empty_battery),
+    ])
+    .await;
+    let source = script_source("solar");
+    let hub = mount_script_with(
+        &source,
+        json!({"transport": "sunspec", "port": port}),
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"Shed","host":"127.0.0.1","dialect":"sunspec"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/solar/shed-production", "power@1").await,
+        json!({"watts": 0, "role": "solar"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/shed-grid-import", "power@1").await,
+        json!({"watts": 650, "role": "grid_import"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/shed-grid-export", "power@1").await,
+        json!({"watts": 0, "role": "grid_export"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/shed-grid-net", "power@1").await,
+        json!({"watts": 650, "role": "grid_net"})
+    );
+    server.await.unwrap();
+    let quiet = Duration::from_millis(200);
+    assert!(
+        hub.next_fact_matching("/solar/shed-battery", hub::schema("battery@1"), quiet)
+            .await
+            .is_err(),
+        "model 713 with 0% SoC must not create a battery channel"
+    );
+    assert!(
+        hub.next_fact_matching("/solar/shed-inverter", hub::schema("power@1"), quiet)
+            .await
+            .is_err(),
+        "inverter stays on production when no battery or production meter is present"
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_solar_solaredge_keeps_inverter_channel_when_production_meter_is_unavailable() {
+    let mut inverter = vec![0u16; 50];
+    inverter[12] = 2800;
+    inverter[23] = 12500;
+    let mut production = vec![0u16; 105];
+    production[16] = 0x8000;
+    production[36] = 0xffff;
+    production[37] = 0xffff;
+    production[44] = 0xffff;
+    production[45] = 0xffff;
+    let (port, server) = spawn_sunspec_server(vec![
+        (1, sunspec_common("SolarEdge", "")),
+        (101, inverter),
+        (1, sunspec_common("WattNode", "Production")),
+        (201, production),
+    ])
+    .await;
+    let source = script_source("solar");
+    let hub = mount_script_with(
+        &source,
+        json!({"transport": "sunspec", "port": port}),
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"Roof","host":"127.0.0.1","dialect":"sunspec"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-inverter", "power@1").await,
+        json!({"watts": 2800})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/roof-inverter", "energy@1").await,
+        json!({"kwh": 12.5, "cumulative": true})
+    );
+    server.await.unwrap();
+    let quiet = Duration::from_millis(200);
+    assert!(
+        hub.next_fact_matching("/solar/roof-production", hub::schema("power@1"), quiet)
+            .await
+            .is_err(),
+        "unavailable production meter must not emit a production power fact"
+    );
+    assert!(
+        hub.next_fact_matching("/solar/roof-production", hub::schema("energy@1"), quiet)
+            .await
+            .is_err(),
+        "unavailable production meter must not emit a production energy fact"
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn lan_solar_solaredge_with_battery_and_no_production_meter_uses_inverter_channel() {
+    let mut inverter = vec![0u16; 50];
+    inverter[12] = 1900;
+    inverter[23] = 8400;
+    let battery = vec![0, 0, 625, 0, 0, 0, (-1i16) as u16];
+    let (port, server) = spawn_sunspec_server(vec![
+        (1, sunspec_common("SolarEdge", "")),
+        (101, inverter),
+        (713, battery),
+    ])
+    .await;
+    let source = script_source("solar");
+    let hub = mount_script_with(
+        &source,
+        json!({"transport": "sunspec", "port": port}),
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"Garage","host":"127.0.0.1","dialect":"sunspec"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/solar/garage-battery", "battery@1").await,
+        json!({"level": 62.5, "percent": 62.5})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/garage-inverter", "power@1").await,
+        json!({"watts": 1900})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/garage-inverter", "energy@1").await,
+        json!({"kwh": 8.4, "cumulative": true})
+    );
+    server.await.unwrap();
+    let quiet = Duration::from_millis(200);
+    assert!(
+        hub.next_fact_matching("/solar/garage-production", hub::schema("power@1"), quiet)
+            .await
+            .is_err(),
+        "inverter with a battery must not be exposed as solar production"
+    );
+    hub.shutdown();
+}
+
 #[tokio::test]
 async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};
