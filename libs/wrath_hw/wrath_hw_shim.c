@@ -23,7 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <stdio.h>
 #include <sys/stat.h>
 #include <openssl/bio.h>
@@ -1015,7 +1015,7 @@ int32_t wrath_hw_tls_should_send_sni(const uint8_t *sni, uint64_t sni_len) {
     return hw_is_ip_literal(sni_buf) ? 0 : 1;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 
 typedef struct {
     int in_use;
@@ -1029,6 +1029,13 @@ typedef struct {
 
 static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
 static WrathTlsSlot g_tls_slots[WRATH_TLS_MAX_SLOTS];
+#ifdef __APPLE__
+static pthread_once_t g_tls_ossl_once = PTHREAD_ONCE_INIT;
+static void hw_tls_init_openssl_once(void) {
+    /* Prevent OPENSSL_CONF or a compiled-in Homebrew openssl.cnf from loading providers or altering TLS policy. */
+    (void)OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
+}
+#endif
 
 static int hw_tls_wait_poll(int fd, int want_write, uint64_t deadline, int allow_zero) {
     int tried = 0;
@@ -1401,6 +1408,9 @@ int32_t wrath_hw_tls_connect_v2(
         }
     }
 
+#ifdef __APPLE__
+    (void)pthread_once(&g_tls_ossl_once, hw_tls_init_openssl_once);
+#endif
     ctx = SSL_CTX_new(TLS_client_method());
     if (ctx == NULL) {
         err = WRATH_TLS_ERR_CTX_FAIL;
@@ -1422,10 +1432,18 @@ int32_t wrath_hw_tls_connect_v2(
     } else if (insecure_pin_only != 0) {
         SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     } else {
+#ifdef __APPLE__
+        /* Load Apple's system root bundle directly so statically linked OpenSSL binaries work without Homebrew. */
+        if (SSL_CTX_load_verify_locations(ctx, "/etc/ssl/cert.pem", NULL) != 1) {
+            err = WRATH_TLS_ERR_CA_FAIL;
+            goto fail;
+        }
+#else
         if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
             err = WRATH_TLS_ERR_CA_FAIL;
             goto fail;
         }
+#endif
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     }
 

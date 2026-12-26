@@ -5,7 +5,7 @@ All notable changes to Wrath are listed here, newest first. Versions follow
 
 ### Changed (Blood hub cutover)
 
-- Replaced the Rust `wrathd`, `wrath`, and `wrath-mcp` binaries with the Blood `0.0.21` workspace (drop-in compatible with existing `wrath.toml`, `state.db`, `recorder.db`, `vault.bin` v2, `config/rooms.toml`, and `WRATHBK1` backups). `apps/wrath-ui` remains on Rust/Rune using `crates/wrath-traits` and `crates/wrath-routines`.
+- Replaced the Rust `wrathd`, `wrath`, and `wrath-mcp` binaries with the Blood `0.0.23` workspace (drop-in compatible with existing `wrath.toml`, `state.db`, `recorder.db`, `vault.bin` v2, `config/rooms.toml`, and `WRATHBK1` backups). `apps/wrath-ui` remains on Rust/Rune using `crates/wrath-traits` and `crates/wrath-routines`.
 
 ## 0.1.0 (not yet released)
 

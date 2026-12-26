@@ -33,7 +33,7 @@ Chosen: **Option 2**.
 
 ## Cost
 
-- Building the hub now requires Blood `0.0.23` (and `clang-16` on Linux).
+- Building the hub now requires Blood `0.0.23` (`clang-16` on Linux; OpenSSL 3 headers/static libs via `scripts/build-macos-static.sh` on macOS).
 - `macos-x64` (Intel Mac) hub tarballs are dropped until Blood ships a verified `macos-x64`
   release/cross-compile path (`Wrath.app` is already Apple Silicon only, and Rosetta Macs use
   `macos-arm64`).

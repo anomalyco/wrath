@@ -1,7 +1,7 @@
 # Working in this repo
 
 `wrathd`, `wrath`, and `wrath-mcp` live in the Blood workspace (`workspace.blood`, `libs/`,
-`apps/{wrathd,wrath,wrath_mcp}`), pinned to `blood-toolchain.txt` (`0.0.21`). The desktop,
+`apps/{wrathd,wrath,wrath_mcp}`), pinned to `blood-toolchain.txt` (`0.0.23`). The desktop,
 iOS, and web app (`apps/wrath-ui`) stays in Rust/Rune and depends only on
 `crates/wrath-traits` and `crates/wrath-routines`.
 
