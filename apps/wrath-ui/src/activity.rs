@@ -231,6 +231,37 @@ pub fn is_hub_housekeeping(path: &str, schema: &str) -> bool {
             schema,
             "integration.status@1" | "adapter.health@1" | "adapter.error@1" | "heartbeat@1"
         )
+        || is_integration_self_status(path, schema)
+}
+
+/// `true` for an integration reporting its own status (such as `cast.status@1` at `/cast/status`
+/// or `backup.status@1` at `/adapters/backup`), excluding device-level status schemas
+/// (`camera.status@*` and `irrigation.status@*`).
+fn is_integration_self_status(path: &str, schema: &str) -> bool {
+    let Some((base, major)) = schema.split_once('@') else {
+        return false;
+    };
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(name) = base.strip_suffix(".status").filter(|n| !n.is_empty() && !n.contains('.')) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("camera") || name.eq_ignore_ascii_case("irrigation") {
+        return false;
+    }
+    if let Some(id) = path.strip_prefix("/adapters/").filter(|id| !id.contains('/')) {
+        return same_slug(id, name);
+    }
+    let Some(parent) = path.strip_suffix("/status").filter(|p| p.starts_with('/')) else {
+        return false;
+    };
+    parent.rsplit('/').next().is_some_and(|segment| same_slug(segment, name))
+}
+
+fn same_slug(a: &str, b: &str) -> bool {
+    let norm = |byte: u8| if byte == b'-' { b'_' } else { byte.to_ascii_lowercase() };
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| norm(x) == norm(y))
 }
 
 #[cfg(test)]
@@ -312,8 +343,38 @@ mod tests {
 
     #[test]
     fn hub_housekeeping_is_told_apart_from_home_activity() {
-        assert!(is_hub_housekeeping("/system/integrations/hue", "integration.status@1"));
-        assert!(is_hub_housekeeping("/adapters/hue", "adapter.health@1"));
-        assert!(!is_hub_housekeeping("/home/entry/front-door", "contact@1"));
+        for (path, schema) in [
+            ("/system/integrations/hue", "integration.status@1"),
+            ("/adapters/hue", "adapter.health@1"),
+            ("/cast/status", "cast.status@1"),
+            ("/home/cast/status", "cast.status@1"),
+            ("/appletv/status", "appletv.status@1"),
+            ("/sonos/status", "sonos.status@1"),
+            ("/media/status", "media.status@1"),
+            ("/adapters/backup", "backup.status@1"),
+            ("/system/health", "anything@1"),
+            ("/apple-tv/status", "apple_tv.status@2"),
+            ("/adapters/my-adapter", "my_adapter.status@1"),
+            ("/adapters/backup/status", "backup.status@1"),
+        ] {
+            assert!(is_hub_housekeeping(path, schema), "expected housekeeping: {path} {schema}");
+        }
+        for (path, schema) in [
+            ("/home/entry/front-door", "contact@1"),
+            ("/frigate/front-door", "camera.status@1"),
+            ("/camera/status", "camera.status@1"),
+            ("/irrigation/status", "irrigation.status@1"),
+            ("/cast/living-room", "cast.status@1"),
+            ("/frigate/status", "camera.status@1"),
+            ("/cast/status", "media_player@1"),
+            ("/status", "cast.status@1"),
+            ("/cast/devices/status", "cast.status@1"),
+            ("/cast/status", "cast.status@"),
+            ("/cast/status", "cast.status@v1"),
+            ("/adapters/backup", "backup.restore.request@1"),
+            ("/adapters/other", "backup.status@1"),
+        ] {
+            assert!(!is_hub_housekeeping(path, schema), "expected home activity: {path} {schema}");
+        }
     }
 }

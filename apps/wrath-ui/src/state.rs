@@ -1834,7 +1834,8 @@ impl State {
                 if crate::activity::is_hub_housekeeping(&ev.path, &ev.schema) {
                     return false;
                 }
-                if ev.schema.starts_with("clock.")
+                if ev.schema == "camera.snapshot@1"
+                    || ev.schema.starts_with("clock.")
                     || ev.schema == "heartbeat@1"
                     || ev.path.starts_with("/adapters/clock")
                     || ev.path.starts_with("/clock/")
@@ -9785,5 +9786,53 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].1.len(), 2);
         assert_eq!(s.filtered_approvals().len(), 1);
+    }
+
+    #[test]
+    fn activity_filter_hides_snapshots_and_housekeeping_and_retains_latest() {
+        fn send_fact(s: &mut State, id: &str, path: &str, schema: &str, payload: Value) {
+            let event = Event {
+                path: path.to_owned(),
+                schema: schema.to_owned(),
+                payload,
+                kind: EventKind::Fact,
+                ..adapter_error_event(id, path, "", "")
+            };
+            let _ = update(s, Msg::EventReceived(Box::new(event)));
+        }
+
+        let mut s = State::default();
+        let camera = "/frigate/front-door";
+        let first_snapshot = json!({
+            "path": "/api/front-door/latest.jpg",
+            "observed_at": "2026-12-01T19:01:00Z"
+        });
+        let latest_snapshot = json!({
+            "path": "/api/front-door/latest.jpg",
+            "observed_at": "2026-12-01T19:02:00Z"
+        });
+        send_fact(&mut s, "ev-cam-snap-1", camera, "camera.snapshot@1", first_snapshot.clone());
+        assert_eq!(s.latest_value(camera, "camera.snapshot@1"), Some(&first_snapshot));
+        send_fact(&mut s, "ev-cam-snap-2", camera, "camera.snapshot@1", latest_snapshot.clone());
+        assert_eq!(s.latest_value(camera, "camera.snapshot@1"), Some(&latest_snapshot));
+
+        for (id, path, schema, payload) in [
+            ("ev-cast-status", "/cast/status", "cast.status@1", json!({ "state": "idle" })),
+            ("ev-backup-status", "/adapters/backup", "backup.status@1", json!({ "ok": true })),
+            ("ev-motion", camera, "motion@1", json!({ "detected": true })),
+            ("ev-detection", camera, "detection@1", json!({ "label": "person" })),
+            ("ev-doorbell", camera, "doorbell.ring@1", json!({ "pressed": true })),
+            ("ev-cam-status", camera, "camera.status@1", json!({ "online": true })),
+        ] {
+            send_fact(&mut s, id, path, schema, payload);
+        }
+
+        let visible: HashSet<&str> = s.filtered_events().into_iter().map(|ev| ev.id.as_str()).collect();
+        for hidden in ["ev-cam-snap-1", "ev-cam-snap-2", "ev-cast-status", "ev-backup-status"] {
+            assert!(!visible.contains(hidden), "expected {hidden} to be hidden from filtered_events");
+        }
+        for shown in ["ev-motion", "ev-detection", "ev-doorbell", "ev-cam-status"] {
+            assert!(visible.contains(shown), "expected {shown} to remain visible in filtered_events");
+        }
     }
 }

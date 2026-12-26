@@ -41,7 +41,8 @@ says who asked and why, with **Allow** and **Deny**. See
 ## Activity
 
 What happened, newest first: devices changing, routines running, approvals. Filter with **All**, **Device
-changes** and **Requests**. To narrow it to one room, select that room in the sidebar.
+changes** and **Requests**. To narrow it to one room, select that room in the sidebar. Hub housekeeping
+(including integration status reports) and routine camera still refreshes are excluded.
 
 ## Routines
 
