@@ -5040,6 +5040,90 @@ async fn bundled_reolink_binds_stills_to_the_configured_channel() {
     hub.shutdown();
 }
 
+#[tokio::test]
+async fn bundled_reolink_floodlight_follows_commands_and_the_cameras_own_reading() {
+    // The camera's reading lags a command by one poll, and it refuses 13 %.
+    let source = script_source("frigate")
+        + r#"
+        const led={state:0,bright:50};let late=null;
+        ctx.http.fetch=async r=>({ok:true,json:()=>r.body.map(({cmd,param})=>{
+            if(cmd==="GetDevInfo")return {cmd,code:0,value:{DevInfo:{name:"Porch"}}};
+            if(cmd==="SetWhiteLed"){
+                if(param.WhiteLed.channel!==2)throw Error("wrong channel");
+                if(param.WhiteLed.bright===13)return {cmd,code:1,error:{rspCode:-1}};
+                late=param.WhiteLed;
+                return {cmd,code:0,value:{rspCode:200}};
+            }
+            if(cmd==="GetWhiteLed"){
+                const value={WhiteLed:{...led}};
+                Object.assign(led,late);
+                return {cmd,code:0,value};
+            }
+            return {cmd,code:1,error:{rspCode:-9}};
+        })});
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("frigate", &[]),
+        json!({"devices":[{"backend":"reolink","channel":2}]}),
+    )
+    .await;
+    let path = "/frigate/floodlight";
+    assert_eq!(first_fact(&hub, path, "switch@1").await["on"], false);
+    let on = hub
+        .request(path, hub::schema("switch@1"), json!({"on":true}))
+        .await
+        .unwrap();
+    assert_eq!(on.payload["on"], true);
+    let bright = hub
+        .request(path, hub::schema("brightness@1"), json!({"level":0.8}))
+        .await
+        .unwrap();
+    assert_eq!(bright.payload["level"], 0.8, "{bright:?}");
+    let refused = hub
+        .request(path, hub::schema("brightness@1"), json!({"level":0.13}))
+        .await;
+    assert!(
+        refused.is_err() || refused.as_ref().unwrap().payload["ok"] == false,
+        "{refused:?}"
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_reolink_floodlight_reading_lets_a_battery_camera_sleep() {
+    // Asleep for two polls, then awake for two: one reading at the start and one for the wake.
+    // Time jumps past the wait between polls. The fifth poll rings the doorbell only if that is all the light was asked.
+    let source = script_source("frigate")
+        + r#"
+        let polls=0,asked=0,now=1e12;
+        ctx.clock.now=()=>now+=20000;
+        ctx.http.fetch=async r=>polls===5?new Promise(()=>{}):({ok:true,json:()=>r.body.map(({cmd})=>{
+            if(cmd==="GetDevInfo")return {cmd,code:0,value:{DevInfo:{name:"Porch"}}};
+            if(cmd==="GetEvents"){
+                polls++;
+                return {cmd,code:0,value:{visitor:{alarm_state:polls===5&&asked===2?1:0}}};
+            }
+            if(cmd==="GetChannelstatus")
+                return {cmd,code:0,value:{status:[{channel:0,sleep:0},{channel:2,sleep:polls<3?1:0}]}};
+            if(cmd==="GetWhiteLed"){
+                asked++;
+                return {cmd,code:0,value:{WhiteLed:{state:0,bright:50}}};
+            }
+            return {cmd,code:1,error:{rspCode:-9}};
+        })});
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("frigate", &[]),
+        json!({"devices":[{"backend":"reolink","channel":2}]}),
+    )
+    .await;
+    let ring = first_fact(&hub, "/frigate/cameras/porch", "doorbell.ring@1").await;
+    assert!(ring["ring_id"].is_string());
+    hub.shutdown();
+}
+
 /// A receive-only MQTT plugin: one exact topic chosen in its settings, messages delivered by
 /// the hub through `ctx.mqtt.recv()`, and no socket of its own. Also the shared DSMR helper.
 mod mqtt_capability {

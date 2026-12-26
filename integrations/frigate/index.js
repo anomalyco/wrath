@@ -2,10 +2,11 @@
 // Reolink CGI: https://support.reolink.com/
 export const spec = {
   id: "frigate", name: "Frigate cameras", category: "security",
-  summary: "See snapshots and motion alerts from Frigate and Reolink.",
+  summary: "See snapshots and motion alerts from Frigate and Reolink, and control Reolink floodlights.",
   capabilities: { lanHttp: { port: 5000, cleartext: true, auth: { scheme: "bearer", secret: "token" } } },
   discovery: { targetsField: "devices" },
-  profiles: { camera: ["motion", "detection", "doorbell_ring", "camera_snapshot"], source: ["connection_status"] },
+  profiles: { camera: ["motion", "detection", "doorbell_ring", "camera_snapshot"], source: ["connection_status"],
+    floodlight: ["switch", "brightness"] },
   fields: [
     { key: "devices", label: "Recorders and cameras", kind: "group", required: true, items: [
       { key: "name", label: "Name", kind: "text", required: true },
@@ -45,6 +46,8 @@ export async function run(ctx) {
   const allow = (d.camera_allowlist || "").split(",").map(x => x.trim()).filter(Boolean);
   const cameras = new Map(), seen = new Set();
   let failures = 0, visitor = false, active = new Set(), configured = false;
+  // The floodlight: mounted, last read as on, read since the camera last slept. A camera that sleeps runs on a battery.
+  let lit = false, shining = false, fresh = false, battery = false;
   await ctx.bus.mount({ id: "source", profile: "source" });
 
   async function request(path, body) {
@@ -96,14 +99,52 @@ export async function run(ctx) {
       if (seen.size > 1024) seen.delete(seen.values().next().value);
     }
   }
+  // Channel commands go out as one batch; a camera answers only the ones it knows.
+  async function channelRequest(commands) {
+    const rows = await request("/cgi-bin/api.cgi?cmd=" + commands[0].cmd + "&channel=" + channel, commands);
+    return new Map(rows.filter(r => r.code === 0).map(r => [r.cmd, r.value]));
+  }
+  const query = cmd => ({ cmd, action: 0, param: { channel } });
+  async function floodlight(values) {
+    const led = values.get("GetWhiteLed")?.WhiteLed;
+    if (led?.state !== 0 && led?.state !== 1) return {};
+    if (!lit) await ctx.bus.mount({ id: "floodlight", profile: "floodlight", name: "Floodlight" });
+    lit = true;
+    shining = led.state === 1;
+    await ctx.bus.emit("floodlight", "availability", { status: "up" });
+    // Each emit says whether the reading answered the pending command.
+    const answered = { switch: await ctx.bus.emit("floodlight", "switch", { on: led.state === 1 }) };
+    if (led.bright >= 0 && led.bright <= 100)
+      answered.brightness = await ctx.bus.emit("floodlight", "brightness", { level: led.state ? led.bright / 100 : 0 });
+    return answered;
+  }
+  async function command({ id, trait, payload }) {
+    if (id !== "floodlight") throw Error("Unknown device");
+    const WhiteLed = { channel };
+    if (trait === "switch") WhiteLed.state = payload.on ? 1 : 0;
+    else {
+      WhiteLed.state = payload.level > 0 ? 1 : 0;
+      if (payload.level > 0) WhiteLed.bright = Math.max(1, Math.round(payload.level * 100));
+    }
+    const set = await channelRequest([{ cmd: "SetWhiteLed", action: 0, param: { WhiteLed } }]);
+    if (!set.has("SetWhiteLed")) throw Error("Floodlight refused");
+    // A battery camera wakes up first, so its own reading can lag the command.
+    for (let tries = 0; tries < 4; tries++) {
+      if (tries) await ctx.clock.sleep(1000);
+      if ((await floodlight(await channelRequest([query("GetWhiteLed")])))[trait]) return;
+    }
+    throw Error("Floodlight did not change");
+  }
   async function reolink() {
-    const commands = ["GetEvents", "GetMdState", "GetAiState"];
+    const commands = ["GetEvents", "GetMdState", "GetAiState", "GetChannelstatus"];
     if (!configured) commands.unshift("GetDevInfo");
-    const rows = await request("/cgi-bin/api.cgi?cmd=" + commands[0] + "&channel=" + channel,
-      commands.map(cmd => ({ cmd, action: 0, param: { channel } })));
-    const values = new Map(rows.filter(r => r.code === 0).map(r => [r.cmd, r.value]));
+    const values = await channelRequest(commands.map(query));
+    // A hub answers this one for every channel, also for a camera that is gone.
+    const status = values.get("GetChannelstatus")?.status?.find(s => s.channel === channel);
+    values.delete("GetChannelstatus");
     if (!values.size) throw Error("No channel data");
     const c = await camera("channel" + channel, values.get("GetDevInfo")?.DevInfo?.name);
+    const first = !configured;
     configured = true;
     if (!c) return;
     const events = values.get("GetEvents") || {};
@@ -125,15 +166,35 @@ export async function run(ctx) {
     }
     active = next;
     await snapshot(c, active.size > 0, { path: "/cgi-bin/api.cgi", query: ["cmd=Snap", "channel=" + channel] });
+    // Asking for the light wakes a sleeping battery camera, and asking again keeps it awake: once per wake is enough.
+    const asleep = status?.sleep === 1;
+    if (asleep) [battery, fresh] = [true, false];
+    if (!first && !shining && (asleep || battery && fresh)) return;
+    fresh = true;
+    await floodlight(await channelRequest([query("GetWhiteLed")]));
   }
   while (true) {
     try {
       if (backend === "reolink") await reolink(); else await poll();
+      if (failures >= 3 && lit) await ctx.bus.emit("floodlight", "availability", { status: "up" });
       failures = 0;
       await ctx.bus.emit("source", "availability", { status: "up" });
     } catch {
-      if (++failures >= 3) await ctx.bus.emit("source", "availability", { status: "down" });
+      if (++failures >= 3) {
+        await ctx.bus.emit("source", "availability", { status: "down" });
+        if (lit) await ctx.bus.emit("floodlight", "availability", { status: "down" });
+      }
     }
-    await ctx.clock.sleep(Math.max(1, d.poll_interval_secs || 10) * 1000);
+    const next = ctx.clock.now() + Math.max(1, d.poll_interval_secs || 10) * 1000;
+    for (let wait; (wait = next - ctx.clock.now()) > 0;) {
+      const cmd = await ctx.bus.nextCommand(wait);
+      if (!cmd) continue;
+      try {
+        await command(cmd);
+      } catch (failure) {
+        ctx.log?.warn("refused a floodlight command: " + wrath.errMessage(failure));
+        await ctx.bus.refuse();
+      }
+    }
   }
 }

@@ -1378,7 +1378,9 @@ allowed_cidrs = ["127.0.0.1/32", "192.168.1.81/32"]
 The hub fetches images on demand for snapshots and live views.
 
 `[frigate]`. Reads motion, people, cars and doorbell presses from a Frigate video recorder or from
-Reolink cameras on your home network. One entry per recorder or camera. It only reads.
+Reolink cameras on your home network. One entry per recorder or camera. It only reads, except that
+the floodlight of a Reolink camera that has one can be turned on, off and dimmed. A battery camera
+sleeps between events, so its floodlight is read when it wakes, not at every update.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Frigate
 cameras**. It asks for each source's name, address and type, and a user name and password for
@@ -1389,9 +1391,10 @@ is the alternative.
 vault.
 
 **Devices that appear:** each camera with motion, what it detected, doorbell presses and
-whether it is online. Each recorder or camera you add is listed from the moment it is added,
-before it answers, as a device that says whether it answers; its cameras follow when it does. One
-that answers but not as the type chosen says so on the integration's status line.
+whether it is online, and a light for each Reolink floodlight. Each recorder or camera you add is
+listed from the moment it is added, before it answers, as a device that says whether it answers;
+its cameras follow when it does. One that answers but not as the type chosen says so on the
+integration's status line.
 
 ```toml
 [frigate]

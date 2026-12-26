@@ -1335,7 +1335,7 @@ max_active_candidates = 128
             }
             if let Some(section) = first_write_adapter_section(self) {
                 return Err(ConfigError::Validation(format!(
-                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, weather, discovery, setup, presence, energy, notify, diagnostics, calendar, frigate, solar, ups, powercalc, health, room_presence, and [ha_bridge] with read_only = true"
+                    "[{section}] writes to or actuates the house and must not be enabled when daemon.safety_profile is 'side_by_side_readonly'; allowed sections are vault, recorder, clock, sun, weather, discovery, setup, presence, energy, notify, diagnostics, calendar, solar, ups, powercalc, health, room_presence, and [ha_bridge] with read_only = true"
                 )));
             }
         }
@@ -4074,6 +4074,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
     for id in [
         "bambu",
         "ev",
+        "frigate",
         "sonos",
         "hvac",
         "irrigation",
@@ -7114,7 +7115,7 @@ pub struct VoiceSection {
 
 /// One Frigate NVR or Reolink camera channel.
 ///
-/// The Adapter accepts no Request at all, so this section is safe under
+/// The Adapter accepts Requests for Reolink floodlights only, so this section is refused under
 /// [`SafetyProfile::SideBySideReadonly`]. A credential is optional: Frigate's internal port is
 /// unauthenticated and a Reolink unit without a web password needs none.
 #[derive(Serialize, Deserialize, Clone)]
@@ -7224,10 +7225,10 @@ impl fmt::Debug for FrigateSource {
     }
 }
 
-/// Read-only Frigate NVR and Reolink camera Adapter settings: one Adapter per declared source.
+/// Frigate NVR and Reolink camera Adapter settings: one Adapter per declared source.
 ///
-/// The Adapter accepts no Request, exposes no actuator and never carries video or an image, so
-/// this section is safe under [`SafetyProfile::SideBySideReadonly`].
+/// The Adapter accepts Requests for Reolink floodlights only and never carries video or an image.
+/// It is refused under [`SafetyProfile::SideBySideReadonly`].
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct FrigateSection {
@@ -9831,6 +9832,7 @@ owned_prefix = "/adapters/ha-bridge"
     /// profile. Each would validate under `standard`; only the profile must
     /// reject it.
     const WRITE_ADAPTER_SECTIONS: &[(&str, &str)] = &[
+        ("frigate", "[frigate]\nenabled = true\n\n[[frigate.sources]]\nname = \"unit-frigate\"\nowned_prefix = \"/frigate/unit\"\nbackend = \"reolink\"\nhost = \"192.168.0.91\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n"),
         ("flows", "[flows]\nenabled = true\n"),
         (
             "hue",
@@ -10253,16 +10255,6 @@ secret_handle = "secret://unifi-console"
 [ble]
 enabled = true
 
-[frigate]
-enabled = true
-
-[[frigate.sources]]
-name = "unit-frigate"
-owned_prefix = "/frigate/unit"
-backend = "frigate"
-host = "192.168.0.91"
-allowed_cidrs = ["192.168.0.0/16"]
-
 [solar]
 enabled = true
 
@@ -10313,7 +10305,6 @@ address = "AA:BB:CC:DD:EE:01"
         assert!(config.setup.as_ref().is_some_and(|s| s.enabled));
         assert!(config.integrations["unifi"].enabled);
         assert!(config.ble.as_ref().is_some_and(|s| s.enabled));
-        assert!(config.integrations["frigate"].enabled);
         assert!(config.integrations["solar"].enabled);
         assert!(config.integrations["ups"].enabled);
         assert!(config.powercalc.as_ref().is_some_and(|s| s.enabled));
