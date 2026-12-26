@@ -11,7 +11,7 @@ adapter, security fix, and contract check while slowing CI and local iteration.
 
 1. **Keep both workspaces in parallel.** Doubles maintenance and risks wire/storage drift.
 2. **Cut over `wrathd`, `wrath`, and `wrath-mcp` to Blood while keeping `apps/wrath-ui` in Rust.**
-   Blood (`0.0.21`) now compiles all three binaries with zero `unsafe` in `.blood`, statically
+   Blood (`0.0.23`) now compiles all three binaries with zero `unsafe` in `.blood`, statically
    linked SQLite/OpenSSL, pure-Blood PsychoScript (zero C JS engine) with canonical `integrations/*/index.js`, and
    drop-in compatibility with existing `wrath.toml`, `state.db`, `recorder.db`, `vault.bin` v2,
    `config/rooms.toml`, and `WRATHBK1` backups (verified 31/31 against the Rust reference and
@@ -25,7 +25,7 @@ Chosen: **Option 2**.
 - Remove 58 Rust crates (keeping 2 of 60: `crates/wrath-traits` and `crates/wrath-routines`)
   and `examples/simulated-home`; shrink root `Cargo.toml` to those two shared crates.
 - Vendor the Blood workspace (`workspace.blood`, `libs/`, `apps/{wrathd,wrath,wrath_mcp}`)
-  pinned to `blood-toolchain.txt` (`0.0.21`, SHA-256 verified in `scripts/install-blood.sh`) plus `pkg/{psychoscript,regex,verify}` (commit-pinned in `scripts/sync-pkg.sh`),
+  pinned to `blood-toolchain.txt` (`0.0.23`, SHA-256 verified in `scripts/install-blood.sh`) plus `pkg/{psychoscript,regex,verify}` (commit-pinned in `scripts/sync-pkg.sh`),
   preserving `libs/wrath_plugins/kit.js` with `scripts/gen-bundled-js.py --check`.
 - Update `check-decision-record.sh` to guard `libs/wrath_core/src/{step,grant,delivery,approval}.blood`.
 - Existing installs upgrade in place via `deploy/install.sh` or Docker without migration
@@ -33,7 +33,7 @@ Chosen: **Option 2**.
 
 ## Cost
 
-- Building the hub now requires Blood `0.0.21` (and `clang-16` on Linux).
+- Building the hub now requires Blood `0.0.23` (and `clang-16` on Linux).
 - `macos-x64` (Intel Mac) hub tarballs are dropped until Blood ships a verified `macos-x64`
   release/cross-compile path (`Wrath.app` is already Apple Silicon only, and Rosetta Macs use
   `macos-arm64`).

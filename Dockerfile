@@ -10,7 +10,7 @@
 
 # Keep equal to rust-toolchain.toml (used for the web UI) and blood-toolchain.txt (hub).
 ARG RUST_VERSION=1.100.0
-ARG BLOOD_VERSION=0.0.21
+ARG BLOOD_VERSION=0.0.23
 
 # ---------------------------------------------------------------------------
 # Hub, CLI, and MCP server (Blood)

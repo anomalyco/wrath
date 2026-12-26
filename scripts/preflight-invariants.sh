@@ -63,6 +63,7 @@ if ! grep -q "blood $pinned " <<< "$actual"; then
 fi
 
 bash scripts/sync-pkg.sh
-"$BLOOD_BIN" --no-color check --all-errors
-"$BLOOD_BIN" --no-color --frozen lint libs/ apps/
+"$BLOOD_BIN" --db .blood/store-pf --no-color load .
+"$BLOOD_BIN" --db .blood/store-pf --no-color check --all-errors
+"$BLOOD_BIN" --db .blood/store-pf --no-color --frozen lint libs/ apps/
 echo "preflight: ok"
