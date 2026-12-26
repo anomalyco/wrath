@@ -550,6 +550,10 @@ pub fn attribute_field(
             let raw = value.as_f64()?;
             Some(("local_temperature", json!(raw / 100.0)))
         }
+        (CLUSTER_THERMOSTAT, 0x0011) => {
+            let raw = value.as_f64()?;
+            Some(("current_cooling_setpoint", json!(raw / 100.0)))
+        }
         (CLUSTER_THERMOSTAT, 0x0012) => {
             let raw = value.as_f64()?;
             Some(("current_heating_setpoint", json!(raw / 100.0)))
@@ -971,6 +975,22 @@ mod tests {
         assert_eq!(
             attribute_field(CLUSTER_TEMPERATURE, 0x0000, ZclValue::Single(f32::NAN)),
             None
+        );
+    }
+
+    #[test]
+    fn thermostat_setpoint_report_frame_maps_cooling_and_heating_setpoints() {
+        let frame = report_frame(&[
+            (0x0011, DATA_TYPE_INT16, 2450i16.to_le_bytes().to_vec()),
+            (0x0012, DATA_TYPE_INT16, 1950i16.to_le_bytes().to_vec()),
+        ]);
+        let reports = decode_cluster_frame(CLUSTER_THERMOSTAT, &frame).expect("decode");
+        assert_eq!(
+            reports_to_fields(&reports, None),
+            vec![
+                ("current_cooling_setpoint", json!(24.5)),
+                ("current_heating_setpoint", json!(19.5)),
+            ]
         );
     }
 
