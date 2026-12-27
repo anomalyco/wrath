@@ -66,6 +66,9 @@
 
 mod discovery;
 mod put;
+mod window;
+
+pub use window::PairingWindow;
 
 use discovery::Discovery;
 use put::handle_put_characteristics;
@@ -600,6 +603,7 @@ pub(crate) struct BridgeState {
     protected_put_gate: Arc<Semaphore>,
     bridge_thing_id: Option<ThingId>,
     pub(crate) setup_attempts: crate::pairing::SetupAttempts,
+    pairing_window: PairingWindow,
     pair_setup_lease: Mutex<Option<PairSetupLeaseEntry>>,
     pair_setup_m1_cooldowns: Mutex<HashMap<IpAddr, PairSetupM1Cooldown>>,
     last_unpaired_identify: Mutex<Option<Instant>>,
@@ -642,6 +646,7 @@ pub(crate) struct BridgeOwner {
 }
 
 impl BridgeOwner {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ctx: AdapterContext,
         config: HomeKitBridgeConfig,
@@ -650,6 +655,7 @@ impl BridgeOwner {
         registry: ProjectionRegistry,
         bound_port: u16,
         bridge_thing_id: Option<ThingId>,
+        pairing_window: PairingWindow,
     ) -> Self {
         let identity = store.bridge_identity();
         let metadata = BridgeMetadata {
@@ -686,6 +692,7 @@ impl BridgeOwner {
             protected_put_gate: Arc::new(Semaphore::new(1)),
             bridge_thing_id,
             setup_attempts: crate::pairing::SetupAttempts::new(),
+            pairing_window,
             pair_setup_lease: Mutex::new(None),
             pair_setup_m1_cooldowns: Mutex::new(HashMap::new()),
             last_unpaired_identify: Mutex::new(None),
@@ -2252,41 +2259,10 @@ async fn handle_plaintext_request(
     pair_verify: &mut PairVerifyState,
 ) -> (HapHttpResponse, Option<(VerifiedController, SessionKeys)>) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/pair-setup") => {
-            let kind = PairSetupRequestKind::from_body(&req.body);
-            if !pair_setup_lease.try_acquire(kind) {
-                // If our own lease expired mid-handshake, reset local PairSetupState cleanly.
-                *pair_setup = PairSetupState::new();
-                let mut busy = TlvList::new();
-                busy.push_u8(TlvTag::STATE, 0x02)
-                    .push_u8(TlvTag::ERROR, TlvErrorCode::Busy as u8);
-                return (HapHttpResponse::ok_tlv8(busy.encode()), None);
-            }
-            let reply = pair_setup
-                .handle(
-                    &req.body,
-                    state.store.as_ref(),
-                    &state.setup_attempts,
-                )
-                .await;
-            if !pair_setup.is_active() {
-                pair_setup_lease.release();
-            } else if kind == PairSetupRequestKind::M3 {
-                // A valid M3 proof: possession of the setup code was just demonstrated, so the
-                // lease may now be held for the full TTL and this peer's M1 cooldown is cleared.
-                pair_setup_lease.extend();
-            }
-            if kind == PairSetupRequestKind::M3 {
-                state.report_pairing_lock();
-            }
-            if reply.newly_paired {
-                // M6 is the exact moment the FIRST controller finishes Pair-Setup, so `sf`
-                // must flip 1 -> 0 here (HAP R2 Section 6.4.1 / Table 6-7). The publish is
-                // deduplicated, so this is a no-op on the LAN if nothing changed.
-                let _ = state.submit(Command::Publish).await;
-            }
-            (HapHttpResponse::ok_tlv8(reply.tlv_bytes), None)
-        }
+        ("POST", "/pair-setup") => (
+            window::handle_pair_setup(&req.body, state, pair_setup, pair_setup_lease).await,
+            None,
+        ),
         ("POST", "/pair-verify") => {
             let reply = pair_verify.handle(&req.body, state.store.as_ref());
             (HapHttpResponse::ok_tlv8(reply.tlv_bytes), reply.established)
@@ -2772,7 +2748,7 @@ mod tests {
         fn start(&self, config: HomeKitBridgeConfig) -> Arc<BridgeState> {
             let owner = BridgeOwner::new(
                 self.state.ctx.clone(), config, self.store.clone(), self.advertiser.clone(),
-                ProjectionRegistry::with_builtins(), 51_826, None,
+                ProjectionRegistry::with_builtins(), 51_826, None, PairingWindow::new(),
             );
             let state = owner.state.clone();
             tokio::spawn(owner.run(self.shutdown.subscribe()));
@@ -2817,7 +2793,7 @@ mod tests {
 
         let owner = BridgeOwner::new(
             ctx, config, store.clone(), advertiser.clone(),
-            ProjectionRegistry::with_builtins(), 51_826, None,
+            ProjectionRegistry::with_builtins(), 51_826, None, PairingWindow::new(),
         );
         let (shutdown, rx) = watch::channel(false);
         Harness {
@@ -3107,7 +3083,7 @@ mod tests {
         for discovered in [true, false] {
             let mut owner = BridgeOwner::new(
                 h.state.ctx.clone(), h.state.config.clone(), h.store.clone(), h.advertiser.clone(),
-                ProjectionRegistry::with_builtins(), 51_826, None,
+                ProjectionRegistry::with_builtins(), 51_826, None, PairingWindow::new(),
             );
             if discovered {
                 owner.refresh_accessories().await;
@@ -3234,7 +3210,7 @@ mod tests {
         registry.register_rule(old_rule);
         let mut old = BridgeOwner::new(
             h.state.ctx.clone(), h.state.config.clone(), h.store.clone(), h.advertiser.clone(),
-            registry, 51_826, None,
+            registry, 51_826, None, PairingWindow::new(),
         );
         assert!(old.refresh_accessories().await);
         assert_eq!(h.store.bridge_identity().config_number, before + 1);

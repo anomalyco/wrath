@@ -82,6 +82,7 @@ pub enum AdminOp {
     Change(String),
     SetEnabled(String, bool),
     Remove(String),
+    OpenHomekit,
     Homekit,
     /// The catalog again, for the selects on one form whose choices the hub lists as it sees
     /// them now (the serial ports plugged into it).
@@ -765,7 +766,7 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             };
             let mut effects = leave_add(state);
             state.manage.page = ManagePage::AppleHome { back };
-            effects.extend(load_homekit(state));
+            effects.extend(open_homekit(state));
             effects
         }
         ManageMsg::Answer { op, result } => answer(state, op, result),
@@ -986,10 +987,20 @@ fn submit_change(state: &mut State) -> Vec<Effect> {
     )]
 }
 
-fn load_homekit(state: &mut State) -> Vec<Effect> {
+fn open_homekit(state: &mut State) -> Vec<Effect> {
     if state.connection.is_demo() {
         return answer(state, AdminOp::Homekit, Ok(samples::homekit_json()));
     }
+    state.manage.homekit = Load::Loading;
+    vec![call(
+        AdminOp::OpenHomekit,
+        AdminMethod::Post,
+        "/v1/integrations/homekit/pairing".to_owned(),
+        Some(json!({})),
+    )]
+}
+
+fn load_homekit(state: &mut State) -> Vec<Effect> {
     state.manage.homekit = Load::Loading;
     vec![call(
         AdminOp::Homekit,
@@ -997,6 +1008,16 @@ fn load_homekit(state: &mut State) -> Vec<Effect> {
         "/v1/integrations/homekit/pairing".to_owned(),
         None,
     )]
+}
+
+fn homekit_failure(failure: AdminFailure) -> Load<(HomekitPairing, Option<rune::Pixels>)> {
+    if failure.not_available() {
+        Load::Failed(
+            "This hub can't show the Apple Home code in the app. Run wrathd homekit on the hub's computer to see it.".to_owned(),
+        )
+    } else {
+        Load::Failed(failure.message)
+    }
 }
 
 /// Records an integration status the hub returned with an answer, unless the live stream
@@ -1058,7 +1079,7 @@ fn added(state: &mut State, status: Option<Value>) -> Vec<Effect> {
     if id == APPLE_HOME_ID {
         // Adding Apple Home turns the bridge on; what the person needs next is its code.
         state.manage.page = ManagePage::AppleHome { back: AppleBack::List };
-        return load_homekit(state);
+        return open_homekit(state);
     }
     Vec::new()
 }
@@ -1274,19 +1295,35 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
             state,
             crate::rooms::RoomsMsg::Answer { op, serial, result },
         ),
+        AdminOp::OpenHomekit => {
+            if !matches!(state.manage.page, ManagePage::AppleHome { .. }) {
+                return Vec::new();
+            }
+            match result {
+                Ok(_) => load_homekit(state),
+                // Already paired returns 409 already_added; read GET so the UI shows Paired without error.
+                Err(f) if f.code == "already_added" => load_homekit(state),
+                Err(f) => {
+                    state.manage.homekit = homekit_failure(f);
+                    Vec::new()
+                }
+            }
+        }
         AdminOp::Homekit => {
             state.manage.homekit = match result {
                 Ok(body) => wire::homekit_from(&body).map_or_else(
                     || Load::Failed("The hub sent no pairing code.".to_owned()),
                     |pairing| {
-                        let pixels = qr::QrCode::encode(pairing.setup_uri.as_bytes()).map(|qr| qr.pixels());
+                        let pixels = match &pairing {
+                            HomekitPairing::Open { setup_uri: Some(uri), .. } => {
+                                qr::QrCode::encode(uri.as_bytes()).map(|qr| qr.pixels())
+                            }
+                            _ => None,
+                        };
                         Load::Ready((pairing, pixels))
                     },
                 ),
-                Err(f) if f.not_available() => Load::Failed(
-                    "This hub can't show the Apple Home code in the app. Run wrathd homekit on the hub's computer to see it.".to_owned(),
-                ),
-                Err(f) => Load::Failed(f.message),
+                Err(f) => homekit_failure(f),
             };
             Vec::new()
         }
@@ -1897,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn adding_apple_home_shows_its_code() {
+    fn adding_apple_home_opens_and_shows_its_code() {
         let mut s = loaded();
         m(&mut s, ManageMsg::Choose(APPLE_HOME_ID.to_owned()));
         m(&mut s, ManageMsg::Submit);
@@ -1905,17 +1942,60 @@ mod tests {
             "integration": { "id": "homekit", "name": "Apple Home", "state": "starting" }
         }));
         assert_eq!(s.manage.page, ManagePage::AppleHome { back: AppleBack::List });
-        assert_eq!(calls(&fx)[0].2, "/v1/integrations/homekit/pairing");
+        assert_eq!(
+            calls(&fx),
+            vec![(AdminOp::OpenHomekit, "POST", "/v1/integrations/homekit/pairing".to_owned(), Some(json!({})), 0)]
+        );
+        let fx = hub(&mut s, AdminOp::OpenHomekit, json!({ "pairing_id": "p_hk", "status": "waiting" }));
+        assert_eq!(
+            calls(&fx),
+            vec![(AdminOp::Homekit, "GET", "/v1/integrations/homekit/pairing".to_owned(), None, 0)]
+        );
         hub(&mut s, AdminOp::Homekit, samples::homekit_json());
         let (pairing, pixels) = s.manage.homekit.ready().unwrap();
-        assert_eq!(pairing.setup_code, "482-91-375");
+        assert_eq!(
+            *pairing,
+            HomekitPairing::Open {
+                setup_code: "482-91-375".to_owned(),
+                setup_uri: Some("X-HM://0023ISYWYTOTM".to_owned()),
+            }
+        );
         assert!(pixels.is_some());
         let mut oversized = samples::homekit_json();
         oversized["setup_uri"] = json!("x".repeat(181));
         hub(&mut s, AdminOp::Homekit, oversized);
         let (pairing, pixels) = s.manage.homekit.ready().unwrap();
-        assert_eq!(pairing.setup_code, "482-91-375");
+        assert!(matches!(pairing, HomekitPairing::Open { setup_code, .. } if setup_code == "482-91-375"));
         assert!(pixels.is_none(), "no stale QR code beside a manual code");
+    }
+
+    #[test]
+    fn apple_home_handles_closed_and_paired_states_without_error() {
+        let mut s = loaded();
+        let fx = m(&mut s, ManageMsg::OpenAppleHome);
+        assert_eq!(
+            calls(&fx),
+            vec![(AdminOp::OpenHomekit, "POST", "/v1/integrations/homekit/pairing".to_owned(), Some(json!({})), 0)]
+        );
+        hub(&mut s, AdminOp::Homekit, samples::homekit_closed_json());
+        assert!(matches!(s.manage.homekit.ready(), Some((HomekitPairing::Closed, None))));
+
+        let fx = m(&mut s, ManageMsg::OpenAppleHome);
+        assert_eq!(calls(&fx)[0].0, AdminOp::OpenHomekit);
+        assert_eq!(calls(&fx)[0].1, "POST");
+        let fx = refuse(
+            &mut s,
+            AdminOp::OpenHomekit,
+            409,
+            r#"{"error":{"code":"already_added","message":"Apple Home is already paired."}}"#,
+        );
+        assert!(matches!(s.manage.homekit, Load::Loading));
+        assert_eq!(
+            calls(&fx),
+            vec![(AdminOp::Homekit, "GET", "/v1/integrations/homekit/pairing".to_owned(), None, 0)]
+        );
+        hub(&mut s, AdminOp::Homekit, samples::homekit_paired_json());
+        assert!(matches!(s.manage.homekit.ready(), Some((HomekitPairing::Paired, None))));
     }
 
     #[test]

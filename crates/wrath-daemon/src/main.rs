@@ -1000,6 +1000,10 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
 
     println!("Bridge device ID: {}", details.device_id);
     println!("Paired controllers: {}", details.paired_controllers);
+    if details.paired {
+        println!("This hub is already added to Apple Home.");
+        return Ok(());
+    }
     println!("Apple Home pairing code: {}", details.setup_code);
     println!();
     match details.qr {
@@ -1013,9 +1017,6 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
                 println!("Setup link: {uri}");
             }
         }
-    }
-    if details.paired {
-        println!("This hub is already added to Apple Home.");
     }
     Ok(())
 }

@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use wrath_adapter_homekit::crypto::{
-    chacha20_decrypt, chacha20_encrypt, hap_label_nonce, hkdf_sha512_32, SymmetricKey,
+    chacha20_decrypt, chacha20_encrypt, hap_label_nonce, hkdf_sha512_32, SrpClient, SymmetricKey,
 };
 use wrath_adapter_homekit::http::{
     encode_hap_request, try_parse_client_message, HapClientMessage, CONTENT_TYPE_HAP_JSON,
@@ -31,7 +31,7 @@ use wrath_adapter_homekit::{
     bind_hap_listener, hap_uuid, AdvertisedAddressScope, ClientError, ControllerIdentity,
     FilePairingStore, HapControllerClient, HapStatus,
     HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser, InMemoryPairingStore,
-    PairingMethod, PairingPermissions, PairingStore, TlvErrorCode, TlvList, TlvTag,
+    PairingMethod, PairingPermissions, PairingStore, PairingWindow, TlvErrorCode, TlvList, TlvTag,
     BRIDGE_ROOT_AID,
 };
 use wrath_core::{
@@ -474,17 +474,18 @@ impl Adapter for LockThingAdapter {
     }
 }
 
-async fn start_bridge_with_config(
+async fn start_bridge_with_window(
     supervisor: &Arc<Supervisor>,
     config: HomeKitBridgeConfig,
     store: Arc<dyn PairingStore>,
     advertiser: Arc<InMemoryAdvertiser>,
-) -> SocketAddr {
+) -> (SocketAddr, PairingWindow) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port 0");
     let addr = listener.local_addr().unwrap();
     let adapter = Arc::new(
         HomeKitBridgeAdapter::with_listener(listener, config, store, advertiser.clone()).unwrap(),
     );
+    let window = adapter.pairing_window();
     supervisor
         .start_root_adapter(adapter)
         .expect("start homekit bridge adapter");
@@ -495,6 +496,17 @@ async fn start_bridge_with_config(
         }
     })
     .await;
+    (addr, window)
+}
+
+async fn start_bridge_with_config(
+    supervisor: &Arc<Supervisor>,
+    config: HomeKitBridgeConfig,
+    store: Arc<dyn PairingStore>,
+    advertiser: Arc<InMemoryAdvertiser>,
+) -> SocketAddr {
+    let (addr, window) = start_bridge_with_window(supervisor, config, store, advertiser).await;
+    window.open(Duration::from_secs(300));
     addr
 }
 
@@ -1350,7 +1362,13 @@ async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly_inner()
     let setup_code = "808-19-202";
     let store = Arc::new(InMemoryPairingStore::new("02:AD:00:00:00:01", setup_code).unwrap());
     let advertiser = Arc::new(InMemoryAdvertiser::new());
-    let addr = start_bridge(&supervisor, store.clone(), advertiser.clone()).await;
+    let config = HomeKitBridgeConfig {
+        bridge_name: "Wrath Test Bridge".to_string(),
+        ..HomeKitBridgeConfig::default()
+    };
+    let (addr, window) =
+        start_bridge_with_window(&supervisor, config, store.clone(), advertiser.clone()).await;
+    window.open(Duration::from_secs(300));
 
     // Pair Admin and add a RegularUser controller.
     let admin_id = ControllerIdentity::generate(b"last-admin");
@@ -1358,6 +1376,7 @@ async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly_inner()
         .await
         .unwrap();
     admin.pair_setup(setup_code).await.unwrap();
+    assert!(!window.is_open(), "pairing window closes once M5 completes");
     admin.pair_verify().await.unwrap();
 
     let mut guest_id = ControllerIdentity::generate(b"regular-user");
@@ -1394,7 +1413,8 @@ async fn removing_last_admin_clears_regular_pairings_and_unpairs_cleanly_inner()
     // 3. Regular user's open session MUST be terminated immediately.
     assert!(guest.get_accessories().await.is_err());
 
-    // 4. Bridge is NOT wedged: a brand-new admin controller can Pair-Setup cleanly!
+    // 4. Bridge is NOT wedged: reopening the window lets a new admin Pair-Setup cleanly!
+    window.open(Duration::from_secs(300));
     let mut fresh =
         HapControllerClient::connect(addr, ControllerIdentity::generate(b"fresh-admin"))
             .await
@@ -3771,6 +3791,239 @@ async fn a_change_made_from_the_hub_side_moves_the_target_apple_home_shows() {
             assert_eq!(owner.last_response(path), Some(payload));
         }
 
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+async fn post_pair_setup_tlv(client: &mut HapControllerClient, tlv: &TlvList) -> TlvList {
+    let resp = bounded(client.send_request(
+        "POST",
+        "/pair-setup",
+        Some(CONTENT_TYPE_TLV8),
+        &tlv.encode(),
+    ))
+    .await
+    .expect("POST /pair-setup");
+    assert_eq!(resp.status, 200);
+    TlvList::decode(&resp.body).expect("valid TLV8 response")
+}
+
+#[tokio::test]
+async fn pair_setup_rejected_with_unavailable_when_window_closed() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-window-closed");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let setup_code = "314-15-926";
+        let store = Arc::new(InMemoryPairingStore::new("02:10:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let (addr, window) = start_bridge_with_window(
+            &supervisor,
+            HomeKitBridgeConfig::default(),
+            store.clone(),
+            advertiser,
+        )
+        .await;
+        assert!(!window.is_open(), "pairing window must default to closed");
+
+        let mut client =
+            HapControllerClient::connect(addr, ControllerIdentity::generate(b"closed-client"))
+                .await
+                .unwrap();
+        let err = bounded(client.pair_setup(setup_code)).await.unwrap_err();
+        assert!(matches!(err, ClientError::PairingError(TlvErrorCode::Unavailable)), "{err:?}");
+
+        for (req_state, resp_state) in [(0x01u8, 0x02u8), (0x03, 0x04), (0x05, 0x06)] {
+            let mut req = TlvList::new();
+            req.push_u8(TlvTag::STATE, req_state);
+            if req_state == 0x01 {
+                req.push_u8(TlvTag::METHOD, PairingMethod::PairSetup as u8);
+            }
+            let reply = post_pair_setup_tlv(&mut client, &req).await;
+            assert_eq!(reply.require_u8(TlvTag::STATE).unwrap(), resp_state);
+            assert_eq!(
+                reply.require_u8(TlvTag::ERROR).unwrap(),
+                TlvErrorCode::Unavailable as u8
+            );
+        }
+        assert!(!store.is_paired());
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pair_setup_m3_rejected_when_window_closed_mid_handshake() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-window-close-m3");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let setup_code = "314-15-926";
+        let store = Arc::new(InMemoryPairingStore::new("02:10:00:00:00:02", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let (addr, window) = start_bridge_with_window(
+            &supervisor,
+            HomeKitBridgeConfig::default(),
+            store.clone(),
+            advertiser,
+        )
+        .await;
+        window.open(Duration::from_secs(300));
+
+        let mut client =
+            HapControllerClient::connect(addr, ControllerIdentity::generate(b"mid-close"))
+                .await
+                .unwrap();
+        let mut m1 = TlvList::new();
+        m1.push_u8(TlvTag::STATE, 0x01)
+            .push_u8(TlvTag::METHOD, PairingMethod::PairSetup as u8);
+        let m2 = post_pair_setup_tlv(&mut client, &m1).await;
+        assert_eq!(m2.require_u8(TlvTag::STATE).unwrap(), 0x02);
+        assert!(m2.get(TlvTag::ERROR).is_none());
+
+        window.close();
+
+        let mut m3 = TlvList::new();
+        m3.push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::PUBLIC_KEY, vec![1u8; 32])
+            .push(TlvTag::PROOF, vec![2u8; 64]);
+        let m4 = post_pair_setup_tlv(&mut client, &m3).await;
+        assert_eq!(m4.require_u8(TlvTag::STATE).unwrap(), 0x04);
+        assert_eq!(
+            m4.require_u8(TlvTag::ERROR).unwrap(),
+            TlvErrorCode::Unavailable as u8
+        );
+        assert!(!store.is_paired());
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pair_setup_m3_and_m5_rejected_when_window_reopened_with_new_gen() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-window-reopen-gen");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let setup_code = "314-15-926";
+        let store = Arc::new(InMemoryPairingStore::new("02:10:00:00:00:03", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let (addr, window) = start_bridge_with_window(
+            &supervisor,
+            HomeKitBridgeConfig::default(),
+            store.clone(),
+            advertiser,
+        )
+        .await;
+
+        let gen1 = window.open(Duration::from_secs(300));
+        let mut stale_m3 =
+            HapControllerClient::connect(addr, ControllerIdentity::generate(b"stale-m3"))
+                .await
+                .unwrap();
+        let mut m1 = TlvList::new();
+        m1.push_u8(TlvTag::STATE, 0x01)
+            .push_u8(TlvTag::METHOD, PairingMethod::PairSetup as u8);
+        let m2 = post_pair_setup_tlv(&mut stale_m3, &m1).await;
+        assert_eq!(m2.require_u8(TlvTag::STATE).unwrap(), 0x02);
+
+        window.close();
+        let gen2 = window.open(Duration::from_secs(300));
+        assert_ne!(gen1, gen2);
+
+        let mut m3 = TlvList::new();
+        m3.push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::PUBLIC_KEY, vec![1u8; 32])
+            .push(TlvTag::PROOF, vec![2u8; 64]);
+        let m4 = post_pair_setup_tlv(&mut stale_m3, &m3).await;
+        assert_eq!(m4.require_u8(TlvTag::STATE).unwrap(), 0x04);
+        assert_eq!(
+            m4.require_u8(TlvTag::ERROR).unwrap(),
+            TlvErrorCode::Unavailable as u8
+        );
+        drop(stale_m3);
+
+        // Advance a new connection to M5, then reopen the window and confirm M5 is rejected too.
+        let mut stale_m5 =
+            HapControllerClient::connect(addr, ControllerIdentity::generate(b"stale-m5"))
+                .await
+                .unwrap();
+        let m2 = post_pair_setup_tlv(&mut stale_m5, &m1).await;
+        assert_eq!(m2.require_u8(TlvTag::STATE).unwrap(), 0x02);
+        assert!(m2.get(TlvTag::ERROR).is_none(), "expected fresh M2 in gen2");
+        let srp = SrpClient::respond(
+            setup_code,
+            m2.require(TlvTag::SALT).unwrap(),
+            m2.require(TlvTag::PUBLIC_KEY).unwrap(),
+        )
+        .expect("srp respond");
+        let mut valid_m3 = TlvList::new();
+        valid_m3
+            .push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::PUBLIC_KEY, srp.public_key_bytes())
+            .push(TlvTag::PROOF, srp.client_proof().to_vec());
+        let m4 = post_pair_setup_tlv(&mut stale_m5, &valid_m3).await;
+        assert_eq!(m4.require_u8(TlvTag::STATE).unwrap(), 0x04);
+        assert!(m4.get(TlvTag::ERROR).is_none());
+
+        window.close();
+        let gen3 = window.open(Duration::from_secs(300));
+        assert_ne!(gen2, gen3);
+
+        let mut m5 = TlvList::new();
+        m5.push_u8(TlvTag::STATE, 0x05)
+            .push(TlvTag::ENCRYPTED_DATA, vec![0u8; 32]);
+        let m6 = post_pair_setup_tlv(&mut stale_m5, &m5).await;
+        assert_eq!(m6.require_u8(TlvTag::STATE).unwrap(), 0x06);
+        assert_eq!(
+            m6.require_u8(TlvTag::ERROR).unwrap(),
+            TlvErrorCode::Unavailable as u8
+        );
+        assert!(!store.is_paired());
+        drop(stale_m5);
+
+        // A fresh client starting in gen3 completes pairing and closes the window.
+        let mut fresh =
+            HapControllerClient::connect(addr, ControllerIdentity::generate(b"fresh-gen3"))
+                .await
+                .unwrap();
+        bounded(fresh.pair_setup(setup_code)).await.unwrap();
+        assert!(store.is_paired());
+        assert!(!window.is_open());
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pair_setup_window_closes_on_expiry_and_after_m5() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-window-expiry");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let setup_code = "314-15-926";
+        let store = Arc::new(InMemoryPairingStore::new("02:10:00:00:00:04", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let (addr, window) = start_bridge_with_window(
+            &supervisor,
+            HomeKitBridgeConfig::default(),
+            store.clone(),
+            advertiser,
+        )
+        .await;
+
+        window.open(Duration::from_millis(15));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!window.is_open());
+
+        let mut client =
+            HapControllerClient::connect(addr, ControllerIdentity::generate(b"expiry-client"))
+                .await
+                .unwrap();
+        let err = bounded(client.pair_setup(setup_code)).await.unwrap_err();
+        assert!(matches!(err, ClientError::PairingError(TlvErrorCode::Unavailable)), "{err:?}");
+
+        window.open(Duration::from_secs(300));
+        assert!(window.is_open());
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        assert!(store.is_paired());
+        assert!(!window.is_open(), "window must close immediately once M5 completes");
         supervisor.shutdown_all();
     })
     .await;

@@ -61,6 +61,10 @@ const FIRST_STATUS_WAIT: Duration = Duration::from_secs(10);
 /// How long a pairing is kept.
 const PAIRING_TTL_MS: i64 = 15 * 60 * 1000;
 
+/// How long an Apple Home pairing window stays open.
+const HOMEKIT_PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
+const HOMEKIT_PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
+
 /// Principal of the found-on-network listener.
 pub const FOUND_WATCHER_PRINCIPAL: &str = "/adapters/integration-admin";
 
@@ -472,6 +476,8 @@ fn flow_error(spec: &Spec, raw: &str) -> AdminError {
 /// Only live sessions own a guided setup flow.
 enum PairingPhase {
     Waiting { flow_id: String, error: Option<PairingProblem> },
+    /// Waiting for Apple Home to finish Pair-Setup while the bridge's window is open.
+    HomekitWindow,
     Pairing { flow_id: String },
     Done { status: wrath_protocol::IntegrationStatus },
     Failed { error: PairingProblem },
@@ -490,6 +496,7 @@ impl PairingSession {
         let id = || PairingIntegration::Id(self.integration.to_string());
         let (status, integration, error) = match &self.phase {
             PairingPhase::Waiting { error, .. } => (PairingState::Waiting, id(), error.clone()),
+            PairingPhase::HomekitWindow => (PairingState::Waiting, id(), None),
             PairingPhase::Pairing { .. } => (PairingState::Pairing, id(), None),
             PairingPhase::Done { status } => (
                 PairingState::Done,
@@ -521,7 +528,10 @@ impl PairingSession {
     }
 
     fn active(&self) -> bool {
-        matches!(self.phase, PairingPhase::Waiting { .. } | PairingPhase::Pairing { .. })
+        matches!(
+            self.phase,
+            PairingPhase::Waiting { .. } | PairingPhase::HomekitWindow | PairingPhase::Pairing { .. }
+        )
     }
 
     fn expired(&self, now: i64) -> bool {
@@ -1563,7 +1573,11 @@ impl AdminActor {
     fn pairing_active(&self, id: &str) -> bool {
         let now = crate::supervise::now_ms();
         self.pairings.values().any(|session| {
-            session.integration == id && session.active() && !session.expired(now)
+            session.integration == id
+                && session.active()
+                && !session.expired(now)
+                && (!matches!(session.phase, PairingPhase::HomekitWindow)
+                    || self.runtime.is_homekit_pairing_window_open())
         })
     }
 
@@ -1597,7 +1611,40 @@ impl AdminActor {
     async fn start_pairing(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<PairingResponse> {
         let (spec, id) = spec_or_404(id)?;
         self.expire_pairings(crate::supervise::now_ms());
-        let (phase, values) = if spec.paired() {
+        let (phase, values, ttl_ms) = if spec.engine == Engine::AppleHome {
+            let config = self.runtime.config();
+            let present = managed::has_section(&self.books.base, id)
+                || self.books.managed.contains_key(id)
+                || managed::has_section(&config, id);
+            if present {
+                if Self::watch_only(&config) && spec.controls_devices {
+                    return Err(watch_only());
+                }
+                let details = load_homekit_details(&config, &self.runtime)?;
+                if details.paired {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "already_added",
+                        format!("{} is already paired.", display_name(spec.id)),
+                    ));
+                }
+            } else {
+                self.form_add(id, request).await?;
+            }
+            if !self.runtime.open_homekit_pairing_window(HOMEKIT_PAIRING_TTL) {
+                return Err(err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "not_running",
+                    "Apple Home is not running yet. Try again once it starts.",
+                ));
+            }
+            for session in self.pairings.values_mut() {
+                if matches!(session.phase, PairingPhase::HomekitWindow) {
+                    session.phase = PairingPhase::Cancelled;
+                }
+            }
+            (PairingPhase::HomekitWindow, Validated::default(), HOMEKIT_PAIRING_TTL_MS)
+        } else if spec.paired() {
             let config = self.runtime.config();
             Self::check_addable(&self.books, &config, &spec)?;
             if self.pairing_active(id) {
@@ -1617,11 +1664,11 @@ impl AdminActor {
             )
             .map_err(field_error)?;
             let flow_id = self.link_flow(&spec, &validated)?;
-            (PairingPhase::Waiting { flow_id, error: None }, validated)
+            (PairingPhase::Waiting { flow_id, error: None }, validated, PAIRING_TTL_MS)
         } else {
             refuse_config_file(&spec)?;
             let added = self.form_add(id, request).await?;
-            (PairingPhase::Done { status: added.integration }, Validated::default())
+            (PairingPhase::Done { status: added.integration }, Validated::default(), PAIRING_TTL_MS)
         };
         let now = crate::supervise::now_ms();
         let pairing_id = new_pairing_id();
@@ -1629,7 +1676,7 @@ impl AdminActor {
             integration: id,
             phase,
             values,
-            expires_ms: now + PAIRING_TTL_MS,
+            expires_ms: now + ttl_ms,
         };
         let response = session.response(&pairing_id);
         self.pairings.insert(pairing_id, session);
@@ -1642,16 +1689,42 @@ impl AdminActor {
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            if let Some(PairingSession { phase: PairingPhase::Waiting { flow_id, .. }, .. }) =
-                self.pairings.remove(&id)
-            {
-                self.cancel_flow(flow_id);
+            match self.pairings.remove(&id) {
+                Some(PairingSession { phase: PairingPhase::Waiting { flow_id, .. }, .. }) => {
+                    self.cancel_flow(flow_id);
+                }
+                Some(PairingSession { phase: PairingPhase::HomekitWindow, .. }) => {
+                    self.runtime.close_homekit_pairing_window();
+                }
+                _ => {}
             }
+        }
+    }
+
+    /// Transitions an open `HomekitWindow` session to `Done` once the bridge is paired.
+    fn refresh_homekit_pairing(&mut self, pairing_id: &str) {
+        let integration = match self.pairings.get(pairing_id) {
+            Some(session) if matches!(session.phase, PairingPhase::HomekitWindow) => session.integration,
+            _ => return,
+        };
+        let config = self.runtime.config();
+        if !load_homekit_details(&config, &self.runtime).is_ok_and(|details| details.paired) {
+            return;
+        }
+        self.runtime.close_homekit_pairing_window();
+        let status = self
+            .runtime
+            .status(integration)
+            .unwrap_or_else(|| IntegrationStatus::starting(integration, crate::supervise::now_ms()))
+            .into();
+        if let Some(session) = self.pairings.get_mut(pairing_id) {
+            session.phase = PairingPhase::Done { status };
         }
     }
 
     fn pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
         self.expire_pairings(crate::supervise::now_ms());
+        self.refresh_homekit_pairing(pairing_id);
         self.pairings.get(pairing_id)
             .map(|session| session.response(pairing_id))
             .ok_or_else(pairing_not_found)
@@ -1659,6 +1732,7 @@ impl AdminActor {
 
     fn continue_pairing(&mut self, pairing_id: &str, request: ContinuePairingRequest) -> AdminResult<PairingResponse> {
         self.expire_pairings(crate::supervise::now_ms());
+        self.refresh_homekit_pairing(pairing_id);
         let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
         if let Some(key) = request.values.keys().next() {
             return Err(err(
@@ -1795,19 +1869,32 @@ impl AdminActor {
     }
 
     fn cancel_pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        self.refresh_homekit_pairing(pairing_id);
         let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
-        let flow = match &session.phase {
-            PairingPhase::Waiting { flow_id, .. } => flow_id.clone(),
-            PairingPhase::Pairing { flow_id } => {
-                self.runtime.plugins().release_builtin(session.integration);
-                flow_id.clone()
+        match &session.phase {
+            PairingPhase::Waiting { flow_id, .. } => {
+                let flow = flow_id.clone();
+                session.phase = PairingPhase::Cancelled;
+                let response = session.response(pairing_id);
+                self.cancel_flow(flow);
+                Ok(response)
             }
-            _ => return Ok(session.response(pairing_id)),
-        };
-        session.phase = PairingPhase::Cancelled;
-        let response = session.response(pairing_id);
-        self.cancel_flow(flow);
-        Ok(response)
+            PairingPhase::HomekitWindow => {
+                session.phase = PairingPhase::Cancelled;
+                let response = session.response(pairing_id);
+                self.runtime.close_homekit_pairing_window();
+                Ok(response)
+            }
+            PairingPhase::Pairing { flow_id } => {
+                let flow = flow_id.clone();
+                self.runtime.plugins().release_builtin(session.integration);
+                session.phase = PairingPhase::Cancelled;
+                let response = session.response(pairing_id);
+                self.cancel_flow(flow);
+                Ok(response)
+            }
+            _ => Ok(session.response(pairing_id)),
+        }
     }
 }
 
@@ -2069,32 +2156,46 @@ impl IntegrationAdmin for HubIntegrationAdmin {
 
     async fn homekit_pairing(&self) -> AdminResult<HomekitPairingResponse> {
         self.read(|snapshot, runtime| {
-            let config = &snapshot.config;
-            let Some(section) = config.homekit.as_ref().filter(|section| section.enabled) else {
-                return Err(not_added("homekit"));
-            };
-            let configured = section.setup_code.trim().to_string();
-            let code = if crate::config::is_vault_handle(&configured) {
-                crate::runtime::resolve_config_secret(
-                    runtime.vault(),
-                    "homekit.setup_code",
-                    "/adapters/homekit",
-                    &configured,
-                )
-                .map_err(internal)?
+            let details = load_homekit_details(&snapshot.config, runtime)?;
+            let reveal = !details.paired && runtime.is_homekit_pairing_window_open();
+            let (setup_code, setup_uri) = if reveal {
+                let uri = details.setup_uri.ok_or_else(|| internal("no setup link"))?;
+                (Some(details.setup_code), Some(uri))
             } else {
-                configured
+                (None, None)
             };
-            let store = config.homekit_pairing_store();
-            let details = crate::homekit_setup::load_pairing_details(&store, &code, runtime.vault()).map_err(internal)?;
             Ok(HomekitPairingResponse {
-                setup_code: details.setup_code,
-                setup_uri: details.setup_uri.ok_or_else(|| internal("no setup link"))?,
+                setup_code,
+                setup_uri,
                 paired: details.paired,
                 locked: details.locked,
+                window_open: reveal,
             })
         }).await
     }
+}
+
+fn load_homekit_details(
+    config: &DaemonConfig,
+    runtime: &IntegrationRuntime,
+) -> AdminResult<crate::homekit_setup::PairingDetails> {
+    let Some(section) = config.homekit.as_ref().filter(|section| section.enabled) else {
+        return Err(not_added("homekit"));
+    };
+    let configured = section.setup_code.trim().to_string();
+    let code = if crate::config::is_vault_handle(&configured) {
+        crate::runtime::resolve_config_secret(
+            runtime.vault(),
+            "homekit.setup_code",
+            "/adapters/homekit",
+            &configured,
+        )
+        .map_err(internal)?
+    } else {
+        configured
+    };
+    let store = config.homekit_pairing_store();
+    crate::homekit_setup::load_pairing_details(&store, &code, runtime.vault()).map_err(internal)
 }
 
 // A trailing ** includes the prefix itself. Keep found and lost on the
@@ -2527,6 +2628,85 @@ mod tests {
         let cancelled = session.response("test");
         assert_eq!(cancelled.integration, PairingIntegration::Id("hue".into()));
         assert!(cancelled.error.is_none() && cancelled.step.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn homekit_window_transitions_to_done_once_paired_and_cancel_preserves_done() {
+        use crate::runtime::{DaemonRuntime, RunningDaemon};
+        use wrath_adapter_homekit::{ControllerIdentity, HapControllerClient};
+
+        async fn start_and_pair(tag: &[u8]) -> (tempfile::TempDir, RunningDaemon, Arc<HubIntegrationAdmin>, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let hk_addr = probe.local_addr().unwrap();
+            drop(probe);
+            let config = DaemonConfig::from_toml_str_with_env(
+                &format!(
+                    r#"
+                    [daemon]
+                    data_dir = "{0}"
+                    state_db = "{0}/state.db"
+                    bind_addr = "127.0.0.1:0"
+                    root_token = "${{ROOT}}"
+                    [vault]
+                    enabled = true
+                    path = "{0}/vault.bin"
+                    passphrase = "${{KEY}}"
+                    [homekit]
+                    enabled = true
+                    bind_addr = "{1}"
+                    advertise_mdns = false
+                    "#,
+                    dir.path().display(),
+                    hk_addr,
+                ),
+                |_| Some("fixture-token-0123456789abcdef0123456789".into()),
+            )
+            .unwrap();
+            let daemon = DaemonRuntime::start(config).await.unwrap();
+            let admin = daemon.admin.upgrade().unwrap();
+            let started = admin
+                .start_pairing("homekit", AddIntegrationRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(started.status, PairingState::Waiting);
+            assert_eq!(admin.pairing(&started.pairing_id).await.unwrap().status, PairingState::Waiting);
+            let code = admin
+                .homekit_pairing()
+                .await
+                .unwrap()
+                .setup_code
+                .expect("setup code while window is open");
+            let mut hap = HapControllerClient::connect(hk_addr, ControllerIdentity::generate(tag))
+                .await
+                .unwrap();
+            hap.pair_setup(&code).await.unwrap();
+            drop(hap);
+            (dir, daemon, admin, started.pairing_id)
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            // Polling observes Done, and subsequent continue/cancel do not overwrite it.
+            let (_dir1, daemon1, admin1, id1) = start_and_pair(b"hk-done-poll").await;
+            let polled = admin1.pairing(&id1).await.unwrap();
+            assert_eq!(polled.status, PairingState::Done);
+            assert!(matches!(polled.integration, PairingIntegration::Status(ref st) if st.id == "homekit"));
+            assert_eq!(
+                admin1.continue_pairing(&id1, ContinuePairingRequest::default()).await.unwrap().status,
+                PairingState::Done
+            );
+            assert_eq!(admin1.cancel_pairing(&id1).await.unwrap().status, PairingState::Done);
+            assert_eq!(admin1.pairing(&id1).await.unwrap().status, PairingState::Done);
+            daemon1.shutdown().await.unwrap();
+
+            // Cancelling directly after pairing completes returns Done instead of Cancelled.
+            let (_dir2, daemon2, admin2, id2) = start_and_pair(b"hk-done-cancel").await;
+            assert_eq!(admin2.cancel_pairing(&id2).await.unwrap().status, PairingState::Done);
+            assert_eq!(admin2.pairing(&id2).await.unwrap().status, PairingState::Done);
+            daemon2.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

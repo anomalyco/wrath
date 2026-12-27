@@ -307,12 +307,17 @@ pub struct Pairing {
 }
 
 /// `GET /v1/integrations/homekit/pairing`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct HomekitPairing {
-    pub setup_code: String,
-    pub setup_uri: String,
-    #[serde(default)]
-    pub paired: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomekitPairing {
+    /// The pairing window is open and carries the setup code (and optional QR link).
+    Open {
+        setup_code: String,
+        setup_uri: Option<String>,
+    },
+    /// Not paired, and the pairing window is closed.
+    Closed,
+    /// Already paired with Apple Home.
+    Paired,
 }
 
 /// A refused or failed call, already in words.
@@ -417,11 +422,28 @@ pub fn settings_from(value: &Value) -> Option<IntegrationSettings> {
     serde_json::from_value(value.clone()).ok()
 }
 
-/// The Apple Home code and the data for its QR code.
+/// The Apple Home pairing state: paired, closed, or open with its code and optional QR link.
 pub fn homekit_from(value: &Value) -> Option<HomekitPairing> {
-    serde_json::from_value::<HomekitPairing>(value.clone())
-        .ok()
-        .filter(|h| !h.setup_code.is_empty())
+    #[derive(Deserialize)]
+    struct Raw {
+        #[serde(default)]
+        setup_code: Option<String>,
+        #[serde(default)]
+        setup_uri: Option<String>,
+        paired: bool,
+        #[serde(default)]
+        window_open: Option<bool>,
+    }
+    let raw: Raw = serde_json::from_value(value.clone()).ok()?;
+    if raw.paired {
+        return Some(HomekitPairing::Paired);
+    }
+    if raw.window_open == Some(false) {
+        return Some(HomekitPairing::Closed);
+    }
+    let setup_code = raw.setup_code.filter(|code| !code.trim().is_empty())?;
+    let setup_uri = raw.setup_uri.filter(|uri| !uri.trim().is_empty());
+    Some(HomekitPairing::Open { setup_code, setup_uri })
 }
 
 /// One pairing answer. On `done`, `integration` is the new integration's status object.
@@ -582,8 +604,55 @@ mod tests {
             "setup_code": "482-91-375", "setup_uri": "X-HM://0023ISYWYTOTM", "paired": false
         }))
         .unwrap();
-        assert_eq!(hk.setup_uri, "X-HM://0023ISYWYTOTM");
-        assert!(homekit_from(&json!({ "setup_code": "" , "setup_uri": "" })).is_none());
+        assert_eq!(
+            hk,
+            HomekitPairing::Open {
+                setup_code: "482-91-375".to_owned(),
+                setup_uri: Some("X-HM://0023ISYWYTOTM".to_owned()),
+            }
+        );
+        assert!(homekit_from(&json!({ "setup_code": "", "setup_uri": "" })).is_none());
+    }
+
+    #[test]
+    fn homekit_reads_closed_paired_and_open_responses() {
+        assert_eq!(
+            homekit_from(&json!({ "paired": false, "locked": false, "window_open": false })),
+            Some(HomekitPairing::Closed)
+        );
+        assert_eq!(
+            homekit_from(&json!({ "paired": true, "locked": false, "window_open": false })),
+            Some(HomekitPairing::Paired)
+        );
+        assert_eq!(
+            homekit_from(&json!({
+                "paired": false,
+                "locked": false,
+                "window_open": true,
+                "setup_code": "123-45-678",
+                "setup_uri": "X-HM://0023ISYWYTOTM"
+            })),
+            Some(HomekitPairing::Open {
+                setup_code: "123-45-678".to_owned(),
+                setup_uri: Some("X-HM://0023ISYWYTOTM".to_owned()),
+            })
+        );
+        assert_eq!(
+            homekit_from(&json!({
+                "paired": false,
+                "locked": false,
+                "window_open": true,
+                "setup_code": "123-45-678",
+                "setup_uri": ""
+            })),
+            Some(HomekitPairing::Open {
+                setup_code: "123-45-678".to_owned(),
+                setup_uri: None,
+            })
+        );
+        assert!(homekit_from(&json!({ "paired": false, "locked": false, "window_open": true })).is_none());
+        assert!(homekit_from(&json!({ "paired": false, "locked": false, "window_open": true, "setup_code": "" })).is_none());
+        assert!(homekit_from(&json!({})).is_none());
     }
 
     #[test]

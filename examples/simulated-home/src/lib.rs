@@ -506,6 +506,7 @@ pub async fn start_simulated_home(
         Arc::clone(&store),
         Arc::clone(&advertiser),
     );
+    bridge.open_pairing_window(Duration::from_secs(24 * 60 * 60));
     let mut bridge_bound = bridge.bound_addr_watcher();
 
     // 5. HTTP/SSE API with a root bearer token backed by a real capability token.

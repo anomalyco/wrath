@@ -139,10 +139,11 @@ impl IntegrationAdmin for FakeAdmin {
     async fn homekit_pairing(&self) -> AdminResult<HomekitPairingResponse> {
         self.record("homekit".into());
         Ok(HomekitPairingResponse {
-            setup_code: "482-91-375".into(),
-            setup_uri: "X-HM://0023ISYWYTOTM".into(),
+            setup_code: Some("482-91-375".into()),
+            setup_uri: Some("X-HM://0023ISYWYTOTM".into()),
             paired: false,
             locked: false,
+            window_open: true,
         })
     }
 }

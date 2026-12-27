@@ -45,7 +45,7 @@ pub use mdns::{
     HAP_CATEGORY_CAMERA, HAP_CATEGORY_DOORBELL, HAP_CATEGORY_OTHER, HAP_CATEGORY_TELEVISION,
     HAP_MDNS_SERVICE_TYPE,
 };
-pub use server::{map_rejection_to_hap_status, HomeKitBridgeConfig};
+pub use server::{map_rejection_to_hap_status, HomeKitBridgeConfig, PairingWindow};
 pub use setup_uri::{
     decode_uri, format_setup_code, parse_setup_code, setup_hash, SetupPayload, SetupUriError,
 };

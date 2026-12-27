@@ -9,7 +9,7 @@ use rune_theme_opencode::icons;
 
 use crate::integrations::IntegrationStatus;
 use crate::manage::form::{Form, FormField, SecretView};
-use crate::manage::wire::{CatalogEntry, FieldKind, IntegrationSettings};
+use crate::manage::wire::{CatalogEntry, FieldKind, HomekitPairing, IntegrationSettings};
 use crate::manage::{
     APPLE_HOME_ID, AddingScreen, Adding, AppleBack, Details, DetailsOp, DetailsScreen, FormTarget, Load, ManageMsg, PairingPhase, PairingView,
     READ_ONLY, not_addable_reason, step_titles,
@@ -1013,7 +1013,55 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
                 .then(|| outline(k, "apple-home-retry", "Retry", false, ManageMsg::OpenAppleHome));
             column = column.child(quiet_block(k, "apple-home-failed", message, retry));
         }
-        Load::Ready((pairing, pixels)) => {
+        Load::Ready((HomekitPairing::Paired, _)) => {
+            let body = col()
+                .key("apple-home-paired")
+                .w_full()
+                .px(18.0)
+                .py(18.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(icon(&icons::CHECK, 14.0).color(k.c.icon_base).a11y_hidden())
+                        .child(
+                            text("Paired with Apple Home")
+                                .font(k.ty.ui_medium)
+                                .color(k.c.text_base),
+                        ),
+                )
+                .child(muted_line(
+                    k,
+                    "apple-home-paired-note",
+                    "To pair again, remove this hub from the Home app first.",
+                ));
+            column = column.child(card(k, "apple-home-card").child(body));
+        }
+        Load::Ready((HomekitPairing::Closed, _)) => {
+            let reopen = s.manage.unavailable.is_none().then(|| {
+                outline(k, "apple-home-open", "Open pairing window", false, ManageMsg::OpenAppleHome)
+            });
+            let body = col()
+                .key("apple-home-closed")
+                .w_full()
+                .px(18.0)
+                .py(18.0)
+                .gap(10.0)
+                .child(
+                    text("Pairing window closed")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(muted_line(
+                    k,
+                    "apple-home-closed-note",
+                    "Open a new pairing window to show a code for the Home app.",
+                ))
+                .children(reopen.map(|button| row().child(button)));
+            column = column.child(card(k, "apple-home-card").child(body));
+        }
+        Load::Ready((HomekitPairing::Open { setup_code, .. }, pixels)) => {
             let narrow = k.narrow;
             let code = col()
                 .key("apple-home-code")
@@ -1022,23 +1070,19 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
                 .min_w(0.0)
                 .child(text("Setup code").font(ty_overline()).color(k.c.text_muted))
                 .child(
-                    text(&pairing.setup_code)
+                    text(setup_code.as_str())
                         .key("apple-home-code-text")
                         .font(TextStyle::new(26.0, 600.0).mono().lh(32.0).features("'tnum' 1"))
                         .color(k.c.text_base)
                         .selectable(true),
                 )
                 .child(
-                    text(if pairing.paired {
-                        "Already paired. To pair again, remove this hub from the Home app first."
-                    } else {
-                        "In the Home app, add an accessory, then scan this code with the camera. Or choose to enter the code and type the numbers."
-                    })
-                    .key("apple-home-steps")
-                    .font(k.ty.text_xsmall)
-                    .color(k.c.text_muted)
-                    .w_full()
-                    .wrap(),
+                    text("In the Home app, add an accessory, then scan this code with the camera. Or choose to enter the code and type the numbers.")
+                        .key("apple-home-steps")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
                 );
             let qr = pixels.as_ref().map(|pixels| qr_tile(k, pixels));
             let layout = if narrow {

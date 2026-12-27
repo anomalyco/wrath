@@ -70,7 +70,7 @@ use wrath_adapter_helpers::utility_meter::{MeterSource, UtilityMeterConfig};
 use wrath_adapter_helpers::{build_adapter as build_helpers_adapter, HelpersConfig};
 use wrath_adapter_homekit::{
     bind_hap_listener, Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig,
-    InMemoryAdvertiser, MdnsSdAdvertiser, MigrationOutcome, PairingStore, SlotName, UdpMdnsAdvertiser,
+    InMemoryAdvertiser, MdnsSdAdvertiser, MigrationOutcome, PairingStore, PairingWindow, SlotName, UdpMdnsAdvertiser,
     VaultPairingStore, VaultSlot, BRIDGE_PAIRINGS_SECRET_NAME,
 };
 use wrath_adapter_homekit_controller::{
@@ -536,6 +536,7 @@ pub struct IntegrationContext {
     vault_store: Option<Arc<VaultStore>>,
     ha_bridge: watch::Sender<Option<Arc<HaBridgeStartup>>>,
     homekit_listener: watch::Sender<Option<BridgeListener>>,
+    homekit_pairing_window: watch::Sender<Option<PairingWindow>>,
     /// The one store for the home's configuration tree, shared with the rooms routes.
     config_store: Option<Arc<ConfigStore>>,
     /// The hub's clock, when it runs: integrations that only report on a tick are given one as
@@ -661,6 +662,31 @@ impl IntegrationRuntime {
         self.context.vault_store.as_ref()
     }
 
+    /// Opens the running Apple Home bridge's pairing window for `ttl`, returning `false` if none is running.
+    pub(crate) fn open_homekit_pairing_window(&self, ttl: Duration) -> bool {
+        let Some(window) = self.context.homekit_pairing_window.borrow().clone() else {
+            return false;
+        };
+        window.open(ttl);
+        true
+    }
+
+    /// Closes the running Apple Home bridge's pairing window, if one is running.
+    pub(crate) fn close_homekit_pairing_window(&self) {
+        if let Some(window) = self.context.homekit_pairing_window.borrow().clone() {
+            window.close();
+        }
+    }
+
+    /// Returns `true` when the running Apple Home bridge currently has an open pairing window.
+    pub(crate) fn is_homekit_pairing_window_open(&self) -> bool {
+        self.context
+            .homekit_pairing_window
+            .borrow()
+            .as_ref()
+            .is_some_and(PairingWindow::is_open)
+    }
+
     /// The plugins installed in the data folder.
     pub(crate) fn plugins(&self) -> &Arc<crate::plugins::Plugins> {
         &self.context.plugins
@@ -697,6 +723,9 @@ impl IntegrationRuntime {
     pub(crate) async fn stop(&self, id: &str) {
         if id == BuiltinIntegration::HomeKit.id() {
             self.context.pins.clear_bridge();
+            if let Some(window) = self.context.homekit_pairing_window.send_replace(None) {
+                window.close();
+            }
         }
         // Keep the id reserved until cancellation has dropped the old supervisor's future.
         let task = self.tasks.lock().ok().and_then(|tasks| tasks.as_ref()?.get(id).cloned());
@@ -1727,6 +1756,7 @@ impl DaemonRuntime {
             vault_store: vault_store.clone(),
             ha_bridge: watch::Sender::new(None),
             homekit_listener: watch::Sender::new(None),
+            homekit_pairing_window: watch::Sender::new(None),
             config_store: config_store.clone(),
             clock_driver: clock_driver.clone(),
             started: Arc::clone(&started_principals),
@@ -2762,9 +2792,13 @@ fn start_homekit_adapter(
     };
     let adapter = HomeKitBridgeAdapter::with_listener(listener, config.clone(), pairing_store, advertiser)
         .map_err(|err| adapter_failed("homekit", err))?;
+    let pairing_window = adapter.pairing_window();
     ctx.homekit_listener.send_replace(Some(adapter.bound_addr_watcher()));
     ctx.pins.set_bridge(config);
     start_guarded_root_adapter(&ctx.supervisor, &ctx.grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
+    if let Some(previous) = ctx.homekit_pairing_window.send_replace(Some(pairing_window)) {
+        previous.close();
+    }
     Ok(())
 }
 
