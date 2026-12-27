@@ -858,8 +858,99 @@ async fn handle_thermostat(
         return Err(not_supported("thermostat", "Thermostat"));
     }
 
-    // Validate every field before writing anything so a rejected request cannot leave the
-    // thermostat half-updated.
+    let cached_mode = binding
+        .attribute(CLUSTER_THERMOSTAT, ATTR_SYSTEM_MODE)
+        .and_then(value_u64);
+    let planned = plan_thermostat_request(&desired, cached_mode)?;
+
+    // Real Matter thermostats are written with `write_attribute`; there is no
+    // SetSystemMode / SetOccupiedHeatingSetpoint command on the Thermostat cluster.
+    let command = shared.words.command_started(req.path().as_str());
+    let mut as_of = shared.words.stamp();
+    for (attribute_id, value) in planned.writes {
+        (_, as_of) = shared
+            .commands
+            .send_write(WriteAttributeArgs::new(
+                node_id,
+                endpoint_id,
+                CLUSTER_THERMOSTAT,
+                attribute_id,
+                value,
+            ))
+            .await?;
+    }
+
+    // Build the response from cached authoritative attributes plus the validated
+    // mode/setpoints just written. Requester-supplied `current_celsius` and `hvac_action`
+    // are never echoed back into a Fact or a Response.
+    let heat_setpoint_celsius = planned.heat_celsius.or_else(|| {
+        binding
+            .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_HEATING_SETPOINT)
+            .and_then(hundredths_to_celsius)
+    });
+    let cool_setpoint_celsius = planned.cool_celsius.or_else(|| {
+        binding
+            .attribute(CLUSTER_THERMOSTAT, ATTR_OCCUPIED_COOLING_SETPOINT)
+            .and_then(hundredths_to_celsius)
+    });
+    let target_celsius = planned.target_celsius.or_else(|| {
+        if planned.effective_mode == Some(SYSTEM_MODE_COOL) {
+            cool_setpoint_celsius.or(heat_setpoint_celsius)
+        } else {
+            heat_setpoint_celsius.or(cool_setpoint_celsius)
+        }
+    });
+    let state = ThermostatState {
+        mode: planned
+            .effective_mode
+            .and_then(system_mode_name)
+            .map(str::to_string),
+        target_celsius,
+        heat_setpoint_celsius,
+        cool_setpoint_celsius,
+        current_celsius: binding
+            .attribute(CLUSTER_THERMOSTAT, ATTR_LOCAL_TEMPERATURE)
+            .and_then(hundredths_to_celsius),
+        hvac_action: None,
+    };
+
+    shared
+        .words
+        .confirm(req.path().as_str(), command, as_of, || {
+            req.emit_typed_fact_caused_by(&state)
+        });
+    HandlerResponse::typed(&state)
+}
+
+#[derive(Debug)]
+struct PlannedThermostat {
+    effective_mode: Option<u64>,
+    writes: Vec<(u32, Value)>,
+    target_celsius: Option<f64>,
+    heat_celsius: Option<f64>,
+    cool_celsius: Option<f64>,
+}
+
+fn validate_thermostat_setpoint(field: &str, value: f64) -> SdkResult<f64> {
+    if !value.is_finite() || !(-50.0..=100.0).contains(&value) {
+        return Err(SdkError::handler(
+            "invalid_setpoint",
+            format!("{field} must be finite and in -50.0..=100.0, got {value}"),
+        ));
+    }
+    Ok(value)
+}
+
+fn celsius_to_hundredths(value: f64) -> i16 {
+    (value * 100.0).round() as i16
+}
+
+/// Validates every requested thermostat field before any write so a rejected request
+/// cannot leave the thermostat half-updated.
+fn plan_thermostat_request(
+    desired: &ThermostatState,
+    cached_mode: Option<u64>,
+) -> SdkResult<PlannedThermostat> {
     let requested_mode = match desired.mode.as_deref() {
         Some(mode) => Some(system_mode_value(mode).ok_or_else(|| {
             SdkError::handler(
@@ -870,90 +961,71 @@ async fn handle_thermostat(
         None => None,
     };
 
-    let requested_target = match desired.target_celsius {
-        Some(target) => {
-            if !target.is_finite() || !(-50.0..=100.0).contains(&target) {
-                return Err(SdkError::handler(
-                    "invalid_setpoint",
-                    format!("target_celsius must be finite and in -50.0..=100.0, got {target}"),
-                ));
-            }
-            Some(((target * 100.0).round() as i16, target))
-        }
-        None => None,
+    let target = desired
+        .target_celsius
+        .map(|value| validate_thermostat_setpoint("target_celsius", value))
+        .transpose()?;
+    let heat = desired
+        .heat_setpoint_celsius
+        .map(|value| validate_thermostat_setpoint("heat_setpoint_celsius", value))
+        .transpose()?;
+    let cool = desired
+        .cool_setpoint_celsius
+        .map(|value| validate_thermostat_setpoint("cool_setpoint_celsius", value))
+        .transpose()?;
+
+    let effective_mode = requested_mode.or(cached_mode);
+    let (heat_celsius, cool_celsius) = if effective_mode == Some(SYSTEM_MODE_COOL) {
+        let merged_cool = schemas::resolve_thermostat_setpoint(
+            "cool_setpoint_celsius",
+            cool,
+            "target_celsius",
+            target,
+        )
+        .map_err(|message| SdkError::handler("invalid_setpoint", message))?;
+        (heat, merged_cool)
+    } else {
+        let merged_heat = schemas::resolve_thermostat_setpoint(
+            "heat_setpoint_celsius",
+            heat,
+            "target_celsius",
+            target,
+        )
+        .map_err(|message| SdkError::handler("invalid_setpoint", message))?;
+        (merged_heat, cool)
     };
 
-    if requested_mode.is_none() && requested_target.is_none() {
-        return Err(SdkError::handler(
-            "empty_request",
-            "thermostat request must include mode and/or target_celsius",
+    let mut writes = Vec::with_capacity(3);
+    if let Some(mode) = requested_mode {
+        writes.push((ATTR_SYSTEM_MODE, json!(mode)));
+    }
+    if let Some(celsius) = heat_celsius {
+        writes.push((
+            ATTR_OCCUPIED_HEATING_SETPOINT,
+            json!(celsius_to_hundredths(celsius)),
+        ));
+    }
+    if let Some(celsius) = cool_celsius {
+        writes.push((
+            ATTR_OCCUPIED_COOLING_SETPOINT,
+            json!(celsius_to_hundredths(celsius)),
         ));
     }
 
-    let effective_mode = requested_mode.or_else(|| {
-        binding
-            .attribute(CLUSTER_THERMOSTAT, ATTR_SYSTEM_MODE)
-            .and_then(value_u64)
-    });
-
-    // Real Matter thermostats are written with `write_attribute`; there is no
-    // SetSystemMode / SetOccupiedHeatingSetpoint command on the Thermostat cluster.
-    let command = shared.words.command_started(req.path().as_str());
-    let mut as_of = shared.words.stamp();
-    if let Some(mode) = requested_mode {
-        (_, as_of) = shared
-            .commands
-            .send_write(WriteAttributeArgs::new(
-                node_id,
-                endpoint_id,
-                CLUSTER_THERMOSTAT,
-                ATTR_SYSTEM_MODE,
-                json!(mode),
-            ))
-            .await?;
+    if writes.is_empty() {
+        return Err(SdkError::handler(
+            "empty_request",
+            "thermostat request must include mode and/or a setpoint",
+        ));
     }
 
-    if let Some((raw_setpoint, _)) = requested_target {
-        let attribute_id = if effective_mode == Some(SYSTEM_MODE_COOL) {
-            ATTR_OCCUPIED_COOLING_SETPOINT
-        } else {
-            ATTR_OCCUPIED_HEATING_SETPOINT
-        };
-        (_, as_of) = shared
-            .commands
-            .send_write(WriteAttributeArgs::new(
-                node_id,
-                endpoint_id,
-                CLUSTER_THERMOSTAT,
-                attribute_id,
-                json!(raw_setpoint),
-            ))
-            .await?;
-    }
-
-    // Build the response from cached authoritative attributes plus the validated
-    // mode/setpoint just written. Requester-supplied `current_celsius` and `hvac_action`
-    // are never echoed back into a Fact or a Response.
-    let mut state = ThermostatState {
-        mode: effective_mode
-            .and_then(system_mode_name)
-            .map(str::to_string),
-        target_celsius: requested_target.map(|(_, celsius)| celsius),
-        current_celsius: binding
-            .attribute(CLUSTER_THERMOSTAT, ATTR_LOCAL_TEMPERATURE)
-            .and_then(hundredths_to_celsius),
-        ..ThermostatState::default()
-    };
-    if state.target_celsius.is_none() {
-        state.target_celsius = binding.target_celsius(effective_mode);
-    }
-
-    shared
-        .words
-        .confirm(req.path().as_str(), command, as_of, || {
-            req.emit_typed_fact_caused_by(&state)
-        });
-    HandlerResponse::typed(&state)
+    Ok(PlannedThermostat {
+        effective_mode,
+        writes,
+        target_celsius: target,
+        heat_celsius,
+        cool_celsius,
+    })
 }
 
 fn ensure_available(binding: &EndpointBinding) -> SdkResult<()> {
@@ -2078,5 +2150,106 @@ mod tests {
         ));
         drop(current);
         assert!(matches!(snapshot.borrow().1, MatterLink::Idle));
+    }
+
+    #[test]
+    fn thermostat_plan_supports_heat_and_cool_setpoints_and_aliases() {
+        let plan = |payload: Value, cached_mode: Option<u64>| {
+            let desired: ThermostatState =
+                serde_json::from_value(payload).expect("valid thermostat payload");
+            plan_thermostat_request(&desired, cached_mode)
+        };
+
+        assert_eq!(
+            plan(json!({ "heat_celsius": 19.5 }), Some(SYSTEM_MODE_COOL))
+                .expect("heat alias")
+                .writes,
+            vec![(ATTR_OCCUPIED_HEATING_SETPOINT, json!(1950))]
+        );
+        assert_eq!(
+            plan(json!({ "cool_celsius": 24.5 }), Some(SYSTEM_MODE_HEAT))
+                .expect("cool alias")
+                .writes,
+            vec![(ATTR_OCCUPIED_COOLING_SETPOINT, json!(2450))]
+        );
+
+        assert_eq!(
+            plan(
+                json!({
+                    "mode": "auto",
+                    "heat_setpoint_celsius": 19.0,
+                    "heat_celsius": 19.0,
+                    "cool_setpoint_celsius": 24.0,
+                    "cool_celsius": 24.0
+                }),
+                None,
+            )
+            .expect("matching pair with mode")
+            .writes,
+            vec![
+                (ATTR_SYSTEM_MODE, json!(SYSTEM_MODE_AUTO)),
+                (ATTR_OCCUPIED_HEATING_SETPOINT, json!(1900)),
+                (ATTR_OCCUPIED_COOLING_SETPOINT, json!(2400)),
+            ]
+        );
+        assert_eq!(
+            plan(json!({ "mode": "cool", "cool_celsius": 22.0 }), None)
+                .expect("mode + cool alias")
+                .writes,
+            vec![
+                (ATTR_SYSTEM_MODE, json!(SYSTEM_MODE_COOL)),
+                (ATTR_OCCUPIED_COOLING_SETPOINT, json!(2200)),
+            ]
+        );
+
+        assert_eq!(
+            plan(
+                json!({ "target_celsius": 21.0, "cool_setpoint_celsius": 21.0 }),
+                Some(SYSTEM_MODE_COOL),
+            )
+            .expect("matching target and cool")
+            .writes,
+            vec![(ATTR_OCCUPIED_COOLING_SETPOINT, json!(2100))]
+        );
+        assert_eq!(
+            plan(
+                json!({ "target_celsius": 21.0, "heat_setpoint_celsius": 22.0 }),
+                Some(SYSTEM_MODE_HEAT),
+            )
+            .unwrap_err()
+            .error_code(),
+            "invalid_setpoint"
+        );
+        assert!(serde_json::from_value::<ThermostatState>(json!({
+            "heat_setpoint_celsius": 19.0,
+            "heat_celsius": 20.0
+        }))
+        .is_err());
+
+        for bad in [
+            json!({ "heat_celsius": 100.5 }),
+            json!({ "cool_setpoint_celsius": -50.5 }),
+        ] {
+            assert_eq!(
+                plan(bad, None).unwrap_err().error_code(),
+                "invalid_setpoint"
+            );
+        }
+        assert_eq!(
+            plan_thermostat_request(
+                &ThermostatState {
+                    heat_setpoint_celsius: Some(f64::NAN),
+                    ..ThermostatState::default()
+                },
+                None,
+            )
+            .unwrap_err()
+            .error_code(),
+            "invalid_setpoint"
+        );
+        assert_eq!(
+            plan(json!({}), None).unwrap_err().error_code(),
+            "empty_request"
+        );
     }
 }

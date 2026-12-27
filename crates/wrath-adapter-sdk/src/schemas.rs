@@ -1275,20 +1275,95 @@ impl TypedSchema for CoverState {
 }
 
 /// Payload for `thermostat@1`.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct ThermostatState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target_celsius: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub heat_setpoint_celsius: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cool_setpoint_celsius: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub current_celsius: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hvac_action: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawThermostatState {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    target_celsius: Option<f64>,
+    #[serde(default)]
+    heat_setpoint_celsius: Option<f64>,
+    #[serde(default)]
+    heat_celsius: Option<f64>,
+    #[serde(default)]
+    cool_setpoint_celsius: Option<f64>,
+    #[serde(default)]
+    cool_celsius: Option<f64>,
+    #[serde(default)]
+    current_celsius: Option<f64>,
+    #[serde(default)]
+    hvac_action: Option<String>,
+}
+
+/// Resolves a canonical thermostat setpoint paired with a legacy alias or second spelling.
+///
+/// Accepts either value alone, accepts both when they are equal finite numbers, and
+/// returns an error when either supplied value is non-finite or the two disagree.
+pub fn resolve_thermostat_setpoint(
+    canonical_name: &str,
+    canonical: Option<f64>,
+    alias_name: &str,
+    alias: Option<f64>,
+) -> Result<Option<f64>, String> {
+    for (name, value) in [(canonical_name, canonical), (alias_name, alias)] {
+        if let Some(value) = value.filter(|v| !v.is_finite()) {
+            return Err(format!("{name} must be finite, got {value}"));
+        }
+    }
+    match (canonical, alias) {
+        (Some(c), Some(a)) if c != a => Err(format!(
+            "conflicting thermostat setpoints: {canonical_name}={c} != {alias_name}={a}"
+        )),
+        (Some(c), _) => Ok(Some(c)),
+        (None, a) => Ok(a),
+    }
+}
+
+impl<'de> Deserialize<'de> for ThermostatState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawThermostatState::deserialize(deserializer)?;
+        let heat_setpoint_celsius = resolve_thermostat_setpoint(
+            "heat_setpoint_celsius",
+            raw.heat_setpoint_celsius,
+            "heat_celsius",
+            raw.heat_celsius,
+        )
+        .map_err(serde::de::Error::custom)?;
+        let cool_setpoint_celsius = resolve_thermostat_setpoint(
+            "cool_setpoint_celsius",
+            raw.cool_setpoint_celsius,
+            "cool_celsius",
+            raw.cool_celsius,
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            mode: raw.mode,
+            target_celsius: raw.target_celsius,
+            heat_setpoint_celsius,
+            cool_setpoint_celsius,
+            current_celsius: raw.current_celsius,
+            hvac_action: raw.hvac_action,
+        })
+    }
 }
 
 impl TypedSchema for ThermostatState {
@@ -1492,6 +1567,79 @@ mod tests {
             assert!(
                 parse_color_payload(&bad).is_err(),
                 "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn thermostat_state_accepts_heat_and_cool_celsius_aliases() {
+        let parsed: ThermostatState = serde_json::from_str(
+            r#"{"mode":"auto","heat_celsius":19.0,"cool_celsius":24.0}"#,
+        )
+        .expect("thermostat aliases deserialize");
+        assert_eq!(parsed.mode.as_deref(), Some("auto"));
+        assert_eq!(parsed.heat_setpoint_celsius, Some(19.0));
+        assert_eq!(parsed.cool_setpoint_celsius, Some(24.0));
+        assert_eq!(
+            serde_json::to_value(&parsed).expect("thermostat serializes"),
+            json!({
+                "mode": "auto",
+                "heat_setpoint_celsius": 19.0,
+                "cool_setpoint_celsius": 24.0
+            })
+        );
+    }
+
+    #[test]
+    fn thermostat_state_reconciles_canonical_and_alias_setpoints() {
+        for raw in [
+            r#"{"mode":"auto","heat_setpoint_celsius":19.0,"cool_setpoint_celsius":24.0}"#,
+            r#"{"mode":"auto","heat_celsius":19.0,"cool_celsius":24.0}"#,
+            r#"{"mode":"auto","heat_setpoint_celsius":19.0,"heat_celsius":19.0,"cool_setpoint_celsius":24.0,"cool_celsius":24.0}"#,
+            r#"{"mode":"auto","heat_setpoint_celsius":19.0,"heat_celsius":null,"cool_setpoint_celsius":null,"cool_celsius":24.0}"#,
+        ] {
+            let parsed: ThermostatState =
+                serde_json::from_str(raw).unwrap_or_else(|err| panic!("failed on {raw}: {err}"));
+            assert_eq!(parsed.heat_setpoint_celsius, Some(19.0), "{raw}");
+            assert_eq!(parsed.cool_setpoint_celsius, Some(24.0), "{raw}");
+            assert_eq!(
+                serde_json::to_value(&parsed).expect("thermostat serializes"),
+                json!({
+                    "mode": "auto",
+                    "heat_setpoint_celsius": 19.0,
+                    "cool_setpoint_celsius": 24.0
+                }),
+                "{raw}"
+            );
+        }
+
+        for conflicting in [
+            r#"{"heat_setpoint_celsius":19.0,"heat_celsius":19.5}"#,
+            r#"{"cool_setpoint_celsius":24.0,"cool_celsius":24.001}"#,
+            r#"{"heat_setpoint_celsius":19.0,"heat_celsius":19.0,"cool_setpoint_celsius":24.0,"cool_celsius":23.0}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ThermostatState>(conflicting).is_err(),
+                "expected conflict error for {conflicting}"
+            );
+        }
+
+        for (canonical, alias) in [
+            (Some(f64::NAN), Some(f64::NAN)),
+            (Some(19.0), Some(f64::NAN)),
+            (Some(f64::NAN), None),
+            (Some(f64::INFINITY), Some(f64::INFINITY)),
+            (None, Some(f64::NEG_INFINITY)),
+        ] {
+            assert!(
+                resolve_thermostat_setpoint(
+                    "heat_setpoint_celsius",
+                    canonical,
+                    "heat_celsius",
+                    alias,
+                )
+                .is_err(),
+                "expected non-finite error for ({canonical:?}, {alias:?})"
             );
         }
     }

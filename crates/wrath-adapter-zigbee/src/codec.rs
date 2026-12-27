@@ -992,7 +992,8 @@ impl ZigbeeCodec {
             });
         }
 
-        let payload = encode_capability_command(capability, &command.payload)?;
+        let cached_mode = field_str(&device.fields, "system_mode").and_then(thermostat_mode);
+        let payload = encode_capability_command(capability, &command.payload, cached_mode)?;
         let body = serde_json::to_vec(&payload).map_err(|err| AlgebraError::Encode {
             message: err.to_string(),
         })?;
@@ -1582,6 +1583,8 @@ pub fn capability_for_property(property: &str) -> Option<ZigbeeCapability> {
         "tilt" => Some(ZigbeeCapability::Blind),
         "current_heating_setpoint"
         | "occupied_heating_setpoint"
+        | "current_cooling_setpoint"
+        | "occupied_cooling_setpoint"
         | "local_temperature"
         | "system_mode"
         | "running_state"
@@ -2033,21 +2036,22 @@ fn thermostat_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     if let Some(current) = field_f64(fields, "local_temperature") {
         out.insert("current_celsius".to_string(), json!(current));
     }
-    if let Some(target) = field_f64(fields, "current_heating_setpoint")
-        .or_else(|| field_f64(fields, "occupied_heating_setpoint"))
-    {
+    let mode = field_str(fields, "system_mode").and_then(thermostat_mode);
+    let heating = field_f64(fields, "current_heating_setpoint")
+        .or_else(|| field_f64(fields, "occupied_heating_setpoint"));
+    let cooling = field_f64(fields, "current_cooling_setpoint")
+        .or_else(|| field_f64(fields, "occupied_cooling_setpoint"));
+    let target = if mode == Some("cool") { cooling.or(heating) } else { heating.or(cooling) };
+    if let Some(target) = target {
         out.insert("target_celsius".to_string(), json!(target));
     }
-    if let Some(mode) = field_str(fields, "system_mode").and_then(thermostat_mode) {
+    if let Some(mode) = mode {
         out.insert("mode".to_string(), json!(mode));
     }
     if let Some(action) = field_str(fields, "running_state").and_then(thermostat_action) {
         out.insert("hvac_action".to_string(), json!(action));
     }
-    if out.is_empty() {
-        return None;
-    }
-    Some(Value::Object(out))
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 /// Normalizes a thermostat mode word, dropping anything unrecognised.
@@ -2171,6 +2175,7 @@ fn round1(value: f64) -> f64 {
 fn encode_capability_command(
     capability: ZigbeeCapability,
     payload: &Value,
+    cached_mode: Option<&str>,
 ) -> Result<Value, AlgebraError> {
     match capability {
         ZigbeeCapability::Switch | ZigbeeCapability::Outlet => {
@@ -2291,7 +2296,11 @@ fn encode_capability_command(
             let mode = payload
                 .get("mode")
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(|raw| {
+                    thermostat_mode(raw)
+                        .ok_or_else(|| unsupported(format!("unsupported thermostat mode '{raw}'")))
+                })
+                .transpose()?;
             if target.is_none() && mode.is_none() {
                 return Err(unsupported(
                     "a thermostat command requires 'target_celsius' and/or 'mode'",
@@ -2306,12 +2315,14 @@ fn encode_capability_command(
                         "target_celsius must be within {MIN_SETPOINT_CELSIUS}..={MAX_SETPOINT_CELSIUS}"
                     )));
                 }
-                out.insert("current_heating_setpoint".to_string(), json!(target));
-            }
-            if let Some(mode) = mode {
-                let Some(word) = thermostat_mode(&mode) else {
-                    return Err(unsupported(format!("unsupported thermostat mode '{mode}'")));
+                let key = if mode.or(cached_mode) == Some("cool") {
+                    "current_cooling_setpoint"
+                } else {
+                    "current_heating_setpoint"
                 };
+                out.insert(key.to_string(), json!(target));
+            }
+            if let Some(word) = mode {
                 out.insert("system_mode".to_string(), json!(word));
             }
             Ok(Value::Object(out))
@@ -2706,14 +2717,15 @@ mod tests {
     fn canonical_colours_and_dual_temperature_encode() {
         for value in [json!({"hex":"#00ff00"}), json!({"r":0,"g":255,"b":0})] {
             assert_eq!(
-                encode_capability_command(ZigbeeCapability::Color, &value).unwrap(),
+                encode_capability_command(ZigbeeCapability::Color, &value, None).unwrap(),
                 json!({"color":{"hue":120.0,"saturation":100.0}})
             );
         }
         assert_eq!(
             encode_capability_command(
                 ZigbeeCapability::ColorTemp,
-                &json!({"mireds":250,"kelvin":5000})
+                &json!({"mireds":250,"kelvin":5000}),
+                None
             )
             .unwrap(),
             json!({"color_temp":250})
@@ -3671,6 +3683,90 @@ mod tests {
             ),
             Err(AlgebraError::UnsupportedCommand { .. })
         ));
+    }
+
+    #[test]
+    fn thermostat_routes_cool_mode_to_cooling_setpoint() {
+        let mut fields = BTreeMap::from([
+            ("current_heating_setpoint".to_string(), json!(19.0)),
+            ("current_cooling_setpoint".to_string(), json!(24.0)),
+            ("system_mode".to_string(), json!("cool")),
+        ]);
+        assert_eq!(
+            capability_state(ZigbeeCapability::Thermostat, &fields),
+            Some(json!({ "target_celsius": 24.0, "mode": "cool" }))
+        );
+        fields.remove("current_cooling_setpoint");
+        fields.insert("occupied_cooling_setpoint".to_string(), json!(23.5));
+        assert_eq!(
+            capability_state(ZigbeeCapability::Thermostat, &fields),
+            Some(json!({ "target_celsius": 23.5, "mode": "cool" }))
+        );
+        fields.insert("system_mode".to_string(), json!("heat"));
+        assert_eq!(
+            capability_state(ZigbeeCapability::Thermostat, &fields),
+            Some(json!({ "target_celsius": 19.0, "mode": "heat" }))
+        );
+        assert!(capabilities_from_fields(&BTreeMap::from([(
+            "current_cooling_setpoint".to_string(),
+            json!(22.0),
+        )]))
+        .contains(&ZigbeeCapability::Thermostat));
+
+        let mut state = ZigbeeState::default();
+        state.devices.insert(
+            "hall".to_string(),
+            ZigbeeDevice {
+                friendly_name: "hall".to_string(),
+                slug: "hall".to_string(),
+                capabilities: BTreeSet::from([ZigbeeCapability::Thermostat]),
+                ..ZigbeeDevice::default()
+            },
+        );
+        state.slugs.insert("hall".to_string(), "hall".to_string());
+
+        let encode = |state: &ZigbeeState, payload: Value| {
+            let published = codec()
+                .encode_command(
+                    state,
+                    &key("hall/thermostat"),
+                    command(THERMOSTAT_SCHEMA_TAG, payload),
+                )
+                .expect("command encodes");
+            serde_json::from_slice::<Value>(&published.payload).expect("json")
+        };
+
+        assert_eq!(
+            encode(&state, json!({ "mode": "cool", "target_celsius": 22.0 })),
+            json!({ "current_cooling_setpoint": 22.0, "system_mode": "cool" })
+        );
+        assert_eq!(
+            encode(&state, json!({ "mode": "heat", "target_celsius": 20.0 })),
+            json!({ "current_heating_setpoint": 20.0, "system_mode": "heat" })
+        );
+        assert_eq!(
+            encode(&state, json!({ "target_celsius": 21.5 })),
+            json!({ "current_heating_setpoint": 21.5 })
+        );
+
+        let (cool_state, _) = codec()
+            .decode_frame(
+                &state,
+                ZigbeeFrame {
+                    topic: "zigbee2mqtt/hall".to_string(),
+                    payload: br#"{"system_mode":"cool"}"#.to_vec(),
+                    retained: false,
+                },
+            )
+            .expect("cool report decodes");
+        assert_eq!(
+            encode(&cool_state, json!({ "target_celsius": 21.5 })),
+            json!({ "current_cooling_setpoint": 21.5 })
+        );
+        assert_eq!(
+            encode(&cool_state, json!({ "mode": "heat", "target_celsius": 20.0 })),
+            json!({ "current_heating_setpoint": 20.0, "system_mode": "heat" })
+        );
     }
 
     #[test]

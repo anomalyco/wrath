@@ -273,6 +273,14 @@ pub fn encode_command(
     capability: ZigbeeCapability,
     payload: &Value,
 ) -> Result<Vec<NativeZclAction>, ProjectionError> {
+    encode_capability_command(capability, payload, None)
+}
+
+fn encode_capability_command(
+    capability: ZigbeeCapability,
+    payload: &Value,
+    cached_mode: Option<SystemMode>,
+) -> Result<Vec<NativeZclAction>, ProjectionError> {
     match capability {
         ZigbeeCapability::Switch => {
             let on = required_bool(payload, "on")?;
@@ -477,7 +485,7 @@ pub fn encode_command(
                 let raw = (celsius * 100.0).round() as i16;
                 let centi = Centidegrees::new(raw)
                     .map_err(|err| ProjectionError::UnsupportedCommand(err.to_string()))?;
-                let attr_id = match mode {
+                let attr_id = match mode.or(cached_mode) {
                     Some(SystemMode::Cool | SystemMode::Precooling) => {
                         THERMOSTAT_ATTR_OCCUPIED_COOLING_SETPOINT
                     }
@@ -1013,7 +1021,7 @@ impl NativeProjector {
             }
             encode_identify_command(payload)?
         } else {
-            encode_command(capability, payload)?
+            encode_capability_command(capability, payload, device.thermostat.system_mode)?
         };
         Ok(ResolvedCommand {
             eui64,
@@ -2039,6 +2047,101 @@ mod tests {
         .is_ok());
         assert!(
             encode_command(ZigbeeCapability::Temperature, &json!({ "celsius": 20.0 })).is_err()
+        );
+    }
+
+    #[test]
+    fn thermostat_routes_cool_and_cached_cool_to_cooling_setpoint() {
+        let mut projector = NativeProjector::new();
+        let dev = eui("00:12:4b:00:01:02:03:99");
+        let addr = node(0x2099);
+        let key = ThingKey::new(format!("{}/thermostat", device_slug(dev))).expect("key");
+        let tag = SchemaTag::new("thermostat@1").expect("tag");
+        interview(&mut projector, dev, addr, ep(1), vec![clusters::THERMOSTAT]);
+
+        let cool = projector
+            .resolve_command(&key, &tag, &json!({ "mode": "cool", "target_celsius": 22.0 }))
+            .expect("cool cmd");
+        assert_eq!(
+            cool.actions,
+            vec![NativeZclAction::WriteAttributes {
+                cluster: clusters::THERMOSTAT,
+                records: vec![
+                    AttributeRecord {
+                        id: THERMOSTAT_ATTR_SYSTEM_MODE,
+                        value: ZclValue::Enum8(SystemMode::Cool.to_u8()),
+                    },
+                    AttributeRecord {
+                        id: THERMOSTAT_ATTR_OCCUPIED_COOLING_SETPOINT,
+                        value: ZclValue::Int16(2200),
+                    },
+                ],
+            }]
+        );
+
+        let heat = projector
+            .resolve_command(&key, &tag, &json!({ "mode": "heat", "target_celsius": 20.0 }))
+            .expect("heat cmd");
+        assert_eq!(
+            heat.actions,
+            vec![NativeZclAction::WriteAttributes {
+                cluster: clusters::THERMOSTAT,
+                records: vec![
+                    AttributeRecord {
+                        id: THERMOSTAT_ATTR_SYSTEM_MODE,
+                        value: ZclValue::Enum8(SystemMode::Heat.to_u8()),
+                    },
+                    AttributeRecord {
+                        id: THERMOSTAT_ATTR_OCCUPIED_HEATING_SETPOINT,
+                        value: ZclValue::Int16(2000),
+                    },
+                ],
+            }]
+        );
+
+        projector.apply_event(&CoordinatorEvent::AttributeReport {
+            node: addr,
+            eui64: Some(dev),
+            endpoint: ep(1),
+            cluster: clusters::THERMOSTAT,
+            attributes: vec![AttributeRecord {
+                id: THERMOSTAT_ATTR_SYSTEM_MODE,
+                value: ZclValue::Enum8(SystemMode::Cool.to_u8()),
+            }],
+        });
+
+        let target_only = projector
+            .resolve_command(&key, &tag, &json!({ "target_celsius": 21.5 }))
+            .expect("cached cool target cmd");
+        assert_eq!(
+            target_only.actions,
+            vec![NativeZclAction::WriteAttributes {
+                cluster: clusters::THERMOSTAT,
+                records: vec![AttributeRecord {
+                    id: THERMOSTAT_ATTR_OCCUPIED_COOLING_SETPOINT,
+                    value: ZclValue::Int16(2150),
+                }],
+            }]
+        );
+
+        let override_heat = projector
+            .resolve_command(&key, &tag, &json!({ "mode": "heat", "target_celsius": 20.0 }))
+            .expect("override heat cmd");
+        assert_eq!(
+            override_heat.actions,
+            vec![NativeZclAction::WriteAttributes {
+                cluster: clusters::THERMOSTAT,
+                records: vec![
+                    AttributeRecord {
+                        id: THERMOSTAT_ATTR_SYSTEM_MODE,
+                        value: ZclValue::Enum8(SystemMode::Heat.to_u8()),
+                    },
+                    AttributeRecord {
+                        id: THERMOSTAT_ATTR_OCCUPIED_HEATING_SETPOINT,
+                        value: ZclValue::Int16(2000),
+                    },
+                ],
+            }]
         );
     }
 
