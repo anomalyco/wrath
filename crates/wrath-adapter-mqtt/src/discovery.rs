@@ -869,11 +869,11 @@ pub fn validate_concrete_mqtt_topic(field: &str, topic: &str) -> Result<(), Disc
             reason: "topic must not be empty".to_string(),
         });
     }
-    if topic.contains('#') || topic.contains('+') || topic.contains('\0') {
+    if topic.contains(['#', '+', '\0', '\r', '\n']) {
         return Err(DiscoveryParseError::InvalidTopic {
             field: field.to_string(),
             topic: topic.to_string(),
-            reason: "MQTT wildcards ('#', '+') and NUL bytes are forbidden in per-Thing topics"
+            reason: "MQTT wildcards ('#', '+') and NUL/CR/LF bytes are forbidden in per-Thing topics"
                 .to_string(),
         });
     }

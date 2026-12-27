@@ -197,11 +197,16 @@ pub fn schemas_for_config(
     }
     emitted.extend(traits_emitted);
     emitted.push(sdk::adapter_error());
-    let mut accepted = traits_accepted;
+    let mut accepted: Vec<SchemaName> = traits_accepted
+        .into_iter()
+        .filter(|schema| crate::policy::is_schema_writable(config, schema))
+        .collect();
     if legacy && !config.component.is_critical() {
         let (_, old_accepted) = schemas_for_component(config.component);
         for schema in old_accepted {
-            if crate::codec::is_legacy_request(&schema) {
+            if crate::codec::is_legacy_request(&schema)
+                && crate::policy::is_schema_writable(config, &schema)
+            {
                 accepted.push(schema.clone());
                 if let Some(resp) = response_schema_for_component(config.component) {
                     if !emitted.contains(&resp) {

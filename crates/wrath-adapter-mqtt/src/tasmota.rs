@@ -216,7 +216,7 @@ impl TasmotaDevice {
         if !out.ends_with('/') {
             out.push('/');
         }
-        if out.contains('%') || out.contains('#') || out.contains('+') || out.starts_with('/') {
+        if out.contains(['%', '#', '+', '\0', '\r', '\n']) || out.starts_with('/') {
             return Err(TasmotaError::BadTopic(out));
         }
         Ok(out)

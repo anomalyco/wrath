@@ -75,8 +75,21 @@ fn setup_bus_and_adapter() -> (
     let sup = Supervisor::new(Arc::clone(&bus));
     let broker = MockMqttBroker::new();
     let transport = broker.connect_client();
+    let cfg = MqttAdapterConfig {
+        allowed_command_topics: [
+            "zigbee2mqtt/#",
+            "tasmota/#",
+            "zwave/#",
+            "shellies/#",
+            "esphome/#",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        ..MqttAdapterConfig::default()
+    };
     let adapter = Arc::new(MqttAdapter::new(
-        MqttAdapterConfig::default(),
+        cfg,
         Arc::clone(&transport) as Arc<dyn wrath_adapter_mqtt::MqttTransport>,
     ));
 
@@ -703,6 +716,7 @@ async fn rejects_unique_id_takeover_wildcard_topics_and_enforces_entity_cap() {
     let transport = broker.connect_client();
     let cfg = MqttAdapterConfig {
         max_mounted_things: 2,
+        allowed_command_topics: vec!["legit/#".into(), "attacker/#".into()],
         ..MqttAdapterConfig::default()
     };
     let adapter = Arc::new(MqttAdapter::new(

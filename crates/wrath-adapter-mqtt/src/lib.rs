@@ -15,6 +15,7 @@
 pub mod adapter;
 pub mod codec;
 pub mod discovery;
+pub mod policy;
 pub mod schemas;
 pub mod tasmota;
 pub mod template;
@@ -25,6 +26,10 @@ pub use adapter::{
     DEFAULT_MAX_RETIRED_PATHS, DEFAULT_TASMOTA_DISCOVERY_PREFIX,
 };
 pub use codec::{CommandError, Encoded, LightCaps, Projection};
+pub use policy::{
+    command_topics, is_command_topic_allowed, is_critical_binding, is_critical_component,
+    is_valid_command_topic_filter,
+};
 pub use discovery::{
     parse_device_discovery, AvailabilityMode, AvailabilityTopicConfig, DeviceComponentEntry,
     DeviceDiscoveryTopic, DeviceMetadata, DiscoveryComponent, DiscoveryConfig,

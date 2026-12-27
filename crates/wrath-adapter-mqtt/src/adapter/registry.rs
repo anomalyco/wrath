@@ -12,6 +12,16 @@ enum AvailabilityState {
 }
 
 impl ActiveBinding {
+    pub(super) fn is_critical(&self) -> bool {
+        policy::is_critical_binding(&self.config, &self.emitted, &self.accepted)
+    }
+
+    pub(super) fn all_command_topics(&self) -> BTreeSet<String> {
+        let mut topics = self.raw_command_topics.clone();
+        topics.extend(policy::command_topics(&self.config));
+        topics
+    }
+
     pub(super) fn available(&self) -> Option<bool> {
         match self.availability {
             AvailabilityState::Unknown => None,
@@ -39,6 +49,9 @@ pub(super) struct ActiveBinding {
     pub(super) thing_id: ThingId,
     pub(super) path: Path,
     pub(super) config: DiscoveryConfig,
+    /// Command topics declared before policy filtering so grouped downgrade checks still detect
+    /// overlap when outbound command topics are stripped by policy.
+    pub(super) raw_command_topics: BTreeSet<String>,
     pub(super) emitted: Vec<SchemaName>,
     /// The schemas this Thing takes requests on.
     pub(super) accepted: Vec<SchemaName>,
@@ -53,6 +66,18 @@ struct RetiredMount {
     unique_id: String,
     topic_key: String,
     thing_id: ThingId,
+    was_critical: bool,
+}
+
+impl RetiredMount {
+    fn is_critical(&self) -> bool {
+        self.was_critical
+            || self
+                .emitted
+                .iter()
+                .chain(self.accepted.iter())
+                .any(policy::is_critical_schema)
+    }
 }
 
 enum MountState {
@@ -106,6 +131,27 @@ impl RegistryState {
             MountState::Active(binding) => Some(binding),
             MountState::Retired(_) => None,
         }
+    }
+
+    pub(super) fn active_by_topic_key(&self, key: &str) -> Option<&ActiveBinding> {
+        self.active(self.topic_key_to_unique_id.get(key)?)
+    }
+
+    /// Snapshot of `group`'s current keys, or `None` when tracking a new non-empty group would
+    /// exceed `limit`.
+    pub(super) fn plan_group(
+        &self,
+        group: &str,
+        has_entries: bool,
+        limit: usize,
+    ) -> Option<BTreeSet<String>> {
+        if let Some(existing) = self.groups.get(group) {
+            return Some(existing.clone());
+        }
+        if has_entries && self.groups.len() >= limit {
+            return None;
+        }
+        Some(BTreeSet::new())
     }
 
     fn active_mut(&mut self, uid: &str) -> Option<&mut ActiveBinding> {
@@ -163,7 +209,7 @@ impl RegistryState {
                         "topic": msg.topic,
                     }),
                     principal.clone(),
-                    Origin::Adapter,
+                    Origin::ExternalUntrusted,
                 ));
             }
 
@@ -182,7 +228,7 @@ impl RegistryState {
                     projection.schema,
                     projection.payload,
                     principal.clone(),
-                    Origin::Adapter,
+                    Origin::ExternalUntrusted,
                 ));
             }
         }
@@ -191,6 +237,25 @@ impl RegistryState {
 
     pub(super) fn mounted(&self) -> impl Iterator<Item = &ActiveBinding> {
         self.by_unique_id.keys().filter_map(|uid| self.active(uid))
+    }
+
+    pub(super) fn critical_command_topics(&self) -> BTreeSet<String> {
+        let mut topics = BTreeSet::new();
+        for binding in self.mounted() {
+            if binding.is_critical() {
+                topics.extend(policy::command_topics(&binding.config));
+            }
+        }
+        topics
+    }
+
+    pub(super) fn is_critical_command_topic(&self, topic: &str) -> bool {
+        self.mounted().any(|binding| {
+            binding.is_critical()
+                && policy::command_topics(&binding.config)
+                    .iter()
+                    .any(|owned| owned == topic)
+        })
     }
 
     pub(super) fn by_thing(&self, id: &ThingId) -> Option<&ActiveBinding> {
@@ -274,13 +339,21 @@ impl RegistryState {
         limit: usize,
     ) -> Option<MountPlan<'a>> {
         let unique_id = &config.unique_id;
-        if self
-            .topic_key_to_unique_id
-            .get(&topic_key)
-            .is_some_and(|uid| uid != unique_id)
-        {
-            warn!(%topic_key, "remove the old MQTT discovery slot before changing its identity");
-            return None;
+        if let Some(uid) = self.topic_key_to_unique_id.get(&topic_key) {
+            if uid != unique_id {
+                warn!(%topic_key, "remove the old MQTT discovery slot before changing its identity");
+                return None;
+            }
+            if let Some(existing) = self.active(uid) {
+                if existing.is_critical() && !config.component.is_critical() {
+                    warn!(
+                        %topic_key,
+                        unique_id = %unique_id,
+                        "ignoring MQTT discovery update that downgrades a critical device"
+                    );
+                    return None;
+                }
+            }
         }
         // Prevent `unique_id` takeover from a different discovery topic slot.
         if let Some(existing) = self.active(unique_id) {
@@ -290,6 +363,14 @@ impl RegistryState {
                     owner_topic = %existing.topic_key,
                     attacker_topic = %topic_key,
                     "rejecting MQTT discovery unique_id takeover from a different topic_key"
+                );
+                return None;
+            }
+            if existing.is_critical() && !config.component.is_critical() {
+                warn!(
+                    %topic_key,
+                    unique_id = %unique_id,
+                    "ignoring MQTT discovery update that downgrades a critical device"
                 );
                 return None;
             }
@@ -303,9 +384,19 @@ impl RegistryState {
         }
 
         if let Some(MountState::Retired(retired)) = self.mounts.get(&desired_path) {
-            if &retired.unique_id == unique_id && retired.topic_key != topic_key {
-                warn!(%unique_id, %topic_key, "rejecting retired MQTT unique_id takeover");
-                return None;
+            if &retired.unique_id == unique_id {
+                if retired.topic_key != topic_key {
+                    warn!(%unique_id, %topic_key, "rejecting retired MQTT unique_id takeover");
+                    return None;
+                }
+                if retired.is_critical() && !config.component.is_critical() {
+                    warn!(
+                        %unique_id,
+                        %topic_key,
+                        "ignoring MQTT discovery update that downgrades a critical device"
+                    );
+                    return None;
+                }
             }
         }
         let needed = config
@@ -325,12 +416,29 @@ impl RegistryState {
         &mut self,
         ctx: &AdapterContext,
         plan: &MountPlan<'_>,
+        raw_command_topics: BTreeSet<String>,
         legacy: bool,
-    ) -> Option<(ThingId, Path, Vec<String>)> {
+    ) -> Option<(ThingId, Path, Vec<String>, DiscoveryConfig)> {
         let desired_path = &plan.desired_path;
-        let config = plan.config;
-        let unique_id = &config.unique_id;
-        let (emitted, accepted) = schemas::schemas_for_config(config, legacy);
+        let mut config = plan.config.clone();
+        let unique_id = &plan.config.unique_id;
+        if !config.component.is_critical() {
+            let critical_topics = self.critical_command_topics();
+            if !critical_topics.is_empty() {
+                for (field, topic) in
+                    policy::retain_command_topics(&mut config, |_, t| !critical_topics.contains(t))
+                {
+                    warn!(
+                        unique_id = %unique_id,
+                        %field,
+                        %topic,
+                        "ignoring MQTT command topic owned by a critical device"
+                    );
+                }
+            }
+        }
+        let (emitted, accepted) = schemas::schemas_for_config(&config, legacy);
+        let binding_is_critical = policy::is_critical_binding(&config, &emitted, &accepted);
 
         // Re-register changed schemas under the remembered identity, dropping stale facts.
         let refresh =
@@ -422,12 +530,84 @@ impl RegistryState {
             thing_id,
             path: final_path.clone(),
             config: config.clone(),
+            raw_command_topics,
             emitted,
             accepted,
             availability: AvailabilityState::Unknown,
             cached_state: Map::new(),
         });
-        Some((thing_id, final_path, unused))
+        if binding_is_critical {
+            self.strip_critical_topics_from_non_critical(ctx, &config, legacy);
+        }
+        Some((thing_id, final_path, unused, config))
+    }
+
+    fn strip_critical_topics_from_non_critical(
+        &mut self,
+        ctx: &AdapterContext,
+        critical_config: &DiscoveryConfig,
+        legacy: bool,
+    ) {
+        let owned: BTreeSet<String> = policy::command_topics(critical_config).into_iter().collect();
+        if owned.is_empty() {
+            return;
+        }
+        let critical_uid = &critical_config.unique_id;
+        let paths: Vec<Path> = self.by_unique_id.values().cloned().collect();
+        let mut id_updates = Vec::new();
+        for path in paths {
+            let Some(MountState::Active(binding)) = self.mounts.get_mut(&path) else {
+                continue;
+            };
+            if binding.config.unique_id == *critical_uid || binding.is_critical() {
+                continue;
+            }
+            let removed =
+                policy::retain_command_topics(&mut binding.config, |_, t| !owned.contains(t));
+            if removed.is_empty() {
+                continue;
+            }
+            let uid = binding.config.unique_id.clone();
+            for (field, topic) in &removed {
+                warn!(
+                    unique_id = %uid,
+                    critical_unique_id = %critical_uid,
+                    %field,
+                    %topic,
+                    "removing MQTT command topic now owned by a critical device"
+                );
+            }
+            let (new_emitted, new_accepted) = schemas::schemas_for_config(&binding.config, legacy);
+            if new_emitted == binding.emitted && new_accepted == binding.accepted {
+                continue;
+            }
+            let old_id = binding.thing_id;
+            match ctx.unmount_owned(&path).and_then(|_| {
+                ctx.register_thing(path.clone(), new_emitted.clone(), new_accepted.clone())
+            }) {
+                Ok(new_id) => {
+                    binding.thing_id = new_id;
+                    binding.emitted = new_emitted;
+                    binding.accepted = new_accepted;
+                    if new_id != old_id {
+                        id_updates.push((old_id, new_id, uid));
+                    }
+                }
+                Err(err) => {
+                    binding.emitted = new_emitted;
+                    binding.accepted = new_accepted;
+                    warn!(
+                        unique_id = %uid,
+                        error = %err,
+                        "could not refresh controls after removing a conflicting MQTT command topic"
+                    );
+                }
+            }
+        }
+        for (old_id, new_id, uid) in id_updates {
+            self.thing_id_to_unique_id.remove(&old_id);
+            self.thing_id_to_unique_id.insert(new_id, uid);
+        }
     }
 
     fn install(&mut self, mut binding: ActiveBinding) -> Vec<String> {
@@ -484,12 +664,26 @@ impl RegistryState {
         &mut self,
         key: &str,
         limit: usize,
+        allow_critical: bool,
     ) -> Option<(ActiveBinding, Vec<String>)> {
+        if !allow_critical {
+            if let Some(existing) = self.active_by_topic_key(key) {
+                if existing.is_critical() {
+                    warn!(
+                        topic_key = %key,
+                        component = existing.config.component.as_str(),
+                        "ignoring removal of a critical MQTT device from a non-critical discovery topic"
+                    );
+                    return None;
+                }
+            }
+        }
         let unique_id = self.topic_key_to_unique_id.remove(key)?;
         let path = self.by_unique_id.remove(&unique_id)?;
         let MountState::Active(binding) = self.mounts.remove(&path)? else {
             return None;
         };
+        let was_critical = binding.is_critical();
         self.thing_id_to_unique_id.remove(&binding.thing_id);
         let unused = self.release(&binding, &[]);
         self.retired_order.push_back(path.clone());
@@ -501,6 +695,7 @@ impl RegistryState {
                 thing_id: binding.thing_id,
                 emitted: binding.emitted.clone(),
                 accepted: binding.accepted.clone(),
+                was_critical,
             }),
         );
         while self.retired_order.len() > limit.max(1) {
@@ -535,6 +730,7 @@ mod tests {
             .unwrap();
             ActiveBinding {
                 config,
+                raw_command_topics: BTreeSet::new(),
                 path: Path::new("/test/unit").unwrap(),
                 topic_key: topic.topic_key(),
                 thing_id: ThingId::mint(),
@@ -567,7 +763,7 @@ mod tests {
         assert_eq!(current.available(), None);
         assert_eq!(current.observe("a", "online"), Some(false));
         assert_eq!(current.observe("b", "online"), Some(true));
-        let (removed, _) = reg.retire(&topic.topic_key(), 1).unwrap();
+        let (removed, _) = reg.retire(&topic.topic_key(), 1, false).unwrap();
         assert!(reg.by_thing(&removed.thing_id).is_none());
         assert!(reg.topics().is_empty());
         assert_eq!(reg.mounted().count(), 0);
@@ -606,5 +802,107 @@ mod tests {
         reg.sensors("unit", b"{}", 1);
         reg.sensors("unit", b"", 1);
         assert!(reg.tasmota.is_empty());
+    }
+    #[test]
+    fn critical_binding_cannot_be_downgraded_or_retired_as_non_critical() {
+        let mut reg = RegistryState::default();
+        let lock_topic =
+            DiscoveryTopic::parse("homeassistant/lock/front/config", "homeassistant").unwrap();
+        let lock_cfg = DiscoveryConfig::from_value(
+            &lock_topic,
+            &json!({
+                "unique_id": "front_lock",
+                "state_topic": "door/state",
+                "command_topic": "door/set",
+            }),
+        )
+        .unwrap();
+        let path = Path::new("/test/front_lock").unwrap();
+        let (emitted, accepted) = schemas::schemas_for_config(&lock_cfg, true);
+        reg.install(ActiveBinding {
+            topic_key: lock_topic.topic_key(),
+            thing_id: ThingId::mint(),
+            path: path.clone(),
+            config: lock_cfg,
+            raw_command_topics: BTreeSet::new(),
+            emitted,
+            accepted,
+            cached_state: Map::new(),
+            availability: AvailabilityState::Unknown,
+        });
+
+        let switch_topic =
+            DiscoveryTopic::parse("homeassistant/switch/front/config", "homeassistant").unwrap();
+        let switch_cfg = DiscoveryConfig::from_value(
+            &switch_topic,
+            &json!({
+                "unique_id": "front_lock",
+                "state_topic": "door/state",
+                "command_topic": "door/set",
+            }),
+        )
+        .unwrap();
+
+        // Same topic_key downgrade from Lock to Switch is rejected.
+        assert!(reg
+            .prepare(lock_topic.topic_key(), path.clone(), &switch_cfg, 8)
+            .is_none());
+        // Non-critical removal cannot retire an active critical binding.
+        assert!(reg.retire(&lock_topic.topic_key(), 8, false).is_none());
+        assert!(reg.active("front_lock").is_some());
+        // Critical removal succeeds.
+        assert!(reg.retire(&lock_topic.topic_key(), 8, true).is_some());
+        // Returning retired critical entity cannot downgrade to Switch either.
+        assert!(reg
+            .prepare(lock_topic.topic_key(), path, &switch_cfg, 8)
+            .is_none());
+    }
+
+    #[test]
+    fn inbound_availability_and_state_facts_are_tagged_external_untrusted() {
+        let mut reg = RegistryState::default();
+        let topic =
+            DiscoveryTopic::parse("homeassistant/switch/lamp/config", "homeassistant").unwrap();
+        let cfg = DiscoveryConfig::from_value(
+            &topic,
+            &json!({
+                "unique_id": "lamp",
+                "state_topic": "lamp/state",
+                "availability_topic": "lamp/lwt",
+            }),
+        )
+        .unwrap();
+        let (emitted, accepted) = schemas::schemas_for_config(&cfg, true);
+        reg.install(ActiveBinding {
+            topic_key: topic.topic_key(),
+            thing_id: ThingId::mint(),
+            path: Path::new("/test/lamp").unwrap(),
+            config: cfg,
+            raw_command_topics: BTreeSet::new(),
+            emitted,
+            accepted,
+            cached_state: Map::new(),
+            availability: AvailabilityState::Unknown,
+        });
+        let principal = PrincipalId::new("/adapters/mqtt").unwrap();
+        let avty_events = reg.events(
+            &MqttMessage::new("lamp/lwt", b"online"),
+            "online",
+            &principal,
+            true,
+        );
+        assert_eq!(avty_events.len(), 1);
+        assert_eq!(avty_events[0].provenance().origin, Origin::ExternalUntrusted);
+
+        let state_events = reg.events(
+            &MqttMessage::new("lamp/state", b"ON"),
+            "ON",
+            &principal,
+            true,
+        );
+        assert!(!state_events.is_empty());
+        for ev in state_events {
+            assert_eq!(ev.provenance().origin, Origin::ExternalUntrusted);
+        }
     }
 }

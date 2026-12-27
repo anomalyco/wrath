@@ -4914,6 +4914,12 @@ pub struct MqttSection {
     ///
     /// When omitted, defaults to `true` if `[zigbee]` is enabled and `false` otherwise.
     pub skip_z2m_bridge_devices: Option<bool>,
+    /// MQTT 3.1.1 topic filters allowed for outbound commands. Empty stays read-only.
+    #[serde(default)]
+    pub allowed_command_topics: Vec<String>,
+    /// MQTT 3.1.1 topic filters denied for outbound commands even when allowed above.
+    #[serde(default)]
+    pub denied_command_topics: Vec<String>,
 }
 
 impl Default for MqttSection {
@@ -4931,6 +4937,8 @@ impl Default for MqttSection {
             tls: false,
             ca_pem_path: None,
             skip_z2m_bridge_devices: None,
+            allowed_command_topics: Vec::new(),
+            denied_command_topics: Vec::new(),
         }
     }
 }
@@ -4950,6 +4958,8 @@ impl fmt::Debug for MqttSection {
             .field("tls", &self.tls)
             .field("ca_pem_path", &self.ca_pem_path)
             .field("skip_z2m_bridge_devices", &self.skip_z2m_bridge_devices)
+            .field("allowed_command_topics", &self.allowed_command_topics)
+            .field("denied_command_topics", &self.denied_command_topics)
             .finish()
     }
 }
