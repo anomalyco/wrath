@@ -683,7 +683,7 @@ impl MqttAdapter {
                 retained = absent_critical.len(),
                 had_invalid,
                 had_failed_critical,
-                "keeping existing critical MQTT devices because the group discovery payload had invalid or failed critical components"
+                "keeping existing critical MQTT devices because the group discovery message had invalid or failed critical components"
             );
         }
         for old in absent_critical {
