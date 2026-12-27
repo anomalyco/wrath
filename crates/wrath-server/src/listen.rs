@@ -67,7 +67,7 @@ impl Default for ServeLimits {
     fn default() -> Self {
         Self {
             max_connections: 512,
-            max_connections_per_peer: 64,
+            max_connections_per_peer: 256,
             header_read_timeout: Duration::from_secs(30),
             write_stall_timeout: Duration::from_secs(60),
         }
