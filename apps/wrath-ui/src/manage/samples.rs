@@ -106,7 +106,17 @@ pub fn settings(id: &str) -> Option<IntegrationSettings> {
 
 /// `GET /v1/integrations/homekit/pairing`.
 pub fn homekit_json() -> Value {
-    json!({ "setup_code": "482-91-375", "setup_uri": "X-HM://0023ISYWYTOTM", "paired": false })
+    json!({ "setup_code": "482-91-375", "setup_uri": "X-HM://0023ISYWYTOTM", "paired": false, "locked": false, "window_open": true })
+}
+
+/// `GET /v1/integrations/homekit/pairing` when the pairing window is closed.
+pub fn homekit_closed_json() -> Value {
+    json!({ "paired": false, "locked": false, "window_open": false })
+}
+
+/// `GET /v1/integrations/homekit/pairing` when already paired.
+pub fn homekit_paired_json() -> Value {
+    json!({ "paired": true, "locked": false, "window_open": false })
 }
 
 /// The answer to starting the Hue pairing: waiting for the link button.
@@ -185,7 +195,21 @@ mod tests {
         assert_eq!(found().len(), 3);
         assert!(settings("mqtt").is_some() && settings("lutron").unwrap().read_only());
         assert!(settings("shelly").unwrap().secrets["devices.porch-light.password"].saved);
-        assert_eq!(crate::manage::wire::homekit_from(&homekit_json()).unwrap().setup_code, "482-91-375");
+        assert_eq!(
+            crate::manage::wire::homekit_from(&homekit_json()),
+            Some(crate::manage::wire::HomekitPairing::Open {
+                setup_code: "482-91-375".to_owned(),
+                setup_uri: Some("X-HM://0023ISYWYTOTM".to_owned()),
+            })
+        );
+        assert_eq!(
+            crate::manage::wire::homekit_from(&homekit_closed_json()),
+            Some(crate::manage::wire::HomekitPairing::Closed)
+        );
+        assert_eq!(
+            crate::manage::wire::homekit_from(&homekit_paired_json()),
+            Some(crate::manage::wire::HomekitPairing::Paired)
+        );
         assert!(crate::manage::wire::pairing_from(&pairing_waiting()).is_some());
         assert!(crate::manage::wire::pairing_from(&lutron_waiting()).is_some());
         assert!(crate::manage::wire::pairing_from(&pairing_failed()).is_some());

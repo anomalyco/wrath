@@ -102,7 +102,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         IntegrationsCommand::Off(name) => turn(hub, name, false, out).await,
         IntegrationsCommand::On(name) => turn(hub, name, true, out).await,
         IntegrationsCommand::Remove { name, yes } => remove(hub, name, *yes, console, out, err).await,
-        IntegrationsCommand::AppleHome => apple_home(hub, out).await,
+        IntegrationsCommand::AppleHome { open } => apple_home(hub, *open, out).await,
     }
 }
 
@@ -512,7 +512,7 @@ async fn add<R: BufRead, W: Write, E: Write>(
 fn apple_home_after_add(status: &IntegrationStatus) -> &'static str {
     let port_taken = status.message.as_deref().is_some_and(|message| message.contains("port is already in use"));
     if status.state == IntegrationState::Running {
-        "\nRun `wrath integrations apple-home` for the code to scan in the Home app."
+        "\nRun `wrath integrations apple-home --open` to open the pairing window and show the code for the Home app."
     } else if port_taken {
         "\nTo use another port, run: wrath integrations change homekit --set port=51827"
     } else {
@@ -966,24 +966,60 @@ fn apple_home_locked(details: &HomekitPairingResponse) -> Option<Problem> {
     })
 }
 
-async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
+async fn apple_home_error(hub: &Hub, hub_said: Problem) -> Problem {
+    if hub_said.exit != problem::Exit::NotFound {
+        return hub_said;
+    }
+    // The hub answers "not added" for a turned-off Apple Home too; its settings tell
+    // the two apart.
+    let settings = hub
+        .client
+        .integration_settings("homekit")
+        .await
+        .ok()
+        .map(|settings| (settings.enabled, settings.source));
+    apple_home_unavailable(settings, hub_said)
+}
+
+const APPLE_HOME_CLOSED: &str =
+    "Apple Home pairing window is closed. Run `wrath integrations apple-home --open` to open the pairing window.\n";
+
+/// Formats the body of `wrath integrations apple-home` once `details` is unlocked.
+fn apple_home_body(details: &HomekitPairingResponse) -> String {
+    if details.paired {
+        "This hub is already added to Apple Home.\n".to_string()
+    } else if !details.window_open {
+        APPLE_HOME_CLOSED.to_string()
+    } else if let Some(code) = details.setup_code.as_deref().filter(|c| !c.trim().is_empty()) {
+        let mut body = format!("Apple Home pairing code: {}\n", sanitize_terminal(code));
+        if let Some(qr) = details.setup_uri.as_deref().and_then(qr_text) {
+            body.push('\n');
+            body.push_str(&qr);
+            body.push('\n');
+        }
+        body.push_str("\nIn the Home app, tap Add Accessory, then scan the code or type the numbers.\n");
+        body
+    } else {
+        APPLE_HOME_CLOSED.to_string()
+    }
+}
+
+async fn apple_home<W: Write>(hub: &Hub, open: bool, out: &mut W) -> Done {
+    if open {
+        if let Err(e) = hub
+            .client
+            .start_homekit_pairing(&AddIntegrationRequest::default())
+            .await
+        {
+            let hub_said = admin_problem(hub, None, e);
+            if hub_said.code != "already_added" {
+                return Err(apple_home_error(hub, hub_said).await);
+            }
+        }
+    }
     let details = match hub.client.homekit_pairing().await {
         Ok(details) => details,
-        Err(e) => {
-            let hub_said = admin_problem(hub, None, e);
-            if hub_said.exit != problem::Exit::NotFound {
-                return Err(hub_said);
-            }
-            // The hub answers "not added" for a turned-off Apple Home too; its settings tell
-            // the two apart.
-            let settings = hub
-                .client
-                .integration_settings("homekit")
-                .await
-                .ok()
-                .map(|settings| (settings.enabled, settings.source));
-            return Err(apple_home_unavailable(settings, hub_said));
-        }
+        Err(e) => return Err(apple_home_error(hub, admin_problem(hub, None, e)).await),
     };
     if hub.json {
         return json_out(out, &json!(details));
@@ -997,16 +1033,7 @@ async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
         .await
         .ok()
         .and_then(|list| list.integrations.into_iter().find(|status| status.id == "homekit"));
-    let mut text = format!("Apple Home pairing code: {}\n", sanitize_terminal(&details.setup_code));
-    if let Some(qr) = qr_text(&details.setup_uri) {
-        text.push('\n');
-        text.push_str(&qr);
-        text.push('\n');
-    }
-    text.push_str("\nIn the Home app, tap Add Accessory, then scan the code or type the numbers.\n");
-    if details.paired {
-        text.push_str("This hub is already added to Apple Home.\n");
-    }
+    let mut text = apple_home_body(&details);
     if let Some(warning) = apple_home_not_listening(status.as_ref()) {
         text.push('\n');
         text.push_str(&warning);
@@ -1104,7 +1131,7 @@ mod tests {
     #[test]
     fn adding_apple_home_on_a_taken_port_points_at_another_port() {
         let running = status(IntegrationState::Running, None);
-        assert!(apple_home_after_add(&running).contains("apple-home"));
+        assert!(apple_home_after_add(&running).contains("apple-home --open"));
         let taken = status(
             IntegrationState::Retrying,
             Some("Its network port is already in use by another program"),
@@ -1131,16 +1158,74 @@ mod tests {
     #[test]
     fn a_code_is_not_offered_while_pairing_is_locked() {
         let details = |locked| HomekitPairingResponse {
-            setup_code: "764-10-825".into(),
-            setup_uri: "X-HM://0023ISYWYTOTM".into(),
+            setup_code: Some("764-10-825".into()),
+            setup_uri: Some("X-HM://0023ISYWYTOTM".into()),
             paired: false,
             locked,
+            window_open: true,
         };
         assert!(apple_home_locked(&details(false)).is_none());
         let refused = apple_home_locked(&details(true)).expect("refused");
         assert!(refused.message.contains("locked after too many wrong codes"), "{}", refused.message);
         assert!(refused.message.contains("wrath integrations remove homekit"), "{}", refused.message);
         assert!(!refused.message.contains("764-10-825"), "the code is not shown");
+    }
+
+    #[test]
+    fn apple_home_body_distinguishes_closed_open_and_paired() {
+        let closed = apple_home_body(&HomekitPairingResponse {
+            setup_code: None,
+            setup_uri: None,
+            paired: false,
+            locked: false,
+            window_open: false,
+        });
+        assert!(closed.contains("wrath integrations apple-home --open"), "{closed}");
+
+        let closed_with_code = apple_home_body(&HomekitPairingResponse {
+            setup_code: Some("123-45-678".into()),
+            setup_uri: None,
+            paired: false,
+            locked: false,
+            window_open: false,
+        });
+        assert!(closed_with_code.contains("wrath integrations apple-home --open"), "{closed_with_code}");
+        assert!(!closed_with_code.contains("123-45-678"), "{closed_with_code}");
+
+        let paired = apple_home_body(&HomekitPairingResponse {
+            setup_code: None,
+            setup_uri: None,
+            paired: true,
+            locked: false,
+            window_open: false,
+        });
+        assert!(paired.contains("already added to Apple Home"), "{paired}");
+        assert!(!paired.contains("--open"), "{paired}");
+
+        let open = apple_home_body(&HomekitPairingResponse {
+            setup_code: Some("764-10-825".into()),
+            setup_uri: Some("X-HM://0023ISYWYTOTM".into()),
+            paired: false,
+            locked: false,
+            window_open: true,
+        });
+        assert!(open.contains("764-10-825") && open.contains('#'), "{open}");
+    }
+
+    #[test]
+    fn apple_home_flag_defaults_to_false_and_accepts_open() {
+        use clap::Parser;
+        use crate::cli::{Cli, Command};
+
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).expect("parses").command {
+            Command::Integrations(args) => match args.command {
+                Some(IntegrationsCommand::AppleHome { open }) => open,
+                other => panic!("unexpected subcommand: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert!(!parse(&["wrath", "integrations", "apple-home"]));
+        assert!(parse(&["wrath", "integrations", "apple-home", "--open"]));
     }
 
     #[test]

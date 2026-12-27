@@ -30,7 +30,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::process::Command as AsyncCommand;
 use wrath_adapter_homekit::{
-    FilePairingStore, PairingStore, BRIDGE_PAIRINGS_SECRET_NAME, CONTROLLER_PAIRINGS_SECRET_NAME,
+    ClientError, ControllerIdentity, FilePairingStore, HapControllerClient, PairingStore,
+    TlvErrorCode, BRIDGE_PAIRINGS_SECRET_NAME, CONTROLLER_PAIRINGS_SECRET_NAME,
     HOMEKIT_RADIO_PROTOCOL,
 };
 use wrath_adapter_matter::native::{
@@ -695,8 +696,39 @@ advertise_mdns = false
         "plaintext pairing file must not exist after startup"
     );
 
-    // 1. HTTP pairing endpoint returns the vault's setup code without creating a plaintext file.
+    // 1. HTTP pairing endpoint hides code/URI while closed and reveals the vault's code once open.
     let client = reqwest::Client::new();
+    let closed = client
+        .get(format!(
+            "http://{}/v1/integrations/homekit/pairing",
+            daemon.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/integrations/homekit/pairing (closed)");
+    assert_eq!(closed.status(), 200);
+    let closed_body: Value = closed.json().await.expect("closed pairing JSON");
+    assert!(closed_body.get("setup_code").is_none(), "expected setup_code omitted: {closed_body}");
+    assert!(closed_body.get("setup_uri").is_none(), "expected setup_uri omitted: {closed_body}");
+    assert_eq!(closed_body["paired"], json!(false));
+    assert_eq!(closed_body["locked"], json!(false));
+    assert_eq!(closed_body["window_open"], json!(false));
+
+    let started = client
+        .post(format!(
+            "http://{}/v1/integrations/homekit/pairing",
+            daemon.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("POST /v1/integrations/homekit/pairing");
+    assert_eq!(started.status(), 201);
+    let started_body: Value = started.json().await.expect("start pairing JSON");
+    let pairing_id = started_body["pairing_id"].as_str().expect("pairing_id").to_string();
+
     let response = client
         .get(format!(
             "http://{}/v1/integrations/homekit/pairing",
@@ -717,10 +749,22 @@ advertise_mdns = false
     );
     assert_eq!(body["paired"], json!(false));
     assert_eq!(body["locked"], json!(false));
+    assert_eq!(body["window_open"], json!(true));
     assert!(
         !plaintext_file.exists(),
         "GET /v1/integrations/homekit/pairing must not create homekit-pairings.json"
     );
+
+    let cancelled = client
+        .delete(format!(
+            "http://{}/v1/integrations/pairing/{pairing_id}",
+            daemon.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("DELETE pairing");
+    assert_eq!(cancelled.status(), 200);
 
     // 2. CLI `wrathd homekit` also reads from the vault without creating a plaintext file.
     let cli_cfg = home.path().join("cli-wrath.toml");
@@ -785,6 +829,32 @@ advertise_mdns = false
     let restarted = DaemonRuntime::start(restarted_config)
         .await
         .expect("restarted daemon starts without MigrationConflict");
+    let closed_after = client
+        .get(format!(
+            "http://{}/v1/integrations/homekit/pairing",
+            restarted.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/integrations/homekit/pairing after restart (closed)");
+    assert_eq!(closed_after.status(), 200);
+    let closed_after_body: Value = closed_after.json().await.expect("closed JSON after restart");
+    assert!(closed_after_body.get("setup_code").is_none());
+    assert_eq!(closed_after_body["window_open"], json!(false));
+
+    let reopen = client
+        .post(format!(
+            "http://{}/v1/integrations/homekit/pairing",
+            restarted.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("POST /v1/integrations/homekit/pairing after restart");
+    assert_eq!(reopen.status(), 201);
+
     let response = client
         .get(format!(
             "http://{}/v1/integrations/homekit/pairing",
@@ -797,6 +867,7 @@ advertise_mdns = false
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.expect("pairing JSON after restart");
     assert_eq!(body["setup_code"].as_str(), Some(expected_code.as_str()));
+    assert_eq!(body["window_open"], json!(true));
     assert!(!plaintext_file.exists());
     restarted.shutdown().await.expect("restarted daemon stops");
 
@@ -1755,4 +1826,197 @@ async fn native_matter_loads_pem_and_der_paa_roots_from_paa_trust_dir() {
         .await
         .expect("daemon starts with configured Matter trust dirs");
     daemon.shutdown().await.expect("daemon stops cleanly");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_homekit_pairing_window_gates_code_and_config_managed_bridge() {
+    let home = TempHome::new("hk-pairing-window-gate");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("pick free port");
+    let hk_addr = probe.local_addr().expect("free addr");
+    drop(probe);
+
+    let extra = format!(
+        "[homekit]\nenabled = true\nbind_addr = \"{hk_addr}\"\nadvertise_mdns = false\n"
+    );
+    let config = parse_runtime_config(home.path(), true, &extra);
+    let daemon = DaemonRuntime::start(config).await.expect("daemon starts");
+    let http = daemon.http_addr();
+    let client = reqwest::Client::new();
+
+    // Closed by default: GET omits setup_code/setup_uri and HAP rejects pair-setup.
+    let closed: Value = client
+        .get(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET closed")
+        .json()
+        .await
+        .expect("closed JSON");
+    assert_eq!(closed["paired"], json!(false));
+    assert_eq!(closed["window_open"], json!(false));
+    assert!(closed.get("setup_code").is_none());
+    assert!(closed.get("setup_uri").is_none());
+
+    let mut blocked =
+        HapControllerClient::connect(hk_addr, ControllerIdentity::generate(b"blocked-ctrl"))
+            .await
+            .expect("connect HAP");
+    let err = blocked.pair_setup("000-00-000").await.unwrap_err();
+    assert!(matches!(err, ClientError::PairingError(TlvErrorCode::Unavailable)), "{err:?}");
+    drop(blocked);
+
+    // POST /v1/integrations/homekit/pairing succeeds on a config-managed unpaired bridge.
+    let start_resp = client
+        .post(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("POST start pairing");
+    assert_eq!(start_resp.status(), 201);
+    let start_body: Value = start_resp.json().await.expect("start JSON");
+    let pairing_id = start_body["pairing_id"].as_str().expect("pairing_id").to_string();
+
+    // While open: GET reveals setup_code and setup_uri.
+    let open: Value = client
+        .get(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET open")
+        .json()
+        .await
+        .expect("open JSON");
+    assert_eq!(open["paired"], json!(false));
+    assert_eq!(open["window_open"], json!(true));
+    let setup_code = open["setup_code"].as_str().expect("setup_code revealed").to_string();
+    assert!(open["setup_uri"].as_str().is_some_and(|u| u.starts_with("X-HM://")));
+
+    // Cancelling closes the window and hides the code again.
+    let cancel_resp = client
+        .delete(format!("http://{http}/v1/integrations/pairing/{pairing_id}"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("DELETE cancel pairing");
+    assert_eq!(cancel_resp.status(), 200);
+    let cancel_body: Value = cancel_resp.json().await.expect("cancel JSON");
+    assert_eq!(cancel_body["status"], json!("cancelled"));
+
+    let after_cancel: Value = client
+        .get(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET after cancel")
+        .json()
+        .await
+        .expect("after cancel JSON");
+    assert_eq!(after_cancel["window_open"], json!(false));
+    assert!(after_cancel.get("setup_code").is_none());
+    assert!(after_cancel.get("setup_uri").is_none());
+
+    // Reopen and complete pairing over HAP.
+    let reopen_resp = client
+        .post(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("POST reopen pairing");
+    assert_eq!(reopen_resp.status(), 201);
+    let reopen_body: Value = reopen_resp.json().await.expect("reopen JSON");
+    let reopen_id = reopen_body["pairing_id"].as_str().expect("reopen pairing_id").to_string();
+
+    let mut hap =
+        HapControllerClient::connect(hk_addr, ControllerIdentity::generate(b"paired-ctrl"))
+            .await
+            .expect("connect HAP");
+    hap.pair_setup(&setup_code).await.expect("pair-setup succeeds while open");
+    drop(hap);
+
+    // Once paired: polling reports done and cancel does not overwrite it with cancelled.
+    let done_poll: Value = client
+        .get(format!("http://{http}/v1/integrations/pairing/{reopen_id}"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET paired session")
+        .json()
+        .await
+        .expect("done poll JSON");
+    assert_eq!(done_poll["status"], json!("done"));
+    assert_eq!(done_poll["integration"]["id"], json!("homekit"));
+
+    let done_cancel: Value = client
+        .delete(format!("http://{http}/v1/integrations/pairing/{reopen_id}"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("DELETE paired session")
+        .json()
+        .await
+        .expect("done cancel JSON");
+    assert_eq!(done_cancel["status"], json!("done"));
+
+    // Once paired: GET omits setup_code/setup_uri with window_open=false, and POST returns 409.
+    let paired: Value = client
+        .get(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET paired")
+        .json()
+        .await
+        .expect("paired JSON");
+    assert_eq!(paired["paired"], json!(true));
+    assert_eq!(paired["window_open"], json!(false));
+    assert!(paired.get("setup_code").is_none());
+    assert!(paired.get("setup_uri").is_none());
+
+    let conflict_resp = client
+        .post(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("POST paired bridge");
+    assert_eq!(conflict_resp.status(), 409);
+    let conflict_body: Value = conflict_resp.json().await.expect("conflict JSON");
+    assert_eq!(conflict_body["error"]["code"], json!("already_added"));
+
+    daemon.shutdown().await.expect("daemon stops");
+
+    // CLI `wrathd homekit` hides PIN and URI once paired.
+    let cli_cfg = home.path().join("cli-paired.toml");
+    let d = home.path().display();
+    std::fs::write(
+        &cli_cfg,
+        format!(
+            "[daemon]\nbus_id = \"native-wire-e2e\"\ndata_dir = \"{d}\"\nstate_db = \"{d}/state.db\"\n\n[vault]\nenabled = true\npath = \"{d}/vault.bin\"\npassphrase = \"${{WRATH_VAULT_KEY}}\"\n\n{extra}"
+        ),
+    )
+    .expect("write cli config");
+    let cli_output = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        AsyncCommand::new(env!("CARGO_BIN_EXE_wrathd"))
+            .arg("--config")
+            .arg(&cli_cfg)
+            .arg("homekit")
+            .env("HOME", home.path())
+            .env("WRATH_VAULT_KEY", VAULT_PASSPHRASE)
+            .env("WRATH_ROOT_TOKEN", ROOT_TOKEN)
+            .env_remove("WRATH_CONFIG")
+            .current_dir(home.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("wrathd homekit finished")
+    .expect("wrathd homekit output");
+    let stdout = String::from_utf8_lossy(&cli_output.stdout);
+    assert_eq!(cli_output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&cli_output.stderr));
+    assert!(stdout.contains("already added to Apple Home"), "{stdout}");
+    assert!(!stdout.contains(&setup_code), "paired CLI output must hide setup code: {stdout}");
+    assert!(!stdout.contains("X-HM://"), "paired CLI output must hide setup URI: {stdout}");
 }

@@ -16,7 +16,7 @@ use wrath_adapter_sdk::wrath_core::{
 
 use crate::mapper::{is_critical_rule, ProjectionRegistry};
 use crate::mdns::{bind_hap_listener, Advertiser, InMemoryAdvertiser};
-use crate::server::{serve_hap_listener, BridgeOwner, Command, HomeKitBridgeConfig};
+use crate::server::{serve_hap_listener, BridgeOwner, Command, HomeKitBridgeConfig, PairingWindow};
 use crate::store::PairingStore;
 
 /// Apple HomeKit HAP-IP Bridge implementing `wrath_adapter_sdk::wrath_core::Adapter`.
@@ -30,6 +30,7 @@ pub struct HomeKitBridgeAdapter {
     bind_addr: SocketAddr,
     prebound_listener: Mutex<Option<TcpListener>>,
     store: Arc<dyn PairingStore>,
+    pairing_window: PairingWindow,
     advertiser: Arc<dyn Advertiser>,
     registry: ProjectionRegistry,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
@@ -63,6 +64,7 @@ impl HomeKitBridgeAdapter {
             bind_addr,
             prebound_listener: Mutex::new(None),
             store,
+            pairing_window: PairingWindow::new(),
             advertiser,
             registry: ProjectionRegistry::empty(),
             bound_addr_tx,
@@ -175,6 +177,26 @@ impl HomeKitBridgeAdapter {
     /// Returns the adapter's pairing store handle.
     pub fn pairing_store(&self) -> &Arc<dyn PairingStore> {
         &self.store
+    }
+
+    /// Returns the shared controller for the bridge's explicit Pair-Setup window.
+    pub fn pairing_window(&self) -> PairingWindow {
+        self.pairing_window.clone()
+    }
+
+    /// Opens (or reopens) the bridge's Pair-Setup window for `ttl`.
+    pub fn open_pairing_window(&self, ttl: std::time::Duration) -> u64 {
+        self.pairing_window.open(ttl)
+    }
+
+    /// Closes the bridge's Pair-Setup window immediately.
+    pub fn close_pairing_window(&self) {
+        self.pairing_window.close();
+    }
+
+    /// Returns `true` while the bridge's Pair-Setup window is open and unexpired.
+    pub fn is_pairing_window_open(&self) -> bool {
+        self.pairing_window.is_open()
     }
 
     /// Builds the default `AdapterManifest` strictly honoring Wrath's Exfiltration Triangle
@@ -334,6 +356,7 @@ impl Adapter for HomeKitBridgeAdapter {
             self.registry.clone(),
             local_addr.port(),
             bridge_thing_id,
+            self.pairing_window.clone(),
         );
         owner.state.report_pairing_lock();
 

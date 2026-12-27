@@ -575,6 +575,15 @@ async fn apple_home_closes_a_door_directly_only_after_opt_in() {
         "open"
     );
 
+    let open = client
+        .post(format!("http://{http}/v1/integrations/homekit/pairing"))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open.status(), 201);
+
     let identity = ControllerIdentity::generate(b"controller");
     let mut home = HapControllerClient::connect(addr, identity).await.unwrap();
     home.pair_setup(&code).await.unwrap();

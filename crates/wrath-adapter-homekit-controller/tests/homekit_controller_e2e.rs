@@ -192,6 +192,7 @@ async fn boot_bridge(harness: &TestHarness, setup_code: &str) -> SocketAddr {
         Arc::new(InMemoryAdvertiser::new()),
     )
     .expect("build HomeKit bridge");
+    bridge.open_pairing_window(Duration::from_secs(300));
     harness
         .mount_adapter(Arc::new(bridge))
         .await
@@ -957,6 +958,7 @@ async fn wrong_setup_code_fails_pairing_once_without_retrying() {
         )
         .expect("build HomeKit bridge"),
     );
+    bridge.open_pairing_window(Duration::from_secs(300));
     bridge_harness
         .mount_adapter(bridge)
         .await
@@ -1504,6 +1506,7 @@ async fn boot_bridge_with(
     )
     .expect("build HomeKit bridge")
     .with_projection_registry(registry);
+    bridge.open_pairing_window(Duration::from_secs(300));
     harness
         .mount_adapter(Arc::new(bridge))
         .await

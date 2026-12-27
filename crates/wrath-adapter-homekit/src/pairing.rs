@@ -173,6 +173,7 @@ pub struct PairSetupReply {
 /// predecessor step.
 pub struct PairSetupState {
     step: PairSetupStep,
+    window_gen: Option<u64>,
 }
 
 enum PairSetupStep {
@@ -240,7 +241,16 @@ impl PairSetupState {
     pub fn new() -> Self {
         Self {
             step: PairSetupStep::Idle,
+            window_gen: None,
         }
+    }
+
+    pub(crate) fn window_gen(&self) -> Option<u64> {
+        self.window_gen
+    }
+
+    pub(crate) fn set_window_gen(&mut self, generation: Option<u64>) {
+        self.window_gen = generation;
     }
 
     /// Returns `true` if a multi-step Pair-Setup handshake is currently mid-flight.

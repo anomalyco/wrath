@@ -115,6 +115,7 @@ async fn a_configuration_number_bump_fed_through_mdns_mounts_the_new_device() {
         Arc::new(InMemoryAdvertiser::new()),
     )
     .expect("bridge");
+    bridge.open_pairing_window(Duration::from_secs(300));
     bridge_harness
         .mount_adapter(Arc::new(bridge))
         .await

@@ -335,15 +335,20 @@ pub struct ContinuePairingRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct HomekitPairingResponse {
     /// `XXX-XX-XXX`.
-    pub setup_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_code: Option<String>,
     /// `X-HM://` link to draw as a QR code.
-    pub setup_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_uri: Option<String>,
     /// Whether a Home app already added the hub.
     pub paired: bool,
     /// Pairing is locked after too many wrong codes: no Home app can add the hub with this
     /// code until Apple Home is removed and added again, which makes a new one.
     #[serde(default)]
     pub locked: bool,
+    /// Whether the bridge is currently accepting a new Apple Home pairing.
+    #[serde(default)]
+    pub window_open: bool,
 }
 
 /// Response returned by `DELETE /v1/integrations/{id}`.

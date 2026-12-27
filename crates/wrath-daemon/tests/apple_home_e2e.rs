@@ -217,6 +217,9 @@ impl Bridge {
             Arc::new(InMemoryAdvertiser::new()),
         )
         .unwrap();
+        if !store.is_paired() {
+            adapter.open_pairing_window(Duration::from_secs(300));
+        }
         supervisor.start_root_adapter(Arc::new(adapter)).unwrap();
 
         let mut home = HapControllerClient::connect(addr, identity).await.unwrap();

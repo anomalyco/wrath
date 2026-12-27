@@ -683,8 +683,12 @@ ones wrath integrations settings <name> shows.")]
         yes: bool,
     },
 
-    /// Show the code that adds this hub to the Apple Home app
-    AppleHome,
+    /// Show Apple Home pairing status, or open pairing and show the code
+    AppleHome {
+        /// Open the pairing window before showing the code
+        #[arg(long)]
+        open: bool,
+    },
 }
 
 /// Arguments for `wrath approvals`.
