@@ -64,7 +64,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `wrath integrations available [<words>]`, `wrath integrations found` | What the hub can add, and supported devices it found on your network. |
 | `wrath integrations add <integration> --set <key>=<value>` | Add an integration. See [Integrations](#integrations). |
 | `wrath integrations settings`, `change`, `off`, `on`, `remove <integration>` | See, change, turn off, turn on or remove one. |
-| `wrath integrations apple-home` | The code that adds the hub to the Apple Home app. |
+| `wrath integrations apple-home [--open]` | The code that adds the hub to the Apple Home app; pass `--open` to open the pairing window first. |
 | `wrath matter parse <code>` | Inspect a Matter QR code (`MT:...`) or 11/21-digit manual pairing code offline. |
 | `wrath matter add <code> --host <ip> [--port <port>]`, `list`, `share <node>`, `remove <node> --yes` | Commission, list, share (multi-admin) and remove native Matter devices. Owner only. |
 | `wrath sunrun login [--phone <number> \| --email <address>] [--code <code>] [--prospect-id <id>]` | Sign in to mySunrun with a one-time SMS or email code and seal tokens in the hub vault. |
@@ -408,8 +408,8 @@ Removed Sunrise and sunset. Its settings, saved passwords and devices are gone.
 ```
 
 **Apple Home.** `wrath integrations add homekit` turns the Apple Home bridge on.
-`wrath integrations apple-home` then prints the pairing code and a QR code to scan in the Home
-app; see [Apple Home](apple-home.md).
+`wrath integrations apple-home --open` opens the pairing window and prints the pairing code and a QR code to scan in the Home
+app; omit `--open` to check status without opening it. See [Apple Home](apple-home.md).
 
 Integrations that need rules, people or a cloud sign-in are set up in the configuration file;
 `wrath integrations add` says so and names the guide. See
