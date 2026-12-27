@@ -673,6 +673,90 @@ async fn lan_solar_reads_a_solaredge_inverter_with_two_meters_and_a_battery() {
 }
 
 #[tokio::test]
+async fn lan_solar_reads_unsigned_soc_and_resets_identity_on_short_common_model() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut memory = std::collections::BTreeMap::from([(40000, 0x5375), (40001, 0x6e53)]);
+    let mut next = 40002u16;
+    let mut model = |id: u16, length: u16, registers: &[(u16, u16)]| {
+        memory.extend([(next, id), (next + 1, length)]);
+        memory.extend(registers.iter().map(|(at, value)| (next + 2 + at, *value)));
+        next += 2 + length;
+    };
+    let common = |mn: &str, job: &str| {
+        let mut text = [0u8; 80];
+        text[..mn.len()].copy_from_slice(mn.as_bytes());
+        text[64..64 + job.len()].copy_from_slice(job.as_bytes());
+        (0u16..)
+            .zip(text.chunks(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])))
+            .collect::<Vec<_>>()
+    };
+    let signed = |n: i16| n as u16;
+    model(1, 65, &common("SolarEdge Technologies", "Feed-In"));
+    // Nighttime inverter standby draw floors to 0 W.
+    model(101, 50, &[(12, signed(-5)), (23, 6000)]);
+    // Export 200 W (positive on SolarEdge) becomes -200 W grid-net.
+    model(203, 105, &[(16, 200), (37, 1000), (45, 500)]);
+    // uint16 SoC >= 32768 (50000 * 10^-3 = 50%) must not turn negative under signed decoding.
+    model(713, 7, &[(0, 65535), (1, 65535), (2, 50000), (5, signed(-2)), (6, signed(-3))]);
+    model(65535, 0, &[]);
+    let server = tokio::spawn(serve_registers(listener, memory));
+    let hub = mount_script_with(
+        &script_source("solar"),
+        json!({"transport": "sunspec", "port": port}),
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"East","host":"127.0.0.1","dialect":"sunspec"}]}),
+    )
+    .await;
+    assert_eq!(first_fact(&hub, "/solar/east-inverter", "power@1").await, json!({"watts": 0}));
+    assert_eq!(
+        first_fact(&hub, "/solar/east-grid-net", "power@1").await,
+        json!({"watts": -200, "role": "grid_net"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/east-battery", "battery@1").await,
+        json!({"level": 50, "percent": 50})
+    );
+    server.abort();
+    hub.shutdown();
+
+    // A short common model (< 40 regs) must clear prior SolarEdge identity so a later meter is not flipped.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut memory = std::collections::BTreeMap::from([(40000, 0x5375), (40001, 0x6e53)]);
+    let mut next = 40002u16;
+    let mut model = |id: u16, length: u16, registers: &[(u16, u16)]| {
+        memory.extend([(next, id), (next + 1, length)]);
+        memory.extend(registers.iter().map(|(at, value)| (next + 2 + at, *value)));
+        next += 2 + length;
+    };
+    model(1, 65, &common("SolarEdge", "Production"));
+    model(203, 105, &[(16, signed(-3)), (37, 2000)]);
+    model(1, 16, &[]);
+    // Without SolarEdge identity, positive 150 W stays positive grid-import (not flipped to export).
+    model(203, 105, &[(16, 150), (37, 1000), (45, 500)]);
+    model(65535, 0, &[]);
+    let server = tokio::spawn(serve_registers(listener, memory));
+    let hub = mount_script_with(
+        &script_source("solar"),
+        json!({"transport": "sunspec", "port": port}),
+        vault_broker("solar", &[]),
+        json!({"devices":[{"name":"West","host":"127.0.0.1","dialect":"sunspec"}]}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/solar/west-production", "power@1").await,
+        json!({"watts": 0, "role": "solar"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/solar/west-grid-net", "power@1").await,
+        json!({"watts": 150, "role": "grid_net"})
+    );
+    server.abort();
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn lan_tuya_validates_encrypted_frames_and_maps_the_selected_data_point() {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyInit};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

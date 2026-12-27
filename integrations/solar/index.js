@@ -107,22 +107,30 @@ function scaled(reg, index, sf, wide = false) {
   return value * 10 ** scale;
 }
 
-const ascii = regs => String.fromCharCode(...regs.flatMap(n => [n >> 8, n & 255])).replace(/\0[^]*$/, "").trim();
+function unsignedScaled(reg, index, sf) {
+  const value = reg[index];
+  const scale = signed(reg[sf]);
+  if (value === 0xffff || Math.abs(scale) > 10) return;
+  return value * 10 ** scale;
+}
+
+const ascii = regs => String.fromCharCode(...regs.flatMap(n => [n >> 8, n & 255]))
+  .replace(/\0[^]*$/, "").replace(/[^\x20-\x7e]/g, "").trim();
 
 // What the common model (1) before a meter says about it. SolarEdge names the meter's job in the
 // options field and counts power leaving through a grid meter as positive, where Wrath counts it
 // as negative.
 function identity(regs) {
-  if (ascii(regs.slice(0, 16)) !== "SolarEdge") return {};
-  const job = ascii(regs.slice(32, 40));
-  const role = /^production/i.test(job) ? "production" : /^consumption/i.test(job) ? "consumption"
-    : /^(export|import)/i.test(job) ? "grid" : undefined;
+  if (!ascii(regs.slice(0, 16)).toLowerCase().includes("solaredge")) return {};
+  const job = ascii(regs.slice(32, 40)).toLowerCase().replace(/[\s_-]+/g, "");
+  const role = job.includes("production") ? "production" : job.includes("consumption") ? "consumption"
+    : job.includes("export") || job.includes("import") || job.includes("feedin") ? "grid" : undefined;
   return { role, exportPositive: true };
 }
 
 // At night an inverter draws a few watts: it produces nothing, rather than less.
-const floored = watts => watts === undefined ? undefined : Math.max(0, watts);
-const flipped = watts => watts === undefined ? undefined : 0 - watts;
+const floored = watts => watts === undefined ? undefined : watts < 0 && watts >= -1e7 ? 0 : watts;
+const flipped = watts => watts === undefined ? undefined : watts ? -watts : 0;
 
 // Behind an inverter with a battery, what comes out is solar and battery together, so it is not
 // told as solar production.
@@ -157,7 +165,7 @@ async function sunspec(tcp, config) {
     const [id, length] = await read(address, 2);
     if (id === 65535) return withBattery(out);
     if (!length || length === 65535) throw Error("Invalid model");
-    if (id === 1 && length >= 40) about = identity(await read(address + 2, 40));
+    if (id === 1) about = length >= 40 ? identity(await read(address + 2, 40)) : {};
     if (id >= 101 && id <= 103 && length >= 37) {
       const regs = await read(address + 2, 37);
       record(out, "production", floored(scaled(regs, 12, 13)), scaled(regs, 22, 24, true));
@@ -172,7 +180,8 @@ async function sunspec(tcp, config) {
     if (id === 713 && length >= 7) {
       const regs = await read(address + 2, 7);
       // An inverter without a battery may still offer this model, at 0% for good. 65535: not known.
-      if (regs[2] > 0 && regs[2] < 65535) record(out, "battery", undefined, undefined, scaled(regs, 2, 6));
+      const soc = unsignedScaled(regs, 2, 6);
+      if (soc > 0 && soc <= 100) record(out, "battery", undefined, undefined, soc);
     }
     address += length + 2;
   }
