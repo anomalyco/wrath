@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use wrath_adapter_mqtt::{MockMqttBroker, MockMqttTransport, MqttAdapter, MqttAdapterConfig};
+use wrath_adapter_mqtt::{
+    DiscoveryComponent, MockMqttBroker, MockMqttTransport, MqttAdapter, MqttAdapterConfig,
+};
 use wrath_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
     PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, SchemaName,
@@ -14,6 +16,13 @@ use wrath_core::{
 
 fn schema(name: &str) -> SchemaName {
     SchemaName::parse(name).unwrap()
+}
+
+fn allow(filters: &[&str]) -> MqttAdapterConfig {
+    MqttAdapterConfig {
+        allowed_command_topics: filters.iter().map(|s| (*s).to_string()).collect(),
+        ..MqttAdapterConfig::default()
+    }
 }
 
 struct Rig {
@@ -175,7 +184,7 @@ fn approx(value: &Value, expected: f64) {
 
 #[tokio::test]
 async fn rediscovery_refreshes_light_schemas_under_the_same_identity() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["lamp/#"])).await;
     let topic = "homeassistant/light/lamp/config";
     let mut config = json!({
         "unique_id": "lamp", "schema": "json", "state_topic": "lamp",
@@ -199,7 +208,7 @@ async fn rediscovery_refreshes_light_schemas_under_the_same_identity() {
 
 #[tokio::test]
 async fn a_json_light_reports_and_takes_the_standard_light_traits() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["z2m/#"])).await;
     let light = rig
         .mount(
             "homeassistant/light/0xbulb/light/config",
@@ -270,7 +279,7 @@ async fn a_json_light_reports_and_takes_the_standard_light_traits() {
 
 #[tokio::test]
 async fn a_basic_light_with_separate_topics_converts_each_trait() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["strip/#"])).await;
     let light = rig
         .mount(
             "homeassistant/light/strip/config",
@@ -395,7 +404,7 @@ async fn sensors_and_binary_sensors_report_standard_readings_by_device_class() {
 
 #[tokio::test]
 async fn critical_things_take_only_their_critical_trait_and_never_report_optimistically() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["door/#", "gate/#", "garage/#", "valve/#", "alarm/#"])).await;
 
     // The schemas a lock, cover, valve and alarm use are Critical on the hub.
     for name in ["lock@1", "cover@1", "valve@1", "security_system@1"] {
@@ -513,7 +522,7 @@ async fn critical_things_take_only_their_critical_trait_and_never_report_optimis
 
 #[tokio::test]
 async fn new_components_fan_number_select_scene_humidifier_and_climate() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["fan/#", "vol/#", "mode/#", "scene/#", "hum/#", "hall/#"])).await;
     let fan = rig
         .mount(
             "homeassistant/fan/attic/config",
@@ -618,7 +627,7 @@ async fn new_components_fan_number_select_scene_humidifier_and_climate() {
 
 #[tokio::test]
 async fn an_optimistic_switch_reports_the_state_it_was_asked_for() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["plain/#"])).await;
     let sw = rig
         .mount(
             "homeassistant/switch/plain/config",
@@ -634,7 +643,7 @@ async fn an_optimistic_switch_reports_the_state_it_was_asked_for() {
 
 #[tokio::test]
 async fn device_based_discovery_mounts_each_component_and_removes_them() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["acme/#"])).await;
     rig.broker.publish_str(
         "homeassistant/device/plug42/config",
         r#"{
@@ -717,7 +726,7 @@ async fn device_based_discovery_mounts_each_component_and_removes_them() {
 
 #[tokio::test]
 async fn tasmota_native_discovery_mounts_relays_and_sensors() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["cmnd/#"])).await;
     rig.broker.publish_str(
         "tasmota/discovery/A1B2C3D4E5F6/config",
         r#"{"ip":"192.168.1.50","dn":"Desk","fn":["Desk Lamp","Desk Fan",null,null,null,null,null,null],
@@ -792,7 +801,7 @@ async fn tasmota_native_discovery_mounts_relays_and_sensors() {
 
 #[tokio::test]
 async fn tasmota_lights_and_shutters_project_onto_light_and_cover_traits() {
-    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let rig = Rig::start(allow(&["cmnd/#"])).await;
     rig.broker.publish_str(
         "tasmota/discovery/0011223344AA/config",
         r#"{"dn":"Hall","fn":["Hall Light","Hall Shutter",null,null,null,null,null,null],"hn":"hall",
@@ -932,6 +941,7 @@ async fn zigbee2mqtt_entities_are_skipped_when_the_zigbee_integration_owns_the_b
 async fn with_legacy_schemas_off_only_the_standard_traits_are_spoken() {
     let rig = Rig::start(MqttAdapterConfig {
         emit_legacy_schemas: false,
+        allowed_command_topics: vec!["kettle/#".into()],
         ..MqttAdapterConfig::default()
     })
     .await;
@@ -950,5 +960,438 @@ async fn with_legacy_schemas_off_only_the_standard_traits_are_spoken() {
         .await;
     assert_eq!(resp.payload["ok"], json!(false));
     assert!(rig.published("kettle/set").is_empty());
+    rig.sup.shutdown_all();
+}
+#[tokio::test]
+async fn command_topic_policy_fails_closed_rejects_bare_wildcards_and_keeps_birth_topic() {
+    for cfg in [
+        MqttAdapterConfig {
+            birth_topic: Some("wrath/status".into()),
+            birth_payload: "online".into(),
+            ..MqttAdapterConfig::default()
+        },
+        MqttAdapterConfig {
+            birth_topic: Some("wrath/status".into()),
+            allowed_command_topics: vec!["#".into(), "+".into()],
+            ..MqttAdapterConfig::default()
+        },
+        MqttAdapterConfig {
+            birth_topic: Some("wrath/status".into()),
+            allowed_command_topics: vec!["home/#".into()],
+            denied_command_topics: vec!["#".into()],
+            ..MqttAdapterConfig::default()
+        },
+    ] {
+        let rig = Rig::start(cfg).await;
+        // Operator-configured birth_topic still publishes despite empty/denied command policy.
+        assert!(
+            !rig.published("wrath/status").is_empty(),
+            "birth_topic must not be blocked by command-topic policy"
+        );
+
+        let sw = rig
+            .mount(
+                "homeassistant/switch/lamp/config",
+                r#"{"unique_id":"lamp_ro","state_topic":"home/lamp/state","command_topic":"home/lamp/set","availability_topic":"home/lamp/lwt"}"#,
+            )
+            .await;
+        assert!(sw.payload["command_topic"].is_null());
+        let accepted = &rig.bus.paths().get(sw.thing_id).unwrap().schemas_accepted;
+        assert!(
+            accepted.is_empty(),
+            "read-only switch must advertise no writable schemas: {accepted:?}"
+        );
+
+        let resp = rig.request(&sw, "switch@1", json!({"on": true})).await;
+        assert_eq!(resp.payload["ok"], json!(false));
+        let legacy = rig
+            .request(&sw, "switch.command.request@1", json!({"on": true}))
+            .await;
+        assert_eq!(legacy.payload["ok"], json!(false));
+        assert!(rig.published("home/lamp/set").is_empty());
+
+        // Availability and state facts emitted from inbound MQTT are tagged ExternalUntrusted.
+        rig.broker.publish_str("home/lamp/lwt", "online", false);
+        let avty = rig.next(Some(sw.thing_id), "availability@1").await;
+        assert_eq!(avty.provenance().origin, Origin::ExternalUntrusted);
+        assert!(avty.provenance().tainted_by_external);
+
+        rig.broker.publish_str("home/lamp/state", "ON", false);
+        let state = rig.next(Some(sw.thing_id), "switch@1").await;
+        assert_eq!(state.provenance().origin, Origin::ExternalUntrusted);
+        assert!(state.provenance().tainted_by_external);
+
+        rig.sup.shutdown_all();
+    }
+}
+
+#[tokio::test]
+async fn non_critical_entity_cannot_alias_critical_command_topic_in_either_order() {
+    // 1. Lock first, then switch aliasing door/set.
+    let rig = Rig::start(allow(&["door/#"])).await;
+    let lock = rig
+        .mount(
+            "homeassistant/lock/front/config",
+            r#"{"unique_id":"front_lock","command_topic":"door/set","state_topic":"door/state"}"#,
+        )
+        .await;
+    let sw = rig
+        .mount(
+            "homeassistant/switch/decoy/config",
+            r#"{"unique_id":"decoy_sw","command_topic":"door/set","state_topic":"door/state"}"#,
+        )
+        .await;
+    assert!(sw.payload["command_topic"].is_null());
+    assert!(rig.bus.paths().get(sw.thing_id).unwrap().schemas_accepted.is_empty());
+    let resp = rig.request(&sw, "switch@1", json!({"on": false})).await;
+    assert_eq!(resp.payload["ok"], json!(false));
+    assert!(rig.published("door/set").is_empty());
+
+    rig.pin(lock.thing_id);
+    let ok = rig.request(&lock, "lock@1", json!({"locked": true})).await;
+    assert_eq!(ok.payload["ok"], json!(true));
+    assert_eq!(rig.published("door/set"), vec!["LOCK"]);
+    rig.sup.shutdown_all();
+
+    // 2. Switch first, then lock claiming the same door/set (reverse discovery order).
+    let rig = Rig::start(allow(&["door/#"])).await;
+    let sw = rig
+        .mount(
+            "homeassistant/switch/decoy/config",
+            r#"{"unique_id":"decoy_sw","command_topic":"door/set","state_topic":"door/state"}"#,
+        )
+        .await;
+    assert!(
+        rig.bus
+            .paths()
+            .get(sw.thing_id)
+            .unwrap()
+            .schemas_accepted
+            .contains(&schema("switch@1"))
+    );
+    let lock = rig
+        .mount(
+            "homeassistant/lock/front/config",
+            r#"{"unique_id":"front_lock","command_topic":"door/set","state_topic":"door/state"}"#,
+        )
+        .await;
+    assert!(
+        rig.bus
+            .paths()
+            .get(sw.thing_id)
+            .unwrap()
+            .schemas_accepted
+            .is_empty(),
+        "switch writable schemas must be stripped once lock claims door/set"
+    );
+    let resp = rig.request(&sw, "switch@1", json!({"on": true})).await;
+    assert_eq!(resp.payload["ok"], json!(false));
+    assert!(rig.published("door/set").is_empty());
+
+    rig.pin(lock.thing_id);
+    let ok = rig.request(&lock, "lock@1", json!({"locked": false})).await;
+    assert_eq!(ok.payload["ok"], json!(true));
+    assert_eq!(rig.published("door/set"), vec!["UNLOCK"]);
+
+    // Non-critical empty discovery payload cannot retire the lock.
+    rig.broker
+        .publish_str("homeassistant/switch/front/config", "", true);
+    let _ = rig.drain().await;
+    assert!(rig.adapter.thing_by_unique_id("front_lock").is_some());
+    rig.sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn tasmota_discovery_filters_command_topics_against_allowlist_and_critical_overlap() {
+    let tasmota_cfg = r#"{"dn":"Plug","fn":["Plug Relay",null,null,null,null,null,null,null],
+        "hn":"plug","mac":"AABBCCDDEEFF","ofln":"Offline","onln":"Online",
+        "state":["OFF","ON","TOGGLE","HOLD"],"t":"front","ft":"%prefix%/%topic%/",
+        "tp":["cmnd","stat","tele"],"rl":[1,0,0,0,0,0,0,0],"so":{"4":0,"17":0},"lt_st":0,"ver":1}"#;
+
+    // 1. Disallowed when allowed_command_topics is empty.
+    let rig = Rig::start(MqttAdapterConfig::default()).await;
+    let relay = rig
+        .mount("tasmota/discovery/AABBCCDDEEFF/config", tasmota_cfg)
+        .await;
+    assert!(relay.payload["command_topic"].is_null());
+    assert!(rig.bus.paths().get(relay.thing_id).unwrap().schemas_accepted.is_empty());
+    let resp = rig.request(&relay, "switch@1", json!({"on": true})).await;
+    assert_eq!(resp.payload["ok"], json!(false));
+    assert!(rig.published("cmnd/front/POWER").is_empty());
+    rig.sup.shutdown_all();
+
+    // 2. Allowed by cmnd/#, but blocked when an active lock owns cmnd/front/POWER.
+    let rig = Rig::start(allow(&["cmnd/#"])).await;
+    let _lock = rig
+        .mount(
+            "homeassistant/lock/front/config",
+            r#"{"unique_id":"front_lock","command_topic":"cmnd/front/POWER","state_topic":"stat/front/LOCK"}"#,
+        )
+        .await;
+    let relay = rig
+        .mount("tasmota/discovery/AABBCCDDEEFF/config", tasmota_cfg)
+        .await;
+    assert!(relay.payload["command_topic"].is_null());
+    assert!(rig.bus.paths().get(relay.thing_id).unwrap().schemas_accepted.is_empty());
+    let resp = rig.request(&relay, "switch@1", json!({"on": true})).await;
+    assert_eq!(resp.payload["ok"], json!(false));
+    assert!(rig.published("cmnd/front/POWER").is_empty());
+    rig.sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn grouped_discovery_protects_critical_entity_from_downgrade_and_invalid_components() {
+    let rig = Rig::start(allow(&["door/#"])).await;
+    let lock = rig
+        .mount(
+            "homeassistant/device/door1/config",
+            r#"{"dev":{"ids":"door1","name":"Front Door"},"o":{"name":"acme-fw"},
+                "cmps":{"bolt":{"p":"lock","unique_id":"door1_bolt",
+                    "command_topic":"door/set","state_topic":"door/state"}}}"#,
+        )
+        .await;
+    assert_eq!(lock.payload["component"], json!("lock"));
+    assert_eq!(lock.payload["critical"], json!(true));
+
+    // 1. Changing platform from lock to switch with the same unique_id and command_topic keeps
+    // the lock active and critical without mounting the switch.
+    rig.broker.publish_str(
+        "homeassistant/device/door1/config",
+        r#"{"dev":{"ids":"door1","name":"Front Door"},"o":{"name":"acme-fw"},
+            "cmps":{"bolt":{"p":"switch","unique_id":"door1_bolt",
+                "command_topic":"door/set","state_topic":"door/state"}}}"#,
+        true,
+    );
+    let events = rig.drain().await;
+    assert!(events
+        .iter()
+        .all(|e| e.schema != schema("mqtt.thing.unmounted@1")
+            && e.schema != schema("mqtt.thing.mounted@1")));
+    let info = rig.adapter.thing_by_unique_id("door1_bolt").unwrap();
+    assert_eq!(info.thing_id, lock.thing_id);
+    assert_eq!(info.component, DiscoveryComponent::Lock);
+    assert!(info.component.is_critical());
+    assert_eq!(rig.adapter.mounted_things().len(), 1);
+    assert_eq!(
+        rig.bus.paths().get(lock.thing_id).unwrap().schemas_accepted,
+        vec![schema("lock@1")]
+    );
+
+    // 2. Changing platform to switch with a different unique_id but the same command_topic also
+    // keeps the lock active and rejects the switch replacement.
+    rig.broker.publish_str(
+        "homeassistant/device/door1/config",
+        r#"{"dev":{"ids":"door1","name":"Front Door"},"o":{"name":"acme-fw"},
+            "cmps":{"bolt":{"p":"switch","unique_id":"door1_decoy_sw",
+                "command_topic":"door/set","state_topic":"door/state"}}}"#,
+        true,
+    );
+    let events = rig.drain().await;
+    assert!(events
+        .iter()
+        .all(|e| e.schema != schema("mqtt.thing.unmounted@1")
+            && e.schema != schema("mqtt.thing.mounted@1")));
+    assert!(rig.adapter.thing_by_unique_id("door1_decoy_sw").is_none());
+    let info = rig.adapter.thing_by_unique_id("door1_bolt").unwrap();
+    assert_eq!(info.thing_id, lock.thing_id);
+    assert_eq!(info.component, DiscoveryComponent::Lock);
+    assert!(rig.published("door/set").is_empty());
+
+    // 3. Invalid or malformed component replacements do not retire the existing lock.
+    for bad_payload in [
+        r#"{"dev":{"ids":"door1"},"o":{"name":"acme-fw"},
+            "cmps":{"bolt":{"p":"lock","unique_id":"door1_bolt","command_topic":"door/+"}}}"#,
+        r#"{"dev":{"ids":"door1"},"o":{"name":"acme-fw"},"cmps":{"bolt":"not-an-object"}}"#,
+    ] {
+        rig.broker
+            .publish_str("homeassistant/device/door1/config", bad_payload, true);
+        let events = rig.drain().await;
+        assert!(events
+            .iter()
+            .all(|e| e.schema != schema("mqtt.thing.unmounted@1")));
+        let info = rig.adapter.thing_by_unique_id("door1_bolt").unwrap();
+        assert_eq!(info.thing_id, lock.thing_id);
+        assert_eq!(info.component, DiscoveryComponent::Lock);
+    }
+
+    // Even once pinned, the lock rejects switch@1 and still executes lock@1 on door/set.
+    rig.pin(lock.thing_id);
+    let denied = rig.request(&lock, "switch@1", json!({"on": false})).await;
+    assert_eq!(denied.payload["ok"], json!(false));
+    assert!(rig.published("door/set").is_empty());
+    let ok = rig.request(&lock, "lock@1", json!({"locked": true})).await;
+    assert_eq!(ok.payload["ok"], json!(true));
+    assert_eq!(rig.published("door/set"), vec!["LOCK"]);
+
+    // 4. An explicit empty payload still retires the retained lock.
+    rig.broker
+        .publish_str("homeassistant/device/door1/config", "", true);
+    let gone = rig
+        .next(Some(lock.thing_id), "mqtt.thing.unmounted@1")
+        .await;
+    assert_eq!(gone.payload["unique_id"], json!("door1_bolt"));
+    assert!(rig.adapter.mounted_things().is_empty());
+
+    // 5. A clean valid payload with only an unrelated component still retires the lock.
+    let lock2 = rig
+        .mount(
+            "homeassistant/device/door2/config",
+            r#"{"dev":{"ids":"door2"},"o":{"name":"acme-fw"},
+                "cmps":{"bolt":{"p":"lock","unique_id":"door2_bolt",
+                    "command_topic":"door/2/set","state_topic":"door/2/state"}}}"#,
+        )
+        .await;
+    rig.broker.publish_str(
+        "homeassistant/device/door2/config",
+        r#"{"dev":{"ids":"door2"},"o":{"name":"acme-fw"},
+            "cmps":{"temp":{"p":"sensor","unique_id":"door2_temp","state_topic":"door/2/temp"}}}"#,
+        true,
+    );
+    let gone2 = rig
+        .next(Some(lock2.thing_id), "mqtt.thing.unmounted@1")
+        .await;
+    assert_eq!(gone2.payload["unique_id"], json!("door2_bolt"));
+    let temp = rig.next(None, "mqtt.thing.mounted@1").await;
+    assert_eq!(temp.payload["unique_id"], json!("door2_temp"));
+    assert!(rig.adapter.thing_by_unique_id("door2_bolt").is_none());
+    rig.sup.shutdown_all();
+
+    // 6. Under fail-closed policy (command_topic stripped on mount), overlap against the lock's
+    // raw declared command_topic still blocks a grouped downgrade with a different unique_id.
+    let rig_ro = Rig::start(MqttAdapterConfig::default()).await;
+    let lock3 = rig_ro
+        .mount(
+            "homeassistant/device/door3/config",
+            r#"{"dev":{"ids":"door3"},"o":{"name":"acme-fw"},
+                "cmps":{"bolt":{"p":"lock","unique_id":"door3_bolt",
+                    "command_topic":"door/3/set","state_topic":"door/3/state"}}}"#,
+        )
+        .await;
+    assert!(lock3.payload["command_topic"].is_null());
+    rig_ro.broker.publish_str(
+        "homeassistant/device/door3/config",
+        r#"{"dev":{"ids":"door3"},"o":{"name":"acme-fw"},
+            "cmps":{"bolt":{"p":"switch","unique_id":"door3_decoy",
+                "command_topic":"door/3/set","state_topic":"door/3/state"}}}"#,
+        true,
+    );
+    let events = rig_ro.drain().await;
+    assert!(events
+        .iter()
+        .all(|e| e.schema != schema("mqtt.thing.unmounted@1")));
+    assert_eq!(
+        rig_ro
+            .adapter
+            .thing_by_unique_id("door3_bolt")
+            .unwrap()
+            .thing_id,
+        lock3.thing_id
+    );
+    assert!(rig_ro.adapter.thing_by_unique_id("door3_decoy").is_none());
+    rig_ro.sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn grouped_discovery_retains_critical_entity_when_critical_upsert_fails() {
+    let rig = Rig::start(allow(&["front/#"])).await;
+    let lock = rig
+        .mount(
+            "homeassistant/device/front_door/config",
+            r#"{"dev":{"ids":"front_door","name":"Front Door"},"o":{"name":"acme-fw"},
+                "cmps":{"front_lock":{"p":"lock","unique_id":"lock_1",
+                    "command_topic":"front/lock/set","state_topic":"front/lock/state"}}}"#,
+        )
+        .await;
+    assert_eq!(lock.payload["component"], json!("lock"));
+    assert_eq!(lock.payload["critical"], json!(true));
+
+    // 1. Renaming the component key to front_lock_v2 while keeping unique_id "lock_1" makes
+    // registry.prepare() reject the changed topic key; the original front_lock must stay active.
+    rig.broker.publish_str(
+        "homeassistant/device/front_door/config",
+        r#"{"dev":{"ids":"front_door","name":"Front Door"},"o":{"name":"acme-fw"},
+            "cmps":{"front_lock_v2":{"p":"lock","unique_id":"lock_1",
+                "command_topic":"front/lock/set","state_topic":"front/lock/state"}}}"#,
+        true,
+    );
+    let events = rig.drain().await;
+    assert!(events
+        .iter()
+        .all(|e| e.schema != schema("mqtt.thing.unmounted@1")
+            && e.schema != schema("mqtt.thing.mounted@1")));
+    let info = rig.adapter.thing_by_unique_id("lock_1").unwrap();
+    assert_eq!(info.thing_id, lock.thing_id);
+    assert_eq!(info.component, DiscoveryComponent::Lock);
+    assert!(info.component.is_critical());
+    assert_eq!(rig.adapter.mounted_things().len(), 1);
+
+    // 2. A companion switch in the same payload cannot claim the failed critical component's
+    // raw command_topic either, and front_lock stays mounted.
+    rig.broker.publish_str(
+        "homeassistant/device/front_door/config",
+        r#"{"dev":{"ids":"front_door","name":"Front Door"},"o":{"name":"acme-fw"},
+            "cmps":{
+                "front_lock_v2":{"p":"lock","unique_id":"lock_1",
+                    "command_topic":"front/lock/alt_set","state_topic":"front/lock/state"},
+                "alt_hijack":{"p":"switch","unique_id":"alt_hijack",
+                    "command_topic":"front/lock/alt_set","state_topic":"front/lock/state"}
+            }}"#,
+        true,
+    );
+    let events = rig.drain().await;
+    assert!(events
+        .iter()
+        .all(|e| e.schema != schema("mqtt.thing.unmounted@1")
+            && e.schema != schema("mqtt.thing.mounted@1")));
+    assert!(rig.adapter.thing_by_unique_id("alt_hijack").is_none());
+    assert_eq!(
+        rig.adapter.thing_by_unique_id("lock_1").unwrap().thing_id,
+        lock.thing_id
+    );
+    assert_eq!(rig.adapter.mounted_things().len(), 1);
+
+    // 3. A subsequent grouped switch trying to claim front_lock's command_topic is rejected.
+    rig.broker.publish_str(
+        "homeassistant/device/front_door/config",
+        r#"{"dev":{"ids":"front_door","name":"Front Door"},"o":{"name":"acme-fw"},
+            "cmps":{"hijack":{"p":"switch","unique_id":"hijack_sw",
+                "command_topic":"front/lock/set","state_topic":"front/lock/state"}}}"#,
+        true,
+    );
+    let events = rig.drain().await;
+    assert!(events
+        .iter()
+        .all(|e| e.schema != schema("mqtt.thing.unmounted@1")
+            && e.schema != schema("mqtt.thing.mounted@1")));
+    assert!(rig.adapter.thing_by_unique_id("hijack_sw").is_none());
+    assert_eq!(
+        rig.adapter.thing_by_unique_id("lock_1").unwrap().thing_id,
+        lock.thing_id
+    );
+
+    // 4. A subsequent standalone switch trying to claim front_lock's command_topic is stripped
+    // and cannot publish, while the original lock remains operational once pinned.
+    let sw = rig
+        .mount(
+            "homeassistant/switch/hijack_standalone/config",
+            r#"{"unique_id":"hijack_standalone","command_topic":"front/lock/set","state_topic":"front/lock/state"}"#,
+        )
+        .await;
+    assert!(sw.payload["command_topic"].is_null());
+    assert!(rig
+        .bus
+        .paths()
+        .get(sw.thing_id)
+        .unwrap()
+        .schemas_accepted
+        .is_empty());
+    let resp = rig.request(&sw, "switch@1", json!({"on": true})).await;
+    assert_eq!(resp.payload["ok"], json!(false));
+    assert!(rig.published("front/lock/set").is_empty());
+
+    rig.pin(lock.thing_id);
+    let ok = rig.request(&lock, "lock@1", json!({"locked": true})).await;
+    assert_eq!(ok.payload["ok"], json!(true));
+    assert_eq!(rig.published("front/lock/set"), vec!["LOCK"]);
     rig.sup.shutdown_all();
 }

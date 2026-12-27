@@ -3417,12 +3417,19 @@ async fn start_mqtt_adapter(
     let transport_config = mqtt_client_config(mqtt, vault).await?;
     let transport: Arc<dyn MqttTransport> = Arc::new(RumqttcTransport::connect(transport_config));
 
+    if mqtt.allowed_command_topics.is_empty() {
+        tracing::warn!(
+            "MQTT allowed_command_topics is empty; discovered MQTT devices will stay read-only until configured"
+        );
+    }
     let skip_z2m_bridge_devices = mqtt.skip_z2m_bridge_devices.unwrap_or(zigbee_enabled);
     let config = MqttAdapterConfig {
         owned_prefix: WrathPath::new(&mqtt.owned_prefix)?,
         discovery_prefix: mqtt.discovery_prefix.clone(),
         egress: mqtt_egress(mqtt),
         skip_z2m_bridge_devices,
+        allowed_command_topics: mqtt.allowed_command_topics.clone(),
+        denied_command_topics: mqtt.denied_command_topics.clone(),
         ..MqttAdapterConfig::default()
     };
     let adapter = MqttAdapter::new(config, transport);

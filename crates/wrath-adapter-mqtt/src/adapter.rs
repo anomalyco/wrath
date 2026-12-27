@@ -34,6 +34,7 @@ use crate::discovery::{
     parse_device_discovery, DeviceComponentEntry, DeviceDiscoveryTopic, DeviceMetadata,
     DiscoveryComponent, DiscoveryConfig, DiscoveryTopic,
 };
+use crate::policy;
 use crate::schemas;
 use crate::tasmota::{self, TasmotaDevice, TasmotaKind, TasmotaTopic};
 use crate::transport::{MqttMessage, MqttTransport, MqttTransportEvent, QoS};
@@ -71,6 +72,12 @@ pub struct MqttAdapterConfig {
     /// Skip entities whose discovery `origin` name starts with one of these (compared without
     /// regard to case), for bridges another integration already covers.
     pub ignore_origin_prefixes: Vec<String>,
+    /// MQTT 3.1.1 topic filters allowed for outbound commands. Empty by default (fail closed):
+    /// discovered devices stay read-only until configured. Bare `"#"` and `"+"` are rejected.
+    pub allowed_command_topics: Vec<String>,
+    /// MQTT 3.1.1 topic filters blocked from outbound commands even when matched by
+    /// `allowed_command_topics`. Bare `"#"` and `"+"` are permitted here.
+    pub denied_command_topics: Vec<String>,
 }
 
 impl Default for MqttAdapterConfig {
@@ -96,6 +103,8 @@ impl Default for MqttAdapterConfig {
             tasmota_discovery_prefix: Some(DEFAULT_TASMOTA_DISCOVERY_PREFIX.to_string()),
             skip_z2m_bridge_devices: false,
             ignore_origin_prefixes: Vec::new(),
+            allowed_command_topics: Vec::new(),
+            denied_command_topics: Vec::new(),
         }
     }
 }
@@ -134,6 +143,20 @@ pub struct MountedThingInfo {
 enum AvailabilityStatus {
     Up,
     Down,
+}
+
+enum GroupUpdate {
+    Clear,
+    Replace {
+        entries: Vec<(DiscoveryTopic, DiscoveryConfig)>,
+        had_invalid: bool,
+    },
+}
+
+struct CriticalSnapshot {
+    topic_key: String,
+    unique_id: String,
+    command_topics: BTreeSet<String>,
 }
 
 mod registry;
@@ -231,7 +254,8 @@ impl MqttAdapter {
             name: config.name.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             principal: config.principal.clone(),
-            principal_kind: PrincipalKind::Adapter,
+            // C4: bus stamps Origin from PrincipalKind; inbound broker messages are untrusted.
+            principal_kind: PrincipalKind::ExternalUntrusted,
             subscriber_class: SubscriberClass::Standard,
             owned_prefix: config.owned_prefix.clone(),
             is_policy_adapter: false,
@@ -275,6 +299,7 @@ impl MqttAdapter {
                 .map_err(|e| CoreError::Adapter(e.to_string()))?;
         }
 
+        // Operator-configured birth/LWT announcement; exempt from `allowed_command_topics`.
         if let Some(birth_topic) = &self.config.birth_topic {
             let _ = self
                 .transport
@@ -307,7 +332,7 @@ impl MqttAdapter {
             SchemaName::adapter_health(),
             payload,
             ctx.principal().clone(),
-            Origin::Adapter,
+            Origin::ExternalUntrusted,
         );
         if let Err(err) = ctx.emit(event) {
             debug!(error = %err, "could not publish the MQTT connection health");
@@ -349,10 +374,17 @@ impl MqttAdapter {
         }
         if let Some(disc_topic) = DiscoveryTopic::parse(&msg.topic, &self.config.discovery_prefix) {
             if msg.payload.is_empty() {
-                self.remove_topic_key(ctx, &disc_topic.topic_key()).await;
+                self.remove_topic_key(
+                    ctx,
+                    &disc_topic.topic_key(),
+                    disc_topic.component.is_critical(),
+                )
+                .await;
             } else {
                 match DiscoveryConfig::parse_json(&disc_topic, &msg.payload) {
-                    Ok(config) => self.upsert(ctx, &disc_topic, config).await,
+                    Ok(config) => {
+                        let _ = self.upsert(ctx, &disc_topic, config).await;
+                    }
                     Err(err) => {
                         warn!(topic = %disc_topic.topic_key(), error = %err, "ignoring invalid MQTT discovery config");
                     }
@@ -378,7 +410,7 @@ impl MqttAdapter {
     ) {
         let group = topic.group_key();
         if payload.is_empty() {
-            self.apply_group(ctx, &group, Vec::new()).await;
+            self.apply_group(ctx, &group, GroupUpdate::Clear).await;
             return;
         }
         let entries = match parse_device_discovery(topic, payload) {
@@ -389,16 +421,26 @@ impl MqttAdapter {
             }
         };
         let mut configs = Vec::new();
+        let mut had_invalid = false;
         for entry in entries {
             match entry {
                 DeviceComponentEntry::Config(boxed) => configs.push(*boxed),
                 DeviceComponentEntry::Removed(_) => {}
                 DeviceComponentEntry::Invalid { key, reason } => {
+                    had_invalid = true;
                     warn!(topic = %group, component = %key, reason = %reason, "ignoring an invalid component of an MQTT device");
                 }
             }
         }
-        self.apply_group(ctx, &group, configs).await;
+        self.apply_group(
+            ctx,
+            &group,
+            GroupUpdate::Replace {
+                entries: configs,
+                had_invalid,
+            },
+        )
+        .await;
     }
 
     async fn handle_tasmota(&self, ctx: &AdapterContext, topic: &TasmotaTopic, payload: &[u8]) {
@@ -409,8 +451,10 @@ impl MqttAdapter {
             TasmotaKind::Config => {
                 if payload.is_empty() {
                     self.registry.write().forget_device(&topic.mac);
-                    self.apply_group(ctx, &config_group, Vec::new()).await;
-                    self.apply_group(ctx, &sensors_group, Vec::new()).await;
+                    self.apply_group(ctx, &config_group, GroupUpdate::Clear)
+                        .await;
+                    self.apply_group(ctx, &sensors_group, GroupUpdate::Clear)
+                        .await;
                     return;
                 }
                 let device = match tasmota::parse_config(topic, payload) {
@@ -435,8 +479,16 @@ impl MqttAdapter {
                     warn!(mac = %topic.mac, "ignoring a Tasmota device: too many devices");
                     return;
                 };
-                let configs = parse_entities(entities);
-                self.apply_group(ctx, &config_group, configs).await;
+                let (entries, had_invalid) = parse_entities(entities);
+                self.apply_group(
+                    ctx,
+                    &config_group,
+                    GroupUpdate::Replace {
+                        entries,
+                        had_invalid,
+                    },
+                )
+                .await;
                 if let Some(sensors) = pending {
                     self.apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, &sensors)
                         .await;
@@ -449,7 +501,8 @@ impl MqttAdapter {
                     self.config.max_mounted_things,
                 );
                 if payload.is_empty() {
-                    self.apply_group(ctx, &sensors_group, Vec::new()).await;
+                    self.apply_group(ctx, &sensors_group, GroupUpdate::Clear)
+                        .await;
                     return;
                 }
                 if let Some(device) = device {
@@ -470,8 +523,16 @@ impl MqttAdapter {
     ) {
         match device.sensor_entities(group, prefix, payload) {
             Ok(entities) => {
-                let configs = parse_entities(entities);
-                self.apply_group(ctx, group, configs).await;
+                let (entries, had_invalid) = parse_entities(entities);
+                self.apply_group(
+                    ctx,
+                    group,
+                    GroupUpdate::Replace {
+                        entries,
+                        had_invalid,
+                    },
+                )
+                .await;
             }
             Err(err) => {
                 warn!(mac = %device.mac, error = %err, "ignoring invalid Tasmota sensors");
@@ -480,46 +541,209 @@ impl MqttAdapter {
     }
 
     /// Mounts what a multi-entity discovery message announces now and removes what it
-    /// announced before and no longer does.
-    async fn apply_group(
-        &self,
-        ctx: &AdapterContext,
-        group: &str,
-        entries: Vec<(DiscoveryTopic, DiscoveryConfig)>,
-    ) {
-        let new_keys: BTreeSet<String> = entries.iter().map(|(t, _)| t.topic_key()).collect();
-        let Some(old_keys) = self.registry.write().update_group(
-            group, &new_keys, self.config.max_mounted_things,
-        ) else {
-            warn!(%group, "ignoring an MQTT device: too many devices");
-            return;
+    /// announced before and no longer does, keeping existing critical bindings alive whenever
+    /// a non-empty payload contains invalid components, a failed critical component, or a
+    /// conflicting non-critical replacement.
+    async fn apply_group(&self, ctx: &AdapterContext, group: &str, update: GroupUpdate) {
+        let (entries, had_invalid) = match update {
+            GroupUpdate::Clear => {
+                let old_keys = self
+                    .registry
+                    .write()
+                    .update_group(group, &BTreeSet::new(), self.config.max_mounted_things)
+                    .unwrap_or_default();
+                for key in &old_keys {
+                    self.remove_topic_key(ctx, key, policy::is_critical_topic_key(key))
+                        .await;
+                }
+                return;
+            }
+            GroupUpdate::Replace {
+                entries,
+                had_invalid,
+            } => (entries, had_invalid),
         };
-        for key in old_keys.difference(&new_keys) {
-            self.remove_topic_key(ctx, key).await;
+
+        let new_keys: BTreeSet<String> = entries.iter().map(|(t, _)| t.topic_key()).collect();
+        let (old_keys, absent_non_critical, absent_critical) = {
+            let reg = self.registry.read();
+            let Some(old_keys) =
+                reg.plan_group(group, !entries.is_empty(), self.config.max_mounted_things)
+            else {
+                warn!(%group, "ignoring an MQTT device: too many devices");
+                return;
+            };
+            let mut non_critical = Vec::new();
+            let mut critical = Vec::new();
+            for key in old_keys.difference(&new_keys) {
+                if let Some(binding) = reg.active_by_topic_key(key) {
+                    if binding.is_critical() {
+                        critical.push(CriticalSnapshot {
+                            topic_key: key.clone(),
+                            unique_id: binding.config.unique_id.clone(),
+                            command_topics: binding.all_command_topics(),
+                        });
+                        continue;
+                    }
+                }
+                non_critical.push(key.clone());
+            }
+            (old_keys, non_critical, critical)
+        };
+
+        for key in &absent_non_critical {
+            self.remove_topic_key(ctx, key, false).await;
         }
-        for (topic, config) in entries {
-            self.upsert(ctx, &topic, config).await;
+
+        let mut critical_entries = Vec::new();
+        let mut non_critical_entries = Vec::new();
+        for entry in entries {
+            if is_critical_entry(&entry.0, &entry.1) {
+                critical_entries.push(entry);
+            } else {
+                non_critical_entries.push(entry);
+            }
         }
+
+        // Apply valid incoming critical entities before evaluating or mounting non-critical ones.
+        let mut final_keys = BTreeSet::new();
+        let mut had_failed_critical = false;
+        let mut blocked_critical_uids = BTreeSet::new();
+        let mut blocked_critical_topics = BTreeSet::new();
+        for (topic, config) in critical_entries {
+            let incoming_key = topic.topic_key();
+            let raw_uid = config.unique_id.clone();
+            let raw_topics = policy::command_topics(&config);
+            if self.upsert(ctx, &topic, config).await {
+                final_keys.insert(incoming_key);
+            } else {
+                had_failed_critical = true;
+                blocked_critical_uids.insert(raw_uid);
+                blocked_critical_topics.extend(raw_topics);
+                if old_keys.contains(&incoming_key) {
+                    final_keys.insert(incoming_key);
+                }
+            }
+        }
+
+        // Reject incoming non-critical replacements (checking raw command topics before policy
+        // filtering) that collide with an absent critical binding or a failed incoming critical
+        // component in this group, and keep absent critical bindings alive.
+        let mut protected_critical = BTreeSet::new();
+        let mut accepted_non_critical = Vec::with_capacity(non_critical_entries.len());
+        for (topic, config) in non_critical_entries {
+            let incoming_key = topic.topic_key();
+            let incoming_topics = policy::command_topics(&config);
+            let mut collided = false;
+            for old in &absent_critical {
+                let same_uid = config.unique_id == old.unique_id;
+                let shared_topic = incoming_topics
+                    .iter()
+                    .any(|t| old.command_topics.contains(t));
+                if same_uid || shared_topic {
+                    warn!(
+                        %group,
+                        critical_topic_key = %old.topic_key,
+                        critical_unique_id = %old.unique_id,
+                        incoming_topic_key = %incoming_key,
+                        incoming_unique_id = %config.unique_id,
+                        "rejecting non-critical MQTT component that replaces or aliases an active critical device"
+                    );
+                    protected_critical.insert(old.topic_key.clone());
+                    collided = true;
+                }
+            }
+            if !collided
+                && (blocked_critical_uids.contains(&config.unique_id)
+                    || incoming_topics
+                        .iter()
+                        .any(|t| blocked_critical_topics.contains(t)))
+            {
+                warn!(
+                    %group,
+                    incoming_topic_key = %incoming_key,
+                    incoming_unique_id = %config.unique_id,
+                    "rejecting non-critical MQTT component that collides with a failed critical device"
+                );
+                collided = true;
+            }
+            if collided {
+                if old_keys.contains(&incoming_key) {
+                    final_keys.insert(incoming_key);
+                }
+            } else {
+                final_keys.insert(incoming_key);
+                accepted_non_critical.push((topic, config));
+            }
+        }
+
+        if (had_invalid || had_failed_critical) && !absent_critical.is_empty() {
+            warn!(
+                %group,
+                retained = absent_critical.len(),
+                had_invalid,
+                had_failed_critical,
+                "keeping existing critical MQTT devices because the group discovery message had invalid or failed critical components"
+            );
+        }
+        for old in absent_critical {
+            if had_invalid || had_failed_critical || protected_critical.contains(&old.topic_key) {
+                final_keys.insert(old.topic_key);
+            } else {
+                self.remove_topic_key(ctx, &old.topic_key, true).await;
+            }
+        }
+
+        for (topic, config) in accepted_non_critical {
+            let _ = self.upsert(ctx, &topic, config).await;
+        }
+
+        let _ = self.registry.write().update_group(
+            group,
+            &final_keys,
+            self.config.max_mounted_things,
+        );
     }
 
-    async fn upsert(&self, ctx: &AdapterContext, disc_topic: &DiscoveryTopic, config: DiscoveryConfig) {
+    async fn upsert(
+        &self,
+        ctx: &AdapterContext,
+        disc_topic: &DiscoveryTopic,
+        mut config: DiscoveryConfig,
+    ) -> bool {
         if self.config.skips(&config) {
             debug!(
                 unique_id = %config.unique_id,
                 "skipping an MQTT entity another integration already covers"
             );
-            return;
+            return false;
         }
         let legacy = self.config.emit_legacy_schemas;
         let unique_id = config.unique_id.clone();
         let topic_key = disc_topic.topic_key();
         let desired_path = config.derive_thing_path(&self.config.owned_prefix, disc_topic);
+        let raw_command_topics: BTreeSet<String> =
+            policy::command_topics(&config).into_iter().collect();
+        for (field, topic) in policy::retain_command_topics(&mut config, |_, topic| {
+            policy::is_command_topic_allowed(
+                topic,
+                &self.config.allowed_command_topics,
+                &self.config.denied_command_topics,
+            )
+        }) {
+            warn!(
+                unique_id = %unique_id,
+                %field,
+                %topic,
+                "ignoring MQTT command topic not allowed by policy"
+            );
+        }
         // This task owns discovery. Stage new subscriptions before committing the mount;
         // a failed subscribe leaves the previous routes and identity untouched.
         let Some(plan) = self.registry.read().prepare(
             topic_key, desired_path, &config, self.config.max_mounted_things,
         ) else {
-            return;
+            return false;
         };
         let mut staged = 0;
         for topic in plan.needed() {
@@ -530,15 +754,17 @@ impl MqttAdapter {
             staged += 1;
         }
         let mounted = if staged == plan.needed().len() {
-            self.registry.write().mount(ctx, &plan, legacy)
+            self.registry
+                .write()
+                .mount(ctx, &plan, raw_command_topics, legacy)
         } else {
             None
         };
-        let Some((thing_id, final_path, topics_to_unsub)) = mounted else {
+        let Some((thing_id, final_path, topics_to_unsub, config)) = mounted else {
             for previous in &plan.needed()[..staged] {
                 let _ = self.transport.unsubscribe(previous).await;
             }
-            return;
+            return false;
         };
         for t in topics_to_unsub {
             if let Err(err) = self.transport.unsubscribe(&t).await {
@@ -571,13 +797,14 @@ impl MqttAdapter {
         if let Err(err) = ctx.emit(event) {
             warn!(error = %err, "Could not announce a new MQTT device");
         }
+        true
     }
 
-    async fn remove_topic_key(&self, ctx: &AdapterContext, topic_key: &str) {
+    async fn remove_topic_key(&self, ctx: &AdapterContext, topic_key: &str, allow_critical: bool) {
         let Some((binding, topics_to_unsub)) = self
             .registry
             .write()
-            .retire(topic_key, self.config.max_retired_paths)
+            .retire(topic_key, self.config.max_retired_paths, allow_critical)
         else {
             return;
         };
@@ -595,7 +822,7 @@ impl MqttAdapter {
                 "unique_id": binding.config.unique_id,
             }),
             ctx.principal().clone(),
-            Origin::Adapter,
+            Origin::ExternalUntrusted,
         );
         let _ = ctx.emit(avty_event);
 
@@ -609,7 +836,7 @@ impl MqttAdapter {
                 "topic_key": binding.topic_key,
             }),
             ctx.principal().clone(),
-            Origin::Adapter,
+            Origin::ExternalUntrusted,
         );
         let _ = ctx.emit(unmount_event);
     }
@@ -638,11 +865,38 @@ impl MqttAdapter {
             sdk::adapter_error(),
             json!({ "ok": false, "code": code, "message": message }),
             ctx.principal().clone(),
-            Origin::Adapter,
+            Origin::ExternalUntrusted,
         );
         if let Err(err) = ctx.emit(resp) {
             warn!(error = %err, "Could not answer an MQTT command");
         }
+    }
+
+    fn command_publish_denied(&self, is_critical: bool, messages: &[MqttMessage]) -> Option<String> {
+        for msg in messages {
+            if !policy::is_command_topic_allowed(
+                &msg.topic,
+                &self.config.allowed_command_topics,
+                &self.config.denied_command_topics,
+            ) {
+                warn!(
+                    topic = %msg.topic,
+                    "blocking MQTT command to a topic not allowed by policy"
+                );
+                return Some(format!("MQTT command topic '{}' is not allowed", msg.topic));
+            }
+            if !is_critical && self.registry.read().is_critical_command_topic(&msg.topic) {
+                warn!(
+                    topic = %msg.topic,
+                    "blocking MQTT command to a topic owned by a critical device"
+                );
+                return Some(format!(
+                    "MQTT command topic '{}' is owned by a critical device",
+                    msg.topic
+                ));
+            }
+        }
+        None
     }
 
     async fn handle_bus_request(&self, ctx: &AdapterContext, request: &Event) {
@@ -655,11 +909,12 @@ impl MqttAdapter {
                     b.cached_state.clone(),
                     b.thing_id,
                     b.path.clone(),
+                    b.is_critical(),
                 )
             })
         };
 
-        let Some((config, accepted, cache, thing_id, path)) = binding_info else {
+        let Some((config, accepted, cache, thing_id, path, is_critical)) = binding_info else {
             return;
         };
 
@@ -682,7 +937,8 @@ impl MqttAdapter {
         }
 
         if codec::is_legacy_request(&request.schema) {
-            self.handle_legacy_request(ctx, request, &config).await;
+            self.handle_legacy_request(ctx, request, &config, is_critical)
+                .await;
             return;
         }
 
@@ -694,6 +950,11 @@ impl MqttAdapter {
                     return;
                 }
             };
+
+        if let Some(reason) = self.command_publish_denied(is_critical, &encoded.messages) {
+            self.refuse(ctx, request, "command_topic_denied", &reason);
+            return;
+        }
 
         let mut published_topics = Vec::with_capacity(encoded.messages.len());
         for msg in encoded.messages {
@@ -714,7 +975,7 @@ impl MqttAdapter {
                     projection.schema,
                     projection.payload,
                     ctx.principal().clone(),
-                    Origin::Adapter,
+                    Origin::ExternalUntrusted,
                 );
                 if let Err(err) = ctx.emit(fact) {
                     debug!(error = %err, "could not report an optimistic MQTT state");
@@ -727,7 +988,7 @@ impl MqttAdapter {
             request.schema.clone(),
             json!({ "ok": true, "published_topics": published_topics }),
             ctx.principal().clone(),
-            Origin::Adapter,
+            Origin::ExternalUntrusted,
         );
         if let Err(err) = ctx.emit(resp) {
             warn!(error = %err, "Could not answer an MQTT command");
@@ -740,6 +1001,7 @@ impl MqttAdapter {
         ctx: &AdapterContext,
         request: &Event,
         config: &DiscoveryConfig,
+        is_critical: bool,
     ) {
         let Some(resp_schema) = schemas::response_schema_for_component(config.component) else {
             self.refuse(ctx, request, "unsupported_command", "no MQTT-only request here");
@@ -751,7 +1013,7 @@ impl MqttAdapter {
                 resp_schema.clone(),
                 payload,
                 ctx.principal().clone(),
-                Origin::Adapter,
+                Origin::ExternalUntrusted,
             );
             if let Err(err) = ctx.emit(resp) {
                 warn!(error = %err, "Could not answer an MQTT command");
@@ -764,6 +1026,10 @@ impl MqttAdapter {
                 return;
             }
         };
+        if let Some(reason) = self.command_publish_denied(is_critical, &publishes) {
+            respond(json!({ "ok": false, "error": reason, "published_topics": [] }));
+            return;
+        }
         let mut published_topics = Vec::with_capacity(publishes.len());
         for msg in publishes {
             let topic_name = msg.topic.clone();
@@ -793,18 +1059,28 @@ fn info_of(b: &ActiveBinding) -> MountedThingInfo {
     }
 }
 
-/// Parses Tasmota entities into discovery configs, dropping (and logging) any that fail.
-fn parse_entities(entities: Vec<(DiscoveryTopic, Value)>) -> Vec<(DiscoveryTopic, DiscoveryConfig)> {
-    entities
-        .into_iter()
-        .filter_map(|(topic, payload)| match DiscoveryConfig::from_value(&topic, &payload) {
-            Ok(config) => Some((topic, config)),
+fn is_critical_entry(topic: &DiscoveryTopic, config: &DiscoveryConfig) -> bool {
+    policy::is_critical_topic_key(&topic.topic_key())
+        || config.component.is_critical()
+        || policy::is_critical_component(config.component.as_str())
+}
+
+/// Parses Tasmota entities into discovery configs, tracking whether any entry failed to parse.
+fn parse_entities(
+    entities: Vec<(DiscoveryTopic, Value)>,
+) -> (Vec<(DiscoveryTopic, DiscoveryConfig)>, bool) {
+    let mut configs = Vec::new();
+    let mut had_invalid = false;
+    for (topic, payload) in entities {
+        match DiscoveryConfig::from_value(&topic, &payload) {
+            Ok(config) => configs.push((topic, config)),
             Err(err) => {
+                had_invalid = true;
                 warn!(topic = %topic.topic_key(), error = %err, "ignoring an invalid Tasmota entity");
-                None
             }
-        })
-        .collect()
+        }
+    }
+    (configs, had_invalid)
 }
 #[async_trait]
 impl Adapter for MqttAdapter {
