@@ -116,16 +116,17 @@ const PRELUDE_SETUP: &str = concat!(
     r#"const __toInt = (v, d) => { if (v === undefined) return d; const n = +v; return n !== n ? 0 : Math.trunc(n); }; "#,
     r#"const __clamp = (i, len) => i < 0 ? Math.max(len + i, 0) : Math.min(i, len); "#,
     r#"const __defProp = Object.defineProperty, __getDesc = Object.getOwnPropertyDescriptor, __objKeys = Object.keys, __isArr = Array.isArray; "#,
+    r#"const __create = Object.create, __getProto = Object.getPrototypeOf, __hasOwn = Object.hasOwn, __objProto = Object.prototype, __jsonStr = JSON.stringify; "#,
     r#"const __callFn = Function.prototype.call, __applyFn = Function.prototype.apply, __bindFn = Function.prototype.bind; "#,
     r#"const __call = __bindFn.call(__callFn, __callFn), __apply = __bindFn.call(__callFn, __applyFn); "#,
-    r#"const __Set = Set, __setHas = __Set.prototype.has, __setAdd = __Set.prototype.add, __setEach = __Set.prototype.forEach; "#,
-    r#"const __Map = Map, __mapEach = __Map.prototype.forEach, __Err = Error; "#,
+    r#"const __Set = Set, __setHas = __Set.prototype.has, __setAdd = __Set.prototype.add, __setDel = __Set.prototype.delete, __setEach = __Set.prototype.forEach; "#,
+    r#"const __Map = Map, __mapEach = __Map.prototype.forEach, __Err = Error, __TErr = TypeError, __RErr = RangeError; "#,
     r#"const __ctors = [], __views = []; "#,
     r#"const __reg = (W, fn) => { __ctors.push([W, fn]); return W; }; "#,
     r#"const __new = (C, a) => { for (let i = 0; i < __ctors.length; i++) if (__ctors[i][0] === C) return __ctors[i][1](a); return new C(...a); }; "#,
     r#"const __lockProto = (W, P) => { __defProp(W, "prototype", { value: P, writable: false, configurable: false, enumerable: false }); __defProp(P, "constructor", { value: W, writable: false, configurable: false, enumerable: false }); }; "#,
-    r#"const __AB = ArrayBuffer, __DV = DataView; "#,
-    r#"const __abBL = __getDesc(__AB.prototype, "byteLength").get, __dvBuf = __getDesc(__DV.prototype, "buffer").get; "#,
+    r#"const __AB = ArrayBuffer, __DV = DataView, __isView = __AB.isView, __rawU8 = Uint8Array; "#,
+    r#"const __abBL = __getDesc(__AB.prototype, "byteLength").get, __u8BL = __getDesc(__rawU8.prototype, "byteLength").get, __dvBuf = __getDesc(__DV.prototype, "buffer").get, __dvBO = __getDesc(__DV.prototype, "byteOffset").get, __dvBL = __getDesc(__DV.prototype, "byteLength").get; "#,
     r#"const __viewBytes = (v) => { for (let i = 0; i < __views.length; i++) if (v instanceof __views[i][0]) return __call(__views[i][1], v); return 0; }; "#,
     r#"const __viewLen = (v) => { for (let i = 0; i < __views.length; i++) if (v instanceof __views[i][0]) return __call(__views[i][2], v); return 0; }; "#,
     r#"function __WrapAB() { throw new TypeError("Constructor ArrayBuffer requires 'new'."); } "#,
@@ -139,8 +140,8 @@ const PRELUDE_SETUP: &str = concat!(
     r#"const __wrapTA = (C, name) => { "#,
     r#"if (typeof C !== "function") return C; "#,
     r#"const bpe = C.BYTES_PER_ELEMENT || 1, P = C.prototype; "#,
-    r#"const getBL = __getDesc(P, "byteLength").get, getL = __getDesc(P, "length").get; "#,
-    r#"__views.push([C, getBL, getL]); "#,
+    r#"const getBL = __getDesc(P, "byteLength").get, getL = __getDesc(P, "length").get, getBuf = __getDesc(P, "buffer").get, getBO = __getDesc(P, "byteOffset").get; "#,
+    r#"__views.push([C, getBL, getL, getBuf, getBO]); "#,
     r#"function T() { throw new TypeError("Constructor " + name + " requires 'new'."); } "#,
     r#"__lockProto(T, P); "#,
     r#"T.BYTES_PER_ELEMENT = bpe; "#,
@@ -205,7 +206,13 @@ const PRELUDE_SETUP: &str = concat!(
     r#"__lockProto(__UtcDate, __P); "#,
     r#"__UtcDate.now = __D.now; __UtcDate.UTC = __D.UTC; __UtcDate.parse = __parseDate; "#,
     r#"__reg(__UtcDate, (a) => { if (a.length === 0) return new __D(); if (a.length === 1) { let v = a[0]; if (v instanceof __D) return new __D(v.getTime()); if (v !== null && typeof v === "object") { const p = typeof v.valueOf === "function" ? v.valueOf() : v; v = (p !== null && typeof p === "object") ? String(v) : p; } return typeof v === "string" ? new __D(__parseDate(v)) : new __D(v); } return new __D(__D.UTC(...a)); }); "#,
-    r#"return { Date: __UtcDate, ArrayBuffer: __WrapAB, Uint8Array: __U8, Int8Array: __wrapTA(Int8Array, "Int8Array"), Uint8ClampedArray: __wrapTA(Uint8ClampedArray, "Uint8ClampedArray"), Uint16Array: __wrapTA(Uint16Array, "Uint16Array"), Int16Array: __wrapTA(Int16Array, "Int16Array"), Uint32Array: __wrapTA(Uint32Array, "Uint32Array"), Int32Array: __wrapTA(Int32Array, "Int32Array"), Float16Array: __wrapTA(typeof Float16Array === "function" ? Float16Array : undefined, "Float16Array"), Float32Array: __wrapTA(Float32Array, "Float32Array"), Float64Array: __wrapTA(Float64Array, "Float64Array"), BigInt64Array: __wrapTA(typeof BigInt64Array === "function" ? BigInt64Array : undefined, "BigInt64Array"), BigUint64Array: __wrapTA(typeof BigUint64Array === "function" ? BigUint64Array : undefined, "BigUint64Array"), Buffer: __Buf, structuredClone: __SC, __new }; "#,
+    r#"const __toU8 = (v) => { if (v instanceof __DV) return new __rawU8(__call(__dvBuf, v), __call(__dvBO, v), __call(__dvBL, v)); for (let i = 0; i < __views.length; i++) if (v instanceof __views[i][0]) return new __rawU8(__call(__views[i][3], v), __call(__views[i][4], v), __call(__views[i][1], v)); return null; }; "#,
+    r#"const __hexDigits = "0123456789abcdef"; "#,
+    r#"const __wireHex = (v) => { const u = __toU8(v); if (!u) return ""; let s = ""; const n = __call(__u8BL, u); for (let i = 0; i < n; i++) { const b = (u[i] | 0) & 255; s += __hexDigits[b >> 4] + __hexDigits[b & 15]; } return s; }; "#,
+    r#"const __noToJson = __create(null); __noToJson.value = undefined; "#,
+    r#"const __stripJson = (v, seen, depth) => { if (v === null || typeof v !== "object") return v; if (depth > 64) throw new __RErr("Maximum call stack size exceeded"); if (__call(__setHas, seen, v)) throw new __TErr("Converting circular structure to JSON"); __call(__setAdd, seen, v); try { if (__isArr(v)) { if (__hasOwn(v, "toJSON") && typeof v.toJSON === "function") return v; const a = []; for (let i = 0; i < v.length; i++) a[i] = __stripJson(v[i], seen, depth + 1); __defProp(a, "toJSON", __noToJson); return a; } const proto = __getProto(v); if ((proto === __objProto || proto === null) && !__hasOwn(v, "toJSON")) { const o = __create(null); const ks = __objKeys(v); for (let i = 0; i < ks.length; i++) { const k = ks[i]; o[k] = __stripJson(v[k], seen, depth + 1); } return o; } return v; } finally { __call(__setDel, seen, v); } }; "#,
+    r#"const __wireJson = (v) => __jsonStr(__stripJson(v, new __Set(), 0)); "#,
+    r#"return { Date: __UtcDate, ArrayBuffer: __WrapAB, Uint8Array: __U8, Int8Array: __wrapTA(Int8Array, "Int8Array"), Uint8ClampedArray: __wrapTA(Uint8ClampedArray, "Uint8ClampedArray"), Uint16Array: __wrapTA(Uint16Array, "Uint16Array"), Int16Array: __wrapTA(Int16Array, "Int16Array"), Uint32Array: __wrapTA(Uint32Array, "Uint32Array"), Int32Array: __wrapTA(Int32Array, "Int32Array"), Float16Array: __wrapTA(typeof Float16Array === "function" ? Float16Array : undefined, "Float16Array"), Float32Array: __wrapTA(Float32Array, "Float32Array"), Float64Array: __wrapTA(Float64Array, "Float64Array"), BigInt64Array: __wrapTA(typeof BigInt64Array === "function" ? BigInt64Array : undefined, "BigInt64Array"), BigUint64Array: __wrapTA(typeof BigUint64Array === "function" ? BigUint64Array : undefined, "BigUint64Array"), Buffer: __Buf, structuredClone: __SC, __new, __isView, __wireHex, __wireJson }; "#,
     r#"})(); { const crypto = undefined, require = undefined, Date = __s.Date, ArrayBuffer = __s.ArrayBuffer, Uint8Array = __s.Uint8Array, Int8Array = __s.Int8Array, Uint8ClampedArray = __s.Uint8ClampedArray, Uint16Array = __s.Uint16Array, Int16Array = __s.Int16Array, Uint32Array = __s.Uint32Array, Int32Array = __s.Int32Array, Float16Array = __s.Float16Array, Float32Array = __s.Float32Array, Float64Array = __s.Float64Array, BigInt64Array = __s.BigInt64Array, BigUint64Array = __s.BigUint64Array, Buffer = __s.Buffer, structuredClone = __s.structuredClone, "#
 );
 
@@ -219,7 +226,6 @@ const DISPATCH_HEAD: &str = r#"
   encodeCommand: typeof encodeCommand === "function" ? encodeCommand : null,
 };
 })((why) => { const e = new Error(String(why)); e.refused = true; throw e; });
-const __hex = (u) => { let s = ""; for (const b of u) s += (b < 16 ? "0" : "") + b.toString(16); return s; };
 const __unhex = (h) => { const u = "#;
 
 const DISPATCH_TAIL: &str = r#"(Uint8Array, [h.length >> 1]); for (let i = 0; i < u.length; i++) u[i] = parseInt(h.slice(2 * i, 2 * i + 2), 16); return u; };
@@ -232,11 +238,11 @@ const __reply = (r) => ({
 const __wire = (x) => {
   if (x === undefined || x === null) return null;
   if (__call.udp) {
-    if (x instanceof Uint8Array) return { hex: __hex(x) };
-    return { text: typeof x === "string" ? x : JSON.stringify(x) };
+    if (__s.__isView(x)) return { hex: __s.__wireHex(x) };
+    return { text: typeof x === "string" ? x : __s.__wireJson(x) };
   }
   const c = typeof x === "string" ? { path: x } : x;
-  const body = c.body === undefined || c.body === null ? null : typeof c.body === "string" ? c.body : JSON.stringify(c.body);
+  const body = c.body === undefined || c.body === null ? null : typeof c.body === "string" ? c.body : __s.__wireJson(c.body);
   const query = Object.entries(c.query || {}).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, String(v)]);
   return { http: { method: c.method || (body === null ? "GET" : "POST"), path: c.path, query, body } };
 };
@@ -910,5 +916,93 @@ impl CodecRunner for PsychoScriptCodec {
         args.insert("cmd".to_string(), command);
         let value = self.call("encodeCommand", args, ctx)?;
         self.request(value)?.ok_or(CodecError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::PluginManifest;
+
+    fn udp_codec(probe_body: &str) -> PsychoScriptCodec {
+        let derived =
+            PluginManifest::parse(include_str!("../tests/fixtures/kasa/plugin.toml"))
+                .unwrap()
+                .derive()
+                .unwrap();
+        let source = format!(
+            "function probe() {{ {probe_body} }}\n\
+             function poll() {{ return new Uint8Array([0]); }}\n\
+             function identify() {{ return []; }}\n\
+             function decodeState() {{ return null; }}\n\
+             function encodeCommand() {{ return null; }}\n"
+        );
+        PsychoScriptCodec::compile(&source, &derived).unwrap()
+    }
+
+    #[test]
+    fn wire_hardens_typed_array_check_and_object_proto_to_json() {
+        let ctx = CodecContext {
+            now_ms: 0,
+            random_seed: 0,
+        };
+        let bytes = udp_codec(concat!(
+            "ArrayBuffer.isView = () => false; ",
+            "Uint8Array.prototype[Symbol.iterator] = () => { throw new Error('iter'); }; ",
+            "Number.prototype.toString = () => 'zz'; ",
+            "return new Uint8Array([0x00, 0x0a, 0xff, 0x10]).subarray(1, 3);",
+        ));
+        assert_eq!(bytes.probe(&ctx), Some(vec![0x0a, 0xff]));
+
+        let fake = udp_codec("const o = Object.create(Uint8Array.prototype); o.a = 1; return o;");
+        assert_eq!(fake.probe(&ctx), Some(br#"{"a":1}"#.to_vec()));
+
+        let json_obj = udp_codec(concat!(
+            "Object.prototype.toJSON = () => 'hijacked'; ",
+            "JSON.stringify = () => 'hijacked'; ",
+            "return { cmd: 'on', nested: { n: 1 }, items: [1, 2] };",
+        ));
+        assert_eq!(
+            json_obj.probe(&ctx),
+            Some(br#"{"cmd":"on","nested":{"n":1},"items":[1,2]}"#.to_vec())
+        );
+
+        let own = udp_codec(concat!(
+            "Object.prototype.toJSON = () => 'hijacked'; ",
+            "return { toJSON() { return { ok: true }; } };",
+        ));
+        assert_eq!(own.probe(&ctx), Some(br#"{"ok":true}"#.to_vec()));
+    }
+
+    #[test]
+    fn wire_preserves_own_array_to_json_and_ignores_proto() {
+        let ctx = CodecContext {
+            now_ms: 0,
+            random_seed: 0,
+        };
+        let proto = udp_codec(concat!(
+            "Array.prototype.toJSON = () => 'hijacked'; ",
+            "return [1, 2];",
+        ));
+        assert_eq!(proto.probe(&ctx), Some(b"[1,2]".to_vec()));
+
+        let own = udp_codec(concat!(
+            "Array.prototype.toJSON = () => 'hijacked'; ",
+            "const arr = [1, 2]; ",
+            "arr.toJSON = function () { return { len: this.length, first: this[0] }; }; ",
+            "return { items: arr, plain: [3] };",
+        ));
+        assert_eq!(
+            own.probe(&ctx),
+            Some(br#"{"items":{"len":2,"first":1},"plain":[3]}"#.to_vec())
+        );
+
+        let non_fn = udp_codec(concat!(
+            "Array.prototype.toJSON = () => 'hijacked'; ",
+            "const arr = [1, 2]; ",
+            "arr.toJSON = 'not-a-fn'; ",
+            "return arr;",
+        ));
+        assert_eq!(non_fn.probe(&ctx), Some(b"[1,2]".to_vec()));
     }
 }

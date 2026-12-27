@@ -270,7 +270,7 @@ async fn early_oauth_401_retries_once_and_invalidates_every_rejected_token() {
         assert_eq!(requests.load(Ordering::SeqCst), attempts);
         assert_eq!(refresher.calls.load(Ordering::SeqCst), attempts - 1);
         oauth
-            .resolve_if_oauth(&manifest.principal, "access")
+            .resolve_if_oauth(&manifest.principal, "access", None)
             .await
             .unwrap()
             .unwrap();
@@ -379,7 +379,7 @@ async fn oauth_broker_persists_sealed_bundle_across_restarts_and_serializes_refr
             let id = adapter_id.clone();
             handles.push(tokio::spawn(async move {
                 broker
-                    .resolve_if_oauth(&id, "oauth_main")
+                    .resolve_if_oauth(&id, "oauth_main", None)
                     .await
                     .unwrap()
                     .unwrap()

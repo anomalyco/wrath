@@ -192,7 +192,7 @@ async fn seal_secret_and_seal_oauth_round_trip_through_the_encrypted_vault() {
     let broker = EgressBroker::with_http_oauth(Arc::clone(&store));
     let resolved = broker
         .oauth()
-        .resolve_if_oauth(&principal, OAUTH_NAME)
+        .resolve_if_oauth(&principal, OAUTH_NAME, None)
         .await
         .expect("the broker refreshes")
         .expect("an OAuth entry exists");
