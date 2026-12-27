@@ -1834,7 +1834,8 @@ impl State {
                 if crate::activity::is_hub_housekeeping(&ev.path, &ev.schema) {
                     return false;
                 }
-                if ev.schema.starts_with("clock.")
+                if crate::activity::is_snapshot_refresh(&ev.schema)
+                    || ev.schema.starts_with("clock.")
                     || ev.schema == "heartbeat@1"
                     || ev.path.starts_with("/adapters/clock")
                     || ev.path.starts_with("/clock/")

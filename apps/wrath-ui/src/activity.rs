@@ -226,17 +226,47 @@ pub fn day_label(day: Day, today: Day) -> String {
 /// They belong in Settings, not in what happened at home.
 ///
 /// An integration reports on itself at `<integration>/status` (`cast.status@1` at
-/// `/cast/status`). The path has to say so too: `camera.status@1` or `irrigation.status@1` at a
-/// device's own path is that device's state.
+/// `/cast/status`) or `/adapters/<integration>` (`backup.status@1` at `/adapters/backup`).
+/// Device-level status schemas (`camera.status@*`, `irrigation.status@*`, `ups.status@*`) stay
+/// visible even if a path happens to end in `/status`.
 pub fn is_hub_housekeeping(path: &str, schema: &str) -> bool {
-    let family = schema.split('@').next().unwrap_or(schema);
     path == "/system"
         || path.starts_with("/system/")
-        || (path.ends_with("/status") && (family.ends_with(".status") || family.ends_with(".health")))
+        || is_integration_self_status(path, schema)
         || matches!(
             schema,
             "integration.status@1" | "adapter.health@1" | "adapter.error@1" | "heartbeat@1"
         )
+}
+
+fn is_integration_self_status(path: &str, schema: &str) -> bool {
+    let Some((base, major)) = schema.split_once('@') else {
+        return false;
+    };
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(name) = base.strip_suffix(".status").filter(|n| !n.is_empty() && !n.contains('.')) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("camera")
+        || name.eq_ignore_ascii_case("irrigation")
+        || name.eq_ignore_ascii_case("ups")
+    {
+        return false;
+    }
+    if let Some(id) = path.strip_prefix("/adapters/").filter(|id| !id.contains('/')) {
+        return same_slug(id, name);
+    }
+    let Some(parent) = path.strip_suffix("/status").filter(|p| p.starts_with('/')) else {
+        return false;
+    };
+    parent.rsplit('/').next().is_some_and(|segment| same_slug(segment, name))
+}
+
+fn same_slug(a: &str, b: &str) -> bool {
+    let norm = |byte: u8| if byte == b'-' { b'_' } else { byte.to_ascii_lowercase() };
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| norm(x) == norm(y))
 }
 
 /// `true` for a camera saying its still picture was refreshed. It comes with every poll and
@@ -322,13 +352,34 @@ mod tests {
         assert_eq!(today(now, -300), (2026, 12, 2));
     }
 
-    #[test]
+#[test]
     fn hub_housekeeping_is_told_apart_from_home_activity() {
-        assert!(is_hub_housekeeping("/system/integrations/hue", "integration.status@1"));
-        assert!(is_hub_housekeeping("/adapters/hue", "adapter.health@1"));
-        assert!(is_hub_housekeeping("/cast/status", "cast.status@1"));
-        assert!(!is_hub_housekeeping("/home/entry/front-door", "contact@1"));
-        assert!(!is_hub_housekeeping("/home/porch/camera", "camera.status@1"));
-        assert!(!is_hub_housekeeping("/home/hall/status", "switch@1"));
+        for (path, schema) in [
+            ("/system/integrations/hue", "integration.status@1"),
+            ("/adapters/hue", "adapter.health@1"),
+            ("/cast/status", "cast.status@1"),
+            ("/home/cast/status", "cast.status@1"),
+            ("/apple-tv/status", "apple_tv.status@2"),
+            ("/adapters/backup", "backup.status@1"),
+            ("/adapters/backup/status", "backup.status@1"),
+            ("/adapters/my-adapter", "my_adapter.status@1"),
+        ] {
+            assert!(is_hub_housekeeping(path, schema), "expected housekeeping: {path} {schema}");
+        }
+        for (path, schema) in [
+            ("/home/entry/front-door", "contact@1"),
+            ("/home/porch/camera", "camera.status@1"),
+            ("/camera/status", "camera.status@1"),
+            ("/irrigation/status", "irrigation.status@1"),
+            ("/ups/status", "ups.status@1"),
+            ("/home/garage/status", "camera.status@1"),
+            ("/home/hall/status", "switch@1"),
+            ("/home/hall/status", "device.health@1"),
+            ("/adapters/other", "backup.status@1"),
+            ("/cast/status", "cast.status@v1"),
+            ("/cast/living-room", "cast.status@1"),
+        ] {
+            assert!(!is_hub_housekeeping(path, schema), "expected home activity: {path} {schema}");
+        }
     }
 }
