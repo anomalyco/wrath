@@ -107,13 +107,9 @@ impl PairSetupLease {
     /// Releases the lease without arming the unprogressed-M1 cooldown when the window closed
     /// or reopened mid-handshake (an admin-initiated change, not a stalling peer).
     fn release_for_closed_window(&mut self) {
-        if self.held {
-            let mut guard = self.state.pair_setup_lease.lock();
-            if guard.as_ref().is_some_and(|e| e.owner == self.owner) {
-                guard.take();
-            }
-            self.held = false;
-        }
+        let _ = self
+            .state
+            .step_pair_setup_lease(LeaseEvent::WindowClosed { owner: self.owner });
     }
 }
 
@@ -138,44 +134,40 @@ pub(super) async fn handle_pair_setup(
         {
             g
         }
-        _ => {
+        (PairSetupRequestKind::M3 | PairSetupRequestKind::M5, Some(_))
+        | (
+            PairSetupRequestKind::M1
+            | PairSetupRequestKind::M3
+            | PairSetupRequestKind::M5
+            | PairSetupRequestKind::Other,
+            None,
+        ) => {
             *pair_setup = PairSetupState::new();
             pair_setup_lease.release_for_closed_window();
             return tlv_error(kind.response_state(), TlvErrorCode::Unavailable);
         }
     };
-    if kind.starts_handshake() && pair_setup.window_gen().is_some_and(|g| g != current_gen) {
-        *pair_setup = PairSetupState::new();
-    }
     if !pair_setup_lease.try_acquire(kind) {
         // If our own lease expired mid-handshake, reset local PairSetupState cleanly.
         *pair_setup = PairSetupState::new();
         return tlv_error(0x02, TlvErrorCode::Busy);
     }
     let reply = pair_setup
-        .handle(body, state.store.as_ref(), &state.setup_attempts)
+        .handle(body, current_gen, state.store.as_ref(), &state.setup_attempts)
         .await;
-    if !pair_setup.is_active() {
-        pair_setup.set_window_gen(None);
-        pair_setup_lease.release();
-    } else if kind == PairSetupRequestKind::M1 {
-        pair_setup.set_window_gen(Some(current_gen));
-    } else if kind == PairSetupRequestKind::M3 {
-        // A valid M3 proof: possession of the setup code was just demonstrated, so the
-        // lease may now be held for the full TTL and this peer's M1 cooldown is cleared.
-        pair_setup_lease.extend();
-    }
-    if kind == PairSetupRequestKind::M3 {
-        state.report_pairing_lock();
-    }
-    if reply.newly_paired || (kind == PairSetupRequestKind::M5 && state.store.is_paired()) {
-        state.close_pairing_window();
-    }
-    if reply.newly_paired {
-        // M6 is the exact moment the FIRST controller finishes Pair-Setup, so `sf`
-        // must flip 1 -> 0 here (HAP R2 Section 6.4.1 / Table 6-7). The publish is
-        // deduplicated, so this is a no-op on the LAN if nothing changed.
-        let _ = state.submit(Command::Publish).await;
+    let (_decision, effect) = pair_setup_lease.complete(reply.outcome);
+    match effect {
+        LeaseEffect::None => {}
+        LeaseEffect::ReportPairingLock => {
+            state.report_pairing_lock();
+        }
+        LeaseEffect::CloseWindowAndPublish => {
+            state.close_pairing_window();
+            // M6 is the exact moment the FIRST controller finishes Pair-Setup, so `sf`
+            // must flip 1 -> 0 here (HAP R2 Section 6.4.1 / Table 6-7). The publish is
+            // deduplicated, so this is a no-op on the LAN if nothing changed.
+            let _ = state.submit(Command::Publish).await;
+        }
     }
     HapHttpResponse::ok_tlv8(reply.tlv_bytes)
 }

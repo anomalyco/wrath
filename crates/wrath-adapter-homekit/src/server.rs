@@ -65,12 +65,16 @@
 //!    stall the shared subscriber table or mapper.
 
 mod discovery;
+mod pair_lease;
 mod put;
 mod window;
 
 pub use window::PairingWindow;
 
 use discovery::Discovery;
+use pair_lease::{
+    LeaseDecision, LeaseEffect, LeaseEvent, LeasePolicy, PairLeaseMachine, PairSetupRequestKind,
+};
 use put::handle_put_characteristics;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -100,7 +104,8 @@ use crate::http::{
 use crate::mapper::{hap_uuid, BridgeMapper, BridgeMetadata, HapStatus, ProjectionRegistry};
 use crate::mdns::{Advertiser, BridgeMode, HapServiceAdvertisement};
 use crate::pairing::{
-    handle_pairings, PairSetupState, PairVerifyState, SessionKeys, VerifiedController,
+    handle_pairings, PairSetupOutcome, PairSetupState, PairVerifyState, SessionKeys,
+    VerifiedController,
 };
 use crate::session::{
     HapFrameReader, HapFrameWriter, SessionPlaintextBudget, MAX_SESSION_PLAINTEXT_BYTES,
@@ -520,63 +525,6 @@ enum OutboundCommand {
     Close,
 }
 
-/// Global Pair-Setup lease grant.
-struct PairSetupLeaseEntry {
-    owner: Uuid,
-    peer: IpAddr,
-    /// Absolute expiry of the current grant.
-    expires_at: Instant,
-    phase: PairLeasePhase,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PairLeasePhase {
-    ProvisionalAwaitingM3,
-    ProvisionalSawM3,
-    Extended,
-}
-
-/// Per-peer-IP Pair-Setup M1 cooldown record.
-struct PairSetupM1Cooldown {
-    until: Instant,
-    strikes: u32,
-}
-
-/// Which Pair-Setup step an inbound `POST /pair-setup` body carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PairSetupRequestKind {
-    /// `kTLVState_M1`: starts a fresh handshake and only earns a short provisional lease.
-    M1,
-    /// `kTLVState_M3`: proves possession of the setup code.
-    M3,
-    /// `kTLVState_M5`: the encrypted controller-info exchange.
-    M5,
-    /// Anything else, including an undecodable body: treated as a handshake start.
-    Other,
-}
-
-impl PairSetupRequestKind {
-    /// Classifies a `/pair-setup` request body by its `kTLVState` byte.
-    ///
-    /// An undecodable or state-less body is reported as [`PairSetupRequestKind::Other`], which is
-    /// handled as conservatively as an M1.
-    fn from_body(body: &[u8]) -> Self {
-        let state = TlvList::decode(body)
-            .ok()
-            .and_then(|tlv| tlv.require_u8(TlvTag::STATE).ok());
-        match state {
-            Some(0x01) => Self::M1,
-            Some(0x03) => Self::M3,
-            Some(0x05) => Self::M5,
-            _ => Self::Other,
-        }
-    }
-
-    /// `true` when this request may open a new handshake and therefore needs the global lease.
-    fn starts_handshake(self) -> bool {
-        !matches!(self, Self::M3 | Self::M5)
-    }
-}
 
 /// A retained `CorrelationId -> originating connection` suppression record.
 struct OriginatorEntry {
@@ -604,8 +552,8 @@ pub(crate) struct BridgeState {
     bridge_thing_id: Option<ThingId>,
     pub(crate) setup_attempts: crate::pairing::SetupAttempts,
     pairing_window: PairingWindow,
-    pair_setup_lease: Mutex<Option<PairSetupLeaseEntry>>,
-    pair_setup_m1_cooldowns: Mutex<HashMap<IpAddr, PairSetupM1Cooldown>>,
+    // LOCK-JUSTIFICATION: synchronous PairSetupLease::drop must release the grant atomically with cooldowns.
+    pair_setup_lease: Mutex<PairLeaseMachine>,
     last_unpaired_identify: Mutex<Option<Instant>>,
     /// Per-peer-IP cooldown on malformed-request warnings.
     malformed_warn_cooldowns: Mutex<HashMap<IpAddr, Instant>>,
@@ -681,6 +629,7 @@ impl BridgeOwner {
         });
         let (snapshots, snapshot) = watch::channel(current.clone());
         let (tx, commands) = mpsc::channel(DEFAULT_MAX_CONNECTIONS);
+        let pair_lease_policy = LeasePolicy::from_full_ttl(config.pair_setup_lease_ttl);
         let state = Arc::new(BridgeState {
             ctx,
             config,
@@ -693,8 +642,7 @@ impl BridgeOwner {
             bridge_thing_id,
             setup_attempts: crate::pairing::SetupAttempts::new(),
             pairing_window,
-            pair_setup_lease: Mutex::new(None),
-            pair_setup_m1_cooldowns: Mutex::new(HashMap::new()),
+            pair_setup_lease: Mutex::new(PairLeaseMachine::new(pair_lease_policy)),
             last_unpaired_identify: Mutex::new(None),
             malformed_warn_cooldowns: Mutex::new(HashMap::new()),
             subscribers: RwLock::new(HashMap::new()),
@@ -1236,164 +1184,18 @@ impl BridgeState {
         }
     }
 
-    /// Attempts to acquire or keep the TTL-bounded global Pair-Setup lease for `owner`.
-    ///
-    /// An M1 (or any body that is not a recognisable M3/M5) only earns a **provisional** grant of
-    /// `min(pair_setup_lease_ttl, DEFAULT_PAIR_SETUP_M1_LEASE_TTL)`: a bare M1 that never sends an
-    /// M3 must not be able to hold the lease for the full TTL and make a real controller receive
-    /// `kTLVError_Busy`. Only [`BridgeState::extend_pair_setup_lease`] — called after a valid M3
-    /// proof — raises the grant to the configured TTL.
-    ///
-    /// A grant that ends without any M3 ever arriving arms a per-peer-IP cooldown
-    /// ([`BridgeState::arm_pair_setup_m1_cooldown`]), which also refuses immediate re-acquisition
-    /// by an owner whose lease just expired.
-    fn try_acquire_pair_setup_lease(
-        &self,
-        owner: Uuid,
-        peer: IpAddr,
-        kind: PairSetupRequestKind,
-    ) -> bool {
-        self.try_acquire_pair_setup_lease_at(owner, peer, kind, Instant::now())
+    /// Applies one event to the global Pair-Setup lease and per-peer M1 cooldown machine.
+    fn step_pair_setup_lease(&self, event: LeaseEvent) -> (LeaseDecision, LeaseEffect) {
+        self.step_pair_setup_lease_at(event, Instant::now())
     }
 
-    /// Deterministic [`BridgeState::try_acquire_pair_setup_lease`] taking the clock as a parameter.
-    fn try_acquire_pair_setup_lease_at(
+    /// Deterministic [`BridgeState::step_pair_setup_lease`] taking the clock as a parameter.
+    fn step_pair_setup_lease_at(
         &self,
-        owner: Uuid,
-        peer: IpAddr,
-        kind: PairSetupRequestKind,
+        event: LeaseEvent,
         now: Instant,
-    ) -> bool {
-        let full_ttl = self.config.pair_setup_lease_ttl;
-        let provisional_ttl = full_ttl.min(DEFAULT_PAIR_SETUP_M1_LEASE_TTL);
-
-        // 1. Retire an expired grant first, so its unprogressed M1 can arm the peer cooldown
-        //    before this very request is judged.
-        {
-            let mut guard = self.pair_setup_lease.lock();
-            if guard.as_ref().is_some_and(|entry| now >= entry.expires_at) {
-                let expired = guard.take();
-                if let Some(entry) = expired {
-                    self.record_unprogressed_m1(&entry, now);
-                }
-            }
-        }
-
-        // 2. Per-peer-IP M1 cooldown.
-        if kind.starts_handshake() && !self.allow_pair_setup_m1_at(peer, now) {
-            return false;
-        }
-
-        // 3. Acquire or keep.
-        let mut guard = self.pair_setup_lease.lock();
-        match guard.as_mut() {
-            Some(entry) if entry.owner == owner => {
-                if kind == PairSetupRequestKind::M3
-                    && entry.phase == PairLeasePhase::ProvisionalAwaitingM3
-                {
-                    entry.phase = PairLeasePhase::ProvisionalSawM3;
-                }
-                if kind.starts_handshake() {
-                    // A fresh M1 on our own live grant replaces the SRP challenge but must not
-                    // push the deadline out, otherwise a peer could renew the lease forever.
-                    entry.phase = PairLeasePhase::ProvisionalAwaitingM3;
-                    entry.expires_at = entry.expires_at.min(now + provisional_ttl);
-                }
-                true
-            }
-            Some(_) => false,
-            None => {
-                if !kind.starts_handshake() {
-                    // M3/M5 without a grant of ours: the handshake is dead, refuse instead of
-                    // minting a full-TTL lease for a step that cannot succeed.
-                    return false;
-                }
-                *guard = Some(PairSetupLeaseEntry {
-                    owner,
-                    peer,
-                    expires_at: now + provisional_ttl,
-                    phase: PairLeasePhase::ProvisionalAwaitingM3,
-                });
-                true
-            }
-        }
-    }
-
-    /// Extends `owner`'s grant to the configured TTL after a valid M3 proof, and clears the
-    /// per-peer-IP M1 cooldown: possession of the setup code was just demonstrated.
-    fn extend_pair_setup_lease(&self, owner: Uuid, peer: IpAddr) {
-        self.extend_pair_setup_lease_at(owner, peer, Instant::now());
-    }
-
-    /// Deterministic [`BridgeState::extend_pair_setup_lease`] taking the clock as a parameter.
-    fn extend_pair_setup_lease_at(&self, owner: Uuid, peer: IpAddr, now: Instant) {
-        let full_ttl = self.config.pair_setup_lease_ttl;
-        {
-            let mut guard = self.pair_setup_lease.lock();
-            if let Some(entry) = guard.as_mut() {
-                if entry.owner == owner && now < entry.expires_at {
-                    entry.expires_at = now + full_ttl;
-                    entry.phase = PairLeasePhase::Extended;
-                }
-            }
-        }
-        self.clear_pair_setup_m1_cooldown(peer);
-    }
-
-    /// Clears any per-peer-IP M1 cooldown for `peer`.
-    fn clear_pair_setup_m1_cooldown(&self, peer: IpAddr) {
-        self.pair_setup_m1_cooldowns.lock().remove(&peer);
-    }
-
-    /// Returns `true` when `peer` may start a new Pair-Setup handshake right now.
-    fn allow_pair_setup_m1_at(&self, peer: IpAddr, now: Instant) -> bool {
-        let mut guard = self.pair_setup_m1_cooldowns.lock();
-        prune_pair_setup_cooldowns(&mut guard, now);
-        !guard.get(&peer).is_some_and(|rec| now < rec.until)
-    }
-
-    /// Arms (and escalates) the per-peer-IP M1 cooldown after a grant that never saw an M3.
-    fn arm_pair_setup_m1_cooldown_at(&self, peer: IpAddr, now: Instant) {
-        let mut guard = self.pair_setup_m1_cooldowns.lock();
-        prune_pair_setup_cooldowns(&mut guard, now);
-        let strikes = guard
-            .get(&peer)
-            .map_or(1, |rec| rec.strikes.saturating_add(1));
-        let cooldown = pair_setup_m1_cooldown_for(strikes);
-        guard.insert(
-            peer,
-            PairSetupM1Cooldown {
-                until: now + cooldown,
-                strikes,
-            },
-        );
-        if guard.len() > MAX_PAIR_SETUP_PEER_ENTRIES {
-            if let Some(oldest) = guard
-                .iter()
-                .min_by_key(|(_, rec)| rec.until)
-                .map(|(ip, _)| *ip)
-            {
-                guard.remove(&oldest);
-            }
-        }
-    }
-
-    /// Records an unprogressed M1 for `entry`'s peer, if the grant never saw an M3.
-    fn record_unprogressed_m1(&self, entry: &PairSetupLeaseEntry, now: Instant) {
-        if entry.phase == PairLeasePhase::ProvisionalAwaitingM3 {
-            self.arm_pair_setup_m1_cooldown_at(entry.peer, now);
-        }
-    }
-
-    fn release_pair_setup_lease(&self, owner: Uuid) {
-        let now = Instant::now();
-        let mut guard = self.pair_setup_lease.lock();
-        if guard.as_ref().is_some_and(|e| e.owner == owner) {
-            let released = guard.take();
-            if let Some(entry) = released {
-                self.record_unprogressed_m1(&entry, now);
-            }
-        }
+    ) -> (LeaseDecision, LeaseEffect) {
+        self.pair_setup_lease.lock().step(event, now)
     }
 
     /// Checks and updates the cooldown window for unauthenticated `POST /identify`.
@@ -1437,26 +1239,6 @@ impl BridgeState {
     }
 }
 
-/// Computes the per-peer-IP M1 cooldown for the `strikes`-th unprogressed M1 from one peer.
-///
-/// Doubling (capped at [`MAX_PAIR_SETUP_M1_PEER_COOLDOWN`]) means a peer that needs no setup
-/// code can delay a real controller for a bounded, ever-longer window instead of forever.
-fn pair_setup_m1_cooldown_for(strikes: u32) -> Duration {
-    let shift = strikes.saturating_sub(1).min(4);
-    DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN
-        .saturating_mul(1u32 << shift)
-        .min(MAX_PAIR_SETUP_M1_PEER_COOLDOWN)
-}
-
-/// Drops Pair-Setup M1 cooldown records that can no longer influence a decision.
-///
-/// A record is only removed once it has been expired for longer than the maximum cooldown, so
-/// the escalation counter of a hostile peer is not forgotten while it still matters.
-fn prune_pair_setup_cooldowns(guard: &mut HashMap<IpAddr, PairSetupM1Cooldown>, now: Instant) {
-    guard.retain(|_, rec| {
-        now.saturating_duration_since(rec.until) < MAX_PAIR_SETUP_M1_PEER_COOLDOWN
-    });
-}
 
 /// Fields of an [`HttpError`] that are safe to write to a log record.
 ///
@@ -1671,11 +1453,14 @@ pub(crate) async fn serve_hap_listener(
 }
 
 /// RAII lease ensuring `BridgeState::pair_setup_lease` is released if a connection drops mid-pairing.
+///
+/// Ownership lives solely inside [`PairLeaseMachine`]: `release` and `Drop` always dispatch
+/// [`LeaseEvent::ConnectionDropped`], which is a no-op when this connection does not hold the
+/// grant.
 struct PairSetupLease {
     state: Arc<BridgeState>,
     owner: Uuid,
     peer: IpAddr,
-    held: bool,
 }
 
 impl PairSetupLease {
@@ -1684,28 +1469,29 @@ impl PairSetupLease {
             state,
             owner: Uuid::now_v7(),
             peer,
-            held: false,
         }
     }
 
     fn try_acquire(&mut self, kind: PairSetupRequestKind) -> bool {
-        let ok = self
-            .state
-            .try_acquire_pair_setup_lease(self.owner, self.peer, kind);
-        self.held = ok;
-        ok
+        let (decision, _) = self.state.step_pair_setup_lease(LeaseEvent::Acquire {
+            owner: self.owner,
+            peer: self.peer,
+            kind,
+        });
+        decision == LeaseDecision::Granted
     }
 
-    /// Extends the grant to the configured TTL and clears the peer cooldown after a valid M3.
-    fn extend(&self) {
-        self.state.extend_pair_setup_lease(self.owner, self.peer);
+    fn complete(&mut self, outcome: PairSetupOutcome) -> (LeaseDecision, LeaseEffect) {
+        self.state.step_pair_setup_lease(LeaseEvent::StepCompleted {
+            owner: self.owner,
+            outcome,
+        })
     }
 
     fn release(&mut self) {
-        if self.held {
-            self.state.release_pair_setup_lease(self.owner);
-            self.held = false;
-        }
+        let _ = self
+            .state
+            .step_pair_setup_lease(LeaseEvent::ConnectionDropped { owner: self.owner });
     }
 }
 
@@ -4693,18 +4479,31 @@ mod tests {
         assert!(!PairSetupRequestKind::M5.starts_handshake());
     }
 
+    fn try_acquire_at(
+        state: &BridgeState,
+        owner: Uuid,
+        peer: IpAddr,
+        kind: PairSetupRequestKind,
+        now: Instant,
+    ) -> bool {
+        state
+            .step_pair_setup_lease_at(LeaseEvent::Acquire { owner, peer, kind }, now)
+            .0
+            == LeaseDecision::Granted
+    }
+
     #[test]
     fn m1_cooldown_doubles_per_strike_and_is_capped() {
         assert_eq!(
-            pair_setup_m1_cooldown_for(1),
+            pair_lease::pair_setup_m1_cooldown_for(1),
             DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN
         );
         assert_eq!(
-            pair_setup_m1_cooldown_for(2),
+            pair_lease::pair_setup_m1_cooldown_for(2),
             DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN * 2
         );
         assert_eq!(
-            pair_setup_m1_cooldown_for(99),
+            pair_lease::pair_setup_m1_cooldown_for(99),
             MAX_PAIR_SETUP_M1_PEER_COOLDOWN
         );
     }
@@ -4718,14 +4517,16 @@ mod tests {
         let owner_a = Uuid::now_v7();
         let owner_b = Uuid::now_v7();
 
-        assert!(h.state.try_acquire_pair_setup_lease_at(
+        assert!(try_acquire_at(
+            &h.state,
             owner_a,
             test_ip(1),
             PairSetupRequestKind::M1,
             t0
         ));
         assert!(
-            !h.state.try_acquire_pair_setup_lease_at(
+            !try_acquire_at(
+                &h.state,
                 owner_b,
                 test_ip(2),
                 PairSetupRequestKind::M1,
@@ -4736,7 +4537,8 @@ mod tests {
         // The provisional grant is much shorter than the configured TTL.
         assert!(provisional < ttl);
         assert!(
-            !h.state.try_acquire_pair_setup_lease_at(
+            !try_acquire_at(
+                &h.state,
                 owner_b,
                 test_ip(2),
                 PairSetupRequestKind::M1,
@@ -4748,14 +4550,16 @@ mod tests {
         // After expiry the stale owner's peer is put on cooldown, and that same peer cannot
         // immediately re-acquire — not even on a brand-new connection.
         let after_expiry = t0 + provisional + Duration::from_millis(1);
-        assert!(h.state.try_acquire_pair_setup_lease_at(
+        assert!(try_acquire_at(
+            &h.state,
             owner_b,
             test_ip(2),
             PairSetupRequestKind::M1,
             after_expiry
         ));
         assert!(
-            !h.state.try_acquire_pair_setup_lease_at(
+            !try_acquire_at(
+                &h.state,
                 Uuid::now_v7(),
                 test_ip(1),
                 PairSetupRequestKind::M1,
@@ -4763,7 +4567,8 @@ mod tests {
             ),
             "a peer whose M1 never progressed must not re-pin the lease immediately"
         );
-        assert!(h.state.try_acquire_pair_setup_lease_at(
+        assert!(try_acquire_at(
+            &h.state,
             Uuid::now_v7(),
             test_ip(1),
             PairSetupRequestKind::M1,
@@ -4779,18 +4584,18 @@ mod tests {
         let now = Instant::now();
         use PairSetupRequestKind::{M1, M3};
         for kind in [M1, M3, M1] {
-            assert!(h
-                .state
-                .try_acquire_pair_setup_lease_at(owner, peer, kind, now));
+            assert!(try_acquire_at(&h.state, owner, peer, kind, now));
         }
         let expiry = now + DEFAULT_PAIR_SETUP_M1_LEASE_TTL;
-        assert!(!h
-            .state
-            .try_acquire_pair_setup_lease_at(owner, peer, M1, expiry));
-        assert!(!h.state.allow_pair_setup_m1_at(peer, expiry));
-        assert!(h
-            .state
-            .try_acquire_pair_setup_lease_at(Uuid::now_v7(), test_ip(4), M1, expiry));
+        assert!(!try_acquire_at(&h.state, owner, peer, M1, expiry));
+        assert!(h.state.pair_setup_lease.lock().is_cooling_down(peer, expiry));
+        assert!(try_acquire_at(
+            &h.state,
+            Uuid::now_v7(),
+            test_ip(4),
+            M1,
+            expiry
+        ));
     }
 
     #[tokio::test]
@@ -4798,23 +4603,47 @@ mod tests {
         let h = harness().await;
         let ttl = h.state.config.pair_setup_lease_ttl;
         let t0 = Instant::now();
-        let owner = Uuid::now_v7();
+        let peer = test_ip(3);
 
-        assert!(h.state.try_acquire_pair_setup_lease_at(
-            owner,
-            test_ip(3),
+        // Record an initial unprogressed M1 strike, then wait out the 1x cooldown so the strike
+        // record is still retained for escalation.
+        let prev_owner = Uuid::now_v7();
+        assert!(try_acquire_at(
+            &h.state,
+            prev_owner,
+            peer,
             PairSetupRequestKind::M1,
             t0
         ));
-        // An unprogressed grant arms the cooldown for this peer...
-        h.state.arm_pair_setup_m1_cooldown_at(test_ip(3), t0);
-        // ...and a valid M3 proof proves possession of the setup code, clearing it.
         h.state
-            .extend_pair_setup_lease_at(owner, test_ip(3), t0 + Duration::from_secs(1));
+            .step_pair_setup_lease_at(LeaseEvent::ConnectionDropped { owner: prev_owner }, t0);
 
-        let later = t0 + DEFAULT_PAIR_SETUP_M1_LEASE_TTL + Duration::from_secs(1);
+        let t1 = t0 + DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN;
+        let owner = Uuid::now_v7();
+        assert!(try_acquire_at(
+            &h.state,
+            owner,
+            peer,
+            PairSetupRequestKind::M1,
+            t1
+        ));
+        // A valid M3 proof proves possession of the setup code, extending the grant and clearing
+        // the retained strike record.
+        assert_eq!(
+            h.state.step_pair_setup_lease_at(
+                LeaseEvent::StepCompleted {
+                    owner,
+                    outcome: PairSetupOutcome::M3Verified,
+                },
+                t1 + Duration::from_secs(1),
+            ),
+            (LeaseDecision::Updated, LeaseEffect::ReportPairingLock)
+        );
+
+        let later = t1 + DEFAULT_PAIR_SETUP_M1_LEASE_TTL + Duration::from_secs(1);
         assert!(
-            !h.state.try_acquire_pair_setup_lease_at(
+            !try_acquire_at(
+                &h.state,
                 Uuid::now_v7(),
                 test_ip(4),
                 PairSetupRequestKind::M1,
@@ -4823,37 +4652,210 @@ mod tests {
             "a valid M3 proof extends the grant to the full TTL"
         );
         assert!(
-            h.state.try_acquire_pair_setup_lease_at(
-                owner,
-                test_ip(3),
-                PairSetupRequestKind::M3,
-                later
-            ),
+            try_acquire_at(&h.state, owner, peer, PairSetupRequestKind::M5, later),
             "the owner keeps its extended grant"
         );
-        assert!(
-            h.state.allow_pair_setup_m1_at(test_ip(3), later),
-            "the peer cooldown was cleared by the valid M3"
-        );
         assert!(ttl > DEFAULT_PAIR_SETUP_M1_LEASE_TTL);
+
+        // Confirm the strike counter was cleared (next unprogressed M1 gets 1x, not 2x).
+        h.state.step_pair_setup_lease_at(
+            LeaseEvent::StepCompleted {
+                owner,
+                outcome: PairSetupOutcome::M5Finished {
+                    newly_paired: false,
+                },
+            },
+            later,
+        );
+        let next_owner = Uuid::now_v7();
+        assert!(try_acquire_at(
+            &h.state,
+            next_owner,
+            peer,
+            PairSetupRequestKind::M1,
+            later
+        ));
+        h.state
+            .step_pair_setup_lease_at(LeaseEvent::ConnectionDropped { owner: next_owner }, later);
+        assert!(
+            !h.state
+                .pair_setup_lease
+                .lock()
+                .is_cooling_down(peer, later + DEFAULT_PAIR_SETUP_M1_PEER_COOLDOWN),
+            "the peer strike record was cleared by the valid M3"
+        );
     }
 
     #[tokio::test]
     async fn an_m3_without_a_lease_is_refused_instead_of_minting_a_full_ttl_grant() {
         let h = harness().await;
         let t0 = Instant::now();
-        assert!(!h.state.try_acquire_pair_setup_lease_at(
+        assert!(!try_acquire_at(
+            &h.state,
             Uuid::now_v7(),
             test_ip(5),
             PairSetupRequestKind::M3,
             t0
         ));
-        assert!(!h.state.try_acquire_pair_setup_lease_at(
+        assert!(!try_acquire_at(
+            &h.state,
             Uuid::now_v7(),
             test_ip(5),
             PairSetupRequestKind::M5,
             t0
         ));
+    }
+
+    #[tokio::test]
+    async fn malformed_m3_arms_peer_cooldown_without_burning_setup_attempts() {
+        let h = harness().await;
+        h.state.open_pairing_window(Duration::from_secs(300));
+
+        let m1 = TlvList::new()
+            .push_u8(TlvTag::STATE, 0x01)
+            .push_u8(TlvTag::METHOD, crate::tlv8::PairingMethod::PairSetup as u8)
+            .encode();
+        let missing_fields_m3 = TlvList::new().push_u8(TlvTag::STATE, 0x03).encode();
+        let duplicate_tag_m3 = TlvList::new()
+            .push_u8(TlvTag::STATE, 0x03)
+            .push_separator()
+            .push_u8(TlvTag::STATE, 0x03)
+            .encode();
+        let skipped_m5 = TlvList::new().push_u8(TlvTag::STATE, 0x05).encode();
+
+        for (octet, bad_body) in [
+            (10u8, missing_fields_m3),
+            (11u8, duplicate_tag_m3),
+            (12u8, skipped_m5),
+        ] {
+            let peer = test_ip(octet);
+            let mut ps = PairSetupState::new();
+            let mut lease = PairSetupLease::new(Arc::clone(&h.state), peer);
+
+            let m2_resp = window::handle_pair_setup(&m1, &h.state, &mut ps, &mut lease).await;
+            let m2 = TlvList::decode(&m2_resp.body).expect("decode M2");
+            assert_eq!(m2.require_u8(TlvTag::STATE).unwrap(), 0x02);
+            assert!(m2.get(TlvTag::ERROR).is_none());
+
+            let err_resp =
+                window::handle_pair_setup(&bad_body, &h.state, &mut ps, &mut lease).await;
+            let err_tlv = TlvList::decode(&err_resp.body).expect("decode error reply");
+            assert_eq!(
+                err_tlv.require_u8(TlvTag::ERROR).unwrap(),
+                TlvErrorCode::Unknown as u8
+            );
+            assert_eq!(
+                h.state.store.failed_setup_attempts(),
+                0,
+                "malformed follow-up must not burn the permanent failed-attempt cap"
+            );
+
+            // Immediate retry from the same peer (same or new connection) must get Busy.
+            let retry_same = window::handle_pair_setup(&m1, &h.state, &mut ps, &mut lease).await;
+            let retry_same_tlv = TlvList::decode(&retry_same.body).expect("decode retry");
+            assert_eq!(
+                retry_same_tlv.require_u8(TlvTag::ERROR).unwrap(),
+                TlvErrorCode::Busy as u8
+            );
+
+            let mut ps2 = PairSetupState::new();
+            let mut lease2 = PairSetupLease::new(Arc::clone(&h.state), peer);
+            let retry_new = window::handle_pair_setup(&m1, &h.state, &mut ps2, &mut lease2).await;
+            let retry_new_tlv = TlvList::decode(&retry_new.body).expect("decode retry");
+            assert_eq!(
+                retry_new_tlv.require_u8(TlvTag::ERROR).unwrap(),
+                TlvErrorCode::Busy as u8
+            );
+        }
+
+        // A different peer can still start pairing immediately.
+        let mut other_ps = PairSetupState::new();
+        let mut other_lease = PairSetupLease::new(Arc::clone(&h.state), test_ip(13));
+        let ok_resp =
+            window::handle_pair_setup(&m1, &h.state, &mut other_ps, &mut other_lease).await;
+        let ok_tlv = TlvList::decode(&ok_resp.body).expect("decode M2");
+        assert!(ok_tlv.get(TlvTag::ERROR).is_none());
+    }
+
+    #[tokio::test]
+    async fn wrong_proof_m3_records_attempt_without_arming_m1_cooldown() {
+        let h = harness().await;
+        h.state.open_pairing_window(Duration::from_secs(300));
+        let peer = test_ip(20);
+        let mut ps = PairSetupState::new();
+        let mut lease = PairSetupLease::new(Arc::clone(&h.state), peer);
+
+        let m1 = TlvList::new()
+            .push_u8(TlvTag::STATE, 0x01)
+            .push_u8(TlvTag::METHOD, crate::tlv8::PairingMethod::PairSetup as u8)
+            .encode();
+
+        // The first FREE_PAIR_SETUP_ATTEMPTS failures are free and must be immediately
+        // retryable (not masked by Busy); the next failure triggers HAP Backoff.
+        for attempt in 1..=crate::pairing::FREE_PAIR_SETUP_ATTEMPTS + 1 {
+            let m2_resp = window::handle_pair_setup(&m1, &h.state, &mut ps, &mut lease).await;
+            let m2 = TlvList::decode(&m2_resp.body).expect("decode M2");
+            assert_eq!(m2.require_u8(TlvTag::STATE).unwrap(), 0x02);
+            assert!(
+                m2.get(TlvTag::ERROR).is_none(),
+                "attempt {attempt} must not be masked with Busy or premature Backoff"
+            );
+            let srp = crate::crypto::SrpClient::respond(
+                "999-99-999",
+                m2.require(TlvTag::SALT).unwrap(),
+                m2.require(TlvTag::PUBLIC_KEY).unwrap(),
+            )
+            .expect("client respond");
+            let m3 = TlvList::new()
+                .push_u8(TlvTag::STATE, 0x03)
+                .push(TlvTag::PUBLIC_KEY, srp.public_key_bytes())
+                .push(TlvTag::PROOF, srp.client_proof().to_vec())
+                .encode();
+
+            let m4_resp = window::handle_pair_setup(&m3, &h.state, &mut ps, &mut lease).await;
+            let m4 = TlvList::decode(&m4_resp.body).expect("decode M4");
+            assert_eq!(m4.require_u8(TlvTag::STATE).unwrap(), 0x04);
+            assert_eq!(
+                m4.require_u8(TlvTag::ERROR).unwrap(),
+                TlvErrorCode::Authentication as u8
+            );
+            assert_eq!(h.state.store.failed_setup_attempts(), attempt);
+            assert!(!ps.is_active());
+            assert_eq!(ps.window_gen(), None);
+        }
+
+        // Past the free attempts, the window handler must surface HAP Backoff + RetryDelay
+        // rather than masking it with Busy on either the same or a new connection.
+        let backoff_resp = window::handle_pair_setup(&m1, &h.state, &mut ps, &mut lease).await;
+        let backoff = TlvList::decode(&backoff_resp.body).expect("decode backoff M2");
+        assert_eq!(backoff.require_u8(TlvTag::STATE).unwrap(), 0x02);
+        assert_eq!(
+            backoff.require_u8(TlvTag::ERROR).unwrap(),
+            TlvErrorCode::Backoff as u8
+        );
+        assert_eq!(
+            backoff.require(TlvTag::RETRY_DELAY).unwrap(),
+            [crate::pairing::FIRST_PAIR_SETUP_BACKOFF_SECS as u8].as_slice()
+        );
+        assert!(!ps.is_active());
+        assert_eq!(ps.window_gen(), None);
+
+        let mut ps2 = PairSetupState::new();
+        let mut lease2 = PairSetupLease::new(Arc::clone(&h.state), peer);
+        let backoff_new = TlvList::decode(
+            &window::handle_pair_setup(&m1, &h.state, &mut ps2, &mut lease2)
+                .await
+                .body,
+        )
+        .expect("decode second backoff M2");
+        assert_eq!(
+            backoff_new.require_u8(TlvTag::ERROR).unwrap(),
+            TlvErrorCode::Backoff as u8
+        );
+        assert_eq!(
+            backoff_new.require(TlvTag::RETRY_DELAY).unwrap(),
+            [crate::pairing::FIRST_PAIR_SETUP_BACKOFF_SECS as u8].as_slice()
+        );
     }
 
     // ---------------------------------------------------------------------------------
