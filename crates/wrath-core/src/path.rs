@@ -683,6 +683,50 @@ impl PathTree {
         })
     }
 
+    /// Snapshots `thing_id`'s live `(primary_path, mounted_at)`, runs `authorize` without holding
+    /// the mount guard (preserving `GrantTable`'s `grants -> paths` guard order), and revalidates
+    /// both under the mutation guard before adding `alias`.
+    ///
+    /// If a concurrent rename, primary promotion, or remount changes either value before the
+    /// mutation guard is acquired, authorization retries against the new live source up to a
+    /// fixed bound and otherwise fails closed with `CoreError::Denied`.
+    pub(crate) fn mount_alias_authorized(
+        &self,
+        thing_id: ThingId,
+        alias: Path,
+        mut authorize: impl FnMut(&Path, DateTime<Utc>, &Path) -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        const MAX_ATTEMPTS: usize = 8;
+        for _ in 0..MAX_ATTEMPTS {
+            let (source, mounted_at) = self
+                .state
+                .read()
+                .mounted_primary(thing_id)
+                .ok_or_else(|| CoreError::ThingNotFound(thing_id.to_string()))?;
+            authorize(&source, mounted_at, &alias)?;
+            let mut stale = false;
+            let result = self.mutate(&alias, |state| {
+                let (current_source, current_at) = state
+                    .mounted_primary(thing_id)
+                    .ok_or_else(|| CoreError::ThingNotFound(thing_id.to_string()))?;
+                if current_source != source || current_at != mounted_at {
+                    stale = true;
+                    return Err(CoreError::Denied(format!(
+                        "mount source for {thing_id} changed during authorization"
+                    )));
+                }
+                state.mount_alias(thing_id, alias.clone(), monotonic_utc_now())?;
+                Ok((thing_id, ()))
+            });
+            if !stale {
+                return result;
+            }
+        }
+        Err(CoreError::Denied(format!(
+            "mount source for {thing_id} changed repeatedly during authorization"
+        )))
+    }
+
     /// Moves a mounted path `from` to `to`, keeping the exact same `ThingId`.
     pub fn rename(&self, from: &Path, to: Path) -> Result<ThingId, CoreError> {
         self.mutate(from, |state| {
