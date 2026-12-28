@@ -11,6 +11,8 @@
 //!   `AsyncRead + AsyncWrite + Unpin + Send` stream as a standard `wrath_core::Adapter`.
 
 pub mod adapter;
+mod availability;
+mod lifecycle;
 pub mod project;
 pub mod vault_network;
 

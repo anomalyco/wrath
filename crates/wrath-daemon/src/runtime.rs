@@ -4122,14 +4122,11 @@ async fn start_zigbee_adapter(
                 .with_name(section.name.trim())
                 .with_owned_prefix(section.owned_prefix.trim())
                 .with_initial_network(initial_network);
-            let adapter = NativeZigbeeAdapter::new(config, Arc::clone(vault), stream)
-                .map_err(|err| adapter_failed("zigbee", err))?;
-            let app = adapter.app();
-            let principal = start_guarded_root_adapter(
-                supervisor,
-                grants,
-                Arc::clone(&app) as Arc<dyn Adapter>,
-            )?;
+            let adapter = Arc::new(
+                NativeZigbeeAdapter::new(config, Arc::clone(vault), stream)
+                    .map_err(|err| adapter_failed("zigbee", err))?,
+            );
+            let principal = mount_native_zigbee_adapter(supervisor, grants, &adapter)?;
             wait_adapter_ready(
                 supervisor,
                 &principal,
@@ -4140,6 +4137,14 @@ async fn start_zigbee_adapter(
             Ok(())
         }
     }
+}
+
+fn mount_native_zigbee_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    adapter: &Arc<NativeZigbeeAdapter>,
+) -> Result<PrincipalId, DaemonError> {
+    start_guarded_root_adapter(supervisor, grants, Arc::clone(adapter) as Arc<dyn Adapter>)
 }
 
 async fn start_appletv_adapter(
@@ -6394,5 +6399,48 @@ mod tests {
             request_token_ttl_secs(format!("{{\"deadline_ms\": {}}}", u64::MAX).as_bytes()),
             300
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_zigbee_production_mount_unblocks_wait_network_up_on_early_stop() {
+        use tokio::io::AsyncReadExt as _;
+        use wrath_adapter_zigbee::CoordinatorStatus;
+
+        let bus = EventBus::new("native-zigbee-early-stop-bus");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let vault = Arc::new(VaultStore::in_memory());
+        let (host_stream, mut silent_ncp) = tokio::io::duplex(4096);
+        let config = NativeZigbeeConfig::new()
+            .with_initial_network(generate_initial_zigbee_network().expect("initial network"));
+        let adapter = Arc::new(
+            NativeZigbeeAdapter::new(config, vault, host_stream).expect("build native adapter"),
+        );
+
+        let waiter_adapter = Arc::clone(&adapter);
+        let waiter = tokio::spawn(async move { waiter_adapter.wait_network_up().await });
+        tokio::task::yield_now().await;
+
+        let principal = mount_native_zigbee_adapter(&supervisor, bus.grants().as_ref(), &adapter)
+            .expect("mount native zigbee adapter");
+        assert_eq!(adapter.shared().status(), CoordinatorStatus::Starting);
+        // Stop before yielding so shutdown is already asserted when Adapter::run starts and
+        // AdapterApp cancels during on_init, before the runner is ever spawned or polled.
+        assert!(supervisor.stop_adapter(&principal));
+
+        let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("wait_network_up must not hang when stopped before runner first poll")
+            .expect("waiter task joined");
+        assert!(result.is_err(), "expected error on early stop, got {result:?}");
+        assert_eq!(adapter.shared().status(), CoordinatorStatus::Stopped);
+
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(5), silent_ncp.read(&mut buf))
+            .await
+            .expect("stream EOF timeout")
+            .expect("read peer stream");
+        assert_eq!(read, 0);
+
+        supervisor.shutdown_all();
     }
 }

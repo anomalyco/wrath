@@ -8,13 +8,13 @@
 //! reports/commands through the pure [`NativeProjector`].
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::pure::{SchemaTag, ThingDelta, ThingKey};
 use wrath_adapter_sdk::wrath_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
@@ -28,7 +28,7 @@ use wrath_adapter_vault::VaultStore;
 use wrath_zigbee::ash::{AshConfig, AshError, AshLink, AshPayload, AshRole, LinkEvent, LinkState};
 use wrath_zigbee::clock::Instant as ZigbeeInstant;
 use wrath_zigbee::coordinator::{
-    CoordinatorConfig, CoordinatorEngine, CoordinatorEvent, DeviceInfo, Phase,
+    CoordinatorConfig, CoordinatorEngine, CoordinatorError, CoordinatorEvent, DeviceInfo, Phase,
 };
 use wrath_zigbee::ezsp::{EzspVersion, FrameId};
 use wrath_zigbee::ids::{Eui64, PermitJoinSecs};
@@ -39,6 +39,7 @@ use crate::codec::{
     assign_display_names, availability_key, capability_key, parse_capability_key,
     DisplayNameRequest, ZigbeeCapability,
 };
+use crate::native::lifecycle::{DriverEffect, DriverEvent, DriverLifecycle, NegotiatedVersion};
 use crate::native::project::{
     device_slug, native_device_name, NativeProjector, NativeZclAction, ProjectedOutput,
 };
@@ -358,6 +359,8 @@ pub enum CoordinatorStatus {
     Ready(NetworkReadyInfo),
     /// Coordinator or ASH link failed.
     Failed(String),
+    /// Coordinator loop stopped before or after reaching readiness.
+    Stopped,
 }
 
 enum LoopCommand {
@@ -376,6 +379,7 @@ enum LoopCommand {
 struct DriverSetup {
     stream: Box<dyn NativeByteStream>,
     cmd_rx: mpsc::Receiver<LoopCommand>,
+    status_tx: watch::Sender<CoordinatorStatus>,
     ash_config: AshConfig,
     coord_config: CoordinatorConfig,
     persist_on_up: Option<StoredNetwork>,
@@ -386,15 +390,34 @@ pub struct NativeZigbeeShared {
     network_store: VaultNetworkStore,
     command_timeout: Duration,
     cmd_tx: mpsc::Sender<LoopCommand>,
-    status_tx: watch::Sender<CoordinatorStatus>,
     status_rx: watch::Receiver<CoordinatorStatus>,
     devices_tx: watch::Sender<Vec<DeviceInfo>>,
     devices_rx: watch::Receiver<Vec<DeviceInfo>>,
+    // LOCK-JUSTIFICATION: synchronous one-shot take shared between `Adapter::run` Drop cleanup and the `on_run` task.
     setup: Mutex<Option<DriverSetup>>,
     declared_names: BTreeMap<ThingKey, String>,
 }
 
+/// Publishes [`CoordinatorStatus::Stopped`] if `Adapter::run` exits or is cancelled before
+/// `run_native_loop` claims [`DriverSetup`].
+struct SetupDropGuard<'a>(&'a NativeZigbeeShared);
+
+impl Drop for SetupDropGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(setup) = self.0.take_setup() {
+            setup.status_tx.send_replace(CoordinatorStatus::Stopped);
+        }
+    }
+}
+
 impl NativeZigbeeShared {
+    fn take_setup(&self) -> Option<DriverSetup> {
+        self.setup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
     /// Returns the vault persistence handle for this coordinator's network keys.
     #[must_use]
     pub fn network_store(&self) -> &VaultNetworkStore {
@@ -413,13 +436,18 @@ impl NativeZigbeeShared {
         self.devices_rx.borrow().clone()
     }
 
-    /// Waits until the coordinator reaches [`CoordinatorStatus::Ready`] or fails.
+    /// Waits until the coordinator reaches [`CoordinatorStatus::Ready`], fails, or stops.
     pub async fn wait_network_up(&self) -> SdkResult<NetworkReadyInfo> {
         let mut rx = self.status_rx.clone();
         loop {
-            match rx.borrow().clone() {
+            match rx.borrow_and_update().clone() {
                 CoordinatorStatus::Ready(info) => return Ok(info),
                 CoordinatorStatus::Failed(reason) => return Err(SdkError::Protocol(reason)),
+                CoordinatorStatus::Stopped => {
+                    return Err(SdkError::Protocol(
+                        "native Zigbee coordinator stopped before network came up".to_string(),
+                    ));
+                }
                 CoordinatorStatus::Starting => {}
             }
             if rx.changed().await.is_err() {
@@ -516,6 +544,7 @@ impl NativeZigbeeAdapter {
         let setup = DriverSetup {
             stream: Box::new(stream),
             cmd_rx,
+            status_tx,
             ash_config: config.ash_config,
             coord_config,
             persist_on_up,
@@ -525,7 +554,6 @@ impl NativeZigbeeAdapter {
             network_store,
             command_timeout: config.command_timeout,
             cmd_tx,
-            status_tx,
             status_rx,
             devices_tx,
             devices_rx,
@@ -583,12 +611,6 @@ impl NativeZigbeeAdapter {
         Ok(Self { app: Arc::new(app) })
     }
 
-    /// Underlying [`AdapterApp`].
-    #[must_use]
-    pub fn app(&self) -> Arc<AdapterApp<NativeZigbeeShared>> {
-        Arc::clone(&self.app)
-    }
-
     /// Shared handle for status, devices, vault inspection, and permit-join.
     #[must_use]
     pub fn shared(&self) -> Arc<NativeZigbeeShared> {
@@ -641,6 +663,7 @@ impl Adapter for NativeZigbeeAdapter {
         ctx: AdapterContext,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
+        let _guard = SetupDropGuard(self.app.state());
         self.app.run(ctx, shutdown).await
     }
 }
@@ -709,28 +732,9 @@ impl SendState {
     }
 }
 
-enum DriverState {
-    Starting {
-        persist_on_up: Option<StoredNetwork>,
-        ncp_version: Option<(EzspVersion, u8, u16)>,
-    },
-    Ready(NetworkReadyInfo),
-    Failed(String),
-}
-
-impl DriverState {
-    fn status(&self) -> CoordinatorStatus {
-        match self {
-            Self::Starting { .. } => CoordinatorStatus::Starting,
-            Self::Ready(info) => CoordinatorStatus::Ready(*info),
-            Self::Failed(reason) => CoordinatorStatus::Failed(reason.clone()),
-        }
-    }
-}
-
-// EZSP failures identify only the command type. Reserve one slot until a
-// terminal event, even if the original caller times out and drops its receiver,
-// but only until `deadline`: a lost reply must not leave every later request busy.
+// EZSP failures identify only the command type. Reserve one slot until the
+// engine's command is retired (cancelled while still queued, or finished once
+// dispatched), even after the original caller's reservation expires.
 enum PermitJoinWaiter {
     Idle,
     Awaiting {
@@ -738,24 +742,66 @@ enum PermitJoinWaiter {
         reply: oneshot::Sender<SdkResult<()>>,
         deadline: ZigbeeInstant,
     },
+    Retiring {
+        secs: PermitJoinSecs,
+    },
 }
 impl PermitJoinWaiter {
-    /// Releases a reservation whose terminal event never arrived by its deadline.
-    fn expire(&mut self, now: ZigbeeInstant) {
-        if matches!(self, Self::Awaiting { deadline, .. } if now >= *deadline) {
-            self.complete(Err(SdkError::Timeout("Zigbee permit-join timed out".to_string())));
+    /// Returns the deadline of the active caller reservation, if any.
+    fn deadline(&self) -> Option<ZigbeeInstant> {
+        match self {
+            Self::Idle | Self::Retiring { .. } => None,
+            Self::Awaiting { deadline, .. } => Some(*deadline),
+        }
+    }
+
+    /// Expires a due caller reservation, cancelling any still-queued engine command and
+    /// holding the slot in `Retiring` while an already-dispatched command remains pending.
+    fn expire(&mut self, now: ZigbeeInstant, engine: &mut CoordinatorEngine) {
+        let current = std::mem::replace(self, Self::Idle);
+        *self = match current {
+            Self::Idle => Self::Idle,
+            Self::Awaiting {
+                secs,
+                reply,
+                deadline,
+            } if now >= deadline => {
+                let _ = reply.send(Err(SdkError::Timeout(
+                    "Zigbee permit-join timed out".to_string(),
+                )));
+                Self::retire_or_idle(secs, engine)
+            }
+            awaiting @ Self::Awaiting { .. } => awaiting,
+            Self::Retiring { secs } => Self::retire_or_idle(secs, engine),
+        };
+    }
+
+    fn retire_or_idle(secs: PermitJoinSecs, engine: &mut CoordinatorEngine) -> Self {
+        let _ = engine.cancel_queued_permit_join();
+        if engine.has_pending_permit_join() {
+            Self::Retiring { secs }
+        } else {
+            Self::Idle
         }
     }
 
     fn complete(&mut self, result: SdkResult<()>) {
-        if let Self::Awaiting { reply, .. } = std::mem::replace(self, Self::Idle) {
-            let _ = reply.send(result);
+        match std::mem::replace(self, Self::Idle) {
+            Self::Awaiting { reply, .. } => {
+                let _ = reply.send(result);
+            }
+            Self::Idle | Self::Retiring { .. } => {}
         }
     }
 
     fn changed(&mut self, secs: PermitJoinSecs) {
-        if matches!(self, Self::Awaiting { secs: expected, .. } if *expected == secs) {
-            self.complete(Ok(()));
+        match self {
+            Self::Awaiting { secs: expected, .. } | Self::Retiring { secs: expected }
+                if *expected == secs =>
+            {
+                self.complete(Ok(()));
+            }
+            Self::Idle | Self::Awaiting { .. } | Self::Retiring { .. } => {}
         }
     }
 }
@@ -770,22 +816,80 @@ struct LoopState {
     permit: PermitJoinWaiter,
     /// How long a permit-join reservation is held waiting for its terminal event.
     permit_reserve_ms: u64,
-    driver: DriverState,
+    driver: DriverLifecycle,
+    status_tx: watch::Sender<CoordinatorStatus>,
 }
 
 impl LoopState {
-    fn transition(&mut self, rt: &AdapterRuntime<NativeZigbeeShared>, next: DriverState) {
-        self.driver = next;
-        rt.state().status_tx.send_replace(self.driver.status());
-        match &self.driver {
-            DriverState::Starting { .. } => rt.not_connected("The Zigbee network went down"),
-            DriverState::Ready(_) => rt.connected(),
-            DriverState::Failed(reason) => {
-                rt.not_connected(reason);
-                self.permit
-                    .complete(Err(SdkError::Protocol(reason.clone())));
+    fn next_deadline(&self) -> Option<ZigbeeInstant> {
+        earliest_deadline(
+            earliest_deadline(self.ash.poll_timeout(), self.engine.poll_timeout()),
+            self.permit.deadline(),
+        )
+    }
+
+    fn handle_timeout(&mut self, now: ZigbeeInstant) {
+        self.permit.expire(now, &mut self.engine);
+        self.ash.handle_timeout(now);
+        self.engine.handle_timeout(now);
+    }
+
+    fn handle_inbound_frame(
+        &mut self,
+        bytes: &[u8],
+        now: ZigbeeInstant,
+    ) -> Result<(), CoordinatorError> {
+        self.permit.expire(now, &mut self.engine);
+        self.engine.handle_frame(bytes, now)
+    }
+
+    fn step_driver(
+        &mut self,
+        rt: &AdapterRuntime<NativeZigbeeShared>,
+        shared: &NativeZigbeeShared,
+        event: DriverEvent,
+    ) {
+        let mut pending = VecDeque::from([event]);
+        while let Some(next) = pending.pop_front() {
+            for effect in self.driver.step(next) {
+                match effect {
+                    DriverEffect::PersistNetwork(network) => {
+                        match shared.network_store.save(&network) {
+                            Ok(()) => pending.push_back(DriverEvent::NetworkPersisted),
+                            Err(err) => {
+                                let reason =
+                                    format!("failed to persist Zigbee network in vault: {err}");
+                                tracing::error!(
+                                    error = %err,
+                                    "failed to persist Zigbee network in vault"
+                                );
+                                pending.push_back(DriverEvent::Fail(reason));
+                            }
+                        }
+                    }
+                    DriverEffect::PublishStatus(status) => {
+                        self.status_tx.send_replace(status);
+                    }
+                    DriverEffect::MarkConnected => rt.connected(),
+                    DriverEffect::MarkNotConnected(reason) => rt.not_connected(reason),
+                    DriverEffect::FailPermit(reason) => {
+                        self.permit.complete(Err(SdkError::Protocol(reason)));
+                    }
+                }
             }
         }
+    }
+}
+
+impl Drop for LoopState {
+    fn drop(&mut self) {
+        if !self.driver.is_terminal() {
+            let _ = self.driver.step(DriverEvent::Shutdown);
+            self.status_tx.send_replace(self.driver.status());
+        }
+        self.permit.complete(Err(SdkError::Protocol(
+            "native Zigbee coordinator stopped".to_string(),
+        )));
     }
 }
 
@@ -799,7 +903,7 @@ fn earliest_deadline(a: Option<ZigbeeInstant>, b: Option<ZigbeeInstant>) -> Opti
 
 async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()> {
     let shared = rt.state_arc();
-    let Some(setup) = shared.setup.lock().await.take() else {
+    let Some(setup) = shared.take_setup() else {
         return Err(SdkError::Protocol(
             "native Zigbee byte stream was already consumed".to_string(),
         ));
@@ -823,10 +927,8 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
         send: SendState::Idle,
         permit: PermitJoinWaiter::Idle,
         permit_reserve_ms,
-        driver: DriverState::Starting {
-            persist_on_up: setup.persist_on_up,
-            ncp_version: None,
-        },
+        driver: DriverLifecycle::new(setup.persist_on_up),
+        status_tx: setup.status_tx,
     };
 
     let (mut reader, mut writer) = tokio::io::split(setup.stream);
@@ -834,6 +936,11 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
     let mut cmd_open = true;
     let mut shutdown = rt.shutdown();
     let mut read_buf = [0u8; 512];
+
+    if *shutdown.borrow() {
+        state.step_driver(&rt, &shared, DriverEvent::Shutdown);
+        return Ok(());
+    }
 
     // A declared device is shown by its name before it joins.
     for (key, name) in &shared.declared_names {
@@ -849,11 +956,11 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
     drain_stack(&rt, &shared, &mut state, t0);
 
     loop {
-        if matches!(state.driver, DriverState::Failed(_)) {
+        if state.driver.is_terminal() {
             break;
         }
         let chunk = state.send.chunk();
-        let deadline = earliest_deadline(state.ash.poll_timeout(), state.engine.poll_timeout());
+        let deadline = state.next_deadline();
         let timer = async {
             match deadline {
                 Some(at) => {
@@ -866,23 +973,22 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
 
         tokio::select! {
             biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
+            _ = shutdown.wait_for(|stop| *stop) => {
+                state.step_driver(&rt, &shared, DriverEvent::Shutdown);
+                break;
             }
             write_res = writer.write(chunk), if !chunk.is_empty() => {
                 match write_res {
                     Ok(0) => {
                         let reason = "Zigbee serial stream closed while writing".to_string();
-                        state.transition(&rt, DriverState::Failed(reason));
+                        state.step_driver(&rt, &shared, DriverEvent::Fail(reason));
                         break;
                     }
                     Ok(n) => state.send.advance(n),
                     Err(err) => {
                         let reason = format!("Zigbee serial stream write error: {err}");
                         tracing::warn!(error = %err, "Zigbee serial write failed");
-                        state.transition(&rt, DriverState::Failed(reason));
+                        state.step_driver(&rt, &shared, DriverEvent::Fail(reason));
                         break;
                     }
                 }
@@ -891,7 +997,7 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
                 match read_res {
                     Ok(0) => {
                         let reason = "Zigbee serial stream closed (EOF)".to_string();
-                        state.transition(&rt, DriverState::Failed(reason));
+                        state.step_driver(&rt, &shared, DriverEvent::Fail(reason));
                         break;
                     }
                     Ok(n) => {
@@ -902,16 +1008,16 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
                     Err(err) => {
                         let reason = format!("Zigbee serial stream read error: {err}");
                         tracing::warn!(error = %err, "Zigbee serial read failed");
-                        state.transition(&rt, DriverState::Failed(reason));
+                        state.step_driver(&rt, &shared, DriverEvent::Fail(reason));
                         break;
                     }
                 }
             }
             () = timer => {
                 let t = now(start);
-                state.ash.handle_timeout(t);
-                state.engine.handle_timeout(t);
+                state.handle_timeout(t);
                 drain_stack(&rt, &shared, &mut state, t);
+                state.permit.expire(t, &mut state.engine);
             }
             maybe_cmd = cmd_rx.recv(), if cmd_open => {
                 match maybe_cmd {
@@ -928,16 +1034,14 @@ async fn run_native_loop(rt: AdapterRuntime<NativeZigbeeShared>) -> SdkResult<()
         }
     }
 
-    state.permit.complete(Err(SdkError::Protocol(
-        "native Zigbee coordinator stopped".to_string(),
-    )));
+    state.step_driver(&rt, &shared, DriverEvent::Shutdown);
     Ok(())
 }
 
 fn handle_loop_command(cmd: LoopCommand, state: &mut LoopState, now: ZigbeeInstant) {
+    state.permit.expire(now, &mut state.engine);
     match cmd {
         LoopCommand::PermitJoin { secs, reply } => {
-            state.permit.expire(now);
             if !matches!(state.permit, PermitJoinWaiter::Idle) {
                 let _ = reply.send(Err(SdkError::handler(
                     "busy",
@@ -1026,7 +1130,7 @@ fn drain_stack(
                 LinkEvent::Failed(failure) => {
                     let reason = format!("Zigbee ASH link failed: {failure:?}");
                     tracing::warn!(failure = ?failure, "Zigbee ASH link failed");
-                    state.transition(rt, DriverState::Failed(reason));
+                    state.step_driver(rt, shared, DriverEvent::Fail(reason));
                     return;
                 }
             }
@@ -1034,7 +1138,7 @@ fn drain_stack(
 
         while let Some(payload) = state.ash.poll_received() {
             progressed = true;
-            if let Err(err) = state.engine.handle_frame(payload.as_bytes(), now) {
+            if let Err(err) = state.handle_inbound_frame(payload.as_bytes(), now) {
                 tracing::warn!(error = %err, "native Zigbee EZSP frame rejected");
             }
         }
@@ -1042,7 +1146,7 @@ fn drain_stack(
         while let Some(event) = state.engine.poll_event() {
             progressed = true;
             handle_coordinator_event(rt, shared, state, event, now);
-            if matches!(state.driver, DriverState::Failed(_)) {
+            if state.driver.is_terminal() {
                 return;
             }
         }
@@ -1099,53 +1203,25 @@ fn handle_coordinator_event(
             stack_type,
             stack_version,
         } => {
-            if let DriverState::Starting { ncp_version, .. } = &mut state.driver {
-                *ncp_version = Some((*version, *stack_type, *stack_version));
-            }
-        }
-        CoordinatorEvent::NetworkUp { formed } => {
-            let DriverState::Starting {
-                persist_on_up,
-                ncp_version,
-            } = &mut state.driver
-            else {
-                return;
-            };
-            let Some((version, stack_type, stack_version)) = *ncp_version else {
-                state.transition(
-                    rt,
-                    DriverState::Failed("network up before EZSP negotiation".to_string()),
-                );
-                return;
-            };
-            if let Some(network_to_save) = persist_on_up.take() {
-                if let Err(err) = shared.network_store.save(&network_to_save) {
-                    let reason = format!("failed to persist Zigbee network in vault: {err}");
-                    tracing::error!(error = %err, "failed to persist Zigbee network in vault");
-                    state.transition(rt, DriverState::Failed(reason));
-                    return;
-                }
-            }
-            state.transition(
+            state.step_driver(
                 rt,
-                DriverState::Ready(NetworkReadyInfo {
-                    version,
-                    stack_type,
-                    stack_version,
-                    formed: *formed,
+                shared,
+                DriverEvent::NcpVersion(NegotiatedVersion {
+                    version: *version,
+                    stack_type: *stack_type,
+                    stack_version: *stack_version,
                 }),
             );
         }
-        CoordinatorEvent::NetworkDown => {
-            if let DriverState::Ready(info) = state.driver {
-                state.transition(
-                    rt,
-                    DriverState::Starting {
-                        persist_on_up: None,
-                        ncp_version: Some((info.version, info.stack_type, info.stack_version)),
-                    },
-                );
+        CoordinatorEvent::NetworkUp { formed } => {
+            let was_ready = state.driver.is_ready();
+            state.step_driver(rt, shared, DriverEvent::NetworkUp { formed: *formed });
+            if was_ready || !state.driver.is_ready() {
+                return;
             }
+        }
+        CoordinatorEvent::NetworkDown => {
+            state.step_driver(rt, shared, DriverEvent::NetworkDown);
         }
         CoordinatorEvent::PermitJoinChanged(secs) => state.permit.changed(*secs),
         CoordinatorEvent::CommandFailed { frame_id, error } => {
@@ -1165,7 +1241,7 @@ fn handle_coordinator_event(
         CoordinatorEvent::Failed(err) => {
             let reason = format!("Zigbee coordinator failed: {err}");
             tracing::warn!(error = %err, "Zigbee coordinator failed");
-            state.transition(rt, DriverState::Failed(reason));
+            state.step_driver(rt, shared, DriverEvent::Fail(reason));
             return;
         }
         _ => {}
@@ -1208,6 +1284,7 @@ fn apply_projected_output(
                 let Some(mounted) =
                     ensure_mounted(rt, &mut state.mounted, &key, &schemas, identifiable)
                 else {
+                    state.projector.note_upsert_failed(&key, &payload);
                     continue;
                 };
                 if mounted.last.as_ref() == Some(&payload) {
@@ -1216,6 +1293,7 @@ fn apply_projected_output(
                 match mounted.handle.emit(schema_name, payload.clone()) {
                     Ok(_) => mounted.last = Some(payload),
                     Err(err) => {
+                        state.projector.note_upsert_failed(&key, &payload);
                         tracing::warn!(
                             key = %key,
                             error = %err,
@@ -1409,7 +1487,13 @@ async fn handle_bus_command(req: RequestContext<NativeZigbeeShared>) -> SdkResul
 
 #[cfg(test)]
 mod tests {
-    use wrath_zigbee::ids::{ExtendedPanId, LinkKey, NetworkKey, PanId, RadioChannel, TxPower};
+    use wrath_zigbee::ezsp::{
+        Callback, EzspFrame, FrameControl, FrameFormat, Response, Status, VersionInfo,
+    };
+    use wrath_zigbee::ids::{
+        EndpointId, ExtendedPanId, LinkKey, NetworkKey, PanId, RadioChannel, TxPower, UnicastAddr,
+    };
+    use wrath_zigbee::zcl::clusters::{ClusterCommand, OnOffCommand};
 
     use super::*;
 
@@ -1444,15 +1528,18 @@ mod tests {
 
     #[test]
     fn a_permit_reservation_without_a_reply_expires_at_its_deadline() {
+        let mut engine = CoordinatorEngine::new(CoordinatorConfig::new(
+            sample_network().into_network_settings(),
+        ));
         let (reply, mut rx) = oneshot::channel();
         let mut waiter = PermitJoinWaiter::Awaiting {
             secs: PermitJoinSecs::CLOSED,
             reply,
             deadline: ZigbeeInstant::from_millis(10_000),
         };
-        waiter.expire(ZigbeeInstant::from_millis(9_999));
+        waiter.expire(ZigbeeInstant::from_millis(9_999), &mut engine);
         assert!(matches!(waiter, PermitJoinWaiter::Awaiting { .. }));
-        waiter.expire(ZigbeeInstant::from_millis(10_000));
+        waiter.expire(ZigbeeInstant::from_millis(10_000), &mut engine);
         assert!(matches!(waiter, PermitJoinWaiter::Idle));
         assert!(matches!(rx.try_recv(), Ok(Err(SdkError::Timeout(_)))));
     }
@@ -1531,5 +1618,464 @@ mod tests {
             .err()
             .expect("missing network must fail");
         assert!(matches!(err, SdkError::Protocol(_)));
+    }
+
+    fn make_loop_state(t0: ZigbeeInstant) -> (LoopState, watch::Receiver<CoordinatorStatus>) {
+        let (status_tx, status_rx) = watch::channel(CoordinatorStatus::Starting);
+        let state = LoopState {
+            ash: AshLink::new(AshConfig::new(AshRole::Host), t0),
+            engine: CoordinatorEngine::new(CoordinatorConfig::new(
+                sample_network().into_network_settings(),
+            )),
+            projector: NativeProjector::new(),
+            mounted: BTreeMap::new(),
+            ezsp_pending: VecDeque::new(),
+            send: SendState::Idle,
+            permit: PermitJoinWaiter::Idle,
+            permit_reserve_ms: 10_000,
+            driver: DriverLifecycle::new(None),
+            status_tx,
+        };
+        (state, status_rx)
+    }
+
+    #[test]
+    fn loop_next_deadline_includes_permit_join_reservation() {
+        let t0 = ZigbeeInstant::from_millis(100);
+        let (mut state, _status_rx) = make_loop_state(t0);
+        let base = state.next_deadline();
+        assert_eq!(state.permit.deadline(), None);
+
+        let (reply, mut rx) = oneshot::channel();
+        let permit_at = ZigbeeInstant::from_millis(50);
+        assert!(base.is_none_or(|d| permit_at < d));
+        state.permit = PermitJoinWaiter::Awaiting {
+            secs: PermitJoinSecs::CLOSED,
+            reply,
+            deadline: permit_at,
+        };
+        assert_eq!(state.permit.deadline(), Some(permit_at));
+        assert_eq!(state.next_deadline(), Some(permit_at));
+
+        state.permit.expire(permit_at, &mut state.engine);
+        assert_eq!(state.permit.deadline(), None);
+        assert_eq!(state.next_deadline(), base);
+        assert!(matches!(rx.try_recv(), Ok(Err(SdkError::Timeout(_)))));
+    }
+
+    fn encode_response(
+        sequence: u8,
+        frame_id: FrameId,
+        parameters: Vec<u8>,
+        format: FrameFormat,
+    ) -> Vec<u8> {
+        EzspFrame {
+            sequence,
+            control: FrameControl::RESPONSE,
+            frame_id,
+            parameters,
+        }
+        .encode(format)
+        .expect("encode response")
+    }
+
+    fn bring_engine_ready(engine: &mut CoordinatorEngine, now: ZigbeeInstant) -> EzspVersion {
+        let version = EzspVersion::new(13).expect("v13");
+        let info = VersionInfo {
+            protocol_version: 13,
+            stack_type: 2,
+            stack_version: 0x7430,
+        };
+        engine.start(now);
+        for (expected_id, expected_fmt, params) in [
+            (FrameId::VERSION, FrameFormat::Legacy, info.encode()),
+            (FrameId::VERSION, FrameFormat::Extended, info.encode()),
+            (
+                FrameId::ADD_ENDPOINT,
+                FrameFormat::Extended,
+                Response::Status(Status::Success)
+                    .encode(version)
+                    .expect("ok"),
+            ),
+            (
+                FrameId::NETWORK_INIT,
+                FrameFormat::Extended,
+                Response::Status(Status::Success)
+                    .encode(version)
+                    .expect("ok"),
+            ),
+        ] {
+            let tx = engine.poll_transmit().expect("startup frame");
+            let (frame, fmt) = EzspFrame::decode(&tx).expect("decode startup frame");
+            assert_eq!(frame.frame_id, expected_id);
+            assert_eq!(fmt, expected_fmt);
+            let rsp = encode_response(frame.sequence, frame.frame_id, params, fmt);
+            engine.handle_frame(&rsp, now).expect("handle startup rsp");
+        }
+        let cb = Callback::StackStatus(Status::NetworkUp);
+        let cb_bytes = EzspFrame {
+            sequence: 0xEE,
+            control: FrameControl::ASYNC_CALLBACK,
+            frame_id: cb.frame_id(),
+            parameters: cb.encode(version).expect("encode cb"),
+        }
+        .encode(FrameFormat::Extended)
+        .expect("encode cb frame");
+        engine.handle_frame(&cb_bytes, now).expect("network up");
+        assert_eq!(engine.phase(), Phase::Ready);
+        while engine.poll_event().is_some() {}
+        version
+    }
+
+    fn drain_permit_events(state: &mut LoopState) {
+        while let Some(event) = state.engine.poll_event() {
+            match event {
+                CoordinatorEvent::PermitJoinChanged(secs) => state.permit.changed(secs),
+                CoordinatorEvent::CommandFailed { frame_id, error }
+                    if frame_id == FrameId::PERMIT_JOINING =>
+                {
+                    state
+                        .permit
+                        .complete(Err(SdkError::Protocol(error.to_string())));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn enqueue_unicasts(engine: &mut CoordinatorEngine, count: usize, now: ZigbeeInstant) {
+        let node = UnicastAddr::new(0x1234).expect("node");
+        let ep = EndpointId::application(1).expect("ep");
+        for _ in 0..count {
+            engine
+                .send_command(node, ep, &ClusterCommand::OnOff(OnOffCommand::On), now)
+                .expect("enqueue unicast");
+        }
+    }
+
+    #[test]
+    fn expired_queued_permit_is_cancelled_before_next_request() {
+        let t = ZigbeeInstant::from_millis;
+        let (mut state, _status_rx) = make_loop_state(t(0));
+        let version = bring_engine_ready(&mut state.engine, t(0));
+        let secs = PermitJoinSecs::new(60).expect("60s");
+
+        // Queue 3 slow unicasts (5s timeout each) ahead of permit-join (10s reservation).
+        enqueue_unicasts(&mut state.engine, 3, t(0));
+        let first_tx = state.engine.poll_transmit().expect("unicast 1");
+        assert_eq!(
+            EzspFrame::decode(&first_tx).expect("decode").0.frame_id,
+            FrameId::SEND_UNICAST
+        );
+
+        let (reply1, mut rx1) = oneshot::channel();
+        handle_loop_command(
+            LoopCommand::PermitJoin {
+                secs,
+                reply: reply1,
+            },
+            &mut state,
+            t(0),
+        );
+
+        // Unicast 1 times out at 5s; unicast 2 times out at 10s; unicast 3 is now in flight and
+        // permit 1 is still queued behind it when its 10s reservation expires.
+        state.engine.handle_timeout(t(5_000));
+        assert!(state.engine.poll_transmit().is_some());
+        drain_permit_events(&mut state);
+
+        state.engine.handle_timeout(t(10_000));
+        assert!(state.engine.poll_transmit().is_some());
+        drain_permit_events(&mut state);
+        state.permit.expire(t(10_000), &mut state.engine);
+
+        assert!(matches!(rx1.try_recv(), Ok(Err(SdkError::Timeout(_)))));
+        assert!(!state.engine.has_pending_permit_join());
+        assert!(matches!(state.permit, PermitJoinWaiter::Idle));
+
+        // A second same-duration permit is accepted and only ONE PERMIT_JOINING frame is ever sent.
+        let (reply2, mut rx2) = oneshot::channel();
+        handle_loop_command(
+            LoopCommand::PermitJoin {
+                secs,
+                reply: reply2,
+            },
+            &mut state,
+            t(10_001),
+        );
+        state.engine.handle_timeout(t(15_000));
+        drain_permit_events(&mut state);
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let permit_tx = state.engine.poll_transmit().expect("permit 2 frame");
+        let (permit_frame, _) = EzspFrame::decode(&permit_tx).expect("decode permit 2");
+        assert_eq!(permit_frame.frame_id, FrameId::PERMIT_JOINING);
+
+        let ok = Response::Status(Status::Success)
+            .encode(version)
+            .expect("ok");
+        let rsp = encode_response(
+            permit_frame.sequence,
+            FrameId::PERMIT_JOINING,
+            ok,
+            FrameFormat::Extended,
+        );
+        state.engine.handle_frame(&rsp, t(15_010)).expect("rsp");
+        drain_permit_events(&mut state);
+
+        assert!(rx2.try_recv().expect("reply2").is_ok());
+        assert!(state.engine.poll_transmit().is_none());
+        assert!(!state.engine.has_pending_permit_join());
+    }
+
+    #[test]
+    fn expired_queued_permit_is_not_dispatched_at_deadline_boundary() {
+        let t = ZigbeeInstant::from_millis;
+        let secs = PermitJoinSecs::new(60).expect("60s");
+
+        // Exercise both engine-advancement paths at the exact 10s reservation deadline when
+        // exactly two 5s unicasts sit ahead of the queued permit: a second unicast timeout and
+        // an inbound response arriving at the deadline (e.g. reader.read winning biased select).
+        for finish_via_response in [false, true] {
+            let (mut state, _status_rx) = make_loop_state(t(0));
+            let version = bring_engine_ready(&mut state.engine, t(0));
+
+            enqueue_unicasts(&mut state.engine, 2, t(0));
+            let first_tx = state.engine.poll_transmit().expect("unicast 1");
+            assert_eq!(
+                EzspFrame::decode(&first_tx).expect("decode").0.frame_id,
+                FrameId::SEND_UNICAST
+            );
+
+            let (reply, mut rx) = oneshot::channel();
+            handle_loop_command(LoopCommand::PermitJoin { secs, reply }, &mut state, t(0));
+
+            // Unicast 1 times out at 5s and dispatches unicast 2 (deadline 10s); permit stays queued.
+            state.handle_timeout(t(5_000));
+            let second_tx = state.engine.poll_transmit().expect("unicast 2");
+            let (second_frame, _) = EzspFrame::decode(&second_tx).expect("decode unicast 2");
+            assert_eq!(second_frame.frame_id, FrameId::SEND_UNICAST);
+            drain_permit_events(&mut state);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(state.engine.has_pending_permit_join());
+
+            // At the exact 10s deadline, the queued permit must be expired and cancelled before
+            // the engine advances and calls drive(), so no PERMIT_JOINING frame is ever emitted.
+            if finish_via_response {
+                let params = Response::SendUnicast {
+                    status: Status::Success,
+                    aps_sequence: 2,
+                }
+                .encode(version)
+                .expect("encode unicast 2 rsp");
+                let rsp = encode_response(
+                    second_frame.sequence,
+                    FrameId::SEND_UNICAST,
+                    params,
+                    FrameFormat::Extended,
+                );
+                state
+                    .handle_inbound_frame(&rsp, t(10_000))
+                    .expect("unicast 2 rsp");
+            } else {
+                state.handle_timeout(t(10_000));
+            }
+            drain_permit_events(&mut state);
+
+            assert!(
+                state.engine.poll_transmit().is_none(),
+                "expired queued permit must not be dispatched (finish_via_response={finish_via_response})"
+            );
+            assert!(matches!(rx.try_recv(), Ok(Err(SdkError::Timeout(_)))));
+            assert!(!state.engine.has_pending_permit_join());
+            assert!(matches!(state.permit, PermitJoinWaiter::Idle));
+        }
+    }
+
+    #[test]
+    fn expired_in_flight_permit_holds_slot_until_retired() {
+        let t = ZigbeeInstant::from_millis;
+        let secs = PermitJoinSecs::new(60).expect("60s");
+
+        // Run both late-completion outcomes: same-duration success and engine timeout failure.
+        for succeed in [true, false] {
+            let (mut state, _status_rx) = make_loop_state(t(0));
+            let version = bring_engine_ready(&mut state.engine, t(0));
+
+            enqueue_unicasts(&mut state.engine, 2, t(0));
+            let (reply1, mut rx1) = oneshot::channel();
+            handle_loop_command(
+                LoopCommand::PermitJoin {
+                    secs,
+                    reply: reply1,
+                },
+                &mut state,
+                t(0),
+            );
+
+            // Answer unicast 1 at 4s and unicast 2 at 8s so permit 1 dispatches at 8s
+            // (engine deadline 13s, outliving the 10s caller reservation).
+            for (at, aps_sequence) in [(4_000, 1u8), (8_000, 2u8)] {
+                let tx = state.engine.poll_transmit().expect("unicast frame");
+                let (frame, _) = EzspFrame::decode(&tx).expect("decode unicast");
+                assert_eq!(frame.frame_id, FrameId::SEND_UNICAST);
+                let params = Response::SendUnicast {
+                    status: Status::Success,
+                    aps_sequence,
+                }
+                .encode(version)
+                .expect("encode unicast rsp");
+                let rsp = encode_response(
+                    frame.sequence,
+                    FrameId::SEND_UNICAST,
+                    params,
+                    FrameFormat::Extended,
+                );
+                state.engine.handle_frame(&rsp, t(at)).expect("unicast rsp");
+            }
+            let permit1_tx = state.engine.poll_transmit().expect("permit 1 dispatched");
+            let (permit1_frame, _) = EzspFrame::decode(&permit1_tx).expect("decode permit 1");
+            assert_eq!(permit1_frame.frame_id, FrameId::PERMIT_JOINING);
+            assert_eq!(state.engine.poll_timeout(), Some(t(13_000)));
+
+            // At 10s the caller reservation expires, but permit 1 is still in flight.
+            state.permit.expire(t(10_000), &mut state.engine);
+            assert!(matches!(rx1.try_recv(), Ok(Err(SdkError::Timeout(_)))));
+            assert!(matches!(state.permit, PermitJoinWaiter::Retiring { .. }));
+            assert_eq!(state.permit.deadline(), None);
+
+            // A newer same-duration request must be rejected as busy while permit 1 is retiring.
+            let (reply2, mut rx2) = oneshot::channel();
+            handle_loop_command(
+                LoopCommand::PermitJoin {
+                    secs,
+                    reply: reply2,
+                },
+                &mut state,
+                t(10_001),
+            );
+            assert!(matches!(
+                rx2.try_recv(),
+                Ok(Err(SdkError::Handler { ref code, .. })) if code == "busy"
+            ));
+
+            // Retire permit 1 via either late success or engine command timeout.
+            let retired_at = if succeed {
+                let ok = Response::Status(Status::Success)
+                    .encode(version)
+                    .expect("ok");
+                let rsp = encode_response(
+                    permit1_frame.sequence,
+                    FrameId::PERMIT_JOINING,
+                    ok,
+                    FrameFormat::Extended,
+                );
+                state.engine.handle_frame(&rsp, t(12_000)).expect("rsp");
+                t(12_000)
+            } else {
+                state.engine.handle_timeout(t(13_000));
+                t(13_000)
+            };
+            drain_permit_events(&mut state);
+            assert!(matches!(state.permit, PermitJoinWaiter::Idle));
+            assert!(!state.engine.has_pending_permit_join());
+
+            // A subsequent request is now accepted and stays pending until its own response.
+            let (reply3, mut rx3) = oneshot::channel();
+            handle_loop_command(
+                LoopCommand::PermitJoin {
+                    secs,
+                    reply: reply3,
+                },
+                &mut state,
+                retired_at,
+            );
+            assert!(matches!(
+                rx3.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            let permit3_tx = state.engine.poll_transmit().expect("permit 3 dispatched");
+            let (permit3_frame, _) = EzspFrame::decode(&permit3_tx).expect("decode permit 3");
+            assert_eq!(permit3_frame.frame_id, FrameId::PERMIT_JOINING);
+            assert_ne!(permit3_frame.sequence, permit1_frame.sequence);
+        }
+
+        // If a terminal event was dropped from the engine's event ring, Retiring clears to Idle
+        // once the engine no longer reports a pending permit-join.
+        let (mut state, _status_rx) = make_loop_state(t(0));
+        state.permit = PermitJoinWaiter::Retiring { secs };
+        state.permit.expire(t(100), &mut state.engine);
+        assert!(matches!(state.permit, PermitJoinWaiter::Idle));
+    }
+
+    #[test]
+    fn dropping_loop_state_publishes_stopped_unless_already_failed() {
+        let (mut starting, status_rx) = make_loop_state(ZigbeeInstant::from_millis(0));
+        let (reply, mut permit_rx) = oneshot::channel();
+        starting.permit = PermitJoinWaiter::Awaiting {
+            secs: PermitJoinSecs::CLOSED,
+            reply,
+            deadline: ZigbeeInstant::from_millis(10_000),
+        };
+        drop(starting);
+        assert_eq!(*status_rx.borrow(), CoordinatorStatus::Stopped);
+        assert!(matches!(
+            permit_rx.try_recv(),
+            Ok(Err(SdkError::Protocol(_)))
+        ));
+
+        let (mut failed, failed_rx) = make_loop_state(ZigbeeInstant::from_millis(0));
+        let _ = failed.driver.step(DriverEvent::Fail("serial eof".to_string()));
+        failed
+            .status_tx
+            .send_replace(CoordinatorStatus::Failed("serial eof".to_string()));
+        drop(failed);
+        assert_eq!(
+            *failed_rx.borrow(),
+            CoordinatorStatus::Failed("serial eof".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_network_up_returns_error_on_stopped_and_dropped_sender() {
+        let vault = Arc::new(VaultStore::in_memory());
+        let (a, _b) = tokio::io::duplex(256);
+        let adapter = NativeZigbeeAdapter::new(
+            NativeZigbeeConfig::new().with_initial_network(sample_network()),
+            Arc::clone(&vault),
+            a,
+        )
+        .expect("build adapter");
+        let shared = adapter.shared();
+        let setup = shared.take_setup().expect("setup");
+
+        let (res, ()) = tokio::join!(shared.wait_network_up(), async {
+            tokio::task::yield_now().await;
+            setup.status_tx.send_replace(CoordinatorStatus::Stopped);
+        });
+        assert!(matches!(res, Err(SdkError::Protocol(_))));
+        assert_eq!(shared.status(), CoordinatorStatus::Stopped);
+
+        // Dropping the setup (and its status_tx) without publishing also wakes waiters.
+        let (c, _d) = tokio::io::duplex(256);
+        let adapter2 = NativeZigbeeAdapter::new(
+            NativeZigbeeConfig::new().with_initial_network(sample_network()),
+            vault,
+            c,
+        )
+        .expect("build adapter");
+        let shared2 = adapter2.shared();
+        let setup2 = shared2.take_setup().expect("setup");
+        let (res2, ()) = tokio::join!(shared2.wait_network_up(), async move {
+            tokio::task::yield_now().await;
+            drop(setup2);
+        });
+        assert!(matches!(res2, Err(SdkError::Protocol(_))));
     }
 }
