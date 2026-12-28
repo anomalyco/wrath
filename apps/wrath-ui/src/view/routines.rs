@@ -344,10 +344,9 @@ fn routine_card_narrow(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El
     };
     let ran = s
         .routine_ui
-        .last_run
-        .as_ref()
-        .filter(|(id, _)| id == &flow.id)
-        .map(|(_, message)| message.clone())
+        .last_run()
+        .filter(|notice| notice.flow_id == flow.id)
+        .map(|notice| notice.message.clone())
         .or_else(|| flow.last_run.as_ref().map(|run| run.words(s.clock_ms)));
     let lower_sum = summary.to_ascii_lowercase();
     let glyph = if lower_sum.contains("sunset")
@@ -457,10 +456,9 @@ fn routine_row(s: &State, k: &Kit, dark: bool, flow: &FlowSummary) -> El {
     };
     let ran = s
         .routine_ui
-        .last_run
-        .as_ref()
-        .filter(|(id, _)| id == &flow.id)
-        .map(|(_, message)| message.clone())
+        .last_run()
+        .filter(|notice| notice.flow_id == flow.id)
+        .map(|notice| notice.message.clone())
         // How its last run went, as the hub tells it.
         .or_else(|| flow.last_run.as_ref().map(|run| run.words(s.clock_ms)));
 
@@ -856,7 +854,10 @@ fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, dra
             "routine-proposal-apply".to_owned(),
             "Apply",
             None,
-            s.routine_ui.delete != crate::state::ConfirmStep::Armed,
+            !s.routine_builder
+                .editing_id
+                .as_deref()
+                .is_some_and(|id| s.routine_ui.is_delete_armed(id)),
             blocker.is_some(),
             |s: &mut State, tx| dispatch(s, Msg::ApplyRoutineProposal, tx),
         ));
@@ -2006,7 +2007,7 @@ fn option_list(
     options: Vec<ListOption>,
     total: usize,
 ) -> El {
-    let expanded = s.routine_ui.expanded.contains(key);
+    let expanded = s.routine_ui.is_expanded(key);
     let has_choice = options.iter().any(|option| option.selected);
     let collapsed = has_choice && !expanded && total > 1;
     let visible: Vec<ListOption> = if collapsed {
@@ -2280,7 +2281,11 @@ fn spec_with_live_notify(s: &State, spec: &RoutineSpec) -> RoutineSpec {
 }
 
 fn builder_footer(s: &State, k: &Kit, dark: bool, editing: bool, blocker: Option<String>) -> El {
-    let armed = s.routine_ui.delete == crate::state::ConfirmStep::Armed;
+    let armed = s
+        .routine_builder
+        .editing_id
+        .as_deref()
+        .is_some_and(|id| s.routine_ui.is_delete_armed(id));
     let name = s.routine_builder.name.text.trim().to_owned();
 
     // Delete is two presses, like a scene's: the first asks, the second removes.

@@ -5,7 +5,13 @@
 //!
 //! [`update`] is the only entry point; `state.rs` forwards [`RoutineMsg`]s here.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod ops;
+
+pub(crate) use ops::ID_BUSY as FLOW_ID_BUSY;
+pub use ops::{
+    DeleteConfirm, FlowEdit, FlowOpEffect, FlowOpEvent, FlowOps, FlowReqId, RoutineUi,
+    RoutineUiEffect, RoutineUiEvent, RunCheck, RunNotice,
+};
 
 use rune::TextEdit;
 use serde_json::{Value, json};
@@ -14,7 +20,7 @@ use wrath_routines::Home;
 use crate::nl_parser::{ParsedFix, ParsedQuestion};
 use crate::routine_model::{TriggerSubject, step_wait};
 use crate::state::{
-    ActionKind, ConfirmStep, Effect, SceneInspector, RoutineAction, RoutineProposal, RoutineSpec, State, TriggerKind,
+    ActionKind, Effect, SceneInspector, RoutineAction, RoutineProposal, RoutineSpec, State, TriggerKind,
     diff_routine, overlay_parsed_routine,
 };
 
@@ -26,26 +32,6 @@ pub const FLOW_RUN_RESPONSE_SCHEMA: &str = "flow.run.response@1";
 pub const SCENE_RENAME_REQUEST_SCHEMA: &str = "scene.rename.request@1";
 /// The hub's answer to [`SCENE_RENAME_REQUEST_SCHEMA`].
 pub const SCENE_RENAME_RESPONSE_SCHEMA: &str = "scene.rename.response@1";
-
-/// Routine screen state that is not the draft itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RoutineUi {
-    /// New routines sent to the hub and not yet confirmed. A refusal removes the row, so the
-    /// list never shows a routine the hub does not have.
-    pub unconfirmed: BTreeSet<String>,
-    pub delete: ConfirmStep,
-    /// The last Run now: which routine, and what happened.
-    pub last_run: Option<(String, String)>,
-    /// Option lists showing every entry instead of the first few.
-    pub expanded: BTreeSet<String>,
-    /// Routines asked to run and not answered yet: id, and whether conditions were checked.
-    pub running: Vec<(String, bool)>,
-    /// Renamed routines sent to the hub under their new id: new id to old id.
-    pub renames: BTreeMap<String, String>,
-    /// Old ids of renamed routines the hub has under their new id, being removed: old id to
-    /// new id.
-    pub retiring: BTreeMap<String, String>,
-}
 
 /// One open question on a sentence proposal, with the answers a person can tap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,13 +91,16 @@ pub enum RoutineMsg {
 pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
     match msg {
         RoutineMsg::ArmDelete => {
-            if state.routine_builder.open && state.routine_builder.editing_id.is_some() && !state.scene_inspector.recapturing() {
-                state.routine_ui.delete = ConfirmStep::Armed;
+            if state.routine_builder.open
+                && !state.scene_inspector.recapturing()
+                && let Some(flow_id) = state.routine_builder.editing_id.clone()
+            {
+                let _ = state.routine_ui.step(RoutineUiEvent::ArmDelete { flow_id });
             }
             Vec::new()
         }
         RoutineMsg::CancelDelete => {
-            state.routine_ui.delete = ConfirmStep::Idle;
+            let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
             Vec::new()
         }
         RoutineMsg::RunNow(_) | RoutineMsg::RunNowIfConditions(_) if !state.may_manage_routines() => {
@@ -160,7 +149,7 @@ pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
         RoutineMsg::RenameScene => rename_scene(state),
         RoutineMsg::SetSubject(subject) => {
             // A choice closes the list it was made in.
-            state.routine_ui.expanded.clear();
+            let _ = state.routine_ui.step(RoutineUiEvent::ClearExpanded);
             let spec = &mut state.routine_builder.spec;
             spec.trigger_kind = if subject.change.is_presence() {
                 TriggerKind::Presence
@@ -194,9 +183,7 @@ pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
             Vec::new()
         }
         RoutineMsg::ToggleList(key) => {
-            if !state.routine_ui.expanded.remove(&key) {
-                state.routine_ui.expanded.insert(key);
-            }
+            let _ = state.routine_ui.step(RoutineUiEvent::ToggleExpanded { key });
             Vec::new()
         }
         RoutineMsg::AddScene(scene_id) => {
@@ -205,7 +192,7 @@ pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
         }
         RoutineMsg::ArmRecapture => {
             if let SceneInspector::Viewing { draft, .. } = &state.scene_inspector {
-                state.routine_ui.delete = ConfirmStep::Idle;
+                let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
                 state.scene_inspector = SceneInspector::Recapturing(draft.clone());
             }
             Vec::new()
@@ -266,36 +253,36 @@ fn run_now(state: &mut State, flow_id: &str, check_conditions: bool) -> Vec<Effe
         } else {
             "Demo home: nothing was run. On your hub it would run now."
         };
-        state.routine_ui.last_run = Some((flow_id.to_owned(), message.to_owned()));
+        let _ = state.routine_ui.step(RoutineUiEvent::SetRunNotice {
+            flow_id: flow_id.to_owned(),
+            message: message.to_owned(),
+        });
         return Vec::new();
     }
     if !state.connection.is_connected() {
-        state.routine_ui.last_run = Some((
-            flow_id.to_owned(),
-            "Connect to your hub to run this routine.".to_owned(),
-        ));
+        let _ = state.routine_ui.step(RoutineUiEvent::SetRunNotice {
+            flow_id: flow_id.to_owned(),
+            message: "Connect to your hub to run this routine.".to_owned(),
+        });
         return Vec::new();
     }
-    state.routine_ui.running.retain(|(id, _)| id != flow_id);
-    state.routine_ui.running.push((flow_id.to_owned(), check_conditions));
-    state.routine_ui.last_run = Some((
-        flow_id.to_owned(),
-        if check_conditions {
-            "Checking its conditions…".to_owned()
-        } else {
-            "Starting…".to_owned()
-        },
-    ));
-    vec![crate::state::management_effect(
-        FLOW_RUN_REQUEST_SCHEMA,
-        json!({ "id": flow_id, "check_conditions": check_conditions }),
-    )]
+    let check = if check_conditions {
+        RunCheck::IfConditions
+    } else {
+        RunCheck::Always
+    };
+    let ui_effects = state.routine_ui.step(RoutineUiEvent::StartRun {
+        flow_id: flow_id.to_owned(),
+        check,
+    });
+    crate::state::apply_routine_ui_effects(state, ui_effects)
 }
 
-/// Applies the hub's answer to Run now.
-pub fn apply_run_response(state: &mut State, payload: &Value) {
-    let id = payload.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-    state.routine_ui.running.retain(|(running, _)| running != &id);
+/// Applies the hub's answer to a tracked Run now request. Stale or unknown request ids are ignored.
+pub fn apply_run_response(state: &mut State, req_id: FlowReqId, payload: &Value) {
+    let Some(id) = state.routine_ui.running_flow(req_id).map(str::to_owned) else {
+        return;
+    };
     let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if !ok {
         let message = if payload
@@ -307,7 +294,11 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
         } else {
             "Your hub didn't run this routine. Nothing was sent."
         };
-        state.routine_ui.last_run = Some((id, message.to_owned()));
+        let _ = state.routine_ui.step(RoutineUiEvent::RunAnswered {
+            req_id,
+            flow_id: id,
+            notice: Some(message.to_owned()),
+        });
         return;
     }
     let spec = state.flows.iter().find(|flow| flow.id == id).and_then(|flow| flow.spec.clone());
@@ -325,7 +316,11 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));
     if ran && !waits && let Some(flow) = state.flows.iter_mut().find(|flow| flow.id == id) {
         flow.last_run = Some(crate::state::LastRun::RanAt(state.clock_ms));
-        state.routine_ui.last_run = None;
+        let _ = state.routine_ui.step(RoutineUiEvent::RunAnswered {
+            req_id,
+            flow_id: id,
+            notice: None,
+        });
         return;
     }
     let alternatives = spec.as_ref().is_some_and(|spec| {
@@ -342,7 +337,11 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
         ),
         _ => run_message(ran, waits, unmet.as_deref(), busy),
     };
-    state.routine_ui.last_run = Some((id, message));
+    let _ = state.routine_ui.step(RoutineUiEvent::RunAnswered {
+        req_id,
+        flow_id: id,
+        notice: Some(message),
+    });
 }
 
 /// Sends the scene panel's name as the open scene's new name. Its settings are untouched.

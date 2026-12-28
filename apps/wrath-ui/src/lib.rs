@@ -2023,7 +2023,7 @@ mod tests {
 
         let _ = update(&mut s, Msg::EditRoutine("flow-mixed".to_owned()));
         let effects = update(&mut s, Msg::SaveRoutine);
-        let Effect::SendManagementRequest { body } = &effects[0] else {
+        let Effect::SendManagementRequest { body, .. } = &effects[0] else {
             panic!("expected an upsert");
         };
         let actions = body.payload["spec"]["emit_actions"]

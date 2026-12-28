@@ -84,8 +84,8 @@ pub(super) fn view(s: &State, k: &Kit, flow: &FlowSummary) -> El {
         );
 
     // On a phone the editor replaces the list, including its feedback for a checked run.
-    if k.narrow && let Some((id, message)) = &s.routine_ui.last_run && id == &flow.id {
-        pane = pane.child(quiet_note(k, "routine-checked-result", message));
+    if k.narrow && let Some(notice) = s.routine_ui.last_run() && notice.flow_id == flow.id {
+        pane = pane.child(quiet_note(k, "routine-checked-result", &notice.message));
     }
 
     if s.dry_run.running() {

@@ -20,15 +20,18 @@ use crate::hub_error::{HubError, Plain, describe};
 use crate::integrations::{HubInfo, INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
 use crate::protocol::{
     ApprovalDecisionRequest, Causality, Event, EventKind, FLOW_LIST_REQUEST_SCHEMA,
-    FLOW_LIST_RESPONSE_SCHEMA, FLOW_MANAGEMENT_PATH, FLOW_REMOVE_REQUEST_SCHEMA,
+    FLOW_LIST_RESPONSE_SCHEMA, FLOW_MANAGEMENT_PATH,
     FLOW_REMOVE_RESPONSE_SCHEMA, FLOW_SIMULATE_REQUEST_SCHEMA, FLOW_SIMULATE_RESPONSE_SCHEMA,
-    FLOW_UPSERT_REQUEST_SCHEMA, FLOW_UPSERT_RESPONSE_SCHEMA, Grant, GrantApprovalPayload,
+    FLOW_UPSERT_RESPONSE_SCHEMA, Grant, GrantApprovalPayload,
     GrantAskPayload, MAX_DRY_RUN_EVENTS, Origin, Provenance, SCENE_ACTIVATE_REQUEST_SCHEMA,
     SCENE_ACTIVATE_RESPONSE_SCHEMA, SCENE_CAPTURE_REQUEST_SCHEMA, SCENE_CAPTURE_RESPONSE_SCHEMA,
     SCENE_LIST_REQUEST_SCHEMA, SCENE_LIST_RESPONSE_SCHEMA, SCENE_REMOVE_REQUEST_SCHEMA,
     SCENE_REMOVE_RESPONSE_SCHEMA, SafetyClass, SchemaDescriptor,
     StreamControl, SubmitRequestBody, ThingId, ThingRecord, human_schema_label,
     is_management_traffic,
+};
+use crate::routine_edit::{
+    FlowEdit, FlowOpEffect, FlowOpEvent, FlowReqId, RoutineUiEffect, RoutineUiEvent,
 };
 pub use wrath_routines::build::{
     PARSED_COLOUR_SCHEMA, compilable_schemas, overlay_parsed_routine, resolve_action,
@@ -566,14 +569,21 @@ pub struct FlowSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LastRun {
     RanAt(u64),
-    Message(String),
+    Message { at: Option<u64>, text: String },
 }
 
 impl LastRun {
+    fn at(&self) -> Option<u64> {
+        match self {
+            Self::RanAt(at) => Some(*at),
+            Self::Message { at, .. } => *at,
+        }
+    }
+
     pub fn words(&self, now_ms: u64) -> String {
         let minutes = match self {
             Self::RanAt(at) => now_ms.saturating_sub(*at) / 60_000,
-            Self::Message(message) => return message.clone(),
+            Self::Message { text, .. } => return text.clone(),
         };
         match minutes {
             0 => "Last ran just now".to_owned(),
@@ -581,6 +591,31 @@ impl LastRun {
             60..1440 => format!("Last ran {}h ago", minutes / 60),
             _ => format!("Last ran {}d ago", minutes / 1440),
         }
+    }
+}
+
+/// Keeps the newer observed run fact when restoring a confirmed routine row or reconciling a
+/// hub list over an in-flight edit. At equal timestamps, a `Message` wins over `RanAt` because
+/// the hub records a late refusal by updating the original run in place with the same `at`.
+pub(crate) fn merge_last_run(
+    current: Option<LastRun>,
+    fallback: Option<LastRun>,
+) -> Option<LastRun> {
+    match (current, fallback) {
+        (Some(cur), Some(fb)) => Some(match (cur.at(), fb.at()) {
+            (Some(a), Some(b)) => match a.cmp(&b) {
+                std::cmp::Ordering::Greater => cur,
+                std::cmp::Ordering::Less => fb,
+                std::cmp::Ordering::Equal => match (cur, fb) {
+                    (LastRun::RanAt(_), msg @ LastRun::Message { .. }) => msg,
+                    (cur @ LastRun::Message { .. }, LastRun::RanAt(_) | LastRun::Message { .. })
+                    | (cur @ LastRun::RanAt(_), LastRun::RanAt(_)) => cur,
+                },
+            },
+            (Some(_), None) | (None, Some(_)) | (None, None) => cur,
+        }),
+        (Some(cur), None) => Some(cur),
+        (None, fb) => fb,
     }
 }
 
@@ -981,6 +1016,8 @@ pub enum Effect {
     /// [`Msg::ManagementRequestFailed`] so they never raise the global error banner.
     SendManagementRequest {
         body: SubmitRequestBody,
+        /// Correlates a tracked routine mutation or manual run with its exact HTTP reply.
+        req_id: Option<FlowReqId>,
     },
     SubmitApproval {
         approval_id: String,
@@ -1143,11 +1180,16 @@ pub enum Msg {
     ToggleDevPanel(DevPanel),
     RunDryRun,
     ClearDryRun,
+    /// HTTP reply to a tracked [`Effect::SendManagementRequest`], matched by `req_id` rather
+    /// than flow id so concurrent or unsolicited SSE events cannot settle it.
+    ManagementAnswered {
+        req_id: FlowReqId,
+        outcome: Box<Event>,
+    },
     ManagementRequestFailed {
+        /// The tracked routine request that failed, when one was attached.
+        req_id: Option<FlowReqId>,
         message: String,
-        /// The routine change the failed request carried, so only its optimistic edit is
-        /// rolled back.
-        target: Option<ManagementTarget>,
     },
     // Visual Routine builder
     OpenNewRoutine,
@@ -1399,10 +1441,6 @@ pub struct State {
     pub routines_status: Option<String>,
     /// `true` once the hub answered `flow.list.response@1` with `ok = true`.
     pub routines_live: bool,
-    /// Previous `active` flag per flow id, so a failed upsert can revert the optimistic toggle.
-    pub flow_rollback: BTreeMap<String, bool>,
-    /// Routines removed optimistically, restored in place if the hub rejects the removal.
-    pub flow_removed: BTreeMap<String, RemovedFlow>,
     pub next_scene_seq: u64,
     pub homes: Vec<HomeProfile>,
     pub active_home_id: String,
@@ -1543,8 +1581,6 @@ impl State {
             routine_ui: crate::routine_edit::RoutineUi::default(),
             routines_status: None,
             routines_live: false,
-            flow_rollback: BTreeMap::new(),
-            flow_removed: BTreeMap::new(),
             next_scene_seq: 1,
             homes: vec![default_home],
             active_home_id: "home-primary".to_owned(),
@@ -2429,6 +2465,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             state.last_error = None;
             state.session_generation += 1;
+            state.routine_ui.cancel_in_flight();
             state.connection = SessionState::Connecting(ConnectAttempt::Automatic {
                 attempt: 0,
                 previous_problem: state.connection.problem().cloned(),
@@ -2898,9 +2935,10 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let Some(pos) = state.flows.iter().position(|f| f.id == flow_id) else {
                 return Vec::new();
             };
-            let previous = state.flows[pos].active;
+            let previous_row = state.flows[pos].clone();
+            let previous = previous_row.active;
             state.flows[pos].active = !previous;
-            let name = state.flows[pos].name.clone();
+            let name = previous_row.name.clone();
             state.routines_status = Some(if previous {
                 format!("{name} is off. It won't run until you turn it back on.")
             } else {
@@ -2919,11 +2957,17 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             // Keep the cached spec in step with the switch, so a later edit merges onto the
             // enabled state the person can actually see.
             state.flows[pos].raw_spec = Some(spec.clone());
-            state.flow_rollback.insert(flow_id, previous);
-            vec![management_effect(
-                FLOW_UPSERT_REQUEST_SCHEMA,
-                json!({ "spec": spec }),
-            )]
+            let target = state.flows[pos].clone();
+            let ui_effects = state.routine_ui.step(RoutineUiEvent::FlowOp(FlowOpEvent::Submit(
+                FlowEdit::Toggle {
+                    id: flow_id,
+                    enabled: !previous,
+                    spec,
+                    previous: Box::new(previous_row),
+                    target: Box::new(target),
+                },
+            )));
+            apply_routine_ui_effects(state, ui_effects)
         }
         Msg::SelectRoutinesTab(tab) => {
             state.routines_tab = tab;
@@ -3193,20 +3237,29 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 }),
             )]
         }
-        Msg::ManagementRequestFailed { message, target } => {
-            // The hub never got the change: undo just that change's optimistic edit.
-            let restored = match target {
-                Some(ManagementTarget::Upsert(id)) => upsert_refused(state, &id),
-                Some(ManagementTarget::Remove(id)) => remove_refused(state, &id),
-                None => None,
-            };
-            state.routines_status = Some(match restored {
-                Some(said) => format!("{} {said}", message.trim_end()),
-                None => message,
-            });
-            if state.dry_run.running() { state.dry_run = DryRunState::Idle; }
-            Vec::new()
+        Msg::ManagementAnswered { req_id, outcome } => {
+            apply_management_answer(state, req_id, *outcome)
         }
+        Msg::ManagementRequestFailed { req_id, message } => match req_id {
+            Some(req_id) => {
+                // The hub never got the change: settle only the matching tracked request.
+                let ui_effects = state.routine_ui.step(RoutineUiEvent::FlowOp(
+                    FlowOpEvent::TransportFailed {
+                        req_id,
+                        message: message.clone(),
+                    },
+                ));
+                let _ = state.routine_ui.step(RoutineUiEvent::RunFailed { req_id, message });
+                apply_routine_ui_effects(state, ui_effects)
+            }
+            None => {
+                state.routines_status = Some(message);
+                if state.dry_run.running() {
+                    state.dry_run = DryRunState::Idle;
+                }
+                Vec::new()
+            }
+        },
         Msg::OpenNewRoutine if state.routines_not_allowed() => Vec::new(),
         Msg::OpenNewRoutine => {
             if let Some(refused) = owner_only(state) {
@@ -3244,7 +3297,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 spec.set_primary(crate::routine_choices::first_action(state, target));
             }
             state.routine_builder.open = true;
-            state.routine_ui.delete = ConfirmStep::Idle;
+            let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
             state.routine_builder.editing_id = None;
             state.routine_builder.name = TextEdit::new("");
             state.routine_builder.notify_text = TextEdit::new(&spec.notify_message);
@@ -3266,7 +3319,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 // so editing never falls back to defaults and never drops engine-only fields.
                 let spec = flow.spec.clone().unwrap_or_default();
                 state.routine_builder.open = true;
-                state.routine_ui.delete = ConfirmStep::Idle;
+                let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
                 state.routine_builder.editing_id = Some(flow.id.clone());
                 state.routine_builder.name = TextEdit::new(&flow.name);
                 state.routine_builder.notify_text = TextEdit::new(&spec.notify_message);
@@ -3282,7 +3335,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::CloseRoutineBuilder => {
             state.dry_run = DryRunState::default();
-            state.routine_ui.delete = ConfirmStep::Idle;
+            let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
             state.routine_builder.open = false;
             state.routine_builder.editing_id = None;
             state.routine_builder.base_raw = None;
@@ -3317,7 +3370,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::SetRoutineRoom(room) => {
-            state.routine_ui.expanded.remove("routine-room-list");
+            let _ = state.routine_ui.step(RoutineUiEvent::CollapseExpanded {
+                key: "routine-room-list".to_owned(),
+            });
             state.routine_builder.spec.room = room;
             mark_proposal_stale(state);
             Vec::new()
@@ -3430,10 +3485,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::SetRoutineAction { index, action } => {
             // A device chosen from an open list closes it again.
             if action.target_path.is_some() {
-                state
-                    .routine_ui
-                    .expanded
-                    .remove(&format!("routine-action-{index}-targets"));
+                let _ = state.routine_ui.step(RoutineUiEvent::CollapseExpanded {
+                    key: format!("routine-action-{index}-targets"),
+                });
             }
             if index == 0 {
                 state.routine_builder.spec.set_primary(action);
@@ -3500,10 +3554,12 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let id = match (&editing, &renamed_from) {
                 (Some(existing), None) => existing.clone(),
                 _ => {
+                    let reserved = state.routine_ui.ops().reserved_ids();
                     let taken: Vec<&str> = state
                         .flows
                         .iter()
                         .map(|flow| flow.id.as_str())
+                        .chain(reserved.iter().copied())
                         .filter(|id| Some(*id) != renamed_from.as_deref())
                         .collect();
                     wrath_routines::routine_name::routine_id(&name, &taken)
@@ -3542,20 +3598,30 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     return Vec::new();
                 }
             };
+            if state.connection.is_connected()
+                && (renamed_from.is_some() || editing.is_none())
+                && state.routine_ui.ops().is_busy(&id)
+            {
+                state.routines_status = Some(crate::routine_edit::FLOW_ID_BUSY.to_owned());
+                return Vec::new();
+            }
             // A renamed routine takes its old row; the old one is kept aside until the hub has
             // the new one, then removed, and put back if the hub refuses the new one.
-            if let Some(old) = &renamed_from
+            let renamed_row = if let Some(old) = &renamed_from
                 && let Some(index) = state.flows.iter().position(|f| f.id == *old)
             {
                 let summary = state.flows[index].clone();
                 state.flows[index].id = id.clone();
                 state.flows[index].raw_spec = None;
-                state
-                    .flow_removed
-                    .insert(old.clone(), RemovedFlow { index, summary });
-                state.routine_ui.renames.insert(id.clone(), old.clone());
-            }
-            let is_new = renamed_from.is_some() || !state.flows.iter().any(|f| f.id == id);
+                Some((old.clone(), RemovedFlow { index, summary }))
+            } else {
+                None
+            };
+            let previous_row = if renamed_row.is_none() {
+                state.flows.iter().find(|f| f.id == id).cloned()
+            } else {
+                None
+            };
 
             // Optimistic local result: the routine list always reflects the edit immediately.
             if let Some(existing) = state.flows.iter_mut().find(|f| f.id == id) {
@@ -3575,7 +3641,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     last_run: None,
                 });
             }
-            state.routine_ui.delete = ConfirmStep::Idle;
+            let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
             state.routine_builder.open = false;
             state.routine_builder.editing_id = None;
             state.routine_builder.base_raw = None;
@@ -3584,28 +3650,44 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
 
             match merged {
                 Some(spec_json) if state.connection.is_connected() => {
-                    if let Some(flow) = state.flows.iter_mut().find(|f| f.id == id) {
+                    let Some(target) = state.flows.iter_mut().find(|f| f.id == id).map(|flow| {
                         flow.raw_spec = Some(spec_json.clone());
-                    }
-                    if is_new {
-                        state.routine_ui.unconfirmed.insert(id.clone());
-                    }
-                    state.flow_rollback.insert(id, previous_active);
+                        flow.clone()
+                    }) else {
+                        return Vec::new();
+                    };
+                    let edit = match (renamed_row, previous_row) {
+                        (Some((old_id, old_row)), _) => FlowEdit::Rename {
+                            old_id,
+                            new_id: id,
+                            spec: spec_json,
+                            old_row: Box::new(old_row),
+                            target: Box::new(target),
+                        },
+                        (None, Some(previous)) => FlowEdit::Update {
+                            id,
+                            spec: spec_json,
+                            previous: Box::new(previous),
+                            target: Box::new(target),
+                        },
+                        (None, None) => FlowEdit::Create {
+                            id,
+                            spec: spec_json,
+                            target: Box::new(target),
+                        },
+                    };
                     state.routines_status = None;
-                    vec![management_effect(
-                        FLOW_UPSERT_REQUEST_SCHEMA,
-                        json!({ "spec": spec_json }),
-                    )]
+                    let ui_effects = state
+                        .routine_ui
+                        .step(RoutineUiEvent::FlowOp(FlowOpEvent::Submit(edit)));
+                    apply_routine_ui_effects(state, ui_effects)
                 }
                 _ => {
                     // Without a hub nothing is saved, so a rename is not either.
-                    if let Some(old) = &renamed_from {
-                        state.routine_ui.renames.remove(&id);
-                        if let Some(removed) = state.flow_removed.remove(old)
-                            && let Some(row) = state.flows.iter_mut().find(|f| f.id == id)
-                        {
-                            row.id = removed.summary.id;
-                        }
+                    if let Some((_, removed)) = renamed_row
+                        && let Some(row) = state.flows.iter_mut().find(|f| f.id == id)
+                    {
+                        row.id = removed.summary.id;
                     }
                     state.routines_status = Some(LOCAL_ONLY_STATUS.to_owned());
                     Vec::new()
@@ -3614,14 +3696,13 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::DeleteRoutine(flow_id) => {
             // The two-step is enforced here, not only by which control the view offers.
-            if state.routine_ui.delete != ConfirmStep::Armed
+            if !state.routine_ui.is_delete_armed(&flow_id)
                 || state.routine_builder.editing_id.as_deref() != Some(flow_id.as_str())
             {
                 state.routines_status =
                     Some("Confirm the delete first. Nothing was removed.".to_owned());
                 return Vec::new();
             }
-            state.routine_ui.delete = ConfirmStep::Idle;
             let removed = state
                 .flows
                 .iter()
@@ -3632,17 +3713,17 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.routine_builder.editing_id = None;
             }
             let Some((index, summary)) = removed else {
+                let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
                 return Vec::new();
             };
             if state.connection.is_connected() && summary.raw_spec.is_some() {
-                state
-                    .flow_removed
-                    .insert(flow_id.clone(), RemovedFlow { index, summary });
-                return vec![management_effect(
-                    FLOW_REMOVE_REQUEST_SCHEMA,
-                    json!({ "id": flow_id }),
-                )];
+                let ui_effects = state.routine_ui.step(RoutineUiEvent::ConfirmDelete {
+                    flow_id,
+                    removed: Box::new(RemovedFlow { index, summary }),
+                });
+                return apply_routine_ui_effects(state, ui_effects);
             }
+            let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
             Vec::new()
         }
         Msg::SubmitConnect => {
@@ -3719,6 +3800,8 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.add_home_open = false;
             if state.connection.is_demo() {
                 clear_hub_derived_state(state);
+            } else {
+                state.routine_ui.clear_hub_state();
             }
             state.session_generation += 1;
             state.connection = SessionState::signed_out();
@@ -4010,7 +4093,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.scene_name = TextEdit::new("");
             // The draft belonged to the previous hub, so keeping it open would let a save
             // re-synthesise a routine from nothing under the old id.
-            state.routine_ui.delete = ConfirmStep::Idle;
+            state.routine_ui.clear_hub_state();
             state.routine_builder.open = false;
             state.routine_builder.editing_id = None;
             state.routine_builder.base_raw = None;
@@ -4031,8 +4114,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.dry_run = DryRunState::default();
             state.routines_status = None;
             state.routines_live = false;
-            state.flow_rollback.clear();
-            state.flow_removed.clear();
             state.selected_event_id = None;
             state.error_logs = ErrorLogsState::Idle;
             let mut effects = vec![Effect::StartSse { generation: state.session_generation }];
@@ -4154,6 +4235,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             if state.connection.form_open() || err.needs_new_token() {
                 // A failed first connection, or a token the hub no longer accepts: back to the
                 // Connect screen, with the reason beside the field to fix.
+                state.routine_ui.clear_hub_state();
                 state.connection = SessionState::SignedOut {
                     local_hub: state.connection.local_hub().map(str::to_owned),
                     notice: Some(plain.sentence()),
@@ -4170,6 +4252,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 return Vec::new();
             }
             if !err.is_transient() {
+                state.routine_ui.cancel_in_flight();
                 state.connection = SessionState::Offline { problem: plain, schedule: ReconnectSchedule::None };
                 return Vec::new();
             }
@@ -4180,6 +4263,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             };
             let delay_ms = reconnect_delay_ms(attempt);
             state.session_generation += 1;
+            state.routine_ui.cancel_in_flight();
             let generation = state.session_generation;
             state.connection = SessionState::Offline {
                 problem: plain,
@@ -4299,13 +4383,15 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
     if event.schema == "routine.run@1"
         && matches!(event.kind, EventKind::Fact)
         && let Some(id) = event.payload.get("routine_id").and_then(Value::as_str)
-        && let Some(flow) = state.flows.iter_mut().find(|f| f.id == id)
         && let Some(run) = run_summary(Some(&event.payload))
     {
-        flow.last_run = Some(run);
-        if state.routine_ui.last_run.as_ref().is_some_and(|(running, _)| running == id) {
-            state.routine_ui.last_run = None;
+        if let Some(flow) = state.flows.iter_mut().find(|f| f.id == id) {
+            flow.last_run = merge_last_run(Some(run.clone()), flow.last_run.take());
         }
+        let _ = state.routine_ui.step(RoutineUiEvent::RunFactObserved {
+            flow_id: id.to_owned(),
+            run,
+        });
     }
     if is_management_traffic(&event.path, &event.schema) {
         // Adapter management traffic never becomes thing state and never raises the banner.
@@ -4728,6 +4814,7 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
 fn begin_connecting(state: &mut State) {
     state.persist_connection = true;
     state.session_generation += 1;
+    state.routine_ui.cancel_in_flight();
     state.connection = if state.connection.form_open() {
         SessionState::Connecting(ConnectAttempt::Manual { local_hub: state.connection.local_hub().map(str::to_owned) })
     } else {
@@ -4772,11 +4859,9 @@ fn clear_hub_derived_state(state: &mut State) {
     state.scene_inspector = SceneInspector::default();
     state.scene_name = TextEdit::new("");
     state.scene_removed.clear();
-    state.flow_rollback.clear();
-    state.flow_removed.clear();
     state.dry_run = DryRunState::default();
     state.routine_proposal = None;
-    state.routine_ui.delete = ConfirmStep::Idle;
+    state.routine_ui.clear_hub_state();
     state.routine_builder.open = false;
     state.routine_builder.editing_id = None;
     state.routine_builder.base_raw = None;
@@ -4906,38 +4991,25 @@ pub fn request_failed(
     }
 }
 
-/// [`request_failed`] for a routines or scenes management request: a refusal is said on
-/// Routines, any other failure as [`Msg::ManagementRequestFailed`].
+/// [`request_failed`] for a routines or scenes management request: an untracked refusal is said
+/// on Routines; a tracked refusal or any other failure arrives as [`Msg::ManagementRequestFailed`]
+/// so its optimistic edit is rolled back and its lane never stalls.
 pub fn management_request_failed(
     body: &SubmitRequestBody,
+    req_id: Option<FlowReqId>,
     err: &crate::hub_error::HubError,
     message: String,
 ) -> Msg {
     if matches!(err, crate::hub_error::HubError::Forbidden { .. }) {
-        Msg::RequestRefused { path: body.path.clone(), message }
-    } else {
-        Msg::ManagementRequestFailed { message, target: ManagementTarget::of(body) }
-    }
-}
-
-/// The routine a management request changes optimistically, by its id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManagementTarget {
-    /// `flow.upsert.request@1`: a new, renamed, edited or switched routine.
-    Upsert(String),
-    /// `flow.remove.request@1`: a deleted routine (or a renamed one's old id).
-    Remove(String),
-}
-
-impl ManagementTarget {
-    /// The routine `body` changes, when it changes one.
-    pub fn of(body: &SubmitRequestBody) -> Option<Self> {
-        let id = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
-        match body.schema.as_str() {
-            FLOW_UPSERT_REQUEST_SCHEMA => id(body.payload.get("spec").and_then(|spec| spec.get("id"))).map(Self::Upsert),
-            FLOW_REMOVE_REQUEST_SCHEMA => id(body.payload.get("id")).map(Self::Remove),
-            _ => None,
+        match req_id {
+            Some(req_id) => Msg::ManagementRequestFailed {
+                req_id: Some(req_id),
+                message: ROUTINES_NOT_ALLOWED.to_owned(),
+            },
+            None => Msg::RequestRefused { path: body.path.clone(), message },
         }
+    } else {
+        Msg::ManagementRequestFailed { req_id, message }
     }
 }
 
@@ -5248,8 +5320,17 @@ pub(crate) fn scene_entry_views(raw: &Value) -> Vec<SceneEntryView> {
         .collect()
 }
 
-/// Builds one management request effect aimed at the Flow adapter's management Thing.
-pub(crate) fn management_effect(schema: &str, payload: Value) -> Effect {    Effect::SendManagementRequest {
+/// Builds one untracked management request effect aimed at the Flow adapter's management Thing.
+pub(crate) fn management_effect(schema: &str, payload: Value) -> Effect {
+    management_effect_with_id(None, schema, payload)
+}
+
+fn management_effect_with_id(
+    req_id: Option<FlowReqId>,
+    schema: &str,
+    payload: Value,
+) -> Effect {
+    Effect::SendManagementRequest {
         body: SubmitRequestBody {
             path: FLOW_MANAGEMENT_PATH.to_owned(),
             schema: schema.to_owned(),
@@ -5257,20 +5338,23 @@ pub(crate) fn management_effect(schema: &str, payload: Value) -> Effect {    Eff
             deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
             caused_by: None,
         },
+        req_id,
     }
 }
 
 /// Keep the instant, not the age, so a visible row follows the app clock. Preserve specific
-/// explanations for failed, missed, skipped and late runs.
+/// explanations for failed, missed, skipped and late runs, along with their timestamp so newer
+/// outcomes win when reconciling lists and live facts.
 pub(crate) fn run_summary(run: Option<&Value>) -> Option<LastRun> {
     let run = run?;
     let summary = str_field(run, "summary").map(str::trim).filter(|s| !s.is_empty());
+    let at = str_field(run, "at").and_then(crate::approval_words::timestamp_ms);
     if (summary == Some("Ran.") || (summary.is_none() && str_field(run, "outcome") == Some("ran")))
-        && let Some(at) = str_field(run, "at").and_then(crate::approval_words::timestamp_ms)
+        && let Some(at) = at
     {
         return Some(LastRun::RanAt(at));
     }
-    summary.map(|s| LastRun::Message(s.to_owned()))
+    summary.map(|s| LastRun::Message { at, text: s.to_owned() })
 }
 
 /// The two list requests that hydrate the Routines and Scenes sub-views.
@@ -5476,66 +5560,115 @@ pub(crate) fn refresh_scene_labels(state: &mut State) {
     rename(&mut state.routine_builder.spec);
 }
 
-const UPSERT_REFUSED: &str = "The hub didn't save that change. The routine is as it was.";
-const REMOVE_REFUSED: &str = "The hub didn't remove that routine, so it's back in the list.";
-
-/// Undoes the optimistic edit of an upsert for `id` the hub refused or never got. Returns
-/// what Routines says about it, or `None` when no edit for `id` was waiting.
-fn upsert_refused(state: &mut State, id: &str) -> Option<String> {
-    if let Some(old) = state.routine_ui.renames.remove(id) {
-        // The new name was refused: the routine is as it was, under its old name.
-        state.routine_ui.unconfirmed.remove(id);
-        state.flow_rollback.remove(id);
-        if let Some(removed) = state.flow_removed.remove(&old) {
-            match state.flows.iter().position(|f| f.id == id) {
-                Some(index) => state.flows[index] = removed.summary,
-                None => {
+/// Applies pure effects returned by [`crate::routine_edit::RoutineUi::step`] to `state`.
+pub(crate) fn apply_routine_ui_effects(
+    state: &mut State,
+    effects: Vec<RoutineUiEffect>,
+) -> Vec<Effect> {
+    let mut out = Vec::new();
+    for effect in effects {
+        match effect {
+            RoutineUiEffect::Flow(flow_effect) => match flow_effect {
+                FlowOpEffect::Send { req_id, schema, payload } => {
+                    out.push(management_effect_with_id(Some(req_id), schema, payload));
+                }
+                FlowOpEffect::RemoveRow { id } => {
+                    state.flows.retain(|f| f.id != id);
+                }
+                FlowOpEffect::RestoreRow { id, mut summary } => {
+                    if let Some(flow) = state.flows.iter_mut().find(|f| f.id == id) {
+                        summary.last_run =
+                            merge_last_run(flow.last_run.take(), summary.last_run.take());
+                        *flow = *summary;
+                    }
+                }
+                FlowOpEffect::ReinsertRow { removed } => {
                     let index = removed.index.min(state.flows.len());
                     state.flows.insert(index, removed.summary);
                 }
+                FlowOpEffect::ReplaceRow { id, mut with } => {
+                    match state.flows.iter().position(|f| f.id == id) {
+                        Some(index) => {
+                            with.summary.last_run = merge_last_run(
+                                with.summary.last_run.take(),
+                                state.flows[index].last_run.take(),
+                            );
+                            state.flows[index] = with.summary;
+                        }
+                        None => {
+                            let index = with.index.min(state.flows.len());
+                            state.flows.insert(index, with.summary);
+                        }
+                    }
+                }
+                FlowOpEffect::SetRows { flows } => {
+                    state.flows = flows;
+                }
+                FlowOpEffect::SetStatus(status) => {
+                    state.routines_status = Some(status);
+                }
+            },
+            RoutineUiEffect::SendRun { req_id, flow_id, check } => {
+                out.push(management_effect_with_id(
+                    Some(req_id),
+                    crate::routine_edit::FLOW_RUN_REQUEST_SCHEMA,
+                    json!({ "id": flow_id, "check_conditions": check.checks_conditions() }),
+                ));
+            }
+            RoutineUiEffect::DeleteNotArmed => {
+                state.routines_status =
+                    Some("Confirm the delete first. Nothing was removed.".to_owned());
             }
         }
-        return Some("The hub didn't save the new name. The routine is as it was.".to_owned());
     }
-    if state.routine_ui.unconfirmed.remove(id) {
-        // The hub refused a routine it never had: take the row away again.
-        state.flows.retain(|f| f.id != id);
-        state.flow_rollback.remove(id);
-        return Some("The hub didn't accept the new routine, so it wasn't added.".to_owned());
-    }
-    let previous = state.flow_rollback.remove(id)?;
-    if let Some(flow) = state.flows.iter_mut().find(|f| f.id == id) {
-        flow.active = previous;
-        if let Some(obj) = flow.raw_spec.as_mut().and_then(Value::as_object_mut) {
-            obj.insert("enabled".to_owned(), json!(previous));
-        }
-    }
-    Some(UPSERT_REFUSED.to_owned())
+    out
 }
 
-/// Puts back a routine whose removal (`id`) the hub refused or never got. Returns what
-/// Routines says about it, or `None` when no removal for `id` was waiting.
-fn remove_refused(state: &mut State, id: &str) -> Option<String> {
-    let retired = state.routine_ui.retiring.remove(id);
-    let removed = state.flow_removed.remove(id);
-    let had_removal = removed.is_some();
-    if let Some(removed) = removed {
-        let index = removed.index.min(state.flows.len());
-        state.flows.insert(index, removed.summary);
-    }
-    if let Some(new_id) = retired {
-        // The hub kept the old one too: show both, as the hub has them.
-        let name = state
-            .flows
-            .iter()
-            .find(|f| f.id == new_id)
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "The routine".to_owned());
-        return Some(format!(
-            "{name} is saved, but the hub kept the routine under its old name too. Delete the one you don't want."
-        ));
-    }
-    had_removal.then(|| REMOVE_REFUSED.to_owned())
+/// Settles one tracked routine management reply by `req_id` before deduplicating the event
+/// against `state.events`, so an earlier SSE copy of the same event cannot drop the reply.
+fn apply_management_answer(state: &mut State, req_id: FlowReqId, outcome: Event) -> Vec<Effect> {
+    let mut effects = if matches!(outcome.kind, EventKind::Rejection { .. }) {
+        let ui_effects = state.routine_ui.step(RoutineUiEvent::FlowOp(FlowOpEvent::Answered {
+            req_id,
+            ok: false,
+            error: None,
+        }));
+        let _ = state.routine_ui.step(RoutineUiEvent::RunFailed {
+            req_id,
+            message: ROUTINES_NOT_ALLOWED.to_owned(),
+        });
+        apply_routine_ui_effects(state, ui_effects)
+    } else {
+        match outcome.schema.as_str() {
+            FLOW_UPSERT_RESPONSE_SCHEMA | FLOW_REMOVE_RESPONSE_SCHEMA => {
+                let ok = bool_field(&outcome.payload, "ok").unwrap_or(false);
+                let error = str_field(&outcome.payload, "error")
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+                let ui_effects = state.routine_ui.step(RoutineUiEvent::FlowOp(
+                    FlowOpEvent::Answered { req_id, ok, error },
+                ));
+                apply_routine_ui_effects(state, ui_effects)
+            }
+            crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA => {
+                crate::routine_edit::apply_run_response(state, req_id, &outcome.payload);
+                Vec::new()
+            }
+            _ => {
+                let ui_effects = state.routine_ui.step(RoutineUiEvent::FlowOp(
+                    FlowOpEvent::Answered { req_id, ok: false, error: None },
+                ));
+                let _ = state.routine_ui.step(RoutineUiEvent::RunFailed {
+                    req_id,
+                    message: "Your hub didn't run this routine. Nothing was sent.".to_owned(),
+                });
+                apply_routine_ui_effects(state, ui_effects)
+            }
+        }
+    };
+    effects.extend(apply_incoming_event(state, outcome));
+    effects
 }
 
 /// Applies one Flow/Scene management response, returning any follow-up effects.
@@ -5559,72 +5692,29 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
                         flow
                     })
                     .collect();
-                state.flows = flows;
                 state.routines_live = true;
                 state.routines_status = None;
+                let ui_effects = state
+                    .routine_ui
+                    .step(RoutineUiEvent::FlowOp(FlowOpEvent::ListLoaded { flows }));
+                let follow_up = apply_routine_ui_effects(state, ui_effects);
                 refresh_scene_labels(state);
-                state.flow_rollback.clear();
-                state.flow_removed.clear();
                 if let Some(selected) = state.routine_builder.editing_id.as_ref()
                     && !state.flows.iter().any(|f| &f.id == selected)
                 {
                     state.dry_run = DryRunState::default();
                 }
+                follow_up
             } else {
                 state.routines_status = Some(
                     error.unwrap_or_else(|| "Routines are unavailable on this hub".to_owned()),
                 );
+                Vec::new()
             }
-            Vec::new()
         }
-        FLOW_UPSERT_RESPONSE_SCHEMA => {
-            let id = str_field(payload, "id").unwrap_or_default().to_owned();
-            if ok {
-                state.flow_rollback.remove(&id);
-                state.flow_removed.remove(&id);
-                state.routine_ui.unconfirmed.remove(&id);
-                let name = state
-                    .flows
-                    .iter()
-                    .find(|f| f.id == id)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| "The routine".to_owned());
-                state.routines_status = Some(match state.flows.iter().find(|f| f.id == id) {
-                    Some(flow) if !flow.active => format!("{name} is saved and off."),
-                    _ => format!("{name} is saved on your hub."),
-                });
-                if let Some(old) = state.routine_ui.renames.remove(&id) {
-                    // The hub has the routine under its new name: retire the old one.
-                    state.routine_ui.retiring.insert(old.clone(), id);
-                    return vec![management_effect(
-                        FLOW_REMOVE_REQUEST_SCHEMA,
-                        json!({ "id": old }),
-                    )];
-                }
-            } else {
-                let _ = error;
-                let said = upsert_refused(state, &id).unwrap_or_else(|| UPSERT_REFUSED.to_owned());
-                state.routines_status = Some(said);
-            }
-            Vec::new()
-        }
-        FLOW_REMOVE_RESPONSE_SCHEMA => {
-            let id = str_field(payload, "id").unwrap_or_default().to_owned();
-            if ok {
-                let retired = state.routine_ui.retiring.remove(&id);
-                state.flow_removed.remove(&id);
-                state.flow_rollback.remove(&id);
-                // Retiring a renamed routine's old id is part of the rename, not a delete.
-                if retired.is_none() {
-                    state.routines_status = Some("Routine deleted.".to_owned());
-                }
-            } else {
-                let _ = error;
-                let said = remove_refused(state, &id).unwrap_or_else(|| REMOVE_REFUSED.to_owned());
-                state.routines_status = Some(said);
-            }
-            Vec::new()
-        }
+        // Tracked routine mutations and manual runs settle strictly via `Msg::ManagementAnswered`
+        // so unsolicited SSE traffic can never settle an in-flight `FlowReqId`.
+        FLOW_UPSERT_RESPONSE_SCHEMA | FLOW_REMOVE_RESPONSE_SCHEMA => Vec::new(),
         SCENE_LIST_RESPONSE_SCHEMA => {
             if ok {
                 state.scenes = array_field(payload, "scenes")
@@ -5699,10 +5789,7 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
             }
             Vec::new()
         }
-        crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA => {
-            crate::routine_edit::apply_run_response(state, payload);
-            Vec::new()
-        }
+        crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA => Vec::new(),
         crate::routine_edit::SCENE_RENAME_RESPONSE_SCHEMA => {
             crate::routine_edit::apply_rename_response(state, payload)
         }
@@ -7180,7 +7267,10 @@ pub fn is_namespace_noise_label(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{GrantsResponse, HealthResponse, PathsResponse, SchemasResponse};
+    use crate::protocol::{
+        FLOW_REMOVE_REQUEST_SCHEMA, FLOW_UPSERT_REQUEST_SCHEMA, GrantsResponse, HealthResponse,
+        PathsResponse, SchemasResponse,
+    };
 
     #[test]
     fn switching_to_demo_or_signing_out_rejects_late_session_replies() {
@@ -8056,7 +8146,7 @@ mod tests {
             Msg::RequestFailed { .. }
         ));
         assert!(matches!(
-            management_request_failed(&list_body(), &err, "x".to_owned()),
+            management_request_failed(&list_body(), None, &err, "x".to_owned()),
             Msg::ManagementRequestFailed { .. }
         ));
     }
@@ -8067,7 +8157,7 @@ mod tests {
         let mut s = State::default();
         let err = refusal_403();
         let message = crate::hub_error::describe(&err, "127.0.0.1:8787").sentence();
-        let _ = update(&mut s, management_request_failed(&list_body(), &err, message));
+        let _ = update(&mut s, management_request_failed(&list_body(), None, &err, message));
         assert_eq!(s.last_error, None, "no banner");
         assert_eq!(s.routines_status.as_deref(), Some(ROUTINES_NOT_ALLOWED));
     }
@@ -8192,7 +8282,7 @@ mod tests {
         );
         for effect in &effects[1..3] {
             match effect {
-                Effect::SendManagementRequest { body } => {
+                Effect::SendManagementRequest { body, .. } => {
                     assert_eq!(body.path, FLOW_MANAGEMENT_PATH);
                     assert!(matches!(
                         body.schema.as_str(),
@@ -8292,21 +8382,24 @@ mod tests {
             },
         );
         assert_eq!(effects.len(), 1);
-        match &effects[0] {
-            Effect::SendManagementRequest { body } => {
+        let req_id = match &effects[0] {
+            Effect::SendManagementRequest { body, req_id: Some(req_id) } => {
                 assert_eq!(body.path, FLOW_MANAGEMENT_PATH);
                 assert_eq!(body.schema, FLOW_UPSERT_REQUEST_SCHEMA);
                 assert_eq!(body.payload["spec"]["id"], json!("flow-garage-motion"));
                 assert_eq!(body.payload["spec"]["enabled"], json!(false));
+                *req_id
             }
-            other => panic!("expected SendManagementRequest, got {other:?}"),
-        }
+            other => panic!("expected tracked SendManagementRequest, got {other:?}"),
+        };
         assert!(!s.flows[0].active);
-        assert_eq!(s.flow_rollback.get("flow-garage-motion"), Some(&true));
+        assert!(s.routine_ui.ops().is_busy("flow-garage-motion"));
 
         let _ = update(
             &mut s,
-            Msg::EventReceived(Box::new(management_event(
+            Msg::ManagementAnswered {
+                req_id,
+                outcome: Box::new(management_event(
                 "ev-upsert-fail",
                 FLOW_UPSERT_RESPONSE_SCHEMA,
                 json!({
@@ -8316,7 +8409,8 @@ mod tests {
                     "active_flows": 0,
                     "error": "target not permitted"
                 }),
-            ))),
+                )),
+            },
         );
         assert!(
             s.flows[0].active,
@@ -8340,18 +8434,23 @@ mod tests {
         assert!(!s.flows[0].active);
         assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(false));
 
-        let _ = update(
+        let effects = update(
             &mut s,
             Msg::ToggleFlow {
                 flow_id: "flow-garage-motion".to_owned(),
             },
         );
+        let [Effect::SendManagementRequest { req_id: Some(req_id), .. }] = effects.as_slice() else {
+            panic!("expected tracked upsert: {effects:?}");
+        };
         assert!(s.flows[0].active);
         assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
 
         let _ = update(
             &mut s,
-            Msg::EventReceived(Box::new(management_event(
+            Msg::ManagementAnswered {
+                req_id: *req_id,
+                outcome: Box::new(management_event(
                 "ev-upsert-reject-disabled",
                 FLOW_UPSERT_RESPONSE_SCHEMA,
                 json!({
@@ -8361,7 +8460,8 @@ mod tests {
                     "active_flows": 0,
                     "error": "target not permitted"
                 }),
-            ))),
+                )),
+            },
         );
         assert!(!s.flows[0].active);
         assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(false));
@@ -8406,17 +8506,20 @@ mod tests {
         let effects = update(&mut s, Msg::DeleteRoutine("flow-garage-motion".to_owned()));
         assert!(s.flows.is_empty());
         assert_eq!(effects.len(), 1);
-        match &effects[0] {
-            Effect::SendManagementRequest { body } => {
+        let req_id = match &effects[0] {
+            Effect::SendManagementRequest { body, req_id: Some(req_id) } => {
                 assert_eq!(body.schema, FLOW_REMOVE_REQUEST_SCHEMA);
                 assert_eq!(body.payload, json!({ "id": "flow-garage-motion" }));
+                *req_id
             }
-            other => panic!("expected SendManagementRequest, got {other:?}"),
-        }
+            other => panic!("expected tracked SendManagementRequest, got {other:?}"),
+        };
 
         let _ = update(
             &mut s,
-            Msg::EventReceived(Box::new(management_event(
+            Msg::ManagementAnswered {
+                req_id,
+                outcome: Box::new(management_event(
                 "ev-remove-fail",
                 FLOW_REMOVE_RESPONSE_SCHEMA,
                 json!({
@@ -8426,7 +8529,8 @@ mod tests {
                     "active_flows": 1,
                     "error": "unknown flow"
                 }),
-            ))),
+                )),
+            },
         );
         assert_eq!(s.flows.len(), 1);
         assert_eq!(s.flows[0].id, "flow-garage-motion");
@@ -8450,7 +8554,7 @@ mod tests {
         let _ = update(&mut s, Msg::RunDryRun);
         let _ = update(&mut s, Msg::EditRoutine("second".into()));
         let effects = update(&mut s, Msg::RunDryRun);
-        let [Effect::SendManagementRequest { body }] = effects.as_slice() else { panic!("one replay") };
+        let [Effect::SendManagementRequest { body, .. }] = effects.as_slice() else { panic!("one replay") };
         assert_eq!(body.payload["spec"]["id"], "second");
         let _ = update(&mut s, Msg::EventReceived(Box::new(management_event(
             "earlier-replay", FLOW_SIMULATE_RESPONSE_SCHEMA, json!({ "ok": true, "flow_id": "first" }),
@@ -8509,7 +8613,7 @@ mod tests {
         let effects = update(&mut s, Msg::RunDryRun);
         assert_eq!(effects.len(), 1);
         match &effects[0] {
-            Effect::SendManagementRequest { body } => {
+            Effect::SendManagementRequest { body, .. } => {
                 assert_eq!(body.schema, FLOW_SIMULATE_REQUEST_SCHEMA);
                 assert!(body.payload["spec"].is_object());
                 assert!(body.payload["events"].is_array());
@@ -8691,8 +8795,8 @@ mod tests {
         let _ = update(
             &mut s,
             Msg::ManagementRequestFailed {
+                req_id: None,
                 message: "HTTP 503".to_owned(),
-                target: None,
             },
         );
         assert!(s.last_error.is_none());
@@ -8702,7 +8806,7 @@ mod tests {
 
     /// A management request body that changes no routine.
     fn list_body() -> SubmitRequestBody {
-        let Effect::SendManagementRequest { body } = management_effect(FLOW_LIST_REQUEST_SCHEMA, json!({})) else {
+        let Effect::SendManagementRequest { body, .. } = management_effect(FLOW_LIST_REQUEST_SCHEMA, json!({})) else {
             unreachable!()
         };
         body
@@ -8710,8 +8814,8 @@ mod tests {
 
     /// The failure a management request that never reached the hub is delivered as.
     fn never_arrived(effects: &[Effect]) -> Msg {
-        let [Effect::SendManagementRequest { body }] = effects else { panic!("one request: {effects:?}") };
-        management_request_failed(body, &crate::hub_error::HubError::Unreachable, "Can't reach your hub.".to_owned())
+        let [Effect::SendManagementRequest { body, req_id }] = effects else { panic!("one request: {effects:?}") };
+        management_request_failed(body, *req_id, &crate::hub_error::HubError::Unreachable, "Can't reach your hub.".to_owned())
     }
 
     #[test]
@@ -8763,12 +8867,12 @@ mod tests {
         // Switching a routine off: both switches are on their way, one is lost.
         let lost = update(&mut s, Msg::ToggleFlow { flow_id: "flow-garage-motion".to_owned() });
         let _ = update(&mut s, Msg::ToggleFlow { flow_id: "flow-porch".to_owned() });
-        assert_eq!(s.flow_rollback.len(), 2);
+        assert_eq!(s.routine_ui.ops().len(), 2);
         let _ = update(&mut s, never_arrived(&lost));
         assert!(s.flows.iter().find(|f| f.id == "flow-garage-motion").unwrap().active, "switched back on");
         assert!(!s.flows.iter().find(|f| f.id == "flow-porch").unwrap().active, "the other change still waits");
-        assert!(!s.flow_rollback.contains_key("flow-garage-motion"));
-        assert_eq!(s.flow_rollback.get("flow-porch"), Some(&true), "only the lost change is undone");
+        assert!(!s.routine_ui.ops().is_busy("flow-garage-motion"));
+        assert!(s.routine_ui.ops().is_busy("flow-porch"), "only the lost change is undone");
         assert!(s.last_error.is_none());
         let status = s.routines_status.clone().unwrap_or_default();
         assert!(status.starts_with("Can't reach your hub.") && status.contains("as it was"), "{status}");
@@ -8780,28 +8884,25 @@ mod tests {
         assert_eq!(s.flows.len(), 1);
         let _ = update(&mut s, never_arrived(&lost));
         assert_eq!(s.flows.first().map(|f| f.id.as_str()), Some("flow-garage-motion"));
-        assert!(s.flow_removed.is_empty());
+        assert!(!s.routine_ui.ops().is_busy("flow-garage-motion"));
 
         // A new routine the hub never got is taken away again.
-        let mut added = s.flows[0].clone();
-        added.id = "flow-new".to_owned();
-        s.flows.push(added);
-        s.routine_ui.unconfirmed.insert("flow-new".to_owned());
-        let _ = update(
-            &mut s,
-            Msg::ManagementRequestFailed {
-                message: "Can't reach your hub.".to_owned(),
-                target: Some(ManagementTarget::Upsert("flow-new".to_owned())),
-            },
-        );
-        assert!(!s.flows.iter().any(|f| f.id == "flow-new"));
-        assert!(s.routine_ui.unconfirmed.is_empty());
+        let _ = update(&mut s, Msg::OpenNewRoutine);
+        let lost = update(&mut s, Msg::SaveRoutine);
+        let [Effect::SendManagementRequest { body, req_id: Some(_) }] = lost.as_slice() else {
+            panic!("expected tracked create: {lost:?}");
+        };
+        let new_id = body.payload["spec"]["id"].as_str().unwrap().to_owned();
+        assert!(s.flows.iter().any(|f| f.id == new_id));
+        let _ = update(&mut s, never_arrived(&lost));
+        assert!(!s.flows.iter().any(|f| f.id == new_id));
+        assert!(!s.routine_ui.ops().is_busy(&new_id));
 
         // A failure that names no routine changes none.
         let before = s.flows.clone();
-        let _ = update(&mut s, management_request_failed(&list_body(), &crate::hub_error::HubError::Unreachable, "x".to_owned()));
+        let _ = update(&mut s, management_request_failed(&list_body(), None, &crate::hub_error::HubError::Unreachable, "x".to_owned()));
         assert_eq!(s.flows, before);
-        assert_eq!(s.flow_rollback.get("flow-porch"), Some(&true));
+        assert!(s.routine_ui.ops().is_busy("flow-porch"));
     }
 
     #[test]
@@ -8942,7 +9043,7 @@ mod tests {
         let _ = update(&mut s, Msg::EditRoutine("flow-hub".to_owned()));
         let effects = update(&mut s, Msg::SaveRoutine);
         assert_eq!(effects.len(), 1);
-        let Effect::SendManagementRequest { body } = &effects[0] else {
+        let Effect::SendManagementRequest { body, .. } = &effects[0] else {
             panic!("expected an upsert");
         };
         let saved = &body.payload["spec"];
@@ -9007,7 +9108,7 @@ mod tests {
         assert_eq!(s.routine_builder.spec.action_count(), 3);
 
         let effects = update(&mut s, Msg::SaveRoutine);
-        let Effect::SendManagementRequest { body } = &effects[0] else {
+        let Effect::SendManagementRequest { body, .. } = &effects[0] else {
             panic!("expected an upsert");
         };
         let actions = body.payload["spec"]["emit_actions"]
@@ -9398,7 +9499,7 @@ mod tests {
         assert!(s.scene_inspector.draft().is_none());
         assert_eq!(effects.len(), 1);
         match &effects[0] {
-            Effect::SendManagementRequest { body } => {
+            Effect::SendManagementRequest { body, .. } => {
                 assert_eq!(body.schema, SCENE_REMOVE_REQUEST_SCHEMA);
                 assert_eq!(body.payload, json!({ "id": "scene-movie-night" }));
             }
@@ -9481,7 +9582,7 @@ mod tests {
         let effects = update(&mut s, Msg::SaveRoutine);
         assert_eq!(effects.len(), 1);
         match &effects[0] {
-            Effect::SendManagementRequest { body } => {
+            Effect::SendManagementRequest { body, .. } => {
                 assert_eq!(body.schema, FLOW_UPSERT_REQUEST_SCHEMA);
                 let spec = &body.payload["spec"];
                 // Sunset is the sun's one crossing event, so the routine runs once a day rather
@@ -9557,7 +9658,7 @@ mod tests {
         update(&mut s, Msg::SetSceneSetting(path.into(), SceneSetting::Brightness(35)));
         update(&mut s, Msg::SetSceneSetting("/home/entry/front-lock".into(), SceneSetting::Power(false)));
         let effects = update(&mut s, Msg::SaveSceneEdits);
-        let [Effect::SendManagementRequest { body }] = effects.as_slice() else {
+        let [Effect::SendManagementRequest { body, .. }] = effects.as_slice() else {
             panic!("expected one capture: {:?}", s.routines_status);
         };
         assert_eq!(body.schema, "scene.capture.request@1");
@@ -9611,7 +9712,7 @@ mod tests {
         );
         assert_eq!(capture.len(), 1);
         match &capture[0] {
-            Effect::SendManagementRequest { body } => {
+            Effect::SendManagementRequest { body, .. } => {
                 assert_eq!(body.schema, SCENE_CAPTURE_REQUEST_SCHEMA);
                 assert_eq!(body.payload["id"], json!("scene-1"));
                 assert_eq!(body.payload["name"], json!("Goodnight"));
@@ -9630,7 +9731,7 @@ mod tests {
         assert_eq!(s.routines_status.as_deref(), Some("Saved the scene with 3 devices."));
         assert_eq!(refresh.len(), 1);
         match &refresh[0] {
-            Effect::SendManagementRequest { body } => {
+            Effect::SendManagementRequest { body, .. } => {
                 assert_eq!(body.schema, SCENE_LIST_REQUEST_SCHEMA);
             }
             other => panic!("expected SendManagementRequest, got {other:?}"),

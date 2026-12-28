@@ -23,6 +23,7 @@ use crate::protocol::{
     ApprovalDecisionRequest, ApprovalDecisionResponse, GrantsResponse, HealthResponse,
     PathsResponse, RequestResponse, SchemasResponse, SubmitRequestBody, is_safe_path_segment,
 };
+use crate::routine_edit::FlowReqId;
 use crate::sse::SseMessage;
 use crate::state::{Effect, Msg, State};
 
@@ -124,8 +125,8 @@ pub fn run_effects(
             Effect::SendRequest { body, rollback } => {
                 spawn_request(handle.clone(), config.clone(), body, rollback, generation);
             }
-            Effect::SendManagementRequest { body } => {
-                spawn_management_request(handle.clone(), config.clone(), body, generation);
+            Effect::SendManagementRequest { body, req_id } => {
+                spawn_management_request(handle.clone(), config.clone(), body, req_id, generation);
             }
             Effect::SubmitApproval { approval_id, body } => {
                 spawn_approval(handle.clone(), config.clone(), approval_id, body, generation);
@@ -768,6 +769,7 @@ mod native {
         handle: AppHandle<State>,
         config: ConnectionConfig,
         body: SubmitRequestBody,
+        req_id: Option<FlowReqId>,
         generation: u64,
     ) {
         let _ = rune::task::spawn("wrath-management", move || {
@@ -778,11 +780,18 @@ mod native {
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => {
-                    deliver_session(&handle, generation, Msg::EventReceived(Box::new(resp.outcome)), false);
+                    let msg = match req_id {
+                        Some(req_id) => Msg::ManagementAnswered {
+                            req_id,
+                            outcome: Box::new(resp.outcome),
+                        },
+                        None => Msg::EventReceived(Box::new(resp.outcome)),
+                    };
+                    deliver_session(&handle, generation, msg, false);
                 }
                 Err(err) => {
                     let message = config.sentence(&err);
-                    let msg = crate::state::management_request_failed(&body, &err, message);
+                    let msg = crate::state::management_request_failed(&body, req_id, &err, message);
                     deliver_session(&handle, generation, msg, false);
                 }
             }
@@ -1237,6 +1246,7 @@ mod web {
         handle: AppHandle<State>,
         config: ConnectionConfig,
         body: SubmitRequestBody,
+        req_id: Option<FlowReqId>,
         generation: u64,
     ) {
         wasm_bindgen_futures::spawn_local(async move {
@@ -1248,10 +1258,19 @@ mod web {
                 Err(err) => Err(err),
             };
             match result {
-                Ok(resp) => deliver_session(&handle, generation, Msg::EventReceived(Box::new(resp.outcome)), false),
+                Ok(resp) => {
+                    let msg = match req_id {
+                        Some(req_id) => Msg::ManagementAnswered {
+                            req_id,
+                            outcome: Box::new(resp.outcome),
+                        },
+                        None => Msg::EventReceived(Box::new(resp.outcome)),
+                    };
+                    deliver_session(&handle, generation, msg, false)
+                }
                 Err(err) => {
                     let message = config.sentence(&err);
-                    let msg = crate::state::management_request_failed(&body, &err, message);
+                    let msg = crate::state::management_request_failed(&body, req_id, &err, message);
                     deliver_session(&handle, generation, msg, false)
                 }
             }
