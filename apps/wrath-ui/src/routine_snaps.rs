@@ -36,12 +36,12 @@ fn routines(s: &mut State, dark: bool) {
 fn live_routines(s: &mut State, dark: bool) {
     routines(s, dark);
     s.routines_live = true;
-    s.connection = SessionState::Connected {
+    s.reset_session(SessionState::Connected {
         hub_info: None,
         bus_id: "home".to_owned(),
         principal: "/principals/root".to_owned(),
         grant_epoch: 1,
-    };
+    });
 }
 
 fn msg(s: &mut State, m: Msg) {

@@ -83,7 +83,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         // Leave room for the rail, a readable list and the editor or inspector.
         split: window_w >= 1200.0,
         dark,
-        demo: s.connection.is_demo(),
+        demo: s.connection().is_demo(),
         room_picker: room_filter_applies(s.section),
         room_picker_open: s.room_picker_open,
     };
@@ -91,7 +91,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
 
     #[cfg(target_os = "ios")]
     {
-        let visible = !s.connection.form_open();
+        let visible = !s.connection().form_open();
         let selected = match s.section {
             Section::Home | Section::Requests => 0,
             Section::Timeline => 1,
@@ -101,7 +101,7 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         wrath_ios_qr::sync_tab_bar(visible, selected, s.approvals.len(), dark);
     }
 
-    if s.connection.form_open() {
+    if s.connection().form_open() {
         let screen = surface::style_canvas(
             col()
                 .w_full()
@@ -205,7 +205,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                         .font(ty_page_title())
                         .color(k.c.text_base),
                 )
-                .children(s.connection.is_demo().then(|| demo_tag(k))),
+                .children(s.connection().is_demo().then(|| demo_tag(k))),
         )
         .child(
             k.icon_action(
@@ -287,7 +287,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
         ));
     }
 
-    let (status_color, status_sub) = match &s.connection {
+    let (status_color, status_sub) = match s.connection() {
         SessionState::Connected { .. } => (k.c.text_muted, "Connected"),
         SessionState::Connecting(_) => (k.c.text_muted, "Connecting…"),
         SessionState::SignedOut { .. } => (k.c.text_muted, "Not connected"),
@@ -935,7 +935,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, window_w: f32, ove
                     false,
                     |s: &mut State, tx| dispatch(s, Msg::ToggleAddHomeForm, tx),
                 ))
-                .children(s.connection.is_demo().then(|| {
+                .children(s.connection().is_demo().then(|| {
                     k.secondary(
                         Button::new("Connect to your hub")
                             .variant(ButtonVariant::GhostMuted)
@@ -1249,12 +1249,12 @@ pub(super) fn error_banner(s: &State, k: &Kit) -> Option<El> {
 
 /// "Can't reach the hub at …" with what to do and a Retry, while the hub is unreachable.
 fn offline_banner(s: &State, k: &Kit) -> Option<El> {
-    if s.connection.is_demo() {
+    if s.connection().is_demo() {
         return None;
     }
-    let connecting = matches!(s.connection, SessionState::Connecting(_));
-    let problem = s.connection.problem()?;
-    let next = if matches!(s.connection, SessionState::Offline { schedule: crate::state::ReconnectSchedule::Scheduled { .. }, .. }) {
+    let connecting = matches!(s.connection(), SessionState::Connecting(_));
+    let problem = s.connection().problem()?;
+    let next = if matches!(s.connection(), SessionState::Offline { schedule: crate::state::ReconnectSchedule::Scheduled { .. }, .. }) {
         format!("{} Trying again automatically.", problem.next)
     } else {
         problem.next.clone()

@@ -727,13 +727,13 @@ fn camera_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) -> El {
         _ if loading => "Loading snapshot…".to_owned(),
         Some(entry) if frame.is_some() => format!("Loaded at {}", s.clock_at_home_ms(entry.loaded_at_ms)),
         Some(_) => "Couldn't load the snapshot.".to_owned(),
-        None if s.connection.is_demo() => "Snapshots aren't available in the demo.".to_owned(),
+        None if s.connection().is_demo() => "Snapshots aren't available in the demo.".to_owned(),
         None => "No snapshot available".to_owned(),
     };
     body.child(row().w_full().max_w(448.0).center_y().gap(8.0)
         .child(text(label).key(format!("camera-status-{path}")).role("status")
             .font(ty_label()).color(k.c.text_muted).min_w(0.0).grow(1.0).wrap())
-        .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.connection.is_demo(),
+        .child(button(k, dark, format!("camera-refresh-{path}"), "Refresh", false, loading || s.connection().is_demo(),
             move |s, tx| dispatch(s, Msg::RefreshCamera(path.clone()), tx))))
 }
 
@@ -1025,7 +1025,10 @@ fn color_wheel_control(
                 match d.phase {
                     rune::Phase::Down => {
                         tx.instant();
-                        let prior = s.values.get(&key).cloned();
+                        let prior = s
+                            .device_sends()
+                            .confirmed_or(&key.0, &key.1, s.values.get(&key))
+                            .cloned();
                         s.drag_origin.insert(key.clone(), prior);
                         s.values.insert(key, serde_json::json!({ "hue": hue, "saturation": sat }));
                     }
@@ -1037,7 +1040,11 @@ fn color_wheel_control(
                         let prior = s.drag_origin.remove(&key);
                         if d.cancelled() {
                             if let Some(prev) = prior {
-                                match prev {
+                                let restored = s
+                                    .device_sends()
+                                    .visible_or(&key.0, &key.1, prev.as_ref())
+                                    .cloned();
+                                match restored {
                                     Some(val) => { s.values.insert(key, val); }
                                     None => { s.values.remove(&key); }
                                 }

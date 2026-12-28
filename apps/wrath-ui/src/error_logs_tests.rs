@@ -41,15 +41,12 @@ fn family_grants() -> Vec<Grant> {
 }
 
 fn connected_owner() -> State {
-    let mut s = State {
-        connection: SessionState::Connected {
-            hub_info: None,
-            bus_id: "home".to_owned(),
-            principal: "/principals/root".to_owned(),
-            grant_epoch: 1,
-        },
-        ..State::default()
-    };
+    let mut s = State::default().with_session(SessionState::Connected {
+        hub_info: None,
+        bus_id: "home".to_owned(),
+        principal: "/principals/root".to_owned(),
+        grant_epoch: 1,
+    });
     s.grants = owner_grants();
     s
 }
@@ -129,7 +126,7 @@ fn render_general(s: State) -> Runtime<State> {
 #[test]
 fn opening_settings_general_loads_error_logs_only_for_connected_owner_and_hides_when_unauthorized() {
     let mut owner = connected_owner();
-    let generation = owner.session_generation;
+    let generation = owner.session_generation();
     let _ = update(&mut owner, Msg::SelectSection(Section::System));
     let fx = update(&mut owner, Msg::SelectSystemTab(SystemTab::General));
     assert!(
@@ -173,7 +170,7 @@ fn opening_settings_general_loads_error_logs_only_for_connected_owner_and_hides_
 #[test]
 fn empty_vs_populated_state_renders_expected_status_and_controls() {
     let mut s = connected_owner();
-    let generation = s.session_generation;
+    let generation = s.session_generation();
     s.section = Section::System;
     s.system_tab = SystemTab::General;
 
@@ -219,7 +216,7 @@ fn empty_vs_populated_state_renders_expected_status_and_controls() {
 #[test]
 fn toggling_error_logs_on_and_off_emits_effects_and_reverts_on_failure() {
     let mut s = connected_owner();
-    let generation = s.session_generation;
+    let generation = s.session_generation();
     s.section = Section::System;
     s.system_tab = SystemTab::General;
     let _ = update(
@@ -282,7 +279,7 @@ fn toggling_error_logs_on_and_off_emits_effects_and_reverts_on_failure() {
 #[test]
 fn copy_export_text_and_clear_action_update_state_cleanly() {
     let mut s = connected_owner();
-    let generation = s.session_generation;
+    let generation = s.session_generation();
     s.section = Section::System;
     s.system_tab = SystemTab::General;
     let snap = populated_logs(true);
@@ -357,7 +354,7 @@ fn snapshot_loaded_reloads_or_clears_error_logs_on_home_switch_and_reconnect() {
     s.active_home_id = "home-a".to_owned();
     s.section = Section::System;
     s.system_tab = SystemTab::General;
-    let gen_a = s.session_generation;
+    let gen_a = s.session_generation();
     let _ = update(
         &mut s,
         Msg::ErrorLogsLoaded {
@@ -373,7 +370,7 @@ fn snapshot_loaded_reloads_or_clears_error_logs_on_home_switch_and_reconnect() {
         &mut s,
         Msg::SnapshotLoaded(Box::new(snapshot_for("hub-b", owner_grants()))),
     );
-    let gen_b = s.session_generation;
+    let gen_b = s.session_generation();
     assert!(gen_b > gen_a);
     assert!(
         fx_switch.contains(&Effect::LoadErrorLogs { generation: gen_b }),
@@ -397,7 +394,7 @@ fn snapshot_loaded_reloads_or_clears_error_logs_on_home_switch_and_reconnect() {
         &mut s,
         Msg::SnapshotLoaded(Box::new(snapshot_for("hub-b", owner_grants()))),
     );
-    let gen_reconnect = s.session_generation;
+    let gen_reconnect = s.session_generation();
     assert!(gen_reconnect > gen_b);
     assert!(
         fx_reconnect.contains(&Effect::LoadErrorLogs {
@@ -426,7 +423,7 @@ fn snapshot_loaded_reloads_or_clears_error_logs_on_home_switch_and_reconnect() {
 #[test]
 fn hidden_action_failure_clears_busy_and_pending_rollback() {
     let mut s = connected_owner();
-    let generation = s.session_generation;
+    let generation = s.session_generation();
     s.section = Section::System;
     s.system_tab = SystemTab::General;
     let _ = update(
@@ -466,7 +463,7 @@ fn hidden_action_failure_clears_busy_and_pending_rollback() {
 #[test]
 fn busy_mutation_blocks_concurrent_load_and_ignores_in_flight_get() {
     let mut s = connected_owner();
-    let generation = s.session_generation;
+    let generation = s.session_generation();
     s.section = Section::System;
     s.system_tab = SystemTab::General;
     let _ = update(
@@ -514,14 +511,14 @@ fn stale_generation_and_offline_error_log_responses_are_ignored() {
     let mut s = connected_owner();
     s.section = Section::System;
     s.system_tab = SystemTab::General;
-    let old_gen = s.session_generation;
+    let old_gen = s.session_generation();
 
     // Advance to a new hub snapshot (new generation).
     let _ = update(
         &mut s,
         Msg::SnapshotLoaded(Box::new(snapshot_for("hub-b", owner_grants()))),
     );
-    let current_gen = s.session_generation;
+    let current_gen = s.session_generation();
     assert_ne!(old_gen, current_gen);
     assert_eq!(s.error_logs, ErrorLogsState::Loading);
     assert!(matches!(s.error_logs, ErrorLogsState::Loading));
@@ -577,21 +574,32 @@ fn stale_generation_and_offline_error_log_responses_are_ignored() {
     assert_eq!(s.error_logs.is_enabled(), Some(false));
     assert_eq!(s.error_logs.notice(), None);
 
-    // Going offline causes late responses even from current_gen to be ignored.
+    // Going offline cancels the in-flight toggle (rolling back its optimistic value) and
+    // causes late responses from current_gen to be ignored.
     let _ = update(&mut s, Msg::TransportOffline(HubError::Unreachable));
+    assert!(!s.error_logs.busy());
+    assert_eq!(s.error_logs.is_enabled(), Some(true));
     let _ = update(
         &mut s,
         Msg::ErrorLogsSettingSaved {
-            enabled: true,
+            enabled: false,
             generation: current_gen,
         },
     );
-    assert!(s.error_logs.busy());
-    assert_eq!(s.error_logs.is_enabled(), Some(false));
+    let _ = update(
+        &mut s,
+        Msg::ErrorLogsLoadFailed {
+            message: "late failure".to_owned(),
+            hidden: true,
+            generation: current_gen,
+        },
+    );
+    assert!(!s.error_logs.busy());
+    assert_eq!(s.error_logs.is_enabled(), Some(true));
 
     // Switching to demo preview ignores late responses as well.
     let _ = update(&mut s, Msg::ExploreDemo);
-    let preview_gen = s.session_generation;
+    let preview_gen = s.session_generation();
     let _ = update(
         &mut s,
         Msg::ErrorLogsLoaded {
@@ -604,7 +612,7 @@ fn stale_generation_and_offline_error_log_responses_are_ignored() {
 #[test]
 fn clear_failure_cannot_undo_a_completed_toggle() {
     let mut s = connected_owner();
-    let generation = s.session_generation;
+    let generation = s.session_generation();
     update(&mut s, Msg::ErrorLogsLoaded { snapshot: Box::new(populated_logs(true)), generation });
     update(&mut s, Msg::SetErrorLogsEnabled(false));
     update(&mut s, Msg::ErrorLogsCleared { generation });

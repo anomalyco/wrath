@@ -33,6 +33,10 @@ use crate::protocol::{
 use crate::routine_edit::{
     FlowEdit, FlowOpEffect, FlowOpEvent, FlowReqId, RoutineUiEffect, RoutineUiEvent,
 };
+use crate::send_order::{
+    DeviceSendQueues, OptimisticWrite, QueueEffect, QueueEvent, SendId, SendOutcome,
+};
+use crate::session_gate::{Invalidation, SessionEffect, SessionEpoch, SessionEvent, SessionGate};
 pub use wrath_routines::build::{
     PARSED_COLOUR_SCHEMA, compilable_schemas, overlay_parsed_routine, resolve_action,
     routine_action_from_emit,
@@ -73,7 +77,7 @@ impl wrath_routines::Home for State {
     /// afresh), so a routine needing an integration the hub lacks is refused when it is saved,
     /// with what to add, just as `wrath routines add` refuses it. The demo home is made up.
     fn lists_every_device(&self) -> bool {
-        self.connection.is_connected()
+        self.connection().is_connected()
     }
 }
 
@@ -345,16 +349,6 @@ impl EventFilter {
     }
 }
 
-/// Previous value saved before an optimistic write so failures roll back cleanly.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OptimisticRollback {
-    pub path: String,
-    pub schema: String,
-    pub previous: Option<Value>,
-    /// The value this client wrote optimistically, so a rollback can be skipped when the server
-    /// has already reported something newer.
-    pub optimistic: Option<Value>,
-}
 
 /// Pending human approval (`grant.ask@1`) enriched with plain-English headline and payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -929,11 +923,11 @@ impl ConnectForm {
 
 impl State {
     fn looks_for_local_hub(&self) -> bool {
-        !cfg!(any(target_arch = "wasm32", target_os = "ios")) && matches!(self.connection, SessionState::SignedOut { .. }) && !self.connect.fixed_address
+        !cfg!(any(target_arch = "wasm32", target_os = "ios")) && matches!(self.connection(), SessionState::SignedOut { .. }) && !self.connect.fixed_address
     }
 
     pub fn can_submit(&self) -> bool {
-        matches!(self.connection, SessionState::SignedOut { .. })
+        matches!(self.connection(), SessionState::SignedOut { .. })
             && !self.connect.address.text.trim().is_empty()
             && !self.connect.token.text.trim().is_empty()
     }
@@ -1009,8 +1003,8 @@ pub enum Effect {
     /// Opens the event stream and loads the hub's extras for session `generation`.
     StartSse { generation: u64 },
     SendRequest {
+        id: SendId,
         body: SubmitRequestBody,
-        rollback: Option<OptimisticRollback>,
     },
     /// Same transport as [`Effect::SendRequest`], but failures arrive as
     /// [`Msg::ManagementRequestFailed`] so they never raise the global error banner.
@@ -1272,26 +1266,31 @@ pub enum Msg {
     Session { generation: u64, msg: Box<Msg> },
     SseControl(StreamControl),
     EventReceived(Box<Event>),
-    /// The response to this client's POST, including the hub-assigned request ID.
-    RequestAnswered { correlation_id: String, outcome: Box<Event> },
+    /// The response to this client's POST, including the client-minted [`SendId`] and the
+    /// hub-assigned request ID.
+    RequestAnswered {
+        send_id: SendId,
+        correlation_id: String,
+        outcome: Box<Event>,
+    },
     ApprovalConfirmed {
         approval_id: String,
         approved: bool,
     },
     TransportOffline(HubError),
-    /// The request on its way for a device got its answer or failed; the device's next
-    /// change, if one is waiting, goes now (see [`crate::send_order`]).
-    RequestSettled {
-        path: String,
-    },
     RequestFailed {
         message: String,
-        rollback: Option<OptimisticRollback>,
+        /// Device request identity when this failure came from [`Effect::SendRequest`].
+        send: Option<(String, SendId)>,
         approval_id: Option<String>,
     },
     /// The hub refused the change sent to `path` (`POST /v1/requests` answered 403): nothing
     /// changed, and `message` is the hub's own sentence saying why.
-    RequestRefused { path: String, message: String },
+    RequestRefused {
+        path: String,
+        send_id: Option<SendId>,
+        message: String,
+    },
     /// A device control on Home (see [`crate::devices::ui::DeviceMsg`]).
     Device(crate::devices::ui::DeviceMsg),
     /// Settings > General: the unit every temperature is shown in. Saved for the next launch.
@@ -1371,7 +1370,6 @@ pub struct State {
     /// The room Home, Activity and approvals are narrowed to: a room id, or
     /// [`crate::rooms::NO_ROOM_KEY`].
     pub selected_room: Option<String>,
-    pub connection: SessionState,
     pub thing_search: TextEdit,
     pub event_search: TextEdit,
     pub event_filter: EventFilter,
@@ -1387,13 +1385,8 @@ pub struct State {
     pub drag_origin: BTreeMap<(String, String), Option<Value>>,
     /// In-flight compare-and-set tracking per `(path, schema)`; see [`PendingSet`].
     pub pending_sets: BTreeMap<(String, String), PendingSet>,
-    /// Rollbacks for optimistic writes still awaiting an answer, keyed by Thing path.
-    ///
-    /// The bus answers a denied request with a synthetic rejection event whose schema is
-    /// `request.rejected@1`, not the schema that was requested, so the key is the path alone.
-    pub inflight_rollbacks: BTreeMap<String, Vec<OptimisticRollback>>,
-    /// Devices with a change on its way, and their next changes waiting their turn.
-    pub device_sends: crate::send_order::DeviceSends,
+    /// Sealed per-device request queues and confirmed-base optimistic rollback state.
+    device_sends: DeviceSendQueues,
     /// Armed two-step lock confirmation, if any.
     pub lock_confirm: Option<LockConfirm>,
     /// Armed two-step cover confirmation, if any.
@@ -1456,8 +1449,9 @@ pub struct State {
     pub last_error: Option<String>,
     /// Stable text input bindings, independent of the current session.
     pub connect: ConnectForm,
-    /// Invalidates timers and replies when the session changes.
-    pub session_generation: u64,
+    /// Sealed session epoch and [`SessionState`] gate; invalidates timers, replies, and in-flight
+    /// UI state atomically on every transition.
+    session: SessionGate,
     /// `false` when the connection came from `WRATH_URL` / `WRATH_TOKEN`, which must not be
     /// written to the saved connection.
     pub persist_connection: bool,
@@ -1499,15 +1493,93 @@ impl State {
         s.app_handle = app_handle;
         clear_hub_derived_state(&mut s);
         s.connect = ConnectForm::new(&suggested);
-        s.connection = if config.is_some() { SessionState::connecting() } else { SessionState::signed_out() };
+        s.session = SessionGate::new(if config.is_some() {
+            SessionState::connecting()
+        } else {
+            SessionState::signed_out()
+        });
         s
+    }
+
+    /// Active session lifecycle state, owned by the sealed [`SessionGate`].
+    pub const fn connection(&self) -> &SessionState {
+        self.session.state()
+    }
+
+    /// Read-only view of the sealed [`SessionGate`].
+    pub const fn session(&self) -> &SessionGate {
+        &self.session
+    }
+
+    /// Current monotonic [`SessionEpoch`] used to tag and filter in-flight work.
+    pub const fn session_epoch(&self) -> SessionEpoch {
+        self.session.epoch()
+    }
+
+    /// Current monotonic session generation used to tag and filter transport replies.
+    pub const fn session_generation(&self) -> u64 {
+        self.session.epoch().get()
+    }
+
+    /// Read-only view of the per-device request queues and optimistic rollback state.
+    pub const fn device_sends(&self) -> &DeviceSendQueues {
+        &self.device_sends
+    }
+
+    /// Single entry point for every [`SessionGate`] transition. Atomically applies any emitted
+    /// [`Invalidation`] before returning transport effects; returns `None` when the event was
+    /// ignored in the current [`SessionState`].
+    pub fn advance_session(&mut self, event: SessionEvent) -> Option<Vec<Effect>> {
+        let transition = self.session.step(event);
+        if !transition.accepted {
+            return None;
+        }
+        if let Some(invalidation) = transition.invalidation {
+            apply_invalidation(self, invalidation);
+        }
+        Some(
+            transition
+                .effects
+                .into_iter()
+                .map(|effect| match effect {
+                    SessionEffect::Bootstrap { epoch } => Effect::Bootstrap {
+                        generation: epoch.get(),
+                    },
+                    SessionEffect::StartSse { epoch } => Effect::StartSse {
+                        generation: epoch.get(),
+                    },
+                    SessionEffect::ScheduleReconnect { delay_ms, epoch } => {
+                        Effect::ScheduleReconnect {
+                            delay_ms,
+                            generation: epoch.get(),
+                        }
+                    }
+                    SessionEffect::ForgetConnection => Effect::ForgetConnection,
+                    SessionEffect::ConnectLocalHub => Effect::ConnectLocalHub,
+                })
+                .collect(),
+        )
+    }
+
+    /// Replaces the owned [`SessionState`] for headless scenes and tests, always advancing the
+    /// epoch and applying the resulting [`Invalidation`] atomically.
+    pub(crate) fn reset_session(&mut self, next: SessionState) {
+        let invalidation = self.session.reset(next);
+        apply_invalidation(self, invalidation);
+    }
+
+    /// Builder form of [`State::reset_session`] for tests.
+    #[cfg(test)]
+    pub(crate) fn with_session(mut self, next: SessionState) -> Self {
+        self.reset_session(next);
+        self
     }
 
     /// Effects to run once the window is up: connect when a connection is known, otherwise
     /// (desktop only) look for a hub on this computer.
     pub fn startup_effects(&self) -> Vec<Effect> {
-        if matches!(self.connection, SessionState::Connecting(_)) {
-            vec![Effect::Bootstrap { generation: self.session_generation }]
+        if matches!(self.connection(), SessionState::Connecting(_)) {
+            vec![Effect::Bootstrap { generation: self.session_generation() }]
         } else if self.looks_for_local_hub() {
             vec![Effect::FindLocalHub]
         } else {
@@ -1540,7 +1612,6 @@ impl State {
             home_layout: HomeLayout::Grid,
             system_tab: SystemTab::Integrations,
             selected_room: None,
-            connection: SessionState::Demo,
             thing_search: TextEdit::new(""),
             event_search: TextEdit::new(""),
             event_filter: EventFilter::All,
@@ -1551,8 +1622,7 @@ impl State {
             cover_drag: BTreeMap::new(),
             drag_origin: BTreeMap::new(),
             pending_sets: BTreeMap::new(),
-            inflight_rollbacks: BTreeMap::new(),
-            device_sends: BTreeMap::new(),
+            device_sends: DeviceSendQueues::default(),
             lock_confirm: None,
             cover_confirm: None,
             things: bundle.things,
@@ -1594,7 +1664,7 @@ impl State {
             timeline_lag_note: None,
             last_error: None,
             connect,
-            session_generation: 0,
+            session: SessionGate::default(),
             persist_connection: true,
             devices: crate::devices::ui::DeviceUi::default(),
             manage: crate::manage::ManageUi::default(),
@@ -1611,7 +1681,7 @@ impl State {
     /// `true` while a real hub is out of reach: what Home shows is the last state it reported,
     /// and nothing can be sent until it is back.
     pub fn showing_stale_state(&self) -> bool {
-        !self.connection.is_demo() && !self.connection.is_connected()
+        !self.connection().is_demo() && !self.connection().is_connected()
     }
 
     /// The display choices to save for the next launch.
@@ -2149,19 +2219,14 @@ impl State {
 pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
     let msg = match msg {
         Msg::Session { generation, msg } => {
-            if generation != state.session_generation {
+            if !state.session.accepts_raw(generation) {
                 return Vec::new();
             }
             return update(state, *msg);
         }
         msg => msg,
     };
-    // A device's changes reach the hub one at a time, in the order they were made.
-    if let Msg::RequestSettled { path } = &msg {
-        return crate::send_order::settled(&mut state.device_sends, path).into_iter().collect();
-    }
-    let effects = update_unordered(state, msg);
-    crate::send_order::order(&mut state.device_sends, effects)
+    update_unordered(state, msg)
 }
 
 fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
@@ -2241,7 +2306,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 return fx;
             }
             // Each routine's last run as the hub has it now.
-            if opened && sec == Section::Routines && state.connection.is_connected() {
+            if opened && sec == Section::Routines && state.connection().is_connected() {
                 return routines_list_effects();
             }
             Vec::new()
@@ -2334,7 +2399,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::SetErrorLogsEnabled(enabled) => {
-            if !state.connection.is_connected() || state.error_logs.busy() {
+            if !state.connection().is_connected() || state.error_logs.busy() {
                 return Vec::new();
             }
             let ErrorLogsState::Ready { snapshot, action, notice } = &mut state.error_logs else {
@@ -2345,7 +2410,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             *notice = None;
             vec![Effect::SetErrorLogsEnabled {
                 enabled,
-                generation: state.session_generation,
+                generation: state.session_generation(),
             }]
         }
         Msg::ErrorLogsSettingSaved {
@@ -2362,7 +2427,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::ClearErrorLogs => {
-            if !state.error_logs.can_clear() || !state.connection.is_connected() {
+            if !state.error_logs.can_clear() || !state.connection().is_connected() {
                 return Vec::new();
             }
             if let ErrorLogsState::Ready { action, notice, .. } = &mut state.error_logs {
@@ -2370,7 +2435,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 *notice = None;
             }
             vec![Effect::ClearErrorLogs {
-                generation: state.session_generation,
+                generation: state.session_generation(),
             }]
         }
         Msg::ErrorLogsCleared { generation } => {
@@ -2460,17 +2525,11 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::RetryConnect => {
-            if state.connection.is_demo() || state.connection.form_open() {
+            let Some(effects) = state.advance_session(SessionEvent::RetryConnect) else {
                 return Vec::new();
-            }
+            };
             state.last_error = None;
-            state.session_generation += 1;
-            state.routine_ui.cancel_in_flight();
-            state.connection = SessionState::Connecting(ConnectAttempt::Automatic {
-                attempt: 0,
-                previous_problem: state.connection.problem().cloned(),
-            });
-            vec![Effect::Bootstrap { generation: state.session_generation }]
+            effects
         }
         Msg::ToggleSwitch { path, on } => {
             if state.showing_stale_state() {
@@ -2483,29 +2542,21 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let fact = fact_schema(&target_schema);
             let payload = json!({ "on": on });
             let key = (path.clone(), fact.clone());
-            let previous = state.values.insert(key, payload.clone());
-            if state.connection.is_connected() {
-                let rollback = OptimisticRollback {
-                    path: path.clone(),
+            let previous_visible = state.values.insert(key, payload.clone());
+            if state.connection().is_connected() {
+                let write = OptimisticWrite {
                     schema: fact,
-                    previous,
-                    optimistic: Some(json!({ "on": on })),
+                    previous_visible,
+                    optimistic: payload.clone(),
                 };
-                state
-                    .inflight_rollbacks
-                    .entry(path.clone())
-                    .or_default()
-                    .push(rollback.clone());
-                vec![Effect::SendRequest {
-                    body: SubmitRequestBody {
-                        path: path.clone(),
-                        schema: target_schema.to_owned(),
-                        payload,
-                        deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
-                        caused_by: None,
-                    },
-                    rollback: Some(rollback),
-                }]
+                let body = SubmitRequestBody {
+                    path,
+                    schema: target_schema.to_owned(),
+                    payload,
+                    deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+                    caused_by: None,
+                };
+                enqueue_device_request(state, body, vec![write], true)
             } else {
                 push_local_preview_event(state, &path, &target_schema, payload);
                 Vec::new()
@@ -2530,15 +2581,26 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let switch_schema = request_schema(state, &path, &["switch", "outlet", "fan"], "switch@1");
             let switch_key = (path.clone(), fact_schema(&switch_schema));
 
-            // Stash pre-drag originals once per drag so rollback restores the true prior value.
+            // Stash pre-drag confirmed originals once per drag so rollback and disconnect restore
+            // the authoritative base rather than an in-flight send's optimistic value.
             state
                 .drag_origin
                 .entry(bright_key.clone())
-                .or_insert_with(|| state.values.get(&bright_key).cloned());
+                .or_insert_with(|| {
+                    state
+                        .device_sends
+                        .confirmed_or(&bright_key.0, &bright_key.1, state.values.get(&bright_key))
+                        .cloned()
+                });
             state
                 .drag_origin
                 .entry(switch_key.clone())
-                .or_insert_with(|| state.values.get(&switch_key).cloned());
+                .or_insert_with(|| {
+                    state
+                        .device_sends
+                        .confirmed_or(&switch_key.0, &switch_key.1, state.values.get(&switch_key))
+                        .cloned()
+                });
 
             // Hold the compare-and-set open so stale intermediate Facts cannot bounce the thumb.
             // Brightness is held for the whole drag, including a drag down to off, so the thumb
@@ -2580,73 +2642,46 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 }
                 let prev_bright = state.drag_origin.remove(&bright_key).flatten();
                 let prev_switch = state.drag_origin.remove(&switch_key).flatten();
-                if state.connection.is_connected() {
+                if state.connection().is_connected() {
                     // When dimming on (level > 0), send ONLY brightness@1; never send a parallel
                     // switch@1 { on: true }, which causes dimmers (e.g. Insteon via HA) to revert
                     // to their hardware default preset level.
                     // Both keys are rolled back: a dimmer write touches `switch@1` as well, and
                     // restoring only brightness would leave an off light reading "On".
-                    let rollback = if is_on {
-                        OptimisticRollback {
-                            path: path.clone(),
-                            schema: "brightness@1".to_owned(),
-                            previous: prev_bright,
-                            optimistic: Some(bright_payload.clone()),
-                        }
-                    } else {
-                        OptimisticRollback {
-                            path: path.clone(),
-                            schema: switch_key.1.clone(),
-                            previous: prev_switch.clone(),
-                            optimistic: Some(switch_payload.clone()),
-                        }
-                    };
-                    let switch_rollback = OptimisticRollback {
-                        path: path.clone(),
+                    let switch_write = OptimisticWrite {
                         schema: switch_key.1.clone(),
-                        previous: prev_switch,
-                        optimistic: Some(switch_payload.clone()),
+                        previous_visible: prev_switch,
+                        optimistic: switch_payload.clone(),
                     };
-                    state
-                        .inflight_rollbacks
-                        .entry(path.clone())
-                        .or_default()
-                        .push(rollback.clone());
                     if is_on {
-                        state
-                            .inflight_rollbacks
-                            .entry(path.clone())
-                            .or_default()
-                            .push(switch_rollback.clone());
-                    }
-                    if is_on {
+                        let bright_write = OptimisticWrite {
+                            schema: "brightness@1".to_owned(),
+                            previous_visible: prev_bright,
+                            optimistic: bright_payload.clone(),
+                        };
                         let schema = request_schema(state, &path, &["brightness"], "brightness@1");
                         let payload = if schema == "brightness.request@1" {
                             json!({"level": (clamped * 100.0).round() as u8})
                         } else {
                             bright_payload
                         };
-                        return vec![Effect::SendRequest {
-                            body: SubmitRequestBody {
-                                path,
-                                schema,
-                                payload,
-                                deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
-                                caused_by: None,
-                            },
-                            rollback: Some(rollback),
-                        }];
-                    }
-                    return vec![Effect::SendRequest {
-                        body: SubmitRequestBody {
+                        let body = SubmitRequestBody {
                             path,
-                            schema: switch_schema,
-                            payload: switch_payload,
+                            schema,
+                            payload,
                             deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
                             caused_by: None,
-                        },
-                        rollback: Some(rollback),
-                    }];
+                        };
+                        return enqueue_device_request(state, body, vec![bright_write, switch_write], true);
+                    }
+                    let body = SubmitRequestBody {
+                        path,
+                        schema: switch_schema,
+                        payload: switch_payload,
+                        deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+                        caused_by: None,
+                    };
+                    return enqueue_device_request(state, body, vec![switch_write], true);
                 }
                 if is_on {
                     push_local_preview_event(state, &path, "brightness@1", bright_payload);
@@ -2831,7 +2866,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             let label = if clamped <= 0.01 { "closed" } else { "open" };
             let set_key = (path.clone(), fact_schema(&target_schema));
-            if !state.connection.is_connected() {
+            if !state.connection().is_connected() {
                 state.values.insert(
                     (path.clone(), fact_schema(&target_schema)),
                     json!({ "position": clamped, "state": label }),
@@ -2853,16 +2888,14 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 },
             );
             if commit {
-                vec![Effect::SendRequest {
-                    body: SubmitRequestBody {
-                        path,
-                        schema: target_schema.to_owned(),
-                        payload: req_payload,
-                        deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
-                        caused_by: None,
-                    },
-                    rollback: None,
-                }]
+                let body = SubmitRequestBody {
+                    path,
+                    schema: target_schema.to_owned(),
+                    payload: req_payload,
+                    deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+                    caused_by: None,
+                };
+                enqueue_device_request(state, body, Vec::new(), false)
             } else {
                 Vec::new()
             }
@@ -2885,7 +2918,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 );
                 return Vec::new();
             }
-            if state.connection.is_connected() {
+            if state.connection().is_connected() {
                 state.approvals[pos].submitting = true;
                 let ask = &state.approvals[pos].ask;
                 return vec![Effect::SubmitApproval {
@@ -2903,7 +2936,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     },
                 }];
             }
-            if !state.connection.is_demo() {
+            if !state.connection().is_demo() {
                 state.last_error = Some("The hub is offline, so your answer wasn't sent. Reconnect, then try again.".to_owned());
                 return Vec::new();
             }
@@ -2944,7 +2977,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             } else {
                 format!("{name} is on.")
             });
-            if !state.connection.is_connected() {
+            if !state.connection().is_connected() {
                 return Vec::new();
             }
             let Some(raw) = state.flows[pos].raw_spec.clone() else {
@@ -2974,7 +3007,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::RefreshRoutines => {
-            if state.connection.is_connected() {
+            if state.connection().is_connected() {
                 routines_list_effects()
             } else {
                 Vec::new()
@@ -2984,7 +3017,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             if let Some(refused) = owner_only(state) {
                 return refused;
             }
-            if !state.connection.is_connected() {
+            if !state.connection().is_connected() {
                 state.routines_status = Some("Connect to a hub to capture a scene".to_owned());
                 return Vec::new();
             }
@@ -2999,7 +3032,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             )]
         }
         Msg::ActivateScene { id } => {
-            if !state.connection.is_connected() {
+            if !state.connection().is_connected() {
                 state.routines_status = Some("Connect to a hub to activate a scene".to_owned());
                 return Vec::new();
             }
@@ -3122,7 +3155,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .map(|index| (index, state.scenes.remove(index)));
             state.scene_inspector = SceneInspector::default();
             state.scene_name = TextEdit::new("");
-            if !state.connection.is_connected() {
+            if !state.connection().is_connected() {
                 state.routines_status = Some("Connect to a hub to delete a scene".to_owned());
                 if let Some((index, summary)) = removed {
                     state.scenes.insert(index.min(state.scenes.len()), summary);
@@ -3157,7 +3190,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     return Vec::new();
                 }
             };
-            if !state.connection.is_connected() {
+            if !state.connection().is_connected() {
                 state.routines_status = Some("Connect to a hub to save this scene".to_owned());
                 return Vec::new();
             }
@@ -3191,7 +3224,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let Some(flow_id) = state.routine_builder.editing_id.clone() else {
                 return Vec::new();
             };
-            if !state.connection.is_connected() {
+            if !state.connection().is_connected() {
                 state.dry_run = DryRunState::Failed("Connect to your hub to test a routine.".to_owned());
                 return Vec::new();
             }
@@ -3598,7 +3631,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     return Vec::new();
                 }
             };
-            if state.connection.is_connected()
+            if state.connection().is_connected()
                 && (renamed_from.is_some() || editing.is_none())
                 && state.routine_ui.ops().is_busy(&id)
             {
@@ -3649,7 +3682,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.routine_proposal = None;
 
             match merged {
-                Some(spec_json) if state.connection.is_connected() => {
+                Some(spec_json) if state.connection().is_connected() => {
                     let Some(target) = state.flows.iter_mut().find(|f| f.id == id).map(|flow| {
                         flow.raw_spec = Some(spec_json.clone());
                         flow.clone()
@@ -3716,7 +3749,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 let _ = state.routine_ui.step(RoutineUiEvent::DisarmDelete);
                 return Vec::new();
             };
-            if state.connection.is_connected() && summary.raw_spec.is_some() {
+            if state.connection().is_connected() && summary.raw_spec.is_some() {
                 let ui_effects = state.routine_ui.step(RoutineUiEvent::ConfirmDelete {
                     flow_id,
                     removed: Box::new(RemovedFlow { index, summary }),
@@ -3733,9 +3766,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             let base_url = match normalize_address(&state.connect.address.text) {
                 Ok(url) => url,
                 Err(err) => {
-                    if let SessionState::SignedOut { notice, .. } = &mut state.connection {
-                        *notice = Some(describe(&err, "").sentence());
-                    }
+                    state.session.set_signed_out_notice(Some(describe(&err, "").sentence()));
                     return Vec::new();
                 }
             };
@@ -3748,13 +3779,11 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 home.url = state.config.base_url.clone();
                 home.token = state.config.token.clone();
             }
-            clear_hub_derived_state(state);
             state.last_error = None;
-            begin_connecting(state);
-            vec![Effect::Bootstrap { generation: state.session_generation }]
+            begin_connecting(state, true)
         }
         Msg::LocalHubSignIn(config) => {
-            let SessionState::Connecting(ConnectAttempt::ReadingLocalToken { url }) = &state.connection else {
+            let SessionState::Connecting(ConnectAttempt::ReadingLocalToken { url }) = state.connection() else {
                 return Vec::new();
             };
             if *url != config.base_url || config.token.is_none() {
@@ -3765,7 +3794,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::SignInLink(config) => {
             // A sign-in link opened in a tab that already runs the app: connect with its token,
             // as if it had been pasted on the Connect screen.
-            if config.token.is_none() || (state.config == config && state.connection.is_connected()) {
+            if config.token.is_none() || (state.config == config && state.connection().is_connected()) {
                 return Vec::new();
             }
             state.config = config;
@@ -3776,17 +3805,16 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.connect.address = TextEdit::new(&state.config.base_url);
             state.connect.token.clear();
             state.connect.scanning = false;
-            clear_hub_derived_state(state);
             state.last_error = None;
-            begin_connecting(state);
-            vec![Effect::Bootstrap { generation: state.session_generation }]
+            begin_connecting(state, true)
         }
         Msg::ExploreDemo => {
+            let _ = state.advance_session(SessionEvent::EnterDemo);
             let mut demo = State::new_preview(state.config.clone());
             demo.app_handle = state.app_handle.take();
             demo.utc_offset_minutes = state.utc_offset_minutes;
             demo.color_scheme = state.color_scheme;
-            demo.session_generation = state.session_generation + 1;
+            demo.session = state.session.clone();
             demo.detail_generation = state.detail_generation;
             demo.persist_connection = state.persist_connection;
             demo.devices.unit = state.devices.unit;
@@ -3798,19 +3826,16 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::OpenConnect => {
             state.home_switcher_open = false;
             state.add_home_open = false;
-            if state.connection.is_demo() {
-                clear_hub_derived_state(state);
-            } else {
+            let was_demo = state.connection().is_demo();
+            let _ = state.advance_session(SessionEvent::OpenConnect);
+            if !was_demo {
                 state.routine_ui.clear_hub_state();
             }
-            state.session_generation += 1;
-            state.connection = SessionState::signed_out();
             Vec::new()
         }
         Msg::SignOut => {
-            clear_hub_derived_state(state);
+            let mut effects = state.advance_session(SessionEvent::SignOut).unwrap_or_default();
             state.last_error = None;
-            state.session_generation += 1;
             state.config.token = None;
             for home in &mut state.homes {
                 home.token = None;
@@ -3820,42 +3845,35 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.connect.scanning = false;
             state.connect.address = TextEdit::new(&state.config.base_url);
             state.pair_qr_open = false;
-            state.connection = SessionState::signed_out();
-            let mut effects = vec![Effect::ForgetConnection];
             if state.looks_for_local_hub() {
                 effects.push(Effect::FindLocalHub);
             }
             effects
         }
         Msg::LocalHubFound(url) => {
-            if state.looks_for_local_hub() && crate::connection::is_loopback(&url)
-                && let SessionState::SignedOut { local_hub, .. } = &mut state.connection
-            {
-                *local_hub = Some(url);
+            if state.looks_for_local_hub() && crate::connection::is_loopback(&url) {
+                state.session.set_local_hub(url);
             }
             Vec::new()
         }
         Msg::ConnectLocalHub => {
-            if state.looks_for_local_hub() && let Some(url) = state.connection.local_hub() {
-                state.connection = SessionState::Connecting(ConnectAttempt::ReadingLocalToken { url: url.to_owned() });
-                return vec![Effect::ConnectLocalHub];
+            if state.looks_for_local_hub() {
+                return state
+                    .advance_session(SessionEvent::BeginLocalTokenRead)
+                    .unwrap_or_default();
             }
             Vec::new()
         }
         Msg::LocalHubProblem(sentence) => {
-            if let SessionState::Connecting(ConnectAttempt::ReadingLocalToken { url }) = &state.connection {
-                state.connection = SessionState::SignedOut { notice: Some(sentence), local_hub: Some(url.clone()) };
-            }
+            let _ = state.advance_session(SessionEvent::LocalTokenFailed { notice: sentence });
             Vec::new()
         }
         Msg::StartQrScan => {
-            if state.connect.scanning || !matches!(state.connection, SessionState::SignedOut { .. }) {
+            if state.connect.scanning || !matches!(state.connection(), SessionState::SignedOut { .. }) {
                 return Vec::new();
             }
             state.connect.scanning = true;
-            if let SessionState::SignedOut { notice, .. } = &mut state.connection {
-                *notice = None;
-            }
+            state.session.set_signed_out_notice(None);
             vec![Effect::ScanQr]
         }
         Msg::QrScanned(outcome) => {
@@ -3865,19 +3883,15 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 Ok(Some(raw)) => match crate::connection::parse_connect_link(&raw) {
                     Some(config) => update(state, Msg::SignInLink(config)),
                     None => {
-                        if let SessionState::SignedOut { notice, .. } = &mut state.connection {
-                            *notice = Some(
-                                "That QR code isn't a Wrath sign-in link. Show the QR code in Wrath Settings or run wrathd token."
-                                    .to_owned(),
-                            );
-                        }
+                        state.session.set_signed_out_notice(Some(
+                            "That QR code isn't a Wrath sign-in link. Show the QR code in Wrath Settings or run wrathd token."
+                                .to_owned(),
+                        ));
                         Vec::new()
                     }
                 },
                 Err(message) => {
-                    if let SessionState::SignedOut { notice, .. } = &mut state.connection {
-                        *notice = Some(message);
-                    }
+                    state.session.set_signed_out_notice(Some(message));
                     Vec::new()
                 }
             }
@@ -3887,29 +3901,25 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             // since custom URL schemes can be triggered by any app or page.
             // Only a signed-out (or demo) app is prefilled: a link must never hijack a
             // connection attempt in flight or a signed-in session.
-            let demo = state.connection.is_demo();
-            if !demo && !matches!(state.connection, SessionState::SignedOut { .. }) {
+            let demo = state.connection().is_demo();
+            if !demo && !matches!(state.connection(), SessionState::SignedOut { .. }) {
                 return Vec::new();
             }
             let Some(config) = crate::connection::parse_connect_link(&raw) else {
                 return Vec::new();
             };
-            if demo {
-                clear_hub_derived_state(state);
-                state.session_generation += 1;
-            }
             let host = display_host(&config.base_url).to_owned();
+            let notice = format!("Review the address ({host}) and select Connect to sign in.");
+            if state.advance_session(SessionEvent::OpenUrl { notice }).is_none() {
+                return Vec::new();
+            }
             state.connect.address = TextEdit::new(&config.base_url);
             state.connect.token = TextEdit::new(config.token.as_deref().unwrap_or_default());
             state.connect.scanning = false;
-            state.connection = SessionState::SignedOut {
-                notice: Some(format!("Review the address ({host}) and select Connect to sign in.")),
-                local_hub: None,
-            };
             Vec::new()
         }
         Msg::TogglePairQr => {
-            if state.connection.is_connected() && !state.connection.is_demo() && state.config.token.is_some() {
+            if state.connection().is_connected() && !state.connection().is_demo() && state.config.token.is_some() {
                 state.pair_qr_open = !state.pair_qr_open;
             } else {
                 state.pair_qr_open = false;
@@ -3931,16 +3941,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::ReconnectDue(generation) => {
-            let SessionState::Offline { problem, schedule: ReconnectSchedule::Scheduled { generation: expected, attempt, .. } } = &state.connection else {
-                return Vec::new();
-            };
-            if generation != *expected {
-                return Vec::new();
-            }
-            state.connection = SessionState::Connecting(ConnectAttempt::Automatic {
-                attempt: *attempt, previous_problem: Some(problem.clone()),
-            });
-            vec![Effect::Bootstrap { generation: state.session_generation }]
+            state.advance_session(SessionEvent::ReconnectDue { generation }).unwrap_or_default()
         }
         Msg::ApprovalsLoaded(list) => {
             apply_hub_approvals(state, list);
@@ -3955,9 +3956,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             keep_clock(state)
         }
         Msg::HubInfoLoaded(info) => {
-            if let SessionState::Connected { hub_info, .. } = &mut state.connection {
-                *hub_info = Some(info);
-            }
+            state.session.set_hub_info(info);
             Vec::new()
         }
         Msg::IntegrationsLoaded(list) => {
@@ -4009,11 +4008,8 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 state.add_home_open = false;
                 state.add_home_token.clear();
                 state.last_error = None;
-                if switching_hub || state.connection.is_demo() {
-                    clear_hub_derived_state(state);
-                }
-                begin_connecting(state);
-                return vec![Effect::Bootstrap { generation: state.session_generation }];
+                let clear_hub = switching_hub || state.connection().is_demo();
+                return begin_connecting(state, clear_hub);
             }
             Vec::new()
         }
@@ -4053,29 +4049,25 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.add_home_url.clear();
             state.add_home_token.clear();
             state.last_error = None;
-            clear_hub_derived_state(state);
-            begin_connecting(state);
-            vec![Effect::Bootstrap { generation: state.session_generation }]
+            begin_connecting(state, true)
         }
         Msg::SnapshotLoaded(snap) => {
-            if matches!(state.connection, SessionState::Demo | SessionState::SignedOut { .. } | SessionState::Connecting(ConnectAttempt::ReadingLocalToken { .. })) {
+            let Some(mut effects) = state.advance_session(
+                SessionEvent::SnapshotLoaded {
+                    bus_id: snap.health.bus_id.clone(),
+                    principal: snap.grants.principal.clone(),
+                    grant_epoch: snap.grants.grant_epoch,
+                },
+            ) else {
                 return Vec::new();
-            }
+            };
+            let previous_history = std::mem::take(&mut state.statistics);
             state.last_error = None;
             state.timeline_lag_note = None;
             state.connect.token.clear();
-            state.session_generation += 1;
-            state.connection = SessionState::Connected {
-                hub_info: None,
-                bus_id: snap.health.bus_id.clone(),
-                principal: snap.grants.principal.clone(),
-                grant_epoch: snap.grants.grant_epoch,
-            };
-            state.things = snap.paths.paths;
-            let previous_history = std::mem::take(&mut state.statistics);
+            clear_snapshot_state(state);
             state.devices.thermo_drag = None;
-            state.snapshots.clear();
-            state.maintenance_only = false;
+            state.things = snap.paths.paths;
             state.schemas = snap
                 .schemas
                 .schemas
@@ -4083,40 +4075,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .map(|s| (s.name.clone(), s))
                 .collect();
             state.grants = snap.grants.grants;
-            state.values.clear();
-            state.events.clear();
-            state.approvals.clear();
-            state.resolved_approvals.clear();
-            state.flows.clear();
-            state.scenes.clear();
-            state.scene_inspector = SceneInspector::default();
-            state.scene_name = TextEdit::new("");
-            // The draft belonged to the previous hub, so keeping it open would let a save
-            // re-synthesise a routine from nothing under the old id.
-            state.routine_ui.clear_hub_state();
-            state.routine_builder.open = false;
-            state.routine_builder.editing_id = None;
-            state.routine_builder.base_raw = None;
-            state.routine_builder.base_spec = None;
-            state.drag_origin.clear();
-            state.cover_drag.clear();
-            state.expanded_request_traces.clear();
-            state.timeline_frozen_head_id = None;
-            state.adapters.clear();
-            state.scene_removed.clear();
-            state.expanded_adapters.clear();
-    state.scene_activate_armed = None;
-            state.pending_sets.clear();
-            state.inflight_rollbacks.clear();
-            state.lock_confirm = None;
-            state.cover_confirm = None;
-            state.routine_proposal = None;
-            state.dry_run = DryRunState::default();
-            state.routines_status = None;
-            state.routines_live = false;
-            state.selected_event_id = None;
-            state.error_logs = ErrorLogsState::Idle;
-            let mut effects = vec![Effect::StartSse { generation: state.session_generation }];
             for path in state.devices.expanded.clone() {
                 let window = previous_history.get(&path).map(|h| h.window).unwrap_or_else(|| {
                     state
@@ -4156,10 +4114,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     principal,
                     grant_epoch,
                 } => {
-                    if let SessionState::Connected { principal: current, grant_epoch: epoch, .. } = &mut state.connection {
-                        *current = principal;
-                        *epoch = grant_epoch;
-                    }
+                    state.session.update_connected_identity(principal, grant_epoch);
                 }
                 StreamControl::Revoked { .. } => {
                     // The hub's own reason names internals; the person only needs to sign in again.
@@ -4173,33 +4128,67 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Msg::EventReceived(event) => apply_incoming_event(state, *event),
-        Msg::RequestAnswered { correlation_id, outcome } => {
-            if outcome.kind.correlation_id() != Some(correlation_id.as_str()) {
+        Msg::EventReceived(event) => apply_incoming_event(state, *event, EventOrigin::Stream),
+        Msg::RequestAnswered {
+            send_id,
+            correlation_id,
+            outcome,
+        } => {
+            let path = outcome.path.clone();
+            if state.device_sends.in_flight_id(&path) != Some(send_id) {
                 return Vec::new();
             }
+            if outcome.kind.correlation_id() != Some(correlation_id.as_str()) {
+                return settle_device_send(
+                    state,
+                    path,
+                    send_id,
+                    SendOutcome::Failed {
+                        message: String::new(),
+                    },
+                    false,
+                );
+            }
+            let failed = is_adapter_error_response(&outcome)
+                || matches!(outcome.kind, EventKind::Rejection { .. });
             // The row represents the newest command. Earlier POSTs are still
             // draining in order, and must not settle the one waiting behind them.
-            if newer_command_waits(state, &outcome.path) {
-                return apply_incoming_event(state, *outcome);
-            }
-            if let Some(pending) = state.devices.pending.get_mut(&outcome.path) {
-                if pending.correlation_id.as_ref().is_some_and(|id| id != &correlation_id) {
-                    return apply_incoming_event(state, *outcome);
-                }
-                pending.correlation_id = Some(correlation_id);
-            }
-            // The stream may have delivered this event before the POST returned its ID.
-            if state.events.iter().any(|e| e.id == outcome.id) {
-                crate::devices::ui::observe_event(state, &outcome);
-                if is_adapter_error_response(&outcome) || matches!(outcome.kind, EventKind::Rejection { .. }) {
-                    clear_pending_for_path(state, &outcome.path);
-                    rollback_inflight(state, &outcome.path);
-                }
-                Vec::new()
+            let mut effects = if newer_command_waits(state, &path) {
+                apply_incoming_event(state, *outcome, EventOrigin::OwnReply { send_id })
             } else {
-                apply_incoming_event(state, *outcome)
-            }
+                let mut mismatch = false;
+                if let Some(pending) = state.devices.pending.get_mut(&path) {
+                    if pending.correlation_id.as_ref().is_some_and(|id| id != &correlation_id) {
+                        mismatch = true;
+                    } else {
+                        pending.correlation_id = Some(correlation_id);
+                    }
+                }
+                if mismatch {
+                    apply_incoming_event(state, *outcome, EventOrigin::Stream)
+                } else if state.events.iter().any(|e| e.id == outcome.id) {
+                    // The stream may have delivered this event before the POST returned its ID.
+                    let handled_on_row = crate::devices::ui::observe_event(state, &outcome);
+                    if failed {
+                        if !handled_on_row {
+                            record_request_error_banner(state, &outcome);
+                        }
+                        clear_pending_for_path(state, &path);
+                    }
+                    Vec::new()
+                } else {
+                    apply_incoming_event(state, *outcome, EventOrigin::OwnReply { send_id })
+                }
+            };
+            let send_outcome = if failed {
+                SendOutcome::Failed {
+                    message: String::new(),
+                }
+            } else {
+                SendOutcome::Accepted
+            };
+            effects.extend(settle_device_send(state, path, send_id, send_outcome, false));
+            effects
         }
         Msg::ApprovalConfirmed {
             approval_id,
@@ -4227,96 +4216,118 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::TransportOffline(err) => {
-            if matches!(state.connection, SessionState::Demo | SessionState::SignedOut { .. } | SessionState::Connecting(ConnectAttempt::ReadingLocalToken { .. })) {
+            let was_form_open = state.connection().form_open();
+            let attempt = match state.connection() {
+                SessionState::Connecting(ConnectAttempt::Automatic { attempt, .. })
+                | SessionState::Offline {
+                    schedule: ReconnectSchedule::Scheduled { attempt, .. },
+                    ..
+                } => *attempt,
+                _ => 0,
+            };
+            let plain = describe(&err, display_host(&state.config.base_url));
+            let needs_new_token = err.needs_new_token();
+            let Some(mut effects) = state.advance_session(
+                SessionEvent::TransportOffline {
+                    problem: plain,
+                    transient: err.is_transient(),
+                    needs_new_token,
+                    delay_ms: reconnect_delay_ms(attempt),
+                },
+            ) else {
                 // Nothing is connected: a late failure from an abandoned attempt.
                 return Vec::new();
-            }
-            let plain = describe(&err, display_host(&state.config.base_url));
-            if state.connection.form_open() || err.needs_new_token() {
+            };
+            if was_form_open || needs_new_token {
                 // A failed first connection, or a token the hub no longer accepts: back to the
                 // Connect screen, with the reason beside the field to fix.
                 state.routine_ui.clear_hub_state();
-                state.connection = SessionState::SignedOut {
-                    local_hub: state.connection.local_hub().map(str::to_owned),
-                    notice: Some(plain.sentence()),
-                };
                 state.connect.address = TextEdit::new(&state.config.base_url);
-                if err.needs_new_token() {
+                if needs_new_token {
                     state.connect.token.clear();
                     state.config.token = None;
-                    if state.persist_connection {
-                        // A token the hub refuses must not be offered again on the next launch.
-                        return vec![Effect::ForgetConnection];
+                }
+            }
+            if !state.persist_connection {
+                effects.retain(|effect| !matches!(effect, Effect::ForgetConnection));
+            }
+            effects
+        }
+        Msg::RequestRefused {
+            path,
+            send_id,
+            message,
+        } => {
+            if let Some(id) = send_id {
+                if state.device_sends.in_flight_id(&path) != Some(id) {
+                    return Vec::new();
+                }
+                if !newer_command_waits(state, &path) {
+                    if is_routines_path(&path) {
+                        state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
+                        if state.dry_run.running() {
+                            state.dry_run = DryRunState::Idle;
+                        }
+                    } else {
+                        if !crate::devices::ui::observe_refusal(state, &path, &message) {
+                            state.last_error = Some(message.clone());
+                        }
+                        clear_pending_for_path(state, &path);
                     }
                 }
-                return Vec::new();
-            }
-            if !err.is_transient() {
-                state.routine_ui.cancel_in_flight();
-                state.connection = SessionState::Offline { problem: plain, schedule: ReconnectSchedule::None };
-                return Vec::new();
-            }
-            let attempt = match state.connection {
-                SessionState::Connecting(ConnectAttempt::Automatic { attempt, .. })
-                | SessionState::Offline { schedule: ReconnectSchedule::Scheduled { attempt, .. }, .. } => attempt,
-                _ => 0,
-            };
-            let delay_ms = reconnect_delay_ms(attempt);
-            state.session_generation += 1;
-            state.routine_ui.cancel_in_flight();
-            let generation = state.session_generation;
-            state.connection = SessionState::Offline {
-                problem: plain,
-                schedule: ReconnectSchedule::Scheduled { attempt: attempt.saturating_add(1), delay_ms, generation },
-            };
-            vec![Effect::ScheduleReconnect { delay_ms, generation }]
-        }
-        Msg::RequestRefused { path, message } => {
-            if newer_command_waits(state, &path) {
-                return Vec::new();
+                return settle_device_send(
+                    state,
+                    path,
+                    id,
+                    SendOutcome::Failed { message },
+                    false,
+                );
             }
             if is_routines_path(&path) {
                 // The hub refused to list or change routines for this token (a guest's):
                 // nothing changed, so no banner; Routines says why it is empty.
                 state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
-                if state.dry_run.running() { state.dry_run = DryRunState::Idle; }
-            } else {
-                if !crate::devices::ui::observe_refusal(state, &path, &message) {
-                    state.last_error = Some(message);
+                if state.dry_run.running() {
+                    state.dry_run = DryRunState::Idle;
                 }
-                // A refusal ends any compare-and-set hold on this device so the real state
-                // wins, and takes back the value the app showed before the hub answered.
-                clear_pending_for_path(state, &path);
-                rollback_inflight(state, &path);
+            } else if !crate::devices::ui::observe_refusal(state, &path, &message) {
+                state.last_error = Some(message);
             }
             Vec::new()
         }
-        Msg::RequestSettled { .. } => Vec::new(),
         Msg::RequestFailed {
             message,
-            rollback,
+            send,
             approval_id,
         } => {
-            if rollback.as_ref().is_some_and(|rb| newer_command_waits(state, &rb.path)) {
-                return Vec::new();
-            }
-            if !crate::devices::ui::observe_request_failed(state, rollback.as_ref()) {
-                match &rollback {
-                    // A switch or dimmer change that never got through is said on its own row.
-                    Some(rb) => row_failure(state, &rb.path, message),
-                    None => state.last_error = Some(message),
-                }
-            }
-            if let Some(rb) = rollback {
-                clear_pending_for_path(state, &rb.path);
-                rollback_inflight(state, &rb.path);
-            }
             if let Some(id) = approval_id
                 && let Some(item) = state.approvals.iter_mut().find(|a| a.ask.approval_id == id)
             {
                 item.submitting = false;
             }
-            Vec::new()
+            match send {
+                Some((path, send_id)) => {
+                    if state.device_sends.in_flight_id(&path) != Some(send_id) {
+                        return Vec::new();
+                    }
+                    let had_waiting = newer_command_waits(state, &path);
+                    let effects = settle_device_send(
+                        state,
+                        path.clone(),
+                        send_id,
+                        SendOutcome::Failed { message },
+                        true,
+                    );
+                    if !had_waiting {
+                        clear_pending_for_path(state, &path);
+                    }
+                    effects
+                }
+                None => {
+                    state.last_error = Some(message);
+                    Vec::new()
+                }
+            }
         }
     }
 }
@@ -4338,10 +4349,48 @@ pub fn dispatch(state: &mut State, msg: Msg, tx: &mut Tx) {
     }
     let handle = state.app_handle.clone();
     let config = state.config.clone();
-    run_effects(handle.as_ref(), &config, state.session_generation, effects);
+    run_effects(handle.as_ref(), &config, state.session_generation(), effects);
 }
 
-fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
+/// Where an incoming [`Event`] was delivered from, used to prove whether a rejection or adapter
+/// error belongs to this client's own in-flight request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOrigin {
+    Stream,
+    OwnReply { send_id: SendId },
+}
+
+fn record_request_error_banner(state: &mut State, event: &Event) {
+    if !asked_here(state, &event.path) {
+        return;
+    }
+    if let EventKind::Rejection { ref reason, .. } = event.kind {
+        state.last_error = Some(crate::hub_error::rejection_sentence(
+            &state.device_name(&event.path),
+            reason,
+            slow_change_at(state, &event.path),
+        ));
+    } else if is_adapter_error_response(event) {
+        let code = event
+            .payload
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("error");
+        let message = event
+            .payload
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the adapter could not carry out that request");
+        state.last_error = Some(crate::hub_error::device_failure_sentence(
+            &state.device_name(&event.path),
+            code,
+            message,
+            slow_change_at(state, &event.path),
+        ));
+    }
+}
+
+fn apply_incoming_event(state: &mut State, event: Event, origin: EventOrigin) -> Vec<Effect> {
     if state.events.iter().any(|e| e.id == event.id) {
         return Vec::new();
     }
@@ -4354,12 +4403,12 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
     } else {
         Vec::new()
     };
-    refresh.extend(apply_known_event(state, event));
+    refresh.extend(apply_known_event(state, event, origin));
     refresh
 }
 
 /// [`apply_incoming_event`] once the app knows whether the event's device is new.
-fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
+fn apply_known_event(state: &mut State, event: Event, origin: EventOrigin) -> Vec<Effect> {
     if event.path == crate::activity::TIME_ZONE_PATH
         && event.schema == crate::activity::TIME_ZONE_SCHEMA
         && matches!(event.kind, EventKind::Fact)
@@ -4397,73 +4446,64 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         // Adapter management traffic never becomes thing state and never raises the banner.
         effects = apply_management_response(state, &event);
     } else {
-        let unrelated = matches!(event.kind, EventKind::Response { .. } | EventKind::Rejection { .. })
-            && (newer_command_waits(state, &event.path)
-                || state.devices.pending.get(&event.path).is_some_and(|pending|
-                    pending.correlation_id.as_deref() != event.kind.correlation_id()));
-        if unrelated {
-            // Only the POST result or an approval identifies our request on this path.
-        } else if matches!(event.kind, EventKind::Rejection { .. }) && is_routines_path(&event.path) {
+        let is_reply = matches!(event.kind, EventKind::Response { .. } | EventKind::Rejection { .. });
+        let known_corr = state
+            .devices
+            .pending
+            .get(&event.path)
+            .and_then(|pending| pending.correlation_id.as_deref());
+        let correlated = is_reply
+            && !newer_command_waits(state, &event.path)
+            && match origin {
+                EventOrigin::OwnReply { send_id } => {
+                    state.device_sends.in_flight_id(&event.path) == Some(send_id)
+                        && known_corr.is_none_or(|id| event.kind.correlation_id() == Some(id))
+                }
+                EventOrigin::Stream => {
+                    known_corr.is_some_and(|id| event.kind.correlation_id() == Some(id))
+                }
+            };
+        let unrelated = is_reply && !correlated;
+        let correlated_send = match origin {
+            EventOrigin::OwnReply { send_id } if correlated => Some(send_id),
+            EventOrigin::OwnReply { .. } | EventOrigin::Stream => None,
+        };
+        if matches!(event.kind, EventKind::Rejection { .. }) && is_routines_path(&event.path) {
             // The hub refused to list or change routines for this token (a guest's): nothing
             // changed, so no banner; Routines says why it is empty.
             state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
-        } else if let EventKind::Rejection { ref reason, .. } = event.kind {
-            // Only a change this app asked for raises its banner: another app's or token's
-            // refused change is theirs to hear about.
-            if asked_here(state, &event.path) {
-                state.last_error = Some(crate::hub_error::rejection_sentence(
-                    &state.device_name(&event.path),
-                    reason,
-                    slow_change_at(state, &event.path),
-                ));
-            }
-            // A rejection ends any compare-and-set hold on this Thing so the real state wins.
+        } else if unrelated {
+            // Only our own POST result (or a correlation_id proven by it) identifies our request
+            // on this path; another client's SSE error must not drain our writes.
+        } else if matches!(event.kind, EventKind::Rejection { .. })
+            || is_adapter_error_response(&event)
+        {
+            // Only a correlated rejection or adapter error raises the banner, clears the
+            // compare-and-set hold, and rolls back the matching in-flight optimistic write.
+            record_request_error_banner(state, &event);
             clear_pending_for_path(state, &event.path);
-            // The bus answers a denied request with a synthetic rejection rather than an HTTP
-            // error, so this is the only place the optimistic value can be rolled back.
-            rollback_inflight(state, &event.path);
-        } else if is_adapter_error_response(&event) {
-            // A safety-critical adapter answers a command it could not carry through with a
-            // correlated `adapter.error@1` response, as for a door that never reported its end state,
-            // or reported an obstruction. That must never look like a successful move, so the
-            // optimistic value is rolled back and the reason is shown.
-            let code = event
-                .payload
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("error");
-            let message = event
-                .payload
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("the adapter could not carry out that request");
-            // A scene's or another app's change that failed is not this app's to report.
-            if asked_here(state, &event.path) {
-                state.last_error = Some(crate::hub_error::device_failure_sentence(
-                    &state.device_name(&event.path),
-                    code,
-                    message,
-                    slow_change_at(state, &event.path),
-                ));
+            if let Some(send_id) = correlated_send {
+                rollback_inflight(state, &event.path, send_id);
             }
-            clear_pending_for_path(state, &event.path);
-            rollback_inflight(state, &event.path);
         } else if matches!(event.kind, EventKind::Fact)
             && !event.schema.starts_with("grant.")
             && event.schema != "request.rejected@1"
         {
             if fact_confirms_pending(state, &event) {
-                if let Some(rollbacks) = state.inflight_rollbacks.get_mut(&event.path) {
-                    rollbacks.retain(|rb| rb.schema != event.schema);
-                    if rollbacks.is_empty() {
-                        state.inflight_rollbacks.remove(&event.path);
-                    }
-                }
+                let queue_effects = state.device_sends.step(QueueEvent::FactObserved {
+                    path: event.path.clone(),
+                    schema: event.schema.clone(),
+                    value: event.payload.clone(),
+                });
                 let key = (event.path.clone(), event.schema.clone());
+                if let Some(origin) = state.drag_origin.get_mut(&key) {
+                    *origin = Some(event.payload.clone());
+                }
                 let prev = state.values.insert(key, event.payload.clone());
                 if prev.as_ref() == Some(&event.payload) {
                     skip_timeline_dup = true;
                 }
+                let _ = apply_queue_effects(state, queue_effects, false);
             } else {
                 // A stale intermediate while a compare-and-set is in flight: recorded in the
                 // Timeline, but never allowed to bounce the control the person is holding.
@@ -4487,12 +4527,15 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 describe_approval_headline(&ask.principal, &ask.path, &ask.schema, req_payload.as_ref())
                     .replace(&human_thing_name(&ask.path), &state.device_name(&ask.path))
             };
-            // This app's own change is held: its row says so until someone answers.
-            if asked_by_me && !newer_command_waits(state, &ask.path)
+            // This app's own change may be held: keep the row's waiting label alive until our
+            // HTTP reply settles it, without binding `correlation_id`. `grant.ask@1` carries no
+            // client-minted request ID, so `(principal, path)` alone cannot prove ownership over
+            // another client sharing the same principal.
+            if asked_by_me
+                && !newer_command_waits(state, &ask.path)
                 && let Some(pending) = state.devices.pending.get_mut(&ask.path)
                 && pending.correlation_id.is_none()
             {
-                pending.correlation_id = Some(ask.correlation_id.clone());
                 pending.awaiting_approval = true;
             }
             if !state
@@ -4517,7 +4560,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             }
             // Who asked (a routine or a scene by its name), and what would change, in the hub's
             // words.
-            if state.connection.is_connected() {
+            if state.connection().is_connected() {
                 effects.push(Effect::LoadApprovals);
             }
             effects.extend(keep_clock(state));
@@ -4542,7 +4585,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             );
             state.resolved_approvals.truncate(MAX_RESOLVED_APPROVALS);
             // The hub's list, so anything else answered meanwhile leaves too.
-            if state.connection.is_connected() {
+            if state.connection().is_connected() {
                 effects.push(Effect::LoadApprovals);
             }
         }
@@ -4589,10 +4632,7 @@ fn slow_change_at(state: &State, path: &str) -> Option<crate::hub_error::SlowCha
     let thing = state.things.iter().find(|t| t.primary_path == path);
     let has_schema = |schema: &str| {
         state.latest_value(path, schema).is_some()
-            || state
-                .inflight_rollbacks
-                .get(path)
-                .is_some_and(|rollbacks| rollbacks.iter().any(|rb| rb.schema == schema))
+            || state.device_sends.has_schema(path, schema)
             || thing.is_some_and(|t| {
                 t.schemas_emitted.iter().any(|s| s == schema)
                     || t.schemas_accepted.iter().any(|s| s == schema)
@@ -4623,8 +4663,7 @@ fn slow_change_at(state: &State, path: &str) -> Option<crate::hub_error::SlowCha
 
 fn asked_here(state: &State, path: &str) -> bool {
     state.devices.pending.contains_key(path)
-        || state.inflight_rollbacks.contains_key(path)
-        || state.device_sends.contains_key(path)
+        || state.device_sends.is_busy(path)
         || state.pending_sets.keys().any(|(p, _)| p == path)
 }
 
@@ -4635,7 +4674,7 @@ pub const APPROVAL_WAIT_MS: u64 = 300_000;
 /// Schedules the next [`Msg::ClockTick`] while an approval is counting down: every second in
 /// its last minute and a half, else at most every 15 seconds.
 fn keep_clock(state: &mut State) -> Vec<Effect> {
-    if state.connection.is_demo() || state.clock_scheduled {
+    if state.connection().is_demo() || state.clock_scheduled {
         return Vec::new();
     }
     let Some(next) = state.approvals.iter().filter_map(|a| a.expires_ms).min() else {
@@ -4691,7 +4730,7 @@ impl State {
 
     /// The principal this app is signed in as, when connected.
     pub fn my_principal(&self) -> Option<&str> {
-        match &self.connection {
+        match self.connection() {
             SessionState::Connected { principal, .. } => Some(principal.as_str()),
             _ => None,
         }
@@ -4809,25 +4848,60 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
     state.approvals = next;
 }
 
+const SESSION_INTERRUPTED: &str =
+    "The connection to the hub changed before it answered. Try again.";
+
+/// Reconciles every UI sub-state whose replies are filtered by [`State::session_generation`].
+fn apply_invalidation(state: &mut State, invalidation: Invalidation) {
+    match invalidation {
+        Invalidation::DropInFlight { new_epoch: _ } => {
+            state.manage.cancel_in_flight(SESSION_INTERRUPTED);
+            state.devices.cancel_in_flight();
+            state.rooms.cancel_in_flight(SESSION_INTERRUPTED);
+            state.refresh_room_index();
+            state.routine_ui.cancel_in_flight();
+            // Restore uncommitted drag values first, then unconfirmed queued optimistic writes so
+            // `confirmed_base` always wins and offline views never present unconfirmed changes.
+            for (key, prior) in std::mem::take(&mut state.drag_origin) {
+                match prior {
+                    Some(value) => {
+                        state.values.insert(key, value);
+                    }
+                    None => {
+                        state.values.remove(&key);
+                    }
+                }
+            }
+            let queue_effects = state.device_sends.step(QueueEvent::SessionInvalidated);
+            let _ = apply_queue_effects(state, queue_effects, false);
+            state.pending_sets.clear();
+            state.error_logs.cancel_in_flight();
+            for approval in &mut state.approvals {
+                approval.submitting = false;
+            }
+            if state.dry_run.running() {
+                state.dry_run = DryRunState::Idle;
+            }
+        }
+        Invalidation::ClearHub { new_epoch: _ } => {
+            clear_hub_derived_state(state);
+        }
+    }
+}
+
 /// Starts a fresh connection attempt to `state.config`: leaves the demo, cancels any scheduled
 /// reconnect and forgets the previous hub's identity and problem.
-fn begin_connecting(state: &mut State) {
+fn begin_connecting(state: &mut State, clear_hub: bool) -> Vec<Effect> {
     state.persist_connection = true;
-    state.session_generation += 1;
-    state.routine_ui.cancel_in_flight();
-    state.connection = if state.connection.form_open() {
-        SessionState::Connecting(ConnectAttempt::Manual { local_hub: state.connection.local_hub().map(str::to_owned) })
-    } else {
-        SessionState::connecting()
-    };
+    state.advance_session(SessionEvent::BeginConnect { clear_hub }).unwrap_or_default()
 }
 
 fn is_current_error_logs_generation(state: &State, generation: u64) -> bool {
-    generation == state.session_generation && state.connection.is_connected()
+    state.session.accepts_raw(generation) && state.connection().is_connected()
 }
 
 fn maybe_load_error_logs(state: &mut State) -> Vec<Effect> {
-    if !state.connection.is_connected() || !state.may_manage_routines() {
+    if !state.connection().is_connected() || !state.may_manage_routines() {
         return Vec::new();
     }
     if state.error_logs.busy() || matches!(state.error_logs, ErrorLogsState::Loading | ErrorLogsState::Unavailable) {
@@ -4835,8 +4909,48 @@ fn maybe_load_error_logs(state: &mut State) -> Vec<Effect> {
     }
     state.error_logs = ErrorLogsState::Loading;
     vec![Effect::LoadErrorLogs {
-        generation: state.session_generation,
+        generation: state.session_generation(),
     }]
+}
+
+/// Clears live snapshot-derived data replaced on every [`Msg::SnapshotLoaded`] and hub switch.
+fn clear_snapshot_state(state: &mut State) {
+    state.values.clear();
+    state.events.clear();
+    state.approvals.clear();
+    state.resolved_approvals.clear();
+    state.adapters.clear();
+    state.flows.clear();
+    state.scenes.clear();
+    state.scene_inspector = SceneInspector::default();
+    state.scene_name = TextEdit::new("");
+    state.scene_removed.clear();
+    state.dry_run = DryRunState::default();
+    state.routine_proposal = None;
+    // The draft belonged to the previous session, so keeping it open would let a save
+    // re-synthesise a routine from nothing under the old id.
+    state.routine_ui.clear_hub_state();
+    state.routine_builder.open = false;
+    state.routine_builder.editing_id = None;
+    state.routine_builder.base_raw = None;
+    state.routine_builder.base_spec = None;
+    state.pending_sets.clear();
+    let _ = state.device_sends.step(QueueEvent::SessionInvalidated);
+    state.lock_confirm = None;
+    state.cover_confirm = None;
+    state.drag_origin.clear();
+    state.cover_drag.clear();
+    state.statistics.clear();
+    state.snapshots.clear();
+    state.maintenance_only = false;
+    state.error_logs = ErrorLogsState::Idle;
+    state.expanded_adapters.clear();
+    state.scene_activate_armed = None;
+    state.expanded_request_traces.clear();
+    state.timeline_frozen_head_id = None;
+    state.selected_event_id = None;
+    state.routines_status = None;
+    state.routines_live = false;
 }
 
 /// Drops everything derived from the hub the client was previously connected to.
@@ -4845,48 +4959,15 @@ fn maybe_load_error_logs(state: &mut State) -> Vec<Effect> {
 /// scenes, grants or adapter list under the new hub's name, and no stale fact may satisfy a
 /// lock precondition or a compare-and-set confirmation on the new hub.
 fn clear_hub_derived_state(state: &mut State) {
+    clear_snapshot_state(state);
     state.pair_qr_open = false;
     state.things.clear();
-    state.values.clear();
-    state.events.clear();
-    state.approvals.clear();
-    state.resolved_approvals.clear();
     state.grants.clear();
-    state.adapters.clear();
     state.schemas.clear();
-    state.flows.clear();
-    state.scenes.clear();
-    state.scene_inspector = SceneInspector::default();
-    state.scene_name = TextEdit::new("");
-    state.scene_removed.clear();
-    state.dry_run = DryRunState::default();
-    state.routine_proposal = None;
-    state.routine_ui.clear_hub_state();
-    state.routine_builder.open = false;
-    state.routine_builder.editing_id = None;
-    state.routine_builder.base_raw = None;
-    state.routine_builder.base_spec = None;
-    state.pending_sets.clear();
-    state.inflight_rollbacks.clear();
-    state.lock_confirm = None;
-    state.cover_confirm = None;
-    state.drag_origin.clear();
-    state.cover_drag.clear();
-    state.statistics.clear();
-    state.snapshots.clear();
-    state.maintenance_only = false;
     state.devices.clear_hub_state();
     state.manage.clear_hub_state();
     state.rooms.clear_hub_state();
-    state.error_logs = ErrorLogsState::Idle;
-    state.expanded_adapters.clear();
-    state.scene_activate_armed = None;
-    state.expanded_request_traces.clear();
-    state.timeline_frozen_head_id = None;
-    state.selected_event_id = None;
     state.selected_room = None;
-    state.routines_status = None;
-    state.routines_live = false;
 }
 
 /// Advances every compare-and-set hold by one state update.
@@ -4922,7 +5003,12 @@ fn tick_pending(state: &mut State) {
     }
 }
 
-/// Restores the pre-drag values stashed for `path`, if any remain.
+/// Restores the visible values behind a cancelled or expired uncommitted drag on `path`.
+///
+/// Unlike session invalidation (which restores the confirmed base directly from `drag_origin` and
+/// drops queued sends), ordinary gesture cancellation reveals the latest outstanding optimistic
+/// write from `device_sends` when one is still active, falling back to the stashed confirmed
+/// origin otherwise.
 fn restore_drag_origin(state: &mut State, path: &str) {
     let keys: Vec<(String, String)> = state
         .drag_origin
@@ -4931,14 +5017,20 @@ fn restore_drag_origin(state: &mut State, path: &str) {
         .cloned()
         .collect();
     for key in keys {
-        match state.drag_origin.remove(&key) {
-            Some(Some(previous)) => {
+        let Some(confirmed) = state.drag_origin.remove(&key) else {
+            continue;
+        };
+        let restored = state
+            .device_sends
+            .visible_or(&key.0, &key.1, confirmed.as_ref())
+            .cloned();
+        match restored {
+            Some(previous) => {
                 state.values.insert(key, previous);
             }
-            Some(None) => {
+            None => {
                 state.values.remove(&key);
             }
-            None => {}
         }
     }
 }
@@ -4980,14 +5072,22 @@ fn is_routines_path(path: &str) -> bool {
 /// not get through ([`Msg::RequestFailed`]). `message` is `err` told for a person.
 pub fn request_failed(
     path: &str,
+    send_id: Option<SendId>,
     err: &crate::hub_error::HubError,
     message: String,
-    rollback: Option<OptimisticRollback>,
 ) -> Msg {
     if matches!(err, crate::hub_error::HubError::Forbidden { .. }) {
-        Msg::RequestRefused { path: path.to_owned(), message }
+        Msg::RequestRefused {
+            path: path.to_owned(),
+            send_id,
+            message,
+        }
     } else {
-        Msg::RequestFailed { message, rollback, approval_id: None }
+        Msg::RequestFailed {
+            message,
+            send: send_id.map(|id| (path.to_owned(), id)),
+            approval_id: None,
+        }
     }
 }
 
@@ -5006,7 +5106,11 @@ pub fn management_request_failed(
                 req_id: Some(req_id),
                 message: ROUTINES_NOT_ALLOWED.to_owned(),
             },
-            None => Msg::RequestRefused { path: body.path.clone(), message },
+            None => Msg::RequestRefused {
+                path: body.path.clone(),
+                send_id: None,
+                message,
+            },
         }
     } else {
         Msg::ManagementRequestFailed { req_id, message }
@@ -5018,32 +5122,103 @@ fn clear_pending_for_path(state: &mut State, path: &str) {
 }
 
 fn newer_command_waits(state: &State, path: &str) -> bool {
-    state.device_sends.get(path).is_some_and(|queue| !queue.is_empty())
+    state.device_sends.has_waiting(path)
 }
 
-/// Restores the values an in-flight optimistic write put on `path`, unless the server has
-/// already spoken with something newer.
-fn rollback_inflight(state: &mut State, path: &str) {
-    let Some(rollbacks) = state.inflight_rollbacks.remove(path) else {
-        return;
-    };
-    for rb in rollbacks {
-        let key = (rb.path.clone(), rb.schema.clone());
-        let superseded = state
-            .values
-            .get(&key)
-            .is_some_and(|current| Some(current) != rb.optimistic.as_ref());
-        if !superseded {
-            match rb.previous {
-                Some(prev) => {
-                    state.values.insert(key, prev);
+/// Enqueues a device request through [`DeviceSendQueues`], dispatching it immediately only when
+/// the device has no earlier request in flight.
+pub(crate) fn enqueue_device_request(
+    state: &mut State,
+    body: SubmitRequestBody,
+    writes: Vec<OptimisticWrite>,
+    row_scoped: bool,
+) -> Vec<Effect> {
+    let queue_effects = state.device_sends.step(QueueEvent::Enqueue {
+        body,
+        writes,
+        row_scoped,
+    });
+    apply_queue_effects(state, queue_effects, false)
+}
+
+fn settle_device_send(
+    state: &mut State,
+    path: String,
+    id: SendId,
+    outcome: SendOutcome,
+    report_failure: bool,
+) -> Vec<Effect> {
+    let queue_effects = state
+        .device_sends
+        .step(QueueEvent::Settled { path, id, outcome });
+    apply_queue_effects(state, queue_effects, report_failure)
+}
+
+fn apply_queue_effects(
+    state: &mut State,
+    queue_effects: Vec<QueueEffect>,
+    report_failure: bool,
+) -> Vec<Effect> {
+    let mut out = Vec::new();
+    for effect in queue_effects {
+        match effect {
+            QueueEffect::Dispatch { id, body } => {
+                out.push(Effect::SendRequest { id, body });
+            }
+            QueueEffect::RestoreValue {
+                path,
+                schema,
+                value,
+            } => {
+                let key = (path, schema);
+                match value {
+                    Some(prev) => {
+                        state.values.insert(key, prev);
+                    }
+                    None => {
+                        state.values.remove(&key);
+                    }
                 }
-                None => {
-                    state.values.remove(&key);
+            }
+            QueueEffect::ConfirmedBaseUpdated {
+                path,
+                schema,
+                value,
+            } => {
+                if let Some(origin) = state.drag_origin.get_mut(&(path, schema)) {
+                    *origin = value;
+                }
+            }
+            QueueEffect::ReportFailure {
+                path,
+                message,
+                row_scoped,
+            } => {
+                if !report_failure {
+                    continue;
+                }
+                if row_scoped {
+                    if !crate::devices::ui::observe_request_failed(state, &path) {
+                        // A switch or dimmer change that never got through is said on its own row.
+                        row_failure(state, &path, message);
+                    }
+                } else {
+                    state.last_error = Some(message);
                 }
             }
         }
     }
+    out
+}
+
+/// Restores the confirmed base for our own rejected in-flight request before
+/// [`settle_device_send`] closes its slot.
+fn rollback_inflight(state: &mut State, path: &str, id: SendId) {
+    let queue_effects = state.device_sends.step(QueueEvent::RollbackInFlight {
+        path: path.to_owned(),
+        id,
+    });
+    let _ = apply_queue_effects(state, queue_effects, false);
 }
 
 /// True for a correlated adapter error response (`adapter.error@1` with `ok: false`).
@@ -5125,47 +5300,33 @@ fn row_offline(state: &mut State, path: &str) {
     row_failure(state, path, sentence);
 }
 
-/// A rollback that only names the device, so a transport failure lands on its row without
-/// overwriting anything the hub reported.
-fn row_rollback(state: &State, path: &str, schema: &str) -> OptimisticRollback {
-    OptimisticRollback {
-        path: path.to_owned(),
-        schema: schema.to_owned(),
-        previous: state.latest_value(path, schema).cloned(),
-        optimistic: None,
-    }
-}
-
 fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effect> {
     if state.showing_stale_state() {
         row_offline(state, &path);
         return Vec::new();
     }
     let payload = json!({ "locked": locked });
-    if state.connection.is_connected() {
+    if state.connection().is_connected() {
         let schema = request_schema(state, &path, &["lock", "lock.command"], "lock@1");
         let payload = if schema == "lock.command.request@1" {
             json!({"action": if locked { "lock" } else { "unlock" }})
         } else {
             payload
         };
-        let rollback = row_rollback(state, &path, "lock@1");
         let action = if locked {
             crate::devices::command::DeviceAction::Lock
         } else {
             crate::devices::command::DeviceAction::Unlock
         };
         state.devices.mark_pending(&path, action);
-        vec![Effect::SendRequest {
-            body: SubmitRequestBody {
-                path,
-                schema,
-                payload,
-                deadline_ms: state.request_deadline(true, DEFAULT_REQUEST_DEADLINE_MS),
-                caused_by: None,
-            },
-            rollback: Some(rollback),
-        }]
+        let body = SubmitRequestBody {
+            path,
+            schema,
+            payload,
+            deadline_ms: state.request_deadline(true, DEFAULT_REQUEST_DEADLINE_MS),
+            caused_by: None,
+        };
+        enqueue_device_request(state, body, Vec::new(), true)
     } else {
         state
             .values
@@ -5667,7 +5828,7 @@ fn apply_management_answer(state: &mut State, req_id: FlowReqId, outcome: Event)
             }
         }
     };
-    effects.extend(apply_incoming_event(state, outcome));
+    effects.extend(apply_incoming_event(state, outcome, EventOrigin::Stream));
     effects
 }
 
@@ -6719,7 +6880,7 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
     }
     let clamped = (f64::from(position.clamp(0.0, 1.0)) * 100.0).round() / 100.0;
     let (target_schema, req_payload) = cover_request_payload(state, &path, clamped);
-    if !state.connection.is_connected() {
+    if !state.connection().is_connected() {
         let label = if clamped <= 0.01 { "closed" } else { "open" };
         state.values.insert(
             (path.clone(), fact_schema(&target_schema)),
@@ -6739,25 +6900,22 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             optimistic: None,
         },
     );
-    let rollback = row_rollback(state, &path, &fact_schema(&target_schema));
     let pct = (clamped * 100.0).round() as u32;
     state
         .devices
         .mark_pending(&path, crate::devices::command::DeviceAction::MoveCover(pct));
-    vec![Effect::SendRequest {
-        body: SubmitRequestBody {
-            path,
-            schema: target_schema.to_owned(),
-            payload: req_payload,
-            deadline_ms: state.request_deadline(true, COVER_REQUEST_DEADLINE_MS),
-            caused_by: None,
-        },
-        rollback: Some(rollback),
-    }]
+    let body = SubmitRequestBody {
+        path,
+        schema: target_schema.to_owned(),
+        payload: req_payload,
+        deadline_ms: state.request_deadline(true, COVER_REQUEST_DEADLINE_MS),
+        caused_by: None,
+    };
+    enqueue_device_request(state, body, Vec::new(), true)
 }
 
 pub(crate) fn push_local_preview_event(state: &mut State, path: &str, schema: &str, payload: Value) {
-    if !state.connection.is_demo() {
+    if !state.connection().is_demo() {
         return;
     }
     let idx = state.events.len() + 1;
@@ -7277,18 +7435,18 @@ mod tests {
         let mut state = connected_state();
         assert!(update(&mut state, Msg::SubmitConnect).is_empty());
         update(&mut state, Msg::TransportOffline(HubError::Unreachable));
-        let generation = state.session_generation;
-        assert!(state.connection.problem().is_some());
+        let generation = state.session_generation();
+        assert!(state.connection().problem().is_some());
         for action in [Msg::ExploreDemo, Msg::SignOut] {
             update(&mut state, action);
-            let before = state.connection.clone();
-            assert!(state.connection.problem().is_none());
+            let before = state.connection().clone();
+            assert!(state.connection().problem().is_none());
             assert!(update(&mut state, Msg::ReconnectDue(generation)).is_empty());
             assert!(update(&mut state, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot()))).is_empty());
             update(&mut state, Msg::LocalHubProblem("Late reply".into()));
             let config = ConnectionConfig { base_url: DEFAULT_HUB_URL.into(), token: Some("test".into()) };
             assert!(update(&mut state, Msg::LocalHubSignIn(config)).is_empty());
-            assert_eq!(state.connection, before);
+            assert_eq!(state.connection(), &before);
         }
     }
 
@@ -7307,26 +7465,26 @@ mod tests {
             Msg::Session { generation, msg: Box::new(msg) }
         }
         let mut state = connected_state();
-        let old = state.session_generation;
+        let old = state.session_generation();
         // Switching to another hub starts a new session generation.
         let config = ConnectionConfig { base_url: "http://192.0.2.30:8787".into(), token: Some("next".into()) };
         let fx = update(&mut state, Msg::SignInLink(config));
-        let current = state.session_generation;
+        let current = state.session_generation();
         assert_ne!(old, current);
         assert_eq!(fx, vec![Effect::Bootstrap { generation: current }]);
-        let connecting = state.connection.clone();
+        let connecting = state.connection().clone();
 
         // The old hub's stream and bootstrap can no longer land.
         assert!(update(&mut state, tagged(old, Msg::EventReceived(Box::new(fact("ev-old"))))).is_empty());
         assert!(state.events.is_empty() && state.values.is_empty());
         assert!(update(&mut state, tagged(old, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot())))).is_empty());
         assert!(update(&mut state, tagged(old, Msg::TransportOffline(HubError::StreamEnded))).is_empty());
-        assert_eq!(state.connection, connecting);
+        assert_eq!(state.connection(), &connecting);
 
         // The current bootstrap connects and opens the stream for the next generation.
         let fx = update(&mut state, tagged(current, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot()))));
-        assert!(state.connection.is_connected());
-        let live = state.session_generation;
+        assert!(state.connection().is_connected());
+        let live = state.session_generation();
         assert_eq!(fx[0], Effect::StartSse { generation: live });
 
         // Only the live stream's events and failures count.
@@ -7334,7 +7492,7 @@ mod tests {
         assert!(update(&mut state, tagged(current, Msg::EventReceived(Box::new(fact("ev-bootstrap-gen"))))).is_empty());
         assert_eq!((state.events.len(), state.values.len()), before);
         assert!(update(&mut state, tagged(current, Msg::TransportOffline(HubError::StreamEnded))).is_empty());
-        assert!(state.connection.is_connected());
+        assert!(state.connection().is_connected());
         update(&mut state, tagged(live, Msg::EventReceived(Box::new(fact("ev-live")))));
         assert_ne!((state.events.len(), state.values.len()), before);
 
@@ -7342,7 +7500,7 @@ mod tests {
         update(&mut state, Msg::SignOut);
         let fx = update(&mut state, tagged(live, Msg::TransportOffline(HubError::StreamEnded)));
         assert!(fx.is_empty());
-        assert!(matches!(state.connection, SessionState::SignedOut { notice: None, .. }));
+        assert!(matches!(state.connection(), SessionState::SignedOut { notice: None, .. }));
     }
 
     #[test]
@@ -7363,10 +7521,10 @@ mod tests {
         s.connect.address = TextEdit::new("http://192.0.2.40:8787");
         s.connect.token = TextEdit::new("mine");
         update(&mut s, Msg::SubmitConnect);
-        assert!(matches!(s.connection, SessionState::Connecting(_)));
+        assert!(matches!(s.connection(), SessionState::Connecting(_)));
         let fx = update(&mut s, Msg::OpenUrl("wrath://connect#url=http%3A%2F%2F192.0.2.99%3A8787&token=evil".into()));
         assert!(fx.is_empty());
-        assert!(matches!(s.connection, SessionState::Connecting(_)));
+        assert!(matches!(s.connection(), SessionState::Connecting(_)));
         assert_eq!(s.config.base_url, "http://192.0.2.40:8787");
     }
 
@@ -7383,16 +7541,16 @@ mod tests {
         assert!(!s.connect.scanning);
         // Invalid QR shows a helpful notice.
         update(&mut s, Msg::QrScanned(Ok(Some("not-a-wrath-qr".into()))));
-        assert!(s.connection.notice().unwrap().contains("Wrath sign-in link"));
+        assert!(s.connection().notice().unwrap().contains("Wrath sign-in link"));
         // Camera denied surfaces the error message.
         update(&mut s, Msg::QrScanned(Err("Camera access is turned off.".into())));
-        assert_eq!(s.connection.notice(), Some("Camera access is turned off."));
+        assert_eq!(s.connection().notice(), Some("Camera access is turned off."));
         // External OpenUrl while signed out prefills the form without auto-connecting.
         let fx = update(&mut s, Msg::OpenUrl("wrath://connect#url=http%3A%2F%2F192.0.2.20%3A8787&token=prefill".into()));
         assert!(fx.is_empty());
         assert_eq!(s.connect.address.text, "http://192.0.2.20:8787");
         assert_eq!(s.connect.token.text, "prefill");
-        assert!(s.connection.notice().unwrap().contains("192.0.2.20:8787"));
+        assert!(s.connection().notice().unwrap().contains("192.0.2.20:8787"));
         // Valid scanned link starts connecting with that hub and token.
         let fx = update(&mut s, Msg::QrScanned(Ok(Some("http://192.0.2.10:8787/#token=secret123".into()))));
         assert!(fx.iter().any(|e| matches!(e, Effect::Bootstrap { .. })));
@@ -7452,15 +7610,12 @@ mod tests {
     }
 
     fn connected_state() -> State {
-        State {
-            connection: SessionState::Connected {
-                hub_info: None,
-                bus_id: "bus-1".to_owned(),
-                principal: "/principals/root".to_owned(),
-                grant_epoch: 1,
-            },
-            ..State::default()
-        }
+        State::default().with_session(SessionState::Connected {
+            hub_info: None,
+            bus_id: "bus-1".to_owned(),
+            principal: "/principals/root".to_owned(),
+            grant_epoch: 1,
+        })
     }
 
     fn management_event(id: &str, schema: &str, payload: Value) -> Event {
@@ -7557,15 +7712,7 @@ mod tests {
 
     #[test]
     fn toggle_switch_emits_request_and_rolls_back_on_failure() {
-        let mut s = State {
-            connection: SessionState::Connected {
-                hub_info: None,
-                bus_id: "bus-1".to_owned(),
-                principal: "/principals/root".to_owned(),
-                grant_epoch: 1,
-            },
-            ..State::default()
-        };
+        let mut s = connected_state();
         let effects = update(
             &mut s,
             Msg::ToggleSwitch {
@@ -7578,10 +7725,10 @@ mod tests {
             Some(&json!({ "on": true }))
         );
         assert_eq!(effects.len(), 1);
-        let rollback = match &effects[0] {
-            Effect::SendRequest { body, rollback } => {
+        let send = match &effects[0] {
+            Effect::SendRequest { id, body } => {
                 assert_eq!(body.path, "/home/kitchen/counter");
-                rollback.clone()
+                (body.path.clone(), *id)
             }
             other => panic!("expected SendRequest, got {other:?}"),
         };
@@ -7589,7 +7736,7 @@ mod tests {
             &mut s,
             Msg::RequestFailed {
                 message: "denied".to_owned(),
-                rollback,
+                send: Some(send),
                 approval_id: None,
             },
         );
@@ -7616,15 +7763,7 @@ mod tests {
     }
 
     fn connected_with_cover(path: &str) -> State {
-        let mut s = State {
-            connection: SessionState::Connected {
-                hub_info: None,
-                bus_id: "bus-1".to_owned(),
-                principal: "/principals/root".to_owned(),
-                grant_epoch: 1,
-            },
-            ..State::default()
-        };
+        let mut s = connected_state();
         s.things.push(cover_thing(path));
         s.refresh_room_index();
         s
@@ -7670,8 +7809,9 @@ mod tests {
         const { assert!(APPROVAL_WAIT_MS >= SAFETY_CONFIRM_BUDGET_MS) };
     }
 
-    fn answered(event: Event) -> Msg {
+    fn answered(state: &State, event: Event) -> Msg {
         Msg::RequestAnswered {
+            send_id: state.device_sends.in_flight_id(&event.path).expect("in-flight request"),
             correlation_id: event.kind.correlation_id().unwrap().to_owned(),
             outcome: Box::new(event),
         }
@@ -7683,7 +7823,8 @@ mod tests {
         s.values.insert((path.to_owned(), "cover@1".to_owned()), json!({ "position": 1.0, "state": "open" }));
         let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
         let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
-        let _ = update(&mut s, answered(answer));
+        let msg = answered(&s, answer);
+        let _ = update(&mut s, msg);
         assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
         s.devices.failures.get(path).cloned()
     }
@@ -7732,7 +7873,8 @@ mod tests {
             correlation_id: "0196a1ee-0000-7000-8000-0000000000c3".to_owned(),
             reason: json!({ "code": "timeout" }),
         };
-        let _ = update(&mut s, answered(late.clone()));
+        let msg = answered(&s, late.clone());
+        let _ = update(&mut s, msg);
         assert_eq!(
             s.devices.failures.get(path).map(String::as_str),
             Some("Main Door may still be moving. Check it before trying again.")
@@ -7746,7 +7888,8 @@ mod tests {
         let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
         s.devices.pending.clear();
         assert!(asked_here(&s, path));
-        let _ = update(&mut s, Msg::EventReceived(Box::new(late)));
+        let msg = answered(&s, late);
+        let _ = update(&mut s, msg);
         assert_eq!(
             s.last_error.as_deref(),
             Some("Main Door may still be moving. Check it before trying again.")
@@ -7801,28 +7944,25 @@ mod tests {
         ];
         for (path, schema, expected) in device_cases {
             for code in codes {
-                let mut s = State {
-                    connection: SessionState::Connected {
-                        hub_info: None,
-                        bus_id: "home".to_owned(),
-                        principal: "/principals/owner".to_owned(),
-                        grant_epoch: 1,
-                    },
-                    ..State::default()
-                };
-                s.inflight_rollbacks.insert(
-                    (*path).to_owned(),
-                    vec![OptimisticRollback {
+                let mut s = State::default().with_session(SessionState::Connected {
+                    hub_info: None,
+                    bus_id: "home".to_owned(),
+                    principal: "/principals/owner".to_owned(),
+                    grant_epoch: 1,
+                });
+                let _ = s.device_sends.step(QueueEvent::Enqueue {
+                    body: SubmitRequestBody {
                         path: (*path).to_owned(),
                         schema: (*schema).to_owned(),
-                        previous: None,
-                        optimistic: None,
-                    }],
-                );
-                let _ = update(
-                    &mut s,
-                    Msg::EventReceived(Box::new(adapter_error_event("ev-s1", path, code, "x"))),
-                );
+                        payload: json!({}),
+                        deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+                        caused_by: None,
+                    },
+                    writes: Vec::new(),
+                    row_scoped: true,
+                });
+                let msg = answered(&s, adapter_error_event("ev-s1", path, code, "x"));
+                let _ = update(&mut s, msg);
                 assert_eq!(
                     s.last_error.as_deref(),
                     Some(*expected),
@@ -8059,10 +8199,10 @@ mod tests {
         let key = (path.to_owned(), "switch@1".to_owned());
         s.values.insert(key.clone(), json!({"on":false}));
         let effects = update(&mut s, Msg::SetDimmer { path: path.into(), level: 0.01, commit: true });
-        let [Effect::SendRequest { body, rollback }] = effects.as_slice() else { panic!() };
+        let [Effect::SendRequest { id, body }] = effects.as_slice() else { panic!() };
         assert_eq!(body.schema, "brightness.request@1");
         assert_eq!(body.payload, json!({"level":1}));
-        let _ = update(&mut s, Msg::RequestFailed { message: "offline".into(), rollback: rollback.clone(), approval_id: None });
+        let _ = update(&mut s, Msg::RequestFailed { message: "offline".into(), send: Some((body.path.clone(), *id)), approval_id: None });
         assert_eq!(s.values[&key], json!({"on":false}));
         assert!(s.latest_value(path, "brightness@1").is_none());
         let effects = send_lock_request(&mut s, path.into(), false);
@@ -8107,7 +8247,7 @@ mod tests {
         );
         let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
         let effects = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
-        let Some(Effect::SendRequest { body, rollback }) = effects
+        let Some(Effect::SendRequest { id, body }) = effects
             .into_iter()
             .find(|effect| matches!(effect, Effect::SendRequest { body, .. } if body.path == path))
         else {
@@ -8115,7 +8255,7 @@ mod tests {
         };
         let err = refusal_403();
         let message = crate::hub_error::describe(&err, "127.0.0.1:8787").sentence();
-        let _ = update(&mut s, request_failed(&body.path, &err, message, rollback));
+        let _ = update(&mut s, request_failed(&body.path, Some(id), &err, message));
         assert_eq!(s.devices.failures.get(path).map(String::as_str), Some(HUB_REFUSAL));
         assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
         assert!(s.devices.pending.is_empty());
@@ -8133,7 +8273,7 @@ mod tests {
         let mut s = connected_with_cover("/home/garage/main-door");
         let err = refusal_403();
         let message = crate::hub_error::describe(&err, "127.0.0.1:8787").sentence();
-        let _ = update(&mut s, request_failed("/home/garage/main-door", &err, message, None));
+        let _ = update(&mut s, request_failed("/home/garage/main-door", None, &err, message));
         assert_eq!(s.last_error.as_deref(), Some(HUB_REFUSAL));
     }
 
@@ -8142,7 +8282,7 @@ mod tests {
     fn a_failure_that_is_not_a_refusal_stays_a_request_failure() {
         let err = crate::hub_error::HubError::Unreachable;
         assert!(matches!(
-            request_failed("/home/garage/main-door", &err, "x".to_owned(), None),
+            request_failed("/home/garage/main-door", None, &err, "x".to_owned()),
             Msg::RequestFailed { .. }
         ));
         assert!(matches!(
@@ -8185,15 +8325,16 @@ mod tests {
                 position: 0.0,
             },
         );
-        let _ = update(
-            &mut s,
-            answered(adapter_error_event(
+        let msg = answered(
+            &s,
+            adapter_error_event(
                 "ev-confirm-timeout",
                 path,
                 "confirmation_timeout",
                 "command was accepted but the requested end state was never observed",
-            )),
+            ),
         );
+        let _ = update(&mut s, msg);
 
         let row = s.devices.failures.get(path).map(String::as_str);
         assert_eq!(
@@ -8218,15 +8359,7 @@ mod tests {
 
     #[test]
     fn critical_lock_does_not_optimistically_unlock_when_connected() {
-        let mut s = State {
-            connection: SessionState::Connected {
-                hub_info: None,
-                bus_id: "bus-1".to_owned(),
-                principal: "/principals/root".to_owned(),
-                grant_epoch: 1,
-            },
-            ..State::default()
-        };
+        let mut s = connected_state();
         let effects = update(
             &mut s,
             Msg::RequestLock {
@@ -8243,7 +8376,7 @@ mod tests {
 
     #[test]
     fn snapshot_loaded_clears_preview_fixtures_and_starts_sse() {
-        let mut s = State { connection: SessionState::connecting(), ..State::default() };
+        let mut s = State::default().with_session(SessionState::connecting());
         let effects = update(
             &mut s,
             Msg::SnapshotLoaded(Box::new(ServerSnapshot {
@@ -8263,7 +8396,7 @@ mod tests {
                 },
             })),
         );
-        assert!(!s.connection.is_demo());
+        assert!(!s.connection().is_demo());
         assert!(s.values.is_empty());
         assert!(s.events.is_empty());
         assert!(s.approvals.is_empty());
@@ -8271,7 +8404,7 @@ mod tests {
         assert!(s.scenes.is_empty());
         assert!(!s.routines_live);
         assert_eq!(effects.len(), 6);
-        assert_eq!(effects[0], Effect::StartSse { generation: s.session_generation });
+        assert_eq!(effects[0], Effect::StartSse { generation: s.session_generation() });
         assert!(
             effects[3..5].iter().all(|e| matches!(e, Effect::Admin(c) if c.path == "/v1/devices" || c.path == "/v1/rooms")),
             "each device's room and the rooms come from the hub"
@@ -8825,24 +8958,23 @@ mod tests {
         s.devices.failures.insert(lamp.to_owned(), "Counter didn't respond.".to_owned());
         let effects = update(&mut s, Msg::ToggleSwitch { path: lamp.to_owned(), on: true });
         assert!(!s.devices.failures.contains_key(lamp), "a new press replaces the old sentence");
-        let [Effect::SendRequest { rollback, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        let [Effect::SendRequest { id, body }] = effects.as_slice() else { panic!("{effects:?}") };
         let _ = update(
             &mut s,
-            Msg::RequestFailed { message: "Can't reach your hub.".to_owned(), rollback: rollback.clone(), approval_id: None },
+            Msg::RequestFailed { message: "Can't reach your hub.".to_owned(), send: Some((body.path.clone(), *id)), approval_id: None },
         );
         assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
         assert_eq!(s.devices.failures.get(lamp).map(String::as_str), Some("Can't reach your hub."));
         assert_eq!(s.latest_value(lamp, "switch@1"), Some(&json!({ "on": false })));
-        let _ = update(&mut s, Msg::RequestSettled { path: lamp.to_owned() });
 
         let ceiling = "/home/living/ceiling";
         s.devices.failures.insert(ceiling.to_owned(), "Ceiling didn't respond.".to_owned());
         let effects = update(&mut s, Msg::SetDimmer { path: ceiling.to_owned(), level: 0.4, commit: true });
         assert!(!s.devices.failures.contains_key(ceiling));
-        let [Effect::SendRequest { rollback, .. }] = effects.as_slice() else { panic!("{effects:?}") };
+        let [Effect::SendRequest { id, body }] = effects.as_slice() else { panic!("{effects:?}") };
         let _ = update(
             &mut s,
-            Msg::RequestFailed { message: "Can't reach your hub.".to_owned(), rollback: rollback.clone(), approval_id: None },
+            Msg::RequestFailed { message: "Can't reach your hub.".to_owned(), send: Some((body.path.clone(), *id)), approval_id: None },
         );
         assert_eq!(s.last_error, None);
         assert_eq!(s.devices.failures.get(ceiling).map(String::as_str), Some("Can't reach your hub."));
@@ -9339,11 +9471,12 @@ mod tests {
         let mut earlier = rejection.clone();
         earlier.id = "earlier".into();
         earlier.kind = EventKind::Rejection { correlation_id: "earlier".into(), reason: json!("busy") };
-        let _ = update(&mut s, answered(earlier));
+        let earlier_msg = answered(&s, earlier);
+        let sends = update(&mut s, earlier_msg);
         assert!(s.is_settling("/home/living/ceiling", "brightness@1"));
-        let sends = update(&mut s, Msg::RequestSettled { path: rejection.path.clone() });
         assert!(matches!(sends.as_slice(), [Effect::SendRequest { .. }]));
-        let _ = update(&mut s, answered(rejection));
+        let rejection_msg = answered(&s, rejection);
+        let _ = update(&mut s, rejection_msg);
         assert!(!s.is_settling("/home/living/ceiling", "brightness@1"));
         assert!(s.last_error.is_some());
     }

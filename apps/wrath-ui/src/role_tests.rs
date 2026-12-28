@@ -39,15 +39,12 @@ fn signed_in_as(role: &str) -> State {
             grant("approve", "/**", any, "deny"),
         ],
     };
-    let mut s = State {
-        connection: SessionState::Connected {
-            hub_info: None,
-            bus_id: "home".to_owned(),
-            principal: format!("/principals/{role}"),
-            grant_epoch: 1,
-        },
-        ..State::default()
-    };
+    let mut s = State::default().with_session(SessionState::Connected {
+        hub_info: None,
+        bus_id: "home".to_owned(),
+        principal: format!("/principals/{role}"),
+        grant_epoch: 1,
+    });
     s.grants = grants;
     s
 }

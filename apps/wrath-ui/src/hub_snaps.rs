@@ -34,12 +34,12 @@ fn start(s: &mut State, dark: bool, principal: &str) {
     *s = State::default();
     s.color_scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
     s.approvals.clear();
-    s.connection = SessionState::Connected {
+    s.reset_session(SessionState::Connected {
         hub_info: None,
         bus_id: "home".to_owned(),
         principal: principal.to_owned(),
         grant_epoch: 1,
-    };
+    });
     s.clock_ms = NOW_MS;
     // A home far from UTC: every time on screen is the home's.
     s.home_zone = Some(crate::activity::HomeZone { name: Some("Pacific/Kiritimati".to_owned()), offset_now: 840, offsets: Vec::new() });

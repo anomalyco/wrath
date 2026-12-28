@@ -18,15 +18,12 @@ use crate::state::{
 };
 
 fn connected() -> State {
-    State {
-        connection: SessionState::Connected {
-            hub_info: None,
-            bus_id: "bus-1".to_owned(),
-            principal: "/principals/root".to_owned(),
-            grant_epoch: 1,
-        },
-        ..State::default()
-    }
+    State::default().with_session(SessionState::Connected {
+        hub_info: None,
+        bus_id: "bus-1".to_owned(),
+        principal: "/principals/root".to_owned(),
+        grant_epoch: 1,
+    })
 }
 
 fn hub_event(schema: &str, payload: Value) -> Event {
@@ -152,10 +149,8 @@ fn daytime_and_dark_are_checked_by_the_hub_from_the_sun() {
 
 #[test]
 fn a_weekday_sunrise_with_a_daytime_check_and_a_scene_saves_and_reads_back_unchanged() {
-    let mut s = State {
-        scenes: evening_scene(),
-        ..connected()
-    };
+    let mut s = connected();
+    s.scenes = evening_scene();
     let _ = update(&mut s, Msg::OpenNewRoutine);
     let _ = update(&mut s, Msg::SetRoutineTriggerKind(TriggerKind::Sunrise));
     let _ = update(&mut s, Msg::Routine(RoutineMsg::SetDays(crate::routine_model::WEEKDAYS)));
@@ -495,10 +490,8 @@ fn every_sample_routine_can_be_saved_as_it_stands() {
 
 #[test]
 fn a_scene_is_added_by_reference_and_follows_a_rename() {
-    let mut s = State {
-        scenes: evening_scene(),
-        ..connected()
-    };
+    let mut s = connected();
+    s.scenes = evening_scene();
     let _ = update(&mut s, Msg::OpenNewRoutine);
     let _ = update(&mut s, Msg::Routine(RoutineMsg::AddScene("scene-evening".to_owned())));
     let actions = s.routine_builder.spec.actions();
@@ -581,10 +574,8 @@ fn activity_leaves_out_the_hubs_own_bookkeeping_and_filters_by_what_it_shows() {
 
 #[test]
 fn the_sentence_reader_understands_days_sun_offsets_scenes_and_colours() {
-    let mut s = State {
-        scenes: evening_scene(),
-        ..connected()
-    };
+    let mut s = connected();
+    s.scenes = evening_scene();
     let _ = update(&mut s, Msg::OpenNewRoutine);
     propose(&mut s, "Every weekday at 7:00 AM, set the Evening scene");
     let proposal = s.routine_proposal.clone().expect("proposal");

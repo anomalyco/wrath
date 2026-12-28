@@ -122,8 +122,8 @@ pub fn run_effects(
                 spawn_extras(handle.clone(), config.clone(), generation);
                 spawn_sse(handle.clone(), config.clone(), generation);
             }
-            Effect::SendRequest { body, rollback } => {
-                spawn_request(handle.clone(), config.clone(), body, rollback, generation);
+            Effect::SendRequest { id, body } => {
+                spawn_request(handle.clone(), config.clone(), id, body, generation);
             }
             Effect::SendManagementRequest { body, req_id } => {
                 spawn_management_request(handle.clone(), config.clone(), body, req_id, generation);
@@ -207,7 +207,7 @@ pub fn run_effects(
                         let effects = crate::state::update(s, Msg::QrScanned(outcome));
                         let handle = s.app_handle.clone();
                         let config = s.config.clone();
-                        run_effects(handle.as_ref(), &config, s.session_generation, effects);
+                        run_effects(handle.as_ref(), &config, s.session_generation(), effects);
                     });
                 });
             }
@@ -371,7 +371,7 @@ fn approval_reply(generation: u64, approval_id: String, result: Result<ApprovalD
         generation,
         match result {
             Ok(resp) => Msg::ApprovalConfirmed { approval_id: resp.approval_id, approved: resp.approved },
-            Err(message) => Msg::RequestFailed { message, rollback: None, approval_id: Some(approval_id) },
+            Err(message) => Msg::RequestFailed { message, send: None, approval_id: Some(approval_id) },
         },
     )
 }
@@ -468,7 +468,7 @@ mod native {
     use super::*;
     use crate::hub_error::classify_transport_text;
     use crate::sse::SseParser;
-    use crate::state::OptimisticRollback;
+    use crate::send_order::SendId;
 
     fn agent(read_timeout: Duration) -> ureq::Agent {
         ureq::AgentBuilder::new()
@@ -738,8 +738,8 @@ mod native {
     pub fn spawn_request(
         handle: AppHandle<State>,
         config: ConnectionConfig,
+        send_id: SendId,
         body: SubmitRequestBody,
-        rollback: Option<OptimisticRollback>,
         generation: u64,
     ) {
         let _ = rune::task::spawn("wrath-request", move || {
@@ -750,16 +750,14 @@ mod native {
                 post_json(&http, &url, config.token.as_deref(), &body);
             match result {
                 Ok(resp) => {
-                    deliver_session(&handle, generation, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false);
+                    deliver_session(&handle, generation, Msg::RequestAnswered { send_id, correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false);
                 }
                 Err(err) => {
                     let message = config.sentence(&err);
-                    let msg = crate::state::request_failed(&body.path, &err, message, rollback);
+                    let msg = crate::state::request_failed(&body.path, Some(send_id), &err, message);
                     deliver_session(&handle, generation, msg, false);
                 }
             }
-            // After the answer, so the device's next change starts from it.
-            deliver_session(&handle, generation, Msg::RequestSettled { path: body.path }, false);
         });
     }
 
@@ -901,7 +899,7 @@ mod web {
     use super::*;
     use crate::hub_error::classify_transport_text;
     use crate::sse::SseParser;
-    use crate::state::OptimisticRollback;
+    use crate::send_order::SendId;
 
     /// Classifies a rejected `fetch` (the browser only says "Failed to fetch" or similar).
     fn js_error(val: wasm_bindgen::JsValue) -> HubError {
@@ -1215,8 +1213,8 @@ mod web {
     pub fn spawn_request(
         handle: AppHandle<State>,
         config: ConnectionConfig,
+        send_id: SendId,
         body: SubmitRequestBody,
-        rollback: Option<OptimisticRollback>,
         generation: u64,
     ) {
         wasm_bindgen_futures::spawn_local(async move {
@@ -1228,15 +1226,13 @@ mod web {
                 Err(err) => Err(err),
             };
             match result {
-                Ok(resp) => deliver_session(&handle, generation, Msg::RequestAnswered { correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false),
+                Ok(resp) => deliver_session(&handle, generation, Msg::RequestAnswered { send_id, correlation_id: resp.correlation_id, outcome: Box::new(resp.outcome) }, false),
                 Err(err) => {
                     let message = config.sentence(&err);
-                    let msg = crate::state::request_failed(&body.path, &err, message, rollback);
+                    let msg = crate::state::request_failed(&body.path, Some(send_id), &err, message);
                     deliver_session(&handle, generation, msg, false)
                 }
             }
-            // After the answer, so the device's next change starts from it.
-            deliver_session(&handle, generation, Msg::RequestSettled { path: body.path }, false);
         });
     }
 
@@ -1366,19 +1362,17 @@ mod tests {
     fn admin_device_and_approval_replies_from_an_older_session_are_dropped() {
         use crate::manage::Load;
         use crate::state::{SessionState, update};
-        let mut s = State {
-            connection: SessionState::Connected {
-                hub_info: None,
-                bus_id: "bus-1".to_owned(),
-                principal: "/principals/root".to_owned(),
-                grant_epoch: 1,
-            },
-            ..State::default()
-        };
-        let old = s.session_generation;
-        // Signing out or switching hubs starts a new session generation.
-        s.session_generation += 1;
-        let live = s.session_generation;
+        let mut s = State::default().with_session(SessionState::Connected {
+            hub_info: None,
+            bus_id: "bus-1".to_owned(),
+            principal: "/principals/root".to_owned(),
+            grant_epoch: 1,
+        });
+        let old = s.session_generation();
+        // A new snapshot starts a new session generation.
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot())));
+        let live = s.session_generation();
+        assert_ne!(old, live);
         let failed = |message: &str| -> Result<Value, AdminFailure> { Err(AdminFailure::unreachable(message.to_owned())) };
 
         assert!(update(&mut s, admin_reply(old, AdminOp::Catalog, failed("Old hub."))).is_empty());
@@ -1386,9 +1380,8 @@ mod tests {
         let _ = update(&mut s, approval_reply(old, "a-1".to_owned(), Err("Old hub.".to_owned())));
         let _ = update(
             &mut s,
-            session_msg(old, Msg::RequestFailed { message: "Old hub.".to_owned(), rollback: None, approval_id: None }),
+            session_msg(old, Msg::RequestFailed { message: "Old hub.".to_owned(), send: None, approval_id: None }),
         );
-        let _ = update(&mut s, session_msg(old, Msg::RequestSettled { path: "/home/lamp".to_owned() }));
         assert_eq!(s.last_error, None, "the old hub's errors never reach the new session");
 
         // The current session's replies still land.

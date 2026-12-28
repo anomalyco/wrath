@@ -68,7 +68,7 @@ fn add_blocked(s: &State) -> Option<String> {
     if let Some(reason) = &s.manage.unavailable {
         return Some(reason.clone());
     }
-    match &s.connection {
+    match s.connection() {
         SessionState::Offline { .. } => {
             Some("Integrations can be added once the hub is reachable again.".to_owned())
         }
@@ -101,7 +101,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
 
     let mut body = card(k, "integrations-card");
     if list.is_empty() {
-        let (title, detail) = match &s.connection {
+        let (title, detail) = match s.connection() {
             SessionState::Connected { .. } => (
                 "No integrations yet",
                 "Add one to bring in lights, locks and sensors.",
@@ -366,7 +366,7 @@ fn picker_page(s: &State, k: &Kit) -> El {
 
     let body = match (&s.manage.catalog, &s.manage.unavailable) {
         (_, Some(reason)) => quiet_block(k, "picker-unavailable", reason, None),
-        (Load::Ready(entries), _) => {
+        (Load::Ready(entries) | Load::Refreshing { value: entries, .. }, _) => {
             let picker = picker_list(entries, &query);
             let body = if picker.is_empty() {
                 no_match(k, &query)
@@ -422,8 +422,8 @@ fn picker_page(s: &State, k: &Kit) -> El {
                 .key("picker-retry"),
             ),
         ),
-        (Load::Idle | Load::Loading, _) => {
-            if s.connection.is_connected() {
+        (Load::Idle | Load::Loading { .. }, _) => {
+            if s.connection().is_connected() {
                 loading_line(k, "picker-loading", "Getting the list from the hub")
             } else {
                 quiet_block(

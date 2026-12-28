@@ -245,7 +245,7 @@ fn run_now(state: &mut State, flow_id: &str, check_conditions: bool) -> Vec<Effe
         .spec
         .as_ref()
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));
-    if state.connection.is_demo() {
+    if state.connection().is_demo() {
         let message = if check_conditions && flow.spec.as_ref().is_some_and(|spec| !spec.conditions.is_empty()) {
             "Demo home: nothing was run. On your hub it would check its conditions, then run."
         } else if waits {
@@ -259,7 +259,7 @@ fn run_now(state: &mut State, flow_id: &str, check_conditions: bool) -> Vec<Effe
         });
         return Vec::new();
     }
-    if !state.connection.is_connected() {
+    if !state.connection().is_connected() {
         let _ = state.routine_ui.step(RoutineUiEvent::SetRunNotice {
             flow_id: flow_id.to_owned(),
             message: "Connect to your hub to run this routine.".to_owned(),
@@ -368,11 +368,11 @@ fn rename_scene(state: &mut State) -> Vec<Effect> {
         state.routines_status = Some(format!("There is already a scene called {}. Choose another name.", other.name));
         return Vec::new();
     }
-    if !state.connection.is_connected() {
+    if !state.connection().is_connected() {
         if let Some(scene) = state.scenes.iter_mut().find(|scene| scene.id == id) {
             scene.name = name.clone();
         }
-        state.routines_status = Some(if state.connection.is_demo() {
+        state.routines_status = Some(if state.connection().is_demo() {
             format!("Renamed to {name} in the demo home.")
         } else {
             "Connect to your hub to rename this scene.".to_owned()

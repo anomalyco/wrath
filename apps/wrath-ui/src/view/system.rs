@@ -222,7 +222,7 @@ fn general_section(s: &State, k: &Kit) -> El {
 
 /// Settings > General: row and expandable QR body for pairing another device.
 fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
-    if !s.connection.is_connected() || s.connection.is_demo() {
+    if !s.connection().is_connected() || s.connection().is_demo() {
         return None;
     }
     let token = s.config.token.as_deref().filter(|t| !t.trim().is_empty())?;
@@ -296,7 +296,7 @@ fn pair_device_rows(s: &State, k: &Kit) -> Option<(El, Option<El>)> {
 fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
     use crate::error_logs::ErrorLogsState;
 
-    if !s.connection.is_connected() {
+    if !s.connection().is_connected() {
         return None;
     }
 
@@ -471,7 +471,7 @@ fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
 
 /// The hub's identity and the way out (sign out, or leave the demo).
 fn about_section(s: &State, k: &Kit) -> El {
-    let info = match &s.connection { SessionState::Connected { hub_info, .. } => hub_info.as_ref(), _ => None };
+    let info = match s.connection() { SessionState::Connected { hub_info, .. } => hub_info.as_ref(), _ => None };
     let version = info
         .and_then(|i| i.version.clone())
         .unwrap_or_else(|| "Not reported".to_owned());
@@ -483,18 +483,18 @@ fn about_section(s: &State, k: &Kit) -> El {
     let hub_id = info
         .and_then(|i| i.hub_id.clone())
         .filter(|id| !id.trim().is_empty());
-    let address = if s.connection.is_demo() {
+    let address = if s.connection().is_demo() {
         "None (demo home)".to_owned()
     } else {
         crate::connection::display_host(&s.config.base_url).to_owned()
     };
-    let status = match &s.connection {
+    let status = match s.connection() {
         SessionState::Offline { .. } => "Offline",
         other => other.label(),
     };
 
     let mut rows: Vec<(&str, String, bool)> = Vec::new();
-    if !s.connection.is_demo() {
+    if !s.connection().is_demo() {
         if let Some(name) = hub_name {
             rows.push(("Hub name", name, false));
         }
@@ -503,7 +503,7 @@ fn about_section(s: &State, k: &Kit) -> El {
         }
     }
     rows.extend([
-        ("Hub version", if s.connection.is_demo() { "Demo".to_owned() } else { version }, true),
+        ("Hub version", if s.connection().is_demo() { "Demo".to_owned() } else { version }, true),
         ("Address", address, true),
         ("Connection", status.to_owned(), false),
         ("App version", env!("CARGO_PKG_VERSION").to_owned(), true),
@@ -533,7 +533,7 @@ fn about_section(s: &State, k: &Kit) -> El {
         );
     }
 
-    let (action_label, action_note, msg) = if s.connection.is_demo() {
+    let (action_label, action_note, msg) = if s.connection().is_demo() {
         (
             "Connect to your hub",
             "Leaves the demo home and its sample devices.",
@@ -561,7 +561,7 @@ fn about_section(s: &State, k: &Kit) -> El {
                     .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut State, tx: &mut Tx| dispatch(s, msg.clone(), tx)),
             )
-            .key(if s.connection.is_demo() { "about-connect" } else { "about-sign-out" }),
+            .key(if s.connection().is_demo() { "about-connect" } else { "about-sign-out" }),
         );
 
     col()

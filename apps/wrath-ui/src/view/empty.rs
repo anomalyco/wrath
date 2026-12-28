@@ -15,7 +15,7 @@ pub(super) fn medallion(k: &Kit, glyph: &'static Icon) -> El {
 
 /// Home's body when the hub has reported no devices.
 pub(super) fn no_devices(s: &State, k: &Kit, dark: bool) -> El {
-    let (title, detail, action) = match &s.connection {
+    let (title, detail, action) = match s.connection() {
         SessionState::Connecting(_) => (
             "Connecting to your hub",
             "Devices appear here once it answers.",

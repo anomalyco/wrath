@@ -201,7 +201,7 @@ pub fn load(s: &mut State, path: String, window: HistoryWindow) -> Vec<Effect> {
     s.detail_generation += 1;
     let generation = s.detail_generation;
     if kind == DeviceKind::Camera {
-        if s.connection.is_demo() {
+        if s.connection().is_demo() {
             return Vec::new();
         }
         s.snapshots.insert(
@@ -220,7 +220,7 @@ pub fn load(s: &mut State, path: String, window: HistoryWindow) -> Vec<Effect> {
         return Vec::new();
     }
     let metric = metric_for(window, |schema| s.latest_value(&path, schema));
-    let demo = s.connection.is_demo();
+    let demo = s.connection().is_demo();
     // Keep the last chart through a refresh, even when switching time ranges.
     let chart = s
         .statistics

@@ -18,15 +18,12 @@ const FAMILY: &str = "/principals/check-family";
 const T0: u64 = 1_796_523_550_000;
 
 fn signed_in(principal: &str) -> State {
-    let mut s = State {
-        connection: SessionState::Connected {
-            hub_info: None,
-            bus_id: "home".to_owned(),
-            principal: principal.to_owned(),
-            grant_epoch: 1,
-        },
-        ..State::default()
-    };
+    let mut s = State::default().with_session(SessionState::Connected {
+        hub_info: None,
+        bus_id: "home".to_owned(),
+        principal: principal.to_owned(),
+        grant_epoch: 1,
+    });
     s.approvals.clear();
     s
 }
@@ -240,7 +237,8 @@ fn a_refused_change_says_the_hubs_sentence_once_on_its_row() {
     // answers the request with 403 and its sentence.
     let mut s = family();
     s.grants.push(grant("request", "/**", GrantEffect::Deny));
-    let _ = update(&mut s, Msg::Device(DeviceMsg::Run { path: PANEL.to_owned(), action: DeviceAction::AlarmArm(ArmMode::Away) }));
+    let effects = update(&mut s, Msg::Device(DeviceMsg::Run { path: PANEL.to_owned(), action: DeviceAction::AlarmArm(ArmMode::Away) }));
+    let [Effect::SendRequest { id: send_id, .. }] = effects.as_slice() else { panic!("one request: {effects:?}") };
     let _ = update(
         &mut s,
         Msg::EventReceived(Box::new(Event {
@@ -258,7 +256,7 @@ fn a_refused_change_says_the_hubs_sentence_once_on_its_row() {
         })),
     );
     let hub_said = "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.";
-    let _ = update(&mut s, Msg::RequestRefused { path: PANEL.to_owned(), message: hub_said.to_owned() });
+    let _ = update(&mut s, Msg::RequestRefused { path: PANEL.to_owned(), send_id: Some(*send_id), message: hub_said.to_owned() });
     assert_eq!(s.devices.failures.get(PANEL).map(String::as_str), Some(hub_said), "the hub's words on the row");
     assert_eq!(s.last_error, None, "said once, on the row");
 }
