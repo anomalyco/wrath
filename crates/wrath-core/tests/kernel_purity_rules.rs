@@ -77,15 +77,18 @@ fn kernel_source_is_free_of_clocks_entropy_io_async_and_synchronization() {
         "kernel.rs looks truncated; the purity gate would be vacuous"
     );
 
+    let mounts_source = read_src("kernel/mounts.rs");
     let mut violations = Vec::new();
-    for (line_idx, line) in source.lines().enumerate() {
-        for (label, needle) in FORBIDDEN_IN_KERNEL {
-            if line.contains(needle) {
-                violations.push(format!(
-                    "kernel.rs:{}: forbidden `{label}` in `{}`",
-                    line_idx + 1,
-                    line.trim()
-                ));
+    for (file, text) in [("kernel.rs", &source), ("kernel/mounts.rs", &mounts_source)] {
+        for (line_idx, line) in text.lines().enumerate() {
+            for (label, needle) in FORBIDDEN_IN_KERNEL {
+                if line.contains(needle) {
+                    violations.push(format!(
+                        "{file}:{}: forbidden `{label}` in `{}`",
+                        line_idx + 1,
+                        line.trim()
+                    ));
+                }
             }
         }
     }

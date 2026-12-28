@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use wrath_core::{
-    BusAction, DeliveryClass, Event, EventBus, EventId, Grant, GrantEffect, GrantTarget, Origin,
+    BusAction, CoreError, DeliveryClass, Event, EventBus, EventId, Grant, GrantEffect, GrantTarget,
+    Origin,
     Path, PathGlob, PathTree, PrincipalId, PrincipalKind, Route, RouteFilter, Schema, SchemaName,
     SchemaPattern, SubscriberClass, Subscription, ThingId,
 };
@@ -632,22 +633,34 @@ fn concurrent_emits_on_the_same_retained_key_keep_last_delivered_equal_to_retain
 
 #[test]
 fn path_tree_reverse_index_survives_a_path_taken_over_by_another_thing() {
-    // A record keeps its `primary_path` after its last mount is removed, so
-    // `replace_hardware` can be asked to rebind a path another Thing has since taken over.
-    // Whatever the mount map ends up holding, the reverse index must stay an exact inverse
-    // of it — `paths_for` / `has_mounts` must never report a mount that `resolve` disagrees
-    // with. (The takeover itself is pre-existing `PathTree` behaviour reachable only through
-    // the raw `unmount` API; this test pins the index, not the takeover.)
+    // Once a Thing loses its last mount, another owner can take over its former primary path.
+    // Aliasing the unmounted Thing must be rejected so `replace_hardware` can never hijack the
+    // new owner's path, and the reverse index must stay an exact inverse of the mount map.
     let tree = PathTree::new();
     let a = path("/zones/takeover/a");
     let c = path("/zones/takeover/c");
+    let owner_a = PrincipalId::new("/adapters/takeover-a").unwrap();
+    let owner_b = PrincipalId::new("/adapters/takeover-b").unwrap();
 
-    let thing_a = tree.register(a.clone(), vec![], vec![]).unwrap();
+    let thing_a = tree
+        .register_owned(a.clone(), vec![], vec![], owner_a)
+        .unwrap();
     tree.unmount(&a).unwrap();
-    tree.mount_alias(thing_a, c.clone()).unwrap();
-    let thing_b = tree.register(a.clone(), vec![], vec![]).unwrap();
+    let thing_b = tree
+        .register_owned(a.clone(), vec![], vec![], owner_b)
+        .unwrap();
+    assert_ne!(thing_a, thing_b);
 
-    tree.replace_hardware(&c).unwrap();
+    assert_eq!(
+        tree.mount_alias(thing_a, c.clone()),
+        Err(CoreError::ThingNotFound(thing_a.to_string()))
+    );
+    assert_eq!(
+        tree.replace_hardware(&c),
+        Err(CoreError::PathNotFound(c.to_string()))
+    );
+    assert_eq!(tree.resolve(&a), Some(thing_b));
+    assert_eq!(tree.resolve(&c), None);
 
     let mounts = tree.match_glob(&PathGlob::any());
     for (mount_path, id) in &mounts {

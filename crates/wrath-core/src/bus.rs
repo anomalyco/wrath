@@ -538,12 +538,9 @@ impl EventBus {
         thing_id: ThingId,
         destination: Path,
     ) -> Result<(), CoreError> {
-        let record = self
-            .paths
-            .get(thing_id)
-            .ok_or_else(|| CoreError::ThingNotFound(thing_id.to_string()))?;
-        self.check_mount_permission(principal, thing_id, kernel::mount_source_path(&record), &destination)?;
-        self.paths.mount_alias(thing_id, destination)
+        self.paths.mount_alias_authorized(thing_id, destination, |source, mounted_at, dst| {
+            self.check_mount_permission(principal, thing_id, source, dst, Some(mounted_at))
+        })
     }
 
     /// Checks `BusAction::Mount` on BOTH `from` and `to` before moving a mounted path.
@@ -557,7 +554,8 @@ impl EventBus {
             .paths
             .resolve(from)
             .ok_or_else(|| CoreError::PathNotFound(from.to_string()))?;
-        self.check_mount_permission(principal, thing_id, from, &to)?;
+        let mounted_at = self.paths.mounted_at(thing_id, from);
+        self.check_mount_permission(principal, thing_id, from, &to, mounted_at)?;
         self.paths.rename(from, to)
     }
 
@@ -567,6 +565,7 @@ impl EventBus {
         thing_id: ThingId,
         source_path: &Path,
         destination_path: &Path,
+        thing_mounted_at: Option<DateTime<Utc>>,
     ) -> Result<(), CoreError> {
         let (kind, registered_class) = self.principal_view(principal);
         kernel::authorize_mount(
@@ -578,7 +577,7 @@ impl EventBus {
                 thing_id,
                 source_path,
                 destination_path,
-                thing_mounted_at: self.paths.mounted_at(thing_id, source_path),
+                thing_mounted_at,
                 now: Utc::now(),
             },
         )
@@ -1645,4 +1644,157 @@ struct DispatchOutcome {
     delivered: usize,
     #[allow(dead_code)]
     lagged_routes: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BusAction, Grant, GrantEffect, GrantTarget, PathGlob, SchemaPattern};
+
+    fn p(raw: &str) -> Path {
+        Path::new(raw).unwrap()
+    }
+
+    fn allow_mount(bus: &EventBus, principal: &PrincipalId, target: GrantTarget) {
+        bus.grants()
+            .add_grant(Grant::new(
+                principal.clone(),
+                BusAction::Mount,
+                target,
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn mount_alias_revalidates_primary_and_timestamp_across_interleavings() {
+        let caller = PrincipalId::new("/adapters/caller").unwrap();
+
+        // 1. Concurrent rename to an unauthorized primary between authorization and mutation.
+        let bus = EventBus::new("alias-race-rename");
+        let id = bus.paths().register(p("/public/dev"), vec![], vec![]).unwrap();
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/public/**").unwrap()));
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/aliases/**").unwrap()));
+        let mut attempts = 0usize;
+        let err = bus
+            .paths()
+            .mount_alias_authorized(id, p("/aliases/dev"), |source, mounted_at, dst| {
+                attempts += 1;
+                bus.check_mount_permission(&caller, id, source, dst, Some(mounted_at))?;
+                if attempts == 1 {
+                    bus.paths().rename(&p("/public/dev"), p("/secret/dev")).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Denied(_)), "{err:?}");
+        assert_eq!(attempts, 2);
+        assert_eq!(bus.paths().resolve(&p("/aliases/dev")), None);
+
+        // 2. Concurrent primary promotion to an unauthorized alias.
+        let bus = EventBus::new("alias-race-promote");
+        let id = bus.paths().register(p("/public/dev"), vec![], vec![]).unwrap();
+        bus.paths().mount_alias(id, p("/secret/dev")).unwrap();
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/public/**").unwrap()));
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/aliases/**").unwrap()));
+        let mut attempts = 0usize;
+        let err = bus
+            .paths()
+            .mount_alias_authorized(id, p("/aliases/dev"), |source, mounted_at, dst| {
+                attempts += 1;
+                bus.check_mount_permission(&caller, id, source, dst, Some(mounted_at))?;
+                if attempts == 1 {
+                    bus.paths().unmount(&p("/public/dev")).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Denied(_)), "{err:?}");
+        assert_eq!(attempts, 2);
+        assert_eq!(bus.paths().primary_path_of(id), Some(p("/secret/dev")));
+        assert_eq!(bus.paths().resolve(&p("/aliases/dev")), None);
+
+        // 3. Concurrent ABA rename back to the same primary with a newer mount timestamp:
+        //    ExactPath defaults to follow_new = false, so the refreshed timestamp must be denied.
+        let bus = EventBus::new("alias-race-timestamp");
+        let id = bus.paths().register(p("/public/dev"), vec![], vec![]).unwrap();
+        allow_mount(&bus, &caller, GrantTarget::ExactPath(p("/public/dev")));
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/aliases/**").unwrap()));
+        let mut attempts = 0usize;
+        let err = bus
+            .paths()
+            .mount_alias_authorized(id, p("/aliases/dev"), |source, mounted_at, dst| {
+                attempts += 1;
+                bus.check_mount_permission(&caller, id, source, dst, Some(mounted_at))?;
+                if attempts == 1 {
+                    bus.paths().rename(&p("/public/dev"), p("/public/tmp")).unwrap();
+                    bus.paths().rename(&p("/public/tmp"), p("/public/dev")).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Denied(_)), "{err:?}");
+        assert_eq!(attempts, 2);
+        assert_eq!(bus.paths().resolve(&p("/aliases/dev")), None);
+
+        // 4. Concurrent unmount of the last mount returns ThingNotFound without retrying.
+        let bus = EventBus::new("alias-race-unmount");
+        let id = bus.paths().register(p("/public/dev"), vec![], vec![]).unwrap();
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/public/**").unwrap()));
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/aliases/**").unwrap()));
+        let mut attempts = 0usize;
+        let err = bus
+            .paths()
+            .mount_alias_authorized(id, p("/aliases/dev"), |source, mounted_at, dst| {
+                attempts += 1;
+                bus.check_mount_permission(&caller, id, source, dst, Some(mounted_at))?;
+                bus.paths().unmount(&p("/public/dev")).unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err, CoreError::ThingNotFound(id.to_string()));
+        assert_eq!(attempts, 1);
+        assert_eq!(bus.paths().resolve(&p("/aliases/dev")), None);
+
+        // 5. Concurrent rename to a still-authorized primary retries and succeeds.
+        let bus = EventBus::new("alias-race-still-allowed");
+        let id = bus.paths().register(p("/public/dev"), vec![], vec![]).unwrap();
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/public/**").unwrap()));
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/aliases/**").unwrap()));
+        let mut attempts = 0usize;
+        bus.paths()
+            .mount_alias_authorized(id, p("/aliases/dev"), |source, mounted_at, dst| {
+                attempts += 1;
+                bus.check_mount_permission(&caller, id, source, dst, Some(mounted_at))?;
+                if attempts == 1 {
+                    bus.paths().rename(&p("/public/dev"), p("/public/moved")).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(bus.paths().resolve(&p("/aliases/dev")), Some(id));
+
+        // 6. Continuous concurrent source churn fails closed once the retry bound is exhausted.
+        let bus = EventBus::new("alias-race-churn");
+        let id = bus.paths().register(p("/public/dev"), vec![], vec![]).unwrap();
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/public/**").unwrap()));
+        allow_mount(&bus, &caller, GrantTarget::PathGlob(PathGlob::new("/aliases/**").unwrap()));
+        let mut attempts = 0usize;
+        let err = bus
+            .paths()
+            .mount_alias_authorized(id, p("/aliases/dev"), |source, mounted_at, dst| {
+                attempts += 1;
+                bus.check_mount_permission(&caller, id, source, dst, Some(mounted_at))?;
+                let next = p(&format!("/public/dev-{attempts}"));
+                bus.paths().rename(source, next).unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Denied(_)), "{err:?}");
+        assert_eq!(attempts, 8);
+        assert_eq!(bus.paths().resolve(&p("/aliases/dev")), None);
+    }
 }

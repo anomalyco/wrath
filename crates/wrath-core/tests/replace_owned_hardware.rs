@@ -11,12 +11,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
-use wrath_core::kernel::KernelPathState;
+use wrath_core::kernel::{step, KernelInput, KernelPathState, KernelState};
 use wrath_core::{
-    Adapter, AdapterContext, AdapterManifest, CoreError, EventBus, Path, PrincipalId,
-    PrincipalKind, SubscriberClass, Supervisor, ThingId,
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, Event, EventBus, Grant,
+    GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, Schema,
+    SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 
 fn p(raw: &str) -> Path {
@@ -200,4 +202,221 @@ async fn a_parent_prefix_cannot_replace_a_child_adapters_thing() {
     assert_eq!(bus.paths().resolve(&p("/zones/own")), Some(replaced));
 
     supervisor.stop_adapter(&parent);
+}
+
+#[test]
+fn unmounted_thing_cannot_be_aliased_via_bus_or_kernel_step_to_hijack_path() {
+    let owner_a = principal("/adapters/a");
+    let owner_b = principal("/adapters/b");
+    let unprivileged = principal("/adapters/unprivileged");
+    let a = p("/a");
+    let b = p("/b");
+
+    // EventBus shell path: even with Mount grants on both the unmounted Thing and /**,
+    // aliasing fails with ThingNotFound and leaves owner_b's mount at /a untouched.
+    let bus = EventBus::new("no-alias-hijack");
+    let id_a = bus
+        .paths()
+        .register_owned(a.clone(), vec![], vec![], owner_a.clone())
+        .unwrap();
+    bus.paths().unmount(&a).unwrap();
+    let id_b = bus
+        .paths()
+        .register_owned(a.clone(), vec![], vec![], owner_b.clone())
+        .unwrap();
+    assert_ne!(id_a, id_b);
+
+    // Without grants, the caller still receives ThingNotFound rather than a Denied message
+    // referencing the stale primary path now owned by owner_b.
+    assert_eq!(
+        bus.mount_alias_as(&unprivileged, id_a, b.clone()),
+        Err(CoreError::ThingNotFound(id_a.to_string()))
+    );
+
+    for target in [GrantTarget::Thing(id_a), GrantTarget::PathGlob(PathGlob::any())] {
+        bus.grants()
+            .add_grant(Grant::new(
+                owner_a.clone(),
+                BusAction::Mount,
+                target,
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        bus.mount_alias_as(&owner_a, id_a, b.clone()),
+        Err(CoreError::ThingNotFound(id_a.to_string()))
+    );
+    assert_eq!(
+        bus.paths().replace_owned_hardware(&b, &owner_a),
+        Err(CoreError::PathNotFound(b.to_string()))
+    );
+    assert_eq!(bus.paths().resolve(&a), Some(id_b));
+    assert_eq!(bus.paths().owner_of(id_b), Some(owner_b.clone()));
+    assert_eq!(bus.paths().resolve(&b), None);
+
+    // Pure kernel::step path: MountAlias and ReplaceHardware behave identically, and
+    // KernelInput::Unmount consumes retained-eviction effects only on the last mount.
+    let mut state = KernelState::new("no-alias-hijack-pure", 42, t0());
+    let reading = SchemaName::parse("sensor.reading@1").unwrap();
+    state
+        .schemas_mut()
+        .register(
+            Schema::new(reading.clone(), json!({}))
+                .with_retained(true)
+                .with_ephemeral(false),
+        )
+        .unwrap();
+    for (who, action) in [
+        (&owner_a, BusAction::Mount),
+        (&owner_a, BusAction::Emit),
+        (&owner_b, BusAction::Emit),
+    ] {
+        state
+            .grants_mut()
+            .add_grant(
+                Grant::new(
+                    who.clone(),
+                    action,
+                    GrantTarget::PathGlob(PathGlob::any()),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
+                t0(),
+            )
+            .unwrap();
+    }
+    let emit_reading = |state: &mut KernelState,
+                        thing_id: ThingId,
+                        path: &Path,
+                        emitter: &PrincipalId,
+                        value: i64| {
+        let mut event = Event::fact(
+            thing_id,
+            path.clone(),
+            reading.clone(),
+            json!({ "value": value }),
+            emitter.clone(),
+            Origin::Adapter,
+        );
+        event.timestamp = t0();
+        step(state, KernelInput::Emit { event }, t0()).unwrap();
+    };
+
+    let a_alias = p("/a-alias");
+    let other = p("/other");
+    step(
+        &mut state,
+        KernelInput::MountThing {
+            path: a.clone(),
+            schemas_emitted: vec![reading.clone()],
+            schemas_accepted: vec![],
+            owner: Some(owner_a.clone()),
+        },
+        t0(),
+    )
+    .unwrap();
+    let pure_a = state.paths().resolve(&a).unwrap();
+    step(
+        &mut state,
+        KernelInput::MountAlias {
+            principal: owner_a.clone(),
+            thing_id: pure_a,
+            destination: a_alias.clone(),
+        },
+        t0(),
+    )
+    .unwrap();
+    step(
+        &mut state,
+        KernelInput::MountThing {
+            path: other.clone(),
+            schemas_emitted: vec![reading.clone()],
+            schemas_accepted: vec![],
+            owner: Some(owner_b.clone()),
+        },
+        t0(),
+    )
+    .unwrap();
+    let pure_other = state.paths().resolve(&other).unwrap();
+
+    emit_reading(&mut state, pure_a, &a, &owner_a, 1);
+    emit_reading(&mut state, pure_other, &other, &owner_b, 2);
+    assert_eq!(
+        state.retained_event(pure_a, &reading).unwrap().payload,
+        json!({ "value": 1 })
+    );
+    assert_eq!(
+        state.retained_event(pure_other, &reading).unwrap().payload,
+        json!({ "value": 2 })
+    );
+
+    // Partial unmount keeps pure_a's retained state (and owner_b's) intact.
+    step(&mut state, KernelInput::Unmount { path: a_alias }, t0()).unwrap();
+    assert!(state.paths().has_mounts(pure_a));
+    assert_eq!(
+        state.retained_event(pure_a, &reading).unwrap().payload,
+        json!({ "value": 1 })
+    );
+    assert_eq!(
+        state.retained_event(pure_other, &reading).unwrap().payload,
+        json!({ "value": 2 })
+    );
+
+    // Last unmount evicts pure_a's retained state while leaving owner_b's untouched.
+    step(&mut state, KernelInput::Unmount { path: a.clone() }, t0()).unwrap();
+    assert!(!state.paths().has_mounts(pure_a));
+    assert!(state.retained_event(pure_a, &reading).is_none());
+    assert!(!state.retained().contains_key(&pure_a));
+    assert_eq!(
+        state.retained_event(pure_other, &reading).unwrap().payload,
+        json!({ "value": 2 })
+    );
+
+    step(
+        &mut state,
+        KernelInput::MountThing {
+            path: a.clone(),
+            schemas_emitted: vec![reading.clone()],
+            schemas_accepted: vec![],
+            owner: Some(owner_b.clone()),
+        },
+        t0(),
+    )
+    .unwrap();
+    let pure_b = state.paths().resolve(&a).unwrap();
+    assert_ne!(pure_a, pure_b);
+    emit_reading(&mut state, pure_b, &a, &owner_b, 3);
+
+    assert_eq!(
+        step(
+            &mut state,
+            KernelInput::MountAlias {
+                principal: owner_a,
+                thing_id: pure_a,
+                destination: b.clone(),
+            },
+            t0(),
+        ),
+        Err(CoreError::ThingNotFound(pure_a.to_string()))
+    );
+    assert_eq!(
+        step(&mut state, KernelInput::ReplaceHardware { path: b.clone() }, t0()),
+        Err(CoreError::PathNotFound(b.to_string()))
+    );
+    assert_eq!(state.paths().resolve(&a), Some(pure_b));
+    assert_eq!(state.paths().owner_of(pure_b), Some(owner_b));
+    assert_eq!(state.paths().resolve(&b), None);
+    assert!(state.retained_event(pure_a, &reading).is_none());
+    assert_eq!(
+        state.retained_event(pure_b, &reading).unwrap().payload,
+        json!({ "value": 3 })
+    );
+    assert_eq!(
+        state.retained_event(pure_other, &reading).unwrap().payload,
+        json!({ "value": 2 })
+    );
 }
