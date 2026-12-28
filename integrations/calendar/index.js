@@ -99,52 +99,278 @@ function parse(source) {
   return { events, skipped };
 }
 
+const MAX_EVENTS_PER_POLL = 2000;
+const MAX_MOUNTED_EVENTS = 4096;
+const MAX_KNOWN_EVENTS = 16384;
+const MAX_PAYLOAD_BYTES = 16 * 1024;
+const DEFAULT_LIMITS = Object.freeze({
+  maxPerPoll: MAX_EVENTS_PER_POLL,
+  maxMounted: MAX_MOUNTED_EVENTS,
+  maxKnown: MAX_KNOWN_EVENTS,
+  maxPayloadBytes: MAX_PAYLOAD_BYTES,
+});
+const UNSENT_MOUNTED = Object.freeze({ kind: "mounted", sentPayload: null });
+const EMPTY_EFFECTS = Object.freeze([]);
+const DOWN_EFFECTS = Object.freeze([Object.freeze({ kind: "emit_availability", status: "down" })]);
+
+function exceedsUtf8Limit(value, limit, encoder) {
+  if (value.length > limit) return true;
+  if (value.length * 3 <= limit) return false;
+  return encoder.encode(value).length > limit;
+}
+
+function cloneMap(source) {
+  const copy = new Map();
+  for (const [id, value] of source) copy.set(id, value);
+  return copy;
+}
+
+function cloneSet(source) {
+  const copy = new Set();
+  for (const id of source) copy.add(id);
+  return copy;
+}
+
+// Pure per-event lifecycle reducer for the calendar feed.
+// State:
+//   mounted: Map<id, { kind: "mounted", sentPayload: string | null }>
+//   known:   Set<id> (only admitted event ids)
+// Invariants:
+//   - mounted keys are a subset of known (only ids admitted by feed_parsed may mount).
+//   - mounted.has(id) iff the host confirmed mount and has not confirmed unmount.
+//   - sentPayload !== null implies mounted.has(id) and typeof sentPayload === "string".
+//   - mounted.size <= maxMounted and known.size <= maxKnown.
+function initialCalendarState() {
+  return Object.freeze({ mounted: new Map(), known: new Set() });
+}
+
+function reconcileFeed(state, events, skipped, limits) {
+  const { maxPerPoll, maxMounted, maxKnown, maxPayloadBytes } = limits;
+  const encoder = new TextEncoder();
+  const accepted = new Map();
+  const toRemove = [];
+  let pendingNew = 0;
+  let complete = false;
+
+  // A complete feed removes absent mounted events before mounting new ones,
+  // so a full mounted set can still rotate to a new complete snapshot.
+  if (skipped === 0 && events.size <= maxPerPoll && events.size <= maxMounted) {
+    const serialized = new Map();
+    let fits = true;
+    let newKnown = 0;
+    let newMounted = 0;
+    for (const [id, event] of events) {
+      if (!state.known.has(id)) {
+        if (state.known.size + newKnown >= maxKnown) { fits = false; break; }
+        newKnown++;
+      }
+      const payload = JSON.stringify(event);
+      if (exceedsUtf8Limit(payload, maxPayloadBytes, encoder)) { fits = false; break; }
+      if (!state.mounted.has(id)) newMounted++;
+      serialized.set(id, { event, payload });
+    }
+    if (fits) {
+      complete = true;
+      for (const [id, item] of serialized) accepted.set(id, item);
+      for (const id of state.mounted.keys()) {
+        if (!accepted.has(id)) toRemove.push(id);
+      }
+      pendingNew = newMounted;
+    }
+  }
+
+  if (!complete) {
+    let pendingKnown = 0;
+    for (const [id, event] of events) {
+      if (accepted.size >= maxPerPoll) break;
+      const isMounted = state.mounted.has(id);
+      if (!isMounted && state.mounted.size + pendingNew >= maxMounted) continue;
+      const isKnown = state.known.has(id);
+      if (!isKnown && state.known.size + pendingKnown >= maxKnown) continue;
+      const payload = JSON.stringify(event);
+      if (exceedsUtf8Limit(payload, maxPayloadBytes, encoder)) continue;
+      accepted.set(id, { event, payload });
+      if (!isMounted) pendingNew++;
+      if (!isKnown) pendingKnown++;
+    }
+  }
+
+  let nextKnown = state.known;
+  for (const id of accepted.keys()) {
+    if (!nextKnown.has(id)) {
+      if (nextKnown === state.known) nextKnown = cloneSet(state.known);
+      nextKnown.add(id);
+    }
+  }
+
+  const missed = events.size - accepted.size;
+  const readComplete = skipped === 0 && missed === 0;
+  const retainedMounted = state.mounted.size - toRemove.length;
+  const effects = [];
+
+  if (readComplete) {
+    for (const id of toRemove) effects.push(Object.freeze({ kind: "remove_event", id }));
+  }
+
+  effects.push(Object.freeze({
+    kind: "emit_feed",
+    summary: Object.freeze({
+      status: missed ? "overflow" : skipped ? "truncated" : "ok",
+      events: accepted.size,
+      skipped_lines: skipped,
+      skipped_events: missed,
+      tracked_keys: retainedMounted + pendingNew,
+      lifetime_keys: nextKnown.size,
+      lifetime_budget: maxKnown,
+      budget_exhausted: nextKnown.size >= maxKnown,
+      read_complete: readComplete,
+    }),
+  }));
+
+  for (const [id, item] of accepted) {
+    const entry = state.mounted.get(id);
+    if (entry && entry.sentPayload === item.payload) continue;
+    effects.push(Object.freeze({
+      kind: "publish_event",
+      id,
+      event: item.event,
+      payload: item.payload,
+      needsMount: !entry,
+    }));
+  }
+
+  effects.push(Object.freeze({ kind: "emit_availability", status: "up" }));
+  const nextState = nextKnown === state.known
+    ? state
+    : Object.freeze({ mounted: state.mounted, known: nextKnown });
+  return Object.freeze({ state: nextState, effects: Object.freeze(effects) });
+}
+
+function resetSentPayloads(state) {
+  const mounted = new Map();
+  let changed = false;
+  for (const [id, entry] of state.mounted) {
+    if (entry.sentPayload !== null) changed = true;
+    mounted.set(id, UNSENT_MOUNTED);
+  }
+  return changed ? Object.freeze({ mounted, known: state.known }) : state;
+}
+
+function stepCalendar(state, event, limits = DEFAULT_LIMITS) {
+  if (!event || typeof event.kind !== "string") {
+    throw new Error("unexpected event: " + event);
+  }
+  switch (event.kind) {
+    case "feed_parsed":
+      return reconcileFeed(state, event.events, event.skipped, limits);
+    case "mount_ok": {
+      if (typeof event.id !== "string" || !state.known.has(event.id)) {
+        throw new Error("cannot confirm mount for unadmitted event: " + event.id);
+      }
+      if (state.mounted.has(event.id)) throw new Error("event already mounted: " + event.id);
+      if (state.mounted.size >= limits.maxMounted) throw new Error("mounted event limit exceeded: " + event.id);
+      const mounted = cloneMap(state.mounted);
+      mounted.set(event.id, UNSENT_MOUNTED);
+      return Object.freeze({
+        state: Object.freeze({ mounted, known: state.known }),
+        effects: EMPTY_EFFECTS,
+      });
+    }
+    case "emit_event_ok": {
+      if (typeof event.id !== "string" || !state.mounted.has(event.id)) {
+        throw new Error("cannot confirm emit for unmounted event: " + event.id);
+      }
+      if (typeof event.payload !== "string") {
+        throw new Error("cannot confirm emit without string payload: " + event.id);
+      }
+      const mounted = cloneMap(state.mounted);
+      mounted.set(event.id, Object.freeze({ kind: "mounted", sentPayload: event.payload }));
+      return Object.freeze({
+        state: Object.freeze({ mounted, known: state.known }),
+        effects: EMPTY_EFFECTS,
+      });
+    }
+    case "unmount_ok": {
+      if (typeof event.id !== "string" || !state.mounted.has(event.id)) {
+        throw new Error("cannot confirm unmount for unmounted event: " + event.id);
+      }
+      const mounted = cloneMap(state.mounted);
+      mounted.delete(event.id);
+      return Object.freeze({
+        state: Object.freeze({ mounted, known: state.known }),
+        effects: EMPTY_EFFECTS,
+      });
+    }
+    case "feed_failed":
+      return Object.freeze({ state: resetSentPayloads(state), effects: DOWN_EFFECTS });
+    default:
+      throw new Error("unexpected event: " + event.kind);
+  }
+}
+
+// Sealed single-owner store that holds and commits state from stepCalendar.
+function createCalendarStore({
+  maxPerPoll = MAX_EVENTS_PER_POLL,
+  maxMounted = MAX_MOUNTED_EVENTS,
+  maxKnown = MAX_KNOWN_EVENTS,
+  maxPayloadBytes = MAX_PAYLOAD_BYTES,
+} = {}) {
+  const limits = Object.freeze({ maxPerPoll, maxMounted, maxKnown, maxPayloadBytes });
+  let state = initialCalendarState();
+
+  function view() {
+    return Object.freeze({ trackedKeys: state.mounted.size, lifetimeKeys: state.known.size });
+  }
+
+  function step(event) {
+    const next = stepCalendar(state, event, limits);
+    state = next.state;
+    return next.effects;
+  }
+
+  return Object.freeze({ view, step });
+}
+
+async function applyEffects(ctx, store, effects) {
+  for (const effect of effects) {
+    switch (effect.kind) {
+      case "remove_event":
+        await ctx.bus.emit(effect.id, "calendar.event", { status: "removed" });
+        await ctx.bus.unmount(effect.id);
+        store.step({ kind: "unmount_ok", id: effect.id });
+        break;
+      case "emit_feed":
+        await ctx.bus.emit("feed", "calendar.feed", effect.summary);
+        break;
+      case "publish_event":
+        if (effect.needsMount) {
+          await ctx.bus.mount({ id: effect.id, profile: "event" });
+          store.step({ kind: "mount_ok", id: effect.id });
+        }
+        await ctx.bus.emit(effect.id, "calendar.event", effect.event);
+        store.step({ kind: "emit_event_ok", id: effect.id, payload: effect.payload });
+        break;
+      case "emit_availability":
+        await ctx.bus.emit("feed", "availability", { status: effect.status });
+        break;
+      default:
+        throw new Error("unexpected effect: " + effect.kind);
+    }
+  }
+}
+
 export async function run(ctx) {
-  // `sent` holds the last payload published for each active event, so an unchanged event is not
-  // published again on every read.
-  const active = new Set(), known = new Set(), sent = new Map();
+  const store = createCalendarStore();
   await ctx.bus.mount({ id: "feed", profile: "feed" });
   while (true) {
     try {
       const response = await ctx.http.fetch({ host: ctx.settings.host, path: ctx.settings.feed_path, headers: { Accept: "text/calendar" } });
       if (!response.ok) throw Error("Calendar unavailable");
       const { events, skipped } = parse(response.text);
-      const accepted = new Map();
-      for (const [id, event] of events) {
-        if (accepted.size >= 2000 || (!known.has(id) && known.size >= 16384)) continue;
-        known.add(id);
-        accepted.set(id, event);
-      }
-      const omitted = events.size - accepted.size;
-      if (!skipped && !omitted) {
-        for (const id of active) {
-          if (accepted.has(id)) continue;
-          await ctx.bus.emit(id, "calendar.event", { status: "removed" });
-          await ctx.bus.unmount(id);
-          active.delete(id);
-          sent.delete(id);
-        }
-      }
-      for (const id of accepted.keys()) {
-        if (active.size >= 4096 && !active.has(id)) accepted.delete(id);
-        else active.add(id);
-      }
-      const missed = events.size - accepted.size;
-      await ctx.bus.emit("feed", "calendar.feed", { status: missed ? "overflow" : skipped ? "truncated" : "ok",
-        events: accepted.size, skipped_lines: skipped, skipped_events: missed, tracked_keys: active.size,
-        lifetime_keys: known.size, lifetime_budget: 16384, budget_exhausted: known.size >= 16384, read_complete: !skipped && !missed });
-      for (const [id, event] of accepted) {
-        const payload = JSON.stringify(event);
-        if (sent.get(id) === payload) continue;
-        await ctx.bus.mount({ id, profile: "event" });
-        await ctx.bus.emit(id, "calendar.event", event);
-        sent.set(id, payload);
-      }
-      await ctx.bus.emit("feed", "availability", { status: "up" });
+      await applyEffects(ctx, store, store.step({ kind: "feed_parsed", events, skipped }));
     } catch {
       // Publish every event again once the feed is back.
-      sent.clear();
-      await ctx.bus.emit("feed", "availability", { status: "down" });
+      await applyEffects(ctx, store, store.step({ kind: "feed_failed" }));
     }
     await ctx.clock.sleep(60000);
   }
