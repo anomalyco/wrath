@@ -117,13 +117,16 @@
 //!   re-check of its own, so the periodic check also runs in a task of its own
 //!   (`run_gate_watcher`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+mod lifecycle;
+mod outbox;
+
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -139,6 +142,11 @@ use crate::error::RelayError;
 use crate::household::HouseholdDirectory;
 use crate::wire::{self, HttpRequestHead, NoiseHandshakeFrame, RelayControl, SessionId, TunnelMessage};
 use wrath_core::{GrantEffect, GrantTable, StreamCapabilityToken};
+
+use lifecycle::{
+    TunnelEffect, TunnelEvent, TunnelLifecycle, WriterEffect, WriterInput, WriterLifecycle,
+};
+use outbox::{Outbox, OutboxConsumer, QueuedFrame, SessionOutbound};
 
 /// Total number of relay-bound frames the outbox may hold across **all** sessions.
 const OUTBOUND_QUEUE: usize = 128;
@@ -248,12 +256,6 @@ const REASON_INBOUND_OVERFLOW: &str = "client inbound queue overflow";
 
 /// The WebSocket stream type produced by `tokio_tungstenite::connect_async`.
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-/// The write half of the relay connection.
-type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
-
-/// The read half of the relay connection.
-type WsSource = futures_util::stream::SplitStream<WsStream>;
 
 /// The registry of live E2EE sessions, keyed by the relay-assigned [`SessionId`].
 type SessionRegistry = Arc<Mutex<HashMap<SessionId, SessionHandle>>>;
@@ -943,196 +945,6 @@ impl Drop for StreamSet {
     }
 }
 
-/// The outbound budget of one session: how much of the shared [`Outbox`] it may occupy.
-struct SessionOutbound {
-    /// Outbox key: this session instance's generation, unique for the life of the tunnel.
-    key: u64,
-    /// Per-session frame slots ([`SESSION_OUTBOUND_QUEUE`]).
-    frames: Arc<Semaphore>,
-    /// Per-session queued-byte budget ([`SESSION_OUTBOUND_BUDGET_BYTES`]).
-    budget: Arc<Semaphore>,
-}
-
-impl SessionOutbound {
-    /// Builds the budget for the session instance identified by `key`.
-    fn new(key: u64) -> Self {
-        Self {
-            key,
-            frames: Arc::new(Semaphore::new(SESSION_OUTBOUND_QUEUE)),
-            budget: Arc::new(Semaphore::new(SESSION_OUTBOUND_BUDGET_BYTES)),
-        }
-    }
-}
-
-/// One queued relay-bound frame plus the permits that keep it accounted for.
-struct QueuedFrame {
-    /// The fully encoded relay message.
-    bytes: Vec<u8>,
-    /// Tunnel-wide slot from the [`OUTBOUND_QUEUE`] semaphore.
-    _slot: OwnedSemaphorePermit,
-    /// Per-session frame slot.
-    _frames: OwnedSemaphorePermit,
-    /// Per-session byte budget.
-    _budget: OwnedSemaphorePermit,
-}
-
-/// One session's queue of relay-bound frames.
-struct SessionQueue {
-    /// Frames waiting to be written, oldest first.
-    frames: VecDeque<QueuedFrame>,
-    /// Set once the session has ended: no further frame is accepted, and the writer drops the
-    /// queue as soon as it has written what was already queued.
-    retired: bool,
-}
-
-/// The per-session queues of relay-bound frames, and the ring the writer drains them from.
-struct OutboxState {
-    /// Frames waiting to be written, keyed by session generation.
-    queues: HashMap<u64, SessionQueue>,
-    /// Round-robin ring of the session keys whose queue is currently non-empty.
-    order: VecDeque<u64>,
-    /// Set once the tunnel is ending; no further frame is accepted.
-    closed: bool,
-}
-
-/// The relay-bound outbox: one bounded queue per session, drained by a single writer task.
-struct Outbox {
-    state: Mutex<OutboxState>,
-    /// Tunnel-wide frame slots ([`OUTBOUND_QUEUE`]).
-    slots: Arc<Semaphore>,
-    /// Doorbell rung whenever a frame is queued or the outbox is closed.
-    bell: mpsc::Sender<()>,
-}
-
-impl Outbox {
-    /// Builds an outbox holding at most `slots` frames across all sessions.
-    fn new(bell: mpsc::Sender<()>, slots: usize) -> Self {
-        Self {
-            state: Mutex::new(OutboxState {
-                queues: HashMap::new(),
-                order: VecDeque::new(),
-                closed: false,
-            }),
-            slots: Arc::new(Semaphore::new(slots)),
-            bell,
-        }
-    }
-
-    /// Queues one already-encoded relay message for `session`, waiting for room if necessary.
-    async fn push(&self, session: &SessionOutbound, bytes: Vec<u8>) -> Result<(), RelayError> {
-        if bytes.len() > SESSION_OUTBOUND_BUDGET_BYTES {
-            return Err(RelayError::FrameTooLarge {
-                actual: bytes.len(),
-                limit: SESSION_OUTBOUND_BUDGET_BYTES,
-            });
-        }
-        let permits = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        let slots = Arc::clone(&self.slots);
-        let frames = Arc::clone(&session.frames);
-        let budget = Arc::clone(&session.budget);
-        let acquire = async move {
-            let slot = slots.acquire_owned().await.ok();
-            let frame_permit = frames.acquire_owned().await.ok();
-            let budget_permit = budget.acquire_many_owned(permits).await.ok();
-            (slot, frame_permit, budget_permit)
-        };
-        let (slot, frame_permit, budget_permit) =
-            tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, acquire)
-                .await
-                .map_err(|_| {
-                    RelayError::Timeout("relay outbound queue stayed full".to_string())
-                })?;
-        let (Some(slot), Some(frame_permit), Some(budget_permit)) =
-            (slot, frame_permit, budget_permit)
-        else {
-            return Err(RelayError::RelayClosed(
-                "relay outbound queue is unavailable".to_string(),
-            ));
-        };
-
-        {
-            let mut state = lock_outbox(&self.state);
-            if state.closed {
-                return Err(RelayError::RelayClosed(
-                    "relay outbound queue is closed".to_string(),
-                ));
-            }
-            let state = &mut *state;
-            let queue = state.queues.entry(session.key).or_insert_with(|| SessionQueue {
-                frames: VecDeque::new(),
-                retired: false,
-            });
-            if queue.retired {
-                return Err(RelayError::RelayClosed(
-                    "session outbound queue is retired".to_string(),
-                ));
-            }
-            if queue.frames.is_empty() {
-                state.order.push_back(session.key);
-            }
-            queue.frames.push_back(QueuedFrame {
-                bytes,
-                _slot: slot,
-                _frames: frame_permit,
-                _budget: budget_permit,
-            });
-        }
-        let _ = self.bell.try_send(());
-        Ok(())
-    }
-
-    /// Takes the next frame to write, round-robin across the live session queues.
-    fn pop(&self) -> Option<QueuedFrame> {
-        let mut state = lock_outbox(&self.state);
-        while let Some(key) = state.order.pop_front() {
-            let Some(queue) = state.queues.get_mut(&key) else {
-                continue;
-            };
-            let frame = queue.frames.pop_front();
-            let drained = queue.frames.is_empty();
-            if drained {
-                state.queues.remove(&key);
-            } else {
-                state.order.push_back(key);
-            }
-            if frame.is_some() {
-                return frame;
-            }
-        }
-        None
-    }
-
-    /// Retires a session's queue: it accepts nothing further and is dropped once drained.
-    fn retire_session(&self, key: u64) {
-        let mut state = lock_outbox(&self.state);
-        if let Some(queue) = state.queues.get_mut(&key) {
-            queue.retired = true;
-        }
-    }
-
-    /// Discards a session's queue outright, releasing every permit its frames held.
-    fn drop_session(&self, key: u64) {
-        let mut state = lock_outbox(&self.state);
-        state.queues.remove(&key);
-        state.order.retain(|candidate| *candidate != key);
-    }
-
-    /// Refuses further frames and wakes the writer so it can close the socket.
-    fn close(&self) {
-        lock_outbox(&self.state).closed = true;
-        let _ = self.bell.try_send(());
-    }
-
-    /// Whether [`Self::close`] has run.
-    fn is_closed(&self) -> bool {
-        lock_outbox(&self.state).closed
-    }
-}
-
-/// Locks the outbox without ever panicking.
-fn lock_outbox(state: &Mutex<OutboxState>) -> MutexGuard<'_, OutboxState> {
-    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// State shared by the reader task and every session task.
 struct TunnelCore {
@@ -1521,8 +1333,9 @@ pub struct RunningHubTunnel {
     hub_id: String,
     core: Arc<TunnelCore>,
     shutdown_tx: watch::Sender<bool>,
-    reader: JoinHandle<Result<(), RelayError>>,
-    writer: JoinHandle<()>,
+    lifecycle: TunnelLifecycle,
+    reader: Option<JoinHandle<Result<(), RelayError>>>,
+    writer: Option<JoinHandle<()>>,
 }
 
 impl RunningHubTunnel {
@@ -1555,35 +1368,124 @@ impl RunningHubTunnel {
     }
 
     /// Shared teardown for [`Self::shutdown`] and [`Self::wait`].
-    async fn finish(self, signal_shutdown: bool) -> Result<(), RelayError> {
-        let Self {
-            core,
-            reader,
-            writer,
-            shutdown_tx,
-            ..
-        } = self;
+    async fn finish(mut self, signal_shutdown: bool) -> Result<(), RelayError> {
         if signal_shutdown {
-            let _ = shutdown_tx.send(true);
-            core.abort_all_sessions();
+            let effects = self.lifecycle.step(
+                TunnelEvent::ShutdownRequested,
+                tokio::time::Instant::now(),
+                WRITER_DRAIN_TIMEOUT,
+            );
+            for effect in effects {
+                self.apply_sync_effect(effect);
+            }
         }
-        let outcome = match reader.await {
-            Ok(result) => result,
-            Err(_) => Err(RelayError::RelayClosed(
-                "relay reader task ended unexpectedly".to_string(),
-            )),
+        // Keep both handles stored across `.await` so cancelling this future still lets `Drop`
+        // abort any live task. Observe writer exit alongside the reader so a writer-first failure
+        // drives `WriterExited` from `Running` instead of leaving `wait()` hung on the reader.
+        let mut writer_outcome = Ok(());
+        let reader_outcome = loop {
+            let exited = match (self.reader.as_mut(), self.writer.as_mut()) {
+                (Some(reader), Some(writer)) => tokio::select! {
+                    joined = reader => Ok(joined),
+                    joined = writer => Err(joined),
+                },
+                (Some(reader), None) => Ok(reader.await),
+                (None, _) => break Ok(()),
+            };
+            match exited {
+                Ok(joined) => {
+                    self.reader = None;
+                    break joined.unwrap_or_else(|_| {
+                        Err(RelayError::RelayClosed("relay reader task ended unexpectedly".into()))
+                    });
+                }
+                Err(joined) => {
+                    self.writer = None;
+                    if !signal_shutdown {
+                        let reason = match joined {
+                            Ok(()) => "relay writer stopped",
+                            Err(_) => "relay writer task ended unexpectedly",
+                        };
+                        writer_outcome = Err(RelayError::RelayClosed(reason.to_string()));
+                    }
+                    let now = tokio::time::Instant::now();
+                    for effect in self.lifecycle.step(TunnelEvent::WriterExited, now, WRITER_DRAIN_TIMEOUT) {
+                        self.apply_sync_effect(effect);
+                    }
+                }
+            }
         };
-        core.abort_all_sessions();
-        core.outbox.close();
-        drop(core);
-        let mut writer = writer;
-        if tokio::time::timeout(WRITER_DRAIN_TIMEOUT, &mut writer)
-            .await
-            .is_err()
-        {
-            writer.abort();
+        let mut pending = self.lifecycle.step(
+            TunnelEvent::ReaderExited,
+            tokio::time::Instant::now(),
+            WRITER_DRAIN_TIMEOUT,
+        );
+        while !pending.is_empty() {
+            let mut next_event = None;
+            for effect in pending {
+                match effect {
+                    TunnelEffect::AwaitWriterUntil(deadline) => {
+                        let event = match self.writer.as_mut() {
+                            Some(writer) => {
+                                match tokio::time::timeout_at(deadline, writer).await {
+                                    Ok(_) => {
+                                        self.writer = None;
+                                        TunnelEvent::WriterExited
+                                    }
+                                    Err(_) => TunnelEvent::DrainTimeout,
+                                }
+                            }
+                            None => TunnelEvent::WriterExited,
+                        };
+                        next_event = Some(event);
+                    }
+                    other => self.apply_sync_effect(other),
+                }
+            }
+            pending = match next_event {
+                Some(event) => self.lifecycle.step(
+                    event,
+                    tokio::time::Instant::now(),
+                    WRITER_DRAIN_TIMEOUT,
+                ),
+                None => Vec::new(),
+            };
         }
-        outcome
+        reader_outcome.and(writer_outcome)
+    }
+
+    fn apply_sync_effect(&mut self, effect: TunnelEffect) {
+        match effect {
+            TunnelEffect::SignalShutdown => {
+                let _ = self.shutdown_tx.send(true);
+            }
+            TunnelEffect::AbortAllSessions => self.core.abort_all_sessions(),
+            TunnelEffect::CloseOutbox => self.core.outbox.close(),
+            TunnelEffect::AbortReader => {
+                if let Some(reader) = self.reader.take() {
+                    reader.abort();
+                }
+            }
+            TunnelEffect::AbortWriter => {
+                if let Some(writer) = self.writer.take() {
+                    writer.abort();
+                }
+            }
+            TunnelEffect::AwaitWriterUntil(_) => {}
+        }
+    }
+}
+
+impl Drop for RunningHubTunnel {
+    fn drop(&mut self) {
+        let effects = self.lifecycle.step(
+            TunnelEvent::HandleDropped,
+            tokio::time::Instant::now(),
+            WRITER_DRAIN_TIMEOUT,
+        );
+        for effect in effects {
+            self.apply_sync_effect(effect);
+        }
     }
 }
 
@@ -1650,13 +1552,13 @@ pub async fn connect(
     let hub_id = keyring.active().hub_id().to_string();
     let max_sessions = config.max_sessions;
     let config = Arc::new(config);
-    let (bell_tx, bell_rx) = mpsc::channel::<()>(1);
+    let (outbox, outbox_consumer) = Outbox::new(OUTBOUND_QUEUE);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let core = Arc::new(TunnelCore {
         config,
         keyring: Arc::new(keyring),
         authenticator,
-        outbox: Arc::new(Outbox::new(bell_tx, OUTBOUND_QUEUE)),
+        outbox: Arc::new(outbox),
         registry: Arc::new(Mutex::new(HashMap::new())),
         shutdown: shutdown_rx,
         permits: Arc::new(Semaphore::new(max_sessions.min(Semaphore::MAX_PERMITS))),
@@ -1666,9 +1568,9 @@ pub async fn connect(
     let (sink, source) = websocket.split();
     let writer = tokio::spawn(run_writer(
         sink,
-        Arc::clone(&core.outbox),
-        bell_rx,
+        outbox_consumer,
         core.config.keepalive_interval,
+        WRITER_DRAIN_TIMEOUT,
     ));
     let reader = tokio::spawn(run_reader(source, Arc::clone(&core)));
     debug!("hub tunnel connected and registered");
@@ -1676,8 +1578,9 @@ pub async fn connect(
         hub_id,
         core,
         shutdown_tx,
-        reader,
-        writer,
+        lifecycle: TunnelLifecycle::new(),
+        reader: Some(reader),
+        writer: Some(writer),
     })
 }
 
@@ -1819,66 +1722,116 @@ async fn read_control(
 /// session can monopolise the socket. The same task sends the relay-level keepalive, because it
 /// is the only thing that may touch the sink. A keepalive is written on the **raw** WebSocket:
 /// it is never sealed, carries no payload, is consumed by the relay and is never forwarded.
-async fn run_writer(
-    mut sink: WsSink,
-    outbox: Arc<Outbox>,
-    mut bell: mpsc::Receiver<()>,
+async fn run_writer<S>(
+    mut sink: S,
+    mut outbox: OutboxConsumer,
     keepalive_interval: Duration,
-) {
-    let mut next_keepalive = tokio::time::Instant::now() + keepalive_interval;
+    drain_timeout: Duration,
+) where
+    S: Sink<Message> + Unpin,
+{
+    let mut lifecycle = WriterLifecycle::new(tokio::time::Instant::now() + keepalive_interval);
+    let mut pending_frame: Option<QueuedFrame> = None;
+    let mut effect = WriterEffect::PollAgain;
     loop {
-        let now = tokio::time::Instant::now();
-        if now >= next_keepalive {
-            if sink
-                .send(Message::binary(wire::encode_hub_keepalive(SessionId::new(0))))
-                .await
-                .is_err()
-            {
-                debug!("relay writer stopped on a transport error");
-                return;
+        let input = match effect {
+            WriterEffect::PollAgain => {
+                let (frame, phase) = outbox.pop_and_phase();
+                let has_frame = frame.is_some();
+                pending_frame = frame;
+                WriterInput::Poll {
+                    has_frame,
+                    outbox: phase,
+                }
             }
-            next_keepalive = now + keepalive_interval;
-            continue;
-        }
-        match outbox.pop() {
-            Some(mut frame) => {
+            WriterEffect::SendFrame | WriterEffect::SendFrameUntil(_) => {
+                let Some(mut frame) = pending_frame.take() else {
+                    effect = WriterEffect::PollAgain;
+                    continue;
+                };
                 let bytes = std::mem::take(&mut frame.bytes);
-                let failed = sink.send(Message::binary(bytes)).await.is_err();
-                drop(frame);
-                if failed {
-                    debug!("relay writer stopped on a transport error");
-                    return;
-                }
-            }
-            None => {
-                if outbox.is_closed() {
-                    break;
-                }
-                let wait = next_keepalive.saturating_duration_since(tokio::time::Instant::now());
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => {}
-                    rung = bell.recv() => {
-                        if rung.is_none() {
-                            break;
+                let outcome = {
+                    let send = sink.send(Message::binary(bytes));
+                    tokio::pin!(send);
+                    if let WriterEffect::SendFrameUntil(deadline) = effect {
+                        matches!(tokio::time::timeout_at(deadline, send).await, Ok(Ok(())))
+                            .then_some(WriterInput::SendOk)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            res = &mut send => res.is_ok().then_some(WriterInput::SendOk),
+                            () = outbox.wait_closed() => {
+                                let deadline = tokio::time::Instant::now() + drain_timeout;
+                                matches!(tokio::time::timeout_at(deadline, send).await, Ok(Ok(())))
+                                    .then_some(WriterInput::SendOkWhileClosing { deadline })
+                            }
                         }
                     }
+                };
+                drop(frame);
+                outcome.unwrap_or_else(|| {
+                    debug!("relay writer stopped on a transport error");
+                    WriterInput::SendErr
+                })
+            }
+            WriterEffect::SendKeepalive => {
+                let keepalive = wire::encode_hub_keepalive(SessionId::new(0));
+                let ok = tokio::select! {
+                    biased;
+                    () = outbox.wait_closed() => false,
+                    res = sink.send(Message::binary(keepalive)) => res.is_ok(),
+                };
+                if ok {
+                    WriterInput::SendOk
+                } else {
+                    debug!("relay writer stopped on a transport error");
+                    WriterInput::SendErr
                 }
             }
-        }
+            WriterEffect::WaitUntilOrBell(deadline) => {
+                let bell_open = tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => true,
+                    open = outbox.wait_bell() => open,
+                };
+                if bell_open {
+                    effect = WriterEffect::PollAgain;
+                    continue;
+                }
+                WriterInput::BellClosed
+            }
+            WriterEffect::SendCloseUntil(deadline) => {
+                if matches!(
+                    tokio::time::timeout_at(deadline, sink.send(Message::Close(None))).await,
+                    Ok(Ok(()))
+                ) {
+                    WriterInput::SendOk
+                } else {
+                    WriterInput::SendErr
+                }
+            }
+            WriterEffect::Exit => {
+                outbox.close();
+                return;
+            }
+        };
+        effect = lifecycle.step(
+            input,
+            tokio::time::Instant::now(),
+            keepalive_interval,
+            drain_timeout,
+        );
     }
-    let _ = sink.send(Message::Close(None)).await;
 }
 
 /// Owns the WebSocket read half, decodes relay messages and routes them.
-async fn run_reader(mut source: WsSource, core: Arc<TunnelCore>) -> Result<(), RelayError> {
+async fn run_reader<S>(mut source: S, core: Arc<TunnelCore>) -> Result<(), RelayError>
+where
+    S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
     let mut shutdown = core.shutdown.clone();
     let outcome = loop {
         tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow_and_update() {
-                    break Ok(());
-                }
-            }
+            _ = shutdown.wait_for(|&stop| stop) => break Ok(()),
             next = source.next() => {
                 match next {
                     Some(Ok(Message::Binary(data))) => {
@@ -1931,6 +1884,7 @@ async fn run_reader(mut source: WsSource, core: Arc<TunnelCore>) -> Result<(), R
         }
     };
     core.abort_all_sessions();
+    core.outbox.close();
     outcome
 }
 
@@ -3675,5 +3629,495 @@ mod tests {
             raw.contains(&format!("X-Wrath-Device-Key: {}", device.to_b64())),
             "the device key marker must survive a client-supplied Connection strip list; RAW:\n{raw}"
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_running_hub_tunnel_releases_the_relay_hub_slot() {
+        let relay = crate::relay_server::start_relay(crate::relay_server::RelayConfig {
+            enabled: true,
+            idle_timeout: Duration::from_secs(30),
+            ..crate::relay_server::RelayConfig::default()
+        })
+        .await
+        .expect("relay starts");
+
+        let mut config = valid_config();
+        config.relay_url = format!("ws://{}", relay.addr);
+        config.allow_loopback_ws = true;
+        config.tls_root_certs = None;
+        config.connect_timeout = Duration::from_secs(2);
+        config.keepalive_interval = Duration::from_secs(1);
+
+        let tunnel = connect(config, keyring(), permissive_authenticator())
+            .await
+            .expect("registers");
+        assert_eq!(relay.server.stats().hubs_registered, 1);
+
+        drop(tunnel);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let stats = relay.server.stats();
+            if stats.hubs_registered == 0 && stats.connections_open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = relay.server.stats();
+        assert_eq!(stats.hubs_registered, 0, "dropped tunnel must release hub slot");
+        assert_eq!(stats.connections_open, 0, "dropped tunnel must close socket");
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reader_error_closes_writer_while_tunnel_handle_is_still_held() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<bool>();
+        let relay = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let hello = match websocket.next().await {
+                Some(Ok(Message::Binary(bytes))) => RelayControl::decode(&bytes).expect("hello"),
+                other => panic!("expected hello, got {other:?}"),
+            };
+            let RelayControl::HubHello { hub_id } = hello else {
+                panic!("expected HubHello");
+            };
+            let nonce = [11u8; 32];
+            let challenge = RelayControl::HubChallenge { nonce }.encode().unwrap();
+            websocket.send(Message::binary(challenge)).await.unwrap();
+            let register = match websocket.next().await {
+                Some(Ok(Message::Binary(bytes))) => RelayControl::decode(&bytes).expect("register"),
+                other => panic!("expected register, got {other:?}"),
+            };
+            let RelayControl::HubRegister { proof } = register else {
+                panic!("expected HubRegister");
+            };
+            let registered = RelayControl::HubRegistered {
+                hub_id,
+                key_epoch: proof.key_epoch,
+            }
+            .encode()
+            .unwrap();
+            websocket.send(Message::binary(registered)).await.unwrap();
+
+            // Send a relay control error without closing the server side of the socket.
+            let err_frame = RelayControl::Error {
+                reason: "relay shutting down".to_string(),
+            }
+            .encode()
+            .unwrap();
+            websocket.send(Message::binary(err_frame)).await.unwrap();
+            websocket.flush().await.unwrap();
+
+            let next = tokio::time::timeout(Duration::from_millis(1500), websocket.next()).await;
+            let saw_close = matches!(
+                next,
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_)))
+            );
+            let _ = closed_tx.send(saw_close);
+        });
+
+        let mut config = valid_config();
+        config.relay_url = format!("ws://{addr}");
+        config.allow_loopback_ws = true;
+        config.tls_root_certs = None;
+        config.connect_timeout = Duration::from_secs(2);
+        config.keepalive_interval = Duration::from_secs(1);
+
+        let tunnel = connect(config, keyring(), permissive_authenticator())
+            .await
+            .expect("registers");
+        // Keep `tunnel` alive without calling `wait()` or `shutdown()` until the writer closes.
+        assert!(
+            closed_rx.await.expect("relay observed outcome"),
+            "writer must close the socket instead of sending keepalives after reader exit"
+        );
+        let err = tunnel.wait().await.expect_err("reader saw relay error");
+        assert!(matches!(err, RelayError::RelayClosed(_)));
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbox_close_wakes_blocked_push_and_dropping_producer_closes_bell() {
+        let (outbox, mut consumer) = Outbox::new(1);
+        let outbox = Arc::new(outbox);
+        let session = Arc::new(SessionOutbound::new(1));
+        outbox.push(&session, vec![1, 2, 3]).await.expect("fits");
+
+        let blocked_outbox = Arc::clone(&outbox);
+        let blocked_session = Arc::clone(&session);
+        let waiter = tokio::spawn(async move {
+            blocked_outbox.push(&blocked_session, vec![4, 5, 6]).await
+        });
+        tokio::task::yield_now().await;
+        outbox.close();
+
+        let res = tokio::time::timeout(Duration::from_millis(300), waiter)
+            .await
+            .expect("close must wake blocked push immediately")
+            .expect("join");
+        assert!(matches!(res, Err(RelayError::RelayClosed(_))));
+
+        // Drain the buffered doorbell notification, then drop the sole producer.
+        assert!(consumer.wait_bell().await);
+        drop(outbox);
+        let bell_open = tokio::time::timeout(Duration::from_millis(300), consumer.wait_bell())
+            .await
+            .expect("bell closes when producer drops");
+        assert!(!bell_open);
+    }
+
+    #[tokio::test]
+    async fn outbox_close_wakes_producers_waiting_on_session_frame_and_byte_permits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct WakeFlag(AtomicBool);
+        impl std::task::Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // Case 1: global slots remain free, but the session's frame quota is exhausted.
+        let (outbox, _consumer) = Outbox::new(OUTBOUND_QUEUE);
+        let session = SessionOutbound::new(1);
+        for _ in 0..SESSION_OUTBOUND_QUEUE {
+            outbox.push(&session, vec![1]).await.expect("fits frame quota");
+        }
+        let slots_before = outbox.available_slots();
+        let frame_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let frame_waker = std::task::Waker::from(Arc::clone(&frame_woken));
+        let mut frame_cx = std::task::Context::from_waker(&frame_waker);
+        let frame_push = outbox.push(&session, vec![2]);
+        tokio::pin!(frame_push);
+        assert!(
+            std::future::Future::poll(frame_push.as_mut(), &mut frame_cx).is_pending(),
+            "producer must be blocked on the session frame semaphore"
+        );
+        assert_eq!(
+            outbox.available_slots(),
+            slots_before - 1,
+            "producer must have acquired its global slot before blocking on session frame permit"
+        );
+        assert!(!frame_woken.0.load(Ordering::Acquire));
+        outbox.close();
+        assert!(
+            frame_woken.0.load(Ordering::Acquire),
+            "close must wake producer waiting on session frame permit"
+        );
+        let res = tokio::time::timeout(Duration::from_millis(300), frame_push)
+            .await
+            .expect("close must resolve producer waiting on session frame permit");
+        assert!(matches!(res, Err(RelayError::RelayClosed(_))));
+
+        // Case 2: global slots and session frame quota remain free, but byte budget is exhausted.
+        let (outbox, _consumer) = Outbox::new(OUTBOUND_QUEUE);
+        let session = SessionOutbound::new(2);
+        outbox
+            .push(&session, vec![0u8; SESSION_OUTBOUND_BUDGET_BYTES])
+            .await
+            .expect("fills byte budget");
+        let slots_before = outbox.available_slots();
+        let frames_before = session.available_frames();
+        let byte_woken = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let byte_waker = std::task::Waker::from(Arc::clone(&byte_woken));
+        let mut byte_cx = std::task::Context::from_waker(&byte_waker);
+        let byte_push = outbox.push(&session, vec![1]);
+        tokio::pin!(byte_push);
+        assert!(
+            std::future::Future::poll(byte_push.as_mut(), &mut byte_cx).is_pending(),
+            "producer must be blocked on the session byte-budget semaphore"
+        );
+        assert_eq!(
+            outbox.available_slots(),
+            slots_before - 1,
+            "producer must have acquired its global slot before blocking on session byte permit"
+        );
+        assert_eq!(
+            session.available_frames(),
+            frames_before - 1,
+            "producer must have acquired its session frame permit before blocking on byte permit"
+        );
+        assert!(!byte_woken.0.load(Ordering::Acquire));
+        outbox.close();
+        assert!(
+            byte_woken.0.load(Ordering::Acquire),
+            "close must wake producer waiting on session byte permit"
+        );
+        let res = tokio::time::timeout(Duration::from_millis(300), byte_push)
+            .await
+            .expect("close must resolve producer waiting on session byte permit");
+        assert!(matches!(res, Err(RelayError::RelayClosed(_))));
+    }
+
+    struct PendingSink {
+        polled: Arc<tokio::sync::Notify>,
+    }
+
+    impl Sink<Message> for PendingSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.polled.notify_one();
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn test_tunnel_core() -> (Arc<TunnelCore>, OutboxConsumer, watch::Sender<bool>) {
+        let config = Arc::new(valid_config());
+        let (outbox, consumer) = Outbox::new(OUTBOUND_QUEUE);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let core = Arc::new(TunnelCore {
+            config,
+            keyring: Arc::new(keyring()),
+            authenticator: permissive_authenticator(),
+            outbox: Arc::new(outbox),
+            // LOCK-JUSTIFICATION: matches TunnelCore::registry for synchronous session teardown in tests.
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            shutdown: shutdown_rx,
+            permits: Arc::new(Semaphore::new(8)),
+            next_generation: AtomicU64::new(1),
+        });
+        (core, consumer, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn writer_first_exit_unblocks_wait_and_stops_pending_reader() {
+        let (core, _consumer, shutdown_tx) = test_tunnel_core();
+        let hub_id = core.keyring.active().hub_id().to_string();
+        let fail_writer = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&fail_writer);
+        let writer = tokio::spawn(async move {
+            gate.notified().await;
+        });
+        let reader = tokio::spawn(run_reader(
+            futures_util::stream::pending(),
+            Arc::clone(&core),
+        ));
+        let tunnel = RunningHubTunnel {
+            hub_id,
+            core,
+            shutdown_tx,
+            lifecycle: TunnelLifecycle::new(),
+            reader: Some(reader),
+            writer: Some(writer),
+        };
+
+        let wait_task = tokio::spawn(tunnel.wait());
+        tokio::task::yield_now().await;
+        assert!(!wait_task.is_finished(), "wait must stay pending while both tasks live");
+
+        fail_writer.notify_one();
+        let res = tokio::time::timeout(Duration::from_millis(500), wait_task)
+            .await
+            .expect("writer-first exit must unblock wait() without hanging on reader")
+            .expect("join");
+        assert!(matches!(res, Err(RelayError::RelayClosed(_))), "got {res:?}");
+    }
+
+    #[tokio::test]
+    async fn reader_failure_interrupts_blocked_frame_and_keepalive_sends_while_handle_held() {
+        for (queue_frame, keepalive, drain_timeout) in [
+            // Blocked frame send is bounded by `drain_timeout` once the reader fails.
+            (true, Duration::from_secs(60), Duration::from_millis(50)),
+            // Blocked keepalive send is interrupted immediately, without waiting `drain_timeout`.
+            (false, Duration::from_millis(10), Duration::from_secs(30)),
+        ] {
+            let (core, consumer, shutdown_tx) = test_tunnel_core();
+            if queue_frame {
+                let session = SessionOutbound::new(1);
+                core.outbox.push(&session, vec![1, 2, 3]).await.expect("queued");
+            }
+            let polled = Arc::new(tokio::sync::Notify::new());
+            let writer_done = Arc::new(tokio::sync::Notify::new());
+            let done_signal = Arc::clone(&writer_done);
+            let sink = PendingSink {
+                polled: Arc::clone(&polled),
+            };
+            let writer = tokio::spawn(async move {
+                run_writer(sink, consumer, keepalive, drain_timeout).await;
+                done_signal.notify_one();
+            });
+
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Message>(1);
+            let source = Box::pin(futures_util::stream::unfold(
+                inbound_rx,
+                |mut rx| async move {
+                    let msg = rx.recv().await?;
+                    Some((Ok(msg), rx))
+                },
+            ));
+            let reader = tokio::spawn(run_reader(source, Arc::clone(&core)));
+            let hub_id = core.keyring.active().hub_id().to_string();
+            let tunnel = RunningHubTunnel {
+                hub_id,
+                core,
+                shutdown_tx,
+                lifecycle: TunnelLifecycle::new(),
+                reader: Some(reader),
+                writer: Some(writer),
+            };
+
+            tokio::time::timeout(Duration::from_millis(500), polled.notified())
+                .await
+                .expect("writer must enter the blocked sink.send");
+
+            let err_frame = RelayControl::Error {
+                reason: "relay failed".to_string(),
+            }
+            .encode()
+            .expect("encode");
+            inbound_tx.send(Message::binary(err_frame)).await.expect("deliver error");
+
+            // Keep `tunnel` held without calling `wait()` or `shutdown()`.
+            tokio::time::timeout(Duration::from_millis(500), writer_done.notified())
+                .await
+                .expect("reader failure must interrupt blocked writer send while handle is held");
+
+            let err = tunnel.wait().await.expect_err("reader saw relay error");
+            assert!(matches!(err, RelayError::RelayClosed(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_send_completing_during_shutdown_shares_one_drain_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TwoPhaseSink {
+            first_polled: Arc<tokio::sync::Notify>,
+            second_polled: Arc<tokio::sync::Notify>,
+            release_first: Arc<AtomicBool>,
+            waker: Arc<futures_util::task::AtomicWaker>,
+            first_done: bool,
+            second_started: bool,
+        }
+
+        impl Sink<Message> for TwoPhaseSink {
+            type Error = std::io::Error;
+
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                let this = self.get_mut();
+                if !this.first_done {
+                    this.waker.register(cx.waker());
+                    this.first_polled.notify_one();
+                    if this.release_first.load(Ordering::Acquire) {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    return std::task::Poll::Pending;
+                }
+                this.second_started = true;
+                this.second_polled.notify_one();
+                std::task::Poll::Pending
+            }
+
+            fn start_send(
+                self: std::pin::Pin<&mut Self>,
+                _item: Message,
+            ) -> Result<(), Self::Error> {
+                self.get_mut().first_done = true;
+                Ok(())
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                if self.first_done && !self.second_started {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let drain_timeout = Duration::from_millis(600);
+        for has_second_frame in [true, false] {
+            let (outbox, consumer) = Outbox::new(OUTBOUND_QUEUE);
+            let session = SessionOutbound::new(1);
+            outbox.push(&session, vec![1]).await.expect("first frame");
+            if has_second_frame {
+                outbox.push(&session, vec![2]).await.expect("second frame");
+            }
+
+            let first_polled = Arc::new(tokio::sync::Notify::new());
+            let second_polled = Arc::new(tokio::sync::Notify::new());
+            let release_first = Arc::new(AtomicBool::new(false));
+            let waker = Arc::new(futures_util::task::AtomicWaker::new());
+            let sink = TwoPhaseSink {
+                first_polled: Arc::clone(&first_polled),
+                second_polled: Arc::clone(&second_polled),
+                release_first: Arc::clone(&release_first),
+                waker: Arc::clone(&waker),
+                first_done: false,
+                second_started: false,
+            };
+            let writer = tokio::spawn(run_writer(
+                sink,
+                consumer,
+                Duration::from_secs(60),
+                drain_timeout,
+            ));
+
+            tokio::time::timeout(Duration::from_millis(500), first_polled.notified())
+                .await
+                .expect("writer must block on first frame");
+
+            let closed_at = tokio::time::Instant::now();
+            outbox.close();
+            // Let the writer observe `wait_closed()` and arm the single shutdown deadline.
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+
+            release_first.store(true, Ordering::Release);
+            waker.wake();
+
+            tokio::time::timeout(Duration::from_millis(200), second_polled.notified())
+                .await
+                .expect("first frame must finish and enter second drain/close phase");
+
+            // Only ~200ms of the 600ms budget remains; a reset budget would wait another 600ms.
+            tokio::time::timeout(Duration::from_millis(450), writer)
+                .await
+                .expect("writer must not receive a second full drain/close timeout")
+                .expect("join");
+            assert!(
+                closed_at.elapsed() < Duration::from_millis(950),
+                "teardown exceeded single shared deadline: {:?}",
+                closed_at.elapsed()
+            );
+        }
     }
 }
