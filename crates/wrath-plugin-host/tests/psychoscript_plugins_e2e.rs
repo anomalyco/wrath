@@ -4311,6 +4311,291 @@ async fn calendar_fingerprints_unsafe_ids_and_keeps_the_first_duplicate() {
 }
 
 #[tokio::test]
+async fn calendar_recovers_after_failed_emit_without_wedging_unmounted_events() {
+    let source = script_source("calendar")
+        + r#"
+        const feeds = [
+            "BEGIN:VCALENDAR\r\n" +
+                "BEGIN:VEVENT\r\nUID:alpha\r\nSUMMARY:Alpha\r\nEND:VEVENT\r\n" +
+                "BEGIN:VEVENT\r\nUID:beta\r\nSUMMARY:Beta\r\nEND:VEVENT\r\n" +
+                "END:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+        ];
+        let poll = 0;
+        let failAlpha = true;
+        ctx.http.fetch = async () => ({ ok: true, text: feeds[Math.min(poll++, feeds.length - 1)] });
+        const realEmit = ctx.bus.emit;
+        ctx.bus.emit = async (id, name, payload) => {
+            if (id === "events/beta") throw Error("unmounted event beta must not be emitted");
+            if (id === "events/alpha" && name === "calendar.event" && failAlpha) {
+                failAlpha = false;
+                throw Error("injected emit failure");
+            }
+            return realEmit(id, name, payload);
+        };
+        const realUnmount = ctx.bus.unmount;
+        ctx.bus.unmount = async id => {
+            if (id === "events/beta") throw Error("unmounted event beta must not be unmounted");
+            return realUnmount(id);
+        };
+        const realSleep = ctx.clock.sleep;
+        let sleeps = 0;
+        ctx.clock.sleep = async ms => {
+            if (sleeps++ === 0) return;
+            return realSleep(ms);
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("calendar", &[]),
+        json!({"host":"127.0.0.1","feed_path":"/feed.ics"}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/calendar/feed", "availability@1").await,
+        json!({"status":"down"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/calendar/events/alpha", "calendar.event@1").await,
+        json!({"status":"removed"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/calendar/feed", "availability@1").await,
+        json!({"status":"up"})
+    );
+    let first_feed = first_fact(&hub, "/calendar/feed", "calendar.feed@1").await;
+    assert_eq!(first_feed["events"], 2);
+    let second_feed = first_fact(&hub, "/calendar/feed", "calendar.feed@1").await;
+    assert_eq!(second_feed["status"], "ok");
+    assert_eq!(second_feed["events"], 0);
+    assert_eq!(second_feed["tracked_keys"], 0);
+    assert_eq!(second_feed["read_complete"], true);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn calendar_skips_oversized_utf8_event_without_poisoning_feed() {
+    let source = script_source("calendar")
+        + r#"
+        const big = "\uD83D\uDE00".repeat(1024);
+        const feeds = [
+            "BEGIN:VCALENDAR\r\n" +
+                "BEGIN:VEVENT\r\nUID:huge\r\n" +
+                "DTSTART;TZID=" + big + ":20261225T000000\r\n" +
+                "SUMMARY:" + big + "\r\n" +
+                "LOCATION:" + big + "\r\n" +
+                "DESCRIPTION:" + big + "\r\n" +
+                "STATUS:" + big + "\r\n" +
+                "END:VEVENT\r\n" +
+                "BEGIN:VEVENT\r\nUID:keep\r\nSUMMARY:Normal\r\nEND:VEVENT\r\n" +
+                "END:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+        ];
+        let poll = 0;
+        ctx.http.fetch = async () => ({ ok: true, text: feeds[Math.min(poll++, feeds.length - 1)] });
+        const realMount = ctx.bus.mount;
+        ctx.bus.mount = async record => {
+            if (record.id === "events/huge") throw Error("oversized event must not be mounted");
+            return realMount(record);
+        };
+        const realSleep = ctx.clock.sleep;
+        let sleeps = 0;
+        ctx.clock.sleep = async ms => {
+            if (sleeps++ === 0) return;
+            return realSleep(ms);
+        };
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("calendar", &[]),
+        json!({"host":"127.0.0.1","feed_path":"/feed.ics"}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/calendar/events/keep", "calendar.event@1").await,
+        json!({"uid":"keep","summary":"Normal"})
+    );
+    let first_feed = first_fact(&hub, "/calendar/feed", "calendar.feed@1").await;
+    assert_eq!(first_feed["status"], "overflow");
+    assert_eq!(first_feed["events"], 1);
+    assert_eq!(first_feed["skipped_events"], 1);
+    assert_eq!(first_feed["tracked_keys"], 1);
+    assert_eq!(first_feed["lifetime_keys"], 1);
+    assert_eq!(first_feed["read_complete"], false);
+    assert_eq!(
+        first_fact(&hub, "/calendar/feed", "availability@1").await,
+        json!({"status":"up"})
+    );
+    assert_eq!(
+        first_fact(&hub, "/calendar/events/keep", "calendar.event@1").await,
+        json!({"status":"removed"})
+    );
+    let second_feed = first_fact(&hub, "/calendar/feed", "calendar.feed@1").await;
+    assert_eq!(second_feed["status"], "ok");
+    assert_eq!(second_feed["events"], 0);
+    assert_eq!(second_feed["skipped_events"], 0);
+    assert_eq!(second_feed["tracked_keys"], 0);
+    assert_eq!(second_feed["lifetime_keys"], 1);
+    assert_eq!(second_feed["read_complete"], true);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn calendar_store_preserves_lifetime_budget_and_rejects_illegal_transitions() {
+    let source = script_source("calendar")
+        + r#"
+        const check = (cond, msg) => { if (!cond) throw Error(msg); };
+        const expectThrow = (fn, msg, needle) => {
+            let caught = null;
+            try { fn(); } catch (err) { caught = err; }
+            check(caught !== null, msg);
+            if (needle !== undefined) {
+                const detail = caught && caught.message ? caught.message : String(caught);
+                check(detail.includes(needle), msg + ": unexpected error: " + detail);
+            }
+        };
+        const mapOf = ids => {
+            const m = new Map();
+            for (const id of ids) m.set(id, { uid: id, summary: id });
+            return m;
+        };
+
+        const store = createCalendarStore({ maxPerPoll: 4, maxMounted: 2, maxKnown: 4, maxPayloadBytes: 128 });
+        check(store.mounted === undefined && store.known === undefined, "state must stay private");
+        check(Object.isFrozen(store) && Object.isFrozen(store.view()), "store and view must be frozen");
+
+        const p1 = store.step({ kind: "feed_parsed", events: mapOf(["events/a", "events/b"]), skipped: 0 });
+        check(store.view().trackedKeys === 0 && store.view().lifetimeKeys === 2, "must not mark mounted before mount_ok");
+        for (const eff of p1) {
+            if (eff.kind === "publish_event") {
+                check(eff.needsMount === true, "new event must request mount");
+                store.step({ kind: "mount_ok", id: eff.id });
+                store.step({ kind: "emit_event_ok", id: eff.id, payload: eff.payload });
+            }
+        }
+        check(store.view().trackedKeys === 2 && store.view().lifetimeKeys === 2, "expected 2 mounted after confirm");
+
+        // Truncated poll while mounted is full: rejected events must not consume lifetime budget.
+        const p2 = store.step({ kind: "feed_parsed", events: mapOf(["events/c", "events/d"]), skipped: 1 });
+        check(store.view().trackedKeys === 2 && store.view().lifetimeKeys === 2, "rejected events leaked lifetime budget");
+        check(p2.filter(e => e.kind === "remove_event" || e.kind === "publish_event").length === 0, "no mount or removal on full truncated poll");
+        const p2Feed = p2.find(e => e.kind === "emit_feed").summary;
+        check(p2Feed.status === "overflow" && p2Feed.events === 0 && p2Feed.skipped_events === 2, "unexpected p2 summary");
+        check(p2Feed.budget_exhausted === false && p2Feed.read_complete === false, "unexpected p2 flags");
+
+        // Complete poll rotates the full mounted set using the remaining 2 lifetime slots.
+        const p3 = store.step({ kind: "feed_parsed", events: mapOf(["events/e", "events/f"]), skipped: 0 });
+        const kinds = p3.map(e => e.kind).join(",");
+        check(kinds === "remove_event,remove_event,emit_feed,publish_event,publish_event,emit_availability", "unexpected effect order: " + kinds);
+        for (const eff of p3) {
+            if (eff.kind === "remove_event") store.step({ kind: "unmount_ok", id: eff.id });
+            if (eff.kind === "publish_event") {
+                store.step({ kind: "mount_ok", id: eff.id });
+                store.step({ kind: "emit_event_ok", id: eff.id, payload: eff.payload });
+            }
+        }
+        const p3Feed = p3.find(e => e.kind === "emit_feed").summary;
+        check(store.view().trackedKeys === 2 && store.view().lifetimeKeys === 4, "expected rotation to 2 mounted, 4 known");
+        check(p3Feed.status === "ok" && p3Feed.budget_exhausted === true && p3Feed.read_complete === true, "unexpected p3 summary");
+
+        // Unchanged events are skipped until feed_failed clears sentPayload while keeping mounts.
+        const p4 = store.step({ kind: "feed_parsed", events: mapOf(["events/e", "events/f"]), skipped: 0 });
+        check(p4.filter(e => e.kind === "publish_event").length === 0, "unchanged events must not republish");
+        const failed = store.step({ kind: "feed_failed" });
+        check(failed.length === 1 && failed[0].kind === "emit_availability" && failed[0].status === "down", "feed_failed must emit down");
+        check(store.view().trackedKeys === 2, "feed_failed must preserve mounted membership");
+        const p5 = store.step({ kind: "feed_parsed", events: mapOf(["events/e", "events/f"]), skipped: 0 });
+        const repub = p5.filter(e => e.kind === "publish_event");
+        check(repub.length === 2 && repub.every(e => e.needsMount === false), "republish after failure must not remount");
+
+        // Illegal transitions throw.
+        expectThrow(() => store.step({ kind: "emit_event_ok", id: "events/missing", payload: "{}" }), "emit_event_ok on unmounted", "unmounted");
+        expectThrow(() => store.step({ kind: "unmount_ok", id: "events/missing" }), "unmount_ok on unmounted", "unmounted");
+        expectThrow(() => store.step({ kind: "mount_ok", id: "events/e" }), "duplicate mount_ok", "already mounted");
+        expectThrow(() => store.step({ kind: "mount_ok", id: "events/a" }), "mount_ok past maxMounted", "limit exceeded");
+        expectThrow(() => store.step({ kind: "mount_ok", id: "events/extra" }), "mount_ok on unadmitted id while full", "unadmitted");
+        expectThrow(() => store.step({ kind: "unknown" }), "unknown event kind", "unexpected event");
+
+        // Invalid confirmations are rejected with spare capacity and leave state unchanged.
+        const limits = Object.freeze({ maxPerPoll: 4, maxMounted: 2, maxKnown: 4, maxPayloadBytes: 128 });
+        const spare = createCalendarStore(limits);
+        expectThrow(() => spare.step({ kind: "mount_ok", id: "events/ghost" }), "fresh store mount_ok on unadmitted id", "unadmitted");
+        expectThrow(() => spare.step({ kind: "mount_ok" }), "fresh store mount_ok with missing id", "unadmitted");
+        expectThrow(() => spare.step({ kind: "mount_ok", id: 123 }), "fresh store mount_ok with non-string id", "unadmitted");
+        check(spare.view().trackedKeys === 0 && spare.view().lifetimeKeys === 0, "rejected mount_ok mutated fresh store");
+
+        const sp1 = spare.step({ kind: "feed_parsed", events: mapOf(["events/x"]), skipped: 0 });
+        const xPayload = sp1.find(e => e.kind === "publish_event").payload;
+        spare.step({ kind: "mount_ok", id: "events/x" });
+        expectThrow(() => spare.step({ kind: "mount_ok", id: "events/ghost" }), "spare store mount_ok on unadmitted id", "unadmitted");
+        check(spare.view().trackedKeys === 1 && spare.view().lifetimeKeys === 1, "rejected mount_ok mutated spare store");
+
+        expectThrow(() => spare.step({ kind: "emit_event_ok", id: "events/x" }), "emit_event_ok missing payload", "string payload");
+        for (const bad of [undefined, null, 42, {}, [], true]) {
+            expectThrow(() => spare.step({ kind: "emit_event_ok", id: "events/x", payload: bad }), "emit_event_ok non-string payload", "string payload");
+        }
+        check(spare.view().trackedKeys === 1 && spare.view().lifetimeKeys === 1, "rejected emit_event_ok changed counts");
+        const sp2 = spare.step({ kind: "feed_parsed", events: mapOf(["events/x"]), skipped: 0 });
+        const sp2Pub = sp2.filter(e => e.kind === "publish_event");
+        check(sp2Pub.length === 1 && sp2Pub[0].needsMount === false, "rejected emit_event_ok must leave event unsent");
+
+        spare.step({ kind: "emit_event_ok", id: "events/x", payload: xPayload });
+        expectThrow(() => spare.step({ kind: "emit_event_ok", id: "events/x" }), "emit_event_ok missing payload after emit", "string payload");
+        for (const bad of [undefined, null, 42, {}, [], true]) {
+            expectThrow(() => spare.step({ kind: "emit_event_ok", id: "events/x", payload: bad }), "emit_event_ok non-string payload after emit", "string payload");
+        }
+        const sp3 = spare.step({ kind: "feed_parsed", events: mapOf(["events/x"]), skipped: 0 });
+        check(sp3.filter(e => e.kind === "publish_event").length === 0, "rejected emit_event_ok must not overwrite sentPayload");
+
+        // Pure reducer returns (state, effects) without mutating prior states.
+        const s0 = initialCalendarState();
+        const r1 = stepCalendar(s0, { kind: "feed_parsed", events: mapOf(["events/p"]), skipped: 0 }, limits);
+        check(Object.isFrozen(r1) && Object.isFrozen(r1.state) && Object.isFrozen(r1.effects), "reducer output must be frozen");
+        check(s0.mounted.size === 0 && s0.known.size === 0, "feed_parsed mutated input state");
+        check(r1.state.mounted.size === 0 && r1.state.known.size === 1 && r1.state.known.has("events/p"), "feed_parsed next state");
+        const pPayload = r1.effects.find(e => e.kind === "publish_event").payload;
+
+        const r1Again = stepCalendar(s0, { kind: "feed_parsed", events: mapOf(["events/p"]), skipped: 0 }, limits);
+        check(JSON.stringify(r1Again.effects) === JSON.stringify(r1.effects), "stepCalendar must be deterministic");
+
+        const r2 = stepCalendar(r1.state, { kind: "mount_ok", id: "events/p" }, limits);
+        check(r1.state.mounted.size === 0, "mount_ok mutated input state");
+        check(r2.state.mounted.size === 1 && r2.state.mounted.get("events/p").sentPayload === null && r2.effects.length === 0, "mount_ok next state");
+        expectThrow(() => stepCalendar(r2.state, { kind: "emit_event_ok", id: "events/p", payload: null }, limits), "pure emit_event_ok rejects null", "string payload");
+        check(r2.state.mounted.get("events/p").sentPayload === null, "rejected pure emit_event_ok mutated state");
+
+        const r3 = stepCalendar(r2.state, { kind: "emit_event_ok", id: "events/p", payload: pPayload }, limits);
+        check(r2.state.mounted.get("events/p").sentPayload === null, "emit_event_ok mutated input state");
+        check(r3.state.mounted.get("events/p").sentPayload === pPayload && r3.effects.length === 0, "emit_event_ok next state");
+
+        const r4 = stepCalendar(r3.state, { kind: "feed_failed" }, limits);
+        check(r3.state.mounted.get("events/p").sentPayload === pPayload, "feed_failed mutated input state");
+        check(r4.state.mounted.get("events/p").sentPayload === null, "feed_failed must clear sentPayload in next state");
+        check(r4.effects.length === 1 && r4.effects[0].kind === "emit_availability" && r4.effects[0].status === "down", "feed_failed effects");
+
+        const r5 = stepCalendar(r4.state, { kind: "unmount_ok", id: "events/p" }, limits);
+        check(r4.state.mounted.size === 1 && r4.state.mounted.has("events/p"), "unmount_ok mutated input state");
+        check(r5.state.mounted.size === 0 && r5.state.known.has("events/p") && r5.effects.length === 0, "unmount_ok next state");
+
+        const defaults = createCalendarStore().step({ kind: "feed_parsed", events: new Map(), skipped: 0 });
+        check(defaults.find(e => e.kind === "emit_feed").summary.lifetime_budget === 16384, "default lifetime budget");
+
+        ctx.http.fetch = async () => ({ ok: true, text: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n" });
+    "#;
+    let hub = mount_script(
+        &source,
+        vault_broker("calendar", &[]),
+        json!({"host":"127.0.0.1","feed_path":"/feed.ics"}),
+    )
+    .await;
+    assert_eq!(
+        first_fact(&hub, "/calendar/feed", "availability@1").await,
+        json!({"status":"up"})
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
 async fn declared_media_players_stay_mounted_when_the_first_snapshot_fails() {
     let source = script_source("media")
         + r#"
