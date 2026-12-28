@@ -42,7 +42,7 @@ use thiserror::Error;
 
 use crate::protocol::{
     ClientCommand, InclusionGrantWire, InclusionOptionsWire, ProtocolError,
-    RebuildRoutesOptionsWire, ZwaveEvent, ZwaveNode, MAX_SUPPORTED_SCHEMA_VERSION,
+    RebuildRoutesOptionsWire, ZwaveEvent, ZwaveNode,
 };
 
 /// Number of digits in a DSK PIN.
@@ -1047,7 +1047,7 @@ impl InclusionSessionState {
             | Self::AwaitingGrant { strategy, .. }
             | Self::AwaitingDskPin { strategy, .. }
             | Self::Bootstrapping { strategy } => Some(*strategy),
-            _ => None,
+            Self::Idle | Self::Excluding | Self::Healing { .. } => None,
         }
     }
 
@@ -1101,428 +1101,13 @@ pub struct ControllerStatus {
     pub last: Option<ControllerOutcome>,
 }
 
-/// A checked step: the state to move to and the command that moves the server there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Transition {
-    next: InclusionSessionState,
-    command: ControllerCommand,
-    outcome: Option<ControllerOutcome>,
-}
+mod session;
+pub use session::{InclusionSession, Transition, Undo};
 
-impl Transition {
-    /// State after the command is sent.
-    pub fn next(&self) -> &InclusionSessionState {
-        &self.next
-    }
-
-    /// Command to send.
-    pub fn command(&self) -> &ControllerCommand {
-        &self.command
-    }
-}
-
-/// The controller-management session for one server connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InclusionSession {
-    state: InclusionSessionState,
-    last: Option<ControllerOutcome>,
-    /// Negotiated server schema version; decides which commands exist.
-    schema_version: u32,
-    /// `true` after this session cancelled an S2 bootstrap, until the server reports how
-    /// that inclusion ended. A prompt that arrives in between is stale and is not followed.
-    bootstrap_cancelled: bool,
-}
-
-/// What one commit changed, kept so a refused command can be undone with
-/// [`InclusionSession::rollback`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Undo {
-    previous: InclusionSessionState,
-    previous_last: Option<ControllerOutcome>,
-    committed: InclusionSessionState,
-    committed_last: Option<ControllerOutcome>,
-}
-
-impl Undo {
-    /// State the commit moved to.
-    pub fn committed(&self) -> &InclusionSessionState {
-        &self.committed
-    }
-}
-
-impl Default for InclusionSession {
-    fn default() -> Self {
-        Self::for_schema_version(MAX_SUPPORTED_SCHEMA_VERSION)
-    }
-}
-
-impl InclusionSession {
-    /// A session with nothing in progress, for a server at the newest supported schema.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A session with nothing in progress, for a server at `schema_version`.
-    pub fn for_schema_version(schema_version: u32) -> Self {
-        Self {
-            state: InclusionSessionState::Idle,
-            last: None,
-            schema_version,
-            bootstrap_cancelled: false,
-        }
-    }
-
-    /// A session that resumes what the server's snapshot says is in progress.
-    ///
-    /// Inclusion mode resumes as `including` with the `default` strategy (the snapshot does
-    /// not say which), exclusion mode as `excluding`, and a route rebuild as
-    /// `rebuilding_routes`. `Busy` and `SmartStart` do not say what this client could stop,
-    /// so they resume as idle; the server refuses anything that does not fit, and a grant
-    /// or PIN prompt that arrives later is still followed (see [`InclusionSession::on_event`]).
-    pub fn resume(schema_version: u32, snapshot: ControllerSnapshot) -> Self {
-        let mut session = Self::for_schema_version(schema_version);
-        session.state = match snapshot.inclusion {
-            ServerInclusionState::Including => InclusionSessionState::Including {
-                strategy: InclusionStrategy::Default,
-            },
-            ServerInclusionState::Excluding => InclusionSessionState::Excluding,
-            _ if snapshot.rebuilding_routes => InclusionSessionState::Healing {
-                progress: BTreeMap::new(),
-            },
-            _ => InclusionSessionState::Idle,
-        };
-        session
-    }
-
-    /// `true` when route rebuilding must use the pre-schema-32 command names.
-    pub fn uses_legacy_route_names(&self) -> bool {
-        self.schema_version < REBUILD_ROUTES_MIN_SCHEMA_VERSION
-    }
-
-    /// Current state.
-    pub fn state(&self) -> &InclusionSessionState {
-        &self.state
-    }
-
-    /// How the last operation ended.
-    pub fn last(&self) -> Option<&ControllerOutcome> {
-        self.last.as_ref()
-    }
-
-    /// The published status.
-    pub fn status(&self) -> ControllerStatus {
-        ControllerStatus {
-            state: self.state.clone(),
-            last: self.last.clone(),
-        }
-    }
-
-    /// Checks `action` against the current state without changing anything.
-    pub fn plan(&self, action: ControllerAction) -> Result<Transition, ControllerError> {
-        let transition = match (&self.state, action) {
-            (
-                InclusionSessionState::Idle,
-                ControllerAction::BeginInclusion {
-                    strategy,
-                    allow_weak_security,
-                },
-            ) => {
-                if self.schema_version < S2_INCLUSION_MIN_SCHEMA_VERSION {
-                    return Err(ControllerError::ServerTooOld {
-                        action: "begin_inclusion",
-                        schema_version: self.schema_version,
-                        needed: S2_INCLUSION_MIN_SCHEMA_VERSION,
-                    });
-                }
-                if strategy.is_weak() && !allow_weak_security {
-                    return Err(ControllerError::WeakSecurityNotApproved { strategy });
-                }
-                Transition {
-                    next: InclusionSessionState::Including { strategy },
-                    command: ControllerCommand::BeginInclusion(strategy),
-                    outcome: None,
-                }
-            }
-            (state, ControllerAction::StopInclusion) if state.is_including() => {
-                // While the server waits for a grant or a PIN the controller has already left
-                // inclusion mode, so only cancelling the bootstrap abandons the device.
-                let prompting = matches!(
-                    state,
-                    InclusionSessionState::AwaitingGrant { .. }
-                        | InclusionSessionState::AwaitingDskPin { .. }
-                );
-                let command = if !prompting {
-                    ControllerCommand::StopInclusion
-                } else if self.schema_version >= CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION {
-                    ControllerCommand::CancelSecureBootstrap
-                } else {
-                    // An older server has no way to abandon the device here. Saying "stopped"
-                    // would hide a prompt that still needs an answer, so the session stays
-                    // at the prompt.
-                    return Err(ControllerError::ServerTooOld {
-                        action: "stop_inclusion",
-                        schema_version: self.schema_version,
-                        needed: CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION,
-                    });
-                };
-                Transition {
-                    next: InclusionSessionState::Idle,
-                    command,
-                    outcome: Some(ControllerOutcome::InclusionStopped),
-                }
-            }
-            (
-                InclusionSessionState::AwaitingGrant {
-                    strategy,
-                    requested_classes,
-                    client_side_auth,
-                },
-                ControllerAction::GrantSecurityClasses {
-                    classes,
-                    allow_downgrade,
-                },
-            ) => {
-                let grant = SecurityGrant::decide(
-                    requested_classes,
-                    *client_side_auth,
-                    &classes,
-                    allow_downgrade,
-                )?;
-                Transition {
-                    next: InclusionSessionState::Bootstrapping {
-                        strategy: *strategy,
-                    },
-                    command: ControllerCommand::GrantSecurityClasses(grant),
-                    outcome: None,
-                }
-            }
-            (
-                InclusionSessionState::AwaitingDskPin { strategy, .. },
-                ControllerAction::EnterDskPin { pin },
-            ) => Transition {
-                next: InclusionSessionState::Bootstrapping {
-                    strategy: *strategy,
-                },
-                command: ControllerCommand::ValidateDskAndEnterPin(pin),
-                outcome: None,
-            },
-            (InclusionSessionState::Idle, ControllerAction::BeginExclusion) => Transition {
-                next: InclusionSessionState::Excluding,
-                command: ControllerCommand::BeginExclusion,
-                outcome: None,
-            },
-            (InclusionSessionState::Excluding, ControllerAction::StopExclusion) => Transition {
-                next: InclusionSessionState::Idle,
-                command: ControllerCommand::StopExclusion,
-                outcome: Some(ControllerOutcome::ExclusionStopped),
-            },
-            (
-                InclusionSessionState::Idle,
-                ControllerAction::BeginRebuildingRoutes { include_sleeping },
-            ) => Transition {
-                next: InclusionSessionState::Healing {
-                    progress: BTreeMap::new(),
-                },
-                command: ControllerCommand::BeginRebuildingRoutes { include_sleeping },
-                outcome: None,
-            },
-            (InclusionSessionState::Healing { .. }, ControllerAction::StopRebuildingRoutes) => {
-                Transition {
-                    next: InclusionSessionState::Idle,
-                    command: ControllerCommand::StopRebuildingRoutes,
-                    outcome: Some(ControllerOutcome::RouteRebuildStopped),
-                }
-            }
-            (state, action) => {
-                return Err(ControllerError::IllegalTransition {
-                    phase: state.phase(),
-                    action: action.name(),
-                })
-            }
-        };
-        Ok(transition)
-    }
-
-    /// Moves to the planned state once its command is on the wire.
-    ///
-    /// Returns what changed and the command, so a refused command can be undone with
-    /// [`InclusionSession::rollback`].
-    pub fn commit(&mut self, transition: Transition) -> (Undo, ControllerCommand) {
-        let previous_last = self.last.clone();
-        let previous = std::mem::replace(&mut self.state, transition.next);
-        if let Some(outcome) = transition.outcome {
-            self.last = Some(outcome);
-        }
-        self.bootstrap_cancelled =
-            matches!(transition.command, ControllerCommand::CancelSecureBootstrap);
-        let undo = Undo {
-            previous,
-            previous_last,
-            committed: self.state.clone(),
-            committed_last: self.last.clone(),
-        };
-        (undo, transition.command)
-    }
-
-    /// Undoes a commit whose command the server refused: the phase and the last outcome
-    /// both go back to what they were. Nothing is undone when an event has moved the
-    /// session on since (the server's word wins). Returns `true` when it rolled back.
-    pub fn rollback(&mut self, undo: Undo) -> bool {
-        if self.state == undo.committed && self.last == undo.committed_last {
-            self.state = undo.previous;
-            self.last = undo.previous_last;
-            self.bootstrap_cancelled = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Forgets any operation in progress (the connection ended).
-    pub fn reset(&mut self) {
-        self.state = InclusionSessionState::Idle;
-        self.bootstrap_cancelled = false;
-    }
-
-    /// Applies a server event. Returns `true` when the published status changed.
-    ///
-    /// The server is authoritative about which mode the controller is in, so an
-    /// `inclusion started` while idle (another tool started it) is followed.
-    ///
-    /// A prompt (`grant security classes`, `validate dsk and enter pin`) means the server
-    /// is waiting for an answer, and an unanswered prompt lets the device join with less
-    /// security. So a prompt is followed while including and also while idle: that covers a
-    /// reconnect in the middle of a bootstrap and a stop sent after the device was found.
-    /// The one exception is a prompt that arrives after this session cancelled the
-    /// bootstrap; that one is stale. Prompts never interrupt an exclusion or a route
-    /// rebuild.
-    pub fn on_event(&mut self, event: &ControllerEvent) -> bool {
-        let before = (self.state.clone(), self.last.clone());
-        let strategy = self.state.inclusion_strategy().or_else(|| {
-            (self.state == InclusionSessionState::Idle && !self.bootstrap_cancelled)
-                .then_some(InclusionStrategy::Default)
-        });
-        match event {
-            ControllerEvent::InclusionStarted { strategy: started } => {
-                if self.state == InclusionSessionState::Idle {
-                    self.state = InclusionSessionState::Including {
-                        strategy: started.unwrap_or_default(),
-                    };
-                }
-            }
-            ControllerEvent::InclusionStopped => {
-                // The controller also leaves inclusion mode once a device is found; only a
-                // stop with no device in hand ends the session.
-                if matches!(self.state, InclusionSessionState::Including { .. }) {
-                    self.state = InclusionSessionState::Idle;
-                    self.last = Some(ControllerOutcome::InclusionStopped);
-                }
-            }
-            ControllerEvent::InclusionFailed => {
-                if self.state.is_including() {
-                    self.state = InclusionSessionState::Idle;
-                    self.last = Some(ControllerOutcome::InclusionFailed);
-                }
-            }
-            ControllerEvent::NodeFound => {
-                if let InclusionSessionState::Including { strategy } = self.state {
-                    self.state = InclusionSessionState::Bootstrapping { strategy };
-                }
-            }
-            ControllerEvent::GrantSecurityClasses {
-                requested_classes,
-                client_side_auth,
-            } => {
-                if let Some(strategy) = strategy {
-                    self.state = InclusionSessionState::AwaitingGrant {
-                        strategy,
-                        requested_classes: requested_classes.clone(),
-                        client_side_auth: *client_side_auth,
-                    };
-                }
-            }
-            ControllerEvent::ValidateDskAndEnterPin { partial_dsk } => {
-                if let Some(strategy) = strategy {
-                    self.state = InclusionSessionState::AwaitingDskPin {
-                        strategy,
-                        partial_dsk: partial_dsk.clone(),
-                    };
-                }
-            }
-            ControllerEvent::NodeAdded { node, low_security } => {
-                if self.state.is_including() || self.state == InclusionSessionState::Idle {
-                    self.state = InclusionSessionState::Idle;
-                    self.last = Some(ControllerOutcome::NodeAdded {
-                        node_id: node.node_id,
-                        low_security: *low_security,
-                    });
-                }
-            }
-            ControllerEvent::NodeReady { .. } => {}
-            ControllerEvent::NodeRemoved { node_id } => {
-                if matches!(
-                    self.state,
-                    InclusionSessionState::Excluding | InclusionSessionState::Idle
-                ) {
-                    self.state = InclusionSessionState::Idle;
-                    self.last = Some(ControllerOutcome::NodeRemoved { node_id: *node_id });
-                }
-            }
-            ControllerEvent::ExclusionStarted => {
-                if self.state == InclusionSessionState::Idle {
-                    self.state = InclusionSessionState::Excluding;
-                }
-            }
-            ControllerEvent::ExclusionStopped => {
-                if self.state == InclusionSessionState::Excluding {
-                    self.state = InclusionSessionState::Idle;
-                    self.last = Some(ControllerOutcome::ExclusionStopped);
-                }
-            }
-            ControllerEvent::ExclusionFailed => {
-                if self.state == InclusionSessionState::Excluding {
-                    self.state = InclusionSessionState::Idle;
-                    self.last = Some(ControllerOutcome::ExclusionFailed);
-                }
-            }
-            ControllerEvent::RebuildRoutesProgress { progress } => {
-                if matches!(
-                    self.state,
-                    InclusionSessionState::Idle | InclusionSessionState::Healing { .. }
-                ) {
-                    self.state = InclusionSessionState::Healing {
-                        progress: progress.clone(),
-                    };
-                }
-            }
-            ControllerEvent::RebuildRoutesDone { result } => {
-                if matches!(
-                    self.state,
-                    InclusionSessionState::Idle | InclusionSessionState::Healing { .. }
-                ) {
-                    self.state = InclusionSessionState::Idle;
-                    self.last = Some(ControllerOutcome::RoutesRebuilt {
-                        result: result.clone(),
-                    });
-                }
-            }
-        }
-        // The cancelled bootstrap is over once the server says how the inclusion ended, or
-        // once anything else is in progress.
-        if self.state != InclusionSessionState::Idle
-            || matches!(
-                event,
-                ControllerEvent::NodeAdded { .. } | ControllerEvent::InclusionFailed
-            )
-        {
-            self.bootstrap_cancelled = false;
-        }
-        before != (self.state.clone(), self.last.clone())
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::MAX_SUPPORTED_SCHEMA_VERSION;
     use serde_json::json;
 
     /// An event in the real server's shape: arguments at the top level.
@@ -1868,7 +1453,7 @@ mod tests {
         let mut including = InclusionSession::new();
         let started = including.plan(begin(InclusionStrategy::Default)).unwrap();
         including.commit(started);
-        let before = including.clone();
+        let before = including.status();
         for action in [
             begin(InclusionStrategy::Default),
             ControllerAction::BeginExclusion,
@@ -1885,7 +1470,8 @@ mod tests {
             assert_eq!(err.code(), "illegal_transition");
         }
         assert_eq!(
-            including, before,
+            including.status(),
+            before,
             "a refused plan never changes the session"
         );
 

@@ -2126,6 +2126,7 @@ fn finish_controller_command(
     }
 
     if result.success && !controller_result_refused(result.result.as_ref()) {
+        live.session.confirm(pending.undo);
         let status = serde_json::to_value(live.session.status()).map_err(SdkError::Json);
         let _ = respond.send(status);
         return None;
