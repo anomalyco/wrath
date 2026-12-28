@@ -1156,7 +1156,7 @@ fn finish_principal(bus: &EventBus, launch: LaunchId, manifest: &ValidatedManife
 
 
 /// Runs revocation effects under `entries` and defers watch-channel actions until after release,
-/// avoiding lock inversion with callers holding `shutdown.borrow()` while entering `entries.read()`.
+/// avoiding guard-order inversion with callers holding `shutdown.borrow()` while entering `entries.read()`.
 fn apply_launch_effects(bus: &EventBus, effects: Vec<LaunchEffect>, deferred: &mut Vec<ShutdownEffect>) -> bool {
     let mut finished = false;
     for effect in effects {
@@ -1187,7 +1187,7 @@ static NEXT_LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
 /// Core supervisor starting, monitoring, and stopping adapters.
 pub struct Supervisor {
     bus: Arc<EventBus>,
-    // LOCK-JUSTIFICATION: synchronous `AdapterContext` and `Supervisor` API boundary requires atomic launch-liveness checks and grant revocation without `.await`.
+    // Synchronous `AdapterContext` and `Supervisor` API boundary requires atomic launch-liveness checks and grant revocation without `.await`.
     entries: RwLock<HashMap<PrincipalId, SupervisedEntry>>,
 }
 

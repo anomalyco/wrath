@@ -91,6 +91,7 @@ fn constrained_emit_grant(peer: &PrincipalId) -> Grant {
 
 struct Fixture {
     bus: Arc<EventBus>,
+    _supervisor: Arc<Supervisor>,
     endpoint: BusEndpoint,
     thing: ThingId,
     peer: PrincipalId,
@@ -174,6 +175,7 @@ async fn fixture() -> Fixture {
 
     Fixture {
         bus,
+        _supervisor: supervisor,
         endpoint: BusEndpoint::from_session(session, token, BusId::new("hub"), Some(hub_ctx)),
         thing,
         peer,
