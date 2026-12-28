@@ -169,6 +169,7 @@ struct PreparedRequest {
 struct RouteEntry {
     route: Route,
     queue: Arc<RouteQueue>,
+    launch: Option<crate::adapter::LaunchId>,
 }
 
 /// Active handle to a subscribed `Route`.
@@ -180,6 +181,12 @@ pub struct Subscription {
     bus: Weak<EventBus>,
 }
 impl Subscription {
+    pub(crate) fn closed(delivery: crate::route::DeliveryClass) -> Self {
+        let queue = RouteQueue::with_replay_tracking(delivery, false);
+        queue.close();
+        Self { route_id: RouteId(Uuid::nil()), queue, bus: Weak::new() }
+    }
+
     pub fn route_id(&self) -> RouteId {
         self.route_id
     }
@@ -597,6 +604,10 @@ impl EventBus {
     ///   path, so replaced/unmounted hardware never leaks stale state and a renamed path keeps
     ///   its retained replay (BUG-1, BUG-2).
     pub fn subscribe(self: &Arc<Self>, route: Route) -> Subscription {
+        self.subscribe_owned(route, None)
+    }
+
+    pub(crate) fn subscribe_owned(self: &Arc<Self>, route: Route, launch: Option<crate::adapter::LaunchId>) -> Subscription {
         // C5 + M4: attach-time normalization is the pure core's single definition.
         let registered_class = self.grants.registered_subscriber_class(&route.subscriber);
         let route = kernel::normalize_route(route, registered_class);
@@ -629,28 +640,13 @@ impl EventBus {
             }
 
             // Expose the route only AFTER the retained snapshot is fully queued.
-            {
-                let mut routes_guard = self.routes.write();
-                routes_guard.insert(
-                    route_id,
-                    Arc::new(RouteEntry {
-                        route: route.clone(),
-                        queue: Arc::clone(&queue),
-                    }),
-                );
-            }
+            self.routes.write().insert(route_id, Arc::new(RouteEntry { route, queue: Arc::clone(&queue), launch }));
             drop(retained_guard);
 
             // N2: Release replay deduplication set immediately after the retained-replay window.
             queue.finish_retained_replay();
         } else {
-            self.routes.write().insert(
-                route_id,
-                Arc::new(RouteEntry {
-                    route: route.clone(),
-                    queue: Arc::clone(&queue),
-                }),
-            );
+            self.routes.write().insert(route_id, Arc::new(RouteEntry { route, queue: Arc::clone(&queue), launch }));
         }
 
         // Lazily evict retained state belonging to Things that no longer have any active mount,
@@ -663,11 +659,7 @@ impl EventBus {
             );
         }
 
-        Subscription {
-            route_id,
-            queue,
-            bus: Arc::downgrade(self),
-        }
+        Subscription { route_id, queue, bus: Arc::downgrade(self) }
     }
 
     /// Builds one borrowed route view the pure fan-out decision runs over.
@@ -690,6 +682,17 @@ impl EventBus {
         if let Some(entry) = self.routes.write().remove(&route_id) {
             entry.queue.close();
         }
+    }
+
+    /// Removes and closes routes owned by `launch` (or unowned under `principal`) before reuse.
+    pub(crate) fn unsubscribe_launch(&self, principal: &PrincipalId, launch: crate::adapter::LaunchId) {
+        let mut removed = Vec::new();
+        self.routes.write().retain(|_, entry| {
+            let revoke = entry.route.subscriber == *principal && entry.launch.is_none_or(|id| id == launch);
+            if revoke { removed.push(Arc::clone(entry)); }
+            !revoke
+        });
+        for entry in removed { entry.queue.close(); }
     }
 
     /// Emits a `Fact` or `Response` event onto the bus.
@@ -1117,7 +1120,6 @@ impl EventBus {
                 .map(|(entry, decision)| (&entry.route.subscriber, decision.counts_as_handler)),
         );
 
-
         (candidate_routes, candidate_decisions, handler_responders)
     }
 
@@ -1149,7 +1151,6 @@ impl EventBus {
         }
         // From here until it ends, this is a change in flight to the Thing (decision 0013).
         let _change = ChangeGuard::start(self, event.thing_id);
-
 
         if let Err(reason) = deputy {
             return Ok(self.emit_synthetic_rejection(&event, correlation_id, reason));

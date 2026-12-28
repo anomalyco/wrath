@@ -24,6 +24,14 @@ use crate::path::{Path, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{DeliveryClass, Route, RouteFilter};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
+mod flow;
+mod lifecycle;
+
+pub use flow::{wait_for_shutdown, Flow, FlowReducer};
+pub use lifecycle::ExitWaitError;
+pub(crate) use lifecycle::LaunchId;
+use lifecycle::{step_entry, ExitSignal, LaunchEffect, LaunchEvent, LaunchOutcome, LaunchReject, ShutdownEffect, StopFact, SupervisedEntry};
+
 /// What a person reads when an adapter stopped because its own code panicked.
 ///
 /// The same words the adapter SDK uses for a panic it catches itself, so the hub reads both
@@ -53,6 +61,7 @@ fn panic_failure(message: &str) -> CoreError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AdapterStatus {
+    /// Retained for wire and schema compatibility; `Supervisor` starts launches in `Running`.
     Starting,
     Running,
     Stopped,
@@ -171,6 +180,17 @@ pub struct AdapterHandle {
     pub effective_sandbox: Vec<SandboxCapability>,
     pub effective_subscriber_class: SubscriberClass,
     pub effective_principal_kind: PrincipalKind,
+    exited: watch::Receiver<Option<ExitSignal>>,
+}
+
+impl AdapterHandle {
+    /// Resolves once this launch's task has returned and the supervisor has processed its exit.
+    ///
+    /// Returns [`ExitWaitError::MonitorClosed`] if the monitor task stopped before reporting exit,
+    /// or [`ExitWaitError::SupervisorDropped`] if the supervisor was already dropped.
+    pub async fn wait_for_exit(&self) -> Result<(), ExitWaitError> {
+        flow::wait_for_exit(self.exited.clone()).await
+    }
 }
 
 /// Capability-checked public context handed to every adapter.
@@ -186,8 +206,10 @@ pub struct AdapterContext {
     manifest: Arc<ValidatedManifest>,
     bus: Arc<EventBus>,
     supervisor: Weak<Supervisor>,
-    /// The launch this context belongs to; a stopped launch may no longer mount.
-    generation: u64,
+    /// The launch this context belongs to; a stopped or replaced launch loses authority.
+    launch: LaunchId,
+    /// Signaled or closed when this launch ends, cancelling in-flight requests.
+    shutdown: watch::Receiver<bool>,
     /// Told of every Thing mounted through this context (see [`AdapterContext::with_mount_hook`]).
     mount_hook: Option<MountHook>,
 }
@@ -269,6 +291,26 @@ impl AdapterContext {
             .unwrap_or(0)
     }
 
+    fn stopped_error(&self) -> CoreError {
+        CoreError::Denied(format!(
+            "adapter '{}' has stopped and can no longer act",
+            self.principal()
+        ))
+    }
+
+    /// Runs `op` under the supervisor's read guard only while this exact launch is still live,
+    /// so a stopped or replaced generation can never act under a restarted launch's grants.
+    fn with_live_launch<T>(&self, op: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+        let Some(supervisor) = self.supervisor.upgrade() else {
+            return Err(self.stopped_error());
+        };
+        let entries = supervisor.entries.read();
+        if !entries.get(self.principal()).is_some_and(|e| e.is_live_launch(self.launch)) {
+            return Err(self.stopped_error());
+        }
+        op()
+    }
+
     /// Keep the launch current through a mount change, so stop cannot race retirement.
     fn change_mount<T>(&self, path: &Path, change: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
         if !path.is_under(&self.manifest.owned_prefix) {
@@ -276,22 +318,17 @@ impl AdapterContext {
                 "path '{path}' is outside adapter owned_prefix '{}'", self.manifest.owned_prefix
             )));
         }
-        let supervisor = self.supervisor.upgrade();
-        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
-        self.ensure_current(entries.as_deref())?;
-        change()
+        self.with_live_launch(change)
     }
 
     /// After an authoritative full listing, retire devices this launch did not claim.
     /// Never call this after a partial listing, timeout or discovery scan.
     pub fn inventory_complete(&self) -> usize {
-        let supervisor = self.supervisor.upgrade();
-        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
-        if self.ensure_current(entries.as_deref()).is_err() {
-            return 0;
-        }
-        let removed = self.bus.paths().unmount_unclaimed_owned_by(self.principal());
-        self.bus.evict_unmounted(removed).len()
+        self.with_live_launch(|| {
+            let removed = self.bus.paths().unmount_unclaimed_owned_by(self.principal());
+            Ok(self.bus.evict_unmounted(removed).len())
+        })
+        .unwrap_or(0)
     }
 
     /// Claims or refreshes a primary Thing under this adapter's owned prefix (H2).
@@ -312,35 +349,17 @@ impl AdapterContext {
         Ok(thing)
     }
 
-    /// Refuses once this launch of the adapter was stopped or replaced: a stopping adapter
-    /// that is still finishing its work must not mount anything, or what it mounts outlives
-    /// it, listed and impossible to control.
-    fn ensure_current(
-        &self,
-        entries: Option<&HashMap<PrincipalId, SupervisedEntry>>,
-    ) -> Result<(), CoreError> {
-        if entries.and_then(|all| all.get(self.principal())).is_some_and(|entry| {
-            entry.generation == self.generation
-                && matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)
-        }) {
-            return Ok(());
-        }
-        Err(CoreError::Denied(format!(
-            "adapter '{}' has stopped and can no longer mount anything", self.principal()
-        )))
-    }
-
     /// Mounts an alias path for `thing_id`, enforcing `BusAction::Mount` on BOTH source and destination.
     pub fn mount_alias(&self, thing_id: ThingId, destination: Path) -> Result<(), CoreError> {
-        self.bus
-            .mount_alias_as(&self.manifest.principal, thing_id, destination)
+        self.with_live_launch(|| {
+            self.bus.mount_alias_as(&self.manifest.principal, thing_id, destination)
+        })
     }
 
     /// Moves a mounted path from `from` to `to`, keeping the exact same `ThingId`
     /// and enforcing `BusAction::Mount` on BOTH `from` and `to`.
     pub fn rename_path(&self, from: &Path, to: Path) -> Result<ThingId, CoreError> {
-        self.bus
-            .rename_path_as(&self.manifest.principal, from, to)
+        self.with_live_launch(|| self.bus.rename_path_as(&self.manifest.principal, from, to))
     }
 
     /// Unmounts `path`, a mount under this adapter's `owned_prefix` of a Thing this adapter
@@ -396,20 +415,20 @@ impl AdapterContext {
     /// Registers a versioned schema descriptor in the core registry, gated by
     /// `BusAction::RegisterSchema` (C5).
     pub fn register_schema(&self, schema: Schema) -> Result<(), CoreError> {
-        self.bus.register_schema_as(&self.manifest.principal, schema)
+        self.with_live_launch(|| self.bus.register_schema_as(&self.manifest.principal, schema))
     }
 
     /// Emits an event stamped with this adapter's principal identity.
     pub fn emit(&self, mut event: Event) -> Result<EventId, CoreError> {
         event.emitter = self.manifest.principal.clone();
-        self.bus.emit(event)
+        self.with_live_launch(|| self.bus.emit(event))
     }
 
     /// Only a local adapter can attest a physical action on a Thing it owns.
     /// Ordinary emits, sessions and federated events never use this entry point.
     pub fn report_physical_control(&self, mut event: Event) -> Result<EventId, CoreError> {
         event.emitter = self.manifest.principal.clone();
-        self.bus.report(event, true)
+        self.with_live_launch(|| self.bus.report(event, true))
     }
 
     /// Publish one lifecycle Fact for this launch and its final value immediately
@@ -422,77 +441,115 @@ impl AdapterContext {
         running: serde_json::Value,
         stopped: serde_json::Value,
     ) -> Result<EventId, CoreError> {
-        let supervisor = self.supervisor.upgrade();
-        let mut entries = supervisor.as_ref().map(|sup| sup.entries.write());
-        self.ensure_current(entries.as_deref())?;
-        let entry = entries.as_mut().and_then(|e| e.get_mut(self.principal()))
-            .expect("ensure_current checked this launch under the same guard");
-        if entry.stop_fact.is_some() {
+        let supervisor = self.supervisor.upgrade().ok_or_else(|| self.stopped_error())?;
+        let mut entries = supervisor.entries.write();
+        let Some(entry) = entries.get(self.principal()) else {
+            return Err(self.stopped_error());
+        };
+        if !entry.is_live_launch(self.launch) {
+            return Err(self.stopped_error());
+        }
+        if entry.has_stop_fact() {
             return Err(CoreError::Adapter("Lifecycle Fact already registered".into()));
         }
-        let id = self.emit(Event::fact(
+        // Emit through `self.bus` directly: `self.emit` would re-acquire `entries.read()`.
+        let id = self.bus.emit(Event::fact(
             thing, path.clone(), schema.clone(), running,
             self.principal().clone(), self.manifest.principal_kind.origin(),
         ))?;
-        entry.stop_fact = Some((thing, path, schema, stopped));
-        Ok(id)
+        let event = LaunchEvent::RegisterStopFact {
+            launch: self.launch,
+            fact: StopFact { thing, path, schema, value: stopped },
+        };
+        match step_entry(&mut entries, self.principal(), event) {
+            Some(Ok(effects)) => {
+                let mut deferred = Vec::new();
+                apply_launch_effects(&self.bus, effects, &mut deferred);
+                drop(entries);
+                run_deferred_shutdowns(deferred);
+                Ok(id)
+            }
+            Some(Err(LaunchReject::StopFactAlreadyRegistered)) => {
+                Err(CoreError::Adapter("Lifecycle Fact already registered".into()))
+            }
+            Some(Err(LaunchReject::StaleLaunch | LaunchReject::AlreadyFinished)) | None => {
+                Err(self.stopped_error())
+            }
+        }
+    }
+
+    /// Polls each synchronous segment of `submit_request` under `with_live_launch` so neither
+    /// initial enqueue nor post-approval dispatch can race a stop/restart, dropping the read
+    /// guard before returning `Poll::Pending` (never held across `.await`), and cancels on stop.
+    async fn submit_live(
+        &self,
+        mut event: Event,
+        mode: RequestMode<'_>,
+    ) -> Result<crate::bus::Submission, CoreError> {
+        event.emitter = self.manifest.principal.clone();
+        let mut shutdown = self.shutdown.clone();
+        let mut fut = std::pin::pin!(self.bus.submit_request(event, mode));
+        let guarded = std::future::poll_fn(|cx| {
+            match self.with_live_launch(|| Ok(std::future::Future::poll(fut.as_mut(), cx))) {
+                Ok(poll) => poll,
+                Err(err) => std::task::Poll::Ready(Err(err)),
+            }
+        });
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown) => Err(self.stopped_error()),
+            result = guarded => result,
+        }
     }
 
     /// Submits a correlated request event stamped with this adapter's principal identity.
-    pub async fn request(&self, mut event: Event) -> Result<Event, CoreError> {
-        event.emitter = self.manifest.principal.clone();
-        self.bus.request(event).await
+    pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
+        self.submit_live(event, RequestMode::Direct).await.map(|r| r.outcome)
     }
 
     /// Submits a request for the one who asked this adapter: `event` must follow (`caused_by`)
     /// from a request this adapter was handed to answer, and is decided as that person's own
     /// request, with this adapter's access as a ceiling. Only adapters the host trusts with it
     /// may (decision 0008, [`EventBus::request_for_caller`]).
-    pub async fn request_for_caller(&self, mut event: Event) -> Result<Event, CoreError> {
-        event.emitter = self.manifest.principal.clone();
-        self.bus.request_for_caller(event).await
+    pub async fn request_for_caller(&self, event: Event) -> Result<Event, CoreError> {
+        self.submit_live(event, RequestMode::ForCaller).await.map(|r| r.outcome)
     }
 
     /// Return the exact policy decision when a deputy's command is refused.
-    pub async fn submit_for_caller(&self, mut event: Event) -> Result<crate::bus::Submission, CoreError> {
-        event.emitter = self.manifest.principal.clone();
-        self.bus.submit_request(event, RequestMode::ForCaller).await
+    pub async fn submit_for_caller(&self, event: Event) -> Result<crate::bus::Submission, CoreError> {
+        self.submit_live(event, RequestMode::ForCaller).await
     }
 
     /// Preview a command on behalf of the verified causal caller.
     pub fn preview_for_caller(&self, mut event: Event) -> Result<crate::safety::ActuationPlan, CoreError> {
         event.emitter = self.manifest.principal.clone();
-        self.bus.preview_step(event, true, None)
+        self.with_live_launch(|| self.bus.preview_step(event, true, None))
     }
 
     /// Preview a composite command without charging or sending any of its steps.
     pub fn preview_batch(&self, cause: &Event, schema: SchemaName, payload: serde_json::Value, steps: &[Event])
         -> Result<crate::safety::BatchPlan, CoreError> {
-        self.bus.preview_batch(self.principal(), cause, schema, payload, steps)
+        self.with_live_launch(|| self.bus.preview_batch(self.principal(), cause, schema, payload, steps))
     }
 
     /// Subscribes to events matching `filter` as an active request handler using this
     /// adapter's fixed principal and `SubscriberClass`.
     pub fn subscribe(&self, filter: RouteFilter, delivery: DeliveryClass) -> Subscription {
-        let route = Route::new(
-            self.manifest.principal.clone(),
-            self.manifest.subscriber_class,
-            filter,
-            delivery,
-        );
-        self.bus.subscribe(route)
+        self.with_live_launch(|| {
+            let route = Route::new(self.manifest.principal.clone(), self.manifest.subscriber_class, filter, delivery);
+            Ok(self.bus.subscribe_owned(route, Some(self.launch)))
+        })
+        .unwrap_or_else(|_| Subscription::closed(delivery))
     }
 
     /// Subscribes to events matching `filter` as a passive observer (never counts as a
     /// request handler / owner, M4).
     pub fn subscribe_observer(&self, filter: RouteFilter, delivery: DeliveryClass) -> Subscription {
-        let route = Route::observer(
-            self.manifest.principal.clone(),
-            self.manifest.subscriber_class,
-            filter,
-            delivery,
-        );
-        self.bus.subscribe(route)
+        self.with_live_launch(|| {
+            let route = Route::observer(self.manifest.principal.clone(), self.manifest.subscriber_class, filter, delivery);
+            Ok(self.bus.subscribe_owned(route, Some(self.launch)))
+        })
+        .unwrap_or_else(|_| Subscription::closed(delivery))
     }
 
     /// Authenticated grant addition for registered policy adapters (M2).
@@ -500,26 +557,28 @@ impl AdapterContext {
     /// Derives `issued_by` strictly from `self.principal()` (never trusts caller-supplied
     /// `grant.issued_by`) and enforces policy self-elevation prevention.
     pub fn add_grant(&self, grant: Grant) -> Result<Uuid, CoreError> {
-        self.ensure_policy_authority()?;
-        self.bus
-            .grants()
-            .add_grant_as(&self.manifest.principal, grant)
+        self.with_live_launch(|| {
+            self.ensure_policy_authority()?;
+            self.bus.grants().add_grant_as(&self.manifest.principal, grant)
+        })
     }
 
     /// Authenticated grant revocation for registered policy adapters (M2).
     pub fn revoke_grant(&self, grant_id: Uuid) -> Result<GrantEpoch, CoreError> {
-        self.ensure_policy_authority()?;
-        self.bus
-            .grants()
-            .revoke_grant(grant_id, &self.manifest.principal)
+        self.with_live_launch(|| {
+            self.ensure_policy_authority()?;
+            self.bus.grants().revoke_grant(grant_id, &self.manifest.principal)
+        })
     }
 
     /// Authenticated revoking `Deny` insertion for registered policy adapters (M2).
     pub fn add_revoking_deny(&self, mut deny_grant: Grant) -> Result<GrantEpoch, CoreError> {
-        self.ensure_policy_authority()?;
-        deny_grant.issued_by = self.manifest.principal.clone();
-        deny_grant.effect = GrantEffect::Deny;
-        self.bus.grants().add_revoking_deny(deny_grant)
+        self.with_live_launch(|| {
+            self.ensure_policy_authority()?;
+            deny_grant.issued_by = self.manifest.principal.clone();
+            deny_grant.effect = GrantEffect::Deny;
+            self.bus.grants().add_revoking_deny(deny_grant)
+        })
     }
 
     /// Authenticated revocation of all grants for a principal (M2).
@@ -527,10 +586,10 @@ impl AdapterContext {
         &self,
         principal: &PrincipalId,
     ) -> Result<GrantEpoch, CoreError> {
-        self.ensure_policy_authority()?;
-        self.bus
-            .grants()
-            .revoke_all_for_principal(principal, &self.manifest.principal)
+        self.with_live_launch(|| {
+            self.ensure_policy_authority()?;
+            self.bus.grants().revoke_all_for_principal(principal, &self.manifest.principal)
+        })
     }
 
     fn ensure_policy_authority(&self) -> Result<(), CoreError> {
@@ -553,11 +612,8 @@ impl AdapterContext {
     /// Spawns a child adapter whose principal is strictly derived as `<parent>/<child_name>`
     /// and whose effective grants are strictly `effective(parent) ∩ child_manifest` (C2, H1).
     pub fn spawn_child(&self, child: Arc<dyn Adapter>) -> Result<AdapterHandle, CoreError> {
-        let sup = self
-            .supervisor
-            .upgrade()
-            .ok_or_else(|| CoreError::Adapter("supervisor is no longer available".to_string()))?;
-        sup.spawn_child_adapter(&self.manifest.principal, child)
+        let sup = self.supervisor.upgrade().ok_or_else(|| self.stopped_error())?;
+        sup.spawn_child_adapter_for_launch(&self.manifest.principal, Some(self.launch), child)
     }
 
     /// Mints a short-lived `StreamCapabilityToken` for this adapter's principal.
@@ -567,9 +623,9 @@ impl AdapterContext {
         schema: SchemaPattern,
         ttl_secs: u64,
     ) -> Result<StreamCapabilityToken, CoreError> {
-        self.bus
-            .grants()
-            .mint_stream_token(&self.manifest.principal, target, schema, ttl_secs)
+        self.with_live_launch(|| {
+            self.bus.grants().mint_stream_token(&self.manifest.principal, target, schema, ttl_secs)
+        })
     }
 
     /// Verifies a `StreamCapabilityToken`'s HMAC signature, TTL, and live `GrantEpoch`.
@@ -1077,49 +1133,68 @@ impl PrincipalSession {
     }
 }
 
-struct SupervisedEntry {
-    generation: u64,
-    manifest: Arc<ValidatedManifest>,
-    effective_sandbox: Vec<SandboxCapability>,
-    status: AdapterStatus,
-    shutdown_tx: watch::Sender<bool>,
-    stop_fact: Option<(ThingId, Path, SchemaName, serde_json::Value)>,
+fn finish_principal(bus: &EventBus, launch: LaunchId, manifest: &ValidatedManifest, stop_fact: Option<StopFact>) {
+    let principal = &manifest.principal;
+    bus.paths().clear_claims_for_owner(principal);
+    bus.unsubscribe_launch(principal, launch);
+    if let Some(fact) = stop_fact {
+        let event = Event::fact(
+            fact.thing, fact.path, fact.schema, fact.value,
+            principal.clone(), manifest.principal_kind.origin(),
+        );
+        if let Err(err) = bus.emit(event) {
+            tracing::debug!(%principal, error = %err, "could not publish final adapter lifecycle Fact");
+        }
+    }
+    // M9: Revoke synchronously, including delegated grants, before name reuse.
+    let _ = bus.grants().revoke_all_for_principal(principal, &PrincipalId::root());
+    if manifest.is_policy_adapter {
+        bus.grants().unregister_policy_principal(principal);
+    }
+    bus.grants().unregister_principal(principal);
 }
 
-impl SupervisedEntry {
-    fn finish(&mut self, bus: &EventBus) {
-        let principal = &self.manifest.principal;
-        bus.paths().clear_claims_for_owner(principal);
-        if let Some((thing, path, schema, value)) = self.stop_fact.take() {
-            let event = Event::fact(thing, path, schema, value, principal.clone(), self.manifest.principal_kind.origin());
-            if let Err(err) = bus.emit(event) {
-                tracing::debug!(%principal, error = %err, "could not publish final adapter lifecycle Fact");
+
+/// Runs revocation effects under `entries` and defers watch-channel actions until after release,
+/// avoiding lock inversion with callers holding `shutdown.borrow()` while entering `entries.read()`.
+fn apply_launch_effects(bus: &EventBus, effects: Vec<LaunchEffect>, deferred: &mut Vec<ShutdownEffect>) -> bool {
+    let mut finished = false;
+    for effect in effects {
+        match effect {
+            LaunchEffect::SignalShutdown(tx) => deferred.push(ShutdownEffect::Signal(tx)),
+            LaunchEffect::CloseShutdown(tx) => deferred.push(ShutdownEffect::Close(tx)),
+            LaunchEffect::FinishPrincipal { launch, manifest, stop_fact } => {
+                finish_principal(bus, launch, &manifest, stop_fact);
+                finished = true;
             }
+            LaunchEffect::RemoveEntry => {}
         }
-        // M9: Revoke synchronously, including delegated grants, before name reuse.
-        let _ = bus.grants().revoke_all_for_principal(principal, &PrincipalId::root());
-        if self.manifest.is_policy_adapter {
-            bus.grants().unregister_policy_principal(principal);
+    }
+    finished
+}
+
+fn run_deferred_shutdowns(deferred: Vec<ShutdownEffect>) {
+    for effect in deferred {
+        match effect {
+            ShutdownEffect::Signal(tx) => { let _ = tx.send(true); }
+            ShutdownEffect::Close(tx) => drop(tx),
         }
-        bus.grants().unregister_principal(principal);
     }
 }
+
+static NEXT_LAUNCH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Core supervisor starting, monitoring, and stopping adapters.
 pub struct Supervisor {
     bus: Arc<EventBus>,
+    // LOCK-JUSTIFICATION: synchronous `AdapterContext` and `Supervisor` API boundary requires atomic launch-liveness checks and grant revocation without `.await`.
     entries: RwLock<HashMap<PrincipalId, SupervisedEntry>>,
-    next_generation: AtomicU64,
 }
 
 impl Supervisor {
     /// Creates a new `Supervisor` bound to `bus`.
     pub fn new(bus: Arc<EventBus>) -> Arc<Self> {
-        Arc::new(Self {
-            bus,
-            entries: RwLock::new(HashMap::new()),
-            next_generation: AtomicU64::new(1),
-        })
+        Arc::new(Self { bus, entries: RwLock::new(HashMap::new()) })
     }
 
     pub fn bus(&self) -> &Arc<EventBus> {
@@ -1142,41 +1217,28 @@ impl Supervisor {
         let effective_sandbox = manifest.sandbox.clone();
         let principal = manifest.principal.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let launch_gen = self.next_generation.fetch_add(1, Ordering::SeqCst);
+        let launch = LaunchId::new(NEXT_LAUNCH_ID.fetch_add(1, Ordering::SeqCst));
 
         // Reserve entry and install grants atomically under the entries write guard so a
         // stale stopped task can never race with a freshly restarted generation (M9).
         {
             let mut guard = self.entries.write();
-            if guard.get(&principal).is_some_and(|e| {
-                matches!(e.status, AdapterStatus::Starting | AdapterStatus::Running)
-            }) {
+            if guard.get(&principal).is_some_and(SupervisedEntry::is_live) {
                 return Err(CoreError::Adapter(format!(
                     "adapter '{principal}' is already registered"
                 )));
             }
             guard.insert(
                 principal.clone(),
-                SupervisedEntry {
-                    generation: launch_gen,
-                    manifest: manifest.clone(),
-                    effective_sandbox: effective_sandbox.clone(),
-                    status: AdapterStatus::Running,
-                    shutdown_tx,
-                    stop_fact: None,
-                },
+                SupervisedEntry::new_running(
+                    launch, manifest.clone(), effective_sandbox.clone(), shutdown_tx,
+                ),
             );
 
             self.bus.grants().clear_parent_link(&principal);
-            self.bus.grants().register_principal(
-                principal.clone(),
-                manifest.principal_kind,
-                manifest.subscriber_class,
-            );
+            self.bus.grants().register_principal(principal.clone(), manifest.principal_kind, manifest.subscriber_class);
             if manifest.is_policy_adapter {
-                self.bus
-                    .grants()
-                    .register_policy_principal(principal.clone());
+                self.bus.grants().register_policy_principal(principal.clone());
             }
 
             let mut added_ok = Ok(());
@@ -1190,10 +1252,7 @@ impl Supervisor {
             }
             if let Err(err) = added_ok {
                 guard.remove(&principal);
-                let _ = self
-                    .bus
-                    .grants()
-                    .revoke_all_for_principal(&principal, &PrincipalId::root());
+                let _ = self.bus.grants().revoke_all_for_principal(&principal, &PrincipalId::root());
                 if manifest.is_policy_adapter {
                     self.bus.grants().unregister_policy_principal(&principal);
                 }
@@ -1202,7 +1261,7 @@ impl Supervisor {
             }
         }
 
-        self.spawn_task(adapter, manifest, effective_sandbox, shutdown_rx, launch_gen)
+        self.spawn_task(adapter, manifest, effective_sandbox, shutdown_rx, launch)
     }
 
     /// Spawns a child adapter on behalf of `parent_principal`.
@@ -1218,6 +1277,15 @@ impl Supervisor {
         parent_principal: &PrincipalId,
         child: Arc<dyn Adapter>,
     ) -> Result<AdapterHandle, CoreError> {
+        self.spawn_child_adapter_for_launch(parent_principal, None, child)
+    }
+
+    fn spawn_child_adapter_for_launch(
+        self: &Arc<Self>,
+        parent_principal: &PrincipalId,
+        expected_parent_launch: Option<LaunchId>,
+        child: Arc<dyn Adapter>,
+    ) -> Result<AdapterHandle, CoreError> {
         let mut child_manifest = child.manifest().clone().validate_into()?;
 
         if child_manifest.is_policy_adapter {
@@ -1226,27 +1294,29 @@ impl Supervisor {
             ));
         }
 
-        // Look up running parent metadata.
-        let (parent_sandbox, parent_owned_prefix, parent_sub_class, parent_kind) = {
+        // Look up running parent metadata and bind to its exact launch generation.
+        let (parent_launch, parent_sandbox, parent_owned_prefix, parent_sub_class, parent_kind) = {
             let guard = self.entries.read();
             let Some(parent_entry) = guard.get(parent_principal) else {
                 return Err(CoreError::Denied(format!(
                     "parent adapter '{parent_principal}' is not running"
                 )));
             };
-            if !matches!(
-                parent_entry.status,
-                AdapterStatus::Starting | AdapterStatus::Running
-            ) {
+            let live = match expected_parent_launch {
+                Some(launch) => parent_entry.is_live_launch(launch),
+                None => parent_entry.is_live(),
+            };
+            if !live {
                 return Err(CoreError::Denied(format!(
                     "parent adapter '{parent_principal}' is not running"
                 )));
             }
             (
-                parent_entry.effective_sandbox.clone(),
-                parent_entry.manifest.owned_prefix.clone(),
-                parent_entry.manifest.subscriber_class,
-                parent_entry.manifest.principal_kind,
+                parent_entry.launch(),
+                parent_entry.effective_sandbox().to_vec(),
+                parent_entry.manifest().owned_prefix.clone(),
+                parent_entry.manifest().subscriber_class,
+                parent_entry.manifest().principal_kind,
             )
         };
 
@@ -1274,9 +1344,11 @@ impl Supervisor {
 
         // C2: Reject principals that are currently running or already hold grants/registration!
         // Stopped adapters have their grants revoked and registration cleared so names can be reused.
-        let active_entry = self.entries.read().get(&derived_principal).is_some_and(|e| {
-            matches!(e.status, AdapterStatus::Starting | AdapterStatus::Running)
-        });
+        let active_entry = self
+            .entries
+            .read()
+            .get(&derived_principal)
+            .is_some_and(SupervisedEntry::is_live);
         if active_entry
             || self.bus.grants().has_any_grants(&derived_principal)
             || self.bus.grants().is_principal_registered(&derived_principal)
@@ -1352,15 +1424,18 @@ impl Supervisor {
         )?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let launch_gen = self.next_generation.fetch_add(1, Ordering::SeqCst);
+        let launch = LaunchId::new(NEXT_LAUNCH_ID.fetch_add(1, Ordering::SeqCst));
 
-        // C2 & M9: Reserve entry, register principal, and install delegated grants atomically
-        // under the entries write guard so a stale stopped task can never race with restart.
+        // C2 & M9: Re-verify parent launch, reserve entry, register principal, and install
+        // delegated grants atomically under the entries write guard.
         {
             let mut guard = self.entries.write();
-            let active_entry = guard.get(&derived_principal).is_some_and(|e| {
-                matches!(e.status, AdapterStatus::Starting | AdapterStatus::Running)
-            });
+            if !guard.get(parent_principal).is_some_and(|e| e.is_live_launch(parent_launch)) {
+                return Err(CoreError::Denied(format!(
+                    "parent adapter '{parent_principal}' is not running"
+                )));
+            }
+            let active_entry = guard.get(&derived_principal).is_some_and(SupervisedEntry::is_live);
             if active_entry
                 || self.bus.grants().has_any_grants(&derived_principal)
                 || self.bus.grants().is_principal_registered(&derived_principal)
@@ -1371,43 +1446,25 @@ impl Supervisor {
             }
             guard.insert(
                 derived_principal.clone(),
-                SupervisedEntry {
-                    generation: launch_gen,
-                    manifest: child_manifest.clone(),
-                    effective_sandbox: effective.sandbox.clone(),
-                    status: AdapterStatus::Running,
-                    shutdown_tx,
-                    stop_fact: None,
-                },
+                SupervisedEntry::new_running(
+                    launch, child_manifest.clone(), effective.sandbox.clone(), shutdown_tx,
+                ),
             );
 
-            self.bus.grants().register_principal(
-                derived_principal.clone(),
-                effective_kind,
-                effective_sub_class,
-            );
+            self.bus.grants().register_principal(derived_principal.clone(), effective_kind, effective_sub_class);
             if let Err(err) = self.bus.grants().install_delegated_grants(
                 parent_principal,
                 &derived_principal,
                 &effective,
             ) {
                 guard.remove(&derived_principal);
-                let _ = self
-                    .bus
-                    .grants()
-                    .revoke_all_for_principal(&derived_principal, &PrincipalId::root());
+                let _ = self.bus.grants().revoke_all_for_principal(&derived_principal, &PrincipalId::root());
                 self.bus.grants().unregister_principal(&derived_principal);
                 return Err(err);
             }
         }
 
-        self.spawn_task(
-            child,
-            child_manifest,
-            effective.sandbox,
-            shutdown_rx,
-            launch_gen,
-        )
+        self.spawn_task(child, child_manifest, effective.sandbox, shutdown_rx, launch)
     }
 
     fn spawn_task(
@@ -1416,7 +1473,7 @@ impl Supervisor {
         manifest: Arc<ValidatedManifest>,
         effective_sandbox: Vec<SandboxCapability>,
         shutdown_rx: watch::Receiver<bool>,
-        launch_gen: u64,
+        launch: LaunchId,
     ) -> Result<AdapterHandle, CoreError> {
         let principal = manifest.principal.clone();
         let effective_subscriber_class = manifest.subscriber_class;
@@ -1426,11 +1483,13 @@ impl Supervisor {
             manifest,
             bus: Arc::clone(&self.bus),
             supervisor: Arc::downgrade(self),
-            generation: launch_gen,
+            launch,
+            shutdown: shutdown_rx.clone(),
             mount_hook: None,
         };
         let sup_weak = Arc::downgrade(self);
         let task_principal = principal.clone();
+        let (exited_tx, exited) = watch::channel(None);
 
         tokio::spawn(async move {
             // The adapter runs in a task of its own, so a panic in its code ends that task
@@ -1442,49 +1501,49 @@ impl Supervisor {
                 Err(joined) if joined.is_panic() => {
                     Err(panic_failure(&panic_message(joined.into_panic().as_ref())))
                 }
-                Err(_) => Err(CoreError::Adapter(
-                    "It was stopped before it finished".to_string(),
-                )),
+                Err(_) => Err(CoreError::Adapter("It was stopped before it finished".to_string())),
             };
-            if let Some(sup) = sup_weak.upgrade() {
-                let mut guard = sup.entries.write();
-                // M9: Guard cleanup by launch generation ID so a stale stopped task can NEVER
-                // revoke a restarted adapter's grants or clobber its status!
-                if let Some(entry) = guard.get_mut(&task_principal) {
-                    if entry.generation == launch_gen {
-                        entry.status = match result {
-                            Ok(()) => AdapterStatus::Stopped,
-                            Err(err) => AdapterStatus::Failed {
-                                message: err.to_string(),
-                            },
-                        };
-                        entry.finish(&sup.bus);
-                    }
-                }
-            }
+            let signal = if let Some(sup) = sup_weak.upgrade() {
+                let outcome = match result {
+                    Ok(()) => LaunchOutcome::Stopped,
+                    Err(err) => LaunchOutcome::Failed { message: err.to_string() },
+                };
+                // M9: `step` rejects stale `LaunchId`s so an old task can never revoke a
+                // restarted adapter's grants or clobber its status.
+                sup.step_and_apply(&task_principal, LaunchEvent::TaskExited { launch, outcome });
+                ExitSignal::Processed
+            } else {
+                ExitSignal::SupervisorDropped
+            };
+            let _ = exited_tx.send(Some(signal));
         });
 
         Ok(AdapterHandle {
-            principal,
-            effective_sandbox,
-            effective_subscriber_class,
-            effective_principal_kind,
+            principal, effective_sandbox, effective_subscriber_class, effective_principal_kind, exited,
         })
+    }
+
+    fn step_and_apply(&self, principal: &PrincipalId, event: LaunchEvent) -> bool {
+        let mut deferred = Vec::new();
+        let finished = {
+            let mut guard = self.entries.write();
+            match step_entry(&mut guard, principal, event) {
+                Some(Ok(effects)) => apply_launch_effects(&self.bus, effects, &mut deferred),
+                Some(Err(_)) | None => false,
+            }
+        };
+        run_deferred_shutdowns(deferred);
+        finished
     }
 
     /// Signals a running adapter to stop, revokes its grants & bumps its epoch (M9).
     ///
+    /// Returns `true` only when a live launch was stopped; an already-finished entry is
+    /// removed without revoking grants or bumping `GrantEpoch` a second time.
     /// If the removed adapter was the last active policy adapter, the core
     /// immediately transitions to fail-closed mode on `Ask` and unknowns.
     pub fn stop_adapter(&self, principal: &PrincipalId) -> bool {
-        let mut guard = self.entries.write();
-        let Some(mut entry) = guard.remove(principal) else {
-            return false;
-        };
-        let _ = entry.shutdown_tx.send(true);
-
-        entry.finish(&self.bus);
-        true
+        self.step_and_apply(principal, LaunchEvent::StopRequested)
     }
 
     /// Unmounts every Thing a stopped adapter (or any child derived from it) registered and
@@ -1498,8 +1557,7 @@ impl Supervisor {
     pub fn retire_owned_things(&self, principal: &PrincipalId) -> Result<Vec<ThingId>, CoreError> {
         let entries = self.entries.read();
         let live = entries.iter().any(|(supervised, entry)| {
-            matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)
-                && crate::kernel::principal_is_or_descends_from(supervised, principal)
+            entry.is_live() && crate::kernel::principal_is_or_descends_from(supervised, principal)
         });
         if live {
             return Err(CoreError::Denied(format!(
@@ -1512,108 +1570,132 @@ impl Supervisor {
 
     /// Stops all supervised adapters and cleans up their grants.
     pub fn shutdown_all(&self) {
-        let mut guard = self.entries.write();
-        for (_, mut entry) in guard.drain() {
-            let _ = entry.shutdown_tx.send(true);
-            entry.finish(&self.bus);
+        self.drain_all(|| LaunchEvent::StopRequested);
+    }
+
+    fn drain_all(&self, event: fn() -> LaunchEvent) {
+        let mut deferred = Vec::new();
+        {
+            let mut guard = self.entries.write();
+            for (_, entry) in guard.drain() {
+                if let (_, Ok(effects)) = entry.step(event()) {
+                    apply_launch_effects(&self.bus, effects, &mut deferred);
+                }
+            }
         }
+        run_deferred_shutdowns(deferred);
     }
 
     /// Returns the lifecycle status of an adapter.
     pub fn status(&self, principal: &PrincipalId) -> Option<AdapterStatus> {
-        self.entries.read().get(principal).map(|e| e.status.clone())
+        self.entries.read().get(principal).map(SupervisedEntry::status)
     }
 
     /// Returns the effective sandbox capabilities granted to a running adapter.
     pub fn effective_sandbox(&self, principal: &PrincipalId) -> Option<Vec<SandboxCapability>> {
-        self.entries
-            .read()
-            .get(principal)
-            .map(|e| e.effective_sandbox.clone())
+        self.entries.read().get(principal).map(|e| e.effective_sandbox().to_vec())
     }
 
     /// Returns the count of currently running adapters.
     pub fn running_count(&self) -> usize {
-        self.entries
-            .read()
-            .values()
-            .filter(|e| matches!(e.status, AdapterStatus::Running))
-            .count()
+        self.entries.read().values().filter(|e| e.is_live()).count()
     }
 }
 
-/// Pure reducer function mapping an incoming `Event` to zero or more output `Event`s.
-pub type FlowReducer = Arc<dyn Fn(&Event) -> Vec<Event> + Send + Sync>;
-
-/// Clean-room functional Flow helper: a pure reducer `Fn(&Event) -> Vec<Event>` running
-/// as a standard `Adapter` over `Route`s.
-pub struct Flow {
-    manifest: AdapterManifest,
-    filter: RouteFilter,
-    delivery: DeliveryClass,
-    reducer: FlowReducer,
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        // Close senders without calling `send(true)` so dropping the last `Arc` on a thread
+        // holding `shutdown.borrow()` (for example when returning from a guarded preview)
+        // cannot self-deadlock.
+        self.drain_all(|| LaunchEvent::SupervisorDropped);
+    }
 }
 
-impl Flow {
-    pub fn new<F>(
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    struct IdleAdapter {
         manifest: AdapterManifest,
-        filter: RouteFilter,
-        delivery: DeliveryClass,
-        reducer: F,
-    ) -> Self
-    where
-        F: Fn(&Event) -> Vec<Event> + Send + Sync + 'static,
-    {
-        Self {
-            manifest,
-            filter,
-            delivery,
-            reducer: Arc::new(reducer),
-        }
-    }
-}
-
-#[async_trait]
-impl Adapter for Flow {
-    fn manifest(&self) -> &AdapterManifest {
-        &self.manifest
+        ready_tx: tokio::sync::mpsc::UnboundedSender<(AdapterContext, watch::Receiver<bool>)>,
     }
 
-    async fn run(
-        &self,
-        ctx: AdapterContext,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> Result<(), CoreError> {
-        let sub = ctx.subscribe_observer(self.filter.clone(), self.delivery);
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
-                maybe_delivery = sub.recv() => {
-                    let Some(delivery) = maybe_delivery else {
-                        break;
-                    };
-                    let incoming = delivery.event;
-                    let outputs = (self.reducer)(&incoming);
-                    for mut out in outputs {
-                        if out.causality.caused_by.is_none() {
-                            out.causality.trace_id = incoming.causality.trace_id;
-                            out.causality.caused_by = Some(incoming.id);
-                            out.causality.hop_count = incoming.causality.hop_count;
-                            out.causality.visited_buses = incoming.causality.visited_buses.clone();
-                        }
-                        out.provenance = out.provenance.merge_parent(&incoming.provenance);
-                        let _ = ctx.emit(out);
-                    }
-                    if let Some(ack) = delivery.ack {
-                        ack.ack();
-                    }
-                }
-            }
+    #[async_trait]
+    impl Adapter for IdleAdapter {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
         }
-        Ok(())
+
+        async fn run(
+            &self,
+            ctx: AdapterContext,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> Result<(), CoreError> {
+            let _ = self.ready_tx.send((ctx, shutdown.clone()));
+            wait_for_shutdown(&mut shutdown).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn with_live_launch_dropping_last_supervisor_under_held_borrow_does_not_deadlock() {
+        let bus = EventBus::new("with-live-launch-drop");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let principal = PrincipalId::new("/adapters/drop-in-guard").unwrap();
+        let manifest = AdapterManifest {
+            name: "drop-in-guard".into(),
+            version: "1".into(),
+            principal: principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: Path::new("/drop-in-guard").unwrap(),
+            is_policy_adapter: false,
+            schemas_emitted: vec![],
+            schemas_accepted: vec![],
+            bus_grants: vec![],
+            sandbox: vec![],
+        };
+        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = supervisor
+            .start_root_adapter(Arc::new(IdleAdapter { manifest, ready_tx }))
+            .unwrap();
+        let (ctx, shutdown_rx) = tokio::time::timeout(Duration::from_secs(2), ready_rx.recv())
+            .await
+            .expect("adapter did not start")
+            .expect("ready channel closed");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let bus_for_thread = Arc::clone(&bus);
+        let p_for_thread = principal.clone();
+        let worker = std::thread::spawn(move || {
+            let borrow = shutdown_rx.borrow();
+            assert!(!*borrow);
+            assert_eq!(Arc::strong_count(&supervisor), 1);
+            // Drop the host's last Arc inside `with_live_launch` so returning from it drops the
+            // upgraded final `Arc<Supervisor>` on this thread while `borrow` is still held.
+            let res = ctx.with_live_launch(move || {
+                assert_eq!(Arc::strong_count(&supervisor), 2);
+                drop(supervisor);
+                Ok(())
+            });
+            assert!(res.is_ok(), "{res:?}");
+            assert!(!bus_for_thread.grants().is_principal_registered(&p_for_thread));
+            assert!(!*borrow);
+            assert!(shutdown_rx.has_changed().is_err());
+            drop(borrow);
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dropping final upgraded Supervisor under shutdown.borrow() deadlocked");
+        worker.join().expect("worker thread panicked");
+
+        let exit = tokio::time::timeout(Duration::from_secs(2), handle.wait_for_exit())
+            .await
+            .expect("adapter did not exit after supervisor drop");
+        assert_eq!(exit, Err(ExitWaitError::SupervisorDropped));
     }
 }
