@@ -1324,15 +1324,15 @@ impl RelayServer {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let mut tasks: JoinSet<()> = JoinSet::new();
         let mut consecutive_accept_errors: u32 = 0;
-        let mut stopping = false;
+        let mut stopping = *shutdown_rx.borrow();
 
         while !stopping {
             while tasks.try_join_next().is_some() {}
 
             let accepted = tokio::select! {
                 biased;
-                changed = shutdown_rx.changed() => {
-                    stopping = changed.is_err() || *shutdown_rx.borrow();
+                _ = shutdown_rx.wait_for(|&stop| stop) => {
+                    stopping = true;
                     None
                 }
                 result = listener.accept() => Some(result),
@@ -1624,10 +1624,7 @@ impl RelayServer {
         loop {
             let event = tokio::select! {
                 biased;
-                changed = shutdown_rx.changed() => {
-                    let _ = changed;
-                    ConnEvent::Shutdown
-                }
+                _ = shutdown_rx.wait_for(|&stop| stop) => ConnEvent::Shutdown,
                 inbound = tokio::time::timeout_at(deadline, ws.next()) => ConnEvent::Inbound(inbound),
                 outbound = from_hub.recv() => ConnEvent::Outbound(outbound),
             };
@@ -1911,10 +1908,7 @@ impl RelayServer {
         loop {
             let event = tokio::select! {
                 biased;
-                changed = shutdown_rx.changed() => {
-                    let _ = changed;
-                    ConnEvent::Shutdown
-                }
+                _ = shutdown_rx.wait_for(|&stop| stop) => ConnEvent::Shutdown,
                 inbound = tokio::time::timeout_at(deadline, ws.next()) => ConnEvent::Inbound(inbound),
                 outbound = from_client.recv() => ConnEvent::Outbound(outbound),
             };
@@ -4536,5 +4530,110 @@ mod tests {
         let url = format!("ws://{}/v1/other?role=client", relay.addr);
         assert!(connect_async(url).await.is_err());
         relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serve_exits_immediately_when_shutdown_precedes_serve() {
+        let server = RelayServer::new(fast_config()).expect("server");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        server.shutdown_handle().shutdown();
+
+        tokio::time::timeout(Duration::from_millis(500), server.serve(listener))
+            .await
+            .expect("serve must not hang on a pre-subscribe shutdown")
+            .expect("serve exits cleanly");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn start_relay_followed_immediately_by_shutdown_does_not_hang() {
+        let relay = start_relay(fast_config()).await.expect("relay starts");
+        tokio::time::timeout(Duration::from_millis(500), relay.shutdown())
+            .await
+            .expect("shutdown must not hang before serve_task is first polled");
+    }
+
+    #[tokio::test]
+    async fn hub_exits_promptly_when_shutdown_fires_during_registration() {
+        let relay = start_relay(fast_config()).await.expect("relay starts");
+        let hub = HubKeypair::generate().expect("csprng");
+        let mut ws = connect_role(relay.addr, RelayRole::Hub)
+            .await
+            .expect("connects");
+        send_control_frame(
+            &mut ws,
+            &RelayControl::HubHello {
+                hub_id: hub.hub_id().to_string(),
+            },
+        )
+        .await;
+        let RelayControl::HubChallenge { nonce } = next_control(&mut ws).await.expect("challenge")
+        else {
+            panic!("expected HubChallenge");
+        };
+
+        // Fire shutdown while run_hub is awaiting HubRegister (before subscribing).
+        relay.shutdown.shutdown();
+        send_control_frame(
+            &mut ws,
+            &RelayControl::HubRegister {
+                proof: sign_hub_challenge(&hub, &nonce),
+            },
+        )
+        .await;
+        assert!(matches!(
+            next_control(&mut ws).await.expect("registered"),
+            RelayControl::HubRegistered { .. }
+        ));
+        assert!(
+            wait_for_close(&mut ws, Duration::from_millis(800)).await,
+            "run_hub must exit without stalling until SHUTDOWN_GRACE"
+        );
+        tokio::time::timeout(Duration::from_millis(800), relay.shutdown())
+            .await
+            .expect("relay shutdown completes before SHUTDOWN_GRACE");
+    }
+
+    #[tokio::test]
+    async fn client_exits_promptly_when_shutdown_fires_during_registration() {
+        let relay = start_relay(fast_config()).await.expect("relay starts");
+        let hub = HubKeypair::generate().expect("csprng");
+        let device = DeviceKeypair::generate().expect("csprng");
+        let nonce = [9u8; 32];
+        let proof = sign_hub_challenge(&hub, &nonce);
+        let verified = verify_hub_challenge(&nonce, hub.hub_id(), &proof).expect("verified");
+        let HubRegistration::Registered {
+            from_hub: _from_hub,
+            ..
+        } = relay.server.claim_hub_slot(hub.hub_id(), verified)
+        else {
+            panic!("expected hub slot");
+        };
+
+        let mut client = connect_role(relay.addr, RelayRole::Client)
+            .await
+            .expect("connects");
+        // Fire shutdown while run_client is awaiting ClientHello (before subscribing).
+        relay.shutdown.shutdown();
+        send_control_frame(
+            &mut client,
+            &RelayControl::ClientHello {
+                hub_id: hub.hub_id().to_string(),
+                ticket: ticket_for(&hub, &device),
+            },
+        )
+        .await;
+        assert!(matches!(
+            next_control(&mut client).await.expect("admitted"),
+            RelayControl::ClientAdmitted { .. }
+        ));
+        assert!(
+            wait_for_close(&mut client, Duration::from_millis(800)).await,
+            "run_client must exit without stalling until SHUTDOWN_GRACE"
+        );
+        tokio::time::timeout(Duration::from_millis(800), relay.shutdown())
+            .await
+            .expect("relay shutdown completes before SHUTDOWN_GRACE");
     }
 }

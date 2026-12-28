@@ -48,25 +48,28 @@
 //! WebSocket every [`ClientTunnelConfig::keepalive_interval`]. It is never sealed, carries no
 //! payload and is never forwarded, so the hub never sees it.
 
-use std::collections::HashMap;
+mod state;
+
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, Stream, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 
-use crate::crypto::{ClientAdmissionTicket, DeviceKeypair, NoiseInitiator, NoiseTransport};
+use crate::crypto::{ClientAdmissionTicket, DeviceKeypair, NoiseInitiator};
 use crate::error::RelayError;
 use crate::http1;
 use crate::wire::{self, NoiseHandshakeFrame, RelayControl, TunnelMessage};
+
+use state::{DeliveryFailure, TunnelCore, TunnelEffect, TunnelEvent, TunnelSnapshot};
 
 // ---------------------------------------------------------------------------------------
 // Bounds
@@ -99,9 +102,6 @@ const MAX_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// The concrete WebSocket stream type a client tunnel runs over.
 type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
-
-/// Registry of open streams, keyed by stream id.
-type StreamRegistry = Mutex<HashMap<u32, mpsc::Sender<TunnelMessage>>>;
 
 // ---------------------------------------------------------------------------------------
 // Configuration
@@ -395,7 +395,7 @@ impl TunnelHttpResponse {
 
     fn close(&mut self, outcome: ResponseOutcome) {
         if matches!(self.phase, ResponsePhase::Streaming) {
-            // Shared::forward already removes the slot for a peer end or reset.
+            // TunnelCore already removes the slot for a peer end or reset.
             // A local failure must release it and stop the hub immediately.
             if matches!(outcome, ResponseOutcome::Abandoned) {
                 self.shared.abandon_stream(self.stream_id);
@@ -558,151 +558,78 @@ fn validate_request(req: &TunnelHttpRequest) -> Result<(), RelayError> {
 // Shared session state
 // ---------------------------------------------------------------------------------------
 
-/// The session's outbound half: the Noise transport and the ordered queue of sealed frames.
-///
-/// Both live under **one** mutex because sealing and enqueueing must be a single critical
-/// section. [`NoiseTransport::seal_message`] consumes a send counter, so a frame that is sealed
-/// and then dropped — or sealed by one task and enqueued after another task's frame — leaves a
-/// permanent gap or reordering in the counter sequence. The hub rejects a gap and ends the whole
-/// session.
-struct Outbound {
-    /// The session's Noise transport.
-    channel: NoiseTransport,
-    /// Ordered queue of sealed frames waiting for the writer task.
-    writer: mpsc::Sender<Vec<u8>>,
+/// Bounded request-open submission sent to [`SessionTask`].
+struct OpenRequest {
+    sender: mpsc::Sender<TunnelMessage>,
+    head: wire::HttpRequestHead,
+    reply: oneshot::Sender<Result<u32, RelayError>>,
 }
 
-/// State shared by the caller-facing [`ClientTunnel`] and its two background tasks.
+/// Closes an in-flight admission reply on drop and abandons any stream id already delivered.
+struct PendingOpen<'a>(&'a Shared, oneshot::Receiver<Result<u32, RelayError>>);
+
+impl Drop for PendingOpen<'_> {
+    fn drop(&mut self) {
+        self.1.close();
+        if let Ok(Ok(stream_id)) = self.1.try_recv() {
+            self.0.abandon_stream(stream_id);
+        }
+    }
+}
+
+/// Synchronous, body-free lifecycle commands sent to [`SessionTask`] (including from `Drop`).
+enum ControlCommand {
+    AbandonStream { stream_id: u32 },
+    Close(RelayError),
+}
+
+/// Lock-free handle shared by [`ClientTunnel`] and live [`TunnelHttpResponse`]s.
+///
+/// All mutable session state — the Noise transport, open stream registry, and close phase — lives
+/// inside [`TunnelCore`] and is owned exclusively by [`SessionTask`].
 struct Shared {
     config: ClientTunnelConfig,
-    outbound: Mutex<Outbound>,
-    streams: Arc<StreamRegistry>,
-    next_stream_id: AtomicU32,
-    closed: AtomicBool,
-    shutdown: watch::Sender<bool>,
-    unknown_stream_frames: AtomicU64,
-    dropped_stream_frames: AtomicU64,
+    req_tx: mpsc::Sender<OpenRequest>,
+    ctrl_tx: mpsc::UnboundedSender<ControlCommand>,
+    snapshot_rx: watch::Receiver<TunnelSnapshot>,
 }
 
 impl Shared {
-    fn lock_streams(&self) -> MutexGuard<'_, HashMap<u32, mpsc::Sender<TunnelMessage>>> {
-        self.streams
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn lock_outbound(&self) -> MutexGuard<'_, Outbound> {
-        self.outbound
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Seals `message` **and** enqueues the resulting frame, in one critical section.
-    ///
-    /// Once `seal_message` has returned, the counter is spent, so this frame can never be
-    /// dropped: the hub would reject the next frame as a gap and tear the session down. This
-    /// function therefore waits for nothing and drops nothing — it **fails the session** and
-    /// returns the same error to the caller.
-    fn seal_and_enqueue(&self, message: &TunnelMessage) -> Result<(), RelayError> {
-        let mut outbound = self.lock_outbound();
-        let frame = outbound.channel.seal_message(message)?;
-        let queued = outbound.writer.try_send(frame);
-        drop(outbound);
-        match queued {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.close(RelayError::ResourceExhausted(
-                    "tunnel writer queue is full; closing the session rather than leaving a gap in the frame counter sequence".to_string(),
-                ));
-                Err(RelayError::ResourceExhausted(
-                    "tunnel writer queue is full".to_string(),
-                ))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.close(RelayError::RelayClosed(
-                    "tunnel writer stopped".to_string(),
-                ));
-                Err(RelayError::RelayClosed(
-                    "tunnel writer stopped".to_string(),
-                ))
-            }
-        }
-    }
-
-    fn open(&self, frame: &[u8]) -> Result<TunnelMessage, RelayError> {
-        self.lock_outbound().channel.open_message(frame)
+    fn snapshot(&self) -> TunnelSnapshot {
+        *self.snapshot_rx.borrow()
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.snapshot().closed
     }
 
-    /// Fails the whole tunnel, once, and wakes every waiter.
-    fn close(&self, reason: RelayError) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.lock_streams().clear();
-        let _ = self.shutdown.send(true);
-        tracing::warn!(error = %reason, "client tunnel closed");
-    }
-
-    /// Hands one inbound message to its stream.
-    fn forward(&self, stream_id: u32, message: TunnelMessage, terminal: bool) {
-        let mut registry = self.lock_streams();
-        let Some(sender) = registry.get(&stream_id) else {
-            self.unknown_stream_frames.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        match sender.try_send(message) {
-            Ok(()) => {
-                if terminal {
-                    registry.remove(&stream_id);
-                }
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                registry.remove(&stream_id);
-                self.dropped_stream_frames.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    stream_id,
-                    "dropping a tunnel stream whose bounded queue overflowed"
-                );
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                registry.remove(&stream_id);
-            }
-        }
-    }
-
-    /// Reserves a free stream id and registers `sender` for it, atomically.
-    fn register_stream(
+    /// Atomically checks liveness and `max_streams`, reserves a stream id, seals the request, and
+    /// enqueues the sealed frame inside [`SessionTask`].
+    async fn open_request(
         &self,
         sender: mpsc::Sender<TunnelMessage>,
+        head: wire::HttpRequestHead,
     ) -> Result<u32, RelayError> {
-        let mut registry = self.lock_streams();
-        for _ in 0..=self.config.max_streams {
-            let candidate = self.next_stream_id.load(Ordering::Relaxed);
-            let next = if candidate == u32::MAX { 1 } else { candidate + 1 };
-            self.next_stream_id.store(next, Ordering::Relaxed);
-            if let std::collections::hash_map::Entry::Vacant(slot) = registry.entry(candidate) {
-                slot.insert(sender);
-                return Ok(candidate);
-            }
-        }
-        Err(RelayError::TooManyStreams(self.config.max_streams))
+        use mpsc::error::TrySendError;
+        let (reply, reply_rx) = oneshot::channel();
+        self.req_tx
+            .try_send(OpenRequest { sender, head, reply })
+            .map_err(|err| match err {
+                TrySendError::Full(_) => RelayError::TooManyStreams(self.config.max_streams),
+                TrySendError::Closed(_) => RelayError::RelayClosed("tunnel is closed".into()),
+            })?;
+        let mut pending = PendingOpen(self, reply_rx);
+        (&mut pending.1).await.map_err(|_| RelayError::RelayClosed("tunnel is closed".into()))?
     }
 
-    fn deregister_stream(&self, stream_id: u32) {
-        self.lock_streams().remove(&stream_id);
+    /// Requests that the session task close the tunnel and wake every waiter.
+    fn close(&self, reason: RelayError) {
+        let _ = self.ctrl_tx.send(ControlCommand::Close(reason));
     }
 
     /// Deregisters a stream locally **and** tells the hub to stop working on it.
     fn abandon_stream(&self, stream_id: u32) {
-        self.deregister_stream(stream_id);
-        let _ = self.seal_and_enqueue(&TunnelMessage::StreamReset {
-            stream_id,
-            reason: STREAM_ABANDONED_REASON.to_string(),
-        });
+        let _ = self.ctrl_tx.send(ControlCommand::AbandonStream { stream_id });
     }
 }
 
@@ -778,115 +705,244 @@ fn control_kind(control: &RelayControl) -> &'static str {
 // Background tasks
 // ---------------------------------------------------------------------------------------
 
-/// Reads the socket, opens sealed frames and dispatches them to streams.
-///
-/// This task owns the only `open` path in the session, so frame ordering and the replay window
-/// are enforced in exactly one place.
-async fn reader_task(
-    mut read: SplitStream<WsStream>,
-    shared: Arc<Shared>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    loop {
-        let item = tokio::select! {
-            changed = shutdown.changed() => {
-                let _ = changed;
-                return;
-            }
-            item = read.next() => item,
-        };
+#[derive(Clone, Copy)]
+enum DataTurn {
+    Inbound,
+    Request,
+}
 
-        let Some(item) = item else {
-            shared.close(RelayError::RelayClosed(
-                "relay closed the websocket".to_string(),
-            ));
+/// Polls inbound frames and new requests in alternating priority so neither can starve the other.
+async fn next_data_work<S: Stream + Unpin>(
+    read: &mut S,
+    req_rx: &mut mpsc::Receiver<OpenRequest>,
+    turn: DataTurn,
+) -> futures_util::future::Either<Option<S::Item>, Option<OpenRequest>> {
+    use futures_util::future::Either::{Left, Right};
+    match turn {
+        DataTurn::Inbound => tokio::select! {
+            biased;
+            item = read.next() => Left(item),
+            req = req_rx.recv() => Right(req),
+        },
+        DataTurn::Request => tokio::select! {
+            biased;
+            req = req_rx.recv() => Right(req),
+            item = read.next() => Left(item),
+        },
+    }
+}
+
+/// Single-owner task for [`TunnelCore`] and live stream senders: reads inbound WebSocket frames,
+/// processes caller commands, publishes [`TunnelSnapshot`]s, and awaits `writer` before `done_tx`.
+struct SessionTask {
+    core: TunnelCore,
+    streams: HashMap<u32, mpsc::Sender<TunnelMessage>>,
+    req_rx: mpsc::Receiver<OpenRequest>,
+    ctrl_rx: mpsc::UnboundedReceiver<ControlCommand>,
+    writer_tx: mpsc::Sender<Vec<u8>>,
+    shutdown_tx: watch::Sender<bool>,
+    snapshot_tx: watch::Sender<TunnelSnapshot>,
+    done_tx: watch::Sender<bool>,
+    writer: JoinHandle<()>,
+}
+
+impl SessionTask {
+    async fn run<S>(mut self, mut read: S)
+    where
+        S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let mut writer_done = false;
+        let mut turn = DataTurn::Inbound;
+        while !self.core.snapshot().closed {
+            // Prioritise writer exit and teardown/abandon control, then alternate inbound and
+            // request work so sustained traffic in either direction cannot starve the other.
+            let event = tokio::select! {
+                biased;
+                _ = &mut self.writer, if !writer_done => {
+                    writer_done = true;
+                    Some(TunnelEvent::WriterFailed(RelayError::RelayClosed(
+                        "tunnel writer stopped".to_string(),
+                    )))
+                }
+                ctrl = self.ctrl_rx.recv() => Some(match ctrl {
+                    Some(ControlCommand::AbandonStream { stream_id }) => {
+                        TunnelEvent::AbandonStream { stream_id }
+                    }
+                    Some(ControlCommand::Close(reason)) => TunnelEvent::Close(reason),
+                    None => TunnelEvent::Close(RelayError::RelayClosed(
+                        "tunnel handle dropped".to_string(),
+                    )),
+                }),
+                work = next_data_work(&mut read, &mut self.req_rx, turn) => match work {
+                    futures_util::future::Either::Left(item) => {
+                        turn = DataTurn::Request;
+                        inbound_event(item)
+                    }
+                    futures_util::future::Either::Right(Some(req)) => {
+                        turn = DataTurn::Inbound;
+                        self.handle_open_request(req);
+                        None
+                    }
+                    futures_util::future::Either::Right(None) => Some(TunnelEvent::Close(
+                        RelayError::RelayClosed("tunnel handle dropped".to_string()),
+                    )),
+                },
+            };
+            if let Some(event) = event {
+                let effects = self.core.step(event);
+                let _ = self.apply_effects(effects);
+            }
+            tokio::task::coop::consume_budget().await;
+        }
+
+        let _ = self.shutdown_tx.send_replace(true);
+        drop(self.writer_tx);
+        // Dropping `req_rx` wakes every queued `OpenRequest` caller with `RelayClosed`.
+        self.req_rx.close();
+        drop(self.req_rx);
+        self.ctrl_rx.close();
+        drop(self.ctrl_rx);
+        if !writer_done {
+            let _ = self.writer.await;
+        }
+        let _ = self.done_tx.send_replace(true);
+    }
+
+    fn handle_open_request(&mut self, req: OpenRequest) {
+        if req.reply.is_closed() {
             return;
-        };
-
-        let data = match item {
-            Ok(Message::Binary(data)) => data.to_vec(),
-            // Tungstenite answers pings itself; they carry no tunnel data.
-            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
-            Ok(Message::Close(_)) => {
-                shared.close(RelayError::RelayClosed(
-                    "relay closed the websocket".to_string(),
-                ));
-                return;
+        }
+        let effects = self.core.step(TunnelEvent::OpenRequest { head: req.head });
+        if let Some(result) = self.apply_effects(effects) {
+            if let Ok(stream_id) = result {
+                self.streams.insert(stream_id, req.sender);
             }
-            Ok(Message::Text(_)) | Ok(Message::Frame(_)) => {
-                shared.close(RelayError::InvalidFrame(
-                    "relay sent a non-binary websocket message".to_string(),
-                ));
-                return;
-            }
-            Err(err) => {
-                shared.close(RelayError::websocket(err));
-                return;
-            }
-        };
-
-        let frame = match decode_inbound(&data) {
-            Ok(Inbound::Control(control)) => {
-                // An eviction is the hub's decision and is reported as such; everything else in
-                // the control plane is a relay-level failure, which is never security relevant
-                // because both endpoints authenticate each other independently.
-                shared.close(control_error(control));
-                return;
-            }
-            Ok(Inbound::LegacyError(reason)) => {
-                shared.close(RelayError::RelayClosed(wire::sanitize_untrusted_text(
-                    &reason,
-                )));
-                return;
-            }
-            Ok(Inbound::Frame(frame)) => frame,
-            Err(err) => {
-                shared.close(err);
-                return;
-            }
-        };
-
-        let message = match shared.open(&frame) {
-            Ok(message) => message,
-            Err(err) => {
-                // A frame that does not open is tampering, a replay or a protocol violation.
-                // There is no safe way to continue.
-                shared.close(err);
-                return;
-            }
-        };
-
-        let terminal = matches!(
-            message,
-            TunnelMessage::HttpResponseEnd { .. } | TunnelMessage::StreamReset { .. }
-        );
-        match message {
-            TunnelMessage::HttpResponseHead { stream_id, .. }
-            | TunnelMessage::HttpResponseBody { stream_id, .. }
-            | TunnelMessage::HttpResponseEnd { stream_id }
-            | TunnelMessage::StreamReset { stream_id, .. } => {
-                shared.forward(stream_id, message, terminal);
-            }
-            TunnelMessage::Goodbye { reason } => {
-                shared.close(RelayError::RelayClosed(wire::sanitize_untrusted_text(
-                    &reason,
-                )));
-                return;
-            }
-            TunnelMessage::HttpRequest { .. } => {
-                shared.close(RelayError::InvalidMessage(
-                    "hub sent an http request on the client tunnel".to_string(),
-                ));
-                return;
+            if let Err(Ok(stream_id)) = req.reply.send(result) {
+                let abandon = self.core.step(TunnelEvent::AbandonStream { stream_id });
+                let _ = self.apply_effects(abandon);
             }
         }
+    }
+
+    /// Executes reducer effects, always publishing the latest snapshot before delivering frames,
+    /// releasing any stream sender, or signalling shutdown so woken callers see current state.
+    fn apply_effects(&mut self, effects: Vec<TunnelEffect>) -> Option<Result<u32, RelayError>> {
+        let mut pending = VecDeque::from(effects);
+        let mut send_err = None;
+        let mut opened = None;
+        while let Some(effect) = pending.pop_front() {
+            match effect {
+                TunnelEffect::SendSealed(frame) => {
+                    if let Err(err) = self.writer_tx.try_send(frame) {
+                        let (close_err, caller_err) = writer_send_errors(err);
+                        send_err = Some(caller_err);
+                        pending.extend(self.core.step(TunnelEvent::WriterFailed(close_err)));
+                    }
+                }
+                TunnelEffect::Deliver { stream_id, message, terminal } => {
+                    use mpsc::error::TrySendError;
+                    self.snapshot_tx.send_replace(self.core.snapshot());
+                    let sender = if terminal {
+                        self.streams.remove(&stream_id)
+                    } else {
+                        self.streams.get(&stream_id).cloned()
+                    };
+                    let failure = match sender.as_ref().map(|tx| tx.try_send(message)) {
+                        Some(Ok(())) | None => None,
+                        Some(Err(TrySendError::Full(_))) => Some(DeliveryFailure::Full),
+                        Some(Err(TrySendError::Closed(_))) => Some(DeliveryFailure::Closed),
+                    };
+                    if let Some(reason) = failure {
+                        let ev = TunnelEvent::StreamDeliveryFailed { stream_id, reason };
+                        pending.extend(self.core.step(ev));
+                        self.snapshot_tx.send_replace(self.core.snapshot());
+                    }
+                }
+                TunnelEffect::ReleaseStream { stream_id } => {
+                    self.snapshot_tx.send_replace(self.core.snapshot());
+                    self.streams.remove(&stream_id);
+                }
+                TunnelEffect::ReleaseAllStreams => {
+                    self.snapshot_tx.send_replace(self.core.snapshot());
+                    self.streams.clear();
+                }
+                TunnelEffect::RequestOpened(result) => opened = Some(result),
+                TunnelEffect::SignalShutdown => {
+                    self.snapshot_tx.send_replace(self.core.snapshot());
+                    let _ = self.shutdown_tx.send_replace(true);
+                }
+                TunnelEffect::LogClosed(reason) => tracing::warn!(error = %reason, "client tunnel closed"),
+                TunnelEffect::LogStreamOverflow { stream_id } => tracing::warn!(
+                    stream_id,
+                    "dropping a tunnel stream whose bounded queue overflowed"
+                ),
+            }
+        }
+        self.snapshot_tx.send_replace(self.core.snapshot());
+        match (send_err, opened) {
+            (Some(err), Some(_)) => Some(Err(err)),
+            (_, other) => other,
+        }
+    }
+}
+
+fn inbound_event(
+    item: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> Option<TunnelEvent> {
+    let Some(item) = item else {
+        return Some(TunnelEvent::Close(RelayError::RelayClosed(
+            "relay closed the websocket".to_string(),
+        )));
+    };
+    let data = match item {
+        Ok(Message::Binary(data)) => data,
+        // Tungstenite answers pings itself; they carry no tunnel data.
+        Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => return None,
+        Ok(Message::Close(_)) => {
+            return Some(TunnelEvent::Close(RelayError::RelayClosed(
+                "relay closed the websocket".to_string(),
+            )));
+        }
+        Ok(Message::Text(_)) | Ok(Message::Frame(_)) => {
+            return Some(TunnelEvent::Close(RelayError::InvalidFrame(
+                "relay sent a non-binary websocket message".to_string(),
+            )));
+        }
+        Err(err) => return Some(TunnelEvent::Close(RelayError::websocket(err))),
+    };
+    let event = match decode_inbound(&data) {
+        Ok(Inbound::Control(control)) => TunnelEvent::Close(control_error(control)),
+        Ok(Inbound::LegacyError(reason)) => TunnelEvent::Close(RelayError::RelayClosed(
+            wire::sanitize_untrusted_text(&reason),
+        )),
+        Ok(Inbound::Frame(frame)) => TunnelEvent::InboundFrame(frame),
+        Err(err) => TunnelEvent::Close(err),
+    };
+    Some(event)
+}
+
+
+/// Maps a failed non-blocking enqueue of an already-sealed frame to `(close_err, caller_err)`.
+/// Once sealed, a frame cannot be dropped without leaving a permanent Noise counter gap.
+fn writer_send_errors(err: mpsc::error::TrySendError<Vec<u8>>) -> (RelayError, RelayError) {
+    match err {
+        mpsc::error::TrySendError::Full(_) => (
+            RelayError::ResourceExhausted(
+                "tunnel writer queue is full; closing the session rather than leaving a gap in the frame counter sequence".to_string(),
+            ),
+            RelayError::ResourceExhausted("tunnel writer queue is full".to_string()),
+        ),
+        mpsc::error::TrySendError::Closed(_) => (
+            RelayError::RelayClosed("tunnel writer stopped".to_string()),
+            RelayError::RelayClosed("tunnel writer stopped".to_string()),
+        ),
     }
 }
 
 /// Writes sealed frames to the socket.
 ///
 /// The task never inspects a frame: everything it is handed was already sealed by
-/// [`Shared::seal_and_enqueue`], so no plaintext ever passes through this queue.
+/// [`TunnelCore`], so no plaintext ever passes through this queue.
 ///
 /// The same task sends the relay-level keepalive, because it is the only thing that may touch
 /// the sink. A keepalive is written on the **raw** WebSocket: it is never sealed, carries no
@@ -895,11 +951,13 @@ async fn writer_task(
     mut sink: SplitSink<WsStream, Message>,
     mut frames: mpsc::Receiver<Vec<u8>>,
     mut shutdown: watch::Receiver<bool>,
-    shared: Arc<Shared>,
     keepalive_interval: Duration,
 ) {
     let mut next_keepalive = tokio::time::Instant::now() + keepalive_interval;
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         let now = tokio::time::Instant::now();
         if now >= next_keepalive {
             if sink
@@ -917,10 +975,8 @@ async fn writer_task(
         }
         let wait = next_keepalive.saturating_duration_since(tokio::time::Instant::now());
         let frame = tokio::select! {
-            changed = shutdown.changed() => {
-                let _ = changed;
-                break;
-            }
+            biased;
+            _ = shutdown.wait_for(|&stop| stop) => break,
             _ = tokio::time::sleep(wait) => continue,
             frame = frames.recv() => match frame {
                 Some(frame) => frame,
@@ -937,9 +993,6 @@ async fn writer_task(
 
     let _ = sink.send(Message::Close(None)).await;
     let _ = sink.flush().await;
-    shared.close(RelayError::RelayClosed(
-        "tunnel writer stopped".to_string(),
-    ));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -953,7 +1006,7 @@ async fn writer_task(
 /// closed.
 pub struct ClientTunnel {
     shared: Arc<Shared>,
-    tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
+    done_rx: watch::Receiver<bool>,
 }
 
 impl ClientTunnel {
@@ -1083,34 +1136,37 @@ impl ClientTunnel {
         let (sink, stream) = ws.split();
         let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (req_tx, req_rx) = mpsc::channel(config.max_streams.max(1));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        let core = TunnelCore::new(transport, config.max_streams);
+        let (snapshot_tx, snapshot_rx) = watch::channel(core.snapshot());
+        let keepalive_interval = config.keepalive_interval;
 
         let shared = Arc::new(Shared {
             config,
-            outbound: Mutex::new(Outbound {
-                channel: transport,
-                writer: writer_tx,
-            }),
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            next_stream_id: AtomicU32::new(1),
-            closed: AtomicBool::new(false),
-            shutdown: shutdown_tx,
-            unknown_stream_frames: AtomicU64::new(0),
-            dropped_stream_frames: AtomicU64::new(0),
+            req_tx,
+            ctrl_tx,
+            snapshot_rx,
         });
 
-        let reader = tokio::spawn(reader_task(stream, Arc::clone(&shared), shutdown_rx.clone()));
-        let writer = tokio::spawn(writer_task(
-            sink,
-            writer_rx,
-            shutdown_rx,
-            Arc::clone(&shared),
-            shared.config.keepalive_interval,
-        ));
+        let writer = tokio::spawn(writer_task(sink, writer_rx, shutdown_rx, keepalive_interval));
+        tokio::spawn(
+            SessionTask {
+                core,
+                streams: HashMap::new(),
+                req_rx,
+                ctrl_rx,
+                writer_tx,
+                shutdown_tx,
+                snapshot_tx,
+                done_tx,
+                writer,
+            }
+            .run(stream),
+        );
 
-        Ok(Arc::new(Self {
-            shared,
-            tasks: Mutex::new(Some(vec![reader, writer])),
-        }))
+        Ok(Arc::new(Self { shared, done_rx }))
     }
 
     /// Sends one request and returns once the response head arrives.
@@ -1122,37 +1178,14 @@ impl ClientTunnel {
         }
         validate_request(&req)?;
 
-        if self.open_stream_count() >= self.shared.config.max_streams {
-            return Err(RelayError::TooManyStreams(
-                self.shared.config.max_streams,
-            ));
-        }
-
         let (tx, mut rx) = mpsc::channel::<TunnelMessage>(STREAM_QUEUE);
-        let stream_id = self.shared.register_stream(tx)?;
-
         let head = wire::HttpRequestHead::new(&req.method, &req.uri, req.headers.clone(), &req.body);
-        let sealed = self
-            .shared
-            .seal_and_enqueue(&TunnelMessage::HttpRequest { stream_id, head });
-        if let Err(err) = sealed {
-            self.shared.deregister_stream(stream_id);
-            return Err(err);
-        }
+        let deadline = tokio::time::Instant::now().checked_add(self.shared.config.request_timeout);
+        let stream_id = timeout_until(deadline, self.shared.open_request(tx, head))
+            .await
+            .map_err(|_| RelayError::Timeout("timed out waiting to open the request stream".into()))??;
 
-        match tokio::time::timeout(self.shared.config.request_timeout, rx.recv()).await {
-            Err(_) => {
-                self.shared.abandon_stream(stream_id);
-                Err(RelayError::Timeout(
-                    "timed out waiting for the response head".to_string(),
-                ))
-            }
-            Ok(None) => {
-                self.shared.abandon_stream(stream_id);
-                Err(RelayError::RelayClosed(
-                    "tunnel closed before the response head arrived".to_string(),
-                ))
-            }
+        match timeout_until(deadline, rx.recv()).await {
             Ok(Some(TunnelMessage::HttpResponseHead { head, .. })) => Ok(TunnelHttpResponse {
                 status: head.status,
                 headers: head.headers,
@@ -1161,30 +1194,28 @@ impl ClientTunnel {
                 stream_id,
                 phase: ResponsePhase::Streaming,
             }),
-            Ok(Some(_)) => {
+            other => {
                 self.shared.abandon_stream(stream_id);
-                Err(RelayError::InvalidMessage(
-                    "expected a response head as the first message on a stream".to_string(),
-                ))
+                Err(match other {
+                    Err(_) => RelayError::Timeout("timed out waiting for the response head".into()),
+                    Ok(None) => RelayError::RelayClosed(
+                        "tunnel closed before the response head arrived".into(),
+                    ),
+                    Ok(Some(_)) => RelayError::InvalidMessage(
+                        "expected a response head as the first message on a stream".into(),
+                    ),
+                })
             }
         }
     }
 
-    /// Closes the tunnel and every open stream.
+    /// Closes the tunnel and every open stream, waiting until background tasks finish.
     pub async fn shutdown(&self) {
         self.shared.close(RelayError::RelayClosed(
             "tunnel shut down by the caller".to_string(),
         ));
-        let tasks = self
-            .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(tasks) = tasks {
-            for task in tasks {
-                let _ = task.await;
-            }
-        }
+        let mut done = self.done_rx.clone();
+        let _ = done.wait_for(|&finished| finished).await;
     }
 
     /// Returns `true` once the tunnel has failed or been shut down.
@@ -1196,7 +1227,7 @@ impl ClientTunnel {
     /// Number of currently registered streams.
     #[must_use]
     pub fn open_stream_count(&self) -> usize {
-        self.shared.lock_streams().len()
+        self.shared.snapshot().open_streams
     }
 
     /// The configuration this tunnel was built from.
@@ -1208,13 +1239,13 @@ impl ClientTunnel {
     /// Number of inbound messages that referenced a stream id this client does not have.
     #[must_use]
     pub fn unknown_stream_frame_count(&self) -> u64 {
-        self.shared.unknown_stream_frames.load(Ordering::Relaxed)
+        self.shared.snapshot().unknown_stream_frames
     }
 
     /// Number of inbound messages dropped because a stream's bounded queue was full.
     #[must_use]
     pub fn dropped_stream_frame_count(&self) -> u64 {
-        self.shared.dropped_stream_frames.load(Ordering::Relaxed)
+        self.shared.snapshot().dropped_stream_frames
     }
 }
 
@@ -1234,6 +1265,17 @@ impl fmt::Debug for ClientTunnel {
             .field("closed", &self.is_closed())
             .field("open_streams", &self.open_stream_count())
             .finish_non_exhaustive()
+    }
+}
+
+/// Awaits `fut` until `deadline`, or without a timer when `checked_add` overflowed.
+async fn timeout_until<T>(
+    deadline: Option<tokio::time::Instant>,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at, fut).await,
+        None => Ok(fut.await),
     }
 }
 
@@ -1459,7 +1501,7 @@ async fn serve_proxy_connection(mut stream: TcpStream, tunnel: Arc<ClientTunnel>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{HubKeypair, NoiseResponder};
+    use crate::crypto::{HubKeypair, NoiseResponder, NoiseTransport};
     use chrono::Duration as ChronoDuration;
     use tokio::net::TcpListener;
 
@@ -1519,7 +1561,7 @@ mod tests {
     ///
     /// Returns the shared state, the frames the client sealed, and the mirrored hub-side
     /// transport that can open them.
-    fn test_session() -> (Arc<Shared>, FrameSink, NoiseTransport) {
+    fn test_handshake() -> (ClientTunnelConfig, NoiseTransport, NoiseTransport) {
         let hub_key = hub();
         let device_key = device();
         let mut initiator =
@@ -1533,30 +1575,123 @@ mod tests {
         responder.read_message_3(&message_3).expect("read 3");
         let channel = initiator.finish().expect("client transport");
         let hub_side = responder.finish().expect("hub transport");
+        let cfg = config("ws://127.0.0.1:9", &hub_key, &device_key);
+        (cfg, channel, hub_side)
+    }
 
-        let (writer, mut rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+    fn spawn_test_shared<S>(
+        cfg: ClientTunnelConfig,
+        channel: NoiseTransport,
+        writer_tx: mpsc::Sender<Vec<u8>>,
+        writer: JoinHandle<()>,
+        read: S,
+    ) -> (Arc<Shared>, watch::Receiver<bool>)
+    where
+        S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin
+            + Send
+            + 'static,
+    {
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (req_tx, req_rx) = mpsc::channel(cfg.max_streams.max(1));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        let core = TunnelCore::new(channel, cfg.max_streams);
+        let (snapshot_tx, snapshot_rx) = watch::channel(core.snapshot());
+        let shared = Arc::new(Shared {
+            config: cfg,
+            req_tx,
+            ctrl_tx,
+            snapshot_rx,
+        });
+        tokio::spawn(
+            SessionTask {
+                core,
+                streams: HashMap::new(),
+                req_rx,
+                ctrl_rx,
+                writer_tx,
+                shutdown_tx,
+                snapshot_tx,
+                done_tx,
+                writer,
+            }
+            .run(read),
+        );
+        (shared, done_rx)
+    }
+
+    fn spawn_test_tunnel<S>(
+        cfg: ClientTunnelConfig,
+        channel: NoiseTransport,
+        writer_tx: mpsc::Sender<Vec<u8>>,
+        writer: JoinHandle<()>,
+        read: S,
+    ) -> Arc<ClientTunnel>
+    where
+        S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin
+            + Send
+            + 'static,
+    {
+        let (shared, done_rx) = spawn_test_shared(cfg, channel, writer_tx, writer, read);
+        Arc::new(ClientTunnel { shared, done_rx })
+    }
+
+    fn test_session_with_stream<S>(read: S) -> (Arc<Shared>, FrameSink, NoiseTransport)
+    where
+        S: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+            + Unpin
+            + Send
+            + 'static,
+    {
+        let (cfg, channel, hub_side) = test_handshake();
+        let (writer_tx, mut rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        // LOCK-JUSTIFICATION: test-only synchronous frame collector read by sealed_frames() outside the writer task.
         let frames = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&frames);
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
                 sink.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(frame);
             }
         });
-
-        let (shutdown, _shutdown_rx) = watch::channel(false);
-        let shared = Arc::new(Shared {
-            config: config("ws://127.0.0.1:9", &hub_key, &device_key),
-            outbound: Mutex::new(Outbound { channel, writer }),
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            next_stream_id: AtomicU32::new(1),
-            closed: AtomicBool::new(false),
-            shutdown,
-            unknown_stream_frames: AtomicU64::new(0),
-            dropped_stream_frames: AtomicU64::new(0),
-        });
+        let (shared, _done_rx) = spawn_test_shared(cfg, channel, writer_tx, writer, read);
         (shared, frames, hub_side)
+    }
+
+    fn test_session_with_inbound() -> (
+        Arc<Shared>,
+        FrameSink,
+        NoiseTransport,
+        mpsc::UnboundedSender<Vec<u8>>,
+    ) {
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let read = Box::pin(futures_util::stream::unfold(
+            inbound_rx,
+            |mut rx| async move {
+                let bytes = rx.recv().await?;
+                Some((Ok(Message::binary(bytes)), rx))
+            },
+        ));
+        let (shared, frames, hub_side) = test_session_with_stream(read);
+        (shared, frames, hub_side, inbound_tx)
+    }
+
+    fn test_session() -> (Arc<Shared>, FrameSink, NoiseTransport) {
+        test_session_with_stream(futures_util::stream::pending())
+    }
+
+    async fn wait_for_frames(frames: &FrameSink, expected: usize) -> Vec<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            let current = sealed_frames(frames);
+            if current.len() >= expected || tokio::time::Instant::now() >= deadline {
+                return current;
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     fn response_with(shared: Arc<Shared>, messages: Vec<TunnelMessage>) -> TunnelHttpResponse {
@@ -1906,16 +2041,17 @@ mod tests {
     #[tokio::test]
     async fn sealed_frames_open_on_the_hub_side_and_stay_in_order() {
         let (shared, frames, mut hub_side) = test_session();
-        for stream_id in 1..=3u32 {
-            shared
-                .seal_and_enqueue(&TunnelMessage::HttpRequest {
-                    stream_id,
-                    head: wire::HttpRequestHead::new("GET", "/x", Vec::new(), b""),
-                })
+        let mut _receivers = Vec::new();
+        for expected_id in 1..=3u32 {
+            let (tx, rx) = mpsc::channel::<TunnelMessage>(1);
+            _receivers.push(rx);
+            let id = shared
+                .open_request(tx, wire::HttpRequestHead::new("GET", "/x", Vec::new(), b""))
+                .await
                 .expect("seals");
+            assert_eq!(id, expected_id);
         }
-        tokio::task::yield_now().await;
-        let emitted = sealed_frames(&frames);
+        let emitted = wait_for_frames(&frames, 3).await;
         assert_eq!(emitted.len(), 3);
         for (index, frame) in emitted.iter().enumerate() {
             match hub_side.open_message(frame).expect("opens") {
@@ -1985,35 +2121,44 @@ mod tests {
 
     #[tokio::test]
     async fn unexpected_response_message_releases_the_slot_before_drop() {
-        let (shared, frames, mut hub) = test_session();
+        let (shared, frames, mut hub, inbound_tx) = test_session_with_inbound();
         let mut response = response_with(Arc::clone(&shared), vec![]);
         let (tx, rx) = mpsc::channel(1);
         response.body = rx;
-        let id = shared.register_stream(tx).unwrap();
+        let id = shared
+            .open_request(tx, wire::HttpRequestHead::new("GET", "/x", Vec::new(), b""))
+            .await
+            .unwrap();
         assert_eq!(id, response.stream_id);
-        shared.forward(
-            id,
-            TunnelMessage::HttpResponseHead {
+        let sealed = hub
+            .seal_message(&TunnelMessage::HttpResponseHead {
                 stream_id: id,
                 head: wire::HttpResponseHead {
                     status: 200,
                     headers: vec![],
                 },
-            },
-            false,
-        );
+            })
+            .unwrap();
+        inbound_tx
+            .send(wire::RelayToClient::Frame { frame: sealed }.encode())
+            .unwrap();
         assert!(matches!(
             response.next_chunk().await,
             Some(Err(RelayError::InvalidMessage(_)))
         ));
-        assert!(shared.lock_streams().is_empty());
+        let emitted = wait_for_frames(&frames, 2).await;
+        assert_eq!(shared.snapshot().open_streams, 0);
         assert!(response.next_chunk().await.is_none());
         drop(response);
         tokio::task::yield_now().await;
-        let emitted = sealed_frames(&frames);
-        assert_eq!(emitted.len(), 1);
+        tokio::task::yield_now().await;
+        assert_eq!(sealed_frames(&frames).len(), 2);
         assert!(matches!(
             hub.open_message(&emitted[0]).unwrap(),
+            TunnelMessage::HttpRequest { stream_id: 1, .. }
+        ));
+        assert!(matches!(
+            hub.open_message(&emitted[1]).unwrap(),
             TunnelMessage::StreamReset { stream_id: 1, .. }
         ));
     }
@@ -2050,8 +2195,7 @@ mod tests {
             );
             drop(response);
         }
-        tokio::task::yield_now().await;
-        let emitted = sealed_frames(&frames);
+        let emitted = wait_for_frames(&frames, 1).await;
         let last = emitted.last().expect("a reset was queued");
         assert!(matches!(
             hub_side.open_message(last).expect("opens"),
@@ -2062,16 +2206,737 @@ mod tests {
     #[tokio::test]
     async fn stream_ids_are_bounded_and_recycled() {
         let (shared, _frames, _hub_side) = test_session();
+        let max = shared.config.max_streams;
         let mut ids = Vec::new();
-        for _ in 0..shared.config.max_streams {
-            let (tx, _rx) = mpsc::channel::<TunnelMessage>(1);
-            ids.push(shared.register_stream(tx).expect("registers"));
+        let mut _receivers = Vec::new();
+        for _ in 0..max {
+            let (tx, rx) = mpsc::channel::<TunnelMessage>(1);
+            _receivers.push(rx);
+            let head = wire::HttpRequestHead::new("GET", "/x", Vec::new(), b"");
+            ids.push(shared.open_request(tx, head).await.expect("registers"));
         }
-        assert_eq!(ids.len(), shared.config.max_streams);
-        // Freeing one lets the next caller in again.
-        shared.deregister_stream(ids[0]);
+        assert_eq!(ids.len(), max);
+        // The (max_streams + 1)-th registration must fail before any slot is freed.
+        let (extra_tx, _extra_rx) = mpsc::channel::<TunnelMessage>(1);
+        let extra = shared
+            .open_request(
+                extra_tx,
+                wire::HttpRequestHead::new("GET", "/x", Vec::new(), b""),
+            )
+            .await;
+        assert!(matches!(extra, Err(RelayError::TooManyStreams(limit)) if limit == max));
+
+        // Freeing one lets the next caller in again (FIFO command ordering).
+        shared.abandon_stream(ids[0]);
         let (tx, _rx) = mpsc::channel::<TunnelMessage>(1);
-        assert!(shared.register_stream(tx).is_ok());
+        let head = wire::HttpRequestHead::new("GET", "/x", Vec::new(), b"");
+        assert!(shared.open_request(tx, head).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_open_requests_never_exceed_max_streams() {
+        let (shared, _frames, _hub_side) = test_session();
+        let max = shared.config.max_streams;
+        let total = max * 4;
+        let barrier = Arc::new(tokio::sync::Barrier::new(total));
+        let mut handles = Vec::with_capacity(total);
+        for _ in 0..total {
+            let shared = Arc::clone(&shared);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let (tx, rx) = mpsc::channel::<TunnelMessage>(1);
+                let head = wire::HttpRequestHead::new("GET", "/x", Vec::new(), b"");
+                barrier.wait().await;
+                let res = shared.open_request(tx, head).await;
+                (res, rx)
+            }));
+        }
+        let mut ok = 0usize;
+        let mut rejected = 0usize;
+        let mut _keep_rx = Vec::new();
+        for handle in handles {
+            let (res, rx) = handle.await.expect("join");
+            match res {
+                Ok(_) => {
+                    ok += 1;
+                    _keep_rx.push(rx);
+                }
+                Err(RelayError::TooManyStreams(limit)) if limit == max => rejected += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert_eq!(ok, max);
+        assert_eq!(rejected, total - max);
+        assert_eq!(shared.snapshot().open_streams, max);
+    }
+
+    #[tokio::test]
+    async fn request_racing_with_close_returns_relay_closed_without_waiting_for_timeout() {
+        let (mut cfg, channel, _hub_side) = test_handshake();
+        cfg.request_timeout = Duration::from_secs(30);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let release_writer = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&release_writer);
+        let writer = tokio::spawn(async move {
+            gate.notified().await;
+        });
+        let tunnel = spawn_test_tunnel(
+            cfg,
+            channel,
+            writer_tx,
+            writer,
+            futures_util::stream::pending(),
+        );
+
+        let req_tunnel = Arc::clone(&tunnel);
+        let req_task = tokio::spawn(async move { req_tunnel.request(request()).await });
+
+        // Wait until the request is actually sealed, registered, and parked awaiting its response
+        // head before closing, so shutdown genuinely crosses an in-flight request.
+        let sealed = tokio::time::timeout(Duration::from_millis(500), writer_rx.recv())
+            .await
+            .expect("request frame must be sealed before close")
+            .expect("writer queue open");
+        assert!(!sealed.is_empty());
+        assert_eq!(tunnel.open_stream_count(), 1);
+        tokio::task::yield_now().await;
+        assert!(
+            !req_task.is_finished(),
+            "request must be in flight awaiting the response head"
+        );
+
+        tunnel.shared.close(RelayError::RelayClosed("closing".to_string()));
+
+        // Even while the writer task is still alive and holding the queue open, the request must
+        // fail immediately with RelayClosed rather than waiting for the 30s request_timeout.
+        let res = tokio::time::timeout(Duration::from_millis(500), req_task)
+            .await
+            .expect("request must not hang until request_timeout")
+            .expect("join");
+        assert!(matches!(res, Err(RelayError::RelayClosed(_))), "got {res:?}");
+        assert!(tunnel.is_closed());
+        assert_eq!(tunnel.open_stream_count(), 0);
+
+        let late = tokio::time::timeout(Duration::from_millis(500), tunnel.request(request()))
+            .await
+            .expect("post-close request returns promptly");
+        assert!(matches!(late, Err(RelayError::RelayClosed(_))));
+
+        release_writer.notify_one();
+        tunnel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn request_queue_is_bounded_and_cannot_starve_inbound_or_writer_exit() {
+        // Part 1: request queue capacity is capped at `max_streams` and rejects excess requests
+        // immediately without buffering their bodies; ready inbound responses run ahead of queued
+        // request submissions.
+        let (mut cfg, channel, mut hub_side) = test_handshake();
+        cfg.max_streams = 2;
+        let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let release_writer = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&release_writer);
+        let writer = tokio::spawn(async move {
+            gate.notified().await;
+        });
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let read = Box::pin(futures_util::stream::unfold(
+            inbound_rx,
+            |mut rx| async move {
+                let bytes = rx.recv().await?;
+                Some((Ok(Message::binary(bytes)), rx))
+            },
+        ));
+        let tunnel = spawn_test_tunnel(cfg, channel, writer_tx, writer, read);
+        assert_eq!(tunnel.shared.req_tx.max_capacity(), 2);
+
+        let (tx1, mut rx1) = mpsc::channel::<TunnelMessage>(1);
+        let id1 = tunnel
+            .shared
+            .open_request(tx1, wire::HttpRequestHead::new("GET", "/1", Vec::new(), b""))
+            .await
+            .expect("opens stream 1");
+        assert_eq!(tunnel.open_stream_count(), 1);
+
+        // Without yielding to `SessionTask`, fill `req_tx` to capacity and queue a terminal
+        // response for stream 1. If `req_rx` ran ahead of `read.next()`, the second queued
+        // request would fail with `TooManyStreams(2)`.
+        let (tx_a, _rx_a) = mpsc::channel::<TunnelMessage>(1);
+        let (reply_a_tx, reply_a_rx) = oneshot::channel();
+        tunnel
+            .shared
+            .req_tx
+            .try_send(OpenRequest {
+                sender: tx_a,
+                head: wire::HttpRequestHead::new("GET", "/a", Vec::new(), b""),
+                reply: reply_a_tx,
+            })
+            .expect("slot 1");
+        let (tx_b, _rx_b) = mpsc::channel::<TunnelMessage>(1);
+        let (reply_b_tx, reply_b_rx) = oneshot::channel();
+        tunnel
+            .shared
+            .req_tx
+            .try_send(OpenRequest {
+                sender: tx_b,
+                head: wire::HttpRequestHead::new("GET", "/b", Vec::new(), b""),
+                reply: reply_b_tx,
+            })
+            .expect("slot 2");
+        assert_eq!(tunnel.shared.req_tx.capacity(), 0);
+
+        // A third submission while the bounded queue is full fails immediately with TooManyStreams.
+        let (tx_extra, _rx_extra) = mpsc::channel::<TunnelMessage>(1);
+        let extra = tunnel
+            .shared
+            .open_request(
+                tx_extra,
+                wire::HttpRequestHead::new("POST", "/overflow", Vec::new(), b"body"),
+            )
+            .await;
+        assert!(matches!(extra, Err(RelayError::TooManyStreams(2))));
+
+        let end1 = hub_side
+            .seal_message(&TunnelMessage::HttpResponseEnd { stream_id: id1 })
+            .expect("seal");
+        inbound_tx
+            .send(wire::RelayToClient::Frame { frame: end1 }.encode())
+            .expect("queue inbound");
+
+        assert!(matches!(
+            rx1.recv().await,
+            Some(TunnelMessage::HttpResponseEnd { stream_id }) if stream_id == id1
+        ));
+        assert!(reply_a_rx.await.expect("reply a").is_ok());
+        assert!(
+            reply_b_rx.await.expect("reply b").is_ok(),
+            "inbound response must free stream 1 before queued requests are drained"
+        );
+        release_writer.notify_one();
+        tunnel.shutdown().await;
+
+        // Part 2: an already-finished writer is observed before a queued `OpenRequest` is sealed.
+        let (mut cfg2, channel2, _hub2) = test_handshake();
+        cfg2.max_streams = 2;
+        let (writer_tx2, mut writer_rx2) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let exited_writer = tokio::spawn(async {});
+        tokio::task::yield_now().await;
+        assert!(exited_writer.is_finished());
+
+        let tunnel2 = spawn_test_tunnel(
+            cfg2,
+            channel2,
+            writer_tx2,
+            exited_writer,
+            futures_util::stream::pending(),
+        );
+        let (tx_q, _rx_q) = mpsc::channel::<TunnelMessage>(1);
+        let (reply_q_tx, reply_q_rx) = oneshot::channel();
+        tunnel2
+            .shared
+            .req_tx
+            .try_send(OpenRequest {
+                sender: tx_q,
+                head: wire::HttpRequestHead::new("GET", "/q", Vec::new(), b""),
+                reply: reply_q_tx,
+            })
+            .expect("queued before first poll");
+
+        assert!(
+            reply_q_rx.await.is_err(),
+            "writer completion must close the tunnel before processing queued requests"
+        );
+        assert!(
+            writer_rx2.try_recv().is_err(),
+            "queued request must not be sealed after writer exit"
+        );
+        assert!(tunnel2.is_closed());
+    }
+
+    #[tokio::test]
+    async fn inbound_stream_overflow_is_handled_by_shell_and_drops_stream() {
+        let (shared, _frames, mut hub, inbound_tx) = test_session_with_inbound();
+        let (tx, mut rx) = mpsc::channel::<TunnelMessage>(1);
+        let id = shared
+            .open_request(tx, wire::HttpRequestHead::new("GET", "/x", Vec::new(), b""))
+            .await
+            .expect("opens");
+        for byte in [b"a".as_slice(), b"b".as_slice()] {
+            let sealed = hub
+                .seal_message(&TunnelMessage::HttpResponseBody {
+                    stream_id: id,
+                    data: byte.to_vec(),
+                })
+                .expect("seal");
+            inbound_tx
+                .send(wire::RelayToClient::Frame { frame: sealed }.encode())
+                .expect("send");
+        }
+        let mut snap = shared.snapshot_rx.clone();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            snap.wait_for(|s| s.dropped_stream_frames == 1),
+        )
+        .await
+        .expect("shell reports stream overflow")
+        .expect("snapshot open");
+        assert_eq!(shared.snapshot().open_streams, 0);
+        assert!(matches!(
+            rx.recv().await,
+            Some(TunnelMessage::HttpResponseBody { data, .. }) if data == b"a"
+        ));
+        assert!(rx.recv().await.is_none(), "overflowed stream sender dropped");
+    }
+
+    #[tokio::test]
+    async fn sustained_ready_inbound_traffic_does_not_starve_requests_and_timeout_covers_admission()
+    {
+        // Part 1: continuously ready sealed inbound frames must not starve request admission or
+        // shutdown, and inbound frames must continue to make progress alongside requests.
+        let (mut cfg, channel, mut hub_side) = test_handshake();
+        cfg.max_streams = 8;
+        let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let release_writer = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&release_writer);
+        let writer = tokio::spawn(async move {
+            gate.notified().await;
+        });
+        let read = futures_util::stream::repeat_with(move || {
+            let frame = hub_side
+                .seal_message(&TunnelMessage::HttpResponseEnd { stream_id: 999_999 })
+                .expect("seal");
+            Ok(Message::binary(
+                wire::RelayToClient::Frame { frame }.encode(),
+            ))
+        });
+        let tunnel = spawn_test_tunnel(cfg, channel, writer_tx, writer, read);
+        for i in 0..4 {
+            let (tx, _rx) = mpsc::channel::<TunnelMessage>(1);
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                tunnel.shared.open_request(
+                    tx,
+                    wire::HttpRequestHead::new("GET", format!("/req-{i}"), Vec::new(), b""),
+                ),
+            )
+            .await
+            .expect("sustained ready inbound frames must not starve request admission");
+            assert!(res.is_ok(), "request {i} failed: {res:?}");
+        }
+        assert!(
+            tunnel.unknown_stream_frame_count() >= 4,
+            "inbound frames must also make progress while requests are admitted"
+        );
+        release_writer.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), tunnel.shutdown())
+            .await
+            .expect("sustained ready inbound frames must not starve shutdown");
+
+        // Part 2: continuously ready control-ignored Ping frames must also yield turns to requests.
+        let (mut ping_cfg, ping_channel, _ping_hub) = test_handshake();
+        ping_cfg.max_streams = 4;
+        let (ping_writer_tx, _ping_writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let release_ping_writer = Arc::new(tokio::sync::Notify::new());
+        let ping_gate = Arc::clone(&release_ping_writer);
+        let ping_writer = tokio::spawn(async move {
+            ping_gate.notified().await;
+        });
+        let pings = futures_util::stream::repeat_with(|| Ok(Message::Ping(Vec::new().into())));
+        let ping_tunnel =
+            spawn_test_tunnel(ping_cfg, ping_channel, ping_writer_tx, ping_writer, pings);
+        for i in 0..2 {
+            let (tx, _rx) = mpsc::channel::<TunnelMessage>(1);
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                ping_tunnel.shared.open_request(
+                    tx,
+                    wire::HttpRequestHead::new("GET", format!("/ping-{i}"), Vec::new(), b""),
+                ),
+            )
+            .await
+            .expect("sustained ready pings must not starve request admission");
+            assert!(res.is_ok(), "ping-flood request {i} failed: {res:?}");
+        }
+        release_ping_writer.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), ping_tunnel.shutdown())
+            .await
+            .expect("sustained ready pings must not starve shutdown");
+
+        // Part 3: `request_timeout` bounds request admission when `req_rx` is not drained.
+        let (mut stall_cfg, stall_channel, _stall_hub) = test_handshake();
+        stall_cfg.request_timeout = Duration::from_millis(40);
+        let (req_tx, mut req_rx) = mpsc::channel(2);
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let (_done_tx, done_rx) = watch::channel(false);
+        let core = TunnelCore::new(stall_channel, stall_cfg.max_streams);
+        let (_snapshot_tx, snapshot_rx) = watch::channel(core.snapshot());
+        let stalled = ClientTunnel {
+            shared: Arc::new(Shared {
+                config: stall_cfg,
+                req_tx,
+                ctrl_tx,
+                snapshot_rx,
+            }),
+            done_rx,
+        };
+        let req = TunnelHttpRequest {
+            method: "GET".to_string(),
+            uri: "/stalled".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let err = tokio::time::timeout(Duration::from_secs(1), stalled.request(req))
+            .await
+            .expect("request_timeout must fire while waiting for admission")
+            .expect_err("stalled admission must fail");
+        assert!(matches!(err, RelayError::Timeout(_)), "got {err:?}");
+        let queued = req_rx.try_recv().expect("request was enqueued");
+        assert!(
+            queued.reply.is_closed(),
+            "timed-out caller must drop reply_rx so SessionTask skips sealing"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_timeout_racing_successful_reply_abandons_stream() {
+        let (mut cfg, channel, _hub_side) = test_handshake();
+        cfg.max_streams = 1;
+        cfg.request_timeout = Duration::from_millis(40);
+        let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (req_tx, req_rx) = mpsc::channel(cfg.max_streams.max(1));
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = watch::channel(false);
+        let core = TunnelCore::new(channel, cfg.max_streams);
+        let (snapshot_tx, snapshot_rx) = watch::channel(core.snapshot());
+        let mut task = SessionTask {
+            core,
+            streams: HashMap::new(),
+            req_rx,
+            ctrl_rx,
+            writer_tx,
+            shutdown_tx,
+            snapshot_tx,
+            done_tx,
+            writer: tokio::spawn(async {}),
+        };
+        let tunnel = ClientTunnel {
+            shared: Arc::new(Shared {
+                config: cfg,
+                req_tx,
+                ctrl_tx,
+                snapshot_rx,
+            }),
+            done_rx,
+        };
+
+        let drain_abandon = |task: &mut SessionTask| {
+            let stream_id = match task.ctrl_rx.try_recv().expect("abandon command sent") {
+                ControlCommand::AbandonStream { stream_id } => stream_id,
+                ControlCommand::Close(_) => panic!("expected AbandonStream, got Close"),
+            };
+            assert!(task.ctrl_rx.try_recv().is_err(), "expected a single abandon");
+            let effects = task.core.step(TunnelEvent::AbandonStream { stream_id });
+            let _ = task.apply_effects(effects);
+            assert_eq!(task.core.snapshot().open_streams, 0);
+            assert!(task.streams.is_empty());
+        };
+
+        // Part 1: `open_request` polls pending, `SessionTask` delivers `Ok(stream_id)`, and an
+        // already-expired deadline wins before `open_request` is polled again.
+        let past = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let (tx, _rx) = mpsc::channel::<TunnelMessage>(1);
+        let head = wire::HttpRequestHead::new("GET", "/race", Vec::new(), b"");
+        let mut open = Box::pin(tunnel.shared.open_request(tx, head));
+        let mut admitted = false;
+        let task_ref = &mut task;
+        let timed = timeout_until(
+            Some(past),
+            std::future::poll_fn(move |cx| {
+                let poll = std::future::Future::poll(open.as_mut(), cx);
+                if poll.is_pending() && !admitted {
+                    admitted = true;
+                    let queued = task_ref.req_rx.try_recv().expect("request was enqueued");
+                    task_ref.handle_open_request(queued);
+                }
+                poll
+            }),
+        )
+        .await;
+        assert!(timed.is_err(), "expired deadline must win the race");
+        assert_eq!(
+            task.core.snapshot().open_streams,
+            1,
+            "session must have admitted the stream before the timer dropped the caller"
+        );
+        drain_abandon(&mut task);
+
+        // Part 2: dropping `ClientTunnel::request` after `reply.send` succeeded also abandons the
+        // stream, and proves the `max_streams = 1` slot from Part 1 was freed.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let fut = tunnel.request(TunnelHttpRequest {
+                method: "GET".to_string(),
+                uri: "/race-drop".to_string(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+            tokio::pin!(fut);
+            assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+            let queued = task.req_rx.try_recv().expect("request was enqueued");
+            task.handle_open_request(queued);
+            assert_eq!(task.core.snapshot().open_streams, 1);
+        }
+        drain_abandon(&mut task);
+
+        // Part 3: when `reply.send` succeeds and `request_timeout` expires before the next poll of
+        // `ClientTunnel::request`, awaiting it returns `Timeout` and abandons the stream.
+        let fut = tunnel.request(TunnelHttpRequest {
+            method: "GET".to_string(),
+            uri: "/race-expire".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        });
+        tokio::pin!(fut);
+        assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+        let queued = task.req_rx.try_recv().expect("request was enqueued");
+        task.handle_open_request(queued);
+        assert_eq!(task.core.snapshot().open_streams, 1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let err = tokio::time::timeout(Duration::from_secs(1), fut)
+            .await
+            .expect("expired request must finish promptly")
+            .expect_err("expired request must fail");
+        assert!(matches!(err, RelayError::Timeout(_)), "got {err:?}");
+        drain_abandon(&mut task);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_duration_max_does_not_panic() {
+        assert!(
+            tokio::time::Instant::now()
+                .checked_add(Duration::MAX)
+                .is_none(),
+            "test expects Duration::MAX to overflow Instant"
+        );
+        let (mut cfg, channel, _hub_side) = test_handshake();
+        cfg.request_timeout = Duration::MAX;
+        assert!(cfg.validate().is_ok());
+
+        let (req_tx, mut req_rx) = mpsc::channel(1);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (_done_tx, done_rx) = watch::channel(false);
+        let core = TunnelCore::new(channel, cfg.max_streams);
+        let (_snapshot_tx, snapshot_rx) = watch::channel(core.snapshot());
+        let tunnel = ClientTunnel {
+            shared: Arc::new(Shared {
+                config: cfg,
+                req_tx,
+                ctrl_tx,
+                snapshot_rx,
+            }),
+            done_rx,
+        };
+
+        let responder = tokio::spawn(async move {
+            let open = req_rx.recv().await.expect("request enqueued");
+            open.reply.send(Ok(1)).expect("reply delivered");
+            tokio::task::yield_now().await;
+            open.sender
+                .send(TunnelMessage::HttpResponseHead {
+                    stream_id: 1,
+                    head: wire::HttpResponseHead {
+                        status: 204,
+                        headers: Vec::new(),
+                    },
+                })
+                .await
+                .expect("response head delivered");
+        });
+
+        let req = TunnelHttpRequest {
+            method: "GET".to_string(),
+            uri: "/no-overflow".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(1), tunnel.request(req))
+            .await
+            .expect("request completes without hanging")
+            .expect("Duration::MAX request_timeout must not panic or fail");
+        assert_eq!(resp.status(), 204);
+        assert!(
+            ctrl_rx.try_recv().is_err(),
+            "successful admission must not abandon the stream"
+        );
+        responder.await.expect("responder");
+    }
+
+    #[tokio::test]
+    async fn close_publishes_snapshot_before_releasing_stream_senders() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SnapshotOnWake {
+            snapshot_rx: watch::Receiver<TunnelSnapshot>,
+            woken: AtomicBool,
+            saw_closed: AtomicBool,
+            saw_zero_streams: AtomicBool,
+        }
+
+        impl std::task::Wake for SnapshotOnWake {
+            fn wake(self: Arc<Self>) {
+                let snap = *self.snapshot_rx.borrow();
+                self.saw_closed.store(snap.closed, Ordering::Release);
+                self.saw_zero_streams
+                    .store(snap.open_streams == 0, Ordering::Release);
+                self.woken.store(true, Ordering::Release);
+            }
+        }
+
+        let (cfg, channel, _hub_side) = test_handshake();
+        let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (_req_tx, req_rx) = mpsc::channel(cfg.max_streams.max(1));
+        let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (done_tx, _done_rx) = watch::channel(false);
+        let core = TunnelCore::new(channel, cfg.max_streams);
+        let (snapshot_tx, snapshot_rx) = watch::channel(core.snapshot());
+        let mut task = SessionTask {
+            core,
+            streams: HashMap::new(),
+            req_rx,
+            ctrl_rx,
+            writer_tx,
+            shutdown_tx,
+            snapshot_tx,
+            done_tx,
+            writer: tokio::spawn(async {}),
+        };
+
+        let (tx, mut rx) = mpsc::channel::<TunnelMessage>(1);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        task.handle_open_request(OpenRequest {
+            sender: tx,
+            head: wire::HttpRequestHead::new("GET", "/x", Vec::new(), b""),
+            reply: reply_tx,
+        });
+        assert!(reply_rx.await.expect("reply").is_ok());
+
+        let observer = Arc::new(SnapshotOnWake {
+            snapshot_rx: snapshot_rx.clone(),
+            woken: AtomicBool::new(false),
+            saw_closed: AtomicBool::new(false),
+            saw_zero_streams: AtomicBool::new(false),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&observer));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let recv_fut = rx.recv();
+        tokio::pin!(recv_fut);
+        assert!(std::future::Future::poll(recv_fut.as_mut(), &mut cx).is_pending());
+
+        // Stepping the pure reducer must not drop the sender or wake the caller.
+        let effects = task
+            .core
+            .step(TunnelEvent::Close(RelayError::RelayClosed("bye".to_string())));
+        assert!(!observer.woken.load(Ordering::Acquire));
+        assert!(!snapshot_rx.borrow().closed);
+
+        // Applying effects must publish the closed snapshot before releasing the sender.
+        let _ = task.apply_effects(effects);
+        assert!(observer.woken.load(Ordering::Acquire));
+        assert!(
+            observer.saw_closed.load(Ordering::Acquire),
+            "closed snapshot must be visible when the stream receiver is woken"
+        );
+        assert!(observer.saw_zero_streams.load(Ordering::Acquire));
+        assert!(matches!(
+            std::future::Future::poll(recv_fut.as_mut(), &mut cx),
+            std::task::Poll::Ready(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_shutdown_callers_both_wait_until_writer_exits() {
+        let (cfg, channel, _hub_side) = test_handshake();
+        let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(WRITER_QUEUE);
+        let release_writer = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&release_writer);
+        let writer = tokio::spawn(async move {
+            gate.notified().await;
+        });
+        let tunnel = spawn_test_tunnel(
+            cfg,
+            channel,
+            writer_tx,
+            writer,
+            futures_util::stream::pending(),
+        );
+
+        let t1 = Arc::clone(&tunnel);
+        let t2 = Arc::clone(&tunnel);
+        let mut s1 = tokio::spawn(async move { t1.shutdown().await });
+        let mut s2 = tokio::spawn(async move { t2.shutdown().await });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut s1)
+                .await
+                .is_err(),
+            "first shutdown must wait for writer"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut s2)
+                .await
+                .is_err(),
+            "second concurrent shutdown must also wait for writer"
+        );
+
+        release_writer.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            s1.await.expect("s1");
+            s2.await.expect("s2");
+        })
+        .await
+        .expect("both shutdown callers finish once writer exits");
+        assert!(tunnel.is_closed());
+    }
+
+    #[tokio::test]
+    async fn full_writer_queue_closes_tunnel_and_wakes_open_streams() {
+        let (cfg, channel, _hub_side) = test_handshake();
+        let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(1);
+        let release_writer = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&release_writer);
+        let writer = tokio::spawn(async move {
+            gate.notified().await;
+        });
+        let tunnel = spawn_test_tunnel(
+            cfg,
+            channel,
+            writer_tx,
+            writer,
+            futures_util::stream::pending(),
+        );
+
+        let (tx1, mut rx1) = mpsc::channel::<TunnelMessage>(1);
+        tunnel
+            .shared
+            .open_request(tx1, wire::HttpRequestHead::new("GET", "/1", Vec::new(), b""))
+            .await
+            .expect("fills queue");
+
+        let (tx2, _rx2) = mpsc::channel::<TunnelMessage>(1);
+        let err = tunnel
+            .shared
+            .open_request(tx2, wire::HttpRequestHead::new("GET", "/2", Vec::new(), b""))
+            .await
+            .expect_err("queue is full");
+        assert!(matches!(err, RelayError::ResourceExhausted(_)));
+        assert!(rx1.recv().await.is_none(), "existing stream sender dropped");
+        assert!(tunnel.is_closed());
+
+        release_writer.notify_one();
+        tunnel.shutdown().await;
     }
 
     // -- inbound decoding ----------------------------------------------------------------
