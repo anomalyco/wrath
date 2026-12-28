@@ -10,7 +10,7 @@ use crate::protocol::{
     Causality, Event, EventKind, FLOW_MANAGEMENT_PATH, FLOW_UPSERT_REQUEST_SCHEMA,
     FLOW_UPSERT_RESPONSE_SCHEMA, Origin, Provenance, ThingId,
 };
-use crate::routine_edit::RoutineMsg;
+use crate::routine_edit::{FlowReqId, RoutineMsg};
 use crate::routine_model::{DeviceChange, TriggerSubject};
 use crate::state::{
     ActionKind, SessionState, Effect, Msg, RoutineAction, RoutineCondition, SceneSummary,
@@ -29,11 +29,11 @@ fn connected() -> State {
     }
 }
 
-fn hub_answer(schema: &str, payload: Value) -> Msg {
+fn hub_event(schema: &str, payload: Value) -> Event {
     // Every answer is its own event: the app drops an event id it has already seen.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Msg::EventReceived(Box::new(Event {
+    Event {
         id: format!("0196a1ee-0000-7000-8000-{n:012x}"),
         thing_id: ThingId {
             id: "0196a100-0000-7000-8000-0000000000f1".to_owned(),
@@ -59,7 +59,18 @@ fn hub_answer(schema: &str, payload: Value) -> Msg {
         },
         emitter: "/adapters/flow".to_owned(),
         idempotency_key: None,
-    }))
+    }
+}
+
+fn hub_answer(schema: &str, payload: Value) -> Msg {
+    Msg::EventReceived(Box::new(hub_event(schema, payload)))
+}
+
+fn tracked_answer(req_id: FlowReqId, schema: &str, payload: Value) -> Msg {
+    Msg::ManagementAnswered {
+        req_id,
+        outcome: Box::new(hub_event(schema, payload)),
+    }
 }
 
 fn propose(s: &mut State, sentence: &str) {
@@ -76,14 +87,18 @@ fn without_name(spec: &Value) -> Value {
     spec
 }
 
-fn upsert_spec(effects: &[Effect]) -> Value {
+fn upsert_req(effects: &[Effect]) -> (FlowReqId, Value) {
     match effects {
-        [Effect::SendManagementRequest { body }] => {
+        [Effect::SendManagementRequest { body, req_id: Some(req_id) }] => {
             assert_eq!(body.schema, FLOW_UPSERT_REQUEST_SCHEMA);
-            body.payload["spec"].clone()
+            (*req_id, body.payload["spec"].clone())
         }
-        other => panic!("expected one upsert, got {other:?}"),
+        other => panic!("expected one tracked upsert, got {other:?}"),
     }
+}
+
+fn upsert_spec(effects: &[Effect]) -> Value {
+    upsert_req(effects).1
 }
 
 #[test]
@@ -227,13 +242,14 @@ fn a_new_routine_the_hub_refuses_leaves_no_row_behind() {
     let mut s = connected();
     let before: Vec<String> = s.flows.iter().map(|f| f.id.clone()).collect();
     let _ = update(&mut s, Msg::OpenNewRoutine);
-    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    let (req_id, spec) = upsert_req(&update(&mut s, Msg::SaveRoutine));
     let id = spec["id"].as_str().expect("id").to_owned();
     assert!(s.flows.iter().any(|f| f.id == id), "shown while the hub decides");
 
     let _ = update(
         &mut s,
-        hub_answer(
+        tracked_answer(
+            req_id,
             FLOW_UPSERT_RESPONSE_SCHEMA,
             json!({ "ok": false, "id": id, "replaced": false, "active_flows": 0, "error": "denied" }),
         ),
@@ -269,7 +285,7 @@ fn saving_a_renamed_scene_never_recaptures_without_the_explicit_update() {
     let _ = update(&mut s, Msg::Routine(RoutineMsg::ArmRecapture));
     let effects = update(&mut s, Msg::SaveSceneEdits);
     assert_eq!(effects.len(), 1, "only the confirmed update re-captures");
-    let Effect::SendManagementRequest { body } = &effects[0] else {
+    let Effect::SendManagementRequest { body, .. } = &effects[0] else {
         panic!("expected a capture");
     };
     assert_eq!(body.payload["name"], json!("Evening"), "an update keeps the scene's name");
@@ -395,26 +411,28 @@ fn run_now_asks_the_hub_and_says_what_it_did() {
         &mut s,
         Msg::Routine(RoutineMsg::RunNow("flow-front-door-night".to_owned())),
     );
-    match effects.as_slice() {
-        [Effect::SendManagementRequest { body }] => {
+    let req_id = match effects.as_slice() {
+        [Effect::SendManagementRequest { body, req_id: Some(req_id) }] => {
             assert_eq!(body.path, FLOW_MANAGEMENT_PATH);
             assert_eq!(body.schema, crate::routine_edit::FLOW_RUN_REQUEST_SCHEMA);
             assert_eq!(
                 body.payload,
                 json!({ "id": "flow-front-door-night", "check_conditions": false })
             );
+            *req_id
         }
         other => panic!("expected one run request, got {other:?}"),
-    }
+    };
     let _ = update(
         &mut s,
-        hub_answer(
+        tracked_answer(
+            req_id,
             crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA,
             json!({ "ok": true, "id": "flow-front-door-night", "ran": true }),
         ),
     );
     assert_eq!(
-        s.routine_ui.last_run.as_ref().map(|(_, m)| m.as_str()),
+        s.routine_ui.last_run().map(|n| n.message.as_str()),
         Some("Running now. Actions after a wait follow when the wait is over.")
     );
 
@@ -423,11 +441,12 @@ fn run_now_asks_the_hub_and_says_what_it_did() {
         &mut s,
         Msg::Routine(RoutineMsg::RunNowIfConditions("flow-front-door-night".to_owned())),
     );
-    let [Effect::SendManagementRequest { body }] = effects.as_slice() else {
+    let [Effect::SendManagementRequest { body, req_id: Some(req_id) }] = effects.as_slice() else {
         panic!("expected one run request");
     };
     assert_eq!(body.payload["check_conditions"], json!(true));
-    let mut answer = hub_answer(
+    let mut answer = tracked_answer(
+        *req_id,
         crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA,
         json!({
             "ok": true,
@@ -436,12 +455,12 @@ fn run_now_asks_the_hub_and_says_what_it_did() {
             "not_run": { "reason": "condition_not_met", "condition": 0 }
         }),
     );
-    if let Msg::EventReceived(event) = &mut answer {
-        event.id = "0196a1ee-0000-7000-8000-0000000000e2".to_owned();
+    if let Msg::ManagementAnswered { outcome, .. } = &mut answer {
+        outcome.id = "0196a1ee-0000-7000-8000-0000000000e2".to_owned();
     }
     let _ = update(&mut s, answer);
     assert_eq!(
-        s.routine_ui.last_run.as_ref().map(|(_, m)| m.as_str()),
+        s.routine_ui.last_run().map(|n| n.message.as_str()),
         Some("Didn't run: it only runs when the time is between 7:00 PM and 6:00 AM, and right now that isn't so.")
     );
 }
@@ -494,7 +513,7 @@ fn a_scene_is_added_by_reference_and_follows_a_rename() {
     s.scene_name = TextEdit::new("Evening glow");
     let effects = update(&mut s, Msg::Routine(RoutineMsg::RenameScene));
     match effects.as_slice() {
-        [Effect::SendManagementRequest { body }] => {
+        [Effect::SendManagementRequest { body, .. }] => {
             assert_eq!(body.schema, crate::routine_edit::SCENE_RENAME_REQUEST_SCHEMA);
             assert_eq!(body.payload, json!({ "id": "scene-evening", "name": "Evening glow" }));
         }
@@ -654,14 +673,15 @@ fn renaming_a_routine_saves_it_under_the_new_name_and_then_retires_the_old_one()
     let _ = update(&mut s, Msg::OpenNewRoutine);
     propose(&mut s, "At sunset, turn on Studio Desk Lamp");
     let _ = update(&mut s, Msg::ApplyRoutineProposal);
-    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
-    hub_lists(&mut s, vec![spec]);
     let old = "flow-studio-desk-lamp-at-sunset";
+    let (create_req, spec) = upsert_req(&update(&mut s, Msg::SaveRoutine));
+    let _ = update(&mut s, upsert_reply(create_req, old, true));
+    hub_lists(&mut s, vec![spec]);
 
     let _ = update(&mut s, Msg::EditRoutine(old.to_owned()));
     assert_eq!(s.routine_builder.name.text, "Studio desk lamp at sunset");
     s.routine_builder.name = TextEdit::new("Desk lamp at dusk");
-    let renamed = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    let (rename_req, renamed) = upsert_req(&update(&mut s, Msg::SaveRoutine));
     assert_eq!(renamed["id"], "flow-desk-lamp-at-dusk");
     assert_eq!(s.flows.len(), 1, "one row while the hub saves it: {:?}", s.flows);
     assert_eq!(s.flows[0].name, "Desk lamp at dusk");
@@ -669,21 +689,24 @@ fn renaming_a_routine_saves_it_under_the_new_name_and_then_retires_the_old_one()
     // Only once the hub has the new one is the old one removed.
     let effects = update(
         &mut s,
-        hub_answer(
+        tracked_answer(
+            rename_req,
             FLOW_UPSERT_RESPONSE_SCHEMA,
             json!({ "ok": true, "id": "flow-desk-lamp-at-dusk" }),
         ),
     );
-    match effects.as_slice() {
-        [Effect::SendManagementRequest { body }] => {
+    let retire_req = match effects.as_slice() {
+        [Effect::SendManagementRequest { body, req_id: Some(req_id) }] => {
             assert_eq!(body.schema, crate::protocol::FLOW_REMOVE_REQUEST_SCHEMA);
             assert_eq!(body.payload["id"], old);
+            *req_id
         }
         other => panic!("expected the old routine to be removed, got {other:?}"),
-    }
+    };
     let _ = update(
         &mut s,
-        hub_answer(
+        tracked_answer(
+            retire_req,
             crate::protocol::FLOW_REMOVE_RESPONSE_SCHEMA,
             json!({ "ok": true, "id": old }),
         ),
@@ -713,14 +736,19 @@ fn a_rename_the_hub_refuses_puts_the_old_routine_back() {
     let _ = update(&mut s, Msg::OpenNewRoutine);
     propose(&mut s, "At sunset, turn on Studio Desk Lamp");
     let _ = update(&mut s, Msg::ApplyRoutineProposal);
-    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    let (create_req, spec) = upsert_req(&update(&mut s, Msg::SaveRoutine));
+    let _ = update(
+        &mut s,
+        upsert_reply(create_req, "flow-studio-desk-lamp-at-sunset", true),
+    );
     hub_lists(&mut s, vec![spec]);
     let _ = update(&mut s, Msg::EditRoutine("flow-studio-desk-lamp-at-sunset".to_owned()));
     s.routine_builder.name = TextEdit::new("Desk lamp at dusk");
-    let _ = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    let (rename_req, _) = upsert_req(&update(&mut s, Msg::SaveRoutine));
     let effects = update(
         &mut s,
-        hub_answer(
+        tracked_answer(
+            rename_req,
             FLOW_UPSERT_RESPONSE_SCHEMA,
             json!({ "ok": false, "id": "flow-desk-lamp-at-dusk", "error": "no" }),
         ),
@@ -837,10 +865,1050 @@ fn editing_a_held_device_change_saves_the_selected_condition_mode() {
     assert_eq!(reopened.hold_minutes, 15);
     assert_eq!(reopened.condition_mode, ConditionMode::Any);
     let id = saved["id"].as_str().unwrap().to_owned();
-    update(&mut s, Msg::Routine(RoutineMsg::RunNowIfConditions(id.clone())));
-    update(&mut s, hub_answer(crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA, json!({
+    let run_effects = update(&mut s, Msg::Routine(RoutineMsg::RunNowIfConditions(id.clone())));
+    let [Effect::SendManagementRequest { req_id: Some(run_req), .. }] = run_effects.as_slice() else {
+        panic!("expected one run request: {run_effects:?}");
+    };
+    update(&mut s, tracked_answer(*run_req, crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA, json!({
         "ok": true, "id": id, "ran": false,
         "not_run": { "reason": "condition_not_met", "condition": 0 }
     })));
-    assert!(s.routine_ui.last_run.as_ref().unwrap().1.contains("any condition"));
+    assert!(s.routine_ui.last_run().unwrap().message.contains("any condition"));
+}
+
+fn live_flow_spec(id: &str, name: &str, enabled: bool) -> Value {
+    let mut s = connected();
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "At sunset, turn on Studio Desk Lamp");
+    let _ = update(&mut s, Msg::ApplyRoutineProposal);
+    let mut spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    spec["id"] = json!(id);
+    spec["name"] = json!(name);
+    spec["enabled"] = json!(enabled);
+    spec
+}
+
+fn upsert_reply(req_id: FlowReqId, id: &str, ok: bool) -> Msg {
+    tracked_answer(
+        req_id,
+        FLOW_UPSERT_RESPONSE_SCHEMA,
+        if ok {
+            json!({ "ok": true, "id": id })
+        } else {
+            json!({ "ok": false, "id": id, "error": "refused" })
+        },
+    )
+}
+
+#[test]
+fn concurrent_toggles_are_serialized_and_keep_the_confirmed_rollback_base() {
+    // All four (req1, req2) outcomes for false -> true -> false.
+    for (first_ok, second_ok, transport_fail, expected_active) in [
+        (true, true, false, false),
+        (true, false, false, true),
+        (true, false, true, true),
+        (false, true, false, false),
+        (false, false, false, false),
+    ] {
+        let mut s = connected();
+        let id = "flow-lamp";
+        hub_lists(&mut s, vec![live_flow_spec(id, "Lamp", false)]);
+        assert!(!s.flows[0].active);
+
+        // First toggle goes out immediately (enabled: true).
+        let (req1, spec1) = upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: id.to_owned() }));
+        assert_eq!(spec1["enabled"], json!(true));
+        assert!(s.flows[0].active);
+
+        // Second toggle updates the optimistic row (false) and waits behind req1.
+        let queued = update(&mut s, Msg::ToggleFlow { flow_id: id.to_owned() });
+        assert!(queued.is_empty(), "second toggle must wait for req1: {queued:?}");
+        assert!(!s.flows[0].active);
+        assert!(s.routine_ui.ops().is_busy(id));
+
+        // Settling req1 dispatches req2 (enabled: false) with a fresh FlowReqId.
+        let next = update(&mut s, upsert_reply(req1, id, first_ok));
+        let (req2, spec2) = upsert_req(&next);
+        assert_ne!(req1, req2);
+        assert_eq!(spec2["enabled"], json!(false));
+
+        // A duplicate/stale reply or failure for req1 while req2 is active is ignored.
+        assert!(update(&mut s, upsert_reply(req1, id, !first_ok)).is_empty());
+        assert!(
+            update(
+                &mut s,
+                Msg::ManagementRequestFailed {
+                    req_id: Some(req1),
+                    message: "stale".to_owned(),
+                },
+            )
+            .is_empty()
+        );
+        assert!(s.routine_ui.ops().has_request(req2));
+
+        // Settle req2.
+        let final_msg = if transport_fail {
+            Msg::ManagementRequestFailed {
+                req_id: Some(req2),
+                message: "Can't reach your hub.".to_owned(),
+            }
+        } else {
+            upsert_reply(req2, id, second_ok)
+        };
+        assert!(update(&mut s, final_msg).is_empty());
+        assert!(!s.routine_ui.ops().is_busy(id));
+        assert_eq!(
+            s.flows[0].active, expected_active,
+            "first_ok={first_ok} second_ok={second_ok} transport_fail={transport_fail}"
+        );
+        assert_eq!(
+            s.flows[0].raw_spec.as_ref().unwrap()["enabled"],
+            json!(expected_active),
+            "raw_spec must match confirmed active state"
+        );
+    }
+
+    // Three quick toggles (false -> true -> false -> true): all failing returns to false;
+    // first succeeding and the next two failing returns to true.
+    for (first_ok, expected_active) in [(false, false), (true, true)] {
+        let mut s = connected();
+        let id = "flow-lamp";
+        hub_lists(&mut s, vec![live_flow_spec(id, "Lamp", false)]);
+        let (req1, _) = upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: id.to_owned() }));
+        assert!(update(&mut s, Msg::ToggleFlow { flow_id: id.to_owned() }).is_empty());
+        assert!(update(&mut s, Msg::ToggleFlow { flow_id: id.to_owned() }).is_empty());
+        assert!(s.flows[0].active);
+
+        let (req2, _) = upsert_req(&update(&mut s, upsert_reply(req1, id, first_ok)));
+        let (req3, _) = upsert_req(&update(&mut s, upsert_reply(req2, id, false)));
+        assert!(update(&mut s, upsert_reply(req3, id, false)).is_empty());
+        assert_eq!(s.flows[0].active, expected_active);
+        assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(expected_active));
+        assert!(s.routine_ui.ops().is_empty());
+    }
+}
+
+#[test]
+fn unsolicited_sse_does_not_settle_or_dedup_away_a_tracked_reply_and_distinct_flows_are_independent() {
+    let mut s = connected();
+    hub_lists(
+        &mut s,
+        vec![
+            live_flow_spec("flow-a", "Alpha", false),
+            live_flow_spec("flow-b", "Beta", true),
+        ],
+    );
+    let (req_a, _) = upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-a".to_owned() }));
+    let (req_b, _) = upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-b".to_owned() }));
+    assert_eq!(s.routine_ui.ops().len(), 2);
+
+    // SSE delivers the exact same event id for flow-a before the HTTP POST completes.
+    let sse_event = hub_event(
+        FLOW_UPSERT_RESPONSE_SCHEMA,
+        json!({ "ok": false, "id": "flow-a", "error": "denied" }),
+    );
+    let _ = update(&mut s, Msg::EventReceived(Box::new(sse_event.clone())));
+    assert!(s.routine_ui.ops().has_request(req_a), "SSE must not settle req_a");
+    assert!(s.flows.iter().find(|f| f.id == "flow-a").unwrap().active);
+
+    // Out-of-order across flows: flow-b settles first.
+    let _ = update(&mut s, upsert_reply(req_b, "flow-b", true));
+    assert!(!s.routine_ui.ops().is_busy("flow-b"));
+    assert!(!s.flows.iter().find(|f| f.id == "flow-b").unwrap().active);
+    assert!(s.routine_ui.ops().has_request(req_a));
+
+    // HTTP reply for flow-a carrying the already-seen SSE event id still settles and rolls back.
+    let _ = update(
+        &mut s,
+        Msg::ManagementAnswered {
+            req_id: req_a,
+            outcome: Box::new(sse_event),
+        },
+    );
+    assert!(!s.routine_ui.ops().is_busy("flow-a"));
+    assert!(!s.flows.iter().find(|f| f.id == "flow-a").unwrap().active);
+}
+
+#[test]
+fn rename_retire_failure_keeps_both_rows_and_drains_queued_edits() {
+    let mut s = connected();
+    let old = "flow-studio-desk-lamp-at-sunset";
+    let new_id = "flow-desk-lamp-at-dusk";
+    hub_lists(&mut s, vec![live_flow_spec(old, "Studio desk lamp at sunset", true)]);
+
+    // Start a toggle, then queue a rename behind it while the toggle is in flight.
+    let (toggle_req, _) = upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: old.to_owned() }));
+    let _ = update(&mut s, Msg::EditRoutine(old.to_owned()));
+    s.routine_builder.name = TextEdit::new("Desk lamp at dusk");
+    let queued_rename = update(&mut s, Msg::SaveRoutine);
+    assert!(queued_rename.is_empty(), "rename waits behind active toggle");
+    assert!(s.routine_ui.ops().is_busy(new_id));
+
+    // Toggle fails: confirmed base remains active = true, and rename is now dispatched.
+    let (rename_req, renamed_spec) = upsert_req(&update(&mut s, upsert_reply(toggle_req, old, false)));
+    assert_eq!(renamed_spec["id"], new_id);
+
+    // Rename upsert succeeds -> retire request for old id is emitted.
+    let retire_effects = update(&mut s, upsert_reply(rename_req, new_id, true));
+    let retire_req = match retire_effects.as_slice() {
+        [Effect::SendManagementRequest { body, req_id: Some(req_id) }] => {
+            assert_eq!(body.schema, crate::protocol::FLOW_REMOVE_REQUEST_SCHEMA);
+            assert_eq!(body.payload["id"], old);
+            *req_id
+        }
+        other => panic!("expected tracked retire request, got {other:?}"),
+    };
+
+    // Queue a toggle on the new id while retire is still in flight.
+    assert!(update(&mut s, Msg::ToggleFlow { flow_id: new_id.to_owned() }).is_empty());
+
+    // Retire fails: old row (with its confirmed active = true) is reinserted alongside the new
+    // row, the status explains both exist, and the queued toggle is dispatched.
+    let after_retire = update(
+        &mut s,
+        tracked_answer(
+            retire_req,
+            crate::protocol::FLOW_REMOVE_RESPONSE_SCHEMA,
+            json!({ "ok": false, "id": old, "error": "busy" }),
+        ),
+    );
+    assert_eq!(s.flows.len(), 2);
+    let old_row = s.flows.iter().find(|f| f.id == old).expect("old row restored");
+    assert!(old_row.active, "restored old row uses confirmed base from before failed toggle");
+    assert!(
+        s.routines_status
+            .as_deref()
+            .is_some_and(|m| m.contains("kept the routine under its old name too")),
+        "{:?}",
+        s.routines_status
+    );
+    let (post_toggle_req, post_spec) = upsert_req(&after_retire);
+    assert_eq!(post_spec["id"], new_id);
+    assert!(update(&mut s, upsert_reply(post_toggle_req, new_id, true)).is_empty());
+    assert!(s.routine_ui.ops().is_empty());
+}
+
+#[test]
+fn failed_update_restores_full_row_and_delete_confirm_is_bound_to_flow_id() {
+    let mut s = connected();
+    hub_lists(
+        &mut s,
+        vec![
+            live_flow_spec("flow-a", "Alpha", true),
+            live_flow_spec("flow-b", "Beta", true),
+        ],
+    );
+    let original = s.flows[0].clone();
+
+    let _ = update(&mut s, Msg::EditRoutine("flow-a".to_owned()));
+    let _ = update(&mut s, Msg::SetRoutineTriggerKind(TriggerKind::Sunrise));
+    let (upd_req, _) = upsert_req(&update(&mut s, Msg::SaveRoutine));
+    assert_ne!(s.flows[0].trigger_summary, original.trigger_summary);
+    let _ = update(&mut s, upsert_reply(upd_req, "flow-a", false));
+    assert_eq!(s.flows[0], original, "refused edit restores the entire confirmed row");
+
+    // Arming delete for flow-a cannot delete flow-b even if editing_id is swapped.
+    let _ = update(&mut s, Msg::EditRoutine("flow-a".to_owned()));
+    let _ = update(&mut s, Msg::Routine(RoutineMsg::ArmDelete));
+    assert!(s.routine_ui.is_delete_armed("flow-a"));
+    assert!(!s.routine_ui.is_delete_armed("flow-b"));
+    s.routine_builder.editing_id = Some("flow-b".to_owned());
+    assert!(update(&mut s, Msg::DeleteRoutine("flow-b".to_owned())).is_empty());
+    assert_eq!(s.flows.len(), 2);
+}
+
+#[test]
+fn cross_hub_switch_clears_all_pending_routine_state_and_never_deletes_on_new_hub() {
+    let mut s = connected();
+    let old_id = "flow-studio-desk-lamp-at-sunset";
+    let new_id = "flow-desk-lamp-at-dusk";
+    hub_lists(
+        &mut s,
+        vec![
+            live_flow_spec(old_id, "Studio desk lamp at sunset", true),
+            live_flow_spec("flow-other", "Other", true),
+        ],
+    );
+
+    // Populate every piece of session-scoped RoutineUi state on hub A.
+    let _ = update(&mut s, Msg::EditRoutine(old_id.to_owned()));
+    s.routine_builder.name = TextEdit::new("Desk lamp at dusk");
+    let (hub_a_rename_req, _) = upsert_req(&update(&mut s, Msg::SaveRoutine));
+    let (hub_a_toggle_req, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-other".to_owned() }));
+    let run_effects = update(&mut s, Msg::Routine(RoutineMsg::RunNow("flow-other".to_owned())));
+    let [Effect::SendManagementRequest { req_id: Some(hub_a_run_req), .. }] = run_effects.as_slice() else {
+        panic!("expected tracked run: {run_effects:?}");
+    };
+    let hub_a_run_req = *hub_a_run_req;
+    let _ = update(&mut s, Msg::Routine(RoutineMsg::ToggleList("routine-room-list".to_owned())));
+    let _ = update(&mut s, Msg::EditRoutine("flow-other".to_owned()));
+    let _ = update(&mut s, Msg::Routine(RoutineMsg::ArmDelete));
+
+    assert_eq!(s.routine_ui.ops().len(), 2);
+    assert!(s.routine_ui.is_running("flow-other"));
+    assert!(s.routine_ui.last_run().is_some());
+    assert!(s.routine_ui.is_expanded("routine-room-list"));
+    assert!(s.routine_ui.is_delete_armed("flow-other"));
+
+    // Sign out of hub A and connect to hub B.
+    let _ = update(&mut s, Msg::SignOut);
+    assert!(s.routine_ui.ops().is_empty());
+    assert!(!s.routine_ui.is_running("flow-other"));
+    assert!(s.routine_ui.last_run().is_none());
+    assert!(!s.routine_ui.is_expanded("routine-room-list"));
+    assert!(!s.routine_ui.is_delete_armed("flow-other"));
+
+    let _ = update(
+        &mut s,
+        Msg::SignInLink(crate::client::ConnectionConfig {
+            base_url: "http://hub-b.local:8787".to_owned(),
+            token: Some("token-b".to_owned()),
+        }),
+    );
+    let mut snap = crate::empty_snapshot();
+    snap.health.bus_id = "bus-b".to_owned();
+    let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(snap)));
+
+    // Hub B happens to have routines with the same old_id and new_id.
+    hub_lists(
+        &mut s,
+        vec![
+            live_flow_spec(old_id, "Hub B unrelated routine", true),
+            live_flow_spec(new_id, "Desk lamp at dusk", true),
+        ],
+    );
+
+    // Even unwrapped late replies from hub A are ignored because FlowReqId is monotonic and reset.
+    assert!(update(&mut s, upsert_reply(hub_a_rename_req, new_id, true)).is_empty());
+    assert!(update(&mut s, upsert_reply(hub_a_toggle_req, "flow-other", false)).is_empty());
+    assert!(
+        update(
+            &mut s,
+            tracked_answer(
+                hub_a_run_req,
+                crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA,
+                json!({ "ok": true, "id": "flow-other", "ran": true }),
+            ),
+        )
+        .is_empty()
+    );
+    assert!(s.routine_ui.last_run().is_none());
+
+    // Toggling new_id on hub B and receiving ok: true MUST NOT emit a remove for old_id.
+    let (hub_b_req, _) = upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: new_id.to_owned() }));
+    assert!(hub_b_req > hub_a_rename_req && hub_b_req > hub_a_run_req);
+    let follow_up = update(&mut s, upsert_reply(hub_b_req, new_id, true));
+    assert!(follow_up.is_empty(), "hub A rename leaked to hub B: {follow_up:?}");
+    assert!(s.flows.iter().any(|f| f.id == old_id));
+}
+
+#[test]
+fn transient_disconnect_cancels_inflight_and_stale_run_replies_are_ignored() {
+    let mut s = connected();
+    hub_lists(&mut s, vec![live_flow_spec("flow-a", "Alpha", true)]);
+
+    // Newer RunNow supersedes an older one; stale reply is ignored.
+    let first = update(&mut s, Msg::Routine(RoutineMsg::RunNow("flow-a".to_owned())));
+    let [Effect::SendManagementRequest { req_id: Some(run1), .. }] = first.as_slice() else {
+        panic!("expected run1");
+    };
+    let run1 = *run1;
+    let second = update(&mut s, Msg::Routine(RoutineMsg::RunNowIfConditions("flow-a".to_owned())));
+    let [Effect::SendManagementRequest { req_id: Some(run2), .. }] = second.as_slice() else {
+        panic!("expected run2");
+    };
+    let run2 = *run2;
+    let _ = update(
+        &mut s,
+        tracked_answer(
+            run1,
+            crate::routine_edit::FLOW_RUN_RESPONSE_SCHEMA,
+            json!({ "ok": false, "id": "flow-a", "error": "stale" }),
+        ),
+    );
+    assert!(s.routine_ui.is_running("flow-a"), "stale run1 must not clear run2");
+    assert_eq!(s.routine_ui.running_flow(run2), Some("flow-a"));
+
+    let (toggle_req, _) = upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-a".to_owned() }));
+    let _ = update(&mut s, Msg::Routine(RoutineMsg::ToggleList("routine-room-list".to_owned())));
+    let _ = update(&mut s, Msg::EditRoutine("flow-a".to_owned()));
+    let _ = update(&mut s, Msg::Routine(RoutineMsg::ArmDelete));
+
+    // Transient disconnect drops in-flight ops, runs, in-progress notice, and armed delete,
+    // while keeping expanded lists for the same hub.
+    let _ = update(&mut s, Msg::TransportOffline(crate::hub_error::HubError::Unreachable));
+    assert!(s.routine_ui.ops().is_empty());
+    assert!(!s.routine_ui.is_running("flow-a"));
+    assert!(s.routine_ui.last_run().is_none());
+    assert!(!s.routine_ui.is_delete_armed("flow-a"));
+    assert!(s.routine_ui.is_expanded("routine-room-list"));
+    assert!(update(&mut s, upsert_reply(toggle_req, "flow-a", false)).is_empty());
+
+    // A fresh SnapshotLoaded clears expanded lists too.
+    let mut snap = crate::empty_snapshot();
+    snap.health.bus_id = "bus-1".to_owned();
+    let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(snap)));
+    assert!(!s.routine_ui.is_expanded("routine-room-list"));
+
+    // A failed RunNow transport clears is_running and records the failure notice.
+    hub_lists(&mut s, vec![live_flow_spec("flow-a", "Alpha", true)]);
+    let third = update(&mut s, Msg::Routine(RoutineMsg::RunNow("flow-a".to_owned())));
+    let [Effect::SendManagementRequest { req_id: Some(run3), .. }] = third.as_slice() else {
+        panic!("expected run3");
+    };
+    let _ = update(
+        &mut s,
+        Msg::ManagementRequestFailed {
+            req_id: Some(*run3),
+            message: "Can't reach your hub.".to_owned(),
+        },
+    );
+    assert!(!s.routine_ui.is_running("flow-a"));
+    assert_eq!(
+        s.routine_ui.last_run().map(|n| n.message.as_str()),
+        Some("Can't reach your hub.")
+    );
+}
+
+#[test]
+fn rename_reserves_old_and_new_ids_and_refuses_occupied_destination() {
+    use crate::routine_edit::{FlowEdit, FlowOpEffect, FlowOpEvent, RoutineUiEffect, RoutineUiEvent};
+    use crate::state::RemovedFlow;
+
+    let has_send = |effects: &[RoutineUiEffect]| {
+        effects
+            .iter()
+            .any(|e| matches!(e, RoutineUiEffect::Flow(FlowOpEffect::Send { .. })))
+    };
+
+    // Part 1: renaming A -> B keeps both A and B reserved until retirement settles.
+    let mut s = connected();
+    let old = "flow-studio-desk-lamp-at-sunset";
+    let new_id = "flow-desk-lamp-at-dusk";
+    hub_lists(&mut s, vec![live_flow_spec(old, "Studio desk lamp at sunset", true)]);
+    let original_row = s.flows[0].clone();
+
+    let _ = update(&mut s, Msg::EditRoutine(old.to_owned()));
+    s.routine_builder.name = TextEdit::new("Desk lamp at dusk");
+    let (rename_req, renamed_spec) = upsert_req(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(renamed_spec["id"], new_id);
+    assert!(s.routine_ui.ops().is_busy(old), "old id stays reserved during rename upsert");
+    assert!(s.routine_ui.ops().is_busy(new_id), "new id is reserved during rename upsert");
+    assert!(s.routine_ui.ops().reserved_ids().contains(old));
+    assert!(s.routine_ui.ops().reserved_ids().contains(new_id));
+
+    // Creating another routine with A's name via the UI must pick a fresh id, not A.
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "At sunset, turn on Studio Desk Lamp");
+    let _ = update(&mut s, Msg::ApplyRoutineProposal);
+    let (create_req, created_spec) = upsert_req(&update(&mut s, Msg::SaveRoutine));
+    let created_id = created_spec["id"].as_str().expect("created id").to_owned();
+    assert_eq!(created_id, "flow-studio-desk-lamp-at-sunset-2");
+
+    // Directly submitting Create(A) during RenamingUpsert is refused with no Send.
+    let direct_create = s.routine_ui.step(RoutineUiEvent::FlowOp(FlowOpEvent::Submit(
+        FlowEdit::Create {
+            id: old.to_owned(),
+            spec: live_flow_spec(old, "Studio desk lamp at sunset", true),
+            target: Box::new(original_row.clone()),
+        },
+    )));
+    assert!(!has_send(&direct_create), "must not create over retiring old id: {direct_create:?}");
+    assert!(s.routine_ui.ops().has_request(rename_req));
+
+    // Rename upsert succeeds -> retire request for A is sent; A stays reserved while retiring.
+    let retire_effects = update(&mut s, upsert_reply(rename_req, new_id, true));
+    let retire_req = match retire_effects.as_slice() {
+        [Effect::SendManagementRequest { body, req_id: Some(req_id) }] => {
+            assert_eq!(body.schema, crate::protocol::FLOW_REMOVE_REQUEST_SCHEMA);
+            assert_eq!(body.payload["id"], old);
+            *req_id
+        }
+        other => panic!("expected tracked retire request, got {other:?}"),
+    };
+    assert!(s.routine_ui.ops().is_busy(old), "old id stays reserved during rename retire");
+    assert!(s.routine_ui.ops().is_busy(new_id), "new id stays reserved during rename retire");
+
+    let direct_create_retiring = s.routine_ui.step(RoutineUiEvent::FlowOp(FlowOpEvent::Submit(
+        FlowEdit::Create {
+            id: old.to_owned(),
+            spec: live_flow_spec(old, "Studio desk lamp at sunset", true),
+            target: Box::new(original_row),
+        },
+    )));
+    assert!(!has_send(&direct_create_retiring));
+
+    // Retire settles -> both A and B are released, and the newly created A-2 survives intact.
+    let _ = update(
+        &mut s,
+        tracked_answer(
+            retire_req,
+            crate::protocol::FLOW_REMOVE_RESPONSE_SCHEMA,
+            json!({ "ok": true, "id": old }),
+        ),
+    );
+    assert!(!s.routine_ui.ops().is_busy(old));
+    assert!(!s.routine_ui.ops().is_busy(new_id));
+    assert!(s.flows.iter().any(|f| f.id == created_id));
+    assert!(s.flows.iter().any(|f| f.id == new_id));
+    let _ = update(&mut s, upsert_reply(create_req, &created_id, true));
+    assert!(s.routine_ui.ops().is_empty());
+
+    // Part 2: rekeying a rename onto an occupied destination lane is refused without overwriting.
+    let mut s2 = connected();
+    hub_lists(
+        &mut s2,
+        vec![
+            live_flow_spec("flow-a", "Alpha", true),
+            live_flow_spec("flow-b", "Beta", true),
+            live_flow_spec("flow-c", "Gamma", true),
+        ],
+    );
+    let row_a = s2.flows[0].clone();
+    let row_b = s2.flows[1].clone();
+    let row_c = s2.flows[2].clone();
+    let (req_a, _) = upsert_req(&update(&mut s2, Msg::ToggleFlow { flow_id: "flow-a".to_owned() }));
+    let (req_b, _) = upsert_req(&update(&mut s2, Msg::ToggleFlow { flow_id: "flow-b".to_owned() }));
+
+    // Active source (flow-a) -> occupied destination (flow-b): neither lane may be dropped/clobbered.
+    let refused_active = s2.routine_ui.step(RoutineUiEvent::FlowOp(FlowOpEvent::Submit(
+        FlowEdit::Rename {
+            old_id: "flow-a".to_owned(),
+            new_id: "flow-b".to_owned(),
+            spec: live_flow_spec("flow-b", "Beta", false),
+            old_row: Box::new(RemovedFlow { index: 0, summary: row_a }),
+            target: Box::new(row_b.clone()),
+        },
+    )));
+    assert!(!has_send(&refused_active));
+    assert_eq!(s2.routine_ui.ops().len(), 2);
+    assert!(s2.routine_ui.ops().has_request(req_a));
+    assert!(s2.routine_ui.ops().has_request(req_b));
+
+    // Idle source (flow-c) -> occupied destination (flow-b): refused without attaching to flow-b.
+    let refused_idle = s2.routine_ui.step(RoutineUiEvent::FlowOp(FlowOpEvent::Submit(
+        FlowEdit::Rename {
+            old_id: "flow-c".to_owned(),
+            new_id: "flow-b".to_owned(),
+            spec: live_flow_spec("flow-b", "Beta", true),
+            old_row: Box::new(RemovedFlow { index: 2, summary: row_c.clone() }),
+            target: Box::new(row_b),
+        },
+    )));
+    assert!(!has_send(&refused_idle));
+    assert_eq!(s2.routine_ui.ops().len(), 2);
+    assert!(!s2.routine_ui.ops().is_busy("flow-c"));
+
+    // Self-rename (flow-c -> flow-c) is refused so a routine can never retire itself.
+    let refused_self = s2.routine_ui.step(RoutineUiEvent::FlowOp(FlowOpEvent::Submit(
+        FlowEdit::Rename {
+            old_id: "flow-c".to_owned(),
+            new_id: "flow-c".to_owned(),
+            spec: live_flow_spec("flow-c", "Gamma", true),
+            old_row: Box::new(RemovedFlow { index: 2, summary: row_c.clone() }),
+            target: Box::new(row_c),
+        },
+    )));
+    assert!(!has_send(&refused_self));
+    assert!(!s2.routine_ui.ops().is_busy("flow-c"));
+
+    // Settling flow-a and flow-b completes cleanly with no leaked queued rename.
+    assert!(update(&mut s2, upsert_reply(req_a, "flow-a", true)).is_empty());
+    assert!(update(&mut s2, upsert_reply(req_b, "flow-b", true)).is_empty());
+    assert!(s2.routine_ui.ops().is_empty());
+}
+
+#[test]
+fn list_loaded_mid_toggle_preserves_serialization_and_optimistic_view() {
+    use crate::state::LastRun;
+
+    let mut s = connected();
+    hub_lists(
+        &mut s,
+        vec![
+            live_flow_spec("flow-lamp", "Lamp", false),
+            live_flow_spec("flow-other", "Other", true),
+        ],
+    );
+
+    // Start toggle false -> true.
+    let (req1, spec1) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    assert_eq!(spec1["enabled"], json!(true));
+
+    // A stale list arrives (flow-lamp still false) alongside a fresh run and unrelated changes.
+    let run_at = "2026-12-06T02:18:52Z";
+    let expected_run = Some(LastRun::RanAt(
+        crate::approval_words::timestamp_ms(run_at).expect("timestamp"),
+    ));
+    let _ = update(
+        &mut s,
+        hub_answer(
+            crate::protocol::FLOW_LIST_RESPONSE_SCHEMA,
+            json!({
+                "ok": true,
+                "flows": [
+                    live_flow_spec("flow-lamp", "Lamp", false),
+                    live_flow_spec("flow-other", "Other", false),
+                    live_flow_spec("flow-third", "Third", true),
+                ],
+                "runs": {
+                    "flow-lamp": { "at": run_at, "outcome": "ran", "summary": "Ran." }
+                }
+            }),
+        ),
+    );
+
+    // Active request and optimistic row remain intact; unrelated rows and last_run update.
+    assert!(s.routine_ui.ops().has_request(req1), "refresh must not drop active toggle");
+    let lamp = s.flows.iter().find(|f| f.id == "flow-lamp").expect("lamp");
+    assert!(lamp.active, "optimistic toggle stays visible over stale list");
+    assert_eq!(lamp.raw_spec.as_ref().unwrap()["enabled"], json!(true));
+    assert_eq!(lamp.last_run, expected_run);
+    assert!(!s.flows.iter().find(|f| f.id == "flow-other").expect("other").active);
+    assert!(s.flows.iter().any(|f| f.id == "flow-third"));
+
+    // A second toggle queues behind req1 instead of racing it.
+    let queued = update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() });
+    assert!(queued.is_empty(), "second toggle must serialize behind req1: {queued:?}");
+    assert!(!s.flows.iter().find(|f| f.id == "flow-lamp").unwrap().active);
+
+    // Another overlapping list still preserves both req1 and the queued toggle's optimistic view.
+    hub_lists(
+        &mut s,
+        vec![
+            live_flow_spec("flow-lamp", "Lamp", true),
+            live_flow_spec("flow-other", "Other", false),
+        ],
+    );
+    assert!(s.routine_ui.ops().has_request(req1));
+    assert!(!s.flows.iter().find(|f| f.id == "flow-lamp").unwrap().active);
+
+    // req1 commits -> req2 (enabled: false) is dispatched; req2 fails -> rolls back to true.
+    let (req2, spec2) = upsert_req(&update(&mut s, upsert_reply(req1, "flow-lamp", true)));
+    assert_ne!(req1, req2);
+    assert_eq!(spec2["enabled"], json!(false));
+    assert!(update(&mut s, upsert_reply(req2, "flow-lamp", false)).is_empty());
+    assert!(s.routine_ui.ops().is_empty());
+    let lamp = s.flows.iter().find(|f| f.id == "flow-lamp").unwrap();
+    assert!(lamp.active);
+    assert_eq!(lamp.raw_spec.as_ref().unwrap()["enabled"], json!(true));
+    assert_eq!(lamp.last_run, expected_run);
+
+    // A single toggle refused after a stale list rolls back to the confirmed false base.
+    let mut s2 = connected();
+    hub_lists(&mut s2, vec![live_flow_spec("flow-lamp", "Lamp", false)]);
+    let (only_req, _) =
+        upsert_req(&update(&mut s2, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    hub_lists(&mut s2, vec![live_flow_spec("flow-lamp", "Lamp", false)]);
+    assert!(s2.flows[0].active);
+    assert!(update(&mut s2, upsert_reply(only_req, "flow-lamp", false)).is_empty());
+    assert!(!s2.flows[0].active);
+    assert!(s2.routine_ui.ops().is_empty());
+}
+
+#[test]
+fn delete_confirmation_cannot_be_bypassed_through_routine_ui() {
+    use crate::routine_edit::{
+        FlowEdit, FlowOpEffect, FlowOpEvent, RoutineUi, RoutineUiEffect, RoutineUiEvent,
+    };
+    use crate::state::RemovedFlow;
+
+    // Exhaustive match (no wildcard) guarantees at compile time that neither FlowEdit nor
+    // FlowOpEvent exposes a public Delete variant that could bypass ConfirmDelete.
+    fn public_event_kind(event: &FlowOpEvent) -> &'static str {
+        match event {
+            FlowOpEvent::Submit(edit) => match edit {
+                FlowEdit::Create { .. } => "create",
+                FlowEdit::Toggle { .. } => "toggle",
+                FlowEdit::Update { .. } => "update",
+                FlowEdit::Rename { .. } => "rename",
+            },
+            FlowOpEvent::Answered { .. } => "answered",
+            FlowOpEvent::TransportFailed { .. } => "transport_failed",
+            FlowOpEvent::ListLoaded { .. } => "list_loaded",
+            FlowOpEvent::SessionReset => "session_reset",
+        }
+    }
+    assert_eq!(public_event_kind(&FlowOpEvent::SessionReset), "session_reset");
+
+    let mut s = connected();
+    hub_lists(&mut s, vec![live_flow_spec("flow-a", "Alpha", true)]);
+    let removed = RemovedFlow {
+        index: 0,
+        summary: s.flows[0].clone(),
+    };
+
+    let mut ui = RoutineUi::default();
+
+    // Unarmed ConfirmDelete is rejected.
+    assert_eq!(
+        ui.step(RoutineUiEvent::ConfirmDelete {
+            flow_id: "flow-a".to_owned(),
+            removed: Box::new(removed.clone()),
+        }),
+        vec![RoutineUiEffect::DeleteNotArmed]
+    );
+    assert!(ui.ops().is_empty());
+
+    // Armed for a different routine id is rejected.
+    let _ = ui.step(RoutineUiEvent::ArmDelete {
+        flow_id: "flow-b".to_owned(),
+    });
+    assert_eq!(
+        ui.step(RoutineUiEvent::ConfirmDelete {
+            flow_id: "flow-a".to_owned(),
+            removed: Box::new(removed.clone()),
+        }),
+        vec![RoutineUiEffect::DeleteNotArmed]
+    );
+    assert!(ui.ops().is_empty());
+    assert!(ui.is_delete_armed("flow-b"));
+
+    // Disarmed ConfirmDelete is rejected.
+    let _ = ui.step(RoutineUiEvent::ArmDelete {
+        flow_id: "flow-a".to_owned(),
+    });
+    let _ = ui.step(RoutineUiEvent::DisarmDelete);
+    assert_eq!(
+        ui.step(RoutineUiEvent::ConfirmDelete {
+            flow_id: "flow-a".to_owned(),
+            removed: Box::new(removed.clone()),
+        }),
+        vec![RoutineUiEffect::DeleteNotArmed]
+    );
+    assert!(ui.ops().is_empty());
+
+    // Armed for the exact id emits one removal and immediately disarms.
+    let _ = ui.step(RoutineUiEvent::ArmDelete {
+        flow_id: "flow-a".to_owned(),
+    });
+    let effects = ui.step(RoutineUiEvent::ConfirmDelete {
+        flow_id: "flow-a".to_owned(),
+        removed: Box::new(removed.clone()),
+    });
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [RoutineUiEffect::Flow(FlowOpEffect::Send { schema, payload, .. })]
+                if *schema == crate::protocol::FLOW_REMOVE_REQUEST_SCHEMA
+                    && payload["id"] == "flow-a"
+        ),
+        "expected one remove send, got {effects:?}"
+    );
+    assert!(!ui.is_delete_armed("flow-a"));
+
+    // A second ConfirmDelete without re-arming is rejected.
+    assert_eq!(
+        ui.step(RoutineUiEvent::ConfirmDelete {
+            flow_id: "flow-a".to_owned(),
+            removed: Box::new(removed),
+        }),
+        vec![RoutineUiEffect::DeleteNotArmed]
+    );
+}
+
+#[test]
+fn refused_toggle_preserves_intervening_last_run_fact() {
+    use crate::state::LastRun;
+
+    let mut s = connected();
+    let t1_str = "2026-12-06T02:18:52Z";
+    let t2_str = "2026-12-06T02:25:00Z";
+    let t1 = crate::approval_words::timestamp_ms(t1_str).expect("t1");
+    let t2 = crate::approval_words::timestamp_ms(t2_str).expect("t2");
+    let _ = update(
+        &mut s,
+        hub_answer(
+            crate::protocol::FLOW_LIST_RESPONSE_SCHEMA,
+            json!({
+                "ok": true,
+                "flows": [live_flow_spec("flow-lamp", "Lamp", true)],
+                "runs": {
+                    "flow-lamp": { "at": t1_str, "outcome": "ran", "summary": "Ran." }
+                }
+            }),
+        ),
+    );
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t1)));
+
+    // Toggle off, receive a newer RanAt fact, then have the hub refuse the toggle.
+    let (req1, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    assert!(!s.flows[0].active);
+    let mut ran_fact = hub_event(
+        "routine.run@1",
+        json!({
+            "routine_id": "flow-lamp",
+            "routine_name": "Lamp",
+            "outcome": "ran",
+            "summary": "Ran.",
+            "at": t2_str,
+        }),
+    );
+    ran_fact.kind = EventKind::Fact;
+    let _ = update(&mut s, Msg::EventReceived(Box::new(ran_fact)));
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t2)));
+
+    let _ = update(&mut s, upsert_reply(req1, "flow-lamp", false));
+    assert!(s.flows[0].active, "toggle rolled back");
+    assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+    assert_eq!(
+        s.flows[0].last_run,
+        Some(LastRun::RanAt(t2)),
+        "refused toggle must preserve newer last_run"
+    );
+
+    // Toggle off again, receive a newer Message run fact, then fail transport.
+    let (req2, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let missed = "Missed: the hub was not running at 7:00 AM.";
+    let mut missed_fact = hub_event(
+        "routine.run@1",
+        json!({
+            "routine_id": "flow-lamp",
+            "routine_name": "Lamp",
+            "outcome": "missed",
+            "summary": missed,
+            "at": "2026-12-06T07:00:00Z",
+        }),
+    );
+    missed_fact.kind = EventKind::Fact;
+    let _ = update(&mut s, Msg::EventReceived(Box::new(missed_fact)));
+    let _ = update(
+        &mut s,
+        Msg::ManagementRequestFailed {
+            req_id: Some(req2),
+            message: "Can't reach your hub.".to_owned(),
+        },
+    );
+    assert!(s.flows[0].active);
+    assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+    let missed_at = crate::approval_words::timestamp_ms("2026-12-06T07:00:00Z").expect("missed_at");
+    assert_eq!(
+        s.flows[0].last_run,
+        Some(LastRun::Message { at: Some(missed_at), text: missed.to_owned() })
+    );
+}
+
+#[test]
+fn stale_list_during_queued_toggle_does_not_overwrite_acknowledged_rollback_base() {
+    let mut s = connected();
+    hub_lists(&mut s, vec![live_flow_spec("flow-lamp", "Lamp", false)]);
+
+    // Start disabled, toggle on (req1), and queue toggle off behind it.
+    let (req1, spec1) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    assert_eq!(spec1["enabled"], json!(true));
+    let queued = update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() });
+    assert!(queued.is_empty(), "second toggle must queue behind req1: {queued:?}");
+    assert!(!s.flows[0].active);
+
+    // Hub accepts req1 (hub is now enabled); req2 (disabled) becomes active.
+    let (req2, spec2) = upsert_req(&update(&mut s, upsert_reply(req1, "flow-lamp", true)));
+    assert_ne!(req1, req2);
+    assert_eq!(spec2["enabled"], json!(false));
+
+    // A stale disabled list arrives while req2 is in flight.
+    hub_lists(&mut s, vec![live_flow_spec("flow-lamp", "Lamp", false)]);
+    assert!(s.routine_ui.ops().has_request(req2));
+    assert!(!s.flows[0].active, "optimistic view of req2 remains visible");
+
+    // Hub refuses req2; rollback must restore the acknowledged enabled state, not the stale list.
+    assert!(update(&mut s, upsert_reply(req2, "flow-lamp", false)).is_empty());
+    assert!(s.routine_ui.ops().is_empty());
+    assert!(s.flows[0].active, "stale list must not clobber acknowledged enabled base");
+    assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+}
+
+#[test]
+fn stale_list_between_run_fact_and_refused_toggle_preserves_newer_last_run() {
+    use crate::state::LastRun;
+
+    let mut s = connected();
+    let t1_str = "2026-12-06T02:18:52Z";
+    let t2_str = "2026-12-06T02:25:00Z";
+    let t1 = crate::approval_words::timestamp_ms(t1_str).expect("t1");
+    let t2 = crate::approval_words::timestamp_ms(t2_str).expect("t2");
+    let stale_list = || {
+        hub_answer(
+            crate::protocol::FLOW_LIST_RESPONSE_SCHEMA,
+            json!({
+                "ok": true,
+                "flows": [live_flow_spec("flow-lamp", "Lamp", true)],
+                "runs": {
+                    "flow-lamp": { "at": t1_str, "outcome": "ran", "summary": "Ran." }
+                }
+            }),
+        )
+    };
+    let _ = update(&mut s, stale_list());
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t1)));
+
+    // Toggle off, receive a newer RanAt fact, receive a stale list (t1 and omitted), then refuse.
+    let (req1, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let mut ran_fact = hub_event(
+        "routine.run@1",
+        json!({
+            "routine_id": "flow-lamp",
+            "routine_name": "Lamp",
+            "outcome": "ran",
+            "summary": "Ran.",
+            "at": t2_str,
+        }),
+    );
+    ran_fact.kind = EventKind::Fact;
+    let _ = update(&mut s, Msg::EventReceived(Box::new(ran_fact)));
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t2)));
+
+    let _ = update(&mut s, stale_list());
+    assert!(!s.flows[0].active);
+    assert_eq!(
+        s.flows[0].last_run,
+        Some(LastRun::RanAt(t2)),
+        "stale list must not wipe intervening RanAt fact"
+    );
+    hub_lists(&mut s, vec![live_flow_spec("flow-lamp", "Lamp", true)]);
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t2)));
+
+    assert!(update(&mut s, upsert_reply(req1, "flow-lamp", false)).is_empty());
+    assert!(s.flows[0].active, "toggle rolled back");
+    assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+    assert_eq!(
+        s.flows[0].last_run,
+        Some(LastRun::RanAt(t2)),
+        "rollback after stale list must preserve newer RanAt fact"
+    );
+
+    // Same interleaving with a newer Message run fact.
+    let (req2, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let missed = "Missed: the hub was not running at 7:00 AM.";
+    let missed_at_str = "2026-12-06T07:00:00Z";
+    let missed_at = crate::approval_words::timestamp_ms(missed_at_str).expect("missed_at");
+    let expected_missed = Some(LastRun::Message { at: Some(missed_at), text: missed.to_owned() });
+    let mut missed_fact = hub_event(
+        "routine.run@1",
+        json!({
+            "routine_id": "flow-lamp",
+            "routine_name": "Lamp",
+            "outcome": "missed",
+            "summary": missed,
+            "at": missed_at_str,
+        }),
+    );
+    missed_fact.kind = EventKind::Fact;
+    let _ = update(&mut s, Msg::EventReceived(Box::new(missed_fact)));
+    let _ = update(&mut s, stale_list());
+    assert_eq!(
+        s.flows[0].last_run, expected_missed,
+        "stale list must not wipe intervening Message run fact"
+    );
+
+    assert!(update(&mut s, upsert_reply(req2, "flow-lamp", false)).is_empty());
+    assert!(s.flows[0].active);
+    assert_eq!(
+        s.flows[0].last_run, expected_missed,
+        "rollback after stale list must preserve intervening Message run fact"
+    );
+}
+
+#[test]
+fn list_refresh_during_refused_toggle_orders_failure_and_success_by_run_time() {
+    use crate::state::LastRun;
+
+    let mut s = connected();
+    let t0_str = "2026-12-06T02:18:52.1Z";
+    let t1_str = "2026-12-06T02:18:52.250Z";
+    let t2_str = "2026-12-06T02:18:52.9Z";
+    let t3_str = "2026-12-06T07:00:00Z";
+    let t4_str = "2026-12-06T07:05:00Z";
+    let t1 = crate::approval_words::timestamp_ms(t1_str).expect("t1");
+    let t2 = crate::approval_words::timestamp_ms(t2_str).expect("t2");
+    let t3 = crate::approval_words::timestamp_ms(t3_str).expect("t3");
+    let t4 = crate::approval_words::timestamp_ms(t4_str).expect("t4");
+    let list_with_run = |at: &str, outcome: &str, summary: &str| {
+        hub_answer(
+            crate::protocol::FLOW_LIST_RESPONSE_SCHEMA,
+            json!({
+                "ok": true,
+                "flows": [live_flow_spec("flow-lamp", "Lamp", true)],
+                "runs": {
+                    "flow-lamp": { "at": at, "outcome": outcome, "summary": summary }
+                }
+            }),
+        )
+    };
+
+    let _ = update(&mut s, list_with_run(t1_str, "ran", "Ran."));
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t1)));
+
+    // Older failed run (t0 < t1) from a list refresh must not overwrite RanAt(t1).
+    let (req1, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let _ = update(&mut s, list_with_run(t0_str, "failed", "Didn't finish: lamp was offline."));
+    assert!(!s.flows[0].active);
+    assert_eq!(
+        s.flows[0].last_run,
+        Some(LastRun::RanAt(t1)),
+        "older failure from list must not replace newer RanAt"
+    );
+    assert!(update(&mut s, upsert_reply(req1, "flow-lamp", false)).is_empty());
+    assert!(s.flows[0].active);
+    assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t1)));
+
+    // Newer failed run (t2 > t1, fractional seconds) from a list refresh wins through refusal.
+    let failed = "Didn't finish: lamp did not answer.";
+    let expected_failed = Some(LastRun::Message { at: Some(t2), text: failed.to_owned() });
+    let (req2, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let _ = update(&mut s, list_with_run(t2_str, "failed", failed));
+    assert!(!s.flows[0].active);
+    assert_eq!(
+        s.flows[0].last_run, expected_failed,
+        "newer failure from list must replace older RanAt on optimistic row"
+    );
+    assert!(update(&mut s, upsert_reply(req2, "flow-lamp", false)).is_empty());
+    assert!(s.flows[0].active);
+    assert_eq!(s.flows[0].raw_spec.as_ref().unwrap()["enabled"], json!(true));
+    assert_eq!(
+        s.flows[0].last_run, expected_failed,
+        "rollback must keep newer failure received from list"
+    );
+
+    // Message(t2) vs newer Message(t3), then stale Message(t2), through refusal.
+    let missed = "Missed: the hub was not running at 7:00 AM.";
+    let expected_missed = Some(LastRun::Message { at: Some(t3), text: missed.to_owned() });
+    let (req3, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let _ = update(&mut s, list_with_run(t3_str, "missed", missed));
+    assert_eq!(s.flows[0].last_run, expected_missed);
+    let _ = update(&mut s, list_with_run(t2_str, "failed", failed));
+    assert_eq!(s.flows[0].last_run, expected_missed);
+    assert!(update(&mut s, upsert_reply(req3, "flow-lamp", false)).is_empty());
+    assert!(s.flows[0].active);
+    assert_eq!(s.flows[0].last_run, expected_missed);
+
+    // Message(t3) vs newer RanAt(t4) from a list refresh through refusal.
+    let (req4, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let _ = update(&mut s, list_with_run(t4_str, "ran", "Ran."));
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t4)));
+    assert!(update(&mut s, upsert_reply(req4, "flow-lamp", false)).is_empty());
+    assert!(s.flows[0].active);
+    assert_eq!(s.flows[0].last_run, Some(LastRun::RanAt(t4)));
+
+    // Same-timestamp late refusal (Message at t4) updates RanAt(t4) and survives refusal.
+    let refused = "Didn't finish: no one allowed the change in time.";
+    let expected_refused = Some(LastRun::Message { at: Some(t4), text: refused.to_owned() });
+    let (req5, _) =
+        upsert_req(&update(&mut s, Msg::ToggleFlow { flow_id: "flow-lamp".to_owned() }));
+    let _ = update(&mut s, list_with_run(t4_str, "failed", refused));
+    assert_eq!(s.flows[0].last_run, expected_refused);
+    assert!(update(&mut s, upsert_reply(req5, "flow-lamp", false)).is_empty());
+    assert!(s.flows[0].active);
+    assert_eq!(s.flows[0].last_run, expected_refused);
 }

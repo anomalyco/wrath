@@ -325,10 +325,10 @@ pub const SCENES: &[RoutineScene] = &[
     }),
     ("routines-run-result-dark", true, WIDE, |s| {
         live_routines(s, true);
-        s.routine_ui.last_run = Some((
-            "flow-front-door-night".to_owned(),
-            crate::routine_edit::run_message(false, false, Some("the time is between 7:00 PM and 6:00 AM"), false),
-        ));
+        let _ = s.routine_ui.step(crate::routine_edit::RoutineUiEvent::SetRunNotice {
+            flow_id: "flow-front-door-night".to_owned(),
+            message: crate::routine_edit::run_message(false, false, Some("the time is between 7:00 PM and 6:00 AM"), false),
+        });
     }),
     ("scenes-rename-dark", true, WIDE, |s| {
         scenes(s, true);

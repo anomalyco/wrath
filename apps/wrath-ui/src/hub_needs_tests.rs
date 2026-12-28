@@ -62,7 +62,7 @@ fn app_says(things: Vec<ThingRecord>, sentence: &str) -> Option<String> {
     let _ = update(&mut s, Msg::ApplyRoutineProposal);
     let effects = update(&mut s, Msg::SaveRoutine);
     match effects.as_slice() {
-        [Effect::SendManagementRequest { body }] if body.schema == FLOW_UPSERT_REQUEST_SCHEMA => {
+        [Effect::SendManagementRequest { body, .. }] if body.schema == FLOW_UPSERT_REQUEST_SCHEMA => {
             assert_eq!(shown_early, None, "{sentence}: the proposal warned of a routine that saves");
             None
         }
