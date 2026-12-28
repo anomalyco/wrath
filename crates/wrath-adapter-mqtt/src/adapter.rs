@@ -12,13 +12,13 @@
 //! Critical rules (pinning, approval) always apply to it. A write to one is never reported as
 //! done until the device's own state report says so.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::watch;
 use wrath_adapter_sdk::schemas as sdk;
 use wrath_adapter_sdk::wrath_core::{
@@ -349,7 +349,7 @@ impl MqttAdapter {
                     let max_qos = uids
                         .iter()
                         .filter_map(|uid| reg.active(uid))
-                        .map(|b| b.config.qos)
+                        .map(|b| b.config().qos)
                         .max()
                         .unwrap_or(0);
                     (topic.clone(), QoS::from_u8(max_qos))
@@ -580,7 +580,7 @@ impl MqttAdapter {
                     if binding.is_critical() {
                         critical.push(CriticalSnapshot {
                             topic_key: key.clone(),
-                            unique_id: binding.config.unique_id.clone(),
+                            unique_id: binding.config().unique_id.clone(),
                             command_topics: binding.all_command_topics(),
                         });
                         continue;
@@ -754,17 +754,24 @@ impl MqttAdapter {
             staged += 1;
         }
         let mounted = if staged == plan.needed().len() {
-            self.registry
-                .write()
-                .mount(ctx, &plan, raw_command_topics, legacy)
+            self.registry.write().mount(
+                ctx,
+                &plan,
+                raw_command_topics,
+                legacy,
+                self.config.max_retired_paths,
+            )
         } else {
-            None
+            Err(Vec::new())
         };
-        let Some((thing_id, final_path, topics_to_unsub, config)) = mounted else {
-            for previous in &plan.needed()[..staged] {
-                let _ = self.transport.unsubscribe(previous).await;
+        let (thing_id, final_path, topics_to_unsub, config) = match mounted {
+            Ok(mounted) => mounted,
+            Err(released) => {
+                for previous in plan.needed()[..staged].iter().chain(released.iter()) {
+                    let _ = self.transport.unsubscribe(previous).await;
+                }
+                return false;
             }
-            return false;
         };
         for t in topics_to_unsub {
             if let Err(err) = self.transport.unsubscribe(&t).await {
@@ -804,7 +811,7 @@ impl MqttAdapter {
         let Some((binding, topics_to_unsub)) = self
             .registry
             .write()
-            .retire(topic_key, self.config.max_retired_paths, allow_critical)
+            .retire(ctx, topic_key, self.config.max_retired_paths, allow_critical)
         else {
             return;
         };
@@ -813,13 +820,13 @@ impl MqttAdapter {
         }
 
         let avty_event = Event::fact(
-            binding.thing_id,
-            binding.path.clone(),
+            binding.thing_id(),
+            binding.path().clone(),
             schemas::availability(),
             json!({
                 "status": AvailabilityStatus::Down,
                 "reason": "config_removed",
-                "unique_id": binding.config.unique_id,
+                "unique_id": binding.config().unique_id,
             }),
             ctx.principal().clone(),
             Origin::ExternalUntrusted,
@@ -827,13 +834,13 @@ impl MqttAdapter {
         let _ = ctx.emit(avty_event);
 
         let unmount_event = Event::fact(
-            binding.thing_id,
-            binding.path,
+            binding.thing_id(),
+            binding.path().clone(),
             schemas::mqtt_thing_unmounted(),
             json!({
-                "unique_id": binding.config.unique_id,
-                "component": binding.config.component,
-                "topic_key": binding.topic_key,
+                "unique_id": binding.config().unique_id,
+                "component": binding.config().component,
+                "topic_key": binding.topic_key(),
             }),
             ctx.principal().clone(),
             Origin::ExternalUntrusted,
@@ -904,11 +911,11 @@ impl MqttAdapter {
             let reg = self.registry.read();
             reg.by_thing(&request.thing_id).map(|b| {
                 (
-                    b.config.clone(),
-                    b.accepted.clone(),
-                    b.cached_state.clone(),
-                    b.thing_id,
-                    b.path.clone(),
+                    b.config().clone(),
+                    b.accepted().to_vec(),
+                    b.cached_state().clone(),
+                    b.thing_id(),
+                    b.path().clone(),
                     b.is_critical(),
                 )
             })
@@ -1049,12 +1056,12 @@ impl MqttAdapter {
 
 fn info_of(b: &ActiveBinding) -> MountedThingInfo {
     MountedThingInfo {
-        unique_id: b.config.unique_id.clone(),
-        thing_id: b.thing_id,
-        path: b.path.clone(),
-        component: b.config.component,
-        name: b.config.name.clone(),
-        device: b.config.device.clone(),
+        unique_id: b.config().unique_id.clone(),
+        thing_id: b.thing_id(),
+        path: b.path().clone(),
+        component: b.config().component,
+        name: b.config().name.clone(),
+        device: b.config().device.clone(),
         available: b.available(),
     }
 }

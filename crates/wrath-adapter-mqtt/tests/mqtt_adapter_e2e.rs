@@ -876,3 +876,148 @@ async fn the_broker_connection_is_reported_as_health() {
 
     sup.shutdown_all();
 }
+
+/// Two distinct discovery slots that derive the same path (e.g. a lock and a switch sharing
+/// `node_id` and `object_id`) must not share or hijack a `ThingId`: the second is disambiguated
+/// with its `unique_id` suffix and the lock's schemas remain strictly its own.
+#[tokio::test]
+async fn colliding_discovery_paths_disambiguate_without_reusing_thing_id() {
+    let (bus, sup, broker, _transport, adapter, observer) = setup_bus_and_adapter();
+    let sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::new("/adapters/mqtt/**").unwrap()),
+            SchemaPattern::Any,
+        ),
+        DeliveryClass::Reliable { capacity: 64 },
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    broker.publish_str(
+        "homeassistant/lock/door/front/config",
+        r#"{"unique_id":"lock_1","name":"Front Lock","state_topic":"zwave/door/lock","command_topic":"zwave/door/lock/set"}"#,
+        true,
+    );
+    let lock_ev =
+        next_event_matching(&sub, schemas::mqtt_thing_mounted(), Duration::from_secs(2)).await;
+    assert_eq!(lock_ev.path.as_str(), "/adapters/mqtt/door/front");
+
+    broker.publish_str(
+        "homeassistant/switch/door/front/config",
+        r#"{"unique_id":"sw_1","name":"Front Switch","state_topic":"zwave/door/sw","command_topic":"zwave/door/sw/set"}"#,
+        true,
+    );
+    let sw_ev =
+        next_event_matching(&sub, schemas::mqtt_thing_mounted(), Duration::from_secs(2)).await;
+    assert_ne!(sw_ev.thing_id, lock_ev.thing_id);
+    assert_eq!(sw_ev.path.as_str(), "/adapters/mqtt/door/front-sw_1");
+
+    let lock_info = adapter.thing_by_unique_id("lock_1").unwrap();
+    let sw_info = adapter.thing_by_unique_id("sw_1").unwrap();
+    assert_eq!(lock_info.thing_id, lock_ev.thing_id);
+    assert_eq!(lock_info.component, DiscoveryComponent::Lock);
+    assert_eq!(sw_info.thing_id, sw_ev.thing_id);
+    assert_eq!(sw_info.component, DiscoveryComponent::Switch);
+
+    let lock_record = bus.paths().get(lock_ev.thing_id).unwrap();
+    let switch_schema = SchemaName::parse("switch@1").unwrap();
+    assert!(!lock_record.schemas_accepted.contains(&switch_schema));
+    assert!(!lock_record.schemas_emitted.contains(&switch_schema));
+
+    sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn tombstone_eviction_does_not_reuse_thing_id_in_core() {
+    let bus = EventBus::new("mqtt-evict-bus");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let broker = MockMqttBroker::new();
+    let transport = broker.connect_client();
+    let cfg = MqttAdapterConfig {
+        max_retired_paths: 1,
+        ..MqttAdapterConfig::default()
+    };
+    let adapter = Arc::new(MqttAdapter::new(
+        cfg,
+        Arc::clone(&transport) as Arc<dyn wrath_adapter_mqtt::MqttTransport>,
+    ));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants().register_principal(
+        observer.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    let all_mqtt = PathGlob::new("/adapters/mqtt/**").unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            observer.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(all_mqtt),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
+        .unwrap();
+
+    let sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::new("/adapters/mqtt/**").unwrap()),
+            SchemaPattern::Any,
+        ),
+        DeliveryClass::Reliable { capacity: 64 },
+    ));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let topic_a = "homeassistant/switch/office/a/config";
+    let topic_b = "homeassistant/switch/office/b/config";
+
+    broker.publish_str(
+        topic_a,
+        r#"{"unique_id":"uid_a","name":"Plug A","state_topic":"office/a/state"}"#,
+        true,
+    );
+    let m_a = next_event_matching(&sub, schemas::mqtt_thing_mounted(), Duration::from_secs(2)).await;
+
+    broker.publish_str(topic_a, "", true);
+    let u_a =
+        next_event_matching(&sub, schemas::mqtt_thing_unmounted(), Duration::from_secs(2)).await;
+    assert_eq!(u_a.thing_id, m_a.thing_id);
+
+    broker.publish_str(
+        topic_b,
+        r#"{"unique_id":"uid_b","name":"Plug B","state_topic":"office/b/state"}"#,
+        true,
+    );
+    let m_b = next_event_matching(&sub, schemas::mqtt_thing_mounted(), Duration::from_secs(2)).await;
+
+    // Retiring B exceeds max_retired_paths = 1 and evicts A, unmounting and forgetting it in core.
+    broker.publish_str(topic_b, "", true);
+    let u_b =
+        next_event_matching(&sub, schemas::mqtt_thing_unmounted(), Duration::from_secs(2)).await;
+    assert_eq!(u_b.thing_id, m_b.thing_id);
+    assert!(bus.paths().resolve(&m_a.path).is_none());
+    assert!(bus.paths().known(&m_a.path).is_none());
+
+    let vacant_grant_time = wrath_core::monotonic_utc_now();
+
+    // Announcing C at A's path must mint a fresh ThingId stamped after the vacancy.
+    broker.publish_str(
+        topic_a,
+        r#"{"unique_id":"uid_c","name":"Plug C","state_topic":"office/c/state"}"#,
+        true,
+    );
+    let m_c = next_event_matching(&sub, schemas::mqtt_thing_mounted(), Duration::from_secs(2)).await;
+    assert_eq!(m_c.path, m_a.path);
+    assert_ne!(m_c.thing_id, m_a.thing_id);
+    assert_ne!(m_c.thing_id.id, m_a.thing_id.id);
+    assert!(bus.paths().mounted_at(m_c.thing_id, &m_c.path).unwrap() > vacant_grant_time);
+
+    sup.shutdown_all();
+}

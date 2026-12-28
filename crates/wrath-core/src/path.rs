@@ -446,16 +446,39 @@ pub struct KnownThing {
 /// Calls arrive in the order the identities changed. `known` is the identity now remembered
 /// for `path`, or `None` once it is forgotten.
 pub trait IdentityJournal: Send + Sync {
-    /// Records the identity now remembered for `path`.
-    fn record(&self, path: &Path, known: Option<&KnownThing>);
+    /// Records the identity now remembered for `path`, or deletes it when `known` is `None`.
+    /// Returns `Err` when the durable write fails so callers that require acknowledged deletion
+    /// can fail closed.
+    fn record(&self, path: &Path, known: Option<&KnownThing>) -> Result<(), CoreError>;
 }
 
 /// Durable primary mounts, in mutation order. Claims last only for one adapter launch.
 pub trait MountJournal: Send + Sync {
-    /// Inserts or refreshes the mount at the record's primary path.
-    fn record_mount(&self, record: &ThingRecord);
-    /// Removes any saved mount at this primary path.
-    fn remove_mount(&self, path: &Path);
+    /// Inserts or refreshes the mount at the record's primary path, returning `Err` if the
+    /// durable write fails so callers that require acknowledged persistence can fail closed.
+    fn record_mount(&self, record: &ThingRecord) -> Result<(), CoreError>;
+    /// Removes any saved mount at this primary path, returning `Err` if the durable deletion
+    /// fails.
+    fn remove_mount(&self, path: &Path) -> Result<(), CoreError>;
+    /// Atomically inserts or refreshes `promoted` at its new primary path and removes any saved
+    /// mount at `evicted`, returning `Err` without leaving either change behind if the durable
+    /// write fails.
+    fn promote_mount(&self, evicted: &Path, promoted: &ThingRecord) -> Result<(), CoreError>;
+}
+
+/// Durable journal combining [`IdentityJournal`] and [`MountJournal`] over one transactional
+/// store so transitions spanning both commit or roll back atomically.
+pub trait PathJournal: IdentityJournal + MountJournal {
+    /// Atomically inserts or refreshes `promoted` at its new primary path, removes any saved
+    /// mount at `evicted`, and moves the remembered identity from `evicted` to
+    /// `promoted.primary_path`, returning `Err` without leaving any mount or identity change
+    /// behind if the durable write fails.
+    fn promote(
+        &self,
+        evicted: &Path,
+        promoted: &ThingRecord,
+        promoted_identity: &KnownThing,
+    ) -> Result<(), CoreError>;
 }
 
 /// Result returned when hardware backing a Thing is explicitly replaced.
@@ -470,6 +493,77 @@ pub struct ReplacementResult {
 struct JournalSlot {
     identities: Option<Arc<dyn IdentityJournal>>,
     mounts: Option<Arc<dyn MountJournal>>,
+    combined: Option<Arc<dyn PathJournal>>,
+}
+
+impl JournalSlot {
+    /// Deletes `path` from every attached journal, failing closed if either durable write fails.
+    ///
+    /// Mount deletion runs before identity deletion so a failed mount deletion (or crash between
+    /// the two writes) preserves the identity row and never lets startup restore trust a stale
+    /// mount row left behind by a failed replacement upsert. When identity deletion fails after
+    /// removing a live primary mount, `restore_mount` is rewritten best-effort so a restart keeps
+    /// matching the preserved in-memory mount.
+    fn delete(&self, path: &Path, restore_mount: Option<&ThingRecord>) -> Result<(), CoreError> {
+        if let Some(mounts) = &self.mounts {
+            mounts.remove_mount(path)?;
+        }
+        if let Some(ids) = &self.identities {
+            if let Err(err) = ids.record(path, None) {
+                if let (Some(mounts), Some(record)) = (&self.mounts, restore_mount) {
+                    let _ = mounts.record_mount(record);
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically promotes `promoted` in place of the evicted primary mount at `evicted` and
+    /// moves the remembered identity from `evicted` to `promoted.primary_path`.
+    ///
+    /// When a combined [`PathJournal`] is attached, mount promotion and identity migration run
+    /// in a single durable transaction so any failure leaves neither table modified. When
+    /// separate journals are attached, mount promotion runs first inside
+    /// [`MountJournal::promote_mount`], followed by deleting `evicted`'s identity and inserting
+    /// `promoted_identity`, with best-effort compensating rollback on identity failure.
+    fn promote(
+        &self,
+        evicted: &Path,
+        previous: Option<&ThingRecord>,
+        prev_evicted_known: Option<&KnownThing>,
+        promoted: &ThingRecord,
+        promoted_identity: &KnownThing,
+    ) -> Result<(), CoreError> {
+        if let Some(combined) = &self.combined {
+            return combined.promote(evicted, promoted, promoted_identity);
+        }
+        if let Some(mounts) = &self.mounts {
+            mounts.promote_mount(evicted, promoted)?;
+        }
+        if let Some(ids) = &self.identities {
+            let id_result = ids.record(evicted, None).and_then(|()| {
+                ids.record(&promoted.primary_path, Some(promoted_identity))
+                    .inspect_err(|_| {
+                        let _ = ids.record(evicted, prev_evicted_known);
+                    })
+            });
+            if let Err(err) = id_result {
+                if let Some(mounts) = &self.mounts {
+                    match previous {
+                        Some(prev) => {
+                            let _ = mounts.promote_mount(&promoted.primary_path, prev);
+                        }
+                        None => {
+                            let _ = mounts.remove_mount(&promoted.primary_path);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for JournalSlot {
@@ -477,6 +571,7 @@ impl fmt::Debug for JournalSlot {
         f.debug_struct("JournalSlot")
             .field("identities", &self.identities.is_some())
             .field("mounts", &self.mounts.is_some())
+            .field("combined", &self.combined.is_some())
             .finish()
     }
 }
@@ -501,14 +596,27 @@ impl PathTree {
         Self::default()
     }
 
+    /// Attaches one transactional journal for both identities and primary mounts; replaces any
+    /// earlier identity or mount journal.
+    pub fn set_path_journal<J: PathJournal + 'static>(&self, journal: Arc<J>) {
+        let mut slot = self.journal.write();
+        slot.identities = Some(Arc::clone(&journal) as Arc<dyn IdentityJournal>);
+        slot.mounts = Some(Arc::clone(&journal) as Arc<dyn MountJournal>);
+        slot.combined = Some(journal as Arc<dyn PathJournal>);
+    }
+
     /// Attaches the journal that keeps learned identities; replaces any earlier one.
     pub fn set_identity_journal(&self, journal: Arc<dyn IdentityJournal>) {
-        self.journal.write().identities = Some(journal);
+        let mut slot = self.journal.write();
+        slot.identities = Some(journal);
+        slot.combined = None;
     }
 
     /// Attaches the host's durable mount journal.
     pub fn set_mount_journal(&self, journal: Arc<dyn MountJournal>) {
-        self.journal.write().mounts = Some(journal);
+        let mut slot = self.journal.write();
+        slot.mounts = Some(journal);
+        slot.combined = None;
     }
 
     /// Each edit affects one Thing. Compare its primary record on both sides of the edit,
@@ -543,18 +651,18 @@ impl PathTree {
         drop(state);
         if let Some(ids) = &journal.identities {
             if known != identity {
-                ids.record(primary, identity.as_ref());
+                let _ = ids.record(primary, identity.as_ref());
             }
             if let (Some(record), Some(new)) = (&current, &new_identity) {
-                ids.record(&record.primary_path, Some(new));
+                let _ = ids.record(&record.primary_path, Some(new));
             }
         }
         if let Some(mounts) = &journal.mounts {
             if previous.is_some() && (moved || current.is_none()) {
-                mounts.remove_mount(primary);
+                let _ = mounts.remove_mount(primary);
             }
             if let Some(record) = &current {
-                mounts.record_mount(record);
+                let _ = mounts.record_mount(record);
             }
         }
         Ok(result)
@@ -586,14 +694,96 @@ impl PathTree {
         let journal = self.journal.write();
         drop(state);
         for path in &forgotten {
-            if let Some(ids) = &journal.identities {
-                ids.record(path, None);
-            }
-            if let Some(mounts) = &journal.mounts {
-                mounts.remove_mount(path);
-            }
+            let _ = journal.delete(path, None);
         }
         forgotten
+    }
+
+    /// Forgets the remembered identity of one unmounted `path` owned by exactly `owner`,
+    /// requiring acknowledged durable deletion from any attached journals before removing it
+    /// from memory so a later registration (including after a restart) mints a fresh identity
+    /// stamped at registration time.
+    pub fn forget_owned_path(&self, path: &Path, owner: &PrincipalId) -> Result<bool, CoreError> {
+        let mut state = self.state.write();
+        if !state.can_forget_owned_path(path, owner)? {
+            return Ok(false);
+        }
+        let journal = self.journal.write();
+        journal.delete(path, None)?;
+        state.forget_owned_path(path, owner)
+    }
+
+    /// Atomically unmounts `path` (if mounted) and durably forgets its remembered identity for
+    /// exact `owner`.
+    ///
+    /// Attached journal writes (including rewriting a surviving primary's aliases or promoting an
+    /// alias) must succeed before in-memory state is changed, so a failed write returns `Err` and
+    /// leaves the mount and remembered identity intact for retry. Returns `Ok(Some(thing_id))`
+    /// when this removed the Thing's last mount (so callers can drop its retained state), or
+    /// `Ok(None)` otherwise.
+    pub fn evict_owned_path(
+        &self,
+        path: &Path,
+        owner: &PrincipalId,
+    ) -> Result<Option<ThingId>, CoreError> {
+        let mut state = self.state.write();
+        if let Some(thing_id) = state.resolve(path) {
+            let is_primary = state.can_evict_mounted_path(path, owner)?;
+            let previous = state
+                .get(thing_id)
+                .filter(|r| state.resolve(&r.primary_path) == Some(thing_id));
+            let next = state.preview_unmount(path);
+            let journal = self.journal.write();
+            match &next {
+                Some((record, Some(promoted_identity))) => {
+                    let prev_evicted_known = state.known(path).cloned();
+                    journal.promote(
+                        path,
+                        previous.as_ref(),
+                        prev_evicted_known.as_ref(),
+                        record,
+                        promoted_identity,
+                    )?;
+                }
+                Some((record, None)) => {
+                    if is_primary || state.known(path).is_some() {
+                        if let Some(mounts) = &journal.mounts {
+                            mounts.record_mount(record)?;
+                        }
+                        let restore_mount = previous.as_ref().filter(|_| is_primary);
+                        if let Err(err) = journal.delete(path, restore_mount) {
+                            if let (Some(mounts), Some(prev)) =
+                                (&journal.mounts, previous.as_ref())
+                            {
+                                let _ = mounts.record_mount(prev);
+                            }
+                            return Err(err);
+                        }
+                    } else if let Some(mounts) = &journal.mounts {
+                        // Rewrite the surviving primary's aliases and remove any orphaned mount
+                        // row at the evicted alias path atomically, even without a remembered
+                        // identity at `path`.
+                        mounts.promote_mount(path, record)?;
+                    }
+                }
+                None => {
+                    if is_primary || state.known(path).is_some() {
+                        let restore_mount = previous.as_ref().filter(|_| is_primary);
+                        journal.delete(path, restore_mount)?;
+                    }
+                }
+            }
+            let (unmounted_id, last) = state.unmount_owned_path(path, owner)?;
+            let _ = state.forget_owned_path(path, owner)?;
+            return Ok(last.then_some(unmounted_id));
+        }
+        if !state.can_forget_owned_path(path, owner)? {
+            return Ok(None);
+        }
+        let journal = self.journal.write();
+        journal.delete(path, None)?;
+        state.forget_owned_path(path, owner)?;
+        Ok(None)
     }
 
     /// Restores a remembered Thing before its Adapter starts. Nothing is journaled.
@@ -775,7 +965,7 @@ impl PathTree {
         drop(state);
         if let Some(mounts) = &journal.mounts {
             for primary in primaries {
-                mounts.remove_mount(&primary);
+                let _ = mounts.remove_mount(&primary);
             }
         }
         removed
@@ -820,6 +1010,28 @@ impl PathTree {
         self.mutate(path, |state| {
             let result =
                 state.replace_owned_hardware(path, owner, Uuid::now_v7(), monotonic_utc_now())?;
+            Ok((result.new_id, result))
+        })
+    }
+
+    /// Replaces the hardware mounted at `path` (owned by exactly `owner`) and atomically installs
+    /// the replacement's declared schemas without unmounting or promoting live aliases.
+    pub fn replace_owned_hardware_schemas(
+        &self,
+        path: &Path,
+        owner: &PrincipalId,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+    ) -> Result<ReplacementResult, CoreError> {
+        self.mutate(path, |state| {
+            let result = state.replace_owned_hardware_schemas(
+                path,
+                owner,
+                schemas_emitted,
+                schemas_accepted,
+                Uuid::now_v7(),
+                monotonic_utc_now(),
+            )?;
             Ok((result.new_id, result))
         })
     }

@@ -350,6 +350,18 @@ impl AdapterContext {
         self.change_mount(path, || self.bus.unmount_owned_path(self.principal(), path))
     }
 
+    /// Unmounts `path` (if mounted) and durably forgets its remembered identity under one launch
+    /// guard, so stopping the adapter cannot split unmount from forget. Drops retained state once
+    /// the Thing has no mount left.
+    pub fn evict_owned(&self, path: &Path) -> Result<(), CoreError> {
+        self.change_mount(path, || {
+            if let Some(thing_id) = self.bus.paths().evict_owned_path(path, self.principal())? {
+                self.bus.evict_retained_for_thing(thing_id);
+            }
+            Ok(())
+        })
+    }
+
     /// Explicitly replaces the backing hardware at `path`, a mount under this adapter's
     /// `owned_prefix` of a Thing this adapter registered, minting a brand-new `ThingId`
     /// so old grants pinned to the previous identity never transfer (ADR 0023).
@@ -358,6 +370,26 @@ impl AdapterContext {
             self.bus.paths().replace_owned_hardware(path, self.principal())
         })?;
         self.bus.evict_retained_for_thing(result.previous_id);
+        Ok(result)
+    }
+
+    /// Replaces the backing hardware at `path` like [`Self::replace_hardware`] while atomically
+    /// setting the replacement Thing's declared schemas, preserving any live aliases.
+    pub fn replace_hardware_schemas(
+        &self,
+        path: &Path,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+    ) -> Result<ReplacementResult, CoreError> {
+        let result = self.change_mount(path, || {
+            self.bus.paths().replace_owned_hardware_schemas(
+                path, self.principal(), schemas_emitted, schemas_accepted,
+            )
+        })?;
+        self.bus.evict_retained_for_thing(result.previous_id);
+        if let Some(hook) = &self.mount_hook {
+            hook(self, result.new_id, path);
+        }
         Ok(result)
     }
 

@@ -250,6 +250,13 @@ pub(super) enum MountEvent {
         new_uuid: Uuid,
         now: DateTime<Utc>,
     },
+    ReplaceHardwareSchemas {
+        path: Path,
+        emitted: Vec<SchemaName>,
+        accepted: Vec<SchemaName>,
+        new_uuid: Uuid,
+        now: DateTime<Utc>,
+    },
     ClearClaimsForOwner {
         owner: PrincipalId,
     },
@@ -358,6 +365,101 @@ impl KernelPathState {
             }
         }
         (unmounted, effects)
+    }
+
+    fn apply_replace_hardware(
+        &mut self,
+        path: Path,
+        new_uuid: Uuid,
+        now: DateTime<Utc>,
+        schemas: Option<(Vec<SchemaName>, Vec<SchemaName>)>,
+    ) -> Result<(MountReply, Vec<MountEffect>), CoreError> {
+        let previous_id = *self
+            .path_to_id
+            .get(&path)
+            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        let new_id = ThingId {
+            id: new_uuid,
+            generation: previous_id.generation.saturating_add(1),
+        };
+        if new_id == previous_id || self.entries.contains_key(&new_id) {
+            return Err(CoreError::Denied(format!(
+                "replacement identity {new_id} collides with an existing Thing"
+            )));
+        }
+        let mut previous = self
+            .entries
+            .remove(&previous_id)
+            .ok_or_else(|| CoreError::ThingNotFound(previous_id.to_string()))?;
+        match previous.lifecycle {
+            MountLifecycle::Mounted { mounts, claim } => {
+                // Rebind only live paths verified to belong to `previous_id`; never
+                // overwrite a path mounted by another Thing.
+                let conflict = mounts
+                    .all_paths()
+                    .find(|p| self.path_to_id.get(*p) != Some(&previous_id))
+                    .cloned();
+                if let Some(conflict) = conflict {
+                    previous.lifecycle = MountLifecycle::Mounted { mounts, claim };
+                    self.entries.insert(previous_id, previous);
+                    return Err(CoreError::Denied(format!(
+                        "cannot rebind '{conflict}': not mounted by {previous_id}"
+                    )));
+                }
+                let last_primary = mounts.primary.clone();
+                let (rebound, rebound_paths) = mounts.rebind_all(now);
+                for p in &rebound_paths {
+                    self.path_to_id.insert(p.clone(), new_id);
+                }
+                let (schemas_emitted, schemas_accepted, new_claim) = match schemas {
+                    Some((emitted, accepted)) => (emitted, accepted, Claim::Claimed),
+                    None => (
+                        previous.schemas_emitted.clone(),
+                        previous.schemas_accepted.clone(),
+                        claim,
+                    ),
+                };
+                let new_entry = ThingEntry {
+                    thing_id: new_id,
+                    schemas_emitted,
+                    schemas_accepted,
+                    owner: previous.owner.clone(),
+                    created_at: now,
+                    lifecycle: MountLifecycle::Mounted {
+                        mounts: rebound,
+                        claim: new_claim,
+                    },
+                };
+                previous.lifecycle = MountLifecycle::Unmounted { last_primary };
+                self.entries.insert(previous_id, previous);
+                self.entries.insert(new_id, new_entry);
+
+                // New hardware is a new identity for good: a later mount of these paths
+                // takes it back, never the replaced one.
+                for p in &rebound_paths {
+                    if let Some(known) = self.known.get_mut(p) {
+                        if known.thing_id == previous_id {
+                            known.thing_id = new_id;
+                            known.since = now;
+                        }
+                    }
+                }
+
+                Ok((
+                    MountReply::Replaced(ReplacementResult {
+                        previous_id,
+                        new_id,
+                        rebound_paths,
+                    }),
+                    vec![MountEffect::EvictRetained(previous_id)],
+                ))
+            }
+            MountLifecycle::Unmounted { last_primary } => {
+                previous.lifecycle = MountLifecycle::Unmounted { last_primary };
+                self.entries.insert(previous_id, previous);
+                Err(CoreError::ThingNotFound(previous_id.to_string()))
+            }
+        }
     }
 
     /// Single pure transition function for every mount-lifecycle mutation.
@@ -611,86 +713,14 @@ impl KernelPathState {
                 path,
                 new_uuid,
                 now,
-            } => {
-                let previous_id = *self
-                    .path_to_id
-                    .get(&path)
-                    .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
-                let new_id = ThingId {
-                    id: new_uuid,
-                    generation: previous_id.generation.saturating_add(1),
-                };
-                if new_id == previous_id || self.entries.contains_key(&new_id) {
-                    return Err(CoreError::Denied(format!(
-                        "replacement identity {new_id} collides with an existing Thing"
-                    )));
-                }
-                let mut previous = self
-                    .entries
-                    .remove(&previous_id)
-                    .ok_or_else(|| CoreError::ThingNotFound(previous_id.to_string()))?;
-                match previous.lifecycle {
-                    MountLifecycle::Mounted { mounts, claim } => {
-                        // Rebind only live paths verified to belong to `previous_id`; never
-                        // overwrite a path mounted by another Thing.
-                        let conflict = mounts
-                            .all_paths()
-                            .find(|p| self.path_to_id.get(*p) != Some(&previous_id))
-                            .cloned();
-                        if let Some(conflict) = conflict {
-                            previous.lifecycle = MountLifecycle::Mounted { mounts, claim };
-                            self.entries.insert(previous_id, previous);
-                            return Err(CoreError::Denied(format!(
-                                "cannot rebind '{conflict}': not mounted by {previous_id}"
-                            )));
-                        }
-                        let last_primary = mounts.primary.clone();
-                        let (rebound, rebound_paths) = mounts.rebind_all(now);
-                        for p in &rebound_paths {
-                            self.path_to_id.insert(p.clone(), new_id);
-                        }
-                        let new_entry = ThingEntry {
-                            thing_id: new_id,
-                            schemas_emitted: previous.schemas_emitted.clone(),
-                            schemas_accepted: previous.schemas_accepted.clone(),
-                            owner: previous.owner.clone(),
-                            created_at: now,
-                            lifecycle: MountLifecycle::Mounted {
-                                mounts: rebound,
-                                claim,
-                            },
-                        };
-                        previous.lifecycle = MountLifecycle::Unmounted { last_primary };
-                        self.entries.insert(previous_id, previous);
-                        self.entries.insert(new_id, new_entry);
-
-                        // New hardware is a new identity for good: a later mount of these paths
-                        // takes it back, never the replaced one.
-                        for p in &rebound_paths {
-                            if let Some(known) = self.known.get_mut(p) {
-                                if known.thing_id == previous_id {
-                                    known.thing_id = new_id;
-                                    known.since = now;
-                                }
-                            }
-                        }
-
-                        Ok((
-                            MountReply::Replaced(ReplacementResult {
-                                previous_id,
-                                new_id,
-                                rebound_paths,
-                            }),
-                            vec![MountEffect::EvictRetained(previous_id)],
-                        ))
-                    }
-                    MountLifecycle::Unmounted { last_primary } => {
-                        previous.lifecycle = MountLifecycle::Unmounted { last_primary };
-                        self.entries.insert(previous_id, previous);
-                        Err(CoreError::ThingNotFound(previous_id.to_string()))
-                    }
-                }
-            }
+            } => self.apply_replace_hardware(path, new_uuid, now, None),
+            MountEvent::ReplaceHardwareSchemas {
+                path,
+                emitted,
+                accepted,
+                new_uuid,
+                now,
+            } => self.apply_replace_hardware(path, new_uuid, now, Some((emitted, accepted))),
             MountEvent::ClearClaimsForOwner { owner } => {
                 for entry in self.entries.values_mut() {
                     if entry.owner.as_ref() != Some(&owner) {
@@ -882,6 +912,133 @@ impl KernelPathState {
         forgotten
     }
 
+    /// Validates whether `owner` may forget the remembered identity of an unmounted `path`.
+    /// Returns `Ok(true)` when an owned identity is present and `Ok(false)` when nothing is
+    /// remembered at `path`.
+    pub(crate) fn can_forget_owned_path(
+        &self,
+        path: &Path,
+        owner: &PrincipalId,
+    ) -> Result<bool, CoreError> {
+        if self.path_to_id.contains_key(path) {
+            return Err(CoreError::Denied(format!(
+                "cannot forget identity of mounted path '{path}'"
+            )));
+        }
+        let Some(known) = self.known.get(path) else {
+            return Ok(false);
+        };
+        if known.owner.as_ref() != Some(owner) {
+            return Err(CoreError::Denied(format!(
+                "'{owner}' does not own the remembered identity at '{path}'"
+            )));
+        }
+        if self.has_mounts(known.thing_id) {
+            return Err(CoreError::Denied(format!(
+                "cannot forget identity of '{path}' while its Thing is still mounted"
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Validates whether `owner` may unmount a mounted `path` and forget any identity remembered
+    /// at `path` in one step. Returns `Ok(true)` when `path` is the Thing's primary mount and
+    /// `Ok(false)` when it is an alias.
+    pub(crate) fn can_evict_mounted_path(
+        &self,
+        path: &Path,
+        owner: &PrincipalId,
+    ) -> Result<bool, CoreError> {
+        let thing_id = self
+            .resolve(path)
+            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        if self.owner_of(thing_id).as_ref() != Some(owner) {
+            return Err(CoreError::Denied(format!(
+                "'{owner}' does not own the Thing mounted at '{path}'"
+            )));
+        }
+        let is_primary = self.primary_path_of(thing_id).as_ref() == Some(path);
+        let will_be_last = self.paths_for(thing_id).len() == 1;
+        if let Some(known) = self.known.get(path) {
+            if known.owner.as_ref() != Some(owner) {
+                return Err(CoreError::Denied(format!(
+                    "'{owner}' does not own the remembered identity at '{path}'"
+                )));
+            }
+            // When a primary mount still has aliases, `unmount` moves `known[path]` to the
+            // promoted alias rather than leaving it behind at `path`.
+            if !is_primary || will_be_last {
+                let still_mounted = if known.thing_id == thing_id {
+                    !will_be_last
+                } else {
+                    self.has_mounts(known.thing_id)
+                };
+                if still_mounted {
+                    return Err(CoreError::Denied(format!(
+                        "cannot forget identity of '{path}' while its Thing is still mounted"
+                    )));
+                }
+            }
+        }
+        Ok(is_primary)
+    }
+
+    /// Returns the surviving `ThingRecord` (and promoted identity, when a primary mount hands off
+    /// to its first alias) that [`Self::unmount`] produces for `path`, without mutating state.
+    pub(crate) fn preview_unmount(&self, path: &Path) -> Option<(ThingRecord, Option<KnownThing>)> {
+        let thing_id = self.resolve(path)?;
+        let entry = self.entries.get(&thing_id)?;
+        let (mounts, claim) = entry.lifecycle.mounted()?;
+        let (surviving, promoted_identity) = match mounts.clone().remove(path) {
+            RemoveOutcome::AliasRemoved(mounts) => (mounts, None),
+            RemoveOutcome::PrimaryPromoted {
+                mounts,
+                new_primary: _,
+            } => {
+                let known = self.known.get(path).cloned().unwrap_or_else(|| KnownThing {
+                    thing_id,
+                    owner: entry.owner.clone(),
+                    since: entry.created_at,
+                });
+                (mounts, Some(known))
+            }
+            RemoveOutcome::LastRemoved { last_primary: _ } => return None,
+        };
+        if self.resolve(&surviving.primary) != Some(thing_id) {
+            return None;
+        }
+        let preview = ThingEntry {
+            thing_id: entry.thing_id,
+            schemas_emitted: entry.schemas_emitted.clone(),
+            schemas_accepted: entry.schemas_accepted.clone(),
+            owner: entry.owner.clone(),
+            created_at: entry.created_at,
+            lifecycle: MountLifecycle::Mounted {
+                mounts: surviving,
+                claim,
+            },
+        };
+        Some((preview.to_record(), promoted_identity))
+    }
+
+    /// Forgets the remembered identity of one unmounted `path` owned by exactly `owner`, so a
+    /// later registration at `path` mints a fresh identity stamped at that registration time.
+    ///
+    /// Returns `Ok(true)` if an entry was removed and `Ok(false)` if nothing is remembered at
+    /// `path`. Refuses when `path` is mounted, when its remembered Thing still has another mount,
+    /// or when another owner (or none) is recorded for it.
+    pub fn forget_owned_path(
+        &mut self,
+        path: &Path,
+        owner: &PrincipalId,
+    ) -> Result<bool, CoreError> {
+        if !self.can_forget_owned_path(path, owner)? {
+            return Ok(false);
+        }
+        self.known.remove(path);
+        Ok(true)
+    }
+
     /// Adds an additional alias path pointing to a currently mounted `ThingId`.
     pub fn mount_alias(
         &mut self,
@@ -990,6 +1147,43 @@ impl KernelPathState {
             )));
         }
         self.replace_hardware(path, new_uuid, now)
+    }
+
+    /// Replaces the backing hardware at `path` (owned by exactly `owner`) and atomically sets
+    /// the replacement Thing's declared schemas and claims the new mount, keeping `path` and any
+    /// live aliases bound to the single new `ThingId` without unmounting or promoting an alias.
+    pub fn replace_owned_hardware_schemas(
+        &mut self,
+        path: &Path,
+        owner: &PrincipalId,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+        new_uuid: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<ReplacementResult, CoreError> {
+        let thing_id = self
+            .resolve(path)
+            .ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
+        if self.owner_of(thing_id).as_ref() != Some(owner) {
+            return Err(CoreError::Denied(format!(
+                "'{owner}' does not own the Thing mounted at '{path}'"
+            )));
+        }
+        match self
+            .apply(MountEvent::ReplaceHardwareSchemas {
+                path: path.clone(),
+                emitted: schemas_emitted,
+                accepted: schemas_accepted,
+                new_uuid,
+                now,
+            })?
+            .0
+        {
+            MountReply::Replaced(result) => Ok(result),
+            MountReply::Thing(_) | MountReply::Unit | MountReply::Unmounted(_) => {
+                unreachable!("ReplaceHardwareSchemas replies with MountReply::Replaced")
+            }
+        }
     }
 
     /// Explicitly replaces the backing hardware mounted at `path`.

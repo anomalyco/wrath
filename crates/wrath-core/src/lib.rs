@@ -59,8 +59,8 @@ pub use kernel::{
     RetainedReplayInputs, RetainedReplayPlan, RetainedUpdate, RouteView, SchemaLookup,
 };
 pub use path::{
-    monotonic_utc_now, IdentityJournal, KnownThing, MountJournal, Path, PathGlob, PathTree, ReplacementResult,
-    ThingId, ThingRecord,
+    monotonic_utc_now, IdentityJournal, KnownThing, MountJournal, Path, PathGlob, PathJournal,
+    PathTree, ReplacementResult, ThingId, ThingRecord,
 };
 pub use route::{
     AckHandle, Delivery, DeliveryClass, Route, RouteFilter, RouteId, RouteRole, MAX_DELIVERED_IDS,
