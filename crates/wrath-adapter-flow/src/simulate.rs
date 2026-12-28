@@ -31,8 +31,9 @@ use wrath_adapter_sdk::wrath_core::{
 };
 
 use crate::eval::{
-    apply_transform_at_elapsed, evaluate_predicate, evaluate_predicate_on_payload, render_template,
-    FlowRuntimeState, TransformOutcome, MAX_STATE_KEYS,
+    apply_continuation_at_elapsed, apply_transform_at_elapsed, evaluate_predicate,
+    evaluate_predicate_on_payload, render_template, ContinuationStep, DeferredKey,
+    FlowRuntimeState, StepPath, TransformOutcome, MAX_STATE_KEYS,
 };
 use crate::script::{
     ExecutionMode, ScriptStep, MAX_SCRIPT_DEPTH, MAX_SCRIPT_RETRY_ATTEMPTS, MAX_SCRIPT_RUN_MS,
@@ -41,7 +42,7 @@ use crate::script::{
 use crate::conditions::{evaluate_condition, ObservedStates, StateCondition};
 use crate::zone::HomeZone;
 use crate::scene::SceneSpec;
-use crate::spec::{flow_has_script, FilterPredicate, FlowSpec, TransformSpec};
+use crate::spec::{flow_has_script, FilterPredicate, FlowSpec};
 
 /// Schema name of the dry-run replay request.
 pub const FLOW_SIMULATE_REQUEST_SCHEMA: &str = "flow.simulate.request@1";
@@ -491,7 +492,7 @@ fn describe_nested(predicates: &[FilterPredicate], depth: usize) -> String {
 /// Completion bookkeeping for a flushed `Hold` timer.
 #[derive(Debug, Clone)]
 struct HoldCompletion {
-    step_idx: usize,
+    step_path: StepPath,
     group_key: String,
     retrigger: bool,
 }
@@ -504,7 +505,7 @@ struct PendingEntry {
     trigger_idx: usize,
     payload: Value,
     provenance: Provenance,
-    remaining_steps: Vec<TransformSpec>,
+    remaining_steps: Vec<ContinuationStep>,
     hold: Option<HoldCompletion>,
 }
 
@@ -545,7 +546,7 @@ struct Sim<'a> {
     zone: &'a HomeZone,
     unresolved: Vec<String>,
     state: FlowRuntimeState,
-    pending: BTreeMap<String, PendingEntry>,
+    pending: BTreeMap<DeferredKey, PendingEntry>,
     actions: Vec<PredictedAction>,
     action_runs: Vec<Option<u64>>,
     traces: Vec<ConditionTrace>,
@@ -909,7 +910,7 @@ impl<'a> Sim<'a> {
             }
             TransformOutcome::HoldArmed {
                 key,
-                step_idx,
+                step_path,
                 group_key,
                 retrigger,
                 delay_ms,
@@ -926,7 +927,7 @@ impl<'a> Sim<'a> {
                     provenance,
                     remaining_steps,
                     Some(HoldCompletion {
-                        step_idx,
+                        step_path,
                         group_key,
                         retrigger,
                     }),
@@ -944,8 +945,8 @@ impl<'a> Sim<'a> {
                     existing.trigger_idx = trigger_idx;
                 }
             }
-            TransformOutcome::HoldCancelled { key } => {
-                self.pending.remove(&key);
+            TransformOutcome::HoldCancelled { keys } => {
+                for key in keys { self.pending.remove(&key); }
             }
             TransformOutcome::Script {
                 steps,
@@ -987,7 +988,7 @@ impl<'a> Sim<'a> {
         trigger_idx: usize,
         payload: Value,
         provenance: Provenance,
-        remaining_steps: Vec<TransformSpec>,
+        remaining_steps: Vec<ContinuationStep>,
         now_ms: u64,
         run_id: Option<u64>,
         depth: usize,
@@ -1004,11 +1005,8 @@ impl<'a> Sim<'a> {
             self.halted = true;
             return;
         }
-        let tail = TransformSpec::Pipeline {
-            steps: remaining_steps,
-        };
-        let outcome = apply_transform_at_elapsed(
-            &tail,
+        let outcome = apply_continuation_at_elapsed(
+            &remaining_steps,
             &mut self.state,
             trigger,
             payload,
@@ -1022,13 +1020,13 @@ impl<'a> Sim<'a> {
     #[allow(clippy::too_many_arguments)]
     fn schedule_pending(
         &mut self,
-        key: String,
+        key: DeferredKey,
         deadline_ms: u64,
         trigger: &Event,
         trigger_idx: usize,
         payload: Value,
         provenance: Provenance,
-        remaining_steps: Vec<TransformSpec>,
+        remaining_steps: Vec<ContinuationStep>,
         hold: Option<HoldCompletion>,
     ) {
         let merged = match self.pending.get(&key) {
@@ -1057,6 +1055,9 @@ impl<'a> Sim<'a> {
                 .map(|(oldest_key, _)| oldest_key.clone())
             {
                 self.pending.remove(&oldest);
+                if let DeferredKey::Debounce(step_path, group_key) = &oldest {
+                    self.state.release_debounce(step_path, group_key);
+                }
             }
         }
         self.pending.insert(key, entry);
@@ -1070,7 +1071,7 @@ impl<'a> Sim<'a> {
                 break;
             }
             passes = passes.saturating_add(1);
-            let mut due: Vec<(u64, String)> = self
+            let mut due: Vec<(u64, DeferredKey)> = self
                 .pending
                 .iter()
                 .filter(|(_, entry)| at_end || entry.deadline_ms <= now_ms)
@@ -1081,10 +1082,11 @@ impl<'a> Sim<'a> {
             }
             due.sort();
             let mut progressed = false;
-            for (_, key) in due {
+            for (scheduled, key) in due {
                 if self.halted {
                     return;
                 }
+                if self.pending.get(&key).is_some_and(|e| if at_end { e.deadline_ms != scheduled } else { e.deadline_ms > now_ms }) { continue; }
                 if let Some(entry) = self.pending.remove(&key) {
                     progressed = true;
                     // A hold expires at its deadline, even between reports or after
@@ -1101,17 +1103,21 @@ impl<'a> Sim<'a> {
 
     fn resolve_pending(
         &mut self,
-        key: &str,
+        key: &DeferredKey,
         entry: PendingEntry,
         now_ms: u64,
         at_end: bool,
     ) {
         if let Some(hold) = &entry.hold {
             if hold.retrigger {
-                self.state.reset_hold_idle(hold.step_idx, &hold.group_key);
+                self.state.reset_hold_idle(&hold.step_path, &hold.group_key);
             } else {
-                self.state.mark_hold_fired(hold.step_idx, &hold.group_key);
+                self.state.mark_hold_fired(&hold.step_path, &hold.group_key);
             }
+        } else if let DeferredKey::Debounce(step_path, group_key) = key {
+            // Downstream ancestry is already stamped onto `entry.remaining_steps`; release this
+            // slot before resuming so a chained debounce does not count the completed timer.
+            self.state.release_debounce(step_path, group_key);
         }
 
         let detail = if at_end {
@@ -1713,7 +1719,7 @@ impl<'a> Sim<'a> {
 mod tests {
     use super::*;
     use crate::script::ExecutionMode;
-    use crate::spec::{DebounceMode, EmitAction, TriggerRoute};
+    use crate::spec::{DebounceMode, EmitAction, TransformSpec, TriggerRoute};
     use wrath_adapter_sdk::wrath_core::{
         GrantTarget, PathGlob, PrincipalId, RouteFilter, SchemaPattern, ThingId,
     };
@@ -2681,5 +2687,341 @@ mod tests {
         assert_eq!(report.fire_count,1);
         assert_eq!(report.simulation.actions[0].at_ms,290_000);
         assert_eq!(report.simulation.suppressed[0].reason,"blocked_by_human_override");
+    }
+
+    #[test]
+    fn chained_holds_do_not_collide_on_continuation() {
+        let hold = |duration_ms, retrigger| TransformSpec::Hold {
+            predicate: Box::new(FilterPredicate::FieldEquals {
+                pointer: "open".to_string(),
+                value: json!(true),
+            }),
+            duration_ms,
+            key_pointer: None,
+            retrigger,
+        };
+        let sensor = ThingId::mint();
+        let spec = flow(
+            TransformSpec::Pipeline {
+                steps: vec![hold(1_000, false), hold(2_000, false)],
+            },
+            Vec::new(),
+        );
+        let first = event_at(sensor, 0, "/sensors/door", "reading@1", json!({ "open": true }));
+        let report = simulate(
+            &spec,
+            std::slice::from_ref(&first),
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert_eq!(report.actions.len(), 1);
+        assert_eq!(report.actions[0].at_ms, 3_000);
+        assert!(report.suppressed.is_empty());
+
+        // A retriggering second hold must not clear the first hold's Fired latch.
+        let mixed = flow(
+            TransformSpec::Pipeline {
+                steps: vec![hold(1_000, false), hold(2_000, true)],
+            },
+            Vec::new(),
+        );
+        let second = event_at(sensor, 1_500, "/sensors/door", "reading@1", json!({ "open": true }));
+        let mixed_report = simulate(
+            &mixed,
+            &[first, second],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert_eq!(mixed_report.actions.len(), 1);
+        assert_eq!(mixed_report.actions[0].at_ms, 3_000);
+        assert_eq!(mixed_report.suppressed.len(), 1);
+        assert_eq!(mixed_report.suppressed[0].reason, "transform_suppressed");
+    }
+
+    #[test]
+    fn chained_holds_cancel_and_fire_second_cycle() {
+        let hold = |duration_ms| TransformSpec::Hold {
+            predicate: Box::new(FilterPredicate::FieldEquals {
+                pointer: "open".to_string(),
+                value: json!(true),
+            }),
+            duration_ms,
+            key_pointer: None,
+            retrigger: false,
+        };
+        let sensor = ThingId::mint();
+        let spec = flow(
+            TransformSpec::Pipeline {
+                steps: vec![hold(1_000), hold(2_000)],
+            },
+            Vec::new(),
+        );
+
+        // True at 0 arms B at 1s; false at 1.5s must cancel B so nothing emits at 3s.
+        let cancelled = simulate(
+            &spec,
+            &[
+                event_at(sensor, 0, "/sensors/door", "reading@1", json!({ "open": true })),
+                event_at(sensor, 1_500, "/sensors/door", "reading@1", json!({ "open": false })),
+            ],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert!(cancelled.actions.is_empty());
+
+        // After B fires at 3s, false at 4s resets both latches so true at 5s fires again at 8s.
+        let two_cycles = simulate(
+            &spec,
+            &[
+                event_at(sensor, 0, "/sensors/door", "reading@1", json!({ "open": true })),
+                event_at(sensor, 4_000, "/sensors/door", "reading@1", json!({ "open": false })),
+                event_at(sensor, 5_000, "/sensors/door", "reading@1", json!({ "open": true })),
+            ],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        let fired_at: Vec<u64> = two_cycles.actions.iter().map(|a| a.at_ms).collect();
+        assert_eq!(fired_at, vec![3_000, 8_000]);
+        assert!(two_cycles.suppressed.is_empty());
+    }
+
+    #[test]
+    fn chained_hold_cancels_through_trailing_debounce_and_coalesce() {
+        let hold = |duration_ms, key_pointer: Option<&str>| TransformSpec::Hold {
+            predicate: Box::new(FilterPredicate::FieldEquals {
+                pointer: "open".to_string(),
+                value: json!(true),
+            }),
+            duration_ms,
+            key_pointer: key_pointer.map(str::to_string),
+            retrigger: false,
+        };
+        let sensor = ThingId::mint();
+
+        // Hold(1s) -> trailing Debounce(1s) -> Hold(2s): false at 1.5s cancels pending debounce.
+        let debounced = flow(
+            TransformSpec::Pipeline {
+                steps: vec![
+                    hold(1_000, None),
+                    TransformSpec::Debounce {
+                        window_ms: 1_000,
+                        key_pointer: None,
+                        mode: DebounceMode::Trailing,
+                    },
+                    hold(2_000, None),
+                ],
+            },
+            Vec::new(),
+        );
+        let debounced_ok = simulate(
+            &debounced,
+            &[
+                event_at(sensor, 0, "/sensors/door", "reading@1", json!({ "open": true })),
+                event_at(sensor, 2_000, "/other/tick", "reading@1", json!({})),
+            ],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert_eq!(debounced_ok.actions.len(), 1);
+        assert_eq!(debounced_ok.actions[0].at_ms, 4_000);
+
+        let debounced_cancelled = simulate(
+            &debounced,
+            &[
+                event_at(sensor, 0, "/sensors/door", "reading@1", json!({ "open": true })),
+                event_at(sensor, 1_500, "/sensors/door", "reading@1", json!({ "open": false })),
+                event_at(sensor, 2_000, "/other/tick", "reading@1", json!({})),
+                event_at(sensor, 4_000, "/other/tick", "reading@1", json!({})),
+            ],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert!(debounced_cancelled.actions.is_empty());
+
+        // Hold(1s) -> Coalesce -> Hold(2s, key_pointer="room"): false at 1.5s without `room`
+        // cancels the `kitchen` hold instead of the fallback thing ID.
+        let coalesced = flow(
+            TransformSpec::Pipeline {
+                steps: vec![
+                    hold(1_000, None),
+                    TransformSpec::Coalesce {
+                        key_pointer: None,
+                        fields: Vec::new(),
+                        emit_on_change_only: false,
+                    },
+                    hold(2_000, Some("room")),
+                ],
+            },
+            Vec::new(),
+        );
+        let coalesced_ok = simulate(
+            &coalesced,
+            &[event_at(
+                sensor,
+                0,
+                "/sensors/door",
+                "reading@1",
+                json!({ "open": true, "room": "kitchen" }),
+            )],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert_eq!(coalesced_ok.actions.len(), 1);
+        assert_eq!(coalesced_ok.actions[0].at_ms, 3_000);
+
+        let coalesced_cancelled = simulate(
+            &coalesced,
+            &[
+                event_at(
+                    sensor,
+                    0,
+                    "/sensors/door",
+                    "reading@1",
+                    json!({ "open": true, "room": "kitchen" }),
+                ),
+                event_at(sensor, 1_500, "/sensors/door", "reading@1", json!({ "open": false })),
+                event_at(sensor, 3_000, "/other/tick", "reading@1", json!({})),
+            ],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert!(coalesced_cancelled.actions.is_empty());
+    }
+
+    #[test]
+    fn retriggering_shared_hold_and_65_parent_fan_in_cancel_accurately() {
+        let hold = |duration_ms, key_pointer: Option<&str>, retrigger| TransformSpec::Hold {
+            predicate: Box::new(FilterPredicate::FieldEquals {
+                pointer: "open".to_string(),
+                value: json!(true),
+            }),
+            duration_ms,
+            key_pointer: key_pointer.map(str::to_string),
+            retrigger,
+        };
+
+        // Door 1 opens at 0, B fires at 3s. Door 2 opens at 4s, arming B at 5s (due 7s).
+        // Door 1 closing at 5.5s without `room` must not cancel Door 2's independent timer.
+        let retrigger_flow = flow(
+            TransformSpec::Pipeline {
+                steps: vec![hold(1_000, None, false), hold(2_000, Some("room"), true)],
+            },
+            Vec::new(),
+        );
+        let door1 = ThingId::mint();
+        let door2 = ThingId::mint();
+        let retrigger_report = simulate(
+            &retrigger_flow,
+            &[
+                event_at(door1, 0, "/sensors/door", "reading@1", json!({ "open": true, "room": "kitchen" })),
+                event_at(door2, 4_000, "/sensors/door", "reading@1", json!({ "open": true, "room": "kitchen" })),
+                event_at(door1, 5_500, "/sensors/door", "reading@1", json!({ "open": false })),
+                event_at(door2, 7_000, "/other/tick", "reading@1", json!({})),
+            ],
+            &SimulationOptions::default(),
+            &HomeZone::System,
+        );
+        assert_eq!(retrigger_report.actions.len(), 2);
+        assert_eq!(retrigger_report.actions[0].at_ms, 3_000);
+        assert_eq!(retrigger_report.actions[1].at_ms, 7_000);
+
+        // 65 distinct upstream doors arm/refresh one shared downstream hold before expiry;
+        // closing the first door must still cancel the shared timer.
+        let fan_in_flow = flow(
+            TransformSpec::Pipeline {
+                steps: vec![hold(1_000, None, false), hold(10_000, Some("room"), false)],
+            },
+            Vec::new(),
+        );
+        let doors: Vec<ThingId> = (0..65).map(|_| ThingId::mint()).collect();
+        let mut open_events: Vec<Event> = doors
+            .iter()
+            .enumerate()
+            .map(|(idx, &door)| {
+                event_at(
+                    door,
+                    idx as i64 * 10,
+                    "/sensors/door",
+                    "reading@1",
+                    json!({ "open": true, "room": "kitchen" }),
+                )
+            })
+            .collect();
+        let mut ok_events = open_events.clone();
+        ok_events.push(event_at(doors[0], 12_000, "/other/tick", "reading@1", json!({})));
+        let ok_report =
+            simulate(&fan_in_flow, &ok_events, &SimulationOptions::default(), &HomeZone::System);
+        assert!(!ok_report.truncated);
+        assert_eq!(ok_report.actions.len(), 1);
+        assert_eq!(ok_report.actions[0].at_ms, 11_000);
+
+        open_events.push(event_at(doors[0], 5_000, "/sensors/door", "reading@1", json!({ "open": false })));
+        open_events.push(event_at(doors[0], 12_000, "/other/tick", "reading@1", json!({})));
+        let cancelled_report =
+            simulate(&fan_in_flow, &open_events, &SimulationOptions::default(), &HomeZone::System);
+        assert!(!cancelled_report.truncated);
+        assert!(cancelled_report.actions.is_empty());
+    }
+
+    #[test]
+    fn completed_debounce_releases_dependency_budget_in_simulation() {
+        let spec = flow(
+            TransformSpec::Pipeline {
+                steps: vec![
+                    TransformSpec::Hold {
+                        predicate: Box::new(FilterPredicate::FieldEquals {
+                            pointer: "open".to_string(),
+                            value: json!(true),
+                        }),
+                        duration_ms: 1_000,
+                        key_pointer: None,
+                        retrigger: false,
+                    },
+                    TransformSpec::Hold {
+                        predicate: Box::new(FilterPredicate::FieldEquals {
+                            pointer: "open".to_string(),
+                            value: json!(true),
+                        }),
+                        duration_ms: 2_000,
+                        key_pointer: Some("room".to_string()),
+                        retrigger: true,
+                    },
+                    TransformSpec::Debounce {
+                        window_ms: 3_000,
+                        key_pointer: None,
+                        mode: DebounceMode::Trailing,
+                    },
+                ],
+            },
+            Vec::new(),
+        );
+        let door1 = ThingId::mint();
+        let door2 = ThingId::mint();
+        let open1 = event_at(door1, 0, "/sensors/door", "reading@1", json!({ "open": true, "room": "kitchen" }));
+        let open2 = event_at(door2, 4_000, "/sensors/door", "reading@1", json!({ "open": true, "room": "kitchen" }));
+        let open1_id = open1.id.to_string();
+        let open2_id = open2.id.to_string();
+        let events = vec![
+            open1,
+            open2,
+            event_at(door1, 6_000, "/other/tick", "reading@1", json!({})),
+            event_at(door1, 8_000, "/sensors/door", "reading@1", json!({ "open": false })),
+            event_at(door2, 10_000, "/other/tick", "reading@1", json!({})),
+        ];
+        let anchor = events[0].timestamp;
+        let elapsed: Vec<u64> = events.iter().map(|ev| elapsed_ms(ev.timestamp, anchor)).collect();
+        let options = SimulationOptions::default();
+        let mut sim = Sim::new(&spec, &events, &elapsed, &options, false, &HomeZone::System);
+        sim.anchor = anchor;
+        sim.state = FlowRuntimeState::with_capacity(3);
+        sim.replay();
+        assert_eq!(sim.state.debounce_dep_count(), 0);
+        let report = sim.into_report();
+        assert!(!report.truncated);
+        assert_eq!(report.actions.len(), 2);
+        assert_eq!(report.actions[0].at_ms, 6_000);
+        assert_eq!(report.actions[0].trigger_event_id, open1_id);
+        assert_eq!(report.actions[1].at_ms, 10_000);
+        assert_eq!(report.actions[1].trigger_event_id, open2_id);
     }
 }

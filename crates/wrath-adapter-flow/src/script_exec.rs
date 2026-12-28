@@ -20,6 +20,7 @@
 //!   nesting depth, and truncated detail/error strings.
 
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -190,44 +191,134 @@ pub(crate) fn refusal(response: &Event) -> Option<crate::Refusal> {
     })
 }
 
-/// How a single step finished.
+/// Whether a failed or refused step is known not to have taken effect, so an
+/// enclosing `Retry` may safely run it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepStatus {
+enum Retryability {
+    /// Definitely did not take effect; safe to retry.
+    Safe,
+    /// May already have taken effect (a submission error, a deadline timeout, or
+    /// another step/branch already ran); a `Retry` must not resend it.
+    Unknown,
+}
+
+/// How a single step finished, carrying [`Retryability`] only on outcomes a
+/// `Retry` can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepOutcome {
     /// The step succeeded.
     Ok,
-    /// The step failed; a `Retry` may try again and a sequence keeps going.
-    Failed,
+    /// The step failed; a `Retry` may try again when `Safe` and a sequence keeps going.
+    Failed(Retryability),
     /// A negative answer blocks dependent steps unless an explicit retry succeeds.
-    Refused,
+    Refused(Retryability),
     /// The run must stop (cancelled, timed out or out of budget).
     Stop,
 }
 
-/// Outcome of one step: its status plus the provenance it accumulated.
+/// Outcome of one step: its [`StepOutcome`] plus the provenance it accumulated.
 #[derive(Debug, Clone, Copy)]
 struct StepResult {
-    status: StepStatus,
+    outcome: StepOutcome,
     provenance: Provenance,
-    /// `false` when the step's outcome is UNKNOWN (a submission error or a deadline
-    /// timeout): the command may already have been applied, so a `Retry` must not
-    /// resend it and risk a double apply.
-    retryable: bool,
 }
 
 impl StepResult {
-    fn new(status: StepStatus, provenance: Provenance) -> Self {
+    fn new(outcome: StepOutcome, provenance: Provenance) -> Self {
         Self {
-            status,
+            outcome,
             provenance,
-            retryable: true,
+        }
+    }
+}
+
+/// Pure accumulator for sequential step execution in [`run_steps`].
+///
+/// Only a failure or refusal of the very first (and sole executed) step keeps
+/// its own [`Retryability`]; once any other step has run, retrying the whole
+/// sequence could double-apply it, so the outcome becomes `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeqAcc {
+    Empty,
+    Ok,
+    Failed(Retryability),
+}
+
+impl SeqAcc {
+    fn step(self, next: StepOutcome) -> ControlFlow<StepOutcome, Self> {
+        match (self, next) {
+            (Self::Empty, StepOutcome::Ok) | (Self::Ok, StepOutcome::Ok) => {
+                ControlFlow::Continue(Self::Ok)
+            }
+            (Self::Empty, StepOutcome::Failed(r)) => ControlFlow::Continue(Self::Failed(r)),
+            (Self::Failed(_), StepOutcome::Ok)
+            | (Self::Ok, StepOutcome::Failed(_))
+            | (Self::Failed(_), StepOutcome::Failed(_)) => {
+                ControlFlow::Continue(Self::Failed(Retryability::Unknown))
+            }
+            (Self::Empty, StepOutcome::Refused(r)) => ControlFlow::Break(StepOutcome::Refused(r)),
+            (Self::Ok, StepOutcome::Refused(_)) | (Self::Failed(_), StepOutcome::Refused(_)) => {
+                ControlFlow::Break(StepOutcome::Refused(Retryability::Unknown))
+            }
+            (Self::Empty, StepOutcome::Stop)
+            | (Self::Ok, StepOutcome::Stop)
+            | (Self::Failed(_), StepOutcome::Stop) => ControlFlow::Break(StepOutcome::Stop),
         }
     }
 
-    fn unknown(status: StepStatus, provenance: Provenance) -> Self {
-        Self {
-            status,
-            provenance,
-            retryable: false,
+    fn finish(self) -> StepOutcome {
+        match self {
+            Self::Empty | Self::Ok => StepOutcome::Ok,
+            Self::Failed(r) => StepOutcome::Failed(r),
+        }
+    }
+}
+
+/// Pure accumulator for concurrent branch outcomes in `ScriptStep::Parallel`.
+///
+/// Only a single-branch `Failed(Safe)` stays `Safe`; any `Failed` with more than
+/// one branch (or any `Unknown`) becomes `Failed(Unknown)` because sibling
+/// branches may already have run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParAcc {
+    Empty,
+    Ok,
+    Failed(Retryability),
+    RefusedUnknown,
+    Stop,
+}
+
+impl ParAcc {
+    fn step(self, next: StepOutcome) -> Self {
+        match (self, next) {
+            (Self::Stop, StepOutcome::Ok)
+            | (Self::Stop, StepOutcome::Failed(_))
+            | (Self::Stop, StepOutcome::Refused(_))
+            | (Self::Stop, StepOutcome::Stop)
+            | (Self::Empty, StepOutcome::Stop)
+            | (Self::Ok, StepOutcome::Stop)
+            | (Self::Failed(_), StepOutcome::Stop)
+            | (Self::RefusedUnknown, StepOutcome::Stop) => Self::Stop,
+            (Self::RefusedUnknown, StepOutcome::Ok)
+            | (Self::RefusedUnknown, StepOutcome::Failed(_))
+            | (Self::RefusedUnknown, StepOutcome::Refused(_))
+            | (Self::Empty, StepOutcome::Refused(_))
+            | (Self::Ok, StepOutcome::Refused(_))
+            | (Self::Failed(_), StepOutcome::Refused(_)) => Self::RefusedUnknown,
+            (Self::Empty, StepOutcome::Ok) | (Self::Ok, StepOutcome::Ok) => Self::Ok,
+            (Self::Empty, StepOutcome::Failed(r)) => Self::Failed(r),
+            (Self::Ok, StepOutcome::Failed(_))
+            | (Self::Failed(_), StepOutcome::Ok)
+            | (Self::Failed(_), StepOutcome::Failed(_)) => Self::Failed(Retryability::Unknown),
+        }
+    }
+
+    fn finish(self) -> StepOutcome {
+        match self {
+            Self::Empty | Self::Ok => StepOutcome::Ok,
+            Self::Failed(r) => StepOutcome::Failed(r),
+            Self::RefusedUnknown => StepOutcome::Refused(Retryability::Unknown),
+            Self::Stop => StepOutcome::Stop,
         }
     }
 }
@@ -341,24 +432,16 @@ fn run_steps<'a, 'c: 'a>(
 ) -> StepFuture<'a> {
     Box::pin(async move {
         let mut prov = prov;
-        let mut status = StepStatus::Ok;
+        let mut acc = SeqAcc::Empty;
         for (index, step) in steps.iter().enumerate() {
             let res = run_step(ctx, step, index, payload, prov, depth, cancel.clone()).await;
             prov = prov.merge_parent(&res.provenance);
-            match res.status {
-                StepStatus::Stop => {
-                    return StepResult::new(StepStatus::Stop, prov)
-                }
-                StepStatus::Refused => return StepResult {
-                    status: StepStatus::Refused,
-                    provenance: prov,
-                    retryable: res.retryable && index == 0,
-                },
-                StepStatus::Failed => status = StepStatus::Failed,
-                StepStatus::Ok => {}
+            match acc.step(res.outcome) {
+                ControlFlow::Continue(next) => acc = next,
+                ControlFlow::Break(outcome) => return StepResult::new(outcome, prov),
             }
         }
-        StepResult::new(status, prov)
+        StepResult::new(acc.finish(), prov)
     })
 }
 
@@ -378,14 +461,14 @@ fn run_step<'a, 'c: 'a>(
         // so it is treated as cancelled rather than letting the run continue.
         if *cancel.borrow() || cancel.has_changed().is_err() {
             ctx.shared.halt(RunStop::Cancelled);
-            return StepResult::new(StepStatus::Stop, prov);
+            return StepResult::new(StepOutcome::Stop, prov);
         }
         if !ctx.shared.start_step() {
-            return StepResult::new(StepStatus::Stop, prov);
+            return StepResult::new(StepOutcome::Stop, prov);
         }
         if ctx.clock.now() >= ctx.deadline {
             ctx.shared.halt(RunStop::TimedOut);
-            return StepResult::new(StepStatus::Stop, prov);
+            return StepResult::new(StepOutcome::Stop, prov);
         }
 
         if depth > MAX_SCRIPT_DEPTH {
@@ -395,7 +478,7 @@ fn run_step<'a, 'c: 'a>(
             );
             ctx.trace(index, step.label(), detail.clone(), false);
             ctx.error(detail);
-            return StepResult::new(StepStatus::Failed, prov);
+            return StepResult::new(StepOutcome::Failed(Retryability::Safe), prov);
         }
 
         match step {
@@ -409,7 +492,7 @@ fn run_step<'a, 'c: 'a>(
                     let detail = format!("unresolved target path {}", target_path.as_str());
                     ctx.trace(index, step.label(), detail.clone(), false);
                     ctx.error(format!("script emit_fact skipped: {detail}"));
-                    return StepResult::new(StepStatus::Failed, prov);
+                    return StepResult::new(StepOutcome::Failed(Retryability::Safe), prov);
                 };
                 let body = match payload_override {
                     Some(template) => render_template(template, ctx.trigger, payload),
@@ -433,13 +516,13 @@ fn run_step<'a, 'c: 'a>(
                             format!("emitted fact to {}", target_path.as_str()),
                             true,
                         );
-                        StepResult::new(StepStatus::Ok, prov)
+                        StepResult::new(StepOutcome::Ok, prov)
                     }
                     Err(err) => {
                         let detail = format!("emit_fact failed for {}: {err}", target_path.as_str());
                         ctx.trace(index, step.label(), detail.clone(), false);
                         ctx.error(detail);
-                        StepResult::new(StepStatus::Failed, prov)
+                        StepResult::new(StepOutcome::Failed(Retryability::Safe), prov)
                     }
                 }
             }
@@ -455,7 +538,7 @@ fn run_step<'a, 'c: 'a>(
                     let detail = format!("unresolved target path {}", target_path.as_str());
                     ctx.trace(index, step.label(), detail.clone(), false);
                     ctx.error(format!("script emit_request skipped: {detail}"));
-                    return StepResult::new(StepStatus::Failed, prov);
+                    return StepResult::new(StepOutcome::Failed(Retryability::Safe), prov);
                 };
                 let body = match payload_override {
                     Some(template) => render_template(template, ctx.trigger, payload),
@@ -492,7 +575,7 @@ fn run_step<'a, 'c: 'a>(
                             "cancelled before the request completed",
                             false,
                         );
-                        return StepResult::new(StepStatus::Stop, prov);
+                        return StepResult::new(StepOutcome::Stop, prov);
                     }
                     response = ctx.host.submit_request(event) => response,
                 };
@@ -502,7 +585,7 @@ fn run_step<'a, 'c: 'a>(
                             let detail = format!("request refused by {}", target_path.as_str());
                             ctx.trace(index, step.label(), detail.clone(), false);
                             ctx.error(detail);
-                            StepResult::new(StepStatus::Refused, prov)
+                            StepResult::new(StepOutcome::Refused(Retryability::Safe), prov)
                         }
                         EventKind::Response { .. } => {
                             ctx.trace(
@@ -511,7 +594,7 @@ fn run_step<'a, 'c: 'a>(
                                 format!("request confirmed for {}", target_path.as_str()),
                                 true,
                             );
-                            StepResult::new(StepStatus::Ok, prov)
+                            StepResult::new(StepOutcome::Ok, prov)
                         }
                         EventKind::Rejection { reason, .. } => {
                             let detail = format!(
@@ -523,9 +606,9 @@ fn run_step<'a, 'c: 'a>(
                             // A deadline timeout leaves the outcome unknown; a definite
                             // refusal (denied, no route, rate limited) is safe to retry.
                             if matches!(reason, RejectionReason::Timeout) {
-                                StepResult::unknown(StepStatus::Failed, prov)
+                                StepResult::new(StepOutcome::Failed(Retryability::Unknown), prov)
                             } else {
-                                StepResult::new(StepStatus::Failed, prov)
+                                StepResult::new(StepOutcome::Failed(Retryability::Safe), prov)
                             }
                         }
                         EventKind::Fact | EventKind::Request { .. } => {
@@ -535,7 +618,7 @@ fn run_step<'a, 'c: 'a>(
                                 format!("request accepted by {}", target_path.as_str()),
                                 true,
                             );
-                            StepResult::new(StepStatus::Ok, prov)
+                            StepResult::new(StepOutcome::Ok, prov)
                         }
                     },
                     Err(err) => {
@@ -544,7 +627,7 @@ fn run_step<'a, 'c: 'a>(
                         ctx.trace(index, step.label(), detail.clone(), false);
                         ctx.error(detail);
                         // The outcome is unknown: the command may already have been applied.
-                        StepResult::unknown(StepStatus::Failed, prov)
+                        StepResult::new(StepOutcome::Failed(Retryability::Unknown), prov)
                     }
                 }
             }
@@ -562,17 +645,17 @@ fn run_step<'a, 'c: 'a>(
                         "delay skipped: run budget exhausted",
                         false,
                     );
-                    return StepResult::new(StepStatus::Stop, prov);
+                    return StepResult::new(StepOutcome::Stop, prov);
                 }
                 let deadline = ctx
                     .clock
                     .now()
                     .saturating_add(Duration::from_millis(bounded_ms));
                 if !sleep_or_cancel(ctx, deadline, &mut cancel).await {
-                    return StepResult::new(StepStatus::Stop, prov);
+                    return StepResult::new(StepOutcome::Stop, prov);
                 }
                 ctx.trace(index, step.label(), format!("delayed {bounded_ms} ms"), true);
-                StepResult::new(StepStatus::Ok, prov)
+                StepResult::new(StepOutcome::Ok, prov)
             }
 
             ScriptStep::WaitForEvent { route, timeout_ms } => {
@@ -592,16 +675,16 @@ fn run_step<'a, 'c: 'a>(
                             format!("awaited event {}", event.id),
                             true,
                         );
-                        StepResult::new(StepStatus::Ok, merged)
+                        StepResult::new(StepOutcome::Ok, merged)
                     }
                     None => {
                         if *cancel.borrow() || cancel.has_changed().is_err() {
                             ctx.shared.halt(RunStop::Cancelled);
                             ctx.trace(index, step.label(), "cancelled while waiting", false);
-                            return StepResult::new(StepStatus::Stop, prov);
+                            return StepResult::new(StepOutcome::Stop, prov);
                         }
                         ctx.trace(index, step.label(), "timed out waiting for an event", false);
-                        StepResult::new(StepStatus::Ok, prov)
+                        StepResult::new(StepOutcome::Ok, prov)
                     }
                 }
             }
@@ -619,12 +702,7 @@ fn run_step<'a, 'c: 'a>(
                     true,
                 );
                 let branch = if outcome { then_steps } else { else_steps };
-                let res = run_steps(ctx, branch, payload, prov, depth.saturating_add(1), cancel).await;
-                StepResult {
-                    status: res.status,
-                    provenance: res.provenance,
-                    retryable: res.retryable,
-                }
+                run_steps(ctx, branch, payload, prov, depth.saturating_add(1), cancel).await
             }
 
             ScriptStep::Parallel { branches } => {
@@ -641,7 +719,7 @@ fn run_step<'a, 'c: 'a>(
                 if selected.is_empty() {
                     ctx.trace(index, step.label(), "parallel declared no branches", false);
                     ctx.error("script parallel declared no branches");
-                    return StepResult::new(StepStatus::Failed, prov);
+                    return StepResult::new(StepOutcome::Failed(Retryability::Safe), prov);
                 }
                 let mut cancel = cancel;
 
@@ -712,40 +790,26 @@ fn run_step<'a, 'c: 'a>(
                 }
 
                 let mut merged = prov;
-                let mut any_failed = false;
-                let mut refused = false;
-                let mut stopped = false;
+                let mut acc = ParAcc::Empty;
                 for res in &results {
                     merged = merged.merge_parent(&res.provenance);
-                    match res.status {
-                        StepStatus::Stop => stopped = true,
-                        StepStatus::Refused => refused = true,
-                        StepStatus::Failed => any_failed = true,
-                        StepStatus::Ok => {}
-                    }
+                    acc = acc.step(res.outcome);
                 }
-                if stopped || ctx.shared.halted() {
-                    return StepResult::new(StepStatus::Stop, merged);
+                let outcome = if ctx.shared.halted() {
+                    StepOutcome::Stop
+                } else {
+                    acc.finish()
+                };
+                if matches!(outcome, StepOutcome::Stop) {
+                    return StepResult::new(StepOutcome::Stop, merged);
                 }
                 ctx.trace(
                     index,
                     step.label(),
                     format!("ran {} branches concurrently", selected.len()),
-                    !any_failed && !refused,
+                    matches!(outcome, StepOutcome::Ok),
                 );
-                if refused {
-                    // Other branches may already have run.
-                    return StepResult::unknown(StepStatus::Refused, merged);
-                }
-                StepResult {
-                    status: if any_failed {
-                        StepStatus::Failed
-                    } else {
-                        StepStatus::Ok
-                    },
-                    provenance: merged,
-                    retryable: true,
-                }
+                StepResult::new(outcome, merged)
             }
 
             ScriptStep::ActivateScene {
@@ -756,7 +820,7 @@ fn run_step<'a, 'c: 'a>(
                     let detail = format!("unknown scene {scene_id}");
                     ctx.trace(index, step.label(), detail.clone(), false);
                     ctx.error(format!("script activate_scene skipped: {detail}"));
-                    return StepResult::new(StepStatus::Failed, prov);
+                    return StepResult::new(StepOutcome::Failed(Retryability::Safe), prov);
                 };
                 let bounded_deadline_ms = (*deadline_ms)
                     .clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS)
@@ -790,7 +854,7 @@ fn run_step<'a, 'c: 'a>(
                                 format!("cancelled while activating scene {scene_id}"),
                                 false,
                             );
-                            return StepResult::unknown(StepStatus::Stop, prov);
+                            return StepResult::new(StepOutcome::Stop, prov);
                         }
                         response = ctx.host.submit_request(event) => response,
                     };
@@ -822,15 +886,16 @@ fn run_step<'a, 'c: 'a>(
                 );
                 // A partly applied scene must not be resent by a Retry.
                 if ok {
-                    StepResult::new(StepStatus::Ok, prov)
+                    StepResult::new(StepOutcome::Ok, prov)
                 } else if refused > 0 {
-                    StepResult {
-                        status: StepStatus::Refused,
-                        provenance: prov,
-                        retryable: refused == total,
-                    }
+                    let retryability = if refused == total {
+                        Retryability::Safe
+                    } else {
+                        Retryability::Unknown
+                    };
+                    StepResult::new(StepOutcome::Refused(retryability), prov)
                 } else {
-                    StepResult::unknown(StepStatus::Failed, prov)
+                    StepResult::new(StepOutcome::Failed(Retryability::Unknown), prov)
                 }
             }
 
@@ -847,7 +912,7 @@ fn run_step<'a, 'c: 'a>(
                 }
                 let mut cancel = cancel;
                 let mut prov = prov;
-                let mut status = StepStatus::Failed;
+                let mut outcome = StepOutcome::Failed(Retryability::Safe);
                 let bounded_backoff_ms = (*backoff_ms).min(MAX_SCRIPT_BACKOFF_MS);
                 for attempt in 1..=attempts {
                     let res = run_step(
@@ -861,7 +926,7 @@ fn run_step<'a, 'c: 'a>(
                     )
                     .await;
                     prov = prov.merge_parent(&res.provenance);
-                    let ok = matches!(res.status, StepStatus::Ok);
+                    let ok = matches!(res.outcome, StepOutcome::Ok);
                     ctx.trace(
                         index,
                         step.label(),
@@ -871,43 +936,43 @@ fn run_step<'a, 'c: 'a>(
                         ),
                         ok,
                     );
-                    match res.status {
-                        StepStatus::Stop => {
-                            return StepResult::new(StepStatus::Stop, prov)
-                        }
-                        StepStatus::Ok => {
-                            status = StepStatus::Ok;
+                    match res.outcome {
+                        StepOutcome::Stop => return StepResult::new(StepOutcome::Stop, prov),
+                        StepOutcome::Ok => {
+                            outcome = StepOutcome::Ok;
                             break;
                         }
-                        StepStatus::Failed | StepStatus::Refused => {
-                            status = res.status;
-                            if !res.retryable {
-                                ctx.trace(
-                                    index,
-                                    step.label(),
-                                    "stopped retrying: the previous outcome is unknown",
-                                    false,
-                                );
-                                return StepResult::unknown(status, prov);
-                            }
+                        StepOutcome::Failed(Retryability::Unknown)
+                        | StepOutcome::Refused(Retryability::Unknown) => {
+                            ctx.trace(
+                                index,
+                                step.label(),
+                                "stopped retrying: the previous outcome is unknown",
+                                false,
+                            );
+                            return StepResult::new(res.outcome, prov);
+                        }
+                        StepOutcome::Failed(Retryability::Safe)
+                        | StepOutcome::Refused(Retryability::Safe) => {
+                            outcome = res.outcome;
                             if attempt < attempts {
                                 let backoff = bounded_backoff_ms.min(ctx.remaining_ms());
                                 if backoff == 0 {
                                     ctx.shared.halt(RunStop::TimedOut);
-                                    return StepResult::new(StepStatus::Stop, prov);
+                                    return StepResult::new(StepOutcome::Stop, prov);
                                 }
                                 let deadline = ctx
                                     .clock
                                     .now()
                                     .saturating_add(Duration::from_millis(backoff));
                                 if !sleep_or_cancel(ctx, deadline, &mut cancel).await {
-                                    return StepResult::new(StepStatus::Stop, prov);
+                                    return StepResult::new(StepOutcome::Stop, prov);
                                 }
                             }
                         }
                     }
                 }
-                StepResult::new(status, prov)
+                StepResult::new(outcome, prov)
             }
         }
     })
@@ -1719,5 +1784,225 @@ mod tests {
         let requests = host.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].payload, json!({ "brightness": 0.9 }));
+    }
+
+    fn always_true_condition(then_steps: Vec<ScriptStep>) -> ScriptStep {
+        ScriptStep::Condition {
+            predicate: FilterPredicate::FieldEquals {
+                pointer: "go".to_string(),
+                value: json!(true),
+            },
+            then_steps,
+            else_steps: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_resend_unknown_outcome_inside_condition() {
+        for outcome in [
+            RequestOutcome::Reject(RejectionReason::Timeout),
+            RequestOutcome::Fail("connection dropped".to_string()),
+        ] {
+            let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+            host.mount("/den/lamp");
+            host.push_request_outcome(outcome);
+            let steps = [ScriptStep::Retry {
+                max_attempts: 2,
+                backoff_ms: 10,
+                step: Box::new(always_true_condition(vec![emit_request("/den/lamp")])),
+            }];
+
+            let result = run(&host, &steps, &trigger_event(), json!({ "go": true }), &[]).await;
+            assert_eq!(host.requests().len(), 1);
+            assert!(result
+                .traces
+                .iter()
+                .any(|t| t.kind == "retry" && t.detail.contains("outcome is unknown")));
+        }
+
+        // A definite refusal/rejection as the sole step in a Condition remains safe to retry.
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        let steps = [ScriptStep::Retry {
+            max_attempts: 2,
+            backoff_ms: 10,
+            step: Box::new(always_true_condition(vec![emit_request("/den/lamp")])),
+        }];
+        run(&host, &steps, &trigger_event(), json!({ "go": true }), &[]).await;
+        assert_eq!(host.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_resend_sequence_when_another_step_already_ran() {
+        // Failure at index > 0 after an earlier step succeeded.
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        let steps = [ScriptStep::Retry {
+            max_attempts: 2,
+            backoff_ms: 10,
+            step: Box::new(always_true_condition(vec![
+                emit_fact("/den/lamp"),
+                emit_request("/den/lamp"),
+            ])),
+        }];
+        run(&host, &steps, &trigger_event(), json!({ "go": true }), &[]).await;
+        assert_eq!(host.facts().len(), 1);
+        assert_eq!(host.requests().len(), 1);
+
+        // Safe failure at index 0 followed by a later step that ran and succeeded.
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        let steps = [ScriptStep::Retry {
+            max_attempts: 2,
+            backoff_ms: 10,
+            step: Box::new(always_true_condition(vec![
+                emit_request("/den/lamp"),
+                emit_fact("/den/lamp"),
+            ])),
+        }];
+        run(&host, &steps, &trigger_event(), json!({ "go": true }), &[]).await;
+        assert_eq!(host.requests().len(), 1);
+        assert_eq!(host.facts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_resend_unknown_or_multi_branch_parallel_failure() {
+        // Single-branch unknown failure (timeout) must not retry.
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Timeout));
+        let single = [ScriptStep::Retry {
+            max_attempts: 2,
+            backoff_ms: 10,
+            step: Box::new(ScriptStep::Parallel {
+                branches: vec![vec![emit_request("/den/lamp")]],
+            }),
+        }];
+        let result = run(&host, &single, &trigger_event(), json!({}), &[]).await;
+        assert_eq!(host.requests().len(), 1);
+        assert!(result
+            .traces
+            .iter()
+            .any(|t| t.kind == "retry" && t.detail.contains("outcome is unknown")));
+
+        // Single-branch safe failure may still retry.
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        run(&host, &single, &trigger_event(), json!({}), &[]).await;
+        assert_eq!(host.requests().len(), 2);
+
+        // Multi-branch failure with a succeeding sibling must not retry.
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.mount("/den/blind");
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        let mixed = [ScriptStep::Retry {
+            max_attempts: 2,
+            backoff_ms: 10,
+            step: Box::new(ScriptStep::Parallel {
+                branches: vec![
+                    vec![emit_request("/den/lamp")],
+                    vec![emit_fact("/den/blind")],
+                ],
+            }),
+        }];
+        run(&host, &mixed, &trigger_event(), json!({}), &[]).await;
+        assert_eq!(host.requests().len(), 1);
+        assert_eq!(host.facts().len(), 1);
+
+        // Multi-branch failure where every branch failed safely still does not retry.
+        let host = FakeHost::new(Arc::new(VirtualFlowClock::new()));
+        host.mount("/den/lamp");
+        host.mount("/den/blind");
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        host.push_request_outcome(RequestOutcome::Reject(RejectionReason::Denied {
+            detail: "policy".to_string(),
+        }));
+        let both_failed = [ScriptStep::Retry {
+            max_attempts: 2,
+            backoff_ms: 10,
+            step: Box::new(ScriptStep::Parallel {
+                branches: vec![
+                    vec![emit_request("/den/lamp")],
+                    vec![emit_request("/den/blind")],
+                ],
+            }),
+        }];
+        run(&host, &both_failed, &trigger_event(), json!({}), &[]).await;
+        assert_eq!(host.requests().len(), 2);
+    }
+
+    #[test]
+    fn seq_and_par_accumulators_preserve_retryability_invariants() {
+        use Retryability::{Safe, Unknown};
+        assert_eq!(
+            SeqAcc::Empty.step(StepOutcome::Refused(Safe)),
+            ControlFlow::Break(StepOutcome::Refused(Safe))
+        );
+        assert_eq!(
+            SeqAcc::Ok.step(StepOutcome::Refused(Safe)),
+            ControlFlow::Break(StepOutcome::Refused(Unknown))
+        );
+        assert_eq!(
+            SeqAcc::Failed(Safe).step(StepOutcome::Ok),
+            ControlFlow::Continue(SeqAcc::Failed(Unknown))
+        );
+        assert_eq!(
+            SeqAcc::Empty.step(StepOutcome::Failed(Safe)),
+            ControlFlow::Continue(SeqAcc::Failed(Safe))
+        );
+        assert_eq!(
+            SeqAcc::Failed(Safe).step(StepOutcome::Stop),
+            ControlFlow::Break(StepOutcome::Stop)
+        );
+
+        assert_eq!(
+            ParAcc::Empty.step(StepOutcome::Failed(Safe)).finish(),
+            StepOutcome::Failed(Safe)
+        );
+        assert_eq!(
+            ParAcc::Empty
+                .step(StepOutcome::Ok)
+                .step(StepOutcome::Failed(Safe))
+                .finish(),
+            StepOutcome::Failed(Unknown)
+        );
+        assert_eq!(
+            ParAcc::Empty
+                .step(StepOutcome::Failed(Safe))
+                .step(StepOutcome::Ok)
+                .finish(),
+            StepOutcome::Failed(Unknown)
+        );
+        assert_eq!(
+            ParAcc::Empty
+                .step(StepOutcome::Refused(Safe))
+                .step(StepOutcome::Failed(Safe))
+                .finish(),
+            StepOutcome::Refused(Unknown)
+        );
+        assert_eq!(
+            ParAcc::Empty
+                .step(StepOutcome::Refused(Safe))
+                .step(StepOutcome::Stop)
+                .finish(),
+            StepOutcome::Stop
+        );
     }
 }
