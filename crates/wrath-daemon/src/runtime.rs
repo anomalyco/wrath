@@ -1429,12 +1429,7 @@ impl DaemonRuntime {
         let mut restore_report = restore_state_into_bus(state_store.as_ref(), bus.as_ref())?;
         // From here on every id a device is given, or loses, is kept as it happens, so a
         // device has the same id after a restart, a crash or a restore from a backup.
-        bus.paths().set_identity_journal(
-            Arc::clone(&state_store) as Arc<dyn wrath_core::IdentityJournal>
-        );
-        bus.paths().set_mount_journal(
-            Arc::clone(&state_store) as Arc<dyn wrath_core::MountJournal>
-        );
+        bus.paths().set_path_journal(Arc::clone(&state_store));
         bootstrap_root_grants(&bus)?;
         // The owner sees every device the moment it appears, locks and alarms included: asking
         // the owner to approve their own look would only ever hide it. Acting on a new lock

@@ -28,7 +28,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use wrath_adapter_flow::{FlowSpec, SceneSpec};
 use wrath_adapter_sdk::wrath_core::{
-    CoreError, Grant, IdentityJournal, KnownThing, MountJournal, Path, PathTree, PrincipalId,
+    CoreError, Grant, IdentityJournal, KnownThing, MountJournal, Path, PathJournal, PathTree,
+    PrincipalId,
     SchemaName, ThingId, ThingRecord,
 };
 use uuid::Uuid;
@@ -229,35 +230,7 @@ impl StateStore {
     /// Keeps `known` as the identity of `path`, or forgets the path's identity on `None`.
     pub fn record_identity(&self, path: &Path, known: Option<&KnownThing>) -> Result<(), CoreError> {
         let conn = self.conn.lock();
-        match known {
-            Some(known) => conn
-                .execute(
-                    "INSERT INTO thing_identities (path, thing_uuid, generation, owner, since, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(path) DO UPDATE SET
-                         thing_uuid = excluded.thing_uuid,
-                         generation = excluded.generation,
-                         owner = excluded.owner,
-                         since = excluded.since,
-                         updated_at = excluded.updated_at",
-                    params![
-                        path.as_str(),
-                        known.thing_id.id.to_string(),
-                        generation_to_db(known.thing_id)?,
-                        known.owner.as_ref().map(PrincipalId::as_str),
-                        known.since.to_rfc3339(),
-                        Utc::now().to_rfc3339(),
-                    ],
-                )
-                .map(|_| ()),
-            None => conn
-                .execute(
-                    "DELETE FROM thing_identities WHERE path = ?1",
-                    params![path.as_str()],
-                )
-                .map(|_| ()),
-        }
-        .map_err(|e| CoreError::Adapter(format!("failed to keep a Thing identity: {e}")))
+        write_identity(&conn, path, known)
     }
 
     /// Called serially by the household writer after it checks owner access.
@@ -342,27 +315,57 @@ impl StateStore {
 
     /// Inserts or replaces the persisted mount for a runtime [`ThingRecord`].
     pub fn upsert_thing_record(&self, rec: &ThingRecord) -> Result<(), CoreError> {
-        self.upsert_thing_mount(&PersistedThingMount {
-            thing_id: rec.thing_id,
-            primary_path: rec.primary_path.clone(),
-            aliases: rec.aliases.iter().filter(|path| is_device_path(path)).cloned().collect(),
-            schemas_emitted: rec.schemas_emitted.clone(),
-            schemas_accepted: rec.schemas_accepted.clone(),
-            owner: rec.owner.clone(),
-            created_at: rec.created_at,
-        })
+        self.upsert_thing_mount(&persisted_mount_from_record(rec))
     }
 
     /// Removes the mount whose primary path is `primary_path`, returning whether a row existed.
     pub fn remove_thing_mount(&self, primary_path: &Path) -> Result<bool, CoreError> {
         let conn = self.conn.lock();
-        let removed = conn
-            .execute(
-                "DELETE FROM thing_mounts WHERE primary_path = ?1",
-                params![primary_path.as_str()],
-            )
-            .map_err(|e| CoreError::Adapter(format!("failed to remove Thing mount: {e}")))?;
-        Ok(removed > 0)
+        delete_thing_mount(&conn, primary_path)
+    }
+
+    /// Atomically persists `promoted` at its new primary path (when it is an owned device path)
+    /// and removes any saved mount at `evicted` inside a single SQLite transaction.
+    pub fn promote_thing_record(
+        &self,
+        evicted: &Path,
+        promoted: &ThingRecord,
+    ) -> Result<(), CoreError> {
+        self.promote_thing_in_tx(evicted, promoted, None)
+    }
+
+    fn promote_thing_in_tx(
+        &self,
+        evicted: &Path,
+        promoted: &ThingRecord,
+        promoted_identity: Option<&KnownThing>,
+    ) -> Result<(), CoreError> {
+        let save_promoted = promoted.owner.is_some() && is_device_path(&promoted.primary_path);
+        let remove_evicted =
+            is_device_path(evicted) && (!save_promoted || evicted != &promoted.primary_path);
+        if !save_promoted && !remove_evicted && promoted_identity.is_none() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| CoreError::Adapter(format!("failed to begin promote transaction: {e}")))?;
+        if save_promoted {
+            write_thing_mount(&tx, &persisted_mount_from_record(promoted))?;
+        }
+        if remove_evicted {
+            delete_thing_mount(&tx, evicted)?;
+        }
+        if let Some(identity) = promoted_identity {
+            if evicted != &promoted.primary_path {
+                write_identity(&tx, evicted, None)?;
+            }
+            write_identity(&tx, &promoted.primary_path, Some(identity))?;
+        }
+        tx.commit().map_err(|e| {
+            CoreError::Adapter(format!("failed to commit promote transaction: {e}"))
+        })?;
+        Ok(())
     }
 
     /// Looks up the persisted mount mounted at `path`.
@@ -911,31 +914,107 @@ impl StateStore {
 }
 
 /// Keeps every identity the hub learns or forgets, as it happens, so a device has the same id
-/// after a restart. A write that fails is logged: the device keeps its id until the hub stops.
+/// after a restart. A write that fails is logged and returned so callers that require durable
+/// deletion can fail closed.
 impl IdentityJournal for StateStore {
-    fn record(&self, path: &Path, known: Option<&KnownThing>) {
-        if let Err(err) = self.record_identity(path, known) {
+    fn record(&self, path: &Path, known: Option<&KnownThing>) -> Result<(), CoreError> {
+        let result = self.record_identity(path, known);
+        if let Err(err) = &result {
             tracing::warn!(path = %path, error = %err, "could not keep a device's id");
         }
+        result
     }
 }
 
 impl MountJournal for StateStore {
-    fn record_mount(&self, record: &ThingRecord) {
+    fn record_mount(&self, record: &ThingRecord) -> Result<(), CoreError> {
         if record.owner.is_some() && is_device_path(&record.primary_path) {
             if let Err(error) = self.upsert_thing_record(record) {
                 tracing::warn!(path = %record.primary_path, %error, "could not save the device path");
+                return Err(error);
             }
         }
+        Ok(())
     }
 
-    fn remove_mount(&self, path: &Path) {
+    fn remove_mount(&self, path: &Path) -> Result<(), CoreError> {
         if is_device_path(path) {
             if let Err(error) = self.remove_thing_mount(path) {
                 tracing::warn!(%path, %error, "could not remove the saved device path");
+                return Err(error);
             }
         }
+        Ok(())
     }
+
+    fn promote_mount(&self, evicted: &Path, promoted: &ThingRecord) -> Result<(), CoreError> {
+        if let Err(error) = self.promote_thing_record(evicted, promoted) {
+            tracing::warn!(
+                from = %evicted,
+                to = %promoted.primary_path,
+                %error,
+                "could not move the saved device path"
+            );
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl PathJournal for StateStore {
+    fn promote(
+        &self,
+        evicted: &Path,
+        promoted: &ThingRecord,
+        promoted_identity: &KnownThing,
+    ) -> Result<(), CoreError> {
+        if let Err(error) = self.promote_thing_in_tx(evicted, promoted, Some(promoted_identity)) {
+            tracing::warn!(
+                from = %evicted,
+                to = %promoted.primary_path,
+                %error,
+                "could not move the saved device path and id"
+            );
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+fn write_identity(
+    conn: &Connection,
+    path: &Path,
+    known: Option<&KnownThing>,
+) -> Result<(), CoreError> {
+    match known {
+        Some(known) => conn
+            .execute(
+                "INSERT INTO thing_identities (path, thing_uuid, generation, owner, since, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(path) DO UPDATE SET
+                     thing_uuid = excluded.thing_uuid,
+                     generation = excluded.generation,
+                     owner = excluded.owner,
+                     since = excluded.since,
+                     updated_at = excluded.updated_at",
+                params![
+                    path.as_str(),
+                    known.thing_id.id.to_string(),
+                    generation_to_db(known.thing_id)?,
+                    known.owner.as_ref().map(PrincipalId::as_str),
+                    known.since.to_rfc3339(),
+                    Utc::now().to_rfc3339(),
+                ],
+            )
+            .map(|_| ()),
+        None => conn
+            .execute(
+                "DELETE FROM thing_identities WHERE path = ?1",
+                params![path.as_str()],
+            )
+            .map(|_| ()),
+    }
+    .map_err(|e| CoreError::Adapter(format!("failed to keep a Thing identity: {e}")))
 }
 
 const SELECT_MOUNT: &str = "SELECT primary_path, thing_uuid, generation, aliases_json,
@@ -943,6 +1022,33 @@ const SELECT_MOUNT: &str = "SELECT primary_path, thing_uuid, generation, aliases
 
 const SELECT_PRINCIPAL: &str = "SELECT principal_id, role, display_name, kind,
     subscriber_class, token_hash, revoked, created_at, updated_at FROM principals";
+
+fn persisted_mount_from_record(rec: &ThingRecord) -> PersistedThingMount {
+    PersistedThingMount {
+        thing_id: rec.thing_id,
+        primary_path: rec.primary_path.clone(),
+        aliases: rec
+            .aliases
+            .iter()
+            .filter(|path| is_device_path(path))
+            .cloned()
+            .collect(),
+        schemas_emitted: rec.schemas_emitted.clone(),
+        schemas_accepted: rec.schemas_accepted.clone(),
+        owner: rec.owner.clone(),
+        created_at: rec.created_at,
+    }
+}
+
+fn delete_thing_mount(conn: &Connection, primary_path: &Path) -> Result<bool, CoreError> {
+    let removed = conn
+        .execute(
+            "DELETE FROM thing_mounts WHERE primary_path = ?1",
+            params![primary_path.as_str()],
+        )
+        .map_err(|e| CoreError::Adapter(format!("failed to remove Thing mount: {e}")))?;
+    Ok(removed > 0)
+}
 
 fn write_thing_mount(conn: &Connection, mount: &PersistedThingMount) -> Result<(), CoreError> {
     conn.execute(
