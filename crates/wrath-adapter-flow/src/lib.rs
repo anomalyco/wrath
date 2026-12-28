@@ -54,10 +54,11 @@ pub use timing::{
     LATE_RUN_WINDOW_MINUTES, ROUTINE_RUN_SCHEMA,
 };
 pub use eval::{
-    apply_transform, apply_transform_at_elapsed, apply_transform_at_instant, build_derived_events,
-    evaluate_predicate, evaluate_predicate_on_payload, evaluate_predicates, render_string_template,
-    render_template, resolve_field, BoundedLru, BuiltOutputs, FlowRuntimeState, TransformOutcome,
-    MAX_COALESCE_ENTRY_BYTES, MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
+    apply_continuation_at_elapsed, apply_transform, apply_transform_at_elapsed,
+    apply_transform_at_instant, build_derived_events, evaluate_predicate,
+    evaluate_predicate_on_payload, evaluate_predicates, render_string_template, render_template,
+    resolve_field, BoundedLru, BuiltOutputs, ContinuationStep, DeferredKey, FlowRuntimeState,
+    StepPath, TransformOutcome, MAX_COALESCE_ENTRY_BYTES, MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
 };
 pub use toggle::{
     device_toggle_request_schema_name, device_toggle_response_schema_name, DeviceToggleRequest,
@@ -844,7 +845,7 @@ struct TickWatch {
 }
 
 struct HoldCompletion {
-    step_idx: usize,
+    step_path: StepPath,
     group_key: String,
     retrigger: bool,
 }
@@ -854,7 +855,7 @@ struct DeferredEntry {
     trigger: Event,
     payload: Value,
     provenance: Provenance,
-    remaining_steps: Vec<TransformSpec>,
+    remaining_steps: Vec<ContinuationStep>,
     hold: Option<HoldCompletion>,
 }
 
@@ -2225,7 +2226,7 @@ struct ScriptRunRequest {
     due: Option<DueRun>,
     payload: Value,
     provenance: Provenance,
-    remaining_steps: Vec<TransformSpec>,
+    remaining_steps: Vec<ContinuationStep>,
 }
 
 /// Outcome of applying a Flow's [`ExecutionMode`] to a new trigger.
@@ -2359,11 +2360,8 @@ fn spawn_script_run(
                 Some((outcome.payload.clone(), outcome.provenance))
             } else {
                 let mut state = FlowRuntimeState::new();
-                let tail = TransformSpec::Pipeline {
-                    steps: request.remaining_steps.clone(),
-                };
-                match apply_transform_at_elapsed(
-                    &tail,
+                match apply_continuation_at_elapsed(
+                    &request.remaining_steps,
                     &mut state,
                     &request.trigger,
                     outcome.payload.clone(),
@@ -2576,7 +2574,7 @@ async fn run_flow_loop(
     }
     let time_routine = timing::is_time_routine(&spec);
     let mut state = FlowRuntimeState::new();
-    let mut deferred: HashMap<String, DeferredEntry> = HashMap::new();
+    let mut deferred: HashMap<DeferredKey, DeferredEntry> = HashMap::new();
     let mode = spec.trigger_route.execution_mode;
     // The runs in progress of the routine this one replaces by another name, or none.
     let CarriedRuns { mut active_runs, mut queued_runs, mut run_tasks } = carried;
@@ -2622,161 +2620,63 @@ async fn run_flow_loop(
                 }
             } => {
                 let now = clock.now();
-                let due_keys: Vec<String> = deferred
+                let due_keys: Vec<DeferredKey> = deferred
                     .iter()
                     .filter(|(_, entry)| entry.deadline <= now)
                     .map(|(k, _)| k.clone())
                     .collect();
                 for key in due_keys {
-                    if let Some(entry) = deferred.remove(&key) {
-                        // Keep the original event for causality, but check the window and sun at fire time.
-                        let fired_at = chrono::Utc::now();
-                        if let Some(hold) = entry.hold {
-                            if hold.retrigger {
-                                state.reset_hold_idle(hold.step_idx, &hold.group_key);
-                            } else {
-                                state.mark_hold_fired(hold.step_idx, &hold.group_key);
-                            }
-                        }
-                        let resolved = if entry.remaining_steps.is_empty() {
-                            Some((entry.payload, entry.provenance))
-                        } else {
-                            let tail = TransformSpec::Pipeline {
-                                steps: entry.remaining_steps,
-                            };
-                            match apply_transform_at_elapsed(
-                                &tail,
-                                &mut state,
-                                &entry.trigger,
-                                entry.payload,
-                                entry.provenance,
-                                now,
-                                &shared.zone,
-                            ) {
-                                TransformOutcome::Emit { payload, provenance } => {
-                                    Some((payload, provenance))
-                                }
-                                TransformOutcome::Suppressed => None,
-                                TransformOutcome::Deferred {
-                                    key: nested_key,
-                                    delay_ms,
-                                    payload,
-                                    provenance,
-                                    remaining_steps,
-                                } => {
-                                    insert_deferred_bounded(
-                                        &mut deferred,
-                                        nested_key,
-                                        DeferredEntry {
-                                            deadline: now.saturating_add(Duration::from_millis(delay_ms)),
-                                            trigger: entry.trigger.clone(),
-                                            payload,
-                                            provenance,
-                                            remaining_steps,
-                                            hold: None,
-                                        },
-                                    );
-                                    None
-                                }
-                                TransformOutcome::HoldArmed {
-                                    key: nested_key,
-                                    step_idx,
-                                    group_key,
-                                    retrigger,
-                                    delay_ms,
-                                    payload,
-                                    provenance,
-                                    remaining_steps,
-                                } => {
-                                    insert_deferred_bounded(
-                                        &mut deferred,
-                                        nested_key,
-                                        DeferredEntry {
-                                            deadline: now.saturating_add(Duration::from_millis(delay_ms)),
-                                            trigger: entry.trigger.clone(),
-                                            payload,
-                                            provenance,
-                                            remaining_steps,
-                                            hold: Some(HoldCompletion {
-                                                step_idx,
-                                                group_key,
-                                                retrigger,
-                                            }),
-                                        },
-                                    );
-                                    None
-                                }
-                                TransformOutcome::HoldRefreshed {
-                                    key: nested_key,
-                                    payload,
-                                    provenance,
-                                } => {
-                                    if let Some(existing) = deferred.get_mut(&nested_key) {
-                                        existing.provenance =
-                                            provenance.merge_parent(&existing.provenance);
-                                        existing.payload = payload;
-                                        existing.trigger = entry.trigger.clone();
-                                    }
-                                    None
-                                }
-                                TransformOutcome::HoldCancelled { key: nested_key } => {
-                                    deferred.remove(&nested_key);
-                                    None
-                                }
-                                TransformOutcome::Script {
-                                    steps,
-                                    payload,
-                                    provenance,
-                                    remaining_steps,
-                                } => {
-                                    if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger, fired_at).await {
-                                        continue;
-                                    }
-                                    let _ = admit_or_queue_script_run(
-                                        &ctx,
-                                        &stats,
-                                        &request_semaphore,
-                                        &clock,
-                                        &shared,
-                                        &stop_why,
-                                        &spec,
-                                        install_provenance,
-                                        mode,
-                                        &mut active_runs,
-                                        &mut queued_runs,
-                                        &mut run_tasks,
-                                        ScriptRunRequest {
-                                            steps,
-                                            trigger: entry.trigger.clone(),
-                                            for_caller: false,
-                                            record: true,
-                                            due: None,
-                                            payload,
-                                            provenance,
-                                            remaining_steps,
-                                        },
-                                    );
-                                    None
-                                }
-                            }
-                        };
-                        if let Some((payload, transform_prov)) = resolved {
-                            if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger, fired_at).await {
-                                continue;
-                            }
+                    let Some((trigger, ready)) =
+                        step_due_deferred(&mut deferred, &mut state, &key, now, &shared.zone)
+                    else {
+                        continue;
+                    };
+                    // Keep the original event for causality, but check the window and sun at fire time.
+                    let fired_at = chrono::Utc::now();
+                    if skipped_for_conditions(&ctx, &shared, &stats, &spec, &trigger, fired_at).await {
+                        continue;
+                    }
+                    match ready {
+                        ReadyOutcome::Emit { payload, provenance: transform_prov } => {
                             let unresolved = dispatch_outputs(
                                 &ctx,
                                 &stats,
                                 &request_semaphore,
                                 &spec,
-                                &entry.trigger,
+                                &trigger,
                                 false,
                                 &payload,
                                 install_provenance,
                                 transform_prov,
-                                Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: entry.trigger.id }),
+                                Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: trigger.id }),
                             );
-                            shared.record(&spec, Some(entry.trigger.id), run_record(&shared.zone, &spec, &entry.trigger, &unresolved, None, None)).await;
+                            shared.record(&spec, Some(trigger.id), run_record(&shared.zone, &spec, &trigger, &unresolved, None, None)).await;
+                        }
+                        ReadyOutcome::Script { steps, payload, provenance, remaining_steps } => {
+                            let _ = admit_or_queue_script_run(
+                                &ctx,
+                                &stats,
+                                &request_semaphore,
+                                &clock,
+                                &shared,
+                                &stop_why,
+                                &spec,
+                                install_provenance,
+                                mode,
+                                &mut active_runs,
+                                &mut queued_runs,
+                                &mut run_tasks,
+                                ScriptRunRequest {
+                                    steps,
+                                    trigger,
+                                    for_caller: false,
+                                    record: true,
+                                    due: None,
+                                    payload,
+                                    provenance,
+                                    remaining_steps,
+                                },
+                            );
                         }
                     }
                 }
@@ -2901,11 +2801,9 @@ async fn run_flow_loop(
                     now,
                     &shared.zone,
                 );
-                match outcome {
-                    TransformOutcome::Emit {
-                        payload,
-                        provenance: transform_prov,
-                    } => {
+                match apply_deferred_outcome(&mut deferred, &mut state, outcome, &incoming, now) {
+                    None => {}
+                    Some(ReadyOutcome::Emit { payload, provenance: transform_prov }) => {
                         if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming, timing::time_of(&incoming)).await || stop_why.borrow().is_some() {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
@@ -2926,85 +2824,7 @@ async fn run_flow_loop(
                         );
                         shared.record(&spec, Some(incoming.id), run_record(&shared.zone, &spec, &incoming, &unresolved, None, None)).await;
                     }
-                    TransformOutcome::Suppressed => {}
-                    TransformOutcome::Deferred {
-                        key,
-                        delay_ms,
-                        payload,
-                        provenance,
-                        remaining_steps,
-                    } => {
-                        // Preserve any accumulated taint across superseded buffered entries
-                        // for the same debounce key.
-                        let merged_prov = deferred
-                            .get(&key)
-                            .map(|prev| provenance.merge_parent(&prev.provenance))
-                            .unwrap_or(provenance);
-                        insert_deferred_bounded(
-                            &mut deferred,
-                            key,
-                            DeferredEntry {
-                                deadline: now.saturating_add(Duration::from_millis(delay_ms)),
-                                trigger: incoming,
-                                payload,
-                                provenance: merged_prov,
-                                remaining_steps,
-                                hold: None,
-                            },
-                        );
-                    }
-                    TransformOutcome::HoldArmed {
-                        key,
-                        step_idx,
-                        group_key,
-                        retrigger,
-                        delay_ms,
-                        payload,
-                        provenance,
-                        remaining_steps,
-                    } => {
-                        let merged_prov = deferred
-                            .get(&key)
-                            .map(|prev| provenance.merge_parent(&prev.provenance))
-                            .unwrap_or(provenance);
-                        insert_deferred_bounded(
-                            &mut deferred,
-                            key,
-                            DeferredEntry {
-                                deadline: now.saturating_add(Duration::from_millis(delay_ms)),
-                                trigger: incoming,
-                                payload,
-                                provenance: merged_prov,
-                                remaining_steps,
-                                hold: Some(HoldCompletion {
-                                    step_idx,
-                                    group_key,
-                                    retrigger,
-                                }),
-                            },
-                        );
-                    }
-                    TransformOutcome::HoldRefreshed {
-                        key,
-                        payload,
-                        provenance,
-                    } => {
-                        // Preserve the original hold deadline while accumulating monotonic taint.
-                        if let Some(existing) = deferred.get_mut(&key) {
-                            existing.provenance = provenance.merge_parent(&existing.provenance);
-                            existing.payload = payload;
-                            existing.trigger = incoming;
-                        }
-                    }
-                    TransformOutcome::HoldCancelled { key } => {
-                        deferred.remove(&key);
-                    }
-                    TransformOutcome::Script {
-                        steps,
-                        payload,
-                        provenance,
-                        remaining_steps,
-                    } => {
+                    Some(ReadyOutcome::Script { steps, payload, provenance, remaining_steps }) => {
                         if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming, timing::time_of(&incoming)).await {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
@@ -3080,18 +2900,153 @@ async fn run_flow_loop(
     Stopped { cut_short, interrupted, carried: None }
 }
 
+#[derive(Debug)]
+enum ReadyOutcome {
+    Emit {
+        payload: Value,
+        provenance: Provenance,
+    },
+    Script {
+        steps: Vec<ScriptStep>,
+        payload: Value,
+        provenance: Provenance,
+        remaining_steps: Vec<ContinuationStep>,
+    },
+}
+
+fn apply_deferred_outcome(
+    deferred: &mut HashMap<DeferredKey, DeferredEntry>,
+    state: &mut FlowRuntimeState,
+    outcome: TransformOutcome,
+    trigger: &Event,
+    now: Duration,
+) -> Option<ReadyOutcome> {
+    match outcome {
+        TransformOutcome::Emit { payload, provenance } => {
+            Some(ReadyOutcome::Emit { payload, provenance })
+        }
+        TransformOutcome::Suppressed => None,
+        TransformOutcome::Deferred { key, delay_ms, payload, provenance, remaining_steps } => {
+            insert_deferred_bounded(
+                deferred,
+                state,
+                key,
+                DeferredEntry {
+                    deadline: now.saturating_add(Duration::from_millis(delay_ms)),
+                    trigger: trigger.clone(),
+                    payload,
+                    provenance,
+                    remaining_steps,
+                    hold: None,
+                },
+            );
+            None
+        }
+        TransformOutcome::HoldArmed {
+            key,
+            step_path,
+            group_key,
+            retrigger,
+            delay_ms,
+            payload,
+            provenance,
+            remaining_steps,
+        } => {
+            insert_deferred_bounded(
+                deferred,
+                state,
+                key,
+                DeferredEntry {
+                    deadline: now.saturating_add(Duration::from_millis(delay_ms)),
+                    trigger: trigger.clone(),
+                    payload,
+                    provenance,
+                    remaining_steps,
+                    hold: Some(HoldCompletion { step_path, group_key, retrigger }),
+                },
+            );
+            None
+        }
+        TransformOutcome::HoldRefreshed { key, payload, provenance } => {
+            // Preserve the original hold deadline while accumulating monotonic taint.
+            if let Some(existing) = deferred.get_mut(&key) {
+                existing.provenance = provenance.merge_parent(&existing.provenance);
+                existing.payload = payload;
+                existing.trigger = trigger.clone();
+            }
+            None
+        }
+        TransformOutcome::HoldCancelled { keys } => {
+            for key in keys {
+                deferred.remove(&key);
+            }
+            None
+        }
+        TransformOutcome::Script { steps, payload, provenance, remaining_steps } => {
+            Some(ReadyOutcome::Script { steps, payload, provenance, remaining_steps })
+        }
+    }
+}
+
+fn step_due_deferred(
+    deferred: &mut HashMap<DeferredKey, DeferredEntry>,
+    state: &mut FlowRuntimeState,
+    key: &DeferredKey,
+    now: Duration,
+    zone: &HomeZone,
+) -> Option<(Event, ReadyOutcome)> {
+    // Recheck the deadline: an earlier due entry in the same tick may have rescheduled this key.
+    if deferred.get(key)?.deadline > now {
+        return None;
+    }
+    let entry = deferred.remove(key)?;
+    if let Some(hold) = entry.hold {
+        if hold.retrigger {
+            state.reset_hold_idle(&hold.step_path, &hold.group_key);
+        } else {
+            state.mark_hold_fired(&hold.step_path, &hold.group_key);
+        }
+    } else if let DeferredKey::Debounce(step_path, group_key) = key {
+        // Downstream ancestry is already stamped onto `entry.remaining_steps`; release this slot
+        // before resuming so a chained debounce does not count the completed timer.
+        state.release_debounce(step_path, group_key);
+    }
+    let ready = if entry.remaining_steps.is_empty() {
+        Some(ReadyOutcome::Emit { payload: entry.payload, provenance: entry.provenance })
+    } else {
+        let outcome = apply_continuation_at_elapsed(
+            &entry.remaining_steps,
+            state,
+            &entry.trigger,
+            entry.payload,
+            entry.provenance,
+            now,
+            zone,
+        );
+        apply_deferred_outcome(deferred, state, outcome, &entry.trigger, now)
+    }?;
+    Some((entry.trigger, ready))
+}
+
 fn insert_deferred_bounded(
-    deferred: &mut HashMap<String, DeferredEntry>,
-    key: String,
-    entry: DeferredEntry,
+    deferred: &mut HashMap<DeferredKey, DeferredEntry>,
+    state: &mut FlowRuntimeState,
+    key: DeferredKey,
+    mut entry: DeferredEntry,
 ) {
-    if !deferred.contains_key(&key) && deferred.len() >= MAX_STATE_KEYS {
+    // Preserve accumulated taint across superseded buffered entries for the same key.
+    if let Some(prev) = deferred.get(&key) {
+        entry.provenance = entry.provenance.merge_parent(&prev.provenance);
+    } else if deferred.len() >= MAX_STATE_KEYS {
         if let Some(oldest_key) = deferred
             .iter()
             .min_by_key(|(_, e)| e.deadline)
             .map(|(k, _)| k.clone())
         {
             deferred.remove(&oldest_key);
+            if let DeferredKey::Debounce(step_path, group_key) = &oldest_key {
+                state.release_debounce(step_path, group_key);
+            }
         }
     }
     deferred.insert(key, entry);
@@ -4756,4 +4711,525 @@ async fn dispatch_scene_activation(
         }
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_fact(thing_id: ThingId, payload: Value, origin: Origin) -> Event {
+        Event::fact(
+            thing_id,
+            Path::new("/sensors/door").unwrap(),
+            SchemaName::parse("contact@1").unwrap(),
+            payload,
+            PrincipalId::root(),
+            origin,
+        )
+    }
+
+    fn nested_trailing_debounce(first_ms: u64, second_ms: u64) -> TransformSpec {
+        TransformSpec::Pipeline {
+            steps: vec![
+                TransformSpec::Debounce {
+                    window_ms: first_ms,
+                    key_pointer: None,
+                    mode: DebounceMode::Trailing,
+                },
+                TransformSpec::Debounce {
+                    window_ms: second_ms,
+                    key_pointer: None,
+                    mode: DebounceMode::Trailing,
+                },
+            ],
+        }
+    }
+
+    fn feed(
+        spec: &TransformSpec,
+        state: &mut FlowRuntimeState,
+        deferred: &mut HashMap<DeferredKey, DeferredEntry>,
+        event: &Event,
+        at_ms: u64,
+    ) -> Option<ReadyOutcome> {
+        let now = Duration::from_millis(at_ms);
+        let outcome = apply_transform_at_elapsed(
+            spec,
+            state,
+            event,
+            event.payload.clone(),
+            event.provenance(),
+            now,
+            &HomeZone::System,
+        );
+        apply_deferred_outcome(deferred, state, outcome, event, now)
+    }
+
+    #[test]
+    fn nested_trailing_debounce_merges_provenance_on_continuation() {
+        let spec = nested_trailing_debounce(100, 500);
+        let sensor = ThingId::mint();
+        let group = sensor.to_string();
+        let key_a = DeferredKey::Debounce(StepPath::root().child(0), group.clone());
+        let key_b = DeferredKey::Debounce(StepPath::root().child(1), group);
+        let mut state = FlowRuntimeState::new();
+        let mut deferred = HashMap::new();
+
+        let tainted = test_fact(sensor, json!({ "seq": 1 }), Origin::ExternalUntrusted);
+        let clean = test_fact(sensor, json!({ "seq": 2 }), Origin::Adapter);
+
+        assert!(feed(&spec, &mut state, &mut deferred, &tainted, 0).is_none());
+        assert_eq!(deferred[&key_a].deadline, Duration::from_millis(100));
+
+        // t=100ms: A fires and schedules B for 600ms carrying external taint.
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(100), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(600));
+        assert!(deferred[&key_b].provenance.tainted_by_external);
+
+        // t=200ms: clean input schedules A for 300ms.
+        assert!(feed(&spec, &mut state, &mut deferred, &clean, 200).is_none());
+        assert_eq!(deferred[&key_a].deadline, Duration::from_millis(300));
+
+        // t=300ms: A's continuation replaces B (now due at 800ms) while preserving prior taint.
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(300), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(800));
+        assert!(deferred[&key_b].provenance.tainted_by_external);
+
+        // t=800ms: B emits the latest payload with merged taint.
+        match step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(800), &HomeZone::System) {
+            Some((_, ReadyOutcome::Emit { payload, provenance })) => {
+                assert_eq!(payload, json!({ "seq": 2 }));
+                assert_eq!(provenance.origin, Origin::Adapter);
+                assert!(provenance.tainted_by_external);
+            }
+            other => panic!("expected merged Emit at 800ms, got {other:?}"),
+        }
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn due_key_snapshot_rechecks_deadline_in_both_orders() {
+        let spec = nested_trailing_debounce(100, 500);
+        let sensor = ThingId::mint();
+        let group = sensor.to_string();
+        let key_a = DeferredKey::Debounce(StepPath::root().child(0), group.clone());
+        let key_b = DeferredKey::Debounce(StepPath::root().child(1), group);
+        let first = test_fact(sensor, json!({ "seq": 1 }), Origin::ExternalUntrusted);
+        let second = test_fact(sensor, json!({ "seq": 2 }), Origin::Adapter);
+
+        let setup = || {
+            let mut state = FlowRuntimeState::new();
+            let mut deferred = HashMap::new();
+            assert!(feed(&spec, &mut state, &mut deferred, &first, 0).is_none());
+            assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(100), &HomeZone::System).is_none());
+            assert!(feed(&spec, &mut state, &mut deferred, &second, 500).is_none());
+            assert_eq!(deferred[&key_a].deadline, Duration::from_millis(600));
+            assert_eq!(deferred[&key_b].deadline, Duration::from_millis(600));
+            (state, deferred)
+        };
+
+        // Order [A, B]: A reschedules B for 1100ms; cached B must NOT fire early at 600ms.
+        {
+            let (mut state, mut deferred) = setup();
+            let mut emitted_at_600 = Vec::new();
+            for key in [&key_a, &key_b] {
+                if let Some((_, ready)) = step_due_deferred(&mut deferred, &mut state, key, Duration::from_millis(600), &HomeZone::System) {
+                    emitted_at_600.push(ready);
+                }
+            }
+            assert!(emitted_at_600.is_empty(), "replacement B fired early: {emitted_at_600:?}");
+            assert!(!deferred.contains_key(&key_a));
+            assert_eq!(deferred[&key_b].deadline, Duration::from_millis(1_100));
+            assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(1_099), &HomeZone::System).is_none());
+            match step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(1_100), &HomeZone::System) {
+                Some((_, ReadyOutcome::Emit { payload, provenance })) => {
+                    assert_eq!(payload, json!({ "seq": 2 }));
+                    assert!(provenance.tainted_by_external);
+                }
+                other => panic!("expected replacement Emit at 1100ms, got {other:?}"),
+            }
+            assert!(deferred.is_empty());
+        }
+
+        // Order [B, A]: B fires seq 1 at 600ms; A then schedules a fresh B for 1100ms.
+        {
+            let (mut state, mut deferred) = setup();
+            let mut emitted_at_600 = Vec::new();
+            for key in [&key_b, &key_a] {
+                if let Some((_, ready)) = step_due_deferred(&mut deferred, &mut state, key, Duration::from_millis(600), &HomeZone::System) {
+                    emitted_at_600.push(ready);
+                }
+            }
+            assert_eq!(emitted_at_600.len(), 1);
+            match &emitted_at_600[0] {
+                ReadyOutcome::Emit { payload, provenance } => {
+                    assert_eq!(*payload, json!({ "seq": 1 }));
+                    assert!(provenance.tainted_by_external);
+                }
+                other => panic!("expected Emit of seq 1 at 600ms, got {other:?}"),
+            }
+            assert!(!deferred.contains_key(&key_a));
+            assert_eq!(deferred[&key_b].deadline, Duration::from_millis(1_100));
+            assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(1_099), &HomeZone::System).is_none());
+            match step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(1_100), &HomeZone::System) {
+                Some((_, ReadyOutcome::Emit { payload, provenance })) => {
+                    assert_eq!(payload, json!({ "seq": 2 }));
+                    assert!(!provenance.tainted_by_external);
+                }
+                other => panic!("expected Emit of seq 2 at 1100ms, got {other:?}"),
+            }
+            assert!(deferred.is_empty());
+        }
+    }
+
+    #[test]
+    fn chained_hold_cancellation_removes_downstream_timer_and_allows_second_cycle() {
+        let hold = |duration_ms| TransformSpec::Hold {
+            predicate: Box::new(FilterPredicate::FieldEquals {
+                pointer: "open".to_string(),
+                value: json!(true),
+            }),
+            duration_ms,
+            key_pointer: None,
+            retrigger: false,
+        };
+        let spec = TransformSpec::Pipeline { steps: vec![hold(1_000), hold(2_000)] };
+        let sensor = ThingId::mint();
+        let group = sensor.to_string();
+        let key_a = DeferredKey::Hold(StepPath::root().child(0), group.clone());
+        let key_b = DeferredKey::Hold(StepPath::root().child(1), group);
+        let open = test_fact(sensor, json!({ "open": true }), Origin::Adapter);
+        let close = test_fact(sensor, json!({ "open": false }), Origin::Adapter);
+        let mut state = FlowRuntimeState::new();
+        let mut deferred = HashMap::new();
+
+        // t=0 open -> A at 1s; t=1s A fires -> B at 3s; t=1.5s close -> removes B.
+        assert!(feed(&spec, &mut state, &mut deferred, &open, 0).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(1_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(3_000));
+        assert!(feed(&spec, &mut state, &mut deferred, &close, 1_500).is_none());
+        assert!(deferred.is_empty());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(3_000), &HomeZone::System).is_none());
+
+        // First full cycle (4s -> 5s -> 7s), then close at 7.5s, then second full cycle (8s -> 9s -> 11s).
+        for start in [4_000, 8_000] {
+            assert!(feed(&spec, &mut state, &mut deferred, &open, start).is_none());
+            assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(start + 1_000), &HomeZone::System).is_none());
+            assert!(matches!(
+                step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(start + 3_000), &HomeZone::System),
+                Some((_, ReadyOutcome::Emit { .. }))
+            ));
+            assert!(feed(&spec, &mut state, &mut deferred, &close, start + 3_500).is_none());
+            assert!(deferred.is_empty());
+        }
+    }
+
+    #[test]
+    fn chained_hold_cancels_intermediate_trailing_debounce() {
+        let hold = |duration_ms| TransformSpec::Hold {
+            predicate: Box::new(FilterPredicate::FieldEquals {
+                pointer: "open".to_string(),
+                value: json!(true),
+            }),
+            duration_ms,
+            key_pointer: None,
+            retrigger: false,
+        };
+        let spec = TransformSpec::Pipeline {
+            steps: vec![
+                hold(1_000),
+                TransformSpec::Debounce {
+                    window_ms: 1_000,
+                    key_pointer: None,
+                    mode: DebounceMode::Trailing,
+                },
+                hold(2_000),
+            ],
+        };
+        let sensor = ThingId::mint();
+        let group = sensor.to_string();
+        let key_a = DeferredKey::Hold(StepPath::root().child(0), group.clone());
+        let key_d = DeferredKey::Debounce(StepPath::root().child(1), group.clone());
+        let key_b = DeferredKey::Hold(StepPath::root().child(2), group);
+        let open = test_fact(sensor, json!({ "open": true }), Origin::Adapter);
+        let close = test_fact(sensor, json!({ "open": false }), Origin::Adapter);
+        let mut state = FlowRuntimeState::new();
+        let mut deferred = HashMap::new();
+
+        // t=0 open -> A at 1s; t=1s A fires -> D at 2s; t=1.5s close -> cancels D so B never arms.
+        assert!(feed(&spec, &mut state, &mut deferred, &open, 0).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(1_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_d].deadline, Duration::from_millis(2_000));
+        assert!(feed(&spec, &mut state, &mut deferred, &close, 1_500).is_none());
+        assert!(deferred.is_empty());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_d, Duration::from_millis(2_000), &HomeZone::System).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(4_000), &HomeZone::System).is_none());
+        assert!(deferred.is_empty());
+
+        // Cancelling after D fires (at 7.5s) also removes B before its 9s deadline.
+        assert!(feed(&spec, &mut state, &mut deferred, &open, 5_000).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(6_000), &HomeZone::System).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_d, Duration::from_millis(7_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(9_000));
+        assert!(feed(&spec, &mut state, &mut deferred, &close, 7_500).is_none());
+        assert!(deferred.is_empty());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(9_000), &HomeZone::System).is_none());
+
+        // A subsequent uninterrupted cycle still emits at start + 4s.
+        assert!(feed(&spec, &mut state, &mut deferred, &open, 10_000).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(11_000), &HomeZone::System).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_d, Duration::from_millis(12_000), &HomeZone::System).is_none());
+        assert!(matches!(
+            step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(14_000), &HomeZone::System),
+            Some((_, ReadyOutcome::Emit { .. }))
+        ));
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn chained_hold_cancels_coalesced_downstream_hold_without_room() {
+        let spec = TransformSpec::Pipeline {
+            steps: vec![
+                TransformSpec::Hold {
+                    predicate: Box::new(FilterPredicate::FieldEquals {
+                        pointer: "open".to_string(),
+                        value: json!(true),
+                    }),
+                    duration_ms: 1_000,
+                    key_pointer: None,
+                    retrigger: false,
+                },
+                TransformSpec::Coalesce {
+                    key_pointer: None,
+                    fields: Vec::new(),
+                    emit_on_change_only: false,
+                },
+                TransformSpec::Hold {
+                    predicate: Box::new(FilterPredicate::FieldEquals {
+                        pointer: "open".to_string(),
+                        value: json!(true),
+                    }),
+                    duration_ms: 2_000,
+                    key_pointer: Some("room".to_string()),
+                    retrigger: false,
+                },
+            ],
+        };
+        let sensor = ThingId::mint();
+        let group = sensor.to_string();
+        let key_a = DeferredKey::Hold(StepPath::root().child(0), group.clone());
+        let key_b_kitchen = DeferredKey::Hold(StepPath::root().child(2), "kitchen".to_string());
+        let key_b_fallback = DeferredKey::Hold(StepPath::root().child(2), group);
+        let open_kitchen = test_fact(sensor, json!({ "open": true, "room": "kitchen" }), Origin::Adapter);
+        let close_no_room = test_fact(sensor, json!({ "open": false }), Origin::Adapter);
+        let open_no_room = test_fact(sensor, json!({ "open": true }), Origin::Adapter);
+        let mut state = FlowRuntimeState::new();
+        let mut deferred = HashMap::new();
+
+        // t=0 open(kitchen) -> A at 1s; t=1s A fires -> B(kitchen) at 3s; t=1.5s close(no room) cancels B(kitchen).
+        assert!(feed(&spec, &mut state, &mut deferred, &open_kitchen, 0).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(1_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b_kitchen].deadline, Duration::from_millis(3_000));
+        assert!(!deferred.contains_key(&key_b_fallback));
+        assert!(feed(&spec, &mut state, &mut deferred, &close_no_room, 1_500).is_none());
+        assert!(deferred.is_empty());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b_kitchen, Duration::from_millis(3_000), &HomeZone::System).is_none());
+
+        // Subsequent open without `room` reuses the coalesced `kitchen` field and emits at 7s.
+        assert!(feed(&spec, &mut state, &mut deferred, &open_no_room, 4_000).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a, Duration::from_millis(5_000), &HomeZone::System).is_none());
+        match step_due_deferred(&mut deferred, &mut state, &key_b_kitchen, Duration::from_millis(7_000), &HomeZone::System) {
+            Some((_, ReadyOutcome::Emit { payload, .. })) => {
+                assert_eq!(payload, json!({ "open": true, "room": "kitchen" }));
+            }
+            other => panic!("expected coalesced Emit at 7s, got {other:?}"),
+        }
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn retriggering_hold_cancels_prior_trailing_debounce_without_dropping_new_hold() {
+        let spec = TransformSpec::Pipeline {
+            steps: vec![
+                TransformSpec::Hold {
+                    predicate: Box::new(FilterPredicate::FieldEquals {
+                        pointer: "open".to_string(),
+                        value: json!(true),
+                    }),
+                    duration_ms: 1_000,
+                    key_pointer: None,
+                    retrigger: false,
+                },
+                TransformSpec::Hold {
+                    predicate: Box::new(FilterPredicate::FieldEquals {
+                        pointer: "open".to_string(),
+                        value: json!(true),
+                    }),
+                    duration_ms: 2_000,
+                    key_pointer: Some("room".to_string()),
+                    retrigger: true,
+                },
+                TransformSpec::Debounce {
+                    window_ms: 3_000,
+                    key_pointer: None,
+                    mode: DebounceMode::Trailing,
+                },
+            ],
+        };
+        let door1 = ThingId::mint();
+        let door2 = ThingId::mint();
+        let key_a1 = DeferredKey::Hold(StepPath::root().child(0), door1.to_string());
+        let key_a2 = DeferredKey::Hold(StepPath::root().child(0), door2.to_string());
+        let key_b = DeferredKey::Hold(StepPath::root().child(1), "kitchen".to_string());
+        let key_d1 = DeferredKey::Debounce(StepPath::root().child(2), door1.to_string());
+        let key_d2 = DeferredKey::Debounce(StepPath::root().child(2), door2.to_string());
+        let open1 = test_fact(door1, json!({ "open": true, "room": "kitchen" }), Origin::Adapter);
+        let open2 = test_fact(door2, json!({ "open": true, "room": "kitchen" }), Origin::Adapter);
+        let close1 = test_fact(door1, json!({ "open": false }), Origin::Adapter);
+        let mut state = FlowRuntimeState::new();
+        let mut deferred = HashMap::new();
+
+        // Door 1 opens at 0; A1 fires at 1s; B fires at 3s, scheduling D1 for 6s.
+        assert!(feed(&spec, &mut state, &mut deferred, &open1, 0).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a1, Duration::from_millis(1_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(3_000));
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(3_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_d1].deadline, Duration::from_millis(6_000));
+
+        // Door 2 opens at 4s, rearming B at 5s (due at 7s).
+        assert!(feed(&spec, &mut state, &mut deferred, &open2, 4_000).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a2, Duration::from_millis(5_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(7_000));
+
+        // Door 1 closes at 5.5s: D1 is cancelled (does not emit at 6s), Door 2's B stays armed.
+        assert!(feed(&spec, &mut state, &mut deferred, &close1, 5_500).is_none());
+        assert!(!deferred.contains_key(&key_d1));
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(7_000));
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_d1, Duration::from_millis(6_000), &HomeZone::System).is_none());
+
+        // Door 2's B fires at 7s, scheduling D2 for 10s, which emits for Door 2.
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(7_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_d2].deadline, Duration::from_millis(10_000));
+        match step_due_deferred(&mut deferred, &mut state, &key_d2, Duration::from_millis(10_000), &HomeZone::System) {
+            Some((trigger, ReadyOutcome::Emit { .. })) => assert_eq!(trigger.thing_id, door2),
+            other => panic!("expected Door 2 Emit at 10s, got {other:?}"),
+        }
+        assert!(deferred.is_empty());
+    }
+
+    #[test]
+    fn completed_and_evicted_debounce_releases_dependency_budget() {
+        let spec = TransformSpec::Pipeline {
+            steps: vec![
+                TransformSpec::Hold {
+                    predicate: Box::new(FilterPredicate::FieldEquals {
+                        pointer: "open".to_string(),
+                        value: json!(true),
+                    }),
+                    duration_ms: 1_000,
+                    key_pointer: None,
+                    retrigger: false,
+                },
+                TransformSpec::Hold {
+                    predicate: Box::new(FilterPredicate::FieldEquals {
+                        pointer: "open".to_string(),
+                        value: json!(true),
+                    }),
+                    duration_ms: 2_000,
+                    key_pointer: Some("room".to_string()),
+                    retrigger: true,
+                },
+                TransformSpec::Debounce {
+                    window_ms: 3_000,
+                    key_pointer: None,
+                    mode: DebounceMode::Trailing,
+                },
+            ],
+        };
+        let door1 = ThingId::mint();
+        let door2 = ThingId::mint();
+        let key_a1 = DeferredKey::Hold(StepPath::root().child(0), door1.to_string());
+        let key_a2 = DeferredKey::Hold(StepPath::root().child(0), door2.to_string());
+        let key_b = DeferredKey::Hold(StepPath::root().child(1), "kitchen".to_string());
+        let key_d1 = DeferredKey::Debounce(StepPath::root().child(2), door1.to_string());
+        let key_d2 = DeferredKey::Debounce(StepPath::root().child(2), door2.to_string());
+        let open1 = test_fact(door1, json!({ "open": true, "room": "kitchen" }), Origin::Adapter);
+        let open2 = test_fact(door2, json!({ "open": true, "room": "kitchen" }), Origin::Adapter);
+        let close1 = test_fact(door1, json!({ "open": false }), Origin::Adapter);
+        let mut state = FlowRuntimeState::with_capacity(3);
+        let mut deferred = HashMap::new();
+
+        // Door 1 opens at 0; A1 fires at 1s; B fires at 3s, scheduling D1 for 6s (2 deps).
+        assert!(feed(&spec, &mut state, &mut deferred, &open1, 0).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a1, Duration::from_millis(1_000), &HomeZone::System).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(3_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_d1].deadline, Duration::from_millis(6_000));
+        assert_eq!(state.debounce_dep_count(), 2);
+
+        // Door 2 opens at 4s, rearming B at 5s (due at 7s).
+        assert!(feed(&spec, &mut state, &mut deferred, &open2, 4_000).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a2, Duration::from_millis(5_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_b].deadline, Duration::from_millis(7_000));
+
+        // D1 emits at 6s and releases its 2 dependencies.
+        match step_due_deferred(&mut deferred, &mut state, &key_d1, Duration::from_millis(6_000), &HomeZone::System) {
+            Some((trigger, ReadyOutcome::Emit { .. })) => assert_eq!(trigger.thing_id, door1),
+            other => panic!("expected Door 1 Emit at 6s, got {other:?}"),
+        }
+        assert_eq!(state.debounce_dep_count(), 0);
+
+        // B fires at 7s, scheduling D2 for 10s without overflowing capacity 3.
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(7_000), &HomeZone::System).is_none());
+        assert_eq!(deferred[&key_d2].deadline, Duration::from_millis(10_000));
+        assert_eq!(state.debounce_dep_count(), 2);
+
+        // Closing Door 1 at 8s must not cancel Door 2's debounce.
+        assert!(feed(&spec, &mut state, &mut deferred, &close1, 8_000).is_none());
+        assert_eq!(deferred[&key_d2].deadline, Duration::from_millis(10_000));
+        assert_eq!(state.debounce_dep_count(), 2);
+
+        // D2 emits at 10s and releases its dependencies.
+        match step_due_deferred(&mut deferred, &mut state, &key_d2, Duration::from_millis(10_000), &HomeZone::System) {
+            Some((trigger, ReadyOutcome::Emit { .. })) => assert_eq!(trigger.thing_id, door2),
+            other => panic!("expected Door 2 Emit at 10s, got {other:?}"),
+        }
+        assert!(deferred.is_empty());
+        assert_eq!(state.debounce_dep_count(), 0);
+
+        // Evicting a pending debounce at MAX_STATE_KEYS also releases its dependencies.
+        assert!(feed(&spec, &mut state, &mut deferred, &open1, 20_000).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_a1, Duration::from_millis(21_000), &HomeZone::System).is_none());
+        assert!(step_due_deferred(&mut deferred, &mut state, &key_b, Duration::from_millis(23_000), &HomeZone::System).is_none());
+        assert_eq!(state.debounce_dep_count(), 2);
+        let filler_path = StepPath::root().child(9);
+        for idx in 0..(MAX_STATE_KEYS - 1) {
+            deferred.insert(
+                DeferredKey::Debounce(filler_path.clone(), format!("filler-{idx}")),
+                DeferredEntry {
+                    deadline: Duration::from_millis(100_000),
+                    trigger: open2.clone(),
+                    payload: open2.payload.clone(),
+                    provenance: open2.provenance(),
+                    remaining_steps: Vec::new(),
+                    hold: None,
+                },
+            );
+        }
+        insert_deferred_bounded(
+            &mut deferred,
+            &mut state,
+            DeferredKey::Debounce(filler_path, "overflow".to_string()),
+            DeferredEntry {
+                deadline: Duration::from_millis(100_000),
+                trigger: open2.clone(),
+                payload: open2.payload.clone(),
+                provenance: open2.provenance(),
+                remaining_steps: Vec::new(),
+                hold: None,
+            },
+        );
+        assert!(!deferred.contains_key(&key_d1));
+        assert_eq!(state.debounce_dep_count(), 0);
+    }
 }
