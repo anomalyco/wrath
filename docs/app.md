@@ -43,6 +43,9 @@ says who asked and why, with **Allow** and **Deny**. See
 What happened, newest first: devices changing, routines running, approvals. Filter with **All**, **Device
 changes** and **Requests**. To narrow it to one room, select that room in the sidebar.
 
+How an integration itself is doing is in Settings, Integrations, not here. A camera refreshing
+its still picture is left out too; its motion, detections and doorbell rings are listed.
+
 ## Routines
 
 Routines and scenes on your hub. See [Routines and scenes](routines-and-scenes.md).
