@@ -16,8 +16,8 @@ use wrath_adapter_energy::{
     TariffSchedule, TariffTier, MAX_TRACKED_SOURCES,
 };
 use wrath_adapter_sdk::wrath_core::{
-    Adapter, BusAction, EgressRule, Event, Path, PrincipalKind, SandboxCapability, SchemaPattern,
-    SubscriberClass,
+    Adapter, BusAction, EgressRule, Event, Origin, Path, PrincipalKind, Provenance,
+    SandboxCapability, SchemaPattern, SubscriberClass,
 };
 use wrath_adapter_sdk::TestHarness;
 
@@ -736,15 +736,16 @@ fn bus_timestamp_window_rejects_forged_backfill_and_future() {
     assert_eq!(config.max_backfill_secs, Some(7 * 86_400));
     assert_eq!(config.max_future_skew_secs, Some(300));
     let engine = wrath_adapter_energy::EnergyEngine::new(&config).unwrap();
+    let provenance = Provenance::from_origin(Origin::Adapter);
 
     let long_ago = Utc::now() - chrono::Duration::days(30);
     assert!(matches!(
-        engine.ingest_power(&path, &reading, long_ago),
+        engine.ingest_power(&path, &reading, long_ago, &provenance),
         Err(EnergyError::TimestampSkew { .. })
     ));
     let long_ahead = Utc::now() + chrono::Duration::hours(1);
     assert!(matches!(
-        engine.ingest_power(&path, &reading, long_ahead),
+        engine.ingest_power(&path, &reading, long_ahead, &provenance),
         Err(EnergyError::TimestampSkew { .. })
     ));
     assert_eq!(engine.tracked_source_count(), 0);
@@ -755,7 +756,7 @@ fn bus_timestamp_window_rejects_forged_backfill_and_future() {
     // Near-now readings are still admitted.
     let now = Utc::now();
     assert!(engine
-        .ingest_power(&path, &reading, now)
+        .ingest_power(&path, &reading, now, &provenance)
         .expect("a near-now reading is admitted")
         .is_some());
     assert_eq!(engine.tracked_source_count(), 1);

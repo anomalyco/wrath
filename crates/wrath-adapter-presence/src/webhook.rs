@@ -426,14 +426,18 @@ async fn process_presence_webhook(
         );
     }
 
-    match state.hub.ingest_and_emit(
-        &state.runtime,
-        &person,
-        signal,
-        now,
-        None,
-        Origin::ExternalUntrusted,
-    ) {
+    match state
+        .hub
+        .ingest_and_emit(
+            &state.runtime,
+            &person,
+            signal,
+            now,
+            None,
+            Origin::ExternalUntrusted,
+        )
+        .await
+    {
         Ok(presence) => (
             StatusCode::ACCEPTED,
             Json(json!({

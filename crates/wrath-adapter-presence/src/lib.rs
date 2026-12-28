@@ -35,7 +35,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use wrath_adapter_sdk::{
     run_clock_poller, AdapterApp, AdapterRuntime, HandlerResponse, OccupancyState, RequestContext,
     SdkError, SdkResult, ThingHandle, TypedSchema,
@@ -233,42 +233,263 @@ impl PresenceAdapterConfig {
     }
 }
 
-/// Shared, bounded fusion state plus the mounted path layout.
+/// Bounded inbox depth for the single-owner presence fusion task.
+const PRESENCE_COMMAND_CAPACITY: usize = 64;
+
+/// Generation-scoped lifecycle of the single-owner presence command inbox.
+#[derive(Clone)]
+enum InboxState {
+    Idle,
+    Starting {
+        generation: u64,
+        runtime_id: usize,
+    },
+    Running {
+        generation: u64,
+        runtime_id: usize,
+        tx: mpsc::Sender<PresenceCommand>,
+    },
+    Stopped {
+        generation: u64,
+    },
+}
+
+impl InboxState {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Idle => 0,
+            Self::Starting { generation, .. }
+            | Self::Running { generation, .. }
+            | Self::Stopped { generation } => *generation,
+        }
+    }
+
+    fn is_running(&self, expected: u64) -> bool {
+        match self {
+            Self::Running { generation, .. } => *generation == expected,
+            Self::Idle | Self::Starting { .. } | Self::Stopped { .. } => false,
+        }
+    }
+}
+
+/// Stable identity for one live [`AdapterRuntime`] run generation.
+///
+/// Each `AdapterApp::run` allocates a fresh `Arc<AdapterContext>` shared by every clone of its
+/// runtime; while any caller or owner from that run remains alive, its address cannot be reused.
+fn runtime_id(rt: &AdapterRuntime) -> usize {
+    std::ptr::from_ref(rt.ctx()) as usize
+}
+
+fn disconnected_error() -> SdkError {
+    SdkError::Disconnected("presence fusion task is not running".to_string())
+}
+
+fn is_shutdown_signaled(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+/// Serializes generation transitions against synchronous command execution and snapshot
+/// publication across overlapping adapter runs.
+///
+/// Lock order is strictly `gate` -> `{shutdown, inbox_tx, snapshots_tx}`; external `watch`
+/// readers (`PresenceHub`, `PresenceHandle`, `PresenceOwner::run`) never acquire `gate`.
+struct PresenceLifecycle {
+    // LOCK-JUSTIFICATION: synchronous SDK init/run/Drop hooks and command emission serialize generation handoff and snapshot publication across overlapping runs.
+    gate: Mutex<()>,
+    inbox_tx: watch::Sender<InboxState>,
+    snapshots_tx: watch::Sender<Arc<FusionEngine>>,
+}
+
+impl PresenceLifecycle {
+    fn new(
+        initial_engine: FusionEngine,
+    ) -> (
+        Arc<Self>,
+        watch::Receiver<InboxState>,
+        watch::Receiver<Arc<FusionEngine>>,
+    ) {
+        let (inbox_tx, inbox_rx) = watch::channel(InboxState::Idle);
+        let (snapshots_tx, snapshots_rx) = watch::channel(Arc::new(initial_engine));
+        let lifecycle = Arc::new(Self {
+            gate: Mutex::new(()),
+            inbox_tx,
+            snapshots_tx,
+        });
+        (lifecycle, inbox_rx, snapshots_rx)
+    }
+
+    fn subscribe_inbox(&self) -> watch::Receiver<InboxState> {
+        self.inbox_tx.subscribe()
+    }
+
+    fn begin(&self, runtime_id: usize, shutdown: &watch::Receiver<bool>) -> Option<u64> {
+        let _guard = self.gate.lock();
+        if is_shutdown_signaled(shutdown) {
+            return None;
+        }
+        let mut started = 0;
+        self.inbox_tx.send_modify(|state| {
+            let generation = state.generation().saturating_add(1);
+            started = generation;
+            *state = InboxState::Starting {
+                generation,
+                runtime_id,
+            };
+        });
+        Some(started)
+    }
+
+    fn activate(
+        &self,
+        my_runtime_id: usize,
+        shutdown: &watch::Receiver<bool>,
+        tx: mpsc::Sender<PresenceCommand>,
+    ) -> Option<(u64, FusionEngine)> {
+        let _guard = self.gate.lock();
+        let is_shutdown = is_shutdown_signaled(shutdown);
+        let mut activated = None;
+        self.inbox_tx.send_if_modified(|state| match state {
+            InboxState::Starting {
+                generation,
+                runtime_id,
+            } if *runtime_id == my_runtime_id => {
+                let current = *generation;
+                if is_shutdown {
+                    *state = InboxState::Stopped {
+                        generation: current,
+                    };
+                } else {
+                    activated = Some(current);
+                    *state = InboxState::Running {
+                        generation: current,
+                        runtime_id: my_runtime_id,
+                        tx,
+                    };
+                }
+                true
+            }
+            InboxState::Idle
+            | InboxState::Starting { .. }
+            | InboxState::Running { .. }
+            | InboxState::Stopped { .. } => false,
+        });
+        activated.map(|generation| {
+            let engine = self.snapshots_tx.borrow().as_ref().clone();
+            (generation, engine)
+        })
+    }
+
+    fn stop(&self, generation: u64) {
+        let _guard = self.gate.lock();
+        self.inbox_tx.send_if_modified(|state| match state {
+            InboxState::Running {
+                generation: active, ..
+            } if *active == generation => {
+                *state = InboxState::Stopped { generation };
+                true
+            }
+            InboxState::Idle
+            | InboxState::Starting { .. }
+            | InboxState::Running { .. }
+            | InboxState::Stopped { .. } => false,
+        });
+    }
+
+    /// Runs one synchronous command and publishes its resulting snapshot atomically with respect
+    /// to generation replacement. Returns `None` without calling `op` when `generation` is no
+    /// longer the running owner.
+    fn execute_and_publish<R>(
+        &self,
+        generation: u64,
+        op: impl FnOnce() -> (R, Arc<FusionEngine>),
+    ) -> Option<R> {
+        let _guard = self.gate.lock();
+        if !self.inbox_tx.borrow().is_running(generation) {
+            return None;
+        }
+        let (result, snapshot) = op();
+        self.snapshots_tx.send_replace(snapshot);
+        Some(result)
+    }
+}
+
+pub(crate) enum PresenceCommand {
+    Ingest {
+        person: String,
+        signal: Signal,
+        raw_now: DateTime<Utc>,
+        parent: Option<Box<Event>>,
+        origin: Origin,
+        reply: oneshot::Sender<SdkResult<PresenceState>>,
+    },
+    Tick {
+        tick_now: DateTime<Utc>,
+        reply: oneshot::Sender<SdkResult<()>>,
+    },
+}
+
+/// Cloneable handle sending serialized commands to the single-owner [`PresenceOwner`] task.
 #[derive(Clone)]
 pub(crate) struct PresenceHub {
-    engine: Arc<Mutex<FusionEngine>>,
-    base: String,
+    inbox: watch::Receiver<InboxState>,
     people: Arc<BTreeSet<String>>,
-    house_path: String,
     clock: PresenceClock,
-    last_emitted_house: Arc<Mutex<Option<HousePresenceState>>>,
 }
 
 impl PresenceHub {
-    fn person_path(&self, person: &str) -> String {
-        format!("{}/people/{person}", self.base)
-    }
-
     /// Trusted current time from the injected clock.
     pub(crate) fn now(&self) -> DateTime<Utc> {
         (self.clock)()
     }
 
-    fn handle_for(&self, rt: &AdapterRuntime, path: &str, person: &str) -> SdkResult<ThingHandle> {
-        rt.thing(path).ok_or_else(|| {
-            SdkError::handler(
-                "thing_not_mounted",
-                format!("no Thing mounted for person '{person}'"),
-            )
-        })
+    async fn sender(&self, rt: &AdapterRuntime) -> SdkResult<mpsc::Sender<PresenceCommand>> {
+        self.sender_for(runtime_id(rt), rt.shutdown()).await
     }
 
-    /// Validates, stores and fuses one signal, then emits `presence@1` and the house
-    /// `occupancy@1` + `presence.house@1` aggregate when it changed.
+    async fn sender_for(
+        &self,
+        caller_runtime_id: usize,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> SdkResult<mpsc::Sender<PresenceCommand>> {
+        let mut inbox = self.inbox.clone();
+        loop {
+            if *shutdown.borrow_and_update() {
+                return Err(disconnected_error());
+            }
+            let current = inbox.borrow_and_update().clone();
+            match current {
+                InboxState::Running { runtime_id, tx, .. }
+                    if runtime_id == caller_runtime_id && !tx.is_closed() =>
+                {
+                    return Ok(tx);
+                }
+                InboxState::Starting { runtime_id, .. } if runtime_id == caller_runtime_id => {}
+                InboxState::Idle
+                | InboxState::Starting { .. }
+                | InboxState::Running { .. }
+                | InboxState::Stopped { .. } => return Err(disconnected_error()),
+            }
+            tokio::select! {
+                changed = inbox.changed() => {
+                    if changed.is_err() {
+                        return Err(disconnected_error());
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Err(disconnected_error());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Validates, stores and fuses one signal on the owner task, then emits `presence@1` and
+    /// the house `occupancy@1` + `presence.house@1` aggregate when it changed.
     ///
     /// `raw_now` must come from the trusted adapter clock. `origin` is the authoritative
     /// [`Origin`] of the submitting principal and `parent` the causally triggering Event.
-    pub(crate) fn ingest_and_emit(
+    pub(crate) async fn ingest_and_emit(
         &self,
         rt: &AdapterRuntime,
         person: &str,
@@ -283,16 +504,171 @@ impl PresenceHub {
                 format!("person '{person}' is not tracked"),
             ));
         }
-
-        let (update, house, house_provenance) = {
-            let mut engine = self.engine.lock();
-            let update = engine
-                .ingest(person, &signal, raw_now, origin, parent)
-                .map_err(rejection_to_sdk)?;
-            let house = engine.house();
-            let house_provenance = engine.house_provenance();
-            (update, house, house_provenance)
+        let tx = self.sender(rt).await?;
+        let (reply, reply_rx) = oneshot::channel();
+        let cmd = PresenceCommand::Ingest {
+            person: person.to_string(),
+            signal,
+            raw_now,
+            parent: parent.cloned().map(Box::new),
+            origin,
+            reply,
         };
+        tx.send(cmd).await.map_err(|_| {
+            SdkError::Disconnected("presence fusion task is not running".to_string())
+        })?;
+        reply_rx.await.map_err(|_| {
+            SdkError::Disconnected("presence fusion task stopped before replying".to_string())
+        })?
+    }
+
+    /// Re-evaluates every person at `tick_now` on the owner task.
+    pub(crate) async fn evaluate_all_and_emit(
+        &self,
+        rt: &AdapterRuntime,
+        tick_now: DateTime<Utc>,
+    ) -> SdkResult<()> {
+        let tx = self.sender(rt).await?;
+        let (reply, reply_rx) = oneshot::channel();
+        tx.send(PresenceCommand::Tick { tick_now, reply })
+            .await
+            .map_err(|_| {
+                SdkError::Disconnected("presence fusion task is not running".to_string())
+            })?;
+        reply_rx.await.map_err(|_| {
+            SdkError::Disconnected("presence fusion task stopped before replying".to_string())
+        })?
+    }
+}
+
+/// Owned exclusively by one `on_run` `tokio::select!` task so fusion, fact emission,
+/// house-aggregate deduplication and snapshot publication never interleave.
+struct PresenceOwner {
+    generation: u64,
+    lifecycle: Arc<PresenceLifecycle>,
+    engine: FusionEngine,
+    last_emitted_house: Option<HousePresenceState>,
+    base: String,
+    people: Arc<BTreeSet<String>>,
+    house_path: String,
+}
+
+impl Drop for PresenceOwner {
+    fn drop(&mut self) {
+        self.lifecycle.stop(self.generation);
+    }
+}
+
+impl PresenceOwner {
+    fn person_path(&self, person: &str) -> String {
+        format!("{}/people/{person}", self.base)
+    }
+
+    fn handle_for(&self, rt: &AdapterRuntime, path: &str, person: &str) -> SdkResult<ThingHandle> {
+        rt.thing(path).ok_or_else(|| {
+            SdkError::handler(
+                "thing_not_mounted",
+                format!("no Thing mounted for person '{person}'"),
+            )
+        })
+    }
+
+    async fn run(
+        mut self,
+        rt: AdapterRuntime,
+        mut commands: mpsc::Receiver<PresenceCommand>,
+    ) -> SdkResult<()> {
+        let mut shutdown = rt.shutdown();
+        let mut inbox_rx = self.lifecycle.subscribe_inbox();
+        loop {
+            if *shutdown.borrow() || !inbox_rx.borrow().is_running(self.generation) {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                changed = inbox_rx.changed() => {
+                    if changed.is_err() || !inbox_rx.borrow().is_running(self.generation) {
+                        break;
+                    }
+                }
+                maybe_cmd = commands.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        break;
+                    };
+                    self.handle_command(&rt, cmd);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_command(&mut self, rt: &AdapterRuntime, cmd: PresenceCommand) {
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let generation = self.generation;
+        match cmd {
+            PresenceCommand::Ingest {
+                person,
+                signal,
+                raw_now,
+                parent,
+                origin,
+                reply,
+            } => {
+                let result = lifecycle
+                    .execute_and_publish(generation, || {
+                        let outcome = self.ingest_and_emit(
+                            rt,
+                            &person,
+                            &signal,
+                            raw_now,
+                            parent.as_deref(),
+                            origin,
+                        );
+                        // Publish before replying even on rejection or emit failure, since
+                        // `FusionEngine::ingest` advances the monotonic watermark first.
+                        (outcome, Arc::new(self.engine.clone()))
+                    })
+                    .unwrap_or_else(|| Err(disconnected_error()));
+                let _ = reply.send(result);
+            }
+            PresenceCommand::Tick { tick_now, reply } => {
+                let result = lifecycle
+                    .execute_and_publish(generation, || {
+                        let outcome = self.evaluate_all_and_emit(rt, tick_now);
+                        (outcome, Arc::new(self.engine.clone()))
+                    })
+                    .unwrap_or_else(|| Err(disconnected_error()));
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn ingest_and_emit(
+        &mut self,
+        rt: &AdapterRuntime,
+        person: &str,
+        signal: &Signal,
+        raw_now: DateTime<Utc>,
+        parent: Option<&Event>,
+        origin: Origin,
+    ) -> SdkResult<PresenceState> {
+        if !self.people.contains(person) {
+            return Err(SdkError::handler(
+                "unknown_person",
+                format!("person '{person}' is not tracked"),
+            ));
+        }
+
+        let update = self
+            .engine
+            .ingest(person, signal, raw_now, origin, parent)
+            .map_err(rejection_to_sdk)?;
+        let house = self.engine.house();
+        let house_provenance = self.engine.house_provenance();
 
         let path = self.person_path(person);
         let handle = self.handle_for(rt, &path, person)?;
@@ -313,20 +689,15 @@ impl PresenceHub {
         Ok(update.presence)
     }
 
-    /// Re-evaluates every person at `tick_now`, emitting only materially changed states.
-    pub(crate) fn evaluate_all_and_emit(
-        &self,
+    fn evaluate_all_and_emit(
+        &mut self,
         rt: &AdapterRuntime,
         tick_now: DateTime<Utc>,
     ) -> SdkResult<()> {
-        let (updates, house, house_provenance, evaluated_at) = {
-            let mut engine = self.engine.lock();
-            let updates = engine.evaluate_all(tick_now);
-            let house = engine.house();
-            let house_provenance = engine.house_provenance();
-            let evaluated_at = engine.last_eval_at().unwrap_or(tick_now);
-            (updates, house, house_provenance, evaluated_at)
-        };
+        let updates = self.engine.evaluate_all(tick_now);
+        let house = self.engine.house();
+        let house_provenance = self.engine.house_provenance();
+        let evaluated_at = self.engine.last_eval_at().unwrap_or(tick_now);
 
         // Each tick publishes a fresh fused evaluation for every tracked person: the
         // staleness decay itself is a state update even when the discrete state holds.
@@ -364,7 +735,7 @@ impl PresenceHub {
     }
 
     fn emit_house(
-        &self,
+        &mut self,
         rt: &AdapterRuntime,
         house: &HouseSnapshot,
         now: DateTime<Utc>,
@@ -375,29 +746,48 @@ impl PresenceHub {
             .thing(&self.house_path)
             .ok_or_else(|| SdkError::handler("thing_not_mounted", "no house Thing mounted"))?;
         let payload = house.to_payload(now);
-
-        {
-            // M16: the last successfully emitted aggregate is tracked so identical ticks are
-            // free, and a failed emit is retried on the next evaluation.
-            let last = self.last_emitted_house.lock();
-            if last.as_ref().is_some_and(|previous| {
-                previous.occupied == payload.occupied
-                    && previous.home_count == payload.home_count
-                    && previous.tracked_count == payload.tracked_count
-                    && previous.occupants == payload.occupants
-            }) {
-                return Ok(());
-            }
-        }
-
-        let occupancy = OccupancyState {
-            occupied: house.occupied,
-        };
-        emit_fact(&handle, &occupancy, parent, provenance, rt)?;
-        emit_fact(&handle, &payload, parent, provenance, rt)?;
-        self.last_emitted_house.lock().replace(payload);
-        Ok(())
+        emit_house_dedup(
+            &mut self.last_emitted_house,
+            payload,
+            |occupancy| emit_fact(&handle, occupancy, parent, provenance, rt),
+            |house_payload| emit_fact(&handle, house_payload, parent, provenance, rt),
+        )
     }
+}
+
+fn same_house_aggregate(a: &HousePresenceState, b: &HousePresenceState) -> bool {
+    a.occupied == b.occupied
+        && a.home_count == b.home_count
+        && a.tracked_count == b.tracked_count
+        && a.occupants == b.occupants
+}
+
+fn emit_house_dedup(
+    last_emitted: &mut Option<HousePresenceState>,
+    payload: HousePresenceState,
+    emit_occupancy: impl FnOnce(&OccupancyState) -> SdkResult<()>,
+    emit_house: impl FnOnce(&HousePresenceState) -> SdkResult<()>,
+) -> SdkResult<()> {
+    // M16: the last successfully emitted aggregate is tracked so identical ticks are
+    // free, and a failed emit is retried on the next evaluation.
+    if last_emitted
+        .as_ref()
+        .is_some_and(|previous| same_house_aggregate(previous, &payload))
+    {
+        return Ok(());
+    }
+
+    let occupancy = OccupancyState {
+        occupied: payload.occupied,
+    };
+    emit_occupancy(&occupancy)?;
+    // Once `occupancy@1` is published, the cached aggregate no longer matches the bus until
+    // `presence.house@1` also succeeds; invalidate it so returning to the prior state repairs
+    // `occupancy@1` instead of being suppressed.
+    *last_emitted = None;
+    emit_house(&payload)?;
+    *last_emitted = Some(payload);
+    Ok(())
 }
 
 /// Maps an untrusted-signal rejection onto a structured handler error.
@@ -468,7 +858,7 @@ fn normalized_base(prefix: &str) -> String {
 /// Handle returned when building the adapter with a webhook, letting tests inspect the
 /// actual bound address when port `0` was requested, and read the current fusion state.
 pub struct PresenceHandle {
-    engine: Arc<Mutex<FusionEngine>>,
+    snapshots: watch::Receiver<Arc<FusionEngine>>,
     bound_addr: watch::Receiver<Option<SocketAddr>>,
     webhook_enabled: bool,
 }
@@ -508,17 +898,17 @@ impl PresenceHandle {
 
     /// Returns the last fused state for `person`.
     pub fn presence(&self, person: &str) -> Option<PresenceState> {
-        self.engine.lock().presence(person)
+        self.snapshots.borrow().presence(person)
     }
 
     /// Returns the house aggregate at the last evaluation.
     pub fn house(&self) -> HouseSnapshot {
-        self.engine.lock().house()
+        self.snapshots.borrow().house()
     }
 
     /// Returns the monotonic evaluation watermark, if the engine has evaluated at all.
     pub fn last_eval_at(&self) -> Option<DateTime<Utc>> {
-        self.engine.lock().last_eval_at()
+        self.snapshots.borrow().last_eval_at()
     }
 }
 
@@ -544,21 +934,18 @@ impl PresenceAdapter {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let engine = FusionEngine::new(config.fusion.clone(), &people_vec)
+        let initial_engine = FusionEngine::new(config.fusion.clone(), &people_vec)
             .map_err(|err| SdkError::handler("invalid_fusion_config", err.to_string()))?;
-        let engine = Arc::new(Mutex::new(engine));
 
         let base = normalized_base(&config.owned_prefix);
         let house_path = format!("{base}/house");
         let people: Arc<BTreeSet<String>> = Arc::new(people_vec.iter().cloned().collect());
         let clock = config.resolved_clock();
+        let (lifecycle, inbox_rx, snapshots_rx) = PresenceLifecycle::new(initial_engine);
         let hub = Arc::new(PresenceHub {
-            engine: Arc::clone(&engine),
-            base,
+            inbox: inbox_rx,
             people: Arc::clone(&people),
-            house_path: house_path.clone(),
             clock: Arc::clone(&clock),
-            last_emitted_house: Arc::new(Mutex::new(None)),
         });
 
         let (bound_tx, bound_rx) = watch::channel(None);
@@ -590,7 +977,7 @@ impl PresenceAdapter {
         }
 
         for person in &people_vec {
-            let person_path = format!("{}/people/{person}", hub.base);
+            let person_path = format!("{base}/people/{person}");
             builder = builder.mount_thing(
                 &person_path,
                 vec![schemas::presence()],
@@ -622,14 +1009,16 @@ impl PresenceAdapter {
                         }
 
                         let now = hub.now();
-                        let presence = hub.ingest_and_emit(
-                            &req.runtime,
-                            &person,
-                            signal,
-                            now,
-                            Some(&req.event),
-                            origin,
-                        )?;
+                        let presence = hub
+                            .ingest_and_emit(
+                                &req.runtime,
+                                &person,
+                                signal,
+                                now,
+                                Some(&req.event),
+                                origin,
+                            )
+                            .await?;
                         HandlerResponse::typed(&presence)
                     }
                 },
@@ -645,6 +1034,42 @@ impl PresenceAdapter {
             Vec::new(),
         )?;
 
+        let init_lifecycle = Arc::clone(&lifecycle);
+        builder = builder.on_init(move |rt| {
+            let lifecycle = Arc::clone(&init_lifecycle);
+            async move {
+                let shutdown = rt.shutdown();
+                let _ = lifecycle.begin(runtime_id(&rt), &shutdown);
+                Ok(())
+            }
+        });
+
+        let owner_lifecycle = lifecycle;
+        let owner_base = base;
+        let owner_people = Arc::clone(&people);
+        let owner_house_path = house_path;
+        builder = builder.on_run(move |rt| {
+            let (tx, rx) = mpsc::channel(PRESENCE_COMMAND_CAPACITY);
+            let lifecycle = Arc::clone(&owner_lifecycle);
+            let shutdown = rt.shutdown();
+            let activated = lifecycle.activate(runtime_id(&rt), &shutdown, tx);
+            let owner = activated.map(|(generation, engine)| PresenceOwner {
+                generation,
+                lifecycle,
+                engine,
+                last_emitted_house: None,
+                base: owner_base.clone(),
+                people: Arc::clone(&owner_people),
+                house_path: owner_house_path.clone(),
+            });
+            async move {
+                match owner {
+                    Some(owner) => owner.run(rt, rx).await,
+                    None => Ok(()),
+                }
+            }
+        });
+
         let clock_hub = Arc::clone(&hub);
         let clock_glob = config.clock_glob.clone();
         builder = builder.on_run(move |rt| {
@@ -658,7 +1083,7 @@ impl PresenceAdapter {
                 run_clock_poller(&rt, glob, move |tick, _event| {
                     let hub = Arc::clone(&hub);
                     let rt = rt_for_ticks.clone();
-                    async move { hub.evaluate_all_and_emit(&rt, tick.emitted_at) }
+                    async move { hub.evaluate_all_and_emit(&rt, tick.emitted_at).await }
                 })
                 .await
             }
@@ -704,10 +1129,530 @@ impl PresenceAdapter {
 
         let app = Arc::new(builder.build()?);
         let handle = PresenceHandle {
-            engine,
+            snapshots: snapshots_rx,
             bound_addr: bound_rx,
             webhook_enabled: config.webhook_bind.is_some(),
         };
         Ok((app, handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn ts(sec: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, sec).unwrap()
+    }
+
+    fn house_state(occupants: &[&str], sec: u32) -> HousePresenceState {
+        HousePresenceState {
+            occupied: !occupants.is_empty(),
+            home_count: occupants.len(),
+            tracked_count: 2,
+            occupants: occupants.iter().map(|name| (*name).to_string()).collect(),
+            updated_at: ts(sec),
+        }
+    }
+
+    #[test]
+    fn partial_house_emission_invalidates_dedup_cache() {
+        let mut last_emitted = None;
+        let mut occ_emits = Vec::new();
+        let mut house_emits = Vec::new();
+
+        let state_a = house_state(&[], 1);
+        emit_house_dedup(
+            &mut last_emitted,
+            state_a.clone(),
+            |occ| {
+                occ_emits.push(occ.occupied);
+                Ok(())
+            },
+            |house| {
+                house_emits.push(house.occupants.clone());
+                Ok(())
+            },
+        )
+        .expect("initial A succeeds");
+        assert_eq!(occ_emits, vec![false]);
+        assert_eq!(house_emits, vec![Vec::<String>::new()]);
+        assert_eq!(last_emitted.as_ref(), Some(&state_a));
+
+        // Identical aggregate with a newer timestamp is suppressed.
+        emit_house_dedup(
+            &mut last_emitted,
+            house_state(&[], 2),
+            |_| panic!("duplicate occupancy must be suppressed"),
+            |_| panic!("duplicate house must be suppressed"),
+        )
+        .expect("duplicate A is skipped");
+
+        // Failure on the first emit leaves A intact on the bus and in the cache.
+        let state_b = house_state(&["alice"], 3);
+        let first_err = emit_house_dedup(
+            &mut last_emitted,
+            state_b.clone(),
+            |_| Err(SdkError::handler("publish_failed", "occupancy failed")),
+            |_| panic!("house must not run after occupancy failure"),
+        );
+        assert!(first_err.is_err());
+        assert_eq!(last_emitted.as_ref(), Some(&state_a));
+
+        // Partial failure: occupancy B succeeds, house B fails -> cache must be cleared.
+        let partial_err = emit_house_dedup(
+            &mut last_emitted,
+            state_b,
+            |occ| {
+                occ_emits.push(occ.occupied);
+                Ok(())
+            },
+            |_| Err(SdkError::handler("publish_failed", "house failed")),
+        );
+        assert!(partial_err.is_err());
+        assert_eq!(occ_emits, vec![false, true]);
+        assert_eq!(house_emits.len(), 1);
+        assert!(last_emitted.is_none());
+
+        // Returning to A must re-publish both facts to repair occupancy.
+        let state_a_again = house_state(&[], 4);
+        emit_house_dedup(
+            &mut last_emitted,
+            state_a_again.clone(),
+            |occ| {
+                occ_emits.push(occ.occupied);
+                Ok(())
+            },
+            |house| {
+                house_emits.push(house.occupants.clone());
+                Ok(())
+            },
+        )
+        .expect("repair back to A succeeds");
+        assert_eq!(occ_emits, vec![false, true, false]);
+        assert_eq!(house_emits, vec![Vec::<String>::new(), Vec::<String>::new()]);
+        assert_eq!(last_emitted.as_ref(), Some(&state_a_again));
+
+        // Once repaired, A is deduplicated again.
+        emit_house_dedup(
+            &mut last_emitted,
+            house_state(&[], 5),
+            |_| panic!("repaired duplicate occupancy must be suppressed"),
+            |_| panic!("repaired duplicate house must be suppressed"),
+        )
+        .expect("duplicate repaired A is skipped");
+    }
+
+    fn test_engine() -> FusionEngine {
+        FusionEngine::new(FusionConfig::default(), &["alice".to_string()])
+            .expect("default fusion config is valid")
+    }
+
+    fn manual_signal(state: &str, sec: u32) -> Signal {
+        Signal {
+            source_id: "manual_override".to_string(),
+            observed_at: Some(ts(sec)),
+            signal: SignalPayload::Manual {
+                state: state.to_string(),
+            },
+        }
+    }
+
+    fn wifi_signal(connected: bool, sec: u32) -> Signal {
+        Signal {
+            source_id: "home_wifi".to_string(),
+            observed_at: Some(ts(sec)),
+            signal: SignalPayload::Wifi {
+                connected,
+                bssid: None,
+                ssid: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_generation_caller_cannot_submit_to_replacement_owner() {
+        let (lifecycle, inbox_rx, _snapshots_rx) = PresenceLifecycle::new(test_engine());
+        let hub = PresenceHub {
+            inbox: inbox_rx,
+            people: Arc::new(BTreeSet::from(["alice".to_string()])),
+            clock: Arc::new(Utc::now),
+        };
+        let (_shutdown1_tx, shutdown1_rx) = watch::channel(false);
+        let (shutdown2_tx, shutdown2_rx) = watch::channel(false);
+
+        let (tx1, rx1) = mpsc::channel(4);
+        assert_eq!(lifecycle.begin(101, &shutdown1_rx), Some(1));
+        assert_eq!(
+            lifecycle
+                .activate(101, &shutdown1_rx, tx1)
+                .map(|(generation, _)| generation),
+            Some(1)
+        );
+        let got_tx1 = hub
+            .sender_for(101, shutdown1_rx.clone())
+            .await
+            .expect("gen 1 caller reaches gen 1 owner");
+
+        // Generation 2 begins while generation 1's shutdown flag is still false.
+        assert_eq!(lifecycle.begin(202, &shutdown2_rx), Some(2));
+        assert!(matches!(
+            hub.sender_for(101, shutdown1_rx.clone()).await,
+            Err(SdkError::Disconnected(_))
+        ));
+
+        // A generation 2 caller waits while its own generation is starting.
+        let waiter_hub = hub.clone();
+        let waiter_shutdown = shutdown2_rx.clone();
+        let waiter = tokio::spawn(async move { waiter_hub.sender_for(202, waiter_shutdown).await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        // Stale generation 1 cannot activate over or stop generation 2.
+        let (stale_tx, _stale_rx) = mpsc::channel(4);
+        assert!(lifecycle.activate(101, &shutdown1_rx, stale_tx).is_none());
+        lifecycle.stop(1);
+
+        let (tx2, mut rx2) = mpsc::channel(4);
+        assert_eq!(
+            lifecycle
+                .activate(202, &shutdown2_rx, tx2)
+                .map(|(generation, _)| generation),
+            Some(2)
+        );
+        lifecycle.stop(1);
+
+        let got_tx2 = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("gen 2 waiter should finish")
+            .expect("gen 2 waiter should not panic")
+            .expect("gen 2 caller reaches gen 2 owner");
+
+        // Stale generation 1 caller still cannot obtain generation 2's sender.
+        assert!(matches!(
+            hub.sender_for(101, shutdown1_rx).await,
+            Err(SdkError::Disconnected(_))
+        ));
+
+        // A previously acquired generation 1 sender cannot deliver into generation 2's inbox.
+        drop(rx1);
+        let (stale_reply, _stale_reply_rx) = oneshot::channel();
+        assert!(got_tx1
+            .send(PresenceCommand::Tick {
+                tick_now: ts(1),
+                reply: stale_reply,
+            })
+            .await
+            .is_err());
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // Generation 2's sender delivers to generation 2's owner.
+        let (reply, _reply_rx) = oneshot::channel();
+        got_tx2
+            .send(PresenceCommand::Tick {
+                tick_now: ts(2),
+                reply,
+            })
+            .await
+            .expect("gen 2 send succeeds");
+        assert!(matches!(
+            rx2.recv().await,
+            Some(PresenceCommand::Tick { tick_now, .. }) if tick_now == ts(2)
+        ));
+
+        // Shutdown rejects callers even before stop runs.
+        let _ = shutdown2_tx.send(true);
+        assert!(matches!(
+            hub.sender_for(202, shutdown2_rx).await,
+            Err(SdkError::Disconnected(_))
+        ));
+
+        // Stopping generation 2 transitions it to Stopped and rejects new lookups.
+        let (_shutdown2_fresh_tx, shutdown2_fresh_rx) = watch::channel(false);
+        lifecycle.stop(2);
+        assert!(matches!(
+            hub.sender_for(202, shutdown2_fresh_rx).await,
+            Err(SdkError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn overlapping_restart_serializes_command_and_snapshot_publication() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        let (lifecycle, _inbox_rx, snapshots_rx) = PresenceLifecycle::new(test_engine());
+        let (_shutdown1_tx, shutdown1_rx) = watch::channel(false);
+        let (_shutdown2_tx, shutdown2_rx) = watch::channel(false);
+
+        assert_eq!(lifecycle.begin(101, &shutdown1_rx), Some(1));
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (gen1, mut engine1) = lifecycle
+            .activate(101, &shutdown1_rx, tx1)
+            .expect("gen 1 activates");
+        assert_eq!(gen1, 1);
+
+        // Pause generation 1 inside command execution, after mutating state (representing an
+        // already-emitted update) and before snapshot publication.
+        let (entered1_tx, entered1_rx) = channel();
+        let (release1_tx, release1_rx) = channel();
+        let lifecycle1 = Arc::clone(&lifecycle);
+        let owner1 = std::thread::spawn(move || {
+            let ran = lifecycle1.execute_and_publish(gen1, || {
+                engine1
+                    .ingest("alice", &manual_signal("home", 10), ts(10), Origin::Human, None)
+                    .expect("gen 1 ingest succeeds");
+                entered1_tx.send(()).expect("signal gen 1 entered");
+                release1_rx.recv().expect("wait for release");
+                ((), Arc::new(engine1.clone()))
+            });
+            (ran, engine1)
+        });
+
+        entered1_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("gen 1 enters command");
+
+        // Replacement init must wait until generation 1 finishes publishing its snapshot.
+        let (begin_started_tx, begin_started_rx) = channel();
+        let (begin_done_tx, begin_done_rx) = channel();
+        let lifecycle2 = Arc::clone(&lifecycle);
+        let shutdown2_for_begin = shutdown2_rx.clone();
+        let starter2 = std::thread::spawn(move || {
+            begin_started_tx.send(()).expect("signal gen 2 begin start");
+            let started = lifecycle2.begin(202, &shutdown2_for_begin);
+            begin_done_tx.send(started).expect("report gen 2 begin");
+        });
+
+        begin_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("gen 2 starts begin");
+        assert_eq!(
+            begin_done_rx.recv_timeout(Duration::from_millis(30)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert_eq!(snapshots_rx.borrow().last_eval_at(), None);
+
+        // Releasing generation 1 publishes its update before generation 2 replaces it.
+        release1_tx.send(()).expect("release gen 1");
+        let (gen1_ran, stale_engine1) = owner1.join().expect("gen 1 thread completes");
+        assert_eq!(gen1_ran, Some(()));
+        assert_eq!(
+            begin_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("gen 2 begin finishes"),
+            Some(2)
+        );
+        starter2.join().expect("gen 2 starter completes");
+
+        // Generation 2 inherits generation 1's reading, watermark and replay protection.
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (gen2, mut engine2) = lifecycle
+            .activate(202, &shutdown2_rx, tx2)
+            .expect("gen 2 activates");
+        assert_eq!(gen2, 2);
+        assert_eq!(engine2.last_eval_at(), Some(ts(10)));
+        assert_eq!(
+            engine2.presence("alice").as_ref().map(|p| p.state.as_str()),
+            Some("home")
+        );
+        assert_eq!(
+            engine2
+                .ingest("alice", &manual_signal("home", 10), ts(12), Origin::Human, None)
+                .err(),
+            Some(IngestRejection::OutOfOrderObservedAt)
+        );
+
+        // Pause generation 2 while publishing a newer snapshot, and queue a stale generation 1
+        // command behind it; generation 1 must never execute or overwrite generation 2's snapshot.
+        let (entered2_tx, entered2_rx) = channel();
+        let (release2_tx, release2_rx) = channel();
+        let lifecycle2 = Arc::clone(&lifecycle);
+        let owner2 = std::thread::spawn(move || {
+            lifecycle2.execute_and_publish(gen2, || {
+                engine2
+                    .ingest("alice", &manual_signal("home", 20), ts(20), Origin::Human, None)
+                    .expect("gen 2 manual ingest succeeds");
+                engine2
+                    .ingest("alice", &wifi_signal(true, 20), ts(20), Origin::Adapter, None)
+                    .expect("gen 2 wifi ingest succeeds");
+                entered2_tx.send(()).expect("signal gen 2 entered");
+                release2_rx.recv().expect("wait for gen 2 release");
+                ((), Arc::new(engine2.clone()))
+            })
+        });
+
+        entered2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("gen 2 enters command");
+
+        let (stale_started_tx, stale_started_rx) = channel();
+        let (stale_done_tx, stale_done_rx) = channel();
+        let lifecycle_stale = Arc::clone(&lifecycle);
+        let stale_owner = std::thread::spawn(move || {
+            stale_started_tx.send(()).expect("signal stale start");
+            let mut stale_ran = false;
+            let outcome = lifecycle_stale.execute_and_publish(gen1, || {
+                stale_ran = true;
+                ((), Arc::new(stale_engine1.clone()))
+            });
+            stale_done_tx
+                .send((outcome, stale_ran))
+                .expect("report stale outcome");
+        });
+
+        stale_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stale owner starts");
+        assert_eq!(
+            stale_done_rx.recv_timeout(Duration::from_millis(30)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        release2_tx.send(()).expect("release gen 2");
+        assert_eq!(owner2.join().expect("gen 2 completes"), Some(()));
+        assert_eq!(
+            stale_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stale owner finishes"),
+            (None, false)
+        );
+        stale_owner.join().expect("stale thread completes");
+
+        // Newer snapshot and replay protection remain intact, and stale stop is a no-op.
+        lifecycle.stop(gen1);
+        let mut published = snapshots_rx.borrow().as_ref().clone();
+        assert_eq!(published.last_eval_at(), Some(ts(20)));
+        assert_eq!(
+            published.presence("alice").map(|p| p.sources.len()),
+            Some(2)
+        );
+        assert_eq!(
+            published
+                .ingest("alice", &manual_signal("home", 20), ts(25), Origin::Human, None)
+                .err(),
+            Some(IngestRejection::OutOfOrderObservedAt)
+        );
+        assert!(lifecycle.subscribe_inbox().borrow().is_running(gen2));
+    }
+
+    #[tokio::test]
+    async fn delayed_stale_init_cannot_displace_replacement_generation() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        let (lifecycle, inbox_rx, snapshots_rx) = PresenceLifecycle::new(test_engine());
+        let hub = PresenceHub {
+            inbox: inbox_rx,
+            people: Arc::new(BTreeSet::from(["alice".to_string()])),
+            clock: Arc::new(Utc::now),
+        };
+        let (shutdown1_tx, shutdown1_rx) = watch::channel(false);
+        let (_shutdown2_tx, shutdown2_rx) = watch::channel(false);
+
+        // Run 1 passes the SDK's pre-hook shutdown check, then gets preempted across stop/restart.
+        assert!(!*shutdown1_rx.borrow());
+        shutdown1_tx.send(true).expect("signal run 1 shutdown");
+
+        assert_eq!(lifecycle.begin(202, &shutdown2_rx), Some(1));
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let (gen2, mut engine2) = lifecycle
+            .activate(202, &shutdown2_rx, tx2)
+            .expect("run 2 activates");
+        assert_eq!(gen2, 1);
+
+        // Delayed run 1 init and run must not displace the live replacement.
+        assert_eq!(lifecycle.begin(101, &shutdown1_rx), None);
+        let (tx1, _rx1) = mpsc::channel(4);
+        assert!(lifecycle.activate(101, &shutdown1_rx, tx1).is_none());
+
+        // A closed shutdown channel is also treated as shut down.
+        let (shutdown_closed_tx, shutdown_closed_rx) = watch::channel(false);
+        drop(shutdown_closed_tx);
+        assert_eq!(lifecycle.begin(303, &shutdown_closed_rx), None);
+
+        let got_tx2 = hub
+            .sender_for(202, shutdown2_rx.clone())
+            .await
+            .expect("run 2 remains live");
+        let (reply, _reply_rx) = oneshot::channel();
+        got_tx2
+            .send(PresenceCommand::Tick {
+                tick_now: ts(5),
+                reply,
+            })
+            .await
+            .expect("run 2 receives command");
+        assert!(matches!(
+            rx2.recv().await,
+            Some(PresenceCommand::Tick { tick_now, .. }) if tick_now == ts(5)
+        ));
+
+        // A stale init that blocks on the gate while its shutdown flag is still false must
+        // observe shutdown once it acquires the gate instead of replacing the live owner.
+        let (shutdown4_tx, shutdown4_rx) = watch::channel(false);
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let lifecycle2 = Arc::clone(&lifecycle);
+        let owner2 = std::thread::spawn(move || {
+            lifecycle2.execute_and_publish(gen2, || {
+                engine2
+                    .ingest("alice", &manual_signal("home", 15), ts(15), Origin::Human, None)
+                    .expect("run 2 ingest succeeds");
+                entered_tx.send(()).expect("signal run 2 entered");
+                release_rx.recv().expect("wait for run 2 release");
+                ((), Arc::new(engine2.clone()))
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run 2 enters command");
+
+        let (begin_started_tx, begin_started_rx) = channel();
+        let (begin_done_tx, begin_done_rx) = channel();
+        let lifecycle4 = Arc::clone(&lifecycle);
+        let shutdown4_for_begin = shutdown4_rx.clone();
+        let stale_init = std::thread::spawn(move || {
+            begin_started_tx.send(()).expect("signal stale init start");
+            let started = lifecycle4.begin(404, &shutdown4_for_begin);
+            begin_done_tx.send(started).expect("report stale init");
+        });
+
+        begin_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stale init starts");
+        assert_eq!(
+            begin_done_rx.recv_timeout(Duration::from_millis(30)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        shutdown4_tx.send(true).expect("signal run 4 shutdown");
+        release_tx.send(()).expect("release run 2");
+        assert_eq!(owner2.join().expect("run 2 completes"), Some(()));
+        assert_eq!(snapshots_rx.borrow().last_eval_at(), Some(ts(15)));
+        assert_eq!(
+            begin_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stale init finishes"),
+            None
+        );
+        stale_init.join().expect("stale init thread completes");
+        assert!(hub.sender_for(202, shutdown2_rx).await.is_ok());
+
+        // A generation shut down between begin and activate transitions to Stopped instead of
+        // activating or leaving callers waiting in Starting.
+        let (shutdown5_tx, shutdown5_rx) = watch::channel(false);
+        assert_eq!(lifecycle.begin(505, &shutdown5_rx), Some(2));
+        shutdown5_tx.send(true).expect("signal run 5 shutdown");
+        let (tx5, _rx5) = mpsc::channel(4);
+        assert!(lifecycle.activate(505, &shutdown5_rx, tx5).is_none());
+        let (_fresh_tx, fresh_rx) = watch::channel(false);
+        assert!(matches!(
+            hub.sender_for(505, fresh_rx).await,
+            Err(SdkError::Disconnected(_))
+        ));
     }
 }

@@ -276,10 +276,14 @@ impl EnergyEngine {
         })
     }
 
+    /// Returns a single immutable snapshot of the tracker state and taint flags.
+    fn snapshot(&self) -> Arc<EnergyTracker> {
+        self.tracker.borrow().clone()
+    }
+
     /// Returns a snapshot of the accumulated totals.
     pub fn summary(&self, include_sources: bool) -> EnergySummary {
-        let snapshot = self.tracker.borrow().clone();
-        snapshot.summary(include_sources)
+        self.snapshot().summary(include_sources)
     }
 
     /// Number of sources currently tracked.
@@ -310,6 +314,37 @@ impl EnergyEngine {
         }
     }
 
+    /// Stages a tracker update on a cloned snapshot and commits it with `provenance` only when
+    /// `apply` returns `Ok(true)`, because returning `false` from `send_if_modified` suppresses
+    /// notification without rolling back in-place mutations.
+    fn commit_staged<E>(
+        &self,
+        provenance: &Provenance,
+        apply: impl FnOnce(&mut EnergyTracker) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let mut outcome = Ok(false);
+        let modified = self.tracker.send_if_modified(|state| {
+            let mut staged = state.as_ref().clone();
+            match apply(&mut staged) {
+                Ok(true) => {
+                    staged.note_provenance(provenance);
+                    *state = Arc::new(staged);
+                    outcome = Ok(true);
+                    true
+                }
+                Ok(false) => {
+                    outcome = Ok(false);
+                    false
+                }
+                Err(err) => {
+                    outcome = Err(err);
+                    false
+                }
+            }
+        });
+        outcome.map(|changed| changed && modified)
+    }
+
     /// Admits a `power@1` reading, returning the role it was attributed to.
     ///
     /// Returns `Ok(None)` when neither a binding nor (if enabled) the payload names a
@@ -320,17 +355,18 @@ impl EnergyEngine {
         path: &Path,
         reading: &PowerReading,
         timestamp: DateTime<Utc>,
+        provenance: &Provenance,
     ) -> Result<Option<EnergyRole>, EnergyError> {
         self.check_bus_timestamp(timestamp)?;
         let Some(role) = self.config.resolve_role(path, reading.role) else {
             return Ok(None);
         };
-        let mut result = Ok(());
-        self.tracker.send_modify(|state| {
-            result =
-                Arc::make_mut(state).ingest_power(path.as_str(), role, timestamp, reading.watts);
-        });
-        result.map(|_| Some(role))
+        self.commit_staged(provenance, |tracker| {
+            tracker
+                .ingest_power(path.as_str(), role, timestamp, reading.watts)
+                .map(|()| true)
+        })?;
+        Ok(Some(role))
     }
 
     /// Admits an `energy@1` reading, returning the role it was attributed to.
@@ -339,22 +375,24 @@ impl EnergyEngine {
         path: &Path,
         reading: &EnergyReading,
         timestamp: DateTime<Utc>,
+        provenance: &Provenance,
     ) -> Result<Option<EnergyRole>, EnergyError> {
         self.check_bus_timestamp(timestamp)?;
         let Some(role) = self.config.resolve_role(path, reading.role) else {
             return Ok(None);
         };
-        let mut result = Ok(());
-        self.tracker.send_modify(|state| {
-            result = Arc::make_mut(state).ingest_energy(
-                path.as_str(),
-                role,
-                timestamp,
-                reading.kwh,
-                reading.cumulative,
-            );
-        });
-        result.map(|_| Some(role))
+        self.commit_staged(provenance, |tracker| {
+            tracker
+                .ingest_energy(
+                    path.as_str(),
+                    role,
+                    timestamp,
+                    reading.kwh,
+                    reading.cumulative,
+                )
+                .map(|()| true)
+        })?;
+        Ok(Some(role))
     }
 
     fn observe(&self, event: &Event) -> SdkResult<bool> {
@@ -363,15 +401,11 @@ impl EnergyEngine {
             if self.config.price_source.as_ref() != Some(path) {
                 return Ok(false);
             }
-            let price = serde_json::from_value(event.payload.clone())?;
-            return Ok(self.tracker.send_if_modified(|state| {
-                let tracker = Arc::make_mut(state);
-                if !tracker.accept_price(price) {
-                    return false;
-                }
-                tracker.note_provenance(&event.provenance());
-                true
-            }));
+            let price: EnergyPrice = serde_json::from_value(event.payload.clone())?;
+            let provenance = event.provenance();
+            return self.commit_staged::<SdkError>(&provenance, |tracker| {
+                Ok(tracker.accept_price(price))
+            });
         }
         if event.schema == energy_daily() {
             let allowed = if !self.config.daily_precedence.is_empty() {
@@ -385,44 +419,34 @@ impl EnergyEngine {
             }
             let row: EnergyDaily = serde_json::from_value(event.payload.clone())?;
             let now = Utc::now();
-            let mut outcome = Ok(false);
-            let modified = self.tracker.send_if_modified(|state| {
-                let tracker = Arc::make_mut(state);
-                match tracker.ingest_daily(path.as_str(), row.clone(), now) {
-                    Ok(true) => {
-                        tracker.note_provenance(&event.provenance());
-                        outcome = Ok(true);
-                        true
-                    }
-                    Ok(false) => {
-                        outcome = Ok(false);
-                        false
-                    }
-                    Err(err) => {
-                        outcome = Err(err);
-                        false
-                    }
-                }
-            });
-            return outcome
-                .map(|changed| changed && modified)
+            let provenance = event.provenance();
+            return self
+                .commit_staged(&provenance, |tracker| {
+                    tracker.ingest_daily(path.as_str(), row, now)
+                })
                 .map_err(|err| SdkError::handler("invalid_energy_reading", err.to_string()));
         }
+        let provenance = event.provenance();
         let result = if event.schema == power() {
             let reading: PowerReading = serde_json::from_value(event.payload.clone())?;
-            self.ingest_power(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
+            self.ingest_power(
+                path,
+                &reading,
+                reading.timestamp.unwrap_or(event.timestamp),
+                &provenance,
+            )
         } else {
             let reading: EnergyReading = serde_json::from_value(event.payload.clone())?;
-            self.ingest_energy(path, &reading, reading.timestamp.unwrap_or(event.timestamp))
+            self.ingest_energy(
+                path,
+                &reading,
+                reading.timestamp.unwrap_or(event.timestamp),
+                &provenance,
+            )
         };
-        // Only a reading the tracker actually counted can taint the totals.
-        let counted = result
+        result
             .map(|role| role.is_some())
-            .map_err(|err| SdkError::handler("invalid_energy_reading", err.to_string()))?;
-        if counted {
-            self.note_provenance(&event.provenance());
-        }
-        Ok(counted)
+            .map_err(|err| SdkError::handler("invalid_energy_reading", err.to_string()))
     }
 
     /// Rejects a reading dated too far behind or ahead of the bus clock.
@@ -579,7 +603,8 @@ fn respond_summary(
     engine: &EnergyEngine,
     request: &EnergySummaryRequest,
 ) -> SdkResult<HandlerResponse> {
-    let summary = engine.summary(request.include_sources());
+    let snapshot = engine.snapshot();
+    let summary = snapshot.summary(request.include_sources());
     let payload = serde_json::to_value(&summary)?;
     let ctx = req.runtime.ctx();
     let origin = ctx.manifest().principal_kind.origin();
@@ -590,7 +615,7 @@ fn respond_summary(
         ctx.principal().clone(),
         origin,
     );
-    response.inherit_taint(&merge_taint(response.provenance(), engine));
+    response.inherit_taint(&merge_taint(response.provenance(), &snapshot));
     ctx.emit(response)?;
     Ok(HandlerResponse::already_responded())
 }
@@ -602,7 +627,8 @@ fn emit_summary_fact(
     target: &SummaryTarget,
     parent: Option<&Event>,
 ) {
-    let summary = engine.summary(true);
+    let snapshot = engine.snapshot();
+    let summary = snapshot.summary(true);
     let payload = match serde_json::to_value(&summary) {
         Ok(payload) => payload,
         Err(err) => {
@@ -631,16 +657,16 @@ fn emit_summary_fact(
             origin,
         ),
     };
-    fact.inherit_taint(&merge_taint(fact.provenance(), engine));
+    fact.inherit_taint(&merge_taint(fact.provenance(), &snapshot));
     if let Err(err) = ctx.emit(fact) {
         tracing::warn!(error = %err, "Could not publish the energy summary");
     }
 }
 
-/// Merges the tracker's monotonic taint flags into `provenance`.
-fn merge_taint(mut provenance: Provenance, engine: &EnergyEngine) -> Provenance {
-    provenance.tainted_by_external |= engine.tainted_by_external();
-    provenance.llm_derived |= engine.llm_derived();
+/// Merges the tracker snapshot's monotonic taint flags into `provenance`.
+fn merge_taint(mut provenance: Provenance, snapshot: &EnergyTracker) -> Provenance {
+    provenance.tainted_by_external |= snapshot.tainted_by_external();
+    provenance.llm_derived |= snapshot.llm_derived();
     provenance
 }
 
@@ -806,4 +832,309 @@ async fn run_ingest_loop(
     }
     checkpoint.save().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+
+    use chrono::TimeZone;
+    use serde_json::json;
+    use wrath_adapter_sdk::wrath_core::{Origin, PrincipalId};
+
+    fn test_engine() -> EnergyEngine {
+        let tariff = TariffSchedule::flat("USD", 0.10, 0.10).expect("static tariff is valid");
+        let config = EnergyConfig::new(tariff)
+            .with_timestamp_window(None, None)
+            .with_binding("/meters/grid/import", EnergyRole::GridImport)
+            .expect("static binding is valid");
+        EnergyEngine::new(&config).expect("engine builds")
+    }
+
+    fn ts(hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 1, 15, hour, minute, 0).unwrap()
+    }
+
+    #[test]
+    fn ingest_commits_reading_and_taint_atomically_and_skips_notify_on_error() {
+        let engine = test_engine();
+        let mut rx = engine.tracker.subscribe();
+        let path = Path::new("/meters/grid/import").unwrap();
+        let unbound = Path::new("/meters/unbound").unwrap();
+        let external = Provenance::from_origin(Origin::ExternalUntrusted);
+        let llm = Provenance::from_origin(Origin::LlmDerived);
+
+        let bad_power = PowerReading {
+            watts: f64::NAN,
+            role: None,
+            timestamp: None,
+        };
+        assert!(engine
+            .ingest_power(&path, &bad_power, ts(10, 0), &external)
+            .is_err());
+        assert!(!rx.has_changed().unwrap());
+        assert!(!engine.tainted_by_external());
+
+        let bad_energy = EnergyReading {
+            kwh: -1.0,
+            cumulative: false,
+            role: None,
+            timestamp: None,
+        };
+        assert!(engine
+            .ingest_energy(&path, &bad_energy, ts(10, 0), &llm)
+            .is_err());
+        assert!(!rx.has_changed().unwrap());
+        assert!(!engine.llm_derived());
+
+        let good_power = PowerReading {
+            watts: 500.0,
+            role: None,
+            timestamp: None,
+        };
+        assert_eq!(
+            engine
+                .ingest_power(&unbound, &good_power, ts(10, 0), &external)
+                .unwrap(),
+            None
+        );
+        assert!(!rx.has_changed().unwrap());
+        assert!(!engine.tainted_by_external());
+
+        let before = engine.snapshot();
+
+        let power_event = Event::fact(
+            ThingId::mint(),
+            path.clone(),
+            power(),
+            json!({ "watts": 1_000.0, "timestamp": ts(10, 0) }),
+            PrincipalId::root(),
+            Origin::ExternalUntrusted,
+        );
+        assert!(engine.observe(&power_event).unwrap());
+        assert!(rx.has_changed().unwrap());
+        let after_power = rx.borrow_and_update().clone();
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(after_power.tracked_source_count(), 1);
+        assert!(after_power.tainted_by_external());
+        assert!(!after_power.llm_derived());
+
+        let energy_event = Event::fact(
+            ThingId::mint(),
+            path,
+            energy(),
+            json!({ "kwh": 2.5, "cumulative": false, "timestamp": ts(10, 30) }),
+            PrincipalId::root(),
+            Origin::LlmDerived,
+        );
+        assert!(engine.observe(&energy_event).unwrap());
+        assert!(rx.has_changed().unwrap());
+        let after_energy = rx.borrow_and_update().clone();
+        assert!(!rx.has_changed().unwrap());
+        assert!((after_energy.summary(false).grid_import_kwh - 2.5).abs() < 1e-9);
+        assert!(after_energy.tainted_by_external());
+        assert!(after_energy.llm_derived());
+
+        // Totals and taint flags stay bound to the exact snapshot they were read from.
+        let before_prov = merge_taint(Provenance::from_origin(Origin::Adapter), &before);
+        assert_eq!(before.summary(false).grid_import_kwh, 0.0);
+        assert!(!before_prov.tainted_by_external);
+        assert!(!before_prov.llm_derived);
+
+        let power_prov = merge_taint(Provenance::from_origin(Origin::Adapter), &after_power);
+        assert!(power_prov.tainted_by_external);
+        assert!(!power_prov.llm_derived);
+
+        let energy_prov = merge_taint(Provenance::from_origin(Origin::Adapter), &after_energy);
+        assert!(energy_prov.tainted_by_external);
+        assert!(energy_prov.llm_derived);
+    }
+
+    #[test]
+    fn rejected_multi_segment_updates_roll_back_without_exposing_untainted_energy() {
+        let path = Path::new("/meters/grid/import").unwrap();
+        let trusted = Provenance::from_origin(Origin::Adapter);
+        let untrusted = Provenance::from_origin(Origin::ExternalUntrusted);
+
+        let off_peak = TariffTier::new("off_peak", 0.10, 0.05).unwrap();
+        let peak = TariffTier::new("peak", f64::MAX, 0.05).unwrap();
+        let rule = TariffRule::new(peak, DayFilter::All, 10 * 60 + 30, 12 * 60).unwrap();
+        let tariff = TariffSchedule::new("USD", 0, off_peak, vec![rule]).unwrap();
+        let config = EnergyConfig::new(tariff)
+            .with_timestamp_window(None, None)
+            .with_limits(10_000.0, 10.0)
+            .with_binding("/meters/grid/import", EnergyRole::GridImport)
+            .unwrap();
+        let engine = EnergyEngine::new(&config).unwrap();
+
+        let baseline = PowerReading {
+            watts: 0.0,
+            role: None,
+            timestamp: None,
+        };
+        assert_eq!(
+            engine
+                .ingest_power(&path, &baseline, ts(10, 0), &trusted)
+                .unwrap(),
+            Some(EnergyRole::GridImport)
+        );
+
+        let rx = engine.tracker.subscribe();
+        let before = engine.snapshot();
+        let before_summary = before.summary(true);
+
+        // 0 W -> 4000 W across 10:00..11:00 with a tariff boundary at 10:30:
+        // first segment is 0.5 kWh at 0.10 (finite); second segment is 1.5 kWh at
+        // f64::MAX, which overflows `import_cost` to infinity and is rejected.
+        let spike = PowerReading {
+            watts: 4_000.0,
+            role: None,
+            timestamp: None,
+        };
+        let err = engine
+            .ingest_power(&path, &spike, ts(11, 0), &untrusted)
+            .expect_err("second segment cost overflows f64");
+        assert!(matches!(
+            err,
+            EnergyError::OutOfRange {
+                field: "import_cost",
+                ..
+            }
+        ));
+        assert!(!rx.has_changed().unwrap());
+
+        let after = engine.snapshot();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(after.summary(true), before_summary);
+        assert_eq!(after.summary(false).grid_import_kwh, 0.0);
+        assert_eq!(after.summary(false).import_cost, 0.0);
+        assert!(after.summary(false).tier_breakdown.is_empty());
+        assert!(!after.tainted_by_external());
+        assert!(!engine.tainted_by_external());
+
+        // Same rollback guarantee for `ingest_energy` when the second tariff segment fails:
+        // 4.0 kWh splits into 2.0 kWh at 0.10 (finite) and 2.0 kWh at f64::MAX (overflows).
+        let energy_engine = EnergyEngine::new(&config).unwrap();
+
+        let counter_start = EnergyReading {
+            kwh: 0.0,
+            cumulative: true,
+            role: None,
+            timestamp: None,
+        };
+        assert_eq!(
+            energy_engine
+                .ingest_energy(&path, &counter_start, ts(10, 0), &trusted)
+                .unwrap(),
+            Some(EnergyRole::GridImport)
+        );
+
+        let energy_rx = energy_engine.tracker.subscribe();
+        let energy_before = energy_engine.snapshot();
+        let energy_before_summary = energy_before.summary(true);
+
+        let counter_next = EnergyReading {
+            kwh: 4.0,
+            cumulative: true,
+            role: None,
+            timestamp: None,
+        };
+        let err = energy_engine
+            .ingest_energy(&path, &counter_next, ts(11, 0), &untrusted)
+            .expect_err("second segment cost overflows f64");
+        assert!(matches!(
+            err,
+            EnergyError::OutOfRange {
+                field: "import_cost",
+                ..
+            }
+        ));
+        assert!(!energy_rx.has_changed().unwrap());
+
+        let energy_after = energy_engine.snapshot();
+        assert!(Arc::ptr_eq(&energy_before, &energy_after));
+        assert_eq!(energy_after.summary(true), energy_before_summary);
+        assert_eq!(energy_after.summary(false).grid_import_kwh, 0.0);
+        assert!(!energy_after.tainted_by_external());
+        assert!(!energy_engine.tainted_by_external());
+    }
+
+    #[test]
+    fn concurrent_snapshot_reader_never_sees_counted_reading_without_taint() {
+        struct DoneGuard<'a>(&'a AtomicBool);
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let path = Path::new("/meters/grid/import").unwrap();
+        for is_power in [true, false] {
+            for _ in 0..64 {
+                let engine = test_engine();
+                let event = if is_power {
+                    Event::fact(
+                        ThingId::mint(),
+                        path.clone(),
+                        power(),
+                        json!({ "watts": 1_200.0, "timestamp": ts(12, 0) }),
+                        PrincipalId::root(),
+                        Origin::ExternalUntrusted,
+                    )
+                } else {
+                    Event::fact(
+                        ThingId::mint(),
+                        path.clone(),
+                        energy(),
+                        json!({ "kwh": 1.5, "cumulative": false, "timestamp": ts(12, 0) }),
+                        PrincipalId::root(),
+                        Origin::LlmDerived,
+                    )
+                };
+                let barrier = Barrier::new(2);
+                let done = AtomicBool::new(false);
+
+                std::thread::scope(|scope| {
+                    let reader = scope.spawn(|| {
+                        barrier.wait();
+                        let mut saw_counted = false;
+                        loop {
+                            let finished = done.load(Ordering::Acquire);
+                            let snap = engine.snapshot();
+                            let prov = merge_taint(Provenance::from_origin(Origin::Adapter), &snap);
+                            if snap.tracked_source_count() > 0 {
+                                saw_counted = true;
+                                if is_power {
+                                    assert!(
+                                        prov.tainted_by_external,
+                                        "counted power reading observed without external taint"
+                                    );
+                                } else {
+                                    assert!(
+                                        prov.llm_derived,
+                                        "counted energy reading observed without llm taint"
+                                    );
+                                }
+                            }
+                            if finished {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        saw_counted
+                    });
+
+                    let done_guard = DoneGuard(&done);
+                    barrier.wait();
+                    let observed = engine.observe(&event);
+                    drop(done_guard);
+                    let saw_counted = reader.join().expect("reader thread should not panic");
+                    assert!(observed.unwrap());
+                    assert!(saw_counted, "reader must observe the counted snapshot");
+                });
+            }
+        }
+    }
 }
