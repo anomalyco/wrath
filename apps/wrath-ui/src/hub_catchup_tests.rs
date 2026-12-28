@@ -10,15 +10,12 @@ use crate::protocol::{
 use crate::state::{SessionState, Effect, Msg, Section, State, update};
 
 fn connected() -> State {
-    State {
-        connection: SessionState::Connected {
-            hub_info: None,
-            bus_id: "home".to_owned(),
-            principal: "/principals/root".to_owned(),
-            grant_epoch: 1,
-        },
-        ..State::default()
-    }
+    State::default().with_session(SessionState::Connected {
+        hub_info: None,
+        bus_id: "home".to_owned(),
+        principal: "/principals/root".to_owned(),
+        grant_epoch: 1,
+    })
 }
 
 fn from_flow(id: &str, schema: &str, kind: EventKind, payload: Value) -> Msg {
@@ -163,7 +160,8 @@ fn activity_says_a_number_choice_counter_timer_or_group_the_way_home_does() {
 
 #[test]
 fn a_screen_reader_hears_a_routines_last_run_with_what_it_does() {
-    let mut s = State { section: Section::Routines, ..State::default() };
+    let mut s = State::default();
+    s.section = Section::Routines;
     let id = s.flows[0].id.clone();
     let name = s.flows[0].name.clone();
     s.flows[0].last_run = Some(crate::state::LastRun::Message {

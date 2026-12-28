@@ -722,7 +722,7 @@ pub(super) fn details_page(s: &State, k: &Kit, dark: bool, screen: &DetailsScree
         DetailsScreen::Loading { .. } => return column.child(loading_line(k, "details-loading", "Getting its settings from the hub")),
         DetailsScreen::Unavailable { id, message } => {
             // Hub components and sample integrations have no settings request to repeat.
-            let retry = (!s.connection.is_demo()
+            let retry = (!s.connection().is_demo()
                 && s.manage.unavailable.is_none()
                 && !s.manage.is_hub_part(id)
                 && crate::protocol::is_safe_path_segment(id))
@@ -1005,7 +1005,7 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
             "Your devices then show in the Home app on iPhone, iPad and Mac.",
         ));
     match &s.manage.homekit {
-        Load::Idle | Load::Loading => {
+        Load::Idle | Load::Loading { .. } => {
             column = column.child(loading_line(k, "apple-home-loading", "Getting the code from the hub"));
         }
         Load::Failed(message) => {
@@ -1013,7 +1013,8 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
                 .then(|| outline(k, "apple-home-retry", "Retry", false, ManageMsg::OpenAppleHome));
             column = column.child(quiet_block(k, "apple-home-failed", message, retry));
         }
-        Load::Ready((HomekitPairing::Paired, _)) => {
+        Load::Ready((HomekitPairing::Paired, _))
+        | Load::Refreshing { value: (HomekitPairing::Paired, _), .. } => {
             let body = col()
                 .key("apple-home-paired")
                 .w_full()
@@ -1038,7 +1039,8 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
                 ));
             column = column.child(card(k, "apple-home-card").child(body));
         }
-        Load::Ready((HomekitPairing::Closed, _)) => {
+        Load::Ready((HomekitPairing::Closed, _))
+        | Load::Refreshing { value: (HomekitPairing::Closed, _), .. } => {
             let reopen = s.manage.unavailable.is_none().then(|| {
                 outline(k, "apple-home-open", "Open pairing window", false, ManageMsg::OpenAppleHome)
             });
@@ -1061,7 +1063,8 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, back: AppleBack) -> El {
                 .children(reopen.map(|button| row().child(button)));
             column = column.child(card(k, "apple-home-card").child(body));
         }
-        Load::Ready((HomekitPairing::Open { setup_code, .. }, pixels)) => {
+        Load::Ready((HomekitPairing::Open { setup_code, .. }, pixels))
+        | Load::Refreshing { value: (HomekitPairing::Open { setup_code, .. }, pixels), .. } => {
             let narrow = k.narrow;
             let code = col()
                 .key("apple-home-code")

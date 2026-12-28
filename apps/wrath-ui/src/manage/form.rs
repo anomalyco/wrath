@@ -566,6 +566,16 @@ impl Form {
         }
     }
 
+    /// Clears any in-flight option-refresh spinner after a session change drops its reply.
+    pub fn clear_options_loading(&mut self) {
+        for field in &mut self.fields {
+            field.options_loading = false;
+            for item in &mut field.items {
+                item.clear_options_loading();
+            }
+        }
+    }
+
     /// Puts a fresh catalog's options on every select (inside groups too, and on the items a
     /// group adds later): the serial ports the hub sees now, say. A choice that is gone is
     /// cleared; a required select with nothing chosen takes the first option.

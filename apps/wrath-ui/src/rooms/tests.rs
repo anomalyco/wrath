@@ -24,15 +24,12 @@ fn thing(id: &str, path: &str, owner: &str) -> ThingRecord {
 /// A connected hub with four devices: two the integration places in a kitchen, one directly
 /// under its integration (Helpers), and one plug the person will move.
 fn hub_state() -> State {
-    let mut s = State {
-        connection: SessionState::Connected {
-            hub_info: None,
-            bus_id: "bus-1".to_owned(),
-            principal: "/principals/root".to_owned(),
-            grant_epoch: 1,
-        },
-        ..State::default()
-    };
+    let mut s = State::default().with_session(SessionState::Connected {
+        hub_info: None,
+        bus_id: "bus-1".to_owned(),
+        principal: "/principals/root".to_owned(),
+        grant_epoch: 1,
+    });
     s.things = vec![
         thing("d1", "/home/kitchen/pendants", "/adapters/insteon"),
         thing("d2", "/home/kitchen/kettle", "/adapters/insteon"),
@@ -477,7 +474,7 @@ fn routines_name_the_hubs_rooms() {
 #[test]
 fn the_demo_home_changes_rooms_in_memory() {
     let mut s = State::default();
-    assert!(s.connection.is_demo());
+    assert!(s.connection().is_demo());
     let lamp = crate::devices::demo::paths::FLOOR_LAMP;
     assert!(s.rooms().iter().any(|r| r.label == "Den"));
     assert!(r(&mut s, RoomsMsg::Move { path: lamp.into(), room: Some("bedroom".into()) }).is_empty());
@@ -635,36 +632,46 @@ fn a_reconnect_after_the_hub_restarts_keeps_open_details_pending_moves_and_the_s
     let _ = app_update(&mut s, Msg::SelectRoom(Some("hallway".to_owned())));
     assert_eq!(s.selected_room.as_deref(), Some("hallway"));
     let _ = app_update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(KETTLE.to_owned())));
+    let old_gen = s.session_generation();
     let fx = r(&mut s, RoomsMsg::Move { path: PLUG.to_owned(), room: Some("hallway".to_owned()) });
     assert_eq!(calls(&fx)[0].2, "/v1/devices/d4/room", "the move is sent by the device's id");
+    let move_serial = s.rooms.requests.get(&RoomOp::Move(PLUG.to_owned())).copied().unwrap();
     r(&mut s, RoomsMsg::TogglePicker(KETTLE.to_owned()));
     assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"), "the row moves at once");
 
     // The hub restarts: the stream drops, then the app reads the same hub again. Device ids
-    // stay the same across a restart.
+    // stay the same across a restart, while the in-flight move's reply is dropped by the new
+    // session generation so its optimistic placement must be cancelled rather than stuck forever.
     let _ = app_update(&mut s, Msg::TransportOffline(crate::hub_error::HubError::Unreachable));
     let fx = app_update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot)));
 
     assert_eq!(s.selected_room.as_deref(), Some("hallway"), "still looking at the hallway");
     assert!(s.devices.expanded.contains(KETTLE), "the kettle's details are still open");
     assert_eq!(s.rooms.picker.as_ref().map(|p| p.path.as_str()), Some(KETTLE), "its room choice too");
-    assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"), "the move still shows while it is answered");
+    assert!(s.rooms.pending.is_empty(), "dropped in-flight move is cancelled");
+    assert_eq!(s.room_id_of(PLUG), None, "plug reverts to its last confirmed room");
     assert!(calls(&fx).iter().any(|c| c.0 == RoomOp::Devices), "the hub is read again");
 
-    // The hub reads back as it was; the move's own answer then lands on the same device.
+    // The hub reads back as it was; the stale move answer from the old session is dropped.
     hub(&mut s, RoomOp::Devices, devices_json());
     hub(&mut s, RoomOp::List, json!({"rooms":[
         {"id":"kitchen","name":"Kitchen","device_count":2},
         {"id":"hallway","name":"Hallway","device_count":0}
     ]}));
-    assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"), "a pending move outlasts the read");
-    hub(
+    assert_eq!(s.room_id_of(PLUG), None, "a dropped move never sticks past a fresh read");
+    let _ = app_update(
         &mut s,
-        RoomOp::Move(PLUG.to_owned()),
-        json!({"device": {"id":"d4","path":PLUG,"name":"Porch Plug","own_name":"Porch Plug",
-               "room":"Hallway","room_id":"hallway","room_source":"assigned"}}),
+        Msg::Session {
+            generation: old_gen,
+            msg: Box::new(Msg::Rooms(RoomsMsg::Answer {
+                serial: move_serial,
+                op: RoomOp::Move(PLUG.to_owned()),
+                result: Ok(json!({"device": {"id":"d4","path":PLUG,"name":"Porch Plug","own_name":"Porch Plug",
+                       "room":"Hallway","room_id":"hallway","room_source":"assigned"}})),
+            })),
+        },
     );
-    assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"));
+    assert_eq!(s.room_id_of(PLUG), None);
     assert_eq!(s.selected_room.as_deref(), Some("hallway"));
 }
 
@@ -762,7 +769,10 @@ fn a_refusal_names_the_device_as_it_is_named() {
         "room":null,"room_id":null,"room_source":null}));
     hub(&mut s, RoomOp::Devices, devices);
     // This app asked for the change the hub refuses.
-    app_update(&mut s, Msg::ToggleSwitch { path: "/helpers/device-3eb05537".to_owned(), on: true });
+    let effects = app_update(&mut s, Msg::ToggleSwitch { path: "/helpers/device-3eb05537".to_owned(), on: true });
+    let [crate::state::Effect::SendRequest { id: send_id, .. }] = effects.as_slice() else {
+        panic!("expected one SendRequest, got {effects:?}");
+    };
     let Msg::EventReceived(mut refused) = fact_event("/helpers/device-3eb05537", "switch@1", json!({"on":true})) else {
         unreachable!()
     };
@@ -770,7 +780,7 @@ fn a_refusal_names_the_device_as_it_is_named() {
         correlation_id: "c1".to_owned(),
         reason: json!({"message":"Your access does not allow that."}),
     };
-    app_update(&mut s, Msg::EventReceived(refused));
+    app_update(&mut s, Msg::RequestAnswered { send_id: *send_id, correlation_id: "c1".to_owned(), outcome: refused });
     let said = s.last_error.clone().expect("the refusal is shown");
     assert!(said.contains("客厅灯") && !said.contains("Device 3eb05537"), "{said}");
 }

@@ -32,17 +32,14 @@ fn things(home: &Value) -> Vec<ThingRecord> {
 
 /// The app connected to a hub that lists exactly `things`.
 fn connected_to(things: Vec<ThingRecord>) -> State {
-    let mut state = State {
-        connection: SessionState::Connected {
-            hub_info: None,
-            bus_id: "bus-1".to_owned(),
-            principal: "/principals/root".to_owned(),
-            grant_epoch: 1,
-        },
-        things,
-        flows: Vec::new(),
-        ..State::default()
-    };
+    let mut state = State::default().with_session(SessionState::Connected {
+        hub_info: None,
+        bus_id: "bus-1".to_owned(),
+        principal: "/principals/root".to_owned(),
+        grant_epoch: 1,
+    });
+    state.things = things;
+    state.flows = Vec::new();
     state.refresh_room_index();
     state
 }
@@ -94,7 +91,7 @@ fn the_app_refuses_what_the_hub_lacks_with_the_command_lines_words() {
 #[test]
 fn the_demo_home_is_made_up_so_it_never_refuses_for_a_missing_integration() {
     let mut s = State::default();
-    assert!(s.connection.is_demo());
+    assert!(s.connection().is_demo());
     let _ = update(&mut s, Msg::OpenNewRoutine);
     s.routine_builder.prompt = TextEdit::new("At sunset, turn on the porch light");
     let _ = update(&mut s, Msg::SubmitRoutinePrompt);

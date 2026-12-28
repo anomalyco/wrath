@@ -27,7 +27,7 @@ fn expand(s: &mut State, path: &str) {
 }
 
 fn offline() -> State {
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo().with_session(crate::state::SessionState::connecting());
     let _ = update(&mut s, Msg::TransportOffline(crate::hub_error::HubError::Unreachable));
     s
 }
@@ -369,7 +369,7 @@ fn mobile_scale_touch_claims_only_horizontal_travel() {
 #[test]
 fn five_minute_history_keeps_missing_buckets_and_ignores_older_windows() {
     let path = paths::UPSTAIRS.to_owned();
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo().with_session(crate::state::SessionState::connecting());
     expand(&mut s, &path);
     for window in [WINDOWS[2], WINDOWS[0]] {
         update(&mut s, Msg::SelectHistory { path: path.clone(), window });
@@ -596,7 +596,7 @@ fn only_a_current_empty_routine_list_invites_setup() {
     rt.frame(3.0 / 60.0);
     assert!(rt.find("routines-empty").is_some());
 
-    rt.state.connection = offline().connection;
+    rt.state.reset_session(offline().connection().clone());
     rt.invalidate();
     rt.frame(4.0 / 60.0);
     assert!(rt.find("routines-empty").is_none());
@@ -701,7 +701,7 @@ fn every_scene_row_can_be_opened_and_activated_by_name_from_the_accessibility_tr
 #[test]
 fn live_device_details_load_history_and_camera_only_on_open() {
     use crate::state::Effect;
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo().with_session(crate::state::SessionState::connecting());
     let mut toggle = |path: &str| update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path.to_owned())));
     assert!(matches!(toggle(paths::UPSTAIRS).as_slice(), [Effect::LoadStatistics { window: DEFAULT_WINDOW, .. }]));
     assert!(toggle(paths::UPSTAIRS).is_empty());
@@ -711,7 +711,7 @@ fn live_device_details_load_history_and_camera_only_on_open() {
 
 #[test]
 fn reconnect_reloads_the_selected_window_without_reusing_the_request() {
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo().with_session(crate::state::SessionState::connecting());
     let path = paths::UPSTAIRS.to_owned();
     update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path.clone())));
     let window = WINDOWS[2];
@@ -773,7 +773,7 @@ fn a_failed_camera_request_leaves_refresh_available() {
 #[test]
 fn newer_detail_requests_win_and_closing_drops_frames() {
     use crate::state::Effect;
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo().with_session(crate::state::SessionState::connecting());
     let path = paths::DRIVEWAY.to_owned();
     expand(&mut s, &path);
     let effects = update(&mut s, Msg::RefreshCamera(path.clone()));
@@ -784,7 +784,7 @@ fn newer_detail_requests_win_and_closing_drops_frames() {
     assert!(s.snapshots[&path].image.is_none());
     update(&mut s, Msg::CameraSnapshotLoaded { path: path.clone(), generation: *generation, image: Some(image) });
     s.thing_search = TextEdit::new("Driveway");
-    s.connection = crate::state::SessionState::Demo;
+    s.reset_session(crate::state::SessionState::Demo);
     let mut rt = rune::Runtime::new(s, crate::view::view, (390.0, 844.0), rune::Env::new(true, 2.0));
     rt.frame(0.0);
     assert!(rt.presented(&format!("camera-frame-{path}")).is_some());
@@ -867,7 +867,7 @@ fn optional_controls_follow_the_reported_capabilities() {
 
 #[test]
 fn carbon_dioxide_history_selects_the_canonical_level() {
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo().with_session(crate::state::SessionState::connecting());
     let path = paths::HALL_SENSOR.to_owned();
     s.values.retain(|(p, _), _| p != &path);
     s.values.insert((path.clone(), "co2@1".into()), serde_json::json!({"level": 800}));
@@ -878,7 +878,7 @@ fn carbon_dioxide_history_selects_the_canonical_level() {
 #[test]
 fn sensor_history_keeps_means_and_extrema_and_drops_late_replies() {
     use crate::state::Effect;
-    let mut s = State { connection: crate::state::SessionState::connecting(), ..demo() };
+    let mut s = demo().with_session(crate::state::SessionState::connecting());
     let path = paths::HALL_SENSOR.to_owned();
     let effects = update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(path.clone())));
     let [Effect::LoadStatistics { generation, metric: Some("celsius"), .. }] = effects.as_slice() else { panic!("temperature") };

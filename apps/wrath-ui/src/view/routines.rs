@@ -133,11 +133,11 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
 
 /// The live list needs no introduction. Explain samples, loading and stale lists.
 fn status_strip(s: &State, k: &Kit) -> Option<El> {
-    let source = if s.connection.is_demo() {
+    let source = if s.connection().is_demo() {
         Some("Sample routines and scenes in the demo home")
-    } else if s.routines_not_allowed() || (s.routines_live && s.connection.is_connected()) {
+    } else if s.routines_not_allowed() || (s.routines_live && s.connection().is_connected()) {
         None
-    } else if matches!(s.connection, SessionState::Offline { .. }) {
+    } else if matches!(s.connection(), SessionState::Offline { .. }) {
         if s.routines_tab == RoutinesTab::Routines && s.flows.is_empty() {
             Some("Routines will load when the hub is back online.")
         } else {
@@ -230,7 +230,7 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     }
 
     if s.flows.is_empty() {
-        let current = s.connection.is_demo() || (s.routines_live && s.connection.is_connected());
+        let current = s.connection().is_demo() || (s.routines_live && s.connection().is_connected());
         if s.routines_not_allowed() || !current {
             // The status line says why there is nothing to show; "none yet" would be a guess.
             return el().key("routines-card");

@@ -245,6 +245,55 @@ impl Rooms {
     pub fn clear_hub_state(&mut self) {
         *self = Self { serial: self.serial, ..Self::default() };
     }
+
+    /// Cancels in-flight room requests and optimistic moves whose replies were dropped by a
+    /// session change, keeping the cached layout for the same hub.
+    pub fn cancel_in_flight(&mut self, reason: &str) {
+        self.requests.clear();
+        self.pending.clear();
+        self.provisional = None;
+        if let Some(picker) = &mut self.picker {
+            match picker.step {
+                PickerStep::Choose | PickerStep::Naming { .. } => {}
+                PickerStep::Creating => {
+                    picker.step = PickerStep::Naming {
+                        error: Some(reason.to_owned()),
+                    };
+                }
+            }
+        }
+        if let Some(rename) = &mut self.rename {
+            match rename.step {
+                RenameStep::Editing { .. } => {}
+                RenameStep::Saving => {
+                    rename.step = RenameStep::Editing {
+                        error: Some(reason.to_owned()),
+                    };
+                }
+            }
+        }
+        match std::mem::take(&mut self.settings.operation) {
+            RoomEdit::Idle => {}
+            RoomEdit::Adding => {
+                self.settings.add_error = Some(reason.to_owned());
+            }
+            RoomEdit::Editing { id, error } => {
+                self.settings.operation = RoomEdit::Editing { id, error };
+            }
+            RoomEdit::Saving { id, name: _ } => {
+                self.settings.operation = RoomEdit::Editing {
+                    id,
+                    error: Some(reason.to_owned()),
+                };
+            }
+            RoomEdit::RemoveArmed { id } => {
+                self.settings.operation = RoomEdit::RemoveArmed { id };
+            }
+            RoomEdit::Removing { id: _ } => {
+                self.settings.notice = Some(reason.to_owned());
+            }
+        }
+    }
 }
 
 /// One hub call about rooms.
@@ -332,7 +381,7 @@ fn call(rooms: &mut Rooms, op: RoomOp, method: AdminMethod, path: String, body: 
 
 /// The calls that load rooms after a hub answers its snapshot.
 pub fn on_connected(state: &mut State) -> Vec<Effect> {
-    let bus_id = match &state.connection {
+    let bus_id = match state.connection() {
         crate::state::SessionState::Connected { bus_id, .. } => bus_id.clone(),
         _ => String::new(),
     };
@@ -341,8 +390,9 @@ pub fn on_connected(state: &mut State) -> Vec<Effect> {
         state.rooms.bus_id = bus_id;
     } else {
         // The same hub again (it restarted, or the network dropped): its device ids stay the
-        // same, so the rooms, moves still being answered, and an open room choice or rename
-        // stay until the hub's answers below replace them.
+        // same, so the cached rooms and an open room choice or rename stay until the hub's
+        // answers below replace them. In-flight requests were already cancelled by the session
+        // epoch bump.
         state.rooms.unknown_paths.clear();
         state.rooms.layout.received_layout = None;
         state.rooms.requests.remove(&RoomOp::Paths);
@@ -361,7 +411,7 @@ pub fn on_connected(state: &mut State) -> Vec<Effect> {
 /// added (here or elsewhere) has brought new devices. Reads the hub's devices again, once per
 /// path, so they show on Home and in their rooms without a reload.
 pub fn on_unknown_path(state: &mut State, path: &str) -> Vec<Effect> {
-    if !state.connection.is_connected()
+    if !state.connection().is_connected()
         || !state.rooms.unknown_paths.insert(path.to_owned())
     {
         return Vec::new();
@@ -703,7 +753,7 @@ impl State {
 
 /// Sends `op` to the hub, or to the in-memory hub of the demo home.
 fn send(state: &mut State, op: RoomOp, method: AdminMethod, path: String, body: Option<Value>) -> Vec<Effect> {
-    if state.connection.is_demo() {
+    if state.connection().is_demo() {
         let result = demo_hub::answer(state, &op, body.as_ref());
         let serial = state.rooms.begin(&op);
         return update(state, RoomsMsg::Answer { op, serial, result });

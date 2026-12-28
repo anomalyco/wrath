@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::integrations::{INTEGRATION_PATH_PREFIX, INTEGRATION_STATUS_SCHEMA};
 use crate::protocol::is_safe_path_segment;
+use crate::session_gate::SessionEpoch;
 use crate::state::{Effect, Section, State, SystemTab};
 use form::Form;
 use wire::{
@@ -113,22 +114,82 @@ fn call(op: AdminOp, method: AdminMethod, path: String, body: Option<Value>) -> 
     })
 }
 
-/// Something the hub is asked for, and where it stands.
+/// Something the hub is asked for, and where it stands in the active session.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Load<T> {
     #[default]
     Idle,
-    Loading,
+    Loading { epoch: SessionEpoch },
     Ready(T),
+    /// A refresh of an already-loaded value is in flight; the cached value stays visible.
+    Refreshing { value: T, epoch: SessionEpoch },
     Failed(String),
 }
 
 impl<T> Load<T> {
     pub fn ready(&self) -> Option<&T> {
         match self {
-            Self::Ready(v) => Some(v),
-            _ => None,
+            Self::Ready(v) | Self::Refreshing { value: v, .. } => Some(v),
+            Self::Idle | Self::Loading { .. } | Self::Failed(_) => None,
         }
+    }
+
+    fn ready_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Ready(v) | Self::Refreshing { value: v, .. } => Some(v),
+            Self::Idle | Self::Loading { .. } | Self::Failed(_) => None,
+        }
+    }
+}
+
+/// Epoch-tagged load state for discovered integrations, keeping the last seen list while loading.
+#[derive(Debug, Clone, PartialEq)]
+enum FoundLoad {
+    Idle(Vec<FoundItem>),
+    Loading {
+        items: Vec<FoundItem>,
+        epoch: SessionEpoch,
+    },
+}
+
+impl Default for FoundLoad {
+    fn default() -> Self {
+        Self::Idle(Vec::new())
+    }
+}
+
+impl FoundLoad {
+    fn items(&self) -> &[FoundItem] {
+        match self {
+            Self::Idle(items) | Self::Loading { items, .. } => items,
+        }
+    }
+
+    fn items_mut(&mut self) -> &mut Vec<FoundItem> {
+        match self {
+            Self::Idle(items) | Self::Loading { items, .. } => items,
+        }
+    }
+
+    fn is_loading_in(&self, epoch: SessionEpoch) -> bool {
+        match self {
+            Self::Idle(_) => false,
+            Self::Loading { epoch: active, .. } => *active == epoch,
+        }
+    }
+
+    fn begin_loading(&mut self, epoch: SessionEpoch) {
+        let items = match std::mem::take(self) {
+            Self::Idle(items) | Self::Loading { items, .. } => items,
+        };
+        *self = Self::Loading { items, epoch };
+    }
+
+    fn cancel(&mut self) {
+        let items = match std::mem::take(self) {
+            Self::Idle(items) | Self::Loading { items, .. } => items,
+        };
+        *self = Self::Idle(items);
     }
 }
 
@@ -333,10 +394,7 @@ pub struct ManageUi {
     pub catalog: Load<Vec<CatalogEntry>>,
     /// Why this hub or token cannot add integrations, when that is known.
     pub unavailable: Option<String>,
-    pub found: Vec<FoundItem>,
-    found_loading: bool,
-    /// A fetch of a catalog already shown is under way; the list stays up meanwhile.
-    catalog_refreshing: bool,
+    found: FoundLoad,
     /// Plugin folders the hub skipped, from the last catalog.
     pub plugin_errors: Vec<wire::PluginFolderError>,
     /// Plugins whose files changed since the hub loaded them, from the last catalog.
@@ -356,6 +414,76 @@ impl ManageUi {
         };
     }
 
+    /// Cancels every in-flight integration request whose reply was dropped by a session change,
+    /// keeping cached read-only lists for the same hub.
+    pub fn cancel_in_flight(&mut self, reason: &str) {
+        self.catalog = match std::mem::take(&mut self.catalog) {
+            Load::Loading { .. } => Load::Idle,
+            Load::Refreshing { value, .. } => Load::Ready(value),
+            other @ (Load::Idle | Load::Ready(_) | Load::Failed(_)) => other,
+        };
+        self.found.cancel();
+        self.homekit = match std::mem::take(&mut self.homekit) {
+            Load::Loading { .. } => {
+                if matches!(self.page, ManagePage::AppleHome { .. }) {
+                    Load::Failed(reason.to_owned())
+                } else {
+                    Load::Idle
+                }
+            }
+            Load::Refreshing { value, .. } => Load::Ready(value),
+            other @ (Load::Idle | Load::Ready(_) | Load::Failed(_)) => other,
+        };
+        match &mut self.page {
+            ManagePage::List { .. } | ManagePage::Picker | ManagePage::AppleHome { .. } => {}
+            ManagePage::Add(adding) => {
+                adding.form.clear_options_loading();
+                match &mut adding.screen {
+                    AddingScreen::Form { .. } | AddingScreen::Added(_) => {}
+                    AddingScreen::Sending => {
+                        adding.screen = AddingScreen::Form {
+                            error: Some(reason.to_owned()),
+                        };
+                    }
+                    AddingScreen::Pairing(view) => match &mut view.phase {
+                        PairingPhase::Waiting(step) => step.form.clear_options_loading(),
+                        PairingPhase::Pending(_) | PairingPhase::Polling(_) => {
+                            view.phase = PairingPhase::Failed;
+                            view.message = Some(reason.to_owned());
+                        }
+                        PairingPhase::Failed => {}
+                    },
+                }
+            }
+            ManagePage::Details(screen) => match screen {
+                DetailsScreen::Loading { id } => {
+                    let id = std::mem::take(id);
+                    *screen = DetailsScreen::Unavailable {
+                        id,
+                        message: reason.to_owned(),
+                    };
+                }
+                DetailsScreen::Unavailable { .. } => {}
+                DetailsScreen::Ready(details) => match std::mem::take(&mut details.op) {
+                    DetailsOp::Idle => {}
+                    DetailsOp::Editing(mut form) => {
+                        form.clear_options_loading();
+                        details.op = DetailsOp::Editing(form);
+                    }
+                    DetailsOp::Submitting(mut form) => {
+                        form.clear_options_loading();
+                        details.op = DetailsOp::Editing(form);
+                        details.error = Some(reason.to_owned());
+                    }
+                    DetailsOp::ConfirmingRemove => details.op = DetailsOp::ConfirmingRemove,
+                    DetailsOp::Removing | DetailsOp::Toggling { .. } => {
+                        details.error = Some(reason.to_owned());
+                    }
+                },
+            },
+        }
+    }
+
     pub fn entry(&self, id: &str) -> Option<&CatalogEntry> {
         self.catalog.ready()?.iter().find(|e| e.id == id)
     }
@@ -367,6 +495,7 @@ impl ManageUi {
         let mut out: Vec<&FoundItem> = Vec::new();
         for item in self
             .found
+            .items()
             .iter()
             .filter(|f| !f.already_added)
             .filter(|f| match self.entry(&f.integration) {
@@ -515,19 +644,25 @@ pub enum ManageMsg {
 
 /// Called whenever Settings > Integrations comes into view.
 pub fn on_shown(state: &mut State) -> Vec<Effect> {
-    if state.connection.is_demo() {
+    if state.connection().is_demo() {
         if state.manage.catalog == Load::Idle {
             state.manage.catalog = Load::Ready(samples::catalog());
-            state.manage.found = samples::found();
+            state.manage.found = FoundLoad::Idle(samples::found());
         }
         return Vec::new();
     }
-    if !state.connection.is_connected() || state.manage.unavailable.is_some() {
+    if !state.connection().is_connected() || state.manage.unavailable.is_some() {
         return Vec::new();
     }
+    let epoch = state.session_epoch();
     let mut effects = Vec::new();
-    if matches!(state.manage.catalog, Load::Idle | Load::Failed(_)) {
-        state.manage.catalog = Load::Loading;
+    let needs_catalog = match &state.manage.catalog {
+        Load::Idle | Load::Failed(_) => true,
+        Load::Loading { epoch: active } => *active != epoch,
+        Load::Ready(_) | Load::Refreshing { .. } => false,
+    };
+    if needs_catalog {
+        state.manage.catalog = Load::Loading { epoch };
         effects.push(call(
             AdminOp::Catalog,
             AdminMethod::Get,
@@ -535,8 +670,8 @@ pub fn on_shown(state: &mut State) -> Vec<Effect> {
             None,
         ));
     }
-    if !state.manage.found_loading {
-        state.manage.found_loading = true;
+    if !state.manage.found.is_loading_in(epoch) {
+        state.manage.found.begin_loading(epoch);
         effects.push(call(
             AdminOp::Found,
             AdminMethod::Get,
@@ -550,21 +685,43 @@ pub fn on_shown(state: &mut State) -> Vec<Effect> {
 /// Asks the hub again for a catalog already shown, so a plugin folder added since appears.
 /// The shown list stays up until the answer arrives.
 fn refresh_catalog(state: &mut State) -> Option<Effect> {
-    if state.connection.is_demo()
-        || !state.connection.is_connected()
+    if state.connection().is_demo()
+        || !state.connection().is_connected()
         || state.manage.unavailable.is_some()
-        || state.manage.catalog.ready().is_none()
-        || state.manage.catalog_refreshing
     {
         return None;
     }
-    state.manage.catalog_refreshing = true;
-    Some(call(
-        AdminOp::Catalog,
-        AdminMethod::Get,
-        "/v1/integrations/catalog".to_owned(),
-        None,
-    ))
+    let epoch = state.session_epoch();
+    match std::mem::take(&mut state.manage.catalog) {
+        Load::Ready(value) => {
+            state.manage.catalog = Load::Refreshing { value, epoch };
+            Some(call(
+                AdminOp::Catalog,
+                AdminMethod::Get,
+                "/v1/integrations/catalog".to_owned(),
+                None,
+            ))
+        }
+        Load::Refreshing {
+            value,
+            epoch: active,
+        } if active != epoch => {
+            state.manage.catalog = Load::Refreshing { value, epoch };
+            Some(call(
+                AdminOp::Catalog,
+                AdminMethod::Get,
+                "/v1/integrations/catalog".to_owned(),
+                None,
+            ))
+        }
+        other @ (Load::Idle
+        | Load::Loading { .. }
+        | Load::Refreshing { .. }
+        | Load::Failed(_)) => {
+            state.manage.catalog = other;
+            None
+        }
+    }
 }
 
 /// `true` when Settings > Integrations is what the person is looking at.
@@ -612,7 +769,7 @@ pub fn update(state: &mut State, msg: ManageMsg) -> Vec<Effect> {
             None => Vec::new(),
         },
         ManageMsg::AddFound(found_id) => {
-            let Some(found) = state.manage.found.iter().find(|f| f.found_id == found_id).cloned()
+            let Some(found) = state.manage.found.items().iter().find(|f| f.found_id == found_id).cloned()
             else {
                 return Vec::new();
             };
@@ -793,7 +950,7 @@ fn begin_add(
 /// Asks the hub for its catalog again, which lists what a select offers as the hub sees it now
 /// (the serial ports plugged into it, say), for the open form's empty selects.
 fn reload_options(state: &mut State, target: FormTarget) -> Vec<Effect> {
-    if !state.connection.is_connected() {
+    if !state.connection().is_connected() {
         return Vec::new();
     }
     let Some(form) = state.manage.page.form_mut(target) else {
@@ -859,7 +1016,7 @@ pub fn not_addable_reason(entry: &CatalogEntry) -> Option<String> {
 }
 
 fn submit(state: &mut State) -> Vec<Effect> {
-    let preview = state.connection.is_demo();
+    let preview = state.connection().is_demo();
     let Some(adding) = state.manage.page.adding_mut() else {
         return Vec::new();
     };
@@ -924,7 +1081,7 @@ fn open_details(state: &mut State, id: String) -> Vec<Effect> {
     effects.extend(on_shown(state));
     let screen = if state.manage.is_hub_part(&id) {
         DetailsScreen::Unavailable { id, message: HUB_PART.to_owned() }
-    } else if state.connection.is_demo() {
+    } else if state.connection().is_demo() {
         let settings = samples::settings(&id).ok_or_else(|| "No saved settings for this integration.".to_owned());
         DetailsScreen::loaded(id, settings)
     } else if is_safe_path_segment(&id) {
@@ -943,13 +1100,14 @@ fn open_details(state: &mut State, id: String) -> Vec<Effect> {
 }
 
 fn begin_details_action(state: &mut State, next: DetailsOp) -> Option<String> {
+    let is_demo = state.connection().is_demo();
     let details = state.manage.page.details_mut()?;
     if !matches!((&details.op, &next),
         (DetailsOp::Idle, DetailsOp::Toggling { .. }) | (DetailsOp::ConfirmingRemove, DetailsOp::Removing))
         || !is_safe_path_segment(&details.id) || details.settings.read_only() {
         return None;
     }
-    if state.connection.is_demo() {
+    if is_demo {
         details.error = Some(DEMO_NOTICE.to_owned());
         details.op = DetailsOp::Idle;
         return None;
@@ -961,11 +1119,12 @@ fn begin_details_action(state: &mut State, next: DetailsOp) -> Option<String> {
 }
 
 fn submit_change(state: &mut State) -> Vec<Effect> {
+    let is_demo = state.connection().is_demo();
     let Some(details) = state.manage.page.details_mut() else { return Vec::new() };
     let DetailsOp::Editing(form) = &mut details.op else { return Vec::new() };
     let Some(values) = form.values() else { return Vec::new() };
     let clear = form.clear_secrets();
-    if state.connection.is_demo() {
+    if is_demo {
         details.error = Some(DEMO_NOTICE.to_owned());
         return Vec::new();
     }
@@ -988,10 +1147,10 @@ fn submit_change(state: &mut State) -> Vec<Effect> {
 }
 
 fn open_homekit(state: &mut State) -> Vec<Effect> {
-    if state.connection.is_demo() {
+    if state.connection().is_demo() {
         return answer(state, AdminOp::Homekit, Ok(samples::homekit_json()));
     }
-    state.manage.homekit = Load::Loading;
+    state.manage.homekit = Load::Loading { epoch: state.session_epoch() };
     vec![call(
         AdminOp::OpenHomekit,
         AdminMethod::Post,
@@ -1001,7 +1160,7 @@ fn open_homekit(state: &mut State) -> Vec<Effect> {
 }
 
 fn load_homekit(state: &mut State) -> Vec<Effect> {
-    state.manage.homekit = Load::Loading;
+    state.manage.homekit = Load::Loading { epoch: state.session_epoch() };
     vec![call(
         AdminOp::Homekit,
         AdminMethod::Get,
@@ -1045,7 +1204,7 @@ fn apply_status(state: &mut State, payload: &Value) {
 }
 
 fn set_entry_state(state: &mut State, id: &str, entry_state: EntryState) {
-    if let Load::Ready(list) = &mut state.manage.catalog
+    if let Some(list) = state.manage.catalog.ready_mut()
         && let Some(entry) = list.iter_mut().find(|e| e.id == id)
     {
         entry.state = entry_state;
@@ -1075,7 +1234,7 @@ fn added(state: &mut State, status: Option<Value>) -> Vec<Effect> {
         apply_status(state, status);
     }
     set_entry_state(state, &id, EntryState::Added);
-    state.manage.found.retain(|f| f.integration != id && Some(&f.found_id) != found_id.as_ref());
+    state.manage.found.items_mut().retain(|f| f.integration != id && Some(&f.found_id) != found_id.as_ref());
     if id == APPLE_HOME_ID {
         // Adding Apple Home turns the bridge on; what the person needs next is its code.
         state.manage.page = ManagePage::AppleHome { back: AppleBack::List };
@@ -1092,7 +1251,7 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
     }
     match op {
         AdminOp::Catalog => {
-            let refreshing = std::mem::take(&mut state.manage.catalog_refreshing);
+            let previous = std::mem::take(&mut state.manage.catalog);
             state.manage.catalog = match result {
                 Ok(body) => {
                     state.manage.plugin_errors = wire::plugin_errors_from(&body);
@@ -1105,17 +1264,19 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
                 }
                 Err(f) if f.code == "root_only" => Load::Idle,
                 // A failed refresh keeps the list already shown.
-                Err(_) if refreshing && state.manage.catalog.ready().is_some() => {
-                    return Vec::new();
-                }
-                Err(f) => Load::Failed(f.message),
+                Err(f) => match previous {
+                    Load::Refreshing { value, epoch: _ } => Load::Ready(value),
+                    Load::Idle | Load::Loading { .. } | Load::Ready(_) | Load::Failed(_) => {
+                        Load::Failed(f.message)
+                    }
+                },
             };
             Vec::new()
         }
         AdminOp::Found => {
-            state.manage.found_loading = false;
             // The found list is a hint; without it the picker still works.
-            state.manage.found = result.map(|b| wire::found_from(&b)).unwrap_or_default();
+            state.manage.found =
+                FoundLoad::Idle(result.map(|b| wire::found_from(&b)).unwrap_or_default());
             Vec::new()
         }
         AdminOp::Settings(id) => {
@@ -1412,12 +1573,12 @@ mod tests {
 
     fn connected() -> State {
         let mut s = State::new(None, None);
-        s.connection = SessionState::Connected {
+        s.reset_session(SessionState::Connected {
             hub_info: None,
             bus_id: "home".to_owned(),
             principal: "/principals/root".to_owned(),
             grant_epoch: 1,
-        };
+        });
         s
     }
 
@@ -1989,7 +2150,7 @@ mod tests {
             409,
             r#"{"error":{"code":"already_added","message":"Apple Home is already paired."}}"#,
         );
-        assert!(matches!(s.manage.homekit, Load::Loading));
+        assert!(matches!(s.manage.homekit, Load::Loading { .. }));
         assert_eq!(
             calls(&fx),
             vec![(AdminOp::Homekit, "GET", "/v1/integrations/homekit/pairing".to_owned(), None, 0)]
@@ -2016,7 +2177,7 @@ mod tests {
         let mut s = loaded();
         s.manage.clear_hub_state();
         assert_eq!(s.manage.catalog, Load::Idle);
-        assert!(s.manage.found.is_empty() && s.manage.adding().is_none());
+        assert!(s.manage.found.items().is_empty() && s.manage.adding().is_none());
     }
 
     #[test]

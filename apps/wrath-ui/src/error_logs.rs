@@ -68,6 +68,24 @@ pub enum ErrorLogsState {
 }
 
 impl ErrorLogsState {
+    /// Cancels any in-flight load or mutation whose reply was dropped by a session change.
+    pub fn cancel_in_flight(&mut self) {
+        match self {
+            Self::Idle | Self::Unavailable | Self::Failed(_) => {}
+            Self::Loading => *self = Self::Idle,
+            Self::Ready {
+                snapshot,
+                action,
+                notice: _,
+            } => match std::mem::take(action) {
+                ErrorLogsAction::Idle | ErrorLogsAction::Clearing => {}
+                ErrorLogsAction::Toggling { rollback_enabled } => {
+                    snapshot.enabled = rollback_enabled;
+                }
+            },
+        }
+    }
+
     pub fn busy(&self) -> bool {
         matches!(self, Self::Ready { action: ErrorLogsAction::Clearing | ErrorLogsAction::Toggling { .. }, .. })
     }

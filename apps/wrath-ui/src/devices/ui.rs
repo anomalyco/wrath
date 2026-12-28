@@ -1,7 +1,7 @@
 //! Device control state: what is in flight, what failed, which confirm or keypad is open.
 //!
 //! Requests go out exactly the way the existing controls send theirs: one
-//! [`Effect::SendRequest`] per press, with an [`OptimisticRollback`] so a transport failure
+//! [`Effect::SendRequest`] per press, queued with [`OptimisticWrite`]s so a transport failure
 //! names the device. The demo home applies the expected facts locally instead.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,9 +14,8 @@ use crate::devices::command::{
 use crate::devices::format::{self, TempUnit};
 use crate::devices::model::{Detail, ThermoMode};
 use crate::protocol::{Event, EventKind, SubmitRequestBody};
-use crate::state::{
-    DEFAULT_REQUEST_DEADLINE_MS, Effect, LOCK_CONFIRM_TICKS, OptimisticRollback, State,
-};
+use crate::send_order::OptimisticWrite;
+use crate::state::{DEFAULT_REQUEST_DEADLINE_MS, Effect, LOCK_CONFIRM_TICKS, State};
 
 /// Longest code the keypad accepts, matching the alarm schema's `maxLength`.
 pub const MAX_CODE_DIGITS: usize = 12;
@@ -136,6 +135,12 @@ impl DeviceUi {
                 awaiting_approval: false,
             },
         );
+    }
+
+    /// Drops in-flight command markers whose replies were invalidated by a session change,
+    /// including approval-held and slow-change entries that never age out in [`tick`].
+    pub fn cancel_in_flight(&mut self) {
+        self.pending.clear();
     }
 
     /// Forgets everything tied to the hub the client was connected to.
@@ -387,7 +392,7 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
         state.devices.identified.remove(path);
     }
 
-    if !state.connection.is_connected() {
+    if !state.connection().is_connected() {
         // Demo home: the panel asks a code to disarm, like most real ones.
         if let Some(code) = command::demo_rejection(&action, pin) {
             reject(state, path, &action, code);
@@ -412,56 +417,28 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
         return Vec::new();
     }
 
-    let first = expected.first().cloned();
-    let previous = first
-        .as_ref()
-        .and_then(|(schema, _)| state.values.get(&(path.to_owned(), schema.clone())).cloned());
-    let rollback_schema = first
-        .as_ref()
-        .map(|(s, _)| s.clone())
-        .unwrap_or_else(|| request.schema.clone());
-    let mut optimistic = None;
+    let mut writes = Vec::new();
     if action.is_optimistic() {
         for (schema, payload) in &expected {
-            state
+            let previous_visible = state
                 .values
                 .insert((path.to_owned(), schema.clone()), payload.clone());
+            writes.push(OptimisticWrite {
+                schema: schema.clone(),
+                previous_visible,
+                optimistic: payload.clone(),
+            });
         }
-        optimistic = first.map(|(_, v)| v);
-    }
-    // The rollback names the device, so a transport failure lands on its row; with no
-    // optimistic value it never overwrites anything the hub reported.
-    let rollback = OptimisticRollback {
-        path: path.to_owned(),
-        schema: rollback_schema,
-        previous: if optimistic.is_some() {
-            previous
-        } else {
-            state
-                .values
-                .get(&(path.to_owned(), request.schema.clone()))
-                .cloned()
-        },
-        optimistic,
-    };
-    if rollback.optimistic.is_some() {
-        state
-            .inflight_rollbacks
-            .entry(path.to_owned())
-            .or_default()
-            .push(rollback.clone());
     }
     state.devices.mark_pending(path, action);
-    vec![Effect::SendRequest {
-        body: SubmitRequestBody {
-            path: path.to_owned(),
-            schema: request.schema,
-            payload: request.payload,
-            deadline_ms: state.request_deadline(protected, DEFAULT_REQUEST_DEADLINE_MS),
-            caused_by: None,
-        },
-        rollback: Some(rollback),
-    }]
+    let body = SubmitRequestBody {
+        path: path.to_owned(),
+        schema: request.schema,
+        payload: request.payload,
+        deadline_ms: state.request_deadline(protected, DEFAULT_REQUEST_DEADLINE_MS),
+        caused_by: None,
+    };
+    crate::state::enqueue_device_request(state, body, writes, true)
 }
 
 /// Records a refused command on its row, opening the keypad when the panel asked for a code.
@@ -535,16 +512,13 @@ pub fn observe_event(state: &mut State, event: &Event) -> bool {
 }
 
 /// Handles a transport failure for a device command. Returns `true` when it was one.
-pub fn observe_request_failed(state: &mut State, rollback: Option<&OptimisticRollback>) -> bool {
-    let Some(rb) = rollback else {
+pub fn observe_request_failed(state: &mut State, path: &str) -> bool {
+    let Some(pending) = state.devices.pending.remove(path) else {
         return false;
     };
-    let Some(pending) = state.devices.pending.remove(&rb.path) else {
-        return false;
-    };
-    let name = state.device_name(&rb.path);
+    let name = state.device_name(path);
     state.devices.failures.insert(
-        rb.path.clone(),
+        path.to_owned(),
         failure_sentence("transport", &name, &pending.action),
     );
     true
@@ -607,15 +581,12 @@ mod tests {
     }
 
     fn connected() -> State {
-        State {
-            connection: SessionState::Connected {
-                hub_info: None,
-                bus_id: "home".to_owned(),
-                principal: "/principals/owner".to_owned(),
-                grant_epoch: 1,
-            },
-            ..State::default()
-        }
+        State::default().with_session(SessionState::Connected {
+            hub_info: None,
+            bus_id: "home".to_owned(),
+            principal: "/principals/owner".to_owned(),
+            grant_epoch: 1,
+        })
     }
 
     fn dev(s: &mut State, msg: DeviceMsg) -> Vec<Effect> {
@@ -699,12 +670,13 @@ mod tests {
             &mut s,
             DeviceMsg::Run { path: ALARM.to_owned(), action: DeviceAction::AlarmArm(ArmMode::Night) },
         );
-        let [Effect::SendRequest { body, rollback }] = effects.as_slice() else {
+        let [Effect::SendRequest { id: send_id, body }] = effects.as_slice() else {
             panic!("one request: {effects:?}")
         };
+        let send_id = *send_id;
         assert_eq!(body.schema, "alarm.control@1");
         assert_eq!(body.payload, json!({ "action": "arm", "mode": "armed_night" }));
-        assert_eq!(rollback.as_ref().unwrap().path, ALARM);
+        assert_eq!(body.path, ALARM);
         assert_eq!(s.devices.pending_label(ALARM).as_deref(), Some("Arming night…"));
         // Nothing optimistic for an alarm.
         assert_eq!(
@@ -723,7 +695,7 @@ mod tests {
             "adapter.error@1",
             json!({ "ok": false, "code": "open_sensor_refused", "message": "open sensors: back-door" }),
         );
-        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(err) });
+        app_update(&mut s, Msg::RequestAnswered { send_id, correlation_id: "c-1".into(), outcome: Box::new(err) });
         assert!(s.devices.pending.is_empty());
         assert_eq!(
             s.devices.failures.get(ALARM).unwrap(),
@@ -737,18 +709,19 @@ mod tests {
         let mut s = connected();
         let path = "/home/living/thermostat".to_owned();
         let step = || DeviceMsg::StepThermostat { path: path.clone(), which: Setpoint::Target, steps: 1 };
-        assert_eq!(dev(&mut s, step()).len(), 1);
+        let fx1 = dev(&mut s, step());
+        let [Effect::SendRequest { id: id1, .. }] = fx1.as_slice() else { panic!("{fx1:?}") };
         assert!(dev(&mut s, step()).is_empty());
         let first = response(&path, "thermostat@1", json!({"ok":true}));
-        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(first) });
+        let fx2 = app_update(&mut s, Msg::RequestAnswered { send_id: *id1, correlation_id: "c-1".into(), outcome: Box::new(first) });
         assert!(s.devices.pending.contains_key(&path));
-        assert_eq!(app_update(&mut s, Msg::RequestSettled {path: path.clone()}).len(), 1);
+        let [Effect::SendRequest { id: id2, .. }] = fx2.as_slice() else { panic!("{fx2:?}") };
         let mut second = response(&path, "thermostat@1", json!({"ok":true}));
         second.id = "second".into();
         second.kind = EventKind::Response {correlation_id: "c-2".into()};
         app_update(&mut s, Msg::EventReceived(Box::new(second.clone())));
         assert!(s.devices.pending.contains_key(&path));
-        app_update(&mut s, Msg::RequestAnswered {correlation_id: "c-2".into(), outcome: Box::new(second)});
+        app_update(&mut s, Msg::RequestAnswered { send_id: *id2, correlation_id: "c-2".into(), outcome: Box::new(second) });
         assert!(!s.devices.pending.contains_key(&path));
     }
 
@@ -759,12 +732,12 @@ mod tests {
             &mut s,
             DeviceMsg::Run { path: "/home/den/robot-vacuum".to_owned(), action: DeviceAction::VacuumStart },
         );
-        let Some(Effect::SendRequest { rollback, .. }) = effects.first() else { panic!() };
+        let Some(Effect::SendRequest { id, body }) = effects.first() else { panic!() };
         app_update(
             &mut s,
             Msg::RequestFailed {
                 message: "HTTP 502".to_owned(),
-                rollback: rollback.clone(),
+                send: Some((body.path.clone(), *id)),
                 approval_id: None,
             },
         );
@@ -803,7 +776,8 @@ mod tests {
             );
         }
         let effects = dev(&mut s, DeviceMsg::StepThermostat { path: path.clone(), which: Setpoint::Target, steps: 1 });
-        let [Effect::SendRequest { body, .. }] = effects.as_slice() else { panic!() };
+        let [Effect::SendRequest { id: send_id, body }] = effects.as_slice() else { panic!() };
+        let send_id = *send_id;
         assert_eq!(body.payload, json!({ "target_celsius": 22.0 }));
         assert_eq!(s.latest_value(&path, "thermostat@1").unwrap()["target_celsius"], json!(22.0));
 
@@ -812,7 +786,7 @@ mod tests {
             correlation_id: "c-1".to_owned(),
             reason: json!({ "code": "grant_denied" }),
         };
-        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(rejection) });
+        app_update(&mut s, Msg::RequestAnswered { send_id, correlation_id: "c-1".into(), outcome: Box::new(rejection) });
         assert_eq!(s.latest_value(&path, "thermostat@1").unwrap()["target_celsius"], json!(21.5));
         assert_eq!(
             s.devices.failures.get(&path).unwrap(),
@@ -822,10 +796,7 @@ mod tests {
 
     #[test]
     fn offline_commands_are_refused_on_the_row() {
-        let mut s = State {
-            connection: SessionState::Offline { problem: crate::hub_error::describe(&crate::hub_error::HubError::Unreachable, ""), schedule: crate::state::ReconnectSchedule::None },
-            ..State::default()
-        };
+        let mut s = State::default().with_session(SessionState::Offline { problem: crate::hub_error::describe(&crate::hub_error::HubError::Unreachable, ""), schedule: crate::state::ReconnectSchedule::None });
         let effects = dev(
             &mut s,
             DeviceMsg::Run { path: "/home/den/television".to_owned(), action: DeviceAction::MediaPause },
@@ -919,20 +890,20 @@ mod tests {
         }
 
         let effects = dev(&mut s, DeviceMsg::Run { path: path.clone(), action: DeviceAction::Identify });
-        let [Effect::SendRequest { body, rollback }] = effects.as_slice() else {
+        let [Effect::SendRequest { id: send_id, body }] = effects.as_slice() else {
             panic!("expected one SendRequest effect, got {effects:?}");
         };
+        let send_id = *send_id;
         assert_eq!(body.path, path);
         assert_eq!(body.schema, "identify.request@1");
         assert_eq!(body.payload, json!({ "duration_s": 10 }));
-        assert_eq!(rollback.as_ref().unwrap().path, path);
         assert!(s.devices.is_identifying(&path));
         assert!(!s.devices.is_identified(&path));
         assert_eq!(s.devices.pending_label(&path).as_deref(), Some("Identifying…"));
 
         // Response confirms identify and shows brief confirmed feedback.
         let ok = response(&path, "identify.request@1", json!({ "duration_s": 10 }));
-        app_update(&mut s, Msg::RequestAnswered { correlation_id: "c-1".into(), outcome: Box::new(ok) });
+        app_update(&mut s, Msg::RequestAnswered { send_id, correlation_id: "c-1".into(), outcome: Box::new(ok) });
         assert!(!s.devices.is_identifying(&path));
         assert!(s.devices.is_identified(&path));
         assert!(s.devices.failures.is_empty());

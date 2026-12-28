@@ -80,7 +80,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 ),
         )
         // The desktop app on the hub's own computer signs in with the hub's own token.
-        .children(s.connection.local_hub().filter(|_| !form.fixed_address).map(|url| local_hub_offer(k, dark, url, s.connection.submitting())))
+        .children(s.connection().local_hub().filter(|_| !form.fixed_address).map(|url| local_hub_offer(k, dark, url, s.connection().submitting())))
         .child(
             col()
                 .w_full()
@@ -127,7 +127,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
         .children((!form.fixed_address).then(|| field("Address", address)))
         .child(field("Access token", token));
 
-    if let Some(notice) = s.connection.notice() {
+    if let Some(notice) = s.connection().notice() {
         card = card.child(
             surface::alert_card(col(), dark, false)
                 .w_full().pl(18.0).pr(12.0).py(10.0)
@@ -147,7 +147,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                     k,
                     dark,
                     "connect-submit".to_owned(),
-                    if s.connection.submitting() {
+                    if s.connection().submitting() {
                         "Connecting…"
                     } else {
                         "Connect"
@@ -168,7 +168,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_height: f32) -> El {
                 if form.scanning { "Opening camera…" } else { "Scan QR code" },
                 None,
                 false,
-                form.scanning || s.connection.submitting(),
+                form.scanning || s.connection().submitting(),
                 |s: &mut State, tx| dispatch(s, Msg::StartQrScan, tx),
             )
             .w_full()
