@@ -15,10 +15,10 @@ use wrath_adapter_presence::{
     PresenceSignal, PresenceState, SignalPayload, ZoneConfig,
 };
 use wrath_adapter_sdk::schemas::{adapter_error, clock_tick, occupancy};
-use wrath_adapter_sdk::TestHarness;
+use wrath_adapter_sdk::{OccupancyState, TestHarness};
 use wrath_core::{
-    Adapter, Event, PrincipalId, PrincipalKind, SandboxCapability, SchemaPattern, SecretMode,
-    SubscriberClass,
+    Adapter, DeliveryClass, Event, EventKind, GrantTarget, Path, PrincipalId, PrincipalKind, Route,
+    RouteFilter, SandboxCapability, SchemaPattern, SecretMode, SubscriberClass,
 };
 
 const HOME_LAT: f64 = 37.7749;
@@ -623,6 +623,84 @@ async fn extreme_and_future_observed_at_are_rejected_without_panicking() {
 }
 
 #[tokio::test]
+async fn rejected_signals_publish_monotonic_last_eval_at_before_reply() {
+    let harness = TestHarness::new();
+    register_clock(&harness);
+    let clock = TestClock::new(base_time());
+    let (app, handle) =
+        PresenceAdapter::build_with_handle(adapter_config(&["alice"]).with_clock(clock.handle()))
+            .expect("build presence adapter");
+    harness.mount_app(app).await.expect("mount adapter");
+    settled().await;
+    assert_eq!(handle.last_eval_at(), None);
+
+    let future = send_signal(
+        &harness,
+        &clock,
+        "alice",
+        at(10),
+        gps(HOME_LAT, HOME_LON, 15.0, at(200)),
+    )
+    .await;
+    assert_eq!(error_code(&future), "future_observed_at");
+    assert_eq!(handle.last_eval_at(), Some(at(10)));
+    assert!(handle.presence("alice").is_none());
+
+    // Default max_source_age is 900s, so at(20) - 901s is rejected as stale.
+    let stale = send_signal(
+        &harness,
+        &clock,
+        "alice",
+        at(20),
+        gps(HOME_LAT, HOME_LON, 15.0, at(-881)),
+    )
+    .await;
+    assert_eq!(error_code(&stale), "stale_observed_at");
+    assert_eq!(handle.last_eval_at(), Some(at(20)));
+    assert!(handle.presence("alice").is_none());
+
+    let accepted = presence_from(
+        &send_signal(
+            &harness,
+            &clock,
+            "alice",
+            at(30),
+            gps(HOME_LAT, HOME_LON, 15.0, at(30)),
+        )
+        .await,
+    );
+    assert_eq!(accepted.state, "home");
+    assert_eq!(handle.last_eval_at(), Some(at(30)));
+
+    let replay = send_signal(
+        &harness,
+        &clock,
+        "alice",
+        at(40),
+        gps(AWAY_LAT, HOME_LON, 15.0, at(25)),
+    )
+    .await;
+    assert_eq!(error_code(&replay), "out_of_order_observed_at");
+    assert_eq!(handle.last_eval_at(), Some(at(40)));
+    assert_eq!(
+        handle.presence("alice").expect("presence stored").state,
+        "home"
+    );
+
+    // A rejected signal observed on a rewound clock must never rewind the published watermark.
+    let rewound = send_signal(
+        &harness,
+        &clock,
+        "alice",
+        at(5),
+        gps(HOME_LAT, HOME_LON, 15.0, at(500)),
+    )
+    .await;
+    assert_eq!(error_code(&rewound), "future_observed_at");
+    assert_eq!(handle.last_eval_at(), Some(at(40)));
+}
+
+#[tokio::test]
 async fn older_observed_at_cannot_overwrite_a_newer_reading() {
     let harness = TestHarness::new();
     register_clock(&harness);
@@ -1096,4 +1174,234 @@ async fn principal_id_root_is_the_human_override_path() {
         PrincipalId::root(),
         PrincipalId::new("/principals/root").expect("root principal path")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_signals_and_ticks_keep_retained_facts_ordered_and_untorn() {
+    let harness = Arc::new(TestHarness::new());
+    register_clock(&harness);
+    let clock = TestClock::new(base_time());
+    let mut config = adapter_config(&["alice", "bob"]).with_clock(clock.handle());
+    config.fusion.away_confirm_duration = Duration::ZERO;
+    let (app, handle) = PresenceAdapter::build_with_handle(config).expect("build presence adapter");
+    harness.mount_app(app).await.expect("mount adapter");
+    settled().await;
+
+    let house_path = Path::new("/presence/house").expect("static house path");
+    let house_sub = harness.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::ExactPath(house_path.clone()), SchemaPattern::Any)
+            .with_retained(false),
+        DeliveryClass::Latest { capacity: 1024 },
+    ));
+
+    let house_id = harness
+        .bus()
+        .paths()
+        .resolve(&house_path)
+        .expect("house thing mounted");
+    let alice_id = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new("/presence/people/alice").expect("static alice path"))
+        .expect("alice thing mounted");
+    let bob_id = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new("/presence/people/bob").expect("static bob path"))
+        .expect("bob thing mounted");
+
+    let mut total_house_pairs = 0usize;
+    let mut seq = 0u64;
+    for round in 0..8i64 {
+        let round_at = at((round + 1) * 10);
+        clock.set(round_at);
+
+        let mut tasks = Vec::with_capacity(16);
+        for i in 0..16usize {
+            let harness = Arc::clone(&harness);
+            let person = if i.is_multiple_of(2) { "alice" } else { "bob" };
+            let state = if (i / 2 + round as usize).is_multiple_of(2) {
+                "home"
+            } else {
+                "away"
+            };
+            tasks.push(tokio::spawn(async move {
+                harness
+                    .request(
+                        format!("/presence/people/{person}"),
+                        presence_signal(),
+                        manual(state),
+                    )
+                    .await
+                    .expect("concurrent presence request should complete")
+            }));
+        }
+
+        seq += 1;
+        emit_tick(&harness, &clock, round_at, seq);
+
+        for task in tasks {
+            let response = task.await.expect("request task should not panic");
+            assert_eq!(response.schema, presence());
+        }
+
+        // Fence tick ensures the concurrent tick and every request have finished on the owner task.
+        let fence_at = round_at + chrono::Duration::seconds(1);
+        seq += 1;
+        emit_tick(&harness, &clock, fence_at, seq);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while handle.last_eval_at() != Some(fence_at) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("fence tick should be evaluated");
+
+        let expected_house = handle.house();
+        let retained_occ: OccupancyState = serde_json::from_value(
+            harness
+                .bus()
+                .retained_event(house_id, &occupancy())
+                .expect("retained occupancy fact")
+                .payload,
+        )
+        .expect("decode retained occupancy");
+        let retained_house: HousePresenceState = serde_json::from_value(
+            harness
+                .bus()
+                .retained_event(house_id, &house_presence())
+                .expect("retained house presence fact")
+                .payload,
+        )
+        .expect("decode retained house presence");
+
+        assert_eq!(retained_occ.occupied, expected_house.occupied);
+        assert_eq!(retained_house.occupied, expected_house.occupied);
+        assert_eq!(retained_house.home_count, expected_house.home_count);
+        assert_eq!(retained_house.tracked_count, expected_house.tracked_count);
+        assert_eq!(retained_house.occupants, expected_house.occupants);
+
+        for (person, thing_id) in [("alice", alice_id), ("bob", bob_id)] {
+            let retained_person: PresenceState = serde_json::from_value(
+                harness
+                    .bus()
+                    .retained_event(thing_id, &presence())
+                    .expect("retained person presence fact")
+                    .payload,
+            )
+            .expect("decode retained person presence");
+            assert_eq!(Some(retained_person), handle.presence(person));
+        }
+
+        let mut house_events = Vec::new();
+        while let Some(delivery) = house_sub.try_recv() {
+            if delivery.event.kind == EventKind::Fact {
+                house_events.push(delivery.event);
+            }
+        }
+        assert!(
+            house_events.len().is_multiple_of(2),
+            "house updates must be emitted in (occupancy, presence.house) pairs"
+        );
+        for pair in house_events.as_chunks::<2>().0 {
+            assert_eq!(pair[0].schema, occupancy());
+            assert_eq!(pair[1].schema, house_presence());
+            let occ: OccupancyState =
+                serde_json::from_value(pair[0].payload.clone()).expect("decode occupancy");
+            let hp: HousePresenceState =
+                serde_json::from_value(pair[1].payload.clone()).expect("decode house presence");
+            assert_eq!(occ.occupied, hp.occupied);
+            assert_eq!(hp.occupied, hp.home_count > 0);
+            total_house_pairs += 1;
+        }
+    }
+
+    assert!(
+        total_house_pairs > 0,
+        "expected at least one emitted house update pair"
+    );
+
+    // An unchanged tick must not re-emit the house aggregate.
+    let quiet_at = at(100);
+    seq += 1;
+    emit_tick(&harness, &clock, quiet_at, seq);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while handle.last_eval_at() != Some(quiet_at) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("quiet tick should be evaluated");
+    while let Some(delivery) = house_sub.try_recv() {
+        assert_ne!(
+            delivery.event.kind,
+            EventKind::Fact,
+            "unchanged tick should not re-emit house facts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_app_restart_preserves_readings_replay_protection_and_watermark() {
+    let harness = TestHarness::new();
+    register_clock(&harness);
+    let clock = TestClock::new(base_time());
+    let (app, handle) = PresenceAdapter::build_with_handle(
+        adapter_config(&["alice"]).with_clock(clock.handle()),
+    )
+    .expect("build presence adapter");
+    let principal = app.manifest().principal.clone();
+
+    harness
+        .mount_app(Arc::clone(&app))
+        .await
+        .expect("mount adapter first run");
+
+    let home = presence_from(
+        &send_signal(
+            &harness,
+            &clock,
+            "alice",
+            at(100),
+            gps(HOME_LAT, HOME_LON, 15.0, at(100)),
+        )
+        .await,
+    );
+    assert_eq!(home.state, "home");
+    assert_eq!(handle.last_eval_at(), Some(at(100)));
+
+    assert!(harness.supervisor().stop_adapter(&principal));
+    settled().await;
+    harness
+        .mount_app(Arc::clone(&app))
+        .await
+        .expect("remount adapter second run");
+
+    assert_eq!(
+        handle.presence("alice").as_ref().map(|p| p.state.as_str()),
+        Some("home")
+    );
+    assert!(handle.house().occupied);
+    assert_eq!(handle.last_eval_at(), Some(at(100)));
+
+    // Replaying an already-seen observed_at for the same source stays rejected after restart.
+    let replayed = send_signal(
+        &harness,
+        &clock,
+        "alice",
+        at(105),
+        gps(AWAY_LAT, HOME_LON, 15.0, at(100)),
+    )
+    .await;
+    assert_eq!(error_code(&replayed), "out_of_order_observed_at");
+    assert_eq!(handle.last_eval_at(), Some(at(105)));
+
+    // A rewound clock cannot move the watermark backward, and the prior GPS reading stays fused.
+    let after_rewind =
+        presence_from(&send_signal(&harness, &clock, "alice", at(50), wifi(true, at(50))).await);
+    assert_eq!(after_rewind.state, "home");
+    assert_eq!(after_rewind.sources.len(), 2);
+    assert_eq!(handle.last_eval_at(), Some(at(105)));
 }
