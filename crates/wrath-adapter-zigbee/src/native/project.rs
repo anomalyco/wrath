@@ -30,11 +30,15 @@ use wrath_zigbee::zcl::clusters::{
 use wrath_zigbee::zcl::{AttributeRecord, FrameType, ReadAttributeResult, ZclValue};
 use wrath_zigbee::zdo::SimpleDescriptor;
 
+use super::availability::{
+    apply_availability, AvailabilityEvent, AvailabilityStatus, DeviceAvailability,
+};
 use crate::codec::{
-    assign_display_names, availability_key, capability_key, parse_capability_key,
-    xy_to_hue_saturation, DisplayNameRequest, ZigbeeCapability,
-    AVAILABILITY_SCHEMA_TAG, LOW_BATTERY_PERCENT, MAX_BRIGHTNESS_RAW, MAX_COLOR_TEMP_KELVIN,
-    MAX_MIREDS, MAX_SETPOINT_CELSIUS, MIN_COLOR_TEMP_KELVIN, MIN_MIREDS, MIN_SETPOINT_CELSIUS,
+    assign_display_names, capability_key, parse_availability_key, parse_capability_key,
+    xy_to_hue_saturation,
+    DisplayNameRequest, ZigbeeCapability, LOW_BATTERY_PERCENT, MAX_BRIGHTNESS_RAW,
+    MAX_COLOR_TEMP_KELVIN, MAX_MIREDS, MAX_SETPOINT_CELSIUS, MIN_COLOR_TEMP_KELVIN, MIN_MIREDS,
+    MIN_SETPOINT_CELSIUS,
 };
 
 /// ZCL IAS Zone attribute: Zone Type (`0x0001`).
@@ -701,6 +705,7 @@ struct TrackedDevice {
     color: ColorTracker,
     cover: CoverTracker,
     thermostat: ThermostatTracker,
+    availability: DeviceAvailability,
 }
 
 impl TrackedDevice {
@@ -716,6 +721,7 @@ impl TrackedDevice {
             color: ColorTracker::default(),
             cover: CoverTracker::default(),
             thermostat: ThermostatTracker::default(),
+            availability: DeviceAvailability::default(),
         }
     }
 
@@ -753,6 +759,24 @@ impl NativeProjector {
     #[must_use]
     pub fn display_names(&self) -> &BTreeMap<ThingKey, String> {
         &self.named
+    }
+
+    /// Marks a rejected `availability@1` upsert so the device's tracker retries on the next event.
+    pub(super) fn note_upsert_failed(&mut self, key: &ThingKey, payload: &Value) {
+        let Some(slug) = parse_availability_key(key) else {
+            return;
+        };
+        let Some(status) = AvailabilityStatus::from_payload(payload) else {
+            return;
+        };
+        let Some(eui64) = self.by_slug.get(&slug).copied() else {
+            return;
+        };
+        if let Some(dev) = self.devices.get_mut(&eui64) {
+            let _ = dev
+                .availability
+                .step(AvailabilityEvent::PublishFailed(status));
+        }
     }
 
     /// Folds one [`CoordinatorEvent`] into thing mounts, state deltas, and follow-up ZCL actions.
@@ -810,8 +834,8 @@ impl NativeProjector {
         match event {
             CoordinatorEvent::DeviceJoined { eui64, node, .. }
             | CoordinatorEvent::DeviceAnnounced { eui64, node } => {
-                let slug = self.upsert_device(*eui64, *node);
-                push_availability(&slug, "up", &mut out);
+                self.upsert_device(*eui64, *node);
+                self.step_availability(*eui64, AvailabilityEvent::Announced, &mut out);
             }
             CoordinatorEvent::DeviceInterviewed {
                 eui64,
@@ -841,7 +865,7 @@ impl NativeProjector {
                     } else {
                         Vec::new()
                     };
-                push_availability(&slug, "up", &mut out);
+                self.step_availability(*eui64, AvailabilityEvent::Announced, &mut out);
                 if dropped_switch {
                     push_switch_removal(&slug, &mut out);
                 }
@@ -860,7 +884,7 @@ impl NativeProjector {
                 }
             }
             CoordinatorEvent::DeviceLeft { eui64, .. } => {
-                if let Some(dev) = self.devices.remove(eui64) {
+                if let Some(mut dev) = self.devices.remove(eui64) {
                     self.by_node.remove(&dev.node);
                     self.by_slug.remove(&dev.slug);
                     for capability in dev.capabilities.keys() {
@@ -868,16 +892,20 @@ impl NativeProjector {
                             out.deltas.push(ThingDelta::Remove { key });
                         }
                     }
-                    push_availability(&dev.slug, "down", &mut out);
-                    if let Ok(key) = availability_key(&dev.slug) {
-                        out.deltas.push(ThingDelta::Remove { key });
-                    }
+                    let effect = dev.availability.step(AvailabilityEvent::Left);
+                    apply_availability(&dev.slug, effect, &mut out);
                 }
             }
             CoordinatorEvent::NetworkDown => {
-                let slugs: Vec<String> = self.devices.values().map(|d| d.slug.clone()).collect();
-                for slug in slugs {
-                    push_availability(&slug, "down", &mut out);
+                for dev in self.devices.values_mut() {
+                    let effect = dev.availability.step(AvailabilityEvent::NetworkDown);
+                    apply_availability(&dev.slug, effect, &mut out);
+                }
+            }
+            CoordinatorEvent::NetworkUp { .. } => {
+                for dev in self.devices.values_mut() {
+                    let effect = dev.availability.step(AvailabilityEvent::NetworkUp);
+                    apply_availability(&dev.slug, effect, &mut out);
                 }
             }
             CoordinatorEvent::AttributeReport {
@@ -909,6 +937,8 @@ impl NativeProjector {
                     self.project_attribute_batch(
                         *node, *eui64, *endpoint, *cluster, &records, &mut out,
                     );
+                } else if !results.is_empty() {
+                    self.mark_heard(*node, *eui64, &mut out);
                 }
             }
             CoordinatorEvent::ZclReceived {
@@ -918,6 +948,7 @@ impl NativeProjector {
                 cluster,
                 frame,
             } => {
+                self.mark_heard(*node, *eui64, &mut out);
                 if *cluster == clusters::IAS_ZONE
                     && frame.header.frame_type == FrameType::ClusterSpecific
                 {
@@ -935,7 +966,6 @@ impl NativeProjector {
                 }
             }
             CoordinatorEvent::NcpVersion { .. }
-            | CoordinatorEvent::NetworkUp { .. }
             | CoordinatorEvent::StackStatus(_)
             | CoordinatorEvent::PermitJoinChanged(_)
             | CoordinatorEvent::JoinDenied { .. }
@@ -1061,6 +1091,29 @@ impl NativeProjector {
         None
     }
 
+    fn step_availability(
+        &mut self,
+        eui64: Eui64,
+        event: AvailabilityEvent,
+        out: &mut ProjectedOutput,
+    ) {
+        if let Some(dev) = self.devices.get_mut(&eui64) {
+            let effect = dev.availability.step(event);
+            apply_availability(&dev.slug, effect, out);
+        }
+    }
+
+    fn mark_heard(&mut self, node: UnicastAddr, hint: Option<Eui64>, out: &mut ProjectedOutput) {
+        let eui64 = self
+            .by_node
+            .get(&node)
+            .copied()
+            .or_else(|| hint.filter(|eui| self.devices.contains_key(eui)));
+        if let Some(eui64) = eui64 {
+            self.step_availability(eui64, AvailabilityEvent::Heard, out);
+        }
+    }
+
     fn handle_ias_notification(
         &mut self,
         node: UnicastAddr,
@@ -1072,6 +1125,7 @@ impl NativeProjector {
         let Some(eui64) = self.resolve_eui64(node, eui64_hint) else {
             return;
         };
+        self.step_availability(eui64, AvailabilityEvent::Heard, out);
         match notification {
             ClusterNotification::ZoneEnrollRequest { zone_type, .. } => {
                 if let Some(dev) = self.devices.get_mut(&eui64) {
@@ -1128,6 +1182,8 @@ impl NativeProjector {
         let Some(dev) = self.devices.get_mut(&eui64) else {
             return;
         };
+        let avail = dev.availability.step(AvailabilityEvent::Heard);
+        apply_availability(&dev.slug, avail, out);
 
         let mut color_changed = false;
         let mut cover_changed = false;
@@ -1475,26 +1531,6 @@ fn push_switch_removal(slug: &str, out: &mut ProjectedOutput) {
     }
 }
 
-fn push_availability(slug: &str, status: &str, out: &mut ProjectedOutput) {
-    let Ok(key) = availability_key(slug) else {
-        return;
-    };
-    let Ok(schema) = SchemaTag::new(AVAILABILITY_SCHEMA_TAG) else {
-        return;
-    };
-    out.mounts.push(ProjectedThing {
-        key: key.clone(),
-        schema: schema.clone(),
-        commandable: false,
-        identifiable: false,
-        critical: false,
-    });
-    out.deltas.push(ThingDelta::Upsert {
-        key,
-        schemas: vec![schema],
-        state: json!({ "status": status }),
-    });
-}
 
 fn push_capability_upsert(
     slug: &str,
@@ -2375,5 +2411,209 @@ mod tests {
             node: node(0x1002),
         });
         assert_eq!(projector.display_names().len(), 3);
+    }
+
+    fn availability_statuses(out: &ProjectedOutput, dev: Eui64) -> Vec<&str> {
+        let key = format!("{}/availability", device_slug(dev));
+        out.deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                ThingDelta::Upsert { key: k, state, .. } if k.as_str() == key => {
+                    state.get("status").and_then(Value::as_str)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn network_down_and_up_restore_device_availability_without_churn() {
+        let mut projector = NativeProjector::new();
+        let bulb = eui("00:12:4b:00:00:00:10:01");
+        let sensor = eui("00:12:4b:00:00:00:10:02");
+
+        let joined = projector.apply_event(&CoordinatorEvent::DeviceAnnounced {
+            eui64: bulb,
+            node: node(0x1101),
+        });
+        assert_eq!(availability_statuses(&joined, bulb), vec!["up"]);
+
+        // Subsequent interview while already online does not duplicate `up`.
+        let interviewed = interview(&mut projector, bulb, node(0x1101), ep(1), vec![clusters::ON_OFF]);
+        assert!(availability_statuses(&interviewed, bulb).is_empty());
+
+        let sensor_out = interview(
+            &mut projector,
+            sensor,
+            node(0x1102),
+            ep(1),
+            vec![clusters::TEMPERATURE_MEASUREMENT],
+        );
+        assert_eq!(availability_statuses(&sensor_out, sensor), vec!["up"]);
+
+        let down = projector.apply_event(&CoordinatorEvent::NetworkDown);
+        assert_eq!(availability_statuses(&down, bulb), vec!["down"]);
+        assert_eq!(availability_statuses(&down, sensor), vec!["down"]);
+
+        let dup_down = projector.apply_event(&CoordinatorEvent::NetworkDown);
+        assert!(dup_down.deltas.is_empty());
+
+        let up = projector.apply_event(&CoordinatorEvent::NetworkUp { formed: false });
+        assert_eq!(availability_statuses(&up, bulb), vec!["up"]);
+        assert_eq!(availability_statuses(&up, sensor), vec!["up"]);
+
+        let dup_up = projector.apply_event(&CoordinatorEvent::NetworkUp { formed: false });
+        assert!(dup_up.deltas.is_empty());
+    }
+
+    #[test]
+    fn live_traffic_restores_availability_after_network_down() {
+        use wrath_zigbee::zcl::{GlobalCommand, ZclDirection, ZclFrame, ZclStatus};
+
+        let mut projector = NativeProjector::new();
+        let dev = eui("00:12:4b:00:00:00:20:01");
+        let addr = node(0x2201);
+        interview(&mut projector, dev, addr, ep(1), vec![clusters::ON_OFF]);
+
+        // 1. AttributeReport restores `up`.
+        projector.apply_event(&CoordinatorEvent::NetworkDown);
+        let report = on_off(&mut projector, dev, addr);
+        assert_eq!(availability_statuses(&report, dev), vec!["up"]);
+        let report2 = on_off(&mut projector, dev, addr);
+        assert!(availability_statuses(&report2, dev).is_empty());
+
+        // 2. Empty ReadAttributesResponse does not restore; non-empty (value or failed) does.
+        projector.apply_event(&CoordinatorEvent::NetworkDown);
+        let empty = projector.apply_event(&CoordinatorEvent::ReadAttributesResponse {
+            node: addr,
+            eui64: Some(dev),
+            endpoint: ep(1),
+            cluster: clusters::ON_OFF,
+            results: Vec::new(),
+        });
+        assert!(availability_statuses(&empty, dev).is_empty());
+
+        let failed_read = projector.apply_event(&CoordinatorEvent::ReadAttributesResponse {
+            node: addr,
+            eui64: Some(dev),
+            endpoint: ep(1),
+            cluster: clusters::ON_OFF,
+            results: vec![ReadAttributeResult::Failed {
+                id: AttributeId::new(0x0000),
+                status: ZclStatus::FAILURE,
+            }],
+        });
+        assert_eq!(availability_statuses(&failed_read, dev), vec!["up"]);
+
+        projector.apply_event(&CoordinatorEvent::NetworkDown);
+        let value_read = projector.apply_event(&CoordinatorEvent::ReadAttributesResponse {
+            node: addr,
+            eui64: Some(dev),
+            endpoint: ep(1),
+            cluster: clusters::ON_OFF,
+            results: vec![ReadAttributeResult::Value(AttributeRecord {
+                id: AttributeId::new(0x0000),
+                value: ZclValue::Bool(Some(false)),
+            })],
+        });
+        assert_eq!(availability_statuses(&value_read, dev), vec!["up"]);
+
+        // 3. ZclReceived restores a tracked device without inserting untracked senders.
+        projector.apply_event(&CoordinatorEvent::NetworkDown);
+        let frame = ZclFrame::global(
+            1,
+            ZclDirection::ServerToClient,
+            &GlobalCommand::ReadAttributes(vec![AttributeId::new(0x0000)]),
+        )
+        .expect("zcl frame");
+        let unknown = eui("00:12:4b:00:00:00:20:ff");
+        let unknown_out = projector.apply_event(&CoordinatorEvent::ZclReceived {
+            node: node(0x22ff),
+            eui64: Some(unknown),
+            endpoint: ep(1),
+            cluster: clusters::ON_OFF,
+            frame: frame.clone(),
+        });
+        assert!(unknown_out.deltas.is_empty());
+        assert_eq!(projector.device_count(), 1);
+
+        let zcl = projector.apply_event(&CoordinatorEvent::ZclReceived {
+            node: addr,
+            eui64: Some(dev),
+            endpoint: ep(1),
+            cluster: clusters::ON_OFF,
+            frame,
+        });
+        assert_eq!(availability_statuses(&zcl, dev), vec!["up"]);
+    }
+
+    #[test]
+    fn device_left_while_suspended_removes_without_duplicate_down_and_rejoin_emits_up() {
+        let mut projector = NativeProjector::new();
+        let dev = eui("00:12:4b:00:00:00:30:01");
+        let addr = node(0x3301);
+        let avail_key = ThingKey::new(format!("{}/availability", device_slug(dev))).expect("key");
+
+        interview(&mut projector, dev, addr, ep(1), vec![clusters::ON_OFF]);
+        let down = projector.apply_event(&CoordinatorEvent::NetworkDown);
+        assert_eq!(availability_statuses(&down, dev), vec!["down"]);
+
+        let left = projector.apply_event(&CoordinatorEvent::DeviceLeft {
+            eui64: dev,
+            node: addr,
+        });
+        assert!(availability_statuses(&left, dev).is_empty());
+        assert!(left.deltas.contains(&ThingDelta::Remove { key: avail_key }));
+
+        let rejoin = projector.apply_event(&CoordinatorEvent::DeviceAnnounced {
+            eui64: dev,
+            node: node(0x3302),
+        });
+        assert_eq!(availability_statuses(&rejoin, dev), vec!["up"]);
+    }
+
+    #[test]
+    fn failed_availability_publication_retries_on_next_announcement_or_traffic() {
+        let mut projector = NativeProjector::new();
+        let dev = eui("00:12:4b:00:00:00:40:01");
+        let addr = node(0x4401);
+        let avail_key = ThingKey::new(format!("{}/availability", device_slug(dev))).expect("key");
+        let switch_key = ThingKey::new(format!("{}/switch", device_slug(dev))).expect("key");
+
+        interview(&mut projector, dev, addr, ep(1), vec![clusters::ON_OFF]);
+        let down = projector.apply_event(&CoordinatorEvent::NetworkDown);
+        assert_eq!(availability_statuses(&down, dev), vec!["down"]);
+
+        let up = projector.apply_event(&CoordinatorEvent::NetworkUp { formed: false });
+        assert_eq!(availability_statuses(&up, dev), vec!["up"]);
+
+        // Rejecting recovery causes the next announcement to retry `up`.
+        projector.note_upsert_failed(&avail_key, &json!({ "status": "up" }));
+        let announced = projector.apply_event(&CoordinatorEvent::DeviceAnnounced {
+            eui64: dev,
+            node: addr,
+        });
+        assert_eq!(availability_statuses(&announced, dev), vec!["up"]);
+
+        // Rejecting again causes subsequent live traffic to retry `up`.
+        projector.note_upsert_failed(&avail_key, &json!({ "status": "up" }));
+        let report = on_off(&mut projector, dev, addr);
+        assert_eq!(availability_statuses(&report, dev), vec!["up"]);
+
+        // Non-availability failures and subsequent traffic do not churn `up`.
+        projector.note_upsert_failed(&switch_key, &json!({ "status": "up" }));
+        let report2 = on_off(&mut projector, dev, addr);
+        assert!(availability_statuses(&report2, dev).is_empty());
+
+        // Rejecting `down` makes a subsequent `DeviceLeft` emit `down` before removing.
+        let down2 = projector.apply_event(&CoordinatorEvent::NetworkDown);
+        assert_eq!(availability_statuses(&down2, dev), vec!["down"]);
+        projector.note_upsert_failed(&avail_key, &json!({ "status": "down" }));
+        let left = projector.apply_event(&CoordinatorEvent::DeviceLeft {
+            eui64: dev,
+            node: addr,
+        });
+        assert_eq!(availability_statuses(&left, dev), vec!["down"]);
+        assert!(left.deltas.contains(&ThingDelta::Remove { key: avail_key }));
     }
 }

@@ -577,6 +577,42 @@ impl CoordinatorEngine {
         Ok(())
     }
 
+    /// Returns `true` while a `permit_join` command is queued, in flight, or has an
+    /// unpolled terminal event.
+    #[must_use]
+    pub fn has_pending_permit_join(&self) -> bool {
+        let in_flight = self
+            .in_flight
+            .is_some_and(|f| matches!(f.purpose, Purpose::PermitJoin(_)));
+        let queued = self
+            .queue
+            .iter()
+            .any(|q| matches!(q.purpose, Purpose::PermitJoin(_)));
+        let pending_event = self.events.iter().any(|ev| {
+            matches!(
+                ev,
+                CoordinatorEvent::PermitJoinChanged(_)
+                    | CoordinatorEvent::CommandFailed {
+                        frame_id: FrameId::PERMIT_JOINING,
+                        ..
+                    }
+            )
+        });
+        in_flight || queued || pending_event
+    }
+
+    /// Removes any not-yet-dispatched `permit_join` commands from the outbound queue and returns
+    /// how many were removed.
+    ///
+    /// A command already in flight on the NCP cannot be cancelled and remains reported by
+    /// [`Self::has_pending_permit_join`] until its response or timeout is polled.
+    pub fn cancel_queued_permit_join(&mut self) -> usize {
+        let before = self.queue.len();
+        self.queue
+            .retain(|q| !matches!(q.purpose, Purpose::PermitJoin(_)));
+        before.saturating_sub(self.queue.len())
+    }
+
     /// The next ZCL transaction sequence number.
     pub fn next_zcl_tsn(&mut self) -> u8 {
         self.zcl_tsn = self.zcl_tsn.wrapping_add(1);

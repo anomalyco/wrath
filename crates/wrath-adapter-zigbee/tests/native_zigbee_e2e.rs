@@ -17,8 +17,8 @@ use wrath_adapter_sdk::wrath_core::{
 };
 use wrath_adapter_vault::{BackupKdfParams, BackupScope, SecretKind, VaultStore};
 use wrath_adapter_zigbee::native::{
-    device_slug, DeclaredNativeDevice, NativeZigbeeAdapter, NativeZigbeeConfig, StoredNetwork,
-    DEFAULT_NETWORK_SECRET_NAME,
+    device_slug, CoordinatorStatus, DeclaredNativeDevice, NativeZigbeeAdapter, NativeZigbeeConfig,
+    StoredNetwork, DEFAULT_NETWORK_SECRET_NAME,
 };
 use wrath_adapter_zigbee::{zigbee_schemas, ZigbeeCapability};
 use wrath_zigbee::ash::{AshConfig, AshLink, AshPayload, AshRole};
@@ -1860,4 +1860,134 @@ async fn native_zigbee_identify_exposes_schema_for_cluster_0003_and_dispatches_z
     );
 
     ncp.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_network_up_returns_error_when_shutdown_fires_while_starting() {
+    let harness = TestHarness::new();
+    for descriptor in zigbee_schemas() {
+        harness
+            .register_schema(descriptor)
+            .expect("register zigbee schema");
+    }
+
+    let vault = Arc::new(VaultStore::in_memory());
+    // Keep the peer half open and silent so the coordinator stays in Starting.
+    let (host_stream, _silent_ncp) = tokio::io::duplex(4096);
+    let config = NativeZigbeeConfig::new().with_initial_network(sample_network());
+    let adapter = Arc::new(
+        NativeZigbeeAdapter::new(config, vault, host_stream).expect("build native adapter"),
+    );
+    let mounted: Arc<dyn Adapter> = adapter.clone();
+    tokio::time::timeout(TEST_TIMEOUT, harness.mount_adapter(mounted))
+        .await
+        .expect("mount timeout")
+        .expect("mount adapter");
+    tokio::time::timeout(TEST_TIMEOUT, adapter.wait_ready())
+        .await
+        .expect("ready timeout")
+        .expect("adapter ready");
+
+    let waiter_adapter = Arc::clone(&adapter);
+    let waiter = tokio::spawn(async move { waiter_adapter.wait_network_up().await });
+    tokio::task::yield_now().await;
+
+    harness.shutdown();
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, waiter)
+        .await
+        .expect("wait_network_up must not hang on shutdown while Starting")
+        .expect("waiter task joined");
+    assert!(result.is_err(), "expected error on shutdown, got {result:?}");
+    assert_eq!(adapter.shared().status(), CoordinatorStatus::Stopped);
+}
+
+struct CancelBeforeRunnerPoll {
+    inner: Arc<NativeZigbeeAdapter>,
+    outcome: tokio::sync::watch::Sender<Option<(bool, CoordinatorStatus, CoordinatorStatus)>>,
+}
+
+#[async_trait::async_trait]
+impl Adapter for CancelBeforeRunnerPoll {
+    fn manifest(&self) -> &wrath_adapter_sdk::wrath_core::AdapterManifest {
+        self.inner.manifest()
+    }
+
+    async fn run(
+        &self,
+        ctx: wrath_adapter_sdk::wrath_core::AdapterContext,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), wrath_adapter_sdk::wrath_core::CoreError> {
+        let mut fut = self.inner.run(ctx, shutdown);
+        let was_pending = std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx)))
+            .await
+            .is_pending();
+        let before = self.inner.shared().status();
+        drop(fut);
+        let after = self.inner.shared().status();
+        let _ = self.outcome.send(Some((was_pending, before, after)));
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wait_network_up_returns_error_when_run_cancelled_before_runner_first_poll() {
+    let harness = TestHarness::new();
+    for descriptor in zigbee_schemas() {
+        harness
+            .register_schema(descriptor)
+            .expect("register zigbee schema");
+    }
+
+    let vault = Arc::new(VaultStore::in_memory());
+    let (host_stream, mut silent_ncp) = tokio::io::duplex(4096);
+    let config = NativeZigbeeConfig::new().with_initial_network(sample_network());
+    let adapter = Arc::new(
+        NativeZigbeeAdapter::new(config, vault, host_stream).expect("build native adapter"),
+    );
+
+    let waiter_adapter = Arc::clone(&adapter);
+    let waiter = tokio::spawn(async move { waiter_adapter.wait_network_up().await });
+    tokio::task::yield_now().await;
+
+    let (outcome_tx, mut outcome_rx) = tokio::sync::watch::channel(None);
+    let wrapper: Arc<dyn Adapter> = Arc::new(CancelBeforeRunnerPoll {
+        inner: Arc::clone(&adapter),
+        outcome: outcome_tx,
+    });
+    tokio::time::timeout(TEST_TIMEOUT, harness.mount_adapter(wrapper))
+        .await
+        .expect("mount timeout")
+        .expect("mount adapter");
+
+    let (was_pending, before, after) = tokio::time::timeout(TEST_TIMEOUT, async {
+        outcome_rx
+            .wait_for(Option::is_some)
+            .await
+            .expect("wrapper finished without reporting")
+            .clone()
+            .expect("outcome populated")
+    })
+    .await
+    .expect("wrapper run timeout");
+
+    assert!(was_pending, "Adapter::run must yield before runner first poll");
+    assert_eq!(before, CoordinatorStatus::Starting);
+    assert_eq!(after, CoordinatorStatus::Stopped);
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, waiter)
+        .await
+        .expect("wait_network_up must not hang when run is cancelled before runner first poll")
+        .expect("waiter task joined");
+    assert!(result.is_err(), "expected error on cancellation, got {result:?}");
+
+    // Confirm the unpolled runner never wrote ASH bytes and DriverSetup dropped the stream.
+    let mut buf = [0u8; 16];
+    let read = tokio::time::timeout(TEST_TIMEOUT, silent_ncp.read(&mut buf))
+        .await
+        .expect("stream EOF timeout")
+        .expect("read peer stream");
+    assert_eq!(read, 0);
+
+    harness.shutdown();
 }
