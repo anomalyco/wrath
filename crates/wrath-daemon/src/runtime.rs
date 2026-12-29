@@ -117,6 +117,7 @@ use wrath_adapter_weather::{build_weather_adapter, WeatherConfig, WeatherProvide
 use wrath_adapter_zigbee::{
     build_zigbee_adapter, DeclaredDevice, NativeZigbeeAdapter, NativeZigbeeConfig, StoredNetwork,
     ZigbeeCapability, ZigbeeConfig, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError,
+    ZigbeeTransportEvent,
 };
 use wrath_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use wrath_core::{
@@ -3922,25 +3923,17 @@ impl ZigbeeTransport for MqttZigbeeTransport {
             .map_err(|err| ZigbeeTransportError::Rejected(err.to_string()))
     }
 
-    async fn next_message(&self) -> Option<Result<ZigbeeMessage, ZigbeeTransportError>> {
-        loop {
-            match self.inner.next_event().await {
-                // The broker is gone for good: the codec's run loop stops.
-                None => return None,
-                Some(MqttTransportEvent::Message(message)) => {
-                    return Some(Ok(ZigbeeMessage {
-                        topic: message.topic,
-                        payload: message.payload,
-                        retained: message.retain,
-                    }));
-                }
-                // A (re)connection is not a message; keep waiting for one.
-                Some(MqttTransportEvent::Connected) => continue,
-                Some(MqttTransportEvent::Disconnected { reason }) => {
-                    return Some(Err(ZigbeeTransportError::Io(reason)));
-                }
-            }
-        }
+    async fn next_event(&self) -> Option<Result<ZigbeeTransportEvent, ZigbeeTransportError>> {
+        // `None`: the broker is gone for good, and the codec's run loop stops.
+        Some(match self.inner.next_event().await? {
+            MqttTransportEvent::Connected => Ok(ZigbeeTransportEvent::Connected),
+            MqttTransportEvent::Message(message) => Ok(ZigbeeTransportEvent::Message(ZigbeeMessage {
+                topic: message.topic,
+                payload: message.payload,
+                retained: message.retain,
+            })),
+            MqttTransportEvent::Disconnected { reason } => Err(ZigbeeTransportError::Io(reason)),
+        })
     }
 
     async fn publish(
@@ -6437,5 +6430,53 @@ mod tests {
         assert_eq!(read, 0);
 
         supervisor.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn zigbee2mqtt_updates_come_back_after_the_broker_connection_is_lost() {
+        use wrath_adapter_mqtt::MockMqttBroker;
+        use wrath_adapter_sdk::TestHarness;
+
+        let broker = MockMqttBroker::new();
+        let client = broker.connect_client();
+        let client_id = client.client_id();
+        broker.publish_str(
+            "zigbee2mqtt/bridge/devices",
+            r#"[{"friendly_name":"plug","definition":{"exposes":[{"type":"switch","features":[
+                {"type":"binary","name":"state","property":"state","access":7}]}]}}]"#,
+            true,
+        );
+        broker.publish_str("zigbee2mqtt/plug", r#"{"state":"OFF"}"#, true);
+
+        let harness = TestHarness::new();
+        let transport: Arc<dyn ZigbeeTransport> = Arc::new(MqttZigbeeTransport { inner: client });
+        let adapter = Arc::new(build_zigbee_adapter(ZigbeeConfig::new().unwrap(), transport).unwrap());
+        harness.mount_adapter(adapter.clone() as Arc<dyn Adapter>).await.unwrap();
+        adapter.wait_ready().await.unwrap();
+        let switch = SchemaName::parse("switch@1").unwrap();
+        let on = |on: bool| {
+            let (harness, switch) = (&harness, switch.clone());
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let fact = harness
+                            .next_fact_matching("/zigbee/plug/switch", switch.clone(), Duration::from_secs(5))
+                            .await
+                            .expect("a switch reading");
+                        if fact.payload["on"] == on {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("the switch reading");
+            }
+        };
+        on(false).await;
+
+        // The plug is switched by hand while the hub is away.
+        broker.simulate_reconnect(client_id);
+        broker.publish_str("zigbee2mqtt/plug", r#"{"state":"ON"}"#, true);
+        on(true).await;
     }
 }

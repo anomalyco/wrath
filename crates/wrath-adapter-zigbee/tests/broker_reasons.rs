@@ -9,7 +9,8 @@ use tokio::sync::Mutex;
 use wrath_adapter_sdk::testing::TestHarness;
 use wrath_adapter_sdk::wrath_core::{Adapter, SchemaName};
 use wrath_adapter_zigbee::{
-    zigbee_schemas, ZigbeeAdapter, ZigbeeConfig, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError,
+    zigbee_schemas, ZigbeeAdapter, ZigbeeConfig, ZigbeeTransport, ZigbeeTransportError,
+    ZigbeeTransportEvent,
 };
 
 /// A broker connection that fails once with `failure`, then stays quiet.
@@ -23,7 +24,7 @@ impl ZigbeeTransport for Unreachable {
         Ok(())
     }
 
-    async fn next_message(&self) -> Option<Result<ZigbeeMessage, ZigbeeTransportError>> {
+    async fn next_event(&self) -> Option<Result<ZigbeeTransportEvent, ZigbeeTransportError>> {
         match self.failure.lock().await.take() {
             Some(failure) => Some(Err(failure)),
             None => std::future::pending().await,
