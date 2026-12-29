@@ -26,8 +26,8 @@ pub mod schema;
 pub mod settled;
 
 pub use adapter::{
-    Adapter, AdapterContext, AdapterHandle, AdapterHealth, AdapterManifest, AdapterStatus, Flow,
-    MountHook, PrincipalSession, Supervisor, ADAPTER_PANIC_REASON,
+    Adapter, AdapterContext, AdapterHandle, AdapterHealth, AdapterManifest, AdapterStatus,
+    ExitWaitError, Flow, MountHook, PrincipalSession, Supervisor, ADAPTER_PANIC_REASON,
 };
 pub use bus::{
     EventBus, Subscription, MAX_PENDING_ASKS_PER_PRINCIPAL, MAX_PENDING_REQUESTS_PER_PRINCIPAL,
