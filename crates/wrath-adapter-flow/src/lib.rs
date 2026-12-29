@@ -2868,10 +2868,19 @@ async fn run_flow_loop(
     if sub.is_some() {
         stats.flows_listening.fetch_sub(1, Ordering::Relaxed);
     }
+    drop(run_rx);
+    let has_pending_runs = !(active_runs.is_empty() && queued_runs.is_empty());
+    if has_pending_runs {
+        // The supervisor closes launch-owned routes synchronously before the engine task
+        // observes shutdown and sends `StopReason::Shutdown` (or finishes an in-flight
+        // rename, change, or removal). Wait for that reason, or sender drop, before
+        // carrying or cancelling in-flight runs so they never observe `None`.
+        let _ = stop_why.wait_for(Option::is_some).await;
+    }
     // Only the routine's name changed: the runs in progress are the same routine's and finish
     // as they would have. They go to the task that replaces this one, so whatever stops that
     // one later (a change, a removal, the hub stopping) stops them too and says so.
-    if *stop_why.borrow() == Some(StopReason::Renamed) && !(active_runs.is_empty() && queued_runs.is_empty()) {
+    if has_pending_runs && *stop_why.borrow() == Some(StopReason::Renamed) {
         return Stopped {
             carried: Some(CarriedRuns { active_runs, queued_runs, run_tasks }),
             ..Stopped::default()
