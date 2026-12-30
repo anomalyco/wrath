@@ -1,0 +1,644 @@
+namespace wrathd
+
+/// Parses a non-negative whole JSON number (accepting integer literals and `.0` fractional tails).
+priv fn dm_ev_parse_whole_u64(v: std.json.Value) -> Option<u64> {
+    let std.json.Value.Number { value } = v else { return Option<u64>.None }
+    let t = std.text.trim(value.text)
+    if t.len() == 0u64 || t.byte(0u64) == '-' {
+        return Option<u64>.None
+    }
+    if dm_parse_u64_opt(t) is Option.Some(n) {
+        return Option<u64>.Some(n)
+    }
+    let Result.Ok { value: parts } = (try std.text.split_once(t, ".")) else {
+        return Option<u64>.None
+    }
+    if parts.after.len() == 0u64 {
+        return Option<u64>.None
+    }
+    for i in 0u64..parts.after.len() {
+        if parts.after.byte(i) != '0' {
+            return Option<u64>.None
+        }
+    }
+    dm_parse_u64_opt(parts.before)
+}
+
+/// Parses a JSON `port` value as a whole number in `1..=65535` (accepting integer literals and `.0` tails).
+priv fn dm_ev_parse_port(v: std.json.Value) -> Option<u64> {
+    let Option.Some(n) = dm_ev_parse_whole_u64(v) else { return Option<u64>.None }
+    if n >= 1u64 && n <= 65535u64 {
+        Option<u64>.Some(n)
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Reads an optional `port` field from a JSON object via `dm_ev_parse_port`, returning `default_port`
+/// when absent or `null`, and `None` when present with a non-integral or out-of-range value.
+priv fn dm_ev_row_port_opt(row: std.json.Value, default_port: u64) -> Option<u64> {
+    match dm_json_get_opt(row, "port") {
+        Option.None => Option<u64>.Some(default_port)
+        Option.Some(pv) => {
+            if pv is std.json.Value.Null {
+                Option<u64>.Some(default_port)
+            } else {
+                dm_ev_parse_port(pv)
+            }
+        }
+    }
+}
+
+/// Returns true iff `obj[key]` is a non-empty, freshly entered plaintext password (not a `secret://` ref).
+priv fn dm_ev_has_fresh_password(obj: std.json.Value, key: str) -> bool {
+    let Option.Some(v) = dm_json_get_opt(obj, key) else { return false }
+    if dm_json_val_is_secret_ref(v) {
+        return false
+    }
+    if v is std.json.Value.Str { value } {
+        return std.text.trim(value).len() > 0u64
+    }
+    false
+}
+
+/// Builds a `422 invalid_field` response for an everyday integration form validation error.
+priv fn dm_ev_problem(field: str, message: str) -> Option<wrath_api.HttpResponse> {
+    Option<wrath_api.HttpResponse>.Some(
+        wrath_api.error_response_with_field(422u16, "invalid_field", message, Option<str>.Some(field.clone())),
+    )
+}
+
+/// Validates a required finite JSON number in `[low, high]`.
+priv fn dm_ev_check_number(doc: std.json.Value, key: str, low: f64, high: f64, msg: str) -> Option<wrath_api.HttpResponse> {
+    if dm_stat_parse_f64_opt(doc, key) is Option.Some(n) {
+        if n >= low && n <= high {
+            return Option<wrath_api.HttpResponse>.None
+        }
+    }
+    dm_ev_problem(key, msg)
+}
+
+/// Validates an optional whole JSON number in `[low, high]`.
+priv fn dm_ev_check_whole_opt(doc: std.json.Value, key: str, low: u64, high: u64, msg: str) -> Option<wrath_api.HttpResponse> {
+    let Option.Some(v) = dm_json_get_opt(doc, key) else { return Option<wrath_api.HttpResponse>.None }
+    if v is std.json.Value.Null { return Option<wrath_api.HttpResponse>.None }
+    if dm_ev_parse_whole_u64(v) is Option.Some(n) {
+        if n >= low && n <= high {
+            return Option<wrath_api.HttpResponse>.None
+        }
+    }
+    dm_ev_problem(key, msg)
+}
+
+/// Validates an Electricity Maps zone code (2..=32 ASCII letters, digits, `-`, or `_`).
+priv fn dm_ev_valid_zone(zone: str) -> bool {
+    if zone.len() < 2u64 || zone.len() > 32u64 {
+        return false
+    }
+    for i in 0u64..zone.len() {
+        let b = zone.byte(i)
+        if !(dm_ev_is_ascii_alnum(b) || b == '-' || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `b` is an ASCII hexadecimal digit.
+priv fn dm_ev_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Parses a MAC address (`00:1A:2B:3C:4D:5E`, `00-1a-...`, or `001A2B3C4D5E`) into 12 lowercase hex digits,
+/// rejecting all-zero and all-`ff` broadcast addresses.
+priv fn dm_ev_parse_mac(raw: str) -> Option<str> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if std.text.contains(raw, ":") || std.text.contains(raw, "-") {
+        let sep: u8 = if std.text.contains(raw, ":") { ':' } else { '-' }
+        let parts = dm_ev_split_byte(raw, sep)
+        if parts.len() != 6u64 {
+            return Option<str>.None
+        }
+        for i in 0u64..6u64 {
+            let p = parts[i]
+            if p.len() != 2u64 || !dm_ev_is_hex(p.byte(0u64)) || !dm_ev_is_hex(p.byte(1u64)) {
+                return Option<str>.None
+            }
+            buf.push_byte(p.byte(0u64))
+            buf.push_byte(p.byte(1u64))
+        }
+    } else if raw.len() == 12u64 && dm_ev_is_all_ascii(raw) {
+        for i in 0u64..12u64 {
+            let b = raw.byte(i)
+            if !dm_ev_is_hex(b) {
+                return Option<str>.None
+            }
+            buf.push_byte(b)
+        }
+    } else {
+        return Option<str>.None
+    }
+    let mac = std.text.ascii_lower_str(dm_ev_bytes_to_str(buf))
+    if mac == "000000000000" || mac == "ffffffffffff" {
+        return Option<str>.None
+    }
+    Option<str>.Some(move mac)
+}
+
+/// Validates a relative HTTP path for `upnp`, `dlna`, and `ipp` (matching Rust `digest.rs::safe_relative_path`).
+priv fn dm_ev_safe_relative_path(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    path.starts_with("/")
+        && !path.starts_with("//")
+        && !std.text.contains(path, "..")
+        && !std.text.contains(path, "?")
+        && !std.text.contains(path, "#")
+        && !std.text.contains(path, "\\")
+        && !dm_ev_has_control_byte(path)
+        && !std.text.contains(lower, "%2e")
+        && !std.text.contains(lower, "%2f")
+        && !std.text.contains(lower, "%5c")
+}
+
+/// Validates a `generic-camera` username accompanying a password.
+priv fn dm_camera_valid_username(user: str) -> bool {
+    user.len() > 0u64
+        && user.len() <= 128u64
+        && !std.text.contains(user, ":")
+        && !std.text.contains(user, "\"")
+        && !std.text.contains(user, "\\")
+        && !dm_ev_has_control_byte(user)
+}
+
+/// Returns a comparable route tuple `(host, port, tls, auth)` for a `generic-camera` row.
+priv fn dm_camera_route_key(row: std.json.Value) -> str {
+    let tls = dm_js_obj_bool(row, "tls", false)
+    let def_p: u64 = if tls { 443u64 } else { 80u64 }
+    let port_s: str = match dm_ev_row_port_opt(row, def_p) {
+        Option.Some(p) => "${p}"
+        Option.None => "invalid"
+    }
+    let host = std.text.trim(dm_js_obj_str(row, "host", ""))
+    let auth_raw = std.text.trim(dm_js_obj_str(row, "auth", "digest"))
+    let auth = if auth_raw.len() > 0u64 { move auth_raw } else { "digest" }
+    let tls_s = if tls { "1" } else { "0" }
+    "${host}|${port_s}|${tls_s}|${auth}"
+}
+
+/// Returns true iff `saved_doc` contains a prior `generic-camera` row matching `slot` and `row`'s
+/// route tuple. When `require_single` is true (legacy top-level `password` fallback), `saved_doc`
+/// must also contain strictly one camera row so shrinking a multi-camera config cannot inherit it.
+priv fn dm_camera_has_matching_prior_route(
+    saved_doc: std.json.Value,
+    row: std.json.Value,
+    slot: str,
+    require_single: bool,
+) -> bool {
+    let Option.Some(sdv) = dm_json_get_opt(saved_doc, "devices") else { return false }
+    let std.json.Value.List { items: sitems } = sdv else { return false }
+    let sels: [std.json.Value] = sitems.slice(0u64, sitems.len())
+    if require_single && sels.len() != 1u64 {
+        return false
+    }
+    let want_route = dm_camera_route_key(row)
+    for si in 0u64..sels.len() {
+        if dm_camera_password_key(sels[si]) is Option.Some(old_slot) {
+            if old_slot == slot {
+                return dm_camera_route_key(sels[si]) == want_route
+            }
+        }
+    }
+    false
+}
+
+/// Validates `wake-on-lan` `devices` rows (MAC syntax/uniqueness, name uniqueness, optional local IPv4 host).
+priv fn dm_ev_check_wake_devices(doc: std.json.Value) -> Option<wrath_api.HttpResponse> {
+    let Option.Some(dv) = dm_json_get_opt(doc, "devices") else { return Option<wrath_api.HttpResponse>.None }
+    let std.json.Value.List { items } = dv else { return Option<wrath_api.HttpResponse>.None }
+    let els: [std.json.Value] = items.slice(0u64, items.len())
+    let macs: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let names: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..els.len() {
+        let row = els[i]
+        let mac_raw = dm_js_obj_str(row, "mac", "")
+        let Option.Some(mac) = dm_ev_parse_mac(mac_raw) else {
+            return dm_ev_problem("devices", "Enter each device's own MAC address, such as 00:1A:2B:3C:4D:5E.")
+        }
+        if macs.contains(mac) {
+            return dm_ev_problem("devices", "Each device needs a different MAC address.")
+        }
+        let _ = macs.insert(move mac)
+        let name = std.text.trim(dm_js_obj_str(row, "name", ""))
+        if name.len() == 0u64 || name.len() > 64u64 {
+            return dm_ev_problem("devices", "Choose a shorter device name.")
+        }
+        let slug = dm_camera_slug(name)
+        if names.contains(slug) {
+            return dm_ev_problem("devices", "Choose a different device name.")
+        }
+        let _ = names.insert(move slug)
+        let host = std.text.trim(dm_js_obj_str(row, "host", ""))
+        if host.len() > 0u64 && !dm_camera_is_allowed_ipv4(host, false) {
+            return dm_ev_problem("devices", "Enter a local IPv4 address on your home network.")
+        }
+    }
+    Option<wrath_api.HttpResponse>.None
+}
+
+/// Validates `generic-camera` `devices` rows (slug uniqueness, port, `still_path`, username, route-change re-auth).
+/// Derives credential availability strictly from owned `vault` slots, matching runtime credential selection.
+priv fn dm_ev_check_cameras(
+    doc: std.json.Value,
+    saved_doc: std.json.Value,
+    vault: wrath_vault.VaultSnapshot,
+) -> Option<wrath_api.HttpResponse> {
+    if dm_json_get_opt(doc, "password") is Option.Some(tp) {
+        if !(tp is std.json.Value.Null) {
+            return dm_ev_problem("devices", "Enter each credential beside its device.")
+        }
+    }
+    let Option.Some(dv) = dm_json_get_opt(doc, "devices") else { return Option<wrath_api.HttpResponse>.None }
+    let std.json.Value.List { items } = dv else { return Option<wrath_api.HttpResponse>.None }
+    let els: [std.json.Value] = items.slice(0u64, items.len())
+    let slugs: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..els.len() {
+        let row = els[i]
+        let name = std.text.trim(dm_js_obj_str(row, "name", ""))
+        if name.len() == 0u64 {
+            return dm_ev_problem("devices.${i}.name", "Enter a device name.")
+        }
+        let slug = dm_camera_slug(name)
+        if slugs.contains(slug) {
+            return dm_ev_problem("devices", "Choose a different device name.")
+        }
+        let _ = slugs.insert(slug.clone())
+        if dm_json_get_opt(row, "port") is Option.Some(pv) {
+            if !(pv is std.json.Value.Null) {
+                let ok = match dm_ev_parse_port(pv) {
+                    Option.Some(p) => dm_camera_is_allowed_port(p)
+                    Option.None => false
+                }
+                if !ok {
+                    return dm_ev_problem("devices", "Choose port 80, 443 or one from 1024 to 65535.")
+                }
+            }
+        }
+        if dm_json_get_opt(row, "still_path") is Option.Some(sp) {
+            if sp is std.json.Value.Str { value: raw_sp } {
+                if dm_camera_still_location(raw_sp) is Option.None {
+                    return dm_ev_problem(
+                        "devices",
+                        "Enter a snapshot path on the camera, such as /snapshot.jpg?channel=1. After the ?, only common camera settings are allowed. Enter sign-in details in their own fields.",
+                    )
+                }
+            }
+        }
+        let slot = "devices.${slug}.password"
+        let entered = dm_ev_has_fresh_password(row, "password") || dm_ev_has_fresh_password(doc, slot)
+        let has_grouped = dm_js_camera_vault_has_key(vault, slot)
+        let has_legacy = els.len() == 1u64 && dm_js_camera_vault_has_key(vault, "password")
+        let is_sealed = has_grouped || has_legacy
+        if !entered && !is_sealed {
+            continue
+        }
+        let user = dm_js_obj_str(row, "username", "")
+        if !dm_camera_valid_username(user) {
+            return dm_ev_problem("devices.${i}.username", "Enter the user name that goes with this password.")
+        }
+        if !entered && is_sealed {
+            if !dm_camera_has_matching_prior_route(saved_doc, row, slot, !has_grouped) {
+                return dm_ev_problem(
+                    "devices.${i}.password",
+                    "Enter the password again after changing the address, connection or sign-in method.",
+                )
+            }
+        }
+    }
+    Option<wrath_api.HttpResponse>.None
+}
+
+/// Validates `thread`, `upnp`, `ipp`, and `dlna` `devices` rows (unique name, port incl. IPP 631, safe path).
+priv fn dm_ev_check_lan_devices(cid: str, doc: std.json.Value) -> Option<wrath_api.HttpResponse> {
+    let Option.Some(dv) = dm_json_get_opt(doc, "devices") else { return Option<wrath_api.HttpResponse>.None }
+    let std.json.Value.List { items } = dv else { return Option<wrath_api.HttpResponse>.None }
+    let els: [std.json.Value] = items.slice(0u64, items.len())
+    let names: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..els.len() {
+        let row = els[i]
+        let name = std.text.trim(dm_js_obj_str(row, "name", ""))
+        if name.len() == 0u64 {
+            return dm_ev_problem("devices", "Enter a device name.")
+        }
+        let slug = dm_camera_slug(name)
+        if names.contains(slug) {
+            return dm_ev_problem("devices", "Choose a different device name.")
+        }
+        let _ = names.insert(move slug)
+        if cid == "upnp" || cid == "dlna" || cid == "ipp" {
+            let path_key = if cid == "ipp" { "path" } else { "description_path" }
+            if dm_json_get_opt(row, path_key) is Option.Some(pv) {
+                if pv is std.json.Value.Str { value: p } {
+                    if !dm_ev_safe_relative_path(p) {
+                        return dm_ev_problem("devices", "Enter a path starting with / without .., a query or a fragment.")
+                    }
+                }
+            }
+        }
+        if dm_json_get_opt(row, "port") is Option.Some(pv) {
+            if !(pv is std.json.Value.Null) {
+                let ok = match dm_ev_parse_port(pv) {
+                    Option.Some(p) => dm_camera_is_allowed_port(p) || (cid == "ipp" && p == 631u64)
+                    Option.None => false
+                }
+                if !ok {
+                    return dm_ev_problem("devices", "Choose the usual device port or one from 1024 to 65535.")
+                }
+            }
+        }
+    }
+    Option<wrath_api.HttpResponse>.None
+}
+
+/// Validates submitted setup/change values for the 8 everyday bundled JS integrations,
+/// matching Rust `everyday.rs::check` and `digest.rs::check_devices`.
+priv fn dm_js_check_everyday_form(
+    id: str,
+    values_json: str,
+    saved_json: str,
+    vault: wrath_vault.VaultSnapshot,
+) -> Option<wrath_api.HttpResponse> {
+    let cid = dm_canonical_integration_id(id)
+    let is_ev = cid == "wake-on-lan"
+        || cid == "forecast-solar"
+        || cid == "electricity-maps"
+        || cid == DM_CAMERA_PLUGIN_ID
+        || cid == "thread"
+        || cid == "upnp"
+        || cid == "ipp"
+        || cid == "dlna"
+    if !is_ev {
+        return Option<wrath_api.HttpResponse>.None
+    }
+    let merged_json = if std.text.trim(saved_json).len() > 0u64 && std.text.trim(saved_json) != "{}" {
+        dm_merge_json_objects(saved_json, values_json)
+    } else {
+        values_json.clone()
+    }
+    defer std.text.zeroize(mut merged_json)
+    let doc = match (try std.json.decode_value_bytes(merged_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return dm_ev_problem("values", "Enter valid settings.")
+    }
+    let saved_doc = match (try std.json.decode_value_bytes(saved_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => std.json.Value.Null
+    }
+    if cid == "wake-on-lan" {
+        let wol_port_ok = match dm_ev_row_port_opt(doc, 40000u64) {
+            Option.Some(p) => p >= 1024u64 && p <= 65535u64
+            Option.None => false
+        }
+        if !wol_port_ok {
+            return dm_ev_problem("port", "Choose a UDP port from 1024 to 65535.")
+        }
+        return dm_ev_check_wake_devices(doc)
+    }
+    if cid == "forecast-solar" {
+        if dm_ev_check_number(doc, "latitude", -90.0f64, 90.0f64, "Enter a latitude from -90 to 90.") is Option.Some(e) {
+            return Option<wrath_api.HttpResponse>.Some(e)
+        }
+        if dm_ev_check_number(doc, "longitude", -180.0f64, 180.0f64, "Enter a longitude from -180 to 180.") is Option.Some(e) {
+            return Option<wrath_api.HttpResponse>.Some(e)
+        }
+        if dm_ev_check_number(doc, "declination", 0.0f64, 90.0f64, "Enter a tilt from 0 to 90 degrees.") is Option.Some(e) {
+            return Option<wrath_api.HttpResponse>.Some(e)
+        }
+        if dm_ev_check_number(doc, "azimuth", -180.0f64, 180.0f64, "Enter a direction from -180 to 180 degrees.") is Option.Some(e) {
+            return Option<wrath_api.HttpResponse>.Some(e)
+        }
+        let kwp_msg = "Enter the panels' peak power in kW, above 0 and up to 10000."
+        if dm_ev_check_number(doc, "kwp", 0.0f64, 10000.0f64, kwp_msg) is Option.Some(e) {
+            return Option<wrath_api.HttpResponse>.Some(e)
+        }
+        if dm_stat_parse_f64_opt(doc, "kwp") is Option.Some(kwp) {
+            if kwp <= 0.0f64 {
+                return dm_ev_problem("kwp", kwp_msg)
+            }
+        }
+        return dm_ev_check_whole_opt(doc, "poll_interval_secs", 900u64, 86400u64, "Choose a whole number of seconds from 900 to 86400.")
+    }
+    if cid == "electricity-maps" {
+        let zone = dm_js_obj_str(doc, "zone", "")
+        if !dm_ev_valid_zone(zone) {
+            return dm_ev_problem("zone", "Enter a zone code such as DK-DK2: 2 to 32 letters, digits, - or _.")
+        }
+        return dm_ev_check_whole_opt(doc, "poll_interval_secs", 300u64, 86400u64, "Choose a whole number of seconds from 300 to 86400.")
+    }
+    if cid == DM_CAMERA_PLUGIN_ID {
+        if dm_ev_check_whole_opt(doc, "poll_interval_secs", 10u64, 3600u64, "Choose a whole number of seconds from 10 to 3600.") is Option.Some(e) {
+            return Option<wrath_api.HttpResponse>.Some(e)
+        }
+        return dm_ev_check_cameras(doc, saved_doc, vault)
+    }
+    dm_ev_check_lan_devices(cid, doc)
+}
+
+/// Maximum items advertised on a plugin catalog `group` field (matching Rust `plugins/mod.rs::MAX_ITEMS`).
+priv const DM_CATALOG_GROUP_MAX_ITEMS: u64 = 32u64
+
+/// Add-button label advertised on a plugin catalog `group` field (matching Rust `catalog.rs::ADD_ANOTHER_LABEL`).
+priv const DM_CATALOG_ADD_ANOTHER_LABEL: str = "Add another device"
+
+/// Maps a raw JS/JSON plugin field `kind` string to the `integration_admin.rs` wire kind name.
+priv fn dm_raw_field_kind_wire(raw_kind: str) -> str {
+    let lo = std.text.ascii_lower_str(std.text.trim(raw_kind))
+    if lo == "secret" {
+        "secret"
+    } else if lo == "host" {
+        "host"
+    } else if lo == "port" || lo == "number" || lo == "duration" {
+        "number"
+    } else if lo == "toggle" {
+        "toggle"
+    } else if lo == "select" {
+        "select"
+    } else if lo == "group" {
+        "group"
+    } else {
+        "text"
+    }
+}
+
+/// Writes the shared fields (`key`, `label`, `kind`, `required`, `help`, `default`, optional `options`)
+/// of a `wrath_traits.FormField` inside an already-open JSON object.
+priv fn dm_write_catalog_form_field_common(mut w: std.json.Writer, f: wrath_traits.FormField) {
+    w.field_str("key", f.key)
+    w.field_str("label", f.label)
+    w.field_str("kind", dm_form_field_kind_wire(f.kind))
+    w.field_bool("required", f.required)
+    w.field_str("help", f.help)
+    match f.default_json {
+        Option.Some(raw_def) => dm_write_field_raw_or_null(mut w, "default", raw_def)
+        Option.None => w.field_null("default")
+    }
+    if f.options.len() > 0u64 {
+        w.key("options")
+        w.begin_array()
+        for j in 0u64..f.options.len() {
+            let opt = f.options[j]
+            w.begin_object()
+            w.field_str("value", opt.value)
+            w.field_str("label", opt.label)
+            w.end_object()
+        }
+        w.end_array()
+    }
+}
+
+/// Writes one raw JSON `group` item descriptor as an `integration_admin.rs` `FormField` object.
+priv fn dm_write_raw_catalog_sub_field(mut w: std.json.Writer, item: std.json.Value) {
+    let key = dm_js_obj_str(item, "key", "")
+    let label = dm_js_obj_str(item, "label", key)
+    let kind = dm_raw_field_kind_wire(dm_js_obj_str(item, "kind", "text"))
+    let required = dm_js_obj_bool(item, "required", false)
+    let help = dm_js_obj_str(item, "help", "")
+    w.begin_object()
+    w.field_str("key", key)
+    w.field_str("label", label)
+    w.field_str("kind", kind)
+    w.field_bool("required", required)
+    w.field_str("help", help)
+    match dm_json_get_opt(item, "default") {
+        Option.Some(dv) => {
+            if dv is std.json.Value.Null {
+                w.field_null("default")
+            } else {
+                dm_write_field_raw_or_null(mut w, "default", std.json.encode<std.json.Value>(dv))
+            }
+        }
+        Option.None => w.field_null("default")
+    }
+    if dm_json_get_opt(item, "options") is Option.Some(ov) {
+        if ov is std.json.Value.List { items: oitems } {
+            if oitems.len() > 0u64 {
+                let oels: [std.json.Value] = oitems.slice(0u64, oitems.len())
+                w.key("options")
+                w.begin_array()
+                for oi in 0u64..oels.len() {
+                    let oe = oels[oi]
+                    if oe is std.json.Value.Str { value: sv } {
+                        w.begin_object()
+                        w.field_str("value", sv)
+                        w.field_str("label", sv)
+                        w.end_object()
+                    } else if oe is std.json.Value.Object { .. } {
+                        let oval = dm_js_obj_str(oe, "value", "")
+                        let olbl = dm_js_obj_str(oe, "label", oval)
+                        if oval.len() > 0u64 {
+                            w.begin_object()
+                            w.field_str("value", oval)
+                            w.field_str("label", olbl)
+                            w.end_object()
+                        }
+                    }
+                }
+                w.end_array()
+            }
+        }
+    }
+    w.end_object()
+}
+
+/// Returns the raw `items` (or `fields`) JSON list for group field `group_key` in `raw_doc`, if present.
+priv fn dm_find_raw_group_items(raw_doc: std.json.Value, group_key: str) -> Option<std.json.Value> {
+    let Option.Some(fv) = dm_json_get_opt(raw_doc, "fields") else { return Option<std.json.Value>.None }
+    let std.json.Value.List { items } = fv else { return Option<std.json.Value>.None }
+    let els: [std.json.Value] = items.slice(0u64, items.len())
+    for i in 0u64..els.len() {
+        let entry = els[i]
+        if dm_js_obj_str(entry, "key", "") != group_key {
+            continue
+        }
+        if dm_json_get_opt(entry, "items") is Option.Some(iv) {
+            if iv is std.json.Value.List { .. } {
+                return Option<std.json.Value>.Some(iv.clone())
+            }
+        }
+        if dm_json_get_opt(entry, "fields") is Option.Some(sfv) {
+            if sfv is std.json.Value.List { .. } {
+                return Option<std.json.Value>.Some(sfv.clone())
+            }
+        }
+        return Option<std.json.Value>.None
+    }
+    Option<std.json.Value>.None
+}
+
+/// Encodes a `PluginSpec`'s form fields into Rust `integration_admin.rs` catalog JSON array text,
+/// preserving `group` sub-fields (`items` -> `fields`, `max_items`, `add_label`) from `raw_spec_json`
+/// and moving `generic-camera`'s top-level `password` into `devices.fields` (matching Rust `digest.rs::fields`).
+priv fn dm_encode_plugin_catalog_fields_json(spec: wrath_plugins.PluginSpec) -> str {
+    let raw_doc = if std.text.trim(spec.raw_spec_json).len() > 0u64 {
+        match (try std.json.decode_value_bytes(spec.raw_spec_json, std.json.MAX_DEPTH)) {
+            Result.Ok { value } => value
+            Result.Err { .. } => std.json.Value.Null
+        }
+    } else {
+        std.json.Value.Null
+    }
+    let is_camera = dm_canonical_integration_id(spec.id) == DM_CAMERA_PLUGIN_ID
+    let has_devices_group = false
+    let pw_idx_opt: Option<u64> = Option<u64>.None
+    if is_camera {
+        for i in 0u64..spec.fields.len() {
+            let f = spec.fields[i]
+            if f.key == "devices" && f.kind == wrath_traits.FormFieldKind.Group {
+                has_devices_group = true
+            } else if f.key == "password" && f.kind == wrath_traits.FormFieldKind.Secret {
+                pw_idx_opt = Option<u64>.Some(i)
+            }
+        }
+    }
+    let moved_pw_idx: Option<u64> = if has_devices_group { pw_idx_opt } else { Option<u64>.None }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    for i in 0u64..spec.fields.len() {
+        if moved_pw_idx is Option.Some(pi) {
+            if i == pi { continue }
+        }
+        let f = spec.fields[i]
+        w.begin_object()
+        dm_write_catalog_form_field_common(mut w, f)
+        if f.kind == wrath_traits.FormFieldKind.Group {
+            let saw_pw = false
+            w.key("fields")
+            w.begin_array()
+            if dm_find_raw_group_items(raw_doc, f.key) is Option.Some(sub_val) {
+                if sub_val is std.json.Value.List { items: sitems } {
+                    let sels: [std.json.Value] = sitems.slice(0u64, sitems.len())
+                    for si in 0u64..sels.len() {
+                        if sels[si] is std.json.Value.Object { .. } {
+                            if dm_js_obj_str(sels[si], "key", "") == "password" {
+                                saw_pw = true
+                            }
+                            dm_write_raw_catalog_sub_field(mut w, sels[si])
+                        }
+                    }
+                }
+            }
+            if f.key == "devices" && !saw_pw {
+                if moved_pw_idx is Option.Some(pi) {
+                    w.begin_object()
+                    dm_write_catalog_form_field_common(mut w, spec.fields[pi])
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            w.field_u64("max_items", DM_CATALOG_GROUP_MAX_ITEMS)
+            w.field_str("add_label", DM_CATALOG_ADD_ANOTHER_LABEL)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}

@@ -1,0 +1,1214 @@
+namespace wrath_store
+
+/// Decodes a JSON array string into a `Vec<std.json.Value>` for SQLite store test assertions.
+priv fn st_sqlt_array(text: str) -> Vec<std.json.Value> fails { StoreError } {
+    let parsed: std.json.Value = try {
+        std.json.decode_value_bytes(text, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail .InvalidJson { detail: st_format_json_bad(at, field, expected, found) }
+        }
+    }
+    match parsed {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                out.push(items.get(i).clone())
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail .InvalidJson { detail: "expected JSON array" }
+        }
+    }
+}
+
+test "st_sql_test_state_db_crud_and_principal_encoding" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            assert (try sql_state_open_and_init(":memory:", false)) is Result.Err { error: StoreError.IoFailed { .. } }
+            return
+        }
+
+        let db: wrath_hw.SqliteDb = sql_state_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+
+        // Writable state.db sets synchronous = FULL (2) and journal_size_limit = 1048576.
+        let sync_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "PRAGMA synchronous",
+            "[]",
+            "test state pragma synchronous",
+            "pragma_synchronous",
+        )?
+        assert sync_rows.len() == 1u64
+        assert im_req_u64(sync_rows[0u64], "synchronous", "pragma_synchronous")? == 2u64
+        let jsl_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "PRAGMA journal_size_limit",
+            "[]",
+            "test state pragma journal_size_limit",
+            "pragma_journal_size_limit",
+        )?
+        assert jsl_rows.len() == 1u64
+        assert im_req_u64(jsl_rows[0u64], "journal_size_limit", "pragma_journal_size_limit")? == 1_048_576u64
+
+        // All 7 Rust tables and idx_thing_mounts_thing exist, and initial load returns empty lists.
+        let tables_json: str = st_sql_query_json(
+            mut db,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+            "[]",
+            "test list tables",
+        )?
+        assert std.text.contains(tables_json, "\"flows\"")
+        assert std.text.contains(tables_json, "\"grants\"")
+        assert std.text.contains(tables_json, "\"principals\"")
+        assert std.text.contains(tables_json, "\"protected_loads\"")
+        assert std.text.contains(tables_json, "\"scenes\"")
+        assert std.text.contains(tables_json, "\"thing_identities\"")
+        assert std.text.contains(tables_json, "\"thing_mounts\"")
+        let idx_json: str = st_sql_query_json(
+            mut db,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_thing_mounts_thing'",
+            "[]",
+            "test thing_mounts index",
+        )?
+        assert std.text.contains(idx_json, "\"idx_thing_mounts_thing\"")
+
+        let empty: ImportedState = sql_state_load_all(mut db)?
+        assert empty.flows_json.is_empty()
+        assert empty.scenes_json.is_empty()
+        assert empty.grants_json.is_empty()
+        assert empty.principals.is_empty()
+        assert empty.thing_identities.is_empty()
+        assert empty.protected_loads.is_empty()
+        assert empty.energy_daily.is_empty()
+
+        // Flows: upsert, update, delete miss.
+        sql_state_upsert_flow(mut db, "f-2", r#"{"id":"f-2","v":1}"#, true, "2026-12-22T00:00:00Z")?
+        sql_state_upsert_flow(mut db, "f-1", r#"{"id":"f-1","v":1}"#, false, "2026-12-22T00:00:01Z")?
+        sql_state_upsert_flow(mut db, "f-2", r#"{"id":"f-2","v":2}"#, true, "2026-12-22T00:00:02Z")?
+        assert !(sql_state_delete_flow(mut db, "f-missing")?)
+
+        // Scenes: preserve initial insertion position when updated.
+        sql_state_upsert_scene(mut db, "s-b", r#"{"id":"s-b","v":1}"#, "2026-12-22T00:00:00Z")?
+        sql_state_upsert_scene(mut db, "s-a", r#"{"id":"s-a","v":1}"#, "2026-12-22T00:00:01Z")?
+        sql_state_upsert_scene(mut db, "s-b", r#"{"id":"s-b","v":2}"#, "2026-12-22T00:00:02Z")?
+
+        // Grants: upsert, update.
+        sql_state_upsert_grant(mut db, "g-1", "p-agent", r#"{"id":"g-1","allow":"read"}"#, "2026-12-22T00:00:00Z")?
+        sql_state_upsert_grant(mut db, "g-1", "p-agent", r#"{"id":"g-1","allow":"write"}"#, "2026-12-22T00:00:00Z")?
+
+        // Thing identities: with owner, without owner, and update.
+        sql_state_upsert_thing_identity(
+            mut db,
+            "/lights/desk",
+            "550e8400-e29b-41d4-a716-446655440000",
+            2u64,
+            Option<str>.Some("hue"),
+            "2026-01-01T00:00:00Z",
+            "2026-12-22T00:00:00Z",
+        )?
+        sql_state_upsert_thing_identity(
+            mut db,
+            "/sensors/temp",
+            "550e8400-e29b-41d4-a716-446655440001",
+            1u64,
+            Option<str>.None,
+            "2026-01-02T00:00:00Z",
+            "2026-12-22T00:00:00Z",
+        )?
+        sql_state_upsert_thing_identity(
+            mut db,
+            "/lights/desk",
+            "550e8400-e29b-41d4-a716-446655440000",
+            3u64,
+            Option<str>.Some("hue-v2"),
+            "2026-01-01T00:00:00Z",
+            "2026-12-22T00:01:00Z",
+        )?
+
+        // Protected loads: idempotent insert + delete.
+        sql_state_set_protected_load(mut db, "550e8400-e29b-41d4-a716-446655440000", 3u64, true)?
+        sql_state_set_protected_load(mut db, "550e8400-e29b-41d4-a716-446655440000", 3u64, true)?
+        sql_state_set_protected_load(mut db, "550e8400-e29b-41d4-a716-446655440009", 1u64, true)?
+        sql_state_set_protected_load(mut db, "550e8400-e29b-41d4-a716-446655440009", 1u64, false)?
+
+        // Principals: JSON-quoted kind/subscriber_class, unquoted role, raw 32-byte BLOB token_hash.
+        let tok_hex_1: str = "DEADBEEF00112233445566778899AABBCCDDEEFF00112233445566778899AABB"
+        let tok_hex_2: str = "CAFEBABE112233445566778899AABBCCDDEEFF00112233445566778899AABBCC"
+        sql_state_upsert_principal(
+            mut db,
+            "p-agent",
+            "guest",
+            "Assistant",
+            "llm_agent",
+            "interactive",
+            tok_hex_1,
+            false,
+            "2026-12-22T00:00:00Z",
+        )?
+        // Already-quoted kind/subscriber_class must not be double-quoted, and created_at is preserved.
+        sql_state_upsert_principal(
+            mut db,
+            "p-agent",
+            "\"guest\"",
+            "Assistant v2",
+            "\"llm_agent\"",
+            "\"interactive\"",
+            tok_hex_2,
+            true,
+            "2026-12-22T01:00:00Z",
+        )?
+        // Verify raw SQLite storage format matches Rust `StateStore`.
+        let p_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT role, kind, subscriber_class, typeof(token_hash) AS th_type, length(token_hash) AS th_len, created_at, updated_at FROM principals WHERE principal_id = ?",
+            r#"["p-agent"]"#,
+            "test inspect principal",
+            "principals",
+        )?
+        assert p_rows.len() == 1u64
+        assert im_req_str(p_rows[0u64], "role", "p0")? == "guest"
+        assert im_req_str(p_rows[0u64], "kind", "p0")? == "\"llm_agent\""
+        assert im_req_str(p_rows[0u64], "subscriber_class", "p0")? == "\"interactive\""
+        assert im_req_str(p_rows[0u64], "th_type", "p0")? == "blob"
+        assert im_req_u64(p_rows[0u64], "th_len", "p0")? == 32u64
+        assert im_req_str(p_rows[0u64], "created_at", "p0")? == "2026-12-22T00:00:00Z"
+        assert im_req_str(p_rows[0u64], "updated_at", "p0")? == "2026-12-22T01:00:00Z"
+
+        // Invalid hex or non-32-byte length rejected before touching SQLite.
+        let bad_hashes: Vec<str> = [
+            "ABC",
+            "ZZZZ",
+            "DEADBEEF",
+            "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+            "DEADBEEF00112233445566778899AABBCCDDEEFF00112233445566778899AABBCC",
+        ]
+        for bh in bad_hashes {
+            assert (try sql_state_upsert_principal(
+                mut db,
+                "p-bad",
+                "guest",
+                "Bad",
+                "human",
+                "household",
+                bh,
+                false,
+                "2026-12-22T00:00:00Z",
+            )) is Result.Err { error: StoreError.InvalidConfig { .. } }
+        }
+
+        // Load all and verify automatic unquoting, lowercase BLOB hex, ordering, and protected_loads.
+        let loaded: ImportedState = sql_state_load_all(mut db)?
+        assert loaded.flows_json.len() == 2u64
+        assert loaded.flows_json[0u64] == r#"{"id":"f-1","v":1}"#
+        assert loaded.flows_json[1u64] == r#"{"id":"f-2","v":2}"#
+        assert loaded.scenes_json.len() == 2u64
+        assert loaded.scenes_json[0u64] == r#"{"id":"s-b","v":2}"#
+        assert loaded.scenes_json[1u64] == r#"{"id":"s-a","v":1}"#
+        assert loaded.grants_json.len() == 1u64
+        assert loaded.grants_json[0u64] == r#"{"id":"g-1","allow":"write"}"#
+        assert loaded.thing_identities.len() == 2u64
+        assert loaded.thing_identities[0u64].path == "/lights/desk"
+        assert loaded.thing_identities[0u64].generation == 3u64
+        assert loaded.thing_identities[0u64].owner == Option<str>.Some("hue-v2")
+        assert loaded.thing_identities[1u64].path == "/sensors/temp"
+        assert loaded.thing_identities[1u64].owner is Option.None
+        assert loaded.protected_loads.len() == 1u64
+        assert loaded.protected_loads[0u64] == "550e8400-e29b-41d4-a716-446655440000#3"
+        assert loaded.principals.len() == 1u64
+        assert loaded.principals[0u64].id == "p-agent"
+        assert loaded.principals[0u64].role == "guest"
+        assert loaded.principals[0u64].display_name == "Assistant v2"
+        assert loaded.principals[0u64].kind == "llm_agent"
+        assert loaded.principals[0u64].subscriber_class == "interactive"
+        assert loaded.principals[0u64].token_hash == "cafebabe112233445566778899aabbccddeeff00112233445566778899aabbcc"
+        assert loaded.principals[0u64].revoked
+
+        // Delete existing rows returns true, second delete returns false.
+        assert sql_state_delete_flow(mut db, "f-1")?
+        assert !(sql_state_delete_flow(mut db, "f-1")?)
+        assert sql_state_delete_scene(mut db, "s-b")?
+        assert !(sql_state_delete_scene(mut db, "s-b")?)
+        assert sql_state_delete_grant(mut db, "g-1")?
+        assert !(sql_state_delete_grant(mut db, "g-1")?)
+
+        let after: ImportedState = sql_state_load_all(mut db)?
+        assert after.flows_json.len() == 1u64
+        assert after.scenes_json.len() == 1u64
+        assert after.scenes_json[0u64] == r#"{"id":"s-a","v":1}"#
+        assert after.grants_json.is_empty()
+
+        // Read-only open skips schema DDL and fails on writes.
+        let ro: wrath_hw.SqliteDb = sql_state_open_and_init(":memory:", true)?
+        defer wrath_hw.sql_close(mut ro)
+        assert ro.readonly
+        assert (try sql_state_upsert_flow(mut ro, "f-ro", "{}", true, "2026-12-22T00:00:00Z")) is Result.Err { error: StoreError.IoFailed { .. } }
+    }
+}
+
+test "st_sql_test_recorder_db_energy_events_and_statistics" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            assert (try sql_rec_open_and_init(":memory:", false)) is Result.Err { error: StoreError.IoFailed { .. } }
+            return
+        }
+
+        let db: wrath_hw.SqliteDb = sql_rec_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+
+        // Writable recorder.db sets synchronous = NORMAL (1) and journal_size_limit = 1048576.
+        let rec_sync_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "PRAGMA synchronous",
+            "[]",
+            "test rec pragma synchronous",
+            "pragma_synchronous",
+        )?
+        assert rec_sync_rows.len() == 1u64
+        assert im_req_u64(rec_sync_rows[0u64], "synchronous", "pragma_synchronous")? == 1u64
+        let rec_jsl_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "PRAGMA journal_size_limit",
+            "[]",
+            "test rec pragma journal_size_limit",
+            "pragma_journal_size_limit",
+        )?
+        assert rec_jsl_rows.len() == 1u64
+        assert im_req_u64(rec_jsl_rows[0u64], "journal_size_limit", "pragma_journal_size_limit")? == 1_048_576u64
+
+        // Energy daily: insert with nullable columns, upsert update, DESC order + limit.
+        sql_rec_upsert_energy_daily(
+            mut db,
+            "t-meter#1",
+            "/energy/main",
+            "sunrun",
+            "2026-12-20",
+            "America/Los_Angeles",
+            1_766_188_800_000_000_000i64,
+            1_766_275_200_000_000_000i64,
+            "daily",
+            false,
+            1_766_275_100_000_000_000i64,
+            Option<f64>.Some(12.5f64),
+            Option<f64>.None,
+            Option<f64>.Some(4.25f64),
+            Option<f64>.None,
+            Option<f64>.Some(8.0f64),
+            Option<f64>.None,
+            Option<f64>.Some(1.5f64),
+        )?
+        sql_rec_upsert_energy_daily(
+            mut db,
+            "t-meter#1",
+            "/energy/main",
+            "sunrun",
+            "2026-12-21",
+            "America/Los_Angeles",
+            1_766_275_200_000_000_000i64,
+            1_766_361_600_000_000_000i64,
+            "daily",
+            true,
+            1_766_361_600_000_000_000i64,
+            Option<f64>.Some(20.0f64),
+            Option<f64>.Some(18.0f64),
+            Option<f64>.Some(2.0f64),
+            Option<f64>.Some(6.0f64),
+            Option<f64>.Some(14.0f64),
+            Option<f64>.Some(5.0f64),
+            Option<f64>.Some(3.0f64),
+        )?
+        sql_rec_upsert_energy_daily(
+            mut db,
+            "t-meter#1",
+            "/energy/main",
+            "sunrun",
+            "2026-12-20",
+            "America/Los_Angeles",
+            1_766_188_800_000_000_000i64,
+            1_766_275_200_000_000_000i64,
+            "daily",
+            true,
+            1_766_275_300_000_000_000i64,
+            Option<f64>.Some(15.0f64),
+            Option<f64>.None,
+            Option<f64>.Some(5.0f64),
+            Option<f64>.None,
+            Option<f64>.Some(8.0f64),
+            Option<f64>.None,
+            Option<f64>.Some(1.5f64),
+        )?
+
+        let top1: Vec<EnergyDailyRow> = sql_rec_load_energy_daily(mut db, 1u64)?
+        assert top1.len() == 1u64
+        assert top1[0u64].day_utc == "2026-12-21"
+        assert std.f64.abs(top1[0u64].solar_kwh - 20.0f64) < 0.000001f64
+
+        let all_e: Vec<EnergyDailyRow> = sql_rec_load_energy_daily(mut db, 10u64)?
+        assert all_e.len() == 2u64
+        assert all_e[1u64].day_utc == "2026-12-20"
+        assert std.f64.abs(all_e[1u64].solar_kwh - 15.0f64) < 0.000001f64
+        assert std.f64.abs(all_e[1u64].import_kwh - 5.0f64) < 0.000001f64
+        assert std.f64.abs(all_e[1u64].export_kwh - 0.0f64) < 0.000001f64
+        assert std.f64.abs(all_e[1u64].battery_charge_kwh - 0.0f64) < 0.000001f64
+        assert std.f64.abs(all_e[1u64].battery_discharge_kwh - 1.5f64) < 0.000001f64
+
+        // Recorded events: INSERT OR IGNORE deduplicates by event_id.
+        assert sql_rec_insert_event(mut db, "ev-1", "t-1#1", "/lights/desk", "power@1", 1000i64, 1005i64, r#"{"watts":12}"#)?
+        assert !(sql_rec_insert_event(mut db, "ev-1", "t-1#1", "/lights/desk", "power@1", 1000i64, 1009i64, r#"{"watts":99}"#)?)
+        assert sql_rec_insert_event(mut db, "ev-2", "t-1#1", "/lights/desk", "power@1", 2000i64, 2005i64, r#"{"watts":24}"#)?
+        let ev_cnt: str = st_sql_query_json(mut db, "SELECT COUNT(*) AS n FROM recorded_events", "[]", "test count events")?
+        assert ev_cnt == r#"[{"n":2}]"#
+
+        // Statistics buckets: folds count/sum/min/max/mean and registers series once.
+        sql_rec_upsert_stat_bucket(mut db, "statistics_hourly", "t-1#1", "/lights/desk", "power@1", "watts", 3_600_000_000_000i64, 3_600_000_000_100i64, 1.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "statistics_hourly", "t-1#1", "/lights/desk", "power@1", "watts", 3_600_000_000_000i64, 3_600_000_000_200i64, 2.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "hourly", "t-1#1", "/lights/desk", "power@1", "watts", 7_200_000_000_000i64, 7_200_000_000_100i64, 10.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "1h", "t-1#1", "/lights/desk", "power@1", "amps", 3_600_000_000_000i64, 3_600_000_000_300i64, 0.5f64)?
+        sql_rec_upsert_stat_bucket(mut db, "statistics_short_term", "t-1#1", "/lights/desk", "power@1", "watts", 300_000_000_000i64, 300_000_000_100i64, 4.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "statistics_daily", "t-1#1", "/lights/desk", "power@1", "watts", 86_400_000_000_000i64, 86_400_000_000_100i64, 7.0f64)?
+
+        let series_cnt: str = st_sql_query_json(mut db, "SELECT COUNT(*) AS n FROM statistics_series", "[]", "test count series")?
+        assert series_cnt == r#"[{"n":2}]"#
+
+        // Filtered query by path, schema, metric, bucket alias, and time window.
+        let q1: str = sql_rec_query_statistics(
+            mut db,
+            "/lights/desk",
+            Option<str>.Some("power@1"),
+            Option<str>.Some("watts"),
+            "1h",
+            3_000_000_000_000i64,
+            4_000_000_000_000i64,
+        )?
+        let q1_rows: Vec<std.json.Value> = st_sqlt_array(q1)?
+        assert q1_rows.len() == 1u64
+        assert im_req_u64(q1_rows[0u64], "sample_count", "b0")? == 2u64
+        assert std.f64.abs(st_sql_opt_f64_or_zero(q1_rows[0u64], "sum", "b0")? - 3.0f64) < 0.000001f64
+        assert std.f64.abs(st_sql_opt_f64_or_zero(q1_rows[0u64], "min", "b0")? - 1.0f64) < 0.000001f64
+        assert std.f64.abs(st_sql_opt_f64_or_zero(q1_rows[0u64], "max", "b0")? - 2.0f64) < 0.000001f64
+        assert std.f64.abs(st_sql_opt_f64_or_zero(q1_rows[0u64], "mean", "b0")? - 1.5f64) < 0.000001f64
+
+        // Unbounded query with 5m and daily aliases.
+        let q_all_h: Vec<std.json.Value> = st_sqlt_array(sql_rec_query_statistics(
+            mut db,
+            "/lights/desk",
+            Option<str>.None,
+            Option<str>.None,
+            "statistics_hourly",
+            0i64,
+            0i64,
+        )?)?
+        assert q_all_h.len() == 3u64
+        let q_5m: Vec<std.json.Value> = st_sqlt_array(sql_rec_query_statistics(
+            mut db,
+            "/lights/desk",
+            Option<str>.None,
+            Option<str>.None,
+            "5m",
+            0i64,
+            0i64,
+        )?)?
+        assert q_5m.len() == 1u64
+        let q_1d: Vec<std.json.Value> = st_sqlt_array(sql_rec_query_statistics(
+            mut db,
+            "",
+            Option<str>.None,
+            Option<str>.None,
+            "daily",
+            0i64,
+            0i64,
+        )?)?
+        assert q_1d.len() == 1u64
+
+        // Unknown table/bucket (including SQLi attempt) and huge magnitude fail closed.
+        assert (try sql_rec_upsert_stat_bucket(mut db, "recorded_events", "t-1#1", "/p", "s@1", "m", 1i64, 1i64, 1.0f64)) is Result.Err { error: StoreError.InvalidConfig { .. } }
+        assert (try sql_rec_query_statistics(mut db, "/p", Option<str>.None, Option<str>.None, "statistics_hourly; DROP TABLE recorded_events", 0i64, 0i64)) is Result.Err { error: StoreError.InvalidConfig { .. } }
+        assert (try sql_rec_upsert_stat_bucket(mut db, "hourly", "t-1#1", "/p", "s@1", "m", 1i64, 1i64, 1.0e200)) is Result.Err { error: StoreError.InvalidConfig { .. } }
+
+        // Read-only open skips schema DDL and fails on writes.
+        let ro: wrath_hw.SqliteDb = sql_rec_open_and_init(":memory:", true)?
+        defer wrath_hw.sql_close(mut ro)
+        assert ro.readonly
+        assert (try sql_rec_insert_event(mut ro, "ev-ro", "t-1#1", "/p", "s@1", 1i64, 1i64, "{}")) is Result.Err { error: StoreError.IoFailed { .. } }
+    }
+}
+
+test "st_sql_test_recorder_normalization_and_cumulative" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            return
+        }
+
+        // Direct helper behavior.
+        assert st_rec_normalize_thing_id("") == ""
+        assert st_rec_normalize_thing_id("550e8400-e29b-41d4-a716-446655440000") == "550e8400-e29b-41d4-a716-446655440000#1"
+        assert st_rec_normalize_thing_id("550e8400-e29b-41d4-a716-446655440000#3") == "550e8400-e29b-41d4-a716-446655440000#3"
+
+        let db: wrath_hw.SqliteDb = sql_rec_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+
+        // recorded_events normalizes bare thing_id to #1 and preserves existing #<gen>.
+        assert sql_rec_insert_event(mut db, "ev-bare", "t-bare", "/lights/a", "switch@1", 100i64, 101i64, r#"{"on":true}"#)?
+        assert sql_rec_insert_event(mut db, "ev-gen", "t-gen#4", "/lights/b", "switch@1", 200i64, 201i64, r#"{"on":false}"#)?
+        let ev_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT event_id, thing_id FROM recorded_events ORDER BY event_id ASC",
+            "[]",
+            "test norm events",
+            "recorded_events",
+        )?
+        assert ev_rows.len() == 2u64
+        assert im_req_str(ev_rows[0u64], "thing_id", "ev0")? == "t-bare#1"
+        assert im_req_str(ev_rows[1u64], "thing_id", "ev1")? == "t-gen#4"
+
+        // energy_daily normalizes bare thing_id to #1 and preserves existing #<gen>.
+        sql_rec_upsert_energy_daily(
+            mut db, "t-bare", "/energy/a", "blood", "2026-12-22", "UTC",
+            1_000i64, 2_000i64, "daily", true, 2_000i64,
+            Option<f64>.Some(3.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+        )?
+        sql_rec_upsert_energy_daily(
+            mut db, "t-gen#4", "/energy/b", "blood", "2026-12-22", "UTC",
+            1_000i64, 2_000i64, "daily", true, 2_000i64,
+            Option<f64>.Some(4.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+        )?
+        let ed_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT path, thing_id FROM energy_daily ORDER BY path ASC",
+            "[]",
+            "test norm energy_daily",
+            "energy_daily",
+        )?
+        assert ed_rows.len() == 2u64
+        assert im_req_str(ed_rows[0u64], "thing_id", "ed0")? == "t-bare#1"
+        assert im_req_str(ed_rows[1u64], "thing_id", "ed1")? == "t-gen#4"
+
+        // statistics buckets + series normalize thing_id; cumulative is 1 only for energy@1.
+        sql_rec_upsert_stat_bucket(mut db, "hourly", "t-bare", "/meter/a", "energy@1", "kwh", 3_600_000_000_000i64, 3_600_000_000_100i64, 12.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "hourly", "t-bare#1", "/meter/a", "energy@1", "kwh", 3_600_000_000_000i64, 3_600_000_000_200i64, 14.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "hourly", "t-bare", "/lights/a", "switch@1", "on", 3_600_000_000_000i64, 3_600_000_000_100i64, 1.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "hourly", "t-gen#4", "/meter/b", "energy_daily@1", "kwh", 3_600_000_000_000i64, 3_600_000_000_100i64, 5.0f64)?
+
+        let st_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT thing_id, schema_name, sample_count, cumulative FROM statistics_hourly ORDER BY schema_name ASC",
+            "[]",
+            "test stat cumulative",
+            "statistics_hourly",
+        )?
+        assert st_rows.len() == 3u64
+        assert im_req_str(st_rows[0u64], "schema_name", "s0")? == "energy@1"
+        assert im_req_str(st_rows[0u64], "thing_id", "s0")? == "t-bare#1"
+        assert im_req_u64(st_rows[0u64], "sample_count", "s0")? == 2u64
+        assert im_req_u64(st_rows[0u64], "cumulative", "s0")? == 1u64
+        assert im_req_str(st_rows[1u64], "schema_name", "s1")? == "energy_daily@1"
+        assert im_req_str(st_rows[1u64], "thing_id", "s1")? == "t-gen#4"
+        assert im_req_u64(st_rows[1u64], "cumulative", "s1")? == 0u64
+        assert im_req_str(st_rows[2u64], "schema_name", "s2")? == "switch@1"
+        assert im_req_str(st_rows[2u64], "thing_id", "s2")? == "t-bare#1"
+        assert im_req_u64(st_rows[2u64], "cumulative", "s2")? == 0u64
+
+        let ser_bare: str = st_sql_query_json(
+            mut db,
+            "SELECT COUNT(*) AS n FROM statistics_series WHERE thing_id = 't-bare'",
+            "[]",
+            "test series no bare",
+        )?
+        assert ser_bare == r#"[{"n":0}]"#
+
+        // Conflict preserves cumulative = 0 (matching Rust MIN(cumulative, excluded.cumulative)).
+        st_sql_exec(mut db, "UPDATE statistics_hourly SET cumulative = 0 WHERE schema_name = 'energy@1'", "test clear cum")?
+        sql_rec_upsert_stat_bucket(mut db, "hourly", "t-bare", "/meter/a", "energy@1", "kwh", 3_600_000_000_000i64, 3_600_000_000_300i64, 16.0f64)?
+        let cum_after: str = st_sql_query_json(
+            mut db,
+            "SELECT cumulative FROM statistics_hourly WHERE schema_name = 'energy@1'",
+            "[]",
+            "test cum preserved",
+        )?
+        assert cum_after == r#"[{"cumulative":0}]"#
+    }
+}
+
+test "st_sql_test_routine_times_roundtrip" {
+    provide { std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "wrath-rt-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let rt_path: str = st_join_path(st_join_path(root, "nested"), "routine-times.json")
+
+        // Missing file returns empty string.
+        assert st_load_routine_times(rt_path)? == ""
+
+        // Extraction handles missing, malformed, and non-object JSON.
+        assert st_routine_times_extract_hub_through("") is Option.None
+        assert st_routine_times_extract_hub_through("{ not json") is Option.None
+        assert st_routine_times_extract_hub_through("[]") is Option.None
+        assert st_routine_times_extract_hub_through(r#"{"handled":{}}"#) is Option.None
+        assert st_routine_times_extract_hub_through(r#"{"hub_through":null}"#) is Option.None
+        assert st_routine_times_extract_hub_through(r#"{"hub_through":""}"#) is Option.None
+
+        // Build from empty, save atomically (creating parent dir, mode 0600), reload.
+        let body1: str = st_routine_times_with_hub_through("", "2026-12-22T01:00:00Z")
+        assert st_routine_times_extract_hub_through(body1) == Option<str>.Some("2026-12-22T01:00:00Z")
+        assert std.text.contains(body1, r#""handled":{}"#)
+        assert !std.text.contains(body1, "cut_short")
+
+        st_save_routine_times(rt_path, body1)?
+        assert st_load_routine_times(rt_path)? == body1
+        if std.os.target() is .Linux | .MacOs {
+            let st: std.sys.Stat = std.sys.Fs.lstat(rt_path)?
+            assert (st.mode & 511u16) == 384u16
+        }
+
+        // Preserves handled, omits empty cut_short, updates hub_through.
+        let existing_empty_cs: str = r#"{"hub_through":"2026-12-22T01:00:00Z","handled":{"flow-porch":"2026-12-22T00:00:00Z"},"cut_short":{}}"#
+        let body2: str = st_routine_times_with_hub_through(existing_empty_cs, "2026-12-22T02:00:00Z")
+        assert st_routine_times_extract_hub_through(body2) == Option<str>.Some("2026-12-22T02:00:00Z")
+        assert std.text.contains(body2, r#""flow-porch":"2026-12-22T00:00:00Z""#)
+        assert !std.text.contains(body2, "cut_short")
+
+        // Preserves non-empty cut_short and round-trips through disk.
+        let existing_with_cs: str = r#"{"handled":{"flow-a":"2026-12-22T00:00:00Z"},"cut_short":{"flow-b":"2026-12-22T00:05:00Z"}}"#
+        let body3: str = st_routine_times_with_hub_through(existing_with_cs, "2026-12-22T03:00:00Z")
+        assert st_routine_times_extract_hub_through(body3) == Option<str>.Some("2026-12-22T03:00:00Z")
+        assert std.text.contains(body3, r#""flow-a":"2026-12-22T00:00:00Z""#)
+        assert std.text.contains(body3, r#""cut_short":{"flow-b":"2026-12-22T00:05:00Z"}"#)
+        st_save_routine_times(rt_path, body3)?
+        assert st_load_routine_times(rt_path)? == body3
+
+        // Empty hub_through omits the field while keeping handled.
+        let body4: str = st_routine_times_with_hub_through(body2, "")
+        assert st_routine_times_extract_hub_through(body4) is Option.None
+        assert !std.text.contains(body4, "hub_through")
+        assert std.text.contains(body4, r#""flow-porch":"2026-12-22T00:00:00Z""#)
+
+        // Symlinks are refused on both load and save.
+        let link_path: str = st_join_path(root, "routine-times-link.json")
+        std.sys.Fs.symlink(rt_path, link_path)?
+        assert (try st_load_routine_times(link_path)) is Result.Err { error: StoreError.SymlinkRefused { .. } }
+        assert (try st_save_routine_times(link_path, body1)) is Result.Err { error: StoreError.SymlinkRefused { .. } }
+    }
+}
+/// Fast valid Argon2id parameters for SQLite backup tests.
+priv fn st_sqlt_kdf() -> wrath_vault.KdfParams {
+    wrath_vault.KdfParams {
+        mem_kib: 1_024u32
+        iterations: 1u32
+        parallelism: 1u32
+    }
+}
+
+/// Formats `v` in `0..10000` as a zero-padded 4-digit decimal string.
+priv fn st_sqlt_pad4(v: u64) -> str {
+    let d3: u64 = (v / 1000u64) % 10u64
+    let d2: u64 = (v / 100u64) % 10u64
+    let d1: u64 = (v / 10u64) % 10u64
+    let d0: u64 = v % 10u64
+    "${d3}${d2}${d1}${d0}"
+}
+
+test "st_sql_test_w23_live_wal_backup_and_symlink_and_mode" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, wrath_hw.WrathHwSys, wrath_hw.WrathSqlBackupSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            return
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "wrath-w23bk-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let src_dir: str = st_join_path(root, "src")
+        let dst_dir: str = st_join_path(root, "dst")
+        st_ensure_dir(src_dir)?
+
+        let db_path: str = st_join_path(src_dir, "state.db")
+        let db: wrath_hw.SqliteDb = sql_state_open_and_init(db_path, false)?
+        defer wrath_hw.sql_close(mut db)
+
+        let st_db: std.sys.Stat = std.sys.Fs.lstat(db_path)?
+        assert (st_db.mode & 511u16) == 384u16
+
+        let tok_hex: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        st_sql_exec(mut db, "PRAGMA wal_autocheckpoint = 0;", "test disable autocheckpoint")?
+        sql_state_upsert_flow(mut db, "f-1", r#"{"id":"f-1","v":1}"#, true, "2026-12-22T00:00:00Z")?
+        sql_state_upsert_principal(mut db, "p-1", "guest", "Guest", "human", "standard", tok_hex, false, "2026-12-22T00:00:00Z")?
+        st_sql_exec(mut db, "PRAGMA wal_checkpoint(TRUNCATE);", "test initial checkpoint")?
+
+        // Write a second flow and revoke p-1 without checkpointing so changes live in state.db-wal.
+        sql_state_upsert_flow(mut db, "f-2", r#"{"id":"f-2","v":2}"#, true, "2026-12-22T00:01:00Z")?
+        sql_state_upsert_principal(mut db, "p-1", "guest", "Guest", "human", "standard", tok_hex, true, "2026-12-22T00:01:00Z")?
+        assert std.sys.Fs.exists("$db_path-wal")?
+
+        let pass: str = "correct-horse-battery-staple"
+        let arch: str = st_join_path(root, "live.wrathbak")
+        let opts = BackupCreateOptions {
+            data_dir: src_dir.clone()
+            config_path: Option<str>.None
+            rooms_path: Option<str>.None
+            state_db_path: Option<str>.None
+            vault_path: Option<str>.None
+            homekit_pairing_path: Option<str>.None
+            flows_path: Option<str>.None
+            extra_keys: Vec.new<BackupExtraKey>()
+            replace: false
+        }
+        let manifest = backup_create_archive_sql(opts, arch, pass, st_sqlt_kdf(), 1_766_361_600_000_000_000i64)?
+        assert manifest.has_state_db
+
+        let rep_opts = BackupRestoreOptions {
+            target_dir: dst_dir.clone()
+            config_out: Option<str>.None
+            replace: false
+        }
+        let _ = backup_restore_archive(arch, rep_opts, pass)?
+
+        let restored_path: str = st_join_path(dst_dir, "state.db")
+        let rdb: wrath_hw.SqliteDb = sql_state_open_and_init(restored_path, true)?
+        defer wrath_hw.sql_close(mut rdb)
+        let loaded: ImportedState = sql_state_load_all(mut rdb)?
+        assert loaded.flows_json.len() == 2u64
+        assert loaded.principals.len() == 1u64
+        assert loaded.principals[0u64].revoked
+
+        // Direct sql_backup_to enforces mode 0600 and refuses symlinks on src/dst.
+        let snap_path: str = st_join_path(root, "snap.db")
+        wrath_hw.sql_backup_to(db_path, snap_path)?
+        let st_snap: std.sys.Stat = std.sys.Fs.lstat(snap_path)?
+        assert (st_snap.mode & 511u16) == 384u16
+
+        let link_src: str = st_join_path(root, "link-src.db")
+        let link_dst: str = st_join_path(root, "link-dst.db")
+        std.sys.Fs.symlink(db_path, link_src)?
+        std.sys.Fs.symlink(st_join_path(root, "outside.db"), link_dst)?
+        assert (try wrath_hw.sql_open(link_src, true)) is Result.Err { error: wrath_hw.SqliteError.InvalidArg { .. } }
+        assert (try wrath_hw.sql_open(link_dst, false)) is Result.Err { error: wrath_hw.SqliteError.InvalidArg { .. } }
+        assert (try wrath_hw.sql_backup_to(link_src, st_join_path(root, "out2.db"))) is Result.Err { error: wrath_hw.SqliteError.InvalidArg { .. } }
+        assert (try wrath_hw.sql_backup_to(db_path, link_dst)) is Result.Err { error: wrath_hw.SqliteError.InvalidArg { .. } }
+    }
+}
+
+test "st_sql_test_w23_backup_sql_falls_back_on_memfs" {
+    provide { std.sys.MemFs, std.sys.Random.Live, wrath_hw.WrathHwSys, wrath_hw.WrathSqlBackupSys } {
+        let src = store_paths_for("/mem_src")
+        ensure_data_dirs(src)?
+        std.sys.Fs.write_atomic(st_join_path(src.data_dir, "state.db"), "mock-sqlite-bytes")?
+        if wrath_hw.sql_available() || (std.os.target() is .Linux | .MacOs) {
+            assert (try backup_create_sql(src, "/mem.wrathbak", "correct-horse-battery-staple", st_sqlt_kdf(), 10_000_000_000i64)) is Result.Err { error: StoreError.IoFailed { .. } }
+            assert !std.sys.Fs.exists("/mem.wrathbak")?
+        } else {
+            let manifest = backup_create_sql(src, "/mem.wrathbak", "correct-horse-battery-staple", st_sqlt_kdf(), 10_000_000_000i64)?
+            assert manifest.files.len() >= 1u64
+            let verified = backup_verify_archive("/mem.wrathbak", "correct-horse-battery-staple")?
+            assert verified.has_state_db
+        }
+    }
+}
+
+test "st_sql_test_w23_mutating_returning_no_replay" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            return
+        }
+        let db: wrath_hw.SqliteDb = wrath_hw.sql_open(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+        wrath_hw.sql_exec(mut db, "CREATE TABLE t (x INTEGER);")?
+        let res: Result<str, wrath_hw.SqliteError> = try wrath_hw.sql_query_json(
+            mut db,
+            "INSERT INTO t(x) VALUES(1) RETURNING zeroblob(40000) AS b",
+            "[]",
+        )
+        assert res is Result.Err { error: wrath_hw.SqliteError.BufferTooSmall { .. } }
+        let cnt: str = wrath_hw.sql_query_json(mut db, "SELECT COUNT(*) AS n FROM t", "[]")?
+        assert cnt == r#"[{"n":1}]"#
+    }
+}
+
+test "st_sql_test_w23_legacy_recorder_migration" {
+    provide { std.sys.SystemFs, wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            return
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "wrath-w23rec-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let rec_path: str = st_join_path(std.r#test.TempDir.path(td), "recorder.db")
+
+        let raw: wrath_hw.SqliteDb = wrath_hw.sql_open(rec_path, false)?
+        // Legacy short_term lacks recorded_at_ns -> must be dropped and recreated.
+        wrath_hw.sql_exec(mut raw, "CREATE TABLE statistics_short_term (thing_id TEXT NOT NULL, val REAL NOT NULL); INSERT INTO statistics_short_term VALUES ('old#1', 1.0);")?
+        // Legacy hourly/daily have recorded_at_ns but lack cumulative -> must be altered in place, preserving rows.
+        wrath_hw.sql_exec(mut raw, "CREATE TABLE statistics_hourly (thing_id TEXT NOT NULL, path TEXT NOT NULL, schema_name TEXT NOT NULL, metric_key TEXT NOT NULL, bucket_start_ns INTEGER NOT NULL, recorded_at_ns INTEGER NOT NULL, sample_count INTEGER NOT NULL, \"sum\" REAL NOT NULL, \"min\" REAL NOT NULL, \"max\" REAL NOT NULL, mean REAL NOT NULL, tainted_by_external INTEGER NOT NULL DEFAULT 0, llm_derived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thing_id, path, schema_name, metric_key, bucket_start_ns)); INSERT INTO statistics_hourly VALUES ('t-1#1', '/p', 'energy@1', 'kwh', 100, 101, 1, 5.0, 5.0, 5.0, 5.0, 0, 0);")?
+        wrath_hw.sql_exec(mut raw, "CREATE TABLE statistics_daily (thing_id TEXT NOT NULL, path TEXT NOT NULL, schema_name TEXT NOT NULL, metric_key TEXT NOT NULL, bucket_start_ns INTEGER NOT NULL, recorded_at_ns INTEGER NOT NULL, sample_count INTEGER NOT NULL, \"sum\" REAL NOT NULL, \"min\" REAL NOT NULL, \"max\" REAL NOT NULL, mean REAL NOT NULL, tainted_by_external INTEGER NOT NULL DEFAULT 0, llm_derived INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thing_id, path, schema_name, metric_key, bucket_start_ns)); INSERT INTO statistics_daily VALUES ('t-1#1', '/p', 'power@1', 'w', 200, 201, 1, 9.0, 9.0, 9.0, 9.0, 0, 0);")?
+        wrath_hw.sql_close(mut raw)
+
+        let db: wrath_hw.SqliteDb = sql_rec_open_and_init(rec_path, false)?
+        defer wrath_hw.sql_close(mut db)
+
+        assert st_sql_query_json(mut db, "SELECT COUNT(*) AS n FROM statistics_short_term", "[]", "st cnt")? == r#"[{"n":0}]"#
+        sql_rec_upsert_stat_bucket(mut db, "short_term", "t-2#1", "/p2", "power@1", "w", 300i64, 301i64, 2.0f64)?
+        assert st_sql_query_json(mut db, "SELECT COUNT(*) AS n FROM statistics_short_term", "[]", "st cnt2")? == r#"[{"n":1}]"#
+
+        assert st_sql_query_json(mut db, "SELECT cumulative FROM statistics_hourly WHERE thing_id = 't-1#1'", "[]", "hr cum")? == r#"[{"cumulative":0}]"#
+        assert st_sql_query_json(mut db, "SELECT cumulative FROM statistics_daily WHERE thing_id = 't-1#1'", "[]", "dy cum")? == r#"[{"cumulative":0}]"#
+    }
+}
+
+test "st_sql_test_w23_energy_daily_monotonic_taint_and_cumulative" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            return
+        }
+        let db: wrath_hw.SqliteDb = sql_rec_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+
+        // Initial clean provisional row.
+        sql_rec_upsert_energy_daily_opts(
+            mut db, "t-m#1", "/e/m", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", false, 200i64,
+            Option<f64>.Some(10.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            false, false,
+        )?
+        // Tainted provisional must not overwrite clean provisional.
+        sql_rec_upsert_energy_daily_opts(
+            mut db, "t-m#1", "/e/m", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", false, 300i64,
+            Option<f64>.Some(99.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            true, false,
+        )?
+        // Stale clean provisional must not overwrite newer provisional.
+        sql_rec_upsert_energy_daily_opts(
+            mut db, "t-m#1", "/e/m", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", false, 100i64,
+            Option<f64>.Some(5.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            false, false,
+        )?
+        let r1 = st_sql_query_json(mut db, "SELECT solar_kwh, complete, tainted_by_external, llm_derived FROM energy_daily", "[]", "r1")?
+        assert std.text.contains(r1, "\"solar_kwh\":10") && std.text.contains(r1, "\"tainted_by_external\":0")
+
+        // Finalize with newer timestamp and external taint.
+        sql_rec_upsert_energy_daily_opts(
+            mut db, "t-m#1", "/e/m", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", true, 300i64,
+            Option<f64>.Some(15.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            true, false,
+        )?
+        // Provisional update after finalized must be ignored even with higher timestamp.
+        sql_rec_upsert_energy_daily_opts(
+            mut db, "t-m#1", "/e/m", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", false, 500i64,
+            Option<f64>.Some(1.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            false, false,
+        )?
+        // Stale finalized update must be ignored.
+        sql_rec_upsert_energy_daily_opts(
+            mut db, "t-m#1", "/e/m", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", true, 299i64,
+            Option<f64>.Some(2.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            false, false,
+        )?
+        // Newer finalized with llm_derived applies and ORs both taint flags.
+        sql_rec_upsert_energy_daily_opts(
+            mut db, "t-m#1", "/e/m", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", true, 400i64,
+            Option<f64>.Some(16.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            false, true,
+        )?
+        let r2 = st_sql_query_json(mut db, "SELECT solar_kwh, complete, tainted_by_external, llm_derived FROM energy_daily", "[]", "r2")?
+        assert std.text.contains(r2, "\"solar_kwh\":16")
+        assert std.text.contains(r2, "\"complete\":1")
+        assert std.text.contains(r2, "\"tainted_by_external\":1")
+        assert std.text.contains(r2, "\"llm_derived\":1")
+
+        // Stat bucket opts: energy@1 with cumulative = false and OR-ed taint flags.
+        sql_rec_upsert_stat_bucket_opts(mut db, "hourly", "t-e#1", "/e", "energy@1", "kwh", 100i64, 101i64, 3.0f64, false, true, false)?
+        sql_rec_upsert_stat_bucket_opts(mut db, "hourly", "t-e#1", "/e", "energy@1", "kwh", 100i64, 102i64, 4.0f64, true, false, true)?
+        let sr = st_sql_query_json(mut db, "SELECT cumulative, tainted_by_external, llm_derived FROM statistics_hourly WHERE thing_id = 't-e#1'", "[]", "sr")?
+        assert std.text.contains(sr, "\"cumulative\":0")
+        assert std.text.contains(sr, "\"tainted_by_external\":1")
+        assert std.text.contains(sr, "\"llm_derived\":1")
+    }
+}
+
+test "st_sql_test_w23_state_load_all_pagination" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            return
+        }
+        let db: wrath_hw.SqliteDb = sql_state_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+
+        st_sql_exec(mut db, "BEGIN;", "begin")?
+        for i in 0u64..605u64 {
+            let tag: str = st_sqlt_pad4(i)
+            let fw: std.json.Writer = std.json.Writer.new()
+            fw.begin_array()
+            fw.str("f-$tag")
+            fw.str("{\"id\":\"f-$tag\"}")
+            fw.i64(1i64)
+            fw.str("2026-12-22T00:00:00Z")
+            fw.end_array()
+            let _ = st_sql_exec_params(mut db, "INSERT INTO flows (flow_id, spec_json, enabled, updated_at) VALUES (?, ?, ?, ?)", fw.finish(), "seed flow")?
+            let sw: std.json.Writer = std.json.Writer.new()
+            sw.begin_array()
+            sw.str("s-$tag")
+            sw.str("{\"id\":\"s-$tag\"}")
+            sw.str("2026-12-22T00:00:00Z")
+            sw.end_array()
+            let _ = st_sql_exec_params(mut db, "INSERT INTO scenes (scene_id, spec_json, updated_at) VALUES (?, ?, ?)", sw.finish(), "seed scene")?
+        }
+        st_sql_exec(mut db, "COMMIT;", "commit")?
+
+        let loaded: ImportedState = sql_state_load_all(mut db)?
+        assert loaded.flows_json.len() == 605u64
+        assert loaded.scenes_json.len() == 605u64
+        assert std.text.contains(loaded.flows_json[0u64], "f-0000")
+        assert std.text.contains(loaded.flows_json[604u64], "f-0604")
+        assert std.text.contains(loaded.scenes_json[0u64], "s-0000")
+        assert std.text.contains(loaded.scenes_json[604u64], "s-0604")
+    }
+}
+
+test "st_sql_test_w23_backup_flows_validation_ancestors_and_lock" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "wrath-w23fv-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let pass: str = "correct-horse-battery-staple"
+        let src_dir: str = st_join_path(root, "src")
+        ensure_data_dirs(store_paths_for(src_dir))?
+
+        let bad_flows: Vec<str> = [
+            "[123]",
+            "[{}]",
+            "[{\"id\":\"f1\"}]",
+            "[{\"id\":\"\",\"trigger_route\":{}}]",
+            "[{\"id\":1,\"trigger_route\":{}}]",
+            "[{\"id\":\"f1\",\"trigger_route\":\"bad\"}]",
+        ]
+        for i in 0u64..bad_flows.len() {
+            std.sys.Fs.write_atomic(st_join_path(src_dir, "flows.json"), bad_flows[i])?
+            let opts = BackupCreateOptions {
+                data_dir: src_dir.clone()
+                config_path: Option<str>.None
+                rooms_path: Option<str>.None
+                state_db_path: Option<str>.None
+                vault_path: Option<str>.None
+                homekit_pairing_path: Option<str>.None
+                flows_path: Option<str>.None
+                extra_keys: Vec.new<BackupExtraKey>()
+                replace: true
+            }
+            assert (try backup_create_archive(opts, st_join_path(root, "bad-$i.wrathbak"), pass, st_sqlt_kdf(), 10i64)) is Result.Err { error: StoreError.InvalidJson { .. } }
+        }
+
+        // Valid flow succeeds create and verify.
+        std.sys.Fs.write_atomic(st_join_path(src_dir, "flows.json"), "[{\"id\":\"f1\",\"trigger_route\":{\"kind\":\"cron\"}}]")?
+        let good_arch: str = st_join_path(root, "good.wrathbak")
+        let good_opts = BackupCreateOptions {
+            data_dir: src_dir.clone()
+            config_path: Option<str>.None
+            rooms_path: Option<str>.None
+            state_db_path: Option<str>.None
+            vault_path: Option<str>.None
+            homekit_pairing_path: Option<str>.None
+            flows_path: Option<str>.None
+            extra_keys: Vec.new<BackupExtraKey>()
+            replace: false
+        }
+        let m = backup_create_archive(good_opts, good_arch, pass, st_sqlt_kdf(), 10i64)?
+        assert m.flow_count == 1u64
+        let vm = backup_verify_archive(good_arch, pass)?
+        assert vm.flow_count == 1u64
+
+        // Crafted bundle with malformed active_flows is rejected on verify.
+        let ts: str = "2023-11-14T22:13:20Z"
+        let bad_fl: str = "[{\"id\":\"f1\"}]"
+        let bad_fl_sha: str = st_sha256_hex(bad_fl)
+        let bad_bundle: str = "{\"manifest\":{\"version\":1,\"created_at\":\"$ts\",\"has_config\":false,\"has_state_db\":false,\"flow_count\":1,\"has_vault\":false,\"has_homekit_pairings\":false,\"extra_key_files\":[],\"entries_sha256\":{\"flows/flows.json\":\"$bad_fl_sha\"}},\"config_toml\":null,\"state_db_b64\":null,\"active_flows\":$bad_fl,\"vault_b64\":null,\"homekit_pairings_b64\":null,\"extra_key_files\":{}}"
+        let salt: [u8; 32] = [1u8; 32]
+        let nonce: [u8; 12] = [2u8; 12]
+        let frame = st_bk_seal_frame(bad_bundle, pass, st_sqlt_kdf(), salt, nonce, ts)?
+        let fv: [u8] = frame.view_of()
+        let crafted: str = st_join_path(root, "crafted.wrathbak")
+        std.sys.Fs.write_atomic(crafted, fv)?
+        assert (try backup_verify_archive(crafted, pass)) is Result.Err { error: StoreError.BackupCorrupt { .. } }
+
+        // Restore refuses symlinked ancestor above target_dir.
+        let real_parent: str = st_join_path(root, "real_parent")
+        let link_parent: str = st_join_path(root, "link_parent")
+        std.sys.Fs.create_dir_mode(real_parent, 448u32)?
+        std.sys.Fs.symlink(real_parent, link_parent)?
+        let anc_opts = BackupRestoreOptions {
+            target_dir: st_join_path(link_parent, "dst")
+            config_out: Option<str>.None
+            replace: false
+        }
+        assert (try backup_restore_archive(good_arch, anc_opts, pass)) is Result.Err { error: StoreError.SymlinkRefused { .. } }
+
+        // Non-regular hub.lock (directory or symlink) fails closed as running/locked.
+        let dir_lock_hub: str = st_join_path(root, "dir_lock_hub")
+        st_ensure_dir(dir_lock_hub)?
+        std.sys.Fs.create_dir_mode(st_join_path(dir_lock_hub, BACKUP_HUB_LOCK_FILE), 448u32)?
+        assert backup_is_hub_running(dir_lock_hub)
+
+        let sym_lock_hub: str = st_join_path(root, "sym_lock_hub")
+        st_ensure_dir(sym_lock_hub)?
+        std.sys.Fs.symlink(st_join_path(root, "nonexistent"), st_join_path(sym_lock_hub, BACKUP_HUB_LOCK_FILE))?
+        assert backup_is_hub_running(sym_lock_hub)
+    }
+}
+
+test "st_sql_test_w23c_meta_quotas_energy_taint_and_fail_closed" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            assert !wrath_hw.sql_available()
+            return
+        }
+        // Companion flow_meta / scene_meta absent on legacy DB -> empty vecs without error.
+        let legacy: wrath_hw.SqliteDb = wrath_hw.sql_open(":memory:", false)?
+        defer wrath_hw.sql_close(mut legacy)
+        assert sql_state_load_flow_meta(mut legacy)?.is_empty()
+        assert sql_state_load_scene_meta(mut legacy)?.is_empty()
+
+        // flow_meta and scene_meta CRUD.
+        let db: wrath_hw.SqliteDb = sql_state_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+        sql_state_upsert_flow_meta(mut db, "f-2", "/principals/bob", "Clean", 3u64)?
+        sql_state_upsert_flow_meta(mut db, "f-1", "/principals/alice", "UserPrompted", 2u64)?
+        sql_state_upsert_flow_meta(mut db, "f-1", "/principals/alice", "LlmGenerated", 4u64)?
+        let fm: Vec<ImportedFlowMeta> = sql_state_load_flow_meta(mut db)?
+        assert fm.len() == 2u64
+        assert fm[0u64].flow_id == "f-1" && fm[0u64].created_by == "/principals/alice" && fm[0u64].creator_taint == "LlmGenerated" && fm[0u64].creator_epoch == 4u64
+        assert fm[1u64].flow_id == "f-2" && fm[1u64].creator_epoch == 3u64
+        assert sql_state_delete_flow_meta(mut db, "f-1")?
+        assert !(sql_state_delete_flow_meta(mut db, "f-1")?)
+
+        sql_state_upsert_scene_meta(mut db, "s-1", "/principals/alice", "Clean", 5u64)?
+        let sm: Vec<ImportedSceneMeta> = sql_state_load_scene_meta(mut db)?
+        assert sm.len() == 1u64 && sm[0u64].scene_id == "s-1" && sm[0u64].creator_epoch == 5u64
+        assert sql_state_delete_scene_meta(mut db, "s-1")?
+        assert !(sql_state_delete_scene_meta(mut db, "s-1")?)
+
+        // Per-item 64 KiB cap and 4 MiB aggregate cap on scenes.
+        let exact_64k: str = std.text.repeat("x", 65_536u64)
+        let over_64k: str = std.text.repeat("x", 65_537u64)
+        assert (try sql_state_upsert_scene(mut db, "s-big", over_64k, "2026-12-22T00:00:00Z")) is Result.Err { error: StoreError.FileTooLarge { .. } }
+        assert (try sql_state_upsert_flow(mut db, "f-big", over_64k, true, "2026-12-22T00:00:00Z")) is Result.Err { error: StoreError.FileTooLarge { .. } }
+
+        st_sql_exec(mut db, "BEGIN;", "begin bytes")?
+        for i in 0u64..64u64 {
+            let tag: str = st_sqlt_pad4(i)
+            sql_state_upsert_scene(mut db, "sb-$tag", exact_64k, "2026-12-22T00:00:00Z")?
+        }
+        st_sql_exec(mut db, "COMMIT;", "commit bytes")?
+        // 64 * 65536 == 4 MiB exact; in-place update fits, 65th row overflows.
+        sql_state_upsert_scene(mut db, "sb-0000", exact_64k, "2026-12-22T00:01:00Z")?
+        assert (try sql_state_upsert_scene(mut db, "sb-over", "{}", "2026-12-22T00:01:00Z")) is Result.Err { error: StoreError.FileTooLarge { .. } }
+        st_sql_exec(mut db, "DELETE FROM scenes;", "clear scenes")?
+
+        // Row count caps: 256 scenes, 512 flows; in-place update allowed at cap.
+        st_sql_exec(mut db, "BEGIN;", "begin cnt")?
+        for i in 0u64..256u64 {
+            let tag: str = st_sqlt_pad4(i)
+            sql_state_upsert_scene(mut db, "sc-$tag", "{}", "2026-12-22T00:00:00Z")?
+        }
+        for i in 0u64..512u64 {
+            let tag: str = st_sqlt_pad4(i)
+            sql_state_upsert_flow(mut db, "fl-$tag", "{}", true, "2026-12-22T00:00:00Z")?
+        }
+        st_sql_exec(mut db, "COMMIT;", "commit cnt")?
+        sql_state_upsert_scene(mut db, "sc-0000", "{\"u\":1}", "2026-12-22T00:01:00Z")?
+        sql_state_upsert_flow(mut db, "fl-0000", "{\"u\":1}", true, "2026-12-22T00:01:00Z")?
+        assert (try sql_state_upsert_scene(mut db, "sc-over", "{}", "2026-12-22T00:01:00Z")) is Result.Err { error: StoreError.InvalidConfig { .. } }
+        assert (try sql_state_upsert_flow(mut db, "fl-over", "{}", true, "2026-12-22T00:01:00Z")) is Result.Err { error: StoreError.InvalidConfig { .. } }
+
+        // sql_rec_load_energy_daily preserves tainted_by_external and llm_derived.
+        let rdb: wrath_hw.SqliteDb = sql_rec_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut rdb)
+        sql_rec_upsert_energy_daily_opts(
+            mut rdb, "t-1#1", "/e/a", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", true, 100i64,
+            Option<f64>.Some(1.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            true, false,
+        )?
+        sql_rec_upsert_energy_daily_opts(
+            mut rdb, "t-1#1", "/e/a", "src", "2026-12-22", "UTC",
+            0i64, 1000i64, "daily", true, 200i64,
+            Option<f64>.Some(2.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+            false, true,
+        )?
+        sql_rec_upsert_energy_daily(
+            mut rdb, "t-2#1", "/e/b", "src", "2026-12-21", "UTC",
+            0i64, 1000i64, "daily", true, 100i64,
+            Option<f64>.Some(3.0f64), Option<f64>.None, Option<f64>.None,
+            Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None,
+        )?
+        let loaded_ed: Vec<EnergyDailyRow> = sql_rec_load_energy_daily(mut rdb, 10u64)?
+        assert loaded_ed.len() == 2u64
+        assert loaded_ed[0u64].path == "/e/a" && loaded_ed[0u64].tainted_by_external && loaded_ed[0u64].llm_derived
+        assert loaded_ed[1u64].path == "/e/b" && !loaded_ed[1u64].tainted_by_external && !loaded_ed[1u64].llm_derived
+    }
+
+    // parse_imported_state preserves optional energy_daily taint flags.
+    let imp = parse_imported_state("{\"energy_daily\":[{\"path\":\"/e/x\",\"day_utc\":\"2026-12-22\",\"import_kwh\":1,\"export_kwh\":0,\"solar_kwh\":2,\"battery_charge_kwh\":0,\"battery_discharge_kwh\":0,\"tainted_by_external\":true,\"llm_derived\":1},{\"path\":\"/e/y\",\"day_utc\":\"2026-12-21\",\"import_kwh\":0,\"export_kwh\":0,\"solar_kwh\":0,\"battery_charge_kwh\":0,\"battery_discharge_kwh\":0}]}")?
+    assert imp.energy_daily.len() == 2u64
+    assert imp.energy_daily[0u64].tainted_by_external && imp.energy_daily[0u64].llm_derived
+    assert !imp.energy_daily[1u64].tainted_by_external && !imp.energy_daily[1u64].llm_derived
+
+    let pass: str = "correct-horse-battery-staple"
+    // backup_create_archive_sql fails closed on MemFs when on Linux/macOS or sql_available().
+    provide { std.sys.MemFs, std.sys.Random.Live, wrath_hw.WrathHwSys, wrath_hw.WrathSqlBackupSys } {
+        st_ensure_dir("/hub")?
+        st_ensure_dir("/hub")?
+        std.sys.Fs.write_atomic("/hub/state.db", "fake")?
+        let m_opts = BackupCreateOptions {
+            data_dir: "/hub"
+            config_path: Option<str>.None
+            rooms_path: Option<str>.None
+            state_db_path: Option<str>.None
+            vault_path: Option<str>.None
+            homekit_pairing_path: Option<str>.None
+            flows_path: Option<str>.None
+            extra_keys: Vec.new<BackupExtraKey>()
+            replace: false
+        }
+        if wrath_hw.sql_available() || (std.os.target() is .Linux | .MacOs) {
+            assert (try backup_create_archive_sql(m_opts, "/out.wrathbak", pass, st_sqlt_kdf(), 10i64)) is Result.Err { error: StoreError.IoFailed { .. } }
+        }
+    }
+
+    // backup_create_archive_sql fails closed on corrupt state.db; ensure_data_dirs preserves existing dir mode and creates new subdirs 0700.
+    provide { std.sys.SystemFs, std.sys.Random.Live, wrath_hw.WrathHwSys, wrath_hw.WrathSqlBackupSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "wrath-w23c-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+
+        if std.os.target() is .Linux | .MacOs {
+            let wide: str = st_join_path(root, "wide_hub")
+            std.sys.Fs.create_dir_mode(wide, 493u32)?
+            let st_before: std.sys.Stat = std.sys.Fs.lstat(wide)?
+            let wide_paths: StorePaths = store_paths_for(wide)
+            ensure_data_dirs(wide_paths)?
+            let st_w: std.sys.Stat = std.sys.Fs.lstat(wide)?
+            assert (st_w.mode & 511u16) == (st_before.mode & 511u16)
+            let st_sub: std.sys.Stat = std.sys.Fs.lstat(wide_paths.integrations_dir)?
+            assert (st_sub.mode & 511u16) == 448u16
+
+            // Legacy read-only recorder.db missing provenance columns loads energy_daily with false defaults.
+            let leg_path: str = st_join_path(root, "legacy_rec.db")
+            let leg_rw: wrath_hw.SqliteDb = wrath_hw.sql_open(leg_path, false)?
+            wrath_hw.sql_exec(mut leg_rw, "CREATE TABLE energy_daily (thing_id TEXT NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, date TEXT NOT NULL, timezone TEXT NOT NULL, starts_at_ns INTEGER NOT NULL, ends_at_ns INTEGER NOT NULL, cadence TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0, updated_at_ns INTEGER NOT NULL, solar_kwh REAL, consumption_kwh REAL, grid_import_kwh REAL, grid_export_kwh REAL, self_consumed_kwh REAL, battery_charge_kwh REAL, battery_discharge_kwh REAL, PRIMARY KEY (thing_id, date)); INSERT INTO energy_daily VALUES ('t-1#1', '/energy/home', 'sunrun', '2026-12-20', 'UTC', 1, 2, 'day', 1, 3, 1.5, 2.0, 0.5, 0.2, 1.0, 0.1, 0.1);")?
+            wrath_hw.sql_close(mut leg_rw)
+            let leg_ro: wrath_hw.SqliteDb = sql_rec_open_and_init(leg_path, true)?
+            defer wrath_hw.sql_close(mut leg_ro)
+            let leg_rows: Vec<EnergyDailyRow> = sql_rec_load_energy_daily(mut leg_ro, 10u64)?
+            assert leg_rows.len() == 1u64
+            assert leg_rows[0u64].path == "/energy/home"
+            assert !leg_rows[0u64].tainted_by_external
+            assert !leg_rows[0u64].llm_derived
+
+            let corrupt: str = st_join_path(root, "corrupt_hub")
+            st_ensure_dir(corrupt)?
+            std.sys.Fs.write_atomic(st_join_path(corrupt, "state.db"), "not-a-sqlite-database")?
+            let c_opts = BackupCreateOptions {
+                data_dir: corrupt.clone()
+                config_path: Option<str>.None
+                rooms_path: Option<str>.None
+                state_db_path: Option<str>.None
+                vault_path: Option<str>.None
+                homekit_pairing_path: Option<str>.None
+                flows_path: Option<str>.None
+                extra_keys: Vec.new<BackupExtraKey>()
+                replace: false
+            }
+            assert (try backup_create_archive_sql(c_opts, st_join_path(root, "c.wrathbak"), pass, st_sqlt_kdf(), 10i64)) is Result.Err { error: StoreError.IoFailed { .. } }
+        }
+    }
+}
+
+test "st_sql_test_w25_recorder_retention_prune_preserves_energy_and_rollups" {
+    provide { std.sys.SystemFs, wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) || !wrath_hw.sql_available() {
+            return
+        }
+        let td: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "wrath-w25prune-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path: str = st_join_path(std.r#test.TempDir.path(td), "recorder.db")
+        let db = sql_rec_open_and_init(db_path, false)?
+        defer wrath_hw.sql_close(mut db)
+
+        let day_ns: i64 = 86_400_000_000_000i64
+        let now_ns: i64 = 100i64 * day_ns
+        // 1 old event (40d old) + 3 recent events (1d old)
+        let _ = sql_rec_insert_event(mut db, "e-old", "00000000-0000-0000-0000-000000000001#1", "/a", "switch@1", 60i64 * day_ns, 60i64 * day_ns, "{}")?
+        let _ = sql_rec_insert_event(mut db, "e-r1", "00000000-0000-0000-0000-000000000001#1", "/a", "switch@1", 99i64 * day_ns, 99i64 * day_ns, "{}")?
+        let _ = sql_rec_insert_event(mut db, "e-r2", "00000000-0000-0000-0000-000000000001#1", "/a", "switch@1", 99i64 * day_ns + 1i64, 99i64 * day_ns + 1i64, "{}")?
+        let _ = sql_rec_insert_event(mut db, "e-r3", "00000000-0000-0000-0000-000000000001#1", "/a", "switch@1", 99i64 * day_ns + 2i64, 99i64 * day_ns + 2i64, "{}")?
+        // Old short_term (40d old), old hourly (40d old), old daily (40d old), and old energy_daily
+        sql_rec_upsert_stat_bucket(mut db, "5m", "00000000-0000-0000-0000-000000000001#1", "/a", "temp@1", "c", 60i64 * day_ns, 60i64 * day_ns, 20.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "1h", "00000000-0000-0000-0000-000000000001#1", "/a", "temp@1", "c", 60i64 * day_ns, 60i64 * day_ns, 20.0f64)?
+        sql_rec_upsert_stat_bucket(mut db, "1d", "00000000-0000-0000-0000-000000000001#1", "/a", "temp@1", "c", 60i64 * day_ns, 60i64 * day_ns, 20.0f64)?
+        sql_rec_upsert_energy_daily(mut db, "00000000-0000-0000-0000-000000000001#1", "/sunrun/s", "/sunrun/s", "2026-01-01", "UTC", 60i64 * day_ns, 61i64 * day_ns, "daily", true, 60i64 * day_ns, Option<f64>.Some(9.5f64), Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None, Option<f64>.None)?
+
+        // Prune: max_age_days=30, max_events=2 -> removes e-old (age) + 1 short_term (age) + e-r1 (excess) = 3 rows
+        let removed = sql_rec_prune(mut db, now_ns, 30u64, 2u64)?
+        assert removed == 3u64
+        let ev_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT event_id FROM recorded_events ORDER BY seq ASC",
+            "[]",
+            "check ev",
+            "recorded_events",
+        )?
+        assert ev_rows.len() == 2u64
+        let st_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT count(*) AS c FROM statistics_short_term",
+            "[]",
+            "check st",
+            "statistics_short_term",
+        )?
+        assert im_req_u64(st_rows[0u64], "c", "statistics_short_term")? == 0u64
+        let hr_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT count(*) AS c FROM statistics_hourly",
+            "[]",
+            "check hr",
+            "statistics_hourly",
+        )?
+        assert im_req_u64(hr_rows[0u64], "c", "statistics_hourly")? == 1u64
+        let dy_rows: Vec<std.json.Value> = st_sql_query_rows(
+            mut db,
+            "SELECT count(*) AS c FROM statistics_daily",
+            "[]",
+            "check dy",
+            "statistics_daily",
+        )?
+        assert im_req_u64(dy_rows[0u64], "c", "statistics_daily")? == 1u64
+        let ed_rows = sql_rec_load_energy_daily(mut db, 10u64)?
+        assert ed_rows.len() == 1u64
+    }
+}

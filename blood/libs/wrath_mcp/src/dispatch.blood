@@ -1,0 +1,1563 @@
+namespace wrath_mcp
+
+priv const MC_ERR_PARSE: i32 = -32700i32
+priv const MC_ERR_INVALID_REQUEST: i32 = -32600i32
+priv const MC_ERR_METHOD_NOT_FOUND: i32 = -32601i32
+priv const MC_ERR_INVALID_PARAMS: i32 = -32602i32
+priv const MC_ERR_INTERNAL: i32 = -32603i32
+priv const MC_ERR_TRANSPORT: i32 = -32001i32
+priv const MC_ERR_UNAVAILABLE: i32 = -32002i32
+priv const MC_ERR_FORBIDDEN: i32 = -32003i32
+priv const MC_ERR_BACKEND: i32 = -32004i32
+priv const MC_ERR_CONFLICT: i32 = -32005i32
+priv const MC_ERR_APPROVAL_REQUIRED: i32 = -32006i32
+
+priv const MC_MAX_ECHO_BYTES: u64 = 80u64
+
+priv struct McParsedCall {
+    pub name: str
+    pub arguments: std.json.Value
+}
+
+priv struct McParsedControl {
+    pub input: McpControlInput
+    pub deadline_ms: Option<u64>
+}
+
+priv struct McParsedSceneCall {
+    pub scene_id: str
+    pub dry_run: bool
+    pub caused_by: Option<str>
+    pub deadline_ms: Option<u64>
+}
+
+priv struct McParsedApprovalCall {
+    pub device: str
+    pub schema: str
+    pub reason: str
+    pub payload_json: str
+    pub deadline_ms: Option<u64>
+}
+
+priv struct McParsedSimulateCall {
+    pub routine: Option<str>
+    pub spec_json: Option<str>
+    pub window: str
+}
+
+priv struct McParsedProposeCall {
+    pub spec_json: str
+    pub reason: str
+    pub caused_by: Option<str>
+}
+
+priv struct McParsedCausalityCall {
+    pub device: Option<str>
+    pub routine: Option<str>
+    pub window: Option<str>
+    pub at: Option<str>
+    pub at_or_window: Option<str>
+    pub event_id: Option<str>
+}
+
+priv enum McWireDecode {
+    Req { req: JsonRpcRequest }
+    Err { resp: JsonRpcResponse }
+    Ignore
+}
+
+/// Returns true if any object inside a decoded JSON value tree contains duplicate keys.
+priv fn mc_has_dup_keys(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let seen = std.BTreeSet.new<str>()
+            for i in 0u64..n {
+                if !seen.insert(keys.get(i).clone()) {
+                    return true
+                }
+            }
+            for i in 0u64..n {
+                if mc_has_dup_keys(values.get(i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if mc_has_dup_keys(items.get(i)) {
+                    return true
+                }
+            }
+            false
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => false
+    }
+}
+
+/// Rejects duplicate keys anywhere inside a decoded JSON value tree to avoid parser differentials.
+priv fn mc_check_no_dup_keys(v: std.json.Value) fails { McpError } {
+    if mc_has_dup_keys(v) {
+        fail .InvalidJsonRpc { detail: "duplicate key in JSON object" }
+    }
+}
+
+/// Object lookup returning a cloned Value (call mc_check_no_dup_keys first to reject duplicates).
+priv fn mc_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys.get(i) == key {
+                    return Option<std.json.Value>.Some(values.get(i).clone())
+                }
+            }
+            Option<std.json.Value>.None
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Reads an optional string field from a JSON object (null and absent yield None).
+priv fn mc_obj_get_opt_str(obj: std.json.Value, key: str) -> Option<str> fails { McpError } {
+    match mc_obj_get(obj, key) {
+        .None => Option<str>.None
+        .Some(v) => match v {
+            .Null => Option<str>.None
+            .Str { value } => Option<str>.Some(value.clone())
+            .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                fail .InvalidParams { detail: "field '$key' must be a string" }
+            }
+        }
+    }
+}
+
+/// Reads an optional boolean field from a JSON object (null and absent yield None).
+priv fn mc_obj_get_opt_bool(obj: std.json.Value, key: str) -> Option<bool> fails { McpError } {
+    match mc_obj_get(obj, key) {
+        .None => Option<bool>.None
+        .Some(v) => match v {
+            .Null => Option<bool>.None
+            .Bool { value } => Option<bool>.Some(value)
+            .Str { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                fail .InvalidParams { detail: "field '$key' must be a boolean" }
+            }
+        }
+    }
+}
+
+
+/// Reads an optional exact unsigned 64-bit integer field from a JSON object.
+priv fn mc_obj_get_opt_u64(obj: std.json.Value, key: str) -> Option<u64> fails { McpError } {
+    match mc_obj_get(obj, key) {
+        .None => Option<u64>.None
+        .Some(v) => match v {
+            .Null => Option<u64>.None
+            .Number { .. } => match v.as_u64() {
+                .Some(n) => Option<u64>.Some(n)
+                .None => fail .InvalidParams { detail: "field '$key' must be a non-negative integer" }
+            }
+            .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => {
+                fail .InvalidParams { detail: "field '$key' must be a non-negative integer" }
+            }
+        }
+    }
+}
+
+/// Reads a required non-empty string field, rejecting conflicting primary + fallback keys.
+priv fn mc_require_str_field(obj: std.json.Value, primary: str, fallback: str) -> str fails { McpError } {
+    let p_opt = mc_obj_get_opt_str(obj, primary)?
+    let f_opt = if fallback.len() > 0u64 {
+        mc_obj_get_opt_str(obj, fallback)?
+    } else {
+        Option<str>.None
+    }
+    if p_opt is .Some(pv) {
+        if f_opt is .Some(_) {
+            fail .InvalidParams { detail: "specify only one of '$primary' or '$fallback'" }
+        }
+        if pv.len() == 0u64 {
+            fail .InvalidParams { detail: "field '$primary' must not be empty" }
+        }
+        return pv.clone()
+    }
+    if f_opt is .Some(fv) {
+        if fv.len() == 0u64 {
+            fail .InvalidParams { detail: "field '$fallback' must not be empty" }
+        }
+        return fv.clone()
+    }
+    fail .InvalidParams { detail: "missing required string field '$primary'" }
+}
+
+/// Reads optional deadline_ms or timeout_ms alias, rejecting specifying both.
+priv fn mc_obj_get_opt_deadline_ms(obj: std.json.Value) -> Option<u64> fails { McpError } {
+    let d_opt = mc_obj_get_opt_u64(obj, "deadline_ms")?
+    let t_opt = mc_obj_get_opt_u64(obj, "timeout_ms")?
+    if d_opt is .Some(_) && t_opt is .Some(_) {
+        fail .InvalidParams { detail: "specify only one of 'deadline_ms' or 'timeout_ms'" }
+    }
+    match d_opt {
+        .Some(v) => Option<u64>.Some(v)
+        .None => t_opt
+    }
+}
+
+/// Reads optional caused_by as a single event-id string or a 1-element string array.
+priv fn mc_obj_get_opt_caused_by(obj: std.json.Value) -> Option<str> fails { McpError } {
+    match mc_obj_get(obj, "caused_by") {
+        .None => Option<str>.None
+        .Some(v) => match v {
+            .Null => Option<str>.None
+            .Str { value } => Option<str>.Some(value.clone())
+            .List { items } => {
+                if items.len() != 1u64 {
+                    fail .InvalidParams { detail: "caused_by must contain exactly one immediate parent event id" }
+                }
+                match items.get(0u64) {
+                    .Str { value } => Option<str>.Some(value.clone())
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                        fail .InvalidParams { detail: "caused_by entry must be a string" }
+                    }
+                }
+            }
+            .Bool { .. } | .Number { .. } | .Object { .. } => {
+                fail .InvalidParams { detail: "field 'caused_by' must be a string or single-element array" }
+            }
+        }
+    }
+}
+
+/// Reads an optional JSON payload from `obj_key` (object) or `str_key` (string), not both.
+priv fn mc_obj_get_opt_payload_json(obj: std.json.Value, obj_key: str, str_key: str) -> Option<str> fails { McpError } {
+    let o_opt = mc_obj_get(obj, obj_key)
+    let s_opt = mc_obj_get_opt_str(obj, str_key)?
+    match o_opt {
+        .None => ()
+        .Some(v) => match v {
+            .Null => ()
+            .Object { .. } => {
+                if s_opt is .Some(_) {
+                    fail .InvalidParams { detail: "specify only one of '$obj_key' or '$str_key'" }
+                }
+                return Option<str>.Some(std.json.encode(v))
+            }
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                fail .InvalidParams { detail: "field '$obj_key' must be a JSON object" }
+            }
+        }
+    }
+    if s_opt is .Some(raw) {
+        let parsed = try {
+            std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+        } catch {
+            std.json.Bad { .. } => fail .InvalidParams { detail: "field '$str_key' must be valid JSON" }
+        }
+        mc_check_no_dup_keys(parsed)?
+        return Option<str>.Some(std.json.encode(parsed))
+    }
+    Option<str>.None
+}
+
+
+/// Parses a tools/call params JSON document into tool name and arguments object.
+priv fn mc_parse_call_params(params_json: str) -> McParsedCall fails { McpError } {
+    let src = if params_json.len() == 0u64 { "{}" } else { params_json }
+    let parsed = try {
+        std.json.decode_value_bytes(src, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidParams { detail: "tools/call params must be valid JSON" }
+    }
+    mc_check_no_dup_keys(parsed)?
+    let is_obj = match parsed {
+        .Object { .. } => true
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false
+    }
+    if !is_obj {
+        fail .InvalidParams { detail: "tools/call params must be a JSON object" }
+    }
+    let name = mc_require_str_field(parsed, "name", "")?
+    let arguments = match mc_obj_get(parsed, "arguments") {
+        .None => std.json.object().finish()
+        .Some(v) => match v {
+            .Null => std.json.object().finish()
+            .Object { .. } => v.clone()
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                fail .InvalidParams { detail: "field 'arguments' must be a JSON object" }
+            }
+        }
+    }
+    McParsedCall { name: move name, arguments: move arguments }
+}
+
+priv fn mc_parse_control_args(args: std.json.Value) -> McParsedControl fails { McpError } {
+    let device = mc_require_str_field(args, "device", "")?
+    let action = mc_obj_get_opt_str(args, "action")?
+    let field = mc_obj_get_opt_str(args, "field")?
+    let value = mc_obj_get_opt_str(args, "value")?
+    let dry_run = match mc_obj_get_opt_bool(args, "dry_run")? {
+        .None => false
+        .Some(flag) => flag
+    }
+    let idempotency_key = mc_obj_get_opt_str(args, "idempotency_key")?
+    let caused_by = mc_obj_get_opt_caused_by(args)?
+    let deadline_ms = mc_obj_get_opt_deadline_ms(args)?
+    McParsedControl {
+        input: McpControlInput {
+            device: move device
+            action: move action
+            field: move field
+            value: move value
+            dry_run: dry_run
+            idempotency_key: move idempotency_key
+            caused_by: move caused_by
+        }
+        deadline_ms: deadline_ms
+    }
+}
+
+priv fn mc_parse_send_args(args: std.json.Value) -> McpSendRequestInput fails { McpError } {
+    let path = mc_require_str_field(args, "path", "")?
+    let schema = mc_require_str_field(args, "schema", "")?
+    let payload_opt = mc_obj_get_opt_payload_json(args, "payload", "payload_json")?
+    let .Some(payload_json) = payload_opt else {
+        fail .InvalidParams { detail: "missing required field 'payload'" }
+    }
+    let deadline_ms = mc_obj_get_opt_deadline_ms(args)?
+    let idempotency_key = mc_obj_get_opt_str(args, "idempotency_key")?
+    let caused_by = mc_obj_get_opt_caused_by(args)?
+    McpSendRequestInput {
+        path: move path
+        schema: move schema
+        payload_json: move payload_json
+        deadline_ms: deadline_ms
+        idempotency_key: move idempotency_key
+        caused_by: move caused_by
+    }
+}
+
+priv fn mc_parse_scene_args(args: std.json.Value) -> McParsedSceneCall fails { McpError } {
+    let scene_id = mc_require_str_field(args, "scene_id", "scene")?
+    let dry_run = match mc_obj_get_opt_bool(args, "dry_run")? {
+        .None => false
+        .Some(flag) => flag
+    }
+    let caused_by = mc_obj_get_opt_caused_by(args)?
+    let deadline_ms = mc_obj_get_opt_deadline_ms(args)?
+    McParsedSceneCall {
+        scene_id: move scene_id
+        dry_run: dry_run
+        caused_by: move caused_by
+        deadline_ms: deadline_ms
+    }
+}
+
+priv fn mc_parse_approval_args(args: std.json.Value) -> McParsedApprovalCall fails { McpError } {
+    let device = mc_require_str_field(args, "device", "")?
+    let schema = mc_require_str_field(args, "schema", "action")?
+    let reason = mc_require_str_field(args, "reason", "")?
+    let payload_json = match mc_obj_get_opt_payload_json(args, "payload", "payload_json")? {
+        .Some(p) => p
+        .None => "{}"
+    }
+    let deadline_ms = mc_obj_get_opt_deadline_ms(args)?
+    McParsedApprovalCall {
+        device: move device
+        schema: move schema
+        reason: move reason
+        payload_json: move payload_json
+        deadline_ms: deadline_ms
+    }
+}
+
+priv fn mc_parse_undo_args(args: std.json.Value) -> str fails { McpError } {
+    mc_require_str_field(args, "undo_token", "")?
+}
+
+priv fn mc_parse_get_routine_args(args: std.json.Value) -> str fails { McpError } {
+    mc_require_str_field(args, "routine", "")?
+}
+
+priv fn mc_parse_window_opt(args: std.json.Value) -> Option<str> fails { McpError } {
+    match mc_obj_get_opt_str(args, "window")? {
+        .None => Option<str>.None
+        .Some(wv) => {
+            if wv == "24h" || wv == "7d" {
+                Option<str>.Some(wv.clone())
+            } else {
+                fail .InvalidParams { detail: "field 'window' must be '24h' or '7d'" }
+            }
+        }
+    }
+}
+
+priv fn mc_parse_simulate_args(args: std.json.Value) -> McParsedSimulateCall fails { McpError } {
+    let routine = mc_obj_get_opt_str(args, "routine")?
+    if routine is .Some(rv) {
+        if rv.len() == 0u64 {
+            fail .InvalidParams { detail: "field 'routine' must not be empty" }
+        }
+    }
+    let spec_json = mc_obj_get_opt_payload_json(args, "spec", "spec_json")?
+    let has_routine = routine is .Some(_)
+    let has_spec = spec_json is .Some(_)
+    if has_routine == has_spec {
+        fail .InvalidParams { detail: "simulate_routine requires exactly one of 'routine' or 'spec'" }
+    }
+    let window: str = match mc_parse_window_opt(args)? {
+        .Some(wv) => wv
+        .None => "24h"
+    }
+    McParsedSimulateCall {
+        routine: move routine
+        spec_json: move spec_json
+        window: move window
+    }
+}
+
+priv fn mc_parse_propose_args(args: std.json.Value) -> McParsedProposeCall fails { McpError } {
+    let spec_opt = mc_obj_get_opt_payload_json(args, "spec", "spec_json")?
+    let .Some(spec_json) = spec_opt else {
+        fail .InvalidParams { detail: "missing required object field 'spec'" }
+    }
+    let reason = mc_require_str_field(args, "reason", "")?
+    mc_reject_removed_args(args, "replaces", "mode", "propose_routine does not support 'replaces' or 'mode' on this hub")?
+    let caused_by = mc_obj_get_opt_caused_by(args)?
+    McParsedProposeCall {
+        spec_json: move spec_json
+        reason: move reason
+        caused_by: move caused_by
+    }
+}
+
+priv fn mc_parse_causality_args(args: std.json.Value) -> McParsedCausalityCall fails { McpError } {
+    let device = mc_obj_get_opt_str(args, "device")?
+    if device is .Some(dv) {
+        if dv.len() == 0u64 {
+            fail .InvalidParams { detail: "field 'device' must not be empty" }
+        }
+    }
+    let routine = mc_obj_get_opt_str(args, "routine")?
+    if routine is .Some(rv) {
+        if rv.len() == 0u64 {
+            fail .InvalidParams { detail: "field 'routine' must not be empty" }
+        }
+    }
+    let has_device = device is .Some(_)
+    let has_routine = routine is .Some(_)
+    if has_device == has_routine {
+        fail .InvalidParams { detail: "explain_causality requires exactly one of 'device' or 'routine'" }
+    }
+    let event_id = mc_obj_get_opt_str(args, "event_id")?
+    if event_id is .Some(ev) {
+        if ev.len() == 0u64 {
+            fail .InvalidParams { detail: "field 'event_id' must not be empty" }
+        }
+    }
+    if has_routine && event_id is .Some(_) {
+        fail .InvalidParams { detail: "field 'event_id' applies only to device queries" }
+    }
+    let at_or_window = mc_obj_get_opt_str(args, "at_or_window")?
+    let window = mc_parse_window_opt(args)?
+    let at = mc_obj_get_opt_str(args, "at")?
+    if at_or_window is .Some(_) && (window is .Some(_) || at is .Some(_)) {
+        fail .InvalidParams { detail: "specify only one time selector ('at_or_window', 'window', or 'at')" }
+    }
+    McParsedCausalityCall {
+        device: move device
+        routine: move routine
+        window: move window
+        at: move at
+        at_or_window: move at_or_window
+        event_id: move event_id
+    }
+}
+
+/// Parses a DeviceKind name (PascalCase, snake_case, or kebab-case, ASCII case-insensitive).
+priv fn mc_parse_device_kind(raw: str) -> wrath_traits.DeviceKind fails { McpError } {
+    let k = std.text.ascii_lower_str(raw)
+    if k == "alarm" { return wrath_traits.DeviceKind.Alarm }
+    if k == "camera" { return wrath_traits.DeviceKind.Camera }
+    if k == "vacuum" { return wrath_traits.DeviceKind.Vacuum }
+    if k == "printer" { return wrath_traits.DeviceKind.Printer }
+    if k == "lock" { return wrath_traits.DeviceKind.Lock }
+    if k == "valve" { return wrath_traits.DeviceKind.Valve }
+    if k == "garagedoor" || k == "garage_door" || k == "garage-door" {
+        return wrath_traits.DeviceKind.GarageDoor
+    }
+    if k == "cover" { return wrath_traits.DeviceKind.Cover }
+    if k == "thermostat" { return wrath_traits.DeviceKind.Thermostat }
+    if k == "mediaplayer" || k == "media_player" || k == "media-player" {
+        return wrath_traits.DeviceKind.MediaPlayer
+    }
+    if k == "fan" { return wrath_traits.DeviceKind.Fan }
+    if k == "light" { return wrath_traits.DeviceKind.Light }
+    if k == "outlet" { return wrath_traits.DeviceKind.Outlet }
+    if k == "switch" { return wrath_traits.DeviceKind.Switch }
+    if k == "sensor" { return wrath_traits.DeviceKind.Sensor }
+    if k == "energy" { return wrath_traits.DeviceKind.Energy }
+    if k == "weather" { return wrath_traits.DeviceKind.Weather }
+    if k == "helper" { return wrath_traits.DeviceKind.Helper }
+    if k == "generic" { return wrath_traits.DeviceKind.Generic }
+    let safe = wrath_sdk.sanitize_name(raw, MC_MAX_ECHO_BYTES)
+    fail .InvalidParams { detail: "unknown device kind: $safe" }
+}
+
+/// Maps McpError to a JSON-RPC 2.0 error code.
+priv fn mc_error_code(err: McpError) -> i32 {
+    match err {
+        .InvalidJsonRpc { .. } => MC_ERR_INVALID_REQUEST
+        .UnknownMethod { .. } => MC_ERR_METHOD_NOT_FOUND
+        .UnknownTool { .. } => MC_ERR_INVALID_PARAMS
+        .InvalidParams { .. } => MC_ERR_INVALID_PARAMS
+        .IndexUnavailable { .. } => MC_ERR_UNAVAILABLE
+        .DeviceNotFound { .. } => MC_ERR_INVALID_PARAMS
+        .AmbiguousDevice { .. } => MC_ERR_INVALID_PARAMS
+        .SceneNotFound { .. } => MC_ERR_INVALID_PARAMS
+        .PlanFailed { .. } => MC_ERR_INVALID_PARAMS
+        .TaintedControlDenied { .. } => MC_ERR_FORBIDDEN
+        .ApprovalRequired { .. } => MC_ERR_APPROVAL_REQUIRED
+        .DuplicateIdempotencyKey { .. } => MC_ERR_CONFLICT
+        .TransportFailed { .. } => MC_ERR_TRANSPORT
+        .BackendUnavailable { .. } => MC_ERR_BACKEND
+        .KernelFailed { .. } => MC_ERR_INTERNAL
+        .TokenBudgetExceeded { .. } => MC_ERR_INTERNAL
+        .Unwired => MC_ERR_INTERNAL
+    }
+}
+
+priv fn mc_index_state_str(state: McpIndexState) -> str {
+    match state {
+        McpIndexState.Empty => "Empty"
+        McpIndexState.Ready => "Ready"
+        McpIndexState.Stale => "Stale"
+    }
+}
+
+priv fn mc_event_kind_str(kind: wrath_core.EventKind) -> str {
+    match kind {
+        wrath_core.EventKind.Fact => "fact"
+        wrath_core.EventKind.Request => "request"
+        wrath_core.EventKind.Response => "response"
+        wrath_core.EventKind.System => "system"
+    }
+}
+
+priv fn mc_taint_str(taint: wrath_core.Taint) -> str {
+    match taint {
+        wrath_core.Taint.Clean => "clean"
+        wrath_core.Taint.UserPrompted => "user_prompted"
+        wrath_core.Taint.LlmGenerated => "llm_generated"
+        wrath_core.Taint.ExternalUntrusted => "external_untrusted"
+    }
+}
+
+/// Formats McpError as a concise single-line message with untrusted echoes sanitized.
+priv fn mc_error_message(err: McpError) -> str {
+    match err {
+        .Unwired => "unwired mcp handler"
+        .InvalidJsonRpc { detail } => "invalid json-rpc: ${wrath_sdk.sanitize_name(detail, MC_MAX_ECHO_BYTES)}"
+        .UnknownMethod { method } => "unknown method: ${wrath_sdk.sanitize_name(method, MC_MAX_ECHO_BYTES)}"
+        .UnknownTool { name } => "unknown tool: ${wrath_sdk.sanitize_name(name, MC_MAX_ECHO_BYTES)}"
+        .InvalidParams { detail } => "invalid params: ${wrath_sdk.sanitize_name(detail, 256u64)}"
+        .IndexUnavailable { state, reason } => {
+            let st = mc_index_state_str(state)
+            let safe = wrath_sdk.sanitize_name(reason, MC_MAX_ECHO_BYTES)
+            "index unavailable ($st): $safe"
+        }
+        .DeviceNotFound { query } => {
+            let safe = wrath_sdk.sanitize_name(query, MC_MAX_ECHO_BYTES)
+            "device not found (untrusted query): '$safe'"
+        }
+        .AmbiguousDevice { query, matches } => {
+            let safe_q = wrath_sdk.sanitize_name(query, MC_MAX_ECHO_BYTES)
+            let out = "ambiguous device (untrusted query '$safe_q'): matches (untrusted) ["
+            for i in 0u64..matches.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                out.push(wrath_sdk.sanitize_name(matches[i], MC_MAX_ECHO_BYTES))
+            }
+            out.push("]")
+            out
+        }
+        .SceneNotFound { scene_id } => {
+            let safe = wrath_sdk.sanitize_name(scene_id, MC_MAX_ECHO_BYTES)
+            "scene not found: '$safe'"
+        }
+        .TaintedControlDenied { device, schema } => {
+            let sd = wrath_sdk.sanitize_name(device, MC_MAX_ECHO_BYTES)
+            let ss = wrath_sdk.sanitize_name(schema, MC_MAX_ECHO_BYTES)
+            "tainted control denied for $sd ($ss)"
+        }
+        .ApprovalRequired { path, schema } => {
+            let sp = wrath_sdk.sanitize_name(path, MC_MAX_ECHO_BYTES)
+            let ss = wrath_sdk.sanitize_name(schema, MC_MAX_ECHO_BYTES)
+            "approval required for $sp ($ss)"
+        }
+        .DuplicateIdempotencyKey { key } => {
+            let sk = wrath_sdk.sanitize_name(key, MC_MAX_ECHO_BYTES)
+            "duplicate idempotency_key: '$sk'"
+        }
+        .PlanFailed { detail } => "control plan failed: ${wrath_sdk.sanitize_name(detail, 256u64)}"
+        .TransportFailed { detail } => "transport error: ${wrath_sdk.sanitize_name(detail, MC_MAX_ECHO_BYTES)}"
+        .BackendUnavailable { tool, detail } => {
+            let st = wrath_sdk.sanitize_name(tool, MC_MAX_ECHO_BYTES)
+            let sd = wrath_sdk.sanitize_name(detail, 256u64)
+            "backend unavailable for $st: $sd"
+        }
+        .KernelFailed { detail } => "kernel error: ${wrath_sdk.sanitize_name(detail, 256u64)}"
+        .TokenBudgetExceeded { estimated, budget } => "token budget exceeded: $estimated >= $budget"
+    }
+}
+
+priv fn mc_negotiate_protocol_version(params_json: str) -> str {
+    let parsed_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(params_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if parsed_opt is .Some(v) {
+        if mc_obj_get(v, "protocolVersion") is .Some(pv) {
+            if pv is .Str { value } {
+                if value == MCP_PROTOCOL_VERSION_LEGACY
+                    || value == MCP_PROTOCOL_VERSION_DEFAULT
+                    || value == MCP_PROTOCOL_VERSION_MODERN
+                {
+                    return value.clone()
+                }
+            }
+        }
+    }
+    MCP_PROTOCOL_VERSION_DEFAULT
+}
+
+priv fn mc_initialize_result_json(params_json: str) -> str {
+    mc_initialize_result_json_impl(params_json)
+}
+
+priv fn mc_handle_home_status(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    id: JsonRpcId,
+    room_count: Option<u64>,
+    scene_count: Option<u64>,
+    routine_count: Option<u64>,
+    pending_request_count: Option<u64>,
+    pending_approval_count: Option<u64>,
+) -> JsonRpcResponse {
+    let critical: u64 = 0u64
+    for i in 0u64..index.devices.len() {
+        if index.devices[i].has_critical {
+            critical += 1u64
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field("index_state", index.state)
+    w.field_u64("revision", index.revision)
+    w.field_u64("device_count", index.devices.len())
+    w.field_u64("critical_device_count", critical)
+    w.field_u64("schema_count", reg.by_tag.len())
+    if index.last_invalidation_reason is .Some(reason) {
+        w.field_str("last_invalidation_reason", reason)
+    }
+    w.field_opt("room_count", room_count)
+    w.field_opt("scene_count", scene_count)
+    w.field_opt("routine_count", routine_count)
+    w.field_opt("pending_request_count", pending_request_count)
+    w.field_opt("pending_approval_count", pending_approval_count)
+    w.end_object()
+    mcp_tool_ok(id, w.finish())
+}
+
+priv fn mc_handle_list_devices(
+    index: McpIndex,
+    id: JsonRpcId,
+    args: std.json.Value,
+) -> JsonRpcResponse {
+    try {
+        let kind_filter: Option<wrath_traits.DeviceKind> = match mc_obj_get_opt_str(args, "kind")? {
+            .None => Option<wrath_traits.DeviceKind>.None
+            .Some(raw) => Option<wrath_traits.DeviceKind>.Some(mc_parse_device_kind(raw)?)
+        }
+        let trait_filter = mc_obj_get_opt_str_strict(args, "trait")?
+        let room_filter = mc_obj_get_opt_str_strict(args, "room")?
+        let devices = mcp_index_list(index, kind_filter, trait_filter)?
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("devices")
+        w.begin_array()
+        for i in 0u64..devices.len() {
+            if room_filter is .Some(rf) {
+                if rf.len() > 0u64 && !std.text.eq_ignore_ascii_case(devices[i].room, rf) { continue }
+            }
+            w.begin_object()
+            mc_write_device_fields(mut w, devices[i])
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        mcp_tool_ok(id, w.finish())
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_handle_get_device(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    id: JsonRpcId,
+    args: std.json.Value,
+) -> JsonRpcResponse {
+    try {
+        let query = mc_require_str_field(args, "device", "query")?
+        mc_reject_removed_args(args, "history", "from", "device history queries ('history'/'from') are not yet supported by this hub")?
+        let dev = mcp_index_find(index, query)?
+        let detail = mcp_format_device_detail(reg, dev)
+        mcp_tool_ok(id, detail)
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_handle_list_scenes(index: McpIndex, runtime: McpRuntime, id: JsonRpcId, args: std.json.Value) -> JsonRpcResponse {
+    try {
+        let room_filter = mc_obj_get_opt_str_strict(args, "room")?
+        let sorted: Vec<McpScene> = runtime.scenes.clone()
+        sorted.sort_by(|a: McpScene, b: McpScene| -> std.Ordering {
+            std.text.cmp(a.id, b.id)
+        })
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("scenes")
+        w.begin_array()
+        for i in 0u64..sorted.len() {
+            let s = sorted[i]
+            if !mc_scene_matches_room(s, room_filter, index) {
+                continue
+            }
+            w.begin_object()
+            w.field_str("id", s.id)
+            w.field_u64("member_count", s.members.len())
+            w.key("untrusted")
+            w.begin_object()
+            w.field_str("name", s.name)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        mcp_tool_ok(id, w.finish())
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_handle_list_routines(runtime: McpRuntime, id: JsonRpcId, args: std.json.Value) -> JsonRpcResponse {
+    try {
+        let lifecycle = mc_parse_lifecycle_filter(args)?
+        let sorted: Vec<McpRoutine> = runtime.routines.clone()
+        sorted.sort_by(|a: McpRoutine, b: McpRoutine| -> std.Ordering {
+            std.text.cmp(a.id, b.id)
+        })
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("routines")
+        w.begin_array()
+        for i in 0u64..sorted.len() {
+            let rt = sorted[i]
+            if !mc_routine_matches_lifecycle(rt, lifecycle) {
+                continue
+            }
+            w.begin_object()
+            w.field_str("id", rt.id)
+            w.field_bool("enabled", rt.enabled)
+            w.field_str("trigger", rt.trigger)
+            w.field_u64("action_count", rt.action_count)
+            w.key("untrusted")
+            w.begin_object()
+            w.field_str("name", rt.name)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        mcp_tool_ok(id, w.finish())
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_find_routine(runtime: McpRuntime, routine_id: str) -> Option<McpRoutine> {
+    for i in 0u64..runtime.routines.len() {
+        if runtime.routines[i].id == routine_id {
+            return Option<McpRoutine>.Some(runtime.routines[i].clone())
+        }
+    }
+    Option<McpRoutine>.None
+}
+
+priv fn mc_handle_get_routine(
+    runtime: McpRuntime,
+    id: JsonRpcId,
+    args: std.json.Value,
+) -> JsonRpcResponse {
+    try {
+        let wanted = mc_parse_get_routine_args(args)?
+        let .Some(rt) = mc_find_routine(runtime, wanted) else {
+            let safe = wrath_sdk.sanitize_name(wanted, MC_MAX_ECHO_BYTES)
+            fail McpError.InvalidParams { detail: "routine not found: '$safe'" }
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", rt.id)
+        w.field_bool("enabled", rt.enabled)
+        w.field_str("trigger", rt.trigger)
+        w.field_u64("action_count", rt.action_count)
+        w.key("untrusted")
+        w.begin_object()
+        w.field_str("name", rt.name)
+        w.end_object()
+        w.end_object()
+        mcp_tool_ok(id, w.finish())
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_handle_simulate_routine(
+    kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    id: JsonRpcId,
+    args: std.json.Value,
+) -> JsonRpcResponse {
+    try {
+        let q = mc_parse_simulate_args(args)?
+        if q.routine is .Some(rid) {
+            if mc_find_routine(runtime, rid) is .None {
+                let safe = wrath_sdk.sanitize_name(rid, MC_MAX_ECHO_BYTES)
+                fail McpError.InvalidParams { detail: "routine not found: '$safe'" }
+            }
+        }
+        let seen = std.BTreeSet.new<wrath_core.EventId>()
+        let considered: u64 = 0u64
+        kernel.retained.for_each(|_k: wrath_core.RetainedKey, ev: wrath_core.Event| {
+            if seen.insert(ev.id) {
+                considered += 1u64
+            }
+        })
+        for i in 0u64..runtime.events.len() {
+            if seen.insert(runtime.events[i].id) {
+                considered += 1u64
+            }
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("status", "simulated")
+        w.field_bool("executed", false)
+        w.field_str("window", q.window)
+        if q.routine is .Some(rid) {
+            w.field_str("routine", rid)
+        }
+        let has_spec = q.spec_json is .Some(_)
+        w.field_bool("has_spec", has_spec)
+        w.field_u64("events_considered", considered)
+        w.field_u64("fired_count", 0u64)
+        w.key("actions")
+        w.begin_array()
+        w.end_array()
+        w.key("conflicts")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        mcp_tool_ok(id, w.finish())
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_handle_propose_routine(
+    ctx: McpContext,
+    id: JsonRpcId,
+    args: std.json.Value,
+) -> JsonRpcResponse {
+    try {
+        let q = mc_parse_propose_args(args)?
+        mcp_check_taint_gate(ctx, MCP_TOGGLE_PATH, "flow.propose.request@1", wrath_traits.SafetyClass.Critical)?
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("status", "pending_approval")
+        w.field_str("mode", "pending_approval")
+        w.field_bool("staged", false)
+        w.field_bool("executed", false)
+        w.field_bool("enabled", false)
+        w.field_str("window", "7d")
+        w.field_u64("events_considered", 0u64)
+        w.field_str("reason", q.reason)
+        if q.caused_by is .Some(cb) {
+            w.field_str("caused_by", cb)
+        }
+        mc_write_compact_raw_field(mut w, "spec", q.spec_json)
+        w.end_object()
+        mcp_tool_ok(id, w.finish())
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_handle_explain_causality(
+    index: McpIndex,
+    kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    id: JsonRpcId,
+    args: std.json.Value,
+) -> JsonRpcResponse {
+    try {
+        let q = mc_parse_causality_args(args)?
+        if q.device is .Some(dev_q) {
+            let dev = mcp_index_find(index, dev_q)?
+            let target_path = dev.path.clone()
+            let want_eid: str = match q.event_id {
+                .None => ""
+                .Some(ev) => ev.clone()
+            }
+            let seen = std.BTreeSet.new<wrath_core.EventId>()
+            let merged: Vec<wrath_core.Event> = []
+            kernel.retained.for_each(|_k: wrath_core.RetainedKey, ev: wrath_core.Event| {
+                let id_ok = if want_eid.len() == 0u64 {
+                    true
+                } else {
+                    wrath_core.uuid_to_hex(ev.id.id) == want_eid
+                        || wrath_core.uuid_to_canonical(ev.id.id) == want_eid
+                }
+                if ev.path.raw == target_path && id_ok && seen.insert(ev.id) {
+                    merged.push(ev.clone())
+                }
+            })
+            for i in 0u64..runtime.events.len() {
+                let ev = runtime.events[i]
+                let id_ok = if want_eid.len() == 0u64 {
+                    true
+                } else {
+                    wrath_core.uuid_to_hex(ev.id.id) == want_eid
+                        || wrath_core.uuid_to_canonical(ev.id.id) == want_eid
+                }
+                if ev.path.raw == target_path && id_ok && seen.insert(ev.id) {
+                    merged.push(ev.clone())
+                }
+            }
+            merged.sort_by(|a: wrath_core.Event, b: wrath_core.Event| -> std.Ordering {
+                if a.timestamp_ns > b.timestamp_ns {
+                    std.Ordering.Less
+                } else if a.timestamp_ns < b.timestamp_ns {
+                    std.Ordering.Greater
+                } else {
+                    std.text.cmp(wrath_core.uuid_to_hex(a.id.id), wrath_core.uuid_to_hex(b.id.id))
+                }
+            })
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("device", target_path)
+            if q.window is .Some(wv) {
+                w.field_str("window", wv)
+            }
+            if q.at is .Some(av) {
+                w.field_str("at", av)
+            }
+            if q.at_or_window is .Some(aw) {
+                w.field_str("at_or_window", aw)
+            }
+            if want_eid.len() > 0u64 {
+                w.field_str("event_id", want_eid)
+            }
+            w.key("events")
+            w.begin_array()
+            for i in 0u64..merged.len() {
+                let ev = merged[i]
+                w.begin_object()
+                w.field_str("event_id", wrath_core.uuid_to_hex(ev.id.id))
+                w.field_str("kind", mc_event_kind_str(ev.kind))
+                w.field_str("path", ev.path.raw)
+                w.field_str("schema", wrath_core.schema_name_text(ev.schema))
+                w.field_i64("timestamp_ns", ev.timestamp_ns)
+                w.field_str("taint", mc_taint_str(ev.causality.taint))
+                if ev.causality.caused_by is .Some(cb) {
+                    w.field_str("caused_by", wrath_core.uuid_to_hex(cb.id))
+                }
+                w.key("untrusted")
+                w.begin_object()
+                mc_write_compact_raw_field(mut w, "payload", ev.payload_json)
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            return mcp_tool_ok(id, w.finish())
+        }
+        let rid: str = match q.routine {
+            .Some(rv) => rv.clone()
+            .None => fail McpError.InvalidParams { detail: "explain_causality requires 'device' or 'routine'" }
+        }
+        let .Some(_rt) = mc_find_routine(runtime, rid) else {
+            let safe = wrath_sdk.sanitize_name(rid, MC_MAX_ECHO_BYTES)
+            fail McpError.InvalidParams { detail: "routine not found: '$safe'" }
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("routine", rid)
+        if q.window is .Some(wv) {
+            w.field_str("window", wv)
+        }
+        if q.at is .Some(av) {
+            w.field_str("at", av)
+        }
+        if q.at_or_window is .Some(aw) {
+            w.field_str("at_or_window", aw)
+        }
+        w.key("events")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        mcp_tool_ok(id, w.finish())
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_backend_err(id: JsonRpcId, tool: str, detail: str) -> JsonRpcResponse {
+    mcp_rpc_err(
+        id,
+        MC_ERR_BACKEND,
+        mc_error_message(McpError.BackendUnavailable { tool: tool.clone(), detail: detail.clone() }),
+    )
+}
+
+/// Dispatches a tools/call without a backing kernel/runtime (refuses live mutations honestly).
+priv fn mc_dispatch_tool_call_pure(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    ctx: McpContext,
+    id: JsonRpcId,
+    params_json: str,
+) -> JsonRpcResponse {
+    try {
+        let call = mc_parse_call_params(params_json)?
+        if call.name == "home_status" {
+            return mc_handle_home_status(
+                reg,
+                index,
+                id,
+                Option<u64>.None,
+                Option<u64>.None,
+                Option<u64>.None,
+                Option<u64>.None,
+                Option<u64>.None,
+            )
+        }
+        if call.name == "list_devices" {
+            return mc_handle_list_devices(index, id, call.arguments)
+        }
+        if call.name == "get_device" {
+            return mc_handle_get_device(reg, index, id, call.arguments)
+        }
+        if call.name == "control_device" {
+            let parsed = mc_parse_control_args(call.arguments)?
+            let planned = mcp_plan_control(reg, index, ctx, parsed.input)?
+            if parsed.input.dry_run {
+                let res = McpControlResult {
+                    dry_run: true
+                    executed: false
+                    status: "dry_run"
+                    requires_approval: planned.requires_approval
+                    deadline_ms: mcp_resolve_deadline_ms(parsed.deadline_ms, planned.deadline_ms)
+                    correlation_id: Option<str>.None
+                    event_id: Option<str>.None
+                    effect_count: 0u64
+                    command: planned.command.clone()
+                }
+                return mcp_tool_ok(id, std.json.encode(res))
+            }
+            return mc_backend_err(
+                id,
+                "control_device",
+                "kernel session required for live execution; pass dry_run:true to preview",
+            )
+        }
+        if call.name == "list_scenes" {
+            let _ = mc_obj_get_opt_str_strict(call.arguments, "room")?
+            return mc_backend_err(id, call.name, "runtime snapshot required")
+        }
+        if call.name == "list_routines" {
+            let _ = mc_parse_lifecycle_filter(call.arguments)?
+            return mc_backend_err(id, call.name, "runtime snapshot required")
+        }
+        if call.name == "activate_scene" {
+            let _ = mc_parse_scene_args(call.arguments)?
+            return mc_backend_err(id, "activate_scene", "kernel session and runtime snapshot required")
+        }
+        if call.name == "undo_action" {
+            let _ = mc_parse_undo_args(call.arguments)?
+            return mc_backend_err(id, "undo_action", "hub backend required")
+        }
+        if call.name == "request_approval" {
+            let _ = mc_parse_approval_args(call.arguments)?
+            return mc_backend_err(id, "request_approval", "kernel session required")
+        }
+        if call.name == "get_routine" {
+            let _ = mc_parse_get_routine_args(call.arguments)?
+            return mc_backend_err(id, "get_routine", "runtime snapshot required")
+        }
+        if call.name == "simulate_routine" {
+            let _ = mc_parse_simulate_args(call.arguments)?
+            return mc_backend_err(id, "simulate_routine", "kernel session and runtime snapshot required")
+        }
+        if call.name == "propose_routine" {
+            let _ = mc_parse_propose_args(call.arguments)?
+            return mc_backend_err(id, "propose_routine", "kernel session required")
+        }
+        if call.name == "explain_causality" {
+            let _ = mc_parse_causality_args(call.arguments)?
+            return mc_backend_err(id, "explain_causality", "kernel session and runtime snapshot required")
+        }
+        if call.name == "send_device_request" || call.name == "wrath_send_request" {
+            let _ = mc_parse_send_args(call.arguments)?
+            return mc_backend_err(id, "send_device_request", "kernel session required")
+        }
+        mcp_rpc_err(id, MC_ERR_INVALID_PARAMS, mc_error_message(McpError.UnknownTool { name: call.name.clone() }))
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+/// Dispatches a tools/call against a live kernel and runtime snapshot (all 13 tools + send_device_request).
+priv fn mc_dispatch_tool_call_session(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    id: JsonRpcId,
+    params_json: str,
+) -> JsonRpcResponse {
+    try {
+        let call = mc_parse_call_params(params_json)?
+        if call.name == "home_status" {
+            return mc_handle_home_status(
+                reg,
+                index,
+                id,
+                Option<u64>.Some(runtime.rooms.len()),
+                Option<u64>.Some(runtime.scenes.len()),
+                Option<u64>.Some(runtime.routines.len()),
+                Option<u64>.Some(kernel.pending_requests.len()),
+                Option<u64>.Some(kernel.pending_approvals.len()),
+            )
+        }
+        if call.name == "list_devices" {
+            return mc_handle_list_devices(index, id, call.arguments)
+        }
+        if call.name == "get_device" {
+            return mc_handle_get_device(reg, index, id, call.arguments)
+        }
+        if call.name == "control_device" {
+            let parsed = mc_parse_control_args(call.arguments)?
+            let res = mcp_execute_control(reg, mut index, mut kernel, runtime, ctx, parsed.input, parsed.deadline_ms)?
+            return mcp_tool_ok(id, std.json.encode(res))
+        }
+        if call.name == "list_scenes" {
+            return mc_handle_list_scenes(index, runtime, id, call.arguments)
+        }
+        if call.name == "activate_scene" {
+            let parsed = mc_parse_scene_args(call.arguments)?
+            let payload = mcp_activate_scene(
+                reg,
+                mut index,
+                mut kernel,
+                runtime,
+                ctx,
+                parsed.scene_id,
+                parsed.dry_run,
+                parsed.caused_by,
+                parsed.deadline_ms,
+            )?
+            return mcp_tool_ok(id, payload)
+        }
+        if call.name == "undo_action" {
+            let _ = mc_parse_undo_args(call.arguments)?
+            return mc_backend_err(id, "undo_action", "hub backend required")
+        }
+        if call.name == "request_approval" {
+            let parsed = mc_parse_approval_args(call.arguments)?
+            let payload = mcp_request_approval(
+                mut index,
+                mut kernel,
+                ctx,
+                parsed.device,
+                parsed.schema,
+                parsed.reason,
+                parsed.payload_json,
+                parsed.deadline_ms,
+            )?
+            return mcp_tool_ok(id, payload)
+        }
+        if call.name == "list_routines" {
+            return mc_handle_list_routines(runtime, id, call.arguments)
+        }
+        if call.name == "get_routine" {
+            return mc_handle_get_routine(runtime, id, call.arguments)
+        }
+        if call.name == "simulate_routine" {
+            return mc_handle_simulate_routine(kernel, runtime, id, call.arguments)
+        }
+        if call.name == "propose_routine" {
+            return mc_handle_propose_routine(ctx, id, call.arguments)
+        }
+        if call.name == "explain_causality" {
+            return mc_handle_explain_causality(index, kernel, runtime, id, call.arguments)
+        }
+        if call.name == "send_device_request" || call.name == "wrath_send_request" {
+            let parsed = mc_parse_send_args(call.arguments)?
+            let res = mcp_send_device_request(reg, mut index, mut kernel, runtime, ctx, parsed)?
+            return mcp_tool_ok(id, std.json.encode(res))
+        }
+        mcp_rpc_err(id, MC_ERR_INVALID_PARAMS, mc_error_message(McpError.UnknownTool { name: call.name.clone() }))
+    } catch {
+        err => mcp_rpc_err(id, mc_error_code(err), mc_error_message(err))
+    }
+}
+
+priv fn mc_parse_wire_request(line: str) -> McWireDecode {
+    let parsed_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(line, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(parsed) = parsed_opt else {
+        return McWireDecode.Err {
+            resp: mcp_rpc_err(JsonRpcId.Null, MC_ERR_PARSE, "invalid JSON-RPC request")
+        }
+    }
+    let is_obj = match parsed {
+        .Object { .. } => true
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false
+    }
+    if !is_obj {
+        return McWireDecode.Err {
+            resp: mcp_rpc_err(JsonRpcId.Null, MC_ERR_INVALID_REQUEST, "JSON-RPC request must be an object")
+        }
+    }
+    if mc_has_dup_keys(parsed) {
+        return McWireDecode.Err {
+            resp: mcp_rpc_err(JsonRpcId.Null, MC_ERR_INVALID_REQUEST, "duplicate key in JSON-RPC request")
+        }
+    }
+    let id_opt: Option<JsonRpcId> = match mc_obj_get(parsed, "id") {
+        .None => Option<JsonRpcId>.None
+        .Some(iv) => match iv {
+            .Null => Option<JsonRpcId>.Some(JsonRpcId.Null)
+            .Str { value } => Option<JsonRpcId>.Some(JsonRpcId.Str { value: value.clone() })
+            .Number { value } => Option<JsonRpcId>.Some(JsonRpcId.Num { text: value.text.clone() })
+            .Bool { .. } | .List { .. } | .Object { .. } => {
+                return McWireDecode.Err {
+                    resp: mcp_rpc_err(JsonRpcId.Null, MC_ERR_INVALID_REQUEST, "JSON-RPC id must be a string, number, or null")
+                }
+            }
+        }
+    }
+    let err_id: JsonRpcId = match id_opt {
+        .Some(ref_id) => ref_id.clone()
+        .None => JsonRpcId.Null
+    }
+    let version_ok = match mc_obj_get(parsed, "jsonrpc") {
+        .Some(v) => match v {
+            .Str { value } => value == "2.0"
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => false
+        }
+        .None => false
+    }
+    if !version_ok {
+        return McWireDecode.Err {
+            resp: mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "invalid jsonrpc version; expected 2.0")
+        }
+    }
+    let method: str = match mc_obj_get(parsed, "method") {
+        .Some(v) => match v {
+            .Str { value } => {
+                if value.len() == 0u64 {
+                    return McWireDecode.Err {
+                        resp: mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "JSON-RPC method must not be empty")
+                    }
+                }
+                value.clone()
+            }
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                return McWireDecode.Err {
+                    resp: mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "JSON-RPC method must be a string")
+                }
+            }
+        }
+        .None => {
+            return McWireDecode.Err {
+                resp: mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "missing JSON-RPC method")
+            }
+        }
+    }
+    let params_json: str = match mc_obj_get(parsed, "params") {
+        .None => "{}"
+        .Some(pv) => match pv {
+            .Null => "{}"
+            .Object { .. } => std.json.encode(pv)
+            .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+                if id_opt is .None {
+                    return McWireDecode.Ignore
+                }
+                return McWireDecode.Err {
+                    resp: mcp_rpc_err(err_id, MC_ERR_INVALID_PARAMS, "JSON-RPC params must be an object")
+                }
+            }
+        }
+    }
+    McWireDecode.Req {
+        req: JsonRpcRequest {
+            jsonrpc: "2.0"
+            id: move id_opt
+            method: move method
+            params_json: move params_json
+        }
+    }
+}
+
+/// Decodes a real MCP JSON-RPC 2.0 request line into a JsonRpcRequest.
+pub fn mcp_decode_request(line: str) -> JsonRpcRequest fails { McpError } {
+    match mc_parse_wire_request(line) {
+        McWireDecode.Req { req } => req
+        McWireDecode.Err { resp } => {
+            let msg = match resp.error {
+                .Some(e) => e.message.clone()
+                .None => "invalid JSON-RPC request"
+            }
+            fail .InvalidJsonRpc { detail: move msg }
+        }
+        McWireDecode.Ignore => fail .InvalidParams { detail: "JSON-RPC params must be an object" }
+    }
+}
+
+/// Encodes a JsonRpcResponse as compact single-line JSON-RPC 2.0 text.
+pub fn mcp_encode_response(resp: JsonRpcResponse) -> str {
+    let normalized = if resp.error is .None {
+        if resp.result_json is .Some(res) {
+            if std.text.contains(res, "\n") || std.text.contains(res, "\r") {
+                let compact = try {
+                    let v = std.json.decode_value_bytes(res, std.json.MAX_DEPTH)?
+                    std.json.encode(v)
+                } catch {
+                    std.json.Bad { .. } => "null"
+                }
+                JsonRpcResponse {
+                    jsonrpc: resp.jsonrpc.clone()
+                    id: resp.id.clone()
+                    result_json: Option<str>.Some(move compact)
+                    error: Option<JsonRpcError>.None
+                }
+            } else {
+                resp.clone()
+            }
+        } else {
+            resp.clone()
+        }
+    } else {
+        resp.clone()
+    }
+    std.json.encode(normalized)
+}
+
+/// Decodes one JSON-RPC 2.0 line and returns the single-line response, or None for notifications.
+pub fn mcp_handle_line_opt(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    ctx: McpContext,
+    line: str,
+) -> Option<str> {
+    match mc_parse_wire_request(line) {
+        McWireDecode.Ignore => Option<str>.None
+        McWireDecode.Err { resp } => Option<str>.Some(mcp_encode_response(resp))
+        McWireDecode.Req { req } => match mcp_dispatch(reg, index, ctx, req) {
+            .Some(resp) => Option<str>.Some(mcp_encode_response(resp))
+            .None => Option<str>.None
+        }
+    }
+}
+
+/// Decodes one JSON-RPC 2.0 line, dispatches it, and returns a single-line response
+/// (or empty string `""` for notifications, which JSON-RPC 2.0 forbids replying to).
+pub fn mcp_handle_line(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    ctx: McpContext,
+    line: str,
+) -> str {
+    match mcp_handle_line_opt(reg, index, ctx, line) {
+        .Some(out) => out
+        .None => ""
+    }
+}
+
+/// Decodes one JSON-RPC 2.0 line and dispatches it against a live kernel and runtime snapshot.
+/// Returns None for notifications.
+pub fn mcp_handle_session_line(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    line: str,
+) -> Option<str> {
+    match mc_parse_wire_request(line) {
+        McWireDecode.Ignore => Option<str>.None
+        McWireDecode.Err { resp } => Option<str>.Some(mcp_encode_response(resp))
+        McWireDecode.Req { req } => match mcp_dispatch_with_kernel(reg, mut index, mut kernel, runtime, ctx, req) {
+            .Some(resp) => Option<str>.Some(mcp_encode_response(resp))
+            .None => Option<str>.None
+        }
+    }
+}
+
+priv fn mc_dispatch_core_method(req: JsonRpcRequest, id: JsonRpcId) -> Option<JsonRpcResponse> {
+    if req.method == "initialize" {
+        return Option<JsonRpcResponse>.Some(mcp_rpc_ok(id, mc_initialize_result_json(req.params_json)))
+    }
+    if req.method == "ping" {
+        return Option<JsonRpcResponse>.Some(mcp_rpc_ok(id, "{}"))
+    }
+    if req.method == "tools/list" {
+        return Option<JsonRpcResponse>.Some(mcp_rpc_ok(id, mcp_tools_list_json()))
+    }
+    mc_dispatch_extra_method(req, id)
+}
+
+/// Dispatches a parsed JsonRpcRequest without a kernel/runtime backend.
+/// Returns None for JSON-RPC notifications (absent `id`).
+pub fn mcp_dispatch(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    ctx: McpContext,
+    req: JsonRpcRequest,
+) -> Option<JsonRpcResponse> {
+    if req.jsonrpc != "2.0" {
+        let err_id = match req.id {
+            .Some(i) => i.clone()
+            .None => JsonRpcId.Null
+        }
+        return Option<JsonRpcResponse>.Some(
+            mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "invalid jsonrpc version; expected 2.0"),
+        )
+    }
+    if req.method.len() == 0u64 {
+        let err_id = match req.id {
+            .Some(i) => i.clone()
+            .None => JsonRpcId.Null
+        }
+        return Option<JsonRpcResponse>.Some(
+            mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "JSON-RPC method must not be empty"),
+        )
+    }
+    let id = match req.id {
+        .Some(i) => i.clone()
+        .None => return Option<JsonRpcResponse>.None
+    }
+    if mc_dispatch_core_method(req, id.clone()) is .Some(resp) {
+        return Option<JsonRpcResponse>.Some(move resp)
+    }
+    if req.method == "tools/call" {
+        return Option<JsonRpcResponse>.Some(mc_dispatch_tool_call_pure(reg, index, ctx, id.clone(), req.params_json))
+    }
+    Option<JsonRpcResponse>.Some(
+        mcp_rpc_err(id.clone(), MC_ERR_METHOD_NOT_FOUND, mc_error_message(McpError.UnknownMethod { method: req.method.clone() })),
+    )
+}
+
+/// Dispatches a parsed JsonRpcRequest against a live kernel and runtime snapshot.
+/// Returns None for JSON-RPC notifications (absent `id`).
+pub fn mcp_dispatch_with_kernel(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    req: JsonRpcRequest,
+) -> Option<JsonRpcResponse> {
+    if req.jsonrpc != "2.0" {
+        let err_id = match req.id {
+            .Some(i) => i.clone()
+            .None => JsonRpcId.Null
+        }
+        return Option<JsonRpcResponse>.Some(
+            mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "invalid jsonrpc version; expected 2.0"),
+        )
+    }
+    if req.method.len() == 0u64 {
+        let err_id = match req.id {
+            .Some(i) => i.clone()
+            .None => JsonRpcId.Null
+        }
+        return Option<JsonRpcResponse>.Some(
+            mcp_rpc_err(err_id, MC_ERR_INVALID_REQUEST, "JSON-RPC method must not be empty"),
+        )
+    }
+    let id = match req.id {
+        .Some(i) => i.clone()
+        .None => return Option<JsonRpcResponse>.None
+    }
+    if mc_dispatch_core_method(req, id.clone()) is .Some(resp) {
+        return Option<JsonRpcResponse>.Some(move resp)
+    }
+    if req.method == "tools/call" {
+        return Option<JsonRpcResponse>.Some(
+            mc_dispatch_tool_call_session(reg, mut index, mut kernel, runtime, ctx, id.clone(), req.params_json),
+        )
+    }
+    Option<JsonRpcResponse>.Some(
+        mcp_rpc_err(id.clone(), MC_ERR_METHOD_NOT_FOUND, mc_error_message(McpError.UnknownMethod { method: req.method.clone() })),
+    )
+}
+
+/// Constructs a successful JsonRpcResponse with raw JSON result text.
+pub fn mcp_rpc_ok(id: JsonRpcId, result_json: str) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0"
+        id: id.clone()
+        result_json: Option<str>.Some(result_json.clone())
+        error: Option<JsonRpcError>.None
+    }
+}
+
+/// Constructs a successful MCP tools/call response wrapped in `{content:[{type:"text",text}],isError:false}`.
+pub fn mcp_tool_ok(id: JsonRpcId, payload_json: str) -> JsonRpcResponse {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", payload_json)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", false)
+    w.end_object()
+    mcp_rpc_ok(id, w.finish())
+}
+
+/// Constructs an error JsonRpcResponse.
+pub fn mcp_rpc_err(id: JsonRpcId, code: i32, message: str) -> JsonRpcResponse {
+    JsonRpcResponse {
+        jsonrpc: "2.0"
+        id: id.clone()
+        result_json: Option<str>.None
+        error: Option<JsonRpcError>.Some(JsonRpcError {
+            code: code
+            message: message.clone()
+        })
+    }
+}

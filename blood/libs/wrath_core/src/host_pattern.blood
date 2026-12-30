@@ -1,0 +1,263 @@
+namespace wrath_core
+
+priv const KG_BYTE_SLASH: u8 = 47u8
+priv const KG_BYTE_COLON: u8 = 58u8
+priv const KG_BYTE_DOT: u8 = 46u8
+priv const KG_BYTE_HYPHEN: u8 = 45u8
+priv const KG_BYTE_ZERO: u8 = 48u8
+priv const KG_BYTE_NINE: u8 = 57u8
+priv const KG_MAX_DNS_LEN: u64 = 253u64
+priv const KG_MAX_LABEL_LEN: u64 = 63u64
+
+/// Parses a bare IPv4 or IPv6 literal without raising.
+priv fn kg_try_parse_ip(s: str) -> Option<std.sys.IpAddr> {
+    try {
+        Option<std.sys.IpAddr>.Some(std.sys.IpAddr.parse(s)?)
+    } catch {
+        std.Malformed { .. } => Option<std.sys.IpAddr>.None
+    }
+}
+
+/// Finds the first index >= from matching byte b, or s.len() if absent.
+priv fn kg_find_byte(s: str, from: u64, b: u8) -> u64 {
+    let bs: [u8] = s
+    if from >= bs.len() { return bs.len() }
+    for i in from..bs.len() {
+        if bs[i] == b { return i }
+    }
+    bs.len()
+}
+
+/// Parses a decimal CIDR prefix length in 0..=max_len without leading zeros.
+priv fn kg_parse_prefix_len(s: str, max_len: u8) -> Option<u8> {
+    let bs: [u8] = s
+    if bs.len() == 0u64 || bs.len() > 3u64 { return Option<u8>.None }
+    if bs.len() > 1u64 && bs[0] == KG_BYTE_ZERO { return Option<u8>.None }
+    let acc: u16 = 0u16
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < KG_BYTE_ZERO || b > KG_BYTE_NINE { return Option<u8>.None }
+        acc = acc * 10u16 + (b - KG_BYTE_ZERO).to_u16()
+    }
+    if acc > max_len.to_u16() { return Option<u8>.None }
+    .Some(acc.to_u8())
+}
+
+/// Returns true if s is non-empty and consists solely of ASCII digits and dots.
+priv fn kg_is_all_digits_or_dots(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0u64 { return false }
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if !(std.text.is_ascii_digit(b) || b == KG_BYTE_DOT) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a lowercased ASCII DNS hostname (1..=253 bytes, RFC 1123 labels).
+priv fn kg_is_valid_dns_host(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0u64 || bs.len() > KG_MAX_DNS_LEN { return false }
+    let label_len: u64 = 0u64
+    let prev_hyphen = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == KG_BYTE_DOT {
+            if label_len == 0u64 || prev_hyphen { return false }
+            label_len = 0u64
+            prev_hyphen = false
+        } else if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) {
+            label_len += 1u64
+            if label_len > KG_MAX_LABEL_LEN { return false }
+            prev_hyphen = false
+        } else if b == KG_BYTE_HYPHEN {
+            if label_len == 0u64 { return false }
+            label_len += 1u64
+            if label_len > KG_MAX_LABEL_LEN { return false }
+            prev_hyphen = true
+        } else {
+            return false
+        }
+    }
+    label_len > 0u64 && !prev_hyphen
+}
+
+/// Returns true if the leading prefix_len bits of equal-length byte slices a and b match.
+priv fn kg_prefix_matches_bytes(a: [u8], b: [u8], prefix_len: u8) -> bool {
+    if a.len() != b.len() { return false }
+    let full_bytes: u64 = (prefix_len / 8u8).to_u64()
+    let rem_bits: u8 = prefix_len % 8u8
+    if full_bytes > a.len() { return false }
+    for i in 0..full_bytes {
+        if a[i] != b[i] { return false }
+    }
+    if rem_bits > 0u8 {
+        if full_bytes >= a.len() { return false }
+        let shift: u8 = 8u8 - rem_bits
+        if (a[full_bytes] >> shift) != (b[full_bytes] >> shift) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if host_lower falls within the CIDR cidr_addr/prefix_len.
+priv fn kg_cidr_matches(cidr_addr: str, prefix_len: u8, host_lower: str) -> bool {
+    let .Some(net_ip) = kg_try_parse_ip(cidr_addr) else { return false }
+    let .Some(host_ip) = kg_try_parse_ip(host_lower) else { return false }
+    match net_ip {
+        std.sys.IpAddr.V4(n4) => {
+            if host_ip is std.sys.IpAddr.V4(h4) {
+                if prefix_len > 32u8 { return false }
+                let no = n4.octets()
+                let ho = h4.octets()
+                kg_prefix_matches_bytes(no[0..4], ho[0..4], prefix_len)
+            } else {
+                false
+            }
+        }
+        std.sys.IpAddr.V6(n6) => {
+            if host_ip is std.sys.IpAddr.V6(h6) {
+                if prefix_len > 128u8 { return false }
+                let no = n6.octets()
+                let ho = h6.octets()
+                kg_prefix_matches_bytes(no[0..16], ho[0..16], prefix_len)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Returns true for RFC1918 (10/8, 172.16/12, 192.168/16) and link-local (169.254/16, fe80::/10),
+/// explicitly excluding loopback (127/8, ::1, localhost).
+priv fn kg_is_local_lan(host_lower: str) -> bool {
+    if host_lower == "localhost" { return false }
+    let .Some(ip) = kg_try_parse_ip(host_lower) else { return false }
+    match ip {
+        std.sys.IpAddr.V4(v4) => {
+            let o = v4.octets()
+            if o[0] == 127u8 { return false }
+            if o[0] == 10u8 { return true }
+            if o[0] == 172u8 && o[1] >= 16u8 && o[1] <= 31u8 { return true }
+            if o[0] == 192u8 && o[1] == 168u8 { return true }
+            if o[0] == 169u8 && o[1] == 254u8 { return true }
+            false
+        }
+        std.sys.IpAddr.V6(v6) => {
+            let o = v6.octets()
+            o[0] == 0xFEu8 && (o[1] & 0xC0u8) == 0x80u8
+        }
+    }
+}
+
+/// Parses a host pattern ("example.com", "*.example.com", IP, CIDR, or "local-lan").
+pub fn parse_host_pattern(raw: str) -> HostPattern fails { CoreError } {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        fail .InvalidHostPattern { raw: raw.clone() }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower == "local-lan" {
+        return HostPattern.LocalLan
+    }
+    if std.text.starts_with(lower, "*.") {
+        let suffix = lower[2u64..lower.len()].clone()
+        if !kg_is_valid_dns_host(suffix) || kg_is_all_digits_or_dots(suffix) {
+            fail .InvalidHostPattern { raw: raw.clone() }
+        }
+        return HostPattern.WildcardSubdomain { suffix: move suffix }
+    }
+    let slash = kg_find_byte(lower, 0u64, KG_BYTE_SLASH)
+    if slash < lower.len() {
+        if kg_find_byte(lower, slash + 1u64, KG_BYTE_SLASH) < lower.len() {
+            fail .InvalidHostPattern { raw: raw.clone() }
+        }
+        let addr_part = lower[0u64..slash].clone()
+        let prefix_part = lower[slash + 1u64..lower.len()].clone()
+        let .Some(ip) = kg_try_parse_ip(addr_part) else {
+            fail .InvalidHostPattern { raw: raw.clone() }
+        }
+        let max_bits: u8 = match ip {
+            std.sys.IpAddr.V4(_) => 32u8
+            std.sys.IpAddr.V6(_) => 128u8
+        }
+        let .Some(prefix_len) = kg_parse_prefix_len(prefix_part, max_bits) else {
+            fail .InvalidHostPattern { raw: raw.clone() }
+        }
+        return HostPattern.Cidr { addr: move addr_part, prefix_len: prefix_len }
+    }
+    if kg_try_parse_ip(lower) is .Some(_) {
+        return HostPattern.Ip { addr: move lower }
+    }
+    if kg_find_byte(lower, 0u64, KG_BYTE_COLON) < lower.len() {
+        fail .InvalidHostPattern { raw: raw.clone() }
+    }
+    if kg_is_all_digits_or_dots(lower) {
+        fail .InvalidHostPattern { raw: raw.clone() }
+    }
+    if !kg_is_valid_dns_host(lower) {
+        fail .InvalidHostPattern { raw: raw.clone() }
+    }
+    HostPattern.Exact { host: move lower }
+}
+
+/// Returns true if pattern matches the given host string (case-insensitive for DNS).
+pub fn host_pattern_matches(pattern: HostPattern, host: str) -> bool {
+    let host_lower = std.text.ascii_lower_str(host)
+    match pattern {
+        HostPattern.Exact { host: expected } => {
+            let expected_lower = std.text.ascii_lower_str(expected)
+            if expected_lower == "*" || !kg_is_valid_dns_host(expected_lower) {
+                return false
+            }
+            host_lower == expected_lower
+        }
+        HostPattern.WildcardSubdomain { suffix } => {
+            let suffix_lower = std.text.ascii_lower_str(suffix)
+            if !kg_is_valid_dns_host(suffix_lower) || kg_is_all_digits_or_dots(suffix_lower) {
+                return false
+            }
+            if host_lower.len() > KG_MAX_DNS_LEN { return false }
+            let dot_suffix = ".${suffix_lower}"
+            if host_lower.len() <= dot_suffix.len() { return false }
+            if !std.text.ends_with(host_lower, dot_suffix) { return false }
+            let prefix_len = host_lower.len() - dot_suffix.len()
+            let prefix = host_lower[0u64..prefix_len].clone()
+            kg_is_valid_dns_host(prefix)
+        }
+        HostPattern.Ip { addr } => {
+            let addr_lower = std.text.ascii_lower_str(addr)
+            let .Some(a) = kg_try_parse_ip(addr_lower) else { return false }
+            if host_lower == addr_lower { return true }
+            let .Some(b) = kg_try_parse_ip(host_lower) else { return false }
+            a == b
+        }
+        HostPattern.Cidr { addr, prefix_len } => kg_cidr_matches(addr, prefix_len, host_lower)
+        HostPattern.LocalLan => kg_is_local_lan(host_lower)
+    }
+}
+
+/// Formats a HostPattern canonically.
+pub fn host_pattern_text(pattern: HostPattern) -> str {
+    match pattern {
+        HostPattern.Exact { host } => host.clone()
+        HostPattern.WildcardSubdomain { suffix } => "*.${suffix}"
+        HostPattern.Ip { addr } => addr.clone()
+        HostPattern.Cidr { addr, prefix_len } => "${addr}/${prefix_len}"
+        HostPattern.LocalLan => "local-lan"
+    }
+}
+
+/// Returns true if an EgressRule permits host, port, and scheme.
+pub fn egress_rule_allows(rule: EgressRule, host: str, port: u16, scheme: str) -> bool {
+    if !std.text.eq_ignore_ascii_case(rule.scheme, scheme) {
+        return false
+    }
+    if rule.port != 0u16 && rule.port != port {
+        return false
+    }
+    host_pattern_matches(rule.host, host)
+}

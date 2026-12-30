@@ -1,0 +1,215 @@
+namespace wrathd
+
+/// Returns the parsed retained `availability@1` reachability for `target_path`, if present.
+priv fn dm_retained_availability_opt(state: DaemonState, target_path: str) -> Option<bool> {
+    let key = wrath_core.RetainedKey {
+        path: wrath_core.ThingPath { raw: target_path.clone() }
+        schema: wrath_core.SchemaName { name: "availability", major: 1u16 }
+    }
+    let .Some(ev) = state.api.kernel.retained.get_cloned(key) else {
+        return Option<bool>.None
+    }
+    wrath_adapters.adaptive_lighting_parse_availability(ev.payload_json)
+}
+
+/// Writes an `AadlLightEntry` JSON object with optional seeded `is_on = true` and `available`
+/// values (preserving all other fields).
+priv fn dm_al_write_light_obj_seeded(
+    mut w: std.json.Writer,
+    elem: std.json.Value,
+    force_on: bool,
+    avail_opt: Option<bool>,
+) fails { std.json.Bad } {
+    w.begin_object()
+    let wrote_is_on = false
+    let wrote_avail = false
+    if elem is std.json.Value.Object { keys, values } {
+        let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+        let ks: [str] = keys.slice(0u64, n)
+        let vs: [std.json.Value] = values.slice(0u64, n)
+        for i in 0u64..n {
+            if force_on && ks[i] == "is_on" {
+                w.field_bool("is_on", true)
+                wrote_is_on = true
+            } else if ks[i] == "available" {
+                if avail_opt is .Some(av) {
+                    w.field_bool("available", av)
+                    wrote_avail = true
+                } else {
+                    let enc = std.json.encode<std.json.Value>(vs[i])
+                    w.field_raw(ks[i], enc)?
+                }
+            } else {
+                let enc = std.json.encode<std.json.Value>(vs[i])
+                w.field_raw(ks[i], enc)?
+            }
+        }
+    }
+    if force_on && !wrote_is_on {
+        w.field_bool("is_on", true)
+    }
+    if !wrote_avail {
+        if avail_opt is .Some(av) {
+            w.field_bool("available", av)
+        }
+    }
+    w.end_object()
+}
+
+/// Patches `lights[].is_on = true` for paths in `on_paths` and `lights[].available` from
+/// `avail_by_path` inside serialized `AadlState` JSON without touching `last_cmd_kelvin` or
+/// `last_cmd_brightness` so the first tick still actuates reachable lights.
+priv fn dm_al_seed_lights_json(
+    state_json: str,
+    on_paths: std.BTreeSet<str>,
+    avail_by_path: std.BTreeMap<str, bool>,
+) -> str {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(state_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return state_json.clone() }
+    if !(doc is std.json.Value.Object { .. }) {
+        return state_json.clone()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    let ok: bool = try {
+        w.begin_object()
+        if doc is std.json.Value.Object { keys, values } {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                if ks[i] == "lights" {
+                    if vs[i] is std.json.Value.List { items } {
+                        w.key("lights")
+                        w.begin_array()
+                        let sl = items.slice(0u64, items.len())
+                        for j in 0u64..sl.len() {
+                            let elem = sl[j]
+                            let (is_on_match, avail_opt) = match dm_json_get_opt(elem, "path") {
+                                .Some(std.json.Value.Str { value }) => (
+                                    on_paths.contains(value),
+                                    avail_by_path.get_cloned(value),
+                                )
+                                .Some(_) | .None => (false, Option<bool>.None)
+                            }
+                            dm_al_write_light_obj_seeded(mut w, elem, is_on_match, avail_opt)?
+                        }
+                        w.end_array()
+                    } else {
+                        let enc = std.json.encode<std.json.Value>(vs[i])
+                        w.field_raw(ks[i], enc)?
+                    }
+                } else {
+                    let enc = std.json.encode<std.json.Value>(vs[i])
+                    w.field_raw(ks[i], enc)?
+                }
+            }
+        }
+        w.end_object()
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { w.finish() } else { state_json.clone() }
+}
+
+/// Patches the `active_lights` counter inside an initial `adaptive_lighting.zone@1` fact payload.
+priv fn dm_al_patch_active_lights_json(payload_json: str, active_lights: u64) -> str {
+    let doc_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = doc_opt else { return payload_json.clone() }
+    if !(doc is std.json.Value.Object { .. }) {
+        return payload_json.clone()
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    let ok: bool = try {
+        w.begin_object()
+        if doc is std.json.Value.Object { keys, values } {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                if ks[i] == "active_lights" {
+                    w.field_u64("active_lights", active_lights)
+                } else {
+                    let enc = std.json.encode<std.json.Value>(vs[i])
+                    w.field_raw(ks[i], enc)?
+                }
+            }
+        }
+        w.end_object()
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { w.finish() } else { payload_json.clone() }
+}
+
+/// Seeds initial `is_on` and `available` flags (and initial `active_lights` count) on an adaptive
+/// lighting zone from retained `availability@1` and `switch@1` / `on_off@1` facts in the kernel.
+priv fn dm_al_seed_init_output(
+    state: DaemonState,
+    zone_lights: Vec<DmAlLightSpec>,
+    mut init_out: wrath_adapters.AdapterOutput,
+) {
+    let on_paths: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let avail_by_path: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let on_count: u64 = 0u64
+    let active_count: u64 = 0u64
+    let saw_avail = false
+    for i in 0u64..zone_lights.len() {
+        let lp = zone_lights[i].path
+        let avail_opt = dm_retained_availability_opt(state, lp)
+        if avail_opt is .Some(av) {
+            avail_by_path.insert(lp.clone(), av)
+            saw_avail = true
+        }
+        if dm_retained_switch_state_opt(state, lp) == Option<bool>.Some(true) {
+            if on_paths.insert(lp.clone()) {
+                on_count += 1u64
+                if avail_opt != Option<bool>.Some(false) {
+                    active_count += 1u64
+                }
+            }
+        }
+    }
+    if on_count == 0u64 && !saw_avail {
+        return
+    }
+    init_out.state_json = dm_al_seed_lights_json(init_out.state_json, on_paths, avail_by_path)
+    if on_count == 0u64 {
+        return
+    }
+    for ei in 0u64..init_out.effects.len() {
+        let patched_opt: Option<wrath_adapters.AdapterEffect> = match init_out.effects[ei] {
+            wrath_adapters.AdapterEffect.EmitFact { path, schema, payload_json, untrusted } => {
+                if schema == "adaptive_lighting.zone@1" {
+                    Option<wrath_adapters.AdapterEffect>.Some(wrath_adapters.AdapterEffect.EmitFact {
+                        path: path.clone()
+                        schema: schema.clone()
+                        payload_json: dm_al_patch_active_lights_json(payload_json, active_count)
+                        untrusted: untrusted
+                    })
+                } else {
+                    Option<wrath_adapters.AdapterEffect>.None
+                }
+            }
+            _ => Option<wrath_adapters.AdapterEffect>.None
+        }
+        match move patched_opt {
+            Option.Some(patched_eff) => {
+                let rem_res: Result<wrath_adapters.AdapterEffect, std.NotFound> = try init_out.effects.remove(ei)
+                if rem_res is Result.Ok { .. } {
+                    let _ = try init_out.effects.insert(ei, move patched_eff)
+                }
+            }
+            Option.None => {}
+        }
+    }
+}

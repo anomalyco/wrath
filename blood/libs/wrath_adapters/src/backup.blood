@@ -1,0 +1,1645 @@
+namespace wrath_adapters
+
+/// Canonical adapter identifier for `/adapters/backup`.
+pub const BACKUP_ADAPTER_ID: str = "backup"
+
+/// Default owned prefix and Thing path (matches Rust `BACKUP_THING_PATH`).
+pub const BACKUP_THING_PATH: str = "/adapters/backup"
+
+/// Default opaque passphrase key identifier.
+pub const BACKUP_DEFAULT_KEY_ID: str = "backup-main"
+
+/// Default number of newest archives kept by retention pruning (matches Rust `DEFAULT_RETENTION_KEEP`).
+pub const BACKUP_DEFAULT_RETENTION_KEEP: u64 = 5u64
+
+/// Current `.wrathbak` container format version.
+pub const BACKUP_FORMAT_VERSION: u32 = 1u32
+
+/// Request/response schema for creating an encrypted `.wrathbak` archive (`SafetyClass.Standard`).
+pub const BACKUP_SCHEMA_CREATE_REQUEST: str = "backup.create.request@1"
+
+/// Request/response schema for listing `.wrathbak` archives (`SafetyClass.Standard`).
+pub const BACKUP_SCHEMA_LIST_REQUEST: str = "backup.list.request@1"
+
+/// Request/response schema for verifying a `.wrathbak` archive (`SafetyClass.Standard`).
+pub const BACKUP_SCHEMA_VERIFY_REQUEST: str = "backup.verify.request@1"
+
+/// Request/response schema for restoring a `.wrathbak` archive (`SafetyClass.Critical`).
+pub const BACKUP_SCHEMA_RESTORE_REQUEST: str = "backup.restore.request@1"
+
+/// Retained status schema emitted by `/adapters/backup` (`SafetyClass.Standard`).
+pub const BACKUP_SCHEMA_STATUS: str = "backup.status@1"
+
+priv const ABK_SCHEMA_INVENTORY_SYNC: str = "backup.inventory.sync@1"
+priv const ABK_DISPLAY_NAME: str = "Backup"
+priv const ABK_ARCHIVE_PREFIX: str = "wrath-backup-"
+priv const ABK_ARCHIVE_SUFFIX: str = ".wrathbak"
+priv const ABK_MAX_KEY_ID_LEN: u64 = 64u64
+priv const ABK_MAX_NAME_LEN: u64 = 128u64
+priv const ABK_MAX_PATH_LEN: u64 = 1_024u64
+
+/// Non-secret metadata for one `.wrathbak` archive tracked by the pure backup adapter.
+@derive(Eq, Show, std.Json)
+pub struct BackupArchiveRecord {
+    pub name: str
+    pub size_bytes: u64
+    pub modified_at_ns: i64
+    pub modified_at: str
+    pub created_at: str
+    pub manifest_sha256: str
+    pub file_count: u64
+    pub total_bytes: u64
+    pub included: Vec<str>
+    pub skipped: Vec<str>
+    pub key_id: str
+    pub label: Option<str>
+}
+
+/// Serializable pure state of the `/adapters/backup` adapter (never stores passphrases).
+@derive(Eq, Show, std.Json)
+pub struct BackupState {
+    pub owned_prefix: str
+    pub source_root: str
+    pub archive_dir: str
+    pub key_id: str
+    pub key_ids: Vec<str>
+    pub retention_keep: u64
+    pub include_recorder: bool
+    pub restore_roots: Vec<str>
+    pub source_root_present: bool
+    pub status_state: str
+    pub last_backup_at: Option<str>
+    pub last_error: Option<str>
+    pub last_create_error: Option<str>
+    pub next_seq: u64
+    pub archives: Vec<BackupArchiveRecord>
+    pub mounted: bool
+}
+
+/// Validates an opaque passphrase key id against `[a-z0-9_-]{1,64}` (matches Rust `validate_key_id`).
+pub fn backup_validate_key_id(key_id: str) -> bool {
+    let n: u64 = key_id.len()
+    if n == 0u64 || n > ABK_MAX_KEY_ID_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = key_id.byte(i)
+        let ok: bool = std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a `.wrathbak` archive filename against `[A-Za-z0-9._-]{1,128}`, no leading dot or `..`.
+pub fn backup_validate_archive_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > ABK_MAX_NAME_LEN {
+        return false
+    }
+    if name.byte(0u64) == '.' || !std.text.ends_with(name, ABK_ARCHIVE_SUFFIX) {
+        return false
+    }
+    if std.text.contains(name, "..") {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        let ok: bool = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn abk_has_control_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn abk_check_abs_path_shape(raw: str) -> Option<str> {
+    if raw.len() == 0u64 {
+        return Option<str>.Some("path must not be empty")
+    }
+    if raw.len() > ABK_MAX_PATH_LEN {
+        return Option<str>.Some("path exceeds 1024 byte limit")
+    }
+    if abk_has_control_or_nul(raw) {
+        return Option<str>.Some("path contains control character or NUL byte")
+    }
+    if std.text.contains(raw, "\\") {
+        return Option<str>.Some("path contains backslash separator")
+    }
+    if raw.byte(0u64) != '/' {
+        return Option<str>.Some("path must be absolute")
+    }
+    let start: u64 = 1u64
+    let n: u64 = raw.len()
+    for i in 1u64..n {
+        if raw.byte(i) == '/' {
+            let seg: str = raw[start..i].clone()
+            if seg == "." || seg == ".." {
+                return Option<str>.Some("path must not contain '.' or '..' segments")
+            }
+            start = i + 1u64
+        }
+    }
+    let last: str = raw[start..n].clone()
+    if last == "." || last == ".." {
+        return Option<str>.Some("path must not contain '.' or '..' segments")
+    }
+    Option<str>.None
+}
+
+/// Normalizes redundant slashes and trailing slashes (preserving `"/"`) on a validated absolute path.
+priv fn abk_norm_abs(raw: str) -> str {
+    let n: u64 = raw.len()
+    let out: str = std.text.with_capacity(n)
+    let run_start: u64 = 0u64
+    let prev_slash: bool = false
+    for i in 0u64..n {
+        if raw.byte(i) == '/' {
+            if run_start < i {
+                out.push(raw[run_start..i])
+            }
+            if !prev_slash {
+                out.push("/")
+                prev_slash = true
+            }
+            run_start = i + 1u64
+        } else {
+            prev_slash = false
+        }
+    }
+    if run_start < n {
+        out.push(raw[run_start..n])
+    }
+    let end: u64 = out.len()
+    while end > 1u64 && out.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { "/" } else { out[0u64..end].clone() }
+}
+
+priv fn abk_is_same_or_under(child: str, root: str) -> bool {
+    if child == root {
+        return true
+    }
+    if root == "/" {
+        return child.len() > 0u64 && child.byte(0u64) == '/'
+    }
+    let prefix: str = "$root/"
+    std.text.starts_with(child, prefix)
+}
+
+priv fn abk_overlaps(a: str, b: str) -> bool {
+    abk_is_same_or_under(a, b) || abk_is_same_or_under(b, a)
+}
+
+priv fn abk_is_system_path(norm: str) -> bool {
+    if norm == "/" {
+        return true
+    }
+    let roots: Vec<str> = [
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/System",
+        "/Library",
+        "/var",
+        "/root",
+        "/opt",
+        "/private/etc",
+        "/private/var/db",
+    ]
+    for i in 0u64..roots.len() {
+        if abk_is_same_or_under(norm, roots[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a restore target path against configured `restore_roots`, `forbidden_roots`, and system roots.
+/// Returns `None` when allowed, or `Some(reason)` when rejected (matches Rust `validate_restore_target`).
+pub fn backup_validate_restore_target(
+    target_dir: str,
+    restore_roots: Vec<str>,
+    forbidden_roots: Vec<str>,
+) -> Option<str> {
+    if abk_check_abs_path_shape(target_dir) is .Some(reason) {
+        return Option<str>.Some(reason.clone())
+    }
+    if restore_roots.len() == 0u64 {
+        return Option<str>.Some("no restore root is configured; a restore target must be confined to one")
+    }
+    let norm_target: str = abk_norm_abs(target_dir)
+    if abk_is_system_path(norm_target) {
+        return Option<str>.Some("restore target falls inside a protected system directory")
+    }
+    for i in 0u64..forbidden_roots.len() {
+        let fb: str = forbidden_roots[i]
+        if fb.len() == 0u64 {
+            continue
+        }
+        if abk_check_abs_path_shape(fb) is .Some(_) {
+            return Option<str>.Some("forbidden root configuration is invalid")
+        }
+        if abk_overlaps(norm_target, abk_norm_abs(fb)) {
+            return Option<str>.Some("restore target overlaps source root or backup store")
+        }
+    }
+    let confined: bool = false
+    for i in 0u64..restore_roots.len() {
+        let rr: str = restore_roots[i]
+        if abk_check_abs_path_shape(rr) is .Some(_) {
+            return Option<str>.Some("configured restore root is invalid")
+        }
+        let norm_root: str = abk_norm_abs(rr)
+        if norm_target != norm_root && abk_is_same_or_under(norm_target, norm_root) {
+            confined = true
+            break
+        }
+    }
+    if !confined {
+        return Option<str>.Some("restore target is not strictly inside any configured restore root")
+    }
+    Option<str>.None
+}
+
+/// Returns the default relative bundle paths (matches Rust `default_bundle_paths`).
+pub fn backup_default_bundle_paths(include_recorder: bool) -> Vec<str> {
+    let paths: Vec<str> = [
+        "state.db",
+        "vault.bin",
+        "homekit-pairings.json",
+        "config",
+    ]
+    if include_recorder {
+        paths.push("recorder.db")
+    }
+    paths
+}
+
+/// Returns sorted archive names to delete beyond `keep` from a newest-first list.
+pub fn backup_plan_prune(names_newest_first: Vec<str>, keep: u64) -> Vec<str> {
+    let eff_keep: u64 = if keep == 0u64 { 1u64 } else { keep }
+    let pruned: Vec<str> = Vec.new<str>()
+    let n: u64 = names_newest_first.len()
+    if n <= eff_keep {
+        return pruned
+    }
+    for i in eff_keep..n {
+        let nm: str = names_newest_first[i]
+        if backup_validate_archive_name(nm) {
+            pruned.push(nm.clone())
+        }
+    }
+    pruned.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    pruned
+}
+
+priv fn abk_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn abk_push_digits(mut out: str, val: u64, width: u64) {
+    let div: u64 = 1u64
+    let k: u64 = 1u64
+    while k < width {
+        div = div * 10u64
+        k += 1u64
+    }
+    let rem: u64 = val
+    let i: u64 = 0u64
+    while i < width {
+        let d: u64 = (rem / div) % 10u64
+        out.push_byte('0' + d.to_u8())
+        rem = rem % div
+        if div > 1u64 {
+            div = div / 10u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn abk_utc_parts(now_ns: i64) -> (u64, u64, u64, u64, u64, u64, u64) {
+    let secs: i64 = abk_floor_div(now_ns, 1_000_000_000i64)
+    let nanos: u64 = (now_ns - secs * 1_000_000_000i64).to_u64()
+    let days: i64 = abk_floor_div(secs, 86_400i64)
+    let sod: u64 = (secs - days * 86_400i64).to_u64()
+    let hour: u64 = sod / 3_600u64
+    let min: u64 = (sod % 3_600u64) / 60u64
+    let sec: u64 = sod % 60u64
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: u64 = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u64()
+    let m: u64 = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u64()
+    let year_i: i64 = if m <= 2u64 { y + 1i64 } else { y }
+    let year: u64 = if year_i >= 0i64 { year_i.to_u64() } else { 0u64 }
+    (year, m, d, hour, min, sec, nanos)
+}
+
+priv fn abk_format_rfc3339(now_ns: i64) -> str {
+    let (year, m, d, hour, min, sec, nanos) = abk_utc_parts(now_ns)
+    let out: str = std.text.with_capacity(30u64)
+    abk_push_digits(mut out, year, 4u64)
+    out.push_byte('-')
+    abk_push_digits(mut out, m, 2u64)
+    out.push_byte('-')
+    abk_push_digits(mut out, d, 2u64)
+    out.push_byte('T')
+    abk_push_digits(mut out, hour, 2u64)
+    out.push_byte(':')
+    abk_push_digits(mut out, min, 2u64)
+    out.push_byte(':')
+    abk_push_digits(mut out, sec, 2u64)
+    if nanos > 0u64 {
+        out.push_byte('.')
+        if nanos % 1_000_000u64 == 0u64 {
+            abk_push_digits(mut out, nanos / 1_000_000u64, 3u64)
+        } else if nanos % 1_000u64 == 0u64 {
+            abk_push_digits(mut out, nanos / 1_000u64, 6u64)
+        } else {
+            abk_push_digits(mut out, nanos, 9u64)
+        }
+    }
+    out.push_byte('Z')
+    out
+}
+
+/// Formats the canonical archive filename `wrath-backup-YYYYMMDDTHHMMSS.mmmZ.wrathbak`.
+pub fn backup_next_archive_name(now_ns: i64, seq: u64) -> str {
+    let (year, m, d, hour, min, sec, nanos) = abk_utc_parts(now_ns)
+    let ms: u64 = nanos / 1_000_000u64
+    let out: str = std.text.with_capacity(48u64)
+    out.push(ABK_ARCHIVE_PREFIX)
+    abk_push_digits(mut out, year, 4u64)
+    abk_push_digits(mut out, m, 2u64)
+    abk_push_digits(mut out, d, 2u64)
+    out.push_byte('T')
+    abk_push_digits(mut out, hour, 2u64)
+    abk_push_digits(mut out, min, 2u64)
+    abk_push_digits(mut out, sec, 2u64)
+    out.push_byte('.')
+    abk_push_digits(mut out, ms, 3u64)
+    out.push_byte('Z')
+    if seq > 0u64 {
+        out.push_byte('-')
+        abk_push_digits(mut out, seq, 4u64)
+    }
+    out.push(ABK_ARCHIVE_SUFFIX)
+    out
+}
+
+priv fn abk_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn abk_sort_archives_newest(mut archives: Vec<BackupArchiveRecord>) {
+    archives.sort_by(|a: BackupArchiveRecord, b: BackupArchiveRecord| -> std.Ordering {
+        let by_name: std.Ordering = std.text.cmp(b.name, a.name)
+        if !(by_name is std.Ordering.Equal) {
+            by_name
+        } else if a.modified_at_ns > b.modified_at_ns {
+            std.Ordering.Less
+        } else if a.modified_at_ns < b.modified_at_ns {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+}
+
+priv fn abk_has_archive(archives: Vec<BackupArchiveRecord>, name: str) -> bool {
+    for i in 0u64..archives.len() {
+        if archives[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn abk_find_archive_idx(archives: Vec<BackupArchiveRecord>, name: str) -> Option<u64> {
+    for i in 0u64..archives.len() {
+        if archives[i].name == name {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn abk_encode_status(state: BackupState) -> str {
+    let total_bytes: u64 = 0u64
+    for i in 0u64..state.archives.len() {
+        total_bytes += state.archives[i].size_bytes
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", state.status_state)
+    w.field_u64("archive_count", state.archives.len())
+    w.field_u64("total_archive_bytes", total_bytes)
+    w.field_u64("retention_keep", state.retention_keep)
+    w.field_u64("format_version", BACKUP_FORMAT_VERSION.to_u64())
+    if state.last_backup_at is .Some(ts) {
+        w.field_str("last_backup_at", ts)
+    }
+    if state.last_error is .Some(err) {
+        w.field_str("last_error", err)
+    } else if state.last_create_error is .Some(cerr) {
+        w.field_str("last_error", cerr)
+    }
+    w.field_bool("source_root_present", state.source_root_present)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes the retained `backup.status@1` JSON payload from `state_json`.
+pub fn backup_status_json(state_json: str) -> str fails { AdapterError } {
+    let state: BackupState = try {
+        std.json.decode<BackupState>(state_json)?
+    } catch {
+        std.json.Bad { expected, .. } => fail AdapterError.InvalidState {
+            detail: "invalid BackupState JSON: expected $expected"
+        }
+    }
+    abk_encode_status(state)
+}
+
+priv fn abk_status_effect(state: BackupState) -> AdapterEffect {
+    AdapterEffect.EmitFact {
+        path: state.owned_prefix.clone()
+        schema: BACKUP_SCHEMA_STATUS
+        payload_json: abk_encode_status(state)
+        untrusted: false
+    }
+}
+
+priv fn abk_err_response(corr_id: str, code: str, message: str) -> AdapterEffect {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", code)
+    w.field_str("message", message)
+    w.end_object()
+    AdapterEffect.Respond {
+        correlation_id: corr_id.clone()
+        ok: false
+        payload_json: w.finish()
+    }
+}
+
+priv fn abk_respond_err(
+    state: BackupState,
+    corr_id: str,
+    code: str,
+    message: str,
+) -> AdapterOutput {
+    let st_eff = abk_status_effect(state)
+    let resp_eff = abk_err_response(corr_id, code, message)
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move st_eff, move resp_eff]
+    }
+}
+
+priv fn abk_parse_str_list(v: std.json.Value, label: str) -> Vec<str> fails { AdapterError } {
+    match v {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            let elems: [std.json.Value] = items.slice(0u64, n)
+            let out: Vec<str> = Vec.with_capacity<str>(n)
+            for i in 0u64..n {
+                let .Some(s) = elems[i].as_str() else {
+                    fail AdapterError.InvalidSettings { detail: "$label entries must be strings" }
+                }
+                out.push(s.clone())
+            }
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail AdapterError.InvalidSettings { detail: "$label must be a JSON array" }
+        }
+    }
+}
+
+priv fn abk_parse_archive_list(v: std.json.Value, now_ns: i64) -> Vec<BackupArchiveRecord> fails { AdapterError } {
+    match v {
+        std.json.Value.List { items } => {
+            let n: u64 = items.len()
+            let elems: [std.json.Value] = items.slice(0u64, n)
+            let out: Vec<BackupArchiveRecord> = Vec.with_capacity<BackupArchiveRecord>(n)
+            for i in 0u64..n {
+                match elems[i] {
+                    std.json.Value.Object { keys, values } => {
+                        let kn: u64 = std.num.min<u64>(keys.len(), values.len())
+                        let ks: [str] = keys.slice(0u64, kn)
+                        let vs: [std.json.Value] = values.slice(0u64, kn)
+                        let name: str = ""
+                        let size_bytes: u64 = 0u64
+                        let mod_ns: i64 = now_ns
+                        let mod_at: str = ""
+                        let sha: str = ""
+                        let file_count: u64 = 0u64
+                        let total_bytes: u64 = 0u64
+                        let key_id: str = BACKUP_DEFAULT_KEY_ID
+                        for j in 0u64..kn {
+                            let k = ks[j]
+                            if k == "name" {
+                                if vs[j].as_str() is .Some(s) { name = s.clone() }
+                            } else if k == "size_bytes" {
+                                if vs[j].as_u64() is .Some(u) { size_bytes = u }
+                            } else if k == "modified_at_ns" {
+                                if vs[j].as_i64() is .Some(m) { mod_ns = m }
+                            } else if k == "modified_at" {
+                                if vs[j].as_str() is .Some(s) { mod_at = s.clone() }
+                            } else if k == "manifest_sha256" {
+                                if vs[j].as_str() is .Some(s) { sha = s.clone() }
+                            } else if k == "file_count" {
+                                if vs[j].as_u64() is .Some(u) { file_count = u }
+                            } else if k == "total_bytes" {
+                                if vs[j].as_u64() is .Some(u) { total_bytes = u }
+                            } else if k == "key_id" {
+                                if vs[j].as_str() is .Some(s) { key_id = s.clone() }
+                            }
+                        }
+                        if backup_validate_archive_name(name) && !abk_has_archive(out, name) {
+                            let eff_mod: str = if mod_at.len() > 0u64 { mod_at } else { abk_format_rfc3339(mod_ns) }
+                            out.push(BackupArchiveRecord {
+                                name: move name
+                                size_bytes
+                                modified_at_ns: mod_ns
+                                modified_at: eff_mod.clone()
+                                created_at: move eff_mod
+                                manifest_sha256: move sha
+                                file_count
+                                total_bytes
+                                included: Vec.new<str>()
+                                skipped: Vec.new<str>()
+                                key_id: move key_id
+                                label: Option<str>.None
+                            })
+                        }
+                    }
+                    std.json.Value.Null
+                    | std.json.Value.Bool { .. }
+                    | std.json.Value.Number { .. }
+                    | std.json.Value.Str { .. }
+                    | std.json.Value.List { .. } => {
+                        fail AdapterError.InvalidInput { detail: "archive summary entry must be an object" }
+                    }
+                }
+            }
+            abk_sort_archives_newest(mut out)
+            out
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.Object { .. } => {
+            fail AdapterError.InvalidInput { detail: "archives must be a JSON array" }
+        }
+    }
+}
+
+priv fn abk_schemas_emitted() -> Vec<str> {
+    [
+        BACKUP_SCHEMA_STATUS,
+        BACKUP_SCHEMA_CREATE_REQUEST,
+        BACKUP_SCHEMA_LIST_REQUEST,
+        BACKUP_SCHEMA_VERIFY_REQUEST,
+        BACKUP_SCHEMA_RESTORE_REQUEST,
+    ]
+}
+
+priv fn abk_schemas_accepted() -> Vec<str> {
+    [
+        BACKUP_SCHEMA_CREATE_REQUEST,
+        BACKUP_SCHEMA_LIST_REQUEST,
+        BACKUP_SCHEMA_VERIFY_REQUEST,
+        BACKUP_SCHEMA_RESTORE_REQUEST,
+    ]
+}
+
+/// Returns declarative metadata for the `/adapters/backup` adapter.
+pub fn backup_meta() -> AdapterMeta {
+    let dir_field = wrath_traits.FormField {
+        key: "archive_dir"
+        label: "Archive directory"
+        kind: wrath_traits.FormFieldKind.Path
+        required: false
+        default_json: Option<str>.None
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Absolute directory where encrypted .wrathbak archives are stored."
+    }
+    let key_field = wrath_traits.FormField {
+        key: "key_id"
+        label: "Key ID"
+        kind: wrath_traits.FormFieldKind.Text
+        required: false
+        default_json: .Some("\"backup-main\"")
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Opaque passphrase key id matching [a-z0-9_-]{1,64} (never a passphrase)."
+    }
+    let keep_field = wrath_traits.FormField {
+        key: "retention_keep"
+        label: "Retention keep"
+        kind: wrath_traits.FormFieldKind.Number
+        required: false
+        default_json: .Some("5")
+        bounds: .Some(wrath_traits.Bounds { min: 1.0f64, max: 1000.0f64 })
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Number of newest archives retained when pruning (default: 5)."
+    }
+    let rec_field = wrath_traits.FormField {
+        key: "include_recorder"
+        label: "Include recorder"
+        kind: wrath_traits.FormFieldKind.Toggle
+        required: false
+        default_json: .Some("false")
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Include recorder.db in the default backup bundle."
+    }
+    let prefix_field = wrath_traits.FormField {
+        key: "owned_prefix"
+        label: "Owned prefix"
+        kind: wrath_traits.FormFieldKind.Text
+        required: false
+        default_json: .Some("\"/adapters/backup\"")
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Thing path mounted for backup requests and retained status."
+    }
+    AdapterMeta {
+        id: BACKUP_ADAPTER_ID
+        display_name: ABK_DISPLAY_NAME
+        safety: wrath_traits.SafetyClass.Critical
+        egress_scope: wrath_sdk.EgressScope.None
+        schemas_emitted: abk_schemas_emitted()
+        schemas_accepted: abk_schemas_accepted()
+        form_fields: [move dir_field, move key_field, move keep_field, move rec_field, move prefix_field]
+    }
+}
+
+/// Initializes the pure `/adapters/backup` adapter from JSON settings and emits mount + retained `backup.status@1`.
+pub fn backup_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => fail AdapterError.InvalidSettings {
+            detail: "invalid settings JSON: expected $expected"
+        }
+    }
+    let owned_prefix: str = BACKUP_THING_PATH
+    let source_root: str = ""
+    let archive_dir: str = ""
+    let key_id: str = BACKUP_DEFAULT_KEY_ID
+    let key_ids: Vec<str> = Vec.new<str>()
+    let retention_keep: u64 = BACKUP_DEFAULT_RETENTION_KEEP
+    let include_recorder: bool = false
+    let restore_roots: Vec<str> = Vec.new<str>()
+    let source_root_present: bool = true
+    let archives: Vec<BackupArchiveRecord> = Vec.new<BackupArchiveRecord>()
+
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "owned_prefix" {
+                    let .Some(s) = vs[i].as_str() else {
+                        fail AdapterError.InvalidSettings { detail: "owned_prefix must be a string" }
+                    }
+                    if s.len() > 0u64 {
+                        owned_prefix = s.clone()
+                    }
+                } else if k == "source_root" {
+                    if !(vs[i] is std.json.Value.Null) {
+                        let .Some(s) = vs[i].as_str() else {
+                            fail AdapterError.InvalidSettings { detail: "source_root must be a string" }
+                        }
+                        if s.len() > 0u64 {
+                            if abk_check_abs_path_shape(s) is .Some(_) {
+                                fail AdapterError.InvalidSettings { detail: "source_root must be an absolute path without '..' components" }
+                            }
+                            source_root = abk_norm_abs(s)
+                        }
+                    }
+                } else if k == "archive_dir" || k == "store_root" {
+                    if !(vs[i] is std.json.Value.Null) {
+                        let .Some(s) = vs[i].as_str() else {
+                            fail AdapterError.InvalidSettings { detail: "archive_dir must be a string" }
+                        }
+                        if s.len() > 0u64 {
+                            if abk_check_abs_path_shape(s) is .Some(_) {
+                                fail AdapterError.InvalidSettings { detail: "archive_dir must be an absolute path without '..' components" }
+                            }
+                            archive_dir = abk_norm_abs(s)
+                        }
+                    }
+                } else if k == "key_id" {
+                    let .Some(s) = vs[i].as_str() else {
+                        fail AdapterError.InvalidSettings { detail: "key_id must be a string" }
+                    }
+                    if !backup_validate_key_id(s) {
+                        fail AdapterError.InvalidSettings { detail: "key id of ${s.len()} bytes must match [a-z0-9_-]{1,64}" }
+                    }
+                    key_id = s.clone()
+                } else if k == "key_ids" {
+                    let parsed = abk_parse_str_list(vs[i], "key_ids")?
+                    for j in 0u64..parsed.len() {
+                        if !backup_validate_key_id(parsed[j]) {
+                            fail AdapterError.InvalidSettings { detail: "key id of ${parsed[j].len()} bytes must match [a-z0-9_-]{1,64}" }
+                        }
+                    }
+                    key_ids = move parsed
+                } else if k == "retention_keep" {
+                    let .Some(u) = vs[i].as_u64() else {
+                        fail AdapterError.InvalidSettings { detail: "retention_keep must be a positive integer" }
+                    }
+                    if u == 0u64 {
+                        fail AdapterError.InvalidSettings { detail: "retention_keep must be at least 1" }
+                    }
+                    retention_keep = u
+                } else if k == "include_recorder" {
+                    let .Some(b) = vs[i].as_bool() else {
+                        fail AdapterError.InvalidSettings { detail: "include_recorder must be a boolean" }
+                    }
+                    include_recorder = b
+                } else if k == "restore_roots" {
+                    let parsed = abk_parse_str_list(vs[i], "restore_roots")?
+                    let normed: Vec<str> = Vec.with_capacity<str>(parsed.len())
+                    for j in 0u64..parsed.len() {
+                        if abk_check_abs_path_shape(parsed[j]) is .Some(_) {
+                            fail AdapterError.InvalidSettings { detail: "restore_roots entry must be an absolute path without '..' components" }
+                        }
+                        normed.push(abk_norm_abs(parsed[j]))
+                    }
+                    restore_roots = move normed
+                } else if k == "source_root_present" {
+                    let .Some(b) = vs[i].as_bool() else {
+                        fail AdapterError.InvalidSettings { detail: "source_root_present must be a boolean" }
+                    }
+                    source_root_present = b
+                } else if k == "archives" {
+                    archives = abk_parse_archive_list(vs[i], now_ns)?
+                } else if k == "enabled" || k == "passphrase" {
+                    // Never retain raw passphrase material in serialized adapter state.
+                } else {
+                    fail AdapterError.InvalidSettings { detail: "unknown backup setting '$k'" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => {
+            fail AdapterError.InvalidSettings { detail: "settings JSON must be an object" }
+        }
+    }
+    if owned_prefix.len() == 0u64 || owned_prefix.byte(0u64) != '/' {
+        fail AdapterError.InvalidSettings { detail: "owned_prefix must start with '/'" }
+    }
+    if !abk_contains_str(key_ids, key_id) {
+        key_ids.push(key_id.clone())
+    }
+    let state = BackupState {
+        owned_prefix: owned_prefix.clone()
+        source_root: move source_root
+        archive_dir: move archive_dir
+        key_id: move key_id
+        key_ids: move key_ids
+        retention_keep
+        include_recorder
+        restore_roots: move restore_roots
+        source_root_present
+        status_state: "idle"
+        last_backup_at: Option<str>.None
+        last_error: Option<str>.None
+        last_create_error: Option<str>.None
+        next_seq: 0u64
+        archives: move archives
+        mounted: true
+    }
+    let mount_eff = AdapterEffect.MountDevice {
+        path: move owned_prefix
+        display_name: ABK_DISPLAY_NAME
+        schemas_emitted: abk_schemas_emitted()
+        schemas_accepted: abk_schemas_accepted()
+        safety: wrath_traits.SafetyClass.Critical
+    }
+    let status_eff = abk_status_effect(state)
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move mount_eff, move status_eff]
+    }
+}
+
+priv fn abk_decode_cmd_object(payload_json: str) -> Result<std.json.Value, str> {
+    let val: std.json.Value = try {
+        std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => return Result<std.json.Value, str>.Err { error: "request payload is not valid JSON" }
+    }
+    if !(val is std.json.Value.Object { .. }) {
+        return Result<std.json.Value, str>.Err { error: "request payload must be a JSON object" }
+    }
+    Result<std.json.Value, str>.Ok { value: move val }
+}
+
+priv fn abk_record_manifest_sha(name: str, created_at: str, included: Vec<str>, key_id: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("archive", name)
+    w.field_str("created_at", created_at)
+    w.field_str("key_id", key_id)
+    w.key("included")
+    w.begin_array()
+    for i in 0u64..included.len() {
+        w.str(included[i])
+    }
+    w.end_array()
+    w.end_object()
+    let canonical = w.finish()
+    let digest: [u8; 32] = std.crypto.sha256(canonical)
+    std.enc.hex_32(digest)
+}
+
+priv fn abk_handle_create(
+    mut state: BackupState,
+    corr_id: str,
+    payload_json: str,
+    now_ns: i64,
+) -> AdapterOutput {
+    let doc_res = abk_decode_cmd_object(payload_json)
+    let doc = match move doc_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            state.last_create_error = Option<str>.Some("invalid_request")
+            state.last_error = Option<str>.Some("invalid_request")
+            state.status_state = "error"
+            return abk_respond_err(state, corr_id, "invalid_request", error)
+        }
+    }
+    let key_id_opt: Option<str> = Option<str>.None
+    let label_opt: Option<str> = Option<str>.None
+    let include_rec_opt: Option<bool> = Option<bool>.None
+    let keep_opt: Option<u64> = Option<u64>.None
+    let parse_err: Option<str> = match doc {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let err: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k = ks[i]
+                if k == "key_id" {
+                    if vs[i].as_str() is .Some(s) {
+                        key_id_opt = Option<str>.Some(s.clone())
+                    } else {
+                        err = Option<str>.Some("key_id must be a string")
+                        break
+                    }
+                } else if k == "label" {
+                    if !(vs[i] is std.json.Value.Null) {
+                        if vs[i].as_str() is .Some(s) {
+                            label_opt = Option<str>.Some(s.clone())
+                        } else {
+                            err = Option<str>.Some("label must be a string")
+                            break
+                        }
+                    }
+                } else if k == "include_recorder" {
+                    if !(vs[i] is std.json.Value.Null) {
+                        if vs[i].as_bool() is .Some(b) {
+                            include_rec_opt = Option<bool>.Some(b)
+                        } else {
+                            err = Option<str>.Some("include_recorder must be a boolean")
+                            break
+                        }
+                    }
+                } else if k == "retention_keep" {
+                    if !(vs[i] is std.json.Value.Null) {
+                        if vs[i].as_u64() is .Some(u) {
+                            if u == 0u64 {
+                                err = Option<str>.Some("retention_keep must be at least 1")
+                                break
+                            }
+                            keep_opt = Option<u64>.Some(u)
+                        } else {
+                            err = Option<str>.Some("retention_keep must be a positive integer")
+                            break
+                        }
+                    }
+                } else {
+                    err = Option<str>.Some("unknown field '$k' in backup.create.request@1")
+                    break
+                }
+            }
+            err
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => Option<str>.Some("request payload must be a JSON object")
+    }
+    if parse_err is .Some(msg) {
+        state.last_create_error = Option<str>.Some("invalid_request")
+        state.last_error = Option<str>.Some("invalid_request")
+        state.status_state = "error"
+        return abk_respond_err(state, corr_id, "invalid_request", msg)
+    }
+    let .Some(req_key) = move key_id_opt else {
+        state.last_create_error = Option<str>.Some("invalid_request")
+        state.last_error = Option<str>.Some("invalid_request")
+        state.status_state = "error"
+        return abk_respond_err(state, corr_id, "invalid_request", "missing required field 'key_id'")
+    }
+    if !backup_validate_key_id(req_key) {
+        state.last_create_error = Option<str>.Some("invalid_key_id")
+        state.last_error = Option<str>.Some("invalid_key_id")
+        state.status_state = "error"
+        return abk_respond_err(state, corr_id, "invalid_key_id", "key id of ${req_key.len()} bytes must match [a-z0-9_-]{1,64}")
+    }
+    if !abk_contains_str(state.key_ids, req_key) {
+        state.last_create_error = Option<str>.Some("unknown_key_id")
+        state.last_error = Option<str>.Some("unknown_key_id")
+        state.status_state = "error"
+        return abk_respond_err(state, corr_id, "unknown_key_id", "key_id is not configured for this backup adapter")
+    }
+    let include_rec: bool = match include_rec_opt {
+        .Some(b) => b
+        .None => state.include_recorder
+    }
+    let eff_keep: u64 = match keep_opt {
+        .Some(k) => k
+        .None => state.retention_keep
+    }
+    let seq: u64 = state.next_seq
+    let archive_name: str = backup_next_archive_name(now_ns, seq)
+    while abk_has_archive(state.archives, archive_name) {
+        seq += 1u64
+        archive_name = backup_next_archive_name(now_ns, seq)
+    }
+    state.next_seq = seq + 1u64
+    let created_at: str = abk_format_rfc3339(now_ns)
+    let included: Vec<str> = backup_default_bundle_paths(include_rec)
+    included.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    let sha: str = abk_record_manifest_sha(archive_name, created_at, included, req_key)
+    let file_count: u64 = included.len()
+    state.archives.push(BackupArchiveRecord {
+        name: archive_name.clone()
+        size_bytes: 0u64
+        modified_at_ns: now_ns
+        modified_at: created_at.clone()
+        created_at: created_at.clone()
+        manifest_sha256: sha.clone()
+        file_count
+        total_bytes: 0u64
+        included: included.clone()
+        skipped: Vec.new<str>()
+        key_id: move req_key
+        label: move label_opt
+    })
+    abk_sort_archives_newest(mut state.archives)
+
+    let names: Vec<str> = Vec.with_capacity<str>(state.archives.len())
+    for i in 0u64..state.archives.len() {
+        names.push(state.archives[i].name.clone())
+    }
+    let pruned: Vec<str> = backup_plan_prune(names, eff_keep)
+    if pruned.len() > 0u64 {
+        let kept: Vec<BackupArchiveRecord> = Vec.with_capacity<BackupArchiveRecord>(state.archives.len())
+        for i in 0u64..state.archives.len() {
+            if !abk_contains_str(pruned, state.archives[i].name) {
+                kept.push(state.archives[i].clone())
+            }
+        }
+        state.archives = move kept
+    }
+    state.status_state = "idle"
+    state.last_backup_at = Option<str>.Some(created_at.clone())
+    state.last_error = Option<str>.None
+    state.last_create_error = Option<str>.None
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("archive", archive_name)
+    w.field_u64("format_version", BACKUP_FORMAT_VERSION.to_u64())
+    w.field_u64("file_count", file_count)
+    w.field_u64("total_bytes", 0u64)
+    w.field_u64("archive_bytes", 0u64)
+    w.field_str("manifest_sha256", sha)
+    w.field_str("created_at", created_at)
+    w.key("included")
+    w.begin_array()
+    for i in 0u64..included.len() {
+        w.str(included[i])
+    }
+    w.end_array()
+    w.key("skipped")
+    w.begin_array()
+    w.end_array()
+    w.key("pruned")
+    w.begin_array()
+    for i in 0u64..pruned.len() {
+        w.str(pruned[i])
+    }
+    w.end_array()
+    w.end_object()
+
+    let st_eff = abk_status_effect(state)
+    let resp_eff = AdapterEffect.Respond {
+        correlation_id: corr_id.clone()
+        ok: true
+        payload_json: w.finish()
+    }
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move st_eff, move resp_eff]
+    }
+}
+
+priv fn abk_handle_list(mut state: BackupState, corr_id: str, payload_json: str) -> AdapterOutput {
+    let doc_res = abk_decode_cmd_object(payload_json)
+    let doc = match move doc_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => return abk_respond_err(state, corr_id, "invalid_request", error)
+    }
+    if doc is std.json.Value.Object { keys, .. } {
+        if keys.len() > 0u64 {
+            return abk_respond_err(state, corr_id, "invalid_request", "backup.list.request@1 accepts no fields")
+        }
+    }
+    abk_sort_archives_newest(mut state.archives)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("count", state.archives.len())
+    w.key("archives")
+    w.begin_array()
+    for i in 0u64..state.archives.len() {
+        w.begin_object()
+        w.field_str("name", state.archives[i].name)
+        w.field_u64("size_bytes", state.archives[i].size_bytes)
+        w.field_str("modified_at", state.archives[i].modified_at)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let st_eff = abk_status_effect(state)
+    let resp_eff = AdapterEffect.Respond {
+        correlation_id: corr_id.clone()
+        ok: true
+        payload_json: w.finish()
+    }
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move st_eff, move resp_eff]
+    }
+}
+
+priv fn abk_handle_verify(state: BackupState, corr_id: str, payload_json: str) -> AdapterOutput {
+    let doc_res = abk_decode_cmd_object(payload_json)
+    let doc = match move doc_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => return abk_respond_err(state, corr_id, "invalid_request", error)
+    }
+    let key_id_opt: Option<str> = Option<str>.None
+    let archive_opt: Option<str> = Option<str>.None
+    let parse_err: Option<str> = match doc {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let err: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k = ks[i]
+                if k == "key_id" {
+                    if vs[i].as_str() is .Some(s) {
+                        key_id_opt = Option<str>.Some(s.clone())
+                    } else {
+                        err = Option<str>.Some("key_id must be a string")
+                        break
+                    }
+                } else if k == "archive" {
+                    if vs[i].as_str() is .Some(s) {
+                        archive_opt = Option<str>.Some(s.clone())
+                    } else {
+                        err = Option<str>.Some("archive must be a string")
+                        break
+                    }
+                } else {
+                    err = Option<str>.Some("unknown field '$k' in backup.verify.request@1")
+                    break
+                }
+            }
+            err
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => Option<str>.Some("request payload must be a JSON object")
+    }
+    if parse_err is .Some(msg) {
+        return abk_respond_err(state, corr_id, "invalid_request", msg)
+    }
+    let .Some(req_key) = move key_id_opt else {
+        return abk_respond_err(state, corr_id, "invalid_request", "missing required field 'key_id'")
+    }
+    let .Some(archive) = move archive_opt else {
+        return abk_respond_err(state, corr_id, "invalid_request", "missing required field 'archive'")
+    }
+    if !backup_validate_key_id(req_key) {
+        return abk_respond_err(state, corr_id, "invalid_key_id", "key id of ${req_key.len()} bytes must match [a-z0-9_-]{1,64}")
+    }
+    if !abk_contains_str(state.key_ids, req_key) {
+        return abk_respond_err(state, corr_id, "unknown_key_id", "key_id is not configured for this backup adapter")
+    }
+    if !backup_validate_archive_name(archive) {
+        return abk_respond_err(state, corr_id, "invalid_archive_name", "archive name is not a valid .wrathbak filename")
+    }
+    let .Some(idx) = abk_find_archive_idx(state.archives, archive) else {
+        return abk_respond_err(state, corr_id, "not_found", "archive not found")
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("archive", state.archives[idx].name)
+    w.field_u64("format_version", BACKUP_FORMAT_VERSION.to_u64())
+    w.field_u64("file_count", state.archives[idx].file_count)
+    w.field_u64("total_bytes", state.archives[idx].total_bytes)
+    w.field_str("manifest_sha256", state.archives[idx].manifest_sha256)
+    w.field_str("created_at", state.archives[idx].created_at)
+    w.key("files")
+    w.begin_array()
+    for i in 0u64..state.archives[idx].included.len() {
+        w.begin_object()
+        w.field_str("path", state.archives[idx].included[i])
+        w.field_u64("size_bytes", 0u64)
+        w.field_str("sha256", "")
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let st_eff = abk_status_effect(state)
+    let resp_eff = AdapterEffect.Respond {
+        correlation_id: corr_id.clone()
+        ok: true
+        payload_json: w.finish()
+    }
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move st_eff, move resp_eff]
+    }
+}
+
+priv fn abk_handle_restore(state: BackupState, corr_id: str, payload_json: str) -> AdapterOutput {
+    let doc_res = abk_decode_cmd_object(payload_json)
+    let doc = match move doc_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => return abk_respond_err(state, corr_id, "invalid_request", error)
+    }
+    let key_id_opt: Option<str> = Option<str>.None
+    let archive_opt: Option<str> = Option<str>.None
+    let target_opt: Option<str> = Option<str>.None
+    let overwrite: bool = false
+    let dry_run: bool = false
+    let parse_err: Option<str> = match doc {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let err: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k = ks[i]
+                if k == "key_id" {
+                    if vs[i].as_str() is .Some(s) {
+                        key_id_opt = Option<str>.Some(s.clone())
+                    } else {
+                        err = Option<str>.Some("key_id must be a string")
+                        break
+                    }
+                } else if k == "archive" {
+                    if vs[i].as_str() is .Some(s) {
+                        archive_opt = Option<str>.Some(s.clone())
+                    } else {
+                        err = Option<str>.Some("archive must be a string")
+                        break
+                    }
+                } else if k == "target_dir" {
+                    if vs[i].as_str() is .Some(s) {
+                        target_opt = Option<str>.Some(s.clone())
+                    } else {
+                        err = Option<str>.Some("target_dir must be a string")
+                        break
+                    }
+                } else if k == "overwrite" {
+                    if vs[i].as_bool() is .Some(b) {
+                        overwrite = b
+                    } else {
+                        err = Option<str>.Some("overwrite must be a boolean")
+                        break
+                    }
+                } else if k == "dry_run" {
+                    if vs[i].as_bool() is .Some(b) {
+                        dry_run = b
+                    } else {
+                        err = Option<str>.Some("dry_run must be a boolean")
+                        break
+                    }
+                } else {
+                    err = Option<str>.Some("unknown field '$k' in backup.restore.request@1")
+                    break
+                }
+            }
+            err
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => Option<str>.Some("request payload must be a JSON object")
+    }
+    let _ = overwrite
+    if parse_err is .Some(msg) {
+        return abk_respond_err(state, corr_id, "invalid_request", msg)
+    }
+    let .Some(req_key) = move key_id_opt else {
+        return abk_respond_err(state, corr_id, "invalid_request", "missing required field 'key_id'")
+    }
+    let .Some(archive) = move archive_opt else {
+        return abk_respond_err(state, corr_id, "invalid_request", "missing required field 'archive'")
+    }
+    let .Some(target_dir) = move target_opt else {
+        return abk_respond_err(state, corr_id, "invalid_request", "missing required field 'target_dir'")
+    }
+    if !backup_validate_key_id(req_key) {
+        return abk_respond_err(state, corr_id, "invalid_key_id", "key id of ${req_key.len()} bytes must match [a-z0-9_-]{1,64}")
+    }
+    if !abk_contains_str(state.key_ids, req_key) {
+        return abk_respond_err(state, corr_id, "unknown_key_id", "key_id is not configured for this backup adapter")
+    }
+    if !backup_validate_archive_name(archive) {
+        return abk_respond_err(state, corr_id, "invalid_archive_name", "archive name is not a valid .wrathbak filename")
+    }
+    let forbidden: Vec<str> = Vec.new<str>()
+    if state.source_root.len() > 0u64 {
+        forbidden.push(state.source_root.clone())
+    }
+    if state.archive_dir.len() > 0u64 {
+        forbidden.push(state.archive_dir.clone())
+    }
+    if backup_validate_restore_target(target_dir, state.restore_roots, forbidden) is .Some(reason) {
+        return abk_respond_err(state, corr_id, "restore_target_rejected", reason)
+    }
+    let .Some(idx) = abk_find_archive_idx(state.archives, archive) else {
+        return abk_respond_err(state, corr_id, "not_found", "archive not found")
+    }
+    let norm_target: str = abk_norm_abs(target_dir)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("archive", state.archives[idx].name)
+    w.field_str("target_dir", norm_target)
+    w.field_bool("dry_run", dry_run)
+    w.key("restored_files")
+    w.begin_array()
+    for i in 0u64..state.archives[idx].included.len() {
+        w.str(state.archives[idx].included[i])
+    }
+    w.end_array()
+    w.field_u64("total_bytes", state.archives[idx].total_bytes)
+    w.field_str("manifest_sha256", state.archives[idx].manifest_sha256)
+    w.end_object()
+    let st_eff = abk_status_effect(state)
+    let resp_eff = AdapterEffect.Respond {
+        correlation_id: corr_id.clone()
+        ok: true
+        payload_json: w.finish()
+    }
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move st_eff, move resp_eff]
+    }
+}
+
+priv fn abk_handle_inventory_sync(mut state: BackupState, payload_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidInput { detail: "invalid backup.inventory.sync@1 JSON" }
+    }
+    if doc is std.json.Value.Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        let ks: [str] = keys.slice(0u64, n)
+        let vs: [std.json.Value] = values.slice(0u64, n)
+        for i in 0u64..n {
+            if ks[i] == "archives" {
+                state.archives = abk_parse_archive_list(vs[i], now_ns)?
+            } else if ks[i] == "source_root_present" {
+                if vs[i].as_bool() is .Some(b) {
+                    state.source_root_present = b
+                }
+            }
+        }
+    }
+    let st_eff = abk_status_effect(state)
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move st_eff]
+    }
+}
+
+/// Advances the pure `/adapters/backup` state machine on commands, ticks, and inventory sync facts.
+pub fn backup_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: BackupState = try {
+        std.json.decode<BackupState>(state_json)?
+    } catch {
+        std.json.Bad { expected, .. } => fail AdapterError.InvalidState {
+            detail: "invalid BackupState JSON: expected $expected"
+        }
+    }
+    match input {
+        AdapterInput.Tick { .. } => {
+            let st_eff = abk_status_effect(state)
+            AdapterOutput {
+                state_json: state_json.clone()
+                effects: [move st_eff]
+            }
+        }
+        AdapterInput.Command { correlation_id, path, schema, payload_json, .. } => {
+            if path != state.owned_prefix {
+                return abk_respond_err(state, correlation_id, "unknown_path", "unknown backup target path")
+            }
+            if schema == BACKUP_SCHEMA_CREATE_REQUEST {
+                abk_handle_create(mut state, correlation_id, payload_json, now_ns)
+            } else if schema == BACKUP_SCHEMA_LIST_REQUEST {
+                abk_handle_list(mut state, correlation_id, payload_json)
+            } else if schema == BACKUP_SCHEMA_VERIFY_REQUEST {
+                abk_handle_verify(state, correlation_id, payload_json)
+            } else if schema == BACKUP_SCHEMA_RESTORE_REQUEST {
+                abk_handle_restore(state, correlation_id, payload_json)
+            } else {
+                abk_respond_err(state, correlation_id, "unsupported_schema", "unsupported backup request schema")
+            }
+        }
+        AdapterInput.BusFact { schema, payload_json, .. } => {
+            if schema == ABK_SCHEMA_INVENTORY_SYNC {
+                abk_handle_inventory_sync(mut state, payload_json, now_ns)?
+            } else {
+                AdapterOutput {
+                    state_json: state_json.clone()
+                    effects: []
+                }
+            }
+        }
+        AdapterInput.HttpReply { .. }
+        | AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.TcpData { .. }
+        | AdapterInput.UdpDatagram { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.MqttMessage { .. } => fail AdapterError.Unsupported {
+            detail: "backup adapter is offline and does not accept transport inputs"
+        }
+    }
+}
+
+priv fn abk_test_find_respond(effects: Vec<AdapterEffect>) -> (bool, str) {
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.Respond { ok, payload_json, .. } {
+            return (ok, payload_json.clone())
+        }
+    }
+    (false, "")
+}
+
+test "abk_test_meta_init_and_passphrase_stripping" {
+    let meta = backup_meta()
+    assert meta.id == "backup"
+    assert meta.egress_scope is wrath_sdk.EgressScope.None
+    assert meta.schemas_accepted.len() == 4u64
+    assert meta.schemas_emitted.len() == 5u64
+
+    let out = backup_init("{\"passphrase\":\"super-secret-value\",\"source_root\":\"/srv/wrath\",\"archive_dir\":\"/srv/backups\"}", 1_700_000_000_000_000_000i64)?
+    assert !std.text.contains(out.state_json, "super-secret-value")
+    let st = std.json.decode<BackupState>(out.state_json)?
+    assert st.retention_keep == 5u64
+    assert st.restore_roots.len() == 0u64
+    assert st.owned_prefix == "/adapters/backup"
+    assert out.effects.len() == 2u64
+    assert out.effects[0] is AdapterEffect.MountDevice { .. }
+    assert out.effects[1] is AdapterEffect.EmitFact { .. }
+
+    // Rejects retention_keep == 0, invalid key_id, and relative/traversal paths.
+    assert (try backup_init("{\"retention_keep\":0}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    let bad_kid: Result<AdapterOutput, AdapterError> = try backup_init("{\"key_id\":\"MySecretPass!\"}", 0i64)
+    if bad_kid is Result.Err { error: AdapterError.InvalidSettings { detail } } {
+        assert !std.text.contains(detail, "MySecretPass")
+    } else {
+        assert false
+    }
+    assert (try backup_init("{\"restore_roots\":[\"relative/path\"]}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    assert (try backup_init("{\"restore_roots\":[\"/srv/../etc\"]}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+}
+
+test "abk_test_create_prune_keep_5_list_and_verify" {
+    let init = backup_init("{\"key_id\":\"backup-main\"}", 1_700_000_000_000_000_000i64)?
+    let st_json = init.state_json
+    for i in 0u64..7u64 {
+        let ts = 1_700_000_000_000_000_000i64 + i.to_i64() * 1_000_000_000i64
+        let out = backup_step(
+            st_json,
+            AdapterInput.Command {
+                correlation_id: "c-$i"
+                path: "/adapters/backup"
+                schema: BACKUP_SCHEMA_CREATE_REQUEST
+                payload_json: "{\"key_id\":\"backup-main\"}"
+                deadline_ms: 5000u64
+            },
+            ts,
+        )?
+        let (ok, resp) = abk_test_find_respond(out.effects)
+        assert ok
+        if i >= 5u64 {
+            assert std.text.contains(resp, "\"pruned\":[\"wrath-backup-")
+        }
+        st_json = out.state_json
+    }
+    let st = std.json.decode<BackupState>(st_json)?
+    assert st.archives.len() == 5u64
+
+    // List succeeds with empty object and rejects unknown fields.
+    let list_out = backup_step(
+        st_json,
+        AdapterInput.Command {
+            correlation_id: "l-1"
+            path: "/adapters/backup"
+            schema: BACKUP_SCHEMA_LIST_REQUEST
+            payload_json: "{}"
+            deadline_ms: 5000u64
+        },
+        1_700_000_010_000_000_000i64,
+    )?
+    let (lok, lresp) = abk_test_find_respond(list_out.effects)
+    assert lok && std.text.contains(lresp, "\"count\":5")
+
+    let bad_list = backup_step(
+        st_json,
+        AdapterInput.Command {
+            correlation_id: "l-2"
+            path: "/adapters/backup"
+            schema: BACKUP_SCHEMA_LIST_REQUEST
+            payload_json: "{\"extra\":1}"
+            deadline_ms: 5000u64
+        },
+        1_700_000_010_000_000_000i64,
+    )?
+    let (blok, _) = abk_test_find_respond(bad_list.effects)
+    assert !blok
+
+    // Verify succeeds on existing archive and fails on missing or invalid name.
+    let newest = st.archives[0].name
+    let ver_out = backup_step(
+        st_json,
+        AdapterInput.Command {
+            correlation_id: "v-1"
+            path: "/adapters/backup"
+            schema: BACKUP_SCHEMA_VERIFY_REQUEST
+            payload_json: "{\"key_id\":\"backup-main\",\"archive\":\"$newest\"}"
+            deadline_ms: 5000u64
+        },
+        1_700_000_011_000_000_000i64,
+    )?
+    let (vok, _) = abk_test_find_respond(ver_out.effects)
+    assert vok
+
+    let bad_ver = backup_step(
+        st_json,
+        AdapterInput.Command {
+            correlation_id: "v-2"
+            path: "/adapters/backup"
+            schema: BACKUP_SCHEMA_VERIFY_REQUEST
+            payload_json: "{\"key_id\":\"backup-main\",\"archive\":\"../evil.wrathbak\"}"
+            deadline_ms: 5000u64
+        },
+        1_700_000_011_000_000_000i64,
+    )?
+    let (bvok, _) = abk_test_find_respond(bad_ver.effects)
+    assert !bvok
+}
+
+test "abk_test_restore_root_guard_and_deny_unknown_fields" {
+    let settings = "{\"source_root\":\"/srv/wrath\",\"archive_dir\":\"/srv/backups\",\"restore_roots\":[\"/srv/restores\"]}"
+    let init = backup_init(settings, 1_700_000_000_000_000_000i64)?
+    let created = backup_step(
+        init.state_json,
+        AdapterInput.Command {
+            correlation_id: "c-1"
+            path: "/adapters/backup"
+            schema: BACKUP_SCHEMA_CREATE_REQUEST
+            payload_json: "{\"key_id\":\"backup-main\"}"
+            deadline_ms: 5000u64
+        },
+        1_700_000_001_000_000_000i64,
+    )?
+    let st = std.json.decode<BackupState>(created.state_json)?
+    let arch = st.archives[0].name
+
+    // Misspelled dryRun is rejected by deny_unknown_fields.
+    let bad_field = backup_step(
+        created.state_json,
+        AdapterInput.Command {
+            correlation_id: "r-0"
+            path: "/adapters/backup"
+            schema: BACKUP_SCHEMA_RESTORE_REQUEST
+            payload_json: "{\"key_id\":\"backup-main\",\"archive\":\"$arch\",\"target_dir\":\"/srv/restores/run1\",\"dryRun\":true}"
+            deadline_ms: 5000u64
+        },
+        1_700_000_002_000_000_000i64,
+    )?
+    let (ok0, _) = abk_test_find_respond(bad_field.effects)
+    assert !ok0
+
+    // Empty restore_roots refuses restore.
+    assert backup_validate_restore_target("/srv/restores/a", [], []) is .Some(_)
+    // System directories refused even if inside a restore root.
+    assert backup_validate_restore_target("/etc/wrath", ["/etc"], []) is .Some(_)
+    assert backup_validate_restore_target("/", ["/"], []) is .Some(_)
+    // Forbidden overlap (equal, inside, ancestor) refused.
+    assert backup_validate_restore_target("/srv/wrath", ["/srv"], ["/srv/wrath"]) is .Some(_)
+    assert backup_validate_restore_target("/srv/wrath/sub", ["/srv"], ["/srv/wrath"]) is .Some(_)
+    assert backup_validate_restore_target("/srv", ["/"], ["/srv/wrath"]) is .Some(_)
+    // Equal to restore root refused (must be strict descendant).
+    assert backup_validate_restore_target("/srv/restores", ["/srv/restores"], []) is .Some(_)
+    // Strict descendant accepted.
+    assert backup_validate_restore_target("/srv/restores/run1", ["/srv/restores"], ["/srv/wrath", "/srv/backups"]) is .None
+
+    let good = backup_step(
+        created.state_json,
+        AdapterInput.Command {
+            correlation_id: "r-1"
+            path: "/adapters/backup"
+            schema: BACKUP_SCHEMA_RESTORE_REQUEST
+            payload_json: "{\"key_id\":\"backup-main\",\"archive\":\"$arch\",\"target_dir\":\"/srv/restores/run1\",\"dry_run\":true}"
+            deadline_ms: 5000u64
+        },
+        1_700_000_003_000_000_000i64,
+    )?
+    let (ok1, resp1) = abk_test_find_respond(good.effects)
+    assert ok1 && std.text.contains(resp1, "\"dry_run\":true")
+}

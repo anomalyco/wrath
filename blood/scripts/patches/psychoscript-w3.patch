@@ -1,0 +1,453 @@
+diff --git a/src/builtin/core.blood b/src/builtin/core.blood
+index 8178461..dfc61e1 100644
+--- a/src/builtin/core.blood
++++ b/src/builtin/core.blood
+@@ -80,6 +80,12 @@ priv const BI_CORE_PROTO_HOPS: u32 = 1024u32
+ /// Maximum `console.group` nesting depth; deeper calls stop indenting instead of overflowing.
+ priv const BI_CORE_MAX_INDENT: u32 = 64u32
+ 
++/// Maximum distinct labels stored in `console.count` and `console.time` maps.
++priv const BI_CORE_MAX_CONSOLE_KEYS: u64 = 1024u64
++
++/// Maximum UTF-8 byte length of a stored `console.count` or `console.time` label.
++priv const BI_CORE_MAX_CONSOLE_LABEL: u64 = 256u64
++
+ // Function.prototype operations.
+ priv const BI_FP_TO_STRING: u64 = 0u64
+ priv const BI_FP_CALL: u64 = 1u64
+@@ -4703,20 +4709,35 @@ priv fn bi_core_console_assert(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.
+ /// `console.count`: increments and logs one named counter.
+ @overflow(wrap)
+ priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if vm.limits.has_max_output_bytes && vm.limits.max_output_bytes == 0u64 { return }
+     let label: str = bi_core_console_label(mut vm, args, "default")
+-    let prev: u64 = vm.console.counts.lookup(label) ?? 0u64
++    let prev_opt: Option<u64> = vm.console.counts.lookup_str(label)
++    if prev_opt is .None && vm.console.counts.len() >= BI_CORE_MAX_CONSOLE_KEYS { return }
++    let prev: u64 = prev_opt ?? 0u64
+     let next: u64 = prev + 1u64
+     vm.console.counts.insert(label.clone(), next)
+     bi_core_log_line(mut vm, "", "${label}: ${bi_core_dec_u64(next)}")
+ }
+ 
+-/// The label argument of the counting and timing methods.
++/// The label argument of the counting and timing methods, capped to `BI_CORE_MAX_CONSOLE_LABEL`
++/// UTF-8 bytes.
+ priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     let v: Slot = bi_core_arg(args, 0u64)
+     if val_is_undef(v) { return fallback.clone() }
+-    if val_is_obj(v) { return ops_key_message_inner(mut vm, v, 0u32) }
++    if val_is_obj(v) {
++        let label: str = ops_key_message_inner(mut vm, v, 0u32)
++        if label.len() > BI_CORE_MAX_CONSOLE_LABEL {
++            return diag_utf8_truncate(label, BI_CORE_MAX_CONSOLE_LABEL)
++        }
++        return label
++    }
+     let t: Option<str> = bi_core_to_text(mut vm, v)
+-    if t is .Some(text) { return text }
++    if t is .Some(text) {
++        if text.len() > BI_CORE_MAX_CONSOLE_LABEL {
++            return diag_utf8_truncate(text, BI_CORE_MAX_CONSOLE_LABEL)
++        }
++        return text
++    }
+     fallback.clone()
+ }
+ 
+@@ -4751,11 +4772,13 @@ priv fn bi_core_console_trace(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.S
+ /// `console.time`: records a start timestamp or warns if the label already exists.
+ priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+     if !vm_check_clock(mut vm) { return }
++    if vm.limits.has_max_output_bytes && vm.limits.max_output_bytes == 0u64 { return }
+     let label: str = bi_core_console_label(mut vm, args, "default")
+     if vm.console.timers.lookup_str(label) is .Some(_) {
+         bi_core_log_line(mut vm, "[warn] ", "Label '${label}' already exists for console.time()")
+         return
+     }
++    if vm.console.timers.len() >= BI_CORE_MAX_CONSOLE_KEYS { return }
+     let now: i64 = vm_now_ms()
+     vm.console.timers.insert(label, now)
+     ()
+diff --git a/src/compiler/esm.blood b/src/compiler/esm.blood
+index 3ac6152..35ebf9d 100644
+--- a/src/compiler/esm.blood
++++ b/src/compiler/esm.blood
+@@ -646,11 +646,33 @@ priv fn esm_walk_exprs(arena: AstArena, mut state: EsmState) {
+             })
+         } else if kind == EXPR_CALL {
+             esm_maybe_require_dep(arena, i, mut state)
++        } else if kind == EXPR_IMPORT_CALL {
++            esm_record_import_call_dep(arena, i, mut state)
+         }
+         i = i + 1u64
+     }
+ }
+ 
++/// Records a dynamic `import()` call using its string-literal specifier when present, or
++/// `"<dynamic>"` otherwise.
++priv fn esm_record_import_call_dep(arena: AstArena, eid: u64, mut state: EsmState) {
++    let spec: str = "<dynamic>"
++    if arena.exprs[eid].d >= 1u32 {
++        let args_start: u32 = arena.exprs[eid].c
++        if args_start.to_u64() < arena.id_pool.len() {
++            let arg_id: u32 = arena.id_pool[args_start]
++            if arg_id != AST_NONE && arg_id.to_u64() < arena.exprs.len() && arena.exprs[arg_id].kind == EXPR_STR {
++                spec = arena.exprs[arg_id].str_val.clone()
++            }
++        }
++    }
++    state.deps.push(EsmDep {
++        specifier: spec,
++        is_require: false,
++        is_json: false,
++    })
++}
++
+ priv fn esm_maybe_require_dep(arena: AstArena, eid: u64, mut state: EsmState) {
+     let callee_id: u32 = arena.exprs[eid].a
+     if callee_id == AST_NONE || callee_id.to_u64() >= arena.exprs.len() {
+diff --git a/src/host.blood b/src/host.blood
+index 5ff7628..6fdd572 100644
+--- a/src/host.blood
++++ b/src/host.blood
+@@ -2239,6 +2239,10 @@ priv fn host_module_alias(mut vm: Vm, name: str) -> Option<Slot> needs { ps.Host
+ }
+ 
+ priv fn host_module(mut vm: Vm, spec: str) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
++    if !vm.modules_enabled {
++        vm_throw_err(mut vm, "Error", "Cannot import \"${spec}\": module imports are disabled.")
++        return .None
++    }
+     let name: str = host_module_name(spec)
+     let cached: Option<Slot> = vm.modules_loaded.lookup_str(name)
+     if cached is .Some(v) { return .Some(v) }
+diff --git a/src/runtime.blood b/src/runtime.blood
+index 7829b44..ae9fb87 100644
+--- a/src/runtime.blood
++++ b/src/runtime.blood
+@@ -38,6 +38,7 @@ pub struct Runtime {
+     priv module_cb: u64
+     priv module_user_data: u64
+     priv typescript: bool
++    priv modules_enabled: bool
+ }
+ 
+ /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
+@@ -66,6 +67,7 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
+         module_cb: 0u64
+         module_user_data: 0u64
+         typescript: false
++        modules_enabled: true
+     }
+ }
+ 
+@@ -74,6 +76,14 @@ pub fn rt_set_typescript(mut rt: Runtime, enabled: bool) {
+     rt.typescript = enabled
+ }
+ 
++/// Enables or disables runtime module imports (`import()` / `host_module`) for this runtime.
++pub fn rt_set_modules_enabled(mut rt: Runtime, enabled: bool) {
++    rt.modules_enabled = enabled
++    if rt.has_active_vm {
++        rt.active_vm.modules_enabled = enabled
++    }
++}
++
+ /// Configures plan mode (disabled clock and random numbers) for subsequent runs.
+ pub fn rt_set_plan_mode(mut rt: Runtime, enabled: bool, no_clock: str, no_random: str) {
+     rt.plan_mode = enabled
+@@ -124,14 +134,19 @@ priv fn rt_label_derivations(rt: Runtime) -> Vec<DerivationRecord> {
+     out
+ }
+ 
+-/// Replaces the budgets of every later run. `.Some(msg)` means `lim` was refused and nothing
+-/// changed; `.None` means it was validated and installed.
++/// Replaces the budgets of every later run and any active VM. `.Some(msg)` means `lim` was
++/// refused and nothing changed; `.None` means it was validated and installed.
+ pub fn rt_set_limits(mut rt: Runtime, lim: VmLimits) -> Option<str> {
+     let bad: Option<str> = diag_limits_validate(lim)
+     if bad is .Some(msg) {
+         return .Some(msg.clone())
+     }
+     rt.limits = vm_limits_copy(lim)
++    if rt.has_active_vm {
++        rt.active_vm.limits = vm_limits_copy(lim)
++        rt.active_vm.meter.has_limit = lim.has_max_heap_bytes
++        rt.active_vm.meter.limit = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
++    }
+     .None
+ }
+ 
+@@ -168,6 +183,16 @@ pub fn rt_set_bindings_json(mut rt: Runtime, json: str) {
+     rt.bindings_json = json.clone()
+ }
+ 
++/// Removes a top-level global binding from the active VM, if present, and clears the global cache.
++pub fn rt_clear_global(mut rt: Runtime, name: str) {
++    if rt.has_active_vm {
++        let key: u32 = str_intern(mut rt.active_vm.strs, name)
++        let _ = rt.active_vm.globals.remove(key)
++        rt.active_vm.glob_cache_idx = TV_NO_OID
++        rt.active_vm.glob_cache_val = SLOT_UNDEF
++    }
++}
++
+ /// Compiles `source` into a program image and returns its id. A compile failure is stored as the
+ /// runtime's last outcome as well, so a host that only reads the envelope still sees it.
+ pub fn rt_compile(mut rt: Runtime, source: str) -> Result<u32, Diagnostic> {
+@@ -348,6 +373,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
+     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
+     lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
+     rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
++    vm.modules_enabled = rt.modules_enabled
+     rt.is_session = !val_is_undef(vm.session_exports)
+     rt.session_failed = false
+     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+@@ -407,6 +433,9 @@ pub fn rt_session_call(mut rt: Runtime, name: str, args_json: str) -> OutcomeDat
+         return rt_fail(mut rt, "No session is active.")
+     }
+     rt_reset_call_budget(mut rt.active_vm)
++    rt.active_vm.limits = vm_limits_copy(rt.limits)
++    rt.active_vm.meter.has_limit = rt.limits.has_max_heap_bytes
++    rt.active_vm.meter.limit = if rt.limits.has_max_heap_bytes { rt.limits.max_heap_bytes } else { 0u64 }
+     let exports: Slot = rt.active_vm.session_exports
+     if !val_is_obj(exports) {
+         return rt_fail(mut rt, "The session exported nothing callable.")
+@@ -472,6 +501,9 @@ priv fn rt_session_eval_module(mut rt: Runtime, name: str, source: str) -> Outco
+         return rt_fail(mut rt, "No session is active.")
+     }
+     rt_reset_call_budget(mut rt.active_vm)
++    rt.active_vm.limits = vm_limits_copy(rt.limits)
++    rt.active_vm.meter.has_limit = rt.limits.has_max_heap_bytes
++    rt.active_vm.meter.limit = if rt.limits.has_max_heap_bytes { rt.limits.max_heap_bytes } else { 0u64 }
+     let comp: CompileResult = rt_compile_vm(mut rt.active_vm, source, name, rt.limits.max_source_bytes, true, rt.typescript)
+     if !comp.ok {
+         return rt_finish_error(mut rt, comp.error)
+@@ -543,6 +575,7 @@ priv fn rt_boot_vm(mut rt: Runtime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAbi,
+     vm.no_random_msg = rt.no_random_msg.clone()
+     vm.module_cb = rt.module_cb
+     vm.module_user_data = rt.module_user_data
++    vm.modules_enabled = rt.modules_enabled
+     vm_init_builtins(mut vm)
+     if vm.labels.cfg.enabled {
+         bi_core_install_label_globals(mut vm)
+@@ -592,6 +625,9 @@ priv fn rt_reset_call_budget(mut vm: Vm) needs { std.sys.Clock } {
+     vm.slice_start_ns = now
+     vm.carried_active_us = 0u64
+     vm.carried_slice_us = 0u64
++    vm.logs = []
++    vm.log_bytes = 0u64
++    vm.dropped_logs = 0u64
+     vm.has_fatal = false
+     vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+     vm.has_exception = false
+diff --git a/src/strings.blood b/src/strings.blood
+index bbd3f4d..2c709ef 100644
+--- a/src/strings.blood
++++ b/src/strings.blood
+@@ -1208,15 +1208,16 @@ priv fn str_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
+         if hit <= last { return hit.to_i64() }
+         return -1i64
+     }
+-    let head: u16 = str_unit(tbl, needle, 0u64)
+-    let i: u64 = at
+-    while i <= last {
+-        if str_unit(tbl, hay, i) == head && str_units_match_at(tbl, hay, needle, i) {
+-            return i.to_i64()
++    if ln == 1u64 {
++        let head: u16 = str_unit(tbl, needle, 0u64)
++        let i: u64 = at
++        while i <= last {
++            if str_unit(tbl, hay, i) == head { return i.to_i64() }
++            i = i + 1u64
+         }
+-        i = i + 1u64
++        return -1i64
+     }
+-    -1i64
++    str_kmp_index_of(tbl, hay, needle, at, lh, ln)
+ }
+ 
+ /// The code-unit index of the last `needle` inside `hay` starting at or before `from`,
+@@ -1242,22 +1243,121 @@ priv fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i6
+             }
+             return -1i64
+         }
+-        let j: u64 = hi
++        return str_kmp_last_index_of_bytes(d, e, hi, ln)
++    }
++    if ln == 1u64 {
++        let head: u16 = str_unit(tbl, needle, 0u64)
++        let i: u64 = hi
+         loop {
+-            if std.bytes.eq(d[j..(j + ln)], e) { return j.to_i64() }
+-            if j == 0u64 { break }
+-            j = j - 1u64
++            if str_unit(tbl, hay, i) == head { return i.to_i64() }
++            if i == 0u64 { break }
++            i = i - 1u64
+         }
+         return -1i64
+     }
+-    let head: u16 = str_unit(tbl, needle, 0u64)
+-    let i: u64 = hi
++    str_kmp_last_index_of(tbl, hay, needle, hi, ln)
++}
++
++/// Linear-time KMP search for `needle` (`ln >= 2`) in `hay[at..lh]` over UTF-16 code units.
++priv fn str_kmp_index_of(tbl: StrTable, hay: u32, needle: u32, at: u64, lh: u64, ln: u64) -> i64 {
++    let pi: Vec<u32> = Vec.filled<u32>(ln, 0u32)
++    let k: u64 = 0u64
++    let q: u64 = 1u64
++    while q < ln {
++        let pq: u16 = str_unit(tbl, needle, q)
++        while k > 0u64 && str_unit(tbl, needle, k) != pq {
++            k = pi[k - 1u64].to_u64()
++        }
++        if str_unit(tbl, needle, k) == pq {
++            k += 1u64
++        }
++        pi[q] = k.to_u32()
++        q += 1u64
++    }
++    k = 0u64
++    let i: u64 = at
++    while i < lh {
++        let ti: u16 = str_unit(tbl, hay, i)
++        while k > 0u64 && str_unit(tbl, needle, k) != ti {
++            k = pi[k - 1u64].to_u64()
++        }
++        if str_unit(tbl, needle, k) == ti {
++            k += 1u64
++        }
++        if k == ln {
++            return (i - (ln - 1u64)).to_i64()
++        }
++        i += 1u64
++    }
++    -1i64
++}
++
++/// Linear-time reversed KMP search for the last `needle` (`ln >= 2`) starting at or before `hi`.
++priv fn str_kmp_last_index_of(tbl: StrTable, hay: u32, needle: u32, hi: u64, ln: u64) -> i64 {
++    let pi: Vec<u32> = Vec.filled<u32>(ln, 0u32)
++    let k: u64 = 0u64
++    let q: u64 = 1u64
++    while q < ln {
++        let pq: u16 = str_unit(tbl, needle, ln - 1u64 - q)
++        while k > 0u64 && str_unit(tbl, needle, ln - 1u64 - k) != pq {
++            k = pi[k - 1u64].to_u64()
++        }
++        if str_unit(tbl, needle, ln - 1u64 - k) == pq {
++            k += 1u64
++        }
++        pi[q] = k.to_u32()
++        q += 1u64
++    }
++    k = 0u64
++    let i: u64 = hi + ln - 1u64
++    loop {
++        let ti: u16 = str_unit(tbl, hay, i)
++        while k > 0u64 && str_unit(tbl, needle, ln - 1u64 - k) != ti {
++            k = pi[k - 1u64].to_u64()
++        }
++        if str_unit(tbl, needle, ln - 1u64 - k) == ti {
++            k += 1u64
++        }
++        if k == ln {
++            return i.to_i64()
++        }
++        if i == 0u64 { break }
++        i -= 1u64
++    }
++    -1i64
++}
++
++/// Linear-time reversed KMP search for the last ASCII `e` (`ln >= 2`) starting at or before `hi`.
++priv fn str_kmp_last_index_of_bytes(d: [u8], e: [u8], hi: u64, ln: u64) -> i64 {
++    let pi: Vec<u32> = Vec.filled<u32>(ln, 0u32)
++    let k: u64 = 0u64
++    let q: u64 = 1u64
++    while q < ln {
++        let pq: u8 = e[ln - 1u64 - q]
++        while k > 0u64 && e[ln - 1u64 - k] != pq {
++            k = pi[k - 1u64].to_u64()
++        }
++        if e[ln - 1u64 - k] == pq {
++            k += 1u64
++        }
++        pi[q] = k.to_u32()
++        q += 1u64
++    }
++    k = 0u64
++    let i: u64 = hi + ln - 1u64
+     loop {
+-        if str_unit(tbl, hay, i) == head && str_units_match_at(tbl, hay, needle, i) {
++        let ti: u8 = d[i]
++        while k > 0u64 && e[ln - 1u64 - k] != ti {
++            k = pi[k - 1u64].to_u64()
++        }
++        if e[ln - 1u64 - k] == ti {
++            k += 1u64
++        }
++        if k == ln {
+             return i.to_i64()
+         }
+         if i == 0u64 { break }
+-        i = i - 1u64
++        i -= 1u64
+     }
+     -1i64
+ }
+diff --git a/src/vm.blood b/src/vm.blood
+index d563183..0ff74d0 100644
+--- a/src/vm.blood
++++ b/src/vm.blood
+@@ -323,6 +323,8 @@ priv struct Vm {
+     /// Optional C-ABI module callback for `__ps_module(name)`.
+     module_cb: u64
+     module_user_data: u64
++    /// Whether runtime module imports (`host_module`) are enabled for this VM.
++    modules_enabled: bool
+     /// Extra modules loaded on demand via `__ps_module(name)` (indexed by `module_id - 1`).
+     extra_mod_names: Vec<str>
+     extra_mod_sources: Vec<str>
+@@ -590,6 +592,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
+         use_code_store: false
+         module_cb: 0u64
+         module_user_data: 0u64
++        modules_enabled: true
+         extra_mod_names: []
+         extra_mod_sources: []
+         extra_mod_line_starts: []
+@@ -3508,10 +3511,18 @@ priv fn vm_define_global(mut vm: Vm, name: str, val: Slot) {
+ // Console output, clocks and randomness
+ // ---------------------------------------------------------------------------
+ 
+-/// Appends one console line unless it would exceed `max_output_bytes`; counted when dropped.
++/// Maximum console lines kept when `max_output_bytes` is active, preventing empty-line floods.
++priv const VM_MAX_LOG_LINES: u64 = 4096u64
++
++/// Appends one console line unless it would exceed `max_output_bytes` or `VM_MAX_LOG_LINES`;
++/// counted when dropped.
+ priv fn vm_push_log(mut vm: Vm, line: str) {
+     if vm.limits.has_max_output_bytes {
+-        let next: u64 = vm.log_bytes + line.len()
++        if vm.limits.max_output_bytes == 0u64 || vm.logs.len() >= VM_MAX_LOG_LINES {
++            vm.dropped_logs += 1u64
++            return
++        }
++        let next: u64 = gc_add_saturating(vm.log_bytes, line.len())
+         if next > vm.limits.max_output_bytes {
+             vm.dropped_logs += 1u64
+             return
+@@ -3520,7 +3531,7 @@ priv fn vm_push_log(mut vm: Vm, line: str) {
+         vm.logs.push(line.clone())
+         return
+     }
+-    vm.log_bytes = vm.log_bytes + line.len()
++    vm.log_bytes = gc_add_saturating(vm.log_bytes, line.len())
+     vm.logs.push(line.clone())
+ }
+ 

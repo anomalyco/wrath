@@ -1,0 +1,581 @@
+namespace wrath_net
+
+/// Supported RFC 7616 / RFC 2617 HTTP Digest algorithms (including `-sess` variants).
+@derive(Copy, Eq)
+priv enum NtDgAlg {
+    Md5
+    Md5Sess
+    Sha256
+    Sha256Sess
+}
+
+/// Parsed fields of an HTTP `WWW-Authenticate: Digest ...` challenge header.
+priv struct NtDgChallenge {
+    realm: str
+    has_realm: bool
+    nonce: str
+    has_nonce: bool
+    opaque: str
+    has_opaque: bool
+    alg: NtDgAlg
+    has_alg: bool
+    qop: str
+    has_qop: bool
+}
+
+/// Result of scanning one quoted-string or token value from a Digest challenge.
+priv struct NtDgValRead {
+    value: str
+    next_pos: u64
+}
+
+/// Result of selecting the highest-priority supported Digest challenge from response headers.
+priv struct NtDgSelected {
+    index: u64
+    challenge: NtDgChallenge
+}
+
+/// Returns true if `b` is HTTP optional whitespace (space or horizontal tab).
+priv fn nt_dg_is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Advances `pos` past any ASCII OWS bytes in `s[pos..end]`.
+priv fn nt_dg_skip_ows(s: str, pos: u64, end: u64) -> u64 {
+    let i: u64 = pos
+    while i < end && nt_dg_is_ows(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+/// Returns true if `s[pos..end]` starts with ASCII case-insensitive `Digest` followed by OWS.
+priv fn nt_dg_has_digest_prefix(s: str, pos: u64, end: u64) -> bool {
+    if end - pos < 7u64 {
+        return false
+    }
+    let b0: u8 = s.byte(pos)
+    let b1: u8 = s.byte(pos + 1u64)
+    let b2: u8 = s.byte(pos + 2u64)
+    let b3: u8 = s.byte(pos + 3u64)
+    let b4: u8 = s.byte(pos + 4u64)
+    let b5: u8 = s.byte(pos + 5u64)
+    (b0 == 68u8 || b0 == 100u8)
+        && (b1 == 73u8 || b1 == 105u8)
+        && (b2 == 71u8 || b2 == 103u8)
+        && (b3 == 69u8 || b3 == 101u8)
+        && (b4 == 83u8 || b4 == 115u8)
+        && (b5 == 84u8 || b5 == 116u8)
+        && nt_dg_is_ows(s.byte(pos + 6u64))
+}
+
+/// Parses an RFC 9110 quoted-string starting at the opening `"` byte `s[pos]`.
+priv fn nt_dg_parse_quoted(s: str, pos: u64, end: u64) -> NtDgValRead fails { NetError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = pos + 1u64
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            let slice: [u8] = out.view_of()
+            let text: str = nt_utf8_or_malformed(slice, "HTTP Digest quoted parameter")?
+            return NtDgValRead { value: move text, next_pos: i + 1u64 }
+        }
+        if b == 92u8 {
+            if i + 1u64 >= end {
+                fail NetError.Malformed { detail: "unterminated escape in HTTP Digest challenge" }
+            }
+            out.push_byte(s.byte(i + 1u64))
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    fail NetError.Malformed { detail: "unterminated quoted string in HTTP Digest challenge" }
+}
+
+/// Parses an unquoted auth-param token value ending at `,`, OWS, or `end`.
+priv fn nt_dg_parse_token_val(s: str, pos: u64, end: u64) -> NtDgValRead fails { NetError } {
+    let i: u64 = pos
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 44u8 || nt_dg_is_ows(b) {
+            break
+        }
+        if b == 34u8 || b == 61u8 || b <= 32u8 || b == 127u8 {
+            fail NetError.Malformed { detail: "invalid character in HTTP Digest token parameter" }
+        }
+        i += 1u64
+    }
+    if i == pos {
+        fail NetError.Malformed { detail: "empty HTTP Digest parameter value" }
+    }
+    NtDgValRead { value: s[pos..i].clone(), next_pos: i }
+}
+
+/// Parses the `algorithm` parameter value (ASCII case-insensitive `MD5`, `MD5-sess`,
+/// `SHA-256`, or `SHA-256-sess`).
+priv fn nt_dg_parse_alg(raw: str) -> NtDgAlg fails { NetError } {
+    if std.text.eq_ignore_ascii_case(raw, "MD5") {
+        NtDgAlg.Md5
+    } else if std.text.eq_ignore_ascii_case(raw, "MD5-sess") {
+        NtDgAlg.Md5Sess
+    } else if std.text.eq_ignore_ascii_case(raw, "SHA-256") {
+        NtDgAlg.Sha256
+    } else if std.text.eq_ignore_ascii_case(raw, "SHA-256-sess") {
+        NtDgAlg.Sha256Sess
+    } else {
+        fail NetError.Malformed { detail: "unsupported HTTP Digest algorithm" }
+    }
+}
+
+/// Returns true if `alg` is a `-sess` session-keyed variant.
+priv fn nt_dg_alg_is_sess(alg: NtDgAlg) -> bool {
+    match alg {
+        NtDgAlg.Md5Sess => true
+        NtDgAlg.Sha256Sess => true
+        NtDgAlg.Md5 => false
+        NtDgAlg.Sha256 => false
+    }
+}
+
+/// Returns the selection priority of `alg` (`SHA-256` family over `MD5` family).
+priv fn nt_dg_alg_rank(alg: NtDgAlg) -> u8 {
+    match alg {
+        NtDgAlg.Sha256 => 2u8
+        NtDgAlg.Sha256Sess => 2u8
+        NtDgAlg.Md5 => 1u8
+        NtDgAlg.Md5Sess => 1u8
+    }
+}
+
+/// Returns the canonical RFC 7616 `algorithm` token for `alg`.
+priv fn nt_dg_alg_name(alg: NtDgAlg) -> str {
+    match alg {
+        NtDgAlg.Md5 => "MD5"
+        NtDgAlg.Md5Sess => "MD5-sess"
+        NtDgAlg.Sha256 => "SHA-256"
+        NtDgAlg.Sha256Sess => "SHA-256-sess"
+    }
+}
+
+/// Parses a `WWW-Authenticate: Digest ...` challenge header value.
+priv fn nt_dg_parse_challenge(challenge: str) -> NtDgChallenge fails { NetError } {
+    let end: u64 = challenge.len()
+    let pos: u64 = nt_dg_skip_ows(challenge, 0u64, end)
+    while end > pos && nt_dg_is_ows(challenge.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if !nt_dg_has_digest_prefix(challenge, pos, end) {
+        fail NetError.Malformed { detail: "HTTP Digest challenge must start with 'Digest '" }
+    }
+    pos = nt_dg_skip_ows(challenge, pos + 7u64, end)
+    let out = NtDgChallenge {
+        realm: ""
+        has_realm: false
+        nonce: ""
+        has_nonce: false
+        opaque: ""
+        has_opaque: false
+        alg: NtDgAlg.Md5
+        has_alg: false
+        qop: ""
+        has_qop: false
+    }
+    while pos < end {
+        pos = nt_dg_skip_ows(challenge, pos, end)
+        if pos >= end {
+            break
+        }
+        if challenge.byte(pos) == 44u8 {
+            pos += 1u64
+            continue
+        }
+        let kstart: u64 = pos
+        while pos < end && nt_is_tchar(challenge.byte(pos)) {
+            pos += 1u64
+        }
+        if pos == kstart {
+            fail NetError.Malformed { detail: "invalid parameter name in HTTP Digest challenge" }
+        }
+        let key: str = challenge[kstart..pos].clone()
+        pos = nt_dg_skip_ows(challenge, pos, end)
+        if pos >= end || challenge.byte(pos) != 61u8 {
+            fail NetError.Malformed { detail: "expected '=' after HTTP Digest parameter" }
+        }
+        pos = nt_dg_skip_ows(challenge, pos + 1u64, end)
+        if pos >= end {
+            fail NetError.Malformed { detail: "missing value for HTTP Digest parameter" }
+        }
+        let vr: NtDgValRead = if challenge.byte(pos) == 34u8 {
+            nt_dg_parse_quoted(challenge, pos, end)?
+        } else {
+            nt_dg_parse_token_val(challenge, pos, end)?
+        }
+        let NtDgValRead { value: val, next_pos } = move vr
+        pos = nt_dg_skip_ows(challenge, next_pos, end)
+        if pos < end {
+            if challenge.byte(pos) != 44u8 {
+                fail NetError.Malformed { detail: "expected ',' after HTTP Digest parameter" }
+            }
+            pos += 1u64
+        }
+        if std.text.eq_ignore_ascii_case(key, "realm") {
+            if out.has_realm {
+                fail NetError.Malformed { detail: "duplicate realm in HTTP Digest challenge" }
+            }
+            out.realm = move val
+            out.has_realm = true
+        } else if std.text.eq_ignore_ascii_case(key, "nonce") {
+            if out.has_nonce {
+                fail NetError.Malformed { detail: "duplicate nonce in HTTP Digest challenge" }
+            }
+            out.nonce = move val
+            out.has_nonce = true
+        } else if std.text.eq_ignore_ascii_case(key, "opaque") {
+            if out.has_opaque {
+                fail NetError.Malformed { detail: "duplicate opaque in HTTP Digest challenge" }
+            }
+            out.opaque = move val
+            out.has_opaque = true
+        } else if std.text.eq_ignore_ascii_case(key, "algorithm") {
+            if out.has_alg {
+                fail NetError.Malformed { detail: "duplicate algorithm in HTTP Digest challenge" }
+            }
+            out.alg = nt_dg_parse_alg(val)?
+            out.has_alg = true
+        } else if std.text.eq_ignore_ascii_case(key, "qop") {
+            if out.has_qop {
+                fail NetError.Malformed { detail: "duplicate qop in HTTP Digest challenge" }
+            }
+            out.qop = move val
+            out.has_qop = true
+        }
+    }
+    if !out.has_realm {
+        fail NetError.Malformed { detail: "HTTP Digest challenge missing realm" }
+    }
+    if !out.has_nonce || out.nonce.len() == 0u64 {
+        fail NetError.Malformed { detail: "HTTP Digest challenge missing nonce" }
+    }
+    out
+}
+
+/// Returns true if the comma-separated `qop` option list contains the token `auth` (ASCII CI).
+priv fn nt_dg_qop_allows_auth(qop: str) -> bool {
+    let n: u64 = qop.len()
+    let start: u64 = 0u64
+    while start <= n {
+        let end: u64 = start
+        while end < n && qop.byte(end) != 44u8 {
+            end += 1u64
+        }
+        let t_start: u64 = nt_dg_skip_ows(qop, start, end)
+        let t_end: u64 = end
+        while t_end > t_start && nt_dg_is_ows(qop.byte(t_end - 1u64)) {
+            t_end -= 1u64
+        }
+        if t_end > t_start && std.text.eq_ignore_ascii_case(qop[t_start..t_end].clone(), "auth") {
+            return true
+        }
+        if end == n {
+            break
+        }
+        start = end + 1u64
+    }
+    false
+}
+
+/// Validates, parses, and checks `qop` support for one `WWW-Authenticate` header value.
+priv fn nt_dg_parse_supported_challenge(challenge: str) -> NtDgChallenge fails { NetError } {
+    nt_validate_header_value(challenge)?
+    let ch: NtDgChallenge = nt_dg_parse_challenge(challenge)?
+    if ch.has_qop && !nt_dg_qop_allows_auth(ch.qop) {
+        fail NetError.Malformed { detail: "unsupported HTTP Digest qop (only 'auth' is supported)" }
+    }
+    ch
+}
+
+/// Picks the best supported `WWW-Authenticate: Digest` challenge from `headers`, preferring the
+/// `SHA-256` family (`SHA-256`, `SHA-256-sess`) over the `MD5` family (`MD5`, `MD5-sess`) and
+/// keeping the first challenge of the winning family. Malformed and unsupported headers are skipped.
+priv fn nt_dg_pick_challenge(headers: Vec<NetHeader>) -> Option<NtDgSelected> {
+    let best: Option<NtDgSelected> = Option<NtDgSelected>.None
+    let best_rank: u8 = 0u8
+    for i in 0u64..headers.len() {
+        if !std.text.eq_ignore_ascii_case(headers[i].name, "www-authenticate") {
+            continue
+        }
+        let parsed: Result<NtDgChallenge, NetError> = try nt_dg_parse_supported_challenge(headers[i].value)
+        match move parsed {
+            Result.Ok { value: ch } => {
+                let rank: u8 = nt_dg_alg_rank(ch.alg)
+                if rank > best_rank {
+                    best_rank = rank
+                    best = Option<NtDgSelected>.Some(NtDgSelected {
+                        index: i
+                        challenge: move ch
+                    })
+                }
+            }
+            // Ignore malformed, non-Digest, and unsupported challenge headers.
+            Result.Err { .. } => {}
+        }
+        if best_rank == 2u8 {
+            break
+        }
+    }
+    best
+}
+
+/// Computes the lowercase hexadecimal MD5 digest of `data`, wiping the raw digest array.
+priv fn nt_dg_md5_hex(data: [u8]) -> str {
+    let d: [u8; 16] = std.crypto.md5(data)
+    let out: str = std.enc.hex_str(d)
+    std.mem.volatile_zero(mut d)
+    out
+}
+
+/// Computes the lowercase hexadecimal SHA-256 digest of `data`, wiping the raw digest array.
+priv fn nt_dg_sha256_hex(data: [u8]) -> str {
+    let d: [u8; 32] = std.crypto.sha256(data)
+    let out: str = std.enc.hex_32(d)
+    std.mem.volatile_zero(mut d)
+    out
+}
+
+/// Computes the lowercase hexadecimal digest of `data` using `alg`'s underlying hash.
+priv fn nt_dg_hash_hex(alg: NtDgAlg, data: [u8]) -> str {
+    match alg {
+        NtDgAlg.Md5 => nt_dg_md5_hex(data)
+        NtDgAlg.Md5Sess => nt_dg_md5_hex(data)
+        NtDgAlg.Sha256 => nt_dg_sha256_hex(data)
+        NtDgAlg.Sha256Sess => nt_dg_sha256_hex(data)
+    }
+}
+
+/// Computes `HA1 = H(username:realm:password)`, or `H(H(username:realm:password):nonce:cnonce)`
+/// for `-sess` algorithms, volatile-zeroizing intermediate secret buffers on exit.
+priv fn nt_dg_compute_ha1(
+    alg: NtDgAlg,
+    username: str,
+    realm: str,
+    password: str,
+    nonce: str,
+    cnonce: str,
+) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(username.len() + realm.len() + password.len() + 2u64)
+    buf.push_str(username)
+    buf.push_byte(58u8)
+    buf.push_str(realm)
+    buf.push_byte(58u8)
+    buf.push_str(password)
+    defer std.bytes.Bytes.zeroize(mut buf)
+    let base_ha1: str = nt_dg_hash_hex(alg, buf.view_of())
+    if !nt_dg_alg_is_sess(alg) {
+        return base_ha1
+    }
+    let sess_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_ha1.len() + nonce.len() + cnonce.len() + 2u64)
+    sess_buf.push_str(base_ha1)
+    std.text.zeroize(mut base_ha1)
+    sess_buf.push_byte(58u8)
+    sess_buf.push_str(nonce)
+    sess_buf.push_byte(58u8)
+    sess_buf.push_str(cnonce)
+    defer std.bytes.Bytes.zeroize(mut sess_buf)
+    let sess_slice: [u8] = sess_buf.view_of()
+    nt_dg_hash_hex(alg, sess_slice)
+}
+
+/// Computes the RFC 7616 `response` hex digest while volatile-zeroizing the `HA1`-bearing input.
+priv fn nt_dg_compute_response(
+    alg: NtDgAlg,
+    ha1: str,
+    nonce: str,
+    use_qop: bool,
+    nc_lower: str,
+    cnonce: str,
+    ha2: str,
+) -> str {
+    let cap: u64 = if use_qop {
+        ha1.len() + nonce.len() + nc_lower.len() + cnonce.len() + ha2.len() + 9u64
+    } else {
+        ha1.len() + nonce.len() + ha2.len() + 2u64
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    buf.push_str(ha1)
+    buf.push_byte(58u8)
+    buf.push_str(nonce)
+    if use_qop {
+        buf.push_byte(58u8)
+        buf.push_str(nc_lower)
+        buf.push_byte(58u8)
+        buf.push_str(cnonce)
+        buf.push_str(":auth:")
+    } else {
+        buf.push_byte(58u8)
+    }
+    buf.push_str(ha2)
+    defer std.bytes.Bytes.zeroize(mut buf)
+    let slice: [u8] = buf.view_of()
+    nt_dg_hash_hex(alg, slice)
+}
+
+/// Appends `value` as an RFC 9110 quoted-string (escaping `\` and `"`) to `buf`.
+priv fn nt_dg_push_quoted(mut buf: std.bytes.Bytes, value: str) {
+    buf.push_byte(34u8)
+    let n: u64 = value.len()
+    for i in 0u64..n {
+        let b: u8 = value.byte(i)
+        if b == 34u8 || b == 92u8 {
+            buf.push_byte(92u8)
+        }
+        buf.push_byte(b)
+    }
+    buf.push_byte(34u8)
+}
+
+/// Validates and lowercases an 8-digit hexadecimal nonce count (`nc`).
+priv fn nt_dg_normalize_nc(nc_hex: str) -> str fails { NetError } {
+    if nc_hex.len() != 8u64 {
+        fail NetError.Malformed { detail: "HTTP Digest nc must be exactly 8 hex digits" }
+    }
+    for i in 0u64..8u64 {
+        if !(std.enc.hex_nibble(nc_hex.byte(i)) is Option.Some(_)) {
+            fail NetError.Malformed { detail: "HTTP Digest nc contains non-hex digit" }
+        }
+    }
+    std.text.ascii_lower_str(nc_hex)
+}
+
+/// Validates request/credential inputs and builds the `Digest ...` `Authorization` header value
+/// answering an already-parsed `NtDgChallenge`. Never echoes credentials in error details.
+priv fn nt_dg_build_authorization(
+    ch: NtDgChallenge,
+    method: str,
+    uri: str,
+    username: str,
+    password: str,
+    cnonce: str,
+    nc_hex: str,
+) -> str fails { NetError } {
+    nt_validate_header_value(username)?
+    nt_validate_header_value(password)?
+    nt_validate_header_value(cnonce)?
+    nt_validate_header_value(nc_hex)?
+    if method.len() == 0u64 {
+        fail NetError.Malformed { detail: "HTTP Digest method must not be empty" }
+    }
+    for i in 0u64..method.len() {
+        if !nt_is_tchar(method.byte(i)) {
+            fail NetError.Malformed { detail: "invalid character in HTTP Digest method" }
+        }
+    }
+    if uri.len() == 0u64 {
+        fail NetError.Malformed { detail: "HTTP Digest uri must not be empty" }
+    }
+    for i in 0u64..uri.len() {
+        let b: u8 = uri.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail NetError.Malformed { detail: "invalid character in HTTP Digest uri" }
+        }
+    }
+    let use_qop: bool = false
+    let nc_lower: str = ""
+    if ch.has_qop {
+        if !nt_dg_qop_allows_auth(ch.qop) {
+            fail NetError.Malformed { detail: "unsupported HTTP Digest qop (only 'auth' is supported)" }
+        }
+        if cnonce.len() == 0u64 {
+            fail NetError.Malformed { detail: "HTTP Digest cnonce must not be empty when qop=auth" }
+        }
+        nc_lower = nt_dg_normalize_nc(nc_hex)?
+        use_qop = true
+    }
+    let is_sess: bool = nt_dg_alg_is_sess(ch.alg)
+    if is_sess && cnonce.len() == 0u64 {
+        fail NetError.Malformed { detail: "HTTP Digest cnonce must not be empty for -sess algorithm" }
+    }
+    let ha1: str = nt_dg_compute_ha1(ch.alg, username, ch.realm, password, ch.nonce, cnonce)
+    defer std.text.zeroize(mut ha1)
+    let ha2_in: str = "${method}:${uri}"
+    let ha2: str = nt_dg_hash_hex(ch.alg, ha2_in)
+    let response: str = nt_dg_compute_response(ch.alg, ha1, ch.nonce, use_qop, nc_lower, cnonce, ha2)
+    let alg_name: str = nt_dg_alg_name(ch.alg)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("Digest username=")
+    nt_dg_push_quoted(mut out, username)
+    out.push_str(", realm=")
+    nt_dg_push_quoted(mut out, ch.realm)
+    out.push_str(", nonce=")
+    nt_dg_push_quoted(mut out, ch.nonce)
+    out.push_str(", uri=")
+    nt_dg_push_quoted(mut out, uri)
+    out.push_str(", algorithm=")
+    out.push_str(alg_name)
+    if use_qop {
+        out.push_str(", qop=auth, nc=")
+        out.push_str(nc_lower)
+    }
+    if use_qop || is_sess {
+        out.push_str(", cnonce=")
+        nt_dg_push_quoted(mut out, cnonce)
+    }
+    out.push_str(", response=")
+    nt_dg_push_quoted(mut out, response)
+    if ch.has_opaque {
+        out.push_str(", opaque=")
+        nt_dg_push_quoted(mut out, ch.opaque)
+    }
+    let out_slice: [u8] = out.view_of()
+    nt_utf8_or_malformed(out_slice, "HTTP Digest authorization")?
+}
+
+/// Selects the best supported `WWW-Authenticate: Digest` challenge header value from `headers`,
+/// preferring `SHA-256` / `SHA-256-sess` over `MD5` / `MD5-sess` (first match within the winning
+/// family) and ignoring non-Digest, malformed, or unsupported challenges.
+pub fn http_digest_select_challenge(headers: Vec<NetHeader>) -> Option<str> {
+    let picked: Option<NtDgSelected> = nt_dg_pick_challenge(headers)
+    match move picked {
+        Option.Some(sel) => Option<str>.Some(headers[sel.index].value.clone())
+        Option.None => Option<str>.None
+    }
+}
+
+/// Computes an RFC 7616 / RFC 2617 HTTP `Authorization` header value (`Digest ...`) from a
+/// `WWW-Authenticate` challenge. Supports `SHA-256`, `SHA-256-sess`, `MD5`, and `MD5-sess`,
+/// `qop=auth`, and `qop`-less fallback.
+pub fn http_digest_authorization(
+    challenge: str,
+    method: str,
+    uri: str,
+    username: str,
+    password: str,
+    cnonce: str,
+    nc_hex: str,
+) -> str fails { NetError } {
+    let ch: NtDgChallenge = nt_dg_parse_supported_challenge(challenge)?
+    nt_dg_build_authorization(ch, method, uri, username, password, cnonce, nc_hex)?
+}
+
+/// Selects the best supported `WWW-Authenticate: Digest` challenge from `headers` (`SHA-256`
+/// family preferred over `MD5` family, ignoring malformed or unsupported challenges) and returns
+/// the corresponding `Authorization` header value, or `None` when no usable challenge is present.
+pub fn http_digest_authorization_from_headers(
+    headers: Vec<NetHeader>,
+    method: str,
+    uri: str,
+    username: str,
+    password: str,
+    cnonce: str,
+    nc_hex: str,
+) -> Option<str> fails { NetError } {
+    let picked: Option<NtDgSelected> = nt_dg_pick_challenge(headers)
+    match move picked {
+        Option.Some(sel) => {
+            let auth: str = nt_dg_build_authorization(sel.challenge, method, uri, username, password, cnonce, nc_hex)?
+            Option<str>.Some(move auth)
+        }
+        Option.None => Option<str>.None
+    }
+}

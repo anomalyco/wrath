@@ -1,0 +1,266 @@
+namespace wrath_flow
+
+/// Maximum number of scenes permitted in FlowState.
+pub const FLOW_MAX_SCENES: u64 = 256u64
+
+/// Maximum number of target entries permitted in a single Scene.
+pub const FLOW_MAX_SCENE_ENTRIES: u64 = 64u64
+
+/// Maximum logical byte size permitted for a single Scene (64 KiB).
+pub const FLOW_MAX_SCENE_BYTES: u64 = 65536u64
+
+/// Maximum aggregate logical byte size permitted across all Scenes in FlowState (4 MiB).
+pub const FLOW_MAX_SCENES_TOTAL_BYTES: u64 = 4_194_304u64
+
+/// Maximum number of rules permitted in FlowState.
+pub const FLOW_MAX_RULES: u64 = 512u64
+
+/// Derives a conservative wrath_core.Taint from a serialized Rust scene provenance JSON object.
+/// Empty strings map to Clean; malformed JSON or unknown origins fail closed to ExternalUntrusted.
+priv fn fl_taint_from_provenance_json(prov_json: str) -> wrath_core.Taint {
+    let trimmed: str = std.text.trim(prov_json)
+    if trimmed.len() == 0u64 {
+        return wrath_core.Taint.Clean
+    }
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(trimmed, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(val) = parsed else {
+        return wrath_core.Taint.ExternalUntrusted
+    }
+    if !(val is std.json.Value.Object { .. }) {
+        return wrath_core.Taint.ExternalUntrusted
+    }
+    let taint: wrath_core.Taint = wrath_core.Taint.Clean
+    if fl_json_get(val, "tainted_by_external") is .Some(ev) {
+        if ev is std.json.Value.Bool { value: eb } {
+            if eb {
+                taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+            }
+        }
+    }
+    if fl_json_get(val, "llm_derived") is .Some(lv) {
+        if lv is std.json.Value.Bool { value: lb } {
+            if lb {
+                taint = wrath_core.merge_taint(taint, wrath_core.Taint.LlmGenerated)
+            }
+        }
+    }
+    if fl_json_get(val, "origin") is .Some(ov) {
+        if ov is std.json.Value.Str { value: raw_origin } {
+            let low: str = std.text.ascii_lower_str(std.text.trim(raw_origin))
+            if low == "external" || low == "external_untrusted" {
+                taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+            } else if low == "llm_derived" || low == "llm_generated" || low == "agent" {
+                taint = wrath_core.merge_taint(taint, wrath_core.Taint.LlmGenerated)
+            } else if low == "user_prompted" {
+                taint = wrath_core.merge_taint(taint, wrath_core.Taint.UserPrompted)
+            } else if low == "human" || low == "local" || low == "system" || low == "physical" || low == "" {
+                taint = wrath_core.merge_taint(taint, wrath_core.Taint.Clean)
+            } else {
+                taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+            }
+        } else if !(ov is std.json.Value.Null) {
+            taint = wrath_core.merge_taint(taint, wrath_core.Taint.ExternalUntrusted)
+        }
+    }
+    taint
+}
+
+/// Computes the logical byte footprint of a Scene without double-counting `raw_spec_json` against its parsed fields.
+pub fn flow_scene_byte_size(scene: Scene) -> u64 {
+    let meta: u64 = std.u64.saturating_add(scene.id.len(), scene.name.len())
+    meta = std.u64.saturating_add(meta, scene.captured_at.len())
+    meta = std.u64.saturating_add(meta, scene.captured_by.len())
+    meta = std.u64.saturating_add(meta, scene.capture_provenance_json.len())
+    meta = std.u64.saturating_add(meta, scene.created_by.len())
+    let members_bytes: u64 = 0u64
+    for member in scene.members {
+        members_bytes = std.u64.saturating_add(members_bytes, member.path.raw.len())
+        members_bytes = std.u64.saturating_add(members_bytes, member.schema.name.len())
+        members_bytes = std.u64.saturating_add(members_bytes, member.payload_json.len())
+        members_bytes = std.u64.saturating_add(members_bytes, member.provenance_json.len())
+    }
+    let body: u64 = std.u64.saturating_add(meta, members_bytes)
+    if scene.raw_spec_json.len() > body { scene.raw_spec_json.len() } else { body }
+}
+
+/// Validates a Scene's entry count and per-scene byte size against FLOW_MAX_SCENE_ENTRIES and FLOW_MAX_SCENE_BYTES.
+pub fn flow_validate_scene(scene: Scene) fails { FlowError } {
+    if scene.members.len() > FLOW_MAX_SCENE_ENTRIES {
+        fail .InvalidCondition { detail: "scene '${scene.id}' exceeds maximum entry count (${FLOW_MAX_SCENE_ENTRIES})" }
+    }
+    if flow_scene_byte_size(scene) > FLOW_MAX_SCENE_BYTES {
+        fail .InvalidCondition { detail: "scene '${scene.id}' exceeds maximum byte size (${FLOW_MAX_SCENE_BYTES})" }
+    }
+}
+
+/// Inserts a Scene, rejecting duplicate IDs and enforcing FLOW_MAX_SCENES, FLOW_MAX_SCENE_ENTRIES,
+/// FLOW_MAX_SCENE_BYTES, and FLOW_MAX_SCENES_TOTAL_BYTES.
+pub fn flow_add_scene(mut state: FlowState, move scene: Scene) fails { FlowError } {
+    if state.scenes.contains(scene.id) {
+        fail .DuplicateScene { id: scene.id.clone() }
+    }
+    if state.scenes.len() >= FLOW_MAX_SCENES {
+        fail .InvalidCondition { detail: "scene limit (${FLOW_MAX_SCENES}) exceeded" }
+    }
+    flow_validate_scene(scene)?
+    let existing_bytes: u64 = 0u64
+    state.scenes.for_each(|_k: str, s: Scene| {
+        existing_bytes = std.u64.saturating_add(existing_bytes, flow_scene_byte_size(s))
+    })
+    let new_bytes: u64 = flow_scene_byte_size(scene)
+    if std.u64.saturating_add(existing_bytes, new_bytes) > FLOW_MAX_SCENES_TOTAL_BYTES {
+        fail .InvalidCondition { detail: "total scene byte limit (${FLOW_MAX_SCENES_TOTAL_BYTES}) exceeded" }
+    }
+    let key: str = scene.id.clone()
+    state.scenes.insert(move key, move scene)
+}
+
+/// Removes a Scene by ID.
+pub fn flow_remove_scene(mut state: FlowState, scene_id: str) -> Scene fails { FlowError } {
+    match state.scenes.remove(scene_id) {
+        .Some(scene) => move scene
+        .None => fail .SceneNotFound { id: scene_id.clone() }
+    }
+}
+
+/// Reads 8 big-endian bytes starting at offset from a 32-byte digest into a u64.
+priv fn fl_be_u64(digest: [u8; 32], offset: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = (acc << 8u64) | digest[offset + i].to_u64()
+    }
+    acc
+}
+
+/// Derives a deterministic EventId for one scene activation from its ID, parent causality, and sequence.
+priv fn fl_derive_scene_event_id(
+    scene_id: str,
+    causality: wrath_core.Causality,
+    seq: u64,
+) -> wrath_core.EventId {
+    let parent_ev: str = match causality.caused_by {
+        .Some(ev) => wrath_core.uuid_to_hex(ev.id)
+        .None => "none"
+    }
+    let corr_hex: str = match causality.correlation_id {
+        .Some(c) => wrath_core.uuid_to_hex(c.id)
+        .None => "none"
+    }
+    let hop: u16 = causality.hop_count
+    let seed: str = "wrath_flow.scene:${seq}:${hop}:${parent_ev}:${corr_hex}:${scene_id}"
+    let digest: [u8; 32] = std.crypto.sha256(seed)
+    wrath_core.EventId {
+        id: wrath_core.uuid_new(fl_be_u64(digest, 0u64), fl_be_u64(digest, 8u64))
+    }
+}
+
+/// Returns true if scene_id has already been activated within correlation_id.
+priv fn fl_has_scene_activation(
+    active: Vec<SceneActivation>,
+    correlation_id: wrath_core.CorrelationId,
+    scene_id: str,
+) -> bool {
+    for rec in active {
+        if rec.correlation_id == correlation_id && rec.scene_id == scene_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Records (correlation_id, scene_id) in state.active_scenes with bounded FIFO eviction.
+priv fn fl_record_scene_activation(
+    mut state: FlowState,
+    correlation_id: wrath_core.CorrelationId,
+    scene_id: str,
+) {
+    if state.max_active_scenes == 0u64 {
+        state.active_scenes.clear()
+        return
+    }
+    while state.active_scenes.len() >= state.max_active_scenes {
+        match state.active_scenes.try_remove(0u64) {
+            .Some(_) => {}
+            .None => break
+        }
+    }
+    state.active_scenes.push(SceneActivation {
+        correlation_id: correlation_id
+        scene_id: scene_id.clone()
+    })
+}
+
+/// Expands a scene into FlowAction.Request commands, advancing causality via next_causality
+/// and rejecting re-entrant activation of the same scene within one correlation.
+pub fn flow_activate_scene(
+    mut state: FlowState,
+    scene_id: str,
+    causality: wrath_core.Causality,
+) -> FlowRunResult fails { FlowError } {
+    let scene: Scene = match state.scenes.get_cloned(scene_id) {
+        .Some(s) => s
+        .None => fail .SceneNotFound { id: scene_id.clone() }
+    }
+    if causality.correlation_id is .Some(corr) {
+        if fl_has_scene_activation(state.active_scenes, corr, scene_id) {
+            fail .SceneCycle { scene_id: scene_id.clone() }
+        }
+    }
+    let next_seq: u64 = std.u64.saturating_add(state.scene_activation_seq, 1u64)
+    let activation_id: wrath_core.EventId = fl_derive_scene_event_id(scene_id, causality, next_seq)
+    let eff_corr: wrath_core.CorrelationId = match causality.correlation_id {
+        .Some(c) => c
+        .None => wrath_core.CorrelationId { id: activation_id.id }
+    }
+    let corr_opt: Option<wrath_core.CorrelationId> = Option<wrath_core.CorrelationId>.Some(eff_corr)
+    let extra_taint: wrath_core.Taint = wrath_core.merge_taint(
+        scene.creator_taint,
+        fl_taint_from_provenance_json(scene.capture_provenance_json),
+    )
+    for member in scene.members {
+        extra_taint = wrath_core.merge_taint(extra_taint, member.provenance_taint)
+        extra_taint = wrath_core.merge_taint(extra_taint, fl_taint_from_provenance_json(member.provenance_json))
+    }
+    let child_causality: wrath_core.Causality = try {
+        wrath_core.next_causality(
+            causality,
+            activation_id,
+            corr_opt,
+            extra_taint,
+        )?
+    } catch {
+        wrath_core.CoreError.HopLimitExceeded { hops, max_hops: lim } => {
+            fail .HopLimitExceeded { hops: hops, max_hops: lim }
+        }
+        err => {
+            fail .InvalidCondition { detail: "next_causality failed: ${err}" }
+        }
+    }
+    state.scene_activation_seq = next_seq
+    fl_record_scene_activation(mut state, eff_corr, scene_id)
+
+    let actions: Vec<FlowAction> = Vec.with_capacity<FlowAction>(scene.members.len())
+    let action_causalities: Vec<wrath_core.Causality> = Vec.with_capacity<wrath_core.Causality>(scene.members.len())
+    for member in scene.members {
+        actions.push(FlowAction.Request {
+            path: member.path.clone()
+            schema: member.schema.clone()
+            payload_json: member.payload_json.clone()
+        })
+        action_causalities.push(child_causality.clone())
+    }
+    let n_actions: u64 = actions.len()
+    let rem_budget: u64 = if n_actions >= FLOW_MAX_ACTIONS_PER_ROOT { 0u64 } else { FLOW_MAX_ACTIONS_PER_ROOT - n_actions }
+    FlowRunResult {
+        matched_rule_ids: Vec.new<str>()
+        emitted_actions: move actions
+        causality: move child_causality
+        diagnostics: Vec.new<DiagEntry>()
+        action_causalities: move action_causalities
+        remaining_budget: rem_budget
+    }
+}

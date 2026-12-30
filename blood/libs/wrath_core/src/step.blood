@@ -1,0 +1,1771 @@
+namespace wrath_core
+
+priv const KT_DEFAULT_MAX_HOPS: u16 = 16u16
+priv const KT_MAX_CHANGE_ENTRIES: u64 = 1024u64
+priv const KT_DEFAULT_WINDOW_NS: i64 = 60000000000i64
+priv const KT_MAX_PENDING_APPROVALS_GLOBAL: u64 = 64u64
+priv const KT_MAX_PENDING_APPROVALS_PER_PRINCIPAL: u64 = 16u64
+
+@derive(Copy)
+priv struct KtGrantMatch {
+    grant_id: Uuid128
+    max_per_window: Option<u32>
+    window_ns: Option<i64>
+    payload_ok: bool
+    max_hops: Option<u16>
+}
+
+@derive(Copy)
+priv struct KtSchemaMeta {
+    retention: wrath_traits.Retention
+    is_critical: bool
+    untrusted_origin: bool
+}
+
+@derive(Copy)
+priv struct KtResolvedCausality {
+    hop_count: u16
+    taint: Taint
+}
+
+/// Sole pure deterministic transition entry point for the Wrath kernel.
+pub fn step(mut state: KernelState, input: KernelInput, now_ns: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let snapshot = state.clone()
+    let now = clock_advance(mut state.clock, now_ns)
+    try {
+        kt_dispatch(mut state, input, now)?
+    } catch {
+        err => {
+            state = snapshot
+            fail err
+        }
+    }
+}
+
+/// Produces a deterministic StateSummary snapshot of kernel counters and hash.
+/// The canonical SHA-256 digest (`wrath-state-v2`) covers every transition-relevant field of
+/// `KernelState`: identity IDs, all sorted maps, full retained events, causality and correlation
+/// ring capacities/FIFO orders/members/hops, sorted rate-limiter buckets, and change ledger entries.
+pub fn summarize_state(state: KernelState) -> StateSummary {
+    let schema_count = state.schemas.entries.len()
+    let thing_count = state.paths.by_id.len()
+    let principal_count = state.principals.len()
+    let grant_count = state.grants.by_id.len()
+    let route_count = state.routes.len()
+    let retained_count = state.retained.len()
+    let pending_request_count = state.pending_requests.len()
+    let pending_approval_count = state.pending_approvals.len()
+    let last_ns = state.clock.last_ns
+    let idgen_hex = uuid_to_hex(state.ids.state)
+    let change_seq = state.changes.seq
+
+    let acc = std.text.with_capacity(1024u64)
+    acc.push("wrath-state-v2\n")
+    kt_hash_str(mut acc, uuid_to_hex(state.bus_id.id))
+    kt_hash_str(mut acc, uuid_to_hex(state.system_thing_id.id))
+    kt_hash_u64(mut acc, schema_count)
+    kt_hash_u64(mut acc, thing_count)
+    kt_hash_u64(mut acc, principal_count)
+    kt_hash_u64(mut acc, grant_count)
+    kt_hash_u64(mut acc, route_count)
+    kt_hash_u64(mut acc, retained_count)
+    kt_hash_u64(mut acc, pending_request_count)
+    kt_hash_u64(mut acc, pending_approval_count)
+    kt_hash_i64(mut acc, last_ns)
+    kt_hash_str(mut acc, idgen_hex)
+    kt_hash_u64(mut acc, change_seq)
+    kt_hash_maps(state, mut acc)
+    kt_hash_history(state, mut acc)
+
+    let digest: [u8; 32] = std.crypto.sha256(acc)
+    StateSummary {
+        schema_count: schema_count
+        thing_count: thing_count
+        principal_count: principal_count
+        grant_count: grant_count
+        route_count: route_count
+        retained_count: retained_count
+        pending_request_count: pending_request_count
+        pending_approval_count: pending_approval_count
+        last_ns: last_ns
+        idgen_hex: idgen_hex
+        change_seq: change_seq
+        state_hash_hex: std.enc.hex_32(digest)
+    }
+}
+
+priv fn kt_hash_str(mut acc: str, s: str) {
+    std.text.push_u64(mut acc, s.len())
+    acc.push(":")
+    acc.push(s)
+    acc.push("\n")
+}
+
+priv fn kt_hash_u64(mut acc: str, v: u64) {
+    std.text.push_u64(mut acc, v)
+    acc.push("\n")
+}
+
+priv fn kt_hash_i64(mut acc: str, v: i64) {
+    std.text.push_i64(mut acc, v)
+    acc.push("\n")
+}
+
+priv fn kt_hash_maps(state: KernelState, mut acc: str) {
+    acc.push("[schemas]\n")
+    kt_hash_u64(mut acc, state.schemas.entries.len())
+    state.schemas.entries.for_each(|k: SchemaName, v: SchemaEntry| {
+        kt_hash_str(mut acc, schema_name_text(k))
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+    acc.push("[things]\n")
+    kt_hash_u64(mut acc, state.paths.by_id.len())
+    state.paths.by_id.for_each(|k: ThingId, v: ThingRecord| {
+        kt_hash_str(mut acc, uuid_to_hex(k.id))
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+    acc.push("[paths_by_path]\n")
+    kt_hash_u64(mut acc, state.paths.by_path.len())
+    state.paths.by_path.for_each(|k: ThingPath, v: ThingId| {
+        kt_hash_str(mut acc, k.raw)
+        kt_hash_str(mut acc, uuid_to_hex(v.id))
+    })
+    acc.push("[principals]\n")
+    kt_hash_u64(mut acc, state.principals.len())
+    state.principals.for_each(|k: str, v: Principal| {
+        kt_hash_str(mut acc, k)
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+    acc.push("[grants]\n")
+    kt_hash_u64(mut acc, state.grants.by_id.len())
+    state.grants.by_id.for_each(|k: Uuid128, v: Grant| {
+        kt_hash_str(mut acc, uuid_to_hex(k))
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+    acc.push("[routes]\n")
+    kt_hash_u64(mut acc, state.routes.len())
+    state.routes.for_each(|k: RouteId, v: Route| {
+        kt_hash_str(mut acc, uuid_to_hex(k.id))
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+    acc.push("[retained]\n")
+    kt_hash_u64(mut acc, state.retained.len())
+    state.retained.for_each(|k: RetainedKey, v: Event| {
+        kt_hash_str(mut acc, k.path.raw)
+        kt_hash_str(mut acc, schema_name_text(k.schema))
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+    acc.push("[pending_requests]\n")
+    kt_hash_u64(mut acc, state.pending_requests.len())
+    state.pending_requests.for_each(|k: CorrelationId, v: PendingRequest| {
+        kt_hash_str(mut acc, uuid_to_hex(k.id))
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+    acc.push("[pending_approvals]\n")
+    kt_hash_u64(mut acc, state.pending_approvals.len())
+    state.pending_approvals.for_each(|k: Uuid128, v: PendingApproval| {
+        kt_hash_str(mut acc, uuid_to_hex(k))
+        kt_hash_str(mut acc, std.json.encode(v))
+    })
+}
+
+priv fn kt_hash_history(state: KernelState, mut acc: str) {
+    acc.push("[causality]\n")
+    kt_hash_u64(mut acc, state.causality.cap)
+    kt_hash_u64(mut acc, state.causality.order.len())
+    for eid in state.causality.order {
+        kt_hash_str(mut acc, uuid_to_hex(eid.id))
+    }
+    kt_hash_u64(mut acc, state.causality.members.len())
+    state.causality.members.for_each(|eid: EventId| {
+        kt_hash_str(mut acc, uuid_to_hex(eid.id))
+    })
+    kt_hash_u64(mut acc, state.causality.hops.len())
+    state.causality.hops.for_each(|eid: EventId, hop: u16| {
+        kt_hash_str(mut acc, uuid_to_hex(eid.id))
+        kt_hash_u64(mut acc, hop.to_u64())
+    })
+    kt_hash_u64(mut acc, state.causality.taints.len())
+    state.causality.taints.for_each(|eid: EventId, taint: Taint| {
+        kt_hash_str(mut acc, uuid_to_hex(eid.id))
+        kt_hash_str(mut acc, std.json.encode(taint))
+    })
+    acc.push("[seen_correlations]\n")
+    kt_hash_u64(mut acc, state.seen_correlations.cap)
+    kt_hash_u64(mut acc, state.seen_correlations.order.len())
+    for cid in state.seen_correlations.order {
+        kt_hash_str(mut acc, uuid_to_hex(cid.id))
+    }
+    kt_hash_u64(mut acc, state.seen_correlations.members.len())
+    state.seen_correlations.members.for_each(|cid: CorrelationId| {
+        kt_hash_str(mut acc, uuid_to_hex(cid.id))
+    })
+    acc.push("[rate_limiter]\n")
+    kt_hash_u64(mut acc, state.rate_limiter.buckets.len())
+    state.rate_limiter.buckets.for_each(|gid: Uuid128, bucket: RateBucket| {
+        kt_hash_str(mut acc, uuid_to_hex(gid))
+        kt_hash_i64(mut acc, bucket.window_start_ns)
+        kt_hash_u64(mut acc, bucket.count.to_u64())
+    })
+    acc.push("[changes]\n")
+    kt_hash_u64(mut acc, state.changes.entries.len())
+    for entry in state.changes.entries {
+        kt_hash_str(mut acc, std.json.encode(entry))
+    }
+}
+
+priv fn kt_dispatch(mut state: KernelState, input: KernelInput, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    match input {
+        KernelInput.RegisterPrincipal { principal } => kt_register_principal(mut state, principal, now)?
+        KernelInput.RegisterPolicyPrincipal { principal } => kt_register_policy_principal(mut state, principal, now)?
+        KernelInput.UnregisterPolicyPrincipal { principal_id } => kt_unregister_policy_principal(mut state, principal_id, now)?
+        KernelInput.SetPolicyActive { principal_id, active } => kt_set_policy_active(mut state, principal_id, active, now)?
+        KernelInput.AllowReadingNewCritical { principal_id, allow } => kt_allow_reading_new_critical(mut state, principal_id, allow, now)?
+        KernelInput.SetCriticalRule { schema, critical } => kt_set_critical_rule(mut state, schema, critical, now)?
+        KernelInput.AddGrant { grant } => kt_add_grant(mut state, grant, now)?
+        KernelInput.AddGrantAs { actor_id, grant } => kt_add_grant_as(mut state, actor_id, grant, now)?
+        KernelInput.RevokeGrant { actor_id, grant_id } => kt_revoke_grant(mut state, actor_id, grant_id, now)?
+        KernelInput.RevokeAllForPrincipal { actor_id, principal_id } => kt_revoke_all_for_principal(mut state, actor_id, principal_id, now)?
+        KernelInput.AddRevokingDeny { actor_id, grant } => kt_add_revoking_deny(mut state, actor_id, grant, now)?
+        KernelInput.Delegate { actor_id, parent_grant_id, grant } => kt_delegate(mut state, actor_id, parent_grant_id, grant, now)?
+        KernelInput.RegisterSchema { actor_id, entry } => kt_register_schema(mut state, actor_id, entry, now)?
+        KernelInput.MountThing { actor_id, owner_id, path, thing_id, schemas_emitted, schemas_accepted } => kt_mount_thing(
+            mut state,
+            actor_id,
+            owner_id,
+            path,
+            thing_id,
+            schemas_emitted,
+            schemas_accepted,
+            now,
+        )?
+        KernelInput.MountAlias { actor_id, thing_id, alias } => kt_mount_alias(mut state, actor_id, thing_id, alias, now)?
+        KernelInput.RenamePath { actor_id, old_path, new_path } => kt_rename_path(mut state, actor_id, old_path, new_path, now)?
+        KernelInput.Unmount { actor_id, path } => kt_unmount(mut state, actor_id, path, now)?
+        KernelInput.UnmountOwnedBy { actor_id, owner_id } => kt_unmount_owned_by(mut state, actor_id, owner_id, now)?
+        KernelInput.ReplaceHardware { actor_id, old_thing_id, new_thing_id } => kt_replace_hardware(mut state, actor_id, old_thing_id, new_thing_id, now)?
+        KernelInput.Subscribe { subscriber_id, path_glob, schema, include_retained } => kt_subscribe(mut state, subscriber_id, path_glob, schema, include_retained, now)?
+        KernelInput.Unsubscribe { subscriber_id, route_id } => kt_unsubscribe(mut state, subscriber_id, route_id, now)?
+        KernelInput.Emit { actor_id, path, schema, payload_json, payload_hash_hex, causality } => kt_emit(
+            mut state,
+            actor_id,
+            path,
+            schema,
+            payload_json,
+            payload_hash_hex,
+            causality,
+            now,
+        )?
+        KernelInput.PhysicalControl { actor_id, path, schema, payload_json, payload_hash_hex } => kt_physical_control(
+            mut state,
+            actor_id,
+            path,
+            schema,
+            payload_json,
+            payload_hash_hex,
+            now,
+        )?
+        KernelInput.RequestApproval { actor_id, path, schema, payload_json, reason, ttl_ns } => kt_request_approval(
+            mut state,
+            actor_id,
+            path,
+            schema,
+            payload_json,
+            reason,
+            Taint.Clean,
+            ttl_ns,
+            now,
+        )?
+        KernelInput.Request { actor_id, path, schema, payload_json, payload_hash_hex, causality, ttl_ns } => kt_request(
+            mut state,
+            actor_id,
+            path,
+            schema,
+            payload_json,
+            payload_hash_hex,
+            causality,
+            ttl_ns,
+            now,
+        )?
+        KernelInput.RequestForCaller { actor_id, caller_id, path, schema, payload_json, payload_hash_hex, causality, ttl_ns } => kt_request_for_caller(
+            mut state,
+            actor_id,
+            caller_id,
+            path,
+            schema,
+            payload_json,
+            payload_hash_hex,
+            causality,
+            ttl_ns,
+            now,
+        )?
+        KernelInput.AllowActingForCallers { actor_id, principal_id, allow } => kt_allow_acting_for_callers(mut state, actor_id, principal_id, allow, now)?
+        KernelInput.SubmitApproval { approver_id, approval_id, approved, detail } => kt_submit_approval(mut state, approver_id, approval_id, approved, detail, now)?
+        KernelInput.Tick => kt_tick(mut state, now)
+    }
+}
+
+priv fn kt_record_change(mut state: KernelState, now_ns: i64, kind: str, detail: str) {
+    state.changes.seq += 1u64
+    state.changes.entries.push(ChangeEntry {
+        seq: state.changes.seq
+        timestamp_ns: now_ns
+        kind: kind.clone()
+        detail: detail.clone()
+    })
+    if state.changes.entries.len() > KT_MAX_CHANGE_ENTRIES {
+        state.changes.entries.drop_front(1u64)
+    }
+}
+
+priv fn kt_deadline_ns(now_ns: i64, ttl_ns: i64) -> i64 {
+    if ttl_ns <= 0i64 {
+        now_ns
+    } else if now_ns > std.i64.MAX - ttl_ns {
+        std.i64.MAX
+    } else {
+        now_ns + ttl_ns
+    }
+}
+
+priv fn kt_get_principal(state: KernelState, id: str) -> Principal fails { CoreError } {
+    match state.principals.get_cloned(id) {
+        .Some(p) => p
+        .None => fail .UnknownPrincipal { id: id.clone() }
+    }
+}
+
+priv fn kt_get_principal_kind(state: KernelState, id: str) -> PrincipalKind fails { CoreError } {
+    match state.principals.get_view(id) {
+        .Some(p) => p.kind
+        .None => fail .UnknownPrincipal { id: id.clone() }
+    }
+}
+
+priv fn kt_is_active_policy(p: Principal) -> bool {
+    p.kind == PrincipalKind.Policy && p.policy_active
+}
+
+priv fn kt_require_system(state: KernelState, actor_id: str, action: BusAction) fails { CoreError } {
+    let kind = kt_get_principal_kind(state, actor_id)?
+    if kind != PrincipalKind.System {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: action }
+    }
+}
+
+priv fn kt_require_system_or_policy(state: KernelState, actor_id: str, action: BusAction) fails { CoreError } {
+    let p = kt_get_principal(state, actor_id)?
+    if !principal_is_system(p) && !kt_is_active_policy(p) {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: action }
+    }
+}
+
+/// Rejects self-elevation and non-System grant mutations targeting System, Policy, or root principals.
+priv fn kt_check_grant_mutation_allowed(
+    state: KernelState,
+    actor: Principal,
+    target_id: str,
+) fails { CoreError } {
+    if principal_is_system(actor) {
+        return ()
+    }
+    if target_id == actor.id || target_id == "api:bearer" || target_id == "/principals/root" {
+        fail .PermissionDenied { principal_id: actor.id.clone(), action: BusAction.Admin }
+    }
+    if state.principals.get_view(target_id) is .Some(target) {
+        if target.kind == PrincipalKind.System || target.kind == PrincipalKind.Policy {
+            fail .PermissionDenied { principal_id: actor.id.clone(), action: BusAction.Admin }
+        }
+    }
+}
+
+priv fn kt_has_system_principal(state: KernelState) -> bool {
+    let found = false
+    state.principals.for_each(|_id: str, p: Principal| {
+        if !found && p.kind == PrincipalKind.System {
+            found = true
+        }
+    })
+    found
+}
+
+priv fn kt_require_system_bootstrapped(state: KernelState, action: BusAction) fails { CoreError } {
+    if !kt_has_system_principal(state) {
+        fail .PermissionDenied { principal_id: "", action: action }
+    }
+}
+
+priv fn kt_schema_family_is_critical(schemas: SchemaState, name: str) -> bool {
+    let found = false
+    schemas.entries.for_each(|_k: SchemaName, e: SchemaEntry| {
+        if !found && e.schema.name == name && e.safety == wrath_traits.SafetyClass.Critical {
+            found = true
+        }
+    })
+    found
+}
+
+priv fn kt_has_protected_deny_in_subtree(grants: GrantState, root_id: Uuid128, actor_id: str) -> bool {
+    let seen: std.BTreeSet<Uuid128> = std.BTreeSet.new<Uuid128>()
+    let _ = seen.insert(root_id)
+    let changed = true
+    while changed {
+        changed = false
+        grants.by_id.for_each(|id: Uuid128, g: Grant| {
+            if !seen.contains(id) {
+                if g.parent_grant is .Some(pid) && seen.contains(pid) {
+                    let _ = seen.insert(id)
+                    changed = true
+                }
+            }
+        })
+    }
+    let blocked = false
+    grants.by_id.for_each(|id: Uuid128, g: Grant| {
+        if !blocked && seen.contains(id) && g.effect != GrantEffect.Allow && g.issued_by != actor_id {
+            blocked = true
+        }
+    })
+    blocked
+}
+
+priv fn kt_get_schema_meta(state: KernelState, schema: SchemaName) -> KtSchemaMeta fails { CoreError } {
+    match schema_get(state.schemas, schema) {
+        .Some(entry) => KtSchemaMeta {
+            retention: entry.retention
+            is_critical: entry.safety == wrath_traits.SafetyClass.Critical
+            untrusted_origin: entry.untrusted_origin
+        }
+        .None => fail .UnknownSchema { tag: schema_name_text(schema) }
+    }
+}
+
+priv fn kt_resolve_thing_id_or_system(state: KernelState, path: ThingPath) -> ThingId {
+    match path_get(state.paths, path) {
+        .Some(rec) => rec.thing_id
+        .None => state.system_thing_id
+    }
+}
+
+priv fn kt_principal_base_taint(kind: PrincipalKind) -> Taint {
+    match kind {
+        PrincipalKind.System => Taint.Clean
+        PrincipalKind.Policy => Taint.Clean
+        PrincipalKind.Adapter => Taint.Clean
+        PrincipalKind.Human => Taint.Clean
+        PrincipalKind.Client => Taint.UserPrompted
+        PrincipalKind.Llm => Taint.LlmGenerated
+        PrincipalKind.Plugin => Taint.ExternalUntrusted
+    }
+}
+
+priv fn kt_lookup_parent_causality(state: KernelState, cause_id: EventId) -> (Option<u16>, Option<Taint>) {
+    let hop: Option<u16> = causality_ring_hop(state.causality, cause_id)
+    let taint: Option<Taint> = ks_causality_ring_taint(state.causality, cause_id)
+    if hop is .Some(_) && taint is .Some(_) {
+        return (hop, taint)
+    }
+    state.retained.for_each(|_k: RetainedKey, ev: Event| {
+        if ev.id == cause_id {
+            if hop is .None {
+                hop = Option<u16>.Some(ev.causality.hop_count)
+            }
+            if taint is .None {
+                taint = Option<Taint>.Some(ev.causality.taint)
+            }
+        }
+    })
+    (hop, taint)
+}
+
+/// Computes authoritative hop_count and taint for an incoming event.
+/// Callers can never lower hop_count below parent_hop + 1 (or 1 when parent is unknown/evicted),
+/// and can never lower taint below max(principal base taint, parent taint, schema taint).
+priv fn kt_resolve_causality(
+    state: KernelState,
+    causality: Causality,
+    base_taint: Taint,
+    untrusted_schema: bool,
+) -> KtResolvedCausality fails { CoreError } {
+    check_causality(causality, KT_DEFAULT_MAX_HOPS)?
+    let eff_hop: u16 = causality.hop_count
+    let parent_taint: Taint = Taint.Clean
+    if causality.caused_by is .Some(cause_id) {
+        let (parent_hop_opt, parent_taint_opt) = kt_lookup_parent_causality(state, cause_id)
+        match parent_hop_opt {
+            .Some(parent_hop) => {
+                if parent_hop >= KT_DEFAULT_MAX_HOPS {
+                    let next_h: u16 = if parent_hop == 65535u16 { 65535u16 } else { parent_hop + 1u16 }
+                    fail .HopLimitExceeded { hops: next_h, max_hops: KT_DEFAULT_MAX_HOPS }
+                }
+                if causality.hop_count <= parent_hop {
+                    fail .CausalityCycle { event_id: cause_id }
+                }
+                let min_hop: u16 = parent_hop + 1u16
+                eff_hop = if causality.hop_count > min_hop { causality.hop_count } else { min_hop }
+            }
+            .None => {
+                if causality.hop_count == 0u16 {
+                    fail .CausalityCycle { event_id: cause_id }
+                }
+            }
+        }
+        parent_taint = match parent_taint_opt {
+            .Some(pt) => pt
+            .None => Taint.ExternalUntrusted
+        }
+    }
+    let schema_taint = if untrusted_schema { Taint.ExternalUntrusted } else { Taint.Clean }
+    let kernel_floor = merge_taint(merge_taint(base_taint, parent_taint), schema_taint)
+    let eff_taint = merge_taint(kernel_floor, causality.taint)
+    KtResolvedCausality {
+        hop_count: eff_hop
+        taint: eff_taint
+    }
+}
+
+priv fn kt_check_new_event_id(
+    state: KernelState,
+    eid: EventId,
+    causality: Causality,
+) fails { CoreError } {
+    if causality.caused_by is .Some(cause_id) && cause_id == eid {
+        fail .CausalityCycle { event_id: eid }
+    }
+    if causality_ring_contains(state.causality, eid) {
+        fail .CausalityCycle { event_id: eid }
+    }
+}
+
+priv fn kt_authorize_event(
+    mut state: KernelState,
+    principal_id: str,
+    action: BusAction,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_hash_hex: str,
+    hop_count: u16,
+    taint: Taint,
+    now_ns: i64,
+) fails { CoreError } {
+    let effect = grant_evaluate(state.grants, principal_id, action, path, schema, taint, now_ns)
+    match effect {
+        GrantEffect.Deny => fail .PermissionDenied { principal_id: principal_id.clone(), action: action }
+        GrantEffect.Ask => fail .ApprovalRequired { path: path.raw.clone(), schema: schema_name_text(schema) }
+        GrantEffect.Allow => ()
+    }
+    let untrusted = taint_is_untrusted(taint)
+    let candidates = Vec.new<KtGrantMatch>()
+    let any_deny_tainted_llm = false
+    state.grants.by_id.for_each(|gid: Uuid128, g: Grant| {
+        if g.effect == GrantEffect.Allow && g.principal_id == principal_id && g.action == action {
+            let active = match g.expires_at_ns {
+                .Some(exp) => exp > now_ns
+                .None => true
+            }
+            if active && glob_matches(g.path, path) && schema_pattern_matches(g.schema, schema) {
+                if g.constraints.deny_tainted_llm && taint == Taint.ExternalUntrusted {
+                    any_deny_tainted_llm = true
+                }
+                let taint_ok = !(g.constraints.deny_tainted && untrusted)
+                    && !(g.constraints.deny_tainted_llm && taint == Taint.ExternalUntrusted)
+                if taint_ok {
+                    let payload_ok = match g.constraints.payload_hash_hex {
+                        .Some(expected) => expected == payload_hash_hex
+                        .None => true
+                    }
+                    candidates.push(KtGrantMatch {
+                        grant_id: gid
+                        max_per_window: g.constraints.max_per_window
+                        window_ns: g.constraints.window_ns
+                        payload_ok: payload_ok
+                        max_hops: g.constraints.max_hops
+                    })
+                }
+            }
+        }
+    })
+    if any_deny_tainted_llm {
+        fail .PermissionDenied { principal_id: principal_id.clone(), action: action }
+    }
+    let any_payload_ok = false
+    let min_hops: Option<u16> = Option<u16>.None
+    for i in 0u64..candidates.len() {
+        if candidates.get_view(i) is .Some(c) {
+            if c.payload_ok {
+                any_payload_ok = true
+                if c.max_hops is .Some(mh) {
+                    min_hops = match min_hops {
+                        .None => .Some(mh)
+                        .Some(prev) => if mh < prev { .Some(mh) } else { .Some(prev) }
+                    }
+                }
+            }
+        }
+    }
+    if !any_payload_ok {
+        fail .PermissionDenied { principal_id: principal_id.clone(), action: action }
+    }
+    if min_hops is .Some(limit) {
+        if hop_count > limit {
+            fail .HopLimitExceeded { hops: hop_count, max_hops: limit }
+        }
+    }
+    for i in 0u64..candidates.len() {
+        if candidates.get_cloned(i) is .Some(chosen) {
+            if chosen.payload_ok {
+                if chosen.max_per_window is .Some(max_pw) {
+                    let win_ns = match chosen.window_ns {
+                        .Some(w) => w
+                        .None => KT_DEFAULT_WINDOW_NS
+                    }
+                    if !rate_limiter_allow(mut state.rate_limiter, chosen.grant_id, max_pw, win_ns, now_ns) {
+                        fail .RateLimited { grant_id: chosen.grant_id }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn kt_check_pattern_grant(
+    principals: std.BTreeMap<str, Principal>,
+    grants: GrantState,
+    principal_id: str,
+    action: BusAction,
+    path_glob: PathGlob,
+    schema: SchemaPattern,
+    now_ns: i64,
+) -> bool {
+    if !principals.contains(principal_id) {
+        return false
+    }
+    let has_deny = false
+    let has_allow = false
+    grants.by_id.for_each(|_gid: Uuid128, g: Grant| {
+        if g.principal_id == principal_id && g.action == action {
+            let active = match g.expires_at_ns {
+                .Some(exp) => exp > now_ns
+                .None => true
+            }
+            if active && glob_is_subset(path_glob, g.path) && schema_pattern_is_subset(schema, g.schema) {
+                if g.effect == GrantEffect.Deny {
+                    has_deny = true
+                } else if g.effect == GrantEffect.Allow {
+                    has_allow = true
+                }
+            }
+        }
+    })
+    has_allow && !has_deny
+}
+
+priv fn kt_check_mount_grant(
+    state: KernelState,
+    actor_id: str,
+    path: ThingPath,
+    schemas_emitted: Vec<SchemaName>,
+    schemas_accepted: Vec<SchemaName>,
+    now_ns: i64,
+) fails { CoreError } {
+    if schemas_emitted.len() == 0u64 && schemas_accepted.len() == 0u64 {
+        let probe = SchemaName { name: "mount", major: 1u16 }
+        if grant_evaluate(state.grants, actor_id, BusAction.Mount, path, probe, Taint.Clean, now_ns) != GrantEffect.Allow {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+        }
+        return ()
+    }
+    for s in schemas_emitted {
+        if grant_evaluate(state.grants, actor_id, BusAction.Mount, path, s, Taint.Clean, now_ns) != GrantEffect.Allow {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+        }
+    }
+    for s in schemas_accepted {
+        if grant_evaluate(state.grants, actor_id, BusAction.Mount, path, s, Taint.Clean, now_ns) != GrantEffect.Allow {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+        }
+    }
+}
+
+priv fn kt_remove_retained_for_record(mut state: KernelState, rec: ThingRecord) {
+    let keys = Vec.new<RetainedKey>()
+    state.retained.for_each(|k: RetainedKey, _ev: Event| {
+        let matches = k.path == rec.path
+        if !matches {
+            for alias in rec.aliases {
+                if k.path == alias {
+                    matches = true
+                }
+            }
+        }
+        if matches {
+            keys.push(k.clone())
+        }
+    })
+    for k in keys {
+        let _ = state.retained.remove(k)
+    }
+}
+
+priv fn kt_migrate_retained_path(mut state: KernelState, old_path: ThingPath, new_path: ThingPath) {
+    let keys = Vec.new<RetainedKey>()
+    state.retained.for_each(|k: RetainedKey, _ev: Event| {
+        if k.path == old_path {
+            keys.push(k.clone())
+        }
+    })
+    for k in keys {
+        if state.retained.remove(k) is .Some(ev) {
+            let moved = move ev
+            moved.path = new_path.clone()
+            let next_key = RetainedKey {
+                path: new_path.clone()
+                schema: moved.schema.clone()
+            }
+            state.retained.insert(move next_key, move moved)
+        }
+    }
+}
+
+priv fn kt_remove_retained_for_thing(mut state: KernelState, thing_id: ThingId) {
+    let keys = Vec.new<RetainedKey>()
+    state.retained.for_each(|k: RetainedKey, ev: Event| {
+        if ev.thing_id == thing_id {
+            keys.push(k.clone())
+        }
+    })
+    for k in keys {
+        let _ = state.retained.remove(k)
+    }
+}
+
+priv fn kt_remove_routes_for_principal(mut state: KernelState, subscriber_id: str) {
+    let ids = Vec.new<RouteId>()
+    state.routes.for_each(|rid: RouteId, r: Route| {
+        if r.subscriber_id == subscriber_id {
+            ids.push(rid)
+        }
+    })
+    for rid in ids {
+        let _ = state.routes.remove(rid)
+    }
+}
+
+priv fn kt_register_principal(mut state: KernelState, principal: Principal, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    validate_principal_id(principal.id)?
+    if state.principals.contains(principal.id) {
+        fail .DuplicatePrincipal { id: principal.id.clone() }
+    }
+    if principal.allow_acting_for || principal.kind == PrincipalKind.Policy {
+        fail .PermissionDenied { principal_id: principal.id.clone(), action: BusAction.Admin }
+    }
+    if principal.kind == PrincipalKind.System && !state.principals.is_empty() {
+        fail .PermissionDenied { principal_id: principal.id.clone(), action: BusAction.Admin }
+    }
+    let pid = principal.id.clone()
+    state.principals.insert(principal.id.clone(), principal.clone())
+    kt_record_change(mut state, now, "register_principal", pid)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_register_policy_principal(mut state: KernelState, principal: Principal, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    validate_principal_id(principal.id)?
+    kt_require_system_bootstrapped(state, BusAction.Admin)?
+    if principal.kind != PrincipalKind.Policy || principal.allow_acting_for {
+        fail .PermissionDenied { principal_id: principal.id.clone(), action: BusAction.Admin }
+    }
+    if state.principals.contains(principal.id) {
+        fail .DuplicatePrincipal { id: principal.id.clone() }
+    }
+    let pid = principal.id.clone()
+    state.principals.insert(principal.id.clone(), principal.clone())
+    kt_record_change(mut state, now, "register_policy_principal", pid)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_unregister_policy_principal(mut state: KernelState, principal_id: str, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system_bootstrapped(state, BusAction.Admin)?
+    let kind = kt_get_principal_kind(state, principal_id)?
+    if kind != PrincipalKind.Policy {
+        fail .PermissionDenied { principal_id: principal_id.clone(), action: BusAction.Admin }
+    }
+    let _ = state.principals.remove(principal_id)
+    let _ = grant_revoke_all_for(mut state.grants, principal_id)
+    kt_remove_routes_for_principal(mut state, principal_id)
+    kt_record_change(mut state, now, "unregister_policy_principal", principal_id.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_set_policy_active(mut state: KernelState, principal_id: str, active: bool, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system_bootstrapped(state, BusAction.Admin)?
+    let p = kt_get_principal(state, principal_id)?
+    if p.kind != PrincipalKind.Policy {
+        fail .PermissionDenied { principal_id: principal_id.clone(), action: BusAction.Admin }
+    }
+    p.policy_active = active
+    state.principals.insert(principal_id.clone(), move p)
+    kt_record_change(mut state, now, "set_policy_active", principal_id.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_allow_reading_new_critical(mut state: KernelState, principal_id: str, allow: bool, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system_bootstrapped(state, BusAction.Admin)?
+    let p = kt_get_principal(state, principal_id)?
+    p.allow_new_critical = allow
+    state.principals.insert(principal_id.clone(), move p)
+    kt_record_change(mut state, now, "allow_reading_new_critical", principal_id.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_set_critical_rule(mut state: KernelState, schema: SchemaName, critical: bool, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system_bootstrapped(state, BusAction.Admin)?
+    let tag = schema_name_text(schema)
+    let entry = match state.schemas.entries.get_cloned(schema) {
+        .Some(e) => e
+        .None => fail .UnknownSchema { tag: tag }
+    }
+    entry.safety = if critical {
+        wrath_traits.SafetyClass.Critical
+    } else {
+        wrath_traits.SafetyClass.Standard
+    }
+    state.schemas.entries.insert(schema.clone(), move entry)
+    kt_record_change(mut state, now, "set_critical_rule", tag)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_add_grant(mut state: KernelState, grant: Grant, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system(state, grant.issued_by, BusAction.Admin)?
+    if !state.principals.contains(grant.principal_id) {
+        fail .UnknownPrincipal { id: grant.principal_id.clone() }
+    }
+    let _ = parse_path_glob(grant.path.raw)?
+    let gid_hex = uuid_to_hex(grant.id)
+    grant_add(mut state.grants, grant.clone(), now)?
+    kt_record_change(mut state, now, "add_grant", gid_hex)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_add_grant_as(mut state: KernelState, actor_id: str, grant: Grant, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system_or_policy(state, actor_id, BusAction.Admin)?
+    let actor = kt_get_principal(state, actor_id)?
+    if grant.issued_by != actor_id {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Admin }
+    }
+    if !state.principals.contains(grant.principal_id) {
+        fail .UnknownPrincipal { id: grant.principal_id.clone() }
+    }
+    kt_check_grant_mutation_allowed(state, actor, grant.principal_id)?
+    let _ = parse_path_glob(grant.path.raw)?
+    let gid_hex = uuid_to_hex(grant.id)
+    if grant.parent_grant is .Some(pid) {
+        let parent_holder = match state.grants.by_id.get_cloned(pid) {
+            .Some(p) => p.principal_id.clone()
+            .None => fail .GrantNotFound { grant_id: pid }
+        }
+        if !principal_is_system(actor) && parent_holder != actor_id {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Admin }
+        }
+        grant_delegate(mut state.grants, pid, grant.clone(), now)?
+    } else {
+        grant_add(mut state.grants, grant.clone(), now)?
+    }
+    kt_record_change(mut state, now, "add_grant_as", gid_hex)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_revoke_grant(mut state: KernelState, actor_id: str, grant_id: Uuid128, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let actor = kt_get_principal(state, actor_id)?
+    let existing = match state.grants.by_id.get_cloned(grant_id) {
+        .Some(g) => g
+        .None => fail .GrantNotFound { grant_id: grant_id }
+    }
+    let is_sys = principal_is_system(actor)
+    if !is_sys && actor.kind == PrincipalKind.Policy {
+        kt_check_grant_mutation_allowed(state, actor, existing.principal_id)?
+    }
+    let can_revoke = if existing.effect != GrantEffect.Allow {
+        is_sys || existing.issued_by == actor_id
+    } else {
+        is_sys
+            || kt_is_active_policy(actor)
+            || existing.issued_by == actor_id
+            || existing.principal_id == actor_id
+    }
+    if !can_revoke || (!is_sys && kt_has_protected_deny_in_subtree(state.grants, grant_id, actor_id)) {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Admin }
+    }
+    let _ = grant_revoke(mut state.grants, grant_id)?
+    kt_record_change(mut state, now, "revoke_grant", uuid_to_hex(grant_id))
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_revoke_all_for_principal(mut state: KernelState, actor_id: str, principal_id: str, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let actor = kt_get_principal(state, actor_id)?
+    let is_sys = principal_is_system(actor)
+    if actor_id != principal_id && !is_sys && !kt_is_active_policy(actor) {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Admin }
+    }
+    if !is_sys && actor.kind == PrincipalKind.Policy {
+        kt_check_grant_mutation_allowed(state, actor, principal_id)?
+    }
+    if is_sys {
+        let _ = grant_revoke_all_for(mut state.grants, principal_id)
+    } else {
+        let protected = Vec.new<Grant>()
+        let protected_ids: std.BTreeSet<Uuid128> = std.BTreeSet.new<Uuid128>()
+        state.grants.by_id.for_each(|id: Uuid128, g: Grant| {
+            if g.effect != GrantEffect.Allow && g.issued_by != actor_id {
+                protected.push(g.clone())
+                let _ = protected_ids.insert(id)
+            }
+        })
+        let _ = grant_revoke_all_for(mut state.grants, principal_id)
+        for d in protected {
+            if !state.grants.by_id.contains(d.id) {
+                let kept = d.clone()
+                if kept.parent_grant is .Some(pid) {
+                    if !state.grants.by_id.contains(pid) && !protected_ids.contains(pid) {
+                        kept.parent_grant = Option<Uuid128>.None
+                    }
+                }
+                let kid = kept.id
+                state.grants.by_id.insert(kid, move kept)
+            }
+        }
+    }
+    kt_record_change(mut state, now, "revoke_all_for_principal", principal_id.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_add_revoking_deny(mut state: KernelState, actor_id: str, grant: Grant, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system_or_policy(state, actor_id, BusAction.Admin)?
+    let actor = kt_get_principal(state, actor_id)?
+    if grant.issued_by != actor_id {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Admin }
+    }
+    if !state.principals.contains(grant.principal_id) {
+        fail .UnknownPrincipal { id: grant.principal_id.clone() }
+    }
+    kt_check_grant_mutation_allowed(state, actor, grant.principal_id)?
+    let _ = parse_path_glob(grant.path.raw)?
+    let gid_hex = uuid_to_hex(grant.id)
+    let _ = grant_add_revoking_deny(mut state.grants, grant.clone(), now)?
+    kt_record_change(mut state, now, "add_revoking_deny", gid_hex)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_delegate(mut state: KernelState, actor_id: str, parent_grant_id: Uuid128, grant: Grant, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let actor = kt_get_principal(state, actor_id)?
+    if grant.issued_by != actor_id {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Admin }
+    }
+    if !state.principals.contains(grant.principal_id) {
+        fail .UnknownPrincipal { id: grant.principal_id.clone() }
+    }
+    kt_check_grant_mutation_allowed(state, actor, grant.principal_id)?
+    let parent_holder = match state.grants.by_id.get_cloned(parent_grant_id) {
+        .Some(p) => p.principal_id.clone()
+        .None => fail .GrantNotFound { grant_id: parent_grant_id }
+    }
+    if !principal_is_system(actor) && parent_holder != actor_id {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Admin }
+    }
+    let _ = parse_path_glob(grant.path.raw)?
+    let gid_hex = uuid_to_hex(grant.id)
+    grant_delegate(mut state.grants, parent_grant_id, grant.clone(), now)?
+    kt_record_change(mut state, now, "delegate", gid_hex)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_register_schema(mut state: KernelState, actor_id: str, entry: SchemaEntry, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let tag = schema_name_text(entry.schema)
+    let _ = parse_schema_name(tag)?
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    if actor_kind != PrincipalKind.System {
+        if entry.safety == wrath_traits.SafetyClass.Critical {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.RegisterSchema }
+        }
+        if schema_is_critical(state.schemas, entry.schema) || kt_schema_family_is_critical(state.schemas, entry.schema.name) {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.RegisterSchema }
+        }
+        let probe = ThingPath { raw: "/schema" }
+        if grant_evaluate(state.grants, actor_id, BusAction.RegisterSchema, probe, entry.schema, Taint.Clean, now) != GrantEffect.Allow {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.RegisterSchema }
+        }
+    }
+    schema_register(mut state.schemas, entry.clone())?
+    kt_record_change(mut state, now, "register_schema", tag)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_mount_thing(
+    mut state: KernelState,
+    actor_id: str,
+    owner_id: str,
+    path: ThingPath,
+    thing_id: Option<ThingId>,
+    schemas_emitted: Vec<SchemaName>,
+    schemas_accepted: Vec<SchemaName>,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(path.raw)?
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    if !state.principals.contains(owner_id) {
+        fail .UnknownPrincipal { id: owner_id.clone() }
+    }
+    for s in schemas_emitted {
+        if !schema_exists(state.schemas, s) {
+            fail .UnknownSchema { tag: schema_name_text(s) }
+        }
+    }
+    for s in schemas_accepted {
+        if !schema_exists(state.schemas, s) {
+            fail .UnknownSchema { tag: schema_name_text(s) }
+        }
+    }
+    if actor_kind != PrincipalKind.System {
+        if owner_id != actor_id {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+        }
+        kt_check_mount_grant(state, actor_id, path, schemas_emitted, schemas_accepted, now)?
+    }
+    let tid = match thing_id {
+        .Some(t) => t
+        .None => ThingId { id: idgen_next(mut state.ids) }
+    }
+    let rec = ThingRecord {
+        thing_id: tid
+        owner_id: owner_id.clone()
+        path: path.clone()
+        aliases: Vec.new<ThingPath>()
+        schemas_emitted: schemas_emitted.clone()
+        schemas_accepted: schemas_accepted.clone()
+        mounted_at_ns: now
+    }
+    path_mount(mut state.paths, move rec)?
+    kt_record_change(mut state, now, "mount_thing", path.raw.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_mount_alias(mut state: KernelState, actor_id: str, thing_id: ThingId, alias: ThingPath, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(alias.raw)?
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    let rec = match state.paths.by_id.get_cloned(thing_id) {
+        .Some(r) => r
+        .None => fail .ThingNotFound { thing_id: thing_id }
+    }
+    if actor_kind != PrincipalKind.System {
+        if actor_id != rec.owner_id {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+        }
+        kt_check_mount_grant(state, actor_id, alias, rec.schemas_emitted, rec.schemas_accepted, now)?
+    }
+    path_mount_alias(mut state.paths, thing_id, alias.clone())?
+    kt_record_change(mut state, now, "mount_alias", alias.raw.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_rename_path(mut state: KernelState, actor_id: str, old_path: ThingPath, new_path: ThingPath, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(old_path.raw)?
+    let _ = parse_thing_path(new_path.raw)?
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    let tid = match path_get(state.paths, old_path) {
+        .Some(r) => r.thing_id
+        .None => fail .PathNotFound { path: old_path.raw.clone() }
+    }
+    let rec = match state.paths.by_id.get_cloned(tid) {
+        .Some(r) => r
+        .None => fail .PathNotFound { path: old_path.raw.clone() }
+    }
+    if actor_kind != PrincipalKind.System {
+        if actor_id != rec.owner_id {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+        }
+        kt_check_mount_grant(state, actor_id, new_path, rec.schemas_emitted, rec.schemas_accepted, now)?
+    }
+    path_rename(mut state.paths, old_path.clone(), new_path.clone())?
+    kt_migrate_retained_path(mut state, old_path, new_path)
+    kt_record_change(mut state, now, "rename_path", new_path.raw.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_unmount(mut state: KernelState, actor_id: str, path: ThingPath, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    let tid = match path_get(state.paths, path) {
+        .Some(r) => r.thing_id
+        .None => fail .PathNotFound { path: path.raw.clone() }
+    }
+    let rec = match state.paths.by_id.get_cloned(tid) {
+        .Some(r) => r
+        .None => fail .PathNotFound { path: path.raw.clone() }
+    }
+    if actor_kind != PrincipalKind.System && actor_id != rec.owner_id {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+    }
+    let removed = path_unmount(mut state.paths, path.clone())?
+    kt_remove_retained_for_record(mut state, removed)
+    kt_record_change(mut state, now, "unmount", path.raw.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_unmount_owned_by(mut state: KernelState, actor_id: str, owner_id: str, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    if actor_kind != PrincipalKind.System && actor_id != owner_id {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+    }
+    let removed = path_unmount_owned_by(mut state.paths, owner_id)
+    for rec in removed {
+        kt_remove_retained_for_record(mut state, rec)
+    }
+    kt_record_change(mut state, now, "unmount_owned_by", owner_id.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_replace_hardware(mut state: KernelState, actor_id: str, old_thing_id: ThingId, new_thing_id: ThingId, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    let rec = match state.paths.by_id.get_cloned(old_thing_id) {
+        .Some(r) => r
+        .None => fail .ThingNotFound { thing_id: old_thing_id }
+    }
+    if actor_kind != PrincipalKind.System && actor_id != rec.owner_id {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Mount }
+    }
+    if old_thing_id == new_thing_id {
+        return Vec.new<KernelEffect>()
+    }
+    if state.paths.by_id.contains(new_thing_id) {
+        fail .PathAlreadyMounted { path: rec.path.raw.clone() }
+    }
+    let _ = state.paths.by_id.remove(old_thing_id)
+    state.paths.by_path.insert(rec.path.clone(), new_thing_id)
+    for alias in rec.aliases {
+        state.paths.by_path.insert(alias.clone(), new_thing_id)
+    }
+    kt_remove_retained_for_thing(mut state, old_thing_id)
+    let detail = rec.path.raw.clone()
+    rec.thing_id = new_thing_id
+    state.paths.by_id.insert(new_thing_id, move rec)
+    kt_record_change(mut state, now, "replace_hardware", detail)
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_subscribe(
+    mut state: KernelState,
+    subscriber_id: str,
+    path_glob: PathGlob,
+    schema: SchemaPattern,
+    include_retained: bool,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_path_glob(path_glob.raw)?
+    let subscriber = kt_get_principal(state, subscriber_id)?
+    let is_sys = principal_is_system(subscriber)
+    if !is_sys {
+        if !kt_check_pattern_grant(state.principals, state.grants, subscriber_id, BusAction.Subscribe, path_glob, schema, now) {
+            fail .PermissionDenied { principal_id: subscriber_id.clone(), action: BusAction.Subscribe }
+        }
+    }
+    let rid = RouteId { id: idgen_next(mut state.ids) }
+    let route = Route {
+        id: rid
+        subscriber_id: subscriber_id.clone()
+        path_glob: path_glob.clone()
+        schema: schema.clone()
+    }
+    let effects = Vec.new<KernelEffect>()
+    if include_retained {
+        state.retained.for_each(|_k: RetainedKey, ev: Event| {
+            let is_crit = schema_is_critical(state.schemas, ev.schema)
+            if route_matches(route, ev)
+                && kt_delivery_allows_parts(state.principals, state.schemas, state.grants, subscriber_id, ev, is_crit, false, now)
+            {
+                effects.push(KernelEffect.DeliverEvent {
+                    route_id: rid
+                    event: ev.clone()
+                })
+            }
+        })
+    }
+    state.routes.insert(rid, move route)
+    kt_record_change(mut state, now, "subscribe", uuid_to_hex(rid.id))
+    effects
+}
+
+priv fn kt_unsubscribe(mut state: KernelState, subscriber_id: str, route_id: RouteId, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    let actor_kind = kt_get_principal_kind(state, subscriber_id)?
+    let owner = match state.routes.get_cloned(route_id) {
+        .Some(r) => r.subscriber_id.clone()
+        .None => fail .RouteNotFound { route_id: route_id }
+    }
+    if actor_kind != PrincipalKind.System && owner != subscriber_id {
+        fail .PermissionDenied { principal_id: subscriber_id.clone(), action: BusAction.Subscribe }
+    }
+    let _ = state.routes.remove(route_id)
+    kt_record_change(mut state, now, "unsubscribe", uuid_to_hex(route_id.id))
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_emit(
+    mut state: KernelState,
+    actor_id: str,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_json: str,
+    payload_hash_hex: str,
+    causality: Causality,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(path.raw)?
+    let actor = kt_get_principal(state, actor_id)?
+    let meta = kt_get_schema_meta(state, schema)?
+    let resolved = kt_resolve_causality(state, causality, kt_principal_base_taint(actor.kind), meta.untrusted_origin)?
+    if !principal_is_system(actor) {
+        kt_authorize_event(
+            mut state,
+            actor_id,
+            BusAction.Emit,
+            path,
+            schema,
+            payload_hash_hex,
+            resolved.hop_count,
+            resolved.taint,
+            now,
+        )?
+    }
+    // Expire past-deadline pending requests (deadline_ns <= now) before response matching so a
+    // late Emit arriving before Tick cannot resolve an expired waiter and each expired request
+    // emits exactly one deterministic timeout ResolveRequest regardless of input order.
+    let effects = expire_pending_request_effects(mut state, now)
+    let pending_cid = match causality.correlation_id {
+        .Some(cid) => match state.pending_requests.get_cloned(cid) {
+            .Some(req) => {
+                if !kt_can_resolve_request(state, req, actor_id, path) {
+                    fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Emit }
+                }
+                Option<CorrelationId>.Some(cid)
+            }
+            .None => Option<CorrelationId>.None
+        }
+        .None => Option<CorrelationId>.None
+    }
+    let is_response = pending_cid is .Some(_)
+    let kind = if is_response { EventKind.Response } else { EventKind.Fact }
+    let origin = if meta.untrusted_origin {
+        EventOrigin.ExternalUntrusted
+    } else if principal_is_system(actor) {
+        EventOrigin.System
+    } else {
+        EventOrigin.Local
+    }
+    let tid = kt_resolve_thing_id_or_system(state, path)
+    let eid = EventId { id: idgen_next(mut state.ids) }
+    kt_check_new_event_id(state, eid, causality)?
+    ks_causality_ring_record_meta(mut state.causality, eid, resolved.hop_count, resolved.taint)
+    let ev = Event {
+        id: eid
+        bus_id: state.bus_id
+        kind: kind
+        path: path.clone()
+        thing_id: tid
+        schema: schema.clone()
+        payload_json: payload_json.clone()
+        payload_hash_hex: payload_hash_hex.clone()
+        timestamp_ns: now
+        causality: Causality {
+            caused_by: causality.caused_by
+            correlation_id: causality.correlation_id
+            hop_count: resolved.hop_count
+            taint: resolved.taint
+        }
+        provenance: Provenance {
+            principal_id: actor_id.clone()
+            origin: origin
+            physical_control: false
+        }
+    }
+    if !is_response && meta.retention == wrath_traits.Retention.Retained {
+        state.retained.insert(RetainedKey { path: path.clone(), schema: schema.clone() }, ev.clone())
+    }
+    if pending_cid is .Some(cid) {
+        if resolve_pending_request(mut state, cid, ev.clone()) is .Some(res_eff) {
+            effects.push(move res_eff)
+        }
+    }
+    let delivered = deliver_event(mut state, move ev, meta.is_critical)
+    effects.append_cloned(delivered)
+    effects
+}
+
+priv fn kt_physical_control(
+    mut state: KernelState,
+    actor_id: str,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_json: str,
+    payload_hash_hex: str,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(path.raw)?
+    let actor = kt_get_principal(state, actor_id)?
+    let meta = kt_get_schema_meta(state, schema)?
+    if !principal_is_system(actor) {
+        if actor.kind != PrincipalKind.Adapter || meta.untrusted_origin {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Emit }
+        }
+        let is_owner = match path_get(state.paths, path) {
+            .Some(rec) => rec.owner_id == actor_id
+            .None => false
+        }
+        if !is_owner {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Emit }
+        }
+        kt_authorize_event(
+            mut state,
+            actor_id,
+            BusAction.Emit,
+            path,
+            schema,
+            payload_hash_hex,
+            0u16,
+            Taint.Clean,
+            now,
+        )?
+    }
+    let tid = kt_resolve_thing_id_or_system(state, path)
+    let eid = EventId { id: idgen_next(mut state.ids) }
+    if causality_ring_contains(state.causality, eid) {
+        fail .CausalityCycle { event_id: eid }
+    }
+    ks_causality_ring_record_meta(mut state.causality, eid, 0u16, Taint.Clean)
+    let ev = Event {
+        id: eid
+        bus_id: state.bus_id
+        kind: EventKind.Fact
+        path: path.clone()
+        thing_id: tid
+        schema: schema.clone()
+        payload_json: payload_json.clone()
+        payload_hash_hex: payload_hash_hex.clone()
+        timestamp_ns: now
+        causality: Causality {
+            caused_by: Option<EventId>.None
+            correlation_id: Option<CorrelationId>.None
+            hop_count: 0u16
+            taint: Taint.Clean
+        }
+        provenance: Provenance {
+            principal_id: actor_id.clone()
+            origin: EventOrigin.Physical
+            physical_control: true
+        }
+    }
+    if meta.retention == wrath_traits.Retention.Retained {
+        state.retained.insert(RetainedKey { path: path.clone(), schema: schema.clone() }, ev.clone())
+    }
+    deliver_event(mut state, move ev, meta.is_critical)
+}
+
+/// Parses a JSON string for canonical hashing, returning None if malformed.
+priv fn kt_parse_json_for_hash(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Writes a JSON value canonically (recursively sorted object keys, compact encoding).
+priv fn kt_write_canonical_json(mut w: std.json.Writer, val: std.json.Value, depth: u64) {
+    if depth > 128u64 {
+        w.null()
+        return
+    }
+    match val {
+        std.json.Value.Null => w.null()
+        std.json.Value.Bool { value } => w.bool(value)
+        std.json.Value.Number { value } => {
+            let is_float_tok = std.text.contains(value.text, ".")
+                || std.text.contains(value.text, "e")
+                || std.text.contains(value.text, "E")
+                || value.text == "-0"
+            if !is_float_tok {
+                let iv_opt: Option<i64> = try {
+                    .Some(std.json.decode<i64>(value.text)?)
+                } catch {
+                    std.json.Bad { .. } => Option<i64>.None
+                }
+                if iv_opt is .Some(iv) {
+                    w.i64(iv)
+                    return
+                }
+                let uv_opt: Option<u64> = try {
+                    .Some(std.json.decode<u64>(value.text)?)
+                } catch {
+                    std.json.Bad { .. } => Option<u64>.None
+                }
+                if uv_opt is .Some(uv) {
+                    w.u64(uv)
+                    return
+                }
+            }
+            let fv_opt: Option<f64> = try {
+                .Some(std.json.decode<f64>(value.text)?)
+            } catch {
+                std.json.Bad { .. } => Option<f64>.None
+            }
+            if fv_opt is .Some(fv) {
+                if std.f64.is_finite(fv) {
+                    w.f64(fv)
+                    return
+                }
+            }
+            let raw_ok: bool = try {
+                w.raw(value.text)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !raw_ok {
+                w.null()
+            }
+        }
+        std.json.Value.Str { value } => w.str(value)
+        std.json.Value.List { items } => {
+            w.begin_array()
+            for i in 0u64..items.len() {
+                kt_write_canonical_json(mut w, items.get(i), depth + 1u64)
+            }
+            w.end_array()
+        }
+        std.json.Value.Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let idx_by_key: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+            for i in 0u64..n {
+                let k_copy = keys.get(i).clone()
+                idx_by_key.insert(move k_copy, i)
+            }
+            let sorted_keys = idx_by_key.keys_cloned()
+            w.begin_object()
+            for k in sorted_keys {
+                if idx_by_key.get_cloned(k) is .Some(idx) {
+                    w.key(k)
+                    kt_write_canonical_json(mut w, values.get(idx), depth + 1u64)
+                }
+            }
+            w.end_object()
+        }
+    }
+}
+
+/// Computes the canonical lowercase hex SHA-256 digest binding an Ask approval to
+/// `(thing_id, generation, schema, payload)`, matching Rust `wrath_core::compute_request_payload_hash`.
+pub fn canonical_request_payload_hash_with_generation(
+    thing_id: ThingId,
+    generation: u64,
+    schema: SchemaName,
+    payload_json: str,
+) -> str {
+    let gen: u64 = if generation > 0u64 { generation } else { 1u64 }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("payload")
+    match kt_parse_json_for_hash(payload_json) {
+        .Some(val) => kt_write_canonical_json(mut w, val, 0u64)
+        .None => w.str(payload_json)
+    }
+    w.field_str("schema", schema_name_text(schema))
+    w.key("thing_id")
+    w.begin_object()
+    w.field_u64("generation", gen)
+    w.field_str("id", uuid_to_canonical(thing_id.id))
+    w.end_object()
+    w.end_object()
+    let canonical = w.finish()
+    let digest: [u8; 32] = std.crypto.sha256(canonical)
+    std.enc.hex_32(digest)
+}
+
+/// Computes the canonical lowercase hex SHA-256 digest binding an Ask approval to
+/// `(thing_id, schema, payload)` at generation 1, matching Rust `wrath_core::compute_request_payload_hash`.
+pub fn canonical_request_payload_hash(thing_id: ThingId, schema: SchemaName, payload_json: str) -> str {
+    canonical_request_payload_hash_with_generation(thing_id, 1u64, schema, payload_json)
+}
+
+/// Evicts all expired pending approvals (deadline_ns <= now_ns) and returns the evicted count.
+pub fn kernel_evict_expired_approvals(mut state: KernelState, now_ns: i64) -> u64 {
+    let expired = expire_approvals(mut state, now_ns)
+    expired.len()
+}
+
+/// Opens a pending approval like `KernelInput.RequestApproval`, merging explicit `caller_taint`
+/// (e.g. embedded MCP context taint) with principal base taint and schema origin taint.
+pub fn request_approval_with_taint(
+    mut state: KernelState,
+    actor_id: str,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_json: str,
+    reason: str,
+    caller_taint: Taint,
+    ttl_ns: i64,
+    now_ns: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let snapshot = state.clone()
+    let now = clock_advance(mut state.clock, now_ns)
+    try {
+        kt_request_approval(mut state, actor_id, path, schema, payload_json, reason, caller_taint, ttl_ns, now)?
+    } catch {
+        err => {
+            state = snapshot
+            fail err
+        }
+    }
+}
+
+priv fn kt_request_approval(
+    mut state: KernelState,
+    actor_id: str,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_json: str,
+    reason: str,
+    caller_taint: Taint,
+    ttl_ns: i64,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(path.raw)?
+    let actor_kind = kt_get_principal_kind(state, actor_id)?
+    let meta = kt_get_schema_meta(state, schema)?
+    let schema_taint = if meta.untrusted_origin { Taint.ExternalUntrusted } else { Taint.Clean }
+    let eff_taint = merge_taint(merge_taint(kt_principal_base_taint(actor_kind), schema_taint), caller_taint)
+    if actor_kind != PrincipalKind.System {
+        if eff_taint == Taint.ExternalUntrusted {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Request }
+        }
+        if actor_kind == PrincipalKind.Llm && meta.is_critical {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Request }
+        }
+        let eff = grant_evaluate(state.grants, actor_id, BusAction.Request, path, schema, eff_taint, now)
+        if eff == GrantEffect.Deny {
+            fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Request }
+        }
+    }
+    if state.pending_approvals.len() >= KT_MAX_PENDING_APPROVALS_GLOBAL {
+        fail .RateLimited { grant_id: uuid_zero() }
+    }
+    let principal_pending: u64 = 0u64
+    state.pending_approvals.for_each(|_k: Uuid128, existing: PendingApproval| {
+        if existing.requester_id == actor_id {
+            principal_pending += 1u64
+        }
+    })
+    if principal_pending >= KT_MAX_PENDING_APPROVALS_PER_PRINCIPAL {
+        fail .RateLimited { grant_id: uuid_zero() }
+    }
+    let (tid, target_gen): (ThingId, u64) = match path_get(state.paths, path) {
+        .Some(rec) => (rec.thing_id, if rec.generation > 0u64 { rec.generation } else { 1u64 })
+        .None => (state.system_thing_id, 1u64)
+    }
+    let aid = idgen_next(mut state.ids)
+    let cid = CorrelationId { id: idgen_next(mut state.ids) }
+    let payload_hash = canonical_request_payload_hash_with_generation(tid, target_gen, schema, payload_json)
+    let req_epoch = grant_current_epoch(state.grants, actor_id)
+    let ask = PendingApproval {
+        approval_id: aid
+        requester_id: actor_id.clone()
+        path: path.clone()
+        schema: schema.clone()
+        payload_json: payload_json.clone()
+        reason: reason.clone()
+        created_at_ns: now
+        deadline_ns: kt_deadline_ns(now, ttl_ns)
+        correlation_id: .Some(cid)
+        payload_hash: move payload_hash
+        requester_epoch: req_epoch
+        requester_taint: eff_taint
+        target_generation: target_gen
+    }
+    open_approval(mut state, move ask)?
+    kt_record_change(mut state, now, "request_approval", uuid_to_hex(aid))
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_dispatch_request(
+    mut state: KernelState,
+    requester_id: str,
+    requester_is_system: bool,
+    requester_is_llm: bool,
+    base_taint: Taint,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_json: str,
+    payload_hash_hex: str,
+    causality: Causality,
+    ttl_ns: i64,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let meta = kt_get_schema_meta(state, schema)?
+    let resolved = kt_resolve_causality(state, causality, base_taint, meta.untrusted_origin)?
+    if !requester_is_system {
+        if (requester_is_llm || resolved.taint == Taint.ExternalUntrusted) && meta.is_critical {
+            fail .PermissionDenied { principal_id: requester_id.clone(), action: BusAction.Request }
+        }
+        if requester_is_llm && resolved.taint == Taint.ExternalUntrusted {
+            fail .PermissionDenied { principal_id: requester_id.clone(), action: BusAction.Request }
+        }
+        kt_authorize_event(
+            mut state,
+            requester_id,
+            BusAction.Request,
+            path,
+            schema,
+            payload_hash_hex,
+            resolved.hop_count,
+            resolved.taint,
+            now,
+        )?
+    }
+    let cid = match causality.correlation_id {
+        .Some(c) => c
+        .None => CorrelationId { id: idgen_next(mut state.ids) }
+    }
+    let req = PendingRequest {
+        correlation_id: cid
+        requester_id: requester_id.clone()
+        target_path: path.clone()
+        schema: schema.clone()
+        created_at_ns: now
+        deadline_ns: kt_deadline_ns(now, ttl_ns)
+    }
+    open_pending_request(mut state, move req)?
+    let tid = kt_resolve_thing_id_or_system(state, path)
+    let eid = EventId { id: idgen_next(mut state.ids) }
+    kt_check_new_event_id(state, eid, causality)?
+    ks_causality_ring_record_meta(mut state.causality, eid, resolved.hop_count, resolved.taint)
+    let origin = if meta.untrusted_origin {
+        EventOrigin.ExternalUntrusted
+    } else if requester_is_system {
+        EventOrigin.System
+    } else {
+        EventOrigin.Local
+    }
+    let ev = Event {
+        id: eid
+        bus_id: state.bus_id
+        kind: EventKind.Request
+        path: path.clone()
+        thing_id: tid
+        schema: schema.clone()
+        payload_json: payload_json.clone()
+        payload_hash_hex: payload_hash_hex.clone()
+        timestamp_ns: now
+        causality: Causality {
+            caused_by: causality.caused_by
+            correlation_id: .Some(cid)
+            hop_count: resolved.hop_count
+            taint: resolved.taint
+        }
+        provenance: Provenance {
+            principal_id: requester_id.clone()
+            origin: origin
+            physical_control: false
+        }
+    }
+    deliver_event(mut state, move ev, meta.is_critical)
+}
+
+priv fn kt_request(
+    mut state: KernelState,
+    actor_id: str,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_json: str,
+    payload_hash_hex: str,
+    causality: Causality,
+    ttl_ns: i64,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(path.raw)?
+    let actor = kt_get_principal(state, actor_id)?
+    kt_dispatch_request(
+        mut state,
+        actor_id,
+        principal_is_system(actor),
+        actor.kind == PrincipalKind.Llm,
+        kt_principal_base_taint(actor.kind),
+        path,
+        schema,
+        payload_json,
+        payload_hash_hex,
+        causality,
+        ttl_ns,
+        now,
+    )?
+}
+
+priv fn kt_request_for_caller(
+    mut state: KernelState,
+    actor_id: str,
+    caller_id: str,
+    path: ThingPath,
+    schema: SchemaName,
+    payload_json: str,
+    payload_hash_hex: str,
+    causality: Causality,
+    ttl_ns: i64,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let _ = parse_thing_path(path.raw)?
+    let actor = kt_get_principal(state, actor_id)?
+    let caller = kt_get_principal(state, caller_id)?
+    if !principal_can_act_for(actor, caller.kind) {
+        fail .PermissionDenied { principal_id: actor_id.clone(), action: BusAction.Request }
+    }
+    let combined_taint = merge_taint(kt_principal_base_taint(actor.kind), kt_principal_base_taint(caller.kind))
+    kt_dispatch_request(
+        mut state,
+        caller_id,
+        principal_is_system(caller),
+        actor.kind == PrincipalKind.Llm || caller.kind == PrincipalKind.Llm,
+        combined_taint,
+        path,
+        schema,
+        payload_json,
+        payload_hash_hex,
+        causality,
+        ttl_ns,
+        now,
+    )?
+}
+
+priv fn kt_allow_acting_for_callers(mut state: KernelState, actor_id: str, principal_id: str, allow: bool, now: i64) -> Vec<KernelEffect> fails { CoreError } {
+    kt_require_system(state, actor_id, BusAction.Admin)?
+    let p = kt_get_principal(state, principal_id)?
+    p.allow_acting_for = allow
+    state.principals.insert(principal_id.clone(), move p)
+    kt_record_change(mut state, now, "allow_acting_for_callers", principal_id.clone())
+    Vec.new<KernelEffect>()
+}
+
+priv fn kt_submit_approval(
+    mut state: KernelState,
+    approver_id: str,
+    approval_id: Uuid128,
+    approved: bool,
+    detail: Option<str>,
+    now: i64,
+) -> Vec<KernelEffect> fails { CoreError } {
+    let eff = submit_approval(mut state, approval_id, approver_id, approved, detail.clone(), now)?
+    kt_record_change(mut state, now, "submit_approval", uuid_to_hex(approval_id))
+    let effects = Vec.new<KernelEffect>()
+    effects.push(move eff)
+    effects
+}
+
+priv fn kt_tick(mut state: KernelState, now: i64) -> Vec<KernelEffect> {
+    let effects = expire_pending_request_effects(mut state, now)
+    let approvals = expire_approvals(mut state, now)
+    effects.append_cloned(approvals)
+    effects
+}

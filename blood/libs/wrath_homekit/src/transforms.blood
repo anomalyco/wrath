@@ -1,0 +1,531 @@
+namespace wrath_homekit
+
+/// Brightness unit hint resolved from explicit scale/unit/level_unit payload fields.
+@derive(Copy, Eq)
+priv enum HmBrightnessUnit {
+    Percent
+    UnitFloat
+}
+
+/// Parses a JSON value, returning None when `raw` is not valid JSON.
+priv fn hm_try_parse_json(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Parses a JSON value or fails with HapError.TransformFailed.
+priv fn hm_parse_json_val(raw: str, label: str) -> std.json.Value fails { HapError } {
+    let .Some(val) = hm_try_parse_json(raw) else {
+        fail .TransformFailed { detail: "invalid JSON in ${label}" }
+    }
+    move val
+}
+
+/// Parses a JSON object or fails with HapError.TransformFailed.
+priv fn hm_parse_json_obj_transform(raw: str, label: str) -> std.json.Value fails { HapError } {
+    let val: std.json.Value = hm_parse_json_val(raw, label)?
+    if !val.is_object() {
+        fail .TransformFailed { detail: "${label} must be a JSON object" }
+    }
+    move val
+}
+
+/// Extracts a finite f64 from a JSON value, or fails with HapError.TransformFailed.
+priv fn hm_val_finite_f64(val: std.json.Value, label: str) -> f64 fails { HapError } {
+    let .Some(n) = val.as_f64() else {
+        fail .TransformFailed { detail: "${label} must be a JSON number" }
+    }
+    if !std.f64.is_finite(n) {
+        fail .TransformFailed { detail: "${label} must be finite" }
+    }
+    n
+}
+
+/// Extracts an optional finite f64 from an object field (None when absent or null).
+priv fn hm_obj_opt_f64(obj: std.json.Value, key: str) -> Option<f64> fails { HapError } {
+    let .Some(v) = obj.get_view(key) else {
+        return Option<f64>.None
+    }
+    if v.is_null() {
+        return Option<f64>.None
+    }
+    .Some(hm_val_finite_f64(v, key)?)
+}
+
+/// Applies optional inclusive bounds to `val`, validating that bounds are not NaN and min <= max.
+priv fn hm_apply_opt_clamp(val: f64, clamp: Option<wrath_traits.Bounds>) -> f64 fails { HapError } {
+    let .Some(b) = clamp else {
+        return val
+    }
+    if std.f64.is_nan(b.min) || std.f64.is_nan(b.max) || b.min > b.max {
+        fail .TransformFailed { detail: "invalid clamp bounds" }
+    }
+    wrath_traits.clamp_f64(val, b)
+}
+
+/// Clamps `v` into `[lo, hi]`.
+priv fn hm_clamp_f64_range(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Formats a finite f64 as compact JSON (exact safe integers without `.0`).
+priv fn hm_fmt_f64_json(v: f64) -> str fails { HapError } {
+    if !std.f64.is_finite(v) {
+        fail .TransformFailed { detail: "transformed numeric value is not finite" }
+    }
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    if clean == std.f64.trunc(clean) && clean >= -9007199254740991.0f64 && clean <= 9007199254740991.0f64 {
+        return "${clean.to_i64()}"
+    }
+    std.json.encode(clean)
+}
+
+/// Parses an explicit brightness unit hint from a single JSON value.
+priv fn hm_parse_brightness_hint(v: std.json.Value) -> Option<HmBrightnessUnit> {
+    if v.as_str() is .Some(s) {
+        let low: str = std.text.ascii_lower_str(std.text.trim(s))
+        if low == "percent"
+            || low == "percentage"
+            || low == "pct"
+            || low == "0..100"
+            || low == "0-100"
+            || low == "100"
+            || low == "%"
+        {
+            return .Some(HmBrightnessUnit.Percent)
+        }
+        if low == "unit_float"
+            || low == "normalized"
+            || low == "normalised"
+            || low == "fraction"
+            || low == "0..1"
+            || low == "0-1"
+            || low == "1"
+        {
+            return .Some(HmBrightnessUnit.UnitFloat)
+        }
+        return Option<HmBrightnessUnit>.None
+    }
+    if v.as_f64() is .Some(n) {
+        if n == 100.0f64 {
+            return .Some(HmBrightnessUnit.Percent)
+        }
+        if n == 1.0f64 {
+            return .Some(HmBrightnessUnit.UnitFloat)
+        }
+    }
+    Option<HmBrightnessUnit>.None
+}
+
+/// Checks `scale`, `unit`, and `level_unit` for an explicit brightness hint.
+priv fn hm_brightness_hint(obj: std.json.Value) -> Option<HmBrightnessUnit> {
+    if obj.get_view("scale") is .Some(v) {
+        if hm_parse_brightness_hint(v) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    if obj.get_view("unit") is .Some(v) {
+        if hm_parse_brightness_hint(v) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    if obj.get_view("level_unit") is .Some(v) {
+        if hm_parse_brightness_hint(v) is .Some(u) {
+            return .Some(u)
+        }
+    }
+    Option<HmBrightnessUnit>.None
+}
+
+/// Converts a raw brightness number using the heuristic rule (0..=1 -> *100, else 0..=100 clamped).
+priv fn hm_brightness_heuristic(raw: f64) -> i32 {
+    let pct: f64 = if raw >= 0.0f64 && raw <= 1.0f64 {
+        raw * 100.0f64
+    } else {
+        raw
+    }
+    std.f64.round(hm_clamp_f64_range(pct, 0.0f64, 100.0f64)).to_i32()
+}
+
+/// Converts a kelvin value to clamped HAP mireds (140..=500).
+priv fn hm_kelvin_to_hap_mireds(kelvin: f64) -> i32 fails { HapError } {
+    if !std.f64.is_finite(kelvin) || kelvin <= 0.0f64 {
+        fail .TransformFailed { detail: "kelvin must be a positive finite number" }
+    }
+    let m: f64 = std.f64.round(1000000.0f64 / kelvin)
+    hm_clamp_f64_range(m, 140.0f64, 500.0f64).to_i32()
+}
+
+/// Applies a wrath_traits.ValueTransform forward (trait JSON value -> HAP JSON value).
+pub fn hap_apply_transform(
+    transform: wrath_traits.ValueTransform,
+    value_json: str,
+) -> str fails { HapError } {
+    let val: std.json.Value = hm_parse_json_val(value_json, "value_json")?
+    match transform {
+        wrath_traits.ValueTransform.Identity => std.json.encode(val)
+        wrath_traits.ValueTransform.Linear { scale, offset, clamp } => {
+            if !std.f64.is_finite(scale) || !std.f64.is_finite(offset) {
+                fail .TransformFailed { detail: "linear transform parameters must be finite" }
+            }
+            let x: f64 = hm_val_finite_f64(val, "value_json")?
+            let res: f64 = hm_apply_opt_clamp(x * scale + offset, clamp)?
+            hm_fmt_f64_json(res)?
+        }
+        wrath_traits.ValueTransform.EnumOrder { values } => {
+            let .Some(s) = val.as_str() else {
+                fail .TransformFailed { detail: "enum transform requires a JSON string" }
+            }
+            for i in 0u64..values.len() {
+                if values.get_view(i) is .Some(candidate) {
+                    if candidate == s {
+                        return "${i}"
+                    }
+                }
+            }
+            fail .TransformFailed { detail: "enum value not found in EnumOrder" }
+        }
+        wrath_traits.ValueTransform.Reciprocal { numerator, clamp } => {
+            if !std.f64.is_finite(numerator) {
+                fail .TransformFailed { detail: "reciprocal numerator must be finite" }
+            }
+            let x: f64 = hm_val_finite_f64(val, "value_json")?
+            if x == 0.0f64 {
+                fail .TransformFailed { detail: "reciprocal transform division by zero" }
+            }
+            let res: f64 = hm_apply_opt_clamp(numerator / x, clamp)?
+            hm_fmt_f64_json(res)?
+        }
+        wrath_traits.ValueTransform.Custom { codec } => {
+            if codec == "brightness_3tier" {
+                if val.is_object() {
+                    let b: i32 = hap_brightness_from_fact(value_json)?
+                    return "${b}"
+                }
+                let raw: f64 = hm_val_finite_f64(val, "brightness")?
+                let b: i32 = hm_brightness_heuristic(raw)
+                return "${b}"
+            }
+            if codec == "color_temp_mireds" {
+                if val.is_object() {
+                    let m: i32 = hap_color_temp_from_fact(value_json)?
+                    return "${m}"
+                }
+                let k: f64 = hm_val_finite_f64(val, "kelvin")?
+                let m: i32 = hm_kelvin_to_hap_mireds(k)?
+                return "${m}"
+            }
+            fail .TransformFailed { detail: "unknown custom transform codec: ${codec}" }
+        }
+    }
+}
+
+/// Inverts a wrath_traits.ValueTransform (HAP JSON value -> trait JSON value).
+pub fn hap_invert_transform(
+    transform: wrath_traits.ValueTransform,
+    hap_value_json: str,
+) -> str fails { HapError } {
+    let val: std.json.Value = hm_parse_json_val(hap_value_json, "hap_value_json")?
+    match transform {
+        wrath_traits.ValueTransform.Identity => std.json.encode(val)
+        wrath_traits.ValueTransform.Linear { scale, offset, clamp: _ } => {
+            if !std.f64.is_finite(scale) || !std.f64.is_finite(offset) || scale == 0.0f64 {
+                fail .TransformFailed { detail: "linear inverse requires finite non-zero scale" }
+            }
+            let y: f64 = hm_val_finite_f64(val, "hap_value_json")?
+            hm_fmt_f64_json((y - offset) / scale)?
+        }
+        wrath_traits.ValueTransform.EnumOrder { values } => {
+            let .Some(idx) = val.as_u64() else {
+                fail .TransformFailed { detail: "enum inverse requires a non-negative integer" }
+            }
+            let .Some(label) = values.get_cloned(idx) else {
+                fail .TransformFailed { detail: "enum index out of range" }
+            }
+            std.json.encode(label)
+        }
+        wrath_traits.ValueTransform.Reciprocal { numerator, clamp: _ } => {
+            if !std.f64.is_finite(numerator) {
+                fail .TransformFailed { detail: "reciprocal numerator must be finite" }
+            }
+            let y: f64 = hm_val_finite_f64(val, "hap_value_json")?
+            if y == 0.0f64 {
+                fail .TransformFailed { detail: "reciprocal inverse division by zero" }
+            }
+            hm_fmt_f64_json(numerator / y)?
+        }
+        wrath_traits.ValueTransform.Custom { codec } => {
+            if codec == "brightness_3tier" {
+                let pct: f64 = hm_val_finite_f64(val, "brightness")?
+                let clamped: f64 = hm_clamp_f64_range(pct, 0.0f64, 100.0f64)
+                return hm_fmt_f64_json(clamped / 100.0f64)?
+            }
+            if codec == "color_temp_mireds" {
+                let m: f64 = hm_val_finite_f64(val, "mireds")?
+                let clamped_i: i32 = std.f64.round(hm_clamp_f64_range(m, 140.0f64, 500.0f64)).to_i32()
+                return hap_color_temp_write_json(clamped_i)?
+            }
+            fail .TransformFailed { detail: "unknown custom transform codec: ${codec}" }
+        }
+    }
+}
+
+/// Extracts HAP brightness (0..=100) using 3-tier disambiguation (level_normalized -> hint -> range).
+pub fn hap_brightness_from_fact(payload_json: str) -> i32 fails { HapError } {
+    let obj: std.json.Value = hm_parse_json_obj_transform(payload_json, "brightness payload")?
+    if hm_obj_opt_f64(obj, "level_normalized")? is .Some(norm) {
+        return std.f64.round(hm_clamp_f64_range(norm * 100.0f64, 0.0f64, 100.0f64)).to_i32()
+    }
+    let raw_opt: Option<f64> = hm_obj_opt_f64(obj, "level")?
+    let raw_opt2: Option<f64> = match raw_opt {
+        .Some(v) => .Some(v)
+        .None => hm_obj_opt_f64(obj, "brightness")?
+    }
+    let raw_opt3: Option<f64> = match raw_opt2 {
+        .Some(v) => .Some(v)
+        .None => hm_obj_opt_f64(obj, "value")?
+    }
+    let .Some(raw) = raw_opt3 else {
+        fail .TransformFailed { detail: "brightness payload missing level field" }
+    }
+    match hm_brightness_hint(obj) {
+        .Some(HmBrightnessUnit.UnitFloat) => {
+            std.f64.round(hm_clamp_f64_range(raw * 100.0f64, 0.0f64, 100.0f64)).to_i32()
+        }
+        .Some(HmBrightnessUnit.Percent) => {
+            std.f64.round(hm_clamp_f64_range(raw, 0.0f64, 100.0f64)).to_i32()
+        }
+        .None => hm_brightness_heuristic(raw)
+    }
+}
+
+/// Extracts HAP color temperature in mireds clamped to 140..=500 (preferring mireds, else 1e6 / kelvin).
+pub fn hap_color_temp_from_fact(payload_json: str) -> i32 fails { HapError } {
+    let obj: std.json.Value = hm_parse_json_obj_transform(payload_json, "color_temp payload")?
+    if hm_obj_opt_f64(obj, "mireds")? is .Some(m) {
+        return std.f64.round(hm_clamp_f64_range(m, 140.0f64, 500.0f64)).to_i32()
+    }
+    if hm_obj_opt_f64(obj, "kelvin")? is .Some(k) {
+        return hm_kelvin_to_hap_mireds(k)?
+    }
+    fail .TransformFailed { detail: "color_temp payload missing mireds and kelvin" }
+}
+
+/// Encodes a HAP mireds write into a color_temp@1 JSON payload containing both mireds and kelvin.
+pub fn hap_color_temp_write_json(mireds: i32) -> str fails { HapError } {
+    let clamped: i32 = if mireds < 140i32 {
+        140i32
+    } else if mireds > 500i32 {
+        500i32
+    } else {
+        mireds
+    }
+    let kelvin: i32 = std.f64.round(1000000.0f64 / clamped.to_f64()).to_i32()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("mireds", clamped.to_i64())
+    w.field_i64("kelvin", kelvin.to_i64())
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a single string-valued JSON object `{"<key>":"<value>"}`.
+priv fn hm_write_obj_str(key: str, value: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(key, value)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a single boolean-valued JSON object `{"<key>":<value>}`.
+priv fn hm_write_obj_bool(key: str, value: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool(key, value)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a single integer-valued JSON object `{"<key>":<value>}`.
+priv fn hm_write_obj_i64(key: str, value: i64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64(key, value)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a single finite float-valued JSON object (exact safe integers without `.0`).
+priv fn hm_write_obj_f64(key: str, value: f64) -> str {
+    let clean: f64 = if value == 0.0f64 { 0.0f64 } else { value }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if clean == std.f64.trunc(clean) && clean >= -9007199254740991.0f64 && clean <= 9007199254740991.0f64 {
+        w.field_i64(key, clean.to_i64())
+    } else {
+        w.field_f64(key, clean)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Extracts a finite f64 from a parsed JSON value, returning None otherwise.
+priv fn hm_write_finite_f64(val: std.json.Value) -> Option<f64> {
+    let .Some(n) = val.as_f64() else {
+        return Option<f64>.None
+    }
+    if !std.f64.is_finite(n) {
+        return Option<f64>.None
+    }
+    .Some(n)
+}
+
+/// Extracts a boolean from a HAP boolean JSON value (`true`/`false`/`0`/`1`).
+priv fn hm_write_as_bool(val: std.json.Value) -> Option<bool> {
+    if val.as_bool() is .Some(b) {
+        return .Some(b)
+    }
+    if val.as_i64() is .Some(n) {
+        if n == 0i64 { return .Some(false) }
+        if n == 1i64 { return .Some(true) }
+    }
+    Option<bool>.None
+}
+
+/// Encodes the fallback `{"<field>":<value_json>}` payload (or raw `value_json` when `field` is empty).
+priv fn hm_write_default_payload(field: str, value_json: str) -> str {
+    if field.len() == 0u64 {
+        return value_json.clone()
+    }
+    let trimmed: str = std.text.trim(value_json)
+    let raw_opt: Option<str> = try {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_raw(field, trimmed)?
+        w.end_object()
+        .Some(w.finish())
+    } catch {
+        std.json.Bad { .. } => Option<str>.None
+    }
+    let .Some(out) = raw_opt else {
+        return hm_write_obj_str(field, value_json)
+    }
+    move out
+}
+
+/// Translates a dispatched HAP characteristic write into its canonical Wrath trait JSON payload.
+pub fn hap_write_to_trait_payload(w: HapDispatchedWrite) -> str {
+    let tag: str = std.text.ascii_lower_str(std.text.trim(w.trait_tag))
+    let field: str = std.text.ascii_lower_str(std.text.trim(w.field))
+    let ctype: str = hm_norm_short_uuid(w.char_type)
+    let .Some(val) = hm_try_parse_json(w.value_json) else {
+        return hm_write_default_payload(w.field, w.value_json)
+    }
+
+    if tag == "cover@1" {
+        if ctype == "32" || field == "target_state" {
+            if val.as_i64() is .Some(n) {
+                if n == 0i64 { return hm_write_obj_str("action", "open") }
+                if n == 1i64 { return hm_write_obj_str("action", "close") }
+            }
+        }
+        if ctype == "7C" || field == "position" {
+            if hm_write_finite_f64(val) is .Some(pct) {
+                return hm_write_obj_f64("position", hm_clamp_f64_range(pct, 0.0f64, 100.0f64) / 100.0f64)
+            }
+        }
+    } else if tag == "lock@1" {
+        if ctype == "1E" || field == "target_state" {
+            if val.as_i64() is .Some(n) {
+                if n == 0i64 || n == 1i64 {
+                    let jw: std.json.Writer = std.json.Writer.new()
+                    jw.begin_object()
+                    jw.field_bool("locked", n == 1i64)
+                    jw.field_i64("target_state", n)
+                    jw.end_object()
+                    return jw.finish()
+                }
+            }
+        }
+    } else if tag == "switch@1" || tag == "on_off@1" {
+        if ctype == "25" || field == "on" {
+            if hm_write_as_bool(val) is .Some(on) {
+                return hm_write_obj_bool("on", on)
+            }
+        }
+    } else if tag == "brightness@1" {
+        if ctype == "8" || field == "level" || field == "brightness" {
+            if hm_write_finite_f64(val) is .Some(pct) {
+                return hm_write_obj_f64("level", hm_clamp_f64_range(pct, 0.0f64, 100.0f64) / 100.0f64)
+            }
+        }
+    } else if tag == "color_temp@1" {
+        if ctype == "CE" || field == "mireds" || field == "kelvin" {
+            if hm_write_finite_f64(val) is .Some(mireds) {
+                let clamped: f64 = hm_clamp_f64_range(mireds, 140.0f64, 500.0f64)
+                let mireds_i: i64 = std.f64.round(clamped).to_i64()
+                let kelvin: i64 = std.f64.round(1000000.0f64 / mireds_i.to_f64()).to_i64()
+                let jw: std.json.Writer = std.json.Writer.new()
+                jw.begin_object()
+                jw.field_i64("kelvin", kelvin)
+                jw.field_i64("mireds", mireds_i)
+                jw.end_object()
+                return jw.finish()
+            }
+        }
+    } else if tag == "color@1" {
+        if ctype == "13" || field == "hue" {
+            if hm_write_finite_f64(val) is .Some(hue) {
+                return hm_write_obj_f64("hue", hm_clamp_f64_range(hue, 0.0f64, 360.0f64))
+            }
+        }
+        if ctype == "2F" || field == "saturation" {
+            if hm_write_finite_f64(val) is .Some(sat) {
+                return hm_write_obj_f64("saturation", hm_clamp_f64_range(sat, 0.0f64, 100.0f64) / 100.0f64)
+            }
+        }
+    } else if tag == "thermostat@1" {
+        if ctype == "33" || field == "mode" || field == "target_mode" {
+            if val.as_i64() is .Some(n) {
+                if n == 0i64 { return hm_write_obj_str("mode", "off") }
+                if n == 1i64 { return hm_write_obj_str("mode", "heat") }
+                if n == 2i64 { return hm_write_obj_str("mode", "cool") }
+                if n == 3i64 { return hm_write_obj_str("mode", "auto") }
+            }
+        }
+        if ctype == "35" || field == "target_celsius" || field == "target_temp" {
+            if hm_write_finite_f64(val) is .Some(temp) {
+                return hm_write_obj_f64("target_celsius", temp)
+            }
+        }
+    } else if tag == "fan@1" {
+        if ctype == "29" || field == "speed" || field == "rotation_speed" {
+            if hm_write_finite_f64(val) is .Some(spd) {
+                return hm_write_obj_f64("speed", hm_clamp_f64_range(spd, 0.0f64, 100.0f64) / 100.0f64)
+            }
+        }
+        if ctype == "B0" || field == "active" {
+            if val.as_bool() is .Some(b) {
+                return hm_write_obj_bool("on", b)
+            }
+            if val.as_i64() is .Some(n) {
+                return hm_write_obj_bool("on", n != 0i64)
+            }
+            if val.as_u64() is .Some(u) {
+                return hm_write_obj_bool("on", u != 0u64)
+            }
+        }
+    }
+
+    hm_write_default_payload(w.field, w.value_json)
+}

@@ -1,0 +1,149 @@
+namespace wrathd
+
+/// Collects all CLI arguments after the program name into an owned Vec<str>.
+priv fn dm_collect_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        args.push(move arg)
+        i += 1u64
+    }
+    args
+}
+
+/// Maps a DaemonError to the process exit code matching Rust wrathd:
+/// 2 for CLI usage or configuration errors (so systemd RestartPreventExitStatus=2 halts),
+/// 1 for runtime, I/O, network, vault, and storage errors.
+priv fn dm_exit_code_for_error(err: DaemonError) -> u8 {
+    match err {
+        DaemonError.InvalidArgs { .. }
+        | DaemonError.ConfigFailed { .. } => 2u8
+        DaemonError.StoreFailed { detail } => {
+            if detail.contains("InvalidConfig") || detail.contains("failed to parse config") {
+                2u8
+            } else {
+                1u8
+            }
+        }
+        DaemonError.Unwired
+        | DaemonError.VaultFailed { .. }
+        | DaemonError.CoreFailed { .. }
+        | DaemonError.NetFailed { .. }
+        | DaemonError.ApiFailed { .. }
+        | DaemonError.HomekitFailed { .. }
+        | DaemonError.AdapterFailed { .. }
+        | DaemonError.IoFailed { .. } => 1u8
+    }
+}
+
+/// Parses argv and dispatches the requested wrathd command, returning exit code 0 (ok),
+/// 1 (runtime error), or 2 (usage/configuration error).
+priv fn dm_run_entry() -> u8
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.sys.Tty,
+        std.sys.Env,
+        std.sys.Signals,
+        std.sys.Poll,
+        wrath_hw.WrathHwSys,
+        wrath_hw.WrathSqlBackupSys,
+    }
+{
+    let args = dm_collect_args()
+    let cfg = daemon_config_default()
+    let flags = dm_cli_flags_default()
+    try {
+        let cmd = dm_parse_command_with_flags(args, mut cfg, mut flags)?
+        dm_execute_command_with_flags(cmd, cfg, flags)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("wrathd: ${std.text.show(err)}")
+            dm_exit_code_for_error(err)
+        }
+    }
+}
+
+/// Native daemon entry point.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+        std.sys.Tty.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Signals.Live,
+        std.sys.Poll.Live,
+        wrath_hw.WrathHwSys,
+        wrath_hw.WrathSqlBackupSys,
+    } {
+        dm_run_entry()
+    }
+}
+
+test "spine_wrathd_config_and_command_json" {
+    let cfg = daemon_config_default()
+    assert cfg.http_port == WRATHD_DEFAULT_HTTP_PORT
+    assert cfg.homekit_port == WRATHD_DEFAULT_HOMEKIT_PORT
+    assert !cfg.enable_homekit
+    let enc = std.json.encode(cfg)
+    let dec: DaemonConfig = std.json.decode<DaemonConfig>(enc)?
+    assert dec == cfg
+
+    let cmd = DaemonCommand.Backup { action: "verify", path: .Some("/tmp/a.wrathbk1") }
+    let enc_c = std.json.encode(cmd)
+    let dec_c: DaemonCommand = std.json.decode<DaemonCommand>(enc_c)?
+    assert dec_c == cmd
+    assert WRATHD_VERSION == "0.1.0"
+}
+
+test "dm_w22_exit_codes_cli_and_ui_toml" {
+    assert dm_exit_code_for_error(DaemonError.InvalidArgs { detail: "bad flag" }) == 2u8
+    assert dm_exit_code_for_error(DaemonError.ConfigFailed { detail: "missing config" }) == 2u8
+    assert dm_exit_code_for_error(DaemonError.StoreFailed { detail: "InvalidConfig { detail: \"x\" }" }) == 2u8
+    assert dm_exit_code_for_error(DaemonError.StoreFailed { detail: "failed to parse config 'a.toml': bad" }) == 2u8
+    assert dm_exit_code_for_error(DaemonError.StoreFailed { detail: "IoFailed { detail: \"busy\" }" }) == 1u8
+    assert dm_exit_code_for_error(DaemonError.NetFailed { detail: "address in use" }) == 1u8
+    assert dm_exit_code_for_error(DaemonError.IoFailed { detail: "disk full" }) == 1u8
+    assert dm_exit_code_for_error(DaemonError.VaultFailed { detail: "locked" }) == 1u8
+    assert dm_exit_code_for_error(DaemonError.Unwired) == 1u8
+
+    let cfg = daemon_config_default()
+    let flags = dm_cli_flags_default()
+    assert dm_parse_command_with_flags([], mut cfg, mut flags)? == DaemonCommand.Run
+    assert dm_parse_command_with_flags(["help"], mut cfg, mut flags)? == DaemonCommand.Help
+
+    let tcfg = daemon_config_default()
+    let tflags = dm_cli_flags_default()
+    assert dm_parse_command_with_flags(["token", "--raw"], mut tcfg, mut tflags)? == DaemonCommand.Token { action: "show" }
+    assert tflags.token_raw
+
+    let acfg = daemon_config_default()
+    let aflags = dm_cli_flags_default()
+    assert dm_parse_command_with_flags(["access", "mint", "--id", "/principals/bot", "--role", "agent", "--name", "Bot"], mut acfg, mut aflags)? == DaemonCommand.Access { action: "mint", id: Option<str>.None }
+    assert aflags.access_id == Option<str>.Some("/principals/bot")
+    assert aflags.access_role == Option<str>.Some("agent")
+    assert aflags.access_name == Option<str>.Some("Bot")
+
+    let rcfg = daemon_config_default()
+    let rflags = dm_cli_flags_default()
+    assert dm_parse_command_with_flags(["access", "revoke", "/principals/bot"], mut rcfg, mut rflags)? == DaemonCommand.Access { action: "revoke", id: Option<str>.Some("/principals/bot") }
+
+    let (role, kind, sub) = dm_access_role_meta("agent")?
+    assert role == "agent" && kind == "llm_agent" && sub == "agent"
+    let (hrole, hkind, hsub) = dm_access_role_meta("family")?
+    assert hrole == "family" && hkind == "human" && hsub == "standard"
+
+    assert !dm_toml_sets_daemon_ui_dir("[daemon]\nbus_id = \"wrath\"\n# ui_dir = \"/nope\"\n")
+    assert dm_toml_sets_daemon_ui_dir("[daemon]\nui_dir = \"/custom/ui\"\n")
+    assert dm_toml_sets_daemon_ui_dir("daemon.ui_dir = \"/custom/ui\"\n")
+    assert !dm_toml_sets_daemon_ui_dir("[other]\nui_dir = \"/other\"\n")
+}

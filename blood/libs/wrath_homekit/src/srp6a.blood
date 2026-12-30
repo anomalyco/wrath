@@ -1,0 +1,284 @@
+namespace wrath_homekit
+
+priv const hc_SRP_N_LEN: u64 = 384u64
+priv const hc_SRP_G_HEX: str = "5"
+priv const hc_SRP_N_HEX: str = "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a93ad2caffffffffffffffff"
+
+/// Converts a validated ASCII hex digit byte to its 0..=15 nibble value.
+priv fn hc_hex_nibble_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else {
+        b - 55u8
+    }
+}
+
+/// Validates that s is non-empty and consists strictly of ASCII hexadecimal digits.
+priv fn hc_validate_hex_str(s: str) fails { HapError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail HapError.CryptoFailed { detail: "empty hexadecimal integer" }
+    }
+    for i in 0u64..n {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) {
+            fail HapError.CryptoFailed { detail: "invalid hexadecimal digit" }
+        }
+    }
+}
+
+/// Parses a non-empty unsigned hexadecimal string into a non-negative BigInt.
+priv fn hc_parse_unsigned_hex(s: str) -> std.bigint.BigInt fails { HapError } {
+    hc_validate_hex_str(s)?
+    try {
+        std.bigint.BigInt.parse_radix(s, 16u32)?
+    } catch {
+        std.Malformed { .. } => fail HapError.CryptoFailed { detail: "malformed hexadecimal integer" }
+    }
+}
+
+/// Computes a rem m, mapping division by zero to HapError.CryptoFailed.
+priv fn hc_bi_rem(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { HapError } {
+    try {
+        a.rem(m)?
+    } catch {
+        std.DivByZero {} => fail HapError.CryptoFailed { detail: "division by zero in SRP arithmetic" }
+    }
+}
+
+/// Decodes a validated unsigned hex string into a big-endian byte vector left-padded with zeros to width.
+priv fn hc_hex_to_padded_bytes(hex: str, width: u64) -> Vec<u8> fails { HapError } {
+    hc_validate_hex_str(hex)?
+    let n: u64 = hex.len()
+    let first: u64 = 0u64
+    while first < n && hex.byte(first) == 48u8 {
+        first += 1u64
+    }
+    let sig_len: u64 = n - first
+    if sig_len == 0u64 {
+        return Vec.filled<u8>(width, 0u8)
+    }
+    let byte_len: u64 = (sig_len + 1u64) / 2u64
+    if byte_len > width {
+        fail HapError.CryptoFailed { detail: "hexadecimal integer exceeds padded byte width" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(width)
+    let dst: u64 = width - byte_len
+    let src: u64 = first
+    if (sig_len & 1u64) != 0u64 {
+        out.set(dst, hc_hex_nibble_val(hex.byte(src)))
+        dst += 1u64
+        src += 1u64
+    }
+    while src < n {
+        let hi: u8 = hc_hex_nibble_val(hex.byte(src))
+        let lo: u8 = hc_hex_nibble_val(hex.byte(src + 1u64))
+        out.set(dst, (hi << 4u8) | lo)
+        dst += 1u64
+        src += 2u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Copies a 64-byte digest array into a Vec<u8>.
+priv fn hc_array64_to_vec(arr: [u8; 64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    std.Vec.push_bytes(mut out, arr)
+    out
+}
+
+/// Copies a 32-byte key array into a Vec<u8>.
+priv fn hc_array32_to_vec(arr: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    std.Vec.push_bytes(mut out, arr)
+    out
+}
+
+/// Parses the RFC 5054 3072-bit safe prime modulus N.
+priv fn hc_srp_modulus() -> std.bigint.BigInt fails { HapError } {
+    hc_parse_unsigned_hex(hc_SRP_N_HEX)?
+}
+
+/// Returns the RFC 5054 3072-bit safe prime N as lowercase hexadecimal (768 hex chars).
+pub fn srp6a_prime_n_hex() -> str {
+    hc_SRP_N_HEX
+}
+
+/// Computes (base ^ exp) mod modulus using std.bigint.BigInt square-and-multiply (no modpow in std).
+pub fn srp6a_modpow_hex(base_hex: str, exp_hex: str, mod_hex: str) -> str fails { HapError } {
+    let base: std.bigint.BigInt = hc_parse_unsigned_hex(base_hex)?
+    hc_validate_hex_str(exp_hex)?
+    let modulus: std.bigint.BigInt = hc_parse_unsigned_hex(mod_hex)?
+
+    let one: std.bigint.BigInt = std.bigint.BigInt.one()
+    if (modulus.cmp(one) is .Less) || modulus == one {
+        fail HapError.CryptoFailed { detail: "SRP modulus must be greater than 1" }
+    }
+
+    let base_mod: std.bigint.BigInt = hc_bi_rem(base, modulus)?
+    let res: std.bigint.BigInt = std.bigint.BigInt.one()
+    let started: bool = false
+    let exp_len: u64 = exp_hex.len()
+
+    for i in 0u64..exp_len {
+        let nib: u8 = hc_hex_nibble_val(exp_hex.byte(i))
+        let bit: u8 = 4u8
+        while bit > 0u8 {
+            bit -= 1u8
+            let is_one: bool = ((nib >> bit) & 1u8) != 0u8
+            if started {
+                res = hc_bi_rem(res.mul(res), modulus)?
+            }
+            if is_one {
+                started = true
+                res = hc_bi_rem(res.mul(base_mod), modulus)?
+            }
+        }
+    }
+
+    res.to_str_radix(16u32)
+}
+
+/// Computes SRP-6a multiplier k = H(N | PAD(g)) using SHA-512 with g = 5.
+pub fn srp6a_compute_k_hex() -> str fails { HapError } {
+    let n_pad: Vec<u8> = hc_hex_to_padded_bytes(hc_SRP_N_HEX, hc_SRP_N_LEN)?
+    let g_pad: Vec<u8> = hc_hex_to_padded_bytes(hc_SRP_G_HEX, hc_SRP_N_LEN)?
+    let h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    h.update(n_pad.view_of())
+    h.update(g_pad.view_of())
+    let digest: [u8; 64] = h.finish()
+    std.enc.hex_str(digest)
+}
+
+/// Computes SRP-6a verifier v = g^x mod N where x = SHA-512(salt | SHA-512(username | ":" | pin)).
+pub fn srp6a_verifier_hex(username: str, pin: str, salt: [u8]) -> str fails { HapError } {
+    let inner_h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    inner_h.update(username)
+    inner_h.update(":")
+    inner_h.update(pin)
+    let inner_digest: [u8; 64] = inner_h.finish()
+    defer std.mem.volatile_zero(mut inner_digest)
+
+    let outer_h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    outer_h.update(salt)
+    outer_h.update(inner_digest)
+    let x_digest: [u8; 64] = outer_h.finish()
+    defer std.mem.volatile_zero(mut x_digest)
+
+    let x_hex: str = std.enc.hex_str(x_digest)
+    srp6a_modpow_hex(hc_SRP_G_HEX, x_hex, hc_SRP_N_HEX)?
+}
+
+/// Computes server public ephemeral B = (k*v + g^b) mod N as lowercase hexadecimal.
+pub fn srp6a_server_ephemeral_hex(verifier_hex: str, server_priv_hex: str) -> str fails { HapError } {
+    let v: std.bigint.BigInt = hc_parse_unsigned_hex(verifier_hex)?
+    let b: std.bigint.BigInt = hc_parse_unsigned_hex(server_priv_hex)?
+    if b.is_zero() {
+        fail HapError.CryptoFailed { detail: "SRP server private key must be non-zero" }
+    }
+    let modulus: std.bigint.BigInt = hc_srp_modulus()?
+    let k_hex: str = srp6a_compute_k_hex()?
+    let k: std.bigint.BigInt = hc_parse_unsigned_hex(k_hex)?
+    let gb_hex: str = srp6a_modpow_hex(hc_SRP_G_HEX, server_priv_hex, hc_SRP_N_HEX)?
+    let gb: std.bigint.BigInt = hc_parse_unsigned_hex(gb_hex)?
+
+    let kv: std.bigint.BigInt = hc_bi_rem(k.mul(v), modulus)?
+    let b_pub: std.bigint.BigInt = hc_bi_rem(kv.add(gb), modulus)?
+    b_pub.to_str_radix(16u32)
+}
+
+/// Computes the 64-byte SHA-512 SRP-6a session key K from client A, server B, private b, and verifier v.
+pub fn srp6a_server_session_key(
+    client_pub_hex: str,
+    server_pub_hex: str,
+    server_priv_hex: str,
+    verifier_hex: str,
+) -> Vec<u8> fails { HapError } {
+    let a_val: std.bigint.BigInt = hc_parse_unsigned_hex(client_pub_hex)?
+    let b_pub_val: std.bigint.BigInt = hc_parse_unsigned_hex(server_pub_hex)?
+    let b_priv_val: std.bigint.BigInt = hc_parse_unsigned_hex(server_priv_hex)?
+    let v_val: std.bigint.BigInt = hc_parse_unsigned_hex(verifier_hex)?
+    if b_priv_val.is_zero() {
+        fail HapError.CryptoFailed { detail: "SRP server private key must be non-zero" }
+    }
+
+    let modulus: std.bigint.BigInt = hc_srp_modulus()?
+    let a_mod: std.bigint.BigInt = hc_bi_rem(a_val, modulus)?
+    if a_mod.is_zero() {
+        fail HapError.AuthFailed { stage: 3u8, detail: "SRP client public key is zero mod N" }
+    }
+    let b_pub_mod: std.bigint.BigInt = hc_bi_rem(b_pub_val, modulus)?
+    if b_pub_mod.is_zero() {
+        fail HapError.AuthFailed { stage: 3u8, detail: "SRP server public key is zero mod N" }
+    }
+
+    let a_pad: Vec<u8> = hc_hex_to_padded_bytes(client_pub_hex, hc_SRP_N_LEN)?
+    let b_pad: Vec<u8> = hc_hex_to_padded_bytes(server_pub_hex, hc_SRP_N_LEN)?
+
+    let u_h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    u_h.update(a_pad.view_of())
+    u_h.update(b_pad.view_of())
+    let u_digest: [u8; 64] = u_h.finish()
+    let u_hex: str = std.enc.hex_str(u_digest)
+    let u_val: std.bigint.BigInt = hc_parse_unsigned_hex(u_hex)?
+    if u_val.is_zero() {
+        fail HapError.AuthFailed { stage: 3u8, detail: "SRP scrambling parameter u is zero" }
+    }
+
+    let vu_hex: str = srp6a_modpow_hex(v_val.to_str_radix(16u32), u_hex, hc_SRP_N_HEX)?
+    let vu_val: std.bigint.BigInt = hc_parse_unsigned_hex(vu_hex)?
+    let base: std.bigint.BigInt = hc_bi_rem(a_mod.mul(vu_val), modulus)?
+    let s_hex: str = srp6a_modpow_hex(base.to_str_radix(16u32), server_priv_hex, hc_SRP_N_HEX)?
+    let s_pad: Vec<u8> = hc_hex_to_padded_bytes(s_hex, hc_SRP_N_LEN)?
+    defer std.Vec.zeroize(mut s_pad)
+
+    let k_digest: [u8; 64] = std.crypto.sha512(s_pad.view_of())
+    hc_array64_to_vec(k_digest)
+}
+
+/// Computes the 64-byte client proof M1 = H(H(N) xor H(g) | H(I) | s | A | B | K).
+pub fn srp6a_compute_m1(
+    username: str,
+    salt: [u8],
+    client_pub_hex: str,
+    server_pub_hex: str,
+    session_key: [u8],
+) -> Vec<u8> fails { HapError } {
+    let n_bytes: Vec<u8> = hc_hex_to_padded_bytes(hc_SRP_N_HEX, hc_SRP_N_LEN)?
+    let g_bytes: [u8; 1] = [5u8]
+    let h_n: [u8; 64] = std.crypto.sha512(n_bytes.view_of())
+    let h_g: [u8; 64] = std.crypto.sha512(g_bytes)
+    let h_xor: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        h_xor[i] = h_n[i] ^ h_g[i]
+    }
+    let h_i: [u8; 64] = std.crypto.sha512(username)
+    let a_pad: Vec<u8> = hc_hex_to_padded_bytes(client_pub_hex, hc_SRP_N_LEN)?
+    let b_pad: Vec<u8> = hc_hex_to_padded_bytes(server_pub_hex, hc_SRP_N_LEN)?
+
+    let h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    h.update(h_xor)
+    h.update(h_i)
+    h.update(salt)
+    h.update(a_pad.view_of())
+    h.update(b_pad.view_of())
+    h.update(session_key)
+    let digest: [u8; 64] = h.finish()
+    hc_array64_to_vec(digest)
+}
+
+/// Computes the 64-byte server proof M2 = H(A | M1 | K).
+pub fn srp6a_compute_m2(
+    client_pub_hex: str,
+    client_proof_m1: [u8],
+    session_key: [u8],
+) -> Vec<u8> fails { HapError } {
+    let a_pad: Vec<u8> = hc_hex_to_padded_bytes(client_pub_hex, hc_SRP_N_LEN)?
+    let h: std.crypto.Sha512 = std.crypto.Sha512.new()
+    h.update(a_pad.view_of())
+    h.update(client_proof_m1)
+    h.update(session_key)
+    let digest: [u8; 64] = h.finish()
+    hc_array64_to_vec(digest)
+}

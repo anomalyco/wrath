@@ -1,0 +1,242 @@
+namespace wrath_hw
+
+/// Maximum serial device path length strictly less than C buffer size (256 bytes including NUL).
+priv const HW_SERIAL_MAX_PATH_LEN: u64 = 255u64
+
+/// Returns true if baud is one of the POSIX termios speeds supported by the C shim.
+priv fn hw_serial_baud_supported(baud: u32) -> bool {
+    baud == 9600u32
+        || baud == 19200u32
+        || baud == 38400u32
+        || baud == 57600u32
+        || baud == 115200u32
+}
+
+/// Returns the default 19200 8N1 SerialConfig for an Insteon 2413S PLM at device_path.
+pub fn serial_config_plm_default(device_path: str) -> SerialConfig {
+    SerialConfig {
+        device_path: device_path.clone()
+        baud_rate: HW_PLM_BAUD_RATE
+        data_bits: 8u8
+        parity: SerialParity.NoParity
+        stop_bits: SerialStopBits.One
+        read_timeout_ms: HW_PLM_TIMEOUT_MS
+        max_frame_bytes: HW_PLM_MAX_FRAME_BYTES
+    }
+}
+
+/// Validates SerialConfig bounds (non-empty path without NUL, baud > 0, data_bits 5..=8, cap > 0).
+pub fn serial_validate_config(cfg: SerialConfig) fails { SerialError } {
+    let path_len: u64 = cfg.device_path.len()
+    if path_len == 0u64 {
+        fail SerialError.InvalidConfig { detail: "device_path must not be empty" }
+    }
+    if path_len > HW_SERIAL_MAX_PATH_LEN {
+        fail SerialError.InvalidConfig { detail: "device_path must be fewer than 256 bytes" }
+    }
+    for i in 0u64..path_len {
+        let b: u8 = cfg.device_path.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail SerialError.InvalidConfig { detail: "device_path must not contain NUL/CR/LF byte" }
+        }
+    }
+    if cfg.baud_rate == 0u32 {
+        fail SerialError.InvalidConfig { detail: "baud_rate must be > 0" }
+    }
+    if cfg.data_bits < 5u8 || cfg.data_bits > 8u8 {
+        fail SerialError.InvalidConfig { detail: "data_bits must be in 5..=8" }
+    }
+    if cfg.read_timeout_ms == 0u64 {
+        fail SerialError.InvalidConfig { detail: "read_timeout_ms must be > 0" }
+    }
+    if cfg.max_frame_bytes == 0u64 {
+        fail SerialError.InvalidConfig { detail: "max_frame_bytes must be > 0" }
+    }
+    if cfg.max_frame_bytes > HW_PLM_MAX_FRAME_BYTES {
+        fail SerialError.InvalidConfig { detail: "max_frame_bytes exceeds 65536 byte limit" }
+    }
+}
+
+/// Constructs an empty PlmFrameFramer bounded by max_frame_bytes (clamped to HW_PLM_MAX_FRAME_BYTES).
+pub fn plm_framer_new(max_frame_bytes: u64) -> PlmFrameFramer {
+    let cap: u64 = std.num.min<u64>(max_frame_bytes, HW_PLM_MAX_FRAME_BYTES)
+    PlmFrameFramer {
+        rx_buf: std.Vec.new<u8>()
+        max_frame_bytes: cap
+        frames_decoded: 0u64
+        bytes_discarded: 0u64
+    }
+}
+
+/// Returns the expected total frame byte length for a PLM command byte (0x50..0x73), or None if unknown.
+pub fn plm_framer_expected_len(cmd: u8) -> Option<u64> {
+    match cmd {
+        0x50u8 => Option.Some(11u64)
+        0x51u8 => Option.Some(25u64)
+        0x52u8 => Option.Some(4u64)
+        0x53u8 => Option.Some(10u64)
+        0x54u8 => Option.Some(3u64)
+        0x55u8 => Option.Some(2u64)
+        0x56u8 => Option.Some(7u64)
+        0x57u8 => Option.Some(10u64)
+        0x58u8 => Option.Some(3u64)
+        0x60u8 => Option.Some(9u64)
+        0x61u8 => Option.Some(6u64)
+        0x62u8 => Option.Some(9u64)
+        0x69u8 => Option.Some(3u64)
+        0x6Au8 => Option.Some(3u64)
+        0x6Fu8 => Option.Some(12u64)
+        0x73u8 => Option.Some(6u64)
+        _ => Option<u64>.None
+    }
+}
+
+/// Appends chunk to framer, resynchronizing on 0x02 STX, and returns all complete decoded PLM frames.
+pub fn plm_framer_push(mut framer: PlmFrameFramer, chunk: [u8]) -> Vec<Vec<u8>> fails { SerialError } {
+    let cap: u64 = std.num.min<u64>(framer.max_frame_bytes, HW_PLM_MAX_FRAME_BYTES)
+    let cur_len: u64 = framer.rx_buf.len()
+    let add_len: u64 = chunk.len()
+    if cur_len > cap || add_len > cap - cur_len {
+        let total: u64 = std.u64.saturating_add(cur_len, add_len)
+        fail SerialError.FrameTooLarge { len: total, max_len: cap }
+    }
+    if add_len > 0u64 {
+        framer.rx_buf.push_bytes(chunk)
+    }
+    let frames: Vec<Vec<u8>> = std.Vec.new<Vec<u8>>()
+    while framer.rx_buf.len() > 0u64 {
+        if framer.rx_buf[0u64] != HW_PLM_STX {
+            let buf_len: u64 = framer.rx_buf.len()
+            let skip: u64 = 0u64
+            while skip < buf_len && framer.rx_buf[skip] != HW_PLM_STX {
+                skip += 1u64
+            }
+            framer.rx_buf.drop_front(skip)
+            framer.bytes_discarded = std.u64.saturating_add(framer.bytes_discarded, skip)
+            continue
+        }
+        if framer.rx_buf.len() < 2u64 {
+            break
+        }
+        let cmd: u8 = framer.rx_buf[1u64]
+        match plm_framer_expected_len(cmd) {
+            Option.None => {
+                // Unknown command byte after STX; discard the STX so the next byte can resync.
+                framer.rx_buf.drop_front(1u64)
+                framer.bytes_discarded = std.u64.saturating_add(framer.bytes_discarded, 1u64)
+            }
+            Option.Some(expected) => {
+                if framer.rx_buf.len() < expected {
+                    break
+                }
+                let frame: Vec<u8> = framer.rx_buf.slice(0u64, expected)
+                framer.rx_buf.drop_front(expected)
+                framer.frames_decoded = std.u64.saturating_add(framer.frames_decoded, 1u64)
+                frames.push(move frame)
+            }
+        }
+    }
+    frames
+}
+
+/// Validates config and opens a POSIX raw 8N1 serial port via the native termios C shim.
+pub fn serial_open(cfg: SerialConfig) -> SerialPort needs { WrathHwSys } fails { SerialError } {
+    serial_validate_config(cfg)?
+    if !hw_serial_baud_supported(cfg.baud_rate) {
+        fail SerialError.InvalidConfig { detail: "baud_rate must be 9600, 19200, 38400, 57600, or 115200" }
+    }
+    if cfg.data_bits != 8u8 || cfg.parity != SerialParity.NoParity || cfg.stop_bits != SerialStopBits.One {
+        fail SerialError.InvalidConfig { detail: "POSIX serial shim supports raw 8N1 framing only" }
+    }
+    let fd: i32 = hw_ffi_serial_open(cfg.device_path, cfg.baud_rate)
+    if fd < 0i32 {
+        let code: i64 = hw_ffi_errno_abs_i64(fd.to_i64())
+        if code == std.os.ENOSYS.to_i64() {
+            fail SerialError.UnsupportedOnPlatform { detail: "POSIX serial shim is unsupported on this platform" }
+        }
+        if code == std.os.EINVAL.to_i64() {
+            fail SerialError.InvalidConfig { detail: "serial open rejected invalid device_path or baud_rate" }
+        }
+        fail SerialError.IoFailed { detail: "serial open failed (errno ${code})" }
+    }
+    SerialPort {
+        config: cfg.clone()
+        is_open: true
+        fd: fd
+    }
+}
+
+/// Writes bytes to an open POSIX serial port with a poll(POLLOUT) timeout; returns bytes written.
+pub fn serial_write(mut port: SerialPort, tx: [u8], timeout_ms: u64) -> u64 needs { WrathHwSys } fails { SerialError } {
+    if !port.is_open || port.fd < 0i32 {
+        fail SerialError.InvalidConfig { detail: "serial port is closed" }
+    }
+    if tx.len() == 0u64 {
+        return 0u64
+    }
+    let rc: i64 = hw_ffi_serial_write(port.fd, tx, hw_ffi_clamp_timeout_ms(timeout_ms))
+    if rc < 0i64 {
+        let code: i64 = hw_ffi_errno_abs_i64(rc)
+        if code == std.os.ENOSYS.to_i64() {
+            fail SerialError.UnsupportedOnPlatform { detail: "POSIX serial shim is unsupported on this platform" }
+        }
+        if code == std.os.ETIMEDOUT.to_i64() {
+            fail SerialError.Timeout
+        }
+        fail SerialError.IoFailed { detail: "serial write failed (errno ${code})" }
+    }
+    rc.to_u64()
+}
+
+/// Reads up to max_bytes from an open POSIX serial port within timeout_ms (returns empty Vec on timeout).
+pub fn serial_read(mut port: SerialPort, max_bytes: u64, timeout_ms: u64) -> Vec<u8> needs { WrathHwSys } fails { SerialError } {
+    if !port.is_open || port.fd < 0i32 {
+        fail SerialError.InvalidConfig { detail: "serial port is closed" }
+    }
+    if max_bytes == 0u64 {
+        return std.Vec.new<u8>()
+    }
+    let want: u64 = std.num.min<u64>(max_bytes, HW_SERIAL_MAX_READ_BYTES)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(want)
+    let rc: i64 = hw_ffi_serial_read(port.fd, mut buf, want, hw_ffi_clamp_timeout_ms(timeout_ms))
+    if rc < 0i64 {
+        let code: i64 = hw_ffi_errno_abs_i64(rc)
+        if code == std.os.ENOSYS.to_i64() {
+            fail SerialError.UnsupportedOnPlatform { detail: "POSIX serial shim is unsupported on this platform" }
+        }
+        if code == std.os.ETIMEDOUT.to_i64() {
+            fail SerialError.Timeout
+        }
+        fail SerialError.IoFailed { detail: "serial read failed (errno ${code})" }
+    }
+    if rc == 0i64 {
+        return std.Vec.new<u8>()
+    }
+    buf.truncate(rc.to_u64())
+    buf.into_vec()
+}
+
+/// Writes outbound bytes and reads a reply chunk on an open SerialPort using config timeouts and bounds.
+pub fn serial_write_read(mut port: SerialPort, tx: [u8]) -> Vec<u8> needs { WrathHwSys } fails { SerialError } {
+    if !port.is_open || port.fd < 0i32 {
+        fail SerialError.InvalidConfig { detail: "serial port is closed" }
+    }
+    let timeout_ms: u64 = port.config.read_timeout_ms
+    let max_rx: u64 = std.num.min<u64>(port.config.max_frame_bytes, HW_SERIAL_MAX_READ_BYTES)
+    if tx.len() > 0u64 {
+        let written: u64 = serial_write(mut port, tx, timeout_ms)?
+        if written < tx.len() {
+            fail SerialError.Timeout
+        }
+    }
+    serial_read(mut port, max_rx, timeout_ms)?
+}
+
+/// Closes an open POSIX serial port descriptor and marks SerialPort closed.
+pub fn serial_close(mut port: SerialPort) needs { WrathHwSys } {
+    if port.fd >= 0i32 {
+        let _ = hw_ffi_serial_close(port.fd)
+        port.fd = -1i32
+    }
+    port.is_open = false
+}

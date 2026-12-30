@@ -1,0 +1,756 @@
+namespace wrath_store
+
+/// Maximum file size (32 MiB) accepted on any individual wrath_store file read.
+priv const ST_MAX_FILE_BYTES: u64 = 33_554_432u64
+
+/// Maximum backup archive file size (512 MiB) accepted when reading a WRATHBK1 archive.
+priv const ST_MAX_ARCHIVE_BYTES: u64 = 536_870_912u64
+
+/// Restrictive POSIX directory mode (0700) for data_dir and required subdirectories.
+priv const ST_DIR_MODE: u32 = 448u32
+
+/// Restrictive POSIX file mode (0600) for key material, tokens, vault, and backup archives.
+priv const ST_SECRET_FILE_MODE: u32 = 384u32
+
+/// Standard POSIX file mode (0644) for non-secret store files.
+priv const ST_DATA_FILE_MODE: u32 = 420u32
+
+/// Formats an IoKind and path into a human-readable diagnostic string.
+priv fn st_format_io(kind: std.sys.IoKind, path: str) -> str {
+    let msg = std.sys.IoKind.message(kind)
+    if path.len() == 0u64 { msg } else { "$path: $msg" }
+}
+
+/// Formats a JSON decode error into a human-readable string.
+priv fn st_format_json_bad(at: u64, field: Option<str>, expected: str, found: std.json.Token) -> str {
+    let bad = std.json.Bad { at, field: field.clone(), expected: expected.clone(), found }
+    bad.format()
+}
+
+/// Strips redundant trailing '/' bytes while preserving root "/".
+priv fn st_normalize_dir(data_dir: str) -> str {
+    let end: u64 = data_dir.len()
+    while end > 1u64 && data_dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    data_dir[0..end].clone()
+}
+
+/// Joins a normalized directory path with a relative path or leaf filename.
+priv fn st_join_path(dir: str, leaf: str) -> str {
+    if dir.len() == 0u64 {
+        leaf.clone()
+    } else if dir == "/" {
+        "/$leaf"
+    } else {
+        "$dir/$leaf"
+    }
+}
+
+/// Returns the parent directory of a normalized path, if any.
+priv fn st_parent_dir(path: str) -> Option<str> {
+    let n: u64 = path.len()
+    if n <= 1u64 {
+        return Option<str>.None
+    }
+    let i: u64 = n
+    while i > 0u64 {
+        if path.byte(i - 1u64) == '/' {
+            if i == 1u64 {
+                return Option<str>.Some("/")
+            }
+            return Option<str>.Some(path[0..(i - 1u64)].clone())
+        }
+        i -= 1u64
+    }
+    Option<str>.None
+}
+
+/// Returns the trailing leaf component of a normalized non-empty, non-root path.
+priv fn st_leaf_name(path: str) -> str {
+    let n: u64 = path.len()
+    let i: u64 = n
+    while i > 0u64 {
+        if path.byte(i - 1u64) == '/' {
+            return path[i..n].clone()
+        }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+/// Calls lstat on path, returning None on NotFound and IoFailed otherwise.
+priv fn st_lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { StoreError } {
+    try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is std.sys.IoKind.NotFound {
+                Option<std.sys.Stat>.None
+            } else {
+                fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+        }
+    }
+}
+
+/// Returns true iff path currently resolves via lstat to a symbolic link.
+priv fn st_lstat_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Returns true iff path currently exists as a regular file exceeding limit bytes.
+priv fn st_lstat_exceeds(path: str, limit: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is std.sys.FileKind.File && st.len > limit
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Fails with SymlinkRefused if path exists and is a symbolic link.
+priv fn st_reject_symlink_if_exists(path: str) needs { std.sys.Fs } fails { StoreError } {
+    if st_lstat_optional(path)? is .Some(st) {
+        if st.kind is std.sys.FileKind.Symlink {
+            fail .SymlinkRefused { path: path.clone() }
+        }
+    }
+}
+
+/// Reads a regular non-symlink file bounded to limit bytes, or returns None if absent.
+priv fn st_read_file_optional(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(st) = st_lstat_optional(path)? else {
+        return Option<Vec<u8>>.None
+    }
+    match st.kind {
+        std.sys.FileKind.Symlink => fail .SymlinkRefused { path: path.clone() }
+        std.sys.FileKind.File => {}
+        std.sys.FileKind.Dir => fail .IoFailed { detail: "$path: is a directory" }
+        std.sys.FileKind.Other => fail .IoFailed { detail: "$path: not a regular file" }
+    }
+    if st.len > limit {
+        fail .FileTooLarge { path: path.clone(), limit }
+    }
+    let data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if st_lstat_is_symlink(path) {
+                fail .SymlinkRefused { path: path.clone() }
+            }
+            if st_lstat_exceeds(path, limit) {
+                fail .FileTooLarge { path: path.clone(), limit }
+            }
+            fail .IoFailed { detail: st_format_io(kind, ep) }
+        }
+    }
+    if data.len() > limit {
+        fail .FileTooLarge { path: path.clone(), limit }
+    }
+    Option<Vec<u8>>.Some(std.bytes.Bytes.into_vec(move data))
+}
+
+/// Reads a required regular non-symlink file bounded to limit bytes.
+priv fn st_read_file_required(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(bytes) = st_read_file_optional(path, limit)? else {
+        fail .IoFailed { detail: "$path: No such file or directory" }
+    }
+    bytes
+}
+
+/// Atomically writes bytes to path after refusing an existing symlink target.
+priv fn st_write_atomic_checked(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    st_reject_symlink_if_exists(path)?
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: st_format_io(kind, ep) }
+    }
+}
+
+/// Atomically writes bytes to path with an explicit POSIX mode (ignoring ENOTSUP on virtual FS).
+priv fn st_write_atomic_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { StoreError } {
+    st_reject_symlink_if_exists(path)?
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, mode)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail .IoFailed { detail: st_format_io(kind, ep) }
+    }
+    let (tmp, fd): (std.path.OsPath, std.os.Fd) = std.sys.AtomicFile.into_parts(move af)
+    let notsup_kind: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+    let mode_err: Option<StoreError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        Option<StoreError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == notsup_kind {
+                Option<StoreError>.None
+            } else {
+                Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+            }
+        }
+    }
+    if mode_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let write_err: Option<StoreError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        Option<StoreError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+        }
+    }
+    if write_err is .Some(e) {
+        std.sys.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let close_err: Option<StoreError> = try {
+        std.sys.Fs.close(move fd)?
+        Option<StoreError>.None
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+        }
+    }
+    if close_err is .Some(e) {
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let pre_err: Option<StoreError> = try {
+        st_reject_symlink_if_exists(path)?
+        Option<StoreError>.None
+    } catch {
+        e => Option<StoreError>.Some(e)
+    }
+    if pre_err is .Some(e) {
+        let _ = try std.sys.Fs.remove_os(tmp)
+        fail e
+    }
+    let target_os = std.path.OsPath.from_str(path)
+    try {
+        std.sys.Fs.rename_os(tmp.clone(), target_os)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            let _ = try std.sys.Fs.remove_os(tmp)
+            fail .IoFailed { detail: st_format_io(kind, ep) }
+        }
+    }
+}
+
+/// Decodes raw bytes as UTF-8, failing InvalidJson on malformed sequences.
+priv fn st_bytes_to_utf8(bytes: Vec<u8>) -> str fails { StoreError } {
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidJson { detail: "invalid UTF-8 encoding" }
+    }
+}
+
+/// Opens a newly created directory without following symlinks on native POSIX filesystems, verifies
+/// it is still a directory, and tightens group/other bits to `ST_DIR_MODE` (0700) when overly broad.
+/// Never called on directories that already existed before `st_ensure_dir`.
+priv fn st_tighten_created_dir(norm: str) needs { std.sys.Fs } fails { StoreError } {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    if norm == "/"
+        || norm == "."
+        || norm == "/tmp"
+        || norm == "/private/tmp"
+        || norm == "/var/tmp"
+        || norm == "/var"
+        || norm == "/private"
+        || norm == "/private/var"
+    {
+        return
+    }
+    let notsup_kind: std.sys.IoKind = std.sys.io_of(std.os.ENOTSUP, "").kind
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(
+        norm,
+        std.sys.OpenHow.ReadNonBlockNoFollow,
+    )
+    let fd: std.os.Fd = match move open_res {
+        Result.Ok { value } => value
+        Result.Err { error } => {
+            if st_lstat_is_symlink(norm) {
+                fail .SymlinkRefused { path: norm.clone() }
+            }
+            if error.kind == notsup_kind {
+                return
+            }
+            fail .IoFailed { detail: st_format_io(error.kind, error.path) }
+        }
+    }
+    if !(std.sys.Fs.native_fd(fd) is .Some(_)) {
+        std.sys.close_quiet(move fd)
+        return
+    }
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let fst: std.sys.Stat = match move stat_res {
+        Result.Ok { value } => value
+        Result.Err { error } => {
+            std.sys.close_quiet(move fd)
+            fail .IoFailed { detail: st_format_io(error.kind, error.path) }
+        }
+    }
+    if fst.kind is std.sys.FileKind.Symlink {
+        std.sys.close_quiet(move fd)
+        fail .SymlinkRefused { path: norm.clone() }
+    }
+    if !(fst.kind is std.sys.FileKind.Dir) {
+        std.sys.close_quiet(move fd)
+        fail .IoFailed { detail: "$norm: exists and is not a directory" }
+    }
+    let mode_err: Option<StoreError> = if (fst.mode & 63u16) != 0u16 {
+        try {
+            std.sys.set_file_mode(fd, ST_DIR_MODE)?
+            Option<StoreError>.None
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind == notsup_kind {
+                    Option<StoreError>.None
+                } else {
+                    Option<StoreError>.Some(.IoFailed { detail: st_format_io(kind, ep) })
+                }
+            }
+        }
+    } else {
+        Option<StoreError>.None
+    }
+    std.sys.close_quiet(move fd)
+    if mode_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Creates dir with mode 0700 (and any missing parents), refusing symlinks.
+/// Never chmods a directory that already existed before this call (including on concurrent EEXIST);
+/// only applies mode tightening to directories newly created by this call.
+priv fn st_ensure_dir(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    let norm = st_normalize_dir(dir)
+    if norm.len() == 0u64 {
+        fail .InvalidConfig { detail: "data_dir must not be empty" }
+    }
+    if st_lstat_optional(norm)? is .Some(st) {
+        match st.kind {
+            std.sys.FileKind.Dir => return
+            std.sys.FileKind.Symlink => fail .SymlinkRefused { path: norm.clone() }
+            std.sys.FileKind.File => fail .IoFailed { detail: "$norm: exists and is not a directory" }
+            std.sys.FileKind.Other => fail .IoFailed { detail: "$norm: exists and is not a directory" }
+        }
+    }
+    let needs_parent: bool = try {
+        std.sys.Fs.create_dir_mode(norm, ST_DIR_MODE)?
+        false
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is std.sys.IoKind.Exists {
+                if st_lstat_optional(norm)? is .Some(st) {
+                    if st.kind is std.sys.FileKind.Dir {
+                        return
+                    }
+                    if st.kind is std.sys.FileKind.Symlink {
+                        fail .SymlinkRefused { path: norm.clone() }
+                    }
+                }
+                fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+            if kind is std.sys.IoKind.NotFound {
+                true
+            } else {
+                fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+        }
+    }
+    if needs_parent {
+        let .Some(parent) = st_parent_dir(norm) else {
+            fail .IoFailed { detail: "$norm: missing parent directory" }
+        }
+        st_ensure_dir(parent)?
+        try {
+            std.sys.Fs.create_dir_mode(norm, ST_DIR_MODE)?
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is std.sys.IoKind.Exists {
+                    if st_lstat_optional(norm)? is .Some(st) {
+                        if st.kind is std.sys.FileKind.Dir {
+                            return
+                        }
+                        if st.kind is std.sys.FileKind.Symlink {
+                            fail .SymlinkRefused { path: norm }
+                        }
+                    }
+                }
+                fail .IoFailed { detail: st_format_io(kind, ep) }
+            }
+        }
+    }
+    st_tighten_created_dir(norm)?
+}
+
+/// Validates that port_str is a canonical decimal TCP port in 1..=65535.
+priv fn st_is_valid_port(port_str: str) -> bool {
+    let n: u64 = port_str.len()
+    if n == 0u64 || n > 5u64 {
+        return false
+    }
+    if n > 1u64 && port_str.byte(0u64) == '0' {
+        return false
+    }
+    for i in 0u64..n {
+        if !std.text.is_ascii_digit(port_str.byte(i)) {
+            return false
+        }
+    }
+    let port_opt: Option<u16> = try {
+        Option<u16>.Some(std.num.parse_u16(port_str)?)
+    } catch {
+        std.Malformed { .. } => Option<u16>.None
+        std.Overflow {} => Option<u16>.None
+    }
+    if port_opt is .Some(p) {
+        p >= 1u16
+    } else {
+        false
+    }
+}
+
+/// Validates a non-bracketed hostname or IPv4 literal.
+priv fn st_is_valid_host(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 || n > 253u64 {
+        return false
+    }
+    let ipv4_ok: bool = try {
+        let _ = std.sys.Ipv4Addr.parse_bytes(host)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    if ipv4_ok {
+        return true
+    }
+    // Reject all-numeric dotted strings that failed IPv4 parsing (e.g. 999.999.999.999).
+    let only_digits_dots: bool = true
+    let label_len: u64 = 0u64
+    let prev_hyphen: bool = false
+    for i in 0u64..n {
+        let b: u8 = host.byte(i)
+        if b == '.' {
+            if label_len == 0u64 || prev_hyphen {
+                return false
+            }
+            label_len = 0u64
+            prev_hyphen = false
+        } else if std.text.is_ascii_digit(b) {
+            label_len += 1u64
+            prev_hyphen = false
+        } else if std.text.is_ascii_alpha(b) {
+            only_digits_dots = false
+            label_len += 1u64
+            prev_hyphen = false
+        } else if b == '-' {
+            only_digits_dots = false
+            if label_len == 0u64 {
+                return false
+            }
+            label_len += 1u64
+            prev_hyphen = true
+        } else {
+            return false
+        }
+        if label_len > 63u64 {
+            return false
+        }
+    }
+    if label_len == 0u64 || prev_hyphen || only_digits_dots {
+        return false
+    }
+    true
+}
+
+/// Validates bind_addr as host:port (IPv4, [IPv6], or hostname with port 1..=65535).
+priv fn st_validate_bind_addr(addr: str) fails { StoreError } {
+    let n: u64 = addr.len()
+    if n == 0u64 {
+        fail .InvalidConfig { detail: "bind_addr must not be empty" }
+    }
+    for i in 0u64..n {
+        let b: u8 = addr.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            fail .InvalidConfig { detail: "bind_addr contains invalid character: $addr" }
+        }
+    }
+    if addr.byte(0u64) == '[' {
+        let close_opt: Option<u64> = std.text.find_byte_from(addr, 1u64, |b: u8| -> bool { b == ']' })
+        let .Some(close_idx) = close_opt else {
+            fail .InvalidConfig { detail: "bind_addr missing closing ']': $addr" }
+        }
+        if close_idx + 2u64 > n || addr.byte(close_idx + 1u64) != ':' {
+            fail .InvalidConfig { detail: "bind_addr must be [ipv6]:port: $addr" }
+        }
+        let inner: str = addr[1u64..close_idx].clone()
+        let ipv6_ok: bool = try {
+            let _ = std.sys.Ipv6Addr.parse_bytes(inner)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        if !ipv6_ok {
+            fail .InvalidConfig { detail: "bind_addr has invalid IPv6 address: $addr" }
+        }
+        let port_str: str = addr[(close_idx + 2u64)..n].clone()
+        if !st_is_valid_port(port_str) {
+            fail .InvalidConfig { detail: "bind_addr has invalid port: $addr" }
+        }
+        return
+    }
+    let colon: u64 = try {
+        std.text.rfind(addr, ":")?
+    } catch {
+        std.NotFound { .. } => fail .InvalidConfig { detail: "bind_addr must include port (host:port): $addr" }
+    }
+    let host: str = addr[0u64..colon].clone()
+    let port_str: str = addr[(colon + 1u64)..n].clone()
+    if !st_is_valid_host(host) {
+        fail .InvalidConfig { detail: "bind_addr has invalid host: $addr" }
+    }
+    if !st_is_valid_port(port_str) {
+        fail .InvalidConfig { detail: "bind_addr has invalid port: $addr" }
+    }
+}
+
+/// Validates timezone as UTC, GMT, Etc/UTC, Etc/GMT[+-offset], or a canonical IANA Area/Location.
+priv fn st_validate_timezone(tz: str) fails { StoreError } {
+    let n: u64 = tz.len()
+    if n == 0u64 || n > 128u64 {
+        fail .InvalidConfig { detail: "timezone must be 1..=128 bytes" }
+    }
+    if tz == "UTC"
+        || tz == "GMT"
+        || tz == "CET"
+        || tz == "EET"
+        || tz == "WET"
+        || tz == "MET"
+        || tz == "EST5EDT"
+        || tz == "CST6CDT"
+        || tz == "MST7MDT"
+        || tz == "PST8PDT"
+        || tz == "EST"
+        || tz == "MST"
+        || tz == "HST"
+        || tz == "Etc/UTC"
+        || tz == "Etc/GMT"
+        || tz == "Etc/GMT0"
+        || tz == "Etc/UCT"
+        || tz == "Etc/Greenwich"
+        || tz == "Etc/Universal"
+        || tz == "Etc/Zulu"
+    {
+        return
+    }
+    if tz.starts_with("Etc/GMT") {
+        let sign_ok: bool = n >= 9u64 && n <= 10u64 && (tz.byte(7u64) == '+' || tz.byte(7u64) == '-')
+        if !sign_ok {
+            fail .InvalidConfig { detail: "timezone must be UTC, GMT, or a valid IANA Area/Location" }
+        }
+        let d0: u8 = tz.byte(8u64)
+        if !std.text.is_ascii_digit(d0) {
+            fail .InvalidConfig { detail: "timezone must be UTC, GMT, or a valid IANA Area/Location" }
+        }
+        let off_val: u64 = (d0 - 48u8).to_u64()
+        if n == 10u64 {
+            let d1: u8 = tz.byte(9u64)
+            if d0 == 48u8 || !std.text.is_ascii_digit(d1) {
+                fail .InvalidConfig { detail: "timezone must be UTC, GMT, or a valid IANA Area/Location" }
+            }
+            off_val = off_val * 10u64 + (d1 - 48u8).to_u64()
+        }
+        let max_off: u64 = if tz.byte(7u64) == '+' { 12u64 } else { 14u64 }
+        if off_val > max_off {
+            fail .InvalidConfig { detail: "timezone must be UTC, GMT, or a valid IANA Area/Location" }
+        }
+        return
+    }
+    let valid_area: bool = tz.starts_with("America/")
+        || tz.starts_with("Europe/")
+        || tz.starts_with("Asia/")
+        || tz.starts_with("Pacific/")
+        || tz.starts_with("Australia/")
+        || tz.starts_with("Africa/")
+        || tz.starts_with("Atlantic/")
+        || tz.starts_with("Indian/")
+        || tz.starts_with("Arctic/")
+        || tz.starts_with("Antarctica/")
+        || tz.starts_with("US/")
+        || tz.starts_with("Canada/")
+    if !valid_area {
+        fail .InvalidConfig { detail: "timezone must use a valid IANA region" }
+    }
+    let parts: u64 = 1u64
+    let part_len: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = tz.byte(i)
+        if b == '/' {
+            if part_len == 0u64 {
+                fail .InvalidConfig { detail: "timezone has empty segment: $tz" }
+            }
+            parts += 1u64
+            if parts > 3u64 {
+                fail .InvalidConfig { detail: "timezone has too many segments: $tz" }
+            }
+            part_len = 0u64
+        } else {
+            let ok: bool = std.text.is_ascii_alnum(b) || b == '_' || b == '+' || b == '-'
+            if !ok {
+                fail .InvalidConfig { detail: "timezone contains invalid character: $tz" }
+            }
+            if part_len == 0u64 && !std.text.is_ascii_alpha(b) {
+                fail .InvalidConfig { detail: "timezone segment must start with ASCII letter: $tz" }
+            }
+            part_len += 1u64
+        }
+    }
+    if part_len == 0u64 || parts < 2u64 {
+        fail .InvalidConfig { detail: "timezone must be UTC, GMT, or Area/Location: $tz" }
+    }
+}
+
+/// Validates that an integration id is non-empty, safe, and free of path separators.
+priv fn st_is_valid_integration_id(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    if id == "." || id == ".." {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = id.byte(i)
+        let ok: bool = std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates HubConfig schema_version, bind_addr, timezone, and integration entries.
+priv fn st_validate_hub_config(cfg: HubConfig) fails { StoreError } {
+    if cfg.schema_version != STORE_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion { version: cfg.schema_version }
+    }
+    st_validate_bind_addr(cfg.bind_addr)?
+    st_validate_timezone(cfg.timezone)?
+    let seen_ids: Vec<str> = Vec.new()
+    for entry in cfg.integrations {
+        if !st_is_valid_integration_id(entry.id) {
+            fail .InvalidConfig { detail: "invalid integration id: '${entry.id}'" }
+        }
+        let norm_id: str = std.text.ascii_lower_str(entry.id)
+        if st_contains_str(seen_ids, norm_id) {
+            fail .InvalidConfig { detail: "duplicate integration id: '${entry.id}'" }
+        }
+        seen_ids.push(norm_id)
+        let valid_json: bool = try {
+            let _ = std.json.decode_value_bytes(entry.settings_json, std.json.MAX_DEPTH)?
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !valid_json {
+            fail .InvalidConfig { detail: "integration '${entry.id}' has invalid settings_json" }
+        }
+    }
+}
+
+/// Computes canonical StorePaths beneath data_dir.
+pub fn store_paths_for(data_dir: str) -> StorePaths {
+    let base = st_normalize_dir(data_dir)
+    StorePaths {
+        data_dir: base.clone()
+        config_file: st_join_path(base, "config.json")
+        toml_config_file: st_join_path(base, "wrath.toml")
+        rooms_file: st_join_path(base, "rooms.json")
+        flows_file: st_join_path(base, "flows.json")
+        vault_file: st_join_path(base, "vault.json")
+        vault_key_file: st_join_path(base, "vault.key")
+        access_token_file: st_join_path(base, "access-token")
+        history_file: st_join_path(base, "history.jsonl")
+        energy_daily_file: st_join_path(base, "energy_daily.json")
+        integrations_dir: st_join_path(base, "integrations")
+        plugins_dir: st_join_path(base, "plugins")
+        plugin_state_dir: st_join_path(base, "plugin-state")
+        lock_file: st_join_path(base, ".lock")
+    }
+}
+
+/// Returns a default HubConfig bound to 127.0.0.1:8787 in UTC.
+pub fn hub_config_default() -> HubConfig {
+    HubConfig {
+        schema_version: STORE_SCHEMA_VERSION
+        hub_name: "Wrath Home"
+        bind_addr: "127.0.0.1:8787"
+        timezone: "UTC"
+        integrations: []
+    }
+}
+
+/// Creates data_dir and required subdirectories with mode 0700.
+pub fn ensure_data_dirs(paths: StorePaths) needs { std.sys.Fs } fails { StoreError } {
+    st_ensure_dir(paths.data_dir)?
+    st_ensure_dir(paths.integrations_dir)?
+    st_ensure_dir(paths.plugins_dir)?
+    st_ensure_dir(paths.plugin_state_dir)?
+}
+
+/// Parses HubConfig from JSON (when trimmed input starts with '{') or strict TOML with env expansion.
+pub fn config_parse(text: str) -> HubConfig needs { std.sys.Env } fails { StoreError } {
+    let trimmed = std.text.trim_start(text)
+    let cfg: HubConfig = if trimmed.len() > 0u64 && trimmed.byte(0u64) == '{' {
+        try {
+            std.json.decode<HubConfig>(text)?
+        } catch {
+            std.json.Bad { at, field, expected, found } => {
+                fail .InvalidJson { detail: st_format_json_bad(at, field, expected, found) }
+            }
+        }
+    } else {
+        let doc = st_toml_parse(text)?
+        st_toml_resolve_env(mut doc)?
+        st_toml_to_hub_config(doc)?
+    }
+    st_validate_hub_config(cfg)?
+    cfg
+}
+
+/// Loads HubConfig from paths.config_file (or paths.toml_config_file if absent), refusing symlinks.
+pub fn config_load(paths: StorePaths) -> HubConfig needs { std.sys.Fs, std.sys.Env } fails { StoreError } {
+    let raw: Vec<u8> = if st_read_file_optional(paths.config_file, ST_MAX_FILE_BYTES)? is .Some(bytes) {
+        bytes
+    } else {
+        let .Some(toml_bytes) = st_read_file_optional(paths.toml_config_file, ST_MAX_FILE_BYTES)? else {
+            fail .IoFailed { detail: "${paths.config_file}: No such file or directory" }
+        }
+        toml_bytes
+    }
+    let text = st_bytes_to_utf8(raw)?
+    config_parse(text)?
+}
+
+/// Atomically writes validated HubConfig to paths.config_file.
+pub fn config_save(paths: StorePaths, cfg: HubConfig) needs { std.sys.Fs } fails { StoreError } {
+    st_validate_hub_config(cfg)?
+    ensure_data_dirs(paths)?
+    let encoded = std.json.encode(cfg)
+    st_write_atomic_checked(paths.config_file, encoded)?
+}

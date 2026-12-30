@@ -1,0 +1,1233 @@
+namespace wrath_api
+
+/// Maximum UTF-8 scalar length allowed for a scene or routine name.
+priv const AP_MAX_AUTOMATION_NAME_CHARS: u64 = 80u64
+
+/// Writes one wrath_flow.Scene object into w with decoded JSON payload objects per member.
+priv fn ap_write_scene(mut w: std.json.Writer, scene: wrath_flow.Scene) {
+    w.begin_object()
+    w.field_str("id", scene.id)
+    w.field_str("name", scene.name)
+    w.key("members")
+    w.begin_array()
+    for m in scene.members {
+        w.begin_object()
+        w.field_str("path", m.path.raw)
+        w.field_str("schema", wrath_core.schema_name_text(m.schema))
+        ap_write_raw_object_field(mut w, "payload", m.payload_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Parses one scene member JSON object ({ path, schema, payload | payload_json }).
+priv fn ap_parse_scene_member(val: std.json.Value) -> wrath_flow.SceneMember fails { ApiError } {
+    let path_opt: Option<str> = Option<str>.None
+    let schema_opt: Option<str> = Option<str>.None
+    let payload_str_opt: Option<str> = Option<str>.None
+    let payload_obj_opt: Option<str> = Option<str>.None
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in scene member: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "path" {
+                    match v {
+                        std.json.Value.Str { value } => path_opt = .Some(value.clone())
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "scene member path must be a string" }
+                    }
+                } else if k == "schema" {
+                    match v {
+                        std.json.Value.Str { value } => schema_opt = .Some(value.clone())
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "scene member schema must be a string" }
+                    }
+                } else if k == "payload_json" {
+                    match v {
+                        std.json.Value.Str { value } => {
+                            let inner = try {
+                                std.json.decode_value_bytes(value, std.json.MAX_VALUE_DEPTH)?
+                            } catch {
+                                std.json.Bad { .. } => fail .BadRequest { detail: "invalid JSON in scene member payload_json" }
+                            }
+                            if !(inner is std.json.Value.Object { .. }) {
+                                fail .BadRequest { detail: "scene member payload_json must be a JSON object" }
+                            }
+                            payload_str_opt = .Some(value.clone())
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "scene member payload_json must be a string" }
+                    }
+                } else if k == "payload" {
+                    match v {
+                        std.json.Value.Object { .. } => payload_obj_opt = .Some(std.json.encode(v))
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.List { .. } => fail .BadRequest { detail: "scene member payload must be a JSON object" }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in scene member: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "each scene member must be a JSON object" }
+    }
+    let .Some(path_raw) = path_opt else {
+        fail .BadRequest { detail: "missing path in scene member" }
+    }
+    let .Some(schema_raw) = schema_opt else {
+        fail .BadRequest { detail: "missing schema in scene member" }
+    }
+    let payload_json = match payload_str_opt {
+        .Some(ps) => {
+            if payload_obj_opt is .Some(_) {
+                fail .BadRequest { detail: "specify only one of payload or payload_json in scene member" }
+            }
+            move ps
+        }
+        .None => match payload_obj_opt {
+            .Some(po) => move po
+            .None => fail .BadRequest { detail: "missing payload or payload_json in scene member" }
+        }
+    }
+    let path = try {
+        wrath_core.parse_thing_path(path_raw)?
+    } catch {
+        err => fail .BadRequest { detail: "invalid scene member path: ${std.text.show(err)}" }
+    }
+    let schema = try {
+        wrath_core.parse_schema_name(schema_raw)?
+    } catch {
+        err => fail .BadRequest { detail: "invalid scene member schema: ${std.text.show(err)}" }
+    }
+    wrath_flow.SceneMember {
+        path: move path
+        schema: move schema
+        payload_json: move payload_json
+    }
+}
+
+/// Maximum recursion depth when checking nested scene visibility for non-admin callers.
+priv const AP_MAX_SCENE_VISIBILITY_DEPTH: u64 = 16u64
+
+/// Returns true iff `schema` invokes scene activation (`scene.activate` or `scene.activate.request`).
+priv fn ap_is_scene_activate_schema(schema: wrath_core.SchemaName) -> bool {
+    schema.name == "scene.activate.request" || schema.name == "scene.activate"
+}
+
+/// Extracts the target scene id from a `scene.activate[.request]` JSON payload, or `None` if missing/invalid.
+priv fn ap_scene_activate_target_id(payload_json: str) -> Option<str> {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(payload_json, std.json.MAX_VALUE_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(doc) = parsed_opt else {
+        return Option<str>.None
+    }
+    if ap_fact_str(.Some(doc.clone()), "id") is .Some(sid) {
+        return .Some(move sid)
+    }
+    ap_fact_str(.Some(doc), "scene_id")
+}
+
+/// Returns true iff every member target (and any recursively activated scene) in `scene` is
+/// readable by `principal_id` at `now_ns`. Fails closed on unknown scenes, malformed nested
+/// activation payloads, or nesting beyond `AP_MAX_SCENE_VISIBILITY_DEPTH`.
+priv fn ap_scene_members_visible_to_caller(
+    state: ApiState,
+    scene: wrath_flow.Scene,
+    principal_id: str,
+    now_ns: i64,
+    mut visited: std.BTreeSet<str>,
+    depth: u64,
+) -> bool {
+    if depth > AP_MAX_SCENE_VISIBILITY_DEPTH {
+        return false
+    }
+    for m in scene.members {
+        if !ap_caller_can_read_event_at(state, principal_id, m.path, m.schema, now_ns) {
+            return false
+        }
+        if ap_is_scene_activate_schema(m.schema) {
+            let .Some(nested_id) = ap_scene_activate_target_id(m.payload_json) else {
+                return false
+            }
+            if !ap_scene_id_visible_to_caller(state, nested_id, principal_id, now_ns, mut visited, depth + 1u64) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Resolves `scene_id` in `state.flow.scenes` and checks recursive visibility for `principal_id`.
+priv fn ap_scene_id_visible_to_caller(
+    state: ApiState,
+    scene_id: str,
+    principal_id: str,
+    now_ns: i64,
+    mut visited: std.BTreeSet<str>,
+    depth: u64,
+) -> bool {
+    let trimmed = std.text.trim(scene_id)
+    if trimmed.len() == 0u64 || depth > AP_MAX_SCENE_VISIBILITY_DEPTH {
+        return false
+    }
+    if visited.contains(trimmed) {
+        return true
+    }
+    let .Some(scene) = state.flow.scenes.get_cloned(trimmed) else {
+        return false
+    }
+    let _ = visited.insert(move trimmed)
+    ap_scene_members_visible_to_caller(state, scene, principal_id, now_ns, mut visited, depth)
+}
+
+/// Returns true iff every member target (including nested scenes) in `scene` is readable by `principal_id`.
+priv fn ap_scene_visible_to_caller(
+    state: ApiState,
+    scene: wrath_flow.Scene,
+    principal_id: str,
+    now_ns: i64,
+) -> bool {
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    let visited: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    if scene.id.len() > 0u64 {
+        let _ = visited.insert(scene.id.clone())
+    }
+    ap_scene_members_visible_to_caller(state, scene, principal_id, now_ns, mut visited, 0u64)
+}
+
+/// Handles GET /v1/scenes returning all stored scenes visible to the active caller, sorted by id.
+pub fn handle_list_scenes(state: ApiState) -> HttpResponse {
+    let pid = ap_effective_bearer_principal_id(state)
+    ap_handle_list_scenes_for_caller(state, pid, ap_is_root_or_admin(state, pid), state.kernel.clock.last_ns)
+}
+
+/// Handles GET /v1/scenes filtered to scenes readable by `principal_id` at `now_ns`.
+priv fn ap_handle_list_scenes_for_caller(
+    state: ApiState,
+    principal_id: str,
+    can_manage: bool,
+    now_ns: i64,
+) -> HttpResponse {
+    let show_all = can_manage || ap_is_root_or_admin(state, principal_id)
+    let ids = state.flow.scenes.keys_cloned()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("scenes")
+    w.begin_array()
+    for id in ids {
+        if state.flow.scenes.get_cloned(id) is .Some(scene) {
+            if show_all || ap_scene_visible_to_caller(state, scene, principal_id, now_ns) {
+                ap_write_scene(mut w, scene)
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles POST /v1/scenes creating a new scene in state.flow.scenes.
+pub fn handle_create_scene(mut state: ApiState, body: str) -> HttpResponse fails { ApiError } {
+    ap_handle_create_scene_for_auth(mut state, body, ApiAuthClass.Bearer, true, state.kernel.clock.last_ns)?
+}
+
+/// Handles POST /v1/scenes with explicit caller auth context, enforcing authorization and recording creator metadata.
+priv fn ap_handle_create_scene_for_auth(
+    mut state: ApiState,
+    body: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    if !ap_can_manage_automation(state, actor_id, auth_class, is_loopback, now_ns) {
+        return ap_not_allowed("Caller is not allowed to manage scenes.")
+    }
+    let root = ap_parse_json_object_root(body)?
+    let id_opt: Option<str> = Option<str>.None
+    let name_opt: Option<str> = Option<str>.None
+    let members: Vec<wrath_flow.SceneMember> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "id" {
+                    match v {
+                        std.json.Value.Null => ()
+                        std.json.Value.Str { value } => id_opt = .Some(value.clone())
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "id must be a string" }
+                    }
+                } else if k == "name" {
+                    match v {
+                        std.json.Value.Str { value } => name_opt = .Some(value.clone())
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "name must be a string" }
+                    }
+                } else if k == "members" {
+                    match v {
+                        std.json.Value.List { items } => {
+                            for j in 0u64..items.len() {
+                                let m = ap_parse_scene_member(items.get(j))?
+                                members.push(move m)
+                            }
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "members must be a JSON array" }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    let .Some(raw_name) = name_opt else {
+        fail .BadRequest { detail: "missing name in request body" }
+    }
+    let name = match ap_validate_label_name(raw_name, AP_MAX_AUTOMATION_NAME_CHARS, false, "scene") {
+        Result.Ok { value } => move value
+        Result.Err { error } => return error
+    }
+    let id = match id_opt {
+        .Some(raw_id) => {
+            let trimmed = std.text.trim(raw_id)
+            if trimmed.len() == 0u64 {
+                let s = wrath_sdk.slugify_segment(name, '-')
+                if s.len() > 0u64 { s } else { "scene" }
+            } else {
+                trimmed
+            }
+        }
+        .None => {
+            let s = wrath_sdk.slugify_segment(name, '-')
+            if s.len() > 0u64 { s } else { "scene" }
+        }
+    }
+    if !ap_is_valid_resource_id(id) {
+        return ap_error_with_field(422u16, "invalid_field", "Invalid scene id.", .Some("id"))
+    }
+    let creator_epoch = wrath_core.grant_current_epoch(state.kernel.grants, actor_id)
+    let scene = wrath_flow.Scene {
+        id: id.clone()
+        name: name.clone()
+        members: move members
+        created_by: actor_id.clone()
+        creator_taint: taint
+        creator_epoch: creator_epoch
+    }
+    let snapshot = scene.clone()
+    let add_res: Result<(), wrath_flow.FlowError> = try wrath_flow.flow_add_scene(mut state.flow, move scene)
+    match add_res {
+        Result.Ok { .. } => ()
+        Result.Err { error } => match error {
+            wrath_flow.FlowError.DuplicateScene { id: dup } => {
+                return ap_error_with_field(409u16, "scene_exists", "Scene '$dup' already exists.", .Some("id"))
+            }
+            err => fail .BadRequest { detail: std.text.show(err) }
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("scene")
+    ap_write_scene(mut w, snapshot)
+    w.end_object()
+    json_response(201u16, w.finish())
+}
+
+/// Handles DELETE /v1/scenes/{id}.
+pub fn handle_delete_scene(mut state: ApiState, raw_id: str) -> HttpResponse fails { ApiError } {
+    let caller_id = ap_effective_bearer_principal_id(state)
+    if !ap_can_manage_automation(state, caller_id, ApiAuthClass.Bearer, true, state.kernel.clock.last_ns) {
+        return ap_not_allowed("Caller is not allowed to manage scenes.")
+    }
+    let id = ap_percent_decode(raw_id, "scene id")?
+    if !ap_is_valid_resource_id(id) {
+        fail .NotFound { path: "/v1/scenes/$raw_id" }
+    }
+    let rem_res: Result<wrath_flow.Scene, wrath_flow.FlowError> = try wrath_flow.flow_remove_scene(mut state.flow, id)
+    match rem_res {
+        Result.Ok { .. } => ()
+        Result.Err { error } => match error {
+            wrath_flow.FlowError.SceneNotFound { .. } => fail .NotFound { path: "/v1/scenes/$raw_id" }
+            err => fail .BadRequest { detail: std.text.show(err) }
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_bool("removed", true)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Parses optional `{"caused_by": "<uuid>"}` from a POST /v1/scenes/{id}/activate body.
+priv fn ap_parse_scene_activate_caused_by(body: str) -> Option<wrath_core.EventId> fails { ApiError } {
+    if std.text.trim(body).len() == 0u64 {
+        return Option<wrath_core.EventId>.None
+    }
+    let root = ap_parse_json_object_root(body)?
+    let caused_by_opt: Option<wrath_core.EventId> = Option<wrath_core.EventId>.None
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "caused_by" {
+                    match v {
+                        std.json.Value.Null => ()
+                        std.json.Value.Str { value } => {
+                            let .Some(u) = ap_try_parse_uuid(value)? else {
+                                fail .BadRequest { detail: "caused_by must be a valid UUID" }
+                            }
+                            caused_by_opt = .Some(wrath_core.EventId { id: u })
+                        }
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "caused_by must be a UUID string" }
+                    }
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    caused_by_opt
+}
+
+/// Handles POST /v1/scenes/{id}/activate using caller-derived identity and taint.
+pub fn handle_activate_scene(
+    mut state: ApiState,
+    raw_id: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    ap_handle_activate_scene_with_body(mut state, raw_id, "", auth_class, is_loopback, now_ns)?
+}
+
+/// Handles POST /v1/scenes/{id}/activate with optional `caused_by`, recording only kernel-approved
+/// members in `state.approved_scene_members` (returning 403 when every member fails).
+priv fn ap_handle_activate_scene_with_body(
+    mut state: ApiState,
+    raw_id: str,
+    body: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    state.approved_scene_members = []
+    let id = ap_percent_decode(raw_id, "scene id")?
+    if !ap_is_valid_resource_id(id) {
+        fail .NotFound { path: "/v1/scenes/$raw_id" }
+    }
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    let caused_by_opt = ap_parse_scene_activate_caused_by(body)?
+    let cause_taint = ap_caused_by_taint(state, caused_by_opt)
+    let eff_taint = wrath_core.merge_taint(taint, cause_taint)
+    let hop_count: u16 = match caused_by_opt {
+        .Some(cid) => match state.kernel.causality.hops.get_cloned(cid) {
+            .Some(h) => std.u16.saturating_add(h, 1u16)
+            .None => 1u16
+        }
+        .None => 0u16
+    }
+    let causality = wrath_core.Causality {
+        caused_by: caused_by_opt
+        correlation_id: Option<wrath_core.CorrelationId>.None
+        hop_count: hop_count
+        taint: eff_taint
+    }
+    let run_res: Result<wrath_flow.FlowRunResult, wrath_flow.FlowError> =
+        try wrath_flow.flow_activate_scene(mut state.flow, id, causality)
+    let run = match run_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => match error {
+            wrath_flow.FlowError.SceneNotFound { .. } => fail .NotFound { path: "/v1/scenes/$raw_id" }
+            wrath_flow.FlowError.SceneCycle { scene_id } => {
+                return ap_error_with_field(409u16, "scene_cycle", "Scene '$scene_id' cannot activate recursively.", Option<str>.None)
+            }
+            err => fail .BadRequest { detail: std.text.show(err) }
+        }
+    }
+    let actions_count = run.emitted_actions.len()
+    let request_count: u64 = 0u64
+    let dispatched: u64 = 0u64
+    let failed: u64 = 0u64
+    let approved_indices: Vec<u64> = []
+    let approved_cids: Vec<str> = []
+    let base_member_taint = wrath_core.merge_taint(eff_taint, run.causality.taint)
+    for action in run.emitted_actions {
+        match action {
+            wrath_flow.FlowAction.Request { path, schema, payload_json } => {
+                let member_idx = request_count
+                request_count += 1u64
+                let refused = false
+                if state.kernel.paths.by_path.get_cloned(path.clone()) is .Some(target_tid) {
+                    let (_hz, _prot, ge, refusal_opt) = ap_evaluate_actuation_gate(
+                        state,
+                        target_tid,
+                        path.clone(),
+                        schema.clone(),
+                        false,
+                        actor_id,
+                        base_member_taint,
+                        now_ns,
+                    )
+                    if refusal_opt is .Some(_) || ge == wrath_core.GrantEffect.Ask {
+                        refused = true
+                    }
+                } else {
+                    let (is_sys, is_llm) = ap_actor_flags(state, actor_id)
+                    if !is_sys && (is_llm || ap_is_guest_role(state, actor_id)) && ap_schema_safety_rank(state, schema.clone()) == 2u8 {
+                        refused = true
+                    }
+                }
+                if refused {
+                    failed += 1u64
+                } else {
+                    let req_cid = wrath_core.CorrelationId { id: wrath_core.idgen_next(mut state.kernel.ids) }
+                    let digest: [u8; 32] = std.crypto.sha256(payload_json)
+                    let hash_hex = std.enc.hex_32(digest)
+                    let req_in = wrath_core.KernelInput.Request {
+                        actor_id: actor_id.clone()
+                        path: path.clone()
+                        schema: schema.clone()
+                        payload_json: payload_json.clone()
+                        payload_hash_hex: move hash_hex
+                        // Keep the real kernel parent event ID: flow_activate_scene synthesizes
+                        // a deterministic activation_id never recorded in state.kernel.causality,
+                        // which kt_resolve_causality would fail closed to ExternalUntrusted.
+                        causality: wrath_core.Causality {
+                            caused_by: caused_by_opt
+                            correlation_id: .Some(req_cid)
+                            hop_count: run.causality.hop_count
+                            taint: base_member_taint
+                        }
+                        ttl_ns: clamp_request_ttl_ns(Option<i64>.None)
+                    }
+                    let step_res: Result<Vec<wrath_core.KernelEffect>, wrath_core.CoreError> =
+                        try wrath_core.step(mut state.kernel, req_in, now_ns)
+                    match step_res {
+                        Result.Ok { .. } => {
+                            dispatched += 1u64
+                            let cid_str = wrath_core.uuid_to_canonical(req_cid.id)
+                            let schema_str = wrath_core.schema_name_text(schema)
+                            state.approved_scene_members.push(ApprovedSceneMember {
+                                scene_id: id.clone()
+                                member_index: member_idx
+                                correlation_id: cid_str.clone()
+                                path: path.raw.clone()
+                                schema: move schema_str
+                                payload_json: payload_json.clone()
+                            })
+                            approved_indices.push(member_idx)
+                            approved_cids.push(move cid_str)
+                        }
+                        Result.Err { .. } => failed += 1u64
+                    }
+                }
+            }
+            wrath_flow.FlowAction.EmitFact { .. }
+            | wrath_flow.FlowAction.ActivateScene { .. } => ()
+        }
+    }
+    if request_count > 0u64 && dispatched == 0u64 && failed > 0u64 {
+        return error_response(403u16, "not_allowed", "No scene members were authorized for execution.")
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("scene_id", id)
+    w.field_bool("activated", true)
+    w.field_u64("actions_count", actions_count)
+    w.field_u64("dispatched", dispatched)
+    w.field_u64("failed", failed)
+    w.key("approved_member_indices")
+    w.begin_array()
+    for i in 0u64..approved_indices.len() {
+        w.u64(approved_indices[i])
+    }
+    w.end_array()
+    ap_write_str_array(mut w, "approved_correlation_ids", approved_cids)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Decodes a wrath_flow.Trigger from a JSON Value.
+priv fn ap_decode_trigger(val: std.json.Value) -> wrath_flow.Trigger fails { ApiError } {
+    try {
+        std.json.decode<wrath_flow.Trigger>(std.json.encode(val))?
+    } catch {
+        std.json.Bad { expected, .. } => fail .BadRequest { detail: "invalid trigger: expected $expected" }
+    }
+}
+
+/// Decodes a Vec<wrath_flow.Condition> from a JSON Value.
+priv fn ap_decode_conditions(val: std.json.Value) -> Vec<wrath_flow.Condition> fails { ApiError } {
+    try {
+        std.json.decode<Vec<wrath_flow.Condition>>(std.json.encode(val))?
+    } catch {
+        std.json.Bad { expected, .. } => fail .BadRequest { detail: "invalid conditions: expected $expected" }
+    }
+}
+
+/// Decodes a Vec<wrath_flow.FlowAction> from a JSON Value.
+priv fn ap_decode_actions(val: std.json.Value) -> Vec<wrath_flow.FlowAction> fails { ApiError } {
+    try {
+        std.json.decode<Vec<wrath_flow.FlowAction>>(std.json.encode(val))?
+    } catch {
+        std.json.Bad { expected, .. } => fail .BadRequest { detail: "invalid actions: expected $expected" }
+    }
+}
+
+/// Splits a validated glob path into non-empty normalized segments (folding adjacent `**`).
+priv fn ap_split_glob_segments(raw: str) -> Vec<str> {
+    let parts = std.text.split(raw, "/")
+    let out: Vec<str> = Vec.new<str>()
+    let prev_globstar = false
+    for seg in move parts {
+        if seg.len() == 0u64 {
+            continue
+        }
+        if seg == "**" {
+            if !prev_globstar {
+                out.push("**")
+                prev_globstar = true
+            }
+        } else {
+            prev_globstar = false
+            out.push(move seg)
+        }
+    }
+    out
+}
+
+/// Returns true iff two path globs share at least one concrete matching path (fails closed to
+/// `true` when either glob is malformed or exceeds 64 segments).
+priv fn ap_glob_overlaps(a: wrath_core.PathGlob, b: wrath_core.PathGlob) -> bool {
+    if a.raw.len() == 0u64 || b.raw.len() == 0u64 {
+        return true
+    }
+    let pa: Result<wrath_core.PathGlob, wrath_core.CoreError> = try wrath_core.parse_path_glob(a.raw)
+    if pa is Result.Err { .. } {
+        return true
+    }
+    let pb: Result<wrath_core.PathGlob, wrath_core.CoreError> = try wrath_core.parse_path_glob(b.raw)
+    if pb is Result.Err { .. } {
+        return true
+    }
+    if wrath_core.glob_is_subset(a, b) || wrath_core.glob_is_subset(b, a) {
+        return true
+    }
+    let sa = ap_split_glob_segments(a.raw)
+    let sb = ap_split_glob_segments(b.raw)
+    let an = sa.len()
+    let bn = sb.len()
+    if an > 64u64 || bn > 64u64 {
+        return true
+    }
+    let cols = bn + 1u64
+    let dp: Vec<bool> = Vec.filled<bool>((an + 1u64) * cols, false)
+    dp[an * cols + bn] = true
+    let rj = bn
+    while rj > 0u64 {
+        rj -= 1u64
+        if sb[rj] == "**" {
+            dp[an * cols + rj] = dp[an * cols + rj + 1u64]
+        }
+    }
+    let ri = an
+    while ri > 0u64 {
+        ri -= 1u64
+        if sa[ri] == "**" {
+            dp[ri * cols + bn] = dp[(ri + 1u64) * cols + bn]
+        }
+        let cj = bn
+        while cj > 0u64 {
+            cj -= 1u64
+            let ok = if sa[ri] == "**" {
+                dp[(ri + 1u64) * cols + cj] || dp[ri * cols + cj + 1u64]
+            } else if sb[cj] == "**" {
+                dp[ri * cols + cj + 1u64] || dp[(ri + 1u64) * cols + cj]
+            } else if sa[ri] == "*" || sb[cj] == "*" || sa[ri] == sb[cj] {
+                dp[(ri + 1u64) * cols + cj + 1u64]
+            } else {
+                false
+            }
+            dp[ri * cols + cj] = ok
+        }
+    }
+    dp[0u64]
+}
+
+/// Returns true iff `a` and `b` share at least one matching concrete `SchemaName`.
+priv fn ap_schema_pattern_overlaps(a: wrath_core.SchemaPattern, b: wrath_core.SchemaPattern) -> bool {
+    if wrath_core.schema_pattern_is_subset(a, b) || wrath_core.schema_pattern_is_subset(b, a) {
+        return true
+    }
+    match a {
+        wrath_core.SchemaPattern.Family { name } => match b {
+            wrath_core.SchemaPattern.Prefix { prefix } => {
+                std.text.starts_with(name, prefix)
+                    || (!std.text.ends_with(name, ".request") && std.text.starts_with("${name}.request", prefix))
+            }
+            wrath_core.SchemaPattern.Any
+            | wrath_core.SchemaPattern.Exact { .. }
+            | wrath_core.SchemaPattern.Family { .. } => false
+        }
+        wrath_core.SchemaPattern.Prefix { prefix } => match b {
+            wrath_core.SchemaPattern.Family { name } => {
+                std.text.starts_with(name, prefix)
+                    || (!std.text.ends_with(name, ".request") && std.text.starts_with("${name}.request", prefix))
+            }
+            wrath_core.SchemaPattern.Any
+            | wrath_core.SchemaPattern.Exact { .. }
+            | wrath_core.SchemaPattern.Prefix { .. } => false
+        }
+        wrath_core.SchemaPattern.Any | wrath_core.SchemaPattern.Exact { .. } => false
+    }
+}
+
+/// Returns true iff `principal_id` holds an active `Subscribe` `Allow` grant covering every
+/// `(path, schema)` matched by `(path_glob, schema)` with no overlapping active `Deny` or `Ask` grant.
+priv fn ap_caller_can_read_event_pattern_at(
+    state: ApiState,
+    principal_id: str,
+    path_glob: wrath_core.PathGlob,
+    schema: wrath_core.SchemaPattern,
+    now_ns: i64,
+) -> bool {
+    if principal_id.len() == 0u64 || path_glob.raw.len() == 0u64 {
+        return false
+    }
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    let glob_res: Result<wrath_core.PathGlob, wrath_core.CoreError> = try wrath_core.parse_path_glob(path_glob.raw)
+    let valid_glob = match glob_res {
+        Result.Ok { value } => move value
+        Result.Err { .. } => return false
+    }
+    let read_taint = if state.auth_agent_downgraded {
+        wrath_core.Taint.LlmGenerated
+    } else {
+        wrath_core.Taint.Clean
+    }
+    let has_covering_allow = false
+    let has_blocking = false
+    state.kernel.grants.by_id.for_each(|_gid: wrath_core.Uuid128, g: wrath_core.Grant| {
+        if !has_blocking
+            && g.principal_id == principal_id
+            && g.action == wrath_core.BusAction.Subscribe
+            && !ap_grant_is_expired(g.expires_at_ns, now_ns)
+        {
+            if g.effect == wrath_core.GrantEffect.Deny {
+                if ap_glob_overlaps(valid_glob, g.path) && ap_schema_pattern_overlaps(schema, g.schema) {
+                    has_blocking = true
+                }
+            } else if g.effect == wrath_core.GrantEffect.Ask {
+                if !(g.constraints.deny_tainted && read_taint != wrath_core.Taint.Clean)
+                    && !(g.constraints.deny_tainted_llm && read_taint == wrath_core.Taint.ExternalUntrusted)
+                    && ap_glob_overlaps(valid_glob, g.path)
+                    && ap_schema_pattern_overlaps(schema, g.schema)
+                {
+                    has_blocking = true
+                }
+            } else if !has_covering_allow
+                && !(g.constraints.deny_tainted && read_taint != wrath_core.Taint.Clean)
+                && !(g.constraints.deny_tainted_llm && read_taint == wrath_core.Taint.ExternalUntrusted)
+                && wrath_core.glob_is_subset(valid_glob, g.path)
+                && wrath_core.schema_pattern_is_subset(schema, g.schema)
+            {
+                has_covering_allow = true
+            }
+        }
+    })
+    has_covering_allow && !has_blocking
+}
+
+/// Returns true iff every referenced trigger (including wildcards/schema patterns) and action
+/// target (including nested scenes) in `rule` is readable by `principal_id` at `now_ns`.
+priv fn ap_rule_visible_to_caller(
+    state: ApiState,
+    rule: wrath_flow.FlowRule,
+    principal_id: str,
+    now_ns: i64,
+) -> bool {
+    if ap_is_root_or_admin(state, principal_id) {
+        return true
+    }
+    match rule.trigger {
+        wrath_flow.Trigger.Event { path_glob, schema } => {
+            let is_exact_path = !std.text.contains(path_glob.raw, "*")
+            if is_exact_path {
+                match schema {
+                    wrath_core.SchemaPattern.Exact { schema: sn } => {
+                        let tp = wrath_core.ThingPath { raw: path_glob.raw.clone() }
+                        if !ap_caller_can_read_event_at(state, principal_id, tp, sn, now_ns) {
+                            return false
+                        }
+                    }
+                    wrath_core.SchemaPattern.Any
+                    | wrath_core.SchemaPattern.Family { .. }
+                    | wrath_core.SchemaPattern.Prefix { .. } => {
+                        if !ap_caller_can_read_event_pattern_at(state, principal_id, path_glob, schema, now_ns) {
+                            return false
+                        }
+                    }
+                }
+            } else if !ap_caller_can_read_event_pattern_at(state, principal_id, path_glob, schema, now_ns) {
+                return false
+            }
+        }
+        wrath_flow.Trigger.Cron { .. } | wrath_flow.Trigger.Sun { .. } => ()
+    }
+    let visited: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for action in rule.actions {
+        match action {
+            wrath_flow.FlowAction.Request { path, schema, payload_json, .. } => {
+                if !ap_caller_can_read_event_at(state, principal_id, path, schema, now_ns) {
+                    return false
+                }
+                if ap_is_scene_activate_schema(schema) {
+                    let .Some(nested_id) = ap_scene_activate_target_id(payload_json) else {
+                        return false
+                    }
+                    if !ap_scene_id_visible_to_caller(state, nested_id, principal_id, now_ns, mut visited, 0u64) {
+                        return false
+                    }
+                }
+            }
+            wrath_flow.FlowAction.EmitFact { path, schema, .. } => {
+                if !ap_caller_can_read_event_at(state, principal_id, path, schema, now_ns) {
+                    return false
+                }
+            }
+            wrath_flow.FlowAction.ActivateScene { scene_id } => {
+                if !ap_scene_id_visible_to_caller(state, scene_id, principal_id, now_ns, mut visited, 0u64) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Handles GET /v1/routines (and /v1/flows alias) returning all routines visible to the active caller, sorted by id.
+pub fn handle_list_routines(state: ApiState) -> HttpResponse {
+    let pid = ap_effective_bearer_principal_id(state)
+    ap_handle_list_routines_for_caller(state, pid, ap_is_root_or_admin(state, pid), state.kernel.clock.last_ns)
+}
+
+/// Handles GET /v1/routines filtered to routines readable by `principal_id` at `now_ns`.
+priv fn ap_handle_list_routines_for_caller(
+    state: ApiState,
+    principal_id: str,
+    can_manage: bool,
+    now_ns: i64,
+) -> HttpResponse {
+    let show_all = can_manage || ap_is_root_or_admin(state, principal_id)
+    let ids = state.flow.rules.keys_cloned()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("routines")
+    w.begin_array()
+    for id in ids {
+        if state.flow.rules.get_cloned(id) is .Some(rule) {
+            if show_all || ap_rule_visible_to_caller(state, rule, principal_id, now_ns) {
+                w.value(rule)
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles GET /v1/routines/{id} (and /v1/flows/{id} alias).
+pub fn handle_get_routine(state: ApiState, raw_id: str) -> HttpResponse fails { ApiError } {
+    let pid = ap_effective_bearer_principal_id(state)
+    ap_handle_get_routine_for_caller(state, raw_id, pid, ap_is_root_or_admin(state, pid), state.kernel.clock.last_ns)?
+}
+
+/// Handles GET /v1/routines/{id} after verifying `principal_id` may inspect the rule.
+priv fn ap_handle_get_routine_for_caller(
+    state: ApiState,
+    raw_id: str,
+    principal_id: str,
+    can_manage: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let id = ap_percent_decode(raw_id, "routine id")?
+    if !ap_is_valid_resource_id(id) {
+        fail .NotFound { path: "/v1/routines/$raw_id" }
+    }
+    let .Some(rule) = state.flow.rules.get_cloned(id) else {
+        fail .NotFound { path: "/v1/routines/$raw_id" }
+    }
+    if !can_manage && !ap_rule_visible_to_caller(state, rule, principal_id, now_ns) {
+        return ap_not_allowed("Caller is not allowed to read this routine.")
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field("routine", rule)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles POST /v1/routines (and /v1/flows alias) creating a new FlowRule.
+pub fn handle_create_routine(mut state: ApiState, body: str) -> HttpResponse fails { ApiError } {
+    ap_handle_create_routine_for_auth(mut state, body, ApiAuthClass.Bearer, true, state.kernel.clock.last_ns)?
+}
+
+/// Handles POST /v1/routines with explicit caller auth context, enforcing authorization and recording creator metadata.
+priv fn ap_handle_create_routine_for_auth(
+    mut state: ApiState,
+    body: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    if !ap_can_manage_automation(state, actor_id, auth_class, is_loopback, now_ns) {
+        return ap_not_allowed("Caller is not allowed to manage routines.")
+    }
+    let root = ap_parse_json_object_root(body)?
+    let id_opt: Option<str> = Option<str>.None
+    let name_opt: Option<str> = Option<str>.None
+    let enabled = true
+    let trigger_opt: Option<wrath_flow.Trigger> = Option<wrath_flow.Trigger>.None
+    let conditions: Vec<wrath_flow.Condition> = []
+    let actions: Vec<wrath_flow.FlowAction> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "id" {
+                    match v {
+                        std.json.Value.Null => ()
+                        std.json.Value.Str { value } => id_opt = .Some(value.clone())
+                        std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "id must be a string" }
+                    }
+                } else if k == "name" {
+                    match v {
+                        std.json.Value.Str { value } => name_opt = .Some(value.clone())
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "name must be a string" }
+                    }
+                } else if k == "enabled" {
+                    match v {
+                        std.json.Value.Bool { value } => enabled = value
+                        std.json.Value.Null
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "enabled must be a boolean" }
+                    }
+                } else if k == "trigger" {
+                    trigger_opt = .Some(ap_decode_trigger(v)?)
+                } else if k == "conditions" {
+                    conditions = ap_decode_conditions(v)?
+                } else if k == "actions" {
+                    actions = ap_decode_actions(v)?
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    let .Some(raw_name) = name_opt else {
+        fail .BadRequest { detail: "missing name in request body" }
+    }
+    let name = match ap_validate_label_name(raw_name, AP_MAX_AUTOMATION_NAME_CHARS, false, "routine") {
+        Result.Ok { value } => move value
+        Result.Err { error } => return error
+    }
+    let .Some(trigger) = trigger_opt else {
+        fail .BadRequest { detail: "missing trigger in request body" }
+    }
+    let id = match id_opt {
+        .Some(raw_id) => {
+            let trimmed = std.text.trim(raw_id)
+            if trimmed.len() == 0u64 {
+                let s = wrath_sdk.slugify_segment(name, '-')
+                if s.len() > 0u64 { s } else { "routine" }
+            } else {
+                trimmed
+            }
+        }
+        .None => {
+            let s = wrath_sdk.slugify_segment(name, '-')
+            if s.len() > 0u64 { s } else { "routine" }
+        }
+    }
+    if !ap_is_valid_resource_id(id) {
+        return ap_error_with_field(422u16, "invalid_field", "Invalid routine id.", .Some("id"))
+    }
+    let creator_epoch = wrath_core.grant_current_epoch(state.kernel.grants, actor_id)
+    let rule = wrath_flow.FlowRule {
+        id: id.clone()
+        name: name.clone()
+        enabled: enabled
+        trigger: move trigger
+        conditions: move conditions
+        actions: move actions
+        created_by: actor_id.clone()
+        creator_taint: taint
+        creator_epoch: creator_epoch
+    }
+    let snapshot = rule.clone()
+    let add_res: Result<(), wrath_flow.FlowError> = try wrath_flow.flow_add_rule(mut state.flow, move rule)
+    match add_res {
+        Result.Ok { .. } => ()
+        Result.Err { error } => match error {
+            wrath_flow.FlowError.DuplicateRule { id: dup } => {
+                return ap_error_with_field(409u16, "routine_exists", "Routine '$dup' already exists.", .Some("id"))
+            }
+            err => fail .BadRequest { detail: std.text.show(err) }
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field("routine", snapshot)
+    w.end_object()
+    json_response(201u16, w.finish())
+}
+
+/// Handles PATCH /v1/routines/{id} (and /v1/flows/{id} alias) applying a validated partial update.
+pub fn handle_patch_routine(mut state: ApiState, raw_id: str, body: str) -> HttpResponse fails { ApiError } {
+    ap_handle_patch_routine_for_auth(mut state, raw_id, body, ApiAuthClass.Bearer, true, state.kernel.clock.last_ns)?
+}
+
+/// Handles PATCH /v1/routines/{id} with explicit caller auth context, enforcing authorization and recording creator metadata.
+priv fn ap_handle_patch_routine_for_auth(
+    mut state: ApiState,
+    raw_id: str,
+    body: str,
+    auth_class: ApiAuthClass,
+    is_loopback: bool,
+    now_ns: i64,
+) -> HttpResponse fails { ApiError } {
+    let (actor_id, taint) = ap_resolve_caller_identity(state, auth_class, is_loopback)?
+    if !ap_can_manage_automation(state, actor_id, auth_class, is_loopback, now_ns) {
+        return ap_not_allowed("Caller is not allowed to manage routines.")
+    }
+    let id = ap_percent_decode(raw_id, "routine id")?
+    if !ap_is_valid_resource_id(id) {
+        fail .NotFound { path: "/v1/routines/$raw_id" }
+    }
+    let .Some(existing) = state.flow.rules.get_cloned(id) else {
+        fail .NotFound { path: "/v1/routines/$raw_id" }
+    }
+    let updated = existing.clone()
+    let root = ap_parse_json_object_root(body)?
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let changed_name = false
+    let changed_enabled = false
+    let changed_spec = false
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..count {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if seen.contains(k) {
+                    fail .BadRequest { detail: "duplicate field in request body: $k" }
+                }
+                let _ = seen.insert(k.clone())
+                if k == "name" {
+                    match v {
+                        std.json.Value.Str { value } => {
+                            let clean = match ap_validate_label_name(value, AP_MAX_AUTOMATION_NAME_CHARS, false, "routine") {
+                                Result.Ok { value: s } => move s
+                                Result.Err { error } => return error
+                            }
+                            updated.name = move clean
+                            changed_name = true
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Bool { .. }
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "name must be a string" }
+                    }
+                } else if k == "enabled" {
+                    match v {
+                        std.json.Value.Bool { value } => {
+                            updated.enabled = value
+                            changed_enabled = true
+                        }
+                        std.json.Value.Null
+                        | std.json.Value.Number { .. }
+                        | std.json.Value.Str { .. }
+                        | std.json.Value.List { .. }
+                        | std.json.Value.Object { .. } => fail .BadRequest { detail: "enabled must be a boolean" }
+                    }
+                } else if k == "trigger" {
+                    updated.trigger = ap_decode_trigger(v)?
+                    changed_spec = true
+                } else if k == "conditions" {
+                    updated.conditions = ap_decode_conditions(v)?
+                    changed_spec = true
+                } else if k == "actions" {
+                    updated.actions = ap_decode_actions(v)?
+                    changed_spec = true
+                } else {
+                    fail .BadRequest { detail: "unexpected field in request body: $k" }
+                }
+            }
+        }
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. } => fail .BadRequest { detail: "request body must be a JSON object" }
+    }
+    if existing.has_opaque_spec && changed_spec {
+        return ap_error_with_field(
+            422u16,
+            "opaque_routine",
+            "Imported routines with unsupported fields can only be renamed or toggled.",
+            Option<str>.None,
+        )
+    }
+    if changed_spec {
+        if updated.raw_spec_json.len() > 0u64 {
+            updated.raw_spec_json = ""
+            updated.raw_name_present = updated.name.len() > 0u64
+        }
+    } else {
+        if changed_name && updated.raw_spec_json.len() > 0u64 {
+            updated.raw_spec_json = wrath_flow.fl_patch_raw_flow_name(updated.raw_spec_json, updated.name)
+            updated.raw_name_present = true
+        }
+        if changed_enabled && updated.raw_spec_json.len() > 0u64 {
+            updated.raw_spec_json = wrath_flow.fl_patch_raw_flow_enabled(updated.raw_spec_json, updated.enabled)
+        }
+    }
+    if changed_spec || changed_enabled {
+        let creator_epoch = wrath_core.grant_current_epoch(state.kernel.grants, actor_id)
+        updated.created_by = actor_id.clone()
+        updated.creator_taint = taint
+        updated.creator_epoch = creator_epoch
+    }
+    let snapshot = updated.clone()
+    let _ = state.flow.rules.remove(id)
+    let add_res: Result<(), wrath_flow.FlowError> = try wrath_flow.flow_add_rule(mut state.flow, move updated)
+    match add_res {
+        Result.Ok { .. } => ()
+        Result.Err { error } => {
+            state.flow.rules.insert(id.clone(), move existing)
+            fail .BadRequest { detail: std.text.show(error) }
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field("routine", snapshot)
+    w.end_object()
+    json_response(200u16, w.finish())
+}
+
+/// Handles DELETE /v1/routines/{id} (and /v1/flows/{id} alias).
+pub fn handle_delete_routine(mut state: ApiState, raw_id: str) -> HttpResponse fails { ApiError } {
+    let caller_id = ap_effective_bearer_principal_id(state)
+    if !ap_can_manage_automation(state, caller_id, ApiAuthClass.Bearer, true, state.kernel.clock.last_ns) {
+        return ap_not_allowed("Caller is not allowed to manage routines.")
+    }
+    let id = ap_percent_decode(raw_id, "routine id")?
+    if !ap_is_valid_resource_id(id) {
+        fail .NotFound { path: "/v1/routines/$raw_id" }
+    }
+    let rem_res: Result<wrath_flow.FlowRule, wrath_flow.FlowError> = try wrath_flow.flow_remove_rule(mut state.flow, id)
+    match rem_res {
+        Result.Ok { .. } => ()
+        Result.Err { error } => match error {
+            wrath_flow.FlowError.RuleNotFound { .. } => fail .NotFound { path: "/v1/routines/$raw_id" }
+            err => fail .BadRequest { detail: std.text.show(err) }
+        }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_bool("removed", true)
+    w.end_object()
+    json_response(200u16, w.finish())
+}

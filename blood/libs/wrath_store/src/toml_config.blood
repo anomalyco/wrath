@@ -1,0 +1,758 @@
+namespace wrath_store
+
+/// Navigates or creates implicit tables along segs[0..count] starting at root table 0.
+priv fn st_toml_ensure_header_parent(
+    mut doc: StTomlDoc,
+    segs: Vec<str>,
+    count: u64,
+    line: u64,
+) -> u64 fails { StoreError } {
+    let cur: u64 = 0u64
+    for i in 0u64..count {
+        let seg = segs[i].clone()
+        match st_toml_table_get(doc, cur, seg) {
+            Option.Some { value: v } => {
+                match v {
+                    StTomlVal.Table { idx: next_ti } => {
+                        if doc.tables[next_ti].is_inline {
+                            fail st_toml_err(line, "cannot extend inline table '$seg'")
+                        }
+                        cur = next_ti
+                    }
+                    StTomlVal.Array { idx: ai } => {
+                        if !doc.arrays[ai].is_aot || doc.arrays[ai].items.is_empty() {
+                            fail st_toml_err(line, "key '$seg' is not an array of tables")
+                        }
+                        let last_idx: u64 = doc.arrays[ai].items.len() - 1u64
+                        let last_val: StTomlVal = doc.arrays[ai].items[last_idx]
+                        match last_val {
+                            StTomlVal.Table { idx: elem_ti } => {
+                                cur = elem_ti
+                            }
+                            StTomlVal.Str { .. }
+                            | StTomlVal.Int { .. }
+                            | StTomlVal.Float { .. }
+                            | StTomlVal.Bool { .. }
+                            | StTomlVal.Array { .. } => {
+                                fail st_toml_err(line, "key '$seg' is not an array of tables")
+                            }
+                        }
+                    }
+                    StTomlVal.Str { .. }
+                    | StTomlVal.Int { .. }
+                    | StTomlVal.Float { .. }
+                    | StTomlVal.Bool { .. } => {
+                        fail st_toml_err(line, "key '$seg' conflicts with existing non-table value")
+                    }
+                }
+            }
+            Option.None => {
+                let next_ti = st_toml_new_table(mut doc, false, false, false)
+                doc.tables[cur].entries.push(StTomlEntry {
+                    key: seg
+                    val: StTomlVal.Table { idx: next_ti }
+                })
+                cur = next_ti
+            }
+        }
+    }
+    cur
+}
+
+/// Inserts val at dotted key path segs relative to base_ti, rejecting duplicates and redefinitions.
+priv fn st_toml_set_dotted_key(
+    mut doc: StTomlDoc,
+    base_ti: u64,
+    segs: Vec<str>,
+    val: StTomlVal,
+    line: u64,
+) fails { StoreError } {
+    let cur: u64 = base_ti
+    let last_i: u64 = segs.len() - 1u64
+    for i in 0u64..last_i {
+        let seg = segs[i].clone()
+        match st_toml_table_get(doc, cur, seg) {
+            Option.Some { value: v } => {
+                match v {
+                    StTomlVal.Table { idx: next_ti } => {
+                        if doc.tables[next_ti].is_inline {
+                            fail st_toml_err(line, "cannot extend inline table '$seg'")
+                        }
+                        if doc.tables[next_ti].explicit_header {
+                            fail st_toml_err(line, "cannot reopen table '$seg' with dotted key")
+                        }
+                        cur = next_ti
+                    }
+                    StTomlVal.Str { .. }
+                    | StTomlVal.Int { .. }
+                    | StTomlVal.Float { .. }
+                    | StTomlVal.Bool { .. }
+                    | StTomlVal.Array { .. } => {
+                        fail st_toml_err(line, "key '$seg' is not a table")
+                    }
+                }
+            }
+            Option.None => {
+                let next_ti = st_toml_new_table(mut doc, false, true, false)
+                doc.tables[cur].entries.push(StTomlEntry {
+                    key: seg
+                    val: StTomlVal.Table { idx: next_ti }
+                })
+                cur = next_ti
+            }
+        }
+    }
+    let leaf = segs[last_i].clone()
+    if st_toml_table_get(doc, cur, leaf) is .Some(_) {
+        fail st_toml_err(line, "duplicate key '$leaf'")
+    }
+    doc.tables[cur].entries.push(StTomlEntry { key: leaf, val })
+}
+
+/// Parses a TOML inline array '[...]' starting at '['.
+priv fn st_toml_parse_array(mut p: StTomlParser, depth: u64) -> StTomlVal fails { StoreError } {
+    if depth >= ST_TOML_MAX_DEPTH {
+        fail st_toml_err(p.line, "array nesting exceeds maximum depth")
+    }
+    p.pos += 1u64
+    let ai = st_toml_new_array(mut p.doc, false)
+    loop {
+        st_toml_skip_ws_and_comments(mut p)?
+        if p.pos >= p.src.len() {
+            fail st_toml_err(p.line, "unterminated array")
+        }
+        if p.src.byte(p.pos) == ']' {
+            p.pos += 1u64
+            return StTomlVal.Array { idx: ai }
+        }
+        let item = st_toml_parse_value(mut p, depth + 1u64)?
+        p.doc.arrays[ai].items.push(item)
+        st_toml_skip_ws_and_comments(mut p)?
+        if p.pos >= p.src.len() {
+            fail st_toml_err(p.line, "unterminated array")
+        }
+        let sep: u8 = p.src.byte(p.pos)
+        if sep == ',' {
+            p.pos += 1u64
+        } else if sep == ']' {
+            p.pos += 1u64
+            return StTomlVal.Array { idx: ai }
+        } else {
+            fail st_toml_err(p.line, "expected ',' or ']' in array")
+        }
+    }
+}
+
+/// Parses a TOML inline table '{ k = v, ... }' starting at '{'.
+priv fn st_toml_parse_inline_table(mut p: StTomlParser, depth: u64) -> StTomlVal fails { StoreError } {
+    if depth >= ST_TOML_MAX_DEPTH {
+        fail st_toml_err(p.line, "inline table nesting exceeds maximum depth")
+    }
+    p.pos += 1u64
+    let ti = st_toml_new_table(mut p.doc, true, false, true)
+    st_toml_skip_ws(mut p)
+    if p.pos < p.src.len() && p.src.byte(p.pos) == '}' {
+        p.pos += 1u64
+        return StTomlVal.Table { idx: ti }
+    }
+    loop {
+        st_toml_skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            fail st_toml_err(p.line, "unterminated inline table")
+        }
+        let segs = st_toml_parse_key_path(mut p)?
+        st_toml_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != '=' {
+            fail st_toml_err(p.line, "expected '=' in inline table")
+        }
+        p.pos += 1u64
+        st_toml_skip_ws(mut p)
+        let val = st_toml_parse_value(mut p, depth + 1u64)?
+        st_toml_set_dotted_key(mut p.doc, ti, segs, val, p.line)?
+        st_toml_skip_ws(mut p)
+        if p.pos >= p.src.len() {
+            fail st_toml_err(p.line, "unterminated inline table")
+        }
+        let sep: u8 = p.src.byte(p.pos)
+        if sep == ',' {
+            p.pos += 1u64
+            st_toml_skip_ws(mut p)
+            if p.pos < p.src.len() && p.src.byte(p.pos) == '}' {
+                fail st_toml_err(p.line, "trailing comma is not allowed in inline table")
+            }
+        } else if sep == '}' {
+            p.pos += 1u64
+            return StTomlVal.Table { idx: ti }
+        } else {
+            fail st_toml_err(p.line, "expected ',' or '}' in inline table")
+        }
+    }
+}
+
+/// Parses any TOML value at the parser's current position.
+priv fn st_toml_parse_value(mut p: StTomlParser, depth: u64) -> StTomlVal fails { StoreError } {
+    let n: u64 = p.src.len()
+    if p.pos >= n {
+        fail st_toml_err(p.line, "expected value")
+    }
+    let b: u8 = p.src.byte(p.pos)
+    if b == '"' {
+        let s: str = if st_toml_is_triple(p.src, p.pos, '"') {
+            st_toml_parse_basic_multi(mut p)?
+        } else {
+            st_toml_parse_basic_single(mut p)?
+        }
+        let idx = st_toml_add_string(mut p.doc, move s, true)
+        return StTomlVal.Str { idx }
+    }
+    if b == '\'' {
+        let s: str = if st_toml_is_triple(p.src, p.pos, '\'') {
+            st_toml_parse_literal_multi(mut p)?
+        } else {
+            st_toml_parse_literal_single(mut p)?
+        }
+        let idx = st_toml_add_string(mut p.doc, move s, false)
+        return StTomlVal.Str { idx }
+    }
+    if b == '[' {
+        return st_toml_parse_array(mut p, depth)?
+    }
+    if b == '{' {
+        return st_toml_parse_inline_table(mut p, depth)?
+    }
+    let start: u64 = p.pos
+    while p.pos < n && !st_toml_is_delim(p.src.byte(p.pos)) {
+        if p.src.byte(p.pos) >= 128u8 {
+            fail st_toml_err(p.line, "unexpected non-ASCII byte in unquoted value")
+        }
+        p.pos += 1u64
+    }
+    if p.pos == start {
+        fail st_toml_err(p.line, "expected value")
+    }
+    let tok: str = p.src[start..p.pos].clone()
+    if tok == "true" {
+        return StTomlVal.Bool { value: true }
+    }
+    if tok == "false" {
+        return StTomlVal.Bool { value: false }
+    }
+    st_toml_parse_number(p.line, tok)?
+}
+
+/// Parses a [table] or [[array_of_tables]] header starting at '[' and returns the active table index.
+priv fn st_toml_parse_header(mut p: StTomlParser) -> u64 fails { StoreError } {
+    let n: u64 = p.src.len()
+    p.pos += 1u64
+    let is_aot: bool = p.pos < n && p.src.byte(p.pos) == '['
+    if is_aot {
+        p.pos += 1u64
+    }
+    let segs = st_toml_parse_key_path(mut p)?
+    st_toml_skip_ws(mut p)
+    if p.pos >= n || p.src.byte(p.pos) != ']' {
+        fail st_toml_err(p.line, "expected ']' closing table header")
+    }
+    p.pos += 1u64
+    if is_aot {
+        if p.pos >= n || p.src.byte(p.pos) != ']' {
+            fail st_toml_err(p.line, "expected ']]' closing array-of-tables header")
+        }
+        p.pos += 1u64
+    }
+    st_toml_expect_eol(mut p)?
+    let last_i: u64 = segs.len() - 1u64
+    let parent_ti = st_toml_ensure_header_parent(mut p.doc, segs, last_i, p.line)?
+    let leaf = segs[last_i].clone()
+    if is_aot {
+        match st_toml_table_get(p.doc, parent_ti, leaf) {
+            Option.Some { value: v } => {
+                match v {
+                    StTomlVal.Array { idx: ai } => {
+                        if !p.doc.arrays[ai].is_aot {
+                            fail st_toml_err(p.line, "cannot append [[${leaf}]] to static array")
+                        }
+                        let elem_ti = st_toml_new_table(mut p.doc, true, false, false)
+                        p.doc.arrays[ai].items.push(StTomlVal.Table { idx: elem_ti })
+                        return elem_ti
+                    }
+                    StTomlVal.Str { .. }
+                    | StTomlVal.Int { .. }
+                    | StTomlVal.Float { .. }
+                    | StTomlVal.Bool { .. }
+                    | StTomlVal.Table { .. } => {
+                        fail st_toml_err(p.line, "cannot redefine '$leaf' as array of tables")
+                    }
+                }
+            }
+            Option.None => {
+                let ai = st_toml_new_array(mut p.doc, true)
+                let elem_ti = st_toml_new_table(mut p.doc, true, false, false)
+                p.doc.arrays[ai].items.push(StTomlVal.Table { idx: elem_ti })
+                p.doc.tables[parent_ti].entries.push(StTomlEntry {
+                    key: leaf
+                    val: StTomlVal.Array { idx: ai }
+                })
+                return elem_ti
+            }
+        }
+    }
+    match st_toml_table_get(p.doc, parent_ti, leaf) {
+        Option.Some { value: v } => {
+            match v {
+                StTomlVal.Table { idx: existing_ti } => {
+                    if p.doc.tables[existing_ti].explicit_header
+                        || p.doc.tables[existing_ti].dotted_defined
+                        || p.doc.tables[existing_ti].is_inline
+                    {
+                        fail st_toml_err(p.line, "duplicate or redefined table [$leaf]")
+                    }
+                    p.doc.tables[existing_ti].explicit_header = true
+                    existing_ti
+                }
+                StTomlVal.Str { .. }
+                | StTomlVal.Int { .. }
+                | StTomlVal.Float { .. }
+                | StTomlVal.Bool { .. }
+                | StTomlVal.Array { .. } => {
+                    fail st_toml_err(p.line, "cannot redefine '$leaf' as table")
+                }
+            }
+        }
+        Option.None => {
+            let new_ti = st_toml_new_table(mut p.doc, true, false, false)
+            p.doc.tables[parent_ti].entries.push(StTomlEntry {
+                key: leaf
+                val: StTomlVal.Table { idx: new_ti }
+            })
+            new_ti
+        }
+    }
+}
+
+/// Parses a strict TOML document into a StTomlDoc (pure; env placeholders expanded separately).
+priv fn st_toml_parse(text: str) -> StTomlDoc fails { StoreError } {
+    let p = StTomlParser {
+        src: text.clone()
+        pos: 0u64
+        line: 1u64
+        doc: st_toml_doc_new()
+    }
+    let cur_ti: u64 = 0u64
+    let n: u64 = p.src.len()
+    loop {
+        st_toml_skip_ws_and_comments(mut p)?
+        if p.pos >= n {
+            break
+        }
+        if p.src.byte(p.pos) == '[' {
+            cur_ti = st_toml_parse_header(mut p)?
+        } else {
+            let segs = st_toml_parse_key_path(mut p)?
+            st_toml_skip_ws(mut p)
+            if p.pos >= n || p.src.byte(p.pos) != '=' {
+                fail st_toml_err(p.line, "expected '=' after key")
+            }
+            p.pos += 1u64
+            st_toml_skip_ws(mut p)
+            let val = st_toml_parse_value(mut p, 0u64)?
+            st_toml_set_dotted_key(mut p.doc, cur_ti, segs, val, p.line)?
+            st_toml_expect_eol(mut p)?
+        }
+    }
+    p.doc
+}
+
+/// Returns true iff name is a valid ASCII POSIX environment variable identifier.
+priv fn st_toml_is_valid_env_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > ST_TOML_MAX_ENV_NAME {
+        return false
+    }
+    let b0: u8 = name.byte(0u64)
+    if !(std.text.is_ascii_alpha(b0) || b0 == '_') {
+        return false
+    }
+    for i in 1u64..n {
+        let b: u8 = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Expands ${ENV_VAR} placeholders in one basic string in a single pass via std.sys.Env.
+priv fn st_toml_expand_env_str(s: str) -> str needs { std.sys.Env } fails { StoreError } {
+    let n: u64 = s.len()
+    let out: str = ""
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 36u8 && i + 1u64 < n && s.byte(i + 1u64) == '{' {
+            st_toml_push_span(s, seg_start, i, mut out)
+            let name_start: u64 = i + 2u64
+            let j: u64 = name_start
+            while j < n && s.byte(j) != '}' {
+                j += 1u64
+            }
+            if j >= n {
+                fail .InvalidConfig { detail: "unclosed environment variable placeholder" }
+            }
+            let name: str = s[name_start..j].clone()
+            if !st_toml_is_valid_env_name(name) {
+                fail .InvalidConfig { detail: "invalid environment variable name: '$name'" }
+            }
+            let .Some(val) = std.sys.Env.var(name) else {
+                fail .InvalidConfig { detail: "unresolved environment variable: $name" }
+            }
+            out.push(val)
+            i = j + 1u64
+            seg_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if seg_start == 0u64 {
+        return s.clone()
+    }
+    st_toml_push_span(s, seg_start, n, mut out)
+    out
+}
+
+/// Resolves ${ENV_VAR} placeholders in every basic string of doc (literal strings stay verbatim).
+priv fn st_toml_resolve_env(mut doc: StTomlDoc) needs { std.sys.Env } fails { StoreError } {
+    let n: u64 = doc.strings.len()
+    for i in 0u64..n {
+        if doc.string_is_basic[i] {
+            let expanded = st_toml_expand_env_str(doc.strings[i])?
+            doc.strings[i] = move expanded
+        }
+    }
+}
+
+/// Serializes any StTomlVal into compact RFC 8259 JSON inside out.
+priv fn st_toml_write_json(doc: StTomlDoc, val: StTomlVal, depth: u64, mut out: str) fails { StoreError } {
+    if depth > ST_TOML_MAX_DEPTH {
+        fail .InvalidConfig { detail: "TOML value nesting exceeds maximum depth" }
+    }
+    match val {
+        StTomlVal.Str { idx } => out.push(std.json.encode<str>(doc.strings[idx]))
+        StTomlVal.Int { value } => out.push(std.json.encode<i64>(value))
+        StTomlVal.Float { value } => {
+            if !std.f64.is_finite(value) {
+                fail .InvalidConfig { detail: "non-finite float cannot be serialized to JSON" }
+            }
+            out.push(std.json.encode<f64>(value))
+        }
+        StTomlVal.Bool { value } => out.push(std.json.encode<bool>(value))
+        StTomlVal.Array { idx } => {
+            out.push("[")
+            let n: u64 = doc.arrays[idx].items.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                let item: StTomlVal = doc.arrays[idx].items[i]
+                st_toml_write_json(doc, item, depth + 1u64, mut out)?
+            }
+            out.push("]")
+        }
+        StTomlVal.Table { idx } => {
+            out.push("{")
+            let n: u64 = doc.tables[idx].entries.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(std.json.encode<str>(doc.tables[idx].entries[i].key))
+                out.push(":")
+                let child: StTomlVal = doc.tables[idx].entries[i].val
+                st_toml_write_json(doc, child, depth + 1u64, mut out)?
+            }
+            out.push("}")
+        }
+    }
+}
+
+/// Extracts a required string value from val, failing InvalidConfig with key label on mismatch.
+priv fn st_toml_expect_str(doc: StTomlDoc, val: StTomlVal, key: str) -> str fails { StoreError } {
+    match val {
+        StTomlVal.Str { idx } => doc.strings[idx].clone()
+        StTomlVal.Int { .. }
+        | StTomlVal.Float { .. }
+        | StTomlVal.Bool { .. }
+        | StTomlVal.Array { .. }
+        | StTomlVal.Table { .. } => fail .InvalidConfig { detail: "expected string for '$key'" }
+    }
+}
+
+/// Extracts a required bool value from val, failing InvalidConfig with key label on mismatch.
+priv fn st_toml_expect_bool(val: StTomlVal, key: str) -> bool fails { StoreError } {
+    match val {
+        StTomlVal.Bool { value } => value
+        StTomlVal.Str { .. }
+        | StTomlVal.Int { .. }
+        | StTomlVal.Float { .. }
+        | StTomlVal.Array { .. }
+        | StTomlVal.Table { .. } => fail .InvalidConfig { detail: "expected boolean for '$key'" }
+    }
+}
+
+/// Extracts a u32 integer value from val, failing InvalidConfig on type or range mismatch.
+priv fn st_toml_expect_u32(val: StTomlVal, key: str) -> u32 fails { StoreError } {
+    match val {
+        StTomlVal.Int { value } => {
+            if value < 0i64 || value > 4_294_967_295i64 {
+                fail .InvalidConfig { detail: "'$key' is out of u32 range" }
+            }
+            value.to_u32()
+        }
+        StTomlVal.Str { .. }
+        | StTomlVal.Float { .. }
+        | StTomlVal.Bool { .. }
+        | StTomlVal.Array { .. }
+        | StTomlVal.Table { .. } => fail .InvalidConfig { detail: "expected integer for '$key'" }
+    }
+}
+
+/// Converts one TOML integration table into an IntegrationEntry (strictly rejecting unknown keys).
+priv fn st_toml_parse_integration(
+    doc: StTomlDoc,
+    ti: u64,
+    implicit_id: Option<str>,
+) -> IntegrationEntry fails { StoreError } {
+    let id_opt: Option<str> = implicit_id.clone()
+    let enabled: bool = true
+    let has_settings_tbl: bool = false
+    let has_settings_json: bool = false
+    let settings_json: str = "{}"
+    let n: u64 = doc.tables[ti].entries.len()
+    for i in 0u64..n {
+        let key = doc.tables[ti].entries[i].key.clone()
+        let val: StTomlVal = doc.tables[ti].entries[i].val
+        if key == "id" {
+            let parsed_id = st_toml_expect_str(doc, val, "integrations.id")?
+            if implicit_id is .Some(want) {
+                if parsed_id != want {
+                    fail .InvalidConfig { detail: "integration id '$parsed_id' does not match table key '$want'" }
+                }
+            }
+            id_opt = Option<str>.Some(move parsed_id)
+        } else if key == "enabled" {
+            enabled = st_toml_expect_bool(val, "integrations.enabled")?
+        } else if key == "settings_json" {
+            if has_settings_tbl {
+                fail .InvalidConfig { detail: "integration cannot specify both settings and settings_json" }
+            }
+            settings_json = st_toml_expect_str(doc, val, "integrations.settings_json")?
+            has_settings_json = true
+        } else if key == "settings" {
+            if has_settings_json {
+                fail .InvalidConfig { detail: "integration cannot specify both settings and settings_json" }
+            }
+            match val {
+                StTomlVal.Table { .. } => {
+                    let encoded: str = ""
+                    st_toml_write_json(doc, val, 0u64, mut encoded)?
+                    settings_json = move encoded
+                    has_settings_tbl = true
+                }
+                StTomlVal.Str { .. }
+                | StTomlVal.Int { .. }
+                | StTomlVal.Float { .. }
+                | StTomlVal.Bool { .. }
+                | StTomlVal.Array { .. } => {
+                    fail .InvalidConfig { detail: "expected table for 'integrations.settings'" }
+                }
+            }
+        } else {
+            fail .InvalidConfig { detail: "unknown key in integration: '$key'" }
+        }
+    }
+    let .Some(id) = id_opt else {
+        fail .InvalidConfig { detail: "integration is missing required 'id' field" }
+    }
+    IntegrationEntry { id, enabled, settings_json }
+}
+
+/// Converts a parsed StTomlDoc into a HubConfig, strictly rejecting unknown or conflicting keys.
+priv fn st_toml_to_hub_config(doc: StTomlDoc) -> HubConfig fails { StoreError } {
+    let cfg = hub_config_default()
+    let set_version: bool = false
+    let set_name: bool = false
+    let set_bind: bool = false
+    let set_tz: bool = false
+    let n: u64 = doc.tables[0u64].entries.len()
+    for i in 0u64..n {
+        let key = doc.tables[0u64].entries[i].key.clone()
+        let val: StTomlVal = doc.tables[0u64].entries[i].val
+        if key == "schema_version" {
+            if set_version {
+                fail .InvalidConfig { detail: "duplicate schema_version" }
+            }
+            cfg.schema_version = st_toml_expect_u32(val, "schema_version")?
+            set_version = true
+        } else if key == "hub_name" {
+            if set_name {
+                fail .InvalidConfig { detail: "duplicate hub_name" }
+            }
+            cfg.hub_name = st_toml_expect_str(doc, val, "hub_name")?
+            set_name = true
+        } else if key == "bind_addr" {
+            if set_bind {
+                fail .InvalidConfig { detail: "duplicate bind_addr" }
+            }
+            cfg.bind_addr = st_toml_expect_str(doc, val, "bind_addr")?
+            set_bind = true
+        } else if key == "timezone" {
+            if set_tz {
+                fail .InvalidConfig { detail: "duplicate timezone" }
+            }
+            cfg.timezone = st_toml_expect_str(doc, val, "timezone")?
+            set_tz = true
+        } else if key == "hub" {
+            let hub_ti: u64 = match val {
+                StTomlVal.Table { idx } => idx
+                StTomlVal.Str { .. }
+                | StTomlVal.Int { .. }
+                | StTomlVal.Float { .. }
+                | StTomlVal.Bool { .. }
+                | StTomlVal.Array { .. } => fail .InvalidConfig { detail: "expected table for [hub]" }
+            }
+            let hn: u64 = doc.tables[hub_ti].entries.len()
+            for j in 0u64..hn {
+                let hk = doc.tables[hub_ti].entries[j].key.clone()
+                let hv: StTomlVal = doc.tables[hub_ti].entries[j].val
+                if hk == "schema_version" {
+                    if set_version {
+                        fail .InvalidConfig { detail: "duplicate schema_version" }
+                    }
+                    cfg.schema_version = st_toml_expect_u32(hv, "hub.schema_version")?
+                    set_version = true
+                } else if hk == "name" || hk == "hub_name" {
+                    if set_name {
+                        fail .InvalidConfig { detail: "duplicate hub_name" }
+                    }
+                    cfg.hub_name = st_toml_expect_str(doc, hv, "hub.$hk")?
+                    set_name = true
+                } else if hk == "bind_addr" {
+                    if set_bind {
+                        fail .InvalidConfig { detail: "duplicate bind_addr" }
+                    }
+                    cfg.bind_addr = st_toml_expect_str(doc, hv, "hub.bind_addr")?
+                    set_bind = true
+                } else if hk == "timezone" {
+                    if set_tz {
+                        fail .InvalidConfig { detail: "duplicate timezone" }
+                    }
+                    cfg.timezone = st_toml_expect_str(doc, hv, "hub.timezone")?
+                    set_tz = true
+                } else {
+                    fail .InvalidConfig { detail: "unknown key in [hub]: '$hk'" }
+                }
+            }
+        } else if key == "server" {
+            let srv_ti: u64 = match val {
+                StTomlVal.Table { idx } => idx
+                StTomlVal.Str { .. }
+                | StTomlVal.Int { .. }
+                | StTomlVal.Float { .. }
+                | StTomlVal.Bool { .. }
+                | StTomlVal.Array { .. } => fail .InvalidConfig { detail: "expected table for [server]" }
+            }
+            let sn: u64 = doc.tables[srv_ti].entries.len()
+            for j in 0u64..sn {
+                let sk = doc.tables[srv_ti].entries[j].key.clone()
+                let sv: StTomlVal = doc.tables[srv_ti].entries[j].val
+                if sk == "bind_addr" {
+                    if set_bind {
+                        fail .InvalidConfig { detail: "duplicate bind_addr" }
+                    }
+                    cfg.bind_addr = st_toml_expect_str(doc, sv, "server.bind_addr")?
+                    set_bind = true
+                } else {
+                    fail .InvalidConfig { detail: "unknown key in [server]: '$sk'" }
+                }
+            }
+        } else if key == "integrations" {
+            match val {
+                StTomlVal.Array { idx: ai } => {
+                    let an: u64 = doc.arrays[ai].items.len()
+                    for j in 0u64..an {
+                        let item: StTomlVal = doc.arrays[ai].items[j]
+                        let iti: u64 = match item {
+                            StTomlVal.Table { idx } => idx
+                            StTomlVal.Str { .. }
+                            | StTomlVal.Int { .. }
+                            | StTomlVal.Float { .. }
+                            | StTomlVal.Bool { .. }
+                            | StTomlVal.Array { .. } => {
+                                fail .InvalidConfig { detail: "each [[integrations]] entry must be a table" }
+                            }
+                        }
+                        let entry = st_toml_parse_integration(doc, iti, Option<str>.None)?
+                        cfg.integrations.push(move entry)
+                    }
+                }
+                StTomlVal.Table { idx: map_ti } => {
+                    let mn: u64 = doc.tables[map_ti].entries.len()
+                    for j in 0u64..mn {
+                        let id_key = doc.tables[map_ti].entries[j].key.clone()
+                        let mv: StTomlVal = doc.tables[map_ti].entries[j].val
+                        let iti: u64 = match mv {
+                            StTomlVal.Table { idx } => idx
+                            StTomlVal.Str { .. }
+                            | StTomlVal.Int { .. }
+                            | StTomlVal.Float { .. }
+                            | StTomlVal.Bool { .. }
+                            | StTomlVal.Array { .. } => {
+                                fail .InvalidConfig { detail: "expected table for [integrations.$id_key]" }
+                            }
+                        }
+                        let entry = st_toml_parse_integration(doc, iti, Option<str>.Some(id_key))?
+                        cfg.integrations.push(move entry)
+                    }
+                }
+                StTomlVal.Str { .. }
+                | StTomlVal.Int { .. }
+                | StTomlVal.Float { .. }
+                | StTomlVal.Bool { .. } => {
+                    fail .InvalidConfig { detail: "expected [[integrations]] array or [integrations.<id>] table" }
+                }
+            }
+        } else {
+            fail .InvalidConfig { detail: "unknown config key: '$key'" }
+        }
+    }
+    cfg
+}
+
+/// Best-effort pure extraction of hub_name from TOML text without reading environment variables.
+priv fn st_toml_extract_hub_name(text: str) -> Option<str> {
+    let res: Result<StTomlDoc, StoreError> = try st_toml_parse(text)
+    let doc: StTomlDoc = match res {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Option<str>.None
+    }
+    if st_toml_table_get(doc, 0u64, "hub_name") is .Some(v) {
+        if v is StTomlVal.Str { idx } {
+            return Option<str>.Some(doc.strings[idx].clone())
+        }
+    }
+    if st_toml_table_get(doc, 0u64, "hub") is .Some(hv) {
+        if hv is StTomlVal.Table { idx: hub_ti } {
+            if st_toml_table_get(doc, hub_ti, "name") is .Some(nv) {
+                if nv is StTomlVal.Str { idx } {
+                    return Option<str>.Some(doc.strings[idx].clone())
+                }
+            }
+            if st_toml_table_get(doc, hub_ti, "hub_name") is .Some(nv2) {
+                if nv2 is StTomlVal.Str { idx } {
+                    return Option<str>.Some(doc.strings[idx].clone())
+                }
+            }
+        }
+    }
+    Option<str>.None
+}

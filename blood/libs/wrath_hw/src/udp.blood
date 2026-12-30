@@ -1,0 +1,177 @@
+namespace wrath_hw
+
+/// Maximum single IPv4 UDP datagram payload size in bytes (65507).
+pub const HW_UDP_MAX_DATAGRAM_BYTES: u64 = 65507u64
+
+/// Maximum number of concurrently open bidirectional UDP socket handles in the native table.
+pub const HW_UDP_MAX_SLOTS: u32 = 64u32
+
+/// Maximum accepted IPv4 literal length (strictly below the 64-byte C stack buffer including NUL).
+priv const HW_UDP_MAX_IP_LEN: u64 = 63u64
+
+/// Scratch buffer length in bytes used to receive a NUL-terminated sender IPv4 address string.
+priv const HW_UDP_IP_BUF_LEN: u64 = 64u64
+
+/// Structured errors returned by bidirectional IPv4 UDP socket operations.
+@derive(Eq, Show, std.Json)
+pub enum UdpError {
+    InvalidArg { detail: str }
+    TableFull
+    IoFailed { detail: str }
+    UnsupportedOnPlatform { detail: str }
+}
+
+/// Handle representing an opened non-blocking IPv4 UDP socket (handle is -1 when closed or unattached).
+@derive(Eq, Show, std.Json)
+pub struct UdpSocket {
+    pub handle: i32 = -1i32
+    pub local_port: u16 = 0u16
+    pub broadcast: bool = false
+    pub is_open: bool = false
+}
+
+/// Single received IPv4 UDP datagram paired with its sender address and host-order port.
+@derive(Eq, Show, std.Json)
+pub struct UdpPacket {
+    pub peer_ip: str
+    pub peer_port: u16
+    pub data: Vec<u8>
+}
+
+/// Maps a negative errno return code from `wrath_hw_udp_*` into `UdpError`.
+priv fn hw_udp_map_err(rc: i32, op: str) -> UdpError {
+    let code: i64 = hw_ffi_errno_abs_i64(rc.to_i64())
+    if code == std.os.ENOSYS.to_i64() {
+        UdpError.UnsupportedOnPlatform { detail: "bidirectional UDP shim is unsupported on this platform" }
+    } else if code == std.os.EMFILE.to_i64() {
+        UdpError.TableFull
+    } else if code == std.os.EINVAL.to_i64()
+        || code == std.os.EBADF.to_i64()
+        || code == std.os.EMSGSIZE.to_i64()
+    {
+        UdpError.InvalidArg { detail: "UDP ${op} rejected invalid argument (errno ${code})" }
+    } else {
+        UdpError.IoFailed { detail: "UDP ${op} failed (errno ${code})" }
+    }
+}
+
+/// Validates that `ip` is a bounded non-empty string without ASCII whitespace or control bytes.
+priv fn hw_udp_validate_ip(ip: str) fails { UdpError } {
+    if ip.len() == 0u64 || ip.len() > HW_UDP_MAX_IP_LEN {
+        fail UdpError.InvalidArg { detail: "UDP target IP must be 1..=63 bytes" }
+    }
+    if hw_has_ctl_or_ws(ip) {
+        fail UdpError.InvalidArg { detail: "UDP target IP must not contain whitespace or control chars" }
+    }
+}
+
+/// Decodes the NUL-terminated prefix of `raw` as a UTF-8 string.
+priv fn hw_udp_cstr_to_str(raw: [u8]) -> str fails { UdpError } {
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != 0u8 {
+        end += 1u64
+    }
+    try {
+        std.text.from_utf8_slice(raw[0u64..end])?
+    } catch {
+        std.Malformed { .. } => fail UdpError.IoFailed { detail: "UDP sender IP is not valid UTF-8" }
+    }
+}
+
+/// Opens a non-blocking IPv4 UDP socket bound to `0.0.0.0:bind_port` (`0` selects an ephemeral port).
+/// Enables `SO_BROADCAST` when `broadcast` is true. Backed by a mutex-guarded 64-slot handle table.
+pub fn udp_open(bind_port: u16, broadcast: bool) -> UdpSocket needs { WrathHwSys } fails { UdpError } {
+    let bcast_flag: u8 = if broadcast { 1u8 } else { 0u8 }
+    let handle: i32 = hw_ffi_udp_open(bind_port, bcast_flag)
+    if handle < 0i32 {
+        fail hw_udp_map_err(handle, "open")
+    }
+    let bound_port: u16 = hw_ffi_udp_local_port(handle)
+    let actual_port: u16 = if bound_port != 0u16 { bound_port } else { bind_port }
+    UdpSocket {
+        handle: handle
+        local_port: actual_port
+        broadcast: broadcast
+        is_open: true
+    }
+}
+
+/// Sends a single IPv4 UDP datagram (at most 65507 bytes) from `sock` to `ip:port`.
+/// Returns the number of bytes sent (0 immediately for an empty payload after validation).
+pub fn udp_send(
+    mut sock: UdpSocket,
+    ip: str,
+    port: u16,
+    data: [u8],
+) -> u64 needs { WrathHwSys } fails { UdpError } {
+    if !sock.is_open || sock.handle < 0i32 {
+        fail UdpError.InvalidArg { detail: "UDP socket is closed" }
+    }
+    hw_udp_validate_ip(ip)?
+    if port == 0u16 {
+        fail UdpError.InvalidArg { detail: "UDP target port must be > 0" }
+    }
+    if data.len() > HW_UDP_MAX_DATAGRAM_BYTES {
+        fail UdpError.InvalidArg { detail: "UDP datagram exceeds 65507 byte IPv4 UDP limit" }
+    }
+    if data.len() == 0u64 {
+        return 0u64
+    }
+    let rc: i32 = hw_ffi_udp_send(sock.handle, ip, port, data)
+    if rc < 0i32 {
+        fail hw_udp_map_err(rc, "send")
+    }
+    rc.to_u64()
+}
+
+/// Receives up to `max_bytes` from `sock`, waiting up to `timeout_ms` (`0` = non-blocking poll).
+/// Returns `Option.None` on timeout/EAGAIN (or when `max_bytes == 0`), and `Option.Some(UdpPacket)` on data.
+pub fn udp_recv(
+    mut sock: UdpSocket,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Option<UdpPacket> needs { WrathHwSys } fails { UdpError } {
+    if !sock.is_open || sock.handle < 0i32 {
+        fail UdpError.InvalidArg { detail: "UDP socket is closed" }
+    }
+    if max_bytes == 0u64 {
+        return Option<UdpPacket>.None
+    }
+    let want: u64 = std.num.min<u64>(max_bytes, HW_UDP_MAX_DATAGRAM_BYTES)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(want)
+    let ip_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(HW_UDP_IP_BUF_LEN)
+    let peer_port: u16 = 0u16
+    let rc: i32 = hw_ffi_udp_recv(
+        sock.handle,
+        mut buf,
+        want,
+        mut ip_buf,
+        HW_UDP_IP_BUF_LEN,
+        mut peer_port,
+        hw_ffi_clamp_timeout_ms(timeout_ms),
+    )
+    if rc < 0i32 {
+        fail hw_udp_map_err(rc, "recv")
+    }
+    if rc == 0i32 {
+        return Option<UdpPacket>.None
+    }
+    buf.truncate(rc.to_u64())
+    let ip_view: [u8] = ip_buf.view_of()
+    let peer_ip: str = hw_udp_cstr_to_str(ip_view)?
+    Option<UdpPacket>.Some(UdpPacket {
+        peer_ip: move peer_ip
+        peer_port: peer_port
+        data: buf.into_vec()
+    })
+}
+
+/// Closes an opened bidirectional UDP socket handle idempotently and marks `sock` closed.
+pub fn udp_close(mut sock: UdpSocket) needs { WrathHwSys } {
+    if sock.handle >= 0i32 {
+        let _ = hw_ffi_udp_close(sock.handle)
+        sock.handle = -1i32
+    }
+    sock.is_open = false
+    sock.local_port = 0u16
+}

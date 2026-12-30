@@ -1,0 +1,185 @@
+namespace wrath_adapters_ext
+
+/// Declared Zigbee2MQTT thermostat setpoint property and whether writes are permitted.
+@derive(std.Json)
+priv struct EmZ2mSetpoint {
+    key: str
+    writable: bool
+}
+
+priv fn em_z2m_is_setpoint_key(k: str) -> bool {
+    k == "current_heating_setpoint"
+        || k == "occupied_heating_setpoint"
+        || k == "current_cooling_setpoint"
+        || k == "occupied_cooling_setpoint"
+}
+
+/// Recursively collects declared thermostat setpoint properties from a Z2M `exposes` tree.
+/// `access == 0` (unspecified) or bit 1 (`access & 2 != 0`) is writable; writable wins on duplicates.
+priv fn em_z2m_collect_setpoints(v: std.json.Value, mut out: Vec<EmZ2mSetpoint>, d: u64) {
+    if d >= 8u64 { return }
+    if v is std.json.Value.List { items } {
+        for i in 0u64..items.len() {
+            em_z2m_collect_setpoints(items.get(i), mut out, d + 1u64)
+        }
+        return
+    }
+    if !(v is std.json.Value.Object { .. }) { return }
+    let prop: str = std.text.ascii_lower_str(em_str_or(em_vs(v, "property"), ""))
+    if em_z2m_is_setpoint_key(prop) {
+        let access: u64 = em_vu(v, "access") ?? 0u64
+        let writable: bool = access == 0u64 || (access & 2u64) != 0u64
+        let seen: bool = false
+        for i in 0u64..out.len() {
+            if out[i].key == prop {
+                if writable { out[i].writable = true }
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            out.push(EmZ2mSetpoint { key: prop, writable: writable })
+        }
+    }
+    if em_get(v, "features") is .Some(fv) {
+        em_z2m_collect_setpoints(fv, mut out, d + 1u64)
+    }
+}
+
+/// Extracts declared thermostat setpoints from one `bridge/devices` inventory entry.
+priv fn em_z2m_item_setpoints(it: std.json.Value) -> Vec<EmZ2mSetpoint> {
+    let out: Vec<EmZ2mSetpoint> = []
+    if em_get(it, "definition") is .Some(dv) {
+        if em_get(dv, "exposes") is .Some(ev) {
+            em_z2m_collect_setpoints(ev, mut out, 0u64)
+        }
+    }
+    out
+}
+
+/// Records any numeric thermostat setpoint keys present in an inbound Z2M state object.
+priv fn em_z2m_record_reported_setpoints(mut reported: Vec<str>, o: std.json.Value) {
+    if em_vf(o, "current_heating_setpoint") is .Some(_) { em_push_uniq(mut reported, "current_heating_setpoint") }
+    if em_vf(o, "occupied_heating_setpoint") is .Some(_) { em_push_uniq(mut reported, "occupied_heating_setpoint") }
+    if em_vf(o, "current_cooling_setpoint") is .Some(_) { em_push_uniq(mut reported, "current_cooling_setpoint") }
+    if em_vf(o, "occupied_cooling_setpoint") is .Some(_) { em_push_uniq(mut reported, "occupied_cooling_setpoint") }
+}
+
+/// Updates reported setpoint keys, emits state facts, and persists any updated `system_mode`.
+priv fn em_z2m_apply_state(
+    mut st: EmZ2mState,
+    idx: u64,
+    mut lw: wrath_core.LastWord,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    o: std.json.Value,
+    now: i64,
+) {
+    let rep: Vec<str> = em_clone_strs(st.devices[idx].reported_setpoints)
+    em_z2m_record_reported_setpoints(mut rep, o)
+    st.devices[idx].reported_setpoints = move rep
+    if em_z2m_state_msg(st.devices[idx], mut lw, mut fx, o, now) is .Some(nm) {
+        st.devices[idx].last_mode = nm.clone()
+    }
+}
+
+priv fn em_z2m_setpoint_writable(exposed: Vec<EmZ2mSetpoint>, reported: Vec<str>, key: str) -> bool {
+    if exposed.len() > 0u64 {
+        for i in 0u64..exposed.len() {
+            if exposed[i].key == key { return exposed[i].writable }
+        }
+        return false
+    }
+    em_has(reported, key)
+}
+
+priv fn em_z2m_pick_side(exposed: Vec<EmZ2mSetpoint>, reported: Vec<str>, cool: bool) -> Option<str> {
+    let k0: str = if cool { "current_cooling_setpoint" } else { "current_heating_setpoint" }
+    let k1: str = if cool { "occupied_cooling_setpoint" } else { "occupied_heating_setpoint" }
+    if em_z2m_setpoint_writable(exposed, reported, k0) { return .Some(k0) }
+    if em_z2m_setpoint_writable(exposed, reported, k1) { return .Some(k1) }
+    Option<str>.None
+}
+
+/// Selects the writable Z2M setpoint property: declared writable, else (only when none are declared)
+/// reported, else the default `current_*` for the mode. Explicit `heat` or `cool` never falls back
+/// to the opposite side's property.
+priv fn em_z2m_writable_setpoint(
+    exposed: Vec<EmZ2mSetpoint>,
+    reported: Vec<str>,
+    prev_mode: str,
+    requested: Option<str>,
+) -> str fails { wrath_adapters.AdapterError } {
+    let req_lc: Option<str> = if requested is .Some(r) {
+        let t: str = std.text.ascii_lower_str(std.text.trim(r))
+        if t.len() > 0u64 { .Some(t) } else { Option<str>.None }
+    } else {
+        Option<str>.None
+    }
+    let prev_lc: str = std.text.ascii_lower_str(std.text.trim(prev_mode))
+    let mode: str = if req_lc is .Some(r) { r.clone() } else { prev_lc }
+    if exposed.len() == 0u64 && reported.len() == 0u64 {
+        return if mode == "cool" { "current_cooling_setpoint" } else { "current_heating_setpoint" }
+    }
+    let picked: Option<str> = if req_lc == .Some("heat") {
+        em_z2m_pick_side(exposed, reported, false)
+    } else if req_lc == .Some("cool") {
+        em_z2m_pick_side(exposed, reported, true)
+    } else {
+        let pref_cool: bool = mode == "cool"
+        if em_z2m_pick_side(exposed, reported, pref_cool) is .Some(k) {
+            .Some(k)
+        } else {
+            em_z2m_pick_side(exposed, reported, !pref_cool)
+        }
+    }
+    match move picked {
+        .Some(k) => return k
+        .None => {}
+    }
+    let detail: str = if mode.len() > 0u64 {
+        "this thermostat has no writable setpoint for '$mode'"
+    } else {
+        "this thermostat has no writable setpoint"
+    }
+    fail .Unsupported { detail: detail }
+}
+
+/// Encodes a `thermostat@1` or `thermostat.request@1` command using declared/reported setpoint writability.
+priv fn em_z2m_thermo_cmd(
+    o: std.json.Value,
+    prev_mode: str,
+    exposed: Vec<EmZ2mSetpoint>,
+    reported: Vec<str>,
+) -> str fails { wrath_adapters.AdapterError } {
+    let ob = std.json.object()
+    let mo: Option<str> = em_vs(o, "mode")
+    if mo is .Some(m) { ob.push("system_mode", em_js(m)) }
+    let wrote_heat: bool = false
+    let wrote_cool: bool = false
+    if em_vf2(o, "heat_setpoint_celsius", "heat_celsius") is .Some(h) {
+        let hk: str = em_z2m_writable_setpoint(exposed, reported, prev_mode, .Some("heat"))?
+        ob.push(hk, em_jf(h))
+        wrote_heat = true
+    }
+    if em_vf2(o, "cool_setpoint_celsius", "cool_celsius") is .Some(c) {
+        let ck: str = em_z2m_writable_setpoint(exposed, reported, prev_mode, .Some("cool"))?
+        ob.push(ck, em_jf(c))
+        wrote_cool = true
+    }
+    if em_vf2(o, "target_celsius", "target_c") is .Some(t) {
+        let tk: str = em_z2m_writable_setpoint(exposed, reported, prev_mode, mo)?
+        let is_heat: bool = tk == "current_heating_setpoint" || tk == "occupied_heating_setpoint"
+        if (is_heat && !wrote_heat) || (!is_heat && !wrote_cool) {
+            ob.push(tk, em_jf(t))
+        }
+    }
+    em_jdone(move ob)
+}
+
+/// Encodes a Z2M command for a known `EmZ2mDev`, preserving thermostat setpoint writability rules.
+priv fn em_z2m_cmd_for_dev(dev: EmZ2mDev, schema: str, o: std.json.Value) -> str fails { wrath_adapters.AdapterError } {
+    if schema == "thermostat@1" || schema == "thermostat.request@1" {
+        return em_z2m_thermo_cmd(o, dev.last_mode, dev.exposed_setpoints, dev.reported_setpoints)?
+    }
+    em_z2m_cmd(schema, o, dev.last_mode)?
+}

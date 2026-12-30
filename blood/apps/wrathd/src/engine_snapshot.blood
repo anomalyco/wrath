@@ -1,0 +1,736 @@
+namespace wrathd
+
+/// Canonical bundled plugin ID for generic HTTP snapshot cameras.
+priv const DM_CAMERA_PLUGIN_ID: str = "generic-camera"
+
+/// Rust-compatible adapter principal path for generic HTTP snapshot cameras.
+priv const DM_CAMERA_OWNER_PATH: str = "/adapters/generic-camera"
+
+/// Default still-image path when a camera row omits `still_path`.
+priv const DM_CAMERA_DEFAULT_STILL: str = "/snapshot.jpg"
+
+/// Maximum raw JPEG snapshot payload size accepted from an upstream camera (4 MiB).
+priv const DM_MAX_SNAPSHOT_BYTES: u64 = 4_194_304u64
+
+/// Bounded upstream timeout for a live camera snapshot fetch (10 seconds).
+priv const DM_SNAPSHOT_TIMEOUT_MS: u64 = 10_000u64
+
+/// Returns true iff `b` is an ASCII alphanumeric byte (`A-Z`, `a-z`, `0-9`).
+priv fn dm_ev_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Returns true iff `b` is an ASCII decimal digit (`0-9`).
+priv fn dm_ev_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Returns true iff `b` is an ASCII control byte (`< 0x20` or `0x7f`).
+priv fn dm_ev_is_ascii_control(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7fu8
+}
+
+/// Returns true iff `s` contains any ASCII control byte.
+priv fn dm_ev_has_control_byte(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if dm_ev_is_ascii_control(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true iff every byte in `s` is 7-bit ASCII (`< 0x80`).
+priv fn dm_ev_is_all_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Converts an ASCII `std.bytes.Bytes` buffer into an owned `str` (empty on invalid UTF-8).
+priv fn dm_ev_bytes_to_str(buf: std.bytes.Bytes) -> str {
+    let view: [u8] = buf.view_of()
+    match (try std.text.from_utf8_slice(view)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => ""
+    }
+}
+
+/// Splits `s` on single-byte delimiter `sep`, preserving empty segments (matching Rust `str::split`).
+priv fn dm_ev_split_byte(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..n].clone())
+    out
+}
+
+/// Returns true iff `c` is an unreserved camera snapshot path byte (`A-Za-z0-9._~-`).
+priv fn dm_camera_path_plain(c: u8) -> bool {
+    dm_ev_is_ascii_alnum(c) || c == '.' || c == '_' || c == '~' || c == '-'
+}
+
+/// Returns true iff `c` is an allowed reserved camera snapshot path byte (`!$'()*+,;=:@/`).
+priv fn dm_camera_path_reserved(c: u8) -> bool {
+    c == '!' || c == '$' || c == '\'' || c == '(' || c == ')' || c == '*'
+        || c == '+' || c == ',' || c == ';' || c == '=' || c == ':' || c == '@' || c == '/'
+}
+
+/// Returns true iff `value` is 1 to 5 ASCII digits (channel, count, or pixel dimension).
+priv fn dm_camera_short_number(value: str) -> bool {
+    let n = value.len()
+    if n < 1u64 || n > 5u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !dm_ev_is_ascii_digit(value.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `value` matches `profile_1` or `profile101` (already lowercased).
+priv fn dm_camera_named_profile(value: str) -> bool {
+    if !value.starts_with("profile") {
+        return false
+    }
+    let rest = value[7u64..value.len()].clone()
+    if rest.starts_with("_") {
+        dm_camera_short_number(rest[1u64..rest.len()].clone())
+    } else {
+        dm_camera_short_number(rest)
+    }
+}
+
+/// Explicit non-credential query-pair allowlist for `generic-camera` snapshot paths.
+/// Matches Rust `everyday.rs::supported_pair` identically.
+priv fn dm_camera_supported_query_pair(raw_pair: str) -> bool {
+    let pair = std.text.ascii_lower_str(raw_pair)
+    let split_res = try std.text.split_once(pair, "=")
+    let Result.Ok { value: kv } = split_res else {
+        return dm_camera_named_profile(pair) || pair == "snapshot"
+    }
+    let key = kv.before
+    let value = kv.after
+    if key == "channel"
+        || key == "chn"
+        || key == "-chn"
+        || key == "ch"
+        || key == "cam"
+        || key == "camera"
+        || key == "subtype"
+        || key == "type"
+        || key == "profileid"
+        || key == "width"
+        || key == "height"
+        || key == "videoresolutionwidth"
+        || key == "videoresolutionheight"
+        || key == "compression"
+        || key == "rotation"
+    {
+        return dm_camera_short_number(value)
+    }
+    if key == "resolution"
+        || key == "res"
+        || key == "size"
+        || key == "quality"
+        || key == "stream"
+        || key == "snaptype"
+    {
+        if dm_camera_short_number(value) {
+            return true
+        }
+        if (try std.text.split_once(value, "x")) is Result.Ok { value: wh } {
+            if dm_camera_short_number(wh.before) && dm_camera_short_number(wh.after) {
+                return true
+            }
+        }
+        return value == "main"
+            || value == "sub"
+            || value == "low"
+            || value == "medium"
+            || value == "high"
+            || value == "normal"
+            || value == "standard"
+            || value == "max"
+            || value == "half"
+            || value == "full"
+    }
+    if key == "cmd" || key == "command" || key == "action" || key == "msubmenu" {
+        return value == "snap"
+            || value == "snapshot"
+            || value == "getsnapshot"
+            || value == "snappicture"
+            || value == "snappicture2"
+            || value == "snap_cgi"
+            || value == "jpg"
+            || value == "jpeg"
+    }
+    if key == "profile" || key == "streamprofile" {
+        return dm_camera_short_number(value) || dm_camera_named_profile(value)
+    }
+    false
+}
+
+/// Validates and splits a `generic-camera` `still_path` into `(path, query_pairs)`.
+/// Rejects `..`, `.` segments, `//`, scheme/host, percent-encoding, backslashes, fragments,
+/// whitespace/control chars, and any query key/value outside `dm_camera_supported_query_pair`.
+priv fn dm_camera_still_location(raw: str) -> Option<(str, Vec<str>)> {
+    if raw.len() > 256u64 || std.text.contains(raw, "..") {
+        return Option<(str, Vec<str>)>.None
+    }
+    let (path, query_opt) = match (try std.text.split_once(raw, "?")) {
+        Result.Ok { value: pq } => (pq.before, Option<str>.Some(pq.after))
+        Result.Err { .. } => (raw.clone(), Option<str>.None)
+    }
+    if !path.starts_with("/") || path.len() > 128u64 || std.text.contains(path, "//") {
+        return Option<(str, Vec<str>)>.None
+    }
+    let segs = dm_ev_split_byte(path, '/')
+    for i in 0u64..segs.len() {
+        if segs[i] == "." {
+            return Option<(str, Vec<str>)>.None
+        }
+    }
+    for i in 1u64..path.len() {
+        let c = path.byte(i)
+        if !(dm_camera_path_plain(c) || dm_camera_path_reserved(c) || c == '&') {
+            return Option<(str, Vec<str>)>.None
+        }
+    }
+    let pairs: Vec<str> = match query_opt {
+        Option.Some(q) => dm_ev_split_byte(q, '&')
+        Option.None => Vec.new<str>()
+    }
+    if pairs.len() > 8u64 {
+        return Option<(str, Vec<str>)>.None
+    }
+    for i in 0u64..pairs.len() {
+        if !dm_camera_supported_query_pair(pairs[i]) {
+            return Option<(str, Vec<str>)>.None
+        }
+    }
+    Option<(str, Vec<str>)>.Some((move path, move pairs))
+}
+
+/// Computes the deterministic camera device slug matching `generic-camera/index.js` and Rust `camera_slug`.
+priv fn dm_camera_slug(raw_name: str) -> str {
+    let name = std.text.trim(raw_name)
+    let lower = std.text.ascii_lower_str(name)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_word = false
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        if dm_ev_is_ascii_alnum(b) {
+            if !in_word && buf.len() > 0u64 && buf.len() < 48u64 {
+                buf.push_byte('-')
+            }
+            if buf.len() < 48u64 {
+                buf.push_byte(b)
+            }
+            in_word = true
+        } else {
+            in_word = false
+        }
+    }
+    let slug = dm_ev_bytes_to_str(buf)
+    while slug.len() > 0u64 && slug.byte(slug.len() - 1u64) == '-' {
+        slug = slug[0u64..(slug.len() - 1u64)].clone()
+    }
+    if dm_ev_is_all_ascii(name) && slug.len() > 0u64 {
+        return slug
+    }
+    let digest: [u8; 32] = std.crypto.sha256(name)
+    let hex = std.enc.hex_32(digest)
+    let prefix = hex[0u64..12u64].clone()
+    "camera-${prefix}"
+}
+
+/// Computes the grouped credential key `devices.<slug>.password` for a `generic-camera` row.
+priv fn dm_camera_password_key(row: std.json.Value) -> Option<str> {
+    let .Some(nv) = dm_json_get_opt(row, "name") else { return Option<str>.None }
+    let std.json.Value.Str { value: name } = nv else { return Option<str>.None }
+    let trimmed = std.text.trim(name)
+    if trimmed.len() == 0u64 {
+        return Option<str>.None
+    }
+    let slug = dm_camera_slug(trimmed)
+    Option<str>.Some("devices.${slug}.password")
+}
+
+/// Returns true iff `port` is an allowed web/camera port (`80`, `443`, or `1024..=65535`).
+priv fn dm_camera_is_allowed_port(port: u64) -> bool {
+    port == 80u64 || port == 443u64 || (port >= 1024u64 && port <= 65535u64)
+}
+
+/// Returns true iff `raw` is a strict IPv4 literal in RFC 1918 private space (or `127.0.0.0/8` when `allow_loopback`).
+priv fn dm_camera_is_allowed_ipv4(raw: str, allow_loopback: bool) -> bool {
+    let h = std.text.trim(raw)
+    if h.len() == 0u64 || dm_js_is_blocked_metadata_host(h) {
+        return false
+    }
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(h)
+    let Result.Ok { value: ip } = ip_res else { return false }
+    match ip {
+        std.sys.IpAddr.V4(v4) => {
+            let o: [u8; 4] = v4.octets()
+            let is_rfc1918 = o[0u64] == 10u8
+                || (o[0u64] == 172u8 && o[1u64] >= 16u8 && o[1u64] <= 31u8)
+                || (o[0u64] == 192u8 && o[1u64] == 168u8)
+            let is_loop = allow_loopback && o[0u64] == 127u8
+            is_rfc1918 || is_loop
+        }
+        std.sys.IpAddr.V6(_) => false
+    }
+}
+
+/// Returns the configured `still_path` target iff `fact` is an owner-emitted `generic-camera`
+/// `camera.snapshot@1` fact naming the exact camera slug, `/generic-camera/cameras/<slug>`,
+/// path, and allowlisted query pairs.
+priv fn dm_camera_still_request(row: std.json.Value, fact: wrath_core.Event) -> Option<str> {
+    let emitter = fact.provenance.principal_id
+    if emitter != DM_CAMERA_PLUGIN_ID && emitter != DM_CAMERA_OWNER_PATH {
+        return Option<str>.None
+    }
+    let .Some(nv) = dm_json_get_opt(row, "name") else { return Option<str>.None }
+    let std.json.Value.Str { value: name } = nv else { return Option<str>.None }
+    let slug = dm_camera_slug(name)
+    let expected_path = "/${DM_CAMERA_PLUGIN_ID}/cameras/${slug}"
+    if fact.path.raw != expected_path {
+        return Option<str>.None
+    }
+    let payload = match (try std.json.decode_value_bytes(fact.payload_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Option<str>.None
+    }
+    if dm_js_obj_str(payload, "kind", "") != "jpeg" {
+        return Option<str>.None
+    }
+    if dm_js_obj_str(payload, "camera", "") != slug {
+        return Option<str>.None
+    }
+    let target: str = match dm_json_get_opt(row, "still_path") {
+        Option.Some(sv) => match sv {
+            std.json.Value.Str { value } => value.clone()
+            std.json.Value.Null => DM_CAMERA_DEFAULT_STILL
+            std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => return Option<str>.None
+        }
+        Option.None => DM_CAMERA_DEFAULT_STILL
+    }
+    let .Some((path, query)) = dm_camera_still_location(target) else {
+        return Option<str>.None
+    }
+    let listed: Vec<str> = Vec.new<str>()
+    match dm_json_get_opt(payload, "query") {
+        Option.None => {}
+        Option.Some(qv) => match qv {
+            std.json.Value.Null => {}
+            std.json.Value.List { items } => {
+                let els: [std.json.Value] = items.slice(0u64, items.len())
+                for i in 0u64..els.len() {
+                    let std.json.Value.Str { value: qs } = els[i] else {
+                        return Option<str>.None
+                    }
+                    listed.push(qs.clone())
+                }
+            }
+            std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.Str { .. }
+            | std.json.Value.Object { .. } => return Option<str>.None
+        }
+    }
+    if dm_js_obj_str(payload, "path", "") != path || listed.len() != query.len() {
+        return Option<str>.None
+    }
+    for i in 0u64..query.len() {
+        if listed[i] != query[i] {
+            return Option<str>.None
+        }
+    }
+    Option<str>.Some(move target)
+}
+
+/// Returns true iff `headers` carries a JPEG `Content-Type` (`image/jpeg` or `image/jpg`, ignoring parameters).
+priv fn dm_snapshot_content_type_is_jpeg(headers: Vec<wrath_net.NetHeader>) -> bool {
+    let .Some(raw_ct) = wrath_net.http_find_header(headers, "Content-Type") else {
+        return false
+    }
+    let media = match (try std.text.split_once(raw_ct, ";")) {
+        Result.Ok { value: pair } => pair.before
+        Result.Err { .. } => raw_ct
+    }
+    let norm = std.text.ascii_lower_str(std.text.trim(media))
+    norm == "image/jpeg" || norm == "image/jpg"
+}
+
+/// Extracts the single raw `{id}` segment from `/v1/devices/{id}/snapshot` (matching `wrath_api`).
+priv fn dm_snapshot_device_id_from_path(path: str) -> Option<str> {
+    let prefix = "/v1/devices/"
+    let suffix = "/snapshot"
+    let plen = prefix.len()
+    let slen = suffix.len()
+    if !path.starts_with(prefix) || !path.ends_with(suffix) || path.len() <= plen + slen {
+        return Option<str>.None
+    }
+    let mid = path[plen..(path.len() - slen)].clone()
+    if std.text.contains(mid, "/") {
+        return Option<str>.None
+    }
+    Option<str>.Some(move mid)
+}
+
+/// Arms a deferred live `generic-camera` snapshot fetch ONLY after `wrath_api.route_request`
+/// has authenticated the caller, passed `ap_caller_can_read_device_snapshot`, and returned the
+/// exact `404` "no inline snapshot" response from `ap_handle_get_device_snapshot_for_caller`.
+priv fn dm_maybe_arm_live_snapshot(
+    mut state: DaemonState,
+    method: wrath_net.NetMethod,
+    req_path: str,
+    api_resp: wrath_api.HttpResponse,
+) {
+    if method != wrath_net.NetMethod.Get || api_resp.status != 404u16 {
+        return
+    }
+    if !std.text.contains(api_resp.body, "No snapshot is available for that device.") {
+        return
+    }
+    if dm_snapshot_device_id_from_path(req_path) is Option.Some(dev_id) {
+        state.last_snapshot_device_id = Option<str>.Some(move dev_id)
+    }
+}
+
+/// Generates a fresh 16-byte (32-hex-char) CSPRNG Digest `cnonce`.
+priv fn dm_digest_fresh_cnonce() -> Option<str> needs { std.sys.Random } {
+    match (try dm_random_bytes(16u64)) {
+        Result.Ok { value: raw } => {
+            let v: [u8] = raw.view_of()
+            Option<str>.Some(std.enc.hex_str(v))
+        }
+        Result.Err { .. } => Option<str>.None
+    }
+}
+
+/// Replaces any existing `Authorization` header on `headers` with `auth_val`.
+priv fn dm_replace_authorization_header(mut headers: Vec<wrath_net.NetHeader>, move auth_val: str) {
+    let next: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    for i in 0u64..headers.len() {
+        let h = headers[i]
+        if !std.text.eq_ignore_ascii_case(h.name, "authorization") {
+            next.push(wrath_net.NetHeader { name: h.name.clone(), value: h.value.clone() })
+        }
+    }
+    dm_wipe_net_headers(mut headers)
+    next.push(wrath_net.NetHeader { name: "Authorization", value: move auth_val })
+    headers = move next
+}
+
+/// Executes `net_req` via `wrath_net.http_execute_tls` (0 redirects, IP-pinned), performing at most
+/// one same-origin RFC 7616 Digest retry on HTTP 401 when `digest_creds` is supplied.
+/// Always zeroizes the Digest password before returning and never exposes it in errors or responses.
+priv fn dm_http_execute_with_digest_retry(
+    mut net_req: wrath_net.NetRequest,
+    policy: wrath_sdk.EgressPolicy,
+    tls_opts: wrath_net.TlsRequestOpts,
+    move digest_creds: Option<(str, str)>,
+) -> Result<wrath_net.NetResponse, wrath_net.NetError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    let first_res: Result<wrath_net.NetResponse, wrath_net.NetError> = try wrath_net.http_execute_tls(
+        net_req,
+        policy,
+        tls_opts,
+    )
+    let Option.Some(pair) = move digest_creds else {
+        return first_res
+    }
+    let user = pair.0
+    let pass = pair.1
+    defer std.text.zeroize(mut pass)
+    let first_resp = match move first_res {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, wrath_net.NetError>.Err { error }
+    }
+    if first_resp.status != 401u16 {
+        return Result<wrath_net.NetResponse, wrath_net.NetError>.Ok { value: move first_resp }
+    }
+    let Option.Some(cnonce) = dm_digest_fresh_cnonce() else {
+        return Result<wrath_net.NetResponse, wrath_net.NetError>.Ok { value: move first_resp }
+    }
+    let method_str = wrath_net.net_method_str(net_req.method)
+    let auth_res: Result<Option<str>, wrath_net.NetError> = try wrath_net.http_digest_authorization_from_headers(
+        first_resp.headers,
+        method_str,
+        net_req.path_and_query,
+        user,
+        pass,
+        cnonce,
+        "00000001",
+    )
+    let Option.Some(auth_val) = (match move auth_res {
+        Result.Ok { value } => value
+        Result.Err { .. } => Option<str>.None
+    }) else {
+        return Result<wrath_net.NetResponse, wrath_net.NetError>.Ok { value: move first_resp }
+    }
+    dm_replace_authorization_header(mut net_req.headers, move auth_val)
+    // http_execute_tls rejects all 3xx redirects, so this single retry hits the exact same origin.
+    try wrath_net.http_execute_tls(net_req, policy, tls_opts)
+}
+
+/// Resolves the configured `generic-camera` settings JSON when the integration is enabled.
+priv fn dm_camera_enabled_settings_json(state: DaemonState) -> Option<str> {
+    if state.api.integrations.get_cloned(DM_CAMERA_PLUGIN_ID) is Option.Some(it) {
+        if !it.enabled {
+            return Option<str>.None
+        }
+        let t = std.text.trim(it.settings_json)
+        if t.len() > 0u64 && t != "{}" {
+            return Option<str>.Some(move t)
+        }
+    } else {
+        return Option<str>.None
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    let row_count: u64 = 0u64
+    let empty_s: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    w.begin_object()
+    w.key("devices")
+    w.begin_array()
+    for i in 0u64..state.js_plugins.len() {
+        if state.js_plugins[i].instance.plugin_id != DM_CAMERA_PLUGIN_ID {
+            continue
+        }
+        let t = std.text.trim(state.js_plugins[i].non_secret_settings_json)
+        if t.len() == 0u64 || t == "{}" {
+            continue
+        }
+        if (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) is Result.Ok { value: pdoc } {
+            if dm_json_get_opt(pdoc, "devices") is Option.Some(dv) {
+                if dv is std.json.Value.List { items } {
+                    let els: [std.json.Value] = items.slice(0u64, items.len())
+                    for ri in 0u64..els.len() {
+                        dm_write_sanitized_json_val(mut w, els[ri], empty_s)
+                        row_count += 1u64
+                    }
+                }
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    if row_count > 0u64 {
+        Option<str>.Some(w.finish())
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Fetches a live JPEG still for a `generic-camera` device identified by `device_id`.
+/// Enforces owner-authored retained fact, `/generic-camera/cameras/<slug>`, allowlisted `still_path`,
+/// strict local IPv4, 0 redirects, 4 MiB cap, 10s timeout, Basic/Digest auth, JPEG content-type & magic
+/// bytes, and re-verifies that the retained fact ID did not change across the fetch.
+priv fn dm_fetch_generic_camera_snapshot(
+    state: DaemonState,
+    device_id: str,
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    let fact_opt: Option<wrath_core.Event> = match (try wrath_api.resolve_device_snapshot_fact(state.api, device_id)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => Option<wrath_core.Event>.None
+    }
+    let Option.Some(fact) = fact_opt else { return Option<Vec<u8>>.None }
+    if fact.provenance.principal_id != DM_CAMERA_PLUGIN_ID && fact.provenance.principal_id != DM_CAMERA_OWNER_PATH {
+        return Option<Vec<u8>>.None
+    }
+    let Option.Some(settings_json) = dm_camera_enabled_settings_json(state) else {
+        return Option<Vec<u8>>.None
+    }
+    let doc = match (try std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Option<Vec<u8>>.None
+    }
+    let Option.Some(devs_val) = dm_json_get_opt(doc, "devices") else { return Option<Vec<u8>>.None }
+    let std.json.Value.List { items } = devs_val else { return Option<Vec<u8>>.None }
+    let els: [std.json.Value] = items.slice(0u64, items.len())
+    let matched_idx: Option<u64> = Option<u64>.None
+    let matched_target: str = ""
+    for i in 0u64..els.len() {
+        if dm_camera_still_request(els[i], fact) is Option.Some(tgt) {
+            matched_idx = Option<u64>.Some(i)
+            matched_target = move tgt
+            break
+        }
+    }
+    let Option.Some(ridx) = matched_idx else { return Option<Vec<u8>>.None }
+    let row = els[ridx]
+    let host = std.text.trim(dm_js_obj_str(row, "host", ""))
+    let (allow_loopback, is_multi_row) = match dm_js_find_camera_instance_index(state, row) {
+        Option.Some(pidx) => (state.js_plugins[pidx].egress.allow_loopback, state.js_plugins[pidx].multi_row)
+        Option.None => (false, false)
+    }
+    if !dm_camera_is_allowed_ipv4(host, allow_loopback) {
+        return Option<Vec<u8>>.None
+    }
+    let tls: bool = dm_js_obj_bool(row, "tls", false)
+    let default_port: u64 = if tls { 443u64 } else { 80u64 }
+    let Option.Some(port_u64) = dm_ev_row_port_opt(row, default_port) else {
+        return Option<Vec<u8>>.None
+    }
+    if !dm_camera_is_allowed_port(port_u64) {
+        return Option<Vec<u8>>.None
+    }
+    let port: u16 = port_u64.to_u16()
+    let scheme: str = if tls { "https" } else { "http" }
+    let headers: Vec<wrath_net.NetHeader> = Vec.new<wrath_net.NetHeader>()
+    let digest_creds: Option<(str, str)> = Option<(str, str)>.None
+    if dm_camera_password_key(row) is Option.Some(pw_key) {
+        let sec_key_opt: Option<str> = if dm_js_camera_vault_has_key(state.vault, pw_key) {
+            Option<str>.Some(pw_key.clone())
+        } else if els.len() == 1u64 && !is_multi_row && dm_js_camera_vault_has_key(state.vault, "password") {
+            Option<str>.Some("password")
+        } else {
+            Option<str>.None
+        }
+        if sec_key_opt is Option.Some(sec_key) {
+            let user = dm_js_obj_str(row, "username", "")
+            if !dm_camera_valid_username(user) {
+                return Option<Vec<u8>>.None
+            }
+            let auth_mode = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(row, "auth", "digest")))
+            let pass_res = dm_js_resolve_broker_secret_value(
+                state.broker, state.vault, DM_CAMERA_PLUGIN_ID, scheme, host, port, sec_key,
+            )
+            let Result.Ok { value: pass } = pass_res else {
+                return Option<Vec<u8>>.None
+            }
+            if auth_mode == "basic" {
+                let pair: str = std.text.with_capacity(std.u64.saturating_add(user.len(), std.u64.saturating_add(pass.len(), 1u64)))
+                pair.push(user)
+                pair.push(":")
+                pair.push(pass)
+                std.text.zeroize(mut pass)
+                let b64 = std.enc.base64_str(pair, std.enc.Base64.Standard)
+                std.text.zeroize(mut pair)
+                headers.push(wrath_net.NetHeader { name: "Authorization", value: "Basic ${b64}" })
+                std.text.zeroize(mut b64)
+            } else if auth_mode == "digest" {
+                digest_creds = Option<(str, str)>.Some((move user, move pass))
+            } else {
+                std.text.zeroize(mut pass)
+                return Option<Vec<u8>>.None
+            }
+        }
+    }
+    let rules: Vec<wrath_core.EgressRule> = [
+        wrath_core.EgressRule {
+            host: wrath_core.HostPattern.Ip { addr: host.clone() }
+            port: port
+            scheme: scheme.clone()
+        },
+    ]
+    let policy = wrath_sdk.EgressPolicy {
+        rules: move rules
+        allow_localhost_name: false
+        allow_loopback: allow_loopback
+        max_hosts: 1u32
+        connect_timeout_ms: DM_SNAPSHOT_TIMEOUT_MS
+        request_timeout_ms: DM_SNAPSHOT_TIMEOUT_MS
+    }
+    let tls_opts = dm_tls_opts_for_adapter(state, DM_CAMERA_PLUGIN_ID)
+    tls_opts.timeout_ms = DM_SNAPSHOT_TIMEOUT_MS.to_u32()
+    if tls {
+        tls_opts.require_tls = true
+    }
+    let net_req = wrath_net.NetRequest {
+        method: wrath_net.NetMethod.Get
+        scheme: move scheme
+        host: move host
+        port: port
+        path_and_query: move matched_target
+        headers: move headers
+        secret_headers: Vec.new<str>()
+        secret_refs: Vec.new<str>()
+        body: Vec.new<u8>()
+        timeout_ms: DM_SNAPSHOT_TIMEOUT_MS
+        max_response_bytes: DM_MAX_SNAPSHOT_BYTES
+    }
+    let resp_res = dm_http_execute_with_digest_retry(mut net_req, policy, tls_opts, move digest_creds)
+    std.text.zeroize(mut net_req.path_and_query)
+    dm_wipe_net_req_headers(mut net_req)
+    let Result.Ok { value: resp } = move resp_res else {
+        return Option<Vec<u8>>.None
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Option<Vec<u8>>.None
+    }
+    if !dm_snapshot_content_type_is_jpeg(resp.headers) {
+        return Option<Vec<u8>>.None
+    }
+    if resp.body.len() > DM_MAX_SNAPSHOT_BYTES || !wrath_api.is_valid_jpeg_bytes(resp.body) {
+        return Option<Vec<u8>>.None
+    }
+    // Re-verify the camera's retained snapshot fact did not change during the fetch.
+    let after_opt: Option<wrath_core.Event> = match (try wrath_api.resolve_device_snapshot_fact(state.api, device_id)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => Option<wrath_core.Event>.None
+    }
+    let Option.Some(after_fact) = after_opt else { return Option<Vec<u8>>.None }
+    if after_fact.id != fact.id {
+        return Option<Vec<u8>>.None
+    }
+    Option<Vec<u8>>.Some(resp.body)
+}
+
+/// Encodes validated raw JPEG bytes as an HTTP/1.1 `200 OK` `image/jpeg` response with `Cache-Control: no-store`.
+priv fn dm_encode_snapshot_http_response(move jpeg: Vec<u8>) -> Option<Vec<u8>> {
+    if jpeg.len() > DM_MAX_SNAPSHOT_BYTES || !wrath_api.is_valid_jpeg_bytes(jpeg) {
+        return Option<Vec<u8>>.None
+    }
+    let net_resp = wrath_net.NetResponse {
+        status: 200u16
+        reason: "OK"
+        headers: [
+            wrath_net.NetHeader { name: "Content-Type", value: "image/jpeg" },
+            wrath_net.NetHeader { name: "Cache-Control", value: "no-store" },
+            wrath_net.NetHeader { name: "Connection", value: "close" },
+        ]
+        body: move jpeg
+    }
+    match (try wrath_net.http_encode_response(net_resp)) {
+        Result.Ok { value } => Option<Vec<u8>>.Some(move value)
+        Result.Err { .. } => Option<Vec<u8>>.None
+    }
+}
+
+/// Resolves a deferred live snapshot fetch for `device_id`, returning `fallback` (the 404 bytes) on failure.
+priv fn dm_try_live_snapshot_http_bytes(
+    state: DaemonState,
+    device_id: str,
+    fallback: Vec<u8>,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    let fetched = dm_fetch_generic_camera_snapshot(state, device_id)
+    match move fetched {
+        Option.Some(jpeg) => match dm_encode_snapshot_http_response(move jpeg) {
+            Option.Some(encoded) => encoded
+            Option.None => fallback.clone()
+        }
+        Option.None => fallback.clone()
+    }
+}
