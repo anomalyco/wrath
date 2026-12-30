@@ -1021,3 +1021,1111 @@ async fn tombstone_eviction_does_not_reuse_thing_id_in_core() {
 
     sup.shutdown_all();
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum OutboundOp {
+    Subscribe(String),
+    Unsubscribe(String),
+    Publish(String, Vec<u8>),
+}
+
+enum WorkerReq {
+    Op(OutboundOp),
+    Barrier(tokio::sync::oneshot::Sender<()>),
+}
+
+async fn flush_worker(req_tx: &tokio::sync::mpsc::Sender<WorkerReq>, timeout: Duration) {
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    tokio::time::timeout(timeout, req_tx.send(WorkerReq::Barrier(ack_tx)))
+        .await
+        .expect("timed out enqueueing worker barrier")
+        .expect("worker request channel open");
+    tokio::time::timeout(timeout, ack_rx)
+        .await
+        .expect("timed out waiting for worker barrier")
+        .expect("worker barrier acknowledged");
+}
+
+/// Mirrors `RumqttcTransport`'s single-task bidirectional bounded-channel topology: outbound
+/// requests enter `req_tx` (capacity `cap`) and inbound events exit `ev_tx` (capacity `cap`).
+/// While flushing an injected inbound burst, the worker blocks on `ev_tx.send().await` and cannot
+/// drain `req_rx` until the caller drains `next_event()`.
+struct BoundedLoopTransport {
+    req_tx: tokio::sync::mpsc::Sender<WorkerReq>,
+    // LOCK-JUSTIFICATION: `MqttTransport::next_event` takes `&self` over a single receiver.
+    ev_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<wrath_adapter_mqtt::MqttTransportEvent>>,
+    fail_subscribe: Arc<std::sync::atomic::AtomicBool>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for BoundedLoopTransport {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[async_trait::async_trait]
+impl wrath_adapter_mqtt::MqttTransport for BoundedLoopTransport {
+    async fn subscribe(
+        &self,
+        topic_filter: &str,
+        _qos: wrath_adapter_mqtt::QoS,
+    ) -> Result<(), wrath_adapter_mqtt::MqttTransportError> {
+        if self.fail_subscribe.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(wrath_adapter_mqtt::MqttTransportError::Subscribe {
+                topic: topic_filter.to_string(),
+                reason: "injected subscribe failure".to_string(),
+            });
+        }
+        self.req_tx
+            .send(WorkerReq::Op(OutboundOp::Subscribe(
+                topic_filter.to_string(),
+            )))
+            .await
+            .map_err(|_| wrath_adapter_mqtt::MqttTransportError::Disconnected)
+    }
+
+    async fn unsubscribe(
+        &self,
+        topic_filter: &str,
+    ) -> Result<(), wrath_adapter_mqtt::MqttTransportError> {
+        self.req_tx
+            .send(WorkerReq::Op(OutboundOp::Unsubscribe(
+                topic_filter.to_string(),
+            )))
+            .await
+            .map_err(|_| wrath_adapter_mqtt::MqttTransportError::Disconnected)
+    }
+
+    async fn publish(
+        &self,
+        message: wrath_adapter_mqtt::MqttMessage,
+    ) -> Result<(), wrath_adapter_mqtt::MqttTransportError> {
+        self.req_tx
+            .send(WorkerReq::Op(OutboundOp::Publish(
+                message.topic,
+                message.payload,
+            )))
+            .await
+            .map_err(|_| wrath_adapter_mqtt::MqttTransportError::Disconnected)
+    }
+
+    async fn next_event(&self) -> Option<wrath_adapter_mqtt::MqttTransportEvent> {
+        self.ev_rx.lock().await.recv().await
+    }
+}
+
+#[tokio::test]
+async fn reconnect_with_full_bounded_queues_does_not_deadlock_and_orders_birth_last() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wrath_adapter_mqtt::{MqttMessage, MqttTransportEvent};
+
+    const CAP: usize = 4;
+    const TOPIC_COUNT: usize = 12; // > CAP active topics (14 subscribes + 1 birth on reconnect)
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<WorkerReq>(CAP);
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<MqttTransportEvent>(CAP);
+    let (inject_tx, mut inject_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Vec<MqttTransportEvent>>();
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<OutboundOp>();
+    let fail_subscribe = Arc::new(AtomicBool::new(false));
+
+    let worker = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                batch = inject_rx.recv() => {
+                    let Some(events) = batch else { break; };
+                    for ev in events {
+                        if ev_tx.send(ev).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                req = req_rx.recv() => {
+                    let Some(item) = req else { break; };
+                    match item {
+                        WorkerReq::Op(op) => {
+                            let _ = log_tx.send(op);
+                        }
+                        WorkerReq::Barrier(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let worker_req_tx = req_tx.clone();
+    let transport = Arc::new(BoundedLoopTransport {
+        req_tx,
+        ev_rx: tokio::sync::Mutex::new(ev_rx),
+        fail_subscribe: Arc::clone(&fail_subscribe),
+        worker,
+    });
+
+    let bus = EventBus::new("mqtt-bounded-reconnect-bus");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = MqttAdapterConfig {
+        birth_topic: Some("wrath/status".to_string()),
+        birth_payload: "online".to_string(),
+        tasmota_discovery_prefix: None,
+        ..MqttAdapterConfig::default()
+    };
+    let adapter = Arc::new(MqttAdapter::new(
+        cfg,
+        transport as Arc<dyn wrath_adapter_mqtt::MqttTransport>,
+    ));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants().register_principal(
+        observer.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    let all_mqtt = PathGlob::new("/adapters/mqtt/**").unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            observer.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(all_mqtt.clone()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
+    let health_sub = bus.subscribe(Route::observer(
+        observer.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(all_mqtt.clone()),
+            SchemaPattern::Exact(SchemaName::adapter_health()),
+        )
+        .with_retained(true),
+        DeliveryClass::Reliable { capacity: 64 },
+    ));
+    let sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(all_mqtt), SchemaPattern::Any),
+        DeliveryClass::Reliable { capacity: 256 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
+        .unwrap();
+
+    // Initial connect: birth_topic is published once (not twice at startup).
+    inject_tx.send(vec![MqttTransportEvent::Connected]).unwrap();
+    let up = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(up.payload["status"], json!("running"));
+
+    let mut startup_births = 0usize;
+    while startup_births == 0 {
+        let op = tokio::time::timeout(TIMEOUT, log_rx.recv())
+            .await
+            .expect("timed out waiting for startup birth")
+            .expect("log channel open");
+        if let OutboundOp::Publish(topic, payload) = op {
+            assert_eq!(topic, "wrath/status");
+            assert_eq!(payload, b"online");
+            startup_births += 1;
+        }
+    }
+
+    // Mount TOPIC_COUNT (> CAP) sensors in a single inbound burst (>= CAP).
+    let discovery_batch: Vec<MqttTransportEvent> = (0..TOPIC_COUNT)
+        .map(|i| {
+            MqttTransportEvent::Message(MqttMessage::new(
+                format!("homeassistant/sensor/bench/s{i}/config"),
+                format!(r#"{{"unique_id":"bench_s{i}","state_topic":"bench/s{i}/state"}}"#)
+                    .into_bytes(),
+            ))
+        })
+        .collect();
+    inject_tx.send(discovery_batch).unwrap();
+
+    for _ in 0..TOPIC_COUNT {
+        let _ = next_event_matching(&sub, schemas::mqtt_thing_mounted(), TIMEOUT).await;
+    }
+    let mut mounted_subs = BTreeSet::new();
+    while mounted_subs.len() < TOPIC_COUNT {
+        let op = tokio::time::timeout(TIMEOUT, log_rx.recv())
+            .await
+            .expect("timed out waiting for sensor subscriptions")
+            .expect("log channel open");
+        match op {
+            OutboundOp::Subscribe(topic) if topic.starts_with("bench/s") => {
+                mounted_subs.insert(topic);
+            }
+            OutboundOp::Publish(topic, _) => {
+                panic!("unexpected duplicate startup publish on {topic}");
+            }
+            other => panic!("unexpected outbound op during mount: {other:?}"),
+        }
+    }
+    assert_eq!(startup_births, 1);
+
+    // Reconnect storm: worker cannot drain `req_rx` until all TOPIC_COUNT (>= CAP) queued inbound
+    // messages behind `Connected` fit through `ev_tx`, while the adapter issues 2 + TOPIC_COUNT
+    // (> CAP) subscribes plus the birth publish.
+    let mut storm = Vec::with_capacity(2 + TOPIC_COUNT);
+    storm.push(MqttTransportEvent::Disconnected {
+        reason: "storm".to_string(),
+    });
+    storm.push(MqttTransportEvent::Connected);
+    for i in 0..TOPIC_COUNT {
+        storm.push(MqttTransportEvent::Message(MqttMessage::new(
+            format!("bench/s{i}/state"),
+            format!("{i}.5").into_bytes(),
+        )));
+    }
+    inject_tx.send(storm).unwrap();
+
+    let down = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(down.payload["status"], json!("disconnected"));
+    let back = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(back.payload["status"], json!("running"));
+
+    // Every queued inbound message drained during resubscribe must still be delivered.
+    let mut seen_things = BTreeSet::new();
+    for _ in 0..TOPIC_COUNT {
+        let reading = next_event_matching(&sub, schemas::sensor_reading(), TIMEOUT).await;
+        assert!(reading.payload["value"].is_number());
+        seen_things.insert(reading.thing_id);
+    }
+    assert_eq!(seen_things.len(), TOPIC_COUNT);
+
+    // Every discovery and active topic subscription must precede the reconnect birth publish.
+    let mut reconnect_subs = BTreeSet::new();
+    loop {
+        let op = tokio::time::timeout(TIMEOUT, log_rx.recv())
+            .await
+            .expect("timed out waiting for reconnect birth")
+            .expect("log channel open");
+        match op {
+            OutboundOp::Subscribe(topic) => {
+                reconnect_subs.insert(topic);
+            }
+            OutboundOp::Publish(topic, payload) => {
+                assert_eq!(topic, "wrath/status");
+                assert_eq!(payload, b"online");
+                break;
+            }
+            other => panic!("unexpected outbound op during reconnect: {other:?}"),
+        }
+    }
+    let mut expected_subs: BTreeSet<String> = (0..TOPIC_COUNT)
+        .map(|i| format!("bench/s{i}/state"))
+        .collect();
+    expected_subs.insert("homeassistant/+/+/config".to_string());
+    expected_subs.insert("homeassistant/+/+/+/config".to_string());
+    assert_eq!(reconnect_subs, expected_subs);
+
+    // A failed subscribe on reconnect must report `degraded` (never `running`) and skip birth.
+    fail_subscribe.store(true, Ordering::SeqCst);
+    inject_tx
+        .send(vec![
+            MqttTransportEvent::Disconnected {
+                reason: "flap".to_string(),
+            },
+            MqttTransportEvent::Connected,
+        ])
+        .unwrap();
+    let flap_down = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(flap_down.payload["status"], json!("disconnected"));
+    let degraded = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(degraded.payload["status"], json!("degraded"));
+    assert!(degraded.payload["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    // Drain every outbound request queued before `degraded` was emitted before checking `log_rx`.
+    flush_worker(&worker_req_tx, TIMEOUT).await;
+    assert!(log_rx.try_recv().is_err());
+
+    sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn pending_overflow_evicts_oldest_recovers_and_serves_bus_requests_fairly() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicBool;
+    use wrath_adapter_mqtt::{MqttMessage, MqttTransportEvent};
+
+    const CAP: usize = 1;
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    const ONE_MIB: usize = 1024 * 1024;
+
+    type InjectBatch = (Vec<MqttTransportEvent>, Option<tokio::sync::oneshot::Sender<()>>);
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<WorkerReq>(CAP);
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<MqttTransportEvent>(CAP);
+    let (inject_tx, mut inject_rx) = tokio::sync::mpsc::unbounded_channel::<InjectBatch>();
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<OutboundOp>();
+    let (pause_tx, mut pause_rx) = tokio::sync::watch::channel(false);
+
+    let worker = tokio::spawn(async move {
+        loop {
+            let paused = *pause_rx.borrow_and_update();
+            tokio::select! {
+                biased;
+                changed = pause_rx.changed() => {
+                    if changed.is_err() { break; }
+                }
+                batch = inject_rx.recv() => {
+                    let Some((events, done)) = batch else { break; };
+                    for ev in events {
+                        if ev_tx.send(ev).await.is_err() {
+                            return;
+                        }
+                    }
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+                req = req_rx.recv(), if !paused => {
+                    let Some(item) = req else { break; };
+                    match item {
+                        WorkerReq::Op(op) => {
+                            let _ = log_tx.send(op);
+                        }
+                        WorkerReq::Barrier(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let worker_req_tx = req_tx.clone();
+    let transport = Arc::new(BoundedLoopTransport {
+        req_tx,
+        ev_rx: tokio::sync::Mutex::new(ev_rx),
+        fail_subscribe: Arc::new(AtomicBool::new(false)),
+        worker,
+    });
+
+    let bus = EventBus::new("mqtt-pending-overload-bus");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = MqttAdapterConfig {
+        birth_topic: Some("wrath/status".to_string()),
+        birth_payload: "online".to_string(),
+        tasmota_discovery_prefix: None,
+        allowed_command_topics: vec!["bench/#".to_string()],
+        ..MqttAdapterConfig::default()
+    };
+    let adapter = Arc::new(MqttAdapter::new(
+        cfg,
+        transport as Arc<dyn wrath_adapter_mqtt::MqttTransport>,
+    ));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants().register_principal(
+        observer.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    let all_mqtt = PathGlob::new("/adapters/mqtt/**").unwrap();
+    for action in [BusAction::Receive, BusAction::Request] {
+        bus.grants()
+            .add_grant(Grant::new(
+                observer.clone(),
+                action,
+                GrantTarget::PathGlob(all_mqtt.clone()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+
+    let health_sub = bus.subscribe(Route::observer(
+        observer.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(all_mqtt.clone()),
+            SchemaPattern::Exact(SchemaName::adapter_health()),
+        )
+        .with_retained(true),
+        DeliveryClass::Reliable { capacity: 64 },
+    ));
+    let sub = bus.subscribe(Route::observer(
+        observer.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(all_mqtt), SchemaPattern::Any),
+        DeliveryClass::Reliable { capacity: 256 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
+        .unwrap();
+
+    inject_tx
+        .send((vec![MqttTransportEvent::Connected], None))
+        .unwrap();
+    let up = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(up.payload["status"], json!("running"));
+
+    // Mount one sensor and one controllable light.
+    inject_tx
+        .send((
+            vec![
+                MqttTransportEvent::Message(MqttMessage::new(
+                    "homeassistant/sensor/bench/s0/config",
+                    br#"{"unique_id":"bench_s0","state_topic":"bench/s0/state"}"#.to_vec(),
+                )),
+                MqttTransportEvent::Message(MqttMessage::new(
+                    "homeassistant/light/bench/lamp/config",
+                    br#"{"unique_id":"bench_lamp","schema":"json","brightness":true,"brightness_scale":254,"state_topic":"bench/lamp/state","command_topic":"bench/lamp/set"}"#.to_vec(),
+                )),
+            ],
+            None,
+        ))
+        .unwrap();
+    let mut light_info = None;
+    for _ in 0..2 {
+        let m = next_event_matching(&sub, schemas::mqtt_thing_mounted(), TIMEOUT).await;
+        if m.payload["component"] == json!("light") {
+            light_info = Some((m.thing_id, m.path));
+        }
+    }
+    let (light_id, light_path) = light_info.expect("light mounted");
+
+    // Flush and discard startup/mount outbound ops.
+    flush_worker(&worker_req_tx, TIMEOUT).await;
+    while log_rx.try_recv().is_ok() {}
+
+    // Stall outbound draining and inject > 4 MiB of inbound messages behind `Connected`.
+    // Because `CAP == 1`, once `flushed_rx` resolves after sending `4.0`, every earlier item
+    // (`1.0`, five 1 MiB payloads, `2.0`, `3.0`) has already been drained into `pending`.
+    pause_tx.send(true).unwrap();
+    let mut flood = vec![
+        MqttTransportEvent::Disconnected {
+            reason: "overload".to_string(),
+        },
+        MqttTransportEvent::Connected,
+        MqttTransportEvent::Message(MqttMessage::new("bench/s0/state", b"1.0".to_vec())),
+    ];
+    for _ in 0..5 {
+        flood.push(MqttTransportEvent::Message(MqttMessage::new(
+            "bench/noise",
+            vec![b'x'; ONE_MIB],
+        )));
+    }
+    for val in ["2.0", "3.0", "4.0"] {
+        flood.push(MqttTransportEvent::Message(MqttMessage::new(
+            "bench/s0/state",
+            val.as_bytes().to_vec(),
+        )));
+    }
+    let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+    inject_tx.send((flood, Some(flushed_tx))).unwrap();
+    tokio::time::timeout(TIMEOUT, flushed_rx)
+        .await
+        .expect("timed out draining flood into bounded pending buffer")
+        .expect("flood signal sent");
+
+    // Enqueue a bus command while `pending` is populated and the adapter is still blocked.
+    let req_bus = Arc::clone(&bus);
+    let req_observer = observer.clone();
+    let req_task = tokio::spawn(async move {
+        let req = Event::request(
+            light_id,
+            light_path,
+            schemas::light_command_request(),
+            json!({ "on": true, "brightness_pct": 100 }),
+            3_000,
+            req_observer,
+            Origin::Human,
+        );
+        req_bus.request(req).await
+    });
+    // Wait until the bus has delivered the request to subscribers (including the adapter).
+    let _ = next_event_matching(&sub, schemas::light_command_request(), TIMEOUT).await;
+
+    // Unstall outbound requests: reconnect completes, reports `degraded` for the dropped
+    // messages, serves the queued bus request ahead of the pending sensor backlog, then
+    // refreshes subscriptions and recovers to `running`.
+    pause_tx.send(false).unwrap();
+
+    let down = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(down.payload["status"], json!("disconnected"));
+    let degraded = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(degraded.payload["status"], json!("degraded"));
+    let recovered = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(recovered.payload["status"], json!("running"));
+
+    let resp = tokio::time::timeout(TIMEOUT, req_task)
+        .await
+        .expect("bus request timed out")
+        .unwrap()
+        .expect("bus request succeeded");
+    assert_eq!(resp.payload["ok"], json!(true));
+
+    // Verify the bus response arrived before the buffered sensor readings, and `1.0` was evicted.
+    let mut saw_response = false;
+    let mut readings = Vec::new();
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while readings.len() < 3 || !saw_response {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let delivery = tokio::time::timeout(remaining, sub.recv())
+            .await
+            .expect("timed out waiting for response and sensor readings")
+            .expect("subscription open");
+        if let Some(ack) = delivery.ack {
+            ack.ack();
+        }
+        if delivery.event.schema == schemas::light_command_response() {
+            assert!(
+                readings.is_empty(),
+                "pending MQTT messages starved queued bus request: readings={readings:?}"
+            );
+            saw_response = true;
+        } else if delivery.event.schema == schemas::sensor_reading() {
+            readings.push(delivery.event.payload["value"].as_f64().unwrap());
+        }
+    }
+    assert_eq!(readings, vec![2.0, 3.0, 4.0]);
+
+    // Verify reconnect subscribed + published birth once, then recovery re-subscribed without
+    // publishing a duplicate birth.
+    flush_worker(&worker_req_tx, TIMEOUT).await;
+    let mut ops = Vec::new();
+    while let Ok(op) = log_rx.try_recv() {
+        ops.push(op);
+    }
+    let births = ops
+        .iter()
+        .filter(|op| matches!(op, OutboundOp::Publish(t, _) if t == "wrath/status"))
+        .count();
+    assert_eq!(births, 1, "expected exactly one birth publish, ops={ops:?}");
+    let expected: BTreeSet<String> = [
+        "homeassistant/+/+/config",
+        "homeassistant/+/+/+/config",
+        "bench/s0/state",
+        "bench/lamp/state",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let subs: Vec<String> = ops
+        .into_iter()
+        .filter_map(|op| match op {
+            OutboundOp::Subscribe(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(subs.len(), expected.len() * 2, "expected reconnect + resync subs: {subs:?}");
+    let resync_subs: BTreeSet<String> = subs.into_iter().skip(expected.len()).collect();
+    assert_eq!(resync_subs, expected);
+
+    sup.shutdown_all();
+}
+
+async fn read_mqtt_packet(stream: &mut tokio::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    let header = stream.read_u8().await.ok()?;
+    let mut remaining = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let byte = stream.read_u8().await.ok()?;
+        remaining |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+        if shift > 21 {
+            return None;
+        }
+    }
+    let mut body = vec![0u8; remaining];
+    stream.read_exact(&mut body).await.ok()?;
+    Some((header, body))
+}
+
+async fn run_repeated_retained_discovery_replay(
+    bus_name: &str,
+    fail_once_topic: Option<&'static str>,
+) {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use wrath_adapter_mqtt::{
+        MqttMessage, MqttTransport, MqttTransportError, MqttTransportEvent, QoS,
+    };
+
+    const DEVICE_COUNT: usize = 600;
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    struct ReplayBeforeSubackTransport {
+        configs: Arc<Vec<MqttMessage>>,
+        ev_tx: tokio::sync::mpsc::Sender<MqttTransportEvent>,
+        // LOCK-JUSTIFICATION: `MqttTransport::next_event` takes `&self` over a single receiver.
+        ev_rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<MqttTransportEvent>>,
+        discovery_replays: Arc<AtomicUsize>,
+        fail_once_topic: Option<&'static str>,
+        fail_once_armed: Arc<AtomicBool>,
+        failed_topic_attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl MqttTransport for ReplayBeforeSubackTransport {
+        async fn subscribe(&self, topic_filter: &str, _qos: QoS) -> Result<(), MqttTransportError> {
+            if topic_filter == "homeassistant/+/+/+/config" {
+                self.discovery_replays.fetch_add(1, Ordering::SeqCst);
+                for msg in self.configs.iter() {
+                    self.ev_tx
+                        .send(MqttTransportEvent::Message(msg.clone()))
+                        .await
+                        .map_err(|_| MqttTransportError::Disconnected)?;
+                }
+                // With channel capacity 1, reserving a slot guarantees the caller drained all
+                // 600 retained configs into `pending` before this SUBSCRIBE resolves (SUBACK).
+                let _ = self
+                    .ev_tx
+                    .reserve()
+                    .await
+                    .map_err(|_| MqttTransportError::Disconnected)?;
+            } else if self.fail_once_topic == Some(topic_filter) {
+                self.failed_topic_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.fail_once_armed.swap(false, Ordering::SeqCst) {
+                    return Err(MqttTransportError::Subscribe {
+                        topic: topic_filter.to_string(),
+                        reason: "timed out waiting for SUBACK".to_string(),
+                    });
+                }
+            }
+            Ok(())
+        }
+
+        async fn unsubscribe(&self, _topic_filter: &str) -> Result<(), MqttTransportError> {
+            Ok(())
+        }
+
+        async fn publish(&self, _message: MqttMessage) -> Result<(), MqttTransportError> {
+            Ok(())
+        }
+
+        async fn next_event(&self) -> Option<MqttTransportEvent> {
+            self.ev_rx.lock().await.recv().await
+        }
+    }
+
+    let configs: Vec<MqttMessage> = (0..DEVICE_COUNT)
+        .map(|i| {
+            MqttMessage::new(
+                format!("homeassistant/sensor/bench/dev_{i:03}/config"),
+                format!(r#"{{"unique_id":"dev_{i:03}","state_topic":"bench/dev_{i:03}/state"}}"#)
+                    .into_bytes(),
+            )
+            .with_retain(true)
+        })
+        .collect();
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(1);
+    ev_tx.try_send(MqttTransportEvent::Connected).unwrap();
+    let discovery_replays = Arc::new(AtomicUsize::new(0));
+    let fail_once_armed = Arc::new(AtomicBool::new(fail_once_topic.is_some()));
+    let failed_topic_attempts = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(ReplayBeforeSubackTransport {
+        configs: Arc::new(configs),
+        ev_tx,
+        ev_rx: tokio::sync::Mutex::new(ev_rx),
+        discovery_replays: Arc::clone(&discovery_replays),
+        fail_once_topic,
+        fail_once_armed: Arc::clone(&fail_once_armed),
+        failed_topic_attempts: Arc::clone(&failed_topic_attempts),
+    });
+
+    let bus = EventBus::new(bus_name);
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = MqttAdapterConfig {
+        tasmota_discovery_prefix: None,
+        ..MqttAdapterConfig::default()
+    };
+    let adapter = Arc::new(MqttAdapter::new(cfg, transport as Arc<dyn MqttTransport>));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants().register_principal(
+        observer.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    let all_mqtt = PathGlob::new("/adapters/mqtt/**").unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            observer.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(all_mqtt.clone()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let health_sub = bus.subscribe(Route::observer(
+        observer.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(all_mqtt.clone()),
+            SchemaPattern::Exact(SchemaName::adapter_health()),
+        )
+        .with_retained(true),
+        DeliveryClass::Reliable { capacity: 64 },
+    ));
+    let mount_sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(all_mqtt),
+            SchemaPattern::Exact(schemas::mqtt_thing_mounted()),
+        ),
+        DeliveryClass::Reliable { capacity: 1024 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
+        .unwrap();
+
+    // First 600-config replay overflows the 256-message pending buffer and marks health degraded;
+    // subsequent refreshes skip already-processed retained configs until all 600 fit cleanly.
+    let degraded = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(degraded.payload["status"], json!("degraded"));
+    let running = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(running.payload["status"], json!("running"));
+
+    let mut mounted_ids = BTreeSet::new();
+    while mounted_ids.len() < DEVICE_COUNT {
+        let ev = next_event_matching(&mount_sub, schemas::mqtt_thing_mounted(), TIMEOUT).await;
+        mounted_ids.insert(ev.payload["unique_id"].as_str().unwrap().to_string());
+    }
+    let expected_ids: BTreeSet<String> =
+        (0..DEVICE_COUNT).map(|i| format!("dev_{i:03}")).collect();
+    assert_eq!(mounted_ids, expected_ids);
+    assert_eq!(adapter.mounted_things().len(), DEVICE_COUNT);
+
+    let replays_after = discovery_replays.load(Ordering::SeqCst);
+    assert!(
+        replays_after >= 3,
+        "expected repeated retained replays across recovery, got {replays_after}"
+    );
+    // Ensure recovery stops refreshing once all retained configs are absorbed.
+    tokio::time::advance(Duration::from_secs(30)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(discovery_replays.load(Ordering::SeqCst), replays_after);
+    if fail_once_topic.is_some() {
+        assert!(!fail_once_armed.load(Ordering::SeqCst), "injected subscribe failure never fired");
+        let attempts = failed_topic_attempts.load(Ordering::SeqCst);
+        assert!(attempts >= 2, "expected failed state topic to be retried, got {attempts}");
+    }
+
+    sup.shutdown_all();
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_retained_discovery_replay_exceeding_pending_cap_mounts_all_devices() {
+    run_repeated_retained_discovery_replay("mqtt-retained-replay-recovery-bus", None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_retained_discovery_replay_retries_device_after_transient_subscribe_failure() {
+    // `dev_500` survives the first 600 -> 256 overflow batch (`dev_344..dev_599`), so failing its
+    // initial state-topic subscribe once verifies it is not suppressed on the next refresh.
+    run_repeated_retained_discovery_replay(
+        "mqtt-retained-replay-transient-sub-fail-bus",
+        Some("bench/dev_500/state"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rumqttc_suback_rejection_reports_degraded_and_skips_birth() {
+    use tokio::io::AsyncWriteExt;
+    use wrath_adapter_mqtt::{MqttMessage, MqttTransport, QoS, RumqttcConfig, RumqttcTransport};
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (hdr, _) = read_mqtt_packet(&mut stream).await.expect("CONNECT");
+        assert_eq!(hdr & 0xf0, 0x10);
+        stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+
+        let mut published_topics = Vec::new();
+        while let Some((hdr, body)) = read_mqtt_packet(&mut stream).await {
+            match hdr & 0xf0 {
+                0x80 => {
+                    // Reject every SUBSCRIBE with MQTT 3.1.1 SUBACK failure (0x80).
+                    stream
+                        .write_all(&[0x90, 0x03, body[0], body[1], 0x80])
+                        .await
+                        .unwrap();
+                }
+                0x30 => {
+                    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let topic = String::from_utf8(body[2..2 + len].to_vec()).unwrap();
+                    let is_barrier = topic == "test/barrier";
+                    published_topics.push(topic);
+                    if is_barrier {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        published_topics
+    });
+
+    let transport = Arc::new(RumqttcTransport::connect(RumqttcConfig::new(
+        "wrath-suback-e2e",
+        "127.0.0.1",
+        addr.port(),
+    )));
+    let bus = EventBus::new("mqtt-suback-reject-bus");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = MqttAdapterConfig {
+        birth_topic: Some("wrath/status".to_string()),
+        birth_payload: "online".to_string(),
+        tasmota_discovery_prefix: None,
+        ..MqttAdapterConfig::default()
+    };
+    let adapter = Arc::new(MqttAdapter::new(
+        cfg,
+        Arc::clone(&transport) as Arc<dyn MqttTransport>,
+    ));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants().register_principal(
+        observer.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    let all_mqtt = PathGlob::new("/adapters/mqtt/**").unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            observer.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(all_mqtt.clone()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let health_sub = bus.subscribe(Route::observer(
+        observer,
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(all_mqtt),
+            SchemaPattern::Exact(SchemaName::adapter_health()),
+        )
+        .with_retained(true),
+        DeliveryClass::Reliable { capacity: 16 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
+        .unwrap();
+
+    let health = next_event_matching(&health_sub, SchemaName::adapter_health(), TIMEOUT).await;
+    assert_eq!(health.payload["status"], json!("degraded"));
+    assert!(
+        health.payload["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("SUBACK")),
+        "unexpected health payload: {}",
+        health.payload
+    );
+
+    // FIFO sentinel through the same `RumqttcTransport` proves no birth PUBLISH was queued
+    // before `degraded` was emitted.
+    tokio::time::timeout(
+        TIMEOUT,
+        transport.publish(MqttMessage::new("test/barrier", b"done".to_vec()).with_qos(QoS::AtMostOnce)),
+    )
+    .await
+    .expect("sentinel publish timed out")
+    .expect("sentinel publish succeeded");
+
+    let published = tokio::time::timeout(TIMEOUT, server)
+        .await
+        .expect("server timed out waiting for sentinel")
+        .unwrap();
+    assert_eq!(published, vec!["test/barrier".to_string()]);
+
+    sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn rumqttc_withheld_suback_times_out_and_keeps_bus_dispatch_responsive() {
+    use tokio::io::AsyncWriteExt;
+    use wrath_adapter_mqtt::{MqttTransport, RumqttcConfig, RumqttcTransport};
+
+    fn encode_publish_qos0(topic: &str, payload: &[u8]) -> Vec<u8> {
+        let mut rem = 2 + topic.len() + payload.len();
+        let mut out = vec![0x30];
+        loop {
+            let mut byte = (rem % 128) as u8;
+            rem /= 128;
+            if rem > 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if rem == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        out.extend_from_slice(topic.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stuck_seen_tx, stuck_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (hdr, _) = read_mqtt_packet(&mut stream).await.expect("CONNECT");
+        assert_eq!(hdr & 0xf0, 0x10);
+        stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+
+        let mut sent_lamp = false;
+        let mut sent_stuck = false;
+        let mut stuck_seen_tx = Some(stuck_seen_tx);
+        let mut published_topics = Vec::new();
+        while let Some((hdr, body)) = read_mqtt_packet(&mut stream).await {
+            match hdr & 0xf0 {
+                0xc0 => {
+                    stream.write_all(&[0xd0, 0x00]).await.unwrap();
+                }
+                0x80 => {
+                    let len = u16::from_be_bytes([body[2], body[3]]) as usize;
+                    let topic = std::str::from_utf8(&body[4..4 + len]).unwrap();
+                    if topic == "bench/stuck/state" {
+                        // Withhold SUBACK while keeping the broker connection responsive.
+                        if let Some(tx) = stuck_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        continue;
+                    }
+                    stream
+                        .write_all(&[0x90, 0x03, body[0], body[1], 0x01])
+                        .await
+                        .unwrap();
+                    if topic == "homeassistant/+/+/+/config" && !sent_lamp {
+                        sent_lamp = true;
+                        let pkt = encode_publish_qos0(
+                            "homeassistant/light/bench/lamp/config",
+                            br#"{"unique_id":"bench_lamp","schema":"json","brightness":true,"brightness_scale":254,"state_topic":"bench/lamp/state","command_topic":"bench/lamp/set"}"#,
+                        );
+                        stream.write_all(&pkt).await.unwrap();
+                    } else if topic == "bench/lamp/state" && !sent_stuck {
+                        sent_stuck = true;
+                        let pkt = encode_publish_qos0(
+                            "homeassistant/sensor/bench/stuck/config",
+                            br#"{"unique_id":"bench_stuck","state_topic":"bench/stuck/state"}"#,
+                        );
+                        stream.write_all(&pkt).await.unwrap();
+                    }
+                }
+                0x30 => {
+                    let len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let qos = (hdr >> 1) & 0x03;
+                    if qos == 1 {
+                        stream
+                            .write_all(&[0x40, 0x02, body[2 + len], body[3 + len]])
+                            .await
+                            .unwrap();
+                    }
+                    let topic = String::from_utf8(body[2..2 + len].to_vec()).unwrap();
+                    let is_cmd = topic == "bench/lamp/set";
+                    published_topics.push(topic);
+                    if is_cmd {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        published_topics
+    });
+
+    let mut transport_cfg =
+        RumqttcConfig::new("wrath-suback-timeout-e2e", "127.0.0.1", addr.port());
+    transport_cfg.suback_timeout = Duration::from_millis(400);
+    let transport = Arc::new(RumqttcTransport::connect(transport_cfg));
+
+    let bus = EventBus::new("mqtt-suback-timeout-bus");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = MqttAdapterConfig {
+        tasmota_discovery_prefix: None,
+        allowed_command_topics: vec!["bench/#".to_string()],
+        ..MqttAdapterConfig::default()
+    };
+    let adapter = Arc::new(MqttAdapter::new(cfg, transport as Arc<dyn MqttTransport>));
+
+    let observer = PrincipalId::new("/principals/observer").unwrap();
+    bus.grants().register_principal(
+        observer.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    let all_mqtt = PathGlob::new("/adapters/mqtt/**").unwrap();
+    for action in [BusAction::Receive, BusAction::Request] {
+        bus.grants()
+            .add_grant(Grant::new(
+                observer.clone(),
+                action,
+                GrantTarget::PathGlob(all_mqtt.clone()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let mount_sub = bus.subscribe(Route::observer(
+        observer.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(all_mqtt),
+            SchemaPattern::Exact(schemas::mqtt_thing_mounted()),
+        ),
+        DeliveryClass::Reliable { capacity: 16 },
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn wrath_core::Adapter>)
+        .unwrap();
+
+    let mounted = next_event_matching(&mount_sub, schemas::mqtt_thing_mounted(), TIMEOUT).await;
+    assert_eq!(mounted.payload["unique_id"], json!("bench_lamp"));
+
+    tokio::time::timeout(TIMEOUT, stuck_seen_rx)
+        .await
+        .expect("broker never saw stuck SUBSCRIBE")
+        .expect("stuck signal sent");
+
+    let req = Event::request(
+        mounted.thing_id,
+        mounted.path,
+        schemas::light_command_request(),
+        json!({ "on": true, "brightness_pct": 100 }),
+        3_000,
+        observer,
+        Origin::Human,
+    );
+    let resp = tokio::time::timeout(TIMEOUT, bus.request(req))
+        .await
+        .expect("bus request stalled behind withheld SUBACK")
+        .expect("bus request succeeded");
+    assert_eq!(resp.payload["ok"], json!(true));
+    assert!(adapter.thing_by_unique_id("bench_stuck").is_none());
+
+    let published = tokio::time::timeout(TIMEOUT, server)
+        .await
+        .expect("server timed out waiting for lamp command")
+        .unwrap();
+    assert_eq!(published, vec!["bench/lamp/set".to_string()]);
+
+    sup.shutdown_all();
+}

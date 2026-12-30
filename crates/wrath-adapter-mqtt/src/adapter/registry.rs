@@ -1,4 +1,6 @@
 //! Atomic ownership of discovery slots, subscription references and path tombstones.
+use std::collections::VecDeque;
+
 use super::*;
 
 mod slot;
