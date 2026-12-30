@@ -414,8 +414,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let extra_registry = SchemaRegistry::new();
             if let Some(schemas_path) = schemas {
                 let extra: Vec<Schema> = read_json(&schemas_path)?;
+                // A dropped descriptor could downgrade a critical or ephemeral schema.
                 for s in extra {
-                    let _ = extra_registry.register(s);
+                    let name = s.name.to_string();
+                    extra_registry
+                        .register(s)
+                        .map_err(|e| format!("failed to register schema '{name}': {e}"))?;
                 }
             }
 

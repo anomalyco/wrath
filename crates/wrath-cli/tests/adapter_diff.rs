@@ -180,7 +180,26 @@ fn added_emitted_schema_is_minor_expansion() {
     let old = write_fixture(dir.path(), "old.json", &core_manifest());
     let new = write_fixture(dir.path(), "new.json", &new_value);
 
-    let out = run_diff(&[old.to_str().unwrap(), new.to_str().unwrap()]);
+    let schemas = write_fixture(
+        dir.path(),
+        "schemas.json",
+        &json!([
+            {
+                "name": "status@1",
+                "retained": false,
+                "ephemeral": false,
+                "safety": "standard",
+                "json_schema": { "type": "object" }
+            }
+        ]),
+    );
+
+    let out = run_diff(&[
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--schemas",
+        schemas.to_str().unwrap(),
+    ]);
     assert_eq!(exit_code(&out), 0, "stderr: {}", stderr_of(&out));
     let stdout = stdout_of(&out);
     assert!(
