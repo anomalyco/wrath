@@ -96,6 +96,21 @@ impl Mounts {
         );
     }
 
+    /// Moves mounts as `(key, next key, ha_id)` all at once and keeps their pending facts,
+    /// so they can trade wire ids. Each destination must be free or vacated here.
+    pub(super) fn reseat(&mut self, moves: Vec<(String, String, String)>) {
+        let lifted: Vec<_> = moves
+            .into_iter()
+            .filter_map(|(key, next, ha_id)| Some((self.take(&key)?, next, ha_id)))
+            .collect();
+        for (mut mounted, next, ha_id) in lifted {
+            mounted.binding.ha_id = ha_id;
+            self.put(None, next.clone(), mounted.binding);
+            if let Some(seated) = self.by_key.get_mut(&next) {
+                seated.pending_critical = mounted.pending_critical;
+            }
+        }
+    }
     pub(super) fn defer(&mut self, event: Event) {
         if let Some(key) = self.thing_id_to_key.get(&event.thing_id) {
             if let Some(mount) = self.by_key.get_mut(key) {
@@ -154,6 +169,12 @@ mod tests {
         mounts.put(Some("id:lock.unit"), "uid:lock:x".into(), binding.clone());
         assert_eq!(mounts.by_key["uid:lock:x"].pending_critical.len(), 1);
         assert!(mounts.owner(&path).is_none());
+        mounts.reseat(vec![(
+            "uid:lock:x".into(),
+            "uid:lock:x".into(),
+            "lock.unit".into(),
+        )]);
+        assert_eq!(mounts.by_key["uid:lock:x"].pending_critical.len(), 1);
         binding.thing_id = old.mint_replacement();
         mounts.put(None, "uid:lock:x".into(), binding.clone());
         assert!(mounts.by_thing(old).is_none());

@@ -194,23 +194,45 @@ pub fn should_bridge_entity(
 
 /// Computes a stable identity key used to pin a Home Assistant object to an immutable `ThingId`.
 ///
-/// Prefers the remote registry `unique_id` (scoped by platform or domain so distinct domains
-/// never collide) so renaming the remote wire ID or moving it across areas preserves the
-/// exact same Wrath `ThingId`. Falls back to the wire identifier when no `unique_id` exists.
+/// Prefers the remote registry `unique_id`, scoped by entity domain and platform because
+/// Home Assistant only keeps it unique within that pair. Renaming the remote wire ID or
+/// moving it across areas therefore preserves the exact same Wrath `ThingId`. Falls back to
+/// the wire identifier when no `unique_id` exists.
+///
+/// Every `uid:` key has a platform slot, left empty when there is none, and the slots before
+/// the `unique_id` escape their separator, so no two identities share a key.
 pub fn stable_ha_key(ha_id: &str, registry: Option<&HaRegistryItem>) -> String {
-    if let Some(reg) = registry {
-        if let Some(uid) = reg.unique_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let scope = reg
-                .platform
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| ha_id.split_once('.').map(|(d, _)| d))
-                .unwrap_or("ha");
-            return format!("uid:{scope}:{uid}");
-        }
+    let slot = |part: &str| part.replace('%', "%25").replace(':', "%3A");
+    match registered_id(registry) {
+        Some((platform, uid)) => format!(
+            "uid:{}:{}:{uid}",
+            slot(domain_of(ha_id)),
+            slot(platform.unwrap_or(""))
+        ),
+        None => format!("id:{ha_id}"),
     }
-    format!("id:{ha_id}")
+}
+
+/// The order in which a first sync mounts objects, which decides who gets a path suffix when
+/// names collide. Thing identity across restarts follows the path, so this deliberately
+/// leaves out the domain and keeps the order earlier versions used.
+pub(crate) fn sync_order_key(ha_id: &str, registry: Option<&HaRegistryItem>) -> String {
+    match registered_id(registry) {
+        Some((platform, uid)) => format!("uid:{}:{uid}", platform.unwrap_or(domain_of(ha_id))),
+        None => format!("id:{ha_id}"),
+    }
+}
+
+fn domain_of(ha_id: &str) -> &str {
+    ha_id.split_once('.').map_or("ha", |(domain, _)| domain)
+}
+
+/// The registry `(platform, unique_id)` of an object, when it has a `unique_id`.
+fn registered_id(registry: Option<&HaRegistryItem>) -> Option<(Option<&str>, &str)> {
+    let reg = registry?;
+    let uid = reg.unique_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let platform = reg.platform.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    Some((platform, uid))
 }
 
 /// Sanitizes an arbitrary area or object string into a valid Wrath `Path` segment.
@@ -1355,12 +1377,64 @@ mod tests {
         };
         assert_eq!(
             stable_ha_key("light.renamed_lamp", Some(&reg)),
-            "uid:zigbee:mac-aa-bb-cc"
+            "uid:light:zigbee:mac-aa-bb-cc"
         );
         assert_eq!(
             stable_ha_key("light.fallback", None),
             "id:light.fallback"
         );
+    }
+
+    #[test]
+    fn stable_key_separates_domains_that_share_a_platform_and_unique_id() {
+        let reg = HaRegistryItem {
+            unique_id: Some("plug-1".to_string()),
+            platform: Some("tuya".to_string()),
+            ..HaRegistryItem::default()
+        };
+        assert_ne!(
+            stable_ha_key("sensor.plug", Some(&reg)),
+            stable_ha_key("switch.plug", Some(&reg))
+        );
+        assert_eq!(
+            stable_ha_key("switch.plug", Some(&reg)),
+            stable_ha_key("switch.renamed", Some(&reg))
+        );
+        // The mounting order behind path suffixes is unchanged for existing installs.
+        assert_eq!(sync_order_key("switch.plug", Some(&reg)), "uid:tuya:plug-1");
+        let bare = HaRegistryItem {
+            platform: None,
+            ..reg
+        };
+        assert_eq!(stable_ha_key("switch.plug", Some(&bare)), "uid:switch::plug-1");
+        assert_eq!(sync_order_key("switch.plug", Some(&bare)), "uid:switch:plug-1");
+    }
+
+    #[test]
+    fn stable_key_separates_a_missing_platform_from_a_present_one() {
+        let key = |ha_id: &str, platform: Option<&str>, uid: &str| {
+            let reg = HaRegistryItem {
+                unique_id: Some(uid.to_string()),
+                platform: platform.map(str::to_string),
+                ..HaRegistryItem::default()
+            };
+            stable_ha_key(ha_id, Some(&reg))
+        };
+        let keys = [
+            key("switch.a", None, "tuya:plug"),
+            key("switch.b", Some("tuya"), "plug"),
+            key("switch.c", None, ":tuya:plug"),
+            key("switch.d", None, "plug"),
+            key("switch.e", Some("tuya:plug"), "1"),
+            key("switch.f", Some("tuya"), "plug:1"),
+            key("switch.g", Some("tuya%3Aplug"), "1"),
+            key("switch:tuya.h", Some("plug"), "1"),
+            key("switch:tuya.i", None, "plug"),
+        ];
+        for (index, one) in keys.iter().enumerate() {
+            assert!(one.starts_with("uid:"));
+            assert!(!keys[index + 1..].contains(one), "{one} collides");
+        }
     }
 
     #[test]

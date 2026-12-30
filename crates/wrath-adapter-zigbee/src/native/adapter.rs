@@ -493,8 +493,10 @@ impl NativeZigbeeAdapter {
     /// and a shared [`VaultStore`].
     ///
     /// If the vault already holds a persisted Zigbee network under `(principal, network_slot)`,
-    /// those keys and parameters are used. Otherwise `config.initial_network` is used and sealed
-    /// into the vault as `SecretKind::RadioKey { protocol: "zigbee" }` once the network comes up.
+    /// those keys and parameters are used. Otherwise `config.initial_network` is used to form a
+    /// network and sealed into the vault as `SecretKind::RadioKey { protocol: "zigbee" }` once
+    /// that network comes up. If the NCP resumes a network it already holds, these unused keys
+    /// are discarded and the vault is left empty.
     pub fn new<S>(config: NativeZigbeeConfig, vault: Arc<VaultStore>, stream: S) -> SdkResult<Self>
     where
         S: NativeByteStream + 'static,
@@ -623,7 +625,7 @@ impl NativeZigbeeAdapter {
     }
 
     /// Waits until the coordinator has negotiated EZSP, brought the Zigbee network up, and
-    /// persisted the network keys in the vault.
+    /// persisted the network keys in the vault when it formed the network.
     pub async fn wait_network_up(&self) -> SdkResult<NetworkReadyInfo> {
         self.app.state().wait_network_up().await
     }

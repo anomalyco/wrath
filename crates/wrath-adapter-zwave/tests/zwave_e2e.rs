@@ -2012,7 +2012,7 @@ async fn failed_set_value_result_never_publishes_a_locked_fact() {
     pin_critical_grants(&harness, &adapter_principal, path.as_str(), lock());
 
     // `success: true` with an explicit device-level failure status.
-    mock.set_set_value_result(Some(json!({ "status": 254 })));
+    mock.set_set_value_result(Some(json!({ "result": { "status": 2 } })));
 
     let response = harness
         .request(path.as_str(), lock(), json!({ "locked": true }))
