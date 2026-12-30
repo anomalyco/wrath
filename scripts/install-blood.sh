@@ -15,15 +15,15 @@ ver="$(tr -d ' \t\r\n' < "$repo/blood-toolchain.txt")"
 case "$(uname -sm)" in
   "Linux x86_64")
     host="linux-x86_64"
-    sha="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+    sha="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
     ;;
   "Linux aarch64"|"Linux arm64")
     host="linux-arm64"
-    sha="d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e"
+    sha="657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
     ;;
   "Darwin arm64")
     host="macos-arm64"
-    sha="f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
+    sha="67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
     ;;
   *)
     echo "install-blood.sh: unsupported host $(uname -sm)" >&2
@@ -31,7 +31,7 @@ case "$(uname -sm)" in
     ;;
 esac
 
-if [ "$ver" != "0.0.23" ]; then
+if [ "$ver" != "0.0.28" ]; then
   echo "install-blood.sh: update pinned SHA-256 table for blood $ver" >&2
   exit 1
 fi
@@ -58,4 +58,5 @@ fi
 rm -rf "$dest"
 mkdir -p "$dest"
 tar -xzf "$tmp/$archive" -C "$dest"
+chmod -R go-w "$dest"
 "$dest/blood" --version

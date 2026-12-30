@@ -16,8 +16,8 @@ else
 fi
 
 BL_REPO_URL="https://github.com/anomalyco/blood.git"
-BL_TAG="v0.0.23"
-BL_SHA="f3fc22cb0beab5bef698feaf274a7d472deb61af"
+BL_TAG="v0.0.28"
+BL_SHA="c3b7430d145ebedb7248e0b92a86780d14c8c211"
 
 STAMP="psychoscript=${PS_SHA} ps_patch=${PATCH_SHA} blood=${BL_SHA}"
 if [ -f pkg/.pins ] && [ "$(cat pkg/.pins)" = "$STAMP" ] \
