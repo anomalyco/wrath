@@ -12,7 +12,7 @@
 //! Critical rules (pinning, approval) always apply to it. A write to one is never reported as
 //! done until the device's own state report says so.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -159,7 +159,9 @@ struct CriticalSnapshot {
     command_topics: BTreeSet<String>,
 }
 
+mod pending;
 mod registry;
+use pending::{pop_next_bus_request, NextWork, PendingEvents, UpsertOutcome, RESYNC_COOLDOWN};
 use registry::{ActiveBinding, RegistryState};
 
 /// Clean-room MQTT & Home Assistant MQTT Discovery Adapter.
@@ -298,19 +300,99 @@ impl MqttAdapter {
                 .await
                 .map_err(|e| CoreError::Adapter(e.to_string()))?;
         }
-
-        // Operator-configured birth/LWT announcement; exempt from `allowed_command_topics`.
-        if let Some(birth_topic) = &self.config.birth_topic {
-            let _ = self
-                .transport
-                .publish(
-                    MqttMessage::new(birth_topic.clone(), self.config.birth_payload.as_bytes())
-                        .with_qos(QoS::AtLeastOnce)
-                        .with_retain(false),
-                )
-                .await;
-        }
         Ok(())
+    }
+
+    /// Publishes the operator-configured birth/LWT announcement (exempt from
+    /// `allowed_command_topics`). Called only on `Connected` after discovery and active topic
+    /// subscriptions finish so device replies are not missed and startup does not publish twice.
+    async fn publish_birth(&self) {
+        let Some(birth_topic) = &self.config.birth_topic else {
+            return;
+        };
+        let msg = MqttMessage::new(birth_topic.clone(), self.config.birth_payload.as_bytes())
+            .with_qos(QoS::AtLeastOnce)
+            .with_retain(false);
+        if let Err(err) = self.transport.publish(msg).await {
+            warn!(topic = %birth_topic, error = %err, "failed to publish MQTT birth message");
+        }
+    }
+
+    /// Restores discovery and active subscriptions without publishing birth, so retained
+    /// discovery and state messages are replayed by the broker.
+    async fn refresh_subscriptions(&self) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        if let Err(err) = self.subscribe_discovery_topics().await {
+            warn!(error = %err, "could not subscribe to MQTT discovery on connect");
+            first_err = Some(err.to_string());
+        }
+        if let Err(err) = self.resubscribe_active_topics().await {
+            first_err.get_or_insert(err);
+        }
+        match first_err {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
+    /// Restores discovery and active subscriptions on `Connected`, then publishes the birth
+    /// announcement. Returns `Err(reason)` if any subscription failed so the caller reports
+    /// `degraded` health instead of `running` and does not announce readiness early.
+    async fn sync_subscriptions_on_connect(&self) -> Result<(), String> {
+        self.refresh_subscriptions().await?;
+        self.publish_birth().await;
+        Ok(())
+    }
+
+    /// Drives `op` while draining inbound MQTT events into the bounded `pending` buffer whenever
+    /// `op` is blocked, and racing `shutdown`.
+    ///
+    /// Breaks the bidirectional bounded-channel deadlock between a full inbound event queue
+    /// (which stalls `eventloop.poll()`) and a full outbound request queue (which only drains
+    /// inside `eventloop.poll()`).
+    async fn drive_with_drain<F, T>(
+        &self,
+        op: F,
+        pending: &mut PendingEvents,
+        stream_closed: &mut bool,
+        shutdown: &mut watch::Receiver<bool>,
+        abort_on_disconnect: bool,
+    ) -> DriveOutcome<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return DriveOutcome::Shutdown;
+        }
+        tokio::pin!(op);
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return DriveOutcome::Shutdown;
+                    }
+                }
+                res = &mut op => return DriveOutcome::Done(res),
+                maybe_ev = self.transport.next_event(), if !*stream_closed => {
+                    match maybe_ev {
+                        Some(ev) => {
+                            let is_disconnect = matches!(ev, MqttTransportEvent::Disconnected { .. });
+                            pending.push(ev);
+                            if abort_on_disconnect && is_disconnect {
+                                return DriveOutcome::Disconnected;
+                            }
+                        }
+                        None => {
+                            *stream_closed = true;
+                            if abort_on_disconnect {
+                                return DriveOutcome::Disconnected;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn tasmota_prefix(&self) -> Option<&str> {
@@ -340,7 +422,10 @@ impl MqttAdapter {
     }
 
     /// Resubscribes every active Thing state/availability topic after an MQTT reconnect.
-    async fn resubscribe_active_topics(&self) {
+    ///
+    /// Attempts every topic even if one fails, returning the first failure reason when any
+    /// subscription could not be restored.
+    async fn resubscribe_active_topics(&self) -> Result<(), String> {
         let active_topics: Vec<(String, QoS)> = {
             let reg = self.registry.read();
             reg.topics()
@@ -357,20 +442,26 @@ impl MqttAdapter {
                 .collect()
         };
 
+        let mut first_err: Option<String> = None;
         for (topic, qos) in active_topics {
             if let Err(err) = self.transport.subscribe(&topic, qos).await {
                 warn!(topic = %topic, error = %err, "failed to resubscribe active MQTT topic on reconnect");
+                first_err.get_or_insert_with(|| err.to_string());
             }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
-    async fn handle_mqtt_message(&self, ctx: &AdapterContext, msg: MqttMessage) {
+    async fn handle_mqtt_message(&self, ctx: &AdapterContext, msg: MqttMessage) -> bool {
         if let Some(device_topic) =
             DeviceDiscoveryTopic::parse(&msg.topic, &self.config.discovery_prefix)
         {
-            self.handle_device_discovery(ctx, &device_topic, &msg.payload)
+            return self
+                .handle_device_discovery(ctx, &device_topic, &msg.payload)
                 .await;
-            return;
         }
         if let Some(disc_topic) = DiscoveryTopic::parse(&msg.topic, &self.config.discovery_prefix) {
             if msg.payload.is_empty() {
@@ -380,26 +471,24 @@ impl MqttAdapter {
                     disc_topic.component.is_critical(),
                 )
                 .await;
-            } else {
-                match DiscoveryConfig::parse_json(&disc_topic, &msg.payload) {
-                    Ok(config) => {
-                        let _ = self.upsert(ctx, &disc_topic, config).await;
-                    }
-                    Err(err) => {
-                        warn!(topic = %disc_topic.topic_key(), error = %err, "ignoring invalid MQTT discovery config");
-                    }
-                }
+                return true;
             }
-            return;
+            return match DiscoveryConfig::parse_json(&disc_topic, &msg.payload) {
+                Ok(config) => self.upsert(ctx, &disc_topic, config).await.is_processed(),
+                Err(err) => {
+                    warn!(topic = %disc_topic.topic_key(), error = %err, "ignoring invalid MQTT discovery config");
+                    true
+                }
+            };
         }
         if let Some(prefix) = self.tasmota_prefix() {
             if let Some(tasmota_topic) = TasmotaTopic::parse(&msg.topic, prefix) {
-                self.handle_tasmota(ctx, &tasmota_topic, &msg.payload).await;
-                return;
+                return self.handle_tasmota(ctx, &tasmota_topic, &msg.payload).await;
             }
         }
 
         self.handle_data_publish(ctx, &msg);
+        true
     }
 
     async fn handle_device_discovery(
@@ -407,17 +496,16 @@ impl MqttAdapter {
         ctx: &AdapterContext,
         topic: &DeviceDiscoveryTopic,
         payload: &[u8],
-    ) {
+    ) -> bool {
         let group = topic.group_key();
         if payload.is_empty() {
-            self.apply_group(ctx, &group, GroupUpdate::Clear).await;
-            return;
+            return self.apply_group(ctx, &group, GroupUpdate::Clear).await;
         }
         let entries = match parse_device_discovery(topic, payload) {
             Ok(entries) => entries,
             Err(err) => {
                 warn!(topic = %group, error = %err, "ignoring invalid MQTT device discovery config");
-                return;
+                return true;
             }
         };
         let mut configs = Vec::new();
@@ -440,10 +528,15 @@ impl MqttAdapter {
                 had_invalid,
             },
         )
-        .await;
+        .await
     }
 
-    async fn handle_tasmota(&self, ctx: &AdapterContext, topic: &TasmotaTopic, payload: &[u8]) {
+    async fn handle_tasmota(
+        &self,
+        ctx: &AdapterContext,
+        topic: &TasmotaTopic,
+        payload: &[u8],
+    ) -> bool {
         let prefix = topic.prefix.clone();
         let config_group = topic.config_group();
         let sensors_group = topic.sensors_group();
@@ -455,20 +548,20 @@ impl MqttAdapter {
                         .await;
                     self.apply_group(ctx, &sensors_group, GroupUpdate::Clear)
                         .await;
-                    return;
+                    return true;
                 }
                 let device = match tasmota::parse_config(topic, payload) {
                     Ok(device) => device,
                     Err(err) => {
                         warn!(mac = %topic.mac, error = %err, "ignoring an invalid Tasmota discovery config");
-                        return;
+                        return true;
                     }
                 };
                 let entities = match device.entities(&config_group, &prefix) {
                     Ok(entities) => entities,
                     Err(err) => {
                         warn!(mac = %topic.mac, error = %err, "ignoring an invalid Tasmota discovery config");
-                        return;
+                        return true;
                     }
                 };
                 let Ok(pending) = self
@@ -477,22 +570,18 @@ impl MqttAdapter {
                     .configure(device.clone(), self.config.max_mounted_things)
                 else {
                     warn!(mac = %topic.mac, "ignoring a Tasmota device: too many devices");
-                    return;
+                    return true;
                 };
                 let (entries, had_invalid) = parse_entities(entities);
-                self.apply_group(
-                    ctx,
-                    &config_group,
-                    GroupUpdate::Replace {
-                        entries,
-                        had_invalid,
-                    },
-                )
-                .await;
+                let mut processed = self
+                    .apply_group(ctx, &config_group, GroupUpdate::Replace { entries, had_invalid })
+                    .await;
                 if let Some(sensors) = pending {
-                    self.apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, &sensors)
+                    processed &= self
+                        .apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, &sensors)
                         .await;
                 }
+                processed
             }
             TasmotaKind::Sensors => {
                 let device = self.registry.write().sensors(
@@ -501,13 +590,14 @@ impl MqttAdapter {
                     self.config.max_mounted_things,
                 );
                 if payload.is_empty() {
-                    self.apply_group(ctx, &sensors_group, GroupUpdate::Clear)
-                        .await;
-                    return;
+                    return self.apply_group(ctx, &sensors_group, GroupUpdate::Clear).await;
                 }
-                if let Some(device) = device {
-                    self.apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, payload)
-                        .await;
+                match device {
+                    Some(device) => {
+                        self.apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, payload)
+                            .await
+                    }
+                    None => true,
                 }
             }
         }
@@ -520,22 +610,16 @@ impl MqttAdapter {
         group: &str,
         prefix: &str,
         payload: &[u8],
-    ) {
+    ) -> bool {
         match device.sensor_entities(group, prefix, payload) {
             Ok(entities) => {
                 let (entries, had_invalid) = parse_entities(entities);
-                self.apply_group(
-                    ctx,
-                    group,
-                    GroupUpdate::Replace {
-                        entries,
-                        had_invalid,
-                    },
-                )
-                .await;
+                self.apply_group(ctx, group, GroupUpdate::Replace { entries, had_invalid })
+                    .await
             }
             Err(err) => {
                 warn!(mac = %device.mac, error = %err, "ignoring invalid Tasmota sensors");
+                true
             }
         }
     }
@@ -544,7 +628,7 @@ impl MqttAdapter {
     /// announced before and no longer does, keeping existing critical bindings alive whenever
     /// a non-empty payload contains invalid components, a failed critical component, or a
     /// conflicting non-critical replacement.
-    async fn apply_group(&self, ctx: &AdapterContext, group: &str, update: GroupUpdate) {
+    async fn apply_group(&self, ctx: &AdapterContext, group: &str, update: GroupUpdate) -> bool {
         let (entries, had_invalid) = match update {
             GroupUpdate::Clear => {
                 let old_keys = self
@@ -556,7 +640,7 @@ impl MqttAdapter {
                     self.remove_topic_key(ctx, key, policy::is_critical_topic_key(key))
                         .await;
                 }
-                return;
+                return true;
             }
             GroupUpdate::Replace {
                 entries,
@@ -571,7 +655,7 @@ impl MqttAdapter {
                 reg.plan_group(group, !entries.is_empty(), self.config.max_mounted_things)
             else {
                 warn!(%group, "ignoring an MQTT device: too many devices");
-                return;
+                return true;
             };
             let mut non_critical = Vec::new();
             let mut critical = Vec::new();
@@ -607,6 +691,7 @@ impl MqttAdapter {
 
         // Apply valid incoming critical entities before evaluating or mounting non-critical ones.
         let mut final_keys = BTreeSet::new();
+        let mut all_processed = true;
         let mut had_failed_critical = false;
         let mut blocked_critical_uids = BTreeSet::new();
         let mut blocked_critical_topics = BTreeSet::new();
@@ -614,7 +699,9 @@ impl MqttAdapter {
             let incoming_key = topic.topic_key();
             let raw_uid = config.unique_id.clone();
             let raw_topics = policy::command_topics(&config);
-            if self.upsert(ctx, &topic, config).await {
+            let outcome = self.upsert(ctx, &topic, config).await;
+            all_processed &= outcome.is_processed();
+            if outcome.is_mounted() {
                 final_keys.insert(incoming_key);
             } else {
                 had_failed_critical = true;
@@ -695,7 +782,7 @@ impl MqttAdapter {
         }
 
         for (topic, config) in accepted_non_critical {
-            let _ = self.upsert(ctx, &topic, config).await;
+            all_processed &= self.upsert(ctx, &topic, config).await.is_processed();
         }
 
         let _ = self.registry.write().update_group(
@@ -703,6 +790,7 @@ impl MqttAdapter {
             &final_keys,
             self.config.max_mounted_things,
         );
+        all_processed
     }
 
     async fn upsert(
@@ -710,13 +798,13 @@ impl MqttAdapter {
         ctx: &AdapterContext,
         disc_topic: &DiscoveryTopic,
         mut config: DiscoveryConfig,
-    ) -> bool {
+    ) -> UpsertOutcome {
         if self.config.skips(&config) {
             debug!(
                 unique_id = %config.unique_id,
                 "skipping an MQTT entity another integration already covers"
             );
-            return false;
+            return UpsertOutcome::Ignored;
         }
         let legacy = self.config.emit_legacy_schemas;
         let unique_id = config.unique_id.clone();
@@ -743,7 +831,7 @@ impl MqttAdapter {
         let Some(plan) = self.registry.read().prepare(
             topic_key, desired_path, &config, self.config.max_mounted_things,
         ) else {
-            return false;
+            return UpsertOutcome::Ignored;
         };
         let mut staged = 0;
         for topic in plan.needed() {
@@ -770,7 +858,7 @@ impl MqttAdapter {
                 for previous in plan.needed()[..staged].iter().chain(released.iter()) {
                     let _ = self.transport.unsubscribe(previous).await;
                 }
-                return false;
+                return UpsertOutcome::Failed;
             }
         };
         for t in topics_to_unsub {
@@ -804,7 +892,7 @@ impl MqttAdapter {
         if let Err(err) = ctx.emit(event) {
             warn!(error = %err, "Could not announce a new MQTT device");
         }
-        true
+        UpsertOutcome::Mounted
     }
 
     async fn remove_topic_key(&self, ctx: &AdapterContext, topic_key: &str, allow_critical: bool) {
@@ -1126,51 +1214,176 @@ impl Adapter for MqttAdapter {
             DeliveryClass::Reliable { capacity: 256 },
         );
 
-        if let Err(err) = self.subscribe_discovery_topics().await {
-            // The transport reports why (an unreachable broker, a TLS setup that cannot be
-            // built) as a disconnect; discovery is subscribed again once it connects.
-            warn!(error = %err, "could not subscribe to MQTT discovery yet");
+        let mut pending = PendingEvents::for_max_things(self.config.max_mounted_things);
+        let mut stream_closed = false;
+        let mut connected = false;
+        let mut needs_resync = false;
+        let mut next_resync_at: Option<tokio::time::Instant> = None;
+        let mut prefer_bus = true;
+
+        match self
+            .drive_with_drain(
+                self.subscribe_discovery_topics(),
+                &mut pending,
+                &mut stream_closed,
+                &mut shutdown,
+                true,
+            )
+            .await
+        {
+            DriveOutcome::Done(Ok(())) | DriveOutcome::Disconnected => {}
+            DriveOutcome::Done(Err(err)) => {
+                // The transport reports why (an unreachable broker, a TLS setup that cannot be
+                // built) as a disconnect; discovery is subscribed again once it connects.
+                warn!(error = %err, "could not subscribe to MQTT discovery yet");
+            }
+            DriveOutcome::Shutdown => return Ok(()),
         }
+        let _ = self.note_overflow(&ctx, health_thing, &mut link, &mut pending, false);
 
         loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                break;
+            }
+            if pending.is_empty() && !needs_resync {
+                pending.finish_recovery();
+            }
+            let next = if !pending.is_empty() {
+                // Alternate between queued bus requests and buffered MQTT events so neither starves.
+                if prefer_bus {
+                    if let Some(delivery) = pop_next_bus_request(&bus_sub) {
+                        prefer_bus = false;
+                        NextWork::Bus(Box::new(delivery))
+                    } else {
+                        NextWork::Mqtt(pending.pop_front().expect("checked non-empty"))
+                    }
+                } else {
+                    prefer_bus = true;
+                    NextWork::Mqtt(pending.pop_front().expect("checked non-empty"))
+                }
+            } else if stream_closed {
+                break;
+            } else if connected
+                && needs_resync
+                && next_resync_at.is_none_or(|at| tokio::time::Instant::now() >= at)
+            {
+                NextWork::Resync
+            } else {
+                let resync_at = (connected && needs_resync).then_some(next_resync_at).flatten();
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ = async {
+                        if let Some(at) = resync_at {
+                            tokio::time::sleep_until(at).await;
+                        }
+                    }, if resync_at.is_some() => NextWork::Resync,
+                    maybe_mqtt = self.transport.next_event() => {
+                        let Some(ev) = maybe_mqtt else { break; };
+                        NextWork::Mqtt(ev)
+                    }
+                    maybe_delivery = bus_sub.recv() => {
+                        let Some(delivery) = maybe_delivery else { break; };
+                        NextWork::Bus(Box::new(delivery))
                     }
                 }
-                maybe_mqtt = self.transport.next_event() => {
-                    let Some(ev) = maybe_mqtt else {
-                        break;
+            };
+
+            match next {
+                NextWork::Bus(delivery) => {
+                    if matches!(delivery.event.kind, EventKind::Request { .. }) {
+                        let outcome = self
+                            .drive_with_drain(
+                                self.handle_bus_request(&ctx, &delivery.event),
+                                &mut pending,
+                                &mut stream_closed,
+                                &mut shutdown,
+                                false,
+                            )
+                            .await;
+                        if matches!(outcome, DriveOutcome::Shutdown) {
+                            break;
+                        }
+                        if self.note_overflow(&ctx, health_thing, &mut link, &mut pending, connected) {
+                            needs_resync = true;
+                        }
+                    }
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                }
+                NextWork::Mqtt(MqttTransportEvent::Connected) | NextWork::Resync => {
+                    let is_connect = matches!(next, NextWork::Mqtt(MqttTransportEvent::Connected));
+                    if is_connect {
+                        connected = true;
+                        next_resync_at = None;
+                        pending.finish_recovery();
+                    } else {
+                        next_resync_at = Some(tokio::time::Instant::now() + RESYNC_COOLDOWN);
+                    }
+                    needs_resync = false;
+                    let sync = async {
+                        if is_connect {
+                            self.sync_subscriptions_on_connect().await
+                        } else {
+                            self.refresh_subscriptions().await
+                        }
                     };
-                    match ev {
-                        MqttTransportEvent::Connected => {
-                            let _ = self.subscribe_discovery_topics().await;
-                            self.resubscribe_active_topics().await;
+                    let outcome = self
+                        .drive_with_drain(sync, &mut pending, &mut stream_closed, &mut shutdown, true)
+                        .await;
+                    let still_up = connected
+                        && !matches!(outcome, DriveOutcome::Disconnected | DriveOutcome::Shutdown);
+                    let overflowed =
+                        self.note_overflow(&ctx, health_thing, &mut link, &mut pending, still_up);
+                    needs_resync |= overflowed;
+                    match outcome {
+                        DriveOutcome::Done(Ok(())) if !overflowed => {
                             if let Some(payload) = link.connected(&self.config.name) {
                                 self.publish_health(&ctx, health_thing, payload);
                             }
                         }
-                        MqttTransportEvent::Disconnected { reason } => {
-                            if let Some(payload) = link.disconnected(&self.config.name, &reason) {
-                                debug!(reason = %reason, "MQTT broker connection lost");
+                        DriveOutcome::Done(Ok(())) | DriveOutcome::Disconnected => {}
+                        DriveOutcome::Done(Err(reason)) => {
+                            if let Some(payload) = link.degraded(&self.config.name, &reason) {
                                 self.publish_health(&ctx, health_thing, payload);
                             }
                         }
-                        MqttTransportEvent::Message(msg) => {
-                            self.handle_mqtt_message(&ctx, msg).await;
-                        }
+                        DriveOutcome::Shutdown => break,
                     }
                 }
-                maybe_delivery = bus_sub.recv() => {
-                    let Some(delivery) = maybe_delivery else {
-                        break;
-                    };
-                    if matches!(delivery.event.kind, EventKind::Request { .. }) {
-                        self.handle_bus_request(&ctx, &delivery.event).await;
+                NextWork::Mqtt(MqttTransportEvent::Disconnected { reason }) => {
+                    connected = false;
+                    needs_resync = false;
+                    next_resync_at = None;
+                    pending.finish_recovery();
+                    if let Some(payload) = link.disconnected(&self.config.name, &reason) {
+                        debug!(reason = %reason, "MQTT broker connection lost");
+                        self.publish_health(&ctx, health_thing, payload);
                     }
-                    if let Some(ack) = delivery.ack {
-                        ack.ack();
+                }
+                NextWork::Mqtt(MqttTransportEvent::Message(msg)) => {
+                    let observed = pending.observe_key(&msg);
+                    let outcome = self
+                        .drive_with_drain(
+                            self.handle_mqtt_message(&ctx, msg),
+                            &mut pending,
+                            &mut stream_closed,
+                            &mut shutdown,
+                            false,
+                        )
+                        .await;
+                    match outcome {
+                        DriveOutcome::Done(true) => pending.record_processed(observed),
+                        DriveOutcome::Done(false) | DriveOutcome::Disconnected => {}
+                        DriveOutcome::Shutdown => break,
+                    }
+                    if self.note_overflow(&ctx, health_thing, &mut link, &mut pending, connected) {
+                        needs_resync = true;
                     }
                 }
             }
@@ -1178,6 +1391,48 @@ impl Adapter for MqttAdapter {
 
         Ok(())
     }
+}
+
+impl MqttAdapter {
+    /// Logs any messages dropped by `pending` and, when `report_degraded` is set, marks health
+    /// degraded. Returns `true` when the caller should schedule a subscription refresh.
+    fn note_overflow(
+        &self,
+        ctx: &AdapterContext,
+        health_thing: Option<ThingId>,
+        link: &mut LinkHealth,
+        pending: &mut PendingEvents,
+        report_degraded: bool,
+    ) -> bool {
+        let dropped = pending.take_dropped();
+        if dropped == 0 {
+            return false;
+        }
+        warn!(
+            dropped,
+            "dropped queued MQTT messages while waiting on the broker; refreshing subscriptions"
+        );
+        if !report_degraded {
+            return false;
+        }
+        if let Some(payload) = link.degraded(
+            &self.config.name,
+            "dropped queued MQTT messages while busy; refreshing subscriptions",
+        ) {
+            self.publish_health(ctx, health_thing, payload);
+        }
+        true
+    }
+}
+
+/// Outcome of driving an outbound MQTT operation while draining inbound events.
+enum DriveOutcome<T> {
+    Done(T),
+    /// A `Disconnected` event (or closed event stream) arrived while `abort_on_disconnect` was
+    /// set; the event remains queued in `pending` for the main loop to process.
+    Disconnected,
+    /// Shutdown was requested or the shutdown sender was dropped.
+    Shutdown,
 }
 
 /// The broker connection as last reported: what the hub shows for this integration.
@@ -1192,6 +1447,11 @@ struct LinkHealth {
 impl LinkHealth {
     fn connected(&mut self, adapter: &str) -> Option<Value> {
         self.record(json!({"adapter": adapter, "status": "running"}))
+    }
+
+    fn degraded(&mut self, adapter: &str, reason: &str) -> Option<Value> {
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(300).collect();
+        self.record(json!({"adapter": adapter, "status": "degraded", "reason": reason}))
     }
 
     fn disconnected(&mut self, adapter: &str, reason: &str) -> Option<Value> {
