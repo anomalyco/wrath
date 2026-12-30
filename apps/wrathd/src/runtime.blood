@@ -3224,6 +3224,13 @@ priv fn dm_await_pending_http_request(
             }
         }
     }
+    if !has_target && !dm_is_readonly_mode(state) {
+        has_target = dm_has_inflight_owned_request(state, pending.correlation_id)
+            || match bridge_opt {
+                .Some(bp) => dm_has_inflight_owned_request(state, bp.1)
+                .None => false
+            }
+    }
     if !has_target {
         if bridge_opt is .Some(bp) {
             let _ = state.toggle_corr_bridge.remove(bp.0)
@@ -3231,11 +3238,11 @@ priv fn dm_await_pending_http_request(
         return Option<Vec<u8>>.None
     }
 
-    dm_dispatch_pending_queues(mut state, dm_now_ns())
-    let max_wait_ms: u64 = (wrath_api.AP_MAX_REQUEST_TTL_NS / 1_000_000i64).to_u64()
-    let raw_ms: u64 = if pending.deadline_ms > 0u64 { pending.deadline_ms } else { 5_000u64 }
-    let wait_ms: u64 = if raw_ms > max_wait_ms { max_wait_ms } else { raw_ms }
-    let deadline_mono: u64 = dm_mono_deadline_ns(wait_ms)
+    let start_wall_ns: i64 = dm_now_ns()
+    let start_mono_ns: u64 = std.sys.Clock.now()
+    let wait_ms: u64 = dm_http_await_wait_ms(state, pending, start_wall_ns)
+    let deadline_mono: u64 = std.u64.saturating_add(start_mono_ns, std.u64.saturating_mul(wait_ms, 1_000_000u64))
+    dm_dispatch_pending_queues(mut state, start_wall_ns)
     loop {
         if state.completed_responses.contains(pending.correlation_id) {
             break
@@ -3254,6 +3261,11 @@ priv fn dm_await_pending_http_request(
         }
         let now_mono = std.sys.Clock.now()
         if now_mono >= deadline_mono {
+            let end_now = dm_http_clock_now_ns(start_wall_ns, start_mono_ns)
+            let end_tick: Result<u64, DaemonError> = try dm_tick_due_adapter_timers(mut state, end_now)
+            if end_tick is Result.Err { error } {
+                dm_push_log(mut state, "error", "scheduler", std.text.show(error))
+            }
             break
         }
         let rem_ms: u64 = (deadline_mono - now_mono) / 1_000_000u64
@@ -3265,9 +3277,20 @@ priv fn dm_await_pending_http_request(
             rem_ms.to_i64()
         }
         std.sys.Clock.sleep(std.time.millis(slice_ms))
-        let poll_now = dm_now_ns()
+        let poll_now = dm_http_clock_now_ns(start_wall_ns, start_mono_ns)
         let _ = dm_poll_external_transports(mut state, poll_now)
         dm_dispatch_pending_queues(mut state, poll_now)
+        let tick_res: Result<u64, DaemonError> = try dm_tick_due_adapter_timers(mut state, poll_now)
+        match tick_res {
+            Result.Ok { value: fired } => {
+                if fired > 0u64 {
+                    dm_dispatch_pending_queues(mut state, dm_http_clock_now_ns(start_wall_ns, start_mono_ns))
+                }
+            }
+            Result.Err { error } => {
+                dm_push_log(mut state, "error", "scheduler", std.text.show(error))
+            }
+        }
     }
 
     let cid_u: wrath_core.Uuid128 = match (try dm_parse_uuid(pending.correlation_id)) {
@@ -5025,86 +5048,9 @@ priv fn dm_poll_external_transports(mut state: DaemonState, now_ns: i64) -> bool
         }
     }
 
-    // 6. Persistent MQTT 3.1.1 clients (non-blocking, enforcing 8192-byte cap on plugins).
+    // 6. Persistent MQTT 3.1.1 clients (non-blocking, keepalive ping, reconnect on drop).
     if state.mqtt_clients.len() > 0u64 {
-        let empty_mqtt: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
-        let mqtt_list = std.mem.replace<Vec<DmMqttConn>>(mut state.mqtt_clients, move empty_mqtt)
-        let kept_mqtt: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
-        let mqtt_msgs: Vec<DmPendingMqttMsg> = Vec.new<DmPendingMqttMsg>()
-        let mqtt_logs: Vec<DmTransportLog> = Vec.new<DmTransportLog>()
-        while mqtt_list.len() > 0u64 {
-            let entry_opt: Option<DmMqttConn> = try {
-                Option<DmMqttConn>.Some(mqtt_list.remove(0u64)?)
-            } catch {
-                std.NotFound { .. } => Option<DmMqttConn>.None
-            }
-            let Option.Some(entry_raw) = entry_opt else { break }
-            let entry = entry_raw
-            let max_bytes: u64 = if dm_is_plugin_adapter(state, entry.adapter_id) {
-                wrath_net.MQTT_PLUGIN_MAX_PAYLOAD_BYTES
-            } else {
-                DM_MQTT_NATIVE_MAX_PAYLOAD_BYTES
-            }
-            let keep = entry.client.is_open
-            if keep {
-                for _k in 0u64..DM_STREAM_POLL_MAX_ITEMS {
-                    let pr: Result<Option<wrath_net.MqttMessage>, wrath_net.NetError> = try wrath_net.mqtt_try_recv(
-                        mut entry.client,
-                        0u64,
-                        max_bytes,
-                    )
-                    match move pr {
-                        Result.Ok { value: Option.Some(msg) } => {
-                            let wrath_net.MqttMessage { topic, payload, .. } = move msg
-                            mqtt_msgs.push(DmPendingMqttMsg {
-                                adapter_id: entry.adapter_id.clone()
-                                topic: move topic
-                                payload: move payload
-                            })
-                        }
-                        Result.Ok { value: Option.None } => {
-                            if !entry.client.is_open {
-                                keep = false
-                            }
-                            break
-                        }
-                        Result.Err { error } => {
-                            mqtt_logs.push(DmTransportLog {
-                                source: entry.adapter_id.clone()
-                                message: "MQTT recv error (${entry.conn_id}): ${std.text.show(error)}"
-                            })
-                            if !entry.client.is_open {
-                                keep = false
-                            }
-                            break
-                        }
-                    }
-                }
-            }
-            if keep && entry.client.is_open {
-                kept_mqtt.push(move entry)
-            } else {
-                wrath_net.mqtt_close(mut entry.client)
-            }
-        }
-        state.mqtt_clients = move kept_mqtt
-        for i in 0u64..mqtt_logs.len() {
-            dm_push_log(mut state, "warn", mqtt_logs[i].source, mqtt_logs[i].message)
-        }
-        while mqtt_msgs.len() > 0u64 {
-            let m_opt: Option<DmPendingMqttMsg> = try {
-                Option<DmPendingMqttMsg>.Some(mqtt_msgs.remove(0u64)?)
-            } catch {
-                std.NotFound { .. } => Option<DmPendingMqttMsg>.None
-            }
-            let Option.Some(m_raw) = m_opt else { break }
-            let DmPendingMqttMsg { adapter_id, topic, payload } = move m_raw
-            let inp = wrath_adapters.AdapterInput.MqttMessage {
-                topic: move topic
-                payload: move payload
-            }
-            let _ = try dm_deliver_adapter_reply(mut state, adapter_id, inp, now_ns, 0u8)
-        }
+        dm_mqtt_poll_clients(mut state, now_ns)
     }
 
     // 7. Persistent bidirectional UDP sockets (non-blocking).

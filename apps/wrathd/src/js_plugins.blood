@@ -289,7 +289,7 @@ priv fn dm_js_reply_err(id: u64, err_msg: str) -> str {
 
 /// Encodes a `DmJsQueuedCmd` as a JS command event `{id, trait, payload, correlationId}`
 /// (intentionally omitting `schema` so `wrath:kit` treats it as a command rather than a sighting).
-priv fn dm_js_encode_cmd(cmd: DmJsQueuedCmd) -> str {
+priv fn dm_js_encode_cmd(cmd: DmJsQueuedCmd, rem_ms: Option<u64>) -> str {
     let w: std.json.Writer = std.json.Writer.new()
     w.begin_object()
     w.field_str("id", cmd.device_id)
@@ -303,6 +303,7 @@ priv fn dm_js_encode_cmd(cmd: DmJsQueuedCmd) -> str {
     if cmd.correlation_id.len() > 0u64 {
         w.field_str("correlationId", cmd.correlation_id)
     }
+    if rem_ms is .Some(ms) { w.field_u64("deadlineMs", ms) }
     w.end_object()
     w.finish()
 }
@@ -5985,25 +5986,19 @@ priv fn dm_js_handle_stream_close(
 
 /// Resolves any expired `clock.sleep`, `bus.nextCommand`, or `mqtt.recv` wait on `plug`,
 /// or delivers already-queued commands/MQTT messages.
-priv fn dm_js_flush_waiters(mut plug: DmJsPlugin, now_ns: i64) {
+priv fn dm_js_flush_waiters(mut state: DaemonState, mut plug: DmJsPlugin, now_ns: i64) {
     if plug.sleep_call_id > 0u64 && now_ns >= plug.sleep_until_ns {
         plug.pending_inbox.push(dm_js_reply_ok_raw(plug.sleep_call_id, "null"))
         plug.sleep_call_id = 0u64
         plug.sleep_until_ns = 0i64
     }
     if plug.cmd_call_id > 0u64 {
-        if plug.queued_cmds.len() > 0u64 {
-            let popped: Option<DmJsQueuedCmd> = try {
-                Option<DmJsQueuedCmd>.Some(plug.queued_cmds.remove(0u64)?)
-            } catch {
-                std.NotFound { .. } => Option<DmJsQueuedCmd>.None
-            }
-            if popped is .Some(cmd) {
-                plug.active_cmd_cid = cmd.correlation_id.clone()
-                plug.pending_inbox.push(dm_js_reply_ok_raw(plug.cmd_call_id, dm_js_encode_cmd(cmd)))
-                plug.cmd_call_id = 0u64
-                plug.cmd_deadline_ns = 0i64
-            }
+        if dm_js_pop_live_cmd(mut state, mut plug, now_ns) is .Some(cmd) {
+            plug.active_cmd_cid = cmd.correlation_id.clone()
+            let rem_ms = dm_js_cmd_remaining_ms(cmd, now_ns)
+            plug.pending_inbox.push(dm_js_reply_ok_raw(plug.cmd_call_id, dm_js_encode_cmd(cmd, rem_ms)))
+            plug.cmd_call_id = 0u64
+            plug.cmd_deadline_ns = 0i64
         } else if plug.cmd_deadline_ns > 0i64 && now_ns >= plug.cmd_deadline_ns {
             plug.pending_inbox.push(dm_js_reply_ok_raw(plug.cmd_call_id, "null"))
             plug.cmd_call_id = 0u64
@@ -6237,7 +6232,7 @@ priv fn dm_js_dispatch_outbox(
                 }
                 plug.cmd_call_id = call_id
                 plug.cmd_deadline_ns = if ms > 0u64 { dm_js_add_ms_ns(now_ns, ms) } else { 0i64 }
-                dm_js_flush_waiters(mut plug, now_ns)
+                dm_js_flush_waiters(mut state, mut plug, now_ns)
             } else if op == "clock.sleep" {
                 if plug.sleep_call_id > 0u64 {
                     plug.pending_inbox.push(dm_js_reply_ok_raw(plug.sleep_call_id, "null"))
@@ -6267,7 +6262,7 @@ priv fn dm_js_dispatch_outbox(
                 }
                 plug.mqtt_call_id = call_id
                 plug.mqtt_deadline_ns = if ms > 0u64 { dm_js_add_ms_ns(now_ns, ms) } else { 0i64 }
-                dm_js_flush_waiters(mut plug, now_ns)
+                dm_js_flush_waiters(mut state, mut plug, now_ns)
             } else if op == "kv.get" || op == "kv.set" || op == "kv.delete" || op == "kv.list" {
                 dm_js_handle_kv(mut state, mut plug, op, call_id, args, rem_reply_bytes, mut reply_overflow)
             } else if op == "udp.send" {
@@ -6345,7 +6340,7 @@ priv fn dm_js_step_one(mut state: DaemonState, mut plug: DmJsPlugin, now_ns: i64
     if dm_js_is_disabled_or_removed(state, pid_check) {
         return
     }
-    dm_js_flush_waiters(mut plug, now_ns)
+    dm_js_flush_waiters(mut state, mut plug, now_ns)
     if plug.initial_step_done && plug.pending_inbox.len() == 0u64 {
         dm_js_prune_closed_tcp_rx(state.tcp_streams, pid_check, mut plug.instance.tcp_rx)
         return
@@ -6478,13 +6473,14 @@ priv fn dm_js_deliver_adapter_input(
     mut state: DaemonState,
     plugin_id: str,
     input: wrath_adapters.AdapterInput,
+    now_ns: i64,
 ) {
     let .Some(idx) = dm_js_find_index(state, plugin_id) else { return }
     if state.js_plugins[idx].disabled || dm_js_is_disabled_or_removed(state, plugin_id) {
         return
     }
     match input {
-        wrath_adapters.AdapterInput.Command { correlation_id, path, schema, payload_json, .. } => {
+        wrath_adapters.AdapterInput.Command { correlation_id, path, schema, payload_json, deadline_ms } => {
             let prefix = "/$plugin_id/"
             if !path.starts_with(prefix) {
                 return
@@ -6499,7 +6495,9 @@ priv fn dm_js_deliver_adapter_input(
                 device_id: move dev_id
                 trait_name: move trait_name
                 payload_json: payload_json.clone()
+                deadline_ns: dm_js_resolve_cmd_deadline_ns(state, correlation_id, deadline_ms, now_ns)
             }
+            if !dm_js_cmd_is_live(mut state, plugin_id, cmd, now_ns) { return }
             if state.js_plugins[idx].cmd_call_id > 0u64 {
                 let wait_cid = state.js_plugins[idx].cmd_call_id
                 let cur_bytes = dm_js_inbox_bytes(state.js_plugins[idx].pending_inbox)
@@ -6515,7 +6513,7 @@ priv fn dm_js_deliver_adapter_input(
                 )
                 if std.u64.saturating_add(cur_bytes, est_cmd) <= DM_JS_MAX_REPLY_BYTES_PER_POLL {
                     let cid = cmd.correlation_id.clone()
-                    let reply = dm_js_reply_ok_raw(wait_cid, dm_js_encode_cmd(cmd))
+                    let reply = dm_js_reply_ok_raw(wait_cid, dm_js_encode_cmd(cmd, dm_js_cmd_remaining_ms(cmd, now_ns)))
                     if std.u64.saturating_add(cur_bytes, reply.len()) <= DM_JS_MAX_REPLY_BYTES_PER_POLL {
                         state.js_plugins[idx].active_cmd_cid = move cid
                         state.js_plugins[idx].pending_inbox.push(move reply)

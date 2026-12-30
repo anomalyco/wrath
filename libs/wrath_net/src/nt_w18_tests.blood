@@ -416,6 +416,332 @@ test "nt_w18_mqtt_client_lifecycle_and_8192_cap" {
     }
 }
 
+/// Builds a `2^shift`-byte vector by repeated doubling so large byte-cap tests stay fast.
+priv fn nt_w18_pow2_bytes(shift: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = [fill]
+    for _i in 0u64..shift {
+        let copy: Vec<u8> = out.clone()
+        let cs: [u8] = copy.view_of()
+        out.push_bytes(cs)
+    }
+    out
+}
+
+test "nt_w18_mqtt_queued_byte_cap_and_suback_abort" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 1883u16, "mqtt")], true, false)
+        let opts: TlsRequestOpts = tls_request_opts_default()
+        let cfg = MqttConfig {
+            host: "127.0.0.1"
+            port: 1883u16
+            use_tls: false
+            client_id: "wrath-cap"
+            username: ""
+            password: ""
+            keepalive_secs: 30u16
+        }
+
+        // 4 MiB queued-byte cap enforced across topic + payload, and reclaimed on pop.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cq: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        let two_mib: Vec<u8> = nt_w18_pow2_bytes(21u64, 0x5Au8)
+        assert two_mib.len() == 2_097_152u64
+        let qm1 = MqttMessage { topic: "", payload: two_mib.clone(), retain: false, qos: 0u8 }
+        let qm2 = MqttMessage { topic: "", payload: two_mib.clone(), retain: false, qos: 0u8 }
+        let qm_over = MqttMessage { topic: "a", payload: Vec.new<u8>(), retain: false, qos: 0u8 }
+        nt_mq_push_queued(mut cq, move qm1)?
+        nt_mq_push_queued(mut cq, move qm2)?
+        assert cq.queued_bytes == NT_MQ_MAX_QUEUED_BYTES
+        assert (try nt_mq_push_queued(mut cq, move qm_over)) is Result.Err {
+            error: NetError.BodyTooLarge { .. }
+        }
+        let popped: Option<MqttMessage> = nt_mq_pop_queued(mut cq)
+        assert popped is Option.Some(_)
+        assert cq.queued_bytes == 2_097_152u64
+        let qm3 = MqttMessage { topic: "", payload: move two_mib, retain: false, qos: 0u8 }
+        nt_mq_push_queued(mut cq, move qm3)?
+
+        // Interleaved PUBLISH overflowing the 4 MiB cap during SUBACK wait aborts the connection.
+        let p_small: Vec<u8> = nt_mq_encode_publish("h/x", "1", 1u8, false, 7u16)?
+        NtFakeCtrl.reset_reply(p_small, 0u64)
+        assert (try mqtt_subscribe(mut cq, "h/#", 1u8, 50u64)) is Result.Err {
+            error: NetError.BodyTooLarge { .. }
+        }
+        assert !cq.is_open && NtFakeCtrl.open_count() == 0i32
+        mqtt_close(mut cq)
+        assert cq.queued_bytes == 0u64
+
+        // SUBACK timeout aborts and closes the socket.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let ct: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        NtFakeCtrl.arm_recv_stall()
+        assert (try mqtt_subscribe(mut ct, "h/#", 1u8, 5u64)) is Result.Err {
+            error: NetError.Timeout { .. }
+        }
+        assert !ct.is_open && NtFakeCtrl.open_count() == 0i32
+
+        // SUBACK with wrong return-code count aborts and closes the socket.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cm: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply([0x90u8, 0x04u8, 0x00u8, 0x01u8, 0x01u8, 0x01u8], 0u64)
+        assert (try mqtt_subscribe(mut cm, "h/#", 1u8, 50u64)) is Result.Err {
+            error: NetError.Malformed { .. }
+        }
+        assert !cm.is_open && NtFakeCtrl.open_count() == 0i32
+
+        // SUBACK with invalid return code (0x03) aborts and closes the socket.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cr: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply([0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x03u8], 0u64)
+        assert (try mqtt_subscribe(mut cr, "h/#", 1u8, 50u64)) is Result.Err {
+            error: NetError.Io { .. }
+        }
+        assert !cr.is_open && NtFakeCtrl.open_count() == 0i32
+
+        // Unexpected control packet (CONNACK) while waiting for SUBACK aborts and closes the socket.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cu: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        assert (try mqtt_subscribe(mut cu, "h/#", 1u8, 50u64)) is Result.Err {
+            error: NetError.Malformed { .. }
+        }
+        assert !cu.is_open && NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+test "nt_w18_mqtt_buffered_ack_deadline_and_suback_grant_and_write_abort" {
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 1883u16, "mqtt")], true, false)
+        let opts: TlsRequestOpts = tls_request_opts_default()
+        let cfg = MqttConfig {
+            host: "127.0.0.1"
+            port: 1883u16
+            use_tls: false
+            client_id: "wrath-r1"
+            username: ""
+            password: ""
+            keepalive_secs: 30u16
+        }
+
+        // Buffered SUBACK is accepted before the deadline expires.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cok: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        let suback_ok: Vec<u8> = [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8]
+        let suback_ok_s: [u8] = suback_ok.view_of()
+        cok.rx_buf.push_bytes(suback_ok_s)
+        let dl_ok: u64 = nt_deadline_ns(100u64)
+        nt_mq_wait_ack(mut cok, true, 1u16, 1u8, dl_ok, 100u64)?
+        assert cok.is_open && cok.rx_buf.len() == 0u64
+        mqtt_close(mut cok)
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Buffered SUBACK is rejected and aborts when the deadline has already expired.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cds: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        let suback_exp: Vec<u8> = [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8]
+        let suback_exp_s: [u8] = suback_exp.view_of()
+        cds.rx_buf.push_bytes(suback_exp_s)
+        let dl_s: u64 = nt_deadline_ns(10u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        assert (try nt_mq_wait_ack(mut cds, true, 1u16, 1u8, dl_s, 10u64)) is Result.Err {
+            error: NetError.Timeout { .. }
+        }
+        assert !cds.is_open && NtFakeCtrl.open_count() == 0i32 && cds.rx_buf.len() == 5u64
+
+        // Buffered PUBACK is also rejected and aborts when the deadline has already expired.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cdp: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        let puback_exp: Vec<u8> = [0x40u8, 0x02u8, 0x00u8, 0x01u8]
+        let puback_exp_s: [u8] = puback_exp.view_of()
+        cdp.rx_buf.push_bytes(puback_exp_s)
+        let dl_p: u64 = nt_deadline_ns(10u64)
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        assert (try nt_mq_wait_ack(mut cdp, false, 1u16, 0u8, dl_p, 10u64)) is Result.Err {
+            error: NetError.Timeout { .. }
+        }
+        assert !cdp.is_open && NtFakeCtrl.open_count() == 0i32 && cdp.rx_buf.len() == 4u64
+
+        // SUBACK granting QoS 1 for a QoS 0 request is rejected and aborts the client.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cg0: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply([0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8], 0u64)
+        assert (try mqtt_subscribe(mut cg0, "h/#", 0u8, 50u64)) is Result.Err {
+            error: NetError.Io { .. }
+        }
+        assert !cg0.is_open && NtFakeCtrl.open_count() == 0i32
+
+        // SUBACK granting QoS 2 for a QoS 1 request is rejected and aborts the client.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cg1: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply([0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x02u8], 0u64)
+        assert (try mqtt_subscribe(mut cg1, "h/#", 1u8, 50u64)) is Result.Err {
+            error: NetError.Io { .. }
+        }
+        assert !cg1.is_open && NtFakeCtrl.open_count() == 0i32
+
+        // SUBACK downgrading a QoS 1 request to QoS 0 remains accepted.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cgd: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply([0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8], 0u64)
+        mqtt_subscribe(mut cgd, "h/#", 1u8, 50u64)?
+        assert cgd.is_open
+        mqtt_close(mut cgd)
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // SUBSCRIBE write timeout aborts and closes the client.
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cw: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 0u64)
+        NtFakeCtrl.arm_send_stall()
+        assert (try mqtt_subscribe(mut cw, "h/#", 1u8, 5u64)) is Result.Err {
+            error: NetError.Timeout { .. }
+        }
+        assert !cw.is_open && NtFakeCtrl.open_count() == 0i32
+    }
+}
+
+/// Fake `std.sys.Net` layer that fails any continuation `send_from` (`from > 0`) to simulate a partial write.
+priv layer NtW18PartialWriteNet: std.sys.Net needs { NtFakeCtrl } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(NtFakeCtrl.alloc_fd(0u32, 0u16))
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect(sock_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let addr: u32 = nt_fake_v4_bits(sock_addr)
+        let port: u16 = sock_addr.port()
+        let ms: u64 = match timeout {
+            Option.Some(ts) => {
+                if ts.sec < 0i64 {
+                    0u64
+                } else if ts.sec > 2_000_000i64 {
+                    2_000_000_000u64
+                } else {
+                    ts.sec.to_u64() * 1000u64 + (ts.nsec / 1000000i64).to_u64()
+                }
+            }
+            Option.None => std.u64.MAX
+        }
+        NtFakeCtrl.record_connect_timeout(ms)
+        std.os.from_raw(NtFakeCtrl.alloc_fd(addr, port))
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 41234u16 }
+    fn send(_fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        NtFakeCtrl.record_send(bytes, 0u32, 0u16)
+    }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let end: u64 = tx.len()
+        if from > end {
+            fail std.sys.io(std.sys.IoKind.Invalid, "fake-net")
+        }
+        if from == end {
+            return 0u64
+        }
+        if from > 0u64 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "fake-partial-write")
+        }
+        let tx_slice: [u8] = tx.view_of()
+        NtFakeCtrl.write_next(tx_slice[from..end])?
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } {
+        Option<u64>.None
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        Option<std.sys.NativeSocketFd>.None
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let chunk: Vec<u8> = NtFakeCtrl.read_next(max_bytes)?
+        let slice: [u8] = chunk.view_of()
+        into.push_bytes(slice)
+        chunk.len()
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        NtFakeCtrl.send_dgram(bytes, nt_fake_v4_bits(addr), addr.port())?
+    }
+    fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let chunk: Vec<u8> = NtFakeCtrl.read_next(max)?
+        let slice: [u8] = chunk.view_of()
+        into.push_bytes(slice)
+        std.sys.DatagramInfo {
+            addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(NtFakeCtrl.peer_addr()), NtFakeCtrl.peer_port())
+            len: chunk.len()
+        }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+        NtFakeCtrl.release_fd()
+    }
+}
+
+test "nt_w18_mqtt_subscribe_partial_write_aborts" {
+    provide {
+        NtFakeStore,
+        NtW18PartialWriteNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let pol = nt_test_policy([nt_rule_ip("127.0.0.1", 1883u16, "mqtt")], true, false)
+        let opts: TlsRequestOpts = tls_request_opts_default()
+        let cfg = MqttConfig {
+            host: "127.0.0.1"
+            port: 1883u16
+            use_tls: false
+            client_id: "wrath-pw"
+            username: ""
+            password: ""
+            keepalive_secs: 30u16
+        }
+
+        // CONNECT writes in a single chunk (chunk_limit = 0).
+        NtFakeCtrl.reset_reply([0x20u8, 0x02u8, 0x00u8, 0x00u8], 0u64)
+        let cp: MqttClient = mqtt_connect(cfg, pol, opts, 500u64)?
+        assert cp.is_open && NtFakeCtrl.open_count() == 1i32
+
+        // SUBSCRIBE writes 3 bytes, then fails on the continuation write; client must abort and close fd.
+        NtFakeCtrl.reset_reply(Vec.new<u8>(), 3u64)
+        assert (try mqtt_subscribe(mut cp, "h/#", 1u8, 50u64)) is Result.Err {
+            error: NetError.Io { .. }
+        }
+        assert NtFakeCtrl.sent_bytes().len() == 3u64
+        assert !cp.is_open && NtFakeCtrl.open_count() == 0i32
+    }
+}
+
 // --- HTTP Digest auth RFC 2617 / RFC 7616 tests ---
 
 test "nt_w18_http_digest_md5_sha256_and_qop_less" {

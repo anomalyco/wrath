@@ -131,7 +131,9 @@ priv fn dm_step_single_adapter_tick(
             }
             let corrs = dm_collect_batch_correlations(state, adapter_id, out.effects, now_ns)
             let done: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+            let tick_start_mono: u64 = std.sys.Clock.now()
             let had_eff_err = false
+            let failed_confirm_http = false
             for j in 0u64..out.effects.len() {
                 if had_eff_err && !(out.effects[j] is wrath_adapters.AdapterEffect.ScheduleTimer { .. }) {
                     continue
@@ -141,11 +143,27 @@ priv fn dm_step_single_adapter_tick(
                     Result.Ok { .. } => {}
                     Result.Err { error } => {
                         if !had_eff_err {
+                            if out.effects[j] is wrath_adapters.AdapterEffect.HttpCall { req_id, .. } {
+                                if req_id == "confirm" {
+                                    failed_confirm_http = true
+                                }
+                            }
                             let msg = std.text.show(error)
                             dm_record_adapter_error(mut state, idx, adapter_id, now_ns, msg)?
                             dm_mark_adapter_status_from_tick(mut state, adapter_id, false, msg, now_ns)
                             had_eff_err = true
                         }
+                    }
+                }
+            }
+            if failed_confirm_http {
+                let fail_now_ns = dm_http_clock_now_ns(now_ns, tick_start_mono)
+                dm_reconcile_failed_confirm_tick(mut state, adapter_id, fail_now_ns)
+            }
+            if !had_eff_err {
+                if timer_id_opt is .Some(tid) {
+                    if tid == DM_MQTT_RECONNECT_TIMER_ID {
+                        dm_reset_mqtt_reconnect_backoff(mut state, adapter_id)
                     }
                 }
             }
@@ -183,20 +201,18 @@ priv fn dm_step_single_adapter_tick(
     }
 }
 
-/// Runs one scheduler pass: pops and delivers every due named adapter timer with
-/// `AdapterInput.Tick { timer_id: Some(timer_id) }`, then ticks enabled adapters that have no
-/// pending named timers whose `next_tick_ns <= now_ns` with `timer_id: None`.
-priv fn dm_tick_adapters(
+/// Pops and delivers every due named adapter timer (`due_ns <= now_ns`) with
+/// `AdapterInput.Tick { timer_id: Some(timer_id) }`, recording all adapters that had a named timer.
+priv fn dm_tick_due_named_timers(
     mut state: DaemonState,
     now_ns: i64,
+    default_delay_ns: i64,
+    mut adapters_with_named: std.BTreeSet<str>,
 ) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
     fails { DaemonError }
 {
-    dm_sync_safety_profile_from_config(mut state)
     let ticked: u64 = 0u64
-    let default_delay_ns = dm_ms_to_ns(state.config.tick_interval_ms)
-    let adapters_with_named: std.BTreeSet<str> = std.BTreeSet.new<str>()
     let empty_timers: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
     let all_timers = std.mem.replace<Vec<DmAdapterTimer>>(mut state.scheduled_timers, move empty_timers)
     let due_timers: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
@@ -237,6 +253,38 @@ priv fn dm_tick_adapters(
             }
         }
     }
+    ticked
+}
+
+/// Pumps due named adapter timers (such as scheduled command confirmations) without triggering
+/// unrelated periodic `timer_id: None` adapter polls.
+priv fn dm_tick_due_adapter_timers(
+    mut state: DaemonState,
+    now_ns: i64,
+) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    dm_sync_safety_profile_from_config(mut state)
+    let default_delay_ns = dm_ms_to_ns(state.config.tick_interval_ms)
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    dm_tick_due_named_timers(mut state, now_ns, default_delay_ns, mut seen)?
+}
+
+/// Runs one scheduler pass: pops and delivers every due named adapter timer with
+/// `AdapterInput.Tick { timer_id: Some(timer_id) }`, then ticks enabled adapters that have no
+/// pending named timers whose `next_tick_ns <= now_ns` with `timer_id: None`.
+priv fn dm_tick_adapters(
+    mut state: DaemonState,
+    now_ns: i64,
+) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    dm_sync_safety_profile_from_config(mut state)
+    let default_delay_ns = dm_ms_to_ns(state.config.tick_interval_ms)
+    let adapters_with_named: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let ticked: u64 = dm_tick_due_named_timers(mut state, now_ns, default_delay_ns, mut adapters_with_named)?
 
     let count: u64 = state.adapters.len()
     for i in 0u64..count {
@@ -273,47 +321,54 @@ priv fn dm_dispatch_pending_queues(mut state: DaemonState, now_ns: i64)
     }
     let empty_facts: Vec<DmPendingBusFact> = Vec.new<DmPendingBusFact>()
     let facts = std.mem.replace<Vec<DmPendingBusFact>>(mut state.pending_bus_facts, move empty_facts)
-    for i in 0u64..facts.len() {
-        let bf = facts[i]
-        let targets: [str; 2] = ["adaptive_lighting", "sun"]
-        for t_idx in 0u64..2u64 {
-            let target_id = targets[t_idx]
-            if bf.source_id == target_id {
+    // Drain availability@1 in pass 0 so adaptive_lighting observes offline bulbs before switch@1/sun@1.
+    for pass in 0u64..2u64 {
+        for i in 0u64..facts.len() {
+            let bf = facts[i]
+            let is_avail = bf.schema == "availability@1"
+            if (pass == 0u64) != is_avail {
                 continue
             }
-            if target_id == "sun" {
-                let is_clock_tick = bf.schema == "clock.tick@1" || bf.schema == "clock_tick@1"
-                let is_trusted_clock = bf.source_id == "clock"
-                    || bf.source_id == "/adapters/clock"
-                    || bf.source_id == "wrathd:system"
-                if !is_clock_tick || !is_trusted_clock {
+            let targets: [str; 2] = ["adaptive_lighting", "sun"]
+            for t_idx in 0u64..2u64 {
+                let target_id = targets[t_idx]
+                if bf.source_id == target_id {
                     continue
                 }
-            }
-            if target_id == "adaptive_lighting"
-                && (bf.schema == "sun@1" || bf.schema == "sun.transition@1")
-                && bf.source_id != "sun"
-                && bf.source_id != "/adapters/sun"
-                && bf.source_id != "wrathd:system"
-            {
-                continue
-            }
-            let n_adapters: u64 = state.adapters.len()
-            for ai in 0u64..n_adapters {
-                if ai >= state.adapters.len() || state.adapters[ai].adapter_id != target_id || !state.adapters[ai].enabled {
+                if target_id == "sun" {
+                    let is_clock_tick = bf.schema == "clock.tick@1" || bf.schema == "clock_tick@1"
+                    let is_trusted_clock = bf.source_id == "clock"
+                        || bf.source_id == "/adapters/clock"
+                        || bf.source_id == "wrathd:system"
+                    if !is_clock_tick || !is_trusted_clock {
+                        continue
+                    }
+                }
+                if target_id == "adaptive_lighting"
+                    && (bf.schema == "sun@1" || bf.schema == "sun.transition@1")
+                    && bf.source_id != "sun"
+                    && bf.source_id != "/adapters/sun"
+                    && bf.source_id != "wrathd:system"
+                {
                     continue
                 }
-                let inp = wrath_adapters.AdapterInput.BusFact {
-                    path: bf.path.clone()
-                    schema: bf.schema.clone()
-                    payload_json: bf.payload_json.clone()
-                    timestamp_ns: bf.timestamp_ns
-                }
-                let res: Result<(), DaemonError> = try dm_deliver_adapter_reply_at(mut state, ai, inp, now_ns, 0u8)
-                match res {
-                    Result.Ok { .. } => {}
-                    Result.Err { error } => {
-                        dm_push_log(mut state, "warn", target_id, "BusFact delivery failed: ${std.text.show(error)}")
+                let n_adapters: u64 = state.adapters.len()
+                for ai in 0u64..n_adapters {
+                    if ai >= state.adapters.len() || state.adapters[ai].adapter_id != target_id || !state.adapters[ai].enabled {
+                        continue
+                    }
+                    let inp = wrath_adapters.AdapterInput.BusFact {
+                        path: bf.path.clone()
+                        schema: bf.schema.clone()
+                        payload_json: bf.payload_json.clone()
+                        timestamp_ns: bf.timestamp_ns
+                    }
+                    let res: Result<(), DaemonError> = try dm_deliver_adapter_reply_at(mut state, ai, inp, now_ns, 0u8)
+                    match res {
+                        Result.Ok { .. } => {}
+                        Result.Err { error } => {
+                            dm_push_log(mut state, "warn", target_id, "BusFact delivery failed: ${std.text.show(error)}")
+                        }
                     }
                 }
             }
@@ -350,15 +405,25 @@ priv fn dm_dispatch_pending_queues(mut state: DaemonState, now_ns: i64)
             }
             continue
         }
+        let .Some((eff_deadline_ms, active_dl_ns)) = dm_resolve_live_cmd_deadline(mut state, cmd, now_ns) else {
+            continue
+        }
+        let active_dl: Option<i64> = Option<i64>.Some(active_dl_ns)
         let raw_cmd_path = dm_unrewrite_adapter_path(state, cmd.adapter_id, cmd.path)
         let inp = wrath_adapters.AdapterInput.Command {
             correlation_id: cmd.correlation_id.clone()
             path: move raw_cmd_path
             schema: cmd.schema.clone()
             payload_json: cmd.payload_json.clone()
-            deadline_ms: cmd.deadline_ms
+            deadline_ms: eff_deadline_ms
         }
+        let prev_cid = state.active_cmd_cid.clone()
+        let prev_dl = state.active_cmd_deadline_ns
+        state.active_cmd_cid = cmd.correlation_id.clone()
+        state.active_cmd_deadline_ns = active_dl
         let res: Result<(), DaemonError> = try dm_deliver_adapter_reply(mut state, cmd.adapter_id, inp, now_ns, 0u8)
+        state.active_cmd_cid = move prev_cid
+        state.active_cmd_deadline_ns = prev_dl
         match res {
             Result.Ok { .. } => {}
             Result.Err { error } => {
@@ -661,8 +726,28 @@ priv fn dm_hap_handle_request_synced(
     state.homekit.current_pair_conn_id = 0u64
     dm_sync_homekit_api_state(mut state)
     match move res {
-        Result.Ok { value } => move value
+        Result.Ok { value } => {
+            if value.window_rejection is .Some(reason) {
+                dm_push_log(mut state, "warn", "homekit", dm_hap_window_rejection_message(reason))
+            }
+            move value
+        }
         Result.Err { error } => fail error
+    }
+}
+
+/// Returns the plain-English warning message for a rejected Apple Home Pair-Setup window check.
+priv fn dm_hap_window_rejection_message(reason: wrath_homekit.HapWindowRejection) -> str {
+    match reason {
+        wrath_homekit.HapWindowRejection.ClosedOrExpired => {
+            "Apple Home pairing was turned away because the pairing window is closed or expired; open it again in Settings or with wrath integrations apple-home --open"
+        }
+        wrath_homekit.HapWindowRejection.Reopened => {
+            "Apple Home pairing was turned away because the pairing window was reopened mid-pairing; try pairing again in the Home app"
+        }
+        wrath_homekit.HapWindowRejection.NoActiveHandshake => {
+            "Apple Home pairing was turned away because no pairing attempt was in progress on this connection; try pairing again in the Home app"
+        }
     }
 }
 

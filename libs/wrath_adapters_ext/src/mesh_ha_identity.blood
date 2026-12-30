@@ -1,0 +1,802 @@
+namespace wrath_adapters_ext
+
+priv const EM_HA_MAX_SYNC_EVENTS: u64 = 1024u64
+
+/// Binding from a stable Home Assistant identity key to its current wire `entity_id` and mounted path.
+@derive(std.Json)
+priv struct EmHaBinding {
+    key: str
+    entity_id: str
+    path: str
+}
+
+/// Event buffered while an HA bridge snapshot sync is in flight.
+@derive(std.Json)
+priv struct EmHaBufEvent {
+    id: u64
+    event_type: str
+    data_json: str
+}
+
+priv struct EmHaRename { old_id: str, new_id: str, reflected: bool }
+priv struct EmHaLastRename { id: str, idx: u64, vacated: bool }
+priv struct EmHaEnd { id: str, dest: Option<str> }
+priv struct EmHaHome { key: str, entity_id: str }
+priv struct EmHaSettled { key: str, dest: Option<str> }
+priv struct EmHaMove { old_key: str, next_key: str, entity_id: str }
+priv struct EmHaLifted { binding: EmHaBinding, next_key: str, entity_id: str }
+priv struct EmHaSortItem { order_key: str, entity_id: str, idx: u64 }
+
+priv fn em_ha_is_stable(key: str) -> bool {
+    std.text.starts_with(key, "uid:")
+}
+
+/// Escapes `%` and `:` in a `stable_ha_key` prefix slot so distinct tuples never collide.
+priv fn em_ha_escape_slot(part: str) -> str {
+    let pct: str = std.text.replace(part, "%", "%25")
+    std.text.replace(pct, ":", "%3A")
+}
+
+priv fn em_ha_domain_of(ha_id: str) -> str {
+    let parts: Vec<str> = std.text.split(ha_id, ".")
+    if parts.len() >= 2u64 { parts[0u64].clone() } else { "ha" }
+}
+
+priv fn em_ha_find_reg(regs: Vec<EmHaReg>, ha_id: str) -> Option<u64> {
+    for i in 0u64..regs.len() {
+        if regs[i].entity_id == ha_id { return .Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn em_ha_stable_key_reg(ha_id: str, reg: EmHaReg) -> str {
+    let uid: str = std.text.trim(reg.unique_id)
+    if uid.len() == 0u64 { return "id:$ha_id" }
+    let plat: str = std.text.trim(reg.platform)
+    let dom: str = em_ha_domain_of(ha_id)
+    "uid:${em_ha_escape_slot(dom)}:${em_ha_escape_slot(plat)}:$uid"
+}
+
+/// Computes `uid:<esc(domain)>:<esc(platform)>:<uid>` (keeping empty platform slot) or `id:<entity_id>`.
+priv fn em_ha_stable_key(ha_id: str, regs: Vec<EmHaReg>) -> str {
+    if em_ha_find_reg(regs, ha_id) is .Some(i) {
+        return em_ha_stable_key_reg(ha_id, regs[i])
+    }
+    "id:$ha_id"
+}
+
+/// Computes the legacy sync ordering key so initial-mount collision suffixes stay order-stable.
+priv fn em_ha_sync_order_key(ha_id: str, regs: Vec<EmHaReg>) -> str {
+    if em_ha_find_reg(regs, ha_id) is .Some(i) {
+        let uid: str = std.text.trim(regs[i].unique_id)
+        if uid.len() > 0u64 {
+            let plat: str = std.text.trim(regs[i].platform)
+            let scope: str = if plat.len() > 0u64 { plat } else { em_ha_domain_of(ha_id) }
+            return "uid:$scope:$uid"
+        }
+    }
+    "id:$ha_id"
+}
+
+/// Parses a same-domain `entity_registry_updated` rename (`action == "update"`, `old_entity_id != entity_id`).
+priv fn em_ha_parse_rename(data: std.json.Value) -> Option<(str, str)> {
+    let action: str = em_str_or(em_vs(data, "action"), "")
+    if action != "update" { return Option<(str, str)>.None }
+    let new_id: str = em_str_or(em_vs(data, "entity_id"), "")
+    let old_id: str = em_str_or(em_vs(data, "old_entity_id"), "")
+    if old_id.len() == 0u64 || new_id.len() == 0u64 || old_id == new_id {
+        return Option<(str, str)>.None
+    }
+    let op: Vec<str> = std.text.split(old_id, ".")
+    let np: Vec<str> = std.text.split(new_id, ".")
+    if op.len() < 2u64 || np.len() < 2u64 || op[0u64] != np[0u64] {
+        return Option<(str, str)>.None
+    }
+    .Some((old_id, new_id))
+}
+
+priv fn em_ha_reset_sync(mut st: EmHaState) {
+    st.req_config_id = 0u64
+    st.req_areas_id = 0u64
+    st.req_devices_id = 0u64
+    st.req_entities_id = 0u64
+    st.req_states_id = 0u64
+    st.req_sub_id = 0u64
+    st.req_reg_sub_id = 0u64
+    st.syncing = false
+    st.sync_reflected = 0u64
+    st.sync_reg_fresh = false
+    st.sync_states_json = ""
+    st.sync_events = []
+}
+
+/// Starts an authenticated HA sync: subscribes to `state_changed` and `entity_registry_updated`
+/// before requesting the registry and state snapshot so renames during sync are buffered.
+priv fn em_ha_sync(mut st: EmHaState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    st.connected = true
+    st.authed = true
+    st.auth_pending = false
+    st.ping_pending = false
+    st.ping_id = 0u64
+    let bs: wrath_sdk.BackoffState = wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+    st.backoff_attempt = bs.attempt
+    st.backoff_ms = bs.current_ms
+    let base: u64 = if st.next_id > 0u64 { st.next_id } else { 1u64 }
+    st.req_sub_id = base
+    st.req_reg_sub_id = base + 1u64
+    st.req_config_id = base + 2u64
+    st.req_areas_id = base + 3u64
+    st.req_devices_id = base + 4u64
+    st.req_entities_id = base + 5u64
+    st.req_states_id = base + 6u64
+    st.next_id = base + 7u64
+    st.syncing = true
+    st.sync_reflected = 0u64
+    st.sync_reg_fresh = false
+    st.sync_states_json = ""
+    st.sync_events = []
+    em_ha_tx(mut fx, std.json.encode(EmHaSub { id: st.req_sub_id, kind: "subscribe_events", event_type: "state_changed" }))
+    em_ha_tx(mut fx, std.json.encode(EmHaSub { id: st.req_reg_sub_id, kind: "subscribe_events", event_type: "entity_registry_updated" }))
+    em_ha_tx(mut fx, std.json.encode(EmHaMsg { id: st.req_config_id, kind: "get_config" }))
+    em_ha_tx(mut fx, std.json.encode(EmHaMsg { id: st.req_areas_id, kind: "config/area_registry/list" }))
+    em_ha_tx(mut fx, std.json.encode(EmHaMsg { id: st.req_devices_id, kind: "config/device_registry/list" }))
+    em_ha_tx(mut fx, std.json.encode(EmHaMsg { id: st.req_entities_id, kind: "config/entity_registry/list" }))
+    em_ha_tx(mut fx, std.json.encode(EmHaMsg { id: st.req_states_id, kind: "get_states" }))
+    st.subscribed = true
+    fx.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: "ha_ping", delay_ms: EM_HA_PING_MS })
+}
+
+priv fn em_ha_find_binding(bs: Vec<EmHaBinding>, key: str) -> Option<u64> {
+    for i in 0u64..bs.len() {
+        if bs[i].key == key { return .Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn em_ha_find_binding_by_eid(bs: Vec<EmHaBinding>, eid: str) -> Option<u64> {
+    for i in 0u64..bs.len() {
+        if bs[i].entity_id == eid { return .Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn em_ha_key_for(bs: Vec<EmHaBinding>, eid: str) -> Option<str> {
+    if em_ha_find_binding_by_eid(bs, eid) is .Some(i) {
+        return .Some(bs[i].key.clone())
+    }
+    Option<str>.None
+}
+
+/// Backfills bindings for entities restored from older persisted `EmHaState` JSON.
+priv fn em_ha_ensure_bindings(mut st: EmHaState) {
+    for i in 0u64..st.entities.len() {
+        let eid: str = st.entities[i].ext_id.clone()
+        if em_ha_find_binding_by_eid(st.bindings, eid) is .None {
+            let key: str = em_ha_stable_key(eid, st.reg_entries)
+            st.bindings.push(EmHaBinding { key: key, entity_id: eid, path: st.entities[i].path.clone() })
+        }
+    }
+}
+
+/// Removes the binding and mounted entity for `ha_id`, emitting `UnmountDevice` when present.
+priv fn em_ha_retire(mut st: EmHaState, mut fx: Vec<wrath_adapters.AdapterEffect>, ha_id: str) {
+    let bi: u64 = 0u64
+    while bi < st.bindings.len() {
+        if st.bindings[bi].entity_id == ha_id {
+            let _ = st.bindings.try_remove(bi)
+        } else {
+            bi += 1u64
+        }
+    }
+    let ei: u64 = 0u64
+    while ei < st.entities.len() {
+        if st.entities[ei].ext_id == ha_id {
+            let p: str = st.entities[ei].path.clone()
+            let _ = st.entities.try_remove(ei)
+            fx.push(wrath_adapters.AdapterEffect.UnmountDevice { path: p })
+        } else {
+            ei += 1u64
+        }
+    }
+}
+
+priv fn em_ha_end_get(ends: Vec<EmHaEnd>, id: str) -> Option<u64> {
+    for i in 0u64..ends.len() {
+        if ends[i].id == id { return .Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn em_ha_end_set(mut ends: Vec<EmHaEnd>, id: str, dest: Option<str>) {
+    let dc: Option<str> = match dest { .Some(s) => .Some(s.clone()), .None => Option<str>.None }
+    if em_ha_end_get(ends, id) is .Some(i) {
+        ends[i].dest = move dc
+    } else {
+        ends.push(EmHaEnd { id: id.clone(), dest: move dc })
+    }
+}
+
+priv fn em_ha_build_homes(regs: Vec<EmHaReg>) -> Vec<EmHaHome> {
+    let homes: Vec<EmHaHome> = []
+    for i in 0u64..regs.len() {
+        let eid: str = regs[i].entity_id.clone()
+        let key: str = em_ha_stable_key_reg(eid, regs[i])
+        if em_ha_is_stable(key) {
+            let found: bool = false
+            for hi in 0u64..homes.len() {
+                if homes[hi].key == key {
+                    if std.text.cmp(eid, homes[hi].entity_id) == std.Ordering.Less {
+                        homes[hi].entity_id = eid.clone()
+                    }
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                homes.push(EmHaHome { key: key, entity_id: eid })
+            }
+        }
+    }
+    homes
+}
+
+priv fn em_ha_home_get(homes: Vec<EmHaHome>, key: str) -> Option<str> {
+    for i in 0u64..homes.len() {
+        if homes[i].key == key { return .Some(homes[i].entity_id.clone()) }
+    }
+    Option<str>.None
+}
+
+priv fn em_ha_reg_filtered(st: EmHaState, ha_id: str) -> bool {
+    if st.include_diagnostics { return false }
+    if em_ha_find_reg(st.reg_entries, ha_id) is .Some(i) {
+        return st.reg_entries[i].hidden || st.reg_entries[i].diagnostic
+    }
+    false
+}
+
+priv fn em_ha_settled_has(settled: Vec<EmHaSettled>, key: str) -> bool {
+    for i in 0u64..settled.len() {
+        if settled[i].key == key { return true }
+    }
+    false
+}
+
+priv fn em_ha_remove_reg(mut regs: Vec<EmHaReg>, ha_id: str) -> Option<EmHaReg> {
+    let i: u64 = 0u64
+    while i < regs.len() {
+        if regs[i].entity_id == ha_id {
+            let item: EmHaReg = regs[i].clone()
+            let _ = regs.try_remove(i)
+            return .Some(move item)
+        }
+        i += 1u64
+    }
+    Option<EmHaReg>.None
+}
+
+/// Reseats bindings and their mounted `EmEntity.ext_id` values simultaneously so mounts can swap wire IDs.
+priv fn em_ha_reseat(mut st: EmHaState, moves: Vec<EmHaMove>) {
+    let lifted: Vec<EmHaLifted> = []
+    for i in 0u64..moves.len() {
+        if em_ha_find_binding(st.bindings, moves[i].old_key) is .Some(bi) {
+            let b: EmHaBinding = st.bindings[bi].clone()
+            let _ = st.bindings.try_remove(bi)
+            lifted.push(EmHaLifted {
+                binding: move b
+                next_key: moves[i].next_key.clone()
+                entity_id: moves[i].entity_id.clone()
+            })
+        }
+    }
+    for i in 0u64..lifted.len() {
+        let p: str = lifted[i].binding.path.clone()
+        let nk: str = lifted[i].next_key.clone()
+        let to: str = lifted[i].entity_id.clone()
+        if em_find_ent(st.entities, p) is .Some(ei) {
+            st.entities[ei].ext_id = to.clone()
+        }
+        st.bindings.push(EmHaBinding { key: nk, entity_id: to, path: p })
+    }
+}
+
+/// Applies a sequence of same-domain renames: updates unreflected registry entries, retires
+/// displaced/gone mounts, and reseats surviving mounts onto their new wire IDs.
+priv fn em_ha_carry_out_renames(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    renames: Vec<EmHaRename>,
+) {
+    em_ha_ensure_bindings(mut st)
+    for i in 0u64..renames.len() {
+        if !renames[i].reflected {
+            let _ = em_ha_remove_reg(mut st.reg_entries, renames[i].new_id)
+            if em_ha_remove_reg(mut st.reg_entries, renames[i].old_id) is .Some(item) {
+                let moved: EmHaReg = item.clone()
+                moved.entity_id = renames[i].new_id.clone()
+                st.reg_entries.push(move moved)
+            }
+        }
+    }
+    let ends: Vec<EmHaEnd> = []
+    let ri: u64 = renames.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let old_id: str = renames[ri].old_id.clone()
+        let new_id: str = renames[ri].new_id.clone()
+        let end: Option<str> = if em_ha_end_get(ends, new_id) is .Some(ei) {
+            match ends[ei].dest { .Some(s) => .Some(s.clone()), .None => Option<str>.None }
+        } else {
+            .Some(new_id.clone())
+        }
+        em_ha_end_set(mut ends, new_id, Option<str>.None)
+        em_ha_end_set(mut ends, old_id, end)
+    }
+    let pending: Vec<str> = []
+    for i in 0u64..ends.len() {
+        let hid: str = ends[i].id.clone()
+        if em_ha_key_for(st.bindings, hid) is .Some(bk) {
+            pending.push(bk)
+        }
+        let key: str = em_ha_stable_key(hid, st.reg_entries)
+        if em_ha_is_stable(key) && (em_ha_find_binding(st.bindings, key) is .Some(_)) {
+            pending.push(key)
+        }
+    }
+    if pending.len() == 0u64 { return }
+    let homes: Vec<EmHaHome> = em_ha_build_homes(st.reg_entries)
+    let settled: Vec<EmHaSettled> = []
+    while pending.len() > 0u64 {
+        let last_i: u64 = pending.len() - 1u64
+        let key: str = pending[last_i].clone()
+        let _ = pending.try_remove(last_i)
+        if em_ha_settled_has(settled, key) { continue }
+        let .Some(bi) = em_ha_find_binding(st.bindings, key) else { continue }
+        let cur_eid: str = st.bindings[bi].entity_id.clone()
+        let dest: Option<str> = if em_ha_is_stable(key) {
+            em_ha_home_get(homes, key)
+        } else if em_ha_end_get(ends, cur_eid) is .Some(ei) {
+            if ends[ei].dest is .Some(d) {
+                let owner: str = em_ha_stable_key(d, st.reg_entries)
+                if !em_ha_is_stable(owner) || (em_ha_find_binding(st.bindings, owner) is .None) {
+                    .Some(d.clone())
+                } else {
+                    Option<str>.None
+                }
+            } else {
+                Option<str>.None
+            }
+        } else {
+            Option<str>.None
+        }
+        if dest is .Some(to) {
+            if em_ha_key_for(st.bindings, to) is .Some(occ) {
+                pending.push(occ)
+            }
+        }
+        settled.push(EmHaSettled { key: key, dest: move dest })
+    }
+    let moves: Vec<EmHaMove> = []
+    let gone: Vec<str> = []
+    for i in 0u64..settled.len() {
+        let k: str = settled[i].key.clone()
+        match settled[i].dest {
+            .Some(to) => {
+                let nk: str = em_ha_stable_key(to, st.reg_entries)
+                moves.push(EmHaMove { old_key: k, next_key: nk, entity_id: to.clone() })
+            }
+            .None => {
+                if em_ha_find_binding(st.bindings, k) is .Some(bi) {
+                    gone.push(st.bindings[bi].entity_id.clone())
+                }
+            }
+        }
+    }
+    gone.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    for i in 0u64..gone.len() {
+        em_ha_retire(mut st, mut fx, gone[i])
+    }
+    em_ha_reseat(mut st, moves)
+}
+
+priv fn em_ha_is_reg_event(st: EmHaState, id: u64, ety: str) -> bool {
+    ety == "entity_registry_updated" && (st.req_reg_sub_id == 0u64 || id == st.req_reg_sub_id)
+}
+
+priv fn em_ha_last_set(mut last: Vec<EmHaLastRename>, id: str, idx: u64, vacated: bool) {
+    for i in 0u64..last.len() {
+        if last[i].id == id {
+            last[i].idx = idx
+            last[i].vacated = vacated
+            return
+        }
+    }
+    last.push(EmHaLastRename { id: id.clone(), idx: idx, vacated: vacated })
+}
+
+priv fn em_ha_last_find(last: Vec<EmHaLastRename>, id: str) -> Option<u64> {
+    for i in 0u64..last.len() {
+        if last[i].id == id { return .Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn em_ha_try_decode_json(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Settles renames buffered during sync (the first `reflected` events predate a fresh registry)
+/// and returns remaining events to replay, dropping stale and vacated-removal `state_changed` events.
+priv fn em_ha_settle_renames(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    move events: Vec<EmHaBufEvent>,
+    reflected: u64,
+) -> Vec<EmHaBufEvent> {
+    let renames: Vec<EmHaRename> = []
+    let last: Vec<EmHaLastRename> = []
+    for i in 0u64..events.len() {
+        if !em_ha_is_reg_event(st, events[i].id, events[i].event_type) { continue }
+        let .Some(dv) = em_ha_try_decode_json(events[i].data_json) else { continue }
+        match em_ha_parse_rename(dv) {
+            .Some((old_id, new_id)) => {
+                em_ha_last_set(mut last, old_id, i, true)
+                em_ha_last_set(mut last, new_id, i, false)
+                renames.push(EmHaRename { old_id: old_id, new_id: new_id, reflected: i < reflected })
+            }
+            .None => {}
+        }
+    }
+    if renames.len() == 0u64 { return events }
+    em_ha_carry_out_renames(mut st, mut fx, renames)
+    let kept: Vec<EmHaBufEvent> = []
+    for i in 0u64..events.len() {
+        let ev_id: u64 = events[i].id
+        let ety: str = events[i].event_type.clone()
+        if em_ha_is_reg_event(st, ev_id, ety) { continue }
+        let is_state: bool = (ety == "state_changed" || ety.len() == 0u64) && (st.req_sub_id == 0u64 || ev_id == st.req_sub_id)
+        let keep: bool = true
+        if is_state {
+            if em_ha_try_decode_json(events[i].data_json) is .Some(dv) {
+                let cid: str = em_str_or(em_vs(dv, "entity_id"), "")
+                if cid.len() == 0u64 {
+                    if em_get(dv, "new_state") is .Some(ns) {
+                        cid = em_str_or(em_vs(ns, "entity_id"), "")
+                    }
+                }
+                if cid.len() > 0u64 {
+                    if em_ha_last_find(last, cid) is .Some(li) {
+                        if i < last[li].idx {
+                            keep = false
+                        } else {
+                            let was_vac: bool = last[li].vacated
+                            last[li].vacated = false
+                            let is_live: bool = if em_get(dv, "new_state") is .Some(ns) {
+                                ns is std.json.Value.Object { .. }
+                            } else {
+                                false
+                            }
+                            if was_vac && !is_live { keep = false }
+                        }
+                    }
+                }
+            }
+        }
+        if keep {
+            kept.push(events[i].clone())
+        }
+    }
+    kept
+}
+
+/// Resolves an entity's mounted path via `stable_ha_key`, reseating on rename or mounting when new.
+priv fn em_ha_resolve_or_mount(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    eid: str,
+    dom: str,
+    dcls: str,
+    unit: str,
+    reg_name: str,
+    attrs: std.json.Value,
+    cand_path: str,
+    move sc: EmSchemaSet,
+) -> str {
+    em_ha_ensure_bindings(mut st)
+    let key: str = em_ha_stable_key(eid, st.reg_entries)
+    if em_ha_find_binding(st.bindings, key) is .Some(bi) {
+        let old_eid: str = st.bindings[bi].entity_id.clone()
+        let bpath: str = st.bindings[bi].path.clone()
+        if old_eid != eid {
+            if em_ha_find_binding_by_eid(st.bindings, eid) is .Some(_) {
+                em_ha_retire(mut st, mut fx, eid)
+            }
+            if em_ha_find_binding(st.bindings, key) is .Some(bi2) {
+                st.bindings[bi2].entity_id = eid.clone()
+            }
+            if em_find_ent(st.entities, bpath) is .Some(ei) {
+                st.entities[ei].ext_id = eid.clone()
+            }
+        }
+        return bpath
+    }
+    if em_ha_find_ext(st.entities, eid) is .Some(eidx) {
+        let replace: bool = if em_ha_find_binding_by_eid(st.bindings, eid) is .Some(bi) {
+            em_ha_is_stable(st.bindings[bi].key) && st.bindings[bi].key != key
+        } else {
+            false
+        }
+        if replace {
+            em_ha_retire(mut st, mut fx, eid)
+        } else {
+            if em_ha_find_binding_by_eid(st.bindings, eid) is .Some(bi) {
+                st.bindings[bi].key = key
+            }
+            return st.entities[eidx].path.clone()
+        }
+    }
+    let path: str = cand_path.clone()
+    let n: u64 = 2u64
+    let lim: u64 = st.entities.len() + 8u64
+    while (em_find_ent(st.entities, path) is .Some(_)) && n <= lim {
+        path = "${cand_path}_${em_u64_str(n)}"
+        n += 1u64
+    }
+    let fb_name: str = if reg_name.len() > 0u64 { reg_name.clone() } else { eid.clone() }
+    let lbl: str = em_disambiguate(em_str_or(em_vs(attrs, "friendly_name"), fb_name), eid, mut st.used_names)
+    let hint: str = sc.hint.clone()
+    em_mount(mut fx, path, lbl, sc.em, sc.ac, sc.crit, sc.prot)
+    em_emit(mut fx, path, "name@1", em_name_json(lbl))
+    let EmSchemaSet { em, ac, .. } = move sc
+    st.entities.push(EmEntity {
+        ext_id: eid.clone()
+        key: 0u32
+        kind: dom.clone()
+        hint: hint
+        path: path.clone()
+        display_name: lbl
+        emitted: move em
+        accepted: move ac
+        options: []
+        meta_u64: 0u64
+        has_bounds: false
+        min_val: 0.0f64
+        max_val: 0.0f64
+        unit: unit.clone()
+        device_class: dcls.clone()
+    })
+    st.bindings.push(EmHaBinding { key: key, entity_id: eid.clone(), path: path.clone() })
+    path
+}
+
+/// Applies one live or replayed HA event payload (`state_changed` or `entity_registry_updated`).
+priv fn em_ha_apply_event_data(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    id: u64,
+    ety: str,
+    dv: std.json.Value,
+) {
+    if em_ha_is_reg_event(st, id, ety) {
+        match em_ha_parse_rename(dv) {
+            .Some((old_id, new_id)) => {
+                em_ha_carry_out_renames(mut st, mut fx, [EmHaRename { old_id: old_id, new_id: new_id, reflected: false }])
+            }
+            .None => {}
+        }
+        return
+    }
+    if (ety == "state_changed" || ety.len() == 0u64) && (st.req_sub_id == 0u64 || id == st.req_sub_id) {
+        if em_get(dv, "new_state") is .Some(ns) {
+            if ns is std.json.Value.Object { .. } {
+                em_ha_ingest(mut st, mut fx, ns, true)
+            } else if ns is std.json.Value.Null {
+                let eid: str = em_str_or(em_vs(dv, "entity_id"), "")
+                if eid.len() > 0u64 { em_ha_retire(mut st, mut fx, eid) }
+            }
+        }
+    }
+}
+
+/// Handles an inbound HA `event` message, buffering it while snapshot sync is in flight.
+priv fn em_ha_handle_event(mut st: EmHaState, mut fx: Vec<wrath_adapters.AdapterEffect>, msg: std.json.Value) {
+    let .Some(ev) = em_get(msg, "event") else { return }
+    let .Some(dv) = em_get(ev, "data") else { return }
+    let id: u64 = em_vu(msg, "id") ?? 0u64
+    let ety: str = em_str_or(em_vs(ev, "event_type"), "")
+    if st.syncing {
+        if st.sync_events.len() >= EM_HA_MAX_SYNC_EVENTS {
+            em_ha_reconnect(mut st, mut fx, "sync event buffer overflow")
+            return
+        }
+        st.sync_events.push(EmHaBufEvent { id: id, event_type: ety, data_json: std.json.encode(dv) })
+        return
+    }
+    em_ha_apply_event_data(mut st, mut fx, id, ety, dv)
+}
+
+/// Ingests a `get_states` list snapshot sorted by `em_ha_sync_order_key` for stable mount suffixes.
+priv fn em_ha_ingest_states(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    rv: std.json.Value,
+) {
+    if rv is std.json.Value.List { items } {
+        let order: Vec<EmHaSortItem> = Vec.with_capacity<EmHaSortItem>(items.len())
+        for i in 0u64..items.len() {
+            let eid: str = em_str_or(em_vs(items.get(i), "entity_id"), "")
+            let okey: str = em_ha_sync_order_key(eid, st.reg_entries)
+            order.push(EmHaSortItem { order_key: okey, entity_id: eid, idx: i })
+        }
+        order.sort_by(|a: EmHaSortItem, b: EmHaSortItem| -> std.Ordering {
+            let c: std.Ordering = std.text.cmp(a.order_key, b.order_key)
+            if c == std.Ordering.Equal { std.text.cmp(a.entity_id, b.entity_id) } else { c }
+        })
+        for k in 0u64..order.len() {
+            em_ha_ingest(mut st, mut fx, items.get(order[k].idx), false)
+        }
+    }
+}
+
+/// Reconciles all existing bindings against the fresh entity registry independently of state
+/// filtering, retiring stale or filtered bindings and reseating moved stable identities together.
+priv fn em_ha_reconcile_registry(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+) {
+    em_ha_ensure_bindings(mut st)
+    if st.bindings.len() == 0u64 { return }
+    let homes: Vec<EmHaHome> = em_ha_build_homes(st.reg_entries)
+    let moves: Vec<EmHaMove> = []
+    let gone: Vec<str> = []
+    for i in 0u64..st.bindings.len() {
+        let key: str = st.bindings[i].key.clone()
+        let eid: str = st.bindings[i].entity_id.clone()
+        if em_ha_is_stable(key) {
+            match em_ha_home_get(homes, key) {
+                .Some(to) => {
+                    if em_ha_reg_filtered(st, to) {
+                        gone.push(eid)
+                    } else if to != eid {
+                        let nk: str = key.clone()
+                        moves.push(EmHaMove { old_key: key, next_key: nk, entity_id: to.clone() })
+                    }
+                }
+                .None => {
+                    gone.push(eid)
+                }
+            }
+        } else if em_ha_reg_filtered(st, eid) {
+            gone.push(eid)
+        } else {
+            let owner: str = em_ha_stable_key(eid, st.reg_entries)
+            if em_ha_is_stable(owner) && (em_ha_find_binding(st.bindings, owner) is .Some(_)) {
+                gone.push(eid)
+            }
+        }
+    }
+    gone.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    for i in 0u64..gone.len() {
+        em_ha_retire(mut st, mut fx, gone[i])
+    }
+    if moves.len() > 0u64 {
+        em_ha_reseat(mut st, moves)
+    }
+}
+
+/// Settles an in-flight sync once both a fresh entity registry and a `get_states` list have arrived.
+priv fn em_ha_finish_sync(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    states_val: std.json.Value,
+) {
+    let reflected: u64 = st.sync_reflected
+    let buf: Vec<EmHaBufEvent> = []
+    for i in 0u64..st.sync_events.len() { buf.push(st.sync_events[i].clone()) }
+    st.sync_events = []
+    st.syncing = false
+    st.sync_reflected = 0u64
+    st.sync_reg_fresh = false
+    st.sync_states_json = ""
+    let replay: Vec<EmHaBufEvent> = em_ha_settle_renames(mut st, mut fx, move buf, reflected)
+    em_ha_reconcile_registry(mut st, mut fx)
+    em_ha_ingest_states(mut st, mut fx, states_val)
+    for i in 0u64..replay.len() {
+        if em_ha_try_decode_json(replay[i].data_json) is .Some(dv) {
+            em_ha_apply_event_data(mut st, mut fx, replay[i].id, replay[i].event_type, dv)
+        }
+    }
+}
+
+/// Handles `config/entity_registry/list`, subscription acks, and `get_states` replies.
+/// Both the entity registry and `get_states` must succeed before `syncing` clears and commands reopen.
+priv fn em_ha_handle_sync_tail(
+    mut st: EmHaState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    rid: u64,
+    ok: bool,
+    msg: std.json.Value,
+) {
+    if rid != 0u64 && rid == st.req_entities_id {
+        if !st.syncing { return }
+        if ok {
+            if em_get(msg, "result") is .Some(rv) {
+                if rv is std.json.Value.List { items } {
+                    let next: Vec<EmHaReg> = []
+                    for i in 0u64..items.len() {
+                        let it: std.json.Value = items.get(i)
+                        let eid: str = em_str_or(em_vs(it, "entity_id"), "")
+                        if eid.len() > 0u64 {
+                            let hidden: bool = em_str_or(em_vs(it, "hidden_by"), "").len() > 0u64
+                            let cat: str = std.text.ascii_lower_str(em_str_or(em_vs(it, "entity_category"), ""))
+                            let diag: bool = cat == "diagnostic" || cat == "config"
+                            let nm: str = em_str_or(em_vs(it, "name"), em_str_or(em_vs(it, "original_name"), ""))
+                            next.push(EmHaReg {
+                                entity_id: eid
+                                unique_id: em_str_or(em_vs(it, "unique_id"), "")
+                                area_id: em_str_or(em_vs(it, "area_id"), "")
+                                device_id: em_str_or(em_vs(it, "device_id"), "")
+                                hidden: hidden
+                                diagnostic: diag
+                                name: nm
+                                platform: em_str_or(em_vs(it, "platform"), "")
+                            })
+                        }
+                    }
+                    em_ha_ensure_bindings(mut st)
+                    st.reg_entries = move next
+                    st.sync_reg_fresh = true
+                    st.sync_reflected = st.sync_events.len()
+                    if st.sync_states_json.len() > 0u64 {
+                        let raw_states: str = st.sync_states_json.clone()
+                        st.sync_states_json = ""
+                        if em_ha_try_decode_json(raw_states) is .Some(sv) {
+                            if sv is std.json.Value.List { .. } {
+                                em_ha_finish_sync(mut st, mut fx, sv)
+                                return
+                            }
+                        }
+                        em_ha_reconnect(mut st, mut fx, "sync get_states invalid")
+                    }
+                    return
+                }
+            }
+        }
+        em_ha_reconnect(mut st, mut fx, "sync entity_registry failed")
+        return
+    }
+    if rid != 0u64 && rid == st.req_sub_id {
+        if !ok { fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "ha_bridge subscribe_events failed" }) }
+        return
+    }
+    if rid != 0u64 && rid == st.req_reg_sub_id {
+        if !ok { fx.push(wrath_adapters.AdapterEffect.Log { level: "debug", message: "ha_bridge entity_registry_updated unavailable" }) }
+        return
+    }
+    if rid == st.req_states_id || st.req_states_id == 0u64 {
+        let was_syncing: bool = st.syncing
+        if ok {
+            if em_get(msg, "result") is .Some(rv) {
+                if rv is std.json.Value.List { .. } {
+                    if was_syncing {
+                        if !st.sync_reg_fresh {
+                            st.sync_states_json = std.json.encode(rv)
+                            return
+                        }
+                        em_ha_finish_sync(mut st, mut fx, rv)
+                        return
+                    }
+                    em_ha_ingest_states(mut st, mut fx, rv)
+                    return
+                }
+            }
+        }
+        if was_syncing {
+            em_ha_reconnect(mut st, mut fx, "sync get_states failed")
+        }
+    }
+}

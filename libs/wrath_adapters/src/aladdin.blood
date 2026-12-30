@@ -42,6 +42,7 @@ priv enum AalAction {
 priv struct AalExtraState {
     pub pending_target: Option<AalAction>
     pub pending_started_ns: i64
+    pub pending_deadline_ns: Option<i64>
     pub pending_rejected: bool
     pub startup_grace_secs: u64
     pub confirm_timeout_secs: u64
@@ -65,6 +66,7 @@ priv fn aal_default_extra() -> AalExtraState {
     AalExtraState {
         pending_target: Option<AalAction>.None
         pending_started_ns: 0i64
+        pending_deadline_ns: Option<i64>.None
         pending_rejected: false
         startup_grace_secs: AAL_DEFAULT_STARTUP_GRACE_SECS
         confirm_timeout_secs: AAL_DEFAULT_CONFIRM_TIMEOUT_SECS
@@ -877,6 +879,7 @@ priv fn aal_encode_state(state: AladdinState, extra: AalExtraState) -> str {
         w.field_null("_pending_target")
     }
     w.field_i64("_pending_started_ns", extra.pending_started_ns)
+    if extra.pending_deadline_ns is .Some(dl) { w.field_i64("_pending_deadline_ns", dl) }
     w.field_bool("_pending_rejected", extra.pending_rejected)
     w.field_u64("_startup_grace_secs", extra.startup_grace_secs)
     w.field_u64("_confirm_timeout_secs", extra.confirm_timeout_secs)
@@ -932,6 +935,14 @@ priv fn aal_decode_extra_state(state_json: str) -> AalExtraState fails { Adapter
                 fail AdapterError.InvalidState { detail: "AladdinState _pending_started_ns must be an integer" }
             }
             extra.pending_started_ns = sn
+        }
+    }
+    if aal_obj_get(doc, "_pending_deadline_ns") is .Some(dv) {
+        if !(dv is std.json.Value.Null) {
+            let .Some(dn) = dv.as_i64() else {
+                fail AdapterError.InvalidState { detail: "AladdinState _pending_deadline_ns must be an integer" }
+            }
+            extra.pending_deadline_ns = .Some(dn)
         }
     }
     if aal_obj_get(doc, "_pending_rejected") is .Some(rv) {
@@ -1467,67 +1478,6 @@ priv fn aal_decode_mobile_poll(doc: std.json.Value) -> AalPollDecode fails { Ada
     }
 }
 
-/// Encodes a JSON response payload for command outcomes without echoing raw vendor bodies.
-priv fn aal_err_respond_json(code: str, fault_opt: Option<str>, status_opt: Option<u16>, poll_only_opt: Option<bool>) -> str {
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("error", code)
-    if fault_opt is .Some(f) { w.field_str("fault", f) }
-    if status_opt is .Some(st) { w.field_u64("status", st.to_u64()) }
-    if poll_only_opt is .Some(po) { w.field_bool("poll_only", po) }
-    w.field_bool("confirmed", false)
-    w.end_object()
-    w.finish()
-}
-
-/// Encodes a confirmed cover state response JSON payload.
-priv fn aal_ok_respond_json(state_word: str) -> str {
-    let w: std.json.Writer = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("state", state_word)
-    w.field_bool("confirmed", true)
-    w.end_object()
-    w.finish()
-}
-
-/// Clears any pending command tracking fields on `state` and `extra`.
-priv fn aal_clear_pending(mut state: AladdinState, mut extra: AalExtraState) {
-    state.pending_corr_id = Option<str>.None
-    state.pending_door_id = Option<str>.None
-    state.pending_poll_only = false
-    extra.pending_target = Option<AalAction>.None
-    extra.pending_started_ns = 0i64
-    extra.pending_rejected = false
-}
-
-/// Fails and clears a pending command if its confirmation window has elapsed; returns true if timed out.
-priv fn aal_fail_if_timed_out(
-    mut state: AladdinState,
-    mut extra: AalExtraState,
-    now_ns: i64,
-    mut effects: Vec<AdapterEffect>,
-) -> bool {
-    let corr_id: str = match state.pending_corr_id {
-        .Some(s) => s.clone()
-        .None => return false
-    }
-    let elapsed_ms: u64 = aal_elapsed_ms(extra.pending_started_ns, now_ns)
-    let timeout_ms: u64 = aal_sat_mul_u64(extra.confirm_timeout_secs, 1000u64)
-    if elapsed_ms <= timeout_ms { return false }
-    let was_poll_only: bool = state.pending_poll_only
-    aal_clear_pending(mut state, mut extra)
-    effects.push(AdapterEffect.Respond {
-        correlation_id: move corr_id
-        ok: false
-        payload_json: aal_err_respond_json(
-            "confirmation_timeout",
-            Option<str>.None,
-            Option<u16>.None,
-            .Some(was_poll_only),
-        )
-    })
-    true
-}
 
 /// Handles an `HttpReply` for a `cmd:<correlation_id>` request.
 priv fn aal_handle_command_reply(
@@ -1556,18 +1506,21 @@ priv fn aal_handle_command_reply(
             level: "warn"
             message: "aladdin command received HTTP 400; switching to poll-only without resending"
         })
+        if !already_poll_only && now_ns > extra.pending_started_ns {
+            extra.pending_started_ns = now_ns
+        }
+        if aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) {
+            return
+        }
         if !already_poll_only {
-            if now_ns > extra.pending_started_ns {
-                extra.pending_started_ns = now_ns
-            }
             effects.push(AdapterEffect.HttpCall {
                 req_id: AAL_REQ_CONFIRM
-                req: aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+                req: aal_build_confirm_req(state, extra, now_ns)
             })
         }
         effects.push(AdapterEffect.ScheduleTimer {
             timer_id: AAL_TIMER_CONFIRM
-            delay_ms: extra.confirm_poll_interval_ms
+            delay_ms: aal_confirm_delay_ms(extra, now_ns)
         })
         return
     }
@@ -1582,10 +1535,12 @@ priv fn aal_handle_command_reply(
                 extra.pending_started_ns = now_ns
             }
         }
-        effects.push(AdapterEffect.ScheduleTimer {
-            timer_id: AAL_TIMER_CONFIRM
-            delay_ms: extra.confirm_poll_interval_ms
-        })
+        if !aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) {
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: AAL_TIMER_CONFIRM
+                delay_ms: aal_confirm_delay_ms(extra, now_ns)
+            })
+        }
         return
     }
 
@@ -1632,7 +1587,7 @@ priv fn aal_resolve_pending_from_poll(
         if is_confirm_reply || state.pending_poll_only {
             effects.push(AdapterEffect.ScheduleTimer {
                 timer_id: AAL_TIMER_CONFIRM
-                delay_ms: extra.confirm_poll_interval_ms
+                delay_ms: aal_confirm_delay_ms(extra, now_ns)
             })
         }
         return
@@ -1678,7 +1633,6 @@ priv fn aal_resolve_pending_from_poll(
 
     let elapsed_ms: u64 = aal_elapsed_ms(extra.pending_started_ns, now_ns)
     let grace_ms: u64 = aal_sat_mul_u64(extra.startup_grace_secs, 1000u64)
-    let timeout_ms: u64 = aal_sat_mul_u64(extra.confirm_timeout_secs, 1000u64)
 
     if is_stopped {
         if extra.pending_rejected {
@@ -1705,7 +1659,7 @@ priv fn aal_resolve_pending_from_poll(
             })
             return
         }
-        if elapsed_ms > timeout_ms {
+        if aal_is_confirm_expired(extra, now_ns) {
             let was_poll_only: bool = state.pending_poll_only
             aal_clear_pending(mut state, mut extra)
             effects.push(AdapterEffect.Respond {
@@ -1718,7 +1672,7 @@ priv fn aal_resolve_pending_from_poll(
         if is_confirm_reply || state.pending_poll_only {
             effects.push(AdapterEffect.ScheduleTimer {
                 timer_id: AAL_TIMER_CONFIRM
-                delay_ms: extra.confirm_poll_interval_ms
+                delay_ms: aal_confirm_delay_ms(extra, now_ns)
             })
         }
         return
@@ -1744,6 +1698,16 @@ priv fn aal_resolve_pending_from_poll(
             }
             AalAction.Stop => ()
         }
+    }
+    if aal_is_confirm_expired(extra, now_ns) {
+        let was_poll_only: bool = state.pending_poll_only
+        aal_clear_pending(mut state, mut extra)
+        effects.push(AdapterEffect.Respond {
+            correlation_id: move corr_id
+            ok: false
+            payload_json: aal_err_respond_json("confirmation_timeout", Option<str>.None, Option<u16>.None, .Some(was_poll_only))
+        })
+        return
     }
     if has_target && st == terminal {
         aal_clear_pending(mut state, mut extra)
@@ -1778,20 +1742,10 @@ priv fn aal_resolve_pending_from_poll(
         })
         return
     }
-    if elapsed_ms > timeout_ms {
-        let was_poll_only: bool = state.pending_poll_only
-        aal_clear_pending(mut state, mut extra)
-        effects.push(AdapterEffect.Respond {
-            correlation_id: move corr_id
-            ok: false
-            payload_json: aal_err_respond_json("confirmation_timeout", Option<str>.None, Option<u16>.None, .Some(was_poll_only))
-        })
-        return
-    }
     if is_confirm_reply || state.pending_poll_only {
         effects.push(AdapterEffect.ScheduleTimer {
             timer_id: AAL_TIMER_CONFIRM
-            delay_ms: extra.confirm_poll_interval_ms
+            delay_ms: aal_confirm_delay_ms(extra, now_ns)
         })
     }
 }
@@ -1814,21 +1768,11 @@ priv fn aal_handle_poll_reply(
         })
         if is_confirm && state.pending_corr_id is .Some(_) {
             if resp.status != 429u16 && resp.status < 500u16 {
-                let corr_id: str = match state.pending_corr_id {
-                    .Some(s) => s.clone()
-                    .None => ""
-                }
-                let was_poll_only: bool = state.pending_poll_only
-                aal_clear_pending(mut state, mut extra)
-                effects.push(AdapterEffect.Respond {
-                    correlation_id: move corr_id
-                    ok: false
-                    payload_json: aal_err_respond_json("http_error", Option<str>.None, .Some(resp.status), .Some(was_poll_only))
-                })
+                let _ = aal_fail_unconfirmed(mut state, mut extra, .Some(resp.status), mut effects)
             } else if !aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) {
                 effects.push(AdapterEffect.ScheduleTimer {
                     timer_id: AAL_TIMER_CONFIRM
-                    delay_ms: extra.confirm_poll_interval_ms
+                    delay_ms: aal_confirm_delay_ms(extra, now_ns)
                 })
             }
         } else if !is_confirm {
@@ -1840,22 +1784,19 @@ priv fn aal_handle_poll_reply(
         return
     }
 
-    if resp.body.len() > AAL_MAX_BODY_BYTES {
-        fail AdapterError.ProtocolError { detail: "poll response exceeds size limit" }
-    }
-    let body_view: [u8] = resp.body.view_of()
-    let doc: std.json.Value = try {
-        std.json.decode_value_bytes(body_view, std.json.MAX_DEPTH)?
-    } catch {
-        std.json.Bad { .. } => fail AdapterError.ProtocolError { detail: "poll response is not valid JSON" }
-    }
-    if !(doc is std.json.Value.Object { .. }) {
-        fail AdapterError.ProtocolError { detail: "poll response must be a JSON object" }
-    }
-    let decoded: AalPollDecode = if state.auth_mode == AAL_MODE_OAUTH2 {
-        aal_decode_oauth2_poll(doc)?
-    } else {
-        aal_decode_mobile_poll(doc)?
+    let decoded_res: Result<AalPollDecode, AdapterError> = try aal_decode_poll_body(resp.body, state.auth_mode)
+    let decoded: AalPollDecode = match move decoded_res {
+        Result.Ok { value } => move value
+        Result.Err { error } => {
+            if is_confirm && aal_fail_unconfirmed(mut state, mut extra, Option<u16>.None, mut effects) {
+                effects.push(AdapterEffect.Log {
+                    level: "warn"
+                    message: "aladdin confirm poll response could not be decoded"
+                })
+                return
+            }
+            fail error
+        }
     }
 
     for i in 0u64..decoded.doors.len() {
@@ -2136,6 +2077,7 @@ pub fn aladdin_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { Ad
     let extra = AalExtraState {
         pending_target: Option<AalAction>.None
         pending_started_ns: 0i64
+        pending_deadline_ns: Option<i64>.None
         pending_rejected: false
         startup_grace_secs: startup_grace_secs
         confirm_timeout_secs: confirm_timeout_secs
@@ -2194,7 +2136,7 @@ pub fn aladdin_step(state_json: str, input: AdapterInput, now_ns: i64) -> Adapte
                         if !aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) {
                             effects.push(AdapterEffect.HttpCall {
                                 req_id: AAL_REQ_CONFIRM
-                                req: aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+                                req: aal_build_confirm_req(state, extra, now_ns)
                             })
                         }
                     }
@@ -2207,10 +2149,12 @@ pub fn aladdin_step(state_json: str, input: AdapterInput, now_ns: i64) -> Adapte
             } else {
                 let _ = aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects)
                 let req_id: str = if state.pending_poll_only { AAL_REQ_CONFIRM } else { AAL_REQ_POLL }
-                effects.push(AdapterEffect.HttpCall {
-                    req_id: move req_id
-                    req: aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
-                })
+                let req: AdapterHttpReq = if state.pending_poll_only {
+                    aal_build_confirm_req(state, extra, now_ns)
+                } else {
+                    aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+                }
+                effects.push(AdapterEffect.HttpCall { req_id: move req_id, req: move req })
             }
         }
         AdapterInput.Command { correlation_id, path, schema, payload_json, deadline_ms } => {
@@ -2262,6 +2206,7 @@ pub fn aladdin_step(state_json: str, input: AdapterInput, now_ns: i64) -> Adapte
                 state.pending_poll_only = false
                 extra.pending_target = .Some(action)
                 extra.pending_started_ns = now_ns
+                extra.pending_deadline_ns = aal_compute_deadline_ns(now_ns, deadline_ms)
                 extra.pending_rejected = false
                 effects.push(AdapterEffect.HttpCall { req_id: move req_id, req: move req })
             }

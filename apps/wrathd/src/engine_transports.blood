@@ -41,30 +41,28 @@ priv fn dm_find_ws_conn(clients: Vec<DmWsConn>, adapter_id: str, conn_id: str) -
     Option<u64>.None
 }
 
-/// Returns the index of the MQTT connection matching `(adapter_id, conn_id)`, if present.
-priv fn dm_find_mqtt_conn(clients: Vec<DmMqttConn>, adapter_id: str, conn_id: str) -> Option<u64> {
-    for i in 0u64..clients.len() {
-        if clients[i].adapter_id == adapter_id && clients[i].conn_id == conn_id {
-            return Option<u64>.Some(i)
-        }
-    }
-    Option<u64>.None
-}
-
-/// Returns the index of `adapter_id`'s default (or first) MQTT connection, if present.
+/// Returns the index of `adapter_id`'s active MQTT connection, preferring an open connection
+/// with the adapter's canonical `conn_id`, then the newest open connection, then any closed entry.
 priv fn dm_find_adapter_mqtt_conn(clients: Vec<DmMqttConn>, adapter_id: str) -> Option<u64> {
-    let first: Option<u64> = Option<u64>.None
+    let preferred = dm_mqtt_default_conn_id(adapter_id)
+    let best_open: Option<u64> = Option<u64>.None
+    let first_closed: Option<u64> = Option<u64>.None
     for i in 0u64..clients.len() {
         if clients[i].adapter_id == adapter_id {
-            if clients[i].conn_id == "default" {
-                return Option<u64>.Some(i)
-            }
-            if first is Option.None {
-                first = Option<u64>.Some(i)
+            if clients[i].client.is_open {
+                if clients[i].conn_id == preferred {
+                    return Option<u64>.Some(i)
+                }
+                best_open = Option<u64>.Some(i)
+            } else if first_closed is Option.None {
+                first_closed = Option<u64>.Some(i)
             }
         }
     }
-    first
+    match best_open {
+        Option.Some(idx) => Option<u64>.Some(idx)
+        Option.None => first_closed
+    }
 }
 
 /// Returns the index of the persistent UDP socket owned by `adapter_id`, if present.
@@ -505,17 +503,7 @@ priv fn dm_mqtt_connect_and_store(
         Result.Ok { value } => move value
         Result.Err { error } => fail DaemonError.NetFailed { detail: std.text.show(error) }
     }
-    if dm_find_mqtt_conn(state.mqtt_clients, adapter_id, cid) is Option.Some(old_idx) {
-        let old_opt: Option<DmMqttConn> = try {
-            Option<DmMqttConn>.Some(state.mqtt_clients.remove(old_idx)?)
-        } catch {
-            std.NotFound { .. } => Option<DmMqttConn>.None
-        }
-        if old_opt is Option.Some(old_raw) {
-            let old = old_raw
-            wrath_net.mqtt_close(mut old.client)
-        }
-    }
+    dm_mqtt_evict_stale_conns(mut state, adapter_id, cid)
     if state.mqtt_clients.len() >= DM_MAX_MQTT_CLIENTS {
         wrath_net.mqtt_close(mut client)
         fail DaemonError.NetFailed { detail: "maximum MQTT client connections reached" }
@@ -528,49 +516,6 @@ priv fn dm_mqtt_connect_and_store(
     state.mqtt_clients.len() - 1u64
 }
 
-/// Returns the index of an existing open MQTT connection for `adapter_id`, or connects lazily using
-/// broker fields stored in `adapter_id`'s `state_json`.
-priv fn dm_mqtt_ensure_conn(mut state: DaemonState, adapter_id: str) -> u64
-    needs { std.sys.Dns, std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys }
-    fails { DaemonError }
-{
-    if dm_find_adapter_mqtt_conn(state.mqtt_clients, adapter_id) is Option.Some(idx) {
-        if state.mqtt_clients[idx].client.is_open {
-            return idx
-        }
-        let stale_opt: Option<DmMqttConn> = try {
-            Option<DmMqttConn>.Some(state.mqtt_clients.remove(idx)?)
-        } catch {
-            std.NotFound { .. } => Option<DmMqttConn>.None
-        }
-        if stale_opt is Option.Some(stale_raw) {
-            let stale = stale_raw
-            wrath_net.mqtt_close(mut stale.client)
-        }
-    }
-    let .Some(cfg) = dm_mqtt_config_from_adapter_state(state, adapter_id) else {
-        fail DaemonError.AdapterFailed {
-            detail: "mqtt not connected for adapter '$adapter_id' (emit MqttConnect or configure broker_host)"
-        }
-    }
-    let res: Result<u64, DaemonError> = try dm_mqtt_connect_and_store(
-        mut state,
-        adapter_id,
-        "default",
-        cfg.host,
-        cfg.port,
-        cfg.use_tls,
-        cfg.client_id,
-        cfg.username,
-        cfg.password,
-        cfg.keepalive_secs,
-    )
-    std.text.zeroize(mut cfg.password)
-    match res {
-        Result.Ok { value } => value
-        Result.Err { error } => fail error
-    }
-}
 
 /// Returns the first IPv4 literal (unwrapping `::ffff:` IPv4-mapped addresses) from `addrs`.
 priv fn dm_first_ipv4_literal(addrs: Vec<str>) -> Option<str> {
@@ -842,6 +787,7 @@ priv fn dm_dispatch_adapter_effect_inner(
                     || (net_req.method == wrath_net.NetMethod.Post && net_req.path_and_query.ends_with("/token"))
                 {
                     dm_log_shadow_oauth_skip_once(mut state, adapter_id)
+                    dm_maybe_deliver_sunrun_shadow_refresh(mut state, adapter_id, req_id, now_ns, depth)?
                     return
                 }
             }
@@ -905,15 +851,29 @@ priv fn dm_dispatch_adapter_effect_inner(
             if adapter_id == "sunrun" {
                 dm_prepare_sunrun_net_req(state.vault, req_id, mut net_req)
             }
+            let http_start_mono: u64 = std.sys.Clock.now()
+            let is_actuation = dm_is_actuation_http(req_id, net_req.method, net_req.path_and_query)
+            let retry_req = dm_clone_net_req(net_req)
+            let pre_refresh_ns = dm_http_clock_now_ns(now_ns, http_start_mono)
+            if !dm_clamp_cmd_http_timeout(mut state, adapter_id, req_id, mut net_req, pre_refresh_ns) {
+                fail DaemonError.NetFailed { detail: "command deadline expired before HTTP call '$req_id'" }
+            }
             let did_proactive_refresh = false
-            if dm_oauth_needs_proactive_refresh(mut state, adapter_id, net_req, now_ns) {
+            if dm_oauth_needs_proactive_refresh(mut state, adapter_id, net_req, pre_refresh_ns) {
                 if dm_is_readonly_mode(state) {
                     dm_log_shadow_oauth_skip_once(mut state, adapter_id)
                 } else {
-                    did_proactive_refresh = dm_try_refresh_oauth_for_adapter(mut state, adapter_id, now_ns)
+                    did_proactive_refresh = dm_try_refresh_oauth_for_adapter(mut state, adapter_id, pre_refresh_ns)
                 }
             }
-            let retry_req = dm_clone_net_req(net_req)
+            let send1_ns = dm_http_clock_now_ns(now_ns, http_start_mono)
+            if !dm_clamp_cmd_http_timeout(mut state, adapter_id, req_id, mut net_req, send1_ns) {
+                if dm_adapter_base_id(adapter_id) == "aladdin" {
+                    let tick_in = wrath_adapters.AdapterInput.Tick { timer_id: Option<str>.Some("confirm") }
+                    dm_reconcile_expired_http_reply(mut state, adapter_id, tick_in, send1_ns)
+                }
+                fail DaemonError.NetFailed { detail: "command deadline expired before HTTP call '$req_id'" }
+            }
             dm_inject_net_secrets(state.broker, state.vault, adapter_id, mut net_req)?
             let first_res: Result<wrath_net.NetResponse, wrath_net.NetError> = try wrath_net.http_execute_tls(
                 net_req,
@@ -921,9 +881,11 @@ priv fn dm_dispatch_adapter_effect_inner(
                 tls_opts,
             )
             dm_wipe_net_req_headers(mut net_req)
+            let after1_ns = dm_http_clock_now_ns(now_ns, http_start_mono)
             let resp = match first_res {
                 Result.Ok { value } => value
                 Result.Err { error } => {
+                    let _ = dm_reject_expired_http_cmd_after_io(mut state, adapter_id, req_id, is_actuation, 0u16, after1_ns)
                     fail DaemonError.NetFailed { detail: std.text.show(error) }
                 }
             }
@@ -933,13 +895,21 @@ priv fn dm_dispatch_adapter_effect_inner(
                         dm_log_shadow_oauth_skip_once(mut state, adapter_id)
                     }
                     false
+                } else if !dm_clamp_cmd_http_timeout(mut state, adapter_id, req_id, mut retry_req, after1_ns) {
+                    dm_reconcile_expired_net_resp(mut state, adapter_id, req_id, resp, after1_ns)
+                    fail DaemonError.NetFailed { detail: "command deadline expired before OAuth retry '$req_id'" }
                 } else {
-                    dm_try_refresh_oauth_for_adapter(mut state, adapter_id, now_ns)
+                    dm_try_refresh_oauth_for_adapter(mut state, adapter_id, after1_ns)
                 }
             } else {
                 false
             }
             let final_resp = if do_oauth_refresh {
+                let send2_ns = dm_http_clock_now_ns(now_ns, http_start_mono)
+                if !dm_clamp_cmd_http_timeout(mut state, adapter_id, req_id, mut retry_req, send2_ns) {
+                    dm_reconcile_expired_net_resp(mut state, adapter_id, req_id, resp, send2_ns)
+                    fail DaemonError.NetFailed { detail: "command deadline expired before HTTP retry '$req_id'" }
+                }
                 dm_inject_net_secrets(state.broker, state.vault, adapter_id, mut retry_req)?
                 let second_res: Result<wrath_net.NetResponse, wrath_net.NetError> = try wrath_net.http_execute_tls(
                     retry_req,
@@ -950,16 +920,21 @@ priv fn dm_dispatch_adapter_effect_inner(
                 match second_res {
                     Result.Ok { value } => value
                     Result.Err { error } => {
+                        let err2_ns = dm_http_clock_now_ns(now_ns, http_start_mono)
+                        let _ = dm_reject_expired_http_cmd_after_io(mut state, adapter_id, req_id, is_actuation, 0u16, err2_ns)
                         fail DaemonError.NetFailed { detail: std.text.show(error) }
                     }
                 }
             } else {
                 resp
             }
+            let reply_ns = dm_http_clock_now_ns(now_ns, http_start_mono)
+            let expired_after_io = dm_is_http_cmd_expired(state, req_id, is_actuation, reply_ns)
             let synth_sunrun_ttl = false
             let sunrun_hdr_access = false
             let sunrun_body_has_exp = false
-            if adapter_id == "sunrun"
+            if !expired_after_io
+                && adapter_id == "sunrun"
                 && req_id == "sunrun_refresh"
                 && final_resp.status >= 200u16
                 && final_resp.status < 300u16
@@ -968,25 +943,26 @@ priv fn dm_dispatch_adapter_effect_inner(
                 let (body_err, has_exp) = dm_sunrun_inspect_raw_body(body_v0)
                 sunrun_body_has_exp = has_exp
                 if !body_err {
-                    sunrun_hdr_access = dm_update_sunrun_tokens_from_headers(mut state, final_resp.headers, now_ns)
+                    sunrun_hdr_access = dm_update_sunrun_tokens_from_headers(mut state, final_resp.headers, reply_ns)
                 }
                 let body_v = final_resp.body.view_of()
-                synth_sunrun_ttl = dm_update_sunrun_tokens_from_body(mut state, body_v, now_ns)
+                synth_sunrun_ttl = dm_update_sunrun_tokens_from_body(mut state, body_v, reply_ns)
             }
             let ad_resp = dm_net_resp_to_adapter(final_resp)
             if synth_sunrun_ttl {
-                let ttl_secs: i64 = dm_sunrun_effective_synth_ttl_secs(state.vault, now_ns) ?? 3600i64
+                let ttl_secs: i64 = dm_sunrun_effective_synth_ttl_secs(state.vault, reply_ns) ?? 3600i64
                 ad_resp.body = std.bytes.of_str("{\"expires_in\":${ttl_secs}}")
             } else if sunrun_hdr_access && !sunrun_body_has_exp {
-                if dm_sunrun_effective_synth_ttl_secs(state.vault, now_ns) is .Some(ttl_secs) {
+                if dm_sunrun_effective_synth_ttl_secs(state.vault, reply_ns) is .Some(ttl_secs) {
                     ad_resp.body = std.bytes.of_str("{\"expires_in\":${ttl_secs}}")
                 }
             }
+            let reply_status: u16 = ad_resp.status
             let reply_in = wrath_adapters.AdapterInput.HttpReply {
                 req_id: req_id.clone()
                 resp: move ad_resp
             }
-            dm_deliver_adapter_reply(mut state, adapter_id, reply_in, now_ns, depth)?
+            dm_deliver_http_reply_checked(mut state, adapter_id, req_id, is_actuation, reply_status, reply_in, reply_ns, depth)?
         }
         wrath_adapters.AdapterEffect.TcpSend { conn_id, host, port, data } => {
             let policy = dm_find_adapter_egress(state, adapter_id)?
@@ -1375,40 +1351,10 @@ priv fn dm_dispatch_adapter_effect_inner(
             }
         }
         wrath_adapters.AdapterEffect.MqttConnect { conn_id, host, port, use_tls, client_id, username, password_ref, keepalive_secs } => {
-            let _ = dm_mqtt_connect_and_store(
-                mut state,
-                adapter_id,
-                conn_id,
-                host,
-                port,
-                use_tls,
-                client_id,
-                username,
-                password_ref,
-                keepalive_secs,
-            )?
+            dm_mqtt_dispatch_connect(mut state, adapter_id, conn_id, host, port, use_tls, client_id, username, password_ref, keepalive_secs, now_ns)?
         }
         wrath_adapters.AdapterEffect.MqttSubscribe { topic, qos } => {
-            let idx = dm_mqtt_ensure_conn(mut state, adapter_id)?
-            let entry = try {
-                state.mqtt_clients.remove(idx)?
-            } catch {
-                std.NotFound { .. } => fail DaemonError.NetFailed { detail: "MQTT connection index out of bounds" }
-            }
-            let sub_res: Result<(), wrath_net.NetError> = try wrath_net.mqtt_subscribe(
-                mut entry.client,
-                topic,
-                qos,
-                DM_TRANSPORT_IO_TIMEOUT_MS,
-            )
-            if entry.client.is_open {
-                state.mqtt_clients.push(move entry)
-            } else {
-                wrath_net.mqtt_close(mut entry.client)
-            }
-            if sub_res is Result.Err { error } {
-                fail DaemonError.NetFailed { detail: std.text.show(error) }
-            }
+            dm_mqtt_dispatch_subscribe(mut state, adapter_id, topic, qos, now_ns)?
         }
         wrath_adapters.AdapterEffect.MqttPublish { topic, qos, retain, payload } => {
             if dm_is_plugin_adapter(state, adapter_id) && payload.len() > wrath_net.MQTT_PLUGIN_MAX_PAYLOAD_BYTES {
@@ -1423,7 +1369,7 @@ priv fn dm_dispatch_adapter_effect_inner(
                 dm_push_log(mut state, "info", "shadow", "suppressed MQTT publish for $adapter_id ($topic)")
                 return
             }
-            let idx = dm_mqtt_ensure_conn(mut state, adapter_id)?
+            let idx = dm_mqtt_ensure_conn(mut state, adapter_id, now_ns)?
             let entry = try {
                 state.mqtt_clients.remove(idx)?
             } catch {
@@ -1442,6 +1388,7 @@ priv fn dm_dispatch_adapter_effect_inner(
                 state.mqtt_clients.push(move entry)
             } else {
                 wrath_net.mqtt_close(mut entry.client)
+                dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
             }
             if pub_res is Result.Err { error } {
                 fail DaemonError.NetFailed { detail: std.text.show(error) }

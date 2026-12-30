@@ -59,9 +59,16 @@ priv const ES_T_HLP_PFX: str = "helper_timer:"
 /// Persisted state for virtual helpers (boolean/number/select/text/counter/timer) and groups.
 @derive(Show, std.Json) pub struct EsHelpersState { pub entities: Vec<EsHelperEntity>, pub member_states: Vec<EsMemberState>, pub mounted: bool }
 @derive(std.Json) priv struct EsAlarmEvent { from_mode: str, to_mode: str, target_mode: str, reason: str }
-@derive(std.Json) priv struct EsDailyFact { day_utc: str, kwh: f64 }
+@derive(std.Json) priv struct EsDailyFact {
+    date: str, timezone: str, starts_at: str, ends_at: str, source: str,
+    cadence: str, complete: bool, updated_at: str, consumption_kwh: f64,
+    day_utc: str, kwh: f64,
+}
 @derive(std.Json) priv struct EsMonthlyFact { month: str, kwh: f64 }
-@derive(std.Json) priv struct EsPresenceFact { person: str, state: str, home: bool, probability: f64, last_seen_ns: i64 }
+@derive(std.Json) priv struct EsPresenceFact {
+    person: str, state: str, confidence: f64, sources: Vec<str>, updated_at: str,
+    home: bool, probability: f64, last_seen_ns: i64,
+}
 @derive(std.Json) priv struct EsHelperFact { kind: str, value_json: str }
 @derive(std.Json) priv struct EsSelectFact { option: str, options: Vec<str> }
 @derive(std.Json) priv struct EsTimerVal { state: str, duration_ms: u64, remaining_ms: u64 }
@@ -155,10 +162,8 @@ priv fn es_mk_meta(id: str, name: str, safety: wrath_traits.SafetyClass, em: Vec
 priv fn es_div_floor(a: i64, b: i64) -> i64 { if (a % b) < 0i64 { a / b - 1i64 } else { a / b } }
 priv fn es_pad2(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
 priv fn es_pad4(n: i64) -> str { if n < 10i64 { "000${n}" } else if n < 100i64 { "00${n}" } else if n < 1000i64 { "0${n}" } else { "${n}" } }
-/// Computes local YYYY-MM-DD and YYYY-MM bucket keys for at_ns in the given HomeZone.
-pub fn es_local_date_keys(at_ns: i64, zone: EsHomeZone) -> EsDateKeys fails { wrath_adapters.AdapterError } {
-    if zone.utc_offset_min < -720i32 || zone.utc_offset_min > 840i32 { fail es_err(1u8, "utc_offset_min out of [-720, 840]") }
-    let z: i64 = es_div_floor(std.i64.saturating_add(es_div_floor(at_ns, 1000000000i64), zone.utc_offset_min.to_i64() * 60i64), 86400i64) + 719468i64
+priv fn es_civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z: i64 = days + 719468i64
     let era: i64 = es_div_floor(z, 146097i64)
     let doe: i64 = z - era * 146097i64
     let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
@@ -167,6 +172,62 @@ pub fn es_local_date_keys(at_ns: i64, zone: EsHomeZone) -> EsDateKeys fails { wr
     let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
     let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
     let y: i64 = yoe + era * 400i64 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    (y, m, d)
+}
+priv fn es_format_rfc3339_utc(at_ns: i64) -> str {
+    let secs: i64 = es_div_floor(at_ns, 1000000000i64)
+    let days: i64 = es_div_floor(secs, 86400i64)
+    let sod: i64 = secs - days * 86400i64
+    let (y, m, d) = es_civil_from_days(days)
+    let hh: i64 = sod / 3600i64
+    let mm: i64 = (sod % 3600i64) / 60i64
+    let ss: i64 = sod % 60i64
+    "${es_pad4(y)}-${es_pad2(m)}-${es_pad2(d)}T${es_pad2(hh)}:${es_pad2(mm)}:${es_pad2(ss)}Z"
+}
+priv fn es_format_offset(off_min: i32) -> str {
+    if off_min == 0i32 { return "Z" }
+    let neg: bool = off_min < 0i32
+    let mag: i64 = if neg { 0i64 - off_min.to_i64() } else { off_min.to_i64() }
+    let sign: str = if neg { "-" } else { "+" }
+    "${sign}${es_pad2(mag / 60i64)}:${es_pad2(mag % 60i64)}"
+}
+priv fn es_parse_digits(s: str, from: u64, len: u64) -> Option<i64> {
+    if from + len > s.len() { return Option<i64>.None }
+    let acc: i64 = 0i64
+    for i in 0u64..len {
+        let b: u8 = s.byte(from + i)
+        if b < '0' || b > '9' { return Option<i64>.None }
+        acc = acc * 10i64 + (b - '0').to_u64().to_i64()
+    }
+    .Some(acc)
+}
+priv fn es_next_day_ymd(day: str) -> str {
+    if day.len() != 10u64 || day.byte(4u64) != '-' || day.byte(7u64) != '-' { return day.clone() }
+    let .Some(y0) = es_parse_digits(day, 0u64, 4u64) else { return day.clone() }
+    let .Some(m0) = es_parse_digits(day, 5u64, 2u64) else { return day.clone() }
+    let .Some(d0) = es_parse_digits(day, 8u64, 2u64) else { return day.clone() }
+    let leap: bool = (y0 % 4i64 == 0i64 && y0 % 100i64 != 0i64) || (y0 % 400i64 == 0i64)
+    let dim: i64 = if m0 == 2i64 { if leap { 29i64 } else { 28i64 } }
+        else if m0 == 4i64 || m0 == 6i64 || m0 == 9i64 || m0 == 11i64 { 30i64 }
+        else { 31i64 }
+    let y: i64 = y0
+    let m: i64 = m0
+    let d: i64 = d0 + 1i64
+    if d > dim {
+        d = 1i64
+        m += 1i64
+        if m > 12i64 {
+            m = 1i64
+            y += 1i64
+        }
+    }
+    "${es_pad4(y)}-${es_pad2(m)}-${es_pad2(d)}"
+}
+/// Computes local YYYY-MM-DD and YYYY-MM bucket keys for at_ns in the given HomeZone.
+pub fn es_local_date_keys(at_ns: i64, zone: EsHomeZone) -> EsDateKeys fails { wrath_adapters.AdapterError } {
+    if zone.utc_offset_min < -720i32 || zone.utc_offset_min > 840i32 { fail es_err(1u8, "utc_offset_min out of [-720, 840]") }
+    let days: i64 = es_div_floor(std.i64.saturating_add(es_div_floor(at_ns, 1000000000i64), zone.utc_offset_min.to_i64() * 60i64), 86400i64)
+    let (y, m, d) = es_civil_from_days(days)
     EsDateKeys { day: "${es_pad4(y)}-${es_pad2(m)}-${es_pad2(d)}", month: "${es_pad4(y)}-${es_pad2(m)}" }
 }
 
@@ -404,7 +465,26 @@ pub fn es_energy_apply_sample(mut st: EsEnergyState, kwh: f64, at_ns: i64) -> Es
 }
 priv fn es_energy_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, st: EsEnergyState) {
     es_emit(mut fx, st.path, "energy@1", es_kv_f("kwh", st.total_kwh))
-    if st.current_day.len() > 0u64 { es_emit(mut fx, st.path, "energy_daily@1", std.json.encode(EsDailyFact { day_utc: st.current_day.clone(), kwh: st.daily_kwh })) }
+    if st.current_day.len() > 0u64 {
+        let off_s: str = es_format_offset(st.utc_offset_min)
+        let tz: str = if st.zone_name.len() > 0u64 { st.zone_name.clone() } else { "UTC" }
+        let next_day: str = es_next_day_ymd(st.current_day)
+        let kwh: f64 = if st.daily_kwh < 0.0f64 { 0.0f64 } else { st.daily_kwh }
+        let df = EsDailyFact {
+            date: st.current_day.clone(),
+            timezone: tz,
+            starts_at: "${st.current_day}T00:00:00${off_s}",
+            ends_at: "${next_day}T00:00:00${off_s}",
+            source: "energy",
+            cadence: "daily",
+            complete: false,
+            updated_at: es_format_rfc3339_utc(st.last_ts_ns),
+            consumption_kwh: kwh,
+            day_utc: st.current_day.clone(),
+            kwh: kwh,
+        }
+        es_emit(mut fx, st.path, "energy_daily@1", std.json.encode(df))
+    }
     if st.current_month.len() > 0u64 { es_emit(mut fx, st.path, "energy.monthly@1", std.json.encode(EsMonthlyFact { month: st.current_month.clone(), kwh: st.monthly_kwh })) }
 }
 /// Advances the utility meter tracker on energy@1 facts, clock ticks, and reset/record commands.
@@ -526,7 +606,24 @@ priv fn es_presence_recompute(mut st: EsPresenceState, at_ns: i64, has_at: bool,
         }
         if ps.home { any_home = true }
         if changed {
-            let pf = EsPresenceFact { person: pname.clone(), state: if ps.home { "home" } else { "away" }, home: ps.home, probability: ps.probability, last_seen_ns: ps.last_seen_ns }
+            let sources: Vec<str> = Vec.new<str>()
+            for j in 0u64..st.trackers.len() {
+                if st.trackers[j].person == pname && !es_has(sources, st.trackers[j].tracker_id) {
+                    sources.push(st.trackers[j].tracker_id.clone())
+                }
+            }
+            sources.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+            let conf: f64 = std.f64.clamp(if ps.home { ps.probability } else { 1.0f64 - ps.probability }, 0.0f64, 1.0f64)
+            let pf = EsPresenceFact {
+                person: pname.clone(),
+                state: if ps.home { "home" } else { "away" },
+                confidence: conf,
+                sources: move sources,
+                updated_at: es_format_rfc3339_utc(eff_ns),
+                home: ps.home,
+                probability: ps.probability,
+                last_seen_ns: ps.last_seen_ns,
+            }
             es_emit(mut fx, "${st.path}/${pname}", "presence@1", std.json.encode(pf))
         }
         next_people.push(move ps)
@@ -1020,7 +1117,7 @@ priv fn es_mesh_meta(id: str) -> Option<wrath_adapters.AdapterMeta> {
             display_name: "Bluetooth LE Sensors"
             safety: wrath_traits.SafetyClass.Standard
             egress_scope: wrath_sdk.EgressScope.LocalLan
-            schemas_emitted: ["temperature@1", "humidity@1", "battery@1", "illuminance@1", "motion@1", "contact@1", "occupancy@1", "leak@1", "name@1"]
+            schemas_emitted: ["temperature@1", "humidity@1", "battery@1", "illuminance@1", "motion@1", "contact@1", "occupancy@1", "leak@1", "ble.beacon@1", "name@1"]
             schemas_accepted: ["ble.advertisement@1"]
             form_fields: move fields
         })

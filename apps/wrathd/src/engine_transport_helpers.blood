@@ -1,0 +1,983 @@
+namespace wrathd
+
+/// Timeout (15 s) for MQTT SUBSCRIBE/SUBACK exchanges, which can queue behind retained bursts.
+priv const DM_MQTT_SUBSCRIBE_TIMEOUT_MS: u64 = 15_000u64
+
+/// Named one-shot adapter timer delivered to MQTT-backed adapters to trigger full resubscribe.
+priv const DM_MQTT_RECONNECT_TIMER_ID: str = "mqtt_reconnect"
+
+/// Returns bounded exponential backoff settings for MQTT reconnects (1 s initial, 60 s max, 2x).
+priv fn dm_mqtt_backoff_config() -> wrath_sdk.BackoffConfig {
+    wrath_sdk.BackoffConfig {
+        initial_ms: 1_000u64
+        max_ms: 60_000u64
+        factor_num: 2u64
+        factor_den: 1u64
+    }
+}
+
+/// Returns true when `adapter_id` handles `AdapterInput.Tick { timer_id: Some("mqtt_reconnect") }`.
+priv fn dm_mqtt_supports_reconnect_tick(adapter_id: str) -> bool {
+    let base = dm_adapter_base_id(adapter_id)
+    base == "mqtt" || base == "zigbee2mqtt"
+}
+
+/// Returns the canonical MQTT `conn_id` emitted by `adapter_id` on `MqttConnect`,
+/// falling back to `"default"` for adapters without a dedicated connection ID.
+priv fn dm_mqtt_default_conn_id(adapter_id: str) -> str {
+    let base = dm_adapter_base_id(adapter_id)
+    if base == "mqtt" {
+        "mqtt:broker"
+    } else if base == "zigbee2mqtt" {
+        "zigbee2mqtt"
+    } else {
+        "default"
+    }
+}
+
+/// Closes and removes prior MQTT connections for `adapter_id` superseded by a new connection `cid`:
+/// any entry matching `cid`, any lazy `"default"` entry (or all entries when `cid == "default"`),
+/// and any already-closed entry for `adapter_id`.
+priv fn dm_mqtt_evict_stale_conns(mut state: DaemonState, adapter_id: str, cid: str)
+    needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys }
+{
+    let empty: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
+    let old_list = std.mem.replace<Vec<DmMqttConn>>(mut state.mqtt_clients, move empty)
+    let kept: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
+    while old_list.len() > 0u64 {
+        let item_opt: Option<DmMqttConn> = try {
+            Option<DmMqttConn>.Some(old_list.remove(0u64)?)
+        } catch {
+            std.NotFound { .. } => Option<DmMqttConn>.None
+        }
+        let Option.Some(item_raw) = item_opt else { break }
+        let item = item_raw
+        let evict = item.adapter_id == adapter_id
+            && (item.conn_id == cid || item.conn_id == "default" || cid == "default" || !item.client.is_open)
+        if evict {
+            wrath_net.mqtt_close(mut item.client)
+        } else {
+            kept.push(move item)
+        }
+    }
+    state.mqtt_clients = move kept
+}
+
+/// Returns true when `state.scheduled_timers` already holds a pending `mqtt_reconnect` timer for `adapter_id`.
+priv fn dm_has_pending_mqtt_reconnect(state: DaemonState, adapter_id: str) -> bool {
+    for i in 0u64..state.scheduled_timers.len() {
+        let t = state.scheduled_timers[i]
+        if t.adapter_id == adapter_id && t.timer_id == DM_MQTT_RECONNECT_TIMER_ID {
+            return true
+        }
+    }
+    false
+}
+
+/// Schedules a bounded-backoff `mqtt_reconnect` one-shot timer for `mqtt` and `zigbee2mqtt` adapters.
+/// Does not advance backoff when a reconnect timer is already queued for `adapter_id`.
+priv fn dm_schedule_mqtt_reconnect(mut state: DaemonState, adapter_id: str, now_ns: i64) {
+    if !dm_mqtt_supports_reconnect_tick(adapter_id) {
+        return
+    }
+    if dm_find_adapter_index(state, adapter_id) is .None {
+        return
+    }
+    if dm_has_pending_mqtt_reconnect(state, adapter_id) {
+        return
+    }
+    let cfg = dm_mqtt_backoff_config()
+    let bo = match state.mqtt_reconnect_backoff.get_cloned(adapter_id) {
+        .Some(prev) => prev
+        .None => wrath_sdk.backoff_new(cfg)
+    }
+    let seed: u64 = if now_ns >= 0i64 { now_ns.to_u64() } else { 0u64 }
+    let delay_ms = wrath_sdk.backoff_next_ms(mut bo, cfg, seed)
+    state.mqtt_reconnect_backoff.insert(
+        adapter_id.clone(),
+        wrath_sdk.BackoffState { attempt: bo.attempt, current_ms: bo.current_ms },
+    )
+    let due_ns = std.i64.saturating_add(now_ns, dm_ms_to_ns(delay_ms))
+    dm_upsert_adapter_timer(mut state, adapter_id, DM_MQTT_RECONNECT_TIMER_ID, due_ns)
+}
+
+/// Clears accumulated MQTT reconnect backoff for `adapter_id` after a clean reconnect tick.
+priv fn dm_reset_mqtt_reconnect_backoff(mut state: DaemonState, adapter_id: str) {
+    let _ = state.mqtt_reconnect_backoff.remove(adapter_id)
+}
+
+/// Returns the index of an existing open MQTT connection for `adapter_id`, or connects lazily using
+/// broker fields stored in `adapter_id`'s `state_json`. Schedules `mqtt_reconnect` on failure or
+/// whenever a fresh session is opened lazily so the adapter re-subscribes its topics.
+priv fn dm_mqtt_ensure_conn(mut state: DaemonState, adapter_id: str, now_ns: i64) -> u64
+    needs { std.sys.Dns, std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if dm_find_adapter_mqtt_conn(state.mqtt_clients, adapter_id) is Option.Some(idx) {
+        if state.mqtt_clients[idx].client.is_open {
+            return idx
+        }
+        let stale_opt: Option<DmMqttConn> = try {
+            Option<DmMqttConn>.Some(state.mqtt_clients.remove(idx)?)
+        } catch {
+            std.NotFound { .. } => Option<DmMqttConn>.None
+        }
+        if stale_opt is Option.Some(stale_raw) {
+            let stale = stale_raw
+            wrath_net.mqtt_close(mut stale.client)
+        }
+    }
+    let .Some(cfg) = dm_mqtt_config_from_adapter_state(state, adapter_id) else {
+        dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
+        fail DaemonError.AdapterFailed {
+            detail: "mqtt not connected for adapter '$adapter_id' (emit MqttConnect or configure broker_host)"
+        }
+    }
+    let lazy_cid = dm_mqtt_default_conn_id(adapter_id)
+    let res: Result<u64, DaemonError> = try dm_mqtt_connect_and_store(
+        mut state,
+        adapter_id,
+        lazy_cid,
+        cfg.host,
+        cfg.port,
+        cfg.use_tls,
+        cfg.client_id,
+        cfg.username,
+        cfg.password,
+        cfg.keepalive_secs,
+    )
+    std.text.zeroize(mut cfg.password)
+    match move res {
+        Result.Ok { value } => {
+            dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
+            value
+        }
+        Result.Err { error } => {
+            dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
+            fail error
+        }
+    }
+}
+
+/// Dispatches `AdapterEffect.MqttConnect`, scheduling `mqtt_reconnect` with backoff on failure.
+priv fn dm_mqtt_dispatch_connect(
+    mut state: DaemonState,
+    adapter_id: str,
+    conn_id: str,
+    host: str,
+    port: u16,
+    use_tls: bool,
+    client_id: str,
+    username: str,
+    password_ref: str,
+    keepalive_secs: u16,
+    now_ns: i64,
+) needs { std.sys.Dns, std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { DaemonError } {
+    let res: Result<u64, DaemonError> = try dm_mqtt_connect_and_store(
+        mut state,
+        adapter_id,
+        conn_id,
+        host,
+        port,
+        use_tls,
+        client_id,
+        username,
+        password_ref,
+        keepalive_secs,
+    )
+    match move res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
+            fail error
+        }
+    }
+}
+
+/// Dispatches `AdapterEffect.MqttSubscribe` with a 15 s SUBACK timeout, scheduling `mqtt_reconnect`
+/// with backoff on connection loss or subscribe failure.
+priv fn dm_mqtt_dispatch_subscribe(
+    mut state: DaemonState,
+    adapter_id: str,
+    topic: str,
+    qos: u8,
+    now_ns: i64,
+) needs { std.sys.Dns, std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { DaemonError } {
+    let idx = dm_mqtt_ensure_conn(mut state, adapter_id, now_ns)?
+    let entry = try {
+        state.mqtt_clients.remove(idx)?
+    } catch {
+        std.NotFound { .. } => {
+            dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
+            fail DaemonError.NetFailed { detail: "MQTT connection index out of bounds" }
+        }
+    }
+    let sub_res: Result<(), wrath_net.NetError> = try wrath_net.mqtt_subscribe(
+        mut entry.client,
+        topic,
+        qos,
+        DM_MQTT_SUBSCRIBE_TIMEOUT_MS,
+    )
+    let still_open = entry.client.is_open
+    if still_open {
+        state.mqtt_clients.push(move entry)
+    } else {
+        wrath_net.mqtt_close(mut entry.client)
+    }
+    if sub_res is Result.Err { error } {
+        dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
+        fail DaemonError.NetFailed { detail: std.text.show(error) }
+    }
+    if !still_open {
+        dm_schedule_mqtt_reconnect(mut state, adapter_id, now_ns)
+    }
+}
+
+/// Polls persistent MQTT 3.1.1 clients without blocking, sends due keepalive PINGREQs, schedules
+/// `mqtt_reconnect` with backoff for any dropped connection, and delivers queued inbound messages.
+priv fn dm_mqtt_poll_clients(mut state: DaemonState, now_ns: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    let empty_mqtt: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
+    let mqtt_list = std.mem.replace<Vec<DmMqttConn>>(mut state.mqtt_clients, move empty_mqtt)
+    let kept_mqtt: Vec<DmMqttConn> = Vec.new<DmMqttConn>()
+    let mqtt_msgs: Vec<DmPendingMqttMsg> = Vec.new<DmPendingMqttMsg>()
+    let mqtt_logs: Vec<DmTransportLog> = Vec.new<DmTransportLog>()
+    let dropped_adapters: Vec<str> = Vec.new<str>()
+    while mqtt_list.len() > 0u64 {
+        let entry_opt: Option<DmMqttConn> = try {
+            Option<DmMqttConn>.Some(mqtt_list.remove(0u64)?)
+        } catch {
+            std.NotFound { .. } => Option<DmMqttConn>.None
+        }
+        let Option.Some(entry_raw) = entry_opt else { break }
+        let entry = entry_raw
+        let max_bytes: u64 = if dm_is_plugin_adapter(state, entry.adapter_id) {
+            wrath_net.MQTT_PLUGIN_MAX_PAYLOAD_BYTES
+        } else {
+            DM_MQTT_NATIVE_MAX_PAYLOAD_BYTES
+        }
+        let keep = entry.client.is_open
+        if keep {
+            for _k in 0u64..DM_STREAM_POLL_MAX_ITEMS {
+                let pr: Result<Option<wrath_net.MqttMessage>, wrath_net.NetError> = try wrath_net.mqtt_try_recv(
+                    mut entry.client,
+                    0u64,
+                    max_bytes,
+                )
+                match move pr {
+                    Result.Ok { value: Option.Some(msg) } => {
+                        let wrath_net.MqttMessage { topic, payload, .. } = move msg
+                        mqtt_msgs.push(DmPendingMqttMsg {
+                            adapter_id: entry.adapter_id.clone()
+                            topic: move topic
+                            payload: move payload
+                        })
+                    }
+                    Result.Ok { value: Option.None } => {
+                        if !entry.client.is_open {
+                            keep = false
+                        }
+                        break
+                    }
+                    Result.Err { error } => {
+                        mqtt_logs.push(DmTransportLog {
+                            source: entry.adapter_id.clone()
+                            message: "MQTT recv error (${entry.conn_id}): ${std.text.show(error)}"
+                        })
+                        if !entry.client.is_open {
+                            keep = false
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if keep && entry.client.is_open {
+            let mono_ns: u64 = std.sys.Clock.now()
+            if wrath_net.mqtt_needs_ping(entry.client, mono_ns) {
+                let ping_res: Result<(), wrath_net.NetError> = try wrath_net.mqtt_ping(
+                    mut entry.client,
+                    DM_TRANSPORT_IO_TIMEOUT_MS,
+                )
+                if ping_res is Result.Err { error } {
+                    mqtt_logs.push(DmTransportLog {
+                        source: entry.adapter_id.clone()
+                        message: "MQTT ping error (${entry.conn_id}): ${std.text.show(error)}"
+                    })
+                    keep = false
+                }
+            }
+        }
+        if keep && entry.client.is_open {
+            kept_mqtt.push(move entry)
+        } else {
+            dropped_adapters.push(entry.adapter_id.clone())
+            mqtt_logs.push(DmTransportLog {
+                source: entry.adapter_id.clone()
+                message: "MQTT connection closed (${entry.conn_id})"
+            })
+            wrath_net.mqtt_close(mut entry.client)
+        }
+    }
+    state.mqtt_clients = move kept_mqtt
+    for i in 0u64..mqtt_logs.len() {
+        dm_push_log(mut state, "warn", mqtt_logs[i].source, mqtt_logs[i].message)
+    }
+    for i in 0u64..dropped_adapters.len() {
+        dm_schedule_mqtt_reconnect(mut state, dropped_adapters[i], now_ns)
+    }
+    while mqtt_msgs.len() > 0u64 {
+        let m_opt: Option<DmPendingMqttMsg> = try {
+            Option<DmPendingMqttMsg>.Some(mqtt_msgs.remove(0u64)?)
+        } catch {
+            std.NotFound { .. } => Option<DmPendingMqttMsg>.None
+        }
+        let Option.Some(m_raw) = m_opt else { break }
+        let DmPendingMqttMsg { adapter_id, topic, payload } = move m_raw
+        let inp = wrath_adapters.AdapterInput.MqttMessage {
+            topic: move topic
+            payload: move payload
+        }
+        let _ = try dm_deliver_adapter_reply(mut state, adapter_id, inp, now_ns, 0u8)
+    }
+}
+
+/// Builds a synthetic 200 `{"expires_in":...}` reply for Sunrun's `sunrun_refresh` in shadow mode
+/// without rotating vault tokens or issuing a network request.
+priv fn dm_sunrun_shadow_refresh_resp(
+    vault: wrath_vault.VaultSnapshot,
+    now_ns: i64,
+) -> wrath_adapters.AdapterHttpResp {
+    let ttl_secs: i64 = dm_sunrun_effective_synth_ttl_secs(vault, now_ns) ?? 3600i64
+    wrath_adapters.AdapterHttpResp {
+        status: 200u16
+        headers: Vec.new<wrath_adapters.AdapterHeader>()
+        body: std.bytes.of_str("{\"expires_in\":${ttl_secs}}")
+    }
+}
+
+/// In shadow/readonly mode, delivers a synthetic 200 `{"expires_in":...}` for `sunrun_refresh` at
+/// `depth == 0` when `DM_SLOT_SUNRUN_ACCESS` is already stored, so read-only GET polling runs.
+priv fn dm_maybe_deliver_sunrun_shadow_refresh(
+    mut state: DaemonState,
+    adapter_id: str,
+    req_id: str,
+    now_ns: i64,
+    depth: u8,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } fails { DaemonError } {
+    if adapter_id != "sunrun"
+        || req_id != "sunrun_refresh"
+        || depth != 0u8
+        || !dm_vault_has_key(state.vault, DM_SLOT_SUNRUN_ACCESS)
+    {
+        return
+    }
+    let reply_in = wrath_adapters.AdapterInput.HttpReply {
+        req_id: req_id.clone()
+        resp: dm_sunrun_shadow_refresh_resp(state.vault, now_ns)
+    }
+    dm_deliver_adapter_reply(mut state, adapter_id, reply_in, now_ns, depth)?
+}
+
+/// Looks up the kernel `PendingRequest.deadline_ns` for `cid_str`, if present and positive.
+priv fn dm_pending_request_deadline_ns(state: DaemonState, cid_str: str) -> Option<i64> {
+    if cid_str.len() == 0u64 {
+        return Option<i64>.None
+    }
+    let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(cid_str)
+    let Result.Ok { value: cid_u } = cid_res else { return Option<i64>.None }
+    let cid = wrath_core.CorrelationId { id: cid_u }
+    let .Some(req) = state.api.kernel.pending_requests.get_view(cid) else {
+        return Option<i64>.None
+    }
+    if req.deadline_ns > 0i64 {
+        Option<i64>.Some(req.deadline_ns)
+    } else {
+        Option<i64>.None
+    }
+}
+
+/// Computes an absolute saturating deadline timestamp from `now_ns` and `deadline_ms` (`0` = unbounded).
+priv fn dm_deadline_ns_from_ms(now_ns: i64, deadline_ms: u64) -> Option<i64> {
+    if deadline_ms == 0u64 {
+        return Option<i64>.None
+    }
+    let max_ms: u64 = (std.i64.MAX / 1_000_000i64).to_u64()
+    let delta_ns: i64 = if deadline_ms > max_ms {
+        std.i64.MAX
+    } else {
+        deadline_ms.to_i64() * 1_000_000i64
+    }
+    Option<i64>.Some(std.i64.saturating_add(now_ns, delta_ns))
+}
+
+/// Resolves the correlation ID for an outbound HTTP command `req_id`, preferring the currently
+/// dispatching command on `state` and falling back to a `cmd:<id>` or `*_cmd:<id>` suffix.
+priv fn dm_resolve_http_cmd_cid(state: DaemonState, req_id: str) -> str {
+    if state.active_cmd_cid.len() > 0u64 {
+        return state.active_cmd_cid.clone()
+    }
+    if req_id.starts_with("cmd:") || req_id.contains("_cmd:") {
+        match (try std.text.split_once(req_id, ":")) {
+            Result.Ok { value: pair } => pair.after
+            Result.Err { .. } => ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// Resolves the absolute deadline timestamp for an outbound HTTP command `req_id`, if bounded.
+priv fn dm_resolve_http_cmd_deadline_ns(state: DaemonState, req_id: str) -> Option<i64> {
+    if state.active_cmd_deadline_ns is .Some(dl) {
+        return Option<i64>.Some(dl)
+    }
+    let cid = dm_resolve_http_cmd_cid(state, req_id)
+    dm_pending_request_deadline_ns(state, cid)
+}
+
+/// Clamps a command `HttpCall`'s `timeout_ms` to the remaining request deadline budget.
+/// Returns `false` (logging a warning and rejecting any pending request as `timeout`) once expired.
+priv fn dm_clamp_cmd_http_timeout(
+    mut state: DaemonState,
+    adapter_id: str,
+    req_id: str,
+    mut net_req: wrath_net.NetRequest,
+    now_ns: i64,
+) -> bool {
+    let is_cmd = state.active_cmd_cid.len() > 0u64
+        || dm_is_actuation_http(req_id, net_req.method, net_req.path_and_query)
+    if !is_cmd {
+        return true
+    }
+    let .Some(dl_ns) = dm_resolve_http_cmd_deadline_ns(state, req_id) else {
+        return true
+    }
+    match wrath_sdk.remaining_deadline_ms(dl_ns, now_ns) {
+        .Some(rem_ms) => {
+            if net_req.timeout_ms == 0u64 || rem_ms < net_req.timeout_ms {
+                net_req.timeout_ms = rem_ms
+            }
+            true
+        }
+        .None => {
+            let cid = dm_resolve_http_cmd_cid(state, req_id)
+            dm_push_log(
+                mut state,
+                "warn",
+                adapter_id,
+                "A request ran out of time before its HTTP call could start, so it was skipped ($req_id)",
+            )
+            if cid.len() > 0u64 && !state.completed_responses.contains(cid) {
+                dm_reject_pending_request_system(
+                    mut state,
+                    cid,
+                    "timeout",
+                    "request expired before HTTP call could start",
+                    now_ns,
+                )
+            }
+            false
+        }
+    }
+}
+
+/// Computes a non-decreasing timestamp anchored at `base_now_ns`, advancing by both the current
+/// wall clock (`dm_now_ns()`) and monotonic elapsed time since `start_mono_ns`.
+priv fn dm_http_clock_now_ns(base_now_ns: i64, start_mono_ns: u64) -> i64 needs { std.sys.Clock } {
+    let elapsed_u: u64 = std.u64.saturating_sub(std.sys.Clock.now(), start_mono_ns)
+    let max_i: u64 = std.i64.MAX.to_u64()
+    let elapsed_i: i64 = if elapsed_u > max_i { std.i64.MAX } else { elapsed_u.to_i64() }
+    let mono_now: i64 = std.i64.saturating_add(base_now_ns, elapsed_i)
+    let wall_now: i64 = dm_now_ns()
+    if wall_now > mono_now { wall_now } else { mono_now }
+}
+
+/// Returns true iff `payload_json` encodes a `confirmation_timeout` refusal code.
+priv fn dm_is_confirmation_timeout_payload(payload_json: str) -> bool {
+    let (code, _msg) = dm_extract_refusal_code_msg(payload_json)
+    code == "confirmation_timeout"
+}
+
+/// Returns true iff a command HTTP call's resolved deadline has already elapsed at `now_ns`.
+priv fn dm_is_http_cmd_expired(
+    state: DaemonState,
+    req_id: str,
+    is_actuation: bool,
+    now_ns: i64,
+) -> bool {
+    let is_cmd = state.active_cmd_cid.len() > 0u64 || is_actuation
+    if !is_cmd {
+        return false
+    }
+    let .Some(dl_ns) = dm_resolve_http_cmd_deadline_ns(state, req_id) else {
+        return false
+    }
+    wrath_sdk.remaining_deadline_ms(dl_ns, now_ns) is .None
+}
+
+/// Checks whether a command HTTP call's deadline has expired after I/O at `now_ns`.
+/// Returns `true` after logging a warning and rejecting any live correlated pending request with
+/// `confirmation_timeout` (for 2xx actuation responses) or `timeout` (otherwise).
+priv fn dm_reject_expired_http_cmd_after_io(
+    mut state: DaemonState,
+    adapter_id: str,
+    req_id: str,
+    is_actuation: bool,
+    status: u16,
+    now_ns: i64,
+) -> bool {
+    if !dm_is_http_cmd_expired(state, req_id, is_actuation, now_ns) {
+        return false
+    }
+    let is_sent_2xx = is_actuation && status >= 200u16 && status < 300u16
+    let code = if is_sent_2xx { "confirmation_timeout" } else { "timeout" }
+    let msg = if is_sent_2xx {
+        "command was sent but its deadline expired before its end state could be confirmed ($req_id)"
+    } else {
+        "request deadline expired during HTTP call ($req_id)"
+    }
+    let cid = dm_resolve_http_cmd_cid(state, req_id)
+    dm_push_log(mut state, "warn", adapter_id, msg)
+    if cid.len() > 0u64 && !state.completed_responses.contains(cid) {
+        dm_reject_pending_request_system(mut state, cid, code, msg, now_ns)
+    }
+    true
+}
+
+/// Resolves a queued command's live kernel `PendingRequest` deadline and remaining budget in ms.
+/// Fails closed (warns, rejects expired entries with `timeout`, and returns `None`) when
+/// `cmd.correlation_id` is missing/evicted from `kernel.pending_requests` or already expired.
+/// A zero `cmd.deadline_ms` still enforces the kernel `PendingRequest.deadline_ns`.
+priv fn dm_resolve_live_cmd_deadline(
+    mut state: DaemonState,
+    cmd: DmPendingCommand,
+    now_ns: i64,
+) -> Option<(u64, i64)> {
+    let raw_dl: Option<i64> = if cmd.correlation_id.len() == 0u64 {
+        Option<i64>.None
+    } else {
+        match (try dm_parse_uuid(cmd.correlation_id)) {
+            Result.Ok { value: cid_u } => {
+                let cid = wrath_core.CorrelationId { id: cid_u }
+                match state.api.kernel.pending_requests.get_view(cid) {
+                    .Some(req) => Option<i64>.Some(req.deadline_ns)
+                    .None => Option<i64>.None
+                }
+            }
+            Result.Err { .. } => Option<i64>.None
+        }
+    }
+    let .Some(dl_ns) = raw_dl else {
+        dm_push_log(
+            mut state,
+            "warn",
+            cmd.adapter_id,
+            "A queued request is no longer pending, so it was skipped (${cmd.path})",
+        )
+        return Option<(u64, i64)>.None
+    }
+    let rem_opt: Option<u64> = if dl_ns > 0i64 {
+        wrath_sdk.remaining_deadline_ms(dl_ns, now_ns)
+    } else {
+        Option<u64>.None
+    }
+    let .Some(rem_ms) = rem_opt else {
+        dm_push_log(
+            mut state,
+            "warn",
+            cmd.adapter_id,
+            "A request ran out of time before it could start, so it was skipped (${cmd.path})",
+        )
+        if !state.completed_responses.contains(cmd.correlation_id) {
+            dm_reject_pending_request_system(
+                mut state,
+                cmd.correlation_id,
+                "timeout",
+                "request expired before it could be dispatched",
+                now_ns,
+            )
+        }
+        return Option<(u64, i64)>.None
+    }
+    let eff_ms: u64 = if cmd.deadline_ms > 0u64 {
+        std.num.min<u64>(cmd.deadline_ms, rem_ms)
+    } else {
+        rem_ms
+    }
+    let active_dl: i64 = match dm_deadline_ns_from_ms(now_ns, cmd.deadline_ms) {
+        .Some(cmd_dl) => if dl_ns < cmd_dl { dl_ns } else { cmd_dl }
+        .None => dl_ns
+    }
+    Option<(u64, i64)>.Some((eff_ms, active_dl))
+}
+
+/// Opens a kernel `PendingRequest` for an approved command when absent and queues it for its owner.
+/// Rolls back a newly opened `PendingRequest` if enqueueing fails or does not queue a command.
+priv fn dm_enqueue_approved_owner_command(
+    mut state: DaemonState,
+    cid_str: str,
+    pa: wrath_core.PendingApproval,
+    schema_tag: str,
+    deadline_ms: u64,
+    now_ns: i64,
+) fails { DaemonError } {
+    if dm_is_readonly_mode(state) {
+        return
+    }
+    let cid_u = dm_parse_uuid(cid_str)?
+    let cid = wrath_core.CorrelationId { id: cid_u }
+    let opened = false
+    if !state.api.kernel.pending_requests.contains(cid) {
+        let dl_ns = std.i64.saturating_add(now_ns, dm_ms_to_ns(deadline_ms))
+        let req = wrath_core.PendingRequest {
+            correlation_id: cid
+            requester_id: pa.requester_id.clone()
+            target_path: pa.path.clone()
+            schema: pa.schema.clone()
+            created_at_ns: now_ns
+            deadline_ns: dl_ns
+        }
+        let open_res: Result<(), wrath_core.CoreError> = try wrath_core.open_pending_request(mut state.api.kernel, move req)
+        if open_res is Result.Err { error } {
+            fail DaemonError.CoreFailed { detail: "open approved request: ${std.text.show(error)}" }
+        }
+        opened = true
+    }
+    let before = state.pending_commands.len()
+    let enq_res: Result<(), DaemonError> = try dm_enqueue_owner_command_with_cid(
+        mut state,
+        cid_str,
+        pa.path.raw,
+        schema_tag,
+        pa.payload_json,
+        deadline_ms,
+    )
+    match move enq_res {
+        Result.Ok { .. } => {
+            if opened && state.pending_commands.len() == before {
+                let _ = state.api.kernel.pending_requests.remove(cid)
+            }
+        }
+        Result.Err { error } => {
+            if opened {
+                let _ = state.api.kernel.pending_requests.remove(cid)
+            }
+            fail error
+        }
+    }
+}
+
+/// Computes the remaining synchronous HTTP wait budget in ms before dispatching `pending`,
+/// bounded by `AP_MAX_REQUEST_TTL_NS` and the live kernel `PendingRequest.deadline_ns` if present.
+priv fn dm_http_await_wait_ms(state: DaemonState, pending: DmPendingHttpRequest, now_ns: i64) -> u64 {
+    let max_wait_ms: u64 = (wrath_api.AP_MAX_REQUEST_TTL_NS / 1_000_000i64).to_u64()
+    let raw_ms: u64 = if pending.deadline_ms > 0u64 { pending.deadline_ms } else { 5_000u64 }
+    let cap_ms: u64 = if raw_ms > max_wait_ms { max_wait_ms } else { raw_ms }
+    let dl_opt: Option<i64> = match dm_pending_request_deadline_ns(state, pending.correlation_id) {
+        .Some(dl) => Option<i64>.Some(dl)
+        .None => if pending.is_toggle {
+            match dm_toggle_bridge_find(state.toggle_corr_bridge, pending.correlation_id) {
+                .Some(bp) => dm_pending_request_deadline_ns(state, bp.1)
+                .None => Option<i64>.None
+            }
+        } else {
+            Option<i64>.None
+        }
+    }
+    match dl_opt {
+        .Some(dl_ns) => match wrath_sdk.remaining_deadline_ms(dl_ns, now_ns) {
+            .Some(rem_ms) => std.num.min<u64>(cap_ms, rem_ms)
+            .None => 0u64
+        }
+        .None => cap_ms
+    }
+}
+
+/// Returns true iff `cid_str` is an open kernel `PendingRequest` whose target path is owned by
+/// a currently registered native adapter or JS plugin (e.g. an already-dispatched confirmation).
+priv fn dm_has_inflight_owned_request(state: DaemonState, cid_str: str) -> bool {
+    if cid_str.len() == 0u64 {
+        return false
+    }
+    let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(cid_str)
+    let Result.Ok { value: cid_u } = cid_res else { return false }
+    let cid = wrath_core.CorrelationId { id: cid_u }
+    let .Some(req) = state.api.kernel.pending_requests.get_view(cid) else {
+        return false
+    }
+    let .Some(rec) = wrath_core.path_get(state.api.kernel.paths, req.target_path) else {
+        return false
+    }
+    (dm_find_adapter_index(state, rec.owner_id) is .Some(_))
+        || (dm_js_find_index(state, rec.owner_id) is .Some(_))
+}
+
+/// Feeds a late `HttpReply` into an enabled native adapter strictly to reconcile and persist its
+/// internal state (such as clearing Aladdin's pending command) without dispatching new outbound I/O.
+/// Only `Log`, `ScheduleTimer`, and `!ok` `confirmation_timeout` `Respond` effects are applied.
+priv fn dm_reconcile_expired_http_reply(
+    mut state: DaemonState,
+    adapter_id: str,
+    reply_in: wrath_adapters.AdapterInput,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Random } {
+    let .Some(idx) = dm_find_adapter_index(state, adapter_id) else { return }
+    if !state.adapters[idx].enabled {
+        return
+    }
+    let state_json = state.adapters[idx].state_json.clone()
+    let step_res: Result<wrath_adapters.AdapterOutput, DaemonError> = try dm_step_adapter_by_id(
+        adapter_id,
+        state_json,
+        reply_in,
+        now_ns,
+    )
+    let out = match move step_res {
+        Result.Ok { value } => value
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", adapter_id, "late HTTP reply state cleanup failed: ${std.text.show(error)}")
+            return
+        }
+    }
+    dm_apply_reconciled_adapter_output(mut state, idx, adapter_id, out, now_ns)
+}
+
+/// Persists a reconciled `AdapterOutput` and applies only `Log`, `ScheduleTimer`, and `!ok`
+/// `confirmation_timeout` `Respond` effects without dispatching new outbound I/O.
+priv fn dm_apply_reconciled_adapter_output(
+    mut state: DaemonState,
+    idx: u64,
+    adapter_id: str,
+    out: wrath_adapters.AdapterOutput,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Random } {
+    let next_state = dm_persist_adapter_state(mut state, adapter_id, out.state_json, now_ns)
+    let set_res: Result<(), DaemonError> = try dm_set_adapter_state_json_at(mut state, idx, next_state)
+    if set_res is Result.Err { error } {
+        dm_push_log(mut state, "warn", adapter_id, "late HTTP reply state save failed: ${std.text.show(error)}")
+        return
+    }
+    for i in 0u64..out.effects.len() {
+        match out.effects[i] {
+            wrath_adapters.AdapterEffect.Log { level, message } => {
+                dm_push_log(mut state, level, adapter_id, message)
+            }
+            wrath_adapters.AdapterEffect.Respond { correlation_id, ok, payload_json } => {
+                if !ok && dm_is_confirmation_timeout_payload(payload_json) {
+                    dm_record_adapter_response(mut state, adapter_id, correlation_id, false, payload_json, now_ns)
+                }
+            }
+            wrath_adapters.AdapterEffect.ScheduleTimer { timer_id, delay_ms } => {
+                let next_ns = std.i64.saturating_add(now_ns, dm_ms_to_ns(delay_ms))
+                let target_ns = if timer_id.len() > 0u64 {
+                    dm_upsert_adapter_timer(mut state, adapter_id, timer_id, next_ns)
+                    match dm_earliest_adapter_timer_ns(state, adapter_id) {
+                        .Some(t) => t
+                        .None => next_ns
+                    }
+                } else {
+                    next_ns
+                }
+                let tick_res: Result<(), DaemonError> = try dm_set_adapter_next_tick(mut state, adapter_id, target_ns)
+                if tick_res is Result.Err { error } {
+                    dm_push_log(mut state, "warn", adapter_id, "late HTTP reply timer update failed: ${std.text.show(error)}")
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reconciles adapter state using an already-received `NetResponse` when the command deadline
+/// expired before an OAuth refresh or retry could start.
+priv fn dm_reconcile_expired_net_resp(
+    mut state: DaemonState,
+    adapter_id: str,
+    req_id: str,
+    resp: wrath_net.NetResponse,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Random } {
+    let reply_in = wrath_adapters.AdapterInput.HttpReply {
+        req_id: req_id.clone()
+        resp: dm_net_resp_to_adapter(resp)
+    }
+    dm_reconcile_expired_http_reply(mut state, adapter_id, reply_in, now_ns)
+}
+
+/// Re-arms or expires an active Aladdin confirmation timer after a confirmation GET transport failure
+/// so named-timer waiters still observe `confirmation_timeout` and clear the pending command.
+priv fn dm_reconcile_failed_confirm_tick(
+    mut state: DaemonState,
+    adapter_id: str,
+    now_ns: i64,
+) needs { std.sys.Fs, std.sys.Random } {
+    if dm_adapter_base_id(adapter_id) != "aladdin" {
+        return
+    }
+    let .Some(idx) = dm_find_adapter_index(state, adapter_id) else { return }
+    if !state.adapters[idx].enabled {
+        return
+    }
+    let state_json = state.adapters[idx].state_json.clone()
+    let step_res: Result<wrath_adapters.AdapterOutput, wrath_adapters.AdapterError> = try wrath_adapters.aladdin_rearm_confirm_after_error(
+        state_json,
+        now_ns,
+    )
+    let out = match move step_res {
+        Result.Ok { value } => value
+        Result.Err { error } => {
+            dm_push_log(mut state, "warn", adapter_id, "confirm timer re-arm failed: ${std.text.show(error)}")
+            return
+        }
+    }
+    dm_apply_reconciled_adapter_output(mut state, idx, adapter_id, out, now_ns)
+}
+
+/// Delivers an `HttpReply` to `adapter_id`; if the command deadline already expired, reconciles
+/// adapter state without issuing new outbound I/O, rejects any still-pending request, and fails closed.
+/// If delivery fails after a live 2xx actuation reply, records `confirmation_timeout` on the
+/// correlated pending request so callers know the write was sent but could not be confirmed.
+priv fn dm_deliver_http_reply_checked(
+    mut state: DaemonState,
+    adapter_id: str,
+    req_id: str,
+    is_actuation: bool,
+    status: u16,
+    reply_in: wrath_adapters.AdapterInput,
+    now_ns: i64,
+    depth: u8,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } fails { DaemonError } {
+    if dm_is_http_cmd_expired(state, req_id, is_actuation, now_ns) {
+        dm_reconcile_expired_http_reply(mut state, adapter_id, reply_in, now_ns)
+        let _ = dm_reject_expired_http_cmd_after_io(mut state, adapter_id, req_id, is_actuation, status, now_ns)
+        fail DaemonError.NetFailed { detail: "command deadline expired after HTTP call '$req_id'" }
+    }
+    let res: Result<(), DaemonError> = try dm_deliver_adapter_reply(mut state, adapter_id, reply_in, now_ns, depth)
+    match move res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            if is_actuation && status >= 200u16 && status < 300u16 {
+                let cid = dm_resolve_http_cmd_cid(state, req_id)
+                let msg = "command was sent but its end state could not be confirmed: ${std.text.show(error)}"
+                if cid.len() > 0u64 && !state.completed_responses.contains(cid) {
+                    dm_reject_pending_request_system(mut state, cid, "confirmation_timeout", msg, now_ns)
+                }
+                dm_push_log(mut state, "warn", adapter_id, msg)
+            }
+            fail error
+        }
+    }
+}
+
+/// Resolves the absolute deadline for a JS plugin command (`0` = unbounded).
+priv fn dm_js_resolve_cmd_deadline_ns(
+    state: DaemonState,
+    correlation_id: str,
+    deadline_ms: u64,
+    now_ns: i64,
+) -> Option<i64> {
+    if deadline_ms == 0u64 {
+        return Option<i64>.None
+    }
+    if dm_pending_request_deadline_ns(state, correlation_id) is .Some(dl_ns) {
+        return Option<i64>.Some(dl_ns)
+    }
+    dm_deadline_ns_from_ms(now_ns, deadline_ms)
+}
+
+/// Returns the remaining budget in milliseconds for a bounded `DmJsQueuedCmd`, or `None` if unbounded/expired.
+priv fn dm_js_cmd_remaining_ms(cmd: DmJsQueuedCmd, now_ns: i64) -> Option<u64> {
+    match cmd.deadline_ns {
+        .Some(dl_ns) => wrath_sdk.remaining_deadline_ms(dl_ns, now_ns)
+        .None => Option<u64>.None
+    }
+}
+
+/// Returns true when `cmd` still has a live kernel `PendingRequest` and neither the kernel
+/// deadline nor `cmd.deadline_ns` has elapsed at `now_ns`; otherwise warns (and rejects with
+/// `timeout` when the correlation is still pending in the kernel).
+priv fn dm_js_cmd_is_live(
+    mut state: DaemonState,
+    plugin_id: str,
+    cmd: DmJsQueuedCmd,
+    now_ns: i64,
+) -> bool {
+    let raw_dl: Option<i64> = if cmd.correlation_id.len() == 0u64 {
+        Option<i64>.None
+    } else {
+        match (try dm_parse_uuid(cmd.correlation_id)) {
+            Result.Ok { value: cid_u } => {
+                let cid = wrath_core.CorrelationId { id: cid_u }
+                match state.api.kernel.pending_requests.get_view(cid) {
+                    .Some(req) => Option<i64>.Some(req.deadline_ns)
+                    .None => Option<i64>.None
+                }
+            }
+            Result.Err { .. } => Option<i64>.None
+        }
+    }
+    let .Some(kernel_dl_ns) = raw_dl else {
+        dm_push_log(
+            mut state,
+            "warn",
+            plugin_id,
+            "A queued request is no longer pending, so it was skipped (${cmd.device_id})",
+        )
+        return false
+    }
+    let eff_dl_ns: i64 = match cmd.deadline_ns {
+        .Some(cached_dl) => if kernel_dl_ns < cached_dl { kernel_dl_ns } else { cached_dl }
+        .None => kernel_dl_ns
+    }
+    if kernel_dl_ns > 0i64 && (wrath_sdk.remaining_deadline_ms(eff_dl_ns, now_ns) is .Some(_)) {
+        return true
+    }
+    dm_push_log(
+        mut state,
+        "warn",
+        plugin_id,
+        "A request ran out of time before it could start, so it was skipped (${cmd.device_id})",
+    )
+    if !state.completed_responses.contains(cmd.correlation_id) {
+        dm_reject_pending_request_system(
+            mut state,
+            cmd.correlation_id,
+            "timeout",
+            "request expired before plugin could start it",
+            now_ns,
+        )
+    }
+    false
+}
+
+/// Pops the next live `DmJsQueuedCmd` from `plug.queued_cmds`, skipping and warning on
+/// any queued commands whose kernel correlation was evicted or whose deadline elapsed at `now_ns`.
+priv fn dm_js_pop_live_cmd(
+    mut state: DaemonState,
+    mut plug: DmJsPlugin,
+    now_ns: i64,
+) -> Option<DmJsQueuedCmd> {
+    let pid = plug.instance.plugin_id.clone()
+    while plug.queued_cmds.len() > 0u64 {
+        let popped: Option<DmJsQueuedCmd> = try {
+            Option<DmJsQueuedCmd>.Some(plug.queued_cmds.remove(0u64)?)
+        } catch {
+            std.NotFound { .. } => Option<DmJsQueuedCmd>.None
+        }
+        let .Some(cmd) = move popped else { break }
+        if !dm_js_cmd_is_live(mut state, pid, cmd, now_ns) {
+            continue
+        }
+        let out_cmd = cmd
+        if dm_pending_request_deadline_ns(state, out_cmd.correlation_id) is .Some(kdl) {
+            out_cmd.deadline_ns = match out_cmd.deadline_ns {
+                .Some(cdl) => Option<i64>.Some(if kdl < cdl { kdl } else { cdl })
+                .None => Option<i64>.Some(kdl)
+            }
+        }
+        return Option<DmJsQueuedCmd>.Some(move out_cmd)
+    }
+    Option<DmJsQueuedCmd>.None
+}

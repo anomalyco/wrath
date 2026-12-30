@@ -15,6 +15,9 @@ priv const NT_MQ_PUBLISH_OVERHEAD_BYTES: u64 = 65539u64
 /// Maximum inbound PUBLISH messages buffered while waiting for a SUBACK or PUBACK.
 priv const NT_MQ_MAX_QUEUED: u64 = 256u64
 
+/// Maximum combined topic + payload bytes buffered in `MqttClient.queued` while waiting for an ack (4 MiB).
+priv const NT_MQ_MAX_QUEUED_BYTES: u64 = 4_194_304u64
+
 /// Configuration for establishing an MQTT 3.1.1 client session.
 /// Intentionally omits `Show` and `std.Json` to avoid exposing raw passwords.
 @derive(Eq)
@@ -56,6 +59,7 @@ pub struct MqttClient {
     priv next_packet_id: u16
     priv queued: Vec<MqttMessage>
     priv queued_head: u64
+    priv queued_bytes: u64 = 0u64
 }
 
 /// Result of reading a length-prefixed UTF-8 string from an MQTT packet body.
@@ -460,6 +464,7 @@ priv fn nt_mq_pop_queued(mut c: MqttClient) -> Option<MqttMessage> {
             c.queued.clear()
         }
         c.queued_head = 0u64
+        c.queued_bytes = 0u64
         return Option<MqttMessage>.None
     }
     let idx: u64 = c.queued_head
@@ -468,20 +473,30 @@ priv fn nt_mq_pop_queued(mut c: MqttClient) -> Option<MqttMessage> {
     let Result.Ok { value: msg } = move msg_res else {
         return Option<MqttMessage>.None
     }
+    let mbytes: u64 = std.u64.saturating_add(msg.topic.len(), msg.payload.len())
+    c.queued_bytes = std.u64.saturating_sub(c.queued_bytes, mbytes)
     c.queued_head = idx + 1u64
     if c.queued_head >= c.queued.len() {
         c.queued.clear()
         c.queued_head = 0u64
+        c.queued_bytes = 0u64
     }
     Option<MqttMessage>.Some(move msg)
 }
 
-/// Appends an inbound `MqttMessage` to `c.queued` while waiting for a control ack, enforcing `NT_MQ_MAX_QUEUED`.
+/// Appends an inbound `MqttMessage` to `c.queued` while waiting for a control ack,
+/// enforcing both `NT_MQ_MAX_QUEUED` and `NT_MQ_MAX_QUEUED_BYTES`.
 priv fn nt_mq_push_queued(mut c: MqttClient, move msg: MqttMessage) fails { NetError } {
     let live: u64 = c.queued.len() - c.queued_head
     if live >= NT_MQ_MAX_QUEUED {
         fail NetError.BodyTooLarge { len: live + 1u64, limit: NT_MQ_MAX_QUEUED }
     }
+    let mbytes: u64 = std.u64.saturating_add(msg.topic.len(), msg.payload.len())
+    let next_bytes: u64 = std.u64.saturating_add(c.queued_bytes, mbytes)
+    if next_bytes > NT_MQ_MAX_QUEUED_BYTES {
+        fail NetError.BodyTooLarge { len: next_bytes, limit: NT_MQ_MAX_QUEUED_BYTES }
+    }
+    c.queued_bytes = next_bytes
     c.queued.push(move msg)
 }
 
@@ -534,6 +549,14 @@ priv fn nt_mq_read_next_packet(
     timeout_ms: u64,
 ) -> MqttPacket needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
     loop {
+        let dl_res: Result<(), NetError> = try nt_check_deadline(deadline_ns, op_name, timeout_ms)
+        match move dl_res {
+            Result.Ok { .. } => {}
+            Result.Err { error } => {
+                nt_mq_abort(mut c)
+                fail error
+            }
+        }
         let dec: NtMqDecodeStep = nt_mq_peek_buf(c.rx_buf, max_payload_bytes)?
         match move dec {
             NtMqDecodeStep.Packet { packet, consumed } => {
@@ -565,31 +588,48 @@ priv fn nt_mq_read_next_packet(
 
 /// Waits for either a `SUBACK` (`want_suback == true`) or `PUBACK` (`want_suback == false`) matching `want_pid`.
 /// Buffers interleaved inbound PUBLISH messages (auto-acking QoS 1) and skips PINGRESP.
+/// Aborts the transport on timeout, decode, queue-overflow, or protocol errors so no stale packet ID
+/// or desynced stream remains open.
 priv fn nt_mq_wait_ack(
     mut c: MqttClient,
     want_suback: bool,
     want_pid: u16,
+    requested_qos: u8,
     deadline_ns: u64,
     timeout_ms: u64,
 ) needs { std.sys.Clock, std.sys.Net, wrath_hw.WrathHwSys } fails { NetError } {
     let op_name: str = if want_suback { "mqtt_suback" } else { "mqtt_puback" }
     loop {
-        let pkt: MqttPacket = nt_mq_read_next_packet(
+        let pkt_res: Result<MqttPacket, NetError> = try nt_mq_read_next_packet(
             mut c,
             NT_MQ_HARD_MAX_PAYLOAD_BYTES,
             deadline_ns,
             op_name,
             timeout_ms,
-        )?
+        )
+        let pkt: MqttPacket = match move pkt_res {
+            Result.Ok { value } => move value
+            Result.Err { error } => {
+                nt_mq_abort(mut c)
+                fail error
+            }
+        }
         match move pkt {
             MqttPacket.SubAck { packet_id, return_codes } => {
                 if want_suback && packet_id == want_pid {
                     if return_codes.len() != 1u64 {
+                        nt_mq_abort(mut c)
                         fail NetError.Malformed { detail: "MQTT SUBACK return code count mismatch" }
                     }
                     let rc: u8 = return_codes[0u64]
-                    if rc == 0x80u8 || rc > 2u8 {
+                    if rc == 0x80u8 {
                         fail NetError.Io { detail: "MQTT SUBACK rejected subscription (code ${rc})" }
+                    }
+                    if rc > 2u8 || rc > requested_qos {
+                        nt_mq_abort(mut c)
+                        fail NetError.Io {
+                            detail: "MQTT SUBACK rejected return code ${rc} (requested QoS ${requested_qos})"
+                        }
                     }
                     return
                 }
@@ -601,18 +641,33 @@ priv fn nt_mq_wait_ack(
             }
             MqttPacket.PingResp => { c.ping_pending = false }
             MqttPacket.Publish { topic, qos, retain, packet_id, payload } => {
+                let msg = MqttMessage { topic: move topic, payload: move payload, retain: retain, qos: qos }
+                let push_res: Result<(), NetError> = try nt_mq_push_queued(mut c, move msg)
+                match move push_res {
+                    Result.Ok { .. } => {}
+                    Result.Err { error } => {
+                        nt_mq_abort(mut c)
+                        fail error
+                    }
+                }
                 if qos == 1u8 {
                     let ack: [u8; 4] = nt_mq_encode_puback(packet_id)
-                    nt_mq_write_client(mut c, ack, deadline_ns, timeout_ms)?
+                    let wr_res: Result<(), NetError> = try nt_mq_write_client(mut c, ack, deadline_ns, timeout_ms)
+                    match move wr_res {
+                        Result.Ok { .. } => {}
+                        Result.Err { error } => {
+                            nt_mq_abort(mut c)
+                            fail error
+                        }
+                    }
                 }
-                let msg = MqttMessage { topic: move topic, payload: move payload, retain: retain, qos: qos }
-                nt_mq_push_queued(mut c, move msg)?
             }
             MqttPacket.ConnAck { .. }
             | MqttPacket.Connect { .. }
             | MqttPacket.Subscribe { .. }
             | MqttPacket.PingReq
             | MqttPacket.Disconnect => {
+                nt_mq_abort(mut c)
                 fail NetError.Malformed { detail: "unexpected MQTT packet while waiting for ack" }
             }
         }
@@ -748,6 +803,7 @@ pub fn mqtt_connect(
         next_packet_id: 1u16
         queued: Vec.new<MqttMessage>()
         queued_head: 0u64
+        queued_bytes: 0u64
     }
     let hs_res: Result<(), NetError> = try {
         let conn_slice: [u8] = connect_buf.view_of()
@@ -786,8 +842,15 @@ pub fn mqtt_subscribe(
     let wire: Vec<u8> = nt_mq_encode_subscribe(pid, topic_filter, qos)?
     let eff_ms: u64 = effective_timeout_ms(timeout_ms, 0u64)
     let deadline_ns: u64 = nt_deadline_ns(eff_ms)
-    nt_mq_write_packet_vec(mut c, move wire, deadline_ns, eff_ms)?
-    nt_mq_wait_ack(mut c, true, pid, deadline_ns, eff_ms)?
+    let wr_res: Result<(), NetError> = try nt_mq_write_packet_vec(mut c, move wire, deadline_ns, eff_ms)
+    match move wr_res {
+        Result.Ok { .. } => {}
+        Result.Err { error } => {
+            nt_mq_abort(mut c)
+            fail error
+        }
+    }
+    nt_mq_wait_ack(mut c, true, pid, qos, deadline_ns, eff_ms)?
 }
 
 /// Publishes `payload` to `topic` at QoS 0 or 1 (waiting for matching PUBACK when `qos == 1`).
@@ -808,7 +871,7 @@ pub fn mqtt_publish(
     let deadline_ns: u64 = nt_deadline_ns(eff_ms)
     nt_mq_write_packet_vec(mut c, move wire, deadline_ns, eff_ms)?
     if qos == 1u8 {
-        nt_mq_wait_ack(mut c, false, pid, deadline_ns, eff_ms)?
+        nt_mq_wait_ack(mut c, false, pid, 0u8, deadline_ns, eff_ms)?
     }
 }
 
@@ -940,4 +1003,5 @@ pub fn mqtt_close(mut c: MqttClient) needs { std.sys.Clock, std.sys.Net, wrath_h
     nt_st_zeroize_vec(mut c.rx_buf)
     c.queued.clear()
     c.queued_head = 0u64
+    c.queued_bytes = 0u64
 }

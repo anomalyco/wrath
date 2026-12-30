@@ -1129,8 +1129,12 @@ test "cl_w5_plugins_offline_lifecycle_and_json" {
         assert rc_need == 2u8
         let nv = std.json.decode_value_bytes(need_json, std.json.MAX_VALUE_DEPTH)?
         assert !cl_json_bool_field(nv, "installed", true)
+        assert !cl_json_bool_field(nv, "updated", true)
         assert cl_json_bool_field(nv, "needs_yes", false)
-        assert nv.get("expanded")?.len() > 0u64
+        assert nv.get("added")?.len() > 0u64
+        let rem_v = nv.get("removed")?
+        assert rem_v is std.json.Value.List { .. }
+        assert nv.get("expanded")?.len() == nv.get("added")?.len()
         assert wrath_plugins.pl_folder_digest("/var/lib/wrath-plug/plugins/demo-plug")? == d_v1
 
         // Upgrade with --yes installs v2 and backs up v1; rollback restores v1.
@@ -1438,6 +1442,105 @@ test "cl_w13_decode_request_response_and_legacy" {
     assert cl_extract_nested_error_message("{\"error\":{\"code\":\"invalid_token\"}}") == .Some("invalid_token")
     assert cl_extract_nested_error_code("{\"ok\":true}") is .None
     assert cl_extract_nested_error_message("{\"ok\":true}") is .None
+
+    // Post-send unconfirmed and ok:false responses do not print "ok".
+    let ct_json = "{\"correlation_id\":\"cid-4\",\"outcome\":{\"kind\":{\"type\":\"response\"},\"payload\":{\"ok\":false,\"code\":\"confirmation_timeout\",\"message\":\"no answer\"}}}"
+    let ct_txt = cl_format_request_response(ct_json, false)?
+    assert std.text.starts_with(ct_txt, "unconfirmed code=confirmation_timeout ")
+    assert std.text.contains(ct_txt, "outcome=response")
+    assert cl_format_request_response(ct_json, true)? == ct_json
+
+    let dr_json = "{\"correlation_id\":\"cid-5\",\"outcome\":{\"kind\":\"Response\",\"payload_json\":\"{\\\"error\\\":\\\"door_reversed\\\"}\"}}"
+    let dr_txt = cl_format_request_response(dr_json, false)?
+    assert std.text.starts_with(dr_txt, "unconfirmed code=door_reversed ")
+
+    let nk_json = "{\"correlation_id\":\"cid-6\",\"outcome\":{\"kind\":{\"type\":\"response\"},\"payload\":{\"ok\":false,\"code\":\"not_kept\"}}}"
+    let nk_txt = cl_format_request_response(nk_json, false)?
+    assert std.text.starts_with(nk_txt, "failed code=not_kept ")
+}
+
+test "cl_capability_expansion_classifies_removals_and_tls_upgrade" {
+    assert !cl_capability_is_expansion("tls changed: false -> true")
+    assert !cl_capability_is_expansion("cleartext changed: true -> false")
+    assert !cl_capability_is_expansion("discovery_broadcast changed: true -> false")
+    assert !cl_capability_is_expansion("cidr removed: 192.168.0.0/16")
+    assert !cl_capability_is_expansion("extra transport removed: udp")
+    assert !cl_capability_is_expansion("transport rule removed: lan-http port=8080 tls=false")
+    assert !cl_capability_is_expansion("tcp_framing removed: line")
+    assert !cl_capability_is_expansion("http_base_url origin removed: https://api.example.com:443")
+    assert !cl_capability_is_expansion("stream removed: sse")
+    assert !cl_capability_is_expansion("oauth token_url origin removed: https://auth.example.com:443")
+    assert !cl_capability_is_expansion("oauth auth_code_url origin removed: https://login.example.com:443")
+    assert !cl_capability_is_expansion("discovery_mdns removed: _meter._tcp")
+    assert !cl_capability_is_expansion("discovery_ssdp_st removed: urn:example:1")
+    assert !cl_capability_is_expansion("accepted schema removed: switch@1")
+    assert !cl_capability_is_expansion("custom trait retention removed: demo.pulse@1")
+
+    assert cl_capability_is_expansion("tls changed: true -> false")
+    assert cl_capability_is_expansion("cidr restriction cleared: all local LAN")
+    assert cl_capability_is_expansion("transport rule added: udp port=5000 tls=false")
+    assert cl_capability_is_expansion("oauth token_url origin changed: https://a.example:443 -> https://b.example:443")
+    assert cl_capability_is_expansion("discovery_ssdp_st added: _meter._tcp")
+    assert cl_capability_is_expansion("accepted schema added: switch@1")
+    assert cl_capability_is_expansion("custom trait retention changed: demo.pulse@1 transient -> retained")
+    assert cl_capability_is_expansion("unknown schema added: mystery@1")
+    assert cl_capability_is_expansion("http_base_url origin changed: <invalid-url> -> <invalid-url>")
+    assert cl_capability_is_expansion("oauth token_url origin added: <invalid-url>")
+}
+
+test "cl_plugins_install_requires_yes_when_dropping_last_restrictive_rule_and_redacts_urls" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, wrath_hw.WrathHwSys } {
+        let data_dir: str = "/var/lib/wrath-eff"
+        let src_v1: str = "/work/eff-v1"
+        let src_v2: str = "/work/eff-v2"
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(src_v1)?
+        std.sys.Fs.make_dir_all(src_v2)?
+
+        let v1 = wrath_plugins.pl_empty_spec("eff-plug", "Eff Plug", wrath_plugins.PluginTransport.LanHttp)
+        v1.port = Option<u16>.Some(80u16)
+        v1.transport_rules = [
+            wrath_plugins.PluginTransportRule {
+                transport: wrath_plugins.PluginTransport.LanHttp
+                port: Option<u16>.Some(80u16)
+                tls: false
+                cleartext: false
+                require_tls: false
+                allowed_cidrs: ["192.168.1.0/24"]
+                egress_hosts: []
+            },
+        ]
+        std.sys.Fs.write_atomic("$src_v1/plugin.json", std.json.encode<wrath_plugins.PluginSpec>(v1))?
+
+        let v2 = v1.clone()
+        v2.transport_rules = []
+        std.sys.Fs.write_atomic("$src_v2/plugin.json", std.json.encode<wrath_plugins.PluginSpec>(v2))?
+
+        let (inst_json, rc1) = cl_exec_plugins_install(data_dir, src_v1, false, true)?
+        assert rc1 == 0u8
+        let iv = std.json.decode_value_bytes(inst_json, std.json.MAX_VALUE_DEPTH)?
+        let d1 = cl_json_str_field(iv, "digest_sha256", "")
+
+        let (need_json, rc2) = cl_exec_plugins_install(data_dir, src_v2, false, true)?
+        assert rc2 == 2u8
+        let nv = std.json.decode_value_bytes(need_json, std.json.MAX_VALUE_DEPTH)?
+        assert cl_json_bool_field(nv, "needs_yes", false)
+        assert !cl_json_bool_field(nv, "installed", true)
+        assert wrath_plugins.pl_folder_digest("$data_dir/plugins/eff-plug")? == d1
+    }
+
+    let sec = wrath_plugins.pl_empty_spec("sec-plug", "Sec Plug", wrath_plugins.PluginTransport.CloudHttp)
+    sec.egress_hosts = ["api.example.com"]
+    sec.http_base_url = Option<str>.Some("https://alice:u_s3cr3t@:bad/secret-path?token=q_s3cr3t")
+    sec.http_auth_json = Option<str>.Some(r#"{"scheme":"oauth2","tokenUrl":"https://bob:u_s3cr3t@auth.example.com/token?client_secret=q_s3cr3t#f_s3cr3t"}"#)
+    let caps = cl_describe_capabilities(sec)
+    assert caps.contains("http_base_url origin: <invalid-url>")
+    assert caps.contains("oauth token_url origin: https://auth.example.com:443")
+    for i in 0u64..caps.len() {
+        assert !std.text.contains(caps[i], "u_s3cr3t")
+        assert !std.text.contains(caps[i], "q_s3cr3t")
+        assert !std.text.contains(caps[i], "f_s3cr3t")
+    }
 }
 
 test "cl_w22b_exit_codes_0_to_5_and_net_mapping" {

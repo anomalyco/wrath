@@ -931,9 +931,54 @@ priv fn pl_read_regular_optional(path: str, limit: u64) -> Option<std.bytes.Byte
     Option<std.bytes.Bytes>.Some(move data)
 }
 
-/// Computes the deterministic lowercase SHA-256 hex digest over ONLY the expected files
-/// (`plugin.json`, `index.js`, `index.blood`), rejecting symlinks and files over 256 KiB.
-pub fn pl_folder_digest(dir: str) -> str needs { std.sys.Fs } fails { PluginError } {
+/// Immutable single-read snapshot of a plugin folder's expected files and their exact bytes.
+priv struct PlFolderSnapshot {
+    manifest: Option<std.bytes.Bytes>
+    script: Option<std.bytes.Bytes>
+    blood: Option<std.bytes.Bytes>
+    legacy_manifest: Option<std.bytes.Bytes>
+    legacy_codec: Option<std.bytes.Bytes>
+    has_legacy_manifest: bool
+    has_legacy_codec: bool
+}
+
+/// Appends one framed optional file entry (`name\0` + presence tag + optional LE length and bytes).
+priv fn pl_push_digest_entry(mut buf: std.bytes.Bytes, name: str, entry: Option<std.bytes.Bytes>) {
+    buf.push_str(name)
+    buf.push_byte(0u8)
+    match entry {
+        Option.None => buf.push_byte(0u8)
+        Option.Some(data) => {
+            buf.push_byte(1u8)
+            buf.push_u64_le(data.len())
+            let dv: [u8] = data.view_of()
+            buf.push_bytes(dv)
+        }
+    }
+}
+
+/// Computes the deterministic lowercase SHA-256 hex digest over `snap`'s exact in-memory bytes
+/// without touching the filesystem.
+priv fn pl_snapshot_digest(snap: PlFolderSnapshot) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("wrath-plugin-digest-v1")
+    buf.push_byte(0u8)
+    pl_push_digest_entry(mut buf, PL_MANIFEST_FILE, snap.manifest)
+    pl_push_digest_entry(mut buf, PL_SCRIPT_FILE, snap.script)
+    pl_push_digest_entry(mut buf, PL_BLOOD_FILE, snap.blood)
+    let saw_new: bool = snap.manifest is .Some(_) || snap.script is .Some(_) || snap.blood is .Some(_)
+    if !saw_new && (snap.legacy_manifest is .Some(_) || snap.legacy_codec is .Some(_)) {
+        pl_push_digest_entry(mut buf, PL_LEGACY_MANIFEST_FILE, snap.legacy_manifest)
+        pl_push_digest_entry(mut buf, PL_LEGACY_CODEC_FILE, snap.legacy_codec)
+    }
+    let view_bytes: [u8] = buf.view_of()
+    let digest: [u8; 32] = std.crypto.sha256(view_bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Reads each expected file of `dir` once into an immutable in-memory snapshot, rejecting
+/// symlinks, non-regular files, and files exceeding `PL_MAX_FILE_BYTES`.
+priv fn pl_read_folder_snapshot(dir: str) -> PlFolderSnapshot needs { std.sys.Fs } fails { PluginError } {
     let norm: str = pl_normalize_dir(dir)
     let .Some(st) = pl_lstat_optional(norm)? else {
         fail .IoFailed { detail: "$norm: folder does not exist" }
@@ -945,58 +990,45 @@ pub fn pl_folder_digest(dir: str) -> str needs { std.sys.Fs } fails { PluginErro
             fail .IoFailed { detail: "$norm: not a directory" }
         }
     }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    buf.push_str("wrath-plugin-digest-v1")
-    buf.push_byte(0u8)
-    let expected: Vec<str> = [PL_MANIFEST_FILE, PL_SCRIPT_FILE, PL_BLOOD_FILE]
-    let saw_new: bool = false
-    for i in 0u64..expected.len() {
-        let name: str = expected[i].clone()
-        buf.push_str(name)
-        buf.push_byte(0u8)
-        let full: str = pl_join_path(norm, name)
-        match pl_read_regular_optional(full, PL_MAX_FILE_BYTES)? {
-            Option.None => {
-                buf.push_byte(0u8)
-            }
-            Option.Some(data) => {
-                saw_new = true
-                buf.push_byte(1u8)
-                buf.push_u64_le(data.len())
-                let dv: [u8] = data.view_of()
-                buf.push_bytes(dv)
-            }
+    let manifest: Option<std.bytes.Bytes> = pl_read_regular_optional(pl_join_path(norm, PL_MANIFEST_FILE), PL_MAX_FILE_BYTES)?
+    let script: Option<std.bytes.Bytes> = pl_read_regular_optional(pl_join_path(norm, PL_SCRIPT_FILE), PL_MAX_FILE_BYTES)?
+    let blood: Option<std.bytes.Bytes> = pl_read_regular_optional(pl_join_path(norm, PL_BLOOD_FILE), PL_MAX_FILE_BYTES)?
+    let saw_new: bool = manifest is .Some(_) || script is .Some(_) || blood is .Some(_)
+    let toml_path: str = pl_join_path(norm, PL_LEGACY_MANIFEST_FILE)
+    let codec_path: str = pl_join_path(norm, PL_LEGACY_CODEC_FILE)
+    if saw_new {
+        let has_toml: bool = pl_lstat_exists(toml_path)?
+        let has_codec: bool = pl_lstat_exists(codec_path)?
+        return PlFolderSnapshot {
+            manifest: move manifest
+            script: move script
+            blood: move blood
+            legacy_manifest: Option<std.bytes.Bytes>.None
+            legacy_codec: Option<std.bytes.Bytes>.None
+            has_legacy_manifest: has_toml
+            has_legacy_codec: has_codec
         }
     }
-    if !saw_new {
-        let toml_opt: Option<std.bytes.Bytes> = pl_read_regular_optional(pl_join_path(norm, PL_LEGACY_MANIFEST_FILE), PL_MAX_FILE_BYTES)?
-        let codec_opt: Option<std.bytes.Bytes> = pl_read_regular_optional(pl_join_path(norm, PL_LEGACY_CODEC_FILE), PL_MAX_FILE_BYTES)?
-        if toml_opt is .Some(_) || codec_opt is .Some(_) {
-            buf.push_str(PL_LEGACY_MANIFEST_FILE)
-            buf.push_byte(0u8)
-            match move toml_opt {
-                Option.None => buf.push_byte(0u8)
-                Option.Some(td) => {
-                    buf.push_byte(1u8)
-                    buf.push_u64_le(td.len())
-                    buf.push_bytes(td.view_of())
-                }
-            }
-            buf.push_str(PL_LEGACY_CODEC_FILE)
-            buf.push_byte(0u8)
-            match move codec_opt {
-                Option.None => buf.push_byte(0u8)
-                Option.Some(cd) => {
-                    buf.push_byte(1u8)
-                    buf.push_u64_le(cd.len())
-                    buf.push_bytes(cd.view_of())
-                }
-            }
-        }
+    let legacy_manifest: Option<std.bytes.Bytes> = pl_read_regular_optional(toml_path, PL_MAX_FILE_BYTES)?
+    let legacy_codec: Option<std.bytes.Bytes> = pl_read_regular_optional(codec_path, PL_MAX_FILE_BYTES)?
+    let has_toml: bool = legacy_manifest is .Some(_)
+    let has_codec: bool = legacy_codec is .Some(_)
+    PlFolderSnapshot {
+        manifest: move manifest
+        script: move script
+        blood: move blood
+        legacy_manifest: move legacy_manifest
+        legacy_codec: move legacy_codec
+        has_legacy_manifest: has_toml
+        has_legacy_codec: has_codec
     }
-    let view_bytes: [u8] = buf.view_of()
-    let digest: [u8; 32] = std.crypto.sha256(view_bytes)
-    std.enc.hex_32(digest)
+}
+
+/// Computes the deterministic lowercase SHA-256 hex digest over ONLY the expected files
+/// (`plugin.json`, `index.js`, `index.blood`), rejecting symlinks and files over 256 KiB.
+pub fn pl_folder_digest(dir: str) -> str needs { std.sys.Fs } fails { PluginError } {
+    let snap: PlFolderSnapshot = pl_read_folder_snapshot(dir)?
+    pl_snapshot_digest(snap)
 }
 
 // ---------------------------------------------------------------------------
@@ -1877,13 +1909,15 @@ pub fn pl_detect_folder(dir: str) -> PluginFolderInfo needs { std.sys.Fs } fails
     }
 }
 
-/// Reads, verifies (non-symlink, non-mixed, bounded digest, valid spec), and returns one folder's record.
-pub fn pl_load_folder(
-    dir: str,
+/// Hashes, optionally verifies `expected_digest`, and parses a `PluginRecord` strictly from the
+/// exact bytes in `snap` without re-reading the plugin folder from disk.
+priv fn pl_load_from_snapshot(
+    snap: PlFolderSnapshot,
+    folder: str,
     expected_id: Option<str>,
     reject_bundled: bool,
+    expected_digest: Option<str>,
 ) -> PluginRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { PluginError } {
-    let norm: str = pl_normalize_dir(dir)
     if expected_id is .Some(fid) {
         if reject_bundled && pl_is_bundled_id(fid) {
             fail .BundledIdConflict { id: fid.clone() }
@@ -1892,42 +1926,48 @@ pub fn pl_load_folder(
             fail .ReservedId { id: fid.clone() }
         }
     }
-    let info: PluginFolderInfo = pl_detect_folder(norm)?
     let label: str = match expected_id {
         Option.Some(fid) => fid.clone()
-        Option.None => norm.clone()
+        Option.None => folder.clone()
     }
-    let has_old: bool = info.has_legacy_manifest || info.has_legacy_codec
-    let has_new: bool = info.has_manifest || info.has_script || info.has_blood
+    let has_manifest: bool = snap.manifest is .Some(_)
+    let has_script: bool = snap.script is .Some(_)
+    let has_blood: bool = snap.blood is .Some(_)
+    let has_old: bool = snap.has_legacy_manifest || snap.has_legacy_codec
+    let has_new: bool = has_manifest || has_script || has_blood
     if has_old && has_new {
         fail .MixedFolder {
             id: label.clone()
             detail: "folder mixes legacy (plugin.toml/codec.js) and new (plugin.json/index.js/index.blood) files; keep only one format"
         }
     }
-    if info.has_script && info.has_blood {
+    if has_script && has_blood {
         fail .MixedFolder {
             id: label.clone()
             detail: "folder contains both index.js and index.blood; keep only one format"
         }
     }
-    // Hash expected files before parsing so symlinks, non-regular files, and >256 KiB are rejected.
-    let digest: str = pl_folder_digest(norm)?
-    let spec: PluginSpec = if !info.has_manifest && info.has_script {
+    // Hash and verify the exact in-memory snapshot bytes before parsing or extracting permissions.
+    let digest: str = pl_snapshot_digest(snap)
+    if expected_digest is .Some(want) {
+        if digest != want {
+            fail .IoFailed { detail: "$folder: plugin changed while it was being installed; nothing was replaced" }
+        }
+    }
+    let spec: PluginSpec = if !has_manifest && has_script {
         if !pl_js_runtime_available() {
             fail .UnsupportedRuntime {
                 id: label.clone()
                 detail: "index.js detected without plugin.json; JavaScript plugin runtime is unavailable on this platform"
             }
         }
-        let script_path: str = pl_join_path(norm, PL_SCRIPT_FILE)
-        let .Some(script_bytes) = pl_read_regular_optional(script_path, PL_MAX_FILE_BYTES)? else {
-            fail .MissingManifest { detail: "missing index.js" }
-        }
-        let script_text: str = try {
-            script_bytes.to_str()?
-        } catch {
-            std.Malformed { .. } => fail .InvalidSpec { detail: "index.js is not valid UTF-8" }
+        let script_text: str = match snap.script {
+            Option.None => fail .MissingManifest { detail: "missing index.js" }
+            Option.Some(script_bytes) => try {
+                std.bytes.to_str(script_bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .InvalidSpec { detail: "index.js is not valid UTF-8" }
+            }
         }
         let kit_src: str = pl_bundled_kit_js()
         if std.text.trim(kit_src).len() == 0u64 {
@@ -1935,7 +1975,7 @@ pub fn pl_load_folder(
         }
         let spec_json: str = pl_js_extract_spec(kit_src, script_text, label)?
         pl_js_spec_to_plugin_spec(spec_json)?
-    } else if info.has_legacy_manifest && info.has_legacy_codec {
+    } else if snap.has_legacy_manifest && snap.has_legacy_codec {
         fail .UnsupportedRuntime {
             id: label.clone()
             detail: "legacy v1 plugin format (plugin.toml + codec.js) is unsupported; migrate to index.js or plugin.json"
@@ -1943,14 +1983,13 @@ pub fn pl_load_folder(
     } else if has_old {
         fail .MissingManifest { detail: "legacy plugin requires both plugin.toml and codec.js" }
     } else {
-        let manifest_path: str = pl_join_path(norm, PL_MANIFEST_FILE)
-        let .Some(manifest_bytes) = pl_read_regular_optional(manifest_path, PL_MAX_FILE_BYTES)? else {
-            fail .MissingManifest { detail: "missing plugin.json" }
-        }
-        let manifest_text: str = try {
-            manifest_bytes.to_str()?
-        } catch {
-            std.Malformed { .. } => fail .InvalidJson { detail: "plugin.json is not valid UTF-8" }
+        let manifest_text: str = match snap.manifest {
+            Option.None => fail .MissingManifest { detail: "missing plugin.json" }
+            Option.Some(manifest_bytes) => try {
+                std.bytes.to_str(manifest_bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .InvalidJson { detail: "plugin.json is not valid UTF-8" }
+            }
         }
         pl_parse_spec_json(manifest_text)?
     }
@@ -1968,10 +2007,30 @@ pub fn pl_load_folder(
         spec: spec
         bundled: false
         digest_sha256: digest
-        folder: norm
+        folder: folder.clone()
         codec_js: Option<str>.None
         is_legacy_v1: false
     }
+}
+
+/// Reads each expected file once, verifies (non-symlink, non-mixed, bounded digest, valid spec)
+/// against that single in-memory snapshot, and returns one folder's record.
+pub fn pl_load_folder(
+    dir: str,
+    expected_id: Option<str>,
+    reject_bundled: bool,
+) -> PluginRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { PluginError } {
+    let norm: str = pl_normalize_dir(dir)
+    if expected_id is .Some(fid) {
+        if reject_bundled && pl_is_bundled_id(fid) {
+            fail .BundledIdConflict { id: fid.clone() }
+        }
+        if pl_is_reserved_id(fid) {
+            fail .ReservedId { id: fid.clone() }
+        }
+    }
+    let snap: PlFolderSnapshot = pl_read_folder_snapshot(norm)?
+    pl_load_from_snapshot(snap, norm, expected_id, reject_bundled, Option<str>.None)?
 }
 
 /// Scans `<plugins_dir>/<id>/`, loading valid plugins, rejecting mixed old+new folders,
@@ -2090,25 +2149,38 @@ priv struct PlStagedFile {
     data: std.bytes.Bytes
 }
 
-/// Reads all present expected files from `dir` into memory after full validation.
-priv fn pl_read_expected_files(dir: str) -> Vec<PlStagedFile> needs { std.sys.Fs } fails { PluginError } {
-    let expected: Vec<str> = [PL_MANIFEST_FILE, PL_SCRIPT_FILE, PL_BLOOD_FILE]
+/// Moves the present expected files out of a validated snapshot for staging without re-reading disk.
+priv fn pl_snapshot_into_staged_files(move snap: PlFolderSnapshot) -> Vec<PlStagedFile> {
+    let PlFolderSnapshot {
+        manifest: m,
+        script: s,
+        blood: b,
+        legacy_manifest: lm,
+        legacy_codec: lc,
+        has_legacy_manifest: _,
+        has_legacy_codec: _,
+    } = move snap
     let out: Vec<PlStagedFile> = []
-    for i in 0u64..expected.len() {
-        let name: str = expected[i].clone()
-        let full: str = pl_join_path(dir, name)
-        if pl_read_regular_optional(full, PL_MAX_FILE_BYTES)? is .Some(data) {
-            out.push(PlStagedFile { name: move name, data: move data })
-        }
+    match move m {
+        Option.Some(data) => out.push(PlStagedFile { name: PL_MANIFEST_FILE, data: move data })
+        Option.None => {}
+    }
+    match move s {
+        Option.Some(data) => out.push(PlStagedFile { name: PL_SCRIPT_FILE, data: move data })
+        Option.None => {}
+    }
+    match move b {
+        Option.Some(data) => out.push(PlStagedFile { name: PL_BLOOD_FILE, data: move data })
+        Option.None => {}
     }
     if out.len() == 0u64 {
-        let legacy: Vec<str> = [PL_LEGACY_MANIFEST_FILE, PL_LEGACY_CODEC_FILE]
-        for i in 0u64..legacy.len() {
-            let name: str = legacy[i].clone()
-            let full: str = pl_join_path(dir, name)
-            if pl_read_regular_optional(full, PL_MAX_FILE_BYTES)? is .Some(data) {
-                out.push(PlStagedFile { name: move name, data: move data })
-            }
+        match move lm {
+            Option.Some(data) => out.push(PlStagedFile { name: PL_LEGACY_MANIFEST_FILE, data: move data })
+            Option.None => {}
+        }
+        match move lc {
+            Option.Some(data) => out.push(PlStagedFile { name: PL_LEGACY_CODEC_FILE, data: move data })
+            Option.None => {}
         }
     }
     out
@@ -2120,10 +2192,23 @@ pub fn pl_install_with_rollback(
     src_dir: str,
     plugins_dir: str,
 ) -> PluginRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { PluginError } {
+    pl_install_with_rollback_checked(src_dir, plugins_dir, Option<str>.None)?
+}
+
+/// Validates a plugin folder at `src_dir`, stages its expected files atomically, verifies that
+/// the staged digest matches `expected_digest` (when provided) to close the caller diff-to-stage
+/// TOCTOU window, backs up any existing `<plugins_dir>/<id>` to `<plugins_dir>/.prev/<id>`, and
+/// swaps the new copy in.
+pub fn pl_install_with_rollback_checked(
+    src_dir: str,
+    plugins_dir: str,
+    expected_digest: Option<str>,
+) -> PluginRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } fails { PluginError } {
     let norm_src: str = pl_normalize_dir(src_dir)
     let norm_plugins: str = pl_normalize_dir(plugins_dir)
-    let validated: PluginRecord = pl_load_folder(norm_src, Option<str>.None, true)?
-    let files: Vec<PlStagedFile> = pl_read_expected_files(norm_src)?
+    let src_snap: PlFolderSnapshot = pl_read_folder_snapshot(norm_src)?
+    let validated: PluginRecord = pl_load_from_snapshot(src_snap, norm_src, Option<str>.None, true, expected_digest)?
+    let files: Vec<PlStagedFile> = pl_snapshot_into_staged_files(move src_snap)
     let id: str = validated.id.clone()
     pl_ensure_dir(norm_plugins)?
     let prev_root: str = pl_join_path(norm_plugins, PL_PREV_DIR)
@@ -2180,19 +2265,16 @@ pub fn pl_install_with_rollback(
             fail e
         }
     }
-    // Re-validate the staged copy directly to close the TOCTOU window between
-    // initial source validation and re-reading files from src_dir.
+    // Re-read the staged copy once and verify its digest and parsed permissions against the exact
+    // validated snapshot digest before swapping it into place.
     let staged: PluginRecord = try {
-        pl_load_folder(stage, Option<str>.Some(id.clone()), true)?
+        let stage_snap: PlFolderSnapshot = pl_read_folder_snapshot(stage)?
+        pl_load_from_snapshot(stage_snap, stage, Option<str>.Some(id.clone()), true, Option<str>.Some(validated.digest_sha256.clone()))?
     } catch {
         e => {
             let _ = try std.sys.Fs.remove_tree(stage)
             fail e
         }
-    }
-    if staged.digest_sha256 != validated.digest_sha256 {
-        let _ = try std.sys.Fs.remove_tree(stage)
-        fail .IoFailed { detail: "$norm_src: plugin source changed while staging" }
     }
     let staged_digest: str = staged.digest_sha256.clone()
     if has_existing {
@@ -3382,122 +3464,4 @@ pub fn pl_run_fixture(spec: PluginSpec, fixture_json: str) -> PluginFixtureRepor
         failures: move clean_failures
         logs: move clean_logs
     }
-}
-
-// ---------------------------------------------------------------------------
-// Deterministic capability diff
-// ---------------------------------------------------------------------------
-
-/// Formats an optional u16 port for capability diff output.
-priv fn pl_fmt_opt_port(port: Option<u16>) -> str {
-    match port {
-        Option.Some(p) => "$p"
-        Option.None => "default"
-    }
-}
-
-/// Formats a bool as `"true"` or `"false"`.
-priv fn pl_fmt_bool(v: bool) -> str {
-    if v { "true" } else { "false" }
-}
-
-/// Compares two PluginSpecs and returns deterministic descriptions of added, removed, or
-/// changed transports, ports, TLS/cleartext flags, egress hosts, topic fields, secrets, and
-/// custom traits.
-pub fn pl_capability_diff(old_spec: PluginSpec, new_spec: PluginSpec) -> Vec<str> {
-    let changes: Vec<str> = []
-    if old_spec.transport != new_spec.transport {
-        changes.push("transport changed: ${pl_transport_name(old_spec.transport)} -> ${pl_transport_name(new_spec.transport)}")
-    }
-    if old_spec.port != new_spec.port {
-        changes.push("port changed: ${pl_fmt_opt_port(old_spec.port)} -> ${pl_fmt_opt_port(new_spec.port)}")
-    }
-    if old_spec.tls != new_spec.tls {
-        changes.push("tls changed: ${pl_fmt_bool(old_spec.tls)} -> ${pl_fmt_bool(new_spec.tls)}")
-    }
-    if old_spec.cleartext != new_spec.cleartext {
-        changes.push("cleartext changed: ${pl_fmt_bool(old_spec.cleartext)} -> ${pl_fmt_bool(new_spec.cleartext)}")
-    }
-    let old_hosts: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    for i in 0u64..old_spec.egress_hosts.len() {
-        let _ = old_hosts.insert(old_spec.egress_hosts[i].clone())
-    }
-    let new_hosts: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    for i in 0u64..new_spec.egress_hosts.len() {
-        let _ = new_hosts.insert(new_spec.egress_hosts[i].clone())
-    }
-    let new_h_vec: Vec<str> = new_hosts.to_vec_cloned()
-    for i in 0u64..new_h_vec.len() {
-        if !old_hosts.contains(new_h_vec[i]) {
-            changes.push("host added: ${new_h_vec[i]}")
-        }
-    }
-    let old_h_vec: Vec<str> = old_hosts.to_vec_cloned()
-    for i in 0u64..old_h_vec.len() {
-        if !new_hosts.contains(old_h_vec[i]) {
-            changes.push("host removed: ${old_h_vec[i]}")
-        }
-    }
-    match old_spec.topic_field {
-        Option.None => {
-            if new_spec.topic_field is .Some(nt) {
-                changes.push("topic_field added: $nt")
-            }
-        }
-        Option.Some(ot) => {
-            match new_spec.topic_field {
-                Option.None => changes.push("topic_field removed: $ot")
-                Option.Some(nt) => {
-                    if ot != nt {
-                        changes.push("topic_field changed: $ot -> $nt")
-                    }
-                }
-            }
-        }
-    }
-    let old_secrets: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    for i in 0u64..old_spec.fields.len() {
-        if old_spec.fields[i].kind == wrath_traits.FormFieldKind.Secret {
-            let _ = old_secrets.insert(old_spec.fields[i].key.clone())
-        }
-    }
-    let new_secrets: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    for i in 0u64..new_spec.fields.len() {
-        if new_spec.fields[i].kind == wrath_traits.FormFieldKind.Secret {
-            let _ = new_secrets.insert(new_spec.fields[i].key.clone())
-        }
-    }
-    let new_s_vec: Vec<str> = new_secrets.to_vec_cloned()
-    for i in 0u64..new_s_vec.len() {
-        if !old_secrets.contains(new_s_vec[i]) {
-            changes.push("secret field added: ${new_s_vec[i]}")
-        }
-    }
-    let old_s_vec: Vec<str> = old_secrets.to_vec_cloned()
-    for i in 0u64..old_s_vec.len() {
-        if !new_secrets.contains(old_s_vec[i]) {
-            changes.push("secret field removed: ${old_s_vec[i]}")
-        }
-    }
-    let old_traits: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    for i in 0u64..old_spec.custom_traits.len() {
-        let _ = old_traits.insert("${old_spec.custom_traits[i].name}@${old_spec.custom_traits[i].version}")
-    }
-    let new_traits: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    for i in 0u64..new_spec.custom_traits.len() {
-        let _ = new_traits.insert("${new_spec.custom_traits[i].name}@${new_spec.custom_traits[i].version}")
-    }
-    let new_t_vec: Vec<str> = new_traits.to_vec_cloned()
-    for i in 0u64..new_t_vec.len() {
-        if !old_traits.contains(new_t_vec[i]) {
-            changes.push("custom trait added: ${new_t_vec[i]}")
-        }
-    }
-    let old_t_vec: Vec<str> = old_traits.to_vec_cloned()
-    for i in 0u64..old_t_vec.len() {
-        if !new_traits.contains(old_t_vec[i]) {
-            changes.push("custom trait removed: ${old_t_vec[i]}")
-        }
-    }
-    changes
 }

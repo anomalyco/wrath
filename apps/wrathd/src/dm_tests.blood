@@ -2764,7 +2764,7 @@ test "dm_w9_sunrun_seed_availability_and_name" {
         let .Some(avail_ev) = avail_opt else {
             fail DaemonError.AdapterFailed { detail: "expected availability@1 fact for seeded Sunrun device" }
         }
-        assert avail_ev.payload_json == "{\"available\":true}"
+        assert avail_ev.payload_json == "{\"status\":\"up\",\"available\":true}"
         let name_opt = state.api.kernel.retained.get_cloned(wrath_core.RetainedKey {
             path: wrath_core.ThingPath { raw: "/sunrun/site-77" }
             schema: wrath_core.SchemaName { name: "name", major: 1u16 }
@@ -3428,6 +3428,7 @@ test "dm_w12_bearer_grants_and_http_request_actuation" {
         assert state.pending_commands[0u64].adapter_id == "lutron"
         assert state.pending_commands[0u64].payload_json == "{\"on\":true}"
         assert state.pending_commands[0u64].deadline_ms == 10_000u64
+        assert dm_pending_request_deadline_ns(state, state.pending_commands[0u64].correlation_id) == Option<i64>.Some(1016i64 + 10_000_000_000i64)
     }
 }
 
@@ -9395,6 +9396,9 @@ test "dm_w2a_r2_regression" {
         })
         let r_hk1 = dm_w17_http_req(mut state, "POST", "/v1/integrations/homekit/pairing", "{}", tok, t0 + 3i64)?
         assert r_hk1.starts_with("HTTP/1.1 201")
+        assert DM_PAIRING_TTL_MS == 900_000i64
+        let expected_hk_exp_ms: i64 = (t0 + 3i64) / 1_000_000i64 + 900_000i64
+        assert r_hk1.contains("\"expires_ms\":${expected_hk_exp_ms}")
         state.pairing_sessions = std.BTreeMap.new<str, DmPairingSession>()
         state.homekit.pairings.push(wrath_homekit.HapPairing {
             controller_id: "ctrl-1"
@@ -9764,5 +9768,1890 @@ test "dm_w5_b19_validate_emit_regression" {
         assert !state.api.kernel.retained.contains(on_key)
         assert state.api.kernel.retained.contains(cust_key)
         assert state.pending_logs.len() >= 4u64
+    }
+}
+
+priv fn dm_test_logs_contain(logs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..logs.len() {
+        if logs[i].contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "dm_port_195_hap_window_rejection_logs_and_ttl" {
+    assert DM_PAIRING_TTL_MS == 900_000i64
+    let m_closed = dm_hap_window_rejection_message(wrath_homekit.HapWindowRejection.ClosedOrExpired)
+    let m_reopen = dm_hap_window_rejection_message(wrath_homekit.HapWindowRejection.Reopened)
+    let m_idle = dm_hap_window_rejection_message(wrath_homekit.HapWindowRejection.NoActiveHandshake)
+    assert m_closed.contains("closed or expired")
+    assert m_reopen.contains("reopened mid-pairing")
+    assert m_idle.contains("no pairing attempt was in progress")
+    assert m_closed != m_reopen && m_reopen != m_idle
+
+    let t0: i64 = 1_766_800_000_000_000_000i64
+    let now_ms: u64 = (t0 / 1_000_000i64).to_u64()
+    let cfg = daemon_config_default()
+    let state = dm_state_new(move cfg, t0)
+    state.homekit.config.pin_code = "031-45-154"
+    state.homekit.config.setup_id = "TOTM"
+    let empty_k: Vec<u8> = Vec.new<u8>()
+    let sess = wrath_homekit.hap_session_new(7u64, "", false, empty_k.view_of(), empty_k.view_of())?
+    let ps = wrath_homekit.pair_state_idle()
+    let entropy: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _i in 0u64..64u64 {
+        entropy.push(1u8)
+    }
+    let m1_req = wrath_homekit.HapHttpReq {
+        method: "POST"
+        path: "/pair-setup"
+        headers: []
+        body: [0x00u8, 0x01u8, 0x00u8, 0x06u8, 0x01u8, 0x01u8]
+    }
+    let d_closed = dm_hap_handle_request_synced(mut state, mut ps, mut sess, m1_req, entropy.view_of(), t0, now_ms)?
+    assert d_closed.window_rejection == Option<wrath_homekit.HapWindowRejection>.Some(wrath_homekit.HapWindowRejection.ClosedOrExpired)
+    assert dm_test_logs_contain(state.pending_logs, "[warn] homekit:")
+    assert dm_test_logs_contain(state.pending_logs, "closed or expired")
+
+    // Open a pairing session and send M5 with no active handshake on this connection.
+    state.pairing_sessions.insert("pair-1", DmPairingSession {
+        pairing_id: "pair-1"
+        integration_id: "homekit"
+        status: "waiting"
+        expires_ms: (t0 / 1_000_000i64) + DM_PAIRING_TTL_MS
+        values_json: "{}"
+        step_id: "pair_homekit"
+        step_title: "Add to Apple Home"
+        step_message: ""
+        step_physical: false
+        error_code: Option<str>.None
+        error_message: Option<str>.None
+    })
+    state.api.homekit_pairing_window_open = true
+    let m5_req = wrath_homekit.HapHttpReq {
+        method: "POST"
+        path: "/pair-setup"
+        headers: []
+        body: [0x06u8, 0x01u8, 0x05u8]
+    }
+    let d_idle = dm_hap_handle_request_synced(mut state, mut ps, mut sess, m5_req, entropy.view_of(), t0 + 1_000_000i64, now_ms + 1u64)?
+    assert d_idle.window_rejection == Option<wrath_homekit.HapWindowRejection>.Some(wrath_homekit.HapWindowRejection.NoActiveHandshake)
+    assert dm_test_logs_contain(state.pending_logs, "no pairing attempt was in progress")
+    dm_hap_close_session(mut state, mut sess)
+}
+
+test "dm_port_197_al_drains_availability_before_switch_and_sun" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.sys.Env.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_800_100_000_000_000i64
+        let cfg = daemon_config_default()
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, t0)
+        dm_register_builtin_traits(mut state, t0)?
+        dm_ensure_internal_principals(mut state, t0 + 1i64)?
+
+        let al_meta = wrath_adapters.adaptive_lighting_meta()
+        dm_register_adapter_kernel_access(mut state, "adaptive_lighting", al_meta, t0 + 2i64)?
+        dm_ensure_wildcard_grant(mut state, "adaptive_lighting", wrath_core.BusAction.Request, t0 + 2i64)
+        let _ = dm_step_kernel(mut state, wrath_core.KernelInput.RegisterPrincipal {
+            principal: wrath_core.make_principal("hue", wrath_core.PrincipalKind.Adapter, wrath_core.SubscriberClass.Standard)?
+        }, t0 + 2i64)?
+        let lamp = "/hue/rooms/living-room/lamp"
+        let br_sc = dm_ensure_schema_registered(mut state, "brightness@1", t0 + 2i64)?
+        let ct_sc = dm_ensure_schema_registered(mut state, "color_temp@1", t0 + 2i64)?
+        let sw_sc = dm_ensure_schema_registered(mut state, "switch@1", t0 + 2i64)?
+        let _ = dm_step_kernel(mut state, wrath_core.KernelInput.MountThing {
+            actor_id: "wrathd:system"
+            owner_id: "hue"
+            path: dm_parse_path(lamp)?
+            thing_id: Option<wrath_core.ThingId>.None
+            schemas_emitted: [sw_sc.clone(), br_sc.clone(), ct_sc.clone()]
+            schemas_accepted: [sw_sc, br_sc, ct_sc]
+        }, t0 + 3i64)?
+
+        let al_cfg = r#"{"zone_id":"living","min_kelvin":2200,"max_kelvin":5500,"lights":[{"path":"/hue/rooms/living-room/lamp","brightness":true,"color_temp":true}]}"#
+        let al_init = wrath_adapters.adaptive_lighting_init(al_cfg, t0 + 4i64)?
+        for ei in 0u64..al_init.effects.len() {
+            dm_dispatch_adapter_effect(mut state, "adaptive_lighting", al_init.effects[ei], t0 + 4i64)?
+        }
+        state.adapters.push(AdapterInstance {
+            adapter_id: "adaptive_lighting"
+            enabled: true
+            state_json: al_init.state_json.clone()
+            egress: dm_egress_policy_for_scope(wrath_sdk.EgressScope.None)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: t0 + 60_000_000_000i64
+            error_count: 0u32
+        })
+
+        // Queue switch@1 and sun@1 BEFORE availability@1(down); availability@1 must drain first.
+        state.pending_bus_facts = Vec.new<DmPendingBusFact>()
+        state.pending_bus_facts.push(DmPendingBusFact {
+            source_id: "hue"
+            path: lamp.clone()
+            schema: "switch@1"
+            payload_json: r#"{"on":true}"#
+            timestamp_ns: t0 + 10i64
+        })
+        state.pending_bus_facts.push(DmPendingBusFact {
+            source_id: "sun"
+            path: "/astronomy/sun"
+            schema: "sun@1"
+            payload_json: r#"{"elevation":12.0,"above_horizon":true}"#
+            timestamp_ns: t0 + 11i64
+        })
+        state.pending_bus_facts.push(DmPendingBusFact {
+            source_id: "hue"
+            path: lamp.clone()
+            schema: "availability@1"
+            payload_json: r#"{"status":"down"}"#
+            timestamp_ns: t0 + 12i64
+        })
+        dm_dispatch_pending_queues(mut state, t0 + 20i64)
+        assert state.api.kernel.pending_requests.len() == 0u64
+        assert state.completed_responses.len() == 0u64
+        assert state.adapters[0u64].state_json.contains("\"available\":false")
+        let zone_key = wrath_core.RetainedKey {
+            path: wrath_core.ThingPath { raw: "/adaptive_lighting/living" }
+            schema: wrath_core.SchemaName { name: "adaptive_lighting.zone", major: 1u16 }
+        }
+        let .Some(zone_ev) = state.api.kernel.retained.get_cloned(zone_key) else {
+            fail DaemonError.AdapterFailed { detail: "missing adaptive_lighting.zone@1 retained fact" }
+        }
+        assert zone_ev.payload_json.contains("\"active_lights\":0")
+        dm_shutdown_transports(mut state)
+    }
+}
+
+test "dm_port_sunrun_shadow_refresh_fallback" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_800_200_000_000_000i64
+        let cfg = daemon_config_default()
+        cfg.shadow = true
+        let state = dm_state_new(move cfg, t0)
+        dm_put_vault_slot_str(mut state, DM_SLOT_SUNRUN_ACCESS, "opaque-shadow-access", "sunrun", t0)
+        dm_put_vault_slot_str(mut state, DM_SLOT_SUNRUN_REFRESH, "opaque-shadow-refresh", "sunrun", t0)
+
+        let synth = dm_sunrun_shadow_refresh_resp(state.vault, t0)
+        assert synth.status == 200u16
+        let synth_body = std.text.from_utf8_slice(synth.body.view_of())?
+        assert synth_body == "{\"expires_in\":3600}"
+
+        let sr_init = wrath_adapters.sunrun_init("{\"prospect_id\":\"Site_42-A\"}", t0)?
+        let init_json = sr_init.state_json.clone()
+        state.adapters.push(AdapterInstance {
+            adapter_id: "sunrun"
+            enabled: true
+            state_json: sr_init.state_json.clone()
+            egress: dm_build_adapter_egress(wrath_sdk.EgressScope.Cloud, ["gateway.sunrun.com"], [], false)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: 0i64
+            error_count: 0u32
+        })
+        let sr_call = wrath_adapters.AdapterEffect.HttpCall {
+            req_id: "sunrun_refresh"
+            req: wrath_adapters.AdapterHttpReq {
+                method: "GET"
+                scheme: "https"
+                host: "gateway.sunrun.com"
+                port: 443u16
+                path_and_query: "/portal-auth/get-user"
+                headers: []
+                secret_headers: []
+                secret_refs: []
+                body: []
+                timeout_ms: 5_000u64
+            }
+        }
+        // depth > 0 must not synthesize a refresh reply (prevents 401 loops).
+        dm_dispatch_adapter_effect_inner(mut state, "sunrun", sr_call.clone(), t0 + 1i64, 1u8)?
+        assert state.adapters[0u64].state_json == init_json
+
+        // depth == 0 synthesizes 200 {"expires_in":3600}, advances sunrun state, and does not rotate tokens.
+        // The follow-up read-only GET fails offline under Dns.Memory after state_json is persisted.
+        let _ = try dm_dispatch_adapter_effect(mut state, "sunrun", sr_call, t0 + 2i64)
+        assert state.adapters[0u64].state_json.contains("\"last_ttl_secs\":3600")
+        assert !state.adapters[0u64].state_json.contains("\"token_expires_ns\":0")
+        assert dm_vault_get_utf8_opt(state.vault, DM_SLOT_SUNRUN_ACCESS) == Option<str>.Some("opaque-shadow-access")
+        assert dm_vault_get_utf8_opt(state.vault, DM_SLOT_SUNRUN_REFRESH) == Option<str>.Some("opaque-shadow-refresh")
+        dm_shutdown_transports(mut state)
+    }
+}
+
+test "dm_port_194_198_mqtt_reconnect_backoff_and_failures" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        assert dm_mqtt_supports_reconnect_tick("mqtt")
+        assert dm_mqtt_supports_reconnect_tick("mqtt:alt")
+        assert dm_mqtt_supports_reconnect_tick("zigbee2mqtt")
+        assert dm_mqtt_supports_reconnect_tick("zigbee2mqtt:garage")
+        assert !dm_mqtt_supports_reconnect_tick("hue")
+        assert !dm_mqtt_supports_reconnect_tick("mqtt_dsmr")
+
+        let t0: i64 = 1_766_800_300_000_000_000i64
+        let cfg = daemon_config_default()
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, t0)
+        let ids: [str; 3] = ["mqtt", "zigbee2mqtt", "hue"]
+        for i in 0u64..3u64 {
+            state.adapters.push(AdapterInstance {
+                adapter_id: ids[i].clone()
+                enabled: true
+                state_json: "{}"
+                egress: dm_build_adapter_egress(wrath_sdk.EgressScope.LocalLan, ["broker.invalid"], [], false)
+                backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+                next_tick_ns: 0i64
+                error_count: 0u32
+            })
+        }
+
+        dm_schedule_mqtt_reconnect(mut state, "hue", t0)
+        dm_schedule_mqtt_reconnect(mut state, "mqtt:missing", t0)
+        assert state.scheduled_timers.len() == 0u64
+
+        // Duplicate scheduling while pending does not advance backoff or add a second timer.
+        dm_schedule_mqtt_reconnect(mut state, "zigbee2mqtt", t0)
+        dm_schedule_mqtt_reconnect(mut state, "zigbee2mqtt", t0 + 100i64)
+        assert state.scheduled_timers.len() == 1u64
+        assert state.scheduled_timers[0u64].timer_id == "mqtt_reconnect"
+        assert state.scheduled_timers[0u64].due_ns > t0
+        assert state.scheduled_timers[0u64].due_ns <= t0 + 60_000_000_000i64
+        let .Some(bo1) = state.mqtt_reconnect_backoff.get_cloned("zigbee2mqtt") else {
+            fail DaemonError.AdapterFailed { detail: "missing zigbee2mqtt backoff state" }
+        }
+        assert bo1.attempt == 1u32
+
+        // Repeated reconnects remain bounded at 60 s and reset cleanly.
+        for _k in 0u64..10u64 {
+            state.scheduled_timers = Vec.new<DmAdapterTimer>()
+            dm_schedule_mqtt_reconnect(mut state, "zigbee2mqtt", t0)
+            assert state.scheduled_timers.len() == 1u64
+            let delta_ns = state.scheduled_timers[0u64].due_ns - t0
+            assert delta_ns >= 1_000_000i64 && delta_ns <= 60_000_000_000i64
+        }
+        let .Some(bo_n) = state.mqtt_reconnect_backoff.get_cloned("zigbee2mqtt") else {
+            fail DaemonError.AdapterFailed { detail: "missing zigbee2mqtt backoff after loop" }
+        }
+        assert bo_n.attempt == 11u32
+        dm_reset_mqtt_reconnect_backoff(mut state, "zigbee2mqtt")
+        assert !state.mqtt_reconnect_backoff.contains("zigbee2mqtt")
+
+        // Failed MqttConnect and MqttSubscribe both schedule mqtt_reconnect.
+        state.scheduled_timers = Vec.new<DmAdapterTimer>()
+        let conn_eff = wrath_adapters.AdapterEffect.MqttConnect {
+            conn_id: "default"
+            host: "broker.invalid"
+            port: 1883u16
+            use_tls: false
+            client_id: "wrath-mqtt"
+            username: ""
+            password_ref: ""
+            keepalive_secs: 30u16
+        }
+        assert (try dm_dispatch_adapter_effect(mut state, "mqtt", conn_eff, t0)) is Result.Err { .. }
+        assert dm_has_pending_mqtt_reconnect(state, "mqtt")
+
+        let sub_eff = wrath_adapters.AdapterEffect.MqttSubscribe { topic: "zigbee2mqtt/#", qos: 1u8 }
+        assert (try dm_dispatch_adapter_effect(mut state, "zigbee2mqtt", sub_eff, t0)) is Result.Err { .. }
+        assert dm_has_pending_mqtt_reconnect(state, "zigbee2mqtt")
+        dm_shutdown_transports(mut state)
+    }
+}
+
+test "dm_port_203_deadlines_and_confirmation_timeout" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.sys.Env.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_800_400_000_000_000i64
+        assert dm_deadline_ns_from_ms(t0, 0u64) is Option.None
+        assert dm_deadline_ns_from_ms(t0, 500u64) == Option<i64>.Some(t0 + 500_000_000i64)
+        assert dm_deadline_ns_from_ms(t0, std.u64.MAX) == Option<i64>.Some(std.i64.MAX)
+
+        let cfg = daemon_config_default()
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, t0)
+        dm_register_builtin_traits(mut state, t0)?
+        dm_ensure_internal_principals(mut state, t0 + 1i64)?
+        state.adapters.push(AdapterInstance {
+            adapter_id: "hue"
+            enabled: true
+            state_json: "{bad"
+            egress: dm_egress_policy_for_scope(wrath_sdk.EgressScope.None)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: 0i64
+            error_count: 0u32
+        })
+
+        // 1. Expired queued command is skipped, warned, and rejected with timeout.
+        let exp_u = dm_parse_uuid("00000000-0000-4000-8000-000000000201")?
+        let exp_cid = wrath_core.CorrelationId { id: exp_u }
+        let exp_str = wrath_core.uuid_to_canonical(exp_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: exp_cid
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/hue/lamp" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0 - 5_000_000_000i64
+            deadline_ns: t0 - 1i64
+        })?
+        state.pending_commands.push(DmPendingCommand {
+            adapter_id: "hue"
+            correlation_id: exp_str.clone()
+            path: "/hue/lamp"
+            schema: "switch@1"
+            payload_json: "{\"on\":true}"
+            deadline_ms: 5_000u64
+        })
+        dm_dispatch_pending_queues(mut state, t0)
+        let .Some(exp_resp) = state.completed_responses.get_cloned(exp_str) else {
+            fail DaemonError.AdapterFailed { detail: "expected timeout response for expired command" }
+        }
+        assert !exp_resp.ok && exp_resp.payload_json.contains("\"timeout\"")
+        assert dm_test_logs_contain(state.pending_logs, "ran out of time before it could start")
+
+        // 2. Command HTTP timeout clamping and expiry rejection.
+        let http_u = dm_parse_uuid("00000000-0000-4000-8000-000000000202")?
+        let http_cid = wrath_core.CorrelationId { id: http_u }
+        let http_str = wrath_core.uuid_to_canonical(http_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: http_cid
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/hue/lamp" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 250_000_000i64
+        })?
+        let nreq = wrath_net.NetRequest {
+            method: wrath_net.NetMethod.Put
+            scheme: "https"
+            host: "127.0.0.1"
+            port: 443u16
+            path_and_query: "/clip/v2/resource/light/1"
+            headers: []
+            secret_headers: []
+            secret_refs: []
+            body: []
+            timeout_ms: 5_000u64
+            max_response_bytes: 65_536u64
+        }
+        state.active_cmd_cid = http_str.clone()
+        state.active_cmd_deadline_ns = Option<i64>.Some(t0 + 250_000_000i64)
+        assert dm_clamp_cmd_http_timeout(mut state, "hue", "hue_cmd:${http_str}", mut nreq, t0)
+        assert nreq.timeout_ms == 250u64
+        nreq.timeout_ms = 100u64
+        assert dm_clamp_cmd_http_timeout(mut state, "hue", "hue_cmd:${http_str}", mut nreq, t0)
+        assert nreq.timeout_ms == 100u64
+        assert !dm_clamp_cmd_http_timeout(mut state, "hue", "hue_cmd:${http_str}", mut nreq, t0 + 250_000_000i64)
+        let .Some(http_resp) = state.completed_responses.get_cloned(http_str) else {
+            fail DaemonError.AdapterFailed { detail: "expected timeout response for expired HTTP call" }
+        }
+        assert !http_resp.ok && http_resp.payload_json.contains("\"timeout\"")
+        state.active_cmd_cid = ""
+        state.active_cmd_deadline_ns = Option<i64>.None
+
+        // 3. Failed reply delivery after 2xx actuation records confirmation_timeout; 500 does not.
+        let c2_u = dm_parse_uuid("00000000-0000-4000-8000-000000000203")?
+        let c2_str = wrath_core.uuid_to_canonical(c2_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: wrath_core.CorrelationId { id: c2_u }
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/hue/lamp" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 5_000_000_000i64
+        })?
+        let rep_200 = wrath_adapters.AdapterInput.HttpReply {
+            req_id: "hue_cmd:${c2_str}"
+            resp: wrath_adapters.AdapterHttpResp { status: 200u16, headers: [], body: [] }
+        }
+        assert (try dm_deliver_http_reply_checked(mut state, "hue", "hue_cmd:${c2_str}", true, 200u16, rep_200, t0 + 10i64, 0u8)) is Result.Err { .. }
+        let .Some(c2_resp) = state.completed_responses.get_cloned(c2_str) else {
+            fail DaemonError.AdapterFailed { detail: "expected confirmation_timeout response" }
+        }
+        assert !c2_resp.ok && c2_resp.payload_json.contains("confirmation_timeout")
+
+        let c5_u = dm_parse_uuid("00000000-0000-4000-8000-000000000204")?
+        let c5_str = wrath_core.uuid_to_canonical(c5_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: wrath_core.CorrelationId { id: c5_u }
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/hue/lamp" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 5_000_000_000i64
+        })?
+        let rep_500 = wrath_adapters.AdapterInput.HttpReply {
+            req_id: "hue_cmd:${c5_str}"
+            resp: wrath_adapters.AdapterHttpResp { status: 500u16, headers: [], body: [] }
+        }
+        assert (try dm_deliver_http_reply_checked(mut state, "hue", "hue_cmd:${c5_str}", true, 500u16, rep_500, t0 + 11i64, 0u8)) is Result.Err { .. }
+        assert !state.completed_responses.contains(c5_str)
+
+        // 4. JS plugin dequeue skips expired DmJsQueuedCmd and passes remaining deadlineMs for live one.
+        dm_js_load_kit_once(mut state, "")
+        let js_src = r#"export const spec = { id: "dl-test", name: "DL Test", capabilities: { cloudHttp: { baseUrl: "https://api.example.com" } }, profiles: { light: ["switch"] } }; export async function run() {}"#
+        dm_js_boot_script_source(mut state, "dl-test", js_src, "test", "{}", true, true, "app", t0 + 12i64)?
+        let .Some(ji) = dm_js_find_index(state, "dl-test") else {
+            fail DaemonError.AdapterFailed { detail: "missing booted dl-test plugin" }
+        }
+        let popped_js: Option<DmJsPlugin> = try {
+            Option<DmJsPlugin>.Some(state.js_plugins.remove(ji)?)
+        } catch { std.NotFound { .. } => Option<DmJsPlugin>.None }
+        let Option.Some(js_raw) = popped_js else {
+            fail DaemonError.AdapterFailed { detail: "failed to remove dl-test plugin" }
+        }
+        let plug = js_raw
+        let js_exp_u = dm_parse_uuid("00000000-0000-4000-8000-000000000205")?
+        let js_exp_str = wrath_core.uuid_to_canonical(js_exp_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: wrath_core.CorrelationId { id: js_exp_u }
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/dl-test/lamp-old" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0 - 1_000_000_000i64
+            deadline_ns: t0 - 1i64
+        })?
+        let js_live_u = dm_parse_uuid("00000000-0000-4000-8000-000000000206")?
+        let js_live_str = wrath_core.uuid_to_canonical(js_live_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: wrath_core.CorrelationId { id: js_live_u }
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/dl-test/lamp-live" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 1_500_000_000i64
+        })?
+        plug.queued_cmds.push(DmJsQueuedCmd {
+            correlation_id: js_exp_str.clone()
+            device_id: "lamp-old"
+            trait_name: "switch"
+            payload_json: "{\"on\":false}"
+            deadline_ns: Option<i64>.Some(t0 - 1i64)
+        })
+        plug.queued_cmds.push(DmJsQueuedCmd {
+            correlation_id: js_live_str.clone()
+            device_id: "lamp-live"
+            trait_name: "switch"
+            payload_json: "{\"on\":true}"
+            deadline_ns: Option<i64>.Some(t0 + 1_500_000_000i64)
+        })
+        plug.cmd_call_id = 42u64
+        dm_js_flush_waiters(mut state, mut plug, t0)
+        assert plug.active_cmd_cid == js_live_str
+        assert plug.cmd_call_id == 0u64
+        assert plug.queued_cmds.len() == 0u64
+        assert plug.pending_inbox.len() == 1u64
+        assert plug.pending_inbox[0u64].contains("\"deadlineMs\":1500")
+        assert plug.pending_inbox[0u64].contains("lamp-live")
+        assert dm_test_logs_contain(state.pending_logs, "lamp-old")
+        state.js_plugins.push(move plug)
+        dm_shutdown_transports(mut state)
+    }
+}
+
+/// Control service backing `DmR1SlowHttpNet` for deterministic HTTP deadline-budget tests.
+priv shareable service DmR1HttpCtrl {
+    fn configure(reply: str, delay_ms: i64)
+    fn push_step(reply: str, delay_ms: i64)
+    fn on_connect(timeout_ms: u64)
+    fn take_delay_ms() -> i64
+    fn read_chunk(max_bytes: u64) -> str
+    fn connect_count() -> u64
+    fn last_timeout_ms() -> u64
+    fn timeouts_ms() -> Vec<u64>
+}
+
+priv struct DmR1HttpState {
+    reply: str
+    delay_ms: i64
+    replies: Vec<str>
+    delays: Vec<i64>
+    pos: u64
+    slept: bool
+    connect_count: u64
+    last_timeout_ms: u64
+    timeouts: Vec<u64>
+}
+
+priv layer DmR1HttpStore(): DmR1HttpCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<DmR1HttpState>> = std.sync.Shared.new_mutex<DmR1HttpState>(DmR1HttpState {
+        reply: ""
+        delay_ms: 0i64
+        replies: Vec.new<str>()
+        delays: Vec.new<i64>()
+        pos: 0u64
+        slept: false
+        connect_count: 0u64
+        last_timeout_ms: 0u64
+        timeouts: Vec.new<u64>()
+    })
+    fn configure(reply: str, delay_ms: i64) {
+        let rep = reply.clone()
+        std.sync.Shared.with_mutex<DmR1HttpState, ()>(store, |mut st: DmR1HttpState| {
+            st.reply = rep.clone()
+            st.delay_ms = delay_ms
+            st.replies = [rep.clone()]
+            st.delays = [delay_ms]
+            st.pos = 0u64
+            st.slept = false
+            st.connect_count = 0u64
+            st.last_timeout_ms = 0u64
+            st.timeouts = Vec.new<u64>()
+        })
+    }
+    fn push_step(reply: str, delay_ms: i64) {
+        let rep = reply.clone()
+        std.sync.Shared.with_mutex<DmR1HttpState, ()>(store, |mut st: DmR1HttpState| {
+            st.replies.push(rep.clone())
+            st.delays.push(delay_ms)
+        })
+    }
+    fn on_connect(timeout_ms: u64) {
+        std.sync.Shared.with_mutex<DmR1HttpState, ()>(store, |mut st: DmR1HttpState| {
+            let idx = st.connect_count
+            st.connect_count += 1u64
+            st.last_timeout_ms = timeout_ms
+            st.timeouts.push(timeout_ms)
+            if idx < st.replies.len() && idx < st.delays.len() {
+                st.reply = st.replies[idx].clone()
+                st.delay_ms = st.delays[idx]
+            }
+            st.pos = 0u64
+            st.slept = false
+        })
+    }
+    fn take_delay_ms() -> i64 {
+        std.sync.Shared.with_mutex<DmR1HttpState, i64>(store, |mut st: DmR1HttpState| -> i64 {
+            if !st.slept {
+                st.slept = true
+                st.delay_ms
+            } else {
+                0i64
+            }
+        })
+    }
+    fn read_chunk(max_bytes: u64) -> str {
+        std.sync.Shared.with_mutex<DmR1HttpState, str>(store, |mut st: DmR1HttpState| -> str {
+            let total: u64 = st.reply.len()
+            if st.pos >= total || max_bytes == 0u64 {
+                return ""
+            }
+            let avail: u64 = total - st.pos
+            let take: u64 = if avail < max_bytes { avail } else { max_bytes }
+            let chunk = st.reply[st.pos..(st.pos + take)].clone()
+            st.pos += take
+            chunk
+        })
+    }
+    fn connect_count() -> u64 {
+        std.sync.Shared.with_mutex<DmR1HttpState, u64>(store, |mut st: DmR1HttpState| -> u64 {
+            st.connect_count
+        })
+    }
+    fn last_timeout_ms() -> u64 {
+        std.sync.Shared.with_mutex<DmR1HttpState, u64>(store, |mut st: DmR1HttpState| -> u64 {
+            st.last_timeout_ms
+        })
+    }
+    fn timeouts_ms() -> Vec<u64> {
+        std.sync.Shared.with_mutex<DmR1HttpState, Vec<u64>>(store, |mut st: DmR1HttpState| -> Vec<u64> {
+            st.timeouts.clone()
+        })
+    }
+}
+
+priv layer DmR1SlowHttpNet: std.sys.Net needs { std.sys.Net, std.sys.Clock, DmR1HttpCtrl } {
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let ms: u64 = match timeout {
+            Option.Some(ts) => {
+                if ts.sec < 0i64 {
+                    0u64
+                } else if ts.sec > 2_000_000i64 {
+                    2_000_000_000u64
+                } else {
+                    ts.sec.to_u64() * 1000u64 + (ts.nsec / 1_000_000i64).to_u64()
+                }
+            }
+            Option.None => std.u64.MAX
+        }
+        DmR1HttpCtrl.on_connect(ms)
+        std.os.from_raw(350i32)
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from > tx.len() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "r1-http-net")
+        }
+        tx.len() - from
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let delay_ms = DmR1HttpCtrl.take_delay_ms()
+        if delay_ms > 0i64 {
+            std.sys.Clock.sleep(std.time.millis(delay_ms))
+        }
+        let chunk = DmR1HttpCtrl.read_chunk(max_bytes)
+        if chunk.len() > 0u64 {
+            into.push_bytes(chunk)
+        }
+        chunk.len()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+    }
+    ..
+}
+
+/// Control service backing `DmR1MqttNet` for deterministic MQTT reconnect and resubscribe tests.
+priv shareable service DmR1MqttCtrl {
+    fn alloc_fd() -> i32
+    fn on_send(pkt: [u8])
+    fn read_chunk(max_bytes: u64) -> Vec<u8>
+    fn on_close(raw_fd: i32)
+    fn connect_count() -> u64
+    fn open_count() -> u64
+    fn sub_count() -> u64
+    fn resub_on_new_count() -> u64
+    fn closed_fds() -> Vec<i32>
+}
+
+priv struct DmR1MqttState {
+    next_fd: i32
+    connect_count: u64
+    open_count: u64
+    sub_count: u64
+    resub_on_new_count: u64
+    closed_fds: Vec<i32>
+    rx: Vec<u8>
+    rx_pos: u64
+}
+
+priv layer DmR1MqttStore(): DmR1MqttCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<DmR1MqttState>> = std.sync.Shared.new_mutex<DmR1MqttState>(DmR1MqttState {
+        next_fd: 400i32
+        connect_count: 0u64
+        open_count: 0u64
+        sub_count: 0u64
+        resub_on_new_count: 0u64
+        closed_fds: Vec.new<i32>()
+        rx: Vec.new<u8>()
+        rx_pos: 0u64
+    })
+    fn alloc_fd() -> i32 {
+        std.sync.Shared.with_mutex<DmR1MqttState, i32>(store, |mut st: DmR1MqttState| -> i32 {
+            let fd = st.next_fd
+            st.next_fd += 1i32
+            st.connect_count += 1u64
+            st.open_count += 1u64
+            fd
+        })
+    }
+    fn on_send(pkt: [u8]) {
+        if pkt.len() == 0u64 {
+            return
+        }
+        let b0: u8 = pkt[0u64]
+        if b0 == 0x10u8 {
+            std.sync.Shared.with_mutex<DmR1MqttState, ()>(store, |mut st: DmR1MqttState| {
+                st.rx.push(0x20u8)
+                st.rx.push(0x02u8)
+                st.rx.push(0x00u8)
+                st.rx.push(0x00u8)
+            })
+        } else if b0 == 0x82u8 {
+            let idx: u64 = 1u64
+            while idx < pkt.len() && (pkt[idx] & 0x80u8) != 0u8 {
+                idx += 1u64
+            }
+            idx += 1u64
+            if idx + 1u64 < pkt.len() {
+                let pid_hi: u8 = pkt[idx]
+                let pid_lo: u8 = pkt[idx + 1u64]
+                std.sync.Shared.with_mutex<DmR1MqttState, ()>(store, |mut st: DmR1MqttState| {
+                    st.sub_count += 1u64
+                    if st.closed_fds.len() == 1u64 && st.closed_fds[0u64] == 400i32 && st.open_count == 1u64 {
+                        st.resub_on_new_count += 1u64
+                    }
+                    st.rx.push(0x90u8)
+                    st.rx.push(0x03u8)
+                    st.rx.push(pid_hi)
+                    st.rx.push(pid_lo)
+                    st.rx.push(0x00u8)
+                })
+            }
+        }
+    }
+    fn read_chunk(max_bytes: u64) -> Vec<u8> {
+        std.sync.Shared.with_mutex<DmR1MqttState, Vec<u8>>(store, |mut st: DmR1MqttState| -> Vec<u8> {
+            let total: u64 = st.rx.len()
+            if st.rx_pos >= total || max_bytes == 0u64 {
+                return Vec.new<u8>()
+            }
+            let avail: u64 = total - st.rx_pos
+            let take: u64 = if avail < max_bytes { avail } else { max_bytes }
+            let out: Vec<u8> = Vec.with_capacity<u8>(take)
+            for i in 0u64..take {
+                out.push(st.rx[st.rx_pos + i])
+            }
+            st.rx_pos += take
+            if st.rx_pos >= total {
+                st.rx.clear()
+                st.rx_pos = 0u64
+            }
+            out
+        })
+    }
+    fn on_close(raw_fd: i32) {
+        std.sync.Shared.with_mutex<DmR1MqttState, ()>(store, |mut st: DmR1MqttState| {
+            st.open_count = std.u64.saturating_sub(st.open_count, 1u64)
+            st.closed_fds.push(raw_fd)
+        })
+    }
+    fn connect_count() -> u64 {
+        std.sync.Shared.with_mutex<DmR1MqttState, u64>(store, |mut st: DmR1MqttState| -> u64 { st.connect_count })
+    }
+    fn open_count() -> u64 {
+        std.sync.Shared.with_mutex<DmR1MqttState, u64>(store, |mut st: DmR1MqttState| -> u64 { st.open_count })
+    }
+    fn sub_count() -> u64 {
+        std.sync.Shared.with_mutex<DmR1MqttState, u64>(store, |mut st: DmR1MqttState| -> u64 { st.sub_count })
+    }
+    fn resub_on_new_count() -> u64 {
+        std.sync.Shared.with_mutex<DmR1MqttState, u64>(store, |mut st: DmR1MqttState| -> u64 { st.resub_on_new_count })
+    }
+    fn closed_fds() -> Vec<i32> {
+        std.sync.Shared.with_mutex<DmR1MqttState, Vec<i32>>(store, |mut st: DmR1MqttState| -> Vec<i32> { st.closed_fds.clone() })
+    }
+}
+
+priv layer DmR1MqttNet: std.sys.Net needs { std.sys.Net, DmR1MqttCtrl } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(DmR1MqttCtrl.alloc_fd())
+    }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let end: u64 = tx.len()
+        if from > end {
+            fail std.sys.io(std.sys.IoKind.Invalid, "r1-mqtt-net")
+        }
+        if from == end {
+            return 0u64
+        }
+        let tx_slice: [u8] = tx.view_of()
+        DmR1MqttCtrl.on_send(tx_slice[from..end])
+        end - from
+    }
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let chunk: Vec<u8> = DmR1MqttCtrl.read_chunk(max_bytes)
+        if chunk.len() == 0u64 {
+            fail std.sys.io(std.sys.IoKind.WouldBlock, "r1-mqtt-net")
+        }
+        let slice: [u8] = chunk.view_of()
+        into.push_bytes(slice)
+        chunk.len()
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw: i32 = std.os.into_raw(move fd)
+        DmR1MqttCtrl.on_close(raw)
+    }
+    ..
+}
+
+test "dm_r1_pending_cmd_requires_live_kernel_correlation" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.sys.Env.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_800_500_000_000_000i64
+        let cfg = daemon_config_default()
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, t0)
+        dm_register_builtin_traits(mut state, t0)?
+        dm_ensure_internal_principals(mut state, t0 + 1i64)?
+        dm_js_load_kit_once(mut state, "")
+        let js_src = r#"export const spec = { id: "dl-r1", name: "DL R1", capabilities: { cloudHttp: { baseUrl: "https://api.example.com" } }, profiles: { light: ["switch"] } }; export async function run() {}"#
+        dm_js_boot_script_source(mut state, "dl-r1", js_src, "test", "{}", true, true, "app", t0 + 2i64)?
+        let .Some(ji) = dm_js_find_index(state, "dl-r1") else {
+            fail DaemonError.AdapterFailed { detail: "missing booted dl-r1 plugin" }
+        }
+
+        // Missing, evicted, and empty correlation IDs fail closed without dispatching.
+        let miss_u = dm_parse_uuid("00000000-0000-4000-8000-000000000301")?
+        let miss_str = wrath_core.uuid_to_canonical(miss_u)
+        let evict_u = dm_parse_uuid("00000000-0000-4000-8000-000000000302")?
+        let evict_cid = wrath_core.CorrelationId { id: evict_u }
+        let evict_str = wrath_core.uuid_to_canonical(evict_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: evict_cid
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/dl-r1/lamp" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 5_000_000_000i64
+        })?
+        let _ = state.api.kernel.pending_requests.remove(evict_cid)
+
+        let bad_cids: [str; 3] = [miss_str.clone(), evict_str.clone(), ""]
+        for i in 0u64..3u64 {
+            state.pending_commands.push(DmPendingCommand {
+                adapter_id: "dl-r1"
+                correlation_id: bad_cids[i].clone()
+                path: "/dl-r1/lamp"
+                schema: "switch@1"
+                payload_json: "{\"on\":true}"
+                deadline_ms: 5_000u64
+            })
+        }
+        dm_dispatch_pending_queues(mut state, t0)
+        assert state.js_plugins[ji].queued_cmds.len() == 0u64
+        assert !state.completed_responses.contains(miss_str)
+        assert !state.completed_responses.contains(evict_str)
+        assert dm_test_logs_contain(state.pending_logs, "no longer pending")
+
+        // Zero deadline_ms must not bypass an expired kernel PendingRequest.
+        let zexp_u = dm_parse_uuid("00000000-0000-4000-8000-000000000303")?
+        let zexp_str = wrath_core.uuid_to_canonical(zexp_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: wrath_core.CorrelationId { id: zexp_u }
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/dl-r1/lamp" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0 - 2_000_000_000i64
+            deadline_ns: t0 - 1i64
+        })?
+        state.pending_commands.push(DmPendingCommand {
+            adapter_id: "dl-r1"
+            correlation_id: zexp_str.clone()
+            path: "/dl-r1/lamp"
+            schema: "switch@1"
+            payload_json: "{\"on\":true}"
+            deadline_ms: 0u64
+        })
+        dm_dispatch_pending_queues(mut state, t0)
+        assert state.js_plugins[ji].queued_cmds.len() == 0u64
+        let .Some(zexp_resp) = state.completed_responses.get_cloned(zexp_str) else {
+            fail DaemonError.AdapterFailed { detail: "expected timeout response for zero-deadline expired command" }
+        }
+        assert !zexp_resp.ok && zexp_resp.payload_json.contains("\"timeout\"")
+
+        // Zero deadline_ms with a live kernel PendingRequest inherits the kernel deadline.
+        let zlive_u = dm_parse_uuid("00000000-0000-4000-8000-000000000304")?
+        let zlive_str = wrath_core.uuid_to_canonical(zlive_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: wrath_core.CorrelationId { id: zlive_u }
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/dl-r1/lamp" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 750_000_000i64
+        })?
+        state.pending_commands.push(DmPendingCommand {
+            adapter_id: "dl-r1"
+            correlation_id: zlive_str.clone()
+            path: "/dl-r1/lamp"
+            schema: "switch@1"
+            payload_json: "{\"on\":true}"
+            deadline_ms: 0u64
+        })
+        dm_dispatch_pending_queues(mut state, t0)
+        assert state.js_plugins[ji].queued_cmds.len() == 1u64
+        assert state.js_plugins[ji].queued_cmds[0u64].correlation_id == zlive_str
+        assert state.js_plugins[ji].queued_cmds[0u64].deadline_ns == Option<i64>.Some(t0 + 750_000_000i64)
+
+        // Correlation evicted after enqueue (before its cached deadline) must not reach the plugin on dequeue.
+        let zkeep_u = dm_parse_uuid("00000000-0000-4000-8000-000000000305")?
+        let zkeep_str = wrath_core.uuid_to_canonical(zkeep_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: wrath_core.CorrelationId { id: zkeep_u }
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/dl-r1/lamp-keep" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 900_000_000i64
+        })?
+        let zonly_u = dm_parse_uuid("00000000-0000-4000-8000-000000000306")?
+        let zonly_cid = wrath_core.CorrelationId { id: zonly_u }
+        let zonly_str = wrath_core.uuid_to_canonical(zonly_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: zonly_cid
+            requester_id: "wrathd:system"
+            target_path: wrath_core.ThingPath { raw: "/dl-r1/lamp-only" }
+            schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+            created_at_ns: t0
+            deadline_ns: t0 + 900_000_000i64
+        })?
+        state.pending_commands.push(DmPendingCommand {
+            adapter_id: "dl-r1"
+            correlation_id: zkeep_str.clone()
+            path: "/dl-r1/lamp-keep"
+            schema: "switch@1"
+            payload_json: "{\"on\":true}"
+            deadline_ms: 900u64
+        })
+        state.pending_commands.push(DmPendingCommand {
+            adapter_id: "dl-r1"
+            correlation_id: zonly_str.clone()
+            path: "/dl-r1/lamp-only"
+            schema: "switch@1"
+            payload_json: "{\"on\":false}"
+            deadline_ms: 900u64
+        })
+        dm_dispatch_pending_queues(mut state, t0)
+        assert state.js_plugins[ji].queued_cmds.len() == 3u64
+        let _ = state.api.kernel.pending_requests.remove(wrath_core.CorrelationId { id: zlive_u })
+        let _ = state.api.kernel.pending_requests.remove(zonly_cid)
+        let popped_r1: Option<DmJsPlugin> = try {
+            Option<DmJsPlugin>.Some(state.js_plugins.remove(ji)?)
+        } catch { std.NotFound { .. } => Option<DmJsPlugin>.None }
+        let Option.Some(r1_raw) = popped_r1 else {
+            fail DaemonError.AdapterFailed { detail: "failed to remove dl-r1 plugin" }
+        }
+        let r1_plug = r1_raw
+        r1_plug.cmd_call_id = 77u64
+        dm_js_flush_waiters(mut state, mut r1_plug, t0 + 10_000_000i64)
+        assert r1_plug.active_cmd_cid == zkeep_str
+        assert r1_plug.cmd_call_id == 0u64
+        assert r1_plug.pending_inbox.len() == 1u64
+        assert !r1_plug.pending_inbox[0u64].contains(zlive_str)
+        assert r1_plug.pending_inbox[0u64].contains(zkeep_str)
+        assert r1_plug.pending_inbox[0u64].contains("\"deadlineMs\":890")
+        assert !state.completed_responses.contains(zlive_str)
+        // Remaining sole queued command was also evicted: waiter stays open and inbox is unchanged.
+        r1_plug.cmd_call_id = 78u64
+        dm_js_flush_waiters(mut state, mut r1_plug, t0 + 20_000_000i64)
+        assert r1_plug.queued_cmds.len() == 0u64
+        assert r1_plug.cmd_call_id == 78u64
+        assert r1_plug.pending_inbox.len() == 1u64
+        assert !state.completed_responses.contains(zonly_str)
+        assert dm_test_logs_contain(state.pending_logs, "lamp-only")
+        state.js_plugins.push(move r1_plug)
+        dm_shutdown_transports(mut state)
+    }
+}
+
+test "dm_r1_http_budget_recomputes_clock_across_io_and_retry" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Env.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let base_wall = dm_now_ns()
+        let t0: i64 = if base_wall > 1_000_000_000i64 { base_wall } else { 1_766_800_600_000_000_000i64 }
+        let cfg = daemon_config_default()
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, t0)
+        dm_register_builtin_traits(mut state, t0)?
+        dm_ensure_internal_principals(mut state, t0 + 1i64)?
+        state.adapters.push(AdapterInstance {
+            adapter_id: "hue"
+            enabled: true
+            state_json: "{}"
+            egress: dm_build_adapter_egress(wrath_sdk.EgressScope.LocalLan, ["127.0.0.1"], ["127.0.0.1/32"], true)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: 0i64
+            error_count: 0u32
+        })
+
+        provide { DmR1HttpStore, DmR1SlowHttpNet } {
+            // 1. 2xx actuation whose I/O outlives the deadline fails closed with confirmation_timeout.
+            let c1_u = dm_parse_uuid("00000000-0000-4000-8000-000000000311")?
+            let c1_str = wrath_core.uuid_to_canonical(c1_u)
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c1_u }
+                requester_id: "wrathd:system"
+                target_path: wrath_core.ThingPath { raw: "/hue/lamp" }
+                schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+                created_at_ns: t0
+                deadline_ns: t0 + 200_000_000i64
+            })?
+            DmR1HttpCtrl.configure("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", 250i64)
+            state.active_cmd_cid = c1_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t0 + 200_000_000i64)
+            let eff1 = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "hue_cmd:${c1_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "PUT"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/clip/v2/resource/light/1"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            assert (try dm_dispatch_adapter_effect(mut state, "hue", eff1, t0)) is Result.Err { .. }
+            assert DmR1HttpCtrl.connect_count() == 1u64
+            assert DmR1HttpCtrl.last_timeout_ms() <= 200u64
+            let .Some(r1) = state.completed_responses.get_cloned(c1_str) else {
+                fail DaemonError.AdapterFailed { detail: "expected confirmation_timeout after slow 200 actuation" }
+            }
+            assert !r1.ok && r1.payload_json.contains("confirmation_timeout")
+
+            // 2. 401 returning after deadline skips OAuth refresh/retry and fails closed with timeout.
+            let t1: i64 = t0 + 1_000_000_000i64
+            let c2_u = dm_parse_uuid("00000000-0000-4000-8000-000000000312")?
+            let c2_str = wrath_core.uuid_to_canonical(c2_u)
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c2_u }
+                requester_id: "wrathd:system"
+                target_path: wrath_core.ThingPath { raw: "/hue/lamp" }
+                schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+                created_at_ns: t1
+                deadline_ns: t1 + 200_000_000i64
+            })?
+            DmR1HttpCtrl.configure("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 250i64)
+            state.active_cmd_cid = c2_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t1 + 200_000_000i64)
+            let eff2 = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "hue_cmd:${c2_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "PUT"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/clip/v2/resource/light/1"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            let res2: Result<(), DaemonError> = try dm_dispatch_adapter_effect(mut state, "hue", eff2, t1)
+            match res2 {
+                Result.Ok { .. } => fail DaemonError.AdapterFailed { detail: "expected expiry error before OAuth retry" }
+                Result.Err { error } => assert std.text.show(error).contains("expired before OAuth retry")
+            }
+            assert DmR1HttpCtrl.connect_count() == 1u64
+            let .Some(r2) = state.completed_responses.get_cloned(c2_str) else {
+                fail DaemonError.AdapterFailed { detail: "expected timeout after slow 401" }
+            }
+            assert !r2.ok && r2.payload_json.contains("\"timeout\"")
+
+            // 3. Already-expired deadline before send does not connect at all.
+            let t2: i64 = t1 + 1_000_000_000i64
+            let c3_u = dm_parse_uuid("00000000-0000-4000-8000-000000000313")?
+            let c3_str = wrath_core.uuid_to_canonical(c3_u)
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c3_u }
+                requester_id: "wrathd:system"
+                target_path: wrath_core.ThingPath { raw: "/hue/lamp" }
+                schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+                created_at_ns: t2 - 1_000_000i64
+                deadline_ns: t2
+            })?
+            DmR1HttpCtrl.configure("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", 0i64)
+            state.active_cmd_cid = c3_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t2)
+            let eff3 = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "hue_cmd:${c3_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "PUT"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/clip/v2/resource/light/1"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            assert (try dm_dispatch_adapter_effect(mut state, "hue", eff3, t2)) is Result.Err { .. }
+            assert DmR1HttpCtrl.connect_count() == 0u64
+            let .Some(r3) = state.completed_responses.get_cloned(c3_str) else {
+                fail DaemonError.AdapterFailed { detail: "expected timeout for pre-expired HTTP call" }
+            }
+            assert !r3.ok && r3.payload_json.contains("\"timeout\"")
+
+            // 4. Late 2xx on Aladdin records confirmation_timeout and clears Aladdin's persisted pending command.
+            let al_p = wrath_core.make_principal("aladdin", wrath_core.PrincipalKind.Adapter, wrath_core.SubscriberClass.Standard)?
+            let _ = dm_step_kernel(mut state, wrath_core.KernelInput.RegisterPrincipal { principal: move al_p }, t2 + 10i64)?
+            let cov_sc = dm_ensure_schema_registered(mut state, "cover@1", t2 + 11i64)?
+            let door_path = dm_parse_path("/doors/dev42-1")?
+            let _ = dm_step_kernel(mut state, wrath_core.KernelInput.MountThing {
+                actor_id: "wrathd:system"
+                owner_id: "aladdin"
+                path: door_path.clone()
+                thing_id: Option<wrath_core.ThingId>.None
+                schemas_emitted: [cov_sc.clone()]
+                schemas_accepted: [cov_sc.clone()]
+            }, t2 + 12i64)?
+            let t3: i64 = t2 + 1_000_000_000i64
+            let al_settings = "{\"auth_mode\":\"GenieOAuth2\",\"api_host\":\"api.aladdinconnect.example.com\",\"api_base_path\":\"/v1\"}"
+            let al_init = wrath_adapters.aladdin_init(al_settings, t3)?
+            let c_al_u = dm_parse_uuid("00000000-0000-4000-8000-000000000314")?
+            let c_al_cid = wrath_core.CorrelationId { id: c_al_u }
+            let c_al_str = wrath_core.uuid_to_canonical(c_al_u)
+            let al_cmd1 = wrath_adapters.aladdin_step(al_init.state_json, wrath_adapters.AdapterInput.Command {
+                correlation_id: c_al_str.clone()
+                path: "/doors/dev42-1"
+                schema: "cover@1"
+                payload_json: "{\"action\":\"open\"}"
+                deadline_ms: 200u64
+            }, t3)?
+            let al_idx: u64 = state.adapters.len()
+            state.adapters.push(AdapterInstance {
+                adapter_id: "aladdin"
+                enabled: true
+                state_json: al_cmd1.state_json.clone()
+                egress: dm_build_adapter_egress(wrath_sdk.EgressScope.LocalLan, ["127.0.0.1"], ["127.0.0.1/32"], true)
+                backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+                next_tick_ns: 0i64
+                error_count: 0u32
+            })
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: c_al_cid
+                requester_id: "wrathd:system"
+                target_path: door_path.clone()
+                schema: cov_sc.clone()
+                created_at_ns: t3
+                deadline_ns: t3 + 200_000_000i64
+            })?
+            DmR1HttpCtrl.configure("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", 250i64)
+            state.active_cmd_cid = c_al_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t3 + 200_000_000i64)
+            let eff_al = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "cmd:${c_al_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "POST"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/v1/devices/dev42/doors/1/command"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            assert (try dm_dispatch_adapter_effect(mut state, "aladdin", eff_al, t3)) is Result.Err { .. }
+            assert DmR1HttpCtrl.connect_count() == 1u64
+            assert !state.api.kernel.pending_requests.contains(c_al_cid)
+            let .Some(r_al) = state.completed_responses.get_cloned(c_al_str) else {
+                fail DaemonError.AdapterFailed { detail: "expected confirmation_timeout for late Aladdin 200" }
+            }
+            assert !r_al.ok && r_al.schema == "adapter.error@1"
+            assert r_al.payload_json.contains("\"confirmation_timeout\"")
+            assert r_al.payload_json.contains("\"confirmed\":false")
+            let al_after: wrath_adapters.AladdinState = std.json.decode<wrath_adapters.AladdinState>(state.adapters[al_idx].state_json)?
+            assert al_after.pending_corr_id is .None && al_after.pending_door_id is .None && !al_after.pending_poll_only
+            let c_al_next_u = dm_parse_uuid("00000000-0000-4000-8000-000000000315")?
+            let c_al_next_str = wrath_core.uuid_to_canonical(c_al_next_u)
+            let al_next = wrath_adapters.aladdin_step(state.adapters[al_idx].state_json, wrath_adapters.AdapterInput.Command {
+                correlation_id: c_al_next_str.clone()
+                path: "/doors/dev42-1"
+                schema: "cover@1"
+                payload_json: "{\"action\":\"close\"}"
+                deadline_ms: 5_000u64
+            }, t3 + 300_000_000i64)?
+            let saw_next_http = false
+            for i in 0u64..al_next.effects.len() {
+                if al_next.effects[i] is wrath_adapters.AdapterEffect.HttpCall { req_id, .. } {
+                    assert req_id == "cmd:${c_al_next_str}"
+                    saw_next_http = true
+                }
+                if al_next.effects[i] is wrath_adapters.AdapterEffect.Respond { payload_json, .. } {
+                    assert !payload_json.contains("command_pending")
+                }
+            }
+            assert saw_next_http
+
+            // Configure loopback OAuth2 bundles for blocking refresh + retry budget checks.
+            let vp = "/r1-oauth/vault.bin"
+            let v2 = dm_create_empty_vault_v2(vp, "r1-pass")?
+            let oa_bundle = "{\"token_url\":\"http://127.0.0.1:18080/token\",\"token_auth\":\"body\",\"client_id\":\"cid\",\"client_secret\":\"csec\",\"refresh_token\":\"rt-1\",\"allowed_hosts\":[\"127.0.0.1\"]}"
+            wrath_vault.rust_vault_put(mut v2, "/adapters/aladdin", "__oauth_bundle:aladdin_oauth", "oauth_token", ["127.0.0.1"], oa_bundle, vp)?
+            wrath_vault.rust_vault_put(mut v2, "/adapters/nest", "__oauth_bundle:nest_oauth", "oauth_token", ["127.0.0.1"], oa_bundle, vp)?
+            state.vault_v2 = Option<wrath_vault.RustVaultV2>.Some(move v2)
+            state.vault_v2_path = vp.clone()
+            state.adapter_oauth.insert("aladdin", DmOAuthRef {
+                vault_adapter: "/adapters/aladdin"
+                vault_name: "__oauth_bundle:aladdin_oauth"
+                token_url: "http://127.0.0.1:18080/token"
+                client_id: "cid"
+                secret_key: "aladdin_oauth"
+                allowed_hosts: ["127.0.0.1"]
+            })
+            state.adapter_oauth.insert("nest", DmOAuthRef {
+                vault_adapter: "/adapters/nest"
+                vault_name: "__oauth_bundle:nest_oauth"
+                token_url: "http://127.0.0.1:18080/token"
+                client_id: "cid"
+                secret_key: "nest_access_token"
+                allowed_hosts: ["127.0.0.1"]
+            })
+            state.adapters.push(AdapterInstance {
+                adapter_id: "nest"
+                enabled: true
+                state_json: "{}"
+                egress: dm_build_adapter_egress(wrath_sdk.EgressScope.LocalLan, ["127.0.0.1"], ["127.0.0.1/32"], true)
+                backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+                next_tick_ns: 0i64
+                error_count: 0u32
+            })
+
+            // 5. 401 -> blocking OAuth refresh -> actual retry executes with reduced remaining budgets (500 -> 380 -> 200 ms).
+            let t4: i64 = t3 + 1_000_000_000i64
+            let c4_u = dm_parse_uuid("00000000-0000-4000-8000-000000000316")?
+            let c4_str = wrath_core.uuid_to_canonical(c4_u)
+            let al_c4 = wrath_adapters.aladdin_step(state.adapters[al_idx].state_json, wrath_adapters.AdapterInput.Command {
+                correlation_id: c4_str.clone()
+                path: "/doors/dev42-1"
+                schema: "cover@1"
+                payload_json: "{\"action\":\"open\"}"
+                deadline_ms: 500u64
+            }, t4)?
+            dm_set_adapter_state_json_at(mut state, al_idx, al_c4.state_json)?
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c4_u }
+                requester_id: "wrathd:system"
+                target_path: door_path.clone()
+                schema: cov_sc.clone()
+                created_at_ns: t4
+                deadline_ns: t4 + 500_000_000i64
+            })?
+            let tok_body1 = "{\"access_token\":\"at-new-1\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+            DmR1HttpCtrl.configure("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 120i64)
+            DmR1HttpCtrl.push_step("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${tok_body1.len()}\r\nConnection: close\r\n\r\n${tok_body1}", 180i64)
+            DmR1HttpCtrl.push_step("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", 20i64)
+            state.active_cmd_cid = c4_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t4 + 500_000_000i64)
+            let eff4 = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "cmd:${c4_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "POST"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/v1/devices/dev42/doors/1/command"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            let res4: Result<(), DaemonError> = try dm_dispatch_adapter_effect(mut state, "aladdin", eff4, t4)
+            assert res4 is Result.Ok { .. }
+            assert DmR1HttpCtrl.connect_count() == 3u64
+            assert DmR1HttpCtrl.timeouts_ms() == [500u64, 380u64, 200u64]
+            assert dm_vault_has_key(state.vault, "aladdin_oauth")
+            assert !state.completed_responses.contains(c4_str)
+
+            // 6. 401 -> blocking OAuth refresh exhausts the deadline -> retry is suppressed (only 2 connects)
+            //    and Aladdin's persisted pending command is cleared so the next command succeeds immediately.
+            let t5: i64 = t4 + 1_000_000_000i64
+            let c5_u = dm_parse_uuid("00000000-0000-4000-8000-000000000317")?
+            let c5_str = wrath_core.uuid_to_canonical(c5_u)
+            let al_c5 = wrath_adapters.aladdin_step(al_init.state_json, wrath_adapters.AdapterInput.Command {
+                correlation_id: c5_str.clone()
+                path: "/doors/dev42-1"
+                schema: "cover@1"
+                payload_json: "{\"action\":\"open\"}"
+                deadline_ms: 300u64
+            }, t5)?
+            let saw_c5_http = false
+            for i in 0u64..al_c5.effects.len() {
+                if al_c5.effects[i] is wrath_adapters.AdapterEffect.HttpCall { req_id, .. } {
+                    assert req_id == "cmd:${c5_str}"
+                    saw_c5_http = true
+                }
+            }
+            assert saw_c5_http
+            dm_set_adapter_state_json_at(mut state, al_idx, al_c5.state_json)?
+            let al_before5: wrath_adapters.AladdinState = std.json.decode<wrath_adapters.AladdinState>(state.adapters[al_idx].state_json)?
+            assert al_before5.pending_corr_id == Option<str>.Some(c5_str.clone())
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c5_u }
+                requester_id: "wrathd:system"
+                target_path: door_path.clone()
+                schema: cov_sc.clone()
+                created_at_ns: t5
+                deadline_ns: t5 + 300_000_000i64
+            })?
+            let tok_body2 = "{\"access_token\":\"at-late-2\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+            DmR1HttpCtrl.configure("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 100i64)
+            DmR1HttpCtrl.push_step("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${tok_body2.len()}\r\nConnection: close\r\n\r\n${tok_body2}", 250i64)
+            DmR1HttpCtrl.push_step("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", 0i64)
+            state.active_cmd_cid = c5_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t5 + 300_000_000i64)
+            let eff5 = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "cmd:${c5_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "POST"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/v1/devices/dev42/doors/1/command"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            let res5: Result<(), DaemonError> = try dm_dispatch_adapter_effect(mut state, "aladdin", eff5, t5)
+            match res5 {
+                Result.Ok { .. } => fail DaemonError.AdapterFailed { detail: "expected expiry error after slow OAuth refresh" }
+                Result.Err { error } => assert std.text.show(error).contains("expired before HTTP retry")
+            }
+            assert DmR1HttpCtrl.connect_count() == 2u64
+            assert DmR1HttpCtrl.timeouts_ms() == [300u64, 200u64]
+            assert !state.api.kernel.pending_requests.contains(wrath_core.CorrelationId { id: c5_u })
+            let .Some(r5) = state.completed_responses.get_cloned(c5_str) else {
+                fail DaemonError.AdapterFailed { detail: "expected timeout after OAuth refresh exhausted deadline" }
+            }
+            assert !r5.ok && r5.payload_json.contains("\"timeout\"")
+            let al_after5: wrath_adapters.AladdinState = std.json.decode<wrath_adapters.AladdinState>(state.adapters[al_idx].state_json)?
+            assert al_after5.pending_corr_id is .None && al_after5.pending_door_id is .None && !al_after5.pending_poll_only
+
+            // 6b. Immediately issue the next Aladdin command; also verify a slow 401 expiring before OAuth
+            //     refresh reconciles Aladdin's pending state, and the following command succeeds immediately.
+            let t5b: i64 = t5 + 350_000_000i64
+            let c5b_u = dm_parse_uuid("00000000-0000-4000-8000-000000000319")?
+            let c5b_str = wrath_core.uuid_to_canonical(c5b_u)
+            let al_c5b = wrath_adapters.aladdin_step(state.adapters[al_idx].state_json, wrath_adapters.AdapterInput.Command {
+                correlation_id: c5b_str.clone()
+                path: "/doors/dev42-1"
+                schema: "cover@1"
+                payload_json: "{\"action\":\"close\"}"
+                deadline_ms: 200u64
+            }, t5b)?
+            let saw_c5b_http = false
+            for i in 0u64..al_c5b.effects.len() {
+                if al_c5b.effects[i] is wrath_adapters.AdapterEffect.HttpCall { req_id, .. } {
+                    assert req_id == "cmd:${c5b_str}"
+                    saw_c5b_http = true
+                }
+                if al_c5b.effects[i] is wrath_adapters.AdapterEffect.Respond { payload_json, .. } {
+                    assert !payload_json.contains("command_pending")
+                }
+            }
+            assert saw_c5b_http
+            dm_set_adapter_state_json_at(mut state, al_idx, al_c5b.state_json)?
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c5b_u }
+                requester_id: "wrathd:system"
+                target_path: door_path.clone()
+                schema: cov_sc.clone()
+                created_at_ns: t5b
+                deadline_ns: t5b + 200_000_000i64
+            })?
+            DmR1HttpCtrl.configure("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 250i64)
+            state.active_cmd_cid = c5b_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t5b + 200_000_000i64)
+            let eff5b = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "cmd:${c5b_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "POST"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/v1/devices/dev42/doors/1/command"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            let res5b: Result<(), DaemonError> = try dm_dispatch_adapter_effect(mut state, "aladdin", eff5b, t5b)
+            match res5b {
+                Result.Ok { .. } => fail DaemonError.AdapterFailed { detail: "expected expiry error before OAuth retry on Aladdin" }
+                Result.Err { error } => assert std.text.show(error).contains("expired before OAuth retry")
+            }
+            assert DmR1HttpCtrl.connect_count() == 1u64
+            assert !state.api.kernel.pending_requests.contains(wrath_core.CorrelationId { id: c5b_u })
+            let .Some(r5b) = state.completed_responses.get_cloned(c5b_str) else {
+                fail DaemonError.AdapterFailed { detail: "expected timeout after slow Aladdin 401" }
+            }
+            assert !r5b.ok && r5b.payload_json.contains("\"timeout\"")
+            let al_after5b: wrath_adapters.AladdinState = std.json.decode<wrath_adapters.AladdinState>(state.adapters[al_idx].state_json)?
+            assert al_after5b.pending_corr_id is .None && al_after5b.pending_door_id is .None && !al_after5b.pending_poll_only
+
+            let t5c: i64 = t5b + 250_000_000i64
+            let c5c_u = dm_parse_uuid("00000000-0000-4000-8000-00000000031a")?
+            let c5c_str = wrath_core.uuid_to_canonical(c5c_u)
+            let al_c5c = wrath_adapters.aladdin_step(state.adapters[al_idx].state_json, wrath_adapters.AdapterInput.Command {
+                correlation_id: c5c_str.clone()
+                path: "/doors/dev42-1"
+                schema: "cover@1"
+                payload_json: "{\"action\":\"open\"}"
+                deadline_ms: 200u64
+            }, t5c)?
+            let saw_c5c_http = false
+            for i in 0u64..al_c5c.effects.len() {
+                if al_c5c.effects[i] is wrath_adapters.AdapterEffect.HttpCall { req_id, .. } {
+                    assert req_id == "cmd:${c5c_str}"
+                    saw_c5c_http = true
+                }
+                if al_c5c.effects[i] is wrath_adapters.AdapterEffect.Respond { payload_json, .. } {
+                    assert !payload_json.contains("command_pending")
+                }
+            }
+            assert saw_c5c_http
+            dm_set_adapter_state_json_at(mut state, al_idx, al_c5c.state_json)?
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c5c_u }
+                requester_id: "wrathd:system"
+                target_path: door_path.clone()
+                schema: cov_sc.clone()
+                created_at_ns: t5c
+                deadline_ns: t5c + 200_000_000i64
+            })?
+            DmR1HttpCtrl.configure("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", 10i64)
+            state.active_cmd_cid = c5c_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t5c + 200_000_000i64)
+            let eff5c = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "cmd:${c5c_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "POST"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/v1/devices/dev42/doors/1/command"
+                    headers: []
+                    secret_headers: []
+                    secret_refs: []
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            let res5c: Result<(), DaemonError> = try dm_dispatch_adapter_effect(mut state, "aladdin", eff5c, t5c)
+            assert res5c is Result.Ok { .. }
+            assert DmR1HttpCtrl.connect_count() == 1u64
+            let al_after5c: wrath_adapters.AladdinState = std.json.decode<wrath_adapters.AladdinState>(state.adapters[al_idx].state_json)?
+            assert al_after5c.pending_corr_id == Option<str>.Some(c5c_str.clone()) && al_after5c.pending_poll_only
+
+            // 7. Proactive blocking OAuth refresh exhausts the deadline -> initial command HTTP call is suppressed.
+            let t6: i64 = t5 + 1_000_000_000i64
+            assert !dm_vault_has_key(state.vault, "nest_access_token")
+            let c6_u = dm_parse_uuid("00000000-0000-4000-8000-000000000318")?
+            let c6_str = wrath_core.uuid_to_canonical(c6_u)
+            wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+                correlation_id: wrath_core.CorrelationId { id: c6_u }
+                requester_id: "wrathd:system"
+                target_path: wrath_core.ThingPath { raw: "/nest/therm" }
+                schema: wrath_core.SchemaName { name: "switch", major: 1u16 }
+                created_at_ns: t6
+                deadline_ns: t6 + 200_000_000i64
+            })?
+            let tok_body3 = "{\"access_token\":\"at-pro-3\",\"token_type\":\"Bearer\",\"expires_in\":3600}"
+            DmR1HttpCtrl.configure("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${tok_body3.len()}\r\nConnection: close\r\n\r\n${tok_body3}", 250i64)
+            DmR1HttpCtrl.push_step("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", 0i64)
+            state.active_cmd_cid = c6_str.clone()
+            state.active_cmd_deadline_ns = Option<i64>.Some(t6 + 200_000_000i64)
+            let eff6 = wrath_adapters.AdapterEffect.HttpCall {
+                req_id: "nest_cmd:${c6_str}"
+                req: wrath_adapters.AdapterHttpReq {
+                    method: "POST"
+                    scheme: "http"
+                    host: "127.0.0.1"
+                    port: 18081u16
+                    path_and_query: "/v1/executeCommand"
+                    headers: []
+                    secret_headers: ["Authorization"]
+                    secret_refs: ["secret://nest_access_token"]
+                    body: []
+                    timeout_ms: 5_000u64
+                }
+            }
+            let res6: Result<(), DaemonError> = try dm_dispatch_adapter_effect(mut state, "nest", eff6, t6)
+            match res6 {
+                Result.Ok { .. } => fail DaemonError.AdapterFailed { detail: "expected expiry error after slow proactive OAuth refresh" }
+                Result.Err { error } => assert std.text.show(error).contains("expired before HTTP call")
+            }
+            assert DmR1HttpCtrl.connect_count() == 1u64
+            assert DmR1HttpCtrl.timeouts_ms() == [200u64]
+            assert dm_vault_has_key(state.vault, "nest_access_token")
+            let .Some(r6) = state.completed_responses.get_cloned(c6_str) else {
+                fail DaemonError.AdapterFailed { detail: "expected timeout after proactive OAuth refresh exhausted deadline" }
+            }
+            assert !r6.ok && r6.payload_json.contains("\"timeout\"")
+            state.active_cmd_cid = ""
+            state.active_cmd_deadline_ns = Option<i64>.None
+            dm_shutdown_transports(mut state)
+        }
+    }
+}
+
+test "dm_r1_sync_http_await_uses_remaining_deadline_and_pumps_timers" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.Signals.Test,
+        std.sys.Env.Test,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(10i64))
+        let setup_ns: i64 = dm_now_ns()
+        let cfg = daemon_config_default()
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, setup_ns)
+        dm_register_builtin_traits(mut state, setup_ns)?
+        dm_ensure_internal_principals(mut state, setup_ns + 1i64)?
+        let al_p = wrath_core.make_principal("aladdin", wrath_core.PrincipalKind.Adapter, wrath_core.SubscriberClass.Standard)?
+        let _ = dm_step_kernel(mut state, wrath_core.KernelInput.RegisterPrincipal { principal: move al_p }, setup_ns + 2i64)?
+        let cov_sc = dm_ensure_schema_registered(mut state, "cover@1", setup_ns + 3i64)?
+        let door_path = dm_parse_path("/doors/dev42-1")?
+        let _ = dm_step_kernel(mut state, wrath_core.KernelInput.MountThing {
+            actor_id: "wrathd:system"
+            owner_id: "aladdin"
+            path: door_path.clone()
+            thing_id: Option<wrath_core.ThingId>.None
+            schemas_emitted: [cov_sc.clone()]
+            schemas_accepted: [cov_sc.clone()]
+        }, setup_ns + 4i64)?
+
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let t0: i64 = dm_now_ns()
+        let al_settings = "{\"auth_mode\":\"GenieOAuth2\",\"api_host\":\"api.aladdinconnect.example.com\",\"api_base_path\":\"/v1\"}"
+        let al_init = wrath_adapters.aladdin_init(al_settings, t0)?
+        let cid_u = dm_parse_uuid("00000000-0000-4000-8000-000000000321")?
+        let cid = wrath_core.CorrelationId { id: cid_u }
+        let cid_str = wrath_core.uuid_to_canonical(cid_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: cid
+            requester_id: "wrathd:system"
+            target_path: door_path.clone()
+            schema: cov_sc.clone()
+            created_at_ns: t0
+            deadline_ns: t0 + 100_000_000i64
+        })?
+        let al_cmd = wrath_adapters.aladdin_step(al_init.state_json, wrath_adapters.AdapterInput.Command {
+            correlation_id: cid_str.clone()
+            path: "/doors/dev42-1"
+            schema: "cover@1"
+            payload_json: "{\"action\":\"open\"}"
+            deadline_ms: 100u64
+        }, t0)?
+        let saw_cmd_http = false
+        for i in 0u64..al_cmd.effects.len() {
+            if al_cmd.effects[i] is wrath_adapters.AdapterEffect.HttpCall { req_id, .. } {
+                assert req_id == "cmd:${cid_str}"
+                saw_cmd_http = true
+            }
+        }
+        assert saw_cmd_http
+
+        // Real `aladdin` adapter awaits confirmation; `weather` has no named timer and must not be polled.
+        state.adapters.push(AdapterInstance {
+            adapter_id: "aladdin"
+            enabled: true
+            state_json: al_cmd.state_json.clone()
+            egress: dm_egress_policy_for_scope(wrath_sdk.EgressScope.None)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: 0i64
+            error_count: 0u32
+        })
+        state.adapters.push(AdapterInstance {
+            adapter_id: "weather"
+            enabled: true
+            state_json: "{bad"
+            egress: dm_egress_policy_for_scope(wrath_sdk.EgressScope.None)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: 0i64
+            error_count: 0u32
+        })
+        let rep_200 = wrath_adapters.AdapterInput.HttpReply {
+            req_id: "cmd:${cid_str}"
+            resp: wrath_adapters.AdapterHttpResp { status: 200u16, headers: [], body: [] }
+        }
+        dm_deliver_http_reply_checked(mut state, "aladdin", "cmd:${cid_str}", true, 200u16, rep_200, t0, 0u8)?
+        assert state.scheduled_timers.len() == 1u64
+        assert state.scheduled_timers[0u64].timer_id == "confirm"
+        assert state.scheduled_timers[0u64].due_ns == t0 + 100_000_000i64
+        state.scheduled_timers.push(DmAdapterTimer {
+            adapter_id: "aladdin"
+            timer_id: "later"
+            due_ns: t0 + 5_000_000_000i64
+        })
+
+        let pending = DmPendingHttpRequest {
+            correlation_id: cid_str.clone()
+            path: "/doors/dev42-1"
+            schema: "cover@1"
+            deadline_ms: 5_000u64
+            is_toggle: false
+            toggle_target_path: ""
+            toggle_next_on: false
+        }
+        assert dm_http_await_wait_ms(state, pending, t0) == 100u64
+        assert dm_http_await_wait_ms(state, pending, t0 + 100_000_000i64) == 0u64
+
+        let sig_w = dm_open_shutdown_signals()?
+        defer dm_close_signals_quiet(move sig_w)
+        let stop = false
+        let mono_before = std.sys.Clock.now()
+        let .Some(resp_bytes) = dm_await_pending_http_request(mut state, pending, sig_w, mut stop) else {
+            fail DaemonError.ApiFailed { detail: "expected awaited Aladdin confirmation_timeout response" }
+        }
+        let elapsed = std.u64.saturating_sub(std.sys.Clock.now(), mono_before)
+        assert elapsed >= 100_000_000u64 && elapsed <= 140_000_000u64
+        let resp_str = std.text.from_utf8(resp_bytes)?
+        assert resp_str.starts_with("HTTP/1.1 200")
+        assert resp_str.contains("\"schema\":\"adapter.error@1\"")
+        assert resp_str.contains("\"type\":\"response\"")
+        assert resp_str.contains("\"code\":\"confirmation_timeout\"")
+        assert resp_str.contains("\"error\":\"confirmation_timeout\"")
+        assert resp_str.contains("\"confirmed\":false")
+        assert !resp_str.contains("\"code\":\"timeout\"")
+        assert !state.api.kernel.pending_requests.contains(cid)
+        assert state.scheduled_timers.len() == 1u64
+        assert state.scheduled_timers[0u64].timer_id == "later"
+        assert state.adapters[0u64].error_count == 0u32
+        assert state.adapters[1u64].error_count == 0u32
+        let al_done: wrath_adapters.AladdinState = std.json.decode<wrath_adapters.AladdinState>(state.adapters[0u64].state_json)?
+        assert al_done.pending_corr_id is .None && !al_done.pending_poll_only
+
+        // Even after kernel.clock.last_ns passes the deadline, only the owning adapter's confirmation_timeout resolves it.
+        let cid2_u = dm_parse_uuid("00000000-0000-4000-8000-000000000322")?
+        let cid2 = wrath_core.CorrelationId { id: cid2_u }
+        let cid2_str = wrath_core.uuid_to_canonical(cid2_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: cid2
+            requester_id: "wrathd:system"
+            target_path: door_path.clone()
+            schema: cov_sc.clone()
+            created_at_ns: t0
+            deadline_ns: t0 + 200_000_000i64
+        })?
+        let other_p = wrath_core.make_principal("other", wrath_core.PrincipalKind.Adapter, wrath_core.SubscriberClass.Standard)?
+        let _ = dm_step_kernel(mut state, wrath_core.KernelInput.RegisterPrincipal { principal: move other_p }, t0 + 250_000_000i64)?
+        assert state.api.kernel.clock.last_ns >= t0 + 250_000_000i64
+        assert state.api.kernel.pending_requests.contains(cid2)
+        let ct_payload = "{\"ok\":false,\"code\":\"confirmation_timeout\",\"error\":\"confirmation_timeout\",\"poll_only\":true,\"confirmed\":false}"
+        dm_record_adapter_response(mut state, "other", cid2_str, false, ct_payload, t0 + 250_000_000i64)
+        assert state.api.kernel.pending_requests.contains(cid2) && !state.completed_responses.contains(cid2_str)
+        dm_record_adapter_response(mut state, "aladdin", cid2_str, true, "{\"state\":\"open\",\"confirmed\":true}", t0 + 250_000_000i64)
+        assert state.api.kernel.pending_requests.contains(cid2) && !state.completed_responses.contains(cid2_str)
+        dm_record_adapter_response(mut state, "aladdin", cid2_str, false, "{\"ok\":false,\"code\":\"http_error\"}", t0 + 250_000_000i64)
+        assert state.api.kernel.pending_requests.contains(cid2) && !state.completed_responses.contains(cid2_str)
+        dm_record_adapter_response(mut state, "aladdin", cid2_str, false, ct_payload, t0 + 250_000_000i64)
+        assert !state.api.kernel.pending_requests.contains(cid2)
+        let .Some(r_cid2) = state.completed_responses.get_cloned(cid2_str) else {
+            fail DaemonError.ApiFailed { detail: "expected confirmation_timeout after kernel clock advance" }
+        }
+        assert !r_cid2.ok && r_cid2.schema == "adapter.error@1" && r_cid2.payload_json.contains("\"confirmation_timeout\"")
+
+        // A transport failure on a pre-deadline 2s confirmation GET re-arms the named `confirm` timer
+        // capped to the remaining deadline so the sync waiter returns `confirmation_timeout` and clears Aladdin.
+        std.sys.Clock.Test.advance(std.time.seconds(1i64))
+        let tf: i64 = dm_now_ns()
+        assert dm_try_put_vault_slot_str(mut state, DM_SLOT_ALADDIN_OAUTH, "tok-test", "aladdin", tf)
+        assert dm_try_put_vault_slot_str(mut state, DM_SLOT_ALADDIN_API_KEY, "key-test", "aladdin", tf)
+        dm_add_broker_rule_for_owner(mut state, "aladdin", DM_SLOT_ALADDIN_OAUTH, "api.aladdinconnect.example.com", false)
+        dm_add_broker_rule_for_owner(mut state, "aladdin", DM_SLOT_ALADDIN_API_KEY, "api.aladdinconnect.example.com", false)
+        state.pending_logs = Vec.new<str>()
+        dm_clear_log_dedup(mut state, "aladdin")
+
+        let cid3_u = dm_parse_uuid("00000000-0000-4000-8000-000000000323")?
+        let cid3 = wrath_core.CorrelationId { id: cid3_u }
+        let cid3_str = wrath_core.uuid_to_canonical(cid3_u)
+        wrath_core.open_pending_request(mut state.api.kernel, wrath_core.PendingRequest {
+            correlation_id: cid3
+            requester_id: "wrathd:system"
+            target_path: door_path.clone()
+            schema: cov_sc.clone()
+            created_at_ns: tf
+            deadline_ns: tf + 2_500_000_000i64
+        })?
+        let al_cmd3 = wrath_adapters.aladdin_step(state.adapters[0u64].state_json, wrath_adapters.AdapterInput.Command {
+            correlation_id: cid3_str.clone()
+            path: "/doors/dev42-1"
+            schema: "cover@1"
+            payload_json: "{\"action\":\"open\"}"
+            deadline_ms: 2_500u64
+        }, tf)?
+        dm_set_adapter_state_json_at(mut state, 0u64, al_cmd3.state_json)?
+        let rep3_200 = wrath_adapters.AdapterInput.HttpReply {
+            req_id: "cmd:${cid3_str}"
+            resp: wrath_adapters.AdapterHttpResp { status: 200u16, headers: [], body: [] }
+        }
+        dm_deliver_http_reply_checked(mut state, "aladdin", "cmd:${cid3_str}", true, 200u16, rep3_200, tf, 0u8)?
+        let saw_confirm3 = false
+        for i in 0u64..state.scheduled_timers.len() {
+            let tm = state.scheduled_timers[i]
+            if tm.adapter_id == "aladdin" && tm.timer_id == "confirm" {
+                assert tm.due_ns == tf + 2_000_000_000i64
+                saw_confirm3 = true
+            }
+        }
+        assert saw_confirm3
+
+        let pending3 = DmPendingHttpRequest {
+            correlation_id: cid3_str.clone()
+            path: "/doors/dev42-1"
+            schema: "cover@1"
+            deadline_ms: 5_000u64
+            is_toggle: false
+            toggle_target_path: ""
+            toggle_next_on: false
+        }
+        assert dm_http_await_wait_ms(state, pending3, tf) == 2_500u64
+        let mono_before3 = std.sys.Clock.now()
+        let .Some(resp3_bytes) = dm_await_pending_http_request(mut state, pending3, sig_w, mut stop) else {
+            fail DaemonError.ApiFailed { detail: "expected confirmation_timeout after failed pre-deadline confirm poll" }
+        }
+        let elapsed3 = std.u64.saturating_sub(std.sys.Clock.now(), mono_before3)
+        assert elapsed3 >= 2_500_000_000u64 && elapsed3 <= 2_540_000_000u64
+        let resp3_str = std.text.from_utf8(resp3_bytes)?
+        assert resp3_str.starts_with("HTTP/1.1 200")
+        assert resp3_str.contains("\"schema\":\"adapter.error@1\"")
+        assert resp3_str.contains("\"code\":\"confirmation_timeout\"")
+        assert resp3_str.contains("\"error\":\"confirmation_timeout\"")
+        assert resp3_str.contains("\"confirmed\":false")
+        assert !resp3_str.contains("\"code\":\"timeout\"")
+        assert dm_test_logs_contain(state.pending_logs, "[error] aladdin:")
+        assert dm_test_logs_contain(state.pending_logs, "NetFailed")
+        assert !state.api.kernel.pending_requests.contains(cid3)
+        assert state.scheduled_timers.len() == 1u64
+        assert state.scheduled_timers[0u64].timer_id == "later"
+        assert state.adapters[1u64].error_count == 0u32
+        let al_done3: wrath_adapters.AladdinState = std.json.decode<wrath_adapters.AladdinState>(state.adapters[0u64].state_json)?
+        assert al_done3.pending_corr_id is .None && al_done3.pending_door_id is .None && !al_done3.pending_poll_only
+
+        let cid4_u = dm_parse_uuid("00000000-0000-4000-8000-000000000324")?
+        let cid4_str = wrath_core.uuid_to_canonical(cid4_u)
+        let al_cmd4 = wrath_adapters.aladdin_step(state.adapters[0u64].state_json, wrath_adapters.AdapterInput.Command {
+            correlation_id: cid4_str.clone()
+            path: "/doors/dev42-1"
+            schema: "cover@1"
+            payload_json: "{\"action\":\"close\"}"
+            deadline_ms: 5_000u64
+        }, tf + 2_500_000_000i64)?
+        let saw_cmd4_http = false
+        for i in 0u64..al_cmd4.effects.len() {
+            if al_cmd4.effects[i] is wrath_adapters.AdapterEffect.HttpCall { req_id, .. } {
+                assert req_id == "cmd:${cid4_str}"
+                saw_cmd4_http = true
+            }
+            if al_cmd4.effects[i] is wrath_adapters.AdapterEffect.Respond { payload_json, .. } {
+                assert !payload_json.contains("command_pending")
+            }
+        }
+        assert saw_cmd4_http
+        dm_shutdown_transports(mut state)
+    }
+}
+
+test "dm_r1_mqtt_lazy_connect_reconnect_and_resubscribe" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        assert dm_mqtt_default_conn_id("mqtt") == "mqtt:broker"
+        assert dm_mqtt_default_conn_id("mqtt:alt") == "mqtt:broker"
+        assert dm_mqtt_default_conn_id("zigbee2mqtt") == "zigbee2mqtt"
+        assert dm_mqtt_default_conn_id("zigbee2mqtt:garage") == "zigbee2mqtt"
+        assert dm_mqtt_default_conn_id("custom") == "default"
+
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let t0: i64 = 1_766_800_700_000_000_000i64
+        let cfg = daemon_config_default()
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, t0)
+        state.adapters.push(AdapterInstance {
+            adapter_id: "zigbee2mqtt"
+            enabled: true
+            state_json: "{\"broker_host\":\"127.0.0.1\",\"broker_port\":1883}"
+            egress: dm_build_adapter_egress(wrath_sdk.EgressScope.LocalLan, ["127.0.0.1"], ["127.0.0.1/32"], false)
+            backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
+            next_tick_ns: 0i64
+            error_count: 0u32
+        })
+
+        provide { DmR1MqttStore, DmR1MqttNet } {
+            // 1. Lazy subscribe opens fd 400 under canonical conn_id and schedules mqtt_reconnect.
+            let sub_eff = wrath_adapters.AdapterEffect.MqttSubscribe {
+                topic: "zigbee2mqtt/bridge/state"
+                qos: 1u8
+            }
+            dm_dispatch_adapter_effect(mut state, "zigbee2mqtt", sub_eff, t0)?
+            assert state.mqtt_clients.len() == 1u64
+            assert state.mqtt_clients[0u64].conn_id == "zigbee2mqtt"
+            assert DmR1MqttCtrl.connect_count() == 1u64
+            assert DmR1MqttCtrl.open_count() == 1u64
+            assert DmR1MqttCtrl.sub_count() == 1u64
+            assert DmR1MqttCtrl.resub_on_new_count() == 0u64
+            assert dm_has_pending_mqtt_reconnect(state, "zigbee2mqtt")
+
+            // 2. Firing mqtt_reconnect closes old fd 400 and resubscribes all 4 topics on fd 401.
+            let due_ns = state.scheduled_timers[0u64].due_ns
+            let ticked = dm_tick_adapters(mut state, due_ns)?
+            assert ticked == 1u64
+            assert DmR1MqttCtrl.connect_count() == 2u64
+            assert DmR1MqttCtrl.closed_fds() == [400i32]
+            assert DmR1MqttCtrl.open_count() == 1u64
+            assert DmR1MqttCtrl.resub_on_new_count() == 4u64
+            assert DmR1MqttCtrl.sub_count() == 5u64
+            assert state.mqtt_clients.len() == 1u64
+            assert state.mqtt_clients[0u64].conn_id == "zigbee2mqtt"
+            assert !state.mqtt_reconnect_backoff.contains("zigbee2mqtt")
+            assert !dm_has_pending_mqtt_reconnect(state, "zigbee2mqtt")
+
+            // 3. A stale "default" entry is also evicted and closed when a named MqttConnect replaces it.
+            dm_mqtt_dispatch_connect(mut state, "zigbee2mqtt", "default", "127.0.0.1", 1883u16, false, "wrath-z2m", "", "", 60u16, due_ns + 1i64)?
+            dm_mqtt_dispatch_connect(mut state, "zigbee2mqtt", "zigbee2mqtt", "127.0.0.1", 1883u16, false, "wrath-z2m", "", "", 60u16, due_ns + 2i64)?
+            assert state.mqtt_clients.len() == 1u64
+            assert state.mqtt_clients[0u64].conn_id == "zigbee2mqtt"
+            assert DmR1MqttCtrl.closed_fds() == [400i32, 401i32, 402i32]
+            assert DmR1MqttCtrl.open_count() == 1u64
+            dm_mqtt_dispatch_subscribe(mut state, "zigbee2mqtt", "zigbee2mqtt/bridge/state", 1u8, due_ns + 3i64)?
+            assert DmR1MqttCtrl.sub_count() == 6u64
+            assert state.mqtt_clients.len() == 1u64
+
+            dm_shutdown_transports(mut state)
+            assert DmR1MqttCtrl.open_count() == 0u64
+        }
     }
 }

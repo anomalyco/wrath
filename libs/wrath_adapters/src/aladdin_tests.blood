@@ -667,7 +667,7 @@ test "aal_close_never_confirms_while_door_reports_open_opening_or_unknown" {
             path: "/doors/dev-1-1"
             schema: "cover@1"
             payload_json: "{\"action\":\"close\"}"
-            deadline_ms: 5000u64
+            deadline_ms: 10000u64
         },
         0i64,
     )?
@@ -1020,6 +1020,9 @@ test "aal_stopped_timeout_grace_and_obstruction_beats_terminal" {
         AdapterInput.HttpReply { req_id: "confirm", resp: aal_test_resp(403u16, "{}") },
         1000000000i64,
     )?
+    aal_test_expect_respond(fail_403.effects, "c-st", false, "\"ok\":false")
+    aal_test_expect_respond(fail_403.effects, "c-st", false, "\"code\":\"confirmation_timeout\"")
+    aal_test_expect_respond(fail_403.effects, "c-st", false, "\"error\":\"confirmation_timeout\"")
     aal_test_expect_respond(fail_403.effects, "c-st", false, "\"status\":403")
 
     // Mobile obstruction wins even when door_status reports 4 (closed).
@@ -1388,4 +1391,152 @@ test "aal_w5a_cover_position_fraction" {
     assert aal_obj_get(d_closed, "position") is .Some(vc) && vc.as_f64() == Option<f64>.Some(0.0f64)
     assert aal_obj_get(d_moving, "position") is .Some(vm) && vm.as_f64() == Option<f64>.Some(0.5f64)
     assert aal_obj_get(d_fault, "position") is .None
+}
+
+test "aal_confirm_deadline_cap_and_unconfirmed_decode_errors" {
+    let cfg: str = "{\"auth_mode\":\"GenieOAuth2\",\"startup_grace_secs\":2,\"confirm_timeout_secs\":20,\"confirm_poll_interval_ms\":2000}"
+    let init_out: AdapterOutput = aladdin_init(cfg, 0i64)?
+    let cmd_out: AdapterOutput = aladdin_step(
+        init_out.state_json,
+        AdapterInput.Command {
+            correlation_id: "c-dl"
+            path: "/doors/d1-1"
+            schema: "cover@1"
+            payload_json: "{\"action\":\"close\"}"
+            deadline_ms: 1500u64
+        },
+        0i64,
+    )?
+
+    // 1000ms spent in the write leaves 500ms, capping the 2000ms confirm poll delay.
+    let acc_out: AdapterOutput = aladdin_step(
+        cmd_out.state_json,
+        AdapterInput.HttpReply { req_id: "cmd:c-dl", resp: aal_test_resp(200u16, "{}") },
+        1000000000i64,
+    )?
+    assert !aal_test_has_respond(acc_out.effects)
+    let saw_capped: bool = false
+    for i in 0u64..acc_out.effects.len() {
+        if acc_out.effects[i] is AdapterEffect.ScheduleTimer { timer_id, delay_ms } {
+            if timer_id == "confirm" && delay_ms == 500u64 { saw_capped = true }
+        }
+    }
+    assert saw_capped
+
+    // Confirm tick with 300ms left clamps the GET timeout to 300ms.
+    let tick_live: AdapterOutput = aladdin_step(
+        acc_out.state_json,
+        AdapterInput.Tick { timer_id: .Some("confirm") },
+        1200000000i64,
+    )?
+    let saw_timeout: bool = false
+    for i in 0u64..tick_live.effects.len() {
+        if tick_live.effects[i] is AdapterEffect.HttpCall { req_id, req } {
+            if req_id == "confirm" && req.timeout_ms == 300u64 { saw_timeout = true }
+        }
+    }
+    assert saw_timeout
+
+    // Confirm tick at the 1500ms request deadline fails with confirmation_timeout and sends no HTTP.
+    let tick_exp: AdapterOutput = aladdin_step(
+        acc_out.state_json,
+        AdapterInput.Tick { timer_id: .Some("confirm") },
+        1500000000i64,
+    )?
+    aal_test_expect_respond(tick_exp.effects, "c-dl", false, "\"ok\":false")
+    aal_test_expect_respond(tick_exp.effects, "c-dl", false, "\"code\":\"confirmation_timeout\"")
+    aal_test_expect_respond(tick_exp.effects, "c-dl", false, "\"error\":\"confirmation_timeout\"")
+    assert aal_test_count_http_method(tick_exp.effects, "GET") == 0u64
+    assert aal_test_count_http_method(tick_exp.effects, "POST") == 0u64
+
+    // 2xx command reply arriving once the request deadline has elapsed fails immediately without scheduling.
+    let acc_late: AdapterOutput = aladdin_step(
+        cmd_out.state_json,
+        AdapterInput.HttpReply { req_id: "cmd:c-dl", resp: aal_test_resp(200u16, "{}") },
+        1500000000i64,
+    )?
+    aal_test_expect_respond(acc_late.effects, "c-dl", false, "\"code\":\"confirmation_timeout\"")
+    assert !aal_test_has_timer(acc_late.effects, "confirm")
+
+    // Malformed or non-object 2xx confirm replies clear pending and report confirmation_timeout.
+    let bad_bodies: Vec<str> = ["<html>ok</html>", "[]"]
+    for i in 0u64..bad_bodies.len() {
+        let raw: str = bad_bodies[i].clone()
+        let bad_out: AdapterOutput = aladdin_step(
+            acc_out.state_json,
+            AdapterInput.HttpReply { req_id: "confirm", resp: aal_test_resp(200u16, raw) },
+            1100000000i64,
+        )?
+        aal_test_expect_respond(bad_out.effects, "c-dl", false, "\"ok\":false")
+        aal_test_expect_respond(bad_out.effects, "c-dl", false, "\"code\":\"confirmation_timeout\"")
+        aal_test_expect_respond(bad_out.effects, "c-dl", false, "\"error\":\"confirmation_timeout\"")
+        let st_bad: AladdinState = std.json.decode<AladdinState>(bad_out.state_json)?
+        assert st_bad.pending_corr_id == Option<str>.None
+        assert !st_bad.pending_poll_only
+    }
+
+    // Background poll decode failure still surfaces AdapterError.ProtocolError.
+    let bg_res: Result<AdapterOutput, AdapterError> = try aladdin_step(
+        init_out.state_json,
+        AdapterInput.HttpReply { req_id: "poll", resp: aal_test_resp(200u16, "<html>bad</html>") },
+        100i64,
+    )
+    assert bg_res is Result.Err { error: AdapterError.ProtocolError { .. } }
+}
+
+test "aal_confirm_terminal_reply_respects_deadline" {
+    let cfg: str = "{\"auth_mode\":\"GenieOAuth2\",\"startup_grace_secs\":2,\"confirm_timeout_secs\":20,\"confirm_poll_interval_ms\":2000}"
+    let init_out: AdapterOutput = aladdin_init(cfg, 0i64)?
+    let cmd_out: AdapterOutput = aladdin_step(
+        init_out.state_json,
+        AdapterInput.Command {
+            correlation_id: "c-term-dl"
+            path: "/doors/d1-1"
+            schema: "cover@1"
+            payload_json: "{\"action\":\"close\"}"
+            deadline_ms: 1500u64
+        },
+        0i64,
+    )?
+    let acc_out: AdapterOutput = aladdin_step(
+        cmd_out.state_json,
+        AdapterInput.HttpReply { req_id: "cmd:c-term-dl", resp: aal_test_resp(200u16, "{}") },
+        500000000i64,
+    )?
+    assert !aal_test_has_respond(acc_out.effects)
+
+    let closed_body: str = "{\"devices\":[{\"id\":\"d1\",\"doors\":[{\"index\":1,\"status\":\"closed\"}]}]}"
+
+    // Strictly before the 1500ms deadline, a terminal reply confirms the command.
+    let before_out: AdapterOutput = aladdin_step(
+        acc_out.state_json,
+        AdapterInput.HttpReply { req_id: "confirm", resp: aal_test_resp(200u16, closed_body) },
+        1499999999i64,
+    )?
+    aal_test_expect_respond(before_out.effects, "c-term-dl", true, "\"state\":\"closed\"")
+    aal_test_expect_respond(before_out.effects, "c-term-dl", true, "\"confirmed\":true")
+    assert !aal_test_has_timer(before_out.effects, "confirm")
+    let st_before: AladdinState = std.json.decode<AladdinState>(before_out.state_json)?
+    assert st_before.pending_corr_id == Option<str>.None
+    assert !st_before.pending_poll_only
+
+    // At and beyond the 1500ms deadline, a terminal reply fails with confirmation_timeout.
+    let late_times: Vec<i64> = [1500000000i64, 1500000001i64, 2000000000i64]
+    for i in 0u64..late_times.len() {
+        let ts: i64 = late_times[i]
+        let late_out: AdapterOutput = aladdin_step(
+            acc_out.state_json,
+            AdapterInput.HttpReply { req_id: "confirm", resp: aal_test_resp(200u16, closed_body) },
+            ts,
+        )?
+        aal_test_expect_respond(late_out.effects, "c-term-dl", false, "\"ok\":false")
+        aal_test_expect_respond(late_out.effects, "c-term-dl", false, "\"code\":\"confirmation_timeout\"")
+        aal_test_expect_respond(late_out.effects, "c-term-dl", false, "\"error\":\"confirmation_timeout\"")
+        aal_test_expect_respond(late_out.effects, "c-term-dl", false, "\"confirmed\":false")
+        assert !aal_test_has_timer(late_out.effects, "confirm")
+        assert aal_test_count_http_method(late_out.effects, "POST") == 0u64
+        let st_late: AladdinState = std.json.decode<AladdinState>(late_out.state_json)?
+        assert st_late.pending_corr_id == Option<str>.None
+        assert !st_late.pending_poll_only
+    }
 }
