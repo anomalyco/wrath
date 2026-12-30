@@ -39,7 +39,7 @@ pub fn binary_sensor() -> SchemaName {
 ///
 /// Not `button.press@1`, which is a press a remote reports to the hub.
 pub fn button_press() -> SchemaName {
-    SchemaName::parse("button.press@1").expect("static schema valid")
+    standard::button_press()
 }
 
 /// Canonical schema name for `esphome.node_info@1`.
@@ -89,19 +89,7 @@ pub fn binary_sensor_schema() -> Schema {
 /// A button press is a momentary action acknowledgement, not durable state, so
 /// it is not retained by the bus.
 pub fn button_press_schema() -> Schema {
-    Schema::new(
-        button_press(),
-        json!({
-            "type": "object",
-            "required": ["pressed"],
-            "properties": {
-                "pressed": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Momentary button action and its acceptance acknowledgement")
+    standard::button_press_schema()
 }
 
 /// Descriptor for `esphome.node_info@1` (retained, `SafetyClass::Standard`).

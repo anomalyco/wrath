@@ -28,8 +28,11 @@ const BUNDLES: &[Bundle] = &[
     bundle!("came-connect"),
     bundle!("dlna"),
     bundle!("ecobee"),
+    bundle!("electricity-maps"),
     bundle!("ev"),
+    bundle!("forecast-solar"),
     bundle!("frigate"),
+    bundle!("generic-camera"),
     bundle!("govee"),
     bundle!("govee-cloud"),
     bundle!("hvac"),
@@ -58,6 +61,7 @@ const BUNDLES: &[Bundle] = &[
     bundle!("upnp"),
     bundle!("ups"),
     bundle!("vacuum"),
+    bundle!("wake-on-lan"),
     bundle!("wiz"),
     bundle!("wled"),
     bundle!("yeelight"),
@@ -197,6 +201,18 @@ pub(super) fn instance(
             (bundle!("ipp").source, 631)
         }
         "dlna" => (bundle!("dlna").source, 8200),
+        "generic-camera" => {
+            let tls = device["tls"] == true;
+            param(&mut params, "tls", tls);
+            if authenticated {
+                param(&mut params, "auth", device["auth"].as_str().unwrap_or("digest"));
+                param(&mut params, "user", device["username"].as_str().unwrap_or_default());
+            } else {
+                param(&mut params, "auth", "");
+            }
+            (bundle!("generic-camera").source, if tls { 443 } else { 80 })
+        }
+        "wake-on-lan" => (bundle!("wake-on-lan").source, 40000),
         "solar" => {
             let (transport, port) = match device["dialect"].as_str() {
                 Some("sunspec") => ("sunspec", 502),
@@ -236,7 +252,8 @@ pub(super) fn instance(
     let ranges = d.lan_cidrs.iter().map(String::as_str).collect::<Vec<_>>();
     let instance = ScriptPackage::compile_with_params(source, &params, Some(&ranges))
         .map_err(|e| e.to_string())?;
-    if !matches!(instance.derived().transport, wrath_plugin_host::manifest::Transport::LanHttp { port } if u64::from(port)==expected)
+    use wrath_plugin_host::manifest::Transport::{LanHttp, Udp};
+    if !matches!(instance.derived().transport, LanHttp { port } | Udp { port } if u64::from(port) == expected)
     {
         return Err("Could not select the configured device port.".into());
     }
@@ -301,6 +318,10 @@ mod tests {
             ("ipp", json!({"port": 443, "tls": true}), false, 443, false, false),
             ("dlna", json!({}), false, 8200, false, false),
             ("dlna", json!({"port": 49152}), false, 49152, false, false),
+            ("generic-camera", json!({}), false, 80, false, false),
+            ("generic-camera", json!({"port": 8080, "username": "viewer"}), true, 8080, false, true),
+            ("generic-camera", json!({"tls": true}), false, 443, false, false),
+            ("generic-camera", json!({"tls": true, "auth": "basic", "username": "viewer"}), true, 443, false, true),
             ("irrigation", json!({}), true, 80, false, true),
             ("irrigation", json!({"port":8080}), false, 8080, false, false),
             ("solar", json!({"dialect":"envoy"}), true, 443, false, true),
@@ -343,8 +364,18 @@ mod tests {
             all["solar"].derived.transport,
             Transport::LanHttp { port: 443 }
         ));
-        for id in ["thread", "upnp", "ipp"] {
+        for id in ["thread", "upnp", "ipp", "forecast-solar", "electricity-maps", "generic-camera"] {
             assert!(!all[id].derived.controls_devices, "{id} must be read-only");
+        }
+        let wake = &all["wake-on-lan"];
+        assert!(wake.derived.controls_devices, "wake-on-lan takes commands");
+        let Program::Script(base) = &wake.program else {
+            panic!()
+        };
+        for (device, port) in [(json!({}), 40000), (json!({"port": 9000}), 9000)] {
+            let plan = instance(base, &device, false).unwrap();
+            assert_eq!(plan.derived().transport, Transport::Udp { port });
+            assert!(plan.derived().discovery.broadcast);
         }
         assert!(all["dlna"].derived.controls_devices, "dlna controls media players");
     }

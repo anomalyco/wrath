@@ -17,6 +17,10 @@ use wrath_adapter_vault::{
 };
 
 pub(crate) const MAX_BODY: usize = 512 * 1024;
+/// The largest reply a LAN `headersOnly` check accepts, such as a camera's full-size still.
+const MAX_PROBE_BODY: usize = 4 * 1024 * 1024;
+/// Cameras can take several seconds to produce a still.
+const PROBE_TIMEOUT_MS: u64 = 10_000;
 
 pub(super) fn broker(source: &Arc<EgressBroker>) -> Arc<EgressBroker> {
     if source.config().max_redirects == 0 && source.config().max_response_bytes <= MAX_BODY {
@@ -228,6 +232,43 @@ pub(super) fn static_token(
     Ok(Some(entry.value))
 }
 
+/// `headersOnly: true` asks a LAN device for a resource and keeps only the status and
+/// headers, so a reply too large for the guest can still prove the device is there.
+fn headers_only(script: &ScriptPackage, arg: &V, req: &EgressRequest) -> Result<bool, V> {
+    match arg.get("headersOnly") {
+        None | Some(V::Undefined | V::Null | V::Bool(false)) => Ok(false),
+        Some(V::Bool(true))
+            if req.method == "GET"
+                && matches!(script.derived.transport, Transport::LanHttp { .. })
+                && script.derived.http.body_auth.is_none() =>
+        {
+            Ok(true)
+        }
+        _ => Err(error("headersOnly needs a plain GET to a local device")),
+    }
+}
+
+fn without_body(mut response: EgressResponse) -> V {
+    response.body = Vec::new();
+    reply(response)
+}
+
+async fn probe(script: &ScriptPackage, broker: &EgressBroker, mut req: EgressRequest) -> HostResult {
+    let mut config = broker.config().clone();
+    config.max_redirects = 0;
+    config.max_response_bytes = MAX_PROBE_BODY;
+    let wide = EgressBroker::with_components(
+        broker.store().clone(),
+        broker.oauth().clone(),
+        Arc::new(SystemDnsResolver),
+        config,
+    );
+    req.timeout_ms = Some(PROBE_TIMEOUT_MS);
+    wide.execute_with(&script.manifest, req, &script.derived.egress_options())
+        .await
+        .map(without_body)
+        .map_err(|_| error("HTTP request failed"))
+}
 pub(super) async fn fetch(
     script: &ScriptPackage,
     settings: &Value,
@@ -235,10 +276,9 @@ pub(super) async fn fetch(
     kv: &mut KvStore,
     args: &[V],
 ) -> HostResult {
-    let mut req = request(
-        script,
-        args.first().ok_or_else(|| error("expected request"))?,
-    )?;
+    let arg = args.first().ok_or_else(|| error("expected request"))?;
+    let mut req = request(script, arg)?;
+    let probe_only = headers_only(script, arg, &req)?;
     let auth = envelope::seal(script, broker, &mut req).await?;
     let mut response = if let Some(tls) = tls_pin::policy(script, settings, &req.url)? {
         tokio::time::timeout(
@@ -247,6 +287,8 @@ pub(super) async fn fetch(
         )
         .await
         .map_err(|_| error("HTTPS timeout"))??
+    } else if probe_only {
+        return probe(script, broker, req).await;
     } else {
         broker
             .execute_with(&script.manifest, req, &script.derived.egress_options())
@@ -256,16 +298,22 @@ pub(super) async fn fetch(
     if let Some(auth) = auth {
         response.body = auth.open(&response.body)?;
     }
-    Ok(reply(response))
+    Ok(if probe_only {
+        without_body(response)
+    } else {
+        reply(response)
+    })
 }
 
 /// An offline fixture: the same request checks, answered from memory.
 pub(super) fn stub_fetch(script: &ScriptPackage, stub: &super::HttpStub, args: &[V]) -> HostResult {
-    let req = request(
-        script,
-        args.first().ok_or_else(|| error("expected request"))?,
-    )?;
+    let arg = args.first().ok_or_else(|| error("expected request"))?;
+    let req = request(script, arg)?;
+    let probe_only = headers_only(script, arg, &req)?;
     let mut response = stub(&req).ok_or_else(|| error("HTTP request failed"))?;
+    if probe_only {
+        return Ok(without_body(response));
+    }
     response.body.truncate(MAX_BODY);
     Ok(reply(response))
 }

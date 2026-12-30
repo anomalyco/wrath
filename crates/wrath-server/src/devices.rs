@@ -1178,6 +1178,8 @@ mod tests {
         let idle = device(&button, &[]);
         assert!(idle.available);
         assert_eq!(idle.summary, "Ready");
+        let wake = record("/wake-on-lan/desk", &["button.press@1", "name@1", "availability@1"], &["button.press@1"], None);
+        assert_eq!(device(&wake, &[]).summary, "Ready");
         let charged = device(&button, &[("battery", json!({"level":80}))]);
         assert_eq!(charged.summary, "Ready");
         assert_eq!(charged.state["battery_percent"], 80.0);

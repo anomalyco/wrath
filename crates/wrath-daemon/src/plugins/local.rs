@@ -794,10 +794,16 @@ pub(crate) fn still_request(item: &Value, fact: &wrath_core::Event) -> Option<St
 
 pub(crate) async fn snapshot(
     plugins: &super::Plugins,
-    section: &DriverSettings,
+    sections: &BTreeMap<String, DriverSettings>,
     vault: Option<&Arc<VaultStore>>,
     fact: &wrath_core::Event,
 ) -> Option<Vec<u8>> {
+    let enabled = |id: &str| sections.get(id).filter(|s| s.enabled);
+    if fact.emitter.as_str() == super::everyday::CAMERA_OWNER {
+        let section = enabled(super::everyday::CAMERA)?;
+        return super::everyday::snapshot(plugins, section, vault, fact).await;
+    }
+    let section = enabled("frigate")?;
     let plugin = plugins.get("frigate")?;
     if !plugin.bundled {
         return None;

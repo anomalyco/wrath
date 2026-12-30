@@ -377,6 +377,29 @@ pub fn button_schema() -> Schema {
     traits::BUTTON.to_schema()
 }
 
+/// Canonical schema name for `button.press@1`: a press the hub sends to a device.
+pub fn button_press() -> SchemaName {
+    SchemaName::parse("button.press@1").expect("static schema valid")
+}
+
+/// Descriptor for `button.press@1` (non-retained, `SafetyClass::Standard`): a momentary
+/// action and its acknowledgement, never durable state.
+pub fn button_press_schema() -> Schema {
+    Schema::new(
+        button_press(),
+        json!({
+            "type": "object",
+            "required": ["pressed"],
+            "properties": {
+                "pressed": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Momentary button action and its acceptance acknowledgement")
+}
+
 /// Canonical schema name for `media_player@1` (a speaker, TV or streaming box).
 pub fn media_player() -> SchemaName {
     traits::MEDIA_PLAYER.schema_name()
@@ -1096,6 +1119,7 @@ pub fn common_schemas() -> Vec<Schema> {
 /// integration's tests still see it register what it reports.
 pub fn shared_reading_schemas() -> Vec<Schema> {
     vec![
+        button_press_schema(),
         energy_kwh_schema(),
         power_watts_schema(),
         availability_schema(),

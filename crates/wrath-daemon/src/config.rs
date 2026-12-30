@@ -4081,7 +4081,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         "tuya",
         "vacuum",
         "media",
-        "tv",
+        "tv", "wake-on-lan",
     ] {
         if config
             .integrations
@@ -10203,6 +10203,8 @@ owned_prefix = "/adapters/ha-bridge"
             )
         };
         let passive = "\
+[integrations.forecast-solar]\nenabled = true\nlatitude = 51.15\n\
+[integrations.generic-camera]\nenabled = true\n\
 [integrations.thread]\nenabled = true\ndevices = [{ name = \"OTBR\", host = \"192.168.1.10\" }]\n\
 [integrations.upnp]\nenabled = true\ndevices = [{ name = \"Router\", host = \"192.168.1.1\" }]\n\
 [integrations.ipp]\nenabled = true\ndevices = [{ name = \"Printer\", host = \"192.168.1.11\" }]\n";
@@ -10216,6 +10218,12 @@ owned_prefix = "/adapters/ha-bridge"
             .expect_err("dlna must be refused under side_by_side_readonly");
         let msg = err.to_string();
         assert!(msg.contains("[dlna]") && msg.contains("side_by_side_readonly"), "{msg}");
+
+        let wake = "[integrations.wake-on-lan]\nenabled = true\ndevices = [{ name = \"Desk\", mac = \"00:1a:2b:3c:4d:5e\" }]\n";
+        DaemonConfig::from_toml_str_with_env(&base("standard", wake), secret_env_lookup).expect("wake-on-lan is valid");
+        let err = DaemonConfig::from_toml_str_with_env(&base("side_by_side_readonly", wake), secret_env_lookup)
+            .expect_err("wake-on-lan must be refused under side_by_side_readonly");
+        assert!(err.to_string().contains("[wake-on-lan]"), "{err}");
     }
 
     #[test]

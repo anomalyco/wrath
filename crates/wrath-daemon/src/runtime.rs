@@ -5371,10 +5371,9 @@ struct CameraStills {
 impl wrath_server::SnapshotFetcher for CameraStills {
     async fn fetch(&self, fact: &wrath_core::Event) -> Option<Vec<u8>> {
         let current = self.config.borrow().clone();
-        let section = current.integrations.get("frigate").filter(|s| s.enabled)?;
+        let (sections, vault) = (&current.integrations, self.vault.as_ref());
         let frame =
-            crate::plugins::local::snapshot(&self.plugins, section, self.vault.as_ref(), fact)
-                .await?;
+            crate::plugins::local::snapshot(&self.plugins, sections, vault, fact).await?;
         Arc::ptr_eq(&current, &self.config.borrow()).then_some(frame)
     }
 }

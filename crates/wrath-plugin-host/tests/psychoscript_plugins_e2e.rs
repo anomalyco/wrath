@@ -89,6 +89,10 @@ fn first_party_specs_have_valid_authority_and_profiles() {
                 | "upnp"
                 | "ipp"
                 | "dlna"
+                | "wake-on-lan"
+                | "forecast-solar"
+                | "electricity-maps"
+                | "generic-camera"
         ) {
             let legacy = load_plugin(&example(id), None).unwrap().derived;
             assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
@@ -120,7 +124,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 39);
+    assert_eq!(count, 43);
 }
 
 fn script_source(id: &str) -> String {
@@ -7665,6 +7669,7 @@ export async function run(ctx) {}
             ("upnp", 5000),
             ("ipp", 631),
             ("dlna", 8200),
+            ("generic-camera", 80),
         ] {
             let source = std::fs::read_to_string(root.join(id).join("index.js")).unwrap();
             assert!(!source.contains("Do not reformat"), "{id}");
@@ -7688,5 +7693,1170 @@ export async function run(ctx) {}
             .unwrap();
         assert_eq!(tcp.derived().tcp.as_ref().unwrap().port, 9999);
         assert!(!tcp.derived().discovery.broadcast);
+    }
+}
+
+mod everyday {
+    use super::{
+        digest_ok, first_fact, hub, listen, mount_script_with, script_source, stub_reply,
+        vault_broker, CHALLENGE, PASSWORD, WAIT,
+    };
+    use axum::http::{HeaderMap, StatusCode, Uri};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use parking_lot::Mutex;
+    use serde_json::{json, Value};
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+    use wrath_adapter_sdk::testing::TestHarness;
+    use wrath_adapter_vault::egress::HttpAuth;
+    use wrath_adapter_vault::{EgressRequest, EgressResponse};
+    use wrath_core::{AdapterStatus, EgressRule, SandboxCapability};
+    use wrath_plugin_host::manifest::Transport;
+    use wrath_plugin_host::{KvBackend, MemoryKv, ScriptAdapter, ScriptPackage};
+
+    // The hub clock reads 2023-11-14T22:13:20Z.
+    const NOW: &str = "2023-11-14T22:13:20.000Z";
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    fn compile(id: &str, params: Value) -> ScriptPackage {
+        ScriptPackage::compile_with_params(&script_source(id), params.as_object().unwrap(), None)
+            .unwrap()
+    }
+
+    /// Runs a script, letting the first `waits` idle waits pass at once. Each wait
+    /// is kept in the store, and a device named `done` appears when they are spent.
+    fn gated(id: &str, waits: usize) -> String {
+        script_source(id)
+            + &format!(
+                r#"
+        {{
+            const __waits = [];
+            const __now = ctx.clock.now, __next = ctx.bus.nextCommand;
+            let __skew = 0;
+            const __asked = [];
+            const __get = ctx.http.fetch;
+            ctx.http.fetch = async request => {{
+                __asked.push(__skew);
+                await ctx.kv.set("asked", __asked);
+                return __get(request);
+            }};
+            ctx.clock.now = () => __now() + __skew;
+            ctx.bus.nextCommand = async ms => {{
+                __waits.push(ms);
+                await ctx.kv.set("waits", __waits);
+                if (__waits.length > {waits}) {{
+                    const profile = Object.keys(spec.profiles)[0];
+                    await ctx.bus.mount({{ id: "done", name: "Done", profile }});
+                    return __next();
+                }}
+                __skew += ms;
+                return null;
+            }};
+        }}
+        "#
+            )
+    }
+
+    struct Rig {
+        hub: TestHarness,
+        store: Arc<MemoryKv>,
+        seen: Seen,
+        id: &'static str,
+    }
+
+    async fn start(adapter: ScriptAdapter) -> TestHarness {
+        let harness = hub::hub();
+        for schema in wrath_plugin_host::traits::service_schemas() {
+            harness.register_schema(schema).unwrap();
+        }
+        harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        harness
+    }
+
+    async fn rig(
+        id: &'static str,
+        params: Value,
+        settings: Value,
+        waits: usize,
+        store: Arc<MemoryKv>,
+        answer: impl Fn(usize, &str) -> Option<EgressResponse> + Send + Sync + 'static,
+    ) -> Rig {
+        let script = ScriptPackage::compile_with_params(
+            &gated(id, waits),
+            params.as_object().unwrap(),
+            Some(&["127.0.0.1/32"]),
+        )
+        .unwrap();
+        // LOCK-JUSTIFICATION: the synchronous HttpStub callback records each request.
+        let seen = Seen::default();
+        let log = Arc::clone(&seen);
+        let adapter = ScriptAdapter::new(script, vault_broker(id, &[]), store.clone(), settings)
+            .with_clock(hub::clock())
+            .with_http_stub(move |req: &EgressRequest| {
+                let mut log = log.lock();
+                log.push(req.url.clone());
+                answer(log.len() - 1, &req.url)
+            });
+        Rig {
+            hub: start(adapter).await,
+            store,
+            seen,
+            id,
+        }
+    }
+
+    impl Rig {
+        async fn done(&self) -> Vec<u64> {
+            first_fact(&self.hub, &format!("/{}/done", self.id), "name@1").await;
+            self.stored("waits")
+        }
+        fn stored(&self, key: &str) -> Vec<u64> {
+            serde_json::from_slice(&self.store.load()[key]).unwrap()
+        }
+        fn calls(&self) -> usize {
+            self.seen.lock().len()
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.hub.shutdown();
+        }
+    }
+
+    fn fresh() -> Arc<MemoryKv> {
+        Arc::new(MemoryKv::new())
+    }
+
+    fn reply(body: Value) -> Option<EgressResponse> {
+        stub_reply(200, body.to_string())
+    }
+
+    fn with_header(
+        mut r: Option<EgressResponse>,
+        name: &str,
+        value: &str,
+    ) -> Option<EgressResponse> {
+        r.as_mut()?.headers.push((name.into(), value.into()));
+        r
+    }
+
+    async fn failure(id: &str, settings: Value) -> String {
+        let script = ScriptPackage::compile(&script_source(id), Some(&["127.0.0.1/32"])).unwrap();
+        let principal = script.derived().principal();
+        let adapter = ScriptAdapter::new(script, vault_broker(id, &[]), fresh(), settings)
+            .with_udp_network(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST)
+            .with_clock(hub::clock())
+            .with_http_stub(|_| None);
+        let harness = start(adapter).await;
+        let message = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(AdapterStatus::Failed { message }) =
+                    harness.supervisor().status(&principal)
+                {
+                    return message;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the script refuses its settings");
+        harness.shutdown();
+        message
+    }
+
+    fn merged(base: &Value, key: &str, value: Value) -> Value {
+        let mut out = base.clone();
+        out[key] = value;
+        out
+    }
+
+    fn assert_cloud(id: &str, host: &str, schema: &str) {
+        let script = compile(id, json!({}));
+        let d = script.derived();
+        assert!(
+            matches!(&d.transport, Transport::CloudHttp { base_url, .. } if base_url == &format!("https://{host}"))
+        );
+        assert!(d.capabilities.iter().any(|c| matches!(c,
+            SandboxCapability::Egress(EgressRule::HostPattern { hosts }) if hosts.len() == 1 && hosts[0] == host)));
+        assert!(!d.controls_devices && d.accepted_schemas().is_empty());
+        let mut emitted: Vec<_> = d.emitted_schemas().iter().map(|s| s.to_string()).collect();
+        emitted.sort();
+        let mut expected = vec!["adapter.error@1", "availability@1", "name@1", schema];
+        expected.sort_unstable();
+        assert_eq!(emitted, expected);
+    }
+
+    // Wake on LAN
+
+    fn expected_packet() -> Vec<u8> {
+        let mut packet = vec![0xff; 6];
+        for _ in 0..16 {
+            packet.extend_from_slice(&[0x00, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e]);
+        }
+        packet
+    }
+
+    #[tokio::test]
+    async fn wake_on_lan_sends_one_exact_magic_packet_per_press() {
+        let shipped = compile("wake-on-lan", json!({}));
+        let d = shipped.derived();
+        assert_eq!(d.transport, Transport::Udp { port: 40000 });
+        assert!(d.discovery.broadcast && d.controls_devices);
+        assert_eq!(d.accepted_schemas(), [hub::schema("button.press@1")]);
+        assert!(!wrath_plugin_host::traits::is_retained_trait(
+            "button.press"
+        ));
+
+        for row in [
+            json!({"name":"Desk PC","mac":"00:1A:2b:3C:4d:5E"}),
+            json!({"name":"Desk PC","mac":"00-1a-2b-3c-4d-5e","host":"127.0.0.1"}),
+            json!({"name":"Desk PC","mac":"001a2b3c4d5e"}),
+        ] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let harness = mount_script_with(
+                &script_source("wake-on-lan"),
+                json!({"port": port}),
+                vault_broker("wake-on-lan", &[]),
+                json!({"devices":[row]}),
+            )
+            .await;
+            let path = "/wake-on-lan/desk-pc";
+            assert_eq!(
+                first_fact(&harness, path, "name@1").await["name"],
+                "Desk PC"
+            );
+            let refused = harness
+                .request(
+                    path,
+                    hub::schema("button.press@1"),
+                    json!({"pressed":false}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(refused.schema, hub::schema("adapter.error@1"));
+            for _ in 0..2 {
+                let answer = harness
+                    .request(path, hub::schema("button.press@1"), json!({"pressed":true}))
+                    .await
+                    .unwrap();
+                assert_eq!(answer.payload, json!({"pressed":true}));
+                let mut buf = [0; 256];
+                let n = tokio::time::timeout(WAIT, socket.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(n, 102);
+                assert_eq!(&buf[..n], expected_packet().as_slice());
+                assert_eq!(
+                    first_fact(&harness, path, "button.press@1").await,
+                    json!({"pressed":true})
+                );
+            }
+            let mut buf = [0; 8];
+            assert!(
+                socket.try_recv(&mut buf).is_err(),
+                "a refused press sends nothing"
+            );
+            harness.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_on_lan_refuses_when_the_packet_cannot_be_sent() {
+        // The host allows only 127.0.0.1 here, so this target is denied.
+        let harness = mount_script_with(
+            &script_source("wake-on-lan"),
+            json!({}),
+            vault_broker("wake-on-lan", &[]),
+            json!({"devices":[{"name":"Nas","mac":"001a2b3c4d5e","host":"127.0.0.9"}]}),
+        )
+        .await;
+        first_fact(&harness, "/wake-on-lan/nas", "name@1").await;
+        let answer = harness
+            .request(
+                "/wake-on-lan/nas",
+                hub::schema("button.press@1"),
+                json!({"pressed":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.schema, hub::schema("adapter.error@1"));
+        assert_eq!(answer.payload["ok"], false);
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn wake_on_lan_rejects_invalid_addresses() {
+        for mac in [
+            "",
+            "nope",
+            "00:1a:2b:3c:4d",
+            "00:1a:2b:3c:4d:5e:6f",
+            "0:1a:2b:3c:4d:5e",
+            "00:1a-2b:3c:4d:5e",
+            "00:1a:2b:3c:4d:zz",
+            "001a.2b3c.4d5e",
+            " 001a2b3c4d5e",
+            "001a2b3c4d5e\n",
+            "00:00:00:00:00:00",
+            "FF:FF:FF:FF:FF:FF",
+        ] {
+            let message = failure("wake-on-lan", json!({"devices":[{"name":"A","mac":mac}]})).await;
+            assert!(
+                message.contains("Invalid MAC address"),
+                "{mac:?}: {message}"
+            );
+        }
+        let same = json!({"devices":[{"name":"A","mac":"001a2b3c4d5e"},{"name":"B","mac":"00:1A:2B:3C:4D:5E"}]});
+        assert!(failure("wake-on-lan", same).await.contains("same MAC"));
+        let host = json!({"devices":[{"name":"A","mac":"001a2b3c4d5e","host":"desk.local"}]});
+        assert!(failure("wake-on-lan", host)
+            .await
+            .contains("Invalid address"));
+        assert!(failure("wake-on-lan", json!({}))
+            .await
+            .contains("at least one device"));
+    }
+
+    // Forecast.Solar
+
+    fn roof() -> Value {
+        json!({"latitude":34.05,"longitude":-118.24,"declination":30.4,"azimuth":-15,"kwp":6.5})
+    }
+
+    // 14:13:20 at the site, on UTC-8.
+    fn forecast() -> Value {
+        json!({
+            "result": {
+                "watts": {
+                    "2023-11-14T12:00:00-08:00": 0, "2023-11-14T13:00:00-08:00": 4200,
+                    "2023-11-14T14:00:00-08:00": 3000, "2023-11-14T15:13:20-08:00": 1000,
+                    "2023-11-15T08:00:00-08:00": 0, "2023-11-15T09:00:00-08:00": 500
+                },
+                "watt_hours_period": {
+                    "2023-11-14T13:13:20-08:00": 0, "2023-11-14T14:43:20-08:00": 3000,
+                    "2023-11-14T15:43:20-08:00": 800, "2023-11-15T09:00:00-08:00": 500
+                },
+                "watt_hours_day": {"2023-11-14": 12500, "2023-11-15": 9800}
+            },
+            "message": {"code": 0, "type": "success", "text": "",
+                "info": {"timezone": "America/Los_Angeles", "time": "2023-11-14T14:13:20-08:00"},
+                "ratelimit": {"period": 3600, "limit": 12, "remaining": 11}}
+        })
+    }
+
+    #[tokio::test]
+    async fn forecast_solar_reports_expected_output_apart_from_measured_energy() {
+        // Only solar.forecast@1: power, energy and energy_daily feed real totals.
+        assert_cloud("forecast-solar", "api.forecast.solar", "solar.forecast@1");
+        assert!(compile("forecast-solar", json!({}))
+            .derived()
+            .secret_fields
+            .is_empty());
+
+        let run = rig("forecast-solar", json!({}), roof(), 5, fresh(), |_, url| {
+            if url != "https://api.forecast.solar/estimate/34.05/-118.24/30/-15/6.5?time=iso8601" {
+                return stub_reply(404, "");
+            }
+            reply(forecast())
+        })
+        .await;
+        let waits = run.done().await;
+        assert_eq!(waits, [900_000; 6]);
+        assert_eq!(run.stored("asked"), [0, 3_600_000]);
+        assert_eq!(
+            run.calls(),
+            2,
+            "one request an hour, recomputed locally in between"
+        );
+        let path = "/forecast-solar/forecast";
+        let fact = first_fact(&run.hub, path, "solar.forecast@1").await;
+        assert_eq!(
+            fact,
+            json!({
+                "date": "2023-11-14", "power_w": 1000, "today_kwh": 12.5,
+                // A third of the current 90 minutes is left, then 800 Wh more.
+                "remaining_today_kwh": 1.8, "tomorrow_kwh": 9.8,
+                "peak_w": 4200, "peak_at": "2023-11-14T21:00:00.000Z", "updated_at": NOW
+            })
+        );
+        let later = first_fact(&run.hub, path, "solar.forecast@1").await;
+        assert_eq!(later["remaining_today_kwh"], 1.3);
+        assert_eq!(later["updated_at"], NOW);
+        for measured in ["energy_daily@1", "power@1", "energy@1"] {
+            let quiet = std::time::Duration::from_millis(20);
+            assert!(run
+                .hub
+                .next_fact_matching(path, hub::schema(measured), quiet)
+                .await
+                .is_err());
+        }
+        drop(run);
+
+        let kept = fresh();
+        let before = rig(
+            "forecast-solar",
+            json!({}),
+            roof(),
+            0,
+            kept.clone(),
+            |_, _| reply(forecast()),
+        )
+        .await;
+        before.done().await;
+        drop(before);
+        let again = rig("forecast-solar", json!({}), roof(), 0, kept, |_, _| {
+            reply(forecast())
+        })
+        .await;
+        again.done().await;
+        assert_eq!(first_fact(&again.hub, path, "solar.forecast@1").await, fact);
+        assert_eq!(again.calls(), 0, "a restart reuses the saved forecast");
+    }
+
+    #[tokio::test]
+    async fn forecast_solar_reports_nothing_at_night() {
+        let mut night = forecast();
+        night["result"]["watts"] =
+            json!({"2023-11-14T07:00:00-08:00": 0, "2023-11-14T08:00:00-08:00": 0});
+        night["result"]["watt_hours_period"] = json!({"2023-11-14T08:00:00-08:00": 0});
+        night["result"]["watt_hours_day"] = json!({"2023-11-14": 0});
+        let run = rig(
+            "forecast-solar",
+            json!({}),
+            roof(),
+            0,
+            fresh(),
+            move |_, _| reply(night.clone()),
+        )
+        .await;
+        let fact = first_fact(&run.hub, "/forecast-solar/forecast", "solar.forecast@1").await;
+        assert_eq!(
+            fact,
+            json!({"date":"2023-11-14","power_w":0,"today_kwh":0,"remaining_today_kwh":0,"updated_at":NOW})
+        );
+    }
+
+    #[tokio::test]
+    async fn forecast_solar_waits_out_rate_limits_and_failures() {
+        let settings = merged(&roof(), "poll_interval_secs", json!(900));
+        let limited = rig(
+            "forecast-solar",
+            json!({}),
+            settings.clone(),
+            4,
+            fresh(),
+            |n, _| {
+                if n == 0 {
+                    with_header(
+                        stub_reply(429, "{}"),
+                        "x-ratelimit-retry-at",
+                        "2023-11-14T23:13:20+00:00",
+                    )
+                } else {
+                    reply(forecast())
+                }
+            },
+        )
+        .await;
+        limited.done().await;
+        assert_eq!(limited.stored("asked"), [0, 3_600_000]);
+
+        let other = fresh();
+        let held = rig(
+            "forecast-solar",
+            json!({}),
+            settings.clone(),
+            0,
+            other.clone(),
+            |_, _| {
+                stub_reply(
+                    429,
+                    json!({"message":{"ratelimit":{"retry-at":"2023-11-14T23:13:20Z"}}})
+                        .to_string(),
+                )
+            },
+        )
+        .await;
+        held.done().await;
+        drop(held);
+        let restarted = rig(
+            "forecast-solar",
+            json!({}),
+            settings.clone(),
+            4,
+            other,
+            |_, _| reply(forecast()),
+        )
+        .await;
+        restarted.done().await;
+        assert_eq!(restarted.stored("asked"), [3_600_000]);
+
+        let path = "/forecast-solar/forecast";
+        let mut negative = forecast();
+        negative["result"]["watts"]["2023-11-14T13:00:00-08:00"] = json!(-1);
+        let flaky = rig(
+            "forecast-solar",
+            json!({}),
+            settings,
+            3,
+            fresh(),
+            move |n, _| match n {
+                0 => stub_reply(503, ""),
+                1 => reply(negative.clone()),
+                2 => None,
+                _ => reply(forecast()),
+            },
+        )
+        .await;
+        flaky.done().await;
+        assert_eq!(flaky.stored("asked"), [0, 900_000, 1_800_000, 2_700_000]);
+        assert_eq!(
+            first_fact(&flaky.hub, path, "availability@1").await["status"],
+            "down"
+        );
+        assert_eq!(
+            first_fact(&flaky.hub, path, "availability@1").await["status"],
+            "up"
+        );
+
+        let refused = rig("forecast-solar", json!({}), roof(), 0, fresh(), |_, _| {
+            stub_reply(400, "{}")
+        })
+        .await;
+        assert_eq!(
+            first_fact(&refused.hub, path, "availability@1").await["status"],
+            "down"
+        );
+    }
+
+    #[tokio::test]
+    async fn forecast_solar_rejects_invalid_settings() {
+        for (key, bad) in [
+            ("latitude", json!(90.01)),
+            ("latitude", json!("34")),
+            ("latitude", Value::Null),
+            ("longitude", json!(-180.5)),
+            ("declination", json!(-1)),
+            ("declination", json!(91)),
+            ("azimuth", json!(200)),
+            ("kwp", json!(0)),
+            ("kwp", json!(-2)),
+            ("kwp", json!(10001)),
+            ("poll_interval_secs", json!(899)),
+            ("poll_interval_secs", json!(86401)),
+        ] {
+            let message = failure("forecast-solar", merged(&roof(), key, bad.clone())).await;
+            assert!(
+                message.contains(&format!("Invalid setting {key}")),
+                "{key}={bad}: {message}"
+            );
+        }
+    }
+
+    // Electricity Maps
+
+    fn point(value: Value) -> Value {
+        json!({"zone":"DK-DK2","unit":"gCO₂eq/kWh","flowTraced":true,"emissionFactorType":"lifecycle",
+            "temporalGranularity":"hourly",
+            "data":{"value":value,"datetime":"2023-11-14T22:00:00.000Z","updatedAt":"2023-11-14T22:05:00.250Z",
+                "source":"Electricity Maps","isEstimated":false,"estimationMethod":null,"isResampled":false}})
+    }
+
+    // A cloud host cannot be a loopback server here, so the same script and headers
+    // run over a local connection to prove the vault fills in the key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn electricity_maps_sends_its_key_from_the_vault_and_reads_carbon_intensity() {
+        assert_cloud(
+            "electricity-maps",
+            "api.electricitymaps.com",
+            "carbon.intensity@1",
+        );
+        let package = compile("electricity-maps", json!({}));
+        let shipped = package.derived();
+        assert_eq!(shipped.http.headers["auth-token"], "secret://api_key");
+        assert_eq!(shipped.secret_fields, ["api_key"]);
+
+        let port = listen(Router::new().route(
+            "/v5/carbon-intensity/actuals/latest",
+            get(|uri: Uri, headers: HeaderMap| async move {
+                let token = headers.get("auth-token").and_then(|v| v.to_str().ok());
+                if token == Some("grid-key") && uri.query() == Some("zone=DK-DK2") {
+                    Json(point(json!(184.27))).into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }),
+        ))
+        .await;
+        let local = script_source("electricity-maps")
+            .replace(r#"egressHosts: ["api.electricitymaps.com"],"#, "")
+            .replace(
+                "cloudHttp: {",
+                &format!("lanHttp: {{ port: {port}, cleartext: true,"),
+            )
+            .replace(r#"baseUrl: "https://api.electricitymaps.com","#, "")
+            + r#"
+            const __fetch = ctx.http.fetch;
+            ctx.http.fetch = r => __fetch({ ...r, host: "127.0.0.1" });
+            "#;
+        for (key, status) in [("grid-key", "up"), ("wrong-key", "down")] {
+            let broker = vault_broker("electricity-maps", &[("api_key", key)]);
+            let harness =
+                mount_script_with(&local, json!({}), broker, json!({"zone":"DK-DK2"})).await;
+            assert_eq!(
+                first_fact(&harness, "/electricity-maps/grid", "availability@1").await["status"],
+                status
+            );
+            harness.shutdown();
+        }
+
+        let run = rig("electricity-maps", json!({}), json!({"zone":"DK-DK2"}), 1, fresh(), |_, url| {
+            if url != "https://api.electricitymaps.com/v5/carbon-intensity/actuals/latest?zone=DK-DK2" {
+                return stub_reply(404, "");
+            }
+            reply(point(json!(184.27)))
+        })
+        .await;
+        assert_eq!(run.done().await, [1_800_000, 1_800_000]);
+        assert_eq!(run.calls(), 2);
+        let fact = first_fact(&run.hub, "/electricity-maps/grid", "carbon.intensity@1").await;
+        assert_eq!(
+            fact,
+            json!({"zone":"DK-DK2","carbon_intensity_g_per_kwh":184.3,
+            "is_estimated":false,"updated_at":"2023-11-14T22:05:00.250Z"})
+        );
+    }
+
+    #[tokio::test]
+    async fn electricity_maps_adds_optional_shares_and_rests_refused_ones() {
+        let settings = json!({"zone":"DK-DK2","include_mix":true,"poll_interval_secs":300});
+        let run = rig(
+            "electricity-maps",
+            json!({}),
+            settings.clone(),
+            1,
+            fresh(),
+            |_, url| {
+                if url.contains("/v5/renewable-energy/actuals/latest?zone=DK-DK2") {
+                    reply(point(json!(62)))
+                } else if url.contains("/v5/carbon-free-energy/") {
+                    stub_reply(403, r#"{"error":"forbidden"}"#)
+                } else {
+                    reply(point(json!(184)))
+                }
+            },
+        )
+        .await;
+        assert_eq!(run.done().await, [300_000, 300_000]);
+        assert_eq!(run.calls(), 5, "the refused share is not asked again");
+        let fact = first_fact(&run.hub, "/electricity-maps/grid", "carbon.intensity@1").await;
+        assert_eq!(fact["renewable_percent"], 62);
+        assert!(fact.get("fossil_free_percent").is_none());
+
+        let both = rig(
+            "electricity-maps",
+            json!({}),
+            settings.clone(),
+            0,
+            fresh(),
+            |_, url| {
+                reply(point(json!(if url.contains("carbon-free") {
+                    80
+                } else {
+                    50
+                })))
+            },
+        )
+        .await;
+        let fact = first_fact(&both.hub, "/electricity-maps/grid", "carbon.intensity@1").await;
+        assert_eq!(
+            (&fact["renewable_percent"], &fact["fossil_free_percent"]),
+            (&json!(50), &json!(80))
+        );
+
+        let broken = rig(
+            "electricity-maps",
+            json!({}),
+            settings,
+            0,
+            fresh(),
+            |_, url| {
+                if url.contains("carbon-intensity") {
+                    reply(point(json!(100)))
+                } else {
+                    stub_reply(200, "<html>")
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            first_fact(&broken.hub, "/electricity-maps/grid", "availability@1").await["status"],
+            "up"
+        );
+    }
+
+    #[tokio::test]
+    async fn electricity_maps_keeps_carbon_and_waits_when_a_share_is_rate_limited() {
+        let path = "/electricity-maps/grid";
+        let settings = json!({"zone":"DK-DK2","include_mix":true,"poll_interval_secs":300});
+        // The call that is limited, its retry delay and the wait that follows.
+        for (limited, retry, delay) in [
+            (1, "7200", 7_200_000),
+            (1, "soon", 300_000),
+            (2, "600", 600_000),
+        ] {
+            let run = rig(
+                "electricity-maps",
+                json!({}),
+                settings.clone(),
+                1,
+                fresh(),
+                move |n, url| {
+                    if n == limited {
+                        with_header(stub_reply(429, "{}"), "Retry-After", retry)
+                    } else if url.contains("carbon-intensity") {
+                        reply(point(json!(184)))
+                    } else {
+                        reply(point(json!(60)))
+                    }
+                },
+            )
+            .await;
+            assert_eq!(run.done().await, [delay, 300_000]);
+            let mut asked = vec![0; limited + 1];
+            asked.extend_from_slice(&[delay; 3]);
+            assert_eq!(
+                run.stored("asked"),
+                asked,
+                "nothing more is asked until then"
+            );
+
+            let kept = first_fact(&run.hub, path, "carbon.intensity@1").await;
+            assert_eq!(kept["carbon_intensity_g_per_kwh"], 184);
+            assert_eq!(kept.get("renewable_percent").is_some(), limited == 2);
+            assert!(kept.get("fossil_free_percent").is_none());
+            assert_eq!(
+                first_fact(&run.hub, path, "availability@1").await["status"],
+                "up"
+            );
+            let next = first_fact(&run.hub, path, "carbon.intensity@1").await;
+            assert_eq!(
+                (&next["renewable_percent"], &next["fossil_free_percent"]),
+                (&json!(60), &json!(60))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn electricity_maps_handles_refused_keys_and_bad_replies() {
+        let path = "/electricity-maps/grid";
+        let settings = json!({"zone":"DK-DK2"});
+        for status in [401, 403, 404] {
+            let run = rig(
+                "electricity-maps",
+                json!({}),
+                settings.clone(),
+                0,
+                fresh(),
+                move |_, _| stub_reply(status, r#"{"error":"Invalid auth-token"}"#),
+            )
+            .await;
+            run.done().await;
+            assert_eq!(
+                first_fact(&run.hub, path, "availability@1").await["status"],
+                "down",
+                "{status}"
+            );
+        }
+        let limited = rig(
+            "electricity-maps",
+            json!({}),
+            settings.clone(),
+            0,
+            fresh(),
+            |_, _| with_header(stub_reply(429, "{}"), "Retry-After", "7200"),
+        )
+        .await;
+        assert_eq!(limited.done().await, [7_200_000]);
+
+        let run = rig(
+            "electricity-maps",
+            json!({}),
+            settings,
+            4,
+            fresh(),
+            |n, _| match n {
+                0 => reply(point(json!(300))),
+                1 => stub_reply(500, ""),
+                2 => reply(point(Value::Null)),
+                3 => stub_reply(200, "not json"),
+                _ => reply(point(json!(250))),
+            },
+        )
+        .await;
+        run.done().await;
+        for status in ["up", "down", "up"] {
+            assert_eq!(
+                first_fact(&run.hub, path, "availability@1").await["status"],
+                status
+            );
+        }
+        assert_eq!(
+            first_fact(&run.hub, path, "carbon.intensity@1").await["carbon_intensity_g_per_kwh"],
+            300
+        );
+        assert_eq!(
+            first_fact(&run.hub, path, "carbon.intensity@1").await["carbon_intensity_g_per_kwh"],
+            250
+        );
+    }
+
+    #[tokio::test]
+    async fn electricity_maps_rejects_invalid_settings() {
+        let long = "A".repeat(33);
+        for zone in ["", "D", "DK DK2", "DE&lat=1", "../x", "DE\n", long.as_str()] {
+            let message = failure("electricity-maps", json!({"zone":zone})).await;
+            assert!(message.contains("Invalid zone"), "{zone:?}: {message}");
+        }
+        let fast = json!({"zone":"DE","poll_interval_secs":299});
+        assert!(failure("electricity-maps", fast)
+            .await
+            .contains("poll_interval_secs"));
+    }
+
+    // Generic cameras
+
+    fn camera(extra: Value) -> Value {
+        let mut row = json!({"name":"Front Door","host":"127.0.0.1"});
+        row.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"devices":[row]})
+    }
+
+    fn picture(kind: &str) -> Option<EgressResponse> {
+        with_header(
+            stub_reply(200, vec![0xff, 0xd8, 0xff, 0xd9]),
+            "content-type",
+            kind,
+        )
+    }
+
+    const DOOR: &str = "/generic-camera/cameras/front-door";
+
+    #[tokio::test]
+    async fn generic_camera_reports_only_where_the_picture_is() {
+        super::assert_manual_only(&compile("generic-camera", json!({})));
+        assert!(
+            !compile("generic-camera", json!({}))
+                .derived()
+                .controls_devices
+        );
+
+        let run = rig(
+            "generic-camera",
+            json!({"auth":""}),
+            camera(json!({})),
+            0,
+            fresh(),
+            |_, url| {
+                if url == "http://127.0.0.1/snapshot.jpg" {
+                    picture("image/jpeg")
+                } else {
+                    None
+                }
+            },
+        )
+        .await;
+        assert_eq!(run.done().await, [60_000]);
+        let fact = first_fact(&run.hub, DOOR, "camera.snapshot@1").await;
+        assert_eq!(
+            fact,
+            json!({"camera":"front-door","path":"/snapshot.jpg","kind":"jpeg",
+            "requires_auth":false,"observed_at":NOW})
+        );
+        assert_eq!(
+            first_fact(&run.hub, DOOR, "camera.status@1").await["online"],
+            true
+        );
+
+        let named = rig(
+            "generic-camera",
+            json!({"auth":""}),
+            camera(json!({"name":"Küche"})),
+            0,
+            fresh(),
+            |_, _| picture("image/jpeg"),
+        )
+        .await;
+        // The hub derives the same id on its own.
+        first_fact(
+            &named.hub,
+            "/generic-camera/cameras/camera-a9ec872e6619",
+            "camera.snapshot@1",
+        )
+        .await;
+
+        let params = json!({"tls":true,"port":8443,"auth":"digest","user":"viewer"});
+        let settings = merged(
+            &camera(json!({"still_path":"/cgi-bin/snapshot.cgi?channel=1&subtype=0"})),
+            "poll_interval_secs",
+            json!(30),
+        );
+        let run = rig("generic-camera", params, settings, 0, fresh(), |_, url| {
+            if url == "https://127.0.0.1:8443/cgi-bin/snapshot.cgi?channel=1&subtype=0" {
+                picture("Image/JPEG; charset=binary")
+            } else {
+                None
+            }
+        })
+        .await;
+        assert_eq!(run.done().await, [30_000]);
+        let fact = first_fact(&run.hub, DOOR, "camera.snapshot@1").await;
+        assert_eq!(fact["path"], "/cgi-bin/snapshot.cgi");
+        assert_eq!(fact["query"], json!(["channel=1", "subtype=0"]));
+        assert_eq!(fact["requires_auth"], true);
+
+        for good in [
+            "/axis-cgi/jpg/image.cgi?camera=1&resolution=640x480&compression=25",
+            "/webcapture.jpg?command=snap&channel=1&stream=sub",
+            "/cgi-bin/api.cgi?cmd=Snap&channel=0&snapType=main&width=1280&height=720",
+            "/SnapshotJPEG?Resolution=320x240&Quality=Standard",
+            "/cgi-bin/video.cgi?msubmenu=jpg&profile=Profile_1",
+            "/onvif-http/snapshot?Profile_1",
+            "/onvif-http/snapshot?Profile_101",
+        ] {
+            let settings = camera(json!({"still_path":good}));
+            let run = rig(
+                "generic-camera",
+                json!({"auth":""}),
+                settings,
+                0,
+                fresh(),
+                move |_, url| {
+                    if url.ends_with(good) {
+                        picture("image/jpeg")
+                    } else {
+                        None
+                    }
+                },
+            )
+            .await;
+            assert_eq!(run.done().await, [60_000], "{good}");
+            let fact = first_fact(&run.hub, DOOR, "camera.snapshot@1").await;
+            let query: Vec<&str> = good.split_once('?').unwrap().1.split('&').collect();
+            assert_eq!(fact["query"], json!(query), "{good}");
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_camera_refuses_pictures_that_are_not_jpeg() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+        for kind in ["image/png", "image/gif", "image/webp", "image/svg+xml"] {
+            let run = rig(
+                "generic-camera",
+                json!({"auth":""}),
+                camera(json!({})),
+                2,
+                fresh(),
+                move |_, _| with_header(stub_reply(200, PNG), "content-type", kind),
+            )
+            .await;
+            run.done().await;
+            assert_eq!(
+                first_fact(&run.hub, DOOR, "availability@1").await["status"],
+                "down",
+                "{kind}"
+            );
+            assert_eq!(
+                first_fact(&run.hub, DOOR, "camera.status@1").await,
+                json!({"online":false,"updated_at":"2023-11-14T22:15:20.000Z"}),
+                "{kind}"
+            );
+            let quiet = std::time::Duration::from_millis(20);
+            assert!(
+                run.hub
+                    .next_fact_matching(DOOR, hub::schema("camera.snapshot@1"), quiet)
+                    .await
+                    .is_err(),
+                "{kind}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_camera_goes_down_after_three_failures_and_comes_back() {
+        let run = rig(
+            "generic-camera",
+            json!({"auth":""}),
+            camera(json!({})),
+            6,
+            fresh(),
+            |n, _| match n {
+                0 | 2 | 6 => picture("image/jpeg"),
+                1 => picture("text/html"),
+                3 => picture("image/png"),
+                4 => stub_reply(500, ""),
+                _ => None,
+            },
+        )
+        .await;
+        run.done().await;
+        assert_eq!(run.calls(), 7);
+        for status in ["up", "down", "up"] {
+            assert_eq!(
+                first_fact(&run.hub, DOOR, "availability@1").await["status"],
+                status
+            );
+        }
+        // Down at the third failure in a row, five minutes in; up again a minute later.
+        for (online, at) in [
+            (true, NOW),
+            (false, "2023-11-14T22:18:20.000Z"),
+            (true, "2023-11-14T22:19:20.000Z"),
+        ] {
+            assert_eq!(
+                first_fact(&run.hub, DOOR, "camera.status@1").await,
+                json!({"online":online,"updated_at":at})
+            );
+        }
+        let first_two = rig(
+            "generic-camera",
+            json!({"auth":""}),
+            camera(json!({})),
+            1,
+            fresh(),
+            |_, _| stub_reply(200, "no content type"),
+        )
+        .await;
+        assert_eq!(first_two.done().await.len(), 2);
+        let quiet = std::time::Duration::from_millis(20);
+        for schema in ["availability@1", "camera.status@1"] {
+            assert!(first_two
+                .hub
+                .next_fact_matching(DOOR, hub::schema(schema), quiet)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_camera_rejects_unsafe_snapshot_paths() {
+        let long = format!("/{}", "a".repeat(128));
+        for bad in [
+            "snapshot.jpg",
+            "http://192.0.2.1/a.jpg",
+            "//192.0.2.1/a.jpg",
+            "/a/../admin",
+            "/..",
+            "/a/%2e%2e/admin",
+            "/./a.jpg",
+            "/a\\..\\b",
+            "/a\\b",
+            "/a.jpg#x",
+            "/a\r\nHost: x",
+            "/a\u{0}",
+            "/a b.jpg",
+            "/a.jpg\n",
+            "/a.jpg?channel=../../y",
+            "/a.jpg?",
+            "/a.cgi?user=me&pwd=x",
+            "/a.cgi?session=abc123",
+            "/a.cgi?access_key=abc123",
+            "/a.cgi?signature=abc123",
+            "/a.cgi?X-Amz-Signature=abc123",
+            "/a.cgi?channel=1&sig=abc123",
+            "/a.cgi?constructor=1",
+            "/a.cgi?toString=1",
+            "/a.cgi?abc123",
+            "/a.cgi?12345",
+            "/a.cgi?Profile_abc123",
+            "/a.cgi?channel",
+            "/a.cgi?channel=",
+            "/a.cgi?channel=abc123",
+            "/a.cgi?channel=123456",
+            "/a.cgi?channel=1;session=abc",
+            "/a.cgi?resolution=640x",
+            "/a.cgi?resolution=640x480x2",
+            "/a.cgi?cmd=reboot",
+            "/a.cgi?profile=abc123",
+            long.as_str(),
+        ] {
+            let message = failure("generic-camera", camera(json!({"still_path":bad}))).await;
+            assert!(
+                message.contains("Invalid snapshot path"),
+                "{bad:?}: {message}"
+            );
+        }
+        let fast = merged(&camera(json!({})), "poll_interval_secs", json!(5));
+        assert!(failure("generic-camera", fast)
+            .await
+            .contains("poll_interval_secs"));
+    }
+    #[test]
+    fn generic_camera_picks_its_sign_in_from_host_choices() {
+        let plan = |params: Value| compile("generic-camera", params).derived().clone();
+        let basic = plan(json!({"auth":"basic","user":"viewer","port":8080}));
+        assert_eq!(basic.transport, Transport::LanHttp { port: 8080 });
+        assert!(basic.http.cleartext);
+        assert_eq!(
+            basic.http.auth,
+            Some(HttpAuth::Basic {
+                user: "viewer".into(),
+                secret: "password".into()
+            })
+        );
+        let digest = plan(json!({"tls":true,"auth":"digest","user":"viewer"}));
+        assert_eq!(digest.transport, Transport::LanHttp { port: 443 });
+        assert!(!digest.http.cleartext);
+        assert_eq!(
+            digest.http.auth,
+            Some(HttpAuth::Digest {
+                user: "viewer".into(),
+                secret: "password".into()
+            })
+        );
+        let open = plan(json!({"auth":""}));
+        assert!(open.http.auth.is_none() && !open.http.cleartext && open.secret_fields.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn generic_camera_signs_in_and_accepts_a_full_size_picture() {
+        let port = listen(Router::new().route(
+            "/snapshot.jpg",
+            get(|headers: HeaderMap| async move {
+                if !digest_ok(&headers) {
+                    return (StatusCode::UNAUTHORIZED, [("www-authenticate", CHALLENGE)])
+                        .into_response();
+                }
+                // Larger than a script may receive, common for a camera's main stream.
+                ([("content-type", "image/jpeg")], vec![0u8; 900 * 1024]).into_response()
+            }),
+        ))
+        .await;
+        let source = script_source("generic-camera")
+            + r#"
+            const __fetch = ctx.http.fetch;
+            ctx.http.fetch = async r => { const out = await __fetch(r); if (out.bytes.length) throw TypeError("body kept"); return out; };
+        "#;
+        let harness = mount_script_with(
+            &source,
+            json!({"port":port,"auth":"digest","user":"admin"}),
+            vault_broker("generic-camera", &[("password", PASSWORD)]),
+            camera(json!({})),
+        )
+        .await;
+        assert_eq!(
+            first_fact(&harness, DOOR, "availability@1").await["status"],
+            "up"
+        );
+        harness.shutdown();
     }
 }

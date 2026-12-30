@@ -21,10 +21,12 @@ pub const ALL_TRAITS: &[&TraitSpec] = &{
 /// Service traits a profile may name besides [`ALL_TRAITS`]: each publishes a fixed schema
 /// (and, for some, takes a fixed request). The same names [`service`] knows.
 pub const SERVICE_TRAITS: &[&str] = &[
+    "button_press",
     "calendar_event",
     "calendar_feed",
     "camera_snapshot",
     "camera_status",
+    "carbon_intensity",
     "detection",
     "doorbell_ring",
     "ev_charger",
@@ -35,6 +37,7 @@ pub const SERVICE_TRAITS: &[&str] = &[
     "printer",
     "printer3d",
     "router_stats",
+    "solar_forecast",
     "sonos_control",
     "sonos_status",
     "speaker_group",
@@ -49,7 +52,7 @@ pub const NOT_YET: &[(&str, &str)] = &[];
 pub fn is_retained_trait(name: &str) -> bool {
     !matches!(
         name,
-        "notify.delivery" | "detection" | "doorbell.ring" | "sonos.control"
+        "notify.delivery" | "detection" | "doorbell.ring" | "sonos.control" | "button.press"
     ) && !STATELESS_TRAITS.contains(&name)
 }
 
@@ -131,6 +134,10 @@ impl StandardProfile for DeviceProfile {
 // versions, retention or the relationship between a command and its answer.
 pub(crate) fn service(name: &str) -> Option<(&'static str, Option<&'static str>)> {
     Some(match name {
+        // `button` only reports presses; this one takes them.
+        "button_press" => ("button.press@1", Some("button.press@1")),
+        "carbon_intensity" => ("carbon.intensity@1", None),
+        "solar_forecast" => ("solar.forecast@1", None),
         "camera_snapshot" => ("camera.snapshot@1", None),
         "camera_status" => ("camera.status@1", None),
         "detection" => ("detection@1", None),
@@ -163,6 +170,7 @@ pub fn service_schemas() -> Vec<wrath_core::Schema> {
             .with_safety(SafetyClass::Standard)
     };
     vec![
+        wrath_adapter_sdk::schemas::button_press_schema(),
         wrath_adapter_sdk::schemas::detection_schema(wrath_adapter_sdk::schemas::CameraEventHistory::LiveOnly),
         wrath_adapter_sdk::schemas::doorbell_ring_schema(wrath_adapter_sdk::schemas::CameraEventHistory::LiveOnly),
         schema("presence@1", true, json!({"type":"object","required":["state","confidence","sources","updated_at"],"properties":{
@@ -281,5 +289,23 @@ pub fn service_schemas() -> Vec<wrath_core::Schema> {
                 "color":{"type":"string","maxLength":32}
             }}}
         }})).with_description("Read-only IPP printer state, queue count and supply marker levels"),
+        schema("solar.forecast@1", true, json!({"type":"object","required":["date","power_w","today_kwh","updated_at"],"additionalProperties":false,"properties":{
+            "date":{"type":"string","maxLength":10},
+            "power_w":{"type":"number","minimum":0},
+            "today_kwh":{"type":"number","minimum":0},
+            "remaining_today_kwh":{"type":"number","minimum":0},
+            "tomorrow_kwh":{"type":"number","minimum":0},
+            "peak_w":{"type":"number","minimum":0},
+            "peak_at":{"type":"string","maxLength":40},
+            "updated_at":{"type":"string","maxLength":40}
+        }})).with_description("Expected solar output, kept apart from measured production"),
+        schema("carbon.intensity@1", true, json!({"type":"object","required":["zone","carbon_intensity_g_per_kwh"],"additionalProperties":false,"properties":{
+            "zone":{"type":"string","maxLength":32},
+            "carbon_intensity_g_per_kwh":{"type":"number","minimum":0},
+            "fossil_free_percent":{"type":"number","minimum":0,"maximum":100},
+            "renewable_percent":{"type":"number","minimum":0,"maximum":100},
+            "is_estimated":{"type":"boolean"},
+            "updated_at":{"type":"string","maxLength":40}
+        }})).with_description("Carbon intensity of grid electricity and its clean energy share"),
     ]
 }

@@ -378,7 +378,7 @@ pub fn contract() -> PluginContract {
                 fixture_supported: true,
                 fixture_input: Some("httpReplies"),
                 options: vec!["port", "tls", "cidrs", "headers", "query", "auth", "cleartext"],
-                notes: "host is an IPv4 address from ctx.targets. tls is true, { tofu: true }, { spkiSha256: hex } or { pinByHost: true }. Without tls, a secret in headers, query or basic/bearer auth is refused unless cleartext: true says the device offers nothing better; the setup screen then warns that it crosses the network unencrypted. cleartext cannot be combined with tls. A reply has status, headers, text, bytes, ok and json().",
+                notes: "host is an IPv4 address from ctx.targets. tls is true, { tofu: true }, { spkiSha256: hex } or { pinByHost: true }. Without tls, a secret in headers, query or basic/bearer auth is refused unless cleartext: true says the device offers nothing better; the setup screen then warns that it crosses the network unencrypted. cleartext cannot be combined with tls. A reply has status, headers, text, bytes, ok and json(). headersOnly: true on a GET returns an empty body and accepts replies up to 4 MiB, such as camera stills.",
             },
             TransportInfo {
                 name: "cloudHttp",
@@ -456,6 +456,9 @@ pub fn contract() -> PluginContract {
             item("wrath.rethrowBug(err)", "Rethrows a ReferenceError, TypeError, SyntaxError, RangeError or URIError; call it first in a catch."),
             item("wrath.errMessage(err)", "\"Name: message\" for an error, as text."),
             item("wrath.definePollingIntegration({ pollEveryMs, discover, discoverAll, poll, decode, actuate })", "Builds run(ctx) for polled devices."),
+            item("wrath.numberSetting(settings, key, { min, max, fallback, whole }), wrath.intervalSetting(settings, { fallback, min })", "Checks a numeric setting or throws; the interval is poll_interval_secs in ms."),
+            item("wrath.isRecord(value), wrath.replyHeader(reply, name), wrath.replyJson(reply), wrath.instant(text)", "Reads replies: an object check, a header in any case, JSON, and an ISO 8601 time as { ms, offsetMs }."),
+            item("wrath.refreshForever(ctx, device, { everyMs, downAfter, read, idle, offline }), wrath.refusal(message, { down, retryMs })", "Mounts one read-only device and refreshes it, reporting availability."),
             item("wrath.deviceId(raw)", "A stable device id from any name or serial number."),
             item("wrath.backoff(attempt, initial, limit)", "A growing retry delay in ms."),
             item("wrath.confirmAfterWrite(ctx, write, read, matches)", "Writes once, then reads back until it matches."),
