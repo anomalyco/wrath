@@ -120,6 +120,38 @@ fn tlv_error(state: u8, code: TlvErrorCode) -> HapHttpResponse {
     HapHttpResponse::ok_tlv8(tlv.encode())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowRejection {
+    ClosedOrExpired,
+    Reopened,
+    NoActiveHandshake,
+}
+
+fn check_pairing_window(
+    kind: PairSetupRequestKind,
+    active_gen: Option<u64>,
+    handshake_gen: Option<u64>,
+) -> Result<u64, WindowRejection> {
+    match (kind, active_gen, handshake_gen) {
+        (PairSetupRequestKind::M1 | PairSetupRequestKind::Other, Some(g), _) => Ok(g),
+        (PairSetupRequestKind::M3 | PairSetupRequestKind::M5, Some(g), Some(h)) if h == g => Ok(g),
+        (PairSetupRequestKind::M3 | PairSetupRequestKind::M5, Some(_), Some(_)) => {
+            Err(WindowRejection::Reopened)
+        }
+        (PairSetupRequestKind::M3 | PairSetupRequestKind::M5, Some(_), None) => {
+            Err(WindowRejection::NoActiveHandshake)
+        }
+        (
+            PairSetupRequestKind::M1
+            | PairSetupRequestKind::M3
+            | PairSetupRequestKind::M5
+            | PairSetupRequestKind::Other,
+            None,
+            _,
+        ) => Err(WindowRejection::ClosedOrExpired),
+    }
+}
+
 pub(super) async fn handle_pair_setup(
     body: &[u8],
     state: &BridgeState,
@@ -127,23 +159,34 @@ pub(super) async fn handle_pair_setup(
     pair_setup_lease: &mut PairSetupLease,
 ) -> HapHttpResponse {
     let kind = PairSetupRequestKind::from_body(body);
-    let current_gen = match (kind, state.pairing_window_gen()) {
-        (PairSetupRequestKind::M1 | PairSetupRequestKind::Other, Some(g)) => g,
-        (PairSetupRequestKind::M3 | PairSetupRequestKind::M5, Some(g))
-            if pair_setup.window_gen() == Some(g) =>
-        {
-            g
-        }
-        (PairSetupRequestKind::M3 | PairSetupRequestKind::M5, Some(_))
-        | (
-            PairSetupRequestKind::M1
-            | PairSetupRequestKind::M3
-            | PairSetupRequestKind::M5
-            | PairSetupRequestKind::Other,
-            None,
-        ) => {
+    let current_gen = match check_pairing_window(
+        kind,
+        state.pairing_window_gen(),
+        pair_setup.window_gen(),
+    ) {
+        Ok(g) => g,
+        Err(reason) => {
             *pair_setup = PairSetupState::new();
-            pair_setup_lease.release_for_closed_window();
+            match reason {
+                WindowRejection::ClosedOrExpired => {
+                    tracing::warn!(
+                        "Apple Home pairing was turned away because the pairing window is closed or expired; open it again in Settings or with wrath integrations apple-home --open"
+                    );
+                    pair_setup_lease.release_for_closed_window();
+                }
+                WindowRejection::Reopened => {
+                    tracing::warn!(
+                        "Apple Home pairing was turned away because the pairing window was reopened mid-pairing; try pairing again in the Home app"
+                    );
+                    pair_setup_lease.release_for_closed_window();
+                }
+                WindowRejection::NoActiveHandshake => {
+                    tracing::warn!(
+                        "Apple Home pairing was turned away because no pairing attempt was in progress on this connection; try pairing again in the Home app"
+                    );
+                    pair_setup_lease.release();
+                }
+            }
             return tlv_error(kind.response_state(), TlvErrorCode::Unavailable);
         }
     };
@@ -170,4 +213,121 @@ pub(super) async fn handle_pair_setup(
         }
     }
     HapHttpResponse::ok_tlv8(reply.tlv_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_pairing_window_distinguishes_closed_reopened_and_missing_handshake() {
+        for kind in [
+            PairSetupRequestKind::M1,
+            PairSetupRequestKind::M3,
+            PairSetupRequestKind::M5,
+            PairSetupRequestKind::Other,
+        ] {
+            for handshake_gen in [None, Some(1)] {
+                assert_eq!(
+                    check_pairing_window(kind, None, handshake_gen),
+                    Err(WindowRejection::ClosedOrExpired)
+                );
+            }
+        }
+
+        for kind in [PairSetupRequestKind::M1, PairSetupRequestKind::Other] {
+            for handshake_gen in [None, Some(1), Some(2)] {
+                assert_eq!(check_pairing_window(kind, Some(2), handshake_gen), Ok(2));
+            }
+        }
+
+        for kind in [PairSetupRequestKind::M3, PairSetupRequestKind::M5] {
+            assert_eq!(check_pairing_window(kind, Some(2), Some(2)), Ok(2));
+            assert_eq!(
+                check_pairing_window(kind, Some(2), Some(1)),
+                Err(WindowRejection::Reopened)
+            );
+            assert_eq!(
+                check_pairing_window(kind, Some(2), Some(3)),
+                Err(WindowRejection::Reopened)
+            );
+            assert_eq!(
+                check_pairing_window(kind, Some(2), None),
+                Err(WindowRejection::NoActiveHandshake)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_and_auth_failed_handshakes_are_not_classified_as_reopened() {
+        let window = PairingWindow::new();
+        let active_gen = window.open(Duration::from_secs(300));
+        let store = crate::store::InMemoryPairingStore::new("02:10:00:00:00:99", "314-15-926")
+            .expect("valid test store");
+        let attempts = crate::pairing::SetupAttempts::default();
+        let mut pair_setup = PairSetupState::new();
+
+        // Idle connection sending M3 or M5 while the window is open and unchanged.
+        for kind in [PairSetupRequestKind::M3, PairSetupRequestKind::M5] {
+            assert_eq!(
+                check_pairing_window(kind, window.current_gen(), pair_setup.window_gen()),
+                Err(WindowRejection::NoActiveHandshake)
+            );
+        }
+
+        // Start M1, then fail M3 authentication so PairSetupState resets to Idle without
+        // the pairing window ever closing or reopening.
+        let m1 = TlvList::new()
+            .push_u8(TlvTag::STATE, 0x01)
+            .push_u8(TlvTag::METHOD, crate::tlv8::PairingMethod::PairSetup as u8)
+            .encode();
+        let m2_reply = pair_setup.handle(&m1, active_gen, &store, &attempts).await;
+        assert_eq!(m2_reply.outcome, PairSetupOutcome::M1Challenged);
+        assert_eq!(
+            check_pairing_window(
+                PairSetupRequestKind::M3,
+                window.current_gen(),
+                pair_setup.window_gen(),
+            ),
+            Ok(active_gen)
+        );
+
+        let m2 = TlvList::decode(&m2_reply.tlv_bytes).expect("decode M2");
+        let srp = crate::crypto::SrpClient::respond(
+            "999-99-999",
+            m2.require(TlvTag::SALT).expect("M2 salt"),
+            m2.require(TlvTag::PUBLIC_KEY).expect("M2 public key"),
+        )
+        .expect("srp respond");
+        let wrong_m3 = TlvList::new()
+            .push_u8(TlvTag::STATE, 0x03)
+            .push(TlvTag::PUBLIC_KEY, srp.public_key_bytes())
+            .push(TlvTag::PROOF, srp.client_proof().to_vec())
+            .encode();
+        let m4_reply = pair_setup
+            .handle(&wrong_m3, active_gen, &store, &attempts)
+            .await;
+        assert_eq!(m4_reply.outcome, PairSetupOutcome::M3WrongProof);
+        assert_eq!(pair_setup.window_gen(), None);
+        assert_eq!(window.current_gen(), Some(active_gen));
+
+        for kind in [PairSetupRequestKind::M3, PairSetupRequestKind::M5] {
+            assert_eq!(
+                check_pairing_window(kind, window.current_gen(), pair_setup.window_gen()),
+                Err(WindowRejection::NoActiveHandshake)
+            );
+        }
+
+        // By contrast, reopening the window while a handshake is active reports Reopened.
+        let m2_reply = pair_setup.handle(&m1, active_gen, &store, &attempts).await;
+        assert_eq!(m2_reply.outcome, PairSetupOutcome::M1Challenged);
+        let reopened_gen = window.open(Duration::from_secs(300));
+        assert_ne!(reopened_gen, active_gen);
+        for kind in [PairSetupRequestKind::M3, PairSetupRequestKind::M5] {
+            assert_eq!(
+                check_pairing_window(kind, window.current_gen(), pair_setup.window_gen()),
+                Err(WindowRejection::Reopened)
+            );
+        }
+    }
 }

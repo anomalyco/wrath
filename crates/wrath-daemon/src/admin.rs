@@ -62,8 +62,8 @@ const FIRST_STATUS_WAIT: Duration = Duration::from_secs(10);
 const PAIRING_TTL_MS: i64 = 15 * 60 * 1000;
 
 /// How long an Apple Home pairing window stays open.
-const HOMEKIT_PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
-const HOMEKIT_PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
+const HOMEKIT_PAIRING_TTL_MS: i64 = 15 * 60 * 1000;
+const HOMEKIT_PAIRING_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Principal of the found-on-network listener.
 pub const FOUND_WATCHER_PRINCIPAL: &str = "/adapters/integration-admin";
@@ -2665,11 +2665,19 @@ mod tests {
             .unwrap();
             let daemon = DaemonRuntime::start(config).await.unwrap();
             let admin = daemon.admin.upgrade().unwrap();
+            let before_ms = crate::supervise::now_ms();
             let started = admin
                 .start_pairing("homekit", AddIntegrationRequest::default())
                 .await
                 .unwrap();
+            let after_ms = crate::supervise::now_ms();
             assert_eq!(started.status, PairingState::Waiting);
+            assert!(
+                (before_ms + super::PAIRING_TTL_MS..=after_ms + super::PAIRING_TTL_MS)
+                    .contains(&started.expires_ms),
+                "expected 15-minute expiry, got {} (now {before_ms}..={after_ms})",
+                started.expires_ms
+            );
             assert_eq!(admin.pairing(&started.pairing_id).await.unwrap().status, PairingState::Waiting);
             let code = admin
                 .homekit_pairing()
@@ -2707,6 +2715,16 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn homekit_pairing_window_ttl_matches_pairing_ttl() {
+        assert_eq!(super::HOMEKIT_PAIRING_TTL_MS, super::PAIRING_TTL_MS);
+        assert_eq!(super::HOMEKIT_PAIRING_TTL, Duration::from_secs(15 * 60));
+        assert_eq!(
+            super::HOMEKIT_PAIRING_TTL.as_millis(),
+            u128::try_from(super::HOMEKIT_PAIRING_TTL_MS).unwrap()
+        );
     }
 
     #[test]
