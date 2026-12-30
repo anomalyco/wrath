@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use wrath_daemon::plugins::host::fixture::{
     run_script_fixture, FixtureReport, ScriptFixture, FIXTURE_FILE, MAX_FIXTURE_BYTES,
 };
-use wrath_daemon::plugins::host::manifest::{Derived, FieldKind, TcpFraming, Transport};
+use wrath_daemon::plugins::host::manifest::{Derived, FieldKind, StreamKind, TcpFraming, Transport};
 use wrath_daemon::plugins::host::package::{
     load_integration, plain_dir, read_optional_plain_file, LoadedIntegration, CODEC_FILE,
     MANIFEST_FILE, MAX_REPLIES_BYTES, REPLIES_FILE, SCRIPT_FILE,
@@ -735,8 +735,108 @@ fn covered(cap: &SandboxCapability, old: &[SandboxCapability]) -> bool {
     })
 }
 
-/// What `new` may reach that `old` may not (an escalation), and what changed otherwise.
-fn capability_diff(old: &Derived, new: &Derived) -> (Vec<String>, Vec<String>) {
+/// How a plugin talks to its devices. `Derived` keeps TCP and MQTT behind a placeholder
+/// transport, and the capabilities show neither an HTTP or TCP port nor a cloud URL's port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Endpoint {
+    Mqtt(String),
+    Tcp(u16, TcpFraming),
+    RawTcp(u16),
+    Udp(u16),
+    LanHttp { port: u16, tls: bool },
+    Https(String),
+}
+
+impl Endpoint {
+    fn of(loaded: &LoadedIntegration) -> Self {
+        let derived = derived_of(loaded);
+        let (tls, raw) = match loaded {
+            LoadedIntegration::Script(s) => (s.uses_tls(), s.raw_tcp()),
+            LoadedIntegration::Legacy(_) => (false, false),
+        };
+        if let Some(field) = &derived.mqtt_topic_field {
+            return Self::Mqtt(field.clone());
+        }
+        if let Some(tcp) = &derived.tcp {
+            return if raw {
+                Self::RawTcp(tcp.port)
+            } else {
+                Self::Tcp(tcp.port, tcp.framing)
+            };
+        }
+        match &derived.transport {
+            Transport::Udp { port } => Self::Udp(*port),
+            Transport::LanHttp { port } => Self::LanHttp { port: *port, tls },
+            Transport::CloudHttp { base_url, host } => Self::Https(url_origin(base_url, host)),
+        }
+    }
+
+    fn words(&self, derived: &Derived) -> String {
+        match self {
+            Self::Mqtt(_) => mqtt_line(derived).unwrap_or_default(),
+            Self::RawTcp(port) => format!("TCP port {port} on your own network (raw, no framing)"),
+            Self::LanHttp { port, tls: true } => format!("HTTPS port {port} on your own network"),
+            Self::Https(origin) => format!("HTTPS to {origin}"),
+            Self::Tcp(..) | Self::Udp(_) | Self::LanHttp { .. } => transport_words(derived),
+        }
+    }
+}
+
+/// A checked URL's host and port. Text that does not parse stands for itself.
+fn url_origin(url: &str, host: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => format!(
+            "{}:{}",
+            parsed.host_str().unwrap_or(host),
+            parsed.port_or_known_default().unwrap_or(443)
+        ),
+        Err(_) => url.to_string(),
+    }
+}
+
+fn stream_line(derived: &Derived) -> Option<String> {
+    derived.http.stream.as_ref().map(|stream| {
+        let kind = match stream.kind {
+            StreamKind::Sse => "server-sent events",
+            StreamKind::Ws => "WebSocket",
+        };
+        format!("a lasting {kind} connection to each device")
+    })
+}
+
+/// Settings the capabilities do not show, one fixed slot per role, with the words that
+/// precede each value: where an OAuth plugin sends each sign-in credential, and which
+/// discovered devices it follows. A value is compared only within its own slot, so two
+/// roles swapping values is a change.
+fn role_slots(derived: &Derived) -> [(&'static str, Option<String>); 4] {
+    let oauth = derived.http.oauth.as_ref();
+    let bootstrap = oauth.and_then(|o| o.bootstrap.as_ref());
+    [
+        (
+            "sign-in credentials exchanged for tokens at",
+            oauth.map(|o| url_origin(&o.token_url, "")),
+        ),
+        (
+            "username and password sent to",
+            bootstrap.map(|b| url_origin(&b.auth_code_url, "")),
+        ),
+        (
+            "devices found on your network by mDNS service",
+            derived.discovery.mdns.clone(),
+        ),
+        (
+            "devices found on your network by SSDP search",
+            derived.discovery.ssdp_st.clone(),
+        ),
+    ]
+}
+
+/// What `new` may reach or do that `old` may not (an escalation), and what changed otherwise.
+fn capability_diff(
+    old_plugin: &LoadedIntegration,
+    new_plugin: &LoadedIntegration,
+) -> (Vec<String>, Vec<String>) {
+    let (old, new) = (derived_of(old_plugin), derived_of(new_plugin));
     let line = |c: &SandboxCapability| serde_json::to_string(c).unwrap_or_default();
     let mut added: Vec<String> = new
         .capabilities
@@ -753,11 +853,63 @@ fn capability_diff(old: &Derived, new: &Derived) -> (Vec<String>, Vec<String>) {
     if new.http.cleartext && !old.http.cleartext {
         added.push("a secret crosses your network unencrypted (cleartext = true)".to_string());
     }
-    if old.mqtt_topic_field != new.mqtt_topic_field {
-        added.extend(mqtt_line(new));
-        removed.extend(mqtt_line(old));
+    let (before, after) = (Endpoint::of(old_plugin), Endpoint::of(new_plugin));
+    if before != after {
+        let said = after.words(new);
+        // Turning TLS on for the same port only protects the traffic.
+        let secured = matches!(
+            (&before, &after),
+            (
+                Endpoint::LanHttp { port: o, tls: false },
+                Endpoint::LanHttp { port: n, tls: true },
+            ) if o == n
+        );
+        if !secured {
+            added.push(said);
+        }
+        removed.push(before.words(old));
     }
+    let (before, after) = (stream_line(old), stream_line(new));
+    if before != after {
+        added.extend(after);
+        removed.extend(before);
+    }
+    for ((words, before), (_, after)) in role_slots(old).into_iter().zip(role_slots(new)) {
+        if before != after {
+            added.extend(after.map(|v| format!("{words} {v}")));
+            removed.extend(before.map(|v| format!("{words} {v}")));
+        }
+    }
+
+    // The hub grants these per plugin, whichever profile names them.
+    let control = |s: &wrath_core::SchemaName| format!("devices take {s} commands");
+    let (before, after) = (old.accepted_schemas(), new.accepted_schemas());
+    added.extend(after.iter().filter(|s| !before.contains(s)).map(control));
+    removed.extend(before.iter().filter(|s| !after.contains(s)).map(control));
     (added, removed)
+}
+
+/// Reloads the copied plugin and refuses it unless it is the one that was checked: the source
+/// folder may have changed in between.
+fn check_staged(checked: &LoadedIntegration, staging: &Path) -> Result<(), Problem> {
+    let staged = load_integration(staging, None)
+        .map_err(|e| Problem::failed("not_installed", sentence(&e.to_string())))?;
+    let same = match (checked, &staged) {
+        (LoadedIntegration::Legacy(a), LoadedIntegration::Legacy(b)) => {
+            a.files.manifest_text == b.files.manifest_text
+                && a.files.codec_text == b.files.codec_text
+        }
+        (LoadedIntegration::Script(a), LoadedIntegration::Script(b)) => a.spec() == b.spec(),
+        _ => false,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(Problem::failed(
+            "not_installed",
+            "The plugin changed while it was being installed. Nothing was replaced; run the command again.",
+        ))
+    }
 }
 
 fn copy_plain(from: &Path, to: &Path) -> Result<(), Problem> {
@@ -813,7 +965,7 @@ pub fn install<W: Write>(
         Err(_) => None,
     };
     let (added, removed) = match &installed {
-        Some(old) => capability_diff(derived_of(old), derived),
+        Some(old) => capability_diff(old, &loaded),
         None => (capability_lines(derived), Vec::new()),
     };
     let updating = std::fs::symlink_metadata(&target).is_ok();
@@ -829,7 +981,10 @@ pub fn install<W: Write>(
 "
             ));
         }
-        if !json {
+        if json {
+            let document = json!({ "id": derived.id, "name": derived.name, "updated": false, "added": added, "removed": removed });
+            crate::format::write_json(out, &document).map_err(io_problem)?;
+        } else {
             out.write_all(text.as_bytes()).map_err(io_problem)?;
         }
         let mut problem = Problem::failed("needs_yes", format!("{} may reach more than the copy installed now. Run it again with --yes to allow that.", derived.name));
@@ -876,8 +1031,7 @@ pub fn install<W: Write>(
             })?;
         }
         // What was copied must load exactly as the source did.
-        load_integration(&staging, None)
-            .map_err(|e| Problem::failed("not_installed", sentence(&e.to_string())))?;
+        check_staged(&loaded, &staging)?;
         let old = folder.join(format!(".replaced-{}-{stamp}", derived.id));
         if updating {
             std::fs::rename(&target, &old).map_err(|e| {
@@ -1088,7 +1242,287 @@ pub fn remove<W: Write>(id: &str, data: &Path, json: bool, out: &mut W) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{sentence, transport_words};
+    use super::{capability_diff, check_staged, load, sentence, transport_words};
+    use super::{LoadedIntegration, Problem, ScriptPackage, PLUGINS_DIR};
+    use serde_json::Value;
+    use std::path::Path;
+
+    fn source(capabilities: &str, traits: &str) -> String {
+        format!(
+            r#"export const spec = {{
+  id: "diff-meter", name: "Diff meter", category: "sensors", summary: "A test meter",
+  capabilities: {{ {capabilities} }},
+  profiles: {{ meter: [{traits}] }},
+  fields: [{{ key: "topic", label: "MQTT topic", kind: "text", required: true }}],
+}};
+export async function run(ctx) {{}}
+"#
+        )
+    }
+
+    fn script(capabilities: &str, traits: &str) -> LoadedIntegration {
+        compile(&source(capabilities, traits))
+    }
+
+    fn compile(text: &str) -> LoadedIntegration {
+        let compiled = ScriptPackage::compile(text, None).unwrap_or_else(|e| panic!("{text}: {e}"));
+        LoadedIntegration::Script(Box::new(compiled))
+    }
+
+    fn legacy(dir: &Path, transport: &str) -> LoadedIntegration {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.toml"),
+            format!(
+                r#"
+id = "diff-strip"
+name = "Diff Strip"
+category = "lights"
+summary = "A test strip"
+
+{transport}
+
+[discovery]
+probe = '/state'
+targets = "strips"
+
+[profiles]
+bulb = ["switch"]
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("codec.js"),
+            r#"
+function identify(reply) { return []; }
+function poll(dev) { return { id: 1, method: "get_state" }; }
+function decodeState(dev, reply) { return { switch: { on: true } }; }
+function encodeCommand(dev, cmd) { return { id: 2, method: "set_power" }; }
+"#,
+        )
+        .unwrap();
+        load(dir).unwrap()
+    }
+
+    fn added(old: &str, new: &str) -> Vec<String> {
+        capability_diff(&script(old, r#""power""#), &script(new, r#""power""#)).0
+    }
+
+    fn adds(lines: &[String], words: &str) {
+        assert!(lines.iter().any(|l| l.contains(words)), "{words}: {lines:?}");
+    }
+
+    #[test]
+    fn changed_ports_and_transports_need_approval() {
+        let http = "lanHttp: { port: 8080 }";
+        let tcp = "tcp: { port: 8080 }";
+        let udp = "udp: { port: 8080 }";
+        let mqtt = r#"mqtt: { topicField: "topic" }"#;
+        let cloud = r#"cloudHttp: { baseUrl: "https://api.example.com/v1" }"#;
+
+        adds(&added(http, "lanHttp: { port: 9090 }"), "HTTP port 9090");
+        adds(&added(http, tcp), "TCP port 8080");
+        adds(&added(tcp, http), "HTTP port 8080");
+        adds(&added(tcp, "tcp: { port: 9090 }"), "TCP port 9090");
+        adds(&added(tcp, "tcp: { port: 8080, raw: true }"), "raw");
+        adds(&added(http, udp), "UDP port 8080");
+        adds(&added(udp, "udp: { port: 9090 }"), "UDP port 9090");
+        adds(&added(http, mqtt), "MQTT subscribe");
+        // MQTT is kept behind TCP port 1502; moving off it opens a real socket.
+        adds(&added(mqtt, "tcp: { port: 1502 }"), "TCP port 1502");
+        adds(&added(mqtt, "lanHttp: { port: 1502 }"), "HTTP port 1502");
+        adds(
+            &added(cloud, r#"cloudHttp: { baseUrl: "https://api.example.com:8443/v1" }"#),
+            "api.example.com:8443",
+        );
+        adds(
+            &added("lanHttp: { port: 8080, tls: true }", http),
+            "HTTP port 8080",
+        );
+
+        for same in [
+            added(http, http),
+            added(http, "lanHttp: { port: 8080, tls: true }"),
+            added(cloud, r#"cloudHttp: { baseUrl: "https://api.example.com:443/v2" }"#),
+        ] {
+            assert!(same.is_empty(), "{same:?}");
+        }
+    }
+
+    #[test]
+    fn newly_writable_traits_need_approval() {
+        let http = "lanHttp: { port: 8080 }";
+        let reads = script(http, r#""power""#);
+        let more = script(http, r#""power", "temperature""#);
+        let writes = script(http, r#""power", "switch", "television""#);
+
+        assert!(capability_diff(&reads, &more).0.is_empty());
+        let (granted, _) = capability_diff(&reads, &writes);
+        adds(&granted, "switch@1");
+        adds(&granted, "tv.request@1");
+        let (granted, removed) = capability_diff(&writes, &reads);
+        assert!(granted.is_empty(), "{granted:?}");
+        adds(&removed, "switch@1");
+    }
+
+    #[test]
+    fn added_or_changed_discovery_needs_approval() {
+        let finds = |discovery: &str| {
+            let text = source("lanHttp: { port: 8080 }", r#""power""#);
+            compile(&text.replace(
+                "profiles:",
+                &format!("discovery: {{ {discovery} }}, profiles:"),
+            ))
+        };
+        let none = finds("");
+        let mdns = finds(r#"mdns: ["_meter._tcp"]"#);
+        let other_mdns = finds(r#"mdns: ["_other._tcp"]"#);
+        let ssdp = finds(r#"ssdpSt: "urn:example:meter:1""#);
+        let other_ssdp = finds(r#"ssdpSt: "urn:example:meter:2""#);
+        let both = finds(r#"mdns: ["_meter._tcp"], ssdpSt: "urn:example:meter:1""#);
+        let same_selector = finds(r#"ssdpSt: "_meter._tcp""#);
+
+        let found_mdns = "devices found on your network by mDNS service _meter._tcp";
+        let found_ssdp = "devices found on your network by SSDP search urn:example:meter:1";
+        for (old, new, expected) in [
+            (&none, &mdns, found_mdns),
+            (&ssdp, &both, found_mdns),
+            (
+                &mdns,
+                &other_mdns,
+                "devices found on your network by mDNS service _other._tcp",
+            ),
+            (&none, &ssdp, found_ssdp),
+            (&mdns, &both, found_ssdp),
+            (&mdns, &ssdp, found_ssdp),
+            (
+                &ssdp,
+                &other_ssdp,
+                "devices found on your network by SSDP search urn:example:meter:2",
+            ),
+            // The same text under the other protocol selects other devices.
+            (
+                &mdns,
+                &same_selector,
+                "devices found on your network by SSDP search _meter._tcp",
+            ),
+        ] {
+            assert_eq!(capability_diff(old, new).0, [expected]);
+        }
+
+        assert_eq!(capability_diff(&both, &both), (vec![], vec![]));
+        assert_eq!(
+            capability_diff(&mdns, &none),
+            (vec![], vec![found_mdns.to_string()])
+        );
+        assert_eq!(
+            capability_diff(&both, &mdns),
+            (vec![], vec![found_ssdp.to_string()])
+        );
+    }
+
+    #[test]
+    fn swapped_oauth_origins_need_approval() {
+        let signs_in = |token: &str, bootstrap: &str, path: &str| {
+            let capabilities = format!(
+                r#"cloudHttp: {{ baseUrl: "https://api.example.com/v1", auth: {{
+    scheme: "oauth2", clientId: "sample",
+    tokenUrl: "https://{token}/{path}",
+    authCodeUrl: "https://{bootstrap}/code",
+    redirectUri: "https://api.example.com/callback",
+    username: "field://topic", password: "secret://password",
+  }} }}"#
+            );
+            compile(&source(&capabilities, r#""power""#).replace(
+                "fields: [",
+                r#"fields: [{ key: "password", label: "Password", kind: "secret" }, "#,
+            ))
+        };
+        let token = |origin: &str| format!("sign-in credentials exchanged for tokens at {origin}");
+        let password = |origin: &str| format!("username and password sent to {origin}");
+        let (a, b) = ("auth.example.com", "login.example.com");
+        let (at_a, at_b) = ("auth.example.com:443", "login.example.com:443");
+        let old = signs_in(a, b, "token");
+
+        assert_eq!(
+            capability_diff(&old, &signs_in(b, a, "token")),
+            (
+                vec![token(at_b), password(at_a)],
+                vec![token(at_a), password(at_b)],
+            )
+        );
+        // Moving one credential onto the other's origin changes where it goes.
+        assert_eq!(
+            capability_diff(&old, &signs_in(a, a, "token")),
+            (vec![password(at_a)], vec![password(at_b)])
+        );
+        assert_eq!(
+            capability_diff(&old, &signs_in("auth.example.com:8443", b, "token")),
+            (vec![token("auth.example.com:8443")], vec![token(at_a)])
+        );
+        assert_eq!(
+            capability_diff(&old, &signs_in("auth.example.com:443", b, "oauth/token")),
+            (vec![], vec![])
+        );
+    }
+
+    fn install_json(dir: &Path, data: &Path) -> (Result<(), Problem>, Value) {
+        let mut out = Vec::new();
+        let result = super::install(dir, data, false, true, &mut out);
+        let document = crate::problem::one_document(&out, result.as_ref().err());
+        (result, serde_json::from_slice(&document).unwrap())
+    }
+
+    #[test]
+    fn json_refusal_lists_the_added_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, data) = (tmp.path().join("src"), tmp.path().join("data"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = source("lanHttp: { port: 8080 }", r#""power""#);
+        std::fs::write(dir.join("index.js"), &first).unwrap();
+        let (result, _) = install_json(&dir, &data);
+        result.unwrap();
+
+        let second = source("lanHttp: { port: 9090 }", r#""power""#);
+        std::fs::write(dir.join("index.js"), second).unwrap();
+        let (result, document) = install_json(&dir, &data);
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert_eq!(document["error"]["code"], "needs_yes", "{document}");
+        assert_eq!(document["ok"], false);
+        assert_eq!(
+            document["added"][0], "HTTP port 9090 on your own network",
+            "{document}"
+        );
+        let kept = data.join(PLUGINS_DIR).join("diff-meter/index.js");
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), first);
+    }
+
+    #[test]
+    fn staged_copy_must_load_as_the_checked_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let http = "lanHttp: { port: 8080, tls: true }";
+        let checked = script(http, r#""power""#);
+        let refused = |checked: &LoadedIntegration| {
+            assert_eq!(check_staged(checked, dir).unwrap_err().code, "not_installed");
+        };
+
+        refused(&checked);
+        std::fs::write(dir.join("index.js"), source(http, r#""power""#)).unwrap();
+        check_staged(&checked, dir).unwrap();
+        let swapped = source("lanHttp: { port: 8080 }", r#""power""#);
+        std::fs::write(dir.join("index.js"), swapped).unwrap();
+        refused(&checked);
+
+        std::fs::remove_file(dir.join("index.js")).unwrap();
+        refused(&checked);
+        let tcp = "[tcp]\nport = 18919";
+        let original = legacy(dir, tcp);
+        check_staged(&original, dir).unwrap();
+        legacy(dir, "[tcp]\nport = 18920");
+        refused(&original);
+    }
 
     #[test]
     fn transport_words_describes_tcp_port_not_http() {

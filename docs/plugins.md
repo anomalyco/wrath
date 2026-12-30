@@ -210,7 +210,9 @@ differently, so check its first readings after you add it.
 
 Install it into the hub's plugins folder. The command shows what the plugin may reach and asks
 for `--yes` when an update may reach more than the copy installed now, including a change to
-the setting that holds its MQTT topic:
+its port, its transport, the setting that holds its MQTT topic, the mDNS or SSDP devices it
+finds, where each OAuth credential goes, or a trait that newly takes commands. With `--json`,
+that refusal lists these changes under `added`:
 
 ```sh
 wrath plugins install ./p1-meter

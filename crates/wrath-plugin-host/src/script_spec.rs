@@ -469,6 +469,22 @@ impl ScriptPackage {
         &self.derived
     }
 
+    /// The checked `spec` every permission of this script comes from, including the TLS and
+    /// raw TCP settings `derived()` does not show.
+    pub fn spec(&self) -> &Value {
+        &self.spec
+    }
+
+    /// Whether this script's LAN HTTP goes over TLS.
+    pub fn uses_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Whether this script frames its TCP bytes itself.
+    pub fn raw_tcp(&self) -> bool {
+        self.derived.raw_tcp
+    }
+
     /// For a receive-only MQTT plugin, the setting that holds its exact topic.
     pub fn mqtt_topic_field(&self) -> Option<&str> {
         self.derived.mqtt_topic_field.as_deref()

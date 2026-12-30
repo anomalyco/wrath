@@ -86,12 +86,16 @@ fn additive_non_critical_schema_and_path_classify_as_minor_expansion() {
         new.principal.clone(),
         BusAction::Emit,
         GrantTarget::PathGlob(PathGlob::new("/adapters/solar-meter/diagnostics/**").unwrap()),
-        SchemaPattern::Exact(diag),
+        SchemaPattern::Exact(diag.clone()),
         GrantEffect::Allow,
         PrincipalId::root(),
     ));
 
-    let report = diff_capabilities(&old, &new);
+    let schemas = SchemaRegistry::new();
+    schemas
+        .register(Schema::new(diag, json!({"type": "object"})))
+        .unwrap();
+    let report = diff_capabilities_with_schemas(&old, &new, &schemas);
     assert_eq!(report.level, CapabilityChangeLevel::MinorExpansion);
     assert!(!report.is_auto_approvable());
     assert!(report.escalations().is_empty());
@@ -438,5 +442,296 @@ fn principal_change_and_critical_to_standard_schema_downgrade_trigger_escalation
             .iter()
             .any(|s| s.contains("downgraded from ephemeral to non-ephemeral")),
         "expected ephemeral->non-ephemeral downgrade escalation, got {esc_summaries:?}"
+    );
+}
+
+fn udp_lan(cidr: &str, ports: &[u16], broadcast: bool) -> SandboxCapability {
+    SandboxCapability::UdpLan {
+        cidrs: vec![cidr.to_string()],
+        ports: ports.to_vec(),
+        broadcast,
+    }
+}
+
+fn with_sandbox(sandbox: Vec<SandboxCapability>) -> AdapterManifest {
+    let mut manifest = base_manifest("1.0.0");
+    manifest.sandbox = sandbox;
+    manifest
+}
+
+#[test]
+fn udp_lan_additions_and_widenings_escalate() {
+    let none = with_sandbox(vec![]);
+    let old = with_sandbox(vec![udp_lan("192.168.1.0/24", &[38899, 40000], false)]);
+    let report = diff_capabilities(&none, &old);
+    assert_eq!(report.level, CapabilityChangeLevel::EscalationRequired);
+    assert_eq!(report.changes[0].category, ChangeCategory::Egress);
+    assert!(report.changes[0].summary.contains("38899"));
+
+    assert_eq!(
+        diff_capabilities(&old, &old).level,
+        CapabilityChangeLevel::SafePatch
+    );
+    for wider in [
+        udp_lan("192.168.0.0/16", &[38899], false),
+        udp_lan("192.168.1.0/24", &[38899, 50000], false),
+        udp_lan("192.168.1.0/24", &[38899], true),
+    ] {
+        let report = diff_capabilities(&old, &with_sandbox(vec![wider]));
+        assert_eq!(report.level, CapabilityChangeLevel::EscalationRequired);
+    }
+
+    // Recombining one grant's range with another's port is new access.
+    let split = with_sandbox(vec![
+        udp_lan("192.168.1.0/24", &[2000], false),
+        udp_lan("10.0.0.0/8", &[3000], false),
+    ]);
+    let crossed = with_sandbox(vec![udp_lan("10.0.0.0/8", &[2000], false)]);
+    assert_eq!(
+        diff_capabilities(&split, &crossed).level,
+        CapabilityChangeLevel::EscalationRequired
+    );
+
+    let narrower = with_sandbox(vec![udp_lan("192.168.1.0/28", &[38899], false)]);
+    for tighter in [&narrower, &none] {
+        let report = diff_capabilities(&old, tighter);
+        assert_eq!(report.level, CapabilityChangeLevel::SafePatch);
+        assert_eq!(report.reductions.len(), 1);
+    }
+}
+
+#[test]
+fn timer_and_store_widenings_are_not_safe_patches() {
+    let timer = |min_interval_ms| SandboxCapability::Timer { min_interval_ms };
+    let store = |max_bytes| SandboxCapability::Kv { max_bytes };
+    let none = with_sandbox(vec![]);
+    let old = with_sandbox(vec![timer(5000), store(1024)]);
+
+    assert_eq!(
+        diff_capabilities(&old, &old).level,
+        CapabilityChangeLevel::SafePatch
+    );
+    let added = diff_capabilities(&none, &old);
+    assert_eq!(added.level, CapabilityChangeLevel::MinorExpansion);
+    assert_eq!(added.expansions().len(), 2);
+    for wider in [vec![timer(1000), store(1024)], vec![timer(5000), store(2048)]] {
+        let report = diff_capabilities(&old, &with_sandbox(wider));
+        assert_eq!(report.level, CapabilityChangeLevel::MinorExpansion);
+    }
+    let tighter = with_sandbox(vec![timer(9000), store(512)]);
+    for manifest in [&tighter, &none] {
+        let report = diff_capabilities(&old, manifest);
+        assert_eq!(report.level, CapabilityChangeLevel::SafePatch);
+        assert_eq!(report.reductions.len(), 2);
+    }
+}
+
+#[test]
+fn unknown_schemas_are_not_treated_as_standard() {
+    let old = base_manifest("1.0.0");
+    let lock = SchemaName::parse("lock@1").unwrap();
+
+    let mut emitted = old.clone();
+    emitted.schemas_emitted.push(lock.clone());
+    let mut accepted = old.clone();
+    accepted.schemas_accepted.push(lock.clone());
+    let mut cases = vec![emitted, accepted];
+    for (action, pattern) in [
+        (BusAction::Request, SchemaPattern::Exact(lock.clone())),
+        (BusAction::Emit, SchemaPattern::Exact(lock.clone())),
+        (BusAction::Receive, SchemaPattern::Exact(lock.clone())),
+        (BusAction::Request, SchemaPattern::parse("lock").unwrap()),
+    ] {
+        let mut granted = old.clone();
+        let mut grant = granted.bus_grants[0].clone();
+        grant.action = action;
+        grant.schema = pattern;
+        granted.bus_grants.push(grant);
+        cases.push(granted);
+    }
+
+    let known = SchemaRegistry::new();
+    known
+        .register(Schema::new(lock, json!({"type": "object"})))
+        .unwrap();
+    for new in &cases {
+        let report = diff_capabilities(&old, new);
+        assert_eq!(report.level, CapabilityChangeLevel::EscalationRequired);
+        assert!(!report.is_auto_approvable());
+        assert_eq!(
+            diff_capabilities_with_schemas(&old, new, &known).level,
+            CapabilityChangeLevel::MinorExpansion
+        );
+    }
+}
+
+fn package_with(schema_definitions: Vec<Schema>) -> AdapterPackageManifest {
+    AdapterPackageManifest {
+        id: "community/solar-meter".to_string(),
+        version: Version::new(1, 0, 0),
+        artifact_sha256: "0".repeat(64),
+        artifact_size_bytes: None,
+        runtime: RuntimeKind::WasmComponent,
+        manifest: base_manifest("1.0.0"),
+        schema_definitions,
+        discovery_fingerprints: vec![],
+        trust_tier: TrustTier::SandboxedCommunity,
+        provenance: ProvenanceAttestation {
+            repository_url: "https://example.com/solar-meter".to_string(),
+            commit_sha: "a".repeat(40),
+            builder_oidc_issuer: "https://example.com".to_string(),
+            workflow_ref: None,
+            built_at: chrono::DateTime::UNIX_EPOCH,
+            transparency_log_id: None,
+        },
+        description: String::new(),
+        tags: vec![],
+        homepage_url: None,
+        license: None,
+        signature: None,
+    }
+}
+
+#[test]
+fn added_dropped_or_conflicting_schema_definitions_are_not_safe_patches() {
+    // `reading@1` is already granted by `base_manifest`.
+    let reading = || {
+        Schema::new(
+            SchemaName::parse("reading@1").unwrap(),
+            json!({"type": "object"}),
+        )
+    };
+    let level = |old: &AdapterPackageManifest, new: &AdapterPackageManifest| {
+        diff_package_capabilities(old, new, None).level
+    };
+    let bare = package_with(vec![]);
+    let standard = package_with(vec![reading()]);
+    let critical = package_with(vec![reading().with_safety(SafetyClass::Critical)]);
+    let ephemeral = package_with(vec![reading().with_ephemeral(true)]);
+
+    assert_eq!(level(&critical, &critical), CapabilityChangeLevel::SafePatch);
+    assert_eq!(level(&bare, &standard), CapabilityChangeLevel::MinorExpansion);
+    assert_eq!(level(&bare, &critical), CapabilityChangeLevel::EscalationRequired);
+    assert_eq!(level(&critical, &bare), CapabilityChangeLevel::EscalationRequired);
+    assert_eq!(level(&ephemeral, &bare), CapabilityChangeLevel::EscalationRequired);
+
+    let dropped = diff_package_capabilities(&standard, &bare, None);
+    assert_eq!(dropped.level, CapabilityChangeLevel::SafePatch);
+    assert_eq!(dropped.reductions.len(), 1);
+
+    // A trusted copy keeps the protection, so dropping the package's own is harmless.
+    let trusted = SchemaRegistry::new();
+    trusted
+        .register(reading().with_safety(SafetyClass::Critical))
+        .unwrap();
+    assert_eq!(
+        diff_package_capabilities(&critical, &bare, Some(&trusted)).level,
+        CapabilityChangeLevel::SafePatch
+    );
+
+    let conflicting = package_with(vec![Schema::new(
+        SchemaName::adapter_health(),
+        json!({"type": "object"}),
+    )
+    .with_safety(SafetyClass::Critical)]);
+    assert_eq!(
+        level(&bare, &conflicting),
+        CapabilityChangeLevel::EscalationRequired
+    );
+}
+
+#[test]
+fn newly_retained_schemas_are_not_safe_patches() {
+    use wrath_core::schema::Retention::{Ephemeral, Retained, Transient};
+
+    let reading = || {
+        Schema::new(
+            SchemaName::parse("reading@1").unwrap(),
+            json!({"type": "object"}),
+        )
+    };
+    let package = |retention| package_with(vec![reading().with_retention(retention)]);
+    let (transient, retained) = (package(Transient), package(Retained));
+
+    let report = diff_package_capabilities(&transient, &retained, None);
+    assert_eq!(report.level, CapabilityChangeLevel::MinorExpansion);
+    assert_eq!(report.changes.len(), 1, "{report:?}");
+    assert_eq!(report.changes[0].category, ChangeCategory::Schema);
+    assert_eq!(
+        report.changes[0].summary,
+        "Schema 'reading@1' changed from transient to retained"
+    );
+
+    let same = diff_package_capabilities(&retained, &retained, None);
+    assert_eq!(same.level, CapabilityChangeLevel::SafePatch);
+    assert!(same.reductions.is_empty(), "{same:?}");
+
+    let stopped = diff_package_capabilities(&retained, &transient, None);
+    assert_eq!(stopped.level, CapabilityChangeLevel::SafePatch);
+    assert_eq!(
+        stopped.reductions,
+        ["Schema 'reading@1' is no longer retained"]
+    );
+
+    // Ephemeral data is never cached, even on a descriptor that sets both flags.
+    let both_flags = Schema {
+        retained: true,
+        ephemeral: true,
+        ..reading()
+    };
+    let ephemeral = package_with(vec![both_flags]);
+    let report = diff_package_capabilities(&transient, &ephemeral, None);
+    assert_eq!(report.level, CapabilityChangeLevel::SafePatch);
+    let report = diff_package_capabilities(&ephemeral, &retained, None);
+    assert_eq!(report.level, CapabilityChangeLevel::EscalationRequired);
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|c| c.summary == "Schema 'reading@1' changed from ephemeral to retained"),
+        "{report:?}"
+    );
+    assert_eq!(
+        diff_package_capabilities(&package(Ephemeral), &retained, None).level,
+        CapabilityChangeLevel::EscalationRequired
+    );
+
+    let critical = |retention| {
+        let schema = reading().with_safety(SafetyClass::Critical);
+        package_with(vec![schema.with_retention(retention)])
+    };
+    assert_eq!(
+        diff_package_capabilities(&critical(Transient), &critical(Retained), None).level,
+        CapabilityChangeLevel::EscalationRequired
+    );
+
+    // A version without its own definition follows the trusted one.
+    let bare = package_with(vec![]);
+    let registry = |retention| {
+        let registry = SchemaRegistry::new();
+        registry
+            .register(reading().with_retention(retention))
+            .unwrap();
+        registry
+    };
+    let level =
+        |old: &AdapterPackageManifest, new: &AdapterPackageManifest, schemas: &SchemaRegistry| {
+            diff_package_capabilities(old, new, Some(schemas)).level
+        };
+    assert_eq!(
+        level(&bare, &retained, &registry(Transient)),
+        CapabilityChangeLevel::MinorExpansion
+    );
+    assert_eq!(
+        level(&bare, &retained, &registry(Retained)),
+        CapabilityChangeLevel::SafePatch
+    );
+    assert_eq!(
+        level(&transient, &bare, &registry(Retained)),
+        CapabilityChangeLevel::MinorExpansion
+    );
+    assert_eq!(
+        level(&transient, &retained, &registry(Retained)),
+        CapabilityChangeLevel::MinorExpansion
     );
 }
