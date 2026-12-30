@@ -1262,6 +1262,8 @@ async fn handle_inbound_frame(
                         correlation_id,
                         deadline_ms: clamped_deadline,
                     };
+                    // Its deadline runs on this hub's clock: a peer's may be skewed.
+                    event.timestamp = wrath_adapter_sdk::wrath_core::monotonic_utc_now();
 
                     // Authoritatively resolve local path — NEVER trust wire thing_id!
                     let resolved_tid = match endpoint.resolve_or_register_local_thing(

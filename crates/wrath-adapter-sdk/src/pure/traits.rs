@@ -36,9 +36,11 @@ use super::types::{ThingDelta, ThingKey};
 pub struct CommandVerification {
     /// The request the host repeats until the verification decides otherwise.
     pub spec: HttpSpec,
-    /// Milliseconds the host waits before each attempt.
+    /// Milliseconds the host waits before each attempt, never past the end of the wait.
     pub interval_ms: u64,
     /// Milliseconds after which the host stops and reports that the end state was never seen.
+    /// The request's own deadline, which the command itself has already drawn on, can end
+    /// the wait sooner.
     pub timeout_ms: u64,
     /// Adapter-defined opaque text the host hands back to
     /// [`decode_verification`](PollAdapter::decode_verification).
@@ -152,7 +154,8 @@ pub trait PollAdapter: Send + Sync + 'static {
     /// # Errors
     ///
     /// [`AlgebraError::UnexpectedStatus`] for a non-2xx status, [`AlgebraError::Decode`] for a
-    /// non-empty body that is not JSON.
+    /// non-empty body that is not JSON. After a 2xx the command was accepted, so the host
+    /// reports any error here as an unconfirmed outcome rather than as a refusal.
     // The tuple is spelled out rather than aliased so the trait reads the same in every
     // interpreter that implements it; the shape is part of the shared contract.
     #[allow(clippy::type_complexity)]
@@ -208,8 +211,9 @@ pub trait PollAdapter: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// [`AlgebraError`] when the response cannot be interpreted; the host reports that as a
-    /// failed verification rather than as a success.
+    /// [`AlgebraError`] when the response cannot be interpreted; the host reports that as an
+    /// unconfirmed outcome rather than as a success. Use [`VerificationStep::Failed`] to
+    /// report a condition the device itself showed.
     fn decode_verification(
         &self,
         _state: &Self::State,

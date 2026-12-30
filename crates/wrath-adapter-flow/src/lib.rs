@@ -2434,7 +2434,9 @@ fn spawn_script_run(
 /// Sends a routine's request. A routine run by hand acts for the one who ran it, with their
 /// access, their mark and their approvals (decision 0008): its changes are theirs, never the
 /// routines engine's. A routine that runs on its own trigger acts as the routines engine.
-async fn send_request(ctx: &AdapterContext, event: Event, for_caller: bool) -> Result<Event, CoreError> {
+async fn send_request(ctx: &AdapterContext, mut event: Event, for_caller: bool) -> Result<Event, CoreError> {
+    // Its deadline starts now, however long ago it was built.
+    event.timestamp = wrath_adapter_sdk::wrath_core::monotonic_utc_now();
     if for_caller {
         ctx.request_for_caller(event).await
     } else {
@@ -4617,7 +4619,7 @@ async fn dispatch_scene_activation(
             let _ = progress.try_send((index, SettingState::Sent, None));
             stats.requests_sent.fetch_add(1, Ordering::Relaxed);
             // A scene is activated for the one who asked: each change is theirs.
-            let answer = ctx.request_for_caller(event).await;
+            let answer = send_request(&ctx, event, true).await;
             let reason = refusal_reason(&answer);
             let outcome = match answer {
                 Ok(resp) => match resp.kind {

@@ -110,6 +110,9 @@ impl<'a> DeviceAnswer<'a> {
         let code = match details.code {
             Some("not_kept") => RefusalCode::NotKept,
             Some("out_of_range") => RefusalCode::OutOfRange,
+            // `confirmation_timeout` also covers a check that failed after a change was
+            // accepted. The generic errors of that check are not added here: they are also
+            // used before anything is sent.
             Some("confirmation_timeout" | "door_reversed") => RefusalCode::SentUnconfirmed,
             Some("device_timeout" | "timeout" | "not_confirmed" | "device_unreachable") => {
                 RefusalCode::PossiblyUnconfirmed
@@ -392,7 +395,8 @@ mod tests {
 
     #[test]
     fn a_confirmation_that_never_came_is_never_nothing_changed_whatever_the_kind() {
-        // An adapter only answers these after it sent the change.
+        // An adapter only answers these after it sent the change, including when checking on
+        // an accepted change failed.
         for code in ["confirmation_timeout", "door_reversed"] {
             let (_, message) = words(json!({"ok": false, "code": code}), DeviceKind::Other).unwrap();
             assert_eq!(message, "Garage Door may still be moving. Check it before trying again.");

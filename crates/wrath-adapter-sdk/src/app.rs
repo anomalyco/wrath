@@ -8,7 +8,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -24,6 +23,7 @@ use wrath_core::{
 };
 use uuid::Uuid;
 
+use crate::deadline::QueuedRequest;
 use crate::error::{SdkError, SdkResult};
 use crate::schemas::{self, AdapterErrorPayload, TypedSchema};
 use crate::thing::ThingHandle;
@@ -1376,7 +1376,7 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
             }
         }
 
-        let (req_tx, mut req_rx) = mpsc::channel::<Delivery>(256);
+        let (req_tx, mut req_rx) = mpsc::channel::<QueuedRequest>(256);
         for (glob, schema) in distinct_filters {
             let filter = RouteFilter::new(GrantTarget::PathGlob(glob), schema).with_retained(false);
             let sub = ctx.subscribe(filter, self.request_delivery);
@@ -1395,7 +1395,7 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
                                 break;
                             };
                             if matches!(delivery.event.kind, EventKind::Request { .. }) {
-                                if tx.send(delivery).await.is_err() {
+                                if tx.send(QueuedRequest::new(delivery)).await.is_err() {
                                     break;
                                 }
                             } else if let Some(ack) = delivery.ack {
@@ -1513,20 +1513,21 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
                     }
                 }
                 maybe_delivery = req_rx.recv(), if requests_open => {
-                    let Some(delivery) = maybe_delivery else {
+                    let Some(queued) = maybe_delivery else {
                         // No handler routes were registered; wait for shutdown (or a runner).
                         requests_open = false;
                         continue;
                     };
 
                     // Deduplicate if multiple overlapping handler subscriptions received the same Request.
-                    if !seen_ids.insert(delivery.event.id) {
-                        if let Some(ack) = delivery.ack {
+                    let id = queued.delivery.event.id;
+                    if !seen_ids.insert(id) {
+                        if let Some(ack) = queued.delivery.ack {
                             ack.ack();
                         }
                         continue;
                     }
-                    seen_order.push_back(delivery.event.id);
+                    seen_order.push_back(id);
                     if seen_order.len() > MAX_SEEN_REQUESTS {
                         if let Some(oldest) = seen_order.pop_front() {
                             seen_ids.remove(&oldest);
@@ -1538,7 +1539,7 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
                         biased;
                         changed = shutdown.changed() => {
                             let _ = changed;
-                            if let Some(ack) = delivery.ack {
+                            if let Some(ack) = queued.delivery.ack {
                                 ack.ack();
                             }
                             break;
@@ -1554,7 +1555,7 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
                     let mut handler_shutdown = shutdown.clone();
                     cleanup.handler_tasks.spawn(async move {
                         let _permit = permit;
-                        run_request_handler(&handlers, rt, delivery, &mut handler_shutdown).await;
+                        run_request_handler(&handlers, rt, queued, &mut handler_shutdown).await;
                     });
                 }
             }
@@ -1564,39 +1565,45 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
     }
 }
 
-/// Runs one Request handler, abandoning it on adapter shutdown or when its deadline expires.
+/// Runs one Request handler, skipping or abandoning it when its deadline expires, or on shutdown.
 async fn run_request_handler<S>(
     handlers: &[RegisteredHandler<S>],
     runtime: AdapterRuntime<S>,
-    delivery: Delivery,
+    queued: QueuedRequest,
     shutdown: &mut watch::Receiver<bool>,
 ) where
     S: Send + Sync + 'static,
 {
+    // Pinned here, inside the task, before `dispatch` is first polled.
+    let Some((delivery, deadline)) = queued.into_live() else {
+        return;
+    };
     let deadline_ms = match &delivery.event.kind {
         EventKind::Request { deadline_ms, .. } => *deadline_ms,
         _ => 0,
     };
 
     let dispatch = dispatch_single_request(handlers, runtime, delivery);
-    tokio::pin!(dispatch);
-    let deadline = async move {
-        if deadline_ms == 0 {
-            std::future::pending::<()>().await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(deadline_ms)).await;
+    // Expiry is checked ahead of every poll of `dispatch`.
+    let bounded = async move {
+        match deadline {
+            Some(deadline) => deadline.run(dispatch).await,
+            None => {
+                dispatch.await;
+                Some(())
+            }
         }
     };
-    tokio::pin!(deadline);
 
     tokio::select! {
         biased;
-        _ = dispatch.as_mut() => {}
-        _ = deadline.as_mut() => {
-            tracing::warn!(
-                deadline_ms,
-                "request handler exceeded its deadline; abandoning it"
-            );
+        finished = bounded => {
+            if finished.is_none() {
+                tracing::warn!(
+                    deadline_ms,
+                    "request handler exceeded its deadline; abandoning it"
+                );
+            }
         }
         changed = shutdown.changed() => {
             if changed.is_err() || *shutdown.borrow() {
@@ -1756,5 +1763,239 @@ async fn dispatch_single_request<S>(
 
     if let Some(ack) = delivery.ack {
         ack.ack();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TestHarness;
+    use futures_util::FutureExt;
+    use serde_json::json;
+
+    const LAMP: &str = "/deadlines/lamp";
+
+    /// Mounts an app whose "hang" requests never finish, and returns it with a live runtime
+    /// and the id of every request its handler started.
+    async fn app(
+        harness: &TestHarness,
+        init_gate: Option<Arc<tokio::sync::Notify>>,
+    ) -> (
+        Arc<AdapterApp>,
+        AdapterRuntime,
+        mpsc::UnboundedReceiver<EventId>,
+    ) {
+        let (ran_tx, ran_rx) = mpsc::unbounded_channel();
+        let (rt_tx, mut rt_rx) = mpsc::unbounded_channel();
+        let app = AdapterApp::builder("deadlines", "/deadlines")
+            .unwrap()
+            .mount_thing(LAMP, vec![schemas::switch()], vec![schemas::switch()])
+            .unwrap()
+            .on_init(move |rt| {
+                let _ = rt_tx.send(rt);
+                let gate = init_gate.clone();
+                async move {
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    Ok(())
+                }
+            })
+            .on_request_json(
+                "/deadlines/**",
+                SchemaPattern::Exact(schemas::switch()),
+                move |req| {
+                    let finish = req.payload()["on"].as_bool().unwrap_or_default();
+                    let _ = ran_tx.send(req.event.id);
+                    async move {
+                        if !finish {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(HandlerResponse::json(json!({ "on": true })))
+                    }
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let app = Arc::new(app);
+        harness
+            .mount_adapter(Arc::clone(&app) as Arc<dyn Adapter>)
+            .await
+            .unwrap();
+        let rt = rt_rx.recv().await.unwrap();
+        (app, rt, ran_rx)
+    }
+
+    fn request(harness: &TestHarness, finish: bool, age_s: i64) -> Event {
+        let path = Path::new(LAMP).unwrap();
+        let mut event = Event::request(
+            harness.bus().paths().resolve(&path).unwrap(),
+            path,
+            schemas::switch(),
+            json!({ "on": finish }),
+            60_000,
+            PrincipalId::root(),
+            wrath_core::Origin::Human,
+        );
+        event.timestamp -= chrono::Duration::seconds(age_s);
+        event
+    }
+
+    #[tokio::test]
+    async fn a_request_that_expired_while_queued_never_runs() {
+        let harness = TestHarness::new();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (app, _rt, mut ran) = app(&harness, Some(Arc::clone(&gate))).await;
+
+        // Both are queued before dispatch starts; the first is already out of time.
+        let mut expired = Box::pin(harness.bus().request(request(&harness, true, 120)));
+        let fresh = request(&harness, true, 0);
+        let fresh_id = fresh.id;
+        let mut live = Box::pin(harness.bus().request(fresh));
+        assert!(expired.as_mut().now_or_never().is_none());
+        assert!(live.as_mut().now_or_never().is_none());
+        gate.notify_one();
+        app.wait_ready().await.unwrap();
+
+        let answer = live.await.unwrap();
+        assert!(matches!(answer.kind, EventKind::Response { .. }));
+        assert_eq!(ran.try_recv().unwrap(), fresh_id);
+        assert!(ran.try_recv().is_err(), "the expired request must not run");
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_live_request_only_gets_the_time_it_has_left() {
+        let harness = TestHarness::new();
+        let (app, rt, mut ran) = app(&harness, None).await;
+        app.wait_ready().await.unwrap();
+        let (_stop, mut shutdown) = watch::channel(false);
+
+        let expired = QueuedRequest::new(Delivery {
+            event: request(&harness, true, 120),
+            ack: None,
+        });
+        run_request_handler(&app.handlers, rt.clone(), expired, &mut shutdown).await;
+        assert!(ran.try_recv().is_err(), "the expired request must not run");
+
+        // 60 s deadline, 58 s of it already spent: a fresh 60 s would outlast this wait.
+        let late = QueuedRequest::new(Delivery {
+            event: request(&harness, false, 58),
+            ack: None,
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_request_handler(&app.handlers, rt, late, &mut shutdown),
+        )
+        .await
+        .expect("the handler is abandoned when the remaining time runs out");
+        harness.shutdown();
+    }
+
+    fn secs(n: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(n)
+    }
+
+    /// A handler that spends `stall` inside its first poll, then waits for `resume` before
+    /// it writes. The receiver gets one message per write.
+    fn writer<F: Future<Output = ()> + Send + 'static>(
+        stall: std::time::Duration,
+        resume: impl Fn() -> F + Send + Sync + 'static,
+    ) -> ([RegisteredHandler<()>; 1], mpsc::UnboundedReceiver<()>) {
+        let (wrote, writes) = mpsc::unbounded_channel();
+        let resume = Arc::new(resume);
+        let func: RequestHandlerFn<()> = Arc::new(move |_: RequestContext<()>| {
+            let resume = Arc::clone(&resume);
+            let wrote = wrote.clone();
+            Box::pin(async move {
+                // `advance` moves the clock on its first poll, then yields.
+                let _ = tokio::time::advance(stall).now_or_never();
+                // Built only now: `sleep` starts counting when it is called.
+                resume().await;
+                let _ = wrote.send(());
+                Ok(HandlerResponse::json(json!({ "on": true })))
+            })
+        });
+        let handler = RegisteredHandler::new(
+            PathGlob::new("/deadlines/**").unwrap(),
+            SchemaPattern::Exact(schemas::switch()),
+            func,
+        );
+        ([handler], writes)
+    }
+
+    fn queued(harness: &TestHarness) -> QueuedRequest {
+        QueuedRequest::new(Delivery {
+            event: request(harness, true, 0),
+            ack: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn time_spent_in_the_first_poll_counts_against_the_deadline() {
+        let harness = TestHarness::new();
+        let (app, rt, _ran) = app(&harness, None).await;
+        app.wait_ready().await.unwrap();
+        let (_stop, mut shutdown) = watch::channel(false);
+        tokio::time::pause();
+
+        // 60 s deadline, 40 s of it inside the first poll: 30 s more is too long.
+        let (handlers, mut writes) = writer(secs(40), || tokio::time::sleep(secs(30)));
+        let started = tokio::time::Instant::now();
+        run_request_handler(&handlers, rt.clone(), queued(&harness), &mut shutdown).await;
+        let took = started.elapsed();
+        assert!(
+            writes.try_recv().is_err(),
+            "an expired handler must not write"
+        );
+        assert!(
+            took > secs(55) && took <= secs(60) + std::time::Duration::from_millis(5),
+            "abandoned at the deadline, but took {took:?}"
+        );
+
+        // 10 s more fits.
+        let (handlers, mut writes) = writer(secs(40), || tokio::time::sleep(secs(10)));
+        run_request_handler(&handlers, rt, queued(&harness), &mut shutdown).await;
+        assert!(writes.try_recv().is_ok(), "a handler in time still writes");
+        harness.shutdown();
+    }
+
+    #[tokio::test]
+    async fn expiry_wins_over_a_handler_that_became_ready_at_the_same_time() {
+        let harness = TestHarness::new();
+        let (app, rt, _ran) = app(&harness, None).await;
+        app.wait_ready().await.unwrap();
+        let (_stop, mut shutdown) = watch::channel(false);
+        tokio::time::pause();
+
+        for (waited, writes_expected) in [(secs(61), false), (secs(30), true)] {
+            let (open, gate) = watch::channel(false);
+            let (handlers, mut writes) = writer(secs(0), move || {
+                let mut gate = gate.clone();
+                async move {
+                    let _ = gate.wait_for(|open| *open).await.map(|_| ());
+                }
+            });
+            let mut run = Box::pin(run_request_handler(
+                &handlers,
+                rt.clone(),
+                queued(&harness),
+                &mut shutdown,
+            ));
+            assert!(run.as_mut().now_or_never().is_none(), "the handler waits");
+
+            // The handler is ready again in the same poll that finds its time gone.
+            open.send_replace(true);
+            tokio::time::advance(waited).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            run.await;
+            assert_eq!(
+                writes.try_recv().is_ok(),
+                writes_expected,
+                "after {waited:?}"
+            );
+        }
+        harness.shutdown();
     }
 }
