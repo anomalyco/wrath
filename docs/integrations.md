@@ -4,7 +4,7 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [35 integrations below](#bundled-integrations) and the integrations in the
+the [39 integrations below](#bundled-integrations) and the integrations in the
 [configuration reference](#all-integrations). Of those with a `wrath.toml` section, 20 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
@@ -32,6 +32,7 @@ the hub's vault first if the form asks for a password, key or token.
 | [Battery backup (UPS)](#battery-backup-ups) | Home network | Network UPS Tools server address |
 | [Calendar](#calendar) | Home network | iCalendar feed address |
 | [CAME Connect](#came-connect) | Cloud | Client ID, client secret, username and password |
+| [DLNA media players](#dlna-media-players) | Home network | Name and address of each renderer |
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
 | [EV chargers](#ev-chargers) | Home network | OpenEVSE address or OCPP settings |
 | [Frigate cameras](#frigate-cameras) | Home network | Recorder or Reolink camera address |
@@ -44,6 +45,7 @@ the hub's vault first if the form asks for a password, key or token.
 | [Meross](#meross) | Home network | Address and local key of each device |
 | [Notifications](#notifications) | Home network | ntfy topic or webhook URL and signing key |
 | [Nuki](#nuki) | Home network | Bridge address and token from **Manage Bridge > HTTP API** in the Nuki app |
+| [Printers](#printers) | Home network | Name and address of each IPP printer |
 | [Rachio](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | API key from **Profile** in the Rachio app |
 | [Ring](#ring) | Cloud | Refresh token and matching hardware ID |
 | [Robot vacuums](#robot-vacuums) | Home network | Valetudo robot address |
@@ -56,9 +58,11 @@ the hub's vault first if the form asks for a password, key or token.
 | [Sonos](#sonos) | Home network | Speaker addresses and IDs |
 | [Sunrun](#sunrun) | Cloud | mySunrun account and the hub's vault |
 | [Tesla](#wi-fi-locks-sprinklers-and-vehicles) | Cloud | North American Fleet API client ID and refresh token |
+| [Thread](#thread) | Home network | Name and address of each OpenThread Border Router |
 | [TP-Link Kasa](#tp-link-kasa) | Home network | Bulb, plug or power strip on your network. Its address is optional. |
 | [Tuya](#tuya) | Home network | Address, device ID, protocol version and local key |
 | [UniFi](#unifi) | Home network | Console address and API key |
+| [UPnP router stats](#upnp-router-stats) | Home network | Name and address of each UPnP router |
 | [WiZ](#wiz) | Home network | Lights and plugs on your network |
 | [WLED](#wled) | Home network | Controller address |
 | [Yeelight](#yeelight) | Home network | Name and address of each bulb or strip |
@@ -440,6 +444,38 @@ Choose **Yeelight** for Yeelight Wi-Fi bulbs and light strips. The hub talks to 
 port 55443 and finds them over SSDP when discovery is on. Turn on **LAN Control** for each
 light in the Yeelight app first.
 
+### DLNA media players
+
+Choose **DLNA media players** for UPnP AV MediaRenderer speakers, receivers and TVs. For each
+player, enter a name and local address by hand, plus an optional port (default 8200) and
+description path (default `/description.xml`). The hub connects only to the players you list.
+It reads playback state, track title, artist, volume and mute, and sends play, pause, stop,
+next, previous, volume and mute commands. Only same-origin relative control paths are followed.
+
+### Printers
+
+Choose **Printers** for network printers that speak IPP (RFC 8010 and RFC 8011). For each
+printer, enter a name and local address by hand, plus an optional port (default 631), printer
+path (default `/ipp/print`) and the **Use IPPS (TLS)** toggle. The hub connects only to the
+printers you list. It reads printer state, state reasons, uptime, queued job count and ink or
+toner levels without sending print jobs.
+
+### Thread
+
+Choose **Thread** for an OpenThread Border Router exposing its REST API. For each border router,
+enter a name and local address by hand, plus an optional port (default 8081). The hub connects
+only to the border routers you list. It reads role, network name, PAN IDs, channel, RLOC16,
+router count and partition ID. It is read-only and never stores, logs or publishes network
+keys, PSKc or raw dataset TLVs.
+
+### UPnP router stats
+
+Choose **UPnP router stats** for routers supporting UPnP Internet Gateway Device v1 or v2. For
+each router, enter a name and local address by hand, plus an optional port (default 5000) and
+description path (default `/rootDesc.xml`). The hub connects only to the routers you list. It
+reads WAN connection status, uptime, external IP address, link properties, byte and packet
+counters, and download and upload rates. It is read-only and follows only same-origin relative
+control paths.
 ## All integrations
 
 Integrations with a `wrath.toml` section, by category. For the other integrations, see

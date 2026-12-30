@@ -727,6 +727,10 @@ fn check_value(
                         | "hvac"
                         | "irrigation"
                         | "solar"
+                        | "thread"
+                        | "upnp"
+                        | "ipp"
+                        | "dlna"
                 ) =>
             {
                 if n.fract() != 0. || !(0.0..=65535.0).contains(&n) {
@@ -1119,7 +1123,13 @@ impl IntegrationDriver for Installed {
                 return local::start(script, &settings, vault, ctx.ready, &self.derived.lan_cidrs);
             }
         }
-        if digest::grouped(derived) || (derived.id == "vacuum" && self.bundled) {
+        if digest::grouped(derived)
+            || (self.bundled
+                && matches!(
+                    derived.id.as_str(),
+                    "vacuum" | "thread" | "upnp" | "ipp" | "dlna"
+                ))
+        {
             let (Program::Script(script), true) = (&self.program, self.bundled) else {
                 return Err("Device passwords require the bundled integration.".into());
             };

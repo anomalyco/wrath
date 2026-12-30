@@ -261,9 +261,10 @@ const wrath = (() => {
                 }
                 for (const record of found) {
                     const device = { host: target.host, ...record };
+                    const configured = devices.has(device.id) && !sources.has(device.id);
                     await ctx.bus.mount(device);
                     devices.set(device.id, device);
-                    if (fingerprint) sources.set(device.id, fingerprint);
+                    if (fingerprint && !configured) sources.set(device.id, fingerprint);
                     await refresh(device);
                 }
             }
@@ -405,8 +406,110 @@ const wrath = (() => {
         };
     }
 
+    // UPnP/SOAP XML helpers and strict same-origin path checks. Any scheme,
+    // authority, protocol-relative prefix, control byte or traversal segment is
+    // refused so device descriptions cannot redirect requests off-host.
+    function upnpEscapeXml(value) {
+        return String(value)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&apos;");
+    }
+
+    function upnpUnescapeXml(text) {
+        return String(text)
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&quot;/g, '"')
+            .replace(/&apos;/g, "'")
+            .replace(/&amp;/g, "&");
+    }
+
+    function upnpBlocks(xml, name, limit = 64) {
+        if (typeof xml !== "string") return [];
+        const out = [];
+        let pos = 0;
+        while (pos < xml.length && out.length < limit) {
+            const open = xml.indexOf("<", pos);
+            if (open < 0) break;
+            const close = xml.indexOf(">", open + 1);
+            if (close < 0) break;
+            const head = xml.slice(open + 1, close);
+            pos = close + 1;
+            if (!head || head[0] === "/" || head[0] === "?" || head[0] === "!" || head.endsWith("/")) continue;
+            const space = head.search(/\s/);
+            const full = space < 0 ? head : head.slice(0, space);
+            const colon = full.indexOf(":");
+            const local = colon < 0 ? full : full.slice(colon + 1);
+            if (local !== name) continue;
+            const marker = "</" + full + ">";
+            const end = xml.indexOf(marker, pos);
+            if (end < 0) break;
+            out.push(xml.slice(pos, end));
+            pos = end + marker.length;
+        }
+        return out;
+    }
+
+    function upnpTag(xml, name) {
+        const blocks = upnpBlocks(xml, name, 1);
+        return blocks.length ? upnpUnescapeXml(blocks[0]).trim() : "";
+    }
+
+    function upnpSafePath(raw, fallback) {
+        if (raw === undefined || raw === null || raw === "") return fallback;
+        if (typeof raw !== "string") throw new Error("Invalid description path");
+        const p = raw.trim();
+        if (!p.startsWith("/") || p.startsWith("//") || p.length > 512) {
+            throw new Error("Invalid description path");
+        }
+        if (/[\x00-\x20\x7f\\#?]/.test(p) || p.includes("..") || /%2e|%2f|%5c/i.test(p)) {
+            throw new Error("Invalid description path");
+        }
+        return p;
+    }
+
+    function upnpResolvePath(raw, basePath) {
+        if (typeof raw !== "string") throw new Error("Refused unsafe service path");
+        const value = raw.trim();
+        if (!value || value.length > 512) throw new Error("Refused unsafe service path");
+        if (/[\x00-\x20\x7f\\#]/.test(value)) throw new Error("Refused unsafe service path");
+        if (value.startsWith("//") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) {
+            throw new Error("Refused unsafe service path");
+        }
+        const q = value.indexOf("?");
+        const relPath = q < 0 ? value : value.slice(0, q);
+        const query = q < 0 ? "" : value.slice(q);
+        if (relPath.includes("..") || /%2e|%2f|%5c/i.test(relPath)) {
+            throw new Error("Refused unsafe service path");
+        }
+        let resolved;
+        if (relPath.startsWith("/")) {
+            resolved = relPath;
+        } else {
+            const base = typeof basePath === "string" ? basePath : "/";
+            const slash = base.lastIndexOf("/");
+            const dir = slash >= 0 ? base.slice(0, slash + 1) : "/";
+            resolved = dir + relPath;
+        }
+        if (!resolved.startsWith("/") || resolved.startsWith("//") || resolved.includes("..")) {
+            throw new Error("Refused unsafe service path");
+        }
+        return resolved + query;
+    }
+
     return Object.freeze({
         dsmr: Object.freeze({ telegram: dsmrTelegram }),
+        upnp: Object.freeze({
+            escapeXml: upnpEscapeXml,
+            unescapeXml: upnpUnescapeXml,
+            tag: upnpTag,
+            blocks: upnpBlocks,
+            safePath: upnpSafePath,
+            resolvePath: upnpResolvePath,
+        }),
         definePollingIntegration,
         discoverUdp,
         udpRequest,

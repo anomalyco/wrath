@@ -25,6 +25,26 @@ fn watches(d: &Derived) -> bool {
     d.discovery.mdns.is_some() || d.discovery.ssdp_st.is_some()
 }
 
+// Manifests declare two-label RFC 6763 names such as `_ipp._tcp`, while live
+// mDNS announcements carry `.local` (and optionally a trailing root dot).
+fn normalize_mdns_service_type(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    trimmed
+        .strip_suffix(".local")
+        .unwrap_or(&trimmed)
+        .to_owned()
+}
+
+fn service_type_matches(transport: Option<&str>, expected: &str, observed: &str) -> bool {
+    match transport {
+        Some("mdns") => {
+            normalize_mdns_service_type(expected) == normalize_mdns_service_type(observed)
+        }
+        Some("ssdp") => expected.eq_ignore_ascii_case(observed.trim()),
+        _ => false,
+    }
+}
+
 pub(crate) fn grant_discovery(d: &Derived, m: &mut AdapterManifest) {
     if watches(d) {
         for schema in [FOUND, LOST] {
@@ -151,12 +171,16 @@ impl Inbox {
                 continue;
             }
             let payload = &event.payload;
-            let expected = match payload["transport"].as_str() {
+            let transport = payload["transport"].as_str();
+            let expected = match transport {
                 Some("mdns") => self.mdns.as_deref(),
                 Some("ssdp") => self.ssdp.as_deref(),
                 _ => None,
             };
-            if expected.is_some_and(|s| payload["service_type"] == s) {
+            if expected
+                .zip(payload["service_type"].as_str())
+                .is_some_and(|(want, got)| service_type_matches(transport, want, got))
+            {
                 return Ok(V::from_json(
                     &json!({"schema":event.schema.as_str(),"payload":payload}),
                 ));
@@ -510,12 +534,11 @@ impl<'a> Devices<'a> {
             ) {
                 return true;
             }
-            progress(
-                name,
-                &normalise_command(self.derived, name, &r.payload).payload,
-                &payload,
-                previous,
-            ) != Progress::NotMoving
+            let mut requested = normalise_command(self.derived, name, &r.payload).payload;
+            if name == "media_player" {
+                quantize_volume_request(&mut requested, &device.data);
+            }
+            progress(name, &requested, &payload, previous) != Progress::NotMoving
         });
         if (name == "availability"
             && matches!(
@@ -594,6 +617,40 @@ impl<'a> Devices<'a> {
         }
         Ok(V::Bool(confirmed))
     }
+}
+
+// Snap a `media_player` `set_volume` target to the device's declared integer
+// `volume_range` (`{ min, max, step }`) so read-back confirms the nearest
+// representable level without altering the reported fact.
+fn quantize_volume_request(requested: &mut Value, data: &Value) {
+    if requested["action"] != "set_volume" {
+        return;
+    }
+    let Some(range) = data.get("volume_range") else {
+        return;
+    };
+    let whole_u16 = |v: &Value| {
+        v.as_f64().filter(|n| {
+            n.is_finite() && n.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(n)
+        })
+    };
+    let (Some(min), Some(max), Some(step)) = (
+        whole_u16(&range["min"]),
+        whole_u16(&range["max"]),
+        whole_u16(&range["step"]),
+    ) else {
+        return;
+    };
+    let span = max - min;
+    if span < 1.0 || step < 1.0 || step > span {
+        return;
+    }
+    let Some(want) = requested["volume"].as_f64().filter(|v| v.is_finite()) else {
+        return;
+    };
+    let steps = ((want.clamp(0.0, 1.0) * span) / step).round();
+    let level = (min + steps * step).clamp(min, max);
+    requested["volume"] = json!((level - min) / span);
 }
 
 // JSON Schema compares numeric values independently of their wire spelling.
@@ -773,5 +830,77 @@ mod tests {
             let payload = V::object([("readings", V::array([V::Number(n)]))]);
             assert!(fact_payload(&payload).is_none());
         }
+    }
+
+    #[test]
+    fn discovery_service_type_normalizes_dns_sd_names() {
+        for (expected, observed) in [
+            ("_ipp._tcp", "_ipp._tcp"),
+            ("_ipp._tcp", "_ipp._tcp.local"),
+            ("_ipp._tcp", "_IPP._TCP.local."),
+            ("_meshcop._udp", "_meshcop._udp.local"),
+            ("_meshcop._udp", " _meshcop._udp.LOCAL. "),
+        ] {
+            assert!(
+                service_type_matches(Some("mdns"), expected, observed),
+                "{expected} should match {observed}"
+            );
+        }
+        for (expected, observed) in [
+            ("_ipp._tcp", "_ipps._tcp.local"),
+            ("_ipp._tcp", "_ipp._udp.local"),
+            ("_ipp._tcp", "_ipp._tcp.example"),
+            ("_ipp._tcp", "_ipp._tcp.local.local"),
+        ] {
+            assert!(
+                !service_type_matches(Some("mdns"), expected, observed),
+                "{expected} must not match {observed}"
+            );
+        }
+        assert!(service_type_matches(
+            Some("ssdp"),
+            "urn:schemas-upnp-org:device:MediaRenderer:1",
+            "URN:schemas-upnp-org:device:MediaRenderer:1"
+        ));
+        assert!(!service_type_matches(
+            Some("ssdp"),
+            "urn:schemas-upnp-org:device:MediaRenderer:1",
+            "urn:schemas-upnp-org:device:MediaRenderer:1.local"
+        ));
+        assert!(!service_type_matches(None, "_ipp._tcp", "_ipp._tcp"));
+    }
+
+    #[test]
+    fn quantize_volume_request_snaps_to_declared_step_range() {
+        let data = json!({"volume_range": {"min": 0.0, "max": 64.0, "step": 2.0}});
+        let mut up = json!({"action": "set_volume", "volume": 0.30});
+        quantize_volume_request(&mut up, &data);
+        assert_eq!(up["volume"], json!(0.3125));
+
+        let mut down = json!({"action": "set_volume", "volume": 0.296});
+        quantize_volume_request(&mut down, &data);
+        assert_eq!(down["volume"], json!(0.28125));
+
+        let offset = json!({"volume_range": {"min": 10, "max": 50, "step": 4}});
+        let mut shifted = json!({"action": "set_volume", "volume": 0.26});
+        quantize_volume_request(&mut shifted, &offset);
+        assert_eq!(shifted["volume"], json!(0.3));
+
+        for bad in [
+            json!(null),
+            json!({"volume_range": {"min": 64, "max": 64, "step": 1}}),
+            json!({"volume_range": {"min": 0, "max": 64, "step": 0}}),
+            json!({"volume_range": {"min": 0, "max": 64, "step": 65}}),
+            json!({"volume_range": {"min": 0, "max": 64, "step": 1.5}}),
+            json!({"volume_range": {"min": 0, "max": 70000, "step": 1}}),
+        ] {
+            let mut req = json!({"action": "set_volume", "volume": 0.30});
+            quantize_volume_request(&mut req, &bad);
+            assert_eq!(req["volume"], json!(0.30), "{bad}");
+        }
+
+        let mut play = json!({"action": "play"});
+        quantize_volume_request(&mut play, &data);
+        assert_eq!(play, json!({"action": "play"}));
     }
 }

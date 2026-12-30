@@ -4073,6 +4073,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
     // The registry checks every driver's declared capabilities again at startup.
     for id in [
         "bambu",
+        "dlna",
         "ev",
         "sonos",
         "hvac",
@@ -10192,6 +10193,29 @@ owned_prefix = "/adapters/ha-bridge"
                 other => panic!("unexpected error for [{section}]: {other}"),
             }
         }
+    }
+
+    #[test]
+    fn side_by_side_readonly_accepts_passive_lan_plugins_and_refuses_dlna() {
+        let base = |profile: &str, body: &str| {
+            format!(
+                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"{profile}\"\ndata_dir = \"/var/lib/wrath-unit\"\nstate_db = \"/var/lib/wrath-unit/state.db\"\n{body}"
+            )
+        };
+        let passive = "\
+[integrations.thread]\nenabled = true\ndevices = [{ name = \"OTBR\", host = \"192.168.1.10\" }]\n\
+[integrations.upnp]\nenabled = true\ndevices = [{ name = \"Router\", host = \"192.168.1.1\" }]\n\
+[integrations.ipp]\nenabled = true\ndevices = [{ name = \"Printer\", host = \"192.168.1.11\" }]\n";
+        DaemonConfig::from_toml_str_with_env(&base("side_by_side_readonly", passive), secret_env_lookup)
+            .expect("thread, upnp and ipp are read-only under side_by_side_readonly");
+
+        let dlna = "[integrations.dlna]\nenabled = true\ndevices = [{ name = \"Living\", host = \"192.168.1.12\" }]\n";
+        DaemonConfig::from_toml_str_with_env(&base("standard", dlna), secret_env_lookup)
+            .expect("dlna is valid under standard");
+        let err = DaemonConfig::from_toml_str_with_env(&base("side_by_side_readonly", dlna), secret_env_lookup)
+            .expect_err("dlna must be refused under side_by_side_readonly");
+        let msg = err.to_string();
+        assert!(msg.contains("[dlna]") && msg.contains("side_by_side_readonly"), "{msg}");
     }
 
     #[test]

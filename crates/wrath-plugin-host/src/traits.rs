@@ -32,11 +32,14 @@ pub const SERVICE_TRAITS: &[&str] = &[
     "media_status",
     "notification",
     "presence",
+    "printer",
     "printer3d",
+    "router_stats",
     "sonos_control",
     "sonos_status",
     "speaker_group",
     "television",
+    "thread_router",
 ];
 
 /// Traits a plugin cannot name yet, and why.
@@ -133,7 +136,9 @@ pub(crate) fn service(name: &str) -> Option<(&'static str, Option<&'static str>)
         "detection" => ("detection@1", None),
         "doorbell_ring" => ("doorbell.ring@1", None),
         "presence" => ("presence@1", None),
+        "printer" => ("printer@1", None),
         "printer3d" => ("printer3d@1", Some("printer3d@1")),
+        "router_stats" => ("router.stats@1", None),
         "ev_charger" => ("ev_charger@1", Some("ev_charger@1")),
         "media_announce" => ("media.announce@1", Some("media.announce@1")),
         "speaker_group" => ("speaker.group@1", None),
@@ -144,6 +149,7 @@ pub(crate) fn service(name: &str) -> Option<(&'static str, Option<&'static str>)
         "media_status" => ("media.status@1", None),
         "notification" => ("notify.delivery@1", Some("notify.send.request@1")),
         "television" => ("tv@1", Some("tv.request@1")),
+        "thread_router" => ("thread.router@1", None),
         _ => return None,
     })
 }
@@ -231,5 +237,49 @@ pub fn service_schemas() -> Vec<wrath_core::Schema> {
             "sleep_discovery_mode":{"type":"string"},"level":{"type":"number","minimum":0.0,"maximum":1.0},
             "closed_captions":{"type":"boolean"},"picture_mode":{"type":"string"},"power_mode_selection":{"type":"string"},"remote_key":{"type":"string"}
         }})).with_description("Normalized television power, input and remote-key state and control"),
+        schema("thread.router@1", true, json!({"type":"object","required":["state"],"additionalProperties":false,"properties":{
+            "state":{"enum":["disabled","detached","child","router","leader"]},
+            "network_name":{"type":"string","maxLength":64},
+            "ext_pan_id":{"type":"string","maxLength":32},
+            "pan_id":{"type":"string","maxLength":16},
+            "channel":{"type":"integer","minimum":11,"maximum":26},
+            "rloc16":{"type":"string","maxLength":16},
+            "router_count":{"type":"integer","minimum":0,"maximum":64},
+            "partition_id":{"type":"integer","minimum":0,"maximum":4294967295u64},
+            "border_agent_id":{"type":"string","maxLength":64},
+            "version":{"type":"string","maxLength":128}
+        }})).with_description("Read-only OpenThread Border Router network state without credentials"),
+        schema("router.stats@1", true, json!({"type":"object","required":["connection_status"],"additionalProperties":false,"properties":{
+            "connection_status":{"type":"string","maxLength":64},
+            "connected":{"type":"boolean"},
+            "last_error":{"type":"string","maxLength":64},
+            "uptime_secs":{"type":"integer","minimum":0},
+            "external_ip":{"type":"string","maxLength":45},
+            "wan_access_type":{"type":"string","maxLength":32},
+            "physical_link_status":{"type":"string","maxLength":32},
+            "max_downstream_bps":{"type":"integer","minimum":0},
+            "max_upstream_bps":{"type":"integer","minimum":0},
+            "rx_bytes":{"type":"integer","minimum":0},
+            "tx_bytes":{"type":"integer","minimum":0},
+            "rx_packets":{"type":"integer","minimum":0},
+            "tx_packets":{"type":"integer","minimum":0},
+            "rx_bytes_per_sec":{"type":"number","minimum":0},
+            "tx_bytes_per_sec":{"type":"number","minimum":0}
+        }})).with_description("Read-only UPnP Internet Gateway Device link status and traffic counters"),
+        schema("printer@1", true, json!({"type":"object","required":["state"],"additionalProperties":false,"properties":{
+            "state":{"enum":["idle","printing","stopped"]},
+            "printer_name":{"type":"string","maxLength":128},
+            "make_and_model":{"type":"string","maxLength":128},
+            "state_reasons":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":64}},
+            "uptime_secs":{"type":"integer","minimum":0},
+            "queued_jobs":{"type":"integer","minimum":0},
+            "markers":{"type":"array","maxItems":16,"items":{"type":"object","required":["name"],"additionalProperties":false,"properties":{
+                "name":{"type":"string","maxLength":64},
+                "level_percent":{"type":"integer","minimum":0,"maximum":100},
+                "level_status":{"enum":["ok","unknown","other","some_remaining"]},
+                "type":{"type":"string","maxLength":64},
+                "color":{"type":"string","maxLength":32}
+            }}}
+        }})).with_description("Read-only IPP printer state, queue count and supply marker levels"),
     ]
 }
