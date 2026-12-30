@@ -11,11 +11,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::pure::{
     AlgebraError, CommandVerification, HttpSpec, PollAdapter, ThingDelta, ThingKey,
@@ -28,6 +29,7 @@ use wrath_core::{
 };
 
 use super::bindings::{HostBindings, PollSchedule};
+use crate::deadline::Deadline;
 use crate::health::{publish_health_quietly, HealthReport, HealthTracker};
 use super::diff::{key_from_path, DiffEngine};
 use super::egress::{build_egress_request as build_request, BaseUrl};
@@ -52,6 +54,18 @@ enum Confirmation {
     TimedOut,
     /// The adapter is shutting down, so no answer can be given.
     Aborted,
+}
+
+impl Confirmation {
+    /// The host could not read or check on a command it already sent, so how it ended is
+    /// unknown. Answers under the code every client reads as "sent but not confirmed", never
+    /// under the underlying error, which would read as "nothing changed".
+    fn unconfirmed(cause: &str) -> Self {
+        Self::Failed {
+            code: "confirmation_timeout".to_string(),
+            message: format!("command was sent but its end state could not be confirmed: {cause}"),
+        }
+    }
 }
 
 /// A published state change or the result of verifying a command. Only the host
@@ -276,8 +290,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
         let mut ticker = match &self.bindings.schedule {
             PollSchedule::Interval { period } => {
                 let period = (*period).max(Duration::from_millis(1));
-                let mut interval =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                let mut interval = tokio::time::interval_at(Instant::now() + period, period);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 Some(interval)
             }
@@ -511,8 +524,9 @@ impl<A: PollAdapter> PollInterpreter<A> {
             return;
         }
 
-        // H5: Never execute commands whose bus deadline has already expired.
-        let Some(remaining) = remaining_request_budget(request) else {
+        // H5: Never execute commands whose bus deadline has already expired. One deadline,
+        // pinned before the write, bounds both the write and the verification after it.
+        let Some(deadline) = Deadline::of(request) else {
             tracing::warn!(
                 adapter = %self.bindings.name,
                 path = %request.path,
@@ -578,9 +592,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
         };
 
         // Clamp egress timeout strictly to the remaining request deadline budget.
-        let remaining_ms = u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
+        let remaining_ms = egress_timeout_ms(deadline.remaining(Instant::now()));
         let bounded_ms = request_egress
             .timeout_ms
             .map(|ms| ms.min(remaining_ms))
@@ -612,19 +624,25 @@ impl<A: PollAdapter> PollInterpreter<A> {
             );
         }
 
-        let (next_state, deltas, payload) =
+        let (deltas, payload) =
             match self
                 .adapter
                 .decode_command_response(state, &key, response.status, &response.body)
             {
-                Ok(decoded) => decoded,
+                Ok((next_state, deltas, payload)) => {
+                    *state = next_state;
+                    (deltas, Ok(payload))
+                }
+                // The device accepted the command, so a reply that cannot be read leaves what
+                // it did unknown. No error from this point on proves that nothing changed.
+                Err(err) if !rejected => {
+                    (Vec::new(), Err(Confirmation::unconfirmed(&err.to_string())))
+                }
                 Err(err) => {
                     self.respond_error(ctx, request, algebra_code(&err), &err.to_string());
                     return;
                 }
             };
-
-        *state = next_state;
 
         let report = diff.apply(
             ctx,
@@ -649,14 +667,21 @@ impl<A: PollAdapter> PollInterpreter<A> {
         // A command that declares a verification plan is answered only by the verification:
         // an accepted command is not a performed one, so the reply to the request is whatever
         // the observed end state says — or an explicit failure when it was never observed.
-        let payload = match verification {
-            None => payload,
+        let outcome = match verification {
+            None => match payload {
+                Ok(payload) => Confirmation::Confirmed(payload),
+                Err(unread) => unread,
+            },
             Some(plan) => {
-                let outcome = self
-                    .confirm_end_state(
-                        ctx, state, &key, &plan, request, diff, shutdown, remaining, rejected,
-                    )
-                    .await;
+                let outcome = match payload {
+                    Ok(_) => {
+                        self.confirm_end_state(
+                            ctx, state, &key, &plan, request, diff, shutdown, deadline, rejected,
+                        )
+                        .await
+                    }
+                    Err(unread) => unread,
+                };
                 if let Some(observe) = self.observer {
                     let result = match &outcome {
                         Confirmation::Confirmed(_) => Ok(()),
@@ -666,24 +691,25 @@ impl<A: PollAdapter> PollInterpreter<A> {
                     };
                     observe(&request.path, PollObservation::Confirmation(result));
                 }
-                match outcome {
-                    Confirmation::Confirmed(payload) => payload,
-                    Confirmation::Failed { code, message } => {
-                        self.respond_error(ctx, request, &code, &message);
-                        return;
-                    }
-                    Confirmation::TimedOut => {
-                        self.respond_error(
-                            ctx,
-                            request,
-                            "confirmation_timeout",
-                            "command was accepted but the requested end state was never observed",
-                        );
-                        return;
-                    }
-                    Confirmation::Aborted => return,
-                }
+                outcome
             }
+        };
+        let payload = match outcome {
+            Confirmation::Confirmed(payload) => payload,
+            Confirmation::Failed { code, message } => {
+                self.respond_error(ctx, request, &code, &message);
+                return;
+            }
+            Confirmation::TimedOut => {
+                self.respond_error(
+                    ctx,
+                    request,
+                    "confirmation_timeout",
+                    "command was accepted but the requested end state was never observed",
+                );
+                return;
+            }
+            Confirmation::Aborted => return,
         };
 
         let (schema, payload) = match payload {
@@ -722,28 +748,35 @@ impl<A: PollAdapter> PollInterpreter<A> {
         request: &Event,
         diff: &mut DiffEngine,
         shutdown: &mut watch::Receiver<bool>,
-        budget: Duration,
+        deadline: Deadline,
         rejected: bool,
     ) -> Confirmation {
         let interval = Duration::from_millis(plan.interval_ms.max(1));
-        let timeout = Duration::from_millis(plan.timeout_ms).min(budget);
         let started = Instant::now();
+        // The plan's own timeout, cut short by whatever the request has left after the write.
+        let deadline = deadline.min(Deadline::after(
+            started,
+            Duration::from_millis(plan.timeout_ms),
+        ));
         let mut index: u32 = 0;
 
         loop {
             // If the decoder requests verification despite a rejection, check for an
             // already satisfied command immediately. Subsequent reads keep their cadence.
             if !rejected || index > 0 {
+                let next = deadline.min(Deadline::after(Instant::now(), interval));
                 tokio::select! {
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = next.passed() => {}
                     _ = shutdown.changed() => return Confirmation::Aborted,
                 }
             }
 
-            let elapsed = started.elapsed();
-            if elapsed >= timeout {
+            let now = Instant::now();
+            let left = deadline.remaining(now);
+            if left.is_zero() {
                 return Confirmation::TimedOut;
             }
+            let elapsed = now.saturating_duration_since(started);
 
             let mut attempt_egress = match self.build_egress_request(&plan.spec) {
                 Ok(req) => req,
@@ -753,15 +786,12 @@ impl<A: PollAdapter> PollInterpreter<A> {
                         error = %err,
                         "The hub refused to check a command at that address"
                     );
-                    return Confirmation::Failed {
-                        code: "http_spec_violation".to_string(),
-                        message: "verification request rejected by host policy".to_string(),
-                    };
+                    return Confirmation::unconfirmed(
+                        "verification request rejected by host policy",
+                    );
                 }
             };
-            let remaining_ms = u64::try_from(timeout.saturating_sub(elapsed).as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1);
+            let remaining_ms = egress_timeout_ms(left);
             attempt_egress.timeout_ms = Some(
                 attempt_egress
                     .timeout_ms
@@ -771,19 +801,18 @@ impl<A: PollAdapter> PollInterpreter<A> {
             );
 
             let response = tokio::select! {
-                res = self.egress.execute(&self.manifest, attempt_egress) => match res {
-                    Ok(response) => response,
+                res = deadline.run(self.egress.execute(&self.manifest, attempt_egress)) => match res {
+                    None => return Confirmation::TimedOut,
+                    Some(Ok(response)) => response,
                     // The final read can exhaust the confirmation budget before the next
-                    // loop check. A shorter transport timeout remains an egress failure.
-                    Err(VaultError::Timeout { timeout_ms }) if timeout_ms == remaining_ms => {
+                    // loop check. Any other failed read leaves the outcome just as unknown.
+                    Some(Err(VaultError::Timeout { timeout_ms }))
+                        if timeout_ms == remaining_ms =>
+                    {
                         return Confirmation::TimedOut;
                     }
-                    Err(err) => {
-                        let (code, message) = public_vault_error(&err);
-                        return Confirmation::Failed {
-                            code: code.to_string(),
-                            message: message.to_string(),
-                        };
+                    Some(Err(err)) => {
+                        return Confirmation::unconfirmed(public_vault_error(&err).1);
                     }
                 },
                 _ = shutdown.changed() => return Confirmation::Aborted,
@@ -802,12 +831,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                 &response.body,
             ) {
                 Ok(step) => step,
-                Err(err) => {
-                    return Confirmation::Failed {
-                        code: algebra_code(&err).to_string(),
-                        message: err.to_string(),
-                    };
-                }
+                Err(err) => return Confirmation::unconfirmed(&err.to_string()),
             };
 
             let (deltas, outcome) = match step {
@@ -1114,17 +1138,6 @@ async fn tick_optional(ticker: &mut Option<tokio::time::Interval>) {
     }
 }
 
-/// Computes remaining wall-clock budget for a `Request`, or `None` if already expired.
-pub(crate) fn remaining_request_budget(request: &Event) -> Option<Duration> {
-    let EventKind::Request { deadline_ms, .. } = request.kind else {
-        return None;
-    };
-    let delta = chrono::Duration::milliseconds(i64::try_from(deadline_ms).unwrap_or(i64::MAX));
-    let deadline = request.timestamp + delta;
-    let remaining = deadline - monotonic_utc_now();
-    remaining.to_std().ok().filter(|d| !d.is_zero())
-}
-
 /// Maps internal vault/egress errors to coarse, non-sensitive bus error codes and messages
 /// so secret names, adapter principals, resolved IPs, and upstream URLs never leak on the bus.
 fn public_vault_error(err: &VaultError) -> (&'static str, &'static str) {
@@ -1150,6 +1163,11 @@ fn public_vault_error(err: &VaultError) -> (&'static str, &'static str) {
         ),
         _ => ("egress_failed", "outbound request failed"),
     }
+}
+
+/// `left` as an egress timeout, which is never zero.
+fn egress_timeout_ms(left: Duration) -> u64 {
+    u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)
 }
 
 fn algebra_code(err: &AlgebraError) -> &'static str {
@@ -1612,9 +1630,11 @@ mod verification_tests {
     use axum::extract::State;
     use axum::routing::{get, post};
     use axum::{Json, Router};
+    use futures_util::FutureExt;
     use serde::Deserialize;
     use serde_json::{json, Value};
     use tokio::net::TcpListener;
+    use tokio::sync::watch;
     use wrath_adapter_vault::{EgressBroker, VaultStore};
     use wrath_core::{EgressRule, EventKind, Schema, SchemaName};
 
@@ -1629,6 +1649,8 @@ mod verification_tests {
     #[derive(Debug, Deserialize)]
     struct Command {
         action: String,
+        #[serde(default)]
+        unverified: bool,
     }
 
     /// A barrier whose command is only ever answered by the observation the host brings back.
@@ -1670,6 +1692,9 @@ mod verification_tests {
             _key: &ThingKey,
             cmd: &Self::Command,
         ) -> Option<CommandVerification> {
+            if cmd.unverified {
+                return None;
+            }
             Some(CommandVerification {
                 spec: HttpSpec::get("/doors"),
                 interval_ms: 20,
@@ -1697,6 +1722,11 @@ mod verification_tests {
                 .ok_or_else(|| AlgebraError::Decode {
                     message: "no door in response".to_string(),
                 })?;
+            if door == "garbled" {
+                return Err(AlgebraError::Decode {
+                    message: "garbled door".to_string(),
+                });
+            }
             let state = door["state"].as_str().unwrap_or_default().to_string();
             let delta = ThingDelta::Upsert {
                 key: key.clone(),
@@ -1892,6 +1922,131 @@ mod verification_tests {
     }
 
     #[tokio::test]
+    async fn a_check_that_fails_after_the_device_accepted_is_unconfirmed() {
+        use wrath_protocol::answer::{device_answer_words, kind_of_schema};
+
+        let (decode_fails, _) = start_server(vec![json!("garbled")]).await;
+
+        // Accepts the command, then every status read fails in transit (an endless redirect).
+        let app = Router::new()
+            .route(
+                "/doors",
+                get(|| async { axum::response::Redirect::temporary("/doors") }),
+            )
+            .route(
+                "/doors/{id}/command",
+                post(|| async { Json(json!({ "accepted": true })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let read_fails = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for (base, cause) in [
+            (decode_fails, "garbled door"),
+            (read_fails, "outbound request failed"),
+        ] {
+            let (harness, _interpreter) = mount(base).await;
+            let response = harness
+                .request_as(
+                    &wrath_core::PrincipalId::root(),
+                    "/test/doors/bay-1",
+                    SchemaName::parse("door.command@1").expect("schema"),
+                    json!({ "action": "closed" }),
+                    10_000,
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.schema, crate::interpreter::adapter_error_name());
+            assert_eq!(response.payload["code"], "confirmation_timeout");
+            let message = response.payload["message"].as_str().unwrap_or_default();
+            assert!(message.contains(cause), "the cause is kept: {message}");
+
+            let (status, words) =
+                device_answer_words(&response.payload, "Door", kind_of_schema("door.command@1"))
+                    .expect("an unconfirmed outcome");
+            assert_eq!(status, "not_confirmed");
+            assert!(!words.contains("nothing changed"), "{words}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_reply_to_an_accepted_command_is_unconfirmed() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::AtomicU16;
+        use wrath_protocol::answer::{device_answer_words, kind_of_schema};
+
+        let status = Arc::new(AtomicU16::new(200));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (reply, read) = (Arc::clone(&status), Arc::clone(&reads));
+        let app = Router::new()
+            .route(
+                "/doors",
+                get(move || {
+                    let read = Arc::clone(&read);
+                    async move {
+                        read.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "doors": [{ "id": "bay-1", "state": "closed" }] }))
+                    }
+                }),
+            )
+            .route(
+                "/doors/{id}/command",
+                post(move || {
+                    let status = StatusCode::from_u16(reply.load(Ordering::SeqCst)).unwrap();
+                    async move { (status, "<html>accepted</html>") }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (harness, _interpreter) = mount(base).await;
+        let send = |code: u16, unverified: bool| {
+            status.store(code, Ordering::SeqCst);
+            let harness = &harness;
+            async move {
+                let command = json!({ "action": "closed", "unverified": unverified });
+                let schema = SchemaName::parse("door.command@1").expect("schema");
+                let root = wrath_core::PrincipalId::root();
+                harness
+                    .request_as(&root, "/test/doors/bay-1", schema, command, 10_000)
+                    .await
+                    .expect("response")
+            }
+        };
+
+        for unverified in [false, true] {
+            for accepted in [200, 202] {
+                let response = send(accepted, unverified).await;
+                assert_eq!(response.schema, crate::interpreter::adapter_error_name());
+                assert_eq!(response.payload["code"], "confirmation_timeout");
+                let message = response.payload["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains("decode failed"),
+                    "the cause is kept: {message}"
+                );
+
+                let (kind, words) = device_answer_words(
+                    &response.payload,
+                    "Door",
+                    kind_of_schema("door.command@1"),
+                )
+                .expect("an unconfirmed outcome");
+                assert_eq!(kind, "not_confirmed");
+                assert!(!words.contains("nothing changed"), "{words}");
+            }
+
+            // A refusal is still a refusal, whatever its body.
+            let response = send(409, unverified).await;
+            assert_eq!(response.payload["code"], "unexpected_status");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn a_bus_deadline_shorter_than_the_plan_also_fails_closed() {
         let (base, _server) = start_server(vec![json!({ "id": "bay-1", "state": "closing" })]).await;
         let (harness, _interpreter) = mount(base).await;
@@ -1924,6 +2079,273 @@ mod verification_tests {
             "a truncated wait must never claim a confirmation: {}",
             response.payload
         );
+    }
+
+    /// How long a write takes on a frozen clock, and how its end state is then checked.
+    #[derive(Debug, Clone, Copy, serde::Serialize, Deserialize)]
+    struct Pace {
+        write_ms: u64,
+        interval_ms: u64,
+        timeout_ms: u64,
+    }
+
+    /// Charges each write its `write_ms` on the frozen clock and signals `written`. Its check
+    /// names an address the host refuses, so starting one shows at once and does no I/O.
+    struct PacedPoller {
+        written: tokio::sync::Notify,
+    }
+
+    impl PollAdapter for PacedPoller {
+        type State = ();
+        type Command = Pace;
+
+        fn poll_spec(&self) -> HttpSpec {
+            HttpSpec::get("/doors")
+        }
+
+        fn decode_poll(
+            &self,
+            _: &(),
+            _: u16,
+            _: &[u8],
+        ) -> Result<((), Vec<ThingDelta>), AlgebraError> {
+            Ok(((), Vec::new()))
+        }
+
+        fn encode_command(
+            &self,
+            _: &(),
+            _: &ThingKey,
+            pace: Pace,
+        ) -> Result<HttpSpec, AlgebraError> {
+            HttpSpec::post_json("/command", &pace)
+        }
+
+        fn decode_command_response(
+            &self,
+            _: &(),
+            _: &ThingKey,
+            _: u16,
+            body: &[u8],
+        ) -> Result<((), Vec<ThingDelta>, Option<Value>), AlgebraError> {
+            let pace: Pace = serde_json::from_slice(body).expect("the server echoes the pace");
+            // `advance` moves the clock on its first poll, then yields.
+            let _ = tokio::time::advance(Duration::from_millis(pace.write_ms)).now_or_never();
+            self.written.notify_one();
+            Ok(((), Vec::new(), None))
+        }
+
+        fn command_verification(
+            &self,
+            _: &(),
+            _: &ThingKey,
+            pace: &Pace,
+        ) -> Option<CommandVerification> {
+            Some(paced_plan(pace.interval_ms, pace.timeout_ms))
+        }
+    }
+
+    fn paced_plan(interval_ms: u64, timeout_ms: u64) -> CommandVerification {
+        CommandVerification {
+            spec: HttpSpec::get("//refused"),
+            interval_ms,
+            timeout_ms,
+            context: String::new(),
+        }
+    }
+
+    /// Lends its context, so a test can run commands itself.
+    struct Lender {
+        manifest: wrath_core::AdapterManifest,
+        lend: tokio::sync::mpsc::UnboundedSender<wrath_core::AdapterContext>,
+    }
+
+    #[async_trait::async_trait]
+    impl wrath_core::Adapter for Lender {
+        fn manifest(&self) -> &wrath_core::AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(
+            &self,
+            ctx: wrath_core::AdapterContext,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> Result<(), wrath_core::CoreError> {
+            let _ = self.lend.send(ctx);
+            let _ = shutdown.wait_for(|stop| *stop).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_write_and_its_verification_share_one_deadline() {
+        use super::{Confirmation, Deadline};
+
+        let ms = Duration::from_millis;
+        let app = Router::new().route(
+            "/command",
+            post(|Json(pace): Json<Value>| async { Json(pace) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let written = tokio::sync::Notify::new();
+        let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+        let interpreter = PollInterpreter::new(PacedPoller { written }, bindings(base), broker)
+            .expect("interpreter");
+        assert!(
+            interpreter
+                .build_egress_request(&paced_plan(1, 1).spec)
+                .is_err(),
+            "starting a check must be visible"
+        );
+
+        let harness = TestHarness::new();
+        let (lend, mut lent) = tokio::sync::mpsc::unbounded_channel();
+        let manifest = interpreter.manifest().clone();
+        harness
+            .mount_adapter(Arc::new(Lender { manifest, lend }))
+            .await
+            .expect("mount");
+        let ctx = lent.recv().await.expect("context");
+        interpreter.register_schemas(&ctx).expect("schemas");
+        let schema = SchemaName::parse("door.command@1").expect("schema");
+        let prefix = interpreter.bindings.owned_prefix.clone();
+        let mut diff = super::DiffEngine::new(
+            prefix.clone(),
+            [SchemaName::parse("door.state@1").expect("schema")],
+            vec![schema.clone()],
+            None,
+        );
+        diff.mount_initial(&ctx, &interpreter.bindings.initial_things)
+            .expect("mounted");
+        let commands = ctx.subscribe(
+            super::RouteFilter::new(
+                super::GrantTarget::PathGlob(super::owned_glob(&prefix).expect("glob")),
+                wrath_core::SchemaPattern::Exact(schema.clone()),
+            )
+            .with_retained(false),
+            wrath_core::DeliveryClass::Latest { capacity: 8 },
+        );
+        let (_stop, mut shutdown) = watch::channel(false);
+        let root = wrath_core::PrincipalId::root();
+        tokio::time::pause();
+
+        // (write, interval, plan timeout, when the command ends, whether a check started)
+        for (write_ms, interval_ms, timeout_ms, ends_ms, checks) in [
+            // 100 ms is left of the 1 s deadline: the wait stops there and nothing is read.
+            (900, 400, 5_000, 1_000, false),
+            (900, 100, 5_000, 1_000, false),
+            // The write outlived the deadline: no wait and no check at all.
+            (1_200, 400, 5_000, 1_200, false),
+            // Time is left: the check starts on its usual beat.
+            (500, 400, 5_000, 900, true),
+            // A plan shorter than what is left still ends on its own, counted from the write.
+            (200, 400, 300, 500, false),
+        ] {
+            let case =
+                format!("write {write_ms} ms, interval {interval_ms} ms, plan {timeout_ms} ms");
+            let pace = Pace {
+                write_ms,
+                interval_ms,
+                timeout_ms,
+            };
+            // Forget the signal left by an earlier write.
+            let _ = interpreter.adapter.written.notified().now_or_never();
+
+            // The bus waits far longer than the command is given, so its answer always arrives.
+            let mut answer = Box::pin(harness.request_as(
+                &root,
+                "/test/doors/bay-1",
+                schema.clone(),
+                serde_json::to_value(pace).expect("pace"),
+                60_000,
+            ));
+            let mut request = tokio::select! {
+                early = answer.as_mut() => panic!("{case}: not delivered: {early:?}"),
+                delivery = commands.recv() => delivery.expect("delivery").event,
+            };
+            if let EventKind::Request { deadline_ms, .. } = &mut request.kind {
+                *deadline_ms = 1_000;
+            }
+            // Stamped ahead, so no real time is charged.
+            request.timestamp += chrono::Duration::seconds(60);
+
+            // A running blocking task stops the frozen clock advancing during real I/O.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = held.recv_timeout(Duration::from_secs(20));
+            });
+            let started = tokio::time::Instant::now();
+            let mut state = ();
+            let mut run = Box::pin(interpreter.handle_command(
+                &ctx,
+                &request,
+                &mut state,
+                &mut diff,
+                &mut shutdown,
+            ));
+            let finished = tokio::select! {
+                biased;
+                () = run.as_mut() => true,
+                () = interpreter.adapter.written.notified() => false,
+            };
+            drop(release);
+            hold.await.expect("hold");
+            if !finished {
+                tokio::time::timeout(ms(30_000), run)
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: never ended"));
+            }
+            // Timers round up to the next millisecond.
+            let took = started.elapsed();
+            assert!(
+                (ms(ends_ms)..=ms(ends_ms + 5)).contains(&took),
+                "{case}: ended after {took:?}, not {ends_ms} ms"
+            );
+
+            let response = answer.await.expect("response");
+            assert_eq!(response.payload["code"], "confirmation_timeout", "{case}");
+            let message = response.payload["message"].as_str().unwrap_or_default();
+            let expected = if checks {
+                "verification request rejected by host policy"
+            } else {
+                "command was accepted but the requested end state was never observed"
+            };
+            assert!(message.contains(expected), "{case}: {message}");
+        }
+
+        // Not even the immediate check after a rejection starts once the deadline has passed.
+        let path = wrath_core::Path::new("/test/doors/bay-1").expect("path");
+        let request = wrath_core::Event::request(
+            harness.bus().paths().resolve(&path).expect("thing"),
+            path,
+            schema,
+            json!({}),
+            1_000,
+            root,
+            wrath_core::Origin::Human,
+        );
+        let key = ThingKey::new("doors/bay-1").expect("key");
+        let plan = paced_plan(400, 5_000);
+        let outcome = interpreter
+            .confirm_end_state(
+                &ctx,
+                &(),
+                &key,
+                &plan,
+                &request,
+                &mut diff,
+                &mut shutdown,
+                Deadline::after(tokio::time::Instant::now(), Duration::ZERO),
+                true,
+            )
+            .await;
+        assert!(matches!(outcome, Confirmation::TimedOut));
+        harness.shutdown();
     }
 
     #[test]

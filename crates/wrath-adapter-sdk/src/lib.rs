@@ -43,6 +43,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+mod deadline;
 #[deny(missing_docs)]
 pub mod definitions;
 pub mod error;

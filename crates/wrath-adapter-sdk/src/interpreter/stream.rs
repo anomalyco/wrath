@@ -30,7 +30,7 @@ use super::manifest::{
     adapter_ack_name, adapter_ack_schema, adapter_error_name, adapter_error_schema, build_manifest,
     owned_glob, ManifestSpec,
 };
-use super::poll::remaining_request_budget;
+use crate::deadline::remaining_request_budget;
 
 const FRAME_QUEUE: usize = 64;
 const COMMAND_QUEUE: usize = 64;

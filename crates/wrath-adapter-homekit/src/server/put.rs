@@ -339,6 +339,8 @@ impl PutBatch {
         );
         let (slot, gate) = self.permits(&event, protected).await?;
         self.check_dispatch(item, &event, protected)?;
+        // The deadline starts now, after any wait for a permit.
+        event.timestamp = wrath_adapter_sdk::wrath_core::monotonic_utc_now();
         if !protected {
             if let EventKind::Request { deadline_ms, .. } = &mut event.kind {
                 *deadline_ms = (*deadline_ms).min(self.remaining_ms());
