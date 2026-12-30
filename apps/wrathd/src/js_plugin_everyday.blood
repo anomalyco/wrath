@@ -1,0 +1,1297 @@
+namespace wrathd
+
+/// Maximum response body size accepted for a LAN `headersOnly: true` probe (4 MiB).
+priv const DM_JS_MAX_PROBE_BODY_BYTES: u64 = 4_194_304u64
+
+/// Timeout (ms) for a LAN `headersOnly: true` probe, bypassing the 500ms poll-step clamp.
+priv const DM_JS_PROBE_TIMEOUT_MS: u64 = 10_000u64
+
+/// Maps underscore everyday profile aliases to canonical dotted `@1` trait tags.
+priv fn dm_js_everyday_schema_alias(trimmed: str) -> Option<str> {
+    if trimmed == "button_press" {
+        Option<str>.Some("button.press@1")
+    } else if trimmed == "thread_router" {
+        Option<str>.Some("thread.router@1")
+    } else if trimmed == "router_stats" {
+        Option<str>.Some("router.stats@1")
+    } else if trimmed == "solar_forecast" {
+        Option<str>.Some("solar.forecast@1")
+    } else if trimmed == "carbon_intensity" {
+        Option<str>.Some("carbon.intensity@1")
+    } else if trimmed == "camera_snapshot" {
+        Option<str>.Some("camera.snapshot@1")
+    } else if trimmed == "camera_status" {
+        Option<str>.Some("camera.status@1")
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Returns true iff an observed mDNS or SSDP service type matches `spec`'s declared discovery filter
+/// after `.local` / trailing-dot / ASCII-case normalization (matching Rust `bus.rs`).
+priv fn dm_js_discovery_matches_spec(
+    spec: wrath_plugins.PluginSpec,
+    transport: str,
+    observed: str,
+) -> bool {
+    if transport == "mdns" {
+        match spec.discovery_mdns {
+            Option.Some(expected) => wrath_plugins.pl_discovery_service_type_matches("mdns", expected, observed)
+            Option.None => false
+        }
+    } else if transport == "ssdp" {
+        match spec.discovery_ssdp_st {
+            Option.Some(expected) => wrath_plugins.pl_discovery_service_type_matches("ssdp", expected, observed)
+            Option.None => false
+        }
+    } else {
+        false
+    }
+}
+
+/// Maximum queued discovery sightings retained per JS plugin instance (matching Rust `Latest { capacity: 64 }`).
+priv const DM_JS_MAX_QUEUED_EVENTS: u64 = 64u64
+
+/// Canonical bus path prefix and schema emitted by `wrath_adapters` `discovery.blood`.
+priv const DM_JS_DISCOVERY_PATH_PREFIX: str = "/services/discovery/"
+priv const DM_JS_DISCOVERY_SIGHTING: str = "discovery.sighting@1"
+
+/// Extracts `<protocol>` from a canonical `/services/discovery/<protocol>/<id>` path,
+/// requiring `<protocol>` to be `mdns` or `ssdp` and `<id>` to be a single non-empty segment.
+priv fn dm_js_discovery_path_protocol(path: str) -> Option<str> {
+    if !path.starts_with(DM_JS_DISCOVERY_PATH_PREFIX) {
+        return Option<str>.None
+    }
+    let rest: str = path[DM_JS_DISCOVERY_PATH_PREFIX.len()..path.len()].clone()
+    let Result.Ok { value: parts } = (try std.text.split_once(rest, "/")) else {
+        return Option<str>.None
+    }
+    if parts.after.len() == 0u64 || std.text.contains(parts.after, "/") {
+        return Option<str>.None
+    }
+    if parts.before == "mdns" {
+        Option<str>.Some("mdns")
+    } else if parts.before == "ssdp" {
+        Option<str>.Some("ssdp")
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Encodes a discovery sighting as `{"schema": ..., "payload": ...}` for `ctx.bus.nextCommand(ms, true)`.
+priv fn dm_js_encode_discovery_event(schema: str, payload_json: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("schema", schema)
+    let raw_payload = if std.text.trim(payload_json).len() > 0u64 { payload_json.clone() } else { "{}" }
+    try {
+        w.field_raw("payload", raw_payload)?
+    } catch {
+        std.json.Bad { .. } => w.field_str("payload", payload_json)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Pops the oldest queued discovery sighting JSON envelope from `plug`, if any.
+priv fn dm_js_pop_queued_event(mut plug: DmJsPlugin) -> Option<str> {
+    if plug.queued_events.len() == 0u64 {
+        return Option<str>.None
+    }
+    try {
+        Option<str>.Some(plug.queued_events.remove(0u64)?)
+    } catch {
+        std.NotFound { .. } => Option<str>.None
+    }
+}
+
+/// Delivers an encoded discovery sighting to a waiting `bus.nextCommand(..., true)` call or queues it
+/// with latest-64 eviction (never setting `active_cmd_cid`, since sightings are not commands).
+priv fn dm_js_enqueue_discovery_event(mut plug: DmJsPlugin, encoded: str) {
+    if plug.cmd_call_id > 0u64 && plug.cmd_include_events {
+        let wait_cid = plug.cmd_call_id
+        let cur_bytes = dm_js_inbox_bytes(plug.pending_inbox)
+        let est = std.u64.saturating_add(dm_js_reply_ok_envelope_bytes(wait_cid), encoded.len())
+        if std.u64.saturating_add(cur_bytes, est) <= DM_JS_MAX_REPLY_BYTES_PER_POLL {
+            let reply = dm_js_reply_ok_raw(wait_cid, encoded)
+            if std.u64.saturating_add(cur_bytes, reply.len()) <= DM_JS_MAX_REPLY_BYTES_PER_POLL {
+                plug.pending_inbox.push(move reply)
+                plug.cmd_call_id = 0u64
+                plug.cmd_deadline_ns = 0i64
+                plug.cmd_include_events = false
+                return
+            }
+        }
+    }
+    while plug.queued_events.len() >= DM_JS_MAX_QUEUED_EVENTS {
+        let _ = dm_js_pop_queued_event(mut plug)
+    }
+    plug.queued_events.push(encoded.clone())
+}
+
+/// Routes a `discovery.sighting@1` fact emitted by the discovery adapter at
+/// `/services/discovery/<protocol>/<id>` to every active JS plugin whose `discovery_mdns` or
+/// `discovery_ssdp_st` matches after normalization.
+priv fn dm_js_route_discovery_fact(
+    mut state: DaemonState,
+    source_id: str,
+    path: str,
+    schema: str,
+    payload_json: str,
+) {
+    if state.js_plugins.len() == 0u64 {
+        return
+    }
+    if schema != DM_JS_DISCOVERY_SIGHTING {
+        return
+    }
+    if source_id != "discovery" && source_id != "/adapters/discovery" {
+        return
+    }
+    let Option.Some(path_proto) = dm_js_discovery_path_protocol(path) else {
+        return
+    }
+    let doc = match (try std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return
+    }
+    let Option.Some(pv) = dm_json_get_opt(doc, "protocol") else { return }
+    let std.json.Value.Str { value: protocol } = pv else { return }
+    if protocol != path_proto {
+        return
+    }
+    let Option.Some(sv) = dm_json_get_opt(doc, "service_type") else { return }
+    let std.json.Value.Str { value: service_type } = sv else { return }
+    let encoded: str = ""
+    for i in 0u64..state.js_plugins.len() {
+        let pid = state.js_plugins[i].instance.plugin_id.clone()
+        if state.js_plugins[i].disabled || dm_js_is_disabled_or_removed(state, pid) {
+            continue
+        }
+        let matched: bool = match dm_js_parse_plugin_spec(state.js_plugins[i]) {
+            Option.Some(sp) => dm_js_discovery_matches_spec(sp, protocol, service_type)
+            Option.None => false
+        }
+        if matched {
+            if encoded.len() == 0u64 {
+                encoded = dm_js_encode_discovery_event(schema, payload_json)
+            }
+            dm_js_enqueue_discovery_event(mut state.js_plugins[i], encoded)
+        }
+    }
+}
+
+/// Returns true iff `id` is one of the 6 read-only bundled everyday JS integrations.
+priv fn dm_js_is_readonly_everyday_plugin(id: str) -> bool {
+    let cid = dm_canonical_integration_id(id)
+    cid == "thread"
+        || cid == "upnp"
+        || cid == "ipp"
+        || cid == "forecast-solar"
+        || cid == "electricity-maps"
+        || cid == "generic-camera"
+}
+
+/// Returns true iff `id` may boot while `side_by_side_readonly` is active (never in `--shadow`).
+priv fn dm_js_allowed_in_readonly_mode(state: DaemonState, id: str) -> bool {
+    !state.config.shadow
+        && state.config.safety_profile == "side_by_side_readonly"
+        && dm_js_is_readonly_everyday_plugin(id)
+}
+
+/// Reads a header value case-insensitively from `args.headers` JSON object.
+priv fn dm_js_args_header_ci(args: std.json.Value, name: str) -> Option<str> {
+    let Option.Some(hv) = dm_json_get_opt(args, "headers") else { return Option<str>.None }
+    let std.json.Value.Object { keys, values } = hv else { return Option<str>.None }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let ks: [str] = keys.slice(0u64, n)
+    let vs: [std.json.Value] = values.slice(0u64, n)
+    for i in 0u64..n {
+        if std.text.eq_ignore_ascii_case(ks[i], name) {
+            if vs[i] is std.json.Value.Str { value } {
+                return Option<str>.Some(value.clone())
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true iff a `POST` request from `upnp` or `ipp` is a strictly read-only polling call
+/// (UPnP `Get*` WAN status/counter SOAP action, or IPP `Get-Printer-Attributes` op `0x000b`).
+priv fn dm_js_is_readonly_poll_post(
+    plugin_id: str,
+    method: wrath_net.NetMethod,
+    args: std.json.Value,
+) -> bool {
+    if method != wrath_net.NetMethod.Post {
+        return false
+    }
+    if plugin_id == "upnp" {
+        let Option.Some(raw_sa) = dm_js_args_header_ci(args, "soapaction") else {
+            return false
+        }
+        let sa = std.text.trim(raw_sa)
+        while sa.len() > 0u64 && sa.byte(sa.len() - 1u64) == '"' {
+            sa = sa[0u64..(sa.len() - 1u64)].clone()
+        }
+        return sa.ends_with("#GetStatusInfo")
+            || sa.ends_with("#GetExternalIPAddress")
+            || sa.ends_with("#GetCommonLinkProperties")
+            || sa.ends_with("#GetTotalBytesReceived")
+            || sa.ends_with("#GetTotalBytesSent")
+            || sa.ends_with("#GetTotalPacketsReceived")
+            || sa.ends_with("#GetTotalPacketsSent")
+    }
+    if plugin_id == "ipp" {
+        let Option.Some(raw_ct) = dm_js_args_header_ci(args, "content-type") else {
+            return false
+        }
+        let ct = std.text.ascii_lower_str(std.text.trim(raw_ct))
+        if !ct.starts_with("application/ipp") {
+            return false
+        }
+        let enc = std.text.trim(dm_js_obj_str(args, "bodyEncoding", ""))
+        if enc != "base64" {
+            return false
+        }
+        let Option.Some(bv) = dm_json_get_opt(args, "body") else { return false }
+        let std.json.Value.Str { value: b64 } = bv else { return false }
+        let dec_res: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)
+        let Result.Ok { value: bytes } = dec_res else { return false }
+        // RFC 8010/8011: bytes [0..2] version, bytes [2..4] operation-id (0x000b = Get-Printer-Attributes).
+        return bytes.len() >= 8u64 && bytes[2u64] == 0x00u8 && bytes[3u64] == 0x0bu8
+    }
+    false
+}
+
+/// Extracts the outbound HTTP request body and whether `Content-Type: application/json` should be
+/// defaulted. Base64-decodes `args.body` when `args.bodyEncoding == "base64"`.
+priv fn dm_js_extract_http_body(args: std.json.Value) -> Result<(Vec<u8>, bool), str> {
+    if dm_json_get_opt(args, "json") is Option.Some(jv) {
+        let enc = std.json.encode<std.json.Value>(jv)
+        return Result<(Vec<u8>, bool), str>.Ok { value: (std.bytes.of_str(enc), true) }
+    }
+    let body_enc = std.text.trim(dm_js_obj_str(args, "bodyEncoding", ""))
+    let Option.Some(bv) = dm_json_get_opt(args, "body") else {
+        return Result<(Vec<u8>, bool), str>.Ok { value: (Vec.new<u8>(), false) }
+    }
+    match bv {
+        std.json.Value.Null => Result<(Vec<u8>, bool), str>.Ok { value: (Vec.new<u8>(), false) }
+        std.json.Value.Str { value } => {
+            if body_enc == "base64" {
+                let dec_res: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(value, std.enc.Base64.Standard)
+                match move dec_res {
+                    Result.Ok { value: raw } => Result<(Vec<u8>, bool), str>.Ok { value: (move raw, false) }
+                    Result.Err { .. } => Result<(Vec<u8>, bool), str>.Err { error: "invalid base64 HTTP request body" }
+                }
+            } else if body_enc.len() > 0u64 {
+                Result<(Vec<u8>, bool), str>.Err { error: "unsupported HTTP bodyEncoding '$body_enc'" }
+            } else {
+                Result<(Vec<u8>, bool), str>.Ok { value: (std.bytes.of_str(value), false) }
+            }
+        }
+        std.json.Value.Bool { .. }
+        | std.json.Value.Number { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => {
+            if body_enc.len() > 0u64 {
+                return Result<(Vec<u8>, bool), str>.Err { error: "bodyEncoding requires a string body" }
+            }
+            let enc = std.json.encode<std.json.Value>(bv)
+            Result<(Vec<u8>, bool), str>.Ok { value: (std.bytes.of_str(enc), true) }
+        }
+    }
+}
+
+/// Returns true iff a plugin's HTTP auth or raw spec declares body-level auth/signing.
+priv fn dm_js_has_body_auth(auth_json_opt: Option<str>, raw_spec_json: str) -> bool {
+    if auth_json_opt is Option.Some(raw_aj) {
+        let t = std.text.trim(raw_aj)
+        if t.len() > 0u64 && t != "{}" {
+            if (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) is Result.Ok { value: av } {
+                let sc = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "scheme", "")))
+                if sc == "body" || sc == "body_auth" || sc == "hmac" || sc == "hmacsha256" {
+                    return true
+                }
+            }
+        }
+    }
+    if std.text.contains(raw_spec_json, "\"bodyAuth\"") || std.text.contains(raw_spec_json, "\"body_auth\"") {
+        return true
+    }
+    false
+}
+
+/// Validates `args.headersOnly`: `true` is permitted strictly on `LanHttp` `GET` without body auth.
+priv fn dm_js_parse_headers_only(
+    args: std.json.Value,
+    method: wrath_net.NetMethod,
+    http_tr: wrath_plugins.PluginTransport,
+    auth_json_opt: Option<str>,
+    raw_spec_json: str,
+) -> Result<bool, str> {
+    let Option.Some(hv) = dm_json_get_opt(args, "headersOnly") else {
+        return Result<bool, str>.Ok { value: false }
+    }
+    match hv {
+        std.json.Value.Null => Result<bool, str>.Ok { value: false }
+        std.json.Value.Bool { value } => {
+            if !value {
+                return Result<bool, str>.Ok { value: false }
+            }
+            if method == wrath_net.NetMethod.Get
+                && http_tr == wrath_plugins.PluginTransport.LanHttp
+                && !dm_js_has_body_auth(auth_json_opt, raw_spec_json)
+            {
+                Result<bool, str>.Ok { value: true }
+            } else {
+                Result<bool, str>.Err { error: "headersOnly needs a plain GET to a local device" }
+            }
+        }
+        std.json.Value.Number { .. }
+        | std.json.Value.Str { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => {
+            Result<bool, str>.Err { error: "headersOnly needs a plain GET to a local device" }
+        }
+    }
+}
+
+/// Computes `(timeout_ms, max_response_bytes)` for `http.fetch`, widening `headersOnly` LAN probes
+/// to 10s and 4 MiB while keeping normal fetches clamped to the poll budget.
+priv fn dm_js_http_limits(
+    args: std.json.Value,
+    headers_only: bool,
+    rem_wait_ms: u64,
+    max_reply_bytes: u64,
+    env_bytes: u64,
+) -> (u64, u64) {
+    if headers_only {
+        return (DM_JS_PROBE_TIMEOUT_MS, DM_JS_MAX_PROBE_BODY_BYTES)
+    }
+    let cap_ms: u64 = std.num.min<u64>(DM_JS_POLL_BUDGET_MS, rem_wait_ms)
+    let req_timeout_ms: u64 = match dm_js_obj_u64(args, "timeoutMs") {
+        Option.Some(t) => {
+            if t == 0u64 {
+                DM_JS_DEFAULT_HTTP_TIMEOUT_MS
+            } else if t > DM_JS_MAX_HTTP_TIMEOUT_MS {
+                DM_JS_MAX_HTTP_TIMEOUT_MS
+            } else {
+                t
+            }
+        }
+        Option.None => DM_JS_DEFAULT_HTTP_TIMEOUT_MS
+    }
+    let timeout_ms: u64 = std.num.min<u64>(req_timeout_ms, cap_ms)
+    let max_resp: u64 = std.num.min<u64>(wrath_net.NET_DEFAULT_MAX_BODY_BYTES, max_reply_bytes - env_bytes)
+    (timeout_ms, max_resp)
+}
+
+/// Executes a JS plugin `http.fetch` request with optional single same-origin RFC 7616 Digest 401 retry
+/// and clears `resp.body` before returning when `headers_only` is true.
+priv fn dm_js_execute_http_fetch_req(
+    state: DaemonState,
+    plug: DmJsPlugin,
+    plugin_id: str,
+    mut net_req: wrath_net.NetRequest,
+    http_policy: wrath_sdk.EgressPolicy,
+    tls_opts: wrath_net.TlsRequestOpts,
+    had_caller_auth: bool,
+    headers_only: bool,
+) -> Result<wrath_net.NetResponse, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    let digest_creds: Option<(str, str)> = if had_caller_auth {
+        Option<(str, str)>.None
+    } else {
+        let eff_auth = dm_js_effective_http_auth_json(state.vault, plug, plugin_id, net_req.scheme, net_req.host, net_req.port)
+        match dm_js_resolve_digest_creds(state.broker, state.vault, plugin_id, eff_auth, net_req.scheme, net_req.host, net_req.port) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+        }
+    }
+    let res = dm_http_execute_with_digest_retry(mut net_req, http_policy, tls_opts, move digest_creds)
+    match move res {
+        Result.Ok { value: resp_raw } => {
+            let resp = resp_raw
+            if headers_only {
+                resp.body = Vec.new<u8>()
+            }
+            Result<wrath_net.NetResponse, str>.Ok { value: move resp }
+        }
+        Result.Err { error } => Result<wrath_net.NetResponse, str>.Err { error: std.text.show(error) }
+    }
+}
+
+/// Encodes the refusal payload for `bus.refuse`, preserving `unsupported_capability` parity with Rust.
+priv fn dm_js_encode_refuse_payload(args: std.json.Value) -> str {
+    let reason = std.text.trim(dm_js_obj_str(args, "reason", ""))
+    let code_arg = std.text.trim(dm_js_obj_str(args, "code", ""))
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    if reason == "unsupported_capability" || code_arg == "unsupported_capability" {
+        w.field_str("code", "unsupported_capability")
+        w.field_str("error", "unsupported_capability")
+        w.field_str("message", "The device does not support this command")
+    } else {
+        let msg = if reason.len() > 0u64 { move reason } else { "command refused by plugin" }
+        w.field_str("error", "refused")
+        w.field_str("message", msg)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Emits a validated JS plugin fact and, when no explicit `correlationId` was passed, confirms and
+/// clears `plug.active_cmd_cid` if the emitted fact matches the active pending command's path and
+/// schema family (matching Rust `bus.rs::emit` for plugins such as `wake-on-lan` and `dlna`).
+priv fn dm_js_finish_emit(
+    mut state: DaemonState,
+    mut plug: DmJsPlugin,
+    call_id: u64,
+    plugin_id: str,
+    parsed_path: wrath_core.ThingPath,
+    parsed_schema: wrath_core.SchemaName,
+    schema_tag: str,
+    payload_json: str,
+    args: std.json.Value,
+    now_ns: i64,
+) {
+    let cid1 = std.text.trim(dm_js_obj_str(args, "correlation_id", ""))
+    let explicit_cid = if cid1.len() > 0u64 { move cid1 } else { std.text.trim(dm_js_obj_str(args, "correlationId", "")) }
+    let confirm_active = explicit_cid.len() == 0u64 && plug.active_cmd_cid.len() > 0u64
+    let raw_cid = if confirm_active { plug.active_cmd_cid.clone() } else { move explicit_cid }
+    match (try dm_emit_js_fact(mut state, plugin_id, parsed_path, parsed_schema, schema_tag, payload_json, raw_cid, now_ns)) {
+        Result.Ok { .. } => {
+            if confirm_active {
+                let cid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(raw_cid)
+                if cid_res is Result.Ok { value: cid_u } {
+                    let corr = wrath_core.CorrelationId { id: cid_u }
+                    let eff_now = if now_ns > state.api.kernel.clock.last_ns { now_ns } else { state.api.kernel.clock.last_ns }
+                    let matched = match state.api.kernel.pending_requests.get_cloned(corr) {
+                        Option.Some(req) => req.deadline_ns > eff_now
+                            && req.target_path == parsed_path
+                            && dm_schema_base_family(wrath_core.schema_name_text(req.schema)) == dm_schema_base_family(schema_tag)
+                            && dm_adapter_owns_pending(state, plugin_id, req)
+                        Option.None => false
+                    }
+                    if matched {
+                        let cid_canon = wrath_core.uuid_to_canonical(cid_u)
+                        dm_record_adapter_response(mut state, plugin_id, cid_canon, true, payload_json, now_ns)
+                        plug.active_cmd_cid = ""
+                    }
+                }
+            }
+            plug.pending_inbox.push(dm_js_reply_ok_raw(call_id, "true"))
+        }
+        Result.Err { error } => plug.pending_inbox.push(dm_js_reply_err(call_id, std.text.show(error)))
+    }
+}
+
+/// Returns true iff `vault` contains a secret slot owned by `generic-camera` for logical key `key`.
+priv fn dm_js_camera_vault_has_key(vault: wrath_vault.VaultSnapshot, key: str) -> bool {
+    let slot = dm_js_vault_ref_for_secret_field(vault, DM_CAMERA_PLUGIN_ID, key)
+    dm_vault_has_key(vault, slot) && dm_vault_slot_owned_by(vault, slot, DM_CAMERA_PLUGIN_ID)
+}
+
+/// Returns true iff `row` has a fresh plaintext password in `settings_json` or an owned slot in `state.vault`.
+priv fn dm_js_camera_row_has_password(
+    state: DaemonState,
+    row: std.json.Value,
+    doc: std.json.Value,
+    single_row: bool,
+) -> bool {
+    if dm_ev_has_fresh_password(row, "password") {
+        return true
+    }
+    if dm_camera_password_key(row) is Option.Some(pw_key) {
+        if dm_js_camera_vault_has_key(state.vault, pw_key) || dm_ev_has_fresh_password(doc, pw_key) {
+            return true
+        }
+    }
+    single_row
+        && dm_js_camera_vault_has_key(state.vault, "password")
+        && dm_js_camera_legacy_prior_route_ok(state, row)
+}
+
+/// Returns true iff `row` is named and any previously recorded `generic-camera` configuration
+/// establishes the same single-camera slug and route (blocking legacy top-level `password` reuse
+/// across a changed route, removed row, or multi-row shrink). On initial boot with no prior record,
+/// the persisted single-camera configuration itself is the starting route.
+priv fn dm_js_camera_legacy_prior_route_ok(state: DaemonState, row: std.json.Value) -> bool {
+    let Option.Some(slot) = dm_camera_password_key(row) else {
+        return false
+    }
+    let Option.Some(prev) = state.api.integrations.get_cloned(DM_CAMERA_PLUGIN_ID) else {
+        return true
+    }
+    let prev_doc = match (try std.json.decode_value_bytes(prev.settings_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return false
+    }
+    dm_camera_has_matching_prior_route(prev_doc, row, slot, true)
+}
+
+/// Builds the typed `spec` factory parameter JSON for one everyday plugin device row (or `None` if not applicable).
+priv fn dm_js_everyday_spec_params_for_row(
+    plugin_id: str,
+    row: std.json.Value,
+    authenticated: bool,
+) -> Option<str> {
+    let w: std.json.Writer = std.json.Writer.new()
+    if plugin_id == "thread" {
+        let Option.Some(port) = dm_ev_row_port_opt(row, 8081u64) else { return Option<str>.None }
+        w.begin_object()
+        w.field_u64("port", port)
+        w.end_object()
+        return Option<str>.Some(w.finish())
+    }
+    if plugin_id == "upnp" {
+        let Option.Some(port) = dm_ev_row_port_opt(row, 5000u64) else { return Option<str>.None }
+        w.begin_object()
+        w.field_u64("port", port)
+        w.end_object()
+        return Option<str>.Some(w.finish())
+    }
+    if plugin_id == "ipp" {
+        let Option.Some(port) = dm_ev_row_port_opt(row, 631u64) else { return Option<str>.None }
+        let tls = dm_js_obj_bool(row, "tls", false)
+        w.begin_object()
+        w.field_u64("port", port)
+        w.field_bool("tls", tls)
+        w.end_object()
+        return Option<str>.Some(w.finish())
+    }
+    if plugin_id == "dlna" {
+        let Option.Some(port) = dm_ev_row_port_opt(row, 8200u64) else { return Option<str>.None }
+        w.begin_object()
+        w.field_u64("port", port)
+        w.end_object()
+        return Option<str>.Some(w.finish())
+    }
+    if plugin_id == DM_CAMERA_PLUGIN_ID {
+        let tls = dm_js_obj_bool(row, "tls", false)
+        let def_port: u64 = if tls { 443u64 } else { 80u64 }
+        let Option.Some(port) = dm_ev_row_port_opt(row, def_port) else { return Option<str>.None }
+        w.begin_object()
+        w.field_u64("port", port)
+        w.field_bool("tls", tls)
+        if authenticated {
+            let auth_raw = std.text.trim(dm_js_obj_str(row, "auth", "digest"))
+            let auth = if auth_raw.len() > 0u64 { move auth_raw } else { "digest" }
+            let user = dm_js_obj_str(row, "username", "")
+            w.field_str("auth", auth)
+            w.field_str("user", user)
+        } else {
+            w.field_str("auth", "")
+        }
+        w.end_object()
+        return Option<str>.Some(w.finish())
+    }
+    if plugin_id == "wake-on-lan" {
+        let Option.Some(port) = dm_ev_row_port_opt(row, 40000u64) else { return Option<str>.None }
+        w.begin_object()
+        w.field_u64("port", port)
+        w.end_object()
+        return Option<str>.Some(w.finish())
+    }
+    Option<str>.None
+}
+
+/// Computes `spec_params_json` for `pl_js_start_with_spec_params`, keeping non-everyday plugins unchanged.
+priv fn dm_js_everyday_spec_params(
+    state: DaemonState,
+    plugin_id: str,
+    settings_json: str,
+    eff_settings: str,
+) -> str {
+    let is_ev = plugin_id == "thread"
+        || plugin_id == "upnp"
+        || plugin_id == "ipp"
+        || plugin_id == "dlna"
+        || plugin_id == DM_CAMERA_PLUGIN_ID
+        || plugin_id == "wake-on-lan"
+    if !is_ev {
+        return eff_settings.clone()
+    }
+    let doc = match (try std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => std.json.Value.Null
+    }
+    if plugin_id == "wake-on-lan" {
+        return match dm_js_everyday_spec_params_for_row(plugin_id, doc, false) {
+            Option.Some(s) => s
+            Option.None => "{}"
+        }
+    }
+    if dm_json_get_opt(doc, "devices") is Option.Some(dv) {
+        if dv is std.json.Value.List { items } {
+            if items.len() > 0u64 {
+                let els: [std.json.Value] = items.slice(0u64, items.len())
+                let row = els[0u64]
+                let authed = plugin_id == DM_CAMERA_PLUGIN_ID
+                    && dm_js_camera_row_has_password(state, row, doc, items.len() == 1u64)
+                if dm_js_everyday_spec_params_for_row(plugin_id, row, authed) is Option.Some(s) {
+                    return s
+                }
+            }
+        }
+    }
+    match dm_js_everyday_spec_params_for_row(plugin_id, std.json.Value.Null, false) {
+        Option.Some(s) => s
+        Option.None => "{}"
+    }
+}
+
+/// Resolves the effective `http_auth_json` for a request to `(scheme, host, port)`, mapping
+/// `generic-camera` requests to the matching row's host-bound `devices.<slug>.password` credential.
+priv fn dm_js_effective_http_auth_json(
+    vault: wrath_vault.VaultSnapshot,
+    plug: DmJsPlugin,
+    plugin_id: str,
+    scheme: str,
+    host: str,
+    port: u16,
+) -> Option<str> {
+    if plugin_id != DM_CAMERA_PLUGIN_ID {
+        return match plug.http_auth_json {
+            Option.Some(s) => Option<str>.Some(s.clone())
+            Option.None => Option<str>.None
+        }
+    }
+    let doc = match (try std.json.decode_value_bytes(plug.non_secret_settings_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Option<str>.None
+    }
+    let Option.Some(dv) = dm_json_get_opt(doc, "devices") else { return Option<str>.None }
+    let std.json.Value.List { items } = dv else { return Option<str>.None }
+    let els: [std.json.Value] = items.slice(0u64, items.len())
+    let want_tls = std.text.eq_ignore_ascii_case(scheme, "https")
+    for i in 0u64..els.len() {
+        let row = els[i]
+        let rh = std.text.trim(dm_js_obj_str(row, "host", ""))
+        let rtls = dm_js_obj_bool(row, "tls", false)
+        let def_p: u64 = if rtls { 443u64 } else { 80u64 }
+        let Option.Some(rp) = dm_ev_row_port_opt(row, def_p) else { continue }
+        if rh == host && rtls == want_tls && rp == port.to_u64() {
+            let sec_opt: Option<str> = match dm_camera_password_key(row) {
+                Option.Some(pk) => {
+                    if dm_js_camera_vault_has_key(vault, pk) {
+                        Option<str>.Some(move pk)
+                    } else if els.len() == 1u64 && !plug.multi_row && dm_js_camera_vault_has_key(vault, "password") {
+                        Option<str>.Some("password")
+                    } else {
+                        Option<str>.None
+                    }
+                }
+                Option.None => Option<str>.None
+            }
+            let Option.Some(sec_key) = sec_opt else { return Option<str>.None }
+            let auth_raw = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(row, "auth", "digest")))
+            let auth = if auth_raw.len() > 0u64 { move auth_raw } else { "digest" }
+            let user = dm_js_obj_str(row, "username", "")
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("scheme", auth)
+            w.field_str("user", user)
+            w.field_str("secret", sec_key)
+            w.end_object()
+            return Option<str>.Some(w.finish())
+        }
+    }
+    Option<str>.None
+}
+
+/// Removes all `state.broker.rules` entries owned by `generic-camera` so stopped,
+/// removed, or failed-to-boot camera rows never retain stale egress authorization.
+priv fn dm_js_clear_camera_broker_rules(mut state: DaemonState) {
+    let empty: Vec<wrath_vault.BrokerRule> = Vec.new<wrath_vault.BrokerRule>()
+    let old = std.mem.replace<Vec<wrath_vault.BrokerRule>>(mut state.broker.rules, move empty)
+    for i in 0u64..old.len() {
+        if old[i].owner_adapter == DM_CAMERA_PLUGIN_ID {
+            continue
+        }
+        state.broker.rules.push(old[i].clone())
+    }
+}
+
+/// Registers broker rules for a booted JS plugin, binding each `generic-camera` row's
+/// `devices.<slug>.password` strictly to that row's own `host` and TLS choice.
+priv fn dm_js_register_plugin_broker_rules(
+    mut state: DaemonState,
+    plugin_id: str,
+    spec: wrath_plugins.PluginSpec,
+    transport_rules: Vec<wrath_plugins.PluginTransportRule>,
+    default_tls: bool,
+    transport: wrath_plugins.PluginTransport,
+    eff_settings: str,
+) {
+    if plugin_id != DM_CAMERA_PLUGIN_ID {
+        dm_js_register_spec_broker_rules(mut state, plugin_id, spec, transport_rules, default_tls, transport, eff_settings)
+        return
+    }
+    dm_js_clear_camera_broker_rules(mut state)
+    let doc = match (try std.json.decode_value_bytes(eff_settings, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return
+    }
+    let Option.Some(dv) = dm_json_get_opt(doc, "devices") else { return }
+    let std.json.Value.List { items } = dv else { return }
+    let els: [std.json.Value] = items.slice(0u64, items.len())
+    for i in 0u64..els.len() {
+        let row = els[i]
+        let host = std.text.trim(dm_js_obj_str(row, "host", ""))
+        if host.len() == 0u64 || dm_js_is_blocked_metadata_host(host) { continue }
+        let allow_http = !dm_js_obj_bool(row, "tls", false)
+        if dm_camera_password_key(row) is Option.Some(pk) {
+            if dm_js_camera_vault_has_key(state.vault, pk) {
+                let slot = dm_js_vault_ref_for_secret_field(state.vault, DM_CAMERA_PLUGIN_ID, pk)
+                dm_remove_broker_rules_for_slot(mut state, DM_CAMERA_PLUGIN_ID, slot)
+                dm_add_broker_rule_for_owner(mut state, DM_CAMERA_PLUGIN_ID, slot, host, allow_http)
+            } else if els.len() == 1u64
+                && dm_js_camera_vault_has_key(state.vault, "password")
+                && dm_js_camera_legacy_prior_route_ok(state, row)
+            {
+                let slot = dm_js_vault_ref_for_secret_field(state.vault, DM_CAMERA_PLUGIN_ID, "password")
+                dm_remove_broker_rules_for_slot(mut state, DM_CAMERA_PLUGIN_ID, slot)
+                dm_add_broker_rule_for_owner(mut state, DM_CAMERA_PLUGIN_ID, slot, host, allow_http)
+            }
+        }
+    }
+}
+
+/// Lifts `devices[i].password` on `generic-camera` admin submissions into top-level
+/// `devices.<slug>.password` entries so `dm_extract_integration_secrets` seals each camera's
+/// password into its own vault slot and strips it from `devices[i]`.
+priv fn dm_js_everyday_lift_row_secrets(id: str, values_json: str) -> str {
+    if dm_canonical_integration_id(id) != DM_CAMERA_PLUGIN_ID {
+        return values_json.clone()
+    }
+    let doc = match (try std.json.decode_value_bytes(values_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return values_json.clone()
+    }
+    let std.json.Value.Object { keys, values } = doc else {
+        return values_json.clone()
+    }
+    let lifted_k: Vec<str> = Vec.new<str>()
+    let lifted_v: Vec<str> = Vec.new<str>()
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    let n = std.num.min<u64>(keys.len(), values.len())
+    let ks: [str] = keys.slice(0u64, n)
+    let vs: [std.json.Value] = values.slice(0u64, n)
+    for i in 0u64..n {
+        let k = ks[i]
+        let v = vs[i]
+        if k == "devices" && (v is std.json.Value.List { .. }) {
+            let std.json.Value.List { items } = v else { continue }
+            let els: [std.json.Value] = items.slice(0u64, items.len())
+            w.key("devices")
+            w.begin_array()
+            for ri in 0u64..els.len() {
+                let row = els[ri]
+                if row is std.json.Value.Object { keys: rks, values: rvs } {
+                    let pk_opt = dm_camera_password_key(row)
+                    let rn = std.num.min<u64>(rks.len(), rvs.len())
+                    let rk_s: [str] = rks.slice(0u64, rn)
+                    let rv_s: [std.json.Value] = rvs.slice(0u64, rn)
+                    w.begin_object()
+                    for fi in 0u64..rn {
+                        if rk_s[fi] == "password" {
+                            if pk_opt is Option.Some(pk) {
+                                if rv_s[fi] is std.json.Value.Str { value: pw } {
+                                    lifted_k.push(pk.clone())
+                                    lifted_v.push(pw.clone())
+                                }
+                            }
+                        } else {
+                            dm_write_field_raw_or_null(mut w, rk_s[fi], std.json.encode<std.json.Value>(rv_s[fi]))
+                        }
+                    }
+                    w.end_object()
+                } else {
+                    let empty_s: std.BTreeSet<str> = std.BTreeSet.new<str>()
+                    dm_write_sanitized_json_val(mut w, row, empty_s)
+                }
+            }
+            w.end_array()
+        } else {
+            dm_write_field_raw_or_null(mut w, k, std.json.encode<std.json.Value>(v))
+        }
+    }
+    for li in 0u64..lifted_k.len() {
+        w.field_str(lifted_k[li], lifted_v[li])
+    }
+    loop {
+        match lifted_v.try_pop() {
+            Option.Some { value: s } => std.text.zeroize(mut s)
+            Option.None => break
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Planned single-VM startup inputs for one JS plugin (or one device row of a per-device plugin).
+priv struct DmJsRowPlan {
+    instance_key: str
+    row_eff_settings: str
+    row_clean_settings: str
+    spec_params: str
+    multi_row: bool
+}
+
+/// Returns true iff `plugin_id` spawns one parameterized JS runtime instance per `devices` row.
+priv fn dm_js_is_per_device_everyday_plugin(plugin_id: str) -> bool {
+    let cid = dm_canonical_integration_id(plugin_id)
+    cid == "thread"
+        || cid == "upnp"
+        || cid == "ipp"
+        || cid == "dlna"
+        || cid == DM_CAMERA_PLUGIN_ID
+}
+
+/// Returns true iff `plugin_id` is disabled/removed or every running instance of it is disabled.
+priv fn dm_js_all_instances_disabled(state: DaemonState, plugin_id: str) -> bool {
+    if dm_js_is_disabled_or_removed(state, plugin_id) {
+        return true
+    }
+    let cid = dm_canonical_integration_id(plugin_id)
+    for i in 0u64..state.js_plugins.len() {
+        let pid = state.js_plugins[i].instance.plugin_id
+        if (pid == plugin_id || pid == cid) && !state.js_plugins[i].disabled {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the trailing path segment of `dev_id` (after the last `'/'`), or `dev_id` if flat.
+priv fn dm_js_device_id_tail(dev_id: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..dev_id.len() {
+        if dev_id.byte(i) == '/' {
+            start = i + 1u64
+        }
+    }
+    dev_id[start..dev_id.len()].clone()
+}
+
+/// Selects the active `state.js_plugins` index that owns `dev_id` for `plugin_id`, preferring an
+/// instance that mounted `dev_id`, then matching `instance_key`, then the first active instance.
+priv fn dm_js_find_command_index(state: DaemonState, plugin_id: str, dev_id: str) -> Option<u64> {
+    let cid = dm_canonical_integration_id(plugin_id)
+    let first_active: Option<u64> = Option<u64>.None
+    for i in 0u64..state.js_plugins.len() {
+        let pid = state.js_plugins[i].instance.plugin_id
+        if (pid != plugin_id && pid != cid) || state.js_plugins[i].disabled {
+            continue
+        }
+        if first_active is Option.None {
+            first_active = Option<u64>.Some(i)
+        }
+        if dm_vec_contains_str(state.js_plugins[i].mounted_devices, dev_id) {
+            return Option<u64>.Some(i)
+        }
+    }
+    let tail = dm_js_device_id_tail(dev_id)
+    let want_full = "${cid}#${dev_id}"
+    let want_tail = "${cid}#${tail}"
+    for i in 0u64..state.js_plugins.len() {
+        let pid = state.js_plugins[i].instance.plugin_id
+        if (pid != plugin_id && pid != cid) || state.js_plugins[i].disabled {
+            continue
+        }
+        let ik = state.js_plugins[i].instance_key
+        if ik == want_full || ik == want_tail {
+            return Option<u64>.Some(i)
+        }
+    }
+    first_active
+}
+
+/// Finds the running `generic-camera` instance index corresponding to `row`, falling back to the first instance.
+priv fn dm_js_find_camera_instance_index(state: DaemonState, row: std.json.Value) -> Option<u64> {
+    let name = std.text.trim(dm_js_obj_str(row, "name", ""))
+    let host = std.text.trim(dm_js_obj_str(row, "host", ""))
+    let label = if name.len() > 0u64 { move name } else { move host }
+    if label.len() > 0u64 {
+        let want = "${DM_CAMERA_PLUGIN_ID}#${dm_camera_slug(label)}"
+        for i in 0u64..state.js_plugins.len() {
+            if state.js_plugins[i].instance.plugin_id == DM_CAMERA_PLUGIN_ID
+                && state.js_plugins[i].instance_key == want
+            {
+                return Option<u64>.Some(i)
+            }
+        }
+    }
+    dm_js_find_index(state, DM_CAMERA_PLUGIN_ID)
+}
+
+/// Builds a unique per-row instance key `"<plugin_id>#<slug>"` (disambiguating duplicates with `-<idx>`).
+priv fn dm_js_row_instance_key(
+    plugin_id: str,
+    row: std.json.Value,
+    idx: u64,
+    mut seen: std.BTreeSet<str>,
+) -> str {
+    let name = std.text.trim(dm_js_obj_str(row, "name", ""))
+    let host = std.text.trim(dm_js_obj_str(row, "host", ""))
+    let base = if name.len() > 0u64 {
+        dm_camera_slug(name)
+    } else if host.len() > 0u64 {
+        dm_camera_slug(host)
+    } else {
+        "${idx}"
+    }
+    let cand = "${plugin_id}#${base}"
+    if seen.contains(cand) {
+        cand = "${plugin_id}#${base}-${idx}"
+    }
+    let _ = seen.insert(cand.clone())
+    cand
+}
+
+/// Encodes a copy of `doc` keeping all non-`devices` top-level fields and setting `"devices": [row]`.
+priv fn dm_js_single_row_settings_json(doc: std.json.Value, row: std.json.Value) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    if doc is std.json.Value.Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        let ks: [str] = keys.slice(0u64, n)
+        let vs: [std.json.Value] = values.slice(0u64, n)
+        for i in 0u64..n {
+            if ks[i] == "devices" { continue }
+            dm_write_field_raw_or_null(mut w, ks[i], std.json.encode<std.json.Value>(vs[i]))
+        }
+    }
+    w.key("devices")
+    w.begin_array()
+    let empty_s: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    dm_write_sanitized_json_val(mut w, row, empty_s)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds one `DmJsRowPlan` per configured `devices` row for per-device-parameterized everyday
+/// integrations (`thread`, `upnp`, `ipp`, `dlna`, `generic-camera`), or a single plan otherwise.
+priv fn dm_js_everyday_row_plans(
+    state: DaemonState,
+    plugin_id: str,
+    settings_json: str,
+    eff_settings: str,
+    clean_settings: str,
+) -> Vec<DmJsRowPlan> {
+    let plans: Vec<DmJsRowPlan> = Vec.new<DmJsRowPlan>()
+    if dm_js_is_per_device_everyday_plugin(plugin_id) {
+        let raw_doc = match (try std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)) {
+            Result.Ok { value } => value
+            Result.Err { .. } => std.json.Value.Null
+        }
+        let eff_doc = match (try std.json.decode_value_bytes(eff_settings, std.json.MAX_DEPTH)) {
+            Result.Ok { value } => value
+            Result.Err { .. } => std.json.Value.Null
+        }
+        let clean_doc = match (try std.json.decode_value_bytes(clean_settings, std.json.MAX_DEPTH)) {
+            Result.Ok { value } => value
+            Result.Err { .. } => std.json.Value.Null
+        }
+        if dm_json_get_opt(eff_doc, "devices") is Option.Some(edv) {
+            if edv is std.json.Value.List { items: eitems } {
+                if eitems.len() > 0u64 {
+                    let eff_els: [std.json.Value] = eitems.slice(0u64, eitems.len())
+                    let total = eff_els.len()
+                    let is_single = total == 1u64
+                    let is_multi = total > 1u64
+                    let raw_rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                    if dm_json_get_opt(raw_doc, "devices") is Option.Some(rdv) {
+                        if rdv is std.json.Value.List { items: ritems } {
+                            let rels: [std.json.Value] = ritems.slice(0u64, ritems.len())
+                            for ri in 0u64..rels.len() { raw_rows.push(rels[ri].clone()) }
+                        }
+                    }
+                    let clean_rows: Vec<std.json.Value> = Vec.new<std.json.Value>()
+                    if dm_json_get_opt(clean_doc, "devices") is Option.Some(cdv) {
+                        if cdv is std.json.Value.List { items: citems } {
+                            let cels: [std.json.Value] = citems.slice(0u64, citems.len())
+                            for ci in 0u64..cels.len() { clean_rows.push(cels[ci].clone()) }
+                        }
+                    }
+                    let seen_keys: std.BTreeSet<str> = std.BTreeSet.new<str>()
+                    for i in 0u64..total {
+                        let erow = eff_els[i]
+                        let authed = if plugin_id == DM_CAMERA_PLUGIN_ID {
+                            if i < raw_rows.len() {
+                                dm_js_camera_row_has_password(state, raw_rows[i], raw_doc, is_single)
+                            } else {
+                                dm_js_camera_row_has_password(state, erow, raw_doc, is_single)
+                            }
+                        } else {
+                            false
+                        }
+                        let row_clean = if i < clean_rows.len() {
+                            dm_js_single_row_settings_json(clean_doc, clean_rows[i])
+                        } else {
+                            dm_js_single_row_settings_json(clean_doc, erow)
+                        }
+                        let sp = match dm_js_everyday_spec_params_for_row(plugin_id, erow, authed) {
+                            Option.Some(s) => s
+                            Option.None => "{}"
+                        }
+                        let ikey = dm_js_row_instance_key(plugin_id, erow, i, mut seen_keys)
+                        plans.push(DmJsRowPlan {
+                            instance_key: move ikey
+                            row_eff_settings: dm_js_single_row_settings_json(eff_doc, erow)
+                            row_clean_settings: move row_clean
+                            spec_params: move sp
+                            multi_row: is_multi
+                        })
+                    }
+                    return plans
+                }
+            }
+        }
+    }
+    plans.push(DmJsRowPlan {
+        instance_key: plugin_id.clone()
+        row_eff_settings: eff_settings.clone()
+        row_clean_settings: clean_settings.clone()
+        spec_params: dm_js_everyday_spec_params(state, plugin_id, settings_json, eff_settings)
+        multi_row: false
+    })
+    plans
+}
+
+/// Wipes transient buffers/keys and stops one `DmJsPlugin`'s embedded VM without touching shared handles or grants.
+priv fn dm_js_dispose_plugin_vm(mut plug: DmJsPlugin) {
+    dm_js_wipe_all_crypt_keys(mut plug.instance.tcp_rx)
+    std.text.zeroize(mut plug.oauth_access_token)
+    plug.instance.tcp_rx = Vec.new<wrath_plugins.PlJsTcpChunk>()
+    plug.instance.udp_rx = Vec.new<wrath_plugins.PlJsUdpPacket>()
+    plug.instance.stream_rx = Vec.new<wrath_plugins.PlJsStreamMsg>()
+    plug.pending_inbox = Vec.new<str>()
+    plug.queued_cmds = Vec.new<DmJsQueuedCmd>()
+    plug.queued_events = Vec.new<str>()
+    plug.mqtt_queue = Vec.new<DmJsMqttMsg>()
+    wrath_plugins.pl_js_stop(mut plug.instance)
+}
+
+/// Stops and disposes a list of not-yet-registered `DmJsPlugin` instances on partial boot failure.
+priv fn dm_js_stop_unregistered_plugins(mut plugs: Vec<DmJsPlugin>) {
+    loop {
+        match plugs.try_pop() {
+            Option.Some { value: item } => {
+                let plug = item
+                dm_js_dispose_plugin_vm(mut plug)
+            }
+            Option.None => break
+        }
+    }
+}
+
+/// Stops all instances of disabled/removed plugins, and reaps individual disabled row instances
+/// while keeping healthy sibling rows (and their shared handles/grants) running.
+priv fn dm_js_prune_disabled_plugins(mut state: DaemonState)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, wrath_hw.WrathHwSys }
+{
+    let to_stop: Vec<str> = Vec.new<str>()
+    for i in 0u64..state.js_plugins.len() {
+        let pid = state.js_plugins[i].instance.plugin_id
+        if dm_js_is_disabled_or_removed(state, pid) && !dm_vec_contains_str(to_stop, pid) {
+            to_stop.push(pid.clone())
+        }
+    }
+    for i in 0u64..to_stop.len() {
+        dm_js_stop_plugin(mut state, to_stop[i])
+    }
+    let idx: u64 = 0u64
+    while idx < state.js_plugins.len() {
+        if !state.js_plugins[idx].disabled {
+            idx += 1u64
+            continue
+        }
+        let popped: Option<DmJsPlugin> = try {
+            Option<DmJsPlugin>.Some(state.js_plugins.remove(idx)?)
+        } catch {
+            std.NotFound { .. } => Option<DmJsPlugin>.None
+        }
+        let Option.Some(plug_raw) = popped else { break }
+        let plug = plug_raw
+        let pid = plug.instance.plugin_id.clone()
+        let last_one = dm_js_find_index(state, pid) is Option.None
+        if last_one {
+            dm_js_close_plugin_handles(mut state, pid)
+        }
+        dm_js_dispose_plugin_vm(mut plug)
+        if last_one {
+            let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, pid)
+            if pid == DM_CAMERA_PLUGIN_ID {
+                dm_js_clear_camera_broker_rules(mut state)
+            }
+        }
+    }
+}
+
+/// Clones a `Vec<PluginTransportRule>` for one spawned JS plugin instance.
+priv fn dm_js_clone_transport_rules(src: Vec<wrath_plugins.PluginTransportRule>) -> Vec<wrath_plugins.PluginTransportRule> {
+    let out: Vec<wrath_plugins.PluginTransportRule> = Vec.with_capacity<wrath_plugins.PluginTransportRule>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+/// Clones a `Vec<PluginProfile>` for one spawned JS plugin instance.
+priv fn dm_js_clone_profiles(src: Vec<wrath_plugins.PluginProfile>) -> Vec<wrath_plugins.PluginProfile> {
+    let out: Vec<wrath_plugins.PluginProfile> = Vec.with_capacity<wrath_plugins.PluginProfile>(src.len())
+    for i in 0u64..src.len() {
+        out.push(wrath_plugins.PluginProfile {
+            name: src[i].name.clone()
+            traits: src[i].traits.clone()
+        })
+    }
+    out
+}
+
+/// Clones an `EgressPolicy` for one spawned JS plugin instance.
+priv fn dm_js_clone_egress_policy(src: wrath_sdk.EgressPolicy) -> wrath_sdk.EgressPolicy {
+    wrath_sdk.EgressPolicy {
+        rules: src.rules.clone()
+        allow_localhost_name: src.allow_localhost_name
+        allow_loopback: src.allow_loopback
+        max_hosts: src.max_hosts
+        connect_timeout_ms: src.connect_timeout_ms
+        request_timeout_ms: src.request_timeout_ms
+    }
+}
+
+/// Starts and validates one `DmJsPlugin` VM per entry in `plans`, rolling back all started VMs on error.
+priv fn dm_js_start_planned_instances(
+    kit_src: str,
+    script_text: str,
+    plugin_id: str,
+    spec_json: str,
+    spec: wrath_plugins.PluginSpec,
+    base_transport: wrath_plugins.PluginTransport,
+    base_extra: Vec<wrath_plugins.PluginTransport>,
+    base_rules: Vec<wrath_plugins.PluginTransportRule>,
+    base_default_tls: bool,
+    base_default_port: u16,
+    base_egress: wrath_sdk.EgressPolicy,
+    frozen_tcp_require_tls: bool,
+    frozen_lan_require_tls: bool,
+    tcp_raw: bool,
+    tcp_framing: str,
+    udp_broadcast: bool,
+    stream_kind: str,
+    stream_path: str,
+    profiles: Vec<wrath_plugins.PluginProfile>,
+    plans: Vec<DmJsRowPlan>,
+) -> Result<Vec<DmJsPlugin>, str> needs { std.sys.Clock, std.sys.Random } {
+    let started: Vec<DmJsPlugin> = Vec.with_capacity<DmJsPlugin>(plans.len())
+    let is_per_dev = dm_js_is_per_device_everyday_plugin(plugin_id)
+    for i in 0u64..plans.len() {
+        let plan = plans[i]
+        let start_res: Result<wrath_plugins.JsPluginInstance, wrath_plugins.PluginError> = try wrath_plugins.pl_js_start_with_spec_params(
+            kit_src, script_text, plugin_id, plan.row_eff_settings, plan.spec_params,
+        )
+        let inst = match move start_res {
+            Result.Ok { value } => value
+            Result.Err { error } => {
+                dm_js_stop_unregistered_plugins(mut started)
+                return Result<Vec<DmJsPlugin>, str>.Err { error: wrath_plugins.pl_error_message(error) }
+            }
+        }
+        let run_spec_opt: Option<wrath_plugins.PluginSpec> = match dm_js_parse_validated_run_spec(inst.spec_json) {
+            Result.Ok { value: rs } => Option<wrath_plugins.PluginSpec>.Some(move rs)
+            Result.Err { error } => {
+                wrath_plugins.pl_js_stop(mut inst)
+                dm_js_stop_unregistered_plugins(mut started)
+                return Result<Vec<DmJsPlugin>, str>.Err { error }
+            }
+        }
+        if dm_js_run_spec_downgraded(run_spec_opt, frozen_tcp_require_tls, frozen_lan_require_tls)
+            || (frozen_tcp_require_tls && !inst.tcp_require_tls)
+        {
+            wrath_plugins.pl_js_stop(mut inst)
+            dm_js_stop_unregistered_plugins(mut started)
+            return Result<Vec<DmJsPlugin>, str>.Err {
+                error: "plugin spec factory cannot downgrade mandatory TLS with runtime settings"
+            }
+        }
+        let adopted_opt = match dm_js_adopt_runtime_transport(
+            spec, base_transport, base_extra, base_rules, frozen_tcp_require_tls, frozen_lan_require_tls, run_spec_opt,
+        ) {
+            Result.Ok { value } => move value
+            Result.Err { error } => {
+                wrath_plugins.pl_js_stop(mut inst)
+                dm_js_stop_unregistered_plugins(mut started)
+                return Result<Vec<DmJsPlugin>, str>.Err { error }
+            }
+        }
+        let http_cfg_res = match adopted_opt {
+            Option.Some(at) => dm_js_resolve_runtime_http_cfg(spec, run_spec_opt, at.default_tls, at.egress)
+            Option.None => dm_js_resolve_runtime_http_cfg(spec, run_spec_opt, base_default_tls, base_egress)
+        }
+        let (http_base_url, http_headers_json, http_query_json, http_auth_json) = match move http_cfg_res {
+            Result.Ok { value: cfg } => cfg
+            Result.Err { error } => {
+                wrath_plugins.pl_js_stop(mut inst)
+                dm_js_stop_unregistered_plugins(mut started)
+                return Result<Vec<DmJsPlugin>, str>.Err { error }
+            }
+        }
+        let keep_run_spec: bool = (is_per_dev || (adopted_opt is Option.Some(_)))
+            && std.text.trim(inst.spec_json).len() > 0u64
+        let next_spec_json: str = if keep_run_spec { inst.spec_json.clone() } else { spec_json.clone() }
+        inst.spec_json = move next_spec_json
+        inst.transport_rules = dm_js_clone_transport_rules(base_rules)
+        inst.tcp_require_tls = frozen_tcp_require_tls || inst.tcp_require_tls
+        inst.extra_transports = dm_js_clone_transports(base_extra)
+        inst.tcp_raw = tcp_raw
+        inst.tcp_framing = tcp_framing.clone()
+        inst.udp_broadcast = udp_broadcast
+        inst.stream_kind = stream_kind.clone()
+        inst.stream_path = stream_path.clone()
+        let row_transport = base_transport
+        let row_default_tls = base_default_tls
+        let row_default_port = base_default_port
+        let row_egress = dm_js_clone_egress_policy(base_egress)
+        dm_js_apply_adopted_transport(move adopted_opt, mut inst, mut row_transport, mut row_default_tls, mut row_default_port, mut row_egress)
+        started.push(DmJsPlugin {
+            instance: move inst
+            transport: row_transport
+            default_tls: row_default_tls
+            default_port: row_default_port
+            http_base_url: move http_base_url
+            http_headers_json: move http_headers_json
+            http_query_json: move http_query_json
+            http_auth_json: move http_auth_json
+            non_secret_settings_json: plan.row_clean_settings.clone()
+            profiles: dm_js_clone_profiles(profiles)
+            egress: move row_egress
+            pending_inbox: Vec.new<str>()
+            mounted_devices: Vec.new<str>()
+            sleep_until_ns: 0i64
+            sleep_call_id: 0u64
+            instance_key: plan.instance_key.clone()
+            multi_row: plan.multi_row
+            cmd_call_id: 0u64
+            cmd_deadline_ns: 0i64
+            cmd_include_events: false
+            active_cmd_cid: ""
+            queued_cmds: Vec.new<DmJsQueuedCmd>()
+            queued_events: Vec.new<str>()
+            mqtt_call_id: 0u64
+            mqtt_deadline_ns: 0i64
+            mqtt_queue: Vec.new<DmJsMqttMsg>()
+            initial_step_done: false
+            consecutive_errors: 0u32
+            disabled: false
+        })
+    }
+    Result<Vec<DmJsPlugin>, str>.Ok { value: move started }
+}

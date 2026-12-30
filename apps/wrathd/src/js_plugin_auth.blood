@@ -173,6 +173,84 @@ priv fn dm_js_apply_http_auth(
         headers.push(wrath_net.NetHeader { name: "Authorization", value: "Bearer ${val}" })
         std.text.zeroize(mut val)
         has_auth = true
+    } else if auth_scheme == "digest" {
+        let user = dm_js_obj_str(av, "user", "")
+        if user.len() == 0u64 { return Result<(), str>.Err { error: "manifest digest auth requires 'user'" } }
+        let probe = match dm_js_resolve_broker_secret_value(broker, vault, plugin_id, scheme, host, port, sec_key) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<(), str>.Err { error }
+        }
+        std.text.zeroize(mut probe)
+    }
+    Result<(), str>.Ok { value: () }
+}
+
+/// Resolves `(username, password)` for RFC 7616 Digest auth when `auth_json_opt` declares `scheme: "digest"`.
+/// Caller must zeroize the returned password (handled by `dm_http_execute_with_digest_retry`).
+priv fn dm_js_resolve_digest_creds(
+    broker: wrath_vault.EgressBroker,
+    vault: wrath_vault.VaultSnapshot,
+    plugin_id: str,
+    auth_json_opt: Option<str>,
+    scheme: str,
+    host: str,
+    port: u16,
+) -> Result<Option<(str, str)>, str> {
+    let Option.Some(raw_aj) = auth_json_opt else { return Result<Option<(str, str)>, str>.Ok { value: Option<(str, str)>.None } }
+    let aj = std.text.trim(raw_aj)
+    if aj.len() == 0u64 || aj == "{}" { return Result<Option<(str, str)>, str>.Ok { value: Option<(str, str)>.None } }
+    let av = match (try std.json.decode_value_bytes(aj, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<Option<(str, str)>, str>.Err { error: "malformed manifest http auth JSON" }
+    }
+    let auth_scheme = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "scheme", "")))
+    if auth_scheme != "digest" { return Result<Option<(str, str)>, str>.Ok { value: Option<(str, str)>.None } }
+    let user = dm_js_obj_str(av, "user", "")
+    if user.len() == 0u64 { return Result<Option<(str, str)>, str>.Err { error: "manifest digest auth requires 'user'" } }
+    let sec_key = match dm_js_parse_opt_auth_secret(av, "secret", "") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<Option<(str, str)>, str>.Err { error }
+    }
+    let pass = match dm_js_resolve_broker_secret_value(broker, vault, plugin_id, scheme, host, port, sec_key) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<Option<(str, str)>, str>.Err { error }
+    }
+    Result<Option<(str, str)>, str>.Ok { value: Option<(str, str)>.Some((move user, move pass)) }
+}
+
+/// Enforces Rust's `egress.rs` cleartext gate: secrets sent as-is (`basic`, `bearer`, `header`, `query`, `raw`)
+/// require `https` or an explicit `LanHttp` `cleartext: true` rule; `digest` never sends the raw password
+/// and is permitted over plain `http` on `LanHttp` when TLS is not required.
+priv fn dm_js_check_cleartext_auth_gate(
+    plug: DmJsPlugin,
+    auth_json_opt: Option<str>,
+    scheme: str,
+) -> Result<(), str> {
+    if std.text.eq_ignore_ascii_case(scheme, "https") { return Result<(), str>.Ok { value: () } }
+    let Option.Some(raw_aj) = auth_json_opt else { return Result<(), str>.Ok { value: () } }
+    let aj = std.text.trim(raw_aj)
+    if aj.len() == 0u64 || aj == "{}" { return Result<(), str>.Ok { value: () } }
+    let Result.Ok { value: av } = (try std.json.decode_value_bytes(aj, std.json.MAX_DEPTH)) else {
+        return Result<(), str>.Err { error: "malformed manifest http auth JSON" }
+    }
+    let sc = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "scheme", "")))
+    if sc.len() == 0u64 { return Result<(), str>.Ok { value: () } }
+    if sc == "digest" {
+        if dm_js_has_transport(plug, wrath_plugins.PluginTransport.LanHttp) && !plug.default_tls {
+            return Result<(), str>.Ok { value: () }
+        }
+        return Result<(), str>.Err { error: "digest auth over plain http requires a non-TLS LAN HTTP transport" }
+    }
+    if sc == "basic" || sc == "bearer" || sc == "header" || sc == "query" || sc == "raw" {
+        for i in 0u64..plug.instance.transport_rules.len() {
+            let r = plug.instance.transport_rules[i]
+            if r.transport == wrath_plugins.PluginTransport.LanHttp && r.cleartext && !r.require_tls {
+                return Result<(), str>.Ok { value: () }
+            }
+        }
+        return Result<(), str>.Err {
+            error: "this would send a secret across the network unencrypted; the plugin must set cleartext: true, or use digest"
+        }
     }
     Result<(), str>.Ok { value: () }
 }
@@ -252,7 +330,21 @@ priv fn dm_collect_lan_broker_hosts(
 /// Returns `503 spec_unavailable` when `id` is a bundled JS integration whose spec is missing and `raw_json` has keys.
 priv fn dm_check_bundled_spec_for_values(state: DaemonState, id: str, raw_json: str) -> Option<wrath_api.HttpResponse> {
     if !dm_is_bundled_js_integration_id(id) { return Option<wrath_api.HttpResponse>.None }
-    if state.plugin_registry.bundled.contains(dm_canonical_integration_id(id)) { return Option<wrath_api.HttpResponse>.None }
+    let cid = dm_canonical_integration_id(id)
+    if state.config.safety_profile == "side_by_side_readonly" && (cid == "dlna" || cid == "wake-on-lan") {
+        return Option<wrath_api.HttpResponse>.Some(wrath_api.error_response(
+            403u16,
+            "readonly_mode",
+            "Integration '$cid' is not allowed under side_by_side_readonly.",
+        ))
+    }
+    if state.plugin_registry.bundled.contains(cid) {
+        let saved_json = match state.api.integrations.get_cloned(cid) {
+            Option.Some(ex) => ex.settings_json
+            Option.None => "{}"
+        }
+        return dm_js_check_everyday_form(cid, raw_json, saved_json, state.vault)
+    }
     let t = std.text.trim(raw_json)
     if t.len() == 0u64 || t == "{}" { return Option<wrath_api.HttpResponse>.None }
     let has_keys = match (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) {
@@ -882,6 +974,7 @@ priv fn dm_js_adopt_runtime_transport(
     eff_spec.cleartext = if eff_tls { false } else { rs.cleartext }
     eff_spec.allowed_cidrs = rs.allowed_cidrs.clone()
     eff_spec.egress_hosts = rs.egress_hosts.clone()
+    eff_spec.discovery_broadcast = spec.discovery_broadcast && rs.discovery_broadcast
     eff_spec.stream_json = match rs.stream_json {
         Option.Some(s) => Option<str>.Some(s.clone())
         Option.None => Option<str>.None
@@ -907,7 +1000,7 @@ priv fn dm_js_adopt_runtime_transport(
             extra_transports: dm_js_clone_transports(rs.extra_transports)
             tcp_raw: rs.tcp_raw
             tcp_framing: move new_tcp_framing
-            udp_broadcast: rs.discovery_broadcast
+            udp_broadcast: spec.discovery_broadcast && rs.discovery_broadcast
             stream_kind: move new_stream_kind
             stream_path: move new_stream_path
             egress: move new_egress
@@ -1371,5 +1464,11 @@ priv fn dm_js_apply_http_auth_with_oauth(
         has_auth = true
         return Result<(), str>.Ok { value: () }
     }
-    dm_js_apply_http_auth(state.broker, state.vault, plugin_id, plug.http_auth_json, scheme, host, port, mut pq, mut headers, secret_headers, mut has_auth)
+    let eff_auth = dm_js_effective_http_auth_json(state.vault, plug, plugin_id, scheme, host, port)
+    if !has_auth {
+        if dm_js_check_cleartext_auth_gate(plug, eff_auth, scheme) is Result.Err { error } {
+            return Result<(), str>.Err { error }
+        }
+    }
+    dm_js_apply_http_auth(state.broker, state.vault, plugin_id, eff_auth, scheme, host, port, mut pq, mut headers, secret_headers, mut has_auth)
 }

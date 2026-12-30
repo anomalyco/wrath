@@ -214,13 +214,13 @@ test "nt_w5_tls_normalize_and_config_builder" {
 }
 
 test "nt_w5_tls_decode_8mib_cap_and_chunked" {
-    // Above 2 MiB and within 8 MiB is accepted (header-only check via exact 2 MiB + 1 body).
-    let over_2m: u64 = NET_OPTIN_MAX_BODY_BYTES + 1u64
-    let body_str: str = std.text.repeat("a", over_2m)
-    let raw: str = "HTTP/1.1 200 OK\r\nContent-Length: ${over_2m}\r\n\r\n${body_str}"
+    // Above 4 MiB and within 8 MiB is accepted over TLS (exact 4 MiB + 1 body).
+    let over_4m: u64 = NET_OPTIN_MAX_BODY_BYTES + 1u64
+    let body_str: str = std.text.repeat("a", over_4m)
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Length: ${over_4m}\r\n\r\n${body_str}"
     let dec: DecodedHttpResponse = nt_tls_decode_response(raw, NET_TLS_MAX_BODY_BYTES, 16u32)?
     assert dec.response.status == 200u16
-    assert dec.response.body.len() == over_2m
+    assert dec.response.body.len() == over_4m
 
     // 8 MiB + 1 is rejected even when u64.MAX is passed.
     let over_8m: u64 = NET_TLS_MAX_BODY_BYTES + 1u64
@@ -421,5 +421,126 @@ test "nt_w5_stream_poll_eof_and_sse_idle_timeout" {
         let tconn: wrath_hw.TlsCompatConn = nt_w5_closed_conn("192.168.1.30", 443u16)
         let tst: TlsSseStream = nt_st_sse_new(move tconn, true, Option<u64>.None, 0u64, 0u64)
         assert (try tls_sse_stream_poll(mut tst, 0u64)) is Result.Err { error: NetError.Malformed { .. } }
+    }
+}
+
+test "nt_http_execute_tls_plain_http_optin_4mib_cap" {
+    assert NET_OPTIN_MAX_BODY_BYTES == 4_194_304u64
+    let def_cfg: HttpClientConfig = http_client_config_default()
+    assert nt_effective_max_body(def_cfg, 0u64) == NET_DEFAULT_MAX_BODY_BYTES
+
+    let zero_cfg: HttpClientConfig = http_client_config_default()
+    zero_cfg.max_body_bytes = 0u64
+    assert nt_effective_max_body(zero_cfg, 0u64) == NET_DEFAULT_MAX_BODY_BYTES
+    assert nt_effective_max_body(zero_cfg, NET_OPTIN_MAX_BODY_BYTES) == NET_OPTIN_MAX_BODY_BYTES
+    assert nt_effective_max_body(zero_cfg, std.u64.MAX) == NET_OPTIN_MAX_BODY_BYTES
+
+    let big_cfg: HttpClientConfig = http_client_config_default()
+    big_cfg.max_body_bytes = NET_OPTIN_MAX_BODY_BYTES
+    assert nt_effective_max_body(big_cfg, 0u64) == NET_OPTIN_MAX_BODY_BYTES
+    assert nt_effective_max_body(big_cfg, std.u64.MAX) == NET_OPTIN_MAX_BODY_BYTES
+
+    let small_cfg: HttpClientConfig = http_client_config_default()
+    small_cfg.max_body_bytes = 16u64
+    assert nt_effective_max_body(small_cfg, NET_OPTIN_MAX_BODY_BYTES) == 16u64
+
+    // TLS honors an explicit 4 MiB request cap as well.
+    let tls_cap: u64 = nt_tls_effective_max_body(NET_OPTIN_MAX_BODY_BYTES)
+    assert tls_cap == NET_OPTIN_MAX_BODY_BYTES
+
+    let over_512k: u64 = NET_DEFAULT_MAX_BODY_BYTES + 1u64
+    let over_2m: u64 = 2_097_152u64 + 1u64
+    let over_4m: u64 = NET_OPTIN_MAX_BODY_BYTES + 1u64
+    let over_4m_head: str = "HTTP/1.1 200 OK\r\nContent-Length: ${over_4m}\r\n\r\n"
+    assert (try nt_tls_decode_response(over_4m_head, tls_cap, 16u32)) is Result.Err {
+        error: NetError.BodyTooLarge { .. }
+    }
+
+    provide {
+        NtFakeStore,
+        NtFakeNet,
+        std.sys.Dns.Memory,
+        std.sys.Clock.Fixed,
+        wrath_hw.WrathHwSys,
+    } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let lo_policy = nt_test_policy(
+            [nt_rule_ip("127.0.0.1", 8787u16, "http")],
+            true,
+            false,
+        )
+        let opts: TlsRequestOpts = tls_request_opts_default()
+
+        // Default (max_response_bytes == 0) keeps the 512 KiB limit on plain HTTP.
+        NtFakeCtrl.reset_reply(nt_str_vec("HTTP/1.1 200 OK\r\nContent-Length: ${over_512k}\r\n\r\n"), 0u64)
+        let def_req = nt_get_req("http", "127.0.0.1", 8787u16, "/snap")
+        let def_res: Result<NetResponse, NetError> = try http_execute_tls(def_req, lo_policy, opts)
+        match def_res {
+            Result.Err { error: NetError.BodyTooLarge { len, limit } } => {
+                assert len == over_512k
+                assert limit == NET_DEFAULT_MAX_BODY_BYTES
+            }
+            _ => assert false
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Explicit 4 MiB opt-in accepts > 512 KiB over plain HTTP.
+        let body_512k: str = std.text.repeat("a", over_512k)
+        let raw_512k: str = "HTTP/1.1 200 OK\r\nContent-Length: ${over_512k}\r\n\r\n${body_512k}"
+        NtFakeCtrl.reset_reply(nt_str_vec(raw_512k), 0u64)
+        let opt_req = nt_get_req("http", "127.0.0.1", 8787u16, "/snap")
+        opt_req.max_response_bytes = NET_OPTIN_MAX_BODY_BYTES
+        let resp_512k: NetResponse = http_execute_tls(opt_req, lo_policy, opts)?
+        assert resp_512k.status == 200u16
+        assert resp_512k.body.len() == over_512k
+        assert resp_512k.body[0u64] == 97u8
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Explicit 4 MiB opt-in accepts > 2 MiB (<= 4 MiB) on both plain HTTP and TLS decode.
+        let body_2m: str = std.text.repeat("b", over_2m)
+        let raw_2m: str = "HTTP/1.1 200 OK\r\nContent-Length: ${over_2m}\r\n\r\n${body_2m}"
+        let tls_dec_2m: DecodedHttpResponse = nt_tls_decode_response(raw_2m, tls_cap, 16u32)?
+        assert tls_dec_2m.response.body.len() == over_2m
+        NtFakeCtrl.reset_reply(nt_str_vec(raw_2m), 0u64)
+        let resp_2m: NetResponse = http_execute_tls(opt_req, lo_policy, opts)?
+        assert resp_2m.status == 200u16
+        assert resp_2m.body.len() == over_2m
+        assert resp_2m.body[over_2m - 1u64] == 98u8
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // Exact 4 MiB is accepted over plain HTTP when opted in.
+        let body_4m: str = std.text.repeat("c", NET_OPTIN_MAX_BODY_BYTES)
+        let raw_4m: str = "HTTP/1.1 200 OK\r\nContent-Length: ${NET_OPTIN_MAX_BODY_BYTES}\r\n\r\n${body_4m}"
+        NtFakeCtrl.reset_reply(nt_str_vec(raw_4m), 0u64)
+        let resp_4m: NetResponse = http_execute_tls(opt_req, lo_policy, opts)?
+        assert resp_4m.status == 200u16
+        assert resp_4m.body.len() == NET_OPTIN_MAX_BODY_BYTES
+        assert resp_4m.body[NET_OPTIN_MAX_BODY_BYTES - 1u64] == 99u8
+        assert NtFakeCtrl.open_count() == 0i32
+
+        // > 4 MiB is rejected on plain HTTP even when max_response_bytes is 4 MiB or u64.MAX.
+        NtFakeCtrl.reset_reply(nt_str_vec(over_4m_head), 0u64)
+        let over_res: Result<NetResponse, NetError> = try http_execute_tls(opt_req, lo_policy, opts)
+        match over_res {
+            Result.Err { error: NetError.BodyTooLarge { len, limit } } => {
+                assert len == over_4m
+                assert limit == NET_OPTIN_MAX_BODY_BYTES
+            }
+            _ => assert false
+        }
+        assert NtFakeCtrl.open_count() == 0i32
+
+        NtFakeCtrl.reset_reply(nt_str_vec(over_4m_head), 0u64)
+        let max_req = nt_get_req("http", "127.0.0.1", 8787u16, "/snap")
+        max_req.max_response_bytes = std.u64.MAX
+        let max_res: Result<NetResponse, NetError> = try http_execute_tls(max_req, lo_policy, opts)
+        match max_res {
+            Result.Err { error: NetError.BodyTooLarge { len, limit } } => {
+                assert len == over_4m
+                assert limit == NET_OPTIN_MAX_BODY_BYTES
+            }
+            _ => assert false
+        }
+        assert NtFakeCtrl.open_count() == 0i32
     }
 }
