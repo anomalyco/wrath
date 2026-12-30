@@ -8,7 +8,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use wrath_adapter_sdk::schemas::{
-    self, brightness, color_temp, switch, BrightnessState, ColorTempState, SunPosition, SwitchState,
+    self, availability, brightness, color_temp, switch, BrightnessState, ColorTempState,
+    SunPosition, SwitchState,
 };
 use wrath_adapter_sdk::wrath_core::{Event, Path, PrincipalId, SchemaName, SchemaPattern};
 use wrath_adapter_sdk::{
@@ -125,11 +126,13 @@ pub fn stub_lights(
     lights: &[&str],
 ) -> SdkResult<(Arc<AdapterApp>, StubLightState, PrincipalId)> {
     let principal = PrincipalId::new(format!("/adapters/{name}"))?;
-    let mut builder = AdapterApp::builder(name, prefix)?.egress_none();
+    let mut builder = AdapterApp::builder(name, prefix)?
+        .egress_none()
+        .register_schemas([schemas::availability_schema()]);
     for light in lights {
         builder = builder.mount_thing(
             light,
-            vec![switch(), brightness(), color_temp()],
+            vec![switch(), availability(), brightness(), color_temp()],
             vec![switch(), brightness(), color_temp()],
         )?;
     }

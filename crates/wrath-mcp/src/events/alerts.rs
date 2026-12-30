@@ -55,7 +55,7 @@ impl DeviceAlertState {
         let edge = match schema {
             "availability@1" => self.reachability(
                 OfflineSource::Service,
-                availability_alert(&payload["status"])?,
+                availability_alert(payload)?,
             ),
             "camera.status@1" => {
                 let alert = if payload["online"].as_bool()? { Alert::Clear } else { Alert::Active };
@@ -149,11 +149,18 @@ impl Alerts {
     }
 }
 
-fn availability_alert(status: &Value) -> Option<Alert> {
-    match status.as_str()? {
-        "down" | "offline" | "stale" => Some(Alert::Active),
-        "up" | "online" => Some(Alert::Clear),
-        _ => None,
+fn availability_alert(payload: &Value) -> Option<Alert> {
+    let status = payload.get("status").and_then(Value::as_str);
+    let available = payload.get("available").and_then(Value::as_bool);
+    let status_is = |words: &[&str]| {
+        status.is_some_and(|value| words.iter().any(|word| value.eq_ignore_ascii_case(word)))
+    };
+    if available == Some(false) || status_is(&["down", "offline", "stale"]) {
+        Some(Alert::Active)
+    } else if status_is(&["up", "online"]) || (status.is_none() && available == Some(true)) {
+        Some(Alert::Clear)
+    } else {
+        None
     }
 }
 
@@ -205,7 +212,43 @@ mod tests {
 
     #[test]
     fn stale_devices_raise_an_alert() {
-        assert_eq!(availability_alert(&json!("stale")), Some(Alert::Active));
+        assert_eq!(
+            availability_alert(&json!({"status": "stale"})),
+            Some(Alert::Active)
+        );
+        assert_eq!(
+            availability_alert(&json!({"available": false})),
+            Some(Alert::Active)
+        );
+        assert_eq!(
+            availability_alert(&json!({"status": "up", "available": false})),
+            Some(Alert::Active)
+        );
+        assert_eq!(
+            availability_alert(&json!({"status": "down", "available": true})),
+            Some(Alert::Active)
+        );
+        assert_eq!(
+            availability_alert(&json!({"available": true})),
+            Some(Alert::Clear)
+        );
+        assert_eq!(
+            availability_alert(&json!({"status": "unknown", "available": true})),
+            None
+        );
+        let mut state = DeviceAlertState::default();
+        assert_eq!(
+            state.observe("availability@1", &json!({"available": false})),
+            Some("offline")
+        );
+        assert_eq!(
+            state.observe("availability@1", &json!({"available": true})),
+            None
+        );
+        assert_eq!(
+            state.observe("availability@1", &json!({"available": false})),
+            Some("offline")
+        );
     }
 
     #[test]

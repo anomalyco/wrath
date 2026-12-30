@@ -5,8 +5,8 @@
 //! it only performs the effects [`AdaptiveLightingReducer::step`] returns.
 //!
 //! The adapter is bus-native: it opens no socket and declares
-//! `EgressRule::None`. It observes `sun@1`, `clock.tick@1`, `switch@1`, `brightness@1` and
-//! `color_temp@1`, and writes only under its own owned prefix plus `brightness@1` /
+//! `EgressRule::None`. It observes `sun@1`, `clock.tick@1`, `switch@1`, `availability@1`,
+//! `brightness@1` and `color_temp@1`, and writes only under its own owned prefix plus `brightness@1` /
 //! `color_temp@1` Requests to the configured light paths.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,13 +20,13 @@ use wrath_adapter_sdk::layout::{HomeLayout, LAYOUT_PATH, LAYOUT_SCHEMA};
 use wrath_adapter_sdk::schemas as sdk_schemas;
 use wrath_adapter_sdk::wrath_core::{
     AdapterContext, DeliveryClass, Event, EventKind, GrantTarget, Path, PathGlob, PrincipalSession,
-    RouteFilter, SchemaName, SchemaPattern, ThingId,
+    RouteFilter, SchemaName, SchemaPattern, Subscription, ThingId,
 };
 use wrath_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
 
-use crate::config::AdaptiveLightingConfig;
+use crate::config::{AdaptiveLightingConfig, MAX_LIGHTS};
 use crate::reducer::{
     input_from_fact, validate_command, ActuationSchema, AdaptiveLightingCommand,
     AdaptiveLightingEffect, AdaptiveLightingInput, AdaptiveLightingReducer, AdaptiveLightingState,
@@ -35,7 +35,10 @@ use crate::schemas;
 use crate::selection::{self, Mounts};
 
 /// Bounded queue depth of every observer route.
-const OBSERVER_CAPACITY: usize = 256;
+///
+/// Sized above [`MAX_LIGHTS`] so a full retained snapshot (one fact per managed
+/// light) plus concurrent live updates fit without evicting earlier lights.
+const OBSERVER_CAPACITY: usize = MAX_LIGHTS * 2;
 
 /// Bounded number of light Requests this adapter may have in flight.
 const MAX_IN_FLIGHT_REQUESTS: usize = 32;
@@ -86,6 +89,7 @@ pub fn build_adapter(config: AdaptiveLightingConfig) -> SdkResult<Arc<AdapterApp
         .register_schemas(schemas::all_schemas())
         .register_schemas([
             sdk_schemas::switch_schema(),
+            sdk_schemas::availability_schema(),
             sdk_schemas::brightness_schema(),
             sdk_schemas::color_temp_schema(),
             sdk_schemas::sun_schema(),
@@ -118,7 +122,9 @@ pub fn build_adapter(config: AdaptiveLightingConfig) -> SdkResult<Arc<AdapterApp
         .iter()
         .flat_map(|z| z.lights.iter().map(|l| l.path.as_str()));
     for path in explicit.chain(dynamic.then_some(config.light_glob.as_str())) {
-        builder = builder.allow_receive(path, SchemaPattern::Exact(sdk_schemas::switch()))?;
+        builder = builder
+            .allow_receive(path, SchemaPattern::Exact(sdk_schemas::switch()))?
+            .allow_receive(path, SchemaPattern::Exact(sdk_schemas::availability()))?;
         for schema in [sdk_schemas::brightness(), sdk_schemas::color_temp()] {
             builder = builder
                 .allow_receive(path, SchemaPattern::Exact(schema.clone()))?
@@ -311,6 +317,7 @@ async fn run(
     // One observer per schema delivers each fact once, including overlapping paths.
     let light_paths = PathGlob::any();
     let switches = observe(light_paths.as_str(), sdk_schemas::switch())?;
+    let availability = observe(light_paths.as_str(), sdk_schemas::availability())?;
     let brightness = observe(light_paths.as_str(), sdk_schemas::brightness())?;
     let warmth = observe(light_paths.as_str(), sdk_schemas::color_temp())?;
     let layouts = dynamic
@@ -344,14 +351,23 @@ async fn run(
         shell.state = saved.restore(&shell.reducer, &shell.mounts);
     }
     shell.step(AdaptiveLightingInput::Init, None).await?;
+    // Seed retained availability for both explicit and initially selected room
+    // lights before polling switch, sun, brightness, warmth or commands, so an
+    // already-offline lamp cannot be commanded during startup.
+    shell.drain_availability(&availability).await?;
     // A silent mount or rename need not publish a Fact. Reconcile those too,
     // even in a home with no clock schedule.
     let mut rescan = tokio::time::interval(Duration::from_secs(3));
     rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     rescan.reset();
     loop {
+        if availability.is_lagged() {
+            shell.drain_availability(&availability).await?;
+        }
         let delivery = tokio::select! {
+            biased;
             _ = shutdown.changed() => break,
+            d = availability.recv() => d,
             Some(result) = shell.requests.join_next(), if !shell.requests.is_empty() => {
                 let (path, error_code) =
                     result.map_err(|error| SdkError::Protocol(error.to_string()))?;
@@ -371,13 +387,13 @@ async fn run(
                 let _ = cmd.reply.send(shell.command(&cmd.event).await);
                 continue;
             }
+            d = async { layouts.as_ref()?.recv().await }, if dynamic => d,
             _ = rescan.tick(), if dynamic => {
                 if shell.refresh(&config, &layout, &glob).await? {
                     shell.step(AdaptiveLightingInput::Tick, None).await?;
                 }
                 continue;
             }
-            d = async { layouts.as_ref()?.recv().await }, if dynamic => d,
             d = sun.recv() => d,
             d = clock.recv() => d,
             d = switches.recv() => d,
@@ -417,11 +433,7 @@ async fn run(
             if !matches!(
                 input,
                 AdaptiveLightingInput::Sun(_) | AdaptiveLightingInput::Tick
-            ) && (!shell.state.lights.contains_key(path)
-                || shell
-                    .mounts
-                    .get(path)
-                    .is_some_and(|id| *id != event.thing_id))
+            ) && !shell.accepts_light_fact(path, event.thing_id)
             {
                 continue;
             }
@@ -455,22 +467,81 @@ impl Shell {
             .map(|(path, id)| (path.clone(), *id))
             .collect();
         for (path, id) in added {
+            self.replay_retained(&path, id, [sdk_schemas::availability(), sdk_schemas::switch()])
+                .await?;
+        }
+        Ok(true)
+    }
+
+    fn accepts_light_fact(&self, path: &str, thing_id: ThingId) -> bool {
+        self.state.lights.contains_key(path)
+            && self.mounts.get(path).is_none_or(|id| *id == thing_id)
+    }
+
+    async fn replay_retained(
+        &mut self,
+        path: &str,
+        id: ThingId,
+        schemas: impl IntoIterator<Item = SchemaName>,
+    ) -> SdkResult<()> {
+        for schema in schemas {
             let sub = self.runtime.ctx().subscribe_observer(
-                RouteFilter::new(
-                    GrantTarget::Thing(id),
-                    SchemaPattern::Exact(sdk_schemas::switch()),
-                ),
+                RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(schema)),
                 DeliveryClass::Latest { capacity: 1 },
             );
             if let Some(d) = sub.try_recv() {
                 if let Some(input) =
-                    input_from_fact(d.event.schema.as_str(), &path, &d.event.payload)
+                    input_from_fact(d.event.schema.as_str(), path, &d.event.payload)
                 {
                     self.step(input, Some(&d.event)).await?;
                 }
             }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    async fn drain_availability(&mut self, availability: &Subscription) -> SdkResult<()> {
+        let lagged = availability.is_lagged();
+        if lagged {
+            availability.clear_lagged();
+        }
+        while let Some(delivery) = availability.try_recv() {
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+            let event = delivery.event;
+            if event.kind != EventKind::Fact {
+                continue;
+            }
+            let path = event.path.as_str();
+            if !self.accepts_light_fact(path, event.thing_id) {
+                continue;
+            }
+            if let Some(input) = input_from_fact(event.schema.as_str(), path, &event.payload) {
+                self.step(input, Some(&event)).await?;
+            }
+        }
+        if lagged {
+            // A crowded bus can overflow the shared observer even above MAX_LIGHTS;
+            // re-read each managed light's retained availability by exact Thing.
+            let lookup = session(self.runtime.ctx())?;
+            let targets: Vec<_> = self
+                .state
+                .lights
+                .keys()
+                .filter_map(|path| {
+                    let id = self.mounts.get(path).copied().or_else(|| {
+                        Path::new(path).ok().and_then(|p| lookup.resolve_path(&p))
+                    })?;
+                    Some((path.clone(), id))
+                })
+                .collect();
+            for (path, id) in targets {
+                self.replay_retained(&path, id, [sdk_schemas::availability()])
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn command(&mut self, event: &Event) -> SdkResult<HandlerResponse> {
@@ -501,6 +572,7 @@ impl Shell {
             AdaptiveLightingInput::Init
                 | AdaptiveLightingInput::Tick
                 | AdaptiveLightingInput::Sun(_)
+                | AdaptiveLightingInput::Availability { .. }
         );
         let (next, effects) = self.reducer.step(&self.state, input);
         if may_change_choices {
@@ -590,6 +662,7 @@ impl Shell {
                 continue;
             };
             if light.on != Some(true)
+                || light.available == Some(false)
                 || light.manually_overridden()
                 || !self.state.zones[&light.zone].enabled
                 || self.mounts.get(&path).copied() != mount

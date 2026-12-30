@@ -12,7 +12,7 @@ use wrath_adapter_adaptive_lighting::schemas;
 use wrath_adapter_adaptive_lighting::AdaptiveLightingConfig;
 use wrath_adapter_adaptive_lighting::LightConfig;
 use wrath_adapter_adaptive_lighting::ZoneConfig;
-use wrath_adapter_sdk::schemas::{brightness, color_temp, switch};
+use wrath_adapter_sdk::schemas::{availability, brightness, color_temp, switch};
 use wrath_adapter_sdk::wrath_core::PrincipalId;
 use wrath_adapter_sdk::TestHarness;
 
@@ -408,4 +408,193 @@ async fn scoped_rooms_follow_a_non_ascii_room_and_late_mounts() {
         .await
         .unwrap();
     assert_eq!(answer.payload["ok"], true);
+}
+
+#[tokio::test]
+async fn startup_never_commands_a_retained_offline_lamp_that_is_on() {
+    use wrath_adapter_adaptive_lighting::Capability;
+    use wrath_adapter_sdk::layout::{HomeLayout, LAYOUT_PATH, LAYOUT_SCHEMA};
+    use wrath_adapter_sdk::wrath_core::{Schema, SchemaName};
+    use wrath_routines::rooms::{assign_room, create_room};
+
+    for dynamic in [false, true] {
+        for attempt in 0..8 {
+            let harness = TestHarness::new();
+            let config = if dynamic {
+                let layout = SchemaName::parse(LAYOUT_SCHEMA).unwrap();
+                harness
+                    .register_schema(Schema::new(layout.clone(), json!({})).with_retained(true))
+                    .unwrap();
+                harness
+                    .register_thing(LAYOUT_PATH, vec![layout.clone()], vec![])
+                    .unwrap();
+                let mut home = HomeLayout::default();
+                let room = create_room(&mut home, &[], "Living").unwrap();
+                for lamp in [LAMP_A, LAMP_B] {
+                    assign_room(&mut home, &[], lamp, Some(&room.id)).unwrap();
+                }
+                harness.emit(LAYOUT_PATH, layout, json!(home)).unwrap();
+                let zone =
+                    serde_json::from_value(json!({"name": "living", "rooms": ["Living"]})).unwrap();
+                AdaptiveLightingConfig::new("/adaptive").with_zone(zone)
+            } else {
+                let mut config = common::config();
+                for light in &mut config.zones[0].lights {
+                    light.brightness = Capability::Yes;
+                    light.color_temp = Capability::Yes;
+                }
+                config
+            };
+
+            let (stub_app, stub, owner) =
+                common::stub_lights("stub-lights", "/lights", &[LAMP_A, LAMP_B]).unwrap();
+            harness.mount_app(stub_app).await.unwrap();
+
+            common::emit_sun(&harness, "/astronomy/sun", 6.0, true).unwrap();
+            for (lamp, status) in [(LAMP_A, "up"), (LAMP_B, "down")] {
+                common::light_fact(&harness, &owner, lamp, switch(), json!({ "on": true })).unwrap();
+                common::light_fact(&harness, &owner, lamp, brightness(), json!({ "level": 1.0 }))
+                    .unwrap();
+                common::light_fact(
+                    &harness,
+                    &owner,
+                    lamp,
+                    color_temp(),
+                    json!({ "kelvin": 2_700 }),
+                )
+                .unwrap();
+                common::light_fact(
+                    &harness,
+                    &owner,
+                    lamp,
+                    availability(),
+                    json!({ "status": status }),
+                )
+                .unwrap();
+            }
+
+            let app = wrath_adapter_adaptive_lighting::build_adapter(config).unwrap();
+            harness.mount_app(app).await.unwrap();
+
+            stub.wait_for(LAMP_A, "brightness@1", 1).await;
+            stub.wait_for(LAMP_A, "color_temp@1", 1).await;
+            common::emit_tick(&harness, "/adapters/clock/adaptive", 1).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            assert_eq!(
+                stub.count(LAMP_B, "brightness@1"),
+                0,
+                "dynamic={dynamic} attempt={attempt}: offline lamp received brightness@1"
+            );
+            assert_eq!(
+                stub.count(LAMP_B, "color_temp@1"),
+                0,
+                "dynamic={dynamic} attempt={attempt}: offline lamp received color_temp@1"
+            );
+
+            if attempt == 0 {
+                // Returning online must resume adaptation, proving LAMP_B was tracked.
+                common::light_fact(
+                    &harness,
+                    &owner,
+                    LAMP_B,
+                    availability(),
+                    json!({ "status": "up" }),
+                )
+                .unwrap();
+                stub.wait_for(LAMP_B, "brightness@1", 1).await;
+                stub.wait_for(LAMP_B, "color_temp@1", 1).await;
+            }
+            harness.shutdown();
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_keeps_retained_offline_availability_for_max_lights() {
+    use wrath_adapter_adaptive_lighting::config::{MAX_LIGHTS, MAX_LIGHTS_PER_ZONE};
+    use wrath_adapter_sdk::layout::{HomeLayout, LAYOUT_PATH, LAYOUT_SCHEMA};
+    use wrath_adapter_sdk::wrath_core::{Schema, SchemaName};
+    use wrath_routines::rooms::{assign_room, create_room};
+
+    let harness = TestHarness::new();
+    let layout = SchemaName::parse(LAYOUT_SCHEMA).unwrap();
+    harness
+        .register_schema(Schema::new(layout.clone(), json!({})).with_retained(true))
+        .unwrap();
+    harness
+        .register_thing(LAYOUT_PATH, vec![layout.clone()], vec![])
+        .unwrap();
+
+    let paths: Vec<String> = (0..MAX_LIGHTS)
+        .map(|i| format!("/lights/lamp_{i:03}"))
+        .collect();
+    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+    let mut home = HomeLayout::default();
+    let mut config = AdaptiveLightingConfig::new("/adaptive");
+    for (zone_idx, chunk) in paths.chunks(MAX_LIGHTS_PER_ZONE).enumerate() {
+        let room_name = format!("Room {zone_idx}");
+        let room = create_room(&mut home, &[], &room_name).unwrap();
+        for lamp in chunk {
+            assign_room(&mut home, &[], lamp, Some(&room.id)).unwrap();
+        }
+        let zone = serde_json::from_value(json!({
+            "name": format!("zone_{zone_idx}"),
+            "rooms": [room_name],
+        }))
+        .unwrap();
+        config = config.with_zone(zone);
+    }
+    harness.emit(LAYOUT_PATH, layout, json!(home)).unwrap();
+
+    let (stub_app, stub, owner) =
+        common::stub_lights("stub-lights", "/lights", &path_refs).unwrap();
+    harness.mount_app(stub_app).await.unwrap();
+
+    let offline = &paths[0];
+    let online = &paths[MAX_LIGHTS - 1];
+    common::emit_sun(&harness, "/astronomy/sun", 6.0, true).unwrap();
+    // Emit the offline lamp strictly earliest so a too-small Latest queue evicts it first.
+    common::light_fact(
+        &harness,
+        &owner,
+        offline,
+        availability(),
+        json!({ "status": "down" }),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    for lamp in &paths[1..] {
+        common::light_fact(
+            &harness,
+            &owner,
+            lamp,
+            availability(),
+            json!({ "status": "up" }),
+        )
+        .unwrap();
+    }
+    common::light_fact(&harness, &owner, offline, switch(), json!({ "on": true })).unwrap();
+    common::light_fact(&harness, &owner, online, switch(), json!({ "on": true })).unwrap();
+
+    let app = wrath_adapter_adaptive_lighting::build_adapter(config).unwrap();
+    harness.mount_app(app).await.unwrap();
+
+    stub.wait_for(online, "brightness@1", 1).await;
+    stub.wait_for(online, "color_temp@1", 1).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(stub.count(offline, "brightness@1"), 0);
+    assert_eq!(stub.count(offline, "color_temp@1"), 0);
+
+    common::light_fact(
+        &harness,
+        &owner,
+        offline,
+        availability(),
+        json!({ "status": "up" }),
+    )
+    .unwrap();
+    stub.wait_for(offline, "brightness@1", 1).await;
+    harness.shutdown();
 }

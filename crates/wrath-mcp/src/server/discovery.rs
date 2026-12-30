@@ -482,6 +482,7 @@ impl Inventory {
             json!(devices
                 .iter()
                 .filter(|d| d.kind == DeviceKind::Light
+                    && available(d)
                     && d.state.get("on") == Some(&Value::Bool(true)))
                 .count());
         result["offline_count"] = json!(devices.iter().filter(|d| !available(d)).count());
@@ -784,5 +785,46 @@ mod tests {
         assert!(bytes <= 7200, "{bytes}");
         assert_eq!(body["room_count"], 20);
         assert_eq!(body["truncated"], true);
+    }
+
+    #[test]
+    fn room_lights_on_excludes_offline_bulbs() {
+        let bulb = |name: &str, is_available: bool, state: Value| {
+            let id = ThingId::mint();
+            json!({
+                "id": id.id,
+                "path": format!("/home/den/{name}"),
+                "name": name,
+                "room": "Den",
+                "room_id": "den",
+                "integration": "sim",
+                "kind": "light",
+                "available": is_available,
+                "summary": if is_available { "On" } else { "Offline" },
+                "state": state,
+                "capabilities": ["switch@1"]
+            })
+        };
+        let inventory = Inventory::new(
+            serde_json::from_value(json!({
+                "devices": [
+                    bulb("online_on", true, json!({"on": true})),
+                    bulb("offline_cached_on", false, json!({"on": true})),
+                    bulb("liveness_offline_on", true, json!({"on": true, "liveness": "offline"})),
+                    bulb("online_off", true, json!({"on": false})),
+                ],
+                "policies": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let room = Room {
+            id: "den".into(),
+            name: "Den".into(),
+            device_count: 4,
+        };
+        let summary = inventory.room(&room);
+        assert_eq!(summary["lights_on"], 1);
+        assert_eq!(summary["offline_count"], 2);
     }
 }
