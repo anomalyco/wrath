@@ -31,6 +31,9 @@ pub const REQUEST_SCHEMA_TAG: &str = "adaptive_lighting.request@1";
 /// Canonical schema tag of the on/off state a light reports.
 pub const SWITCH_SCHEMA_TAG: &str = "switch@1";
 
+/// Canonical schema tag of the reachability state a light reports.
+pub const AVAILABILITY_SCHEMA_TAG: &str = "availability@1";
+
 /// Canonical schema tag of the brightness state a light reports and accepts.
 pub const BRIGHTNESS_SCHEMA_TAG: &str = "brightness@1";
 
@@ -301,6 +304,9 @@ pub struct LightRuntime {
     pub path: String,
     /// Last reported on/off state.
     pub on: Option<bool>,
+    /// Last reported reachability; `None` means unknown and is treated as available.
+    #[serde(default)]
+    pub available: Option<bool>,
     /// Last reported brightness level.
     pub level: Option<f64>,
     /// Last reported colour temperature.
@@ -377,6 +383,13 @@ pub enum AdaptiveLightingInput {
         path: String,
         /// Reported on/off state.
         on: bool,
+    },
+    /// A light reported `availability@1`.
+    Availability {
+        /// Absolute light path.
+        path: String,
+        /// Whether the light is reachable.
+        available: bool,
     },
     /// A light reported `brightness@1`.
     Brightness {
@@ -474,6 +487,16 @@ impl AdaptiveLightingReducer {
                     }
                 } else {
                     runtime.set_override(None);
+                }
+            }
+            AdaptiveLightingInput::Availability { path, available } => {
+                let Some(runtime) = next.lights.get_mut(&path) else {
+                    return (next, Vec::new());
+                };
+                let was_offline = runtime.available == Some(false);
+                runtime.available = Some(available);
+                if available && was_offline {
+                    forced.insert(path);
                 }
             }
             AdaptiveLightingInput::Brightness { path, level } => {
@@ -588,6 +611,7 @@ impl AdaptiveLightingReducer {
                 };
                 if runtime.zone != zone.name
                     || runtime.on != Some(true)
+                    || runtime.available == Some(false)
                     || runtime.manually_overridden()
                 {
                     continue;
@@ -662,6 +686,7 @@ impl AdaptiveLightingReducer {
                         zone: zone.name.clone(),
                         path: light.path.clone(),
                         on: None,
+                        available: None,
                         level: None,
                         kelvin: None,
                         brightness: Ack::default(),
@@ -768,6 +793,13 @@ pub fn input_from_fact(schema: &str, path: &str, payload: &Value) -> Option<Adap
                 on,
             })
         }
+        AVAILABILITY_SCHEMA_TAG => {
+            let available = parse_availability(payload)?;
+            Some(AdaptiveLightingInput::Availability {
+                path: path.to_owned(),
+                available,
+            })
+        }
         BRIGHTNESS_SCHEMA_TAG => {
             let level = payload.get("level").and_then(Value::as_f64)?;
             Some(AdaptiveLightingInput::Brightness {
@@ -840,6 +872,22 @@ pub fn validate_command(
                 "reset_override requires exactly one of 'path' or 'zone'",
             )),
         },
+    }
+}
+
+/// Parses a light's `availability@1` payload into whether it is reachable.
+fn parse_availability(payload: &Value) -> Option<bool> {
+    let status = payload.get("status").and_then(Value::as_str);
+    let available = payload.get("available").and_then(Value::as_bool);
+    let status_is = |words: &[&str]| {
+        status.is_some_and(|value| words.iter().any(|word| value.eq_ignore_ascii_case(word)))
+    };
+    if available == Some(false) || status_is(&["down", "offline", "stale"]) {
+        Some(false)
+    } else if available == Some(true) || status_is(&["up", "online"]) {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -1627,5 +1675,91 @@ mod tests {
         let planned = requests(&effects);
         assert_eq!(planned.len(), 1, "colour temperature is disabled");
         assert_eq!(planned[0].1, ActuationSchema::Brightness);
+    }
+
+    #[test]
+    fn offline_light_is_skipped_and_resumes_when_back_online() {
+        for payload in [
+            json!({ "status": "down" }),
+            json!({ "status": "OFFLINE" }),
+            json!({ "status": "Stale" }),
+            json!({ "available": false }),
+            json!({ "status": "up", "available": false }),
+            json!({ "status": "down", "available": true }),
+        ] {
+            assert_eq!(
+                input_from_fact(AVAILABILITY_SCHEMA_TAG, LAMP, &payload),
+                Some(AdaptiveLightingInput::Availability {
+                    path: LAMP.to_string(),
+                    available: false,
+                }),
+                "{payload}"
+            );
+        }
+        for payload in [
+            json!({ "status": "up" }),
+            json!({ "status": "ONLINE" }),
+            json!({ "available": true }),
+        ] {
+            assert_eq!(
+                input_from_fact(AVAILABILITY_SCHEMA_TAG, LAMP, &payload),
+                Some(AdaptiveLightingInput::Availability {
+                    path: LAMP.to_string(),
+                    available: true,
+                }),
+                "{payload}"
+            );
+        }
+        assert_eq!(
+            input_from_fact(AVAILABILITY_SCHEMA_TAG, LAMP, &json!({ "status": "unknown" })),
+            None
+        );
+
+        let reducer = reducer();
+        let state = ready(&reducer);
+        assert_eq!(state.lights[LAMP].available, None);
+
+        // Going offline blocks commands when the target shifts.
+        let (state, effects) = reducer.step(
+            &state,
+            AdaptiveLightingInput::Availability {
+                path: LAMP.to_string(),
+                available: false,
+            },
+        );
+        assert!(requests(&effects).is_empty());
+
+        let (state, effects) = reducer.step(
+            &state,
+            AdaptiveLightingInput::Sun(SunReading {
+                elevation: -12.0,
+                above_horizon: false,
+                ascending: Some(false),
+            }),
+        );
+        assert!(requests(&effects).is_empty(), "offline bulb must be skipped");
+
+        let (state, effects) = reducer.step(
+            &state,
+            AdaptiveLightingInput::Command(AdaptiveLightingCommand::SetSleepMode { sleep: true }),
+        );
+        assert!(
+            requests(&effects).is_empty(),
+            "forced changes must also skip an offline bulb"
+        );
+
+        // Returning online resumes adaptation with the latest target.
+        let (state, effects) = reducer.step(
+            &state,
+            AdaptiveLightingInput::Availability {
+                path: LAMP.to_string(),
+                available: true,
+            },
+        );
+        assert_eq!(state.lights[LAMP].available, Some(true));
+        let planned = requests(&effects);
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].1, ActuationSchema::ColorTemp);
+        assert_eq!(planned[1].1, ActuationSchema::Brightness);
     }
 }

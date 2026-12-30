@@ -6,7 +6,8 @@
 //! - [`curve`] maps solar elevation onto a smooth day/night progress and then onto brightness
 //!   and Kelvin. It is arithmetic only: no clock, no allocation, no interior mutability.
 //! - [`reducer`] is the state machine. It folds `sun@1`, `clock.tick@1`, `switch@1`,
-//!   `brightness@1` and `color_temp@1` facts (plus commands) into a new [`reducer::AdaptiveLightingState`]
+//!   `availability@1`, `brightness@1` and `color_temp@1` facts (plus commands) into a new
+//!   [`reducer::AdaptiveLightingState`]
 //!   and a list of [`reducer::AdaptiveLightingEffect`] values: retained
 //!   `adaptive_lighting.zone@1` statuses and fully planned `brightness@1` /
 //!   `color_temp@1` Requests.
@@ -56,8 +57,9 @@ pub use curve::{
 pub use reducer::{
     input_from_fact, validate_command, ActuationSchema, AdaptReason, AdaptiveLightingCommand,
     AdaptiveLightingEffect, AdaptiveLightingInput, AdaptiveLightingReducer, AdaptiveLightingState,
-    LightRuntime, OverrideReason, SunReading, ZoneRuntime, ZoneStatus, BRIGHTNESS_SCHEMA_TAG,
-    COLOR_TEMP_SCHEMA_TAG, REQUEST_SCHEMA_TAG, SUN_SCHEMA_TAG, SWITCH_SCHEMA_TAG, ZONE_SCHEMA_TAG,
+    LightRuntime, OverrideReason, SunReading, ZoneRuntime, ZoneStatus, AVAILABILITY_SCHEMA_TAG,
+    BRIGHTNESS_SCHEMA_TAG, COLOR_TEMP_SCHEMA_TAG, REQUEST_SCHEMA_TAG, SUN_SCHEMA_TAG,
+    SWITCH_SCHEMA_TAG, ZONE_SCHEMA_TAG,
 };
 
 #[cfg(feature = "host")]

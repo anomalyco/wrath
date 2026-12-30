@@ -1117,10 +1117,13 @@ fn project_energy(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
 
 /// Whether the device itself says it is unreachable.
 fn reports_offline(facts: &mut Facts<'_>) -> bool {
-    facts.bool("camera.status", "online") == Some(false)
-        || facts
-            .str("availability", "status")
-            .is_some_and(|status| ["down", "offline", "stale"].iter().any(|s| status.eq_ignore_ascii_case(s)))
+    // Read every field without short-circuiting so `input` captures both keys.
+    let camera_offline = facts.bool("camera.status", "online") == Some(false);
+    let status_offline = facts
+        .str("availability", "status")
+        .is_some_and(|status| ["down", "offline", "stale"].iter().any(|s| status.eq_ignore_ascii_case(s)));
+    let flag_offline = facts.bool("availability", "available") == Some(false);
+    camera_offline || status_offline || flag_offline
 }
 
 #[cfg(test)]
@@ -1293,5 +1296,49 @@ mod tests {
         let grid_only = json!({"date": "2026-12-18", "complete": true, "grid_import_kwh": 8.0});
         let retained = seed(kind, BTreeMap::from([("energy_daily".into(), grid_only)]));
         assert_eq!(project(kind, Some(&retained), None, false).summary, "In 8.0 kWh");
+    }
+
+    #[test]
+    fn availability_flag_is_seeded_and_marks_device_offline() {
+        let kind = DeviceKind::Light;
+        assert_eq!(
+            input(kind, "availability", &json!({"available": false, "extra": "ignored"})),
+            Some(json!({"available": false}))
+        );
+        assert_eq!(
+            input(kind, "availability", &json!({"status": "down", "available": false})),
+            Some(json!({"status": "down", "available": false}))
+        );
+
+        let offline = seed(
+            kind,
+            BTreeMap::from([
+                ("switch".into(), json!({"on": true})),
+                ("availability".into(), json!({"available": false})),
+            ]),
+        );
+        let reading = project(kind, Some(&offline), None, false);
+        assert!(!reading.available);
+        assert_eq!(reading.summary, "Offline");
+
+        let online = seed(
+            kind,
+            BTreeMap::from([
+                ("switch".into(), json!({"on": true})),
+                ("availability".into(), json!({"available": true})),
+            ]),
+        );
+        let reading = project(kind, Some(&online), None, false);
+        assert!(reading.available);
+        assert_eq!(reading.summary, "On");
+
+        let conflicting = seed(
+            kind,
+            BTreeMap::from([
+                ("switch".into(), json!({"on": true})),
+                ("availability".into(), json!({"status": "down", "available": true})),
+            ]),
+        );
+        assert!(!project(kind, Some(&conflicting), None, false).available);
     }
 }
