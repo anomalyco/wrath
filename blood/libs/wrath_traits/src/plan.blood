@@ -1,0 +1,869 @@
+namespace wrath_traits
+
+/// Returns `command_bounds` when set, otherwise falls back to the field type's `bounds`.
+priv fn tp_effective_bounds(cmd_bounds: Option<Bounds>, ty_bounds: Option<Bounds>) -> Option<Bounds> {
+    match cmd_bounds {
+        .Some(b) => .Some(b)
+        .None => ty_bounds
+    }
+}
+
+/// Validates that `val` is finite and within inclusive `bounds`, failing OutOfBounds otherwise.
+priv fn tp_check_bounds(field_name: str, val: f64, bounds: Option<Bounds>) fails { TraitError } {
+    if bounds is .Some(b) {
+        if !std.f64.is_finite(val) || std.f64.is_nan(b.min) || std.f64.is_nan(b.max) || val < b.min || val > b.max {
+            let v_txt: str = tp_fmt_f64(val)
+            let lo_txt: str = tp_fmt_f64(b.min)
+            let hi_txt: str = tp_fmt_f64(b.max)
+            fail TraitError.OutOfBounds {
+                field: field_name.clone()
+                detail: "value ${v_txt} outside [${lo_txt}, ${hi_txt}]"
+            }
+        }
+    }
+}
+
+/// Enforces effective bounds (`command_bounds ?? ty_bounds`) and any declared `soft_bounds`.
+priv fn tp_check_field_bounds(
+    field_name: str,
+    val: f64,
+    cmd_bounds: Option<Bounds>,
+    soft_bounds: Option<Bounds>,
+    ty_bounds: Option<Bounds>,
+) fails { TraitError } {
+    tp_check_bounds(field_name, val, tp_effective_bounds(cmd_bounds, ty_bounds))?
+    if soft_bounds is .Some(sb) {
+        tp_check_bounds(field_name, val, .Some(sb))?
+    }
+}
+
+/// Result of parsing a numeric field input with optional unit-suffix conversion.
+priv enum TpParsedNumber {
+    ExactInt { value: i64 }
+    Float { value: f64 }
+}
+
+/// Unit conversion step between a source trait field and a target request/helper field.
+@derive(Copy, Eq)
+priv struct TpUnitStep {
+    conv: UnitConversion
+    inverse: bool
+}
+
+/// Strips `suffix` from `lower` and returns the non-empty trimmed prefix, if matched.
+priv fn tp_strip_unit_suffix(lower: str, suffix: str) -> Option<str> {
+    if std.text.ends_with(lower, suffix) {
+        let cut: u64 = lower.len() - suffix.len()
+        let prefix: str = lower[0u64..cut].trim()
+        if prefix.len() > 0u64 {
+            return .Some(move prefix)
+        }
+    }
+    Option<str>.None
+}
+
+/// Strips the first matching suffix among two candidates and returns the trimmed prefix.
+priv fn tp_strip_unit_suffix2(lower: str, s1: str, s2: str) -> Option<str> {
+    if tp_strip_unit_suffix(lower, s1) is .Some(p) {
+        return .Some(p.clone())
+    }
+    tp_strip_unit_suffix(lower, s2)
+}
+
+/// Strips the first matching suffix among three candidates and returns the trimmed prefix.
+priv fn tp_strip_unit_suffix3(lower: str, s1: str, s2: str, s3: str) -> Option<str> {
+    if tp_strip_unit_suffix2(lower, s1, s2) is .Some(p) {
+        return .Some(p.clone())
+    }
+    tp_strip_unit_suffix(lower, s3)
+}
+
+/// Parses `text` as a finite f64, failing InvalidValue on syntax error or non-finite values.
+priv fn tp_parse_finite_f64(field_name: str, text: str) -> f64 fails { TraitError } {
+    let parsed: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fail TraitError.InvalidValue { field: field_name.clone(), detail: "expected number" }
+    }
+    if !std.f64.is_finite(parsed) {
+        fail TraitError.InvalidValue { field: field_name.clone(), detail: "number must be finite" }
+    }
+    parsed
+}
+
+/// Parses `text` as an i64, failing InvalidValue on syntax error or OutOfBounds on overflow.
+priv fn tp_parse_strict_i64(field_name: str, text: str) -> i64 fails { TraitError } {
+    try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => fail TraitError.InvalidValue { field: field_name.clone(), detail: "expected integer" },
+        std.Overflow {} => fail TraitError.OutOfBounds { field: field_name.clone(), detail: "integer overflow" },
+    }
+}
+
+/// Parses a trimmed numeric string, converting recognized `unit_alt` suffixes into `unit`.
+priv fn tp_parse_numeric_input(
+    field_name: str,
+    trimmed: str,
+    unit: Unit,
+    unit_alt: Option<UnitConversion>,
+    is_int: bool,
+) -> TpParsedNumber fails { TraitError } {
+    let lower: str = std.text.ascii_lower_str(trimmed)
+    if unit == Unit.UnitFloat && unit_alt == .Some(UnitConversion.PercentToUnitFloat) {
+        if tp_strip_unit_suffix(lower, "%") is .Some(num_txt) {
+            let v: f64 = tp_parse_finite_f64(field_name, num_txt)?
+            return TpParsedNumber.Float { value: convert_unit(v, UnitConversion.PercentToUnitFloat, false) }
+        }
+    }
+    if unit == Unit.Celsius && unit_alt == .Some(UnitConversion.FahrenheitToCelsius) {
+        if tp_strip_unit_suffix2(lower, "°f", "f") is .Some(num_txt) {
+            let v: f64 = tp_parse_finite_f64(field_name, num_txt)?
+            return TpParsedNumber.Float { value: convert_unit(v, UnitConversion.FahrenheitToCelsius, false) }
+        }
+    }
+    if unit == Unit.Fahrenheit && unit_alt == .Some(UnitConversion.FahrenheitToCelsius) {
+        if tp_strip_unit_suffix2(lower, "°c", "c") is .Some(num_txt) {
+            let v: f64 = tp_parse_finite_f64(field_name, num_txt)?
+            return TpParsedNumber.Float { value: convert_unit(v, UnitConversion.FahrenheitToCelsius, true) }
+        }
+    }
+    if unit == Unit.Kelvin && unit_alt == .Some(UnitConversion.MiredsKelvin) {
+        if tp_strip_unit_suffix3(lower, "mireds", "mired", "mirek") is .Some(num_txt) {
+            let v: f64 = tp_parse_finite_f64(field_name, num_txt)?
+            if v <= 0.0f64 {
+                fail TraitError.OutOfBounds { field: field_name.clone(), detail: "mireds value must be positive" }
+            }
+            return TpParsedNumber.Float { value: convert_unit(v, UnitConversion.MiredsKelvin, false) }
+        }
+    }
+    if unit == Unit.Mireds && unit_alt == .Some(UnitConversion.MiredsKelvin) {
+        if tp_strip_unit_suffix(lower, "k") is .Some(num_txt) {
+            let v: f64 = tp_parse_finite_f64(field_name, num_txt)?
+            if v <= 0.0f64 {
+                fail TraitError.OutOfBounds { field: field_name.clone(), detail: "kelvin value must be positive" }
+            }
+            return TpParsedNumber.Float { value: convert_unit(v, UnitConversion.MiredsKelvin, true) }
+        }
+    }
+    let raw_num_opt: Option<str> = match unit {
+        Unit.Percent => tp_strip_unit_suffix(lower, "%")
+        Unit.Celsius => tp_strip_unit_suffix2(lower, "°c", "c")
+        Unit.Fahrenheit => tp_strip_unit_suffix2(lower, "°f", "f")
+        Unit.Kelvin => tp_strip_unit_suffix(lower, "k")
+        Unit.Mireds => tp_strip_unit_suffix3(lower, "mireds", "mired", "mirek")
+        Unit.Unitless
+        | Unit.UnitFloat
+        | Unit.Degrees
+        | Unit.Lux
+        | Unit.Watts
+        | Unit.KilowattHours
+        | Unit.Volts
+        | Unit.Amps
+        | Unit.Hertz
+        | Unit.Ppm
+        | Unit.Rpm
+        | Unit.Seconds
+        | Unit.Millimeters
+        | Unit.MetersPerSecond
+        | Unit.Hectopascals
+        | Unit.CurrencyPerKwh
+        | Unit.Decibels => Option<str>.None
+    }
+    let body: str = match raw_num_opt {
+        .Some(p) => p.clone()
+        .None => trimmed.clone()
+    }
+    if is_int {
+        TpParsedNumber.ExactInt { value: tp_parse_strict_i64(field_name, body)? }
+    } else {
+        TpParsedNumber.Float { value: tp_parse_finite_f64(field_name, body)? }
+    }
+}
+
+/// Validates and rounds a converted finite f64 to an integer JSON token within field bounds.
+priv fn tp_encode_int_from_f64(
+    field_name: str,
+    fv: f64,
+    cmd_bounds: Option<Bounds>,
+    soft_bounds: Option<Bounds>,
+    ty_bounds: Option<Bounds>,
+) -> str fails { TraitError } {
+    if !std.f64.is_finite(fv) {
+        fail TraitError.InvalidValue { field: field_name.clone(), detail: "number must be finite" }
+    }
+    tp_check_field_bounds(field_name, fv, cmd_bounds, soft_bounds, ty_bounds)?
+    let rounded_f: f64 = std.f64.round(fv)
+    if rounded_f < -9007199254740991.0f64 || rounded_f > 9007199254740991.0f64 {
+        fail TraitError.OutOfBounds { field: field_name.clone(), detail: "integer overflow after unit conversion" }
+    }
+    let rounded: i64 = rounded_f.to_i64()
+    tp_check_field_bounds(field_name, rounded.to_f64(), cmd_bounds, soft_bounds, ty_bounds)?
+    std.json.encode(rounded)
+}
+
+/// Returns the numeric Unit declared on a FieldSpec when it is an Int or Number scalar.
+priv fn tp_scalar_unit(field: FieldSpec) -> Option<Unit> {
+    match field.ty {
+        FieldType.Scalar { scalar } => match scalar {
+            ScalarType.Int { unit, .. } => .Some(unit)
+            ScalarType.Number { unit, .. } => .Some(unit)
+            ScalarType.Bool
+            | ScalarType.Enum { .. }
+            | ScalarType.Const { .. }
+            | ScalarType.String { .. } => Option<Unit>.None
+        }
+        FieldType.Array { .. } | FieldType.Object => Option<Unit>.None
+    }
+}
+
+/// Returns the conversion step from `src` to `dst` when authorized by `src_alt` or `dst_alt`.
+priv fn tp_unit_step_between(
+    src: Unit,
+    dst: Unit,
+    src_alt: Option<UnitConversion>,
+    dst_alt: Option<UnitConversion>,
+) -> Option<TpUnitStep> {
+    if src == dst {
+        return Option<TpUnitStep>.None
+    }
+    let allow_pct: bool = src_alt == .Some(UnitConversion.PercentToUnitFloat)
+        || dst_alt == .Some(UnitConversion.PercentToUnitFloat)
+    if allow_pct && src == Unit.UnitFloat && dst == Unit.Percent {
+        return .Some(TpUnitStep { conv: UnitConversion.PercentToUnitFloat, inverse: true })
+    }
+    if allow_pct && src == Unit.Percent && dst == Unit.UnitFloat {
+        return .Some(TpUnitStep { conv: UnitConversion.PercentToUnitFloat, inverse: false })
+    }
+    let allow_temp: bool = src_alt == .Some(UnitConversion.FahrenheitToCelsius)
+        || dst_alt == .Some(UnitConversion.FahrenheitToCelsius)
+    if allow_temp && src == Unit.Fahrenheit && dst == Unit.Celsius {
+        return .Some(TpUnitStep { conv: UnitConversion.FahrenheitToCelsius, inverse: false })
+    }
+    if allow_temp && src == Unit.Celsius && dst == Unit.Fahrenheit {
+        return .Some(TpUnitStep { conv: UnitConversion.FahrenheitToCelsius, inverse: true })
+    }
+    let allow_ct: bool = src_alt == .Some(UnitConversion.MiredsKelvin)
+        || dst_alt == .Some(UnitConversion.MiredsKelvin)
+    if allow_ct && ((src == Unit.Mireds && dst == Unit.Kelvin) || (src == Unit.Kelvin && dst == Unit.Mireds)) {
+        return .Some(TpUnitStep { conv: UnitConversion.MiredsKelvin, inverse: false })
+    }
+    Option<TpUnitStep>.None
+}
+
+/// Parses an arbitrary JSON value string, returning None on syntax error.
+priv fn tp_parse_json_value(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Emits a single-member JSON object `{"<key>":<raw_val_json>}` using validated raw JSON.
+priv fn tp_single_field_json(key: str, raw_val_json: str) -> str fails { TraitError } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    try {
+        w.field_raw(key, raw_val_json)?
+    } catch {
+        std.json.Bad { .. } => fail TraitError.InvalidJson { detail: "invalid JSON value for field ${key}" }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Unwraps a JSON string literal for string/enum/const fields and numeric fields with unit_alt.
+priv fn tp_arg_json_to_raw(raw: str, field: FieldSpec) -> str {
+    let trimmed: str = raw.trim()
+    let may_unwrap_str: bool = match field.ty {
+        FieldType.Scalar { scalar } => match scalar {
+            ScalarType.String { .. } | ScalarType.Enum { .. } | ScalarType.Const { .. } => true
+            ScalarType.Int { .. } | ScalarType.Number { .. } => field.unit_alt is .Some(_)
+            ScalarType.Bool => false
+        }
+        FieldType.Array { .. } | FieldType.Object => false
+    }
+    if may_unwrap_str && trimmed.starts_with("\"") {
+        if tp_parse_json_value(trimmed) is .Some(val) {
+            if val.as_str() is .Some(unquoted) {
+                return unquoted.clone()
+            }
+        }
+    }
+    trimmed
+}
+
+/// Returns the index of the field in `spec.fields` matching `canonical`, if present.
+priv fn tp_find_field_index(spec: TraitSpec, canonical: str) -> Option<u64> {
+    for i in 0..spec.fields.len() {
+        if spec.fields.get_view(i) is .Some(f) {
+            if f.canonical == canonical {
+                return .Some(i)
+            }
+        }
+    }
+    Option<u64>.None
+}
+
+/// Checks whether `name` matches `field.canonical`, `field.aliases`, or `field.cli_aliases` (ASCII case-insensitive).
+priv fn tp_matches_field_name(field: FieldSpec, name: str) -> bool {
+    if std.text.eq_ignore_ascii_case(field.canonical, name) {
+        return true
+    }
+    for alias in field.aliases {
+        if std.text.eq_ignore_ascii_case(alias, name) {
+            return true
+        }
+    }
+    for alias in field.cli_aliases {
+        if std.text.eq_ignore_ascii_case(alias, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the index of the field in `spec.fields` matching `name` by canonical name or alias.
+priv fn tp_find_field_by_name_index(spec: TraitSpec, name: str) -> Option<u64> {
+    if tp_find_field_index(spec, name) is .Some(idx) {
+        return .Some(idx)
+    }
+    for i in 0..spec.fields.len() {
+        if spec.fields.get_view(i) is .Some(f) {
+            if tp_matches_field_name(f, name) {
+                return .Some(i)
+            }
+        }
+    }
+    Option<u64>.None
+}
+
+/// Finds the field in `target_spec` corresponding to `src_field` by canonical name or alias.
+priv fn tp_find_target_field_index(target_spec: TraitSpec, src_field: FieldSpec) -> Option<u64> {
+    if tp_find_field_index(target_spec, src_field.canonical) is .Some(idx) {
+        return .Some(idx)
+    }
+    for i in 0..target_spec.fields.len() {
+        if target_spec.fields.get_view(i) is .Some(tf) {
+            if tp_matches_field_name(tf, src_field.canonical) {
+                return .Some(i)
+            }
+            for alias in src_field.aliases {
+                if std.text.eq_ignore_ascii_case(tf.canonical, alias) {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    Option<u64>.None
+}
+
+/// Computes the destination schema tag for an action on `spec` (helper > request_schema > tag).
+priv fn tp_action_target_schema(tag: str, spec: TraitSpec, action: ActionSpec) -> str {
+    match action.via_helper_schema {
+        .Some(hs) => hs.clone()
+        .None => match spec.request_schema {
+            .Some(rs) => rs.clone()
+            .None => tag.clone()
+        }
+    }
+}
+
+/// Coerces `raw` entered against `src_field` into canonical JSON for `dst_field`, converting units if needed.
+priv fn tp_coerce_for_target_field(src_field: FieldSpec, dst_field: FieldSpec, raw: str) -> str fails { TraitError } {
+    if !dst_field.writable {
+        fail TraitError.ReadOnlyField { field: dst_field.canonical.clone() }
+    }
+    let src_json: str = coerce_field_json(src_field, raw)?
+    if src_json == "null" {
+        if dst_field.nullable {
+            return "null"
+        }
+        fail TraitError.InvalidValue { field: dst_field.canonical.clone(), detail: "target field is not nullable" }
+    }
+    if tp_scalar_unit(src_field) is .Some(src_u) {
+        if tp_scalar_unit(dst_field) is .Some(dst_u) {
+            if tp_unit_step_between(src_u, dst_u, src_field.unit_alt, dst_field.unit_alt) is .Some(step) {
+                let src_val: f64 = tp_parse_finite_f64(src_field.canonical, src_json)?
+                if step.conv == UnitConversion.MiredsKelvin && src_val <= 0.0f64 {
+                    fail TraitError.OutOfBounds { field: dst_field.canonical.clone(), detail: "mireds/kelvin value must be positive" }
+                }
+                let converted: f64 = convert_unit(src_val, step.conv, step.inverse)
+                return match dst_field.ty {
+                    FieldType.Scalar { scalar: ScalarType.Int { unit: _, bounds } } =>
+                        tp_encode_int_from_f64(dst_field.canonical, converted, dst_field.command_bounds, dst_field.soft_bounds, bounds)?
+                    FieldType.Scalar { scalar: ScalarType.Number { unit: _, bounds, step: _ } } => {
+                        if !std.f64.is_finite(converted) {
+                            fail TraitError.InvalidValue { field: dst_field.canonical.clone(), detail: "number must be finite" }
+                        }
+                        tp_check_field_bounds(dst_field.canonical, converted, dst_field.command_bounds, dst_field.soft_bounds, bounds)?
+                        let clean: f64 = if converted == 0.0f64 { 0.0f64 } else { converted }
+                        std.json.encode(clean)
+                    }
+                    FieldType.Scalar { .. } | FieldType.Array { .. } | FieldType.Object =>
+                        coerce_field_json(dst_field, raw)?
+                }
+            }
+        }
+    }
+    coerce_field_json(dst_field, raw)?
+}
+
+/// Builds a single-field payload object for `src_field`, mapping into `target_tag` when registered.
+priv fn tp_build_field_payload(
+    reg: TraitRegistry,
+    src_tag: str,
+    target_tag: str,
+    src_field: FieldSpec,
+    raw_value: str,
+) -> str fails { TraitError } {
+    if target_tag != src_tag {
+        if reg.by_tag.get_view(target_tag) is .Some(target_spec) {
+            if tp_find_target_field_index(target_spec, src_field) is .Some(dst_idx) {
+                if target_spec.fields.get_view(dst_idx) is .Some(dst_field) {
+                    let val_json: str = tp_coerce_for_target_field(src_field, dst_field, raw_value)?
+                    return tp_single_field_json(dst_field.canonical, val_json)?
+                }
+            }
+        }
+    }
+    let val_json: str = coerce_field_json(src_field, raw_value)?
+    tp_single_field_json(src_field.canonical, val_json)?
+}
+
+/// Checks whether `verb` matches `action.verb` or `action.cli_aliases` (ASCII case-insensitive).
+priv fn tp_matches_action_verb(action: ActionSpec, verb: str) -> bool {
+    if std.text.eq_ignore_ascii_case(action.verb, verb) {
+        return true
+    }
+    for alias in action.cli_aliases {
+        if std.text.eq_ignore_ascii_case(alias, verb) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if all required fields of `spec` are reversible and at least one field is writable & reversible.
+priv fn tp_spec_color_reversible(spec: TraitSpec) -> bool {
+    let has_rev: bool = false
+    for f in spec.fields {
+        if f.required && !f.reversible {
+            return false
+        }
+        if f.writable && f.reversible {
+            has_rev = true
+        }
+    }
+    has_rev
+}
+
+/// Determines command reversibility from the matching field spec, returning false if critical or unknown.
+priv fn tp_resolve_action_reversible(
+    reg: TraitRegistry,
+    tag: str,
+    spec: TraitSpec,
+    action: ActionSpec,
+    safety: SafetyClass,
+) -> bool {
+    if safety == SafetyClass.Critical {
+        return false
+    }
+    if action.payload_field.len() == 0u64 {
+        if action.arg is ActionArg.Color {
+            let target_tag: str = tp_action_target_schema(tag, spec, action)
+            if target_tag != tag {
+                if reg.by_tag.get_view(target_tag) is .Some(target_spec) {
+                    return tp_spec_color_reversible(target_spec)
+                }
+            }
+            return tp_spec_color_reversible(spec)
+        }
+        return false
+    }
+    if tp_find_field_by_name_index(spec, action.payload_field) is .Some(idx) {
+        if spec.fields.get_view(idx) is .Some(f) {
+            return f.reversible
+        }
+    }
+    if action.via_helper_schema is .Some(hs) {
+        if reg.by_tag.get_view(hs) is .Some(helper_spec) {
+            if tp_find_field_by_name_index(helper_spec, action.payload_field) is .Some(idx) {
+                if helper_spec.fields.get_view(idx) is .Some(f) {
+                    return f.reversible
+                }
+            }
+        }
+    }
+    if spec.request_schema is .Some(rs) {
+        if reg.by_tag.get_view(rs) is .Some(req_spec) {
+            if tp_find_field_by_name_index(req_spec, action.payload_field) is .Some(idx) {
+                if req_spec.fields.get_view(idx) is .Some(f) {
+                    return f.reversible
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Coerces an action's FieldValue argument against the trait and its destination schema field.
+priv fn tp_coerce_action_field_value(
+    reg: TraitRegistry,
+    tag: str,
+    target_tag: str,
+    spec: TraitSpec,
+    action: ActionSpec,
+    raw: str,
+) -> str fails { TraitError } {
+    if tp_find_field_by_name_index(spec, action.payload_field) is .Some(idx) {
+        if spec.fields.get_view(idx) is .Some(f) {
+            let raw_in: str = tp_arg_json_to_raw(raw, f)
+            return tp_build_field_payload(reg, tag, target_tag, f, raw_in)?
+        }
+    }
+    if action.via_helper_schema is .Some(hs) {
+        if reg.by_tag.get_view(hs) is .Some(helper_spec) {
+            if tp_find_field_by_name_index(helper_spec, action.payload_field) is .Some(idx) {
+                if helper_spec.fields.get_view(idx) is .Some(f) {
+                    let raw_in: str = tp_arg_json_to_raw(raw, f)
+                    let val_json: str = coerce_field_json(f, raw_in)?
+                    return tp_single_field_json(f.canonical, val_json)?
+                }
+            }
+        }
+    }
+    if spec.request_schema is .Some(rs) {
+        if reg.by_tag.get_view(rs) is .Some(req_spec) {
+            if tp_find_field_by_name_index(req_spec, action.payload_field) is .Some(idx) {
+                if req_spec.fields.get_view(idx) is .Some(f) {
+                    let raw_in: str = tp_arg_json_to_raw(raw, f)
+                    let val_json: str = coerce_field_json(f, raw_in)?
+                    return tp_single_field_json(f.canonical, val_json)?
+                }
+            }
+        }
+    }
+    let trimmed: str = raw.trim()
+    match tp_parse_json_value(trimmed) {
+        .Some(val) => tp_single_field_json(action.payload_field, val.encode())?
+        .None => fail TraitError.InvalidValue { field: action.payload_field.clone(), detail: "invalid JSON argument" }
+    }
+}
+
+/// Builds the JSON payload object string for a matched ActionSpec.
+priv fn tp_build_verb_payload(
+    reg: TraitRegistry,
+    tag: str,
+    target_tag: str,
+    spec: TraitSpec,
+    action: ActionSpec,
+    verb: str,
+    arg_json: Option<str>,
+) -> str fails { TraitError } {
+    match action.arg {
+        ActionArg.None => "{}"
+        ActionArg.ConstBool { value } => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool(action.payload_field, value)
+            w.end_object()
+            w.finish()
+        }
+        ActionArg.ConstStr { value } => {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str(action.payload_field, value)
+            w.end_object()
+            w.finish()
+        }
+        ActionArg.FieldValue => {
+            let raw: str = match arg_json {
+                .Some(s) => s.clone()
+                .None => fail TraitError.MissingArgument { verb: verb.clone() }
+            }
+            tp_coerce_action_field_value(reg, tag, target_tag, spec, action, raw)?
+        }
+        ActionArg.Color => {
+            let err_field: str = if action.payload_field.len() > 0u64 { action.payload_field.clone() } else { "color" }
+            let raw: str = match arg_json {
+                .Some(s) => s.clone()
+                .None => fail TraitError.MissingArgument { verb: verb.clone() }
+            }
+            let trimmed: str = raw.trim()
+            if trimmed.len() == 0u64 {
+                fail TraitError.InvalidValue { field: move err_field, detail: "empty color argument" }
+            }
+            if action.payload_field.len() == 0u64 {
+                let .Some(val) = tp_parse_json_value(trimmed) else {
+                    fail TraitError.InvalidValue { field: move err_field, detail: "expected JSON object matching color schema" }
+                }
+                if !val.is_object() {
+                    fail TraitError.InvalidValue { field: move err_field, detail: "expected JSON object matching color schema" }
+                }
+                let issues: Vec<ValidationIssue> = if target_tag != tag {
+                    if reg.by_tag.get_view(target_tag) is .Some(target_spec) {
+                        tr_validate_object(target_spec, val)
+                    } else {
+                        tr_validate_object(spec, val)
+                    }
+                } else {
+                    tr_validate_object(spec, val)
+                }
+                if issues.len() > 0u64 {
+                    fail TraitError.ValidationFailed { issues: move issues }
+                }
+                val.encode()
+            } else {
+                match tp_parse_json_value(trimmed) {
+                    .Some(val) => {
+                        if val.is_object() || val.is_str() || val.is_array() || val.is_number() {
+                            tp_single_field_json(action.payload_field, val.encode())?
+                        } else {
+                            fail TraitError.InvalidValue { field: move err_field, detail: "invalid color value" }
+                        }
+                    }
+                    .None => tp_single_field_json(action.payload_field, std.json.encode(trimmed))?
+                }
+            }
+        }
+        ActionArg.DurationSecs { max } => {
+            let raw: str = match arg_json {
+                .Some(s) => s.clone()
+                .None => fail TraitError.MissingArgument { verb: verb.clone() }
+            }
+            let trimmed: str = raw.trim()
+            let key: str = if action.payload_field.len() > 0u64 { action.payload_field.clone() } else { "duration_secs" }
+            let secs: u64 = try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                std.Malformed { .. } => fail TraitError.InvalidValue { field: key.clone(), detail: "expected non-negative integer duration in seconds" },
+                std.Overflow {} => fail TraitError.OutOfBounds { field: key.clone(), detail: "duration exceeds maximum ${max}" },
+            }
+            if secs > max {
+                fail TraitError.OutOfBounds { field: key.clone(), detail: "duration ${secs} exceeds maximum ${max}" }
+            }
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64(key, secs)
+            w.end_object()
+            w.finish()
+        }
+    }
+}
+
+/// Coerces a raw CLI/MCP input string into canonical JSON matching field.ty, bounds, soft_bounds, and unit_alt.
+pub fn coerce_field_json(field: FieldSpec, raw_input: str) -> str fails { TraitError } {
+    if !field.writable {
+        fail TraitError.ReadOnlyField { field: field.canonical.clone() }
+    }
+    let trimmed: str = raw_input.trim()
+    if field.nullable && std.text.eq_ignore_ascii_case(trimmed, "null") {
+        return "null"
+    }
+    match field.ty {
+        FieldType.Scalar { scalar } => match scalar {
+            ScalarType.Bool => {
+                let lo: str = std.text.ascii_lower_str(trimmed)
+                if lo == "true" || lo == "on" || lo == "1" {
+                    "true"
+                } else if lo == "false" || lo == "off" || lo == "0" {
+                    "false"
+                } else {
+                    fail TraitError.InvalidValue {
+                        field: field.canonical.clone()
+                        detail: "expected boolean (true/false/on/off/1/0)"
+                    }
+                }
+            }
+            ScalarType.Int { unit, bounds } => {
+                match tp_parse_numeric_input(field.canonical, trimmed, unit, field.unit_alt, true)? {
+                    TpParsedNumber.ExactInt { value: parsed } => {
+                        tp_check_field_bounds(field.canonical, parsed.to_f64(), field.command_bounds, field.soft_bounds, bounds)?
+                        std.json.encode(parsed)
+                    }
+                    TpParsedNumber.Float { value: fv } => {
+                        tp_encode_int_from_f64(field.canonical, fv, field.command_bounds, field.soft_bounds, bounds)?
+                    }
+                }
+            }
+            ScalarType.Number { unit, bounds, step: _ } => {
+                let parsed: f64 = match tp_parse_numeric_input(field.canonical, trimmed, unit, field.unit_alt, false)? {
+                    TpParsedNumber.ExactInt { value: iv } => iv.to_f64()
+                    TpParsedNumber.Float { value: fv } => fv
+                }
+                if !std.f64.is_finite(parsed) {
+                    fail TraitError.InvalidValue { field: field.canonical.clone(), detail: "number must be finite" }
+                }
+                tp_check_field_bounds(field.canonical, parsed, field.command_bounds, field.soft_bounds, bounds)?
+                let clean: f64 = if parsed == 0.0f64 { 0.0f64 } else { parsed }
+                std.json.encode(clean)
+            }
+            ScalarType.Enum { values, allow_int } => {
+                for entry in values {
+                    if entry == trimmed {
+                        return std.json.encode(entry)
+                    }
+                }
+                for entry in values {
+                    if std.text.eq_ignore_ascii_case(entry, trimmed) {
+                        return std.json.encode(entry)
+                    }
+                }
+                if allow_int {
+                    let parsed_int: Option<i64> = try {
+                        .Some(std.num.parse_i64(trimmed)?)
+                    } catch {
+                        std.Malformed { .. } => Option<i64>.None,
+                        std.Overflow {} => fail TraitError.OutOfBounds { field: field.canonical.clone(), detail: "integer enum overflow" },
+                    }
+                    if parsed_int is .Some(n) {
+                        return std.json.encode(n)
+                    }
+                }
+                fail TraitError.InvalidValue {
+                    field: field.canonical.clone()
+                    detail: "value not in allowed enum"
+                }
+            }
+            ScalarType.Const { value } => {
+                if trimmed == value {
+                    std.json.encode(value)
+                } else {
+                    fail TraitError.InvalidValue {
+                        field: field.canonical.clone()
+                        detail: "expected constant value ${value}"
+                    }
+                }
+            }
+            ScalarType.String { min_len, max_len, format: _, pattern: _ } => {
+                let n: u64 = trimmed.len()
+                if min_len is .Some(lo) {
+                    if n < lo.to_u64() {
+                        fail TraitError.InvalidValue {
+                            field: field.canonical.clone()
+                            detail: "string shorter than minimum length ${lo}"
+                        }
+                    }
+                }
+                if max_len is .Some(hi) {
+                    if n > hi.to_u64() {
+                        fail TraitError.InvalidValue {
+                            field: field.canonical.clone()
+                            detail: "string exceeds maximum length ${hi}"
+                        }
+                    }
+                }
+                std.json.encode(trimmed)
+            }
+        }
+        FieldType.Array { item: _, max_items } => {
+            let .Some(val) = tp_parse_json_value(trimmed) else {
+                fail TraitError.InvalidValue { field: field.canonical.clone(), detail: "expected valid JSON array" }
+            }
+            if !val.is_array() {
+                fail TraitError.InvalidValue { field: field.canonical.clone(), detail: "expected JSON array" }
+            }
+            if max_items is .Some(hi) {
+                if val.len() > hi.to_u64() {
+                    fail TraitError.InvalidValue {
+                        field: field.canonical.clone()
+                        detail: "array length exceeds max_items ${hi}"
+                    }
+                }
+            }
+            val.encode()
+        }
+        FieldType.Object => {
+            let .Some(val) = tp_parse_json_value(trimmed) else {
+                fail TraitError.InvalidValue { field: field.canonical.clone(), detail: "expected valid JSON object" }
+            }
+            if !val.is_object() {
+                fail TraitError.InvalidValue { field: field.canonical.clone(), detail: "expected JSON object" }
+            }
+            val.encode()
+        }
+    }
+}
+
+/// Plans a high-level action verb against a device's available traits.
+pub fn plan_verb(
+    reg: TraitRegistry,
+    path: str,
+    available_tags: Vec<str>,
+    verb: str,
+    arg_json: Option<str>,
+) -> PlannedCommand fails { TraitError } {
+    let sorted_tags: Vec<str> = tp_sorted_unique_tags(available_tags)
+    for tag in sorted_tags {
+        if reg.by_tag.get_view(tag) is .Some(spec) {
+            for action in spec.actions {
+                if tp_matches_action_verb(action, verb) {
+                    let target_path: str = match action.via_helper_path {
+                        .Some(hp) => hp.clone()
+                        .None => path.clone()
+                    }
+                    let schema_tag: str = tp_action_target_schema(tag, spec, action)
+                    let payload_json: str = tp_build_verb_payload(reg, tag, schema_tag, spec, action, verb, arg_json)?
+                    let safety: SafetyClass = tp_trait_safety(spec.control)
+                    let reversible: bool = tp_resolve_action_reversible(reg, tag, spec, action, safety)
+                    return PlannedCommand {
+                        target_path: target_path
+                        schema_tag: schema_tag
+                        payload_json: payload_json
+                        safety: safety
+                        reversible: reversible
+                    }
+                }
+            }
+        }
+    }
+    fail TraitError.UnknownVerb { verb: verb.clone() }
+}
+
+/// Plans a direct field assignment (by canonical name or CLI alias) against available traits.
+pub fn plan_set(
+    reg: TraitRegistry,
+    path: str,
+    available_tags: Vec<str>,
+    field_or_alias: str,
+    raw_value: str,
+) -> PlannedCommand fails { TraitError } {
+    let sorted_tags: Vec<str> = tp_sorted_unique_tags(available_tags)
+    let saw_readonly: bool = false
+    let readonly_name: str = ""
+    for tag in sorted_tags {
+        if reg.by_tag.get_view(tag) is .Some(spec) {
+            for field in spec.fields {
+                if tp_matches_field_name(field, field_or_alias) {
+                    if !field.writable {
+                        if !saw_readonly {
+                            saw_readonly = true
+                            readonly_name = field.canonical.clone()
+                        }
+                    } else {
+                        let schema_tag: str = match spec.request_schema {
+                            .Some(rs) => rs.clone()
+                            .None => tag.clone()
+                        }
+                        let payload_json: str = tp_build_field_payload(reg, tag, schema_tag, field, raw_value)?
+                        let safety: SafetyClass = tp_trait_safety(spec.control)
+                        let reversible: bool = if safety == SafetyClass.Critical { false } else { field.reversible }
+                        return PlannedCommand {
+                            target_path: path.clone()
+                            schema_tag: schema_tag
+                            payload_json: payload_json
+                            safety: safety
+                            reversible: reversible
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if saw_readonly {
+        fail TraitError.ReadOnlyField { field: readonly_name }
+    }
+    fail TraitError.UnknownField { field: field_or_alias.clone() }
+}

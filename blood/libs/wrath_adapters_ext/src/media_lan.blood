@@ -1,0 +1,1287 @@
+namespace wrath_adapters_ext
+
+priv const EML_TIMEOUT_MS: u64 = 10000u64
+priv const EML_NOTIFY_DEDUP_S: i64 = 60i64
+priv const EML_MAX_DEDUP: u64 = 64u64
+priv const EML_MAX_SEEN_UIDS: u64 = 256u64
+priv struct EmlUrl { scheme: str, host: str, port: u16, path_and_query: str }
+priv fn eml_str_bytes(s: str) -> Vec<u8> { let o: Vec<u8> = std.Vec.with_capacity_u8(s.len()); o.push_bytes(s); o }
+priv fn eml_u64_str(n: u64) -> str { let o: str = std.text.with_capacity(20u64); std.text.push_u64(mut o, n); o }
+priv fn eml_i64_str(n: i64) -> str { let o: str = std.text.with_capacity(21u64); std.text.push_i64(mut o, n); o }
+priv fn eml_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 { if v < lo { lo } else if v > hi { hi } else { v } }
+priv fn eml_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 { if !std.f64.is_finite(v) || v < lo { lo } else if v > hi { hi } else { v } }
+priv fn eml_sha256_hex(s: str) -> str { std.enc.hex_32(std.crypto.sha256(s)) }
+priv fn eml_u16_signed(raw: u16) -> i64 { if raw >= 32768u16 { raw.to_i64() - 65536i64 } else { raw.to_i64() } }
+priv fn eml_hdr_json() -> Vec<wrath_adapters.AdapterHeader> { [wrath_adapters.AdapterHeader { name: "Content-Type", value: "application/json" }] }
+priv fn eml_bytes_to_str(data: Vec<u8>) -> str fails { wrath_adapters.AdapterError } {
+    try { std.text.from_utf8(data)? } catch { std.Malformed { .. } => fail wrath_adapters.AdapterError.ProtocolError { detail: "invalid UTF-8 payload" } }
+}
+priv fn eml_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() { let b: u8 = s.byte(i); if b < 32u8 || b == 127u8 { return true } }
+    false
+}
+priv fn eml_find_byte(s: str, from: u64, to: u64, needle: u8) -> Option<u64> {
+    let limit: u64 = if to < s.len() { to } else { s.len() }
+    let i: u64 = from
+    while i < limit { if s.byte(i) == needle { return Option<u64>.Some(i) }; i += 1u64 }
+    Option<u64>.None
+}
+priv fn eml_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if std.text.starts_with(s, prefix) { Option<str>.Some(s[prefix.len()..s.len()].clone()) } else { Option<str>.None }
+}
+priv fn eml_fail_json(kind: u8, detail: str) -> wrath_adapters.AdapterError {
+    if kind == 0u8 { wrath_adapters.AdapterError.InvalidState { detail: detail.clone() } }
+    else if kind == 1u8 { wrath_adapters.AdapterError.InvalidCommand { detail: detail.clone() } }
+    else { wrath_adapters.AdapterError.ProtocolError { detail: detail.clone() } }
+}
+/// Parses a JSON object (kind: 0=state, 1=command, 2=protocol). Empty string allowed for kind==0.
+priv fn eml_parse_obj(raw: str, kind: u8) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    let src: str = if kind == 0u8 && std.text.trim(raw).len() == 0u64 { "{}" } else { raw.clone() }
+    let doc: std.json.Value = try { std.json.decode_value_bytes(src, std.json.MAX_DEPTH)? } catch { std.json.Bad { .. } => fail eml_fail_json(kind, "malformed JSON") }
+    if !(doc is std.json.Value.Object { .. }) { fail eml_fail_json(kind, "expected JSON object") }
+    doc
+}
+priv fn eml_parse_val(raw: str) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    try { std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)? } catch { std.json.Bad { .. } => fail wrath_adapters.AdapterError.ProtocolError { detail: "malformed JSON" } }
+}
+priv fn eml_jget(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { Option<std.json.Value>.Some(obj.get(key)?) } catch { std.NotFound { .. } => Option<std.json.Value>.None }
+}
+priv fn eml_jstr(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = eml_jget(obj, key) else { return Option<str>.None }
+    if v is std.json.Value.Str { value } { Option<str>.Some(value.clone()) } else { Option<str>.None }
+}
+priv fn eml_jstr_or(obj: std.json.Value, key: str, fallback: str) -> str {
+    match eml_jstr(obj, key) { .Some(s) => s.clone(), .None => fallback.clone() }
+}
+priv fn eml_jbool(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = eml_jget(obj, key) else { return Option<bool>.None }
+    if v is std.json.Value.Bool { value } { Option<bool>.Some(value) } else { Option<bool>.None }
+}
+priv fn eml_jbool_or(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match eml_jbool(obj, key) { .Some(b) => b, .None => fallback }
+}
+priv fn eml_parse_f64_opt(s: str) -> Option<f64> {
+    let t: str = std.text.trim(s)
+    if t.len() == 0u64 { return Option<f64>.None }
+    let p: Option<f64> = try { Option<f64>.Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => Option<f64>.None }
+    match p { .Some(n) => if std.f64.is_finite(n) { Option<f64>.Some(n) } else { Option<f64>.None }, .None => Option<f64>.None }
+}
+priv fn eml_parse_i64_opt(s: str) -> Option<i64> {
+    try { Option<i64>.Some(std.num.parse_i64(std.text.trim(s))?) } catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
+}
+priv fn eml_parse_u64_opt(s: str) -> Option<u64> {
+    try { Option<u64>.Some(std.num.parse_u64(std.text.trim(s))?) } catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+}
+priv fn eml_jf64(obj: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = eml_jget(obj, key) else { return Option<f64>.None }
+    if v is std.json.Value.Number { value } { eml_parse_f64_opt(value.text) }
+    else if v is std.json.Value.Str { value } { eml_parse_f64_opt(value) } else { Option<f64>.None }
+}
+priv fn eml_jf64_or(obj: std.json.Value, key: str, fallback: f64) -> f64 { match eml_jf64(obj, key) { .Some(n) => n, .None => fallback } }
+priv fn eml_ji64(obj: std.json.Value, key: str) -> Option<i64> {
+    let .Some(v) = eml_jget(obj, key) else { return Option<i64>.None }
+    if v is std.json.Value.Number { value } { eml_parse_i64_opt(value.text) }
+    else if v is std.json.Value.Str { value } { eml_parse_i64_opt(value) } else { Option<i64>.None }
+}
+priv fn eml_ji64_or(obj: std.json.Value, key: str, fallback: i64) -> i64 { match eml_ji64(obj, key) { .Some(n) => n, .None => fallback } }
+priv fn eml_ju64(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = eml_jget(obj, key) else { return Option<u64>.None }
+    if v is std.json.Value.Number { value } { eml_parse_u64_opt(value.text) }
+    else if v is std.json.Value.Str { value } { eml_parse_u64_opt(value) } else { Option<u64>.None }
+}
+priv fn eml_ju64_or(obj: std.json.Value, key: str, fallback: u64) -> u64 { match eml_ju64(obj, key) { .Some(n) => n, .None => fallback } }
+priv fn eml_ju16_or(obj: std.json.Value, key: str, fallback: u16) -> u16 {
+    match eml_ju64(obj, key) { .Some(n) => if n >= 1u64 && n <= 65535u64 { n.to_u16() } else { fallback }, .None => fallback }
+}
+priv fn eml_jstr_vec(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = eml_jget(obj, key) else { return out }
+    if v is std.json.Value.List { items } {
+        for i in 0u64..items.len() { if items.get(i) is std.json.Value.Str { value } { out.push(value.clone()) } }
+    }
+    out
+}
+priv fn eml_vec_has(xs: Vec<str>, needle: str) -> bool {
+    for i in 0u64..xs.len() { if xs[i] == needle { return true } }
+    false
+}
+priv fn eml_advance_clock(now_s: i64, timestamp_ns: i64) -> i64 {
+    if timestamp_ns <= 0i64 { return now_s }
+    let ts: i64 = timestamp_ns / 1000000000i64
+    if ts > now_s { ts } else { now_s }
+}
+priv fn eml_slug(raw: str, fallback: str) -> str { let s: str = wrath_sdk.slugify_segment(raw, 45u8); if s.len() == 0u64 { fallback.clone() } else { s } }
+priv fn eml_path(dir: str, raw: str, fallback: str) -> str { let s: str = eml_slug(raw, fallback); "${dir}/${s}" }
+priv fn eml_channel_slug(channel_id: str) -> str {
+    let base: str = wrath_sdk.slugify_segment(channel_id, 45u8)
+    let hex: str = eml_sha256_hex(channel_id)
+    let short_hex: str = hex[0u64..8u64].clone()
+    if base.len() == 0u64 { "ch-${short_hex}" } else { "${base}-${short_hex}" }
+}
+priv fn eml_parse_http_url(url: str) -> EmlUrl fails { wrath_adapters.AdapterError } {
+    let t: str = std.text.trim(url)
+    if t.len() == 0u64 || eml_has_ctrl(t) { fail wrath_adapters.AdapterError.OriginRejected { url: url.clone(), detail: "invalid URL" } }
+    let .Some(sep) = std.text.find_sub_in(t, 0u64, t.len(), "://") else { fail wrath_adapters.AdapterError.OriginRejected { url: url.clone(), detail: "missing scheme" } }
+    let scheme: str = std.text.ascii_lower_str(t[0u64..sep].clone())
+    if scheme != "http" && scheme != "https" { fail wrath_adapters.AdapterError.OriginRejected { url: url.clone(), detail: "only http/https allowed" } }
+    let rs: u64 = sep + 3u64
+    let ae: u64 = t.len()
+    for i in rs..t.len() {
+        let b: u8 = t.byte(i)
+        if b == '/' || b == '?' || b == '#' { ae = i; break }
+        if b == '@' { fail wrath_adapters.AdapterError.OriginRejected { url: url.clone(), detail: "userinfo forbidden" } }
+    }
+    let auth: str = t[rs..ae].clone()
+    let host: str = auth.clone()
+    let port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    if eml_find_byte(auth, 0u64, auth.len(), ':') is .Some(c) {
+        host = auth[0u64..c].clone()
+        match eml_parse_u64_opt(auth[(c + 1u64)..auth.len()].clone()) {
+            .Some(pn) => if pn >= 1u64 && pn <= 65535u64 { port = pn.to_u16() } else { fail wrath_adapters.AdapterError.OriginRejected { url: url.clone(), detail: "invalid port" } }
+            .None => fail wrath_adapters.AdapterError.OriginRejected { url: url.clone(), detail: "invalid port" }
+        }
+    }
+    if host.len() == 0u64 { fail wrath_adapters.AdapterError.OriginRejected { url: url.clone(), detail: "missing host" } }
+    let pq: str = if ae >= t.len() || t.byte(ae) == '#' { "/" } else {
+        let end: u64 = match eml_find_byte(t, ae, t.len(), '#') { .Some(h) => h, .None => t.len() }
+        let seg: str = t[ae..end].clone()
+        if seg.byte(0u64) == '?' { "/${seg}" } else { seg }
+    }
+    EmlUrl { scheme: scheme.clone(), host: std.text.ascii_lower_str(host), port: port, path_and_query: pq.clone() }
+}
+priv fn eml_xml_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '&' { out.push_str("&amp;") } else if b == '<' { out.push_str("&lt;") } else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") } else if b == 39u8 { out.push_str("&apos;") } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+priv fn eml_xml_tag(xml: str, tag: str) -> Option<str> {
+    let open: str = "<${tag}>"
+    let close: str = "</${tag}>"
+    let .Some(s) = std.text.find_sub_in(xml, 0u64, xml.len(), open) else { return Option<str>.None }
+    let bs: u64 = s + open.len()
+    let .Some(e) = std.text.find_sub_in(xml, bs, xml.len(), close) else { return Option<str>.None }
+    Option<str>.Some(std.text.trim(xml[bs..e].clone()))
+}
+priv fn eml_check_http(status: u16, tag: str) fails { wrath_adapters.AdapterError } {
+    if status < 200u16 || status >= 300u16 {
+        let sc: str = eml_u64_str(status.to_u64())
+        fail wrath_adapters.AdapterError.ProtocolError { detail: "${tag} HTTP ${sc}" }
+    }
+}
+priv fn eml_http(mut effects: Vec<wrath_adapters.AdapterEffect>, req_id: str, method: str, scheme: str, host: str, port: u16, pq: str, move headers: Vec<wrath_adapters.AdapterHeader>, sh: str, sr: str, body: str) {
+    let shv: Vec<str> = []
+    let srv: Vec<str> = []
+    if sh.len() > 0u64 && sr.len() > 0u64 { shv.push(sh.clone()); srv.push(sr.clone()) }
+    effects.push(wrath_adapters.AdapterEffect.HttpCall {
+        req_id: req_id.clone(),
+        req: wrath_adapters.AdapterHttpReq { method: method.clone(), scheme: scheme.clone(), host: host.clone(), port: port, path_and_query: pq.clone(), headers: move headers, secret_headers: move shv, secret_refs: move srv, body: eml_str_bytes(body), timeout_ms: EML_TIMEOUT_MS },
+    })
+}
+priv fn eml_tcp(mut effects: Vec<wrath_adapters.AdapterEffect>, conn: str, host: str, port: u16, move data: Vec<u8>) {
+    effects.push(wrath_adapters.AdapterEffect.TcpSend { conn_id: conn.clone(), host: host.clone(), port: port, data: move data })
+}
+priv fn eml_emit(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, schema: str, payload_json: str, untrusted: bool) {
+    effects.push(wrath_adapters.AdapterEffect.EmitFact { path: path.clone(), schema: schema.clone(), payload_json: payload_json.clone(), untrusted: untrusted })
+}
+priv fn eml_mount(mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, name: str, move emitted: Vec<str>, move accepted: Vec<str>, safety: wrath_traits.SafetyClass) {
+    effects.push(wrath_adapters.AdapterEffect.MountDevice { path: path.clone(), display_name: wrath_sdk.sanitize_name(name, wrath_sdk.MAX_NAME_BYTES), schemas_emitted: move emitted, schemas_accepted: move accepted, safety: safety })
+}
+priv fn eml_respond(mut effects: Vec<wrath_adapters.AdapterEffect>, corr_id: str, ok: bool, payload_json: str) {
+    effects.push(wrath_adapters.AdapterEffect.Respond { correlation_id: corr_id.clone(), ok: ok, payload_json: payload_json.clone() })
+}
+priv fn eml_timer(mut effects: Vec<wrath_adapters.AdapterEffect>, timer_id: str, delay_ms: u64) {
+    effects.push(wrath_adapters.AdapterEffect.ScheduleTimer { timer_id: timer_id.clone(), delay_ms: delay_ms })
+}
+priv fn eml_out(state_json: str, move effects: Vec<wrath_adapters.AdapterEffect>) -> wrath_adapters.AdapterOutput {
+    wrath_adapters.AdapterOutput { state_json: state_json.clone(), effects: move effects }
+}
+priv fn eml_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    era * 146097i64 + yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy - 719468i64
+}
+priv fn eml_parse_ics_ts(raw: str) -> Option<i64> {
+    let t: str = std.text.trim(raw)
+    if t.len() < 8u64 { return Option<i64>.None }
+    let .Some(yr) = eml_parse_i64_opt(t[0u64..4u64].clone()) else { return Option<i64>.None }
+    let .Some(mo) = eml_parse_i64_opt(t[4u64..6u64].clone()) else { return Option<i64>.None }
+    let .Some(dy) = eml_parse_i64_opt(t[6u64..8u64].clone()) else { return Option<i64>.None }
+    if mo < 1i64 || mo > 12i64 || dy < 1i64 || dy > 31i64 { return Option<i64>.None }
+    let hh: i64 = 0i64; let mm: i64 = 0i64; let ss: i64 = 0i64
+    if t.len() >= 15u64 && (t.byte(8u64) == 'T' || t.byte(8u64) == 't') {
+        let .Some(h) = eml_parse_i64_opt(t[9u64..11u64].clone()) else { return Option<i64>.None }
+        let .Some(mi) = eml_parse_i64_opt(t[11u64..13u64].clone()) else { return Option<i64>.None }
+        let .Some(sc) = eml_parse_i64_opt(t[13u64..15u64].clone()) else { return Option<i64>.None }
+        if h < 0i64 || h > 23i64 || mi < 0i64 || mi > 59i64 || sc < 0i64 || sc > 60i64 { return Option<i64>.None }
+        hh = h; mm = mi; ss = sc
+    }
+    Option<i64>.Some(eml_days_from_civil(yr, mo, dy) * 86400i64 + hh * 3600i64 + mm * 60i64 + ss)
+}
+priv fn eml_scale_pow10(val: f64, sf_in: i64) -> f64 {
+    let sf: i64 = if sf_in < -10i64 { -10i64 } else if sf_in > 10i64 { 10i64 } else { sf_in }
+    let out: f64 = val; let i: i64 = 0i64
+    if sf > 0i64 { while i < sf { out = out * 10.0f64; i += 1i64 } } else { while i > sf { out = out / 10.0f64; i -= 1i64 } }
+    out
+}
+// Shared fact payloads
+@derive(std.Json) priv struct EmlPowerFact { watts: f64 }
+@derive(std.Json) priv struct EmlEnergyFact { kwh: f64 }
+@derive(std.Json) priv struct EmlOccFact { occupied: bool }
+@derive(std.Json) priv struct EmlMotionFact { detected: bool }
+@derive(std.Json) priv struct EmlOnOffFact { on: bool }
+@derive(std.Json) priv struct EmlVolFact { level: u64, muted: bool }
+@derive(std.Json) priv struct EmlPlayFact { state: str }
+@derive(std.Json) priv struct EmlMediaFact { title: str, artist: str, app: str }
+@derive(std.Json) priv struct EmlBatteryFact { level: u64, charging: bool, low: bool }
+@derive(std.Json) priv struct EmlTempFact { celsius: f64 }
+@derive(std.Json) priv struct EmlHumFact { percent: f64 }
+@derive(std.Json) priv struct EmlValveFact { open: bool }
+@derive(std.Json) priv struct EmlSelectFact { option: str }
+@derive(std.Json) priv struct EmlErrFact { code: str, message: str, recoverable: bool }
+@derive(std.Json) priv struct EmlDetFact { kind: str, confidence: f64 }
+@derive(std.Json) priv struct EmlCamFact { streaming: bool, recording: bool, snapshot_url: str }
+@derive(std.Json) priv struct EmlRingFact { pressed: bool }
+@derive(std.Json) priv struct EmlPrinterFact { state: str, progress: f64, nozzle_c: f64, bed_c: f64 }
+@derive(std.Json) priv struct EmlVacFact { state: str, battery: u64 }
+@derive(std.Json) priv struct EmlThermoFact { mode: str, current_celsius: f64, target_celsius: f64, display_units: str }
+// 1. notify: webhook/ntfy/mock, multi-word channelId SHA-256 slug, token bucket, 60s dedup, controls_devices=false
+@derive(std.Json) priv struct EmlNotifyDedup { key: str, sent_s: i64 }
+@derive(std.Json) priv struct EmlNotifyResp { sent: bool, deduplicated: bool, reason: str, channel_slug: str, controls_devices: bool }
+@derive(std.Json) priv struct EmlNotifyHook { channel_id: str, channel_slug: str, title: str, message: str }
+@derive(std.Json) priv struct EmlNotifyState {
+    channel_id: str, channel_slug: str, kind: str, url: str, topic: str, secret_ref: str, controls_devices: bool,
+    capacity: u64, tokens: u64, refill_per_sec: u64, last_refill_s: i64, now_s: i64,
+    dedup: Vec<EmlNotifyDedup>, sent_count: u64, dedup_count: u64, rate_limited_count: u64, mounted: bool,
+}
+priv fn eml_notify_refill(mut st: EmlNotifyState) {
+    if st.now_s > st.last_refill_s {
+        let added: u64 = std.u64.saturating_mul((st.now_s - st.last_refill_s).to_u64(), st.refill_per_sec)
+        let next: u64 = std.u64.saturating_add(st.tokens, added)
+        st.tokens = if next > st.capacity { st.capacity } else { next }; st.last_refill_s = st.now_s
+    }
+}
+priv fn eml_notify_resp_json(sent: bool, dup: bool, reason: str, slug: str) -> str {
+    std.json.encode(EmlNotifyResp { sent: sent, deduplicated: dup, reason: reason.clone(), channel_slug: slug.clone(), controls_devices: false })
+}
+priv fn eml_step_notify(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    if eml_jbool_or(obj, "controls_devices", false) { fail wrath_adapters.AdapterError.PolicyDenied { detail: "notify cannot set controls_devices=true" } }
+    let ch_id: str = match eml_jstr(obj, "channelId") { .Some(s) => if std.text.trim(s).len() > 0u64 { s.clone() } else { "default" }, .None => eml_jstr_or(obj, "channel_id", "default") }
+    let kind: str = std.text.ascii_lower_str(eml_jstr_or(obj, "kind", "mock"))
+    if kind != "mock" && kind != "webhook" && kind != "ntfy" { fail wrath_adapters.AdapterError.InvalidSettings { detail: "unsupported notify kind '${kind}'" } }
+    let cap: u64 = eml_ju64_or(obj, "capacity", 5u64); let now_s: i64 = eml_ji64_or(obj, "now_s", 0i64)
+    let dedup: Vec<EmlNotifyDedup> = []
+    if eml_jget(obj, "dedup") is .Some(dv) {
+        if dv is std.json.Value.List { items } {
+            for i in 0u64..items.len() {
+                let it: std.json.Value = items.get(i)
+                if eml_jstr(it, "key") is .Some(k) { dedup.push(EmlNotifyDedup { key: k.clone(), sent_s: eml_ji64_or(it, "sent_s", 0i64) }) }
+            }
+        }
+    }
+    let st: EmlNotifyState = EmlNotifyState {
+        channel_id: ch_id.clone(), channel_slug: eml_channel_slug(ch_id), kind: kind.clone(),
+        url: eml_jstr_or(obj, "url", ""), topic: eml_jstr_or(obj, "topic", ""), secret_ref: eml_jstr_or(obj, "secret_ref", ""),
+        controls_devices: false, capacity: cap, tokens: eml_ju64_or(obj, "tokens", cap),
+        refill_per_sec: eml_ju64_or(obj, "refill_per_sec", 1u64), last_refill_s: eml_ji64_or(obj, "last_refill_s", now_s),
+        now_s: now_s, dedup: move dedup, sent_count: eml_ju64_or(obj, "sent_count", 0u64),
+        dedup_count: eml_ju64_or(obj, "dedup_count", 0u64), rate_limited_count: eml_ju64_or(obj, "rate_limited_count", 0u64), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = "/notify/${st.channel_slug}"; let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, st.channel_id, ["notify.status@1"], ["notify.send@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            st.now_s += 1i64; eml_notify_refill(mut st)
+        }
+        wrath_adapters.AdapterInput.BusFact { timestamp_ns, .. } => { st.now_s = eml_advance_clock(st.now_s, timestamp_ns); eml_notify_refill(mut st) }
+        wrath_adapters.AdapterInput.Command { correlation_id, schema, payload_json, .. } => {
+            if schema != "notify.send@1" { fail wrath_adapters.AdapterError.PolicyDenied { detail: "notify only accepts notify.send@1" } }
+            if !st.mounted { eml_mount(mut effects, path, st.channel_id, ["notify.status@1"], ["notify.send@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?
+            let msg: str = match eml_jstr(cmd, "message") {
+                .Some(m) => if std.text.trim(m).len() > 0u64 { m.clone() } else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "empty message" } }
+                .None => fail wrath_adapters.AdapterError.InvalidCommand { detail: "missing message" }
+            }
+            let title: str = eml_jstr_or(cmd, "title", ""); let priority: str = eml_jstr_or(cmd, "priority", "")
+            if eml_ji64(cmd, "now_s") is .Some(cs) { if cs > st.now_s { st.now_s = cs } }
+            eml_notify_refill(mut st)
+            let dkey: str = match eml_jstr(cmd, "dedup_key") {
+                .Some(k) => if k.len() > 0u64 { k.clone() } else { eml_sha256_hex("${st.channel_slug}\n${title}\n${msg}") }
+                .None => eml_sha256_hex("${st.channel_slug}\n${title}\n${msg}")
+            }
+            let kept: Vec<EmlNotifyDedup> = []; let is_dup: bool = false
+            for i in 0u64..st.dedup.len() {
+                if st.now_s - st.dedup[i].sent_s < EML_NOTIFY_DEDUP_S {
+                    if st.dedup[i].key == dkey { is_dup = true }
+                    kept.push(st.dedup[i].clone())
+                }
+            }
+            st.dedup = move kept
+            if is_dup {
+                st.dedup_count += 1u64
+                eml_respond(mut effects, correlation_id, true, eml_notify_resp_json(false, true, "deduplicated", st.channel_slug))
+            } else if st.tokens == 0u64 {
+                st.rate_limited_count += 1u64
+                eml_respond(mut effects, correlation_id, false, eml_notify_resp_json(false, false, "rate_limited", st.channel_slug))
+            } else {
+                st.tokens -= 1u64
+                if st.dedup.len() >= EML_MAX_DEDUP {
+                    let trimmed: Vec<EmlNotifyDedup> = []
+                    for i in 1u64..st.dedup.len() { trimmed.push(st.dedup[i].clone()) }
+                    st.dedup = move trimmed
+                }
+                st.dedup.push(EmlNotifyDedup { key: dkey.clone(), sent_s: st.now_s }); st.sent_count += 1u64
+                if st.kind == "mock" {
+                    let ok_j: str = eml_notify_resp_json(true, false, "", st.channel_slug)
+                    effects.push(wrath_adapters.AdapterEffect.Log { level: "info", message: "notify[mock] ${st.channel_slug}: ${msg}" })
+                    eml_emit(mut effects, path, "notify.status@1", ok_j, false); eml_respond(mut effects, correlation_id, true, ok_j)
+                } else if st.kind == "webhook" {
+                    let u: EmlUrl = eml_parse_http_url(st.url)?
+                    let body: str = std.json.encode(EmlNotifyHook { channel_id: st.channel_id.clone(), channel_slug: st.channel_slug.clone(), title: title.clone(), message: msg.clone() })
+                    eml_http(mut effects, "notify:${correlation_id}", "POST", u.scheme, u.host, u.port, u.path_and_query, eml_hdr_json(), "Authorization", st.secret_ref, body)
+                } else {
+                    let u: EmlUrl = eml_parse_http_url(st.url)?
+                    let pq: str = if st.topic.len() > 0u64 && u.path_and_query == "/" { "/${st.topic}" } else { u.path_and_query.clone() }
+                    let hdrs: Vec<wrath_adapters.AdapterHeader> = [wrath_adapters.AdapterHeader { name: "Content-Type", value: "text/plain" }]
+                    if title.len() > 0u64 && !eml_has_ctrl(title) { hdrs.push(wrath_adapters.AdapterHeader { name: "Title", value: title.clone() }) }
+                    if priority.len() > 0u64 && !eml_has_ctrl(priority) { hdrs.push(wrath_adapters.AdapterHeader { name: "Priority", value: priority.clone() }) }
+                    eml_http(mut effects, "notify:${correlation_id}", "POST", u.scheme, u.host, u.port, pq, move hdrs, "Authorization", st.secret_ref, msg)
+                }
+            }
+        }
+        wrath_adapters.AdapterInput.HttpReply { req_id, resp } => {
+            let corr: str = match eml_strip_prefix(req_id, "notify:") { .Some(c) => c.clone(), .None => req_id.clone() }
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                let ok_j: str = eml_notify_resp_json(true, false, "", st.channel_slug)
+                eml_emit(mut effects, path, "notify.status@1", ok_j, false); eml_respond(mut effects, corr, true, ok_j)
+            } else {
+                let sc: str = eml_u64_str(resp.status.to_u64()); let code: str = "http_${sc}"
+                eml_emit(mut effects, path, "adapter.error@1", std.json.encode(EmlErrFact { code: code.clone(), message: "notify delivery failed", recoverable: resp.status >= 500u16 }), false)
+                effects.push(wrath_adapters.AdapterEffect.Log { level: "error", message: "notify HTTP ${sc}" })
+                eml_respond(mut effects, corr, false, eml_notify_resp_json(false, false, code, st.channel_slug))
+            }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 2. calendar: ICS/CalDAV VEVENT parser with event dedup & active-event binary sensor, HTTP/HTTPS
+@derive(std.Json) priv struct EmlCalState { name: str, url: str, poll_s: u64, now_s: i64, active: bool, active_title: str, event_count: u64, seen_uids: Vec<str>, mounted: bool }
+@derive(std.Json) priv struct EmlCalFact { active: bool, count: u64, title: str }
+priv fn eml_step_calendar(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlCalState = EmlCalState {
+        name: eml_jstr_or(obj, "name", "Calendar"), url: eml_jstr_or(obj, "url", ""),
+        poll_s: eml_clamp_u64(eml_ju64_or(obj, "poll_s", 300u64), 60u64, 86400u64), now_s: eml_ji64_or(obj, "now_s", 0i64),
+        active: eml_jbool_or(obj, "active", false), active_title: eml_jstr_or(obj, "active_title", ""),
+        event_count: eml_ju64_or(obj, "event_count", 0u64), seen_uids: eml_jstr_vec(obj, "seen_uids"), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = eml_path("/calendar", st.name, "default"); let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, st.name, ["calendar.event@1", "occupancy@1"], [], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            if st.url.len() > 0u64 { let u: EmlUrl = eml_parse_http_url(st.url)?; eml_http(mut effects, "cal_poll", "GET", u.scheme, u.host, u.port, u.path_and_query, [], "", "", "") }
+            eml_timer(mut effects, "cal_poll", st.poll_s * 1000u64)
+        }
+        wrath_adapters.AdapterInput.BusFact { timestamp_ns, .. } => { st.now_s = eml_advance_clock(st.now_s, timestamp_ns) }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "calendar")?
+            let raw_lines: Vec<str> = std.text.lines(eml_bytes_to_str(resp.body)?)
+            let lines: Vec<str> = []
+            for i in 0u64..raw_lines.len() {
+                let ln: str = raw_lines[i].clone()
+                if ln.len() > 0u64 && (ln.byte(0u64) == ' ' || ln.byte(0u64) == 9u8) && lines.len() > 0u64 {
+                    let pi: u64 = lines.len() - 1u64; let tail: str = ln[1u64..ln.len()].clone()
+                    let merged: str = "${lines[pi]}${tail}"; let reb: Vec<str> = []
+                    for j in 0u64..pi { reb.push(lines[j].clone()) }
+                    reb.push(merged.clone()); lines = move reb
+                } else { lines.push(ln.clone()) }
+            }
+            let in_ev: bool = false; let uid: str = ""; let summary: str = ""; let dtstart: str = ""; let dtend: str = ""; let status: str = ""
+            let uids: Vec<str> = []; let active: bool = false; let active_title: str = ""
+            for i in 0u64..lines.len() {
+                let ln: str = std.text.trim(lines[i])
+                if ln == "BEGIN:VEVENT" { in_ev = true; uid = ""; summary = ""; dtstart = ""; dtend = ""; status = "" }
+                else if ln == "END:VEVENT" && in_ev {
+                    in_ev = false
+                    if !std.text.eq_ignore_ascii_case(status, "CANCELLED") {
+                        let key: str = if uid.len() > 0u64 { uid.clone() } else { eml_sha256_hex("${dtstart}|${summary}") }
+                        if !eml_vec_has(uids, key) && uids.len() < EML_MAX_SEEN_UIDS {
+                            uids.push(key.clone())
+                            if eml_parse_ics_ts(dtstart) is .Some(s_ts) {
+                                let dur: i64 = if dtstart.len() == 8u64 { 86400i64 } else { 3600i64 }
+                                let e_ts: i64 = match eml_parse_ics_ts(dtend) { .Some(e) => if e > s_ts { e } else { s_ts + dur }, .None => s_ts + dur }
+                                if st.now_s >= s_ts && st.now_s < e_ts && !active { active = true; active_title = summary.clone() }
+                            }
+                        }
+                    }
+                } else if in_ev {
+                    if eml_find_byte(ln, 0u64, ln.len(), ':') is .Some(c) {
+                        let head: str = ln[0u64..c].clone(); let val: str = ln[(c + 1u64)..ln.len()].clone()
+                        let prop: str = match eml_find_byte(head, 0u64, head.len(), ';') { .Some(sc) => head[0u64..sc].clone(), .None => head.clone() }
+                        if std.text.eq_ignore_ascii_case(prop, "UID") { uid = val.clone() }
+                        else if std.text.eq_ignore_ascii_case(prop, "SUMMARY") { summary = val.clone() }
+                        else if std.text.eq_ignore_ascii_case(prop, "DTSTART") { dtstart = val.clone() }
+                        else if std.text.eq_ignore_ascii_case(prop, "DTEND") { dtend = val.clone() }
+                        else if std.text.eq_ignore_ascii_case(prop, "STATUS") { status = val.clone() }
+                    }
+                }
+            }
+            st.event_count = uids.len(); st.seen_uids = move uids; st.active = active; st.active_title = active_title.clone()
+            if !st.mounted { eml_mount(mut effects, path, st.name, ["calendar.event@1", "occupancy@1"], [], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            eml_emit(mut effects, path, "calendar.event@1", std.json.encode(EmlCalFact { active: st.active, count: st.event_count, title: st.active_title.clone() }), true)
+            eml_emit(mut effects, path, "occupancy@1", std.json.encode(EmlOccFact { occupied: st.active }), true)
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 3. media: Plex/Jellyfin/AVR JSON sessions, cmd.data.dialect, clamped poll interval
+@derive(std.Json) priv struct EmlMediaState { dialect: str, host: str, port: u16, scheme: str, poll_s: u64, secret_ref: str, mounted_ids: Vec<str> }
+@derive(std.Json) priv struct EmlMediaAck { dialect: str, action: str, dispatched: bool }
+priv fn eml_step_media(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let dialect: str = std.text.ascii_lower_str(eml_jstr_or(obj, "dialect", "plex"))
+    if dialect != "plex" && dialect != "jellyfin" && dialect != "avr" { fail wrath_adapters.AdapterError.InvalidSettings { detail: "unsupported media dialect '${dialect}'" } }
+    let def_port: u16 = if dialect == "plex" { 32400u16 } else if dialect == "jellyfin" { 8096u16 } else { 8080u16 }
+    let st: EmlMediaState = EmlMediaState {
+        dialect: dialect.clone(), host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", def_port),
+        scheme: std.text.ascii_lower_str(eml_jstr_or(obj, "scheme", "http")),
+        poll_s: eml_clamp_u64(eml_ju64_or(obj, "poll_s", 30u64), 5u64, 3600u64),
+        secret_ref: eml_jstr_or(obj, "secret_ref", ""), mounted_ids: eml_jstr_vec(obj, "mounted_ids"),
+    }
+    let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if st.host.len() > 0u64 {
+                let pq: str = if st.dialect == "plex" { "/status/sessions" } else if st.dialect == "jellyfin" { "/Sessions" } else { "/api/v1/status" }
+                let sh: str = if st.dialect == "plex" { "X-Plex-Token" } else { "X-Emby-Token" }
+                eml_http(mut effects, "media_poll", "GET", st.scheme, st.host, st.port, pq, [wrath_adapters.AdapterHeader { name: "Accept", value: "application/json" }], sh, st.secret_ref, "")
+            }
+            eml_timer(mut effects, "media_poll", st.poll_s * 1000u64)
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "media")?
+            let val: std.json.Value = eml_parse_val(eml_bytes_to_str(resp.body)?)?
+            if st.dialect == "plex" {
+                if eml_jget(val, "MediaContainer") is .Some(mc) {
+                    if eml_jget(mc, "Metadata") is .Some(mv) {
+                        if mv is std.json.Value.List { items } {
+                            for i in 0u64..items.len() {
+                                let it: std.json.Value = items.get(i); let idx_s: str = eml_u64_str(i)
+                                let sid: str = eml_slug(eml_jstr_or(it, "ratingKey", "plex-${idx_s}"), "player"); let p: str = "/media/${sid}"
+                                if !eml_vec_has(st.mounted_ids, sid) { eml_mount(mut effects, p, "Plex ${sid}", ["playback@1", "media@1"], ["playback@1"], wrath_traits.SafetyClass.Standard); st.mounted_ids.push(sid.clone()) }
+                                let ps: str = match eml_jget(it, "Player") { .Some(pl) => eml_jstr_or(pl, "state", "idle"), .None => "idle" }
+                                eml_emit(mut effects, p, "playback@1", std.json.encode(EmlPlayFact { state: ps.clone() }), true)
+                                eml_emit(mut effects, p, "media@1", std.json.encode(EmlMediaFact { title: eml_jstr_or(it, "title", ""), artist: eml_jstr_or(it, "grandparentTitle", ""), app: "plex" }), true)
+                            }
+                        }
+                    }
+                }
+            } else if st.dialect == "jellyfin" {
+                if val is std.json.Value.List { items } {
+                    for i in 0u64..items.len() {
+                        let it: std.json.Value = items.get(i); let idx_s: str = eml_u64_str(i)
+                        let sid: str = eml_slug(eml_jstr_or(it, "Id", "jf-${idx_s}"), "player"); let p: str = "/media/${sid}"
+                        if !eml_vec_has(st.mounted_ids, sid) { eml_mount(mut effects, p, "Jellyfin ${sid}", ["playback@1", "media@1"], ["playback@1"], wrath_traits.SafetyClass.Standard); st.mounted_ids.push(sid.clone()) }
+                        let paused: bool = match eml_jget(it, "PlayState") { .Some(ps) => eml_jbool_or(ps, "IsPaused", false), .None => false }
+                        let title: str = match eml_jget(it, "NowPlayingItem") { .Some(np) => eml_jstr_or(np, "Name", ""), .None => "" }
+                        let artist: str = match eml_jget(it, "NowPlayingItem") { .Some(np) => eml_jstr_or(np, "AlbumArtist", ""), .None => "" }
+                        eml_emit(mut effects, p, "playback@1", std.json.encode(EmlPlayFact { state: if paused { "paused" } else { "playing" } }), true)
+                        eml_emit(mut effects, p, "media@1", std.json.encode(EmlMediaFact { title: title.clone(), artist: artist.clone(), app: "jellyfin" }), true)
+                    }
+                }
+            } else {
+                let p: str = "/media/avr"
+                if !eml_vec_has(st.mounted_ids, "avr") { eml_mount(mut effects, p, "AVR", ["playback@1", "volume@1"], ["playback@1", "volume@1"], wrath_traits.SafetyClass.Standard); st.mounted_ids.push("avr") }
+                eml_emit(mut effects, p, "playback@1", std.json.encode(EmlPlayFact { state: eml_jstr_or(val, "state", "idle") }), true)
+                eml_emit(mut effects, p, "volume@1", std.json.encode(EmlVolFact { level: eml_clamp_u64(eml_ju64_or(val, "volume", 50u64), 0u64, 100u64), muted: eml_jbool_or(val, "muted", false) }), true)
+            }
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?; let d_opt: Option<std.json.Value> = eml_jget(cmd, "data")
+            let eff_d: str = std.text.ascii_lower_str(match d_opt { .Some(dv) => eml_jstr_or(dv, "dialect", eml_jstr_or(cmd, "dialect", st.dialect)), .None => eml_jstr_or(cmd, "dialect", st.dialect) })
+            if eff_d != "plex" && eff_d != "jellyfin" && eff_d != "avr" { fail wrath_adapters.AdapterError.InvalidCommand { detail: "unsupported media dialect '${eff_d}'" } }
+            let act: str = eml_slug(match d_opt { .Some(dv) => eml_jstr_or(dv, "action", eml_jstr_or(dv, "state", eml_jstr_or(cmd, "action", eml_jstr_or(cmd, "state", "play")))), .None => eml_jstr_or(cmd, "action", eml_jstr_or(cmd, "state", "play")) }, "play")
+            if st.host.len() > 0u64 {
+                let pq: str = if eff_d == "plex" { "/player/playback/${act}" } else if eff_d == "jellyfin" { "/Sessions/Playing/${act}" } else { "/api/v1/command" }
+                eml_http(mut effects, "media_cmd:${correlation_id}", if eff_d == "plex" { "GET" } else { "POST" }, st.scheme, st.host, st.port, pq, eml_hdr_json(), "", "", if eff_d == "avr" { payload_json.clone() } else { "" })
+            }
+            eml_respond(mut effects, correlation_id, true, std.json.encode(EmlMediaAck { dialect: eff_d.clone(), action: act.clone(), dispatched: true }))
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 4. sonos: UPnP/SOAP AVTransport/RenderingControl volume/mute/play/pause + group state, XML escape
+@derive(std.Json) priv struct EmlSonosState { host: str, port: u16, room: str, volume: u64, muted: bool, playback: str, coordinator: str, members: Vec<str>, mounted: bool }
+@derive(std.Json) priv struct EmlSonosGroupFact { coordinator: str, members: Vec<str> }
+priv fn eml_sonos_call(mut effects: Vec<wrath_adapters.AdapterEffect>, req_id: str, st: EmlSonosState, ctrl: str, svc: str, act: str, inner: str) {
+    if st.host.len() == 0u64 { return }
+    let body: str = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:${act} xmlns:u=\"urn:schemas-upnp-org:service:${svc}:1\">${inner}</u:${act}></s:Body></s:Envelope>"
+    let hdrs: Vec<wrath_adapters.AdapterHeader> = [wrath_adapters.AdapterHeader { name: "Content-Type", value: "text/xml; charset=\"utf-8\"" }, wrath_adapters.AdapterHeader { name: "SOAPACTION", value: "\"urn:schemas-upnp-org:service:${svc}:1#${act}\"" }]
+    eml_http(mut effects, req_id, "POST", "http", st.host, st.port, ctrl, move hdrs, "", "", body)
+}
+priv fn eml_step_sonos(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlSonosState = EmlSonosState {
+        host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", 1400u16), room: eml_jstr_or(obj, "room", "Living Room"),
+        volume: eml_clamp_u64(eml_ju64_or(obj, "volume", 25u64), 0u64, 100u64), muted: eml_jbool_or(obj, "muted", false),
+        playback: eml_jstr_or(obj, "playback", "stopped"), coordinator: eml_jstr_or(obj, "coordinator", ""),
+        members: eml_jstr_vec(obj, "members"), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = eml_path("/sonos", st.room, "speaker"); let av: str = "/MediaRenderer/AVTransport/Control"; let rc: str = "/MediaRenderer/RenderingControl/Control"
+    let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, st.room, ["playback@1", "volume@1", "sonos.group@1"], ["playback@1", "volume@1", "sonos.group@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            eml_sonos_call(mut effects, "sonos_poll", st, av, "AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>"); eml_timer(mut effects, "sonos_poll", 15000u64)
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, schema, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?; let rid: str = "sonos_cmd:${correlation_id}"
+            if schema == "volume@1" {
+                if eml_ju64(cmd, "level") is .Some(lvl) {
+                    st.volume = eml_clamp_u64(lvl, 0u64, 100u64); let vs: str = eml_u64_str(st.volume)
+                    eml_sonos_call(mut effects, rid, st, rc, "RenderingControl", "SetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>${vs}</DesiredVolume>")
+                } else if eml_jbool(cmd, "muted") is .Some(m) {
+                    st.muted = m; let mv: str = if m { "1" } else { "0" }
+                    eml_sonos_call(mut effects, rid, st, rc, "RenderingControl", "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>${mv}</DesiredMute>")
+                } else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "sonos volume@1 requires level or muted" } }
+                eml_emit(mut effects, path, "volume@1", std.json.encode(EmlVolFact { level: st.volume, muted: st.muted }), false)
+            } else if schema == "playback@1" {
+                if eml_jstr(cmd, "uri") is .Some(uri) {
+                    let esc_u: str = eml_xml_escape(uri)
+                    eml_sonos_call(mut effects, rid, st, av, "AVTransport", "SetAVTransportURI", "<InstanceID>0</InstanceID><CurrentURI>${esc_u}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+                } else {
+                    let ps: str = eml_jstr_or(cmd, "state", "playing")
+                    let act: str = if ps == "playing" { "Play" } else if ps == "paused" { "Pause" } else if ps == "stopped" { "Stop" } else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "invalid sonos state '${ps}'" } }
+                    st.playback = ps.clone()
+                    eml_sonos_call(mut effects, rid, st, av, "AVTransport", act, if act == "Play" { "<InstanceID>0</InstanceID><Speed>1</Speed>" } else { "<InstanceID>0</InstanceID>" })
+                }
+                eml_emit(mut effects, path, "playback@1", std.json.encode(EmlPlayFact { state: st.playback.clone() }), false)
+            } else if schema == "sonos.group@1" {
+                let next_coord: str = eml_jstr_or(cmd, "coordinator", st.coordinator); st.coordinator = next_coord.clone()
+                let mem: Vec<str> = eml_jstr_vec(cmd, "members")
+                if mem.len() > 0u64 { st.members = move mem }
+                if st.coordinator.len() > 0u64 {
+                    let rincon: str = "x-rincon:${st.coordinator}"; let esc_c: str = eml_xml_escape(rincon)
+                    eml_sonos_call(mut effects, rid, st, av, "AVTransport", "SetAVTransportURI", "<InstanceID>0</InstanceID><CurrentURI>${esc_c}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+                }
+                eml_emit(mut effects, path, "sonos.group@1", std.json.encode(EmlSonosGroupFact { coordinator: st.coordinator.clone(), members: st.members.clone() }), false)
+            } else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "unsupported sonos schema '${schema}'" } }
+            eml_respond(mut effects, correlation_id, true, "{\"ok\":true}")
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "sonos")?; let xml: str = eml_bytes_to_str(resp.body)?
+            if eml_xml_tag(xml, "CurrentVolume") is .Some(vs) {
+                if eml_parse_u64_opt(vs) is .Some(v) { st.volume = eml_clamp_u64(v, 0u64, 100u64) }
+                eml_emit(mut effects, path, "volume@1", std.json.encode(EmlVolFact { level: st.volume, muted: st.muted }), false)
+            }
+            if eml_xml_tag(xml, "CurrentMute") is .Some(ms) {
+                st.muted = ms == "1" || std.text.eq_ignore_ascii_case(ms, "true")
+                eml_emit(mut effects, path, "volume@1", std.json.encode(EmlVolFact { level: st.volume, muted: st.muted }), false)
+            }
+            if eml_xml_tag(xml, "CurrentTransportState") is .Some(ts) {
+                st.playback = if ts == "PLAYING" { "playing" } else if ts == "PAUSED_PLAYBACK" { "paused" } else { "stopped" }
+                eml_emit(mut effects, path, "playback@1", std.json.encode(EmlPlayFact { state: st.playback.clone() }), false)
+            }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 5. tv: Roku ECP 8060 / LG / Samsung / generic IP TV power/volume/input/app
+@derive(std.Json) priv struct EmlTvState { brand: str, host: str, port: u16, name: str, power: bool, volume: u64, muted: bool, input_src: str, app: str, mounted: bool }
+priv fn eml_step_tv(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let brand: str = std.text.ascii_lower_str(eml_jstr_or(obj, "brand", "roku"))
+    if brand != "roku" && brand != "lg" && brand != "samsung" && brand != "generic" { fail wrath_adapters.AdapterError.InvalidSettings { detail: "unsupported tv brand '${brand}'" } }
+    let def_port: u16 = if brand == "roku" { 8060u16 } else if brand == "lg" { 3000u16 } else if brand == "samsung" { 8001u16 } else { 8080u16 }
+    let st: EmlTvState = EmlTvState {
+        brand: brand.clone(), host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", def_port),
+        name: eml_jstr_or(obj, "name", "TV"), power: eml_jbool_or(obj, "power", false),
+        volume: eml_clamp_u64(eml_ju64_or(obj, "volume", 20u64), 0u64, 100u64), muted: eml_jbool_or(obj, "muted", false),
+        input_src: eml_jstr_or(obj, "input_src", ""), app: eml_jstr_or(obj, "app", ""), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = eml_path("/tv", st.name, "tv"); let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, st.name, ["on_off@1", "volume@1", "select@1", "media@1"], ["on_off@1", "volume@1", "select@1", "tv.app@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            if st.host.len() > 0u64 { eml_http(mut effects, "tv_poll", "GET", "http", st.host, st.port, if st.brand == "roku" { "/query/device-info" } else { "/api/status" }, [], "", "", "") }
+            eml_timer(mut effects, "tv_poll", 30000u64)
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, schema, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?; let pq: str = ""
+            if schema == "on_off@1" {
+                let on: bool = eml_jbool_or(cmd, "on", !st.power); st.power = on
+                pq = if st.brand == "roku" { if on { "/keypress/PowerOn" } else { "/keypress/PowerOff" } }
+                    else if st.brand == "lg" { "/ssap/system/turnOff" } else if st.brand == "samsung" { "/api/v2/channels/samsung.remote.control" } else { "/api/tv/power" }
+                eml_emit(mut effects, path, "on_off@1", std.json.encode(EmlOnOffFact { on: on }), false)
+            } else if schema == "volume@1" {
+                if eml_jbool(cmd, "muted") is .Some(m) {
+                    st.muted = m; pq = if st.brand == "roku" { "/keypress/VolumeMute" } else if st.brand == "lg" { "/ssap/audio/setMute" } else { "/api/tv/volume" }
+                } else {
+                    let prev: u64 = st.volume; st.volume = eml_clamp_u64(eml_ju64_or(cmd, "level", prev), 0u64, 100u64)
+                    pq = if st.brand == "roku" { if st.volume >= prev { "/keypress/VolumeUp" } else { "/keypress/VolumeDown" } } else if st.brand == "lg" { "/ssap/audio/setVolume" } else { "/api/tv/volume" }
+                }
+                eml_emit(mut effects, path, "volume@1", std.json.encode(EmlVolFact { level: st.volume, muted: st.muted }), false)
+            } else if schema == "select@1" {
+                let opt: str = eml_jstr_or(cmd, "option", ""); let seg: str = eml_slug(opt, "hdmi1"); st.input_src = opt.clone()
+                pq = if st.brand == "roku" { "/keypress/Input${seg}" } else if st.brand == "lg" { "/ssap/tv/switchInput" } else { "/api/tv/input" }
+                eml_emit(mut effects, path, "select@1", std.json.encode(EmlSelectFact { option: opt.clone() }), false)
+            } else if schema == "tv.app@1" || schema == "media@1" {
+                let app_id: str = eml_jstr_or(cmd, "app_id", eml_jstr_or(cmd, "app", "")); let seg: str = eml_slug(app_id, "home"); st.app = app_id.clone()
+                pq = if st.brand == "roku" { "/launch/${seg}" } else if st.brand == "lg" { "/ssap/system.launcher/launch" } else if st.brand == "samsung" { "/api/v2/applications/${seg}" } else { "/api/tv/app" }
+                eml_emit(mut effects, path, "media@1", std.json.encode(EmlMediaFact { title: "", artist: "", app: app_id.clone() }), false)
+            } else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "unsupported tv schema '${schema}'" } }
+            if st.host.len() > 0u64 {
+                let hdrs: Vec<wrath_adapters.AdapterHeader> = if st.brand == "roku" { [] } else { eml_hdr_json() }
+                eml_http(mut effects, "tv_cmd:${correlation_id}", "POST", "http", st.host, st.port, pq, move hdrs, "", "", if st.brand == "roku" { "" } else { payload_json.clone() })
+            }
+            eml_respond(mut effects, correlation_id, true, "{\"ok\":true}")
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            if resp.status >= 200u16 && resp.status < 300u16 && st.brand == "roku" {
+                if eml_xml_tag(eml_bytes_to_str(resp.body)?, "power-mode") is .Some(pm) {
+                    st.power = std.text.eq_ignore_ascii_case(pm, "PowerOn")
+                    eml_emit(mut effects, path, "on_off@1", std.json.encode(EmlOnOffFact { on: st.power }), false)
+                }
+            }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 6. frigate: MQTT/HTTP object detection detection/motion/occupancy@1 + snapshot metadata
+@derive(std.Json) priv struct EmlFrigateState { prefix: str, host: str, port: u16, cameras: Vec<str>, subscribed: bool }
+priv fn eml_frigate_label(raw: str) -> str {
+    let l: str = std.text.ascii_lower_str(raw)
+    if l == "person" { "person" } else if l == "car" || l == "truck" || l == "bus" || l == "motorcycle" { "vehicle" }
+    else if l == "dog" || l == "cat" || l == "bird" { "animal" } else if l == "package" { "package" } else { "motion" }
+}
+priv fn eml_frigate_cam(mut st: EmlFrigateState, mut effects: Vec<wrath_adapters.AdapterEffect>, cam: str) -> str {
+    let slug: str = eml_slug(cam, "cam"); let p: str = "/frigate/${slug}"
+    if !eml_vec_has(st.cameras, slug) { eml_mount(mut effects, p, cam, ["detection@1", "motion@1", "occupancy@1", "camera@1"], [], wrath_traits.SafetyClass.Standard); st.cameras.push(slug.clone()) }
+    p
+}
+priv fn eml_step_frigate(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlFrigateState = EmlFrigateState { prefix: eml_jstr_or(obj, "prefix", "frigate"), host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", 5000u16), cameras: eml_jstr_vec(obj, "cameras"), subscribed: eml_jbool_or(obj, "subscribed", false) }
+    let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.subscribed {
+                effects.push(wrath_adapters.AdapterEffect.MqttSubscribe { topic: "${st.prefix}/events", qos: 0u8 })
+                effects.push(wrath_adapters.AdapterEffect.MqttSubscribe { topic: "${st.prefix}/+/motion", qos: 0u8 })
+                effects.push(wrath_adapters.AdapterEffect.MqttSubscribe { topic: "${st.prefix}/+/person", qos: 0u8 })
+                st.subscribed = true
+            }
+            if st.host.len() > 0u64 { eml_http(mut effects, "frigate_stats", "GET", "http", st.host, st.port, "/api/stats", [], "", "", "") }
+            eml_timer(mut effects, "frigate_poll", 30000u64)
+        }
+        wrath_adapters.AdapterInput.MqttMessage { topic, payload } => {
+            let text: str = std.text.trim(eml_bytes_to_str(payload)?)
+            if topic == "${st.prefix}/events" {
+                let ev: std.json.Value = eml_parse_obj(text, 2u8)?
+                let rec: std.json.Value = match eml_jget(ev, "after") { .Some(a) => a.clone(), .None => ev.clone() }
+                let p: str = eml_frigate_cam(mut st, mut effects, eml_jstr_or(rec, "camera", "camera"))
+                eml_emit(mut effects, p, "detection@1", std.json.encode(EmlDetFact { kind: eml_frigate_label(eml_jstr_or(rec, "label", "motion")), confidence: eml_clamp_f64(eml_jf64_or(rec, "top_score", 0.0f64), 0.0f64, 1.0f64) }), true)
+                let ev_id: str = eml_jstr_or(rec, "id", "")
+                if eml_jbool_or(rec, "has_snapshot", false) && ev_id.len() > 0u64 && !eml_has_ctrl(ev_id) {
+                    let ps: str = eml_u64_str(st.port.to_u64())
+                    let snap: str = if st.host.len() > 0u64 { "http://${st.host}:${ps}/api/events/${ev_id}/snapshot.jpg" } else { "/api/events/${ev_id}/snapshot.jpg" }
+                    eml_emit(mut effects, p, "camera@1", std.json.encode(EmlCamFact { streaming: true, recording: true, snapshot_url: snap.clone() }), true)
+                }
+            } else if eml_strip_prefix(topic, "${st.prefix}/") is .Some(rest) {
+                let parts: Vec<str> = std.text.split(rest, "/")
+                if parts.len() == 2u64 {
+                    let p: str = eml_frigate_cam(mut st, mut effects, parts[0u64])
+                    if parts[1u64] == "motion" {
+                        let on: bool = std.text.eq_ignore_ascii_case(text, "ON") || text == "1" || std.text.eq_ignore_ascii_case(text, "true")
+                        eml_emit(mut effects, p, "motion@1", std.json.encode(EmlMotionFact { detected: on }), true)
+                    } else if eml_parse_u64_opt(text) is .Some(cnt) {
+                        eml_emit(mut effects, p, "occupancy@1", std.json.encode(EmlOccFact { occupied: cnt > 0u64 }), true)
+                    }
+                }
+            }
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "frigate")?
+            let doc: std.json.Value = eml_parse_obj(eml_bytes_to_str(resp.body)?, 2u8)?
+            if eml_jget(doc, "cameras") is .Some(cv) {
+                if cv is std.json.Value.Object { keys, .. } { for i in 0u64..keys.len() { let _ = eml_frigate_cam(mut st, mut effects, keys.get(i)) } }
+            }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 7. bambu: MQTT printer telemetry + AMS climate temp/humidity, preserving display name without forcing bambu-
+@derive(std.Json) priv struct EmlBambuState {
+    serial: str, display_name: str, state_str: str, progress: f64, nozzle_c: f64, bed_c: f64,
+    ams_temp_c: Option<f64>, ams_humidity: Option<f64>, subscribed: bool, mounted: bool, ams_mounted: bool,
+}
+priv fn eml_step_bambu(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let raw_name: str = match eml_jstr(obj, "display_name") {
+        .Some(n) => n.clone(), .None => match eml_jstr(obj, "displayName") { .Some(n) => n.clone(), .None => eml_jstr_or(obj, "name", "") }
+    }
+    let clean_name: str = wrath_sdk.sanitize_name(raw_name, wrath_sdk.MAX_NAME_BYTES)
+    let st: EmlBambuState = EmlBambuState {
+        serial: eml_jstr_or(obj, "serial", ""), display_name: if clean_name.len() > 0u64 { clean_name.clone() } else { "Bambu Printer" },
+        state_str: eml_jstr_or(obj, "state_str", "idle"), progress: eml_clamp_f64(eml_jf64_or(obj, "progress", 0.0f64), 0.0f64, 100.0f64),
+        nozzle_c: eml_clamp_f64(eml_jf64_or(obj, "nozzle_c", 0.0f64), 0.0f64, 500.0f64), bed_c: eml_clamp_f64(eml_jf64_or(obj, "bed_c", 0.0f64), 0.0f64, 200.0f64),
+        ams_temp_c: eml_jf64(obj, "ams_temp_c"), ams_humidity: eml_jf64(obj, "ams_humidity"),
+        subscribed: eml_jbool_or(obj, "subscribed", false), mounted: eml_jbool_or(obj, "mounted", false), ams_mounted: eml_jbool_or(obj, "ams_mounted", false),
+    }
+    let slug_src: str = if st.serial.len() > 0u64 { st.serial.clone() } else { st.display_name.clone() }
+    let path: str = eml_path("/bambu", slug_src, "printer"); let ams_path: str = "${path}/ams"; let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, st.display_name, ["printer3d@1"], [], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            if !st.subscribed && st.serial.len() > 0u64 { effects.push(wrath_adapters.AdapterEffect.MqttSubscribe { topic: "device/${st.serial}/report", qos: 0u8 }); st.subscribed = true }
+            eml_timer(mut effects, "bambu_poll", 30000u64)
+        }
+        wrath_adapters.AdapterInput.MqttMessage { payload, .. } => {
+            let doc: std.json.Value = eml_parse_obj(eml_bytes_to_str(payload)?, 2u8)?
+            let pr: std.json.Value = match eml_jget(doc, "print") { .Some(p) => p.clone(), .None => doc.clone() }
+            if !st.mounted { eml_mount(mut effects, path, st.display_name, ["printer3d@1"], [], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            if eml_jstr(pr, "gcode_state") is .Some(gs) {
+                st.state_str = if gs == "RUNNING" { "printing" } else if gs == "PAUSE" { "paused" } else if gs == "FINISH" { "finished" }
+                    else if gs == "FAILED" { "error" } else if gs == "IDLE" || gs == "PREPARE" { "idle" } else { "offline" }
+            }
+            if eml_jf64(pr, "mc_percent") is .Some(v) { st.progress = eml_clamp_f64(v, 0.0f64, 100.0f64) }
+            if eml_jf64(pr, "nozzle_temper") is .Some(v) { st.nozzle_c = eml_clamp_f64(v, 0.0f64, 500.0f64) }
+            if eml_jf64(pr, "bed_temper") is .Some(v) { st.bed_c = eml_clamp_f64(v, 0.0f64, 200.0f64) }
+            eml_emit(mut effects, path, "printer3d@1", std.json.encode(EmlPrinterFact { state: st.state_str.clone(), progress: st.progress, nozzle_c: st.nozzle_c, bed_c: st.bed_c }), false)
+            if eml_jget(pr, "ams") is .Some(ao) {
+                if eml_jget(ao, "ams") is .Some(al) {
+                    if al is std.json.Value.List { items } {
+                        if items.len() > 0u64 {
+                            let u: std.json.Value = items.get(0u64); let got: bool = false
+                            if eml_jf64(u, "temp") is .Some(tc) { st.ams_temp_c = Option<f64>.Some(tc); got = true }
+                            let h_opt: Option<f64> = match eml_jf64(u, "humidity_raw") { .Some(hr) => Option<f64>.Some(hr), .None => eml_jf64(u, "humidity") }
+                            if h_opt is .Some(hm) { st.ams_humidity = Option<f64>.Some(eml_clamp_f64(hm, 0.0f64, 100.0f64)); got = true }
+                            if got && !st.ams_mounted { eml_mount(mut effects, ams_path, "${st.display_name} AMS", ["temperature@1", "humidity@1"], [], wrath_traits.SafetyClass.Standard); st.ams_mounted = true }
+                            if st.ams_temp_c is .Some(tc) { eml_emit(mut effects, ams_path, "temperature@1", std.json.encode(EmlTempFact { celsius: tc }), false) }
+                            if st.ams_humidity is .Some(hm) { eml_emit(mut effects, ams_path, "humidity@1", std.json.encode(EmlHumFact { percent: hm }), false) }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 8. unifi: Network/Protect presence/client tracking + motion/doorbell events
+@derive(std.Json) priv struct EmlUnifiState { host: str, port: u16, site: str, secret_ref: str, poll_s: u64, present_macs: Vec<str>, cameras: Vec<str> }
+priv fn eml_step_unifi(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlUnifiState = EmlUnifiState {
+        host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", 443u16),
+        site: eml_slug(eml_jstr_or(obj, "site", "default"), "default"), secret_ref: eml_jstr_or(obj, "secret_ref", ""),
+        poll_s: eml_clamp_u64(eml_ju64_or(obj, "poll_s", 30u64), 5u64, 3600u64),
+        present_macs: eml_jstr_vec(obj, "present_macs"), cameras: eml_jstr_vec(obj, "cameras"),
+    }
+    let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if st.host.len() > 0u64 { eml_http(mut effects, "unifi_clients", "GET", "https", st.host, st.port, "/proxy/network/api/s/${st.site}/stat/sta", [], "X-API-KEY", st.secret_ref, "") }
+            eml_timer(mut effects, "unifi_poll", st.poll_s * 1000u64)
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "unifi")?; let doc: std.json.Value = eml_parse_obj(eml_bytes_to_str(resp.body)?, 2u8)?
+            let next_macs: Vec<str> = []
+            if eml_jget(doc, "data") is .Some(dv) {
+                if dv is std.json.Value.List { items } {
+                    for i in 0u64..items.len() {
+                        let it: std.json.Value = items.get(i); let mac: str = eml_slug(eml_jstr_or(it, "mac", ""), "")
+                        if mac.len() > 0u64 && !eml_vec_has(next_macs, mac) {
+                            let label: str = eml_jstr_or(it, "name", eml_jstr_or(it, "hostname", mac)); let p: str = "/unifi/clients/${mac}"
+                            if !eml_vec_has(st.present_macs, mac) { eml_mount(mut effects, p, label, ["occupancy@1"], [], wrath_traits.SafetyClass.Standard) }
+                            eml_emit(mut effects, p, "occupancy@1", std.json.encode(EmlOccFact { occupied: true }), false); next_macs.push(mac.clone())
+                        }
+                    }
+                }
+            }
+            for i in 0u64..st.present_macs.len() {
+                if !eml_vec_has(next_macs, st.present_macs[i]) { eml_emit(mut effects, "/unifi/clients/${st.present_macs[i]}", "occupancy@1", std.json.encode(EmlOccFact { occupied: false }), false) }
+            }
+            st.present_macs = move next_macs
+        }
+        wrath_adapters.AdapterInput.WsMessage { data, .. } => {
+            let ev: std.json.Value = eml_parse_obj(eml_bytes_to_str(data)?, 2u8)?
+            let cam: str = eml_jstr_or(ev, "camera", eml_jstr_or(ev, "id", "camera")); let slug: str = eml_slug(cam, "camera"); let p: str = "/unifi/cameras/${slug}"
+            if !eml_vec_has(st.cameras, slug) { eml_mount(mut effects, p, cam, ["motion@1", "doorbell_ring@1"], [], wrath_traits.SafetyClass.Standard); st.cameras.push(slug.clone()) }
+            let ek: str = std.text.ascii_lower_str(eml_jstr_or(ev, "event_type", eml_jstr_or(ev, "kind", "")))
+            if ek == "motion" || eml_jbool(ev, "isMotionDetected") is .Some(_) { eml_emit(mut effects, p, "motion@1", std.json.encode(EmlMotionFact { detected: eml_jbool_or(ev, "isMotionDetected", true) }), false) }
+            if ek == "ring" || ek == "doorbell" || eml_ji64_or(ev, "lastRing", 0i64) > 0i64 { eml_emit(mut effects, p, "doorbell_ring@1", std.json.encode(EmlRingFact { pressed: true }), false) }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 9. ups: NUT TCP LIST VAR / GET VAR status OL/OB/LB, battery.charge, ups.load, battery.runtime
+@derive(std.Json) priv struct EmlUpsState { host: str, port: u16, ups_name: str, status: str, charge: f64, load: f64, runtime_s: i64, mounted: bool }
+@derive(std.Json) priv struct EmlUpsFact { status: str, charge: f64, load: f64, runtime_s: i64, on_battery: bool, low_battery: bool }
+priv fn eml_step_ups(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlUpsState = EmlUpsState {
+        host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", 3493u16), ups_name: eml_jstr_or(obj, "ups_name", "ups"),
+        status: eml_jstr_or(obj, "status", "OL"), charge: eml_clamp_f64(eml_jf64_or(obj, "charge", 100.0f64), 0.0f64, 100.0f64),
+        load: eml_clamp_f64(eml_jf64_or(obj, "load", 0.0f64), 0.0f64, 100.0f64), runtime_s: eml_ji64_or(obj, "runtime_s", 0i64), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = eml_path("/ups", st.ups_name, "ups"); let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, "UPS ${st.ups_name}", ["battery@1", "ups.status@1"], ["ups.get@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            if st.host.len() > 0u64 && !eml_has_ctrl(st.ups_name) { eml_tcp(mut effects, "ups_nut", st.host, st.port, eml_str_bytes("LIST VAR ${st.ups_name}\n")) }
+            eml_timer(mut effects, "ups_poll", 15000u64)
+        }
+        wrath_adapters.AdapterInput.TcpData { data, .. } => {
+            let lines: Vec<str> = std.text.lines(eml_bytes_to_str(data)?); let updated: bool = false
+            for i in 0u64..lines.len() {
+                let ln: str = std.text.trim(lines[i])
+                if std.text.starts_with(ln, "ERR ") { fail wrath_adapters.AdapterError.ProtocolError { detail: "NUT ${ln}" } }
+                if eml_strip_prefix(ln, "VAR ") is .Some(rest) {
+                    if eml_find_byte(rest, 0u64, rest.len(), ' ') is .Some(s1) {
+                        let aft: str = std.text.trim(rest[(s1 + 1u64)..rest.len()].clone())
+                        if eml_find_byte(aft, 0u64, aft.len(), ' ') is .Some(s2) {
+                            let key: str = aft[0u64..s2].clone(); let rv: str = std.text.trim(aft[(s2 + 1u64)..aft.len()].clone())
+                            let val: str = if rv.len() >= 2u64 && rv.byte(0u64) == '"' && rv.byte(rv.len() - 1u64) == '"' { rv[1u64..(rv.len() - 1u64)].clone() } else { rv }
+                            if key == "ups.status" { st.status = val.clone(); updated = true }
+                            else if key == "battery.charge" { if eml_parse_f64_opt(val) is .Some(c) { st.charge = eml_clamp_f64(c, 0.0f64, 100.0f64) }; updated = true }
+                            else if key == "ups.load" { if eml_parse_f64_opt(val) is .Some(l) { st.load = eml_clamp_f64(l, 0.0f64, 100.0f64) }; updated = true }
+                            else if key == "battery.runtime" { if eml_parse_i64_opt(val) is .Some(rt) { st.runtime_s = if rt >= 0i64 { rt } else { 0i64 } }; updated = true }
+                        }
+                    }
+                }
+            }
+            if updated {
+                if !st.mounted { eml_mount(mut effects, path, "UPS ${st.ups_name}", ["battery@1", "ups.status@1"], ["ups.get@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+                let on_bat: bool = std.text.contains(st.status, "OB"); let low_bat: bool = std.text.contains(st.status, "LB")
+                let chrg: bool = std.text.contains(st.status, "CHRG") && !std.text.contains(st.status, "DISCHRG")
+                eml_emit(mut effects, path, "battery@1", std.json.encode(EmlBatteryFact { level: st.charge.to_u64(), charging: chrg, low: low_bat }), false)
+                eml_emit(mut effects, path, "ups.status@1", std.json.encode(EmlUpsFact { status: st.status.clone(), charge: st.charge, load: st.load, runtime_s: st.runtime_s, on_battery: on_bat, low_battery: low_bat }), false)
+            }
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?; let vn: str = eml_jstr_or(cmd, "var", "ups.status")
+            if eml_has_ctrl(vn) || eml_find_byte(vn, 0u64, vn.len(), ' ') is .Some(_) { fail wrath_adapters.AdapterError.InvalidCommand { detail: "invalid NUT var" } }
+            if st.host.len() > 0u64 { eml_tcp(mut effects, "ups_nut", st.host, st.port, eml_str_bytes("GET VAR ${st.ups_name} ${vn}\n")) }
+            eml_respond(mut effects, correlation_id, true, "{\"ok\":true}")
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 10. vacuum: start/stop/pause/dock/battery/state, preserving state on rediscovery
+@derive(std.Json) priv struct EmlVacState { vac_id: str, name: str, host: str, port: u16, vac_state: str, battery: u64, mounted: bool }
+priv fn eml_vac_apply(mut st: EmlVacState, mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, doc: std.json.Value) {
+    if eml_jstr(doc, "state") is .Some(ns) {
+        let l: str = std.text.ascii_lower_str(ns)
+        if l == "cleaning" || l == "docked" || l == "paused" || l == "returning" || l == "idle" || l == "error" { st.vac_state = l.clone() }
+    }
+    if eml_ju64(doc, "battery") is .Some(b) { st.battery = eml_clamp_u64(b, 0u64, 100u64) }
+    if eml_jstr(doc, "host") is .Some(h) { if h.len() > 0u64 { st.host = h.clone() } }
+    if !st.mounted { eml_mount(mut effects, path, st.name, ["vacuum@1", "battery@1"], ["vacuum@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+    eml_emit(mut effects, path, "vacuum@1", std.json.encode(EmlVacFact { state: st.vac_state.clone(), battery: st.battery }), false)
+    eml_emit(mut effects, path, "battery@1", std.json.encode(EmlBatteryFact { level: st.battery, charging: st.vac_state == "docked", low: st.battery <= 15u64 }), false)
+}
+priv fn eml_step_vacuum(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlVacState = EmlVacState {
+        vac_id: eml_jstr_or(obj, "vac_id", "vacuum"), name: eml_jstr_or(obj, "name", "Robot Vacuum"), host: eml_jstr_or(obj, "host", ""),
+        port: eml_ju16_or(obj, "port", 80u16), vac_state: eml_jstr_or(obj, "vac_state", "docked"),
+        battery: eml_clamp_u64(eml_ju64_or(obj, "battery", 100u64), 0u64, 100u64), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = eml_path("/vacuum", st.vac_id, "vacuum"); let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, st.name, ["vacuum@1", "battery@1"], ["vacuum@1"], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            if st.host.len() > 0u64 { eml_http(mut effects, "vac_poll", "GET", "http", st.host, st.port, "/api/v1/state", [], "", "", "") }
+            eml_timer(mut effects, "vac_poll", 30000u64)
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => { if resp.status >= 200u16 && resp.status < 300u16 { eml_vac_apply(mut st, mut effects, path, eml_parse_obj(eml_bytes_to_str(resp.body)?, 2u8)?) } }
+        wrath_adapters.AdapterInput.MqttMessage { payload, .. } => { eml_vac_apply(mut st, mut effects, path, eml_parse_obj(eml_bytes_to_str(payload)?, 2u8)?) }
+        wrath_adapters.AdapterInput.UdpDatagram { data, .. } => { eml_vac_apply(mut st, mut effects, path, eml_parse_obj(eml_bytes_to_str(data)?, 2u8)?) }
+        wrath_adapters.AdapterInput.Command { correlation_id, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?
+            let act: str = std.text.ascii_lower_str(eml_jstr_or(cmd, "action", eml_jstr_or(cmd, "state", "")))
+            st.vac_state = if act == "start" || act == "cleaning" { "cleaning" } else if act == "stop" || act == "idle" { "idle" }
+                else if act == "pause" || act == "paused" { "paused" } else if act == "dock" || act == "returning" { "returning" }
+                else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "unsupported vacuum action '${act}'" } }
+            if st.host.len() > 0u64 { eml_http(mut effects, "vac_cmd:${correlation_id}", "POST", "http", st.host, st.port, "/api/v1/command", eml_hdr_json(), "", "", payload_json) }
+            eml_emit(mut effects, path, "vacuum@1", std.json.encode(EmlVacFact { state: st.vac_state.clone(), battery: st.battery }), false)
+            eml_respond(mut effects, correlation_id, true, "{\"state\":\"${st.vac_state}\"}")
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 11. solar: Enphase Envoy HTTP/HTTPS + SunSpec Modbus TCP 502 + DSMR P1 TCP/MQTT reusing wrath_adapters CRC-16
+@derive(std.Json) priv struct EmlSolarState { mode: str, host: str, port: u16, scheme: str, secret_ref: str, dsmr_topic: str, poll_s: u64, power_w: f64, energy_kwh: f64, mounted: bool }
+priv fn eml_solar_emit(mut st: EmlSolarState, mut effects: Vec<wrath_adapters.AdapterEffect>, path: str) {
+    if !st.mounted { eml_mount(mut effects, path, "Solar (${st.mode})", ["power@1", "energy@1"], [], wrath_traits.SafetyClass.Standard); st.mounted = true }
+    eml_emit(mut effects, path, "power@1", std.json.encode(EmlPowerFact { watts: st.power_w }), false)
+    eml_emit(mut effects, path, "energy@1", std.json.encode(EmlEnergyFact { kwh: st.energy_kwh }), false)
+}
+priv fn eml_solar_dsmr(mut st: EmlSolarState, mut effects: Vec<wrath_adapters.AdapterEffect>, path: str, raw: str) fails { wrath_adapters.AdapterError } {
+    let r: wrath_adapters.DsmrReading = wrath_adapters.mqtt_dsmr_parse_telegram(raw)?
+    if !r.crc_valid { fail wrath_adapters.AdapterError.ProtocolError { detail: "DSMR CRC-16 mismatch" } }
+    st.power_w = r.power_import_w - r.power_export_w; st.energy_kwh = r.import_t1_kwh + r.import_t2_kwh
+    eml_solar_emit(mut st, mut effects, path)
+}
+priv fn eml_step_solar(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let mode: str = std.text.ascii_lower_str(eml_jstr_or(obj, "mode", "envoy"))
+    if mode != "envoy" && mode != "sunspec" && mode != "dsmr" { fail wrath_adapters.AdapterError.InvalidSettings { detail: "unsupported solar mode '${mode}'" } }
+    let def_port: u16 = if mode == "envoy" { 443u16 } else if mode == "sunspec" { 502u16 } else { 23u16 }
+    let scheme: str = std.text.ascii_lower_str(eml_jstr_or(obj, "scheme", "https"))
+    if mode == "envoy" && scheme != "http" && scheme != "https" { fail wrath_adapters.AdapterError.OriginRejected { url: scheme.clone(), detail: "envoy requires http/https" } }
+    let st: EmlSolarState = EmlSolarState {
+        mode: mode.clone(), host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", def_port),
+        scheme: scheme.clone(), secret_ref: eml_jstr_or(obj, "secret_ref", ""), dsmr_topic: eml_jstr_or(obj, "dsmr_topic", ""),
+        poll_s: eml_clamp_u64(eml_ju64_or(obj, "poll_s", 30u64), 5u64, 3600u64),
+        power_w: eml_jf64_or(obj, "power_w", 0.0f64), energy_kwh: eml_jf64_or(obj, "energy_kwh", 0.0f64), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = "/solar/${st.mode}"; let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, "Solar (${st.mode})", ["power@1", "energy@1"], [], wrath_traits.SafetyClass.Standard); st.mounted = true }
+            if st.mode == "envoy" && st.host.len() > 0u64 { eml_http(mut effects, "solar_envoy", "GET", st.scheme, st.host, st.port, "/production.json", [], "Authorization", st.secret_ref, "") }
+            else if st.mode == "sunspec" && st.host.len() > 0u64 {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+                b.push_u16_be(1u16); b.push_u16_be(0u16); b.push_u16_be(6u16); b.push_byte(1u8); b.push_byte(3u8); b.push_u16_be(40083u16); b.push_u16_be(13u16)
+                eml_tcp(mut effects, "solar_sunspec", st.host, st.port, b.into_vec())
+            } else if st.mode == "dsmr" && st.dsmr_topic.len() > 0u64 { effects.push(wrath_adapters.AdapterEffect.MqttSubscribe { topic: st.dsmr_topic.clone(), qos: 0u8 }) }
+            eml_timer(mut effects, "solar_poll", st.poll_s * 1000u64)
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "solar")?
+            if st.mode == "envoy" {
+                let doc: std.json.Value = eml_parse_obj(eml_bytes_to_str(resp.body)?, 2u8)?
+                if eml_jget(doc, "production") is .Some(pv) {
+                    if pv is std.json.Value.List { items } {
+                        for i in 0u64..items.len() {
+                            let it: std.json.Value = items.get(i)
+                            if eml_jf64(it, "wNow") is .Some(w) { st.power_w = w }
+                            if eml_jf64(it, "whLifetime") is .Some(wh) { st.energy_kwh = wh / 1000.0f64 }
+                        }
+                    }
+                } else {
+                    if eml_jf64(doc, "wattsNow") is .Some(w) { st.power_w = w }
+                    if eml_jf64(doc, "wattHoursLifetime") is .Some(wh) { st.energy_kwh = wh / 1000.0f64 }
+                }
+                eml_solar_emit(mut st, mut effects, path)
+            }
+        }
+        wrath_adapters.AdapterInput.TcpData { data, .. } => {
+            if st.mode == "sunspec" {
+                if data.len() < 13u64 || data[7u64] != 3u8 { fail wrath_adapters.AdapterError.ProtocolError { detail: "invalid SunSpec Modbus response" } }
+                let bc: u64 = data[8u64].to_u64()
+                if bc < 4u64 || data.len() < 9u64 + bc { fail wrath_adapters.AdapterError.ProtocolError { detail: "truncated SunSpec payload" } }
+                let w_raw: u16 = (data[9u64].to_u16() << 8u16) | data[10u64].to_u16(); let sf_raw: u16 = (data[11u64].to_u16() << 8u16) | data[12u64].to_u16()
+                st.power_w = eml_scale_pow10(eml_u16_signed(w_raw).to_f64(), eml_u16_signed(sf_raw))
+                if bc >= 26u64 {
+                    let wh_hi: u64 = (data[29u64].to_u64() << 8u64) | data[30u64].to_u64(); let wh_lo: u64 = (data[31u64].to_u64() << 8u64) | data[32u64].to_u64()
+                    let wh_sf: u16 = (data[33u64].to_u16() << 8u16) | data[34u64].to_u16()
+                    st.energy_kwh = eml_scale_pow10(((wh_hi << 16u64) | wh_lo).to_f64(), eml_u16_signed(wh_sf)) / 1000.0f64
+                }
+                eml_solar_emit(mut st, mut effects, path)
+            } else if st.mode == "dsmr" { eml_solar_dsmr(mut st, mut effects, path, eml_bytes_to_str(data)?)? }
+        }
+        wrath_adapters.AdapterInput.MqttMessage { payload, .. } => { if st.mode == "dsmr" { eml_solar_dsmr(mut st, mut effects, path, eml_bytes_to_str(payload)?)? } }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 12. hvac: Venstar Local API HTTP / generic TCP 6444 thermostat@1 + shallow-copy state
+@derive(std.Json) priv struct EmlHvacState { dialect: str, host: str, port: u16, name: str, mode: str, current_c: f64, target_c: f64, heat_c: f64, cool_c: f64, temp_units: u8, mounted: bool }
+priv fn eml_hvac_copy(b: EmlHvacState) -> EmlHvacState {
+    EmlHvacState { dialect: b.dialect.clone(), host: b.host.clone(), port: b.port, name: b.name.clone(), mode: b.mode.clone(), current_c: b.current_c, target_c: b.target_c, heat_c: b.heat_c, cool_c: b.cool_c, temp_units: b.temp_units, mounted: b.mounted }
+}
+priv fn eml_hvac_emit(st: EmlHvacState, mut effects: Vec<wrath_adapters.AdapterEffect>, path: str) {
+    eml_emit(mut effects, path, "thermostat@1", std.json.encode(EmlThermoFact { mode: st.mode.clone(), current_celsius: st.current_c, target_celsius: st.target_c, display_units: if st.temp_units == 0u8 { "fahrenheit" } else { "celsius" } }), false)
+}
+priv fn eml_step_hvac(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let dialect: str = std.text.ascii_lower_str(eml_jstr_or(obj, "dialect", "venstar"))
+    if dialect != "venstar" && dialect != "generic_tcp" { fail wrath_adapters.AdapterError.InvalidSettings { detail: "unsupported hvac dialect '${dialect}'" } }
+    let base: EmlHvacState = EmlHvacState {
+        dialect: dialect.clone(), host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", if dialect == "venstar" { 80u16 } else { 6444u16 }),
+        name: eml_jstr_or(obj, "name", "Thermostat"), mode: eml_jstr_or(obj, "mode", "off"), current_c: eml_jf64_or(obj, "current_c", 20.0f64),
+        target_c: eml_jf64_or(obj, "target_c", 21.0f64), heat_c: eml_jf64_or(obj, "heat_c", 20.0f64), cool_c: eml_jf64_or(obj, "cool_c", 24.0f64),
+        temp_units: eml_clamp_u64(eml_ju64_or(obj, "temp_units", 0u64), 0u64, 1u64).to_u8(), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let st: EmlHvacState = eml_hvac_copy(base); let path: str = eml_path("/hvac", st.name, "thermostat"); let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, st.name, ["thermostat@1"], ["thermostat.request@1"], wrath_traits.SafetyClass.ProtectedLoad); st.mounted = true }
+            if st.host.len() > 0u64 {
+                if st.dialect == "venstar" { eml_http(mut effects, "hvac_poll", "GET", "http", st.host, st.port, "/query/info", [], "", "", "") }
+                else { eml_tcp(mut effects, "hvac_tcp", st.host, st.port, eml_str_bytes("STATUS\n")) }
+            }
+            eml_timer(mut effects, "hvac_poll", 30000u64)
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "hvac")?; let doc: std.json.Value = eml_parse_obj(eml_bytes_to_str(resp.body)?, 2u8)?
+            if eml_ju64(doc, "tempunits") is .Some(tu) { st.temp_units = if tu == 0u64 { 0u8 } else { 1u8 } }
+            if eml_ju64(doc, "mode") is .Some(mc) { st.mode = if mc == 1u64 { "heat" } else if mc == 2u64 { "cool" } else if mc == 3u64 { "auto" } else { "off" } }
+            if eml_jf64(doc, "spacetemp") is .Some(v) { st.current_c = if st.temp_units == 0u8 { wrath_traits.fahrenheit_to_celsius(v) } else { v } }
+            if eml_jf64(doc, "heattemp") is .Some(v) { st.heat_c = if st.temp_units == 0u8 { wrath_traits.fahrenheit_to_celsius(v) } else { v } }
+            if eml_jf64(doc, "cooltemp") is .Some(v) { st.cool_c = if st.temp_units == 0u8 { wrath_traits.fahrenheit_to_celsius(v) } else { v } }
+            st.target_c = if st.mode == "cool" { st.cool_c } else { st.heat_c }
+            if !st.mounted { eml_mount(mut effects, path, st.name, ["thermostat@1"], ["thermostat.request@1"], wrath_traits.SafetyClass.ProtectedLoad); st.mounted = true }
+            eml_hvac_emit(st, mut effects, path)
+        }
+        wrath_adapters.AdapterInput.TcpData { data, .. } => {
+            let doc: std.json.Value = eml_parse_obj(eml_bytes_to_str(data)?, 2u8)?
+            if eml_jstr(doc, "mode") is .Some(m) { st.mode = std.text.ascii_lower_str(m) }
+            if eml_jf64(doc, "current_c") is .Some(c) { st.current_c = c }
+            if eml_jf64(doc, "target_c") is .Some(t) { st.target_c = t }
+            eml_hvac_emit(st, mut effects, path)
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?
+            if eml_jstr(cmd, "mode") is .Some(m) {
+                let lm: str = std.text.ascii_lower_str(m)
+                if lm != "off" && lm != "heat" && lm != "cool" && lm != "auto" && lm != "heat_cool" { fail wrath_adapters.AdapterError.InvalidCommand { detail: "invalid hvac mode '${m}'" } }
+                st.mode = if lm == "heat_cool" { "auto" } else { lm.clone() }
+            }
+            let tc_opt: Option<f64> = if eml_jget(cmd, "target_celsius") is .Some(_) { eml_jf64(cmd, "target_celsius") } else { eml_jf64(cmd, "target_c") }
+            if tc_opt is .Some(tc) {
+                st.target_c = eml_clamp_f64(tc, 5.0f64, 35.0f64)
+                if st.mode == "cool" { st.cool_c = st.target_c } else { st.heat_c = st.target_c }
+            }
+            if st.host.len() > 0u64 {
+                if st.dialect == "venstar" {
+                    let mn: str = if st.mode == "heat" { "1" } else if st.mode == "cool" { "2" } else if st.mode == "auto" { "3" } else { "0" }
+                    let hv: f64 = if st.temp_units == 0u8 { wrath_traits.celsius_to_fahrenheit(st.heat_c) } else { st.heat_c }
+                    let cv: f64 = if st.temp_units == 0u8 { wrath_traits.celsius_to_fahrenheit(st.cool_c) } else { st.cool_c }
+                    let hs: str = eml_i64_str((hv + 0.5f64).to_i64()); let cs: str = eml_i64_str((cv + 0.5f64).to_i64())
+                    eml_http(mut effects, "hvac_cmd:${correlation_id}", "POST", "http", st.host, st.port, "/control", [wrath_adapters.AdapterHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }], "", "", "mode=${mn}&heattemp=${hs}&cooltemp=${cs}")
+                } else { eml_tcp(mut effects, "hvac_tcp", st.host, st.port, eml_str_bytes(payload_json)) }
+            }
+            eml_hvac_emit(st, mut effects, path); eml_respond(mut effects, correlation_id, true, "{\"ok\":true}")
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 13. irrigation: OpenSprinkler HTTP stations/programs/rain-delay, valve@1, authoritative discovery
+@derive(std.Json) priv struct EmlIrrState { host: str, port: u16, secret_ref: str, rain_delay_h: u64, station_paths: Vec<str> }
+@derive(std.Json) priv struct EmlIrrStatusFact { rain_delay_h: u64 }
+priv fn eml_step_irrigation(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlIrrState = EmlIrrState { host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", 80u16), secret_ref: eml_jstr_or(obj, "secret_ref", ""), rain_delay_h: eml_ju64_or(obj, "rain_delay_h", 0u64), station_paths: eml_jstr_vec(obj, "station_paths") }
+    let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if st.host.len() > 0u64 { eml_http(mut effects, "irr_poll", "GET", "http", st.host, st.port, "/ja", [], "X-OpenSprinkler-Key", st.secret_ref, "") }
+            eml_timer(mut effects, "irr_poll", 30000u64)
+        }
+        wrath_adapters.AdapterInput.HttpReply { resp, .. } => {
+            eml_check_http(resp.status, "irrigation")?; let doc: std.json.Value = eml_parse_obj(eml_bytes_to_str(resp.body)?, 2u8)?
+            st.rain_delay_h = match eml_jget(doc, "settings") { .Some(sv) => eml_ju64_or(sv, "rd", st.rain_delay_h), .None => eml_ju64_or(doc, "rd", st.rain_delay_h) }
+            let names: Vec<str> = match eml_jget(doc, "stations") { .Some(so) => eml_jstr_vec(so, "snames"), .None => eml_jstr_vec(doc, "snames") }
+            let sn_opt: Option<std.json.Value> = match eml_jget(doc, "status") { .Some(sv) => eml_jget(sv, "sn"), .None => eml_jget(doc, "sn") }
+            let next_paths: Vec<str> = []
+            for i in 0u64..names.len() {
+                let snum: str = eml_u64_str(i + 1u64); let sp: str = "/irrigation/s${snum}"
+                if !eml_vec_has(st.station_paths, sp) { eml_mount(mut effects, sp, names[i], ["valve@1"], ["valve@1"], wrath_traits.SafetyClass.Critical) }
+                let is_open: bool = false
+                if sn_opt is .Some(snv) {
+                    if snv is std.json.Value.List { items } {
+                        if i < items.len() {
+                            let iv: std.json.Value = items.get(i)
+                            if iv is std.json.Value.Number { value } { is_open = match eml_parse_u64_opt(value.text) { .Some(n) => n == 1u64, .None => false } }
+                            else if iv is std.json.Value.Bool { value } { is_open = value }
+                        }
+                    }
+                }
+                eml_emit(mut effects, sp, "valve@1", std.json.encode(EmlValveFact { open: is_open }), false); next_paths.push(sp.clone())
+            }
+            for i in 0u64..st.station_paths.len() {
+                if !eml_vec_has(next_paths, st.station_paths[i]) { effects.push(wrath_adapters.AdapterEffect.UnmountDevice { path: st.station_paths[i].clone() }) }
+            }
+            st.station_paths = move next_paths
+            eml_emit(mut effects, "/irrigation", "irrigation.status@1", std.json.encode(EmlIrrStatusFact { rain_delay_h: st.rain_delay_h }), false)
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, schema, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?
+            if schema == "valve@1" {
+                let sid_s: str = eml_u64_str(eml_ju64_or(cmd, "station", 0u64)); let open: bool = eml_jbool_or(cmd, "open", false)
+                let dur_s: str = eml_u64_str(eml_clamp_u64(eml_ju64_or(cmd, "duration_s", 600u64), 1u64, 64800u64)); let en_s: str = if open { "1" } else { "0" }
+                if open && st.rain_delay_h > 0u64 && !eml_jbool_or(cmd, "force", false) { eml_respond(mut effects, correlation_id, false, "{\"blocked\":\"rain_delay\"}") }
+                else {
+                    if st.host.len() > 0u64 { eml_http(mut effects, "irr_cmd:${correlation_id}", "GET", "http", st.host, st.port, "/cm?sid=${sid_s}&en=${en_s}&t=${dur_s}", [], "X-OpenSprinkler-Key", st.secret_ref, "") }
+                    eml_respond(mut effects, correlation_id, true, "{\"ok\":true}")
+                }
+            } else if schema == "irrigation.program@1" {
+                let pid_s: str = eml_u64_str(eml_ju64_or(cmd, "pid", 0u64))
+                if st.host.len() > 0u64 { eml_http(mut effects, "irr_cmd:${correlation_id}", "GET", "http", st.host, st.port, "/mp?pid=${pid_s}&uwt=0", [], "X-OpenSprinkler-Key", st.secret_ref, "") }
+                eml_respond(mut effects, correlation_id, true, "{\"ok\":true}")
+            } else if schema == "irrigation.rain_delay@1" {
+                st.rain_delay_h = eml_clamp_u64(eml_ju64_or(cmd, "hours", 0u64), 0u64, 32767u64); let rd_s: str = eml_u64_str(st.rain_delay_h)
+                if st.host.len() > 0u64 { eml_http(mut effects, "irr_cmd:${correlation_id}", "GET", "http", st.host, st.port, "/cv?rd=${rd_s}", [], "X-OpenSprinkler-Key", st.secret_ref, "") }
+                eml_respond(mut effects, correlation_id, true, "{\"ok\":true}")
+            } else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "unsupported irrigation schema '${schema}'" } }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+// 14. ev: OCPP 1.6J Call/CallResult MeterValues/StatusNotification/RemoteStart/RemoteStop + exponential backoff
+@derive(std.Json) priv struct EmlEvState {
+    charge_point_id: str, host: str, port: u16, connector_id: u64, status: str, connected: bool,
+    tx_id: i64, power_w: f64, energy_kwh: f64, next_msg_id: u64, backoff_attempt: u32, backoff_ms: u64, mounted: bool,
+}
+@derive(std.Json) priv struct EmlEvFact { status: str, connector_id: u64, tx_id: i64 }
+priv fn eml_ev_cfg() -> wrath_sdk.BackoffConfig { wrath_sdk.BackoffConfig { initial_ms: 1000u64, max_ms: 60000u64, factor_num: 2u64, factor_den: 1u64 } }
+priv fn eml_ev_backoff(mut st: EmlEvState, mut effects: Vec<wrath_adapters.AdapterEffect>) {
+    let b: wrath_sdk.BackoffState = wrath_sdk.BackoffState { attempt: st.backoff_attempt, current_ms: st.backoff_ms }
+    let delay: u64 = wrath_sdk.backoff_next_ms(mut b, eml_ev_cfg(), st.next_msg_id)
+    st.backoff_attempt = b.attempt; st.backoff_ms = b.current_ms; eml_timer(mut effects, "ev_reconnect", delay)
+}
+priv fn eml_ev_send(st: EmlEvState, mut effects: Vec<wrath_adapters.AdapterEffect>, frame: str) {
+    if st.host.len() > 0u64 { eml_tcp(mut effects, "ev_ocpp", st.host, st.port, eml_str_bytes(frame)) }
+}
+priv fn eml_step_ev(state_json: str, input: wrath_adapters.AdapterInput) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let obj: std.json.Value = eml_parse_obj(state_json, 0u8)?
+    let st: EmlEvState = EmlEvState {
+        charge_point_id: eml_jstr_or(obj, "charge_point_id", "cp1"), host: eml_jstr_or(obj, "host", ""), port: eml_ju16_or(obj, "port", 8080u16),
+        connector_id: eml_ju64_or(obj, "connector_id", 1u64), status: eml_jstr_or(obj, "status", "Available"),
+        connected: eml_jbool_or(obj, "connected", false), tx_id: eml_ji64_or(obj, "tx_id", 0i64),
+        power_w: eml_jf64_or(obj, "power_w", 0.0f64), energy_kwh: eml_jf64_or(obj, "energy_kwh", 0.0f64),
+        next_msg_id: eml_ju64_or(obj, "next_msg_id", 1u64), backoff_attempt: eml_ju64_or(obj, "backoff_attempt", 0u64).to_u32(),
+        backoff_ms: eml_ju64_or(obj, "backoff_ms", 1000u64), mounted: eml_jbool_or(obj, "mounted", false),
+    }
+    let path: str = eml_path("/ev", st.charge_point_id, "cp1"); let effects: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            if !st.mounted { eml_mount(mut effects, path, "EV ${st.charge_point_id}", ["ev.charger@1", "power@1", "energy@1"], ["ev.charger@1"], wrath_traits.SafetyClass.ProtectedLoad); st.mounted = true }
+            if !st.connected { eml_ev_backoff(mut st, mut effects) } else {
+                let mid: str = eml_u64_str(st.next_msg_id); st.next_msg_id += 1u64
+                eml_ev_send(st, mut effects, "[2,\"${mid}\",\"Heartbeat\",{}]"); eml_timer(mut effects, "ev_heartbeat", 300000u64)
+            }
+        }
+        wrath_adapters.AdapterInput.WsMessage { data, .. } => {
+            let val: std.json.Value = eml_parse_val(eml_bytes_to_str(data)?)?
+            match val {
+                std.json.Value.List { items } => {
+                    if items.len() < 3u64 { fail wrath_adapters.AdapterError.ProtocolError { detail: "OCPP frame too short" } }
+                    let mt: u64 = match items.get(0u64) {
+                        std.json.Value.Number { value } => match eml_parse_u64_opt(value.text) { .Some(n) => n, .None => fail wrath_adapters.AdapterError.ProtocolError { detail: "bad OCPP type" } }
+                        _ => fail wrath_adapters.AdapterError.ProtocolError { detail: "bad OCPP type" }
+                    }
+                    let uid: str = match items.get(1u64) { std.json.Value.Str { value } => value.clone(), _ => fail wrath_adapters.AdapterError.ProtocolError { detail: "bad OCPP uniqueId" } }
+                    st.connected = true
+                    let rb: wrath_sdk.BackoffState = wrath_sdk.BackoffState { attempt: st.backoff_attempt, current_ms: st.backoff_ms }
+                    wrath_sdk.backoff_reset(mut rb, eml_ev_cfg()); st.backoff_attempt = rb.attempt; st.backoff_ms = rb.current_ms
+                    if mt == 2u64 {
+                        if items.len() < 4u64 { fail wrath_adapters.AdapterError.ProtocolError { detail: "OCPP Call missing payload" } }
+                        let act: str = match items.get(2u64) { std.json.Value.Str { value } => value.clone(), _ => fail wrath_adapters.AdapterError.ProtocolError { detail: "bad OCPP action" } }
+                        let pl: std.json.Value = items.get(3u64)
+                        if act == "StatusNotification" {
+                            let next_st: str = eml_jstr_or(pl, "status", st.status); st.status = next_st.clone(); st.connector_id = eml_ju64_or(pl, "connectorId", st.connector_id)
+                            eml_emit(mut effects, path, "ev.charger@1", std.json.encode(EmlEvFact { status: st.status.clone(), connector_id: st.connector_id, tx_id: st.tx_id }), false)
+                            let reply: str = "[3,\"${uid}\",{}]"; eml_ev_send(st, mut effects, reply); eml_respond(mut effects, uid, true, reply)
+                        } else if act == "MeterValues" {
+                            if eml_jget(pl, "meterValue") is .Some(mv) {
+                                if mv is std.json.Value.List { items: mi } {
+                                    for i in 0u64..mi.len() {
+                                        if eml_jget(mi.get(i), "sampledValue") is .Some(sv) {
+                                            if sv is std.json.Value.List { items: si } {
+                                                for j in 0u64..si.len() {
+                                                    let s: std.json.Value = si.get(j); let meas: str = eml_jstr_or(s, "measurand", "Energy.Active.Import.Register"); let unit: str = eml_jstr_or(s, "unit", "Wh")
+                                                    if eml_jf64(s, "value") is .Some(num) {
+                                                        if meas == "Power.Active.Import" { st.power_w = if unit == "kW" { num * 1000.0f64 } else { num } }
+                                                        else if meas == "Energy.Active.Import.Register" { st.energy_kwh = if unit == "kWh" { num } else { num / 1000.0f64 } }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            eml_emit(mut effects, path, "power@1", std.json.encode(EmlPowerFact { watts: st.power_w }), false)
+                            eml_emit(mut effects, path, "energy@1", std.json.encode(EmlEnergyFact { kwh: st.energy_kwh }), false)
+                            let reply: str = "[3,\"${uid}\",{}]"; eml_ev_send(st, mut effects, reply); eml_respond(mut effects, uid, true, reply)
+                        } else { eml_ev_send(st, mut effects, "[4,\"${uid}\",\"NotImplemented\",\"\",{}]") }
+                    } else if mt == 3u64 {
+                        let pl: std.json.Value = items.get(2u64); let accepted: bool = eml_jstr_or(pl, "status", "") == "Accepted"
+                        if accepted { eml_emit(mut effects, path, "ev.charger@1", std.json.encode(EmlEvFact { status: st.status.clone(), connector_id: st.connector_id, tx_id: st.tx_id }), false) }
+                        eml_respond(mut effects, uid, accepted, std.json.encode(pl))
+                    } else {
+                        eml_emit(mut effects, path, "adapter.error@1", std.json.encode(EmlErrFact { code: "ocpp_error", message: "OCPP CallError ${uid}", recoverable: true }), false)
+                    }
+                }
+                _ => fail wrath_adapters.AdapterError.ProtocolError { detail: "OCPP frame must be array" }
+            }
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, payload_json, .. } => {
+            let cmd: std.json.Value = eml_parse_obj(payload_json, 1u8)?; let act: str = eml_jstr_or(cmd, "action", ""); let mid: str = eml_u64_str(st.next_msg_id)
+            if act == "RemoteStart" || act == "remote_start" {
+                st.next_msg_id += 1u64; let cid_s: str = eml_u64_str(eml_ju64_or(cmd, "connector_id", st.connector_id))
+                let tag: str = eml_slug(eml_jstr_or(cmd, "id_tag", "WRATH"), "wrath")
+                let frame: str = "[2,\"${mid}\",\"RemoteStartTransaction\",{\"connectorId\":${cid_s},\"idTag\":\"${tag}\"}]"
+                eml_ev_send(st, mut effects, frame); eml_respond(mut effects, correlation_id, true, frame)
+            } else if act == "RemoteStop" || act == "remote_stop" {
+                st.next_msg_id += 1u64; st.tx_id = eml_ji64_or(cmd, "transaction_id", st.tx_id); let tx_s: str = eml_i64_str(st.tx_id)
+                let frame: str = "[2,\"${mid}\",\"RemoteStopTransaction\",{\"transactionId\":${tx_s}}]"
+                eml_ev_send(st, mut effects, frame); eml_respond(mut effects, correlation_id, true, frame)
+            } else if act == "disconnect" {
+                st.connected = false; eml_ev_backoff(mut st, mut effects); eml_respond(mut effects, correlation_id, true, "{\"connected\":false}")
+            } else { fail wrath_adapters.AdapterError.InvalidCommand { detail: "unsupported ev action '${act}'" } }
+        }
+        _ => {}
+    }
+    eml_out(std.json.encode(st), move effects)
+}
+
+/// Returns the canonical IDs of all 14 media, notification, calendar, appliance, solar, and LAN adapters.
+pub fn eml_ids() -> Vec<str> {
+    ["notify", "calendar", "media", "sonos", "tv", "frigate", "bambu", "unifi", "ups", "vacuum", "solar", "hvac", "irrigation", "ev"]
+}
+
+/// Steps one extended media/LAN adapter by ID; returns None if id is unknown.
+pub fn eml_step(id: str, state_json: str, input: wrath_adapters.AdapterInput) -> Option<wrath_adapters.AdapterOutput> fails { wrath_adapters.AdapterError } {
+    if id == "notify" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_notify(state_json, input)?) }
+    else if id == "calendar" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_calendar(state_json, input)?) }
+    else if id == "media" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_media(state_json, input)?) }
+    else if id == "sonos" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_sonos(state_json, input)?) }
+    else if id == "tv" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_tv(state_json, input)?) }
+    else if id == "frigate" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_frigate(state_json, input)?) }
+    else if id == "bambu" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_bambu(state_json, input)?) }
+    else if id == "unifi" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_unifi(state_json, input)?) }
+    else if id == "ups" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_ups(state_json, input)?) }
+    else if id == "vacuum" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_vacuum(state_json, input)?) }
+    else if id == "solar" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_solar(state_json, input)?) }
+    else if id == "hvac" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_hvac(state_json, input)?) }
+    else if id == "irrigation" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_irrigation(state_json, input)?) }
+    else if id == "ev" { Option<wrath_adapters.AdapterOutput>.Some(eml_step_ev(state_json, input)?) }
+    else { Option<wrath_adapters.AdapterOutput>.None }
+}

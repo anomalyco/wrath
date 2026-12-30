@@ -1,0 +1,1307 @@
+namespace wrath_adapters
+
+/// Converts a UTF-8 string into an owned Vec<u8> for TcpData test fixtures.
+priv fn alut_test_bytes(s: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "alut_meta_contract_and_form_fields" {
+    let meta: AdapterMeta = lutron_meta()
+    assert meta.id == "lutron"
+    assert meta.display_name == "Lutron Caseta"
+    assert meta.safety == wrath_traits.SafetyClass.Standard
+    assert meta.egress_scope == wrath_sdk.EgressScope.LocalLan
+    assert meta.schemas_emitted.len() == 6u64
+    assert meta.schemas_accepted.len() == 3u64
+    assert meta.form_fields.len() == 4u64
+    if meta.form_fields.get_view(0u64) is .Some(f0) {
+        assert f0.key == "bridge_host"
+        assert f0.required
+    } else {
+        assert false
+    }
+    if meta.form_fields.get_view(1u64) is .Some(f1) {
+        assert f1.key == "leap_port"
+        assert f1.default_json == .Some("8081")
+    } else {
+        assert false
+    }
+    if meta.form_fields.get_view(2u64) is .Some(f2) {
+        assert f2.key == "lap_port"
+        assert f2.default_json == .Some("8083")
+    } else {
+        assert false
+    }
+}
+
+test "alut_sanitize_bridge_text_controls_spaces_and_quotes" {
+    assert lutron_sanitize_bridge_text("") == ""
+    assert lutron_sanitize_bridge_text("   \t\r\n  ") == ""
+    assert lutron_sanitize_bridge_text("A\u{0}B\u{7}C\u{1f}D\u{7f}") == "ABCD"
+    assert lutron_sanitize_bridge_text("  Living   Room\t\n\rLamp  ") == "Living Room Lamp"
+    assert lutron_sanitize_bridge_text("Adam\u{2019}s \u{201c}Main\u{201d} Lamp") == "Adam's \"Main\" Lamp"
+    assert lutron_sanitize_bridge_text("  \u{2018}Left\u{2019}   \u{201c}Right\u{201d}  ") == "'Left' \"Right\""
+    assert lutron_sanitize_bridge_text("A\u{b}B\u{c}C") == "ABC"
+    // Non-quote 3-byte UTF-8 (em dash E2 80 94) and accented chars are preserved.
+    assert lutron_sanitize_bridge_text("Caf\u{e9} \u{2014} Lamp") == "Caf\u{e9} \u{2014} Lamp"
+    // Truncates cleanly to <= MAX_NAME_BYTES (128).
+    let long_name: str = std.text.repeat("a", 200u64)
+    assert lutron_sanitize_bridge_text(long_name).len() == wrath_sdk.MAX_NAME_BYTES
+}
+
+test "alut_init_defaults_and_startup_effects" {
+    // Without inline PEMs or paired_certs_validated: true, adapter starts unpaired and does not emit LEAP frames.
+    let unpaired: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 1000i64)?
+    assert !lutron_is_paired(unpaired.state_json)?
+    assert unpaired.effects.len() == 3u64
+    assert alut_test_has_fact(unpaired.effects, "/lutron/bridge", "lutron.pairing@1", "\"paired\":false")
+    assert !alut_test_has_tcp(unpaired.effects, "leap", "/area")?
+
+    let out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":true}", 1000i64)?
+    assert lutron_is_paired(out.state_json)?
+    let st: LutronState = std.json.decode<LutronState>(out.state_json)?
+    assert st.bridge_host == "192.168.1.50"
+    assert st.leap_port == 8081u16
+    assert st.lap_port == 8083u16
+    assert !st.pairing_active
+    assert !st.connected
+    assert st.next_client_tag == 8u64
+    assert st.zone_ids.len() == 0u64
+    assert st.mounted
+    // MountDevice + 7 LEAP TcpSend (area, zone, occupancygroup, device, 3 subscribes) + ScheduleTimer.
+    assert out.effects.len() == 9u64
+    if out.effects.get_view(0u64) is .Some(e0) {
+        assert e0 is AdapterEffect.MountDevice { .. }
+    } else {
+        assert false
+    }
+    if out.effects.get_view(1u64) is .Some(e1) {
+        match e1 {
+            AdapterEffect.TcpSend { conn_id, host, port, data } => {
+                assert conn_id == "leap"
+                assert host == "192.168.1.50"
+                assert port == 8081u16
+                assert data.len() > 0u64
+                assert data.byte(data.len() - 1u64) == 0x0Au8
+                let txt: str = data.to_str()?
+                assert std.text.contains(txt, "\"ReadRequest\"")
+                assert std.text.contains(txt, "\"/area\"")
+                assert std.text.contains(txt, "\"ClientTag\":\"1\"")
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if out.effects.get_view(8u64) is .Some(e4) {
+        match e4 {
+            AdapterEffect.ScheduleTimer { timer_id, delay_ms } => {
+                assert timer_id == "leap_ping"
+                assert delay_ms == 30000u64
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "alut_init_custom_ports_and_pairing_mode" {
+    let settings: str = "{\"bridge_host\":\"lutron.local\",\"leap_port\":18081,\"lap_port\":18083,\"pairing_active\":true}"
+    let out: AdapterOutput = lutron_init(settings, 0i64)?
+    let st: LutronState = std.json.decode<LutronState>(out.state_json)?
+    assert st.bridge_host == "lutron.local"
+    assert st.leap_port == 18081u16
+    assert st.lap_port == 18083u16
+    assert st.pairing_active
+    assert st.next_client_tag == 1u64
+    // MountDevice + ScheduleTimer(lap_timeout) + Log.
+    assert out.effects.len() == 3u64
+    if out.effects.get_view(1u64) is .Some(e1) {
+        match e1 {
+            AdapterEffect.ScheduleTimer { timer_id, delay_ms } => {
+                assert timer_id == "lap_timeout"
+                assert delay_ms == 60000u64
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "alut_init_accepts_local_and_loopback_hosts" {
+    let hosts: Vec<str> = ["127.0.0.1", "10.0.0.5", "172.16.0.10", "::1", "[::1]", "localhost"]
+    for h in hosts {
+        let out: AdapterOutput = lutron_init("{\"bridge_host\":\"${h}\"}", 0i64)?
+        let st: LutronState = std.json.decode<LutronState>(out.state_json)?
+        assert st.bridge_host == h
+    }
+}
+
+test "alut_init_rejects_invalid_settings" {
+    let bad: Vec<str> = [
+        "{not-json"
+        "[]"
+        "{}"
+        "{\"bridge_host\":\"\"}"
+        "{\"bridge_host\":\"   \"}"
+        "{\"bridge_host\":\"http://192.168.1.1\"}"
+        "{\"bridge_host\":\"user@192.168.1.1\"}"
+        "{\"bridge_host\":\"192.168.1.1/zone\"}"
+        "{\"bridge_host\":\"192.168.1.1:8081\"}"
+        "{\"bridge_host\":\"[]\"}"
+        "{\"bridge_host\":\"8.8.8.8\"}"
+        "{\"bridge_host\":\"169.254.169.254\"}"
+        "{\"bridge_host\":\"0.0.0.0\"}"
+        "{\"bridge_host\":\"192.168.1.1\",\"leap_port\":0}"
+        "{\"bridge_host\":\"192.168.1.1\",\"leap_port\":65536}"
+        "{\"bridge_host\":\"192.168.1.1\",\"leap_port\":\"8081\"}"
+        "{\"bridge_host\":\"192.168.1.1\",\"lap_port\":-1}"
+        "{\"bridge_host\":\"192.168.1.1\",\"pairing_active\":\"yes\"}"
+        "{\"bridge_host\":\"192.168.1.1\",\"paired_certs_validated\":\"yes\"}"
+    ]
+    for s in bad {
+        let rejected: bool = try {
+            let _ = lutron_init(s, 0i64)?
+            false
+        } catch {
+            AdapterError.InvalidSettings { .. } => true
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "alut_step_rejects_corrupt_state" {
+    let rejected: bool = try {
+        let _ = lutron_step("{bad", AdapterInput.Tick { timer_id: Option<str>.None }, 0i64)?
+        false
+    } catch {
+        AdapterError.InvalidState { .. } => true
+        _ => ?
+    }
+    assert rejected
+}
+
+test "alut_step_leap_zones_discovery_sanitizes_and_dedups" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 0i64)?
+    let frame: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/1\",\"Name\":\"Adam\u{2019}s\\tLamp\\u0007\",\"ControlType\":\"Dimmed\"},{\"href\":\"/zone/2\",\"Name\":\"Porch\",\"ControlType\":\"Switched\"},{\"href\":\"/zone/1\",\"Name\":\"Duplicate\",\"ControlType\":\"Dimmed\"},{\"href\":\"/zone/..\",\"Name\":\"Bad\"},{\"href\":\"/zone/3\",\"Name\":\"   \",\"ControlType\":\"Switched\"}]}}\n"
+    let out: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(frame)
+    }, 10i64)?
+    let st: LutronState = std.json.decode<LutronState>(out.state_json)?
+    assert st.connected
+    assert st.zone_ids.len() == 3u64
+    // 3 MountDevice + 3 retained name@1 EmitFact.
+    assert out.effects.len() == 6u64
+    if out.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.MountDevice { path, display_name, schemas_emitted, schemas_accepted, .. } => {
+                assert path == "/lutron/zone/1"
+                assert display_name == "Adam's Lamp"
+                assert schemas_emitted.len() == 3u64
+                assert schemas_accepted.len() == 2u64
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if out.effects.get_view(1u64) is .Some(e1) {
+        match e1 {
+            AdapterEffect.MountDevice { path, display_name, schemas_emitted, schemas_accepted, .. } => {
+                assert path == "/lutron/zone/2"
+                assert display_name == "Porch"
+                assert schemas_emitted.len() == 2u64
+                assert schemas_accepted.len() == 1u64
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if out.effects.get_view(2u64) is .Some(e2) {
+        match e2 {
+            AdapterEffect.MountDevice { path, display_name, .. } => {
+                assert path == "/lutron/zone/3"
+                assert display_name == "Zone 3"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    assert alut_test_has_fact(out.effects, "/lutron/zone/1", "name@1", "Adam's Lamp")
+    assert alut_test_has_fact(out.effects, "/lutron/zone/2", "name@1", "Porch")
+    assert alut_test_has_fact(out.effects, "/lutron/zone/3", "name@1", "Zone 3")
+}
+
+test "alut_step_leap_occupancy_groups_and_statuses" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 0i64)?
+    let stream: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/occupancygroup\",\"StatusCode\":\"200 OK\"},\"Body\":{\"OccupancyGroups\":[{\"href\":\"/occupancygroup/7\",\"Name\":\"\u{201c}Office\u{201d}\"}]}}\r\n\n{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/occupancygroup/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"OccupancyGroupStatuses\":[{\"OccupancyGroup\":{\"href\":\"/occupancygroup/7\"},\"OccupancyStatus\":\"Occupied\"},{\"OccupancyGroup\":{\"href\":\"/occupancygroup/8\"},\"OccupancyStatus\":\"Unoccupied\"},{\"OccupancyGroup\":{\"href\":\"/occupancygroup/9\"},\"OccupancyStatus\":\"Unknown\"}]}}\n"
+    let out: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(stream)
+    }, 20i64)?
+    // 1 MountDevice + 1 name@1 + 3 occupancy@1 EmitFact (Unknown -> false).
+    assert out.effects.len() == 5u64
+    if out.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.MountDevice { path, display_name, .. } => {
+                assert path == "/lutron/occupancy/7"
+                assert display_name == "\"Office\""
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    assert alut_test_has_fact(out.effects, "/lutron/occupancy/7", "name@1", "Office")
+    assert alut_test_has_fact(out.effects, "/lutron/occupancy/7", "occupancy@1", "{\"occupied\":true}")
+    assert alut_test_has_fact(out.effects, "/lutron/occupancy/8", "occupancy@1", "{\"occupied\":false}")
+    assert alut_test_has_fact(out.effects, "/lutron/occupancy/9", "occupancy@1", "{\"occupied\":false}")
+}
+
+test "alut_step_leap_zone_statuses_numeric_and_switched" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 0i64)?
+    let stream: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/1\"},\"Level\":50}}}\n{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatuses\":[{\"Zone\":{\"href\":\"/zone/2\"},\"SwitchedLevel\":\"on\"},{\"Zone\":{\"href\":\"/zone/3\"},\"SwitchedLevel\":\"OFF\"},{\"Zone\":{\"href\":\"/zone/4\"},\"Level\":101}]}}\n"
+    let out: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(stream)
+    }, 30i64)?
+    // Zone 1 -> brightness@1 + switch@1; Zone 2 -> switch@1; Zone 3 -> switch@1; Zone 4 (>100) skipped.
+    assert out.effects.len() == 4u64
+    if out.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.EmitFact { path, schema, payload_json, .. } => {
+                assert path == "/lutron/zone/1"
+                assert schema == "brightness@1"
+                let v: std.json.Value = std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?
+                assert std.text.contains(payload_json, "0.5")
+                let _ = v
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if out.effects.get_view(1u64) is .Some(e1) {
+        match e1 {
+            AdapterEffect.EmitFact { path, schema, payload_json, .. } => {
+                assert path == "/lutron/zone/1"
+                assert schema == "switch@1"
+                assert payload_json == "{\"on\":true}"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if out.effects.get_view(2u64) is .Some(e2) {
+        match e2 {
+            AdapterEffect.EmitFact { path, payload_json, .. } => {
+                assert path == "/lutron/zone/2"
+                assert payload_json == "{\"on\":true}"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if out.effects.get_view(3u64) is .Some(e3) {
+        match e3 {
+            AdapterEffect.EmitFact { path, payload_json, .. } => {
+                assert path == "/lutron/zone/3"
+                assert payload_json == "{\"on\":false}"
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "alut_step_leap_exception_logs_sanitized" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 0i64)?
+    let frame: str = "{\"CommuniqueType\":\"ExceptionResponse\",\"Header\":{\"Url\":\"/zone/9\",\"StatusCode\":\"404 NotFound\"},\"Body\":{\"Message\":\"Zone\\u0000 missing\\nplease\\u007f retry\"}}\n"
+    let out: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(frame)
+    }, 40i64)?
+    assert out.effects.len() == 1u64
+    if out.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.Log { level, message } => {
+                assert level == "warn"
+                assert !std.text.contains(message, "\n")
+                assert std.text.contains(message, "Zone missing please retry")
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "alut_step_leap_protocol_errors" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 0i64)?
+    let bad_frames: Vec<str> = [
+        "{bad json}\n"
+        "[1,2,3]\n"
+        "{\"Header\":{\"Url\":\"/zone\"}}\n"
+        "{\"CommuniqueType\":\"ReadResponse\"}\n"
+        "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":123}}\n"
+    ]
+    for bf in bad_frames {
+        let failed: bool = try {
+            let _ = lutron_step(init_out.state_json, AdapterInput.TcpData {
+                conn_id: "leap"
+                data: alut_test_bytes(bf)
+            }, 0i64)?
+            false
+        } catch {
+            AdapterError.ProtocolError { .. } => true
+            _ => ?
+        }
+        assert failed
+    }
+    // Invalid UTF-8.
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x0Au8]
+    let utf8_failed: bool = try {
+        let _ = lutron_step(init_out.state_json, AdapterInput.TcpData {
+            conn_id: "leap"
+            data: move bad_utf8
+        }, 0i64)?
+        false
+    } catch {
+        AdapterError.ProtocolError { .. } => true
+        _ => ?
+    }
+    assert utf8_failed
+    // Oversized frame (> 262144 bytes).
+    let huge: str = std.text.repeat("x", 262145u64)
+    let huge_failed: bool = try {
+        let _ = lutron_step(init_out.state_json, AdapterInput.TcpData {
+            conn_id: "leap"
+            data: alut_test_bytes(huge)
+        }, 0i64)?
+        false
+    } catch {
+        AdapterError.ProtocolError { .. } => true
+        _ => ?
+    }
+    assert huge_failed
+}
+
+test "alut_step_commands_switch_and_brightness" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":true}", 0i64)?
+    let disc_z5: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/5\",\"Name\":\"Lamp\",\"ControlType\":\"Dimmed\"}]}}\n"
+    let disc_out: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(disc_z5)
+    }, 10i64)?
+    let out1: AdapterOutput = lutron_step(disc_out.state_json, AdapterInput.Command {
+        correlation_id: "c1"
+        path: "/lutron/zone/5"
+        schema: "switch@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }, 50i64)?
+    let st1: LutronState = std.json.decode<LutronState>(out1.state_json)?
+    assert st1.next_client_tag == 9u64
+    // TcpSend + ScheduleTimer(leap_cmd_timeout); Respond is deferred until CreateResponse/ExceptionResponse.
+    assert out1.effects.len() == 2u64
+    assert !alut_test_has_respond(out1.effects, "c1", true, "")
+    assert !alut_test_has_respond(out1.effects, "c1", false, "")
+    if out1.effects.get_view(1u64) is .Some(e1) {
+        match e1 {
+            AdapterEffect.ScheduleTimer { timer_id, delay_ms } => {
+                assert timer_id == "leap_cmd_timeout"
+                assert delay_ms == 5000u64
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    if out1.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.TcpSend { conn_id, port, data, .. } => {
+                assert conn_id == "leap"
+                assert port == 8081u16
+                let txt: str = data.to_str()?
+                assert std.text.contains(txt, "/zone/5/commandprocessor")
+                assert std.text.contains(txt, "\"CommandType\":\"GoToLevel\"")
+                assert std.text.contains(txt, "\"Value\":100")
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    // brightness@1 rounding edge cases.
+    let out2: AdapterOutput = lutron_step(out1.state_json, AdapterInput.Command {
+        correlation_id: "c2"
+        path: "/lutron/zone/5"
+        schema: "brightness@1"
+        payload_json: "{\"level\":0.65}"
+        deadline_ms: 5000u64
+    }, 60i64)?
+    if out2.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.TcpSend { data, .. } => {
+                assert std.text.contains(data.to_str()?, "\"Value\":65")
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    // brightness.request@1 is dropped and must be rejected as unsupported.
+    assert (try lutron_step(out2.state_json, AdapterInput.Command {
+        correlation_id: "c3"
+        path: "/lutron/zone/5"
+        schema: "brightness.request@1"
+        payload_json: "{\"brightness\":42}"
+        deadline_ms: 5000u64
+    }, 70i64)) is Result.Err { error: AdapterError.InvalidCommand { .. } }
+}
+
+test "alut_step_commands_reject_invalid" {
+    let raw_init: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":true}", 0i64)?
+    let disc_z1: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/1\",\"Name\":\"Lamp\",\"ControlType\":\"Dimmed\"}]}}\n"
+    let init_out: AdapterOutput = lutron_step(raw_init.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(disc_z1)
+    }, 1i64)?
+    let bad_cases: Vec<str> = [
+        "{\"on\":\"yes\"}"
+        "{}"
+        "not-json"
+        "[]"
+    ]
+    for p in bad_cases {
+        let failed: bool = try {
+            let _ = lutron_step(init_out.state_json, AdapterInput.Command {
+                correlation_id: "c"
+                path: "/lutron/zone/1"
+                schema: "switch@1"
+                payload_json: p.clone()
+                deadline_ms: 1000u64
+            }, 0i64)?
+            false
+        } catch {
+            AdapterError.InvalidCommand { .. } => true
+            _ => ?
+        }
+        assert failed
+    }
+    let oob_failed: bool = try {
+        let _ = lutron_step(init_out.state_json, AdapterInput.Command {
+            correlation_id: "c"
+            path: "/lutron/zone/1"
+            schema: "brightness@1"
+            payload_json: "{\"level\":1.5}"
+            deadline_ms: 1000u64
+        }, 0i64)?
+        false
+    } catch {
+        AdapterError.InvalidCommand { .. } => true
+        _ => ?
+    }
+    assert oob_failed
+    let path_failed: bool = try {
+        let _ = lutron_step(init_out.state_json, AdapterInput.Command {
+            correlation_id: "c"
+            path: "/lutron/zone/.."
+            schema: "switch@1"
+            payload_json: "{\"on\":false}"
+            deadline_ms: 1000u64
+        }, 0i64)?
+        false
+    } catch {
+        AdapterError.InvalidCommand { .. } => true
+        _ => ?
+    }
+    assert path_failed
+    let unk_failed: bool = try {
+        let _ = lutron_step(init_out.state_json, AdapterInput.Command {
+            correlation_id: "c-unk"
+            path: "/lutron/zone/99"
+            schema: "switch@1"
+            payload_json: "{\"on\":true}"
+            deadline_ms: 1000u64
+        }, 0i64)?
+        false
+    } catch {
+        AdapterError.InvalidCommand { detail } => std.text.contains(detail, "unknown_zone")
+        _ => ?
+    }
+    assert unk_failed
+    assert (try lutron_step(init_out.state_json, AdapterInput.Command {
+        correlation_id: "c-unk-b"
+        path: "/lutron/zone/99"
+        schema: "brightness@1"
+        payload_json: "{\"level\":0.5}"
+        deadline_ms: 1000u64
+    }, 0i64)) is Result.Err { error: AdapterError.InvalidCommand { .. } }
+}
+
+test "alut_step_lap_pairing_happy_path_and_timeout" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"pairing_active\":true,\"client_key_pem\":\"-----BEGIN PRIVATE KEY-----\\nMIID\\n-----END PRIVATE KEY-----\"}", 0i64)?
+    // PhysicalAccess grant triggers /pair CreateRequest on port 8083.
+    let grant: str = "{\"CommuniqueType\":\"ReadResponse\",\"Body\":{\"Status\":{\"Permissions\":[\"PhysicalAccess\"]}}}\n"
+    let out1: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "lap"
+        data: alut_test_bytes(grant)
+    }, 100i64)?
+    assert out1.effects.len() == 2u64
+    if out1.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.TcpSend { conn_id, port, data, .. } => {
+                assert conn_id == "lap"
+                assert port == 8083u16
+                let txt: str = data.to_str()?
+                assert std.text.contains(txt, "\"/pair\"")
+                assert std.text.contains(txt, "secret://lutron_lap_csr_pem")
+                assert std.text.contains(txt, "secret://lutron_device_uid")
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    // CreateResponse with valid PEM markers finishes pairing and starts LEAP discovery.
+    let resp: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/pair\",\"ClientTag\":\"lap-pair-1\",\"StatusCode\":\"200 OK\"},\"Body\":{\"SigningResult\":{\"Certificate\":\"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\",\"RootCertificate\":\"-----BEGIN CERTIFICATE-----\\nMIIC\\n-----END CERTIFICATE-----\"}}}\n"
+    let out2: AdapterOutput = lutron_step(out1.state_json, AdapterInput.TcpData {
+        conn_id: "lap"
+        data: alut_test_bytes(resp)
+    }, 200i64)?
+    let st2: LutronState = std.json.decode<LutronState>(out2.state_json)?
+    assert !st2.pairing_active
+    // Log + EmitFact(paired:true) + 7 LEAP TcpSend + ScheduleTimer(leap_ping).
+    assert out2.effects.len() == 10u64
+    // Timeout tick clears pairing_active when still pairing.
+    let tout: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.Tick {
+        timer_id: .Some("lap_timeout")
+    }, 60000i64)?
+    let st_t: LutronState = std.json.decode<LutronState>(tout.state_json)?
+    assert !st_t.pairing_active
+    assert tout.effects.len() == 2u64
+}
+
+test "alut_step_lap_pairing_rejects_private_key_and_exception" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"pairing_active\":true}", 0i64)?
+    let key_resp: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/pair\",\"ClientTag\":\"lap-pair-1\"},\"Body\":{\"SigningResult\":{\"Certificate\":\"-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----\",\"RootCertificate\":\"-----BEGIN CERTIFICATE-----\\nMIIC\\n-----END CERTIFICATE-----\"}}}\n"
+    let key_failed: bool = try {
+        let _ = lutron_step(init_out.state_json, AdapterInput.TcpData {
+            conn_id: "lap"
+            data: alut_test_bytes(key_resp)
+        }, 0i64)?
+        false
+    } catch {
+        AdapterError.ProtocolError { .. } => true
+        _ => ?
+    }
+    assert key_failed
+    let exc_resp: str = "{\"CommuniqueType\":\"ExceptionResponse\",\"Header\":{\"Url\":\"/pair\",\"StatusCode\":\"403 Forbidden\"},\"Body\":{\"Message\":\"denied\"}}\n"
+    let exc_out: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "lap"
+        data: alut_test_bytes(exc_resp)
+    }, 0i64)?
+    let st_exc: LutronState = std.json.decode<LutronState>(exc_out.state_json)?
+    assert !st_exc.pairing_active
+    assert exc_out.effects.len() == 2u64
+}
+
+test "alut_step_tick_ping_and_noop_inputs" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":true}", 0i64)?
+    // Untyped Tick(None) does not fire keepalive ping or discovery.
+    let none_tick: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.Tick {
+        timer_id: Option<str>.None
+    }, 1000i64)?
+    assert none_tick.effects.len() == 0u64
+    // While disconnected, leap_ping re-enqueues all 7 startup discovery/subscribe frames + timer.
+    let reconn_out: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.Tick {
+        timer_id: .Some("leap_ping")
+    }, 30000i64)?
+    assert reconn_out.effects.len() == 8u64
+    assert alut_test_has_tcp(reconn_out.effects, "leap", "\"/area\"")?
+    assert alut_test_has_tcp(reconn_out.effects, "leap", "\"/zone\"")?
+    assert alut_test_has_tcp(reconn_out.effects, "leap", "\"/occupancygroup\"")?
+    assert alut_test_has_tcp(reconn_out.effects, "leap", "\"/device\"")?
+    assert alut_test_has_tcp(reconn_out.effects, "leap", "\"/zone/status\"")?
+    assert alut_test_has_tcp(reconn_out.effects, "leap", "\"/occupancygroup/status\"")?
+    // Once a LEAP frame marks connected=true, leap_ping sends only /server/1/status/ping + timer.
+    let pong: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/server/1/status/ping\",\"StatusCode\":\"200 OK\"}}\n"
+    let conn_out: AdapterOutput = lutron_step(reconn_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(pong)
+    }, 30500i64)?
+    let ping_out: AdapterOutput = lutron_step(conn_out.state_json, AdapterInput.Tick {
+        timer_id: .Some("leap_ping")
+    }, 60000i64)?
+    assert ping_out.effects.len() == 2u64
+    if ping_out.effects.get_view(0u64) is .Some(e0) {
+        match e0 {
+            AdapterEffect.TcpSend { data, .. } => {
+                assert std.text.contains(data.to_str()?, "/server/1/status/ping")
+            }
+            _ => assert false
+        }
+    } else {
+        assert false
+    }
+    let noop: AdapterOutput = lutron_step(ping_out.state_json, AdapterInput.BusFact {
+        path: "/services/sun"
+        schema: "sun@1"
+        payload_json: "{}"
+        timestamp_ns: 0i64
+    }, 61000i64)?
+    assert noop.effects.len() == 0u64
+    assert noop.state_json == ping_out.state_json
+}
+/// Valid strict-base64 PEM fixtures for mTLS pairing tests.
+priv const ALUT_TEST_CERT: str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+priv const ALUT_TEST_CA: str = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----"
+priv const ALUT_TEST_KEY: str = "-----BEGIN PRIVATE KEY-----\nMIID\n-----END PRIVATE KEY-----"
+priv const ALUT_TEST_RSA_KEY: str = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"
+priv const ALUT_TEST_EC_KEY: str = "-----BEGIN EC PRIVATE KEY-----\nMIIC\n-----END EC PRIVATE KEY-----"
+
+/// Checks whether effects contains an EmitFact with matching path, schema, and substring.
+priv fn alut_test_has_fact(effects: Vec<AdapterEffect>, target_path: str, target_schema: str, needle: str) -> bool {
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.EmitFact { path, schema, payload_json, .. } {
+            if path == target_path && schema == target_schema && std.text.contains(payload_json, needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Counts EmitFact effects matching optional path and optional schema.
+priv fn alut_test_count_facts(effects: Vec<AdapterEffect>, target_path: str, target_schema: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.EmitFact { path, schema, .. } {
+            let p_ok: bool = target_path.len() == 0u64 || path == target_path
+            let s_ok: bool = target_schema.len() == 0u64 || schema == target_schema
+            if p_ok && s_ok { n += 1u64 }
+        }
+    }
+    n
+}
+
+/// Counts MountDevice effects matching optional path.
+priv fn alut_test_count_mounts(effects: Vec<AdapterEffect>, target_path: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.MountDevice { path, .. } {
+            if target_path.len() == 0u64 || path == target_path { n += 1u64 }
+        }
+    }
+    n
+}
+
+/// Returns display_name of the first MountDevice for target_path, if present.
+priv fn alut_test_mount_name(effects: Vec<AdapterEffect>, target_path: str) -> Option<str> {
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.MountDevice { path, display_name, .. } {
+            if path == target_path { return Option<str>.Some(display_name.clone()) }
+        }
+    }
+    Option<str>.None
+}
+
+/// Returns true iff effects contains a Respond matching correlation_id (if non-empty), ok, and substring.
+priv fn alut_test_has_respond(effects: Vec<AdapterEffect>, want_corr: str, want_ok: bool, needle: str) -> bool {
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.Respond { correlation_id, ok, payload_json } {
+            let c_ok: bool = want_corr.len() == 0u64 || correlation_id == want_corr
+            if c_ok && ok == want_ok && std.text.contains(payload_json, needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true iff effects contains a TcpSend whose UTF-8 payload contains needle.
+priv fn alut_test_has_tcp(effects: Vec<AdapterEffect>, target_conn: str, needle: str) -> bool fails { std.Malformed } {
+    for i in 0u64..effects.len() {
+        if effects[i] is AdapterEffect.TcpSend { conn_id, data, .. } {
+            if conn_id == target_conn && std.text.contains(data.to_str()?, needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "alut_mtls_pairing_requires_cert_key_and_ca_pem_blocks" {
+    lutron_validate_mtls_pem(ALUT_TEST_CERT, ALUT_TEST_KEY, ALUT_TEST_CA)?
+    lutron_validate_mtls_pem(ALUT_TEST_CERT, ALUT_TEST_RSA_KEY, ALUT_TEST_CA)?
+    lutron_validate_mtls_pem(ALUT_TEST_CERT, ALUT_TEST_EC_KEY, ALUT_TEST_CA)?
+
+    let bad_certs: Vec<str> = [
+        ""
+        "   "
+        "-----BEGIN CERTIFICATE-----"
+        "-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----"
+        "-----BEGIN CERTIFICATE-----\n   \r\n-----END CERTIFICATE-----"
+        "-----END CERTIFICATE-----\nMIIB\n-----BEGIN CERTIFICATE-----"
+        "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----"
+        "-----BEGIN CERTIFICATE-----\nBB==\n-----END CERTIFICATE-----"
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END PRIVATE KEY-----"
+        "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"
+        "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----"
+        "-----BEGIN CERTIFICATE-----\nMIIB\u{0}\n-----END CERTIFICATE-----"
+    ]
+    for i in 0u64..bad_certs.len() {
+        assert (try lutron_validate_mtls_pem(bad_certs[i], ALUT_TEST_KEY, ALUT_TEST_CA)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+        assert (try lutron_validate_mtls_pem(ALUT_TEST_CERT, ALUT_TEST_KEY, bad_certs[i])) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    }
+
+    let bad_keys: Vec<str> = [
+        ""
+        "-----BEGIN PRIVATE KEY-----"
+        "-----BEGIN PRIVATE KEY-----\n\n-----END PRIVATE KEY-----"
+        "-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----"
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----"
+        "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----"
+    ]
+    for i in 0u64..bad_keys.len() {
+        assert (try lutron_validate_mtls_pem(ALUT_TEST_CERT, bad_keys[i], ALUT_TEST_CA)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    }
+
+    // LAP CreateResponse without a client private key must not claim paired or start LEAP.
+    let init_p: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"pairing_active\":true}", 0i64)?
+    let resp: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/pair\",\"ClientTag\":\"lap-pair-1\",\"StatusCode\":\"200 OK\"},\"Body\":{\"SigningResult\":{\"Certificate\":\"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\",\"RootCertificate\":\"-----BEGIN CERTIFICATE-----\\nMIIC\\n-----END CERTIFICATE-----\"}}}\n"
+    let o_nokey: AdapterOutput = lutron_step(init_p.state_json, AdapterInput.TcpData {
+        conn_id: "lap"
+        data: alut_test_bytes(resp)
+    }, 100i64)?
+    let st_nokey: LutronState = std.json.decode<LutronState>(o_nokey.state_json)?
+    assert st_nokey.pairing_active
+    assert alut_test_has_fact(o_nokey.effects, "/lutron/bridge", "lutron.pairing@1", "\"paired\":false")
+    assert alut_test_has_fact(o_nokey.effects, "/lutron/bridge", "lutron.pairing@1", "missing_client_key")
+    assert !alut_test_has_tcp(o_nokey.effects, "leap", "/zone")?
+
+    // Zone commands blocked while pairing is active.
+    let sw = AdapterInput.Command { correlation_id: "c1", path: "/lutron/zone/1", schema: "switch@1", payload_json: "{\"on\":true}", deadline_ms: 0u64 }
+    assert (try lutron_step(o_nokey.state_json, sw, 110i64)) is Result.Err { error: AdapterError.InvalidCommand { .. } }
+
+    // Installing valid client_key_pem completes pairing without leaking PEM contents.
+    let install_cmd = AdapterInput.Command {
+        correlation_id: "k1"
+        path: "/lutron/bridge"
+        schema: "lutron.pair@1"
+        payload_json: "{\"action\":\"install_key\",\"client_key_pem\":\"-----BEGIN PRIVATE KEY-----\\nMIID\\n-----END PRIVATE KEY-----\"}"
+        deadline_ms: 0u64
+    }
+    let o_done: AdapterOutput = lutron_step(o_nokey.state_json, install_cmd, 120i64)?
+    let st_done: LutronState = std.json.decode<LutronState>(o_done.state_json)?
+    assert !st_done.pairing_active
+    assert alut_test_has_fact(o_done.effects, "/lutron/bridge", "lutron.pairing@1", "\"paired\":true")
+    assert alut_test_has_tcp(o_done.effects, "leap", "/zone")?
+    // Effects never leak PEM contents; state_json exposes validated PEMs until taken and scrubbed.
+    let enc_eff: str = std.json.encode(o_done.effects)
+    assert !std.text.contains(enc_eff, "PRIVATE KEY")
+    assert !std.text.contains(enc_eff, "MIID")
+    assert !std.text.contains(enc_eff, "CERTIFICATE")
+    assert lutron_is_paired(o_done.state_json)?
+    assert lutron_has_pending_lap_credentials(o_done.state_json)?
+    let taken: LutronLapTakeResult = lutron_take_pending_lap_credentials(o_done.state_json)?
+    let LutronLapTakeResult { state_json: clean_done, credentials: done_creds } = move taken
+    match move done_creds {
+        .Some(creds) => {
+            assert creds.client_cert_pem == ALUT_TEST_CERT
+            assert creds.client_key_pem == ALUT_TEST_KEY
+            assert creds.ca_cert_pem == ALUT_TEST_CA
+        }
+        .None => assert false
+    }
+    assert !lutron_has_pending_lap_credentials(clean_done)?
+    assert !std.text.contains(clean_done, "PRIVATE KEY")
+    assert !std.text.contains(clean_done, "MIID")
+    assert !std.text.contains(clean_done, "CERTIFICATE")
+    let taken2: LutronLapTakeResult = lutron_take_pending_lap_credentials(clean_done)?
+    assert taken2.credentials is Option.None
+
+    // Partial PEM bundle in non-pairing lutron_init is rejected.
+    let partial: str = "{\"bridge_host\":\"192.168.1.50\",\"client_cert_pem\":\"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\"}"
+    assert (try lutron_init(partial, 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+
+    // Cancelling unpaired session still blocks zone commands and ignores unsolicited LAP frames.
+    let o_cancel: AdapterOutput = lutron_step(init_p.state_json, AdapterInput.Command {
+        correlation_id: "cx"
+        path: "/lutron/bridge"
+        schema: "lutron.pair@1"
+        payload_json: "{\"active\":false}"
+        deadline_ms: 0u64
+    }, 130i64)?
+    assert (try lutron_step(o_cancel.state_json, sw, 140i64)) is Result.Err { error: AdapterError.InvalidCommand { .. } }
+    let o_unsol: AdapterOutput = lutron_step(o_cancel.state_json, AdapterInput.TcpData {
+        conn_id: "lap"
+        data: alut_test_bytes(resp)
+    }, 150i64)?
+    assert alut_test_count_facts(o_unsol.effects, "", "") == 0u64
+    assert !alut_test_has_tcp(o_unsol.effects, "leap", "/zone")?
+}
+
+test "alut_last_word_confirm_and_echo_suppression" {
+    let raw_init: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":true}", 0i64)?
+    let disc_z56: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/5\",\"Name\":\"Lamp\",\"ControlType\":\"Dimmed\"},{\"href\":\"/zone/6\",\"Name\":\"Fan\",\"ControlType\":\"Switched\"}]}}\n"
+    let init_out: AdapterOutput = lutron_step(raw_init.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(disc_z56)
+    }, 1i64)?
+    // Tag 8 assigned to first command after 7 startup LEAP requests.
+    let o_cmd: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.Command {
+        correlation_id: "c1"
+        path: "/lutron/zone/5"
+        schema: "brightness@1"
+        payload_json: "{\"level\":0.6}"
+        deadline_ms: 0u64
+    }, 10i64)?
+    assert alut_test_count_facts(o_cmd.effects, "", "") == 0u64
+
+    // CreateResponse confirms brightness@1 0.6 and switch@1 true.
+    let ack: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/zone/5/commandprocessor\",\"ClientTag\":\"8\",\"StatusCode\":\"200 OK\"}}\n"
+    let o_ack: AdapterOutput = lutron_step(o_cmd.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(ack)
+    }, 20i64)?
+    assert alut_test_has_fact(o_ack.effects, "/lutron/zone/5", "brightness@1", "0.6")
+    assert alut_test_has_fact(o_ack.effects, "/lutron/zone/5", "switch@1", "{\"on\":true}")
+    assert alut_test_has_respond(o_ack.effects, "c1", true, "0.6")
+
+    // Echo ZoneStatus Level: 60 is suppressed.
+    let echo: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/5\"},\"Level\":60}}}\n"
+    let o_echo: AdapterOutput = lutron_step(o_ack.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(echo)
+    }, 30i64)?
+    assert alut_test_count_facts(o_echo.effects, "", "") == 0u64
+
+    // Stale CreateResponse cannot overwrite newer ZoneStatus.
+    let o_c2: AdapterOutput = lutron_step(o_echo.state_json, AdapterInput.Command {
+        correlation_id: "c2"
+        path: "/lutron/zone/5"
+        schema: "switch@1"
+        payload_json: "{\"on\":false}"
+        deadline_ms: 0u64
+    }, 40i64)?
+    let newer: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/5\"},\"SwitchedLevel\":\"On\"}}}\n"
+    let o_new: AdapterOutput = lutron_step(o_c2.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(newer)
+    }, 50i64)?
+    let stale_ack: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/zone/5/commandprocessor\",\"ClientTag\":\"9\",\"StatusCode\":\"200 OK\"}}\n"
+    let o_stale: AdapterOutput = lutron_step(o_new.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(stale_ack)
+    }, 60i64)?
+    assert alut_test_count_facts(o_stale.effects, "/lutron/zone/5", "switch@1") == 0u64
+
+    // ExceptionResponse does not confirm pending command or suppress subsequent ZoneStatus.
+    let o_c3: AdapterOutput = lutron_step(o_stale.state_json, AdapterInput.Command {
+        correlation_id: "c3"
+        path: "/lutron/zone/6"
+        schema: "switch@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 0u64
+    }, 70i64)?
+    let exc: str = "{\"CommuniqueType\":\"ExceptionResponse\",\"Header\":{\"Url\":\"/zone/6/commandprocessor\",\"ClientTag\":\"10\",\"StatusCode\":\"500 Error\"}}\n"
+    let o_exc: AdapterOutput = lutron_step(o_c3.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(exc)
+    }, 80i64)?
+    assert alut_test_count_facts(o_exc.effects, "/lutron/zone/6", "") == 0u64
+    assert alut_test_has_respond(o_exc.effects, "c3", false, "leap_error")
+    let st6: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/6\"},\"SwitchedLevel\":\"On\"}}}\n"
+    let o_st6: AdapterOutput = lutron_step(o_exc.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(st6)
+    }, 90i64)?
+    assert alut_test_has_fact(o_st6.effects, "/lutron/zone/6", "switch@1", "{\"on\":true}")
+}
+
+test "alut_name_facts_area_prefix_and_collision_disambiguation" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 0i64)?
+    let areas: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/area\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Areas\":[{\"href\":\"/area/10\",\"Name\":\"Kitchen\"},{\"href\":\"/area/11\",\"Name\":\"Bedroom\"}]}}\n"
+    let o1: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(areas)
+    }, 10i64)?
+    let zones: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/1\",\"Name\":\"Lamp\",\"AssociatedArea\":{\"href\":\"/area/10\"},\"ControlType\":\"Dimmed\"},{\"href\":\"/zone/2\",\"Name\":\"Lamp\",\"AssociatedArea\":{\"href\":\"/area/10\"},\"ControlType\":\"Dimmed\"},{\"href\":\"/zone/3\",\"Name\":\"Lamp\",\"AssociatedArea\":{\"href\":\"/area/11\"},\"ControlType\":\"Switched\"},{\"href\":\"/zone/4\",\"Name\":\"Kitchen Island\",\"AssociatedArea\":{\"href\":\"/area/10\"},\"ControlType\":\"Dimmed\"},{\"href\":\"/zone/5\",\"Name\":\"Fan\",\"AssociatedArea\":{\"href\":\"/area/12\"},\"ControlType\":\"Switched\"}]}}\n"
+    let o2: AdapterOutput = lutron_step(o1.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(zones)
+    }, 20i64)?
+    assert alut_test_mount_name(o2.effects, "/lutron/zone/1") == Option<str>.Some("Lamp (1)")
+    assert alut_test_mount_name(o2.effects, "/lutron/zone/2") == Option<str>.Some("Lamp (2)")
+    assert alut_test_mount_name(o2.effects, "/lutron/zone/3") == Option<str>.Some("Lamp (3)")
+    assert alut_test_mount_name(o2.effects, "/lutron/zone/4") == Option<str>.Some("Kitchen Island")
+    assert alut_test_mount_name(o2.effects, "/lutron/zone/5") == Option<str>.Some("Fan")
+    assert alut_test_has_fact(o2.effects, "/lutron/zone/1", "name@1", "{\"name\":\"Lamp (1)\"}")
+    assert alut_test_has_fact(o2.effects, "/lutron/zone/2", "name@1", "{\"name\":\"Lamp (2)\"}")
+    assert alut_test_has_fact(o2.effects, "/lutron/zone/3", "name@1", "{\"name\":\"Lamp (3)\"}")
+    assert alut_test_has_fact(o2.effects, "/lutron/zone/4", "name@1", "{\"name\":\"Kitchen Island\"}")
+    assert alut_test_has_fact(o2.effects, "/lutron/zone/5", "name@1", "{\"name\":\"Fan\"}")
+
+    // Duplicate zones frame emits zero duplicate mounts or name@1 facts.
+    let o_dup: AdapterOutput = lutron_step(o2.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(zones)
+    }, 25i64)?
+    assert alut_test_count_mounts(o_dup.effects, "") == 0u64
+    assert alut_test_count_facts(o_dup.effects, "", "name@1") == 0u64
+
+    // Late arrival of area 12 ("Patio") keeps zone 5 name@1 as its own Name ("Fan").
+    let late_area: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/area/12\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Area\":{\"href\":\"/area/12\",\"Name\":\"Patio\"}}}\n"
+    let o3: AdapterOutput = lutron_step(o_dup.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(late_area)
+    }, 30i64)?
+    assert alut_test_count_facts(o3.effects, "/lutron/zone/5", "name@1") == 0u64
+
+    // Adversarial collision ("Desk (7)" vs two "Desk" zones) stays uniquely disambiguated.
+    let adv: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/6\",\"Name\":\"Desk (7)\",\"ControlType\":\"Switched\"},{\"href\":\"/zone/7\",\"Name\":\"Desk\",\"ControlType\":\"Switched\"},{\"href\":\"/zone/8\",\"Name\":\"Desk\",\"ControlType\":\"Switched\"}]}}\n"
+    let o4: AdapterOutput = lutron_step(o3.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(adv)
+    }, 40i64)?
+    assert alut_test_mount_name(o4.effects, "/lutron/zone/6") == Option<str>.Some("Desk (7) (6)")
+    assert alut_test_mount_name(o4.effects, "/lutron/zone/7") == Option<str>.Some("Desk (7)")
+    assert alut_test_mount_name(o4.effects, "/lutron/zone/8") == Option<str>.Some("Desk (8)")
+
+    // Occupancy groups deduplicate mounts across repeated discovery frames.
+    let occ: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/occupancygroup\",\"StatusCode\":\"200 OK\"},\"Body\":{\"OccupancyGroups\":[{\"href\":\"/occupancygroup/1\",\"Name\":\"Sensor\",\"AssociatedAreas\":[{\"href\":\"/area/10\"}]}]}}\n"
+    let oo1: AdapterOutput = lutron_step(o4.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(occ) }, 45i64)?
+    let oo2: AdapterOutput = lutron_step(oo1.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(occ) }, 46i64)?
+    assert alut_test_mount_name(oo1.effects, "/lutron/occupancy/1") == Option<str>.Some("Kitchen Sensor")
+    assert alut_test_count_mounts(oo2.effects, "") == 0u64
+}
+
+test "alut_sanitize_bridge_text_extended_controls" {
+    assert lutron_sanitize_bridge_text("\u{1b}[31mRed\u{1b}[0m Lamp") == "Red Lamp"
+    assert lutron_sanitize_bridge_text("A\u{80}B\u{85}C\u{9b}D") == "ABCD"
+    assert lutron_sanitize_bridge_text("\u{feff}Hall\u{200b}way\u{202e}!") == "Hallway!"
+    assert lutron_sanitize_bridge_text("Left\u{a0}\u{2028}Right") == "Left Right"
+    assert lutron_sanitize_bridge_text("Caf\u{e9} \u{2014} Lamp") == "Caf\u{e9} \u{2014} Lamp"
+}
+
+test "alut_pico_discovery_and_transient_button_events" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\"}", 0i64)?
+    let area: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/area\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Areas\":[{\"href\":\"/area/20\",\"Name\":\"Living Room\"}]}}\n"
+    let o1: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(area)
+    }, 10i64)?
+    let devs: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/device\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Devices\":[{\"href\":\"/device/4\",\"Name\":\"Shade Remote\",\"DeviceType\":\"Pico3ButtonRaiseLower\",\"AssociatedArea\":{\"href\":\"/area/20\"},\"ButtonGroups\":[{\"href\":\"/buttongroup/4\"}]},{\"href\":\"/device/5\",\"Name\":\"Wall Dimmer\",\"DeviceType\":\"WallDimmer\"}]}}\n"
+    let o2: AdapterOutput = lutron_step(o1.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(devs)
+    }, 20i64)?
+    assert alut_test_mount_name(o2.effects, "/lutron/pico/4") == Option<str>.Some("Living Room Shade Remote")
+    assert alut_test_has_fact(o2.effects, "/lutron/pico/4", "name@1", "{\"name\":\"Living Room Shade Remote\"}")
+    assert alut_test_has_tcp(o2.effects, "leap", "/buttongroup/4")?
+    assert alut_test_count_mounts(o2.effects, "/lutron/pico/5") == 0u64
+
+    let bg: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/buttongroup/4\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ButtonGroup\":{\"href\":\"/buttongroup/4\",\"Parent\":{\"href\":\"/device/4\"},\"Buttons\":[{\"href\":\"/button/10\"},{\"href\":\"/button/11\"}]}}}\n"
+    let o3: AdapterOutput = lutron_step(o2.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(bg)
+    }, 30i64)?
+    assert alut_test_count_mounts(o3.effects, "/lutron/pico/4/button/10") == 1u64
+    assert alut_test_count_mounts(o3.effects, "/lutron/pico/4/button/11") == 1u64
+    assert alut_test_has_tcp(o3.effects, "leap", "/button/10/status")?
+
+    let events: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/button/10/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ButtonStatuses\":[{\"Button\":{\"href\":\"/button/10\"},\"ButtonEvent\":{\"EventType\":\"Press\"}},{\"Button\":{\"href\":\"/button/10\"},\"ButtonEvent\":{\"EventType\":\"Press\"}},{\"Button\":{\"href\":\"/button/10\"},\"ButtonEvent\":{\"EventType\":\"Release\"}},{\"Button\":{\"href\":\"/button/11\"},\"ButtonEvent\":{\"EventType\":\"LongHold\"}},{\"Button\":{\"href\":\"/button/11\"},\"ButtonEvent\":{\"EventType\":\"DoubleTap\"}},{\"Button\":{\"href\":\"/button/11\"},\"ButtonEvent\":{\"EventType\":\"Unknown\"}}]}}\n"
+    let o4: AdapterOutput = lutron_step(o3.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(events)
+    }, 40i64)?
+    // Two repeated Press + Release on button 10, LongHold + DoubleTap on button 11 (Unknown skipped).
+    assert alut_test_count_facts(o4.effects, "/lutron/pico/4/button/10", "button@1") == 3u64
+    assert alut_test_has_fact(o4.effects, "/lutron/pico/4/button/10", "button@1", "{\"event\":\"press\"}")
+    assert alut_test_has_fact(o4.effects, "/lutron/pico/4/button/10", "button@1", "{\"event\":\"release\"}")
+    assert alut_test_has_fact(o4.effects, "/lutron/pico/4/button/11", "button@1", "{\"event\":\"long_press\"}")
+    assert alut_test_has_fact(o4.effects, "/lutron/pico/4/button/11", "button@1", "{\"event\":\"double_press\"}")
+
+    // Header.Url fallback for unassociated button; wildcard "/button/status" without Button.href skipped.
+    let fb: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/button/99/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ButtonStatus\":{\"ButtonEvent\":{\"EventType\":\"Press\"}}}}\n{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/button/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ButtonStatus\":{\"ButtonEvent\":{\"EventType\":\"Press\"}}}}\n"
+    let o5: AdapterOutput = lutron_step(o4.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(fb)
+    }, 50i64)?
+    assert alut_test_count_facts(o5.effects, "", "button@1") == 1u64
+    assert alut_test_has_fact(o5.effects, "/lutron/button/99", "button@1", "{\"event\":\"press\"}")
+}
+
+test "alut_leap_ndjson_split_chunks_and_status_validation" {
+    let raw_init: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":true}", 0i64)?
+    let disc_z9: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/9\",\"Name\":\"Hall\",\"ControlType\":\"Switched\"}]}}\n"
+    let init_out: AdapterOutput = lutron_step(raw_init.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(disc_z9)
+    }, 1i64)?
+    let p1: str = "{\"CommuniqueType\":\"ReadResponse\","
+    let p2: str = "\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},"
+    let p3: str = "\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/7\"},\"SwitchedLevel\":\"On\"}}}\r\n{\"CommuniqueType\":"
+    let p4: str = "\"ReadResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/8\"},\"SwitchedLevel\":\"Off\"}}}\n"
+
+    let o1: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(p1) }, 10i64)?
+    assert o1.effects.len() == 0u64
+    let o2: AdapterOutput = lutron_step(o1.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(p2) }, 20i64)?
+    assert o2.effects.len() == 0u64
+    let o3: AdapterOutput = lutron_step(o2.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(p3) }, 30i64)?
+    assert alut_test_has_fact(o3.effects, "/lutron/zone/7", "switch@1", "{\"on\":true}")
+    let o4: AdapterOutput = lutron_step(o3.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(p4) }, 40i64)?
+    assert alut_test_has_fact(o4.effects, "/lutron/zone/8", "switch@1", "{\"on\":false}")
+
+    // Multi-chunk line overflow (> 262144 bytes) rejected.
+    let big1: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(std.text.repeat("a", 200000u64))
+    }, 50i64)?
+    assert (try lutron_step(big1.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(std.text.repeat("b", 100000u64))
+    }, 60i64)) is Result.Err { error: AdapterError.ProtocolError { .. } }
+
+    // Spoofed StatusCode does not confirm pending command.
+    let o_cmd: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.Command {
+        correlation_id: "s1"
+        path: "/lutron/zone/9"
+        schema: "switch@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 0u64
+    }, 70i64)?
+    let spoof: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/zone/9/commandprocessor\",\"ClientTag\":\"8\",\"StatusCode\":\"2xx OK\"}}\n"
+    let o_spoof: AdapterOutput = lutron_step(o_cmd.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(spoof)
+    }, 80i64)?
+    assert alut_test_count_facts(o_spoof.effects, "", "") == 0u64
+
+    // Rejects multicast host and corrupt persisted state with zero port.
+    assert (try lutron_init("{\"bridge_host\":\"224.0.0.1\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    let bad_port_st: str = "{\"bridge_host\":\"192.168.1.50\",\"leap_port\":0,\"lap_port\":8083,\"pairing_active\":false,\"connected\":false,\"next_client_tag\":1,\"zone_ids\":[],\"mounted\":true}"
+    assert (try lutron_step(bad_port_st, AdapterInput.Tick { timer_id: Option<str>.None }, 0i64)) is Result.Err { error: AdapterError.InvalidState { .. } }
+}
+
+test "alut_friendly_paths_and_smart_bridge_2_envelopes" {
+    assert (try lutron_init("{\"bridge_host\":\"192.168.1.50\",\"friendly_paths\":\"yes\"}", 0i64)) is Result.Err { error: AdapterError.InvalidSettings { .. } }
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"friendly_paths\":true,\"paired_certs_validated\":true}", 0i64)?
+    // Bridge stays mounted at /lutron/bridge.
+    assert alut_test_count_mounts(init_out.effects, "/lutron/bridge") == 1u64
+
+    // Real Caseta Smart Bridge 2 MultipleAreaResponse with synthetic root area + Kitchen + Garage.
+    let areas: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"MessageBodyType\":\"MultipleAreaResponse\",\"StatusCode\":\"200 OK\",\"Url\":\"/area\"},\"Body\":{\"Areas\":[{\"href\":\"/area/1\",\"Name\":\"root\"},{\"href\":\"/area/2\",\"Name\":\"Kitchen\",\"AssociatedZones\":[{\"href\":\"/zone/2\"}]},{\"href\":\"/area/3\",\"Name\":\"Garage\"}]}}\n"
+    let o1: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(areas) }, 10i64)?
+
+    // MultipleZoneResponse: dimmed Sink Light, switched Under Cabinet (area via AssociatedZones),
+    // root-area Porch, and duplicate Kitchen Sink Light (collides -> /lutron/zone/4).
+    let zones: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"MessageBodyType\":\"MultipleZoneResponse\",\"StatusCode\":\"200 OK\",\"Url\":\"/zone\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/1\",\"Name\":\"Sink Light\",\"ControlType\":\"Dimmed\",\"AssociatedArea\":{\"href\":\"/area/2\"}},{\"href\":\"/zone/2\",\"Name\":\"Under Cabinet\",\"ControlType\":\"Switched\"},{\"href\":\"/zone/3\",\"Name\":\"Porch\",\"ControlType\":\"Switched\",\"AssociatedArea\":{\"href\":\"/area/1\"}},{\"href\":\"/zone/4\",\"Name\":\"Sink Light\",\"ControlType\":\"Dimmed\",\"AssociatedArea\":{\"href\":\"/area/2\"}}]}}\n"
+    let o2: AdapterOutput = lutron_step(o1.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(zones) }, 20i64)?
+    assert alut_test_count_mounts(o2.effects, "/lutron/kitchen/sink_light") == 1u64
+    assert alut_test_count_mounts(o2.effects, "/lutron/kitchen/under_cabinet") == 1u64
+    assert alut_test_count_mounts(o2.effects, "/lutron/porch") == 1u64
+    assert alut_test_count_mounts(o2.effects, "/lutron/zone/4") == 1u64
+    assert alut_test_has_fact(o2.effects, "/lutron/kitchen/sink_light", "name@1", "{\"name\":\"Sink Light (1)\"}")
+    assert alut_test_has_fact(o2.effects, "/lutron/kitchen/under_cabinet", "name@1", "{\"name\":\"Under Cabinet\"}")
+    assert alut_test_has_fact(o2.effects, "/lutron/porch", "name@1", "{\"name\":\"Porch\"}")
+
+    // MultipleOccupancyGroupResponse using Smart Bridge 2 wrappers; phantom groups without sensors are skipped.
+    let occ: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"MessageBodyType\":\"MultipleOccupancyGroupResponse\",\"StatusCode\":\"200 OK\",\"Url\":\"/occupancygroup\"},\"Body\":{\"OccupancyGroups\":[{\"href\":\"/occupancygroup/1\",\"AssociatedAreas\":[{\"href\":\"/occupancygroup/1/associatedarea/1\",\"Area\":{\"href\":\"/area/3\"}}],\"AssociatedSensors\":[{\"OccupancySensor\":{\"href\":\"/device/4\"}}]},{\"href\":\"/occupancygroup/2\",\"AssociatedAreas\":[{\"Area\":{\"href\":\"/area/2\"}}],\"AssociatedSensors\":[]},{\"href\":\"/occupancygroup/3\",\"AssociatedAreas\":[{\"Area\":{\"href\":\"/area/2\"}}]}]}}\n"
+    let o3: AdapterOutput = lutron_step(o2.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(occ) }, 30i64)?
+    assert alut_test_count_mounts(o3.effects, "/lutron/garage/garage_occupancy") == 1u64
+    assert alut_test_count_mounts(o3.effects, "") == 1u64
+    assert alut_test_has_fact(o3.effects, "/lutron/garage/garage_occupancy", "name@1", "{\"name\":\"Garage Occupancy\"}")
+
+    // Status envelopes emit on friendly paths; switched zone omits brightness@1 even on Level: 100.
+    let st_stream: str = "{\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"MessageBodyType\":\"MultipleZoneStatusResponse\",\"StatusCode\":\"200 OK\",\"Url\":\"/zone/status\"},\"Body\":{\"ZoneStatuses\":[{\"Zone\":{\"href\":\"/zone/1\"},\"Level\":75},{\"Zone\":{\"href\":\"/zone/2\"},\"Level\":100}]}}\n{\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"MessageBodyType\":\"MultipleOccupancyGroupStatusResponse\",\"StatusCode\":\"200 OK\",\"Url\":\"/occupancygroup/status\"},\"Body\":{\"OccupancyGroupStatuses\":[{\"OccupancyGroup\":{\"href\":\"/occupancygroup/1\"},\"OccupancyStatus\":\"Occupied\"}]}}\n"
+    let o4: AdapterOutput = lutron_step(o3.state_json, AdapterInput.TcpData { conn_id: "leap", data: alut_test_bytes(st_stream) }, 40i64)?
+    assert alut_test_has_fact(o4.effects, "/lutron/kitchen/sink_light", "brightness@1", "0.75")
+    assert alut_test_has_fact(o4.effects, "/lutron/kitchen/sink_light", "switch@1", "{\"on\":true}")
+    assert alut_test_has_fact(o4.effects, "/lutron/kitchen/under_cabinet", "switch@1", "{\"on\":true}")
+    assert alut_test_count_facts(o4.effects, "/lutron/kitchen/under_cabinet", "brightness@1") == 0u64
+    assert alut_test_has_fact(o4.effects, "/lutron/garage/garage_occupancy", "occupancy@1", "{\"occupied\":true}")
+
+    // Command via friendly path routes to /zone/1/commandprocessor.
+    let cmd = AdapterInput.Command {
+        correlation_id: "fc-1"
+        path: "/lutron/kitchen/sink_light"
+        schema: "switch@1"
+        payload_json: "{\"on\":false}"
+        deadline_ms: 0u64
+    }
+    let o5: AdapterOutput = lutron_step(o4.state_json, cmd, 50i64)?
+    assert alut_test_has_tcp(o5.effects, "leap", "/zone/1/commandprocessor")?
+}
+
+test "alut_w13_dimmer_switch_caused_brightness_eof_resync_and_timeout" {
+    let init_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":true}", 0i64)?
+    let zones: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/1\",\"Name\":\"Lamp\",\"ControlType\":\"Dimmed\"},{\"href\":\"/zone/2\",\"Name\":\"Fan\",\"ControlType\":\"Switched\"}]}}\n"
+    let o_disc: AdapterOutput = lutron_step(init_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(zones)
+    }, 10i64)?
+
+    // brightness@1 on a discovered switched zone is rejected before sending any frame.
+    let bad_bri = AdapterInput.Command {
+        correlation_id: "sw-bri"
+        path: "/lutron/zone/2"
+        schema: "brightness@1"
+        payload_json: "{\"level\":0.5}"
+        deadline_ms: 5000u64
+    }
+    assert (try lutron_step(o_disc.state_json, bad_bri, 20i64)) is Result.Err { error: AdapterError.InvalidCommand { .. } }
+
+    // switch@1 on a discovered dimmer emits both switch@1 and caused brightness@1 on CreateResponse.
+    let o_sw: AdapterOutput = lutron_step(o_disc.state_json, AdapterInput.Command {
+        correlation_id: "dim-sw"
+        path: "/lutron/zone/1"
+        schema: "switch@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }, 30i64)?
+    assert !alut_test_has_respond(o_sw.effects, "dim-sw", true, "")
+    let ack: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/zone/1/commandprocessor\",\"ClientTag\":\"8\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/1\"},\"Level\":80}}}\n"
+    let o_ack: AdapterOutput = lutron_step(o_sw.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(ack)
+    }, 40i64)?
+    assert alut_test_has_fact(o_ack.effects, "/lutron/zone/1", "switch@1", "{\"on\":true}")
+    assert alut_test_has_fact(o_ack.effects, "/lutron/zone/1", "brightness@1", "0.8")
+    assert alut_test_has_respond(o_ack.effects, "dim-sw", true, "{\"on\":true}")
+
+    // Command timeout emits Respond ok=false with error=timeout.
+    let o_to_cmd: AdapterOutput = lutron_step(o_ack.state_json, AdapterInput.Command {
+        correlation_id: "c-to"
+        path: "/lutron/zone/1"
+        schema: "switch@1"
+        payload_json: "{\"on\":false}"
+        deadline_ms: 1000u64
+    }, 1_000_000i64)?
+    let o_to: AdapterOutput = lutron_step(o_to_cmd.state_json, AdapterInput.Tick {
+        timer_id: .Some("leap_cmd_timeout")
+    }, 1_001_000_000i64)?
+    assert alut_test_has_respond(o_to.effects, "c-to", false, "timeout")
+
+    // Empty TcpData (EOF) disconnects, fails in-flight command, clears LastWord, and re-enqueues discovery/subscribes.
+    let o_inflight: AdapterOutput = lutron_step(o_to.state_json, AdapterInput.Command {
+        correlation_id: "c-eof"
+        path: "/lutron/zone/2"
+        schema: "switch@1"
+        payload_json: "{\"on\":true}"
+        deadline_ms: 5000u64
+    }, 2_000_000_000i64)?
+    let o_eof: AdapterOutput = lutron_step(o_inflight.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: std.Vec.new<u8>()
+    }, 2_000_000_100i64)?
+    let st_eof: LutronState = std.json.decode<LutronState>(o_eof.state_json)?
+    assert !st_eof.connected
+    assert alut_test_has_respond(o_eof.effects, "c-eof", false, "disconnected")
+    assert alut_test_has_tcp(o_eof.effects, "leap", "\"/area\"")?
+    assert alut_test_has_tcp(o_eof.effects, "leap", "\"/zone\"")?
+    assert alut_test_has_tcp(o_eof.effects, "leap", "\"/zone/status\"")?
+    assert alut_test_has_tcp(o_eof.effects, "leap", "\"/occupancygroup/status\"")?
+
+    // After EOF cleared LastWord, identical zone status Level=80 republishes instead of being suppressed.
+    let st_rep: str = "{\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"ZoneStatus\":{\"Zone\":{\"href\":\"/zone/1\"},\"Level\":80}}}\n"
+    let o_repub: AdapterOutput = lutron_step(o_eof.state_json, AdapterInput.TcpData {
+        conn_id: "leap"
+        data: alut_test_bytes(st_rep)
+    }, 2_000_000_200i64)?
+    assert alut_test_has_fact(o_repub.effects, "/lutron/zone/1", "brightness@1", "0.8")
+    assert alut_test_has_fact(o_repub.effects, "/lutron/zone/1", "switch@1", "{\"on\":true}")
+}
+
+test "alut_w17_paired_flag_lap_pem_export_and_read_response_validation" {
+    // Explicit paired_certs_validated: false stays unpaired and rejects zone commands.
+    let u_out: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"paired_certs_validated\":false}", 0i64)?
+    assert !lutron_is_paired(u_out.state_json)?
+    assert !lutron_has_pending_lap_credentials(u_out.state_json)?
+    assert !alut_test_has_tcp(u_out.effects, "leap", "/zone")?
+    assert (try lutron_step(u_out.state_json, AdapterInput.Command {
+        correlation_id: "u1", path: "/lutron/zone/1", schema: "switch@1", payload_json: "{\"on\":true}", deadline_ms: 0u64
+    }, 10i64)) is Result.Err { error: AdapterError.InvalidCommand { .. } }
+
+    // Full inline PEM bundle at non-pairing init marks paired without buffering pending PEMs.
+    let inline_cfg: str = "{\"bridge_host\":\"192.168.1.50\",\"client_cert_pem\":\"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\",\"client_key_pem\":\"-----BEGIN PRIVATE KEY-----\\nMIID\\n-----END PRIVATE KEY-----\",\"ca_cert_pem\":\"-----BEGIN CERTIFICATE-----\\nMIIC\\n-----END CERTIFICATE-----\"}"
+    let inl_out: AdapterOutput = lutron_init(inline_cfg, 0i64)?
+    assert lutron_is_paired(inl_out.state_json)?
+    assert !lutron_has_pending_lap_credentials(inl_out.state_json)?
+    assert !std.text.contains(inl_out.state_json, "PRIVATE KEY")
+
+    // LAP CreateResponse containing inline PrivateKey exposes all three PEMs via lutron_take_pending_lap_credentials.
+    let p_init: AdapterOutput = lutron_init("{\"bridge_host\":\"192.168.1.50\",\"pairing_active\":true}", 0i64)?
+    let lap_resp: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/pair\",\"ClientTag\":\"lap-pair-1\",\"StatusCode\":\"200 OK\"},\"Body\":{\"SigningResult\":{\"Certificate\":\"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\",\"RootCertificate\":\"-----BEGIN CERTIFICATE-----\\nMIIC\\n-----END CERTIFICATE-----\",\"PrivateKey\":\"-----BEGIN PRIVATE KEY-----\\nMIID\\n-----END PRIVATE KEY-----\"}}}\n"
+    let p_done: AdapterOutput = lutron_step(p_init.state_json, AdapterInput.TcpData {
+        conn_id: "lap", data: alut_test_bytes(lap_resp)
+    }, 20i64)?
+    assert lutron_is_paired(p_done.state_json)?
+    let taken: LutronLapTakeResult = lutron_take_pending_lap_credentials(p_done.state_json)?
+    let LutronLapTakeResult { state_json: p_clean, credentials: p_creds } = move taken
+    match move p_creds {
+        .Some(c) => {
+            assert c.client_cert_pem == ALUT_TEST_CERT
+            assert c.client_key_pem == ALUT_TEST_KEY
+            assert c.ca_cert_pem == ALUT_TEST_CA
+        }
+        .None => assert false
+    }
+    assert !lutron_has_pending_lap_credentials(p_clean)?
+
+    // LAP timeout clears any buffered PEMs.
+    let partial_lap: str = "{\"CommuniqueType\":\"CreateResponse\",\"Header\":{\"Url\":\"/pair\",\"ClientTag\":\"lap-pair-1\",\"StatusCode\":\"200 OK\"},\"Body\":{\"SigningResult\":{\"Certificate\":\"-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\",\"RootCertificate\":\"-----BEGIN CERTIFICATE-----\\nMIIC\\n-----END CERTIFICATE-----\"}}}\n"
+    let p_half: AdapterOutput = lutron_step(p_init.state_json, AdapterInput.TcpData {
+        conn_id: "lap", data: alut_test_bytes(partial_lap)
+    }, 30i64)?
+    assert lutron_has_pending_lap_credentials(p_half.state_json)?
+    let p_to: AdapterOutput = lutron_step(p_half.state_json, AdapterInput.Tick {
+        timer_id: .Some("lap_timeout")
+    }, 60000i64)?
+    assert !lutron_has_pending_lap_credentials(p_to.state_json)?
+
+    // Discovery ReadResponse validation on /zone rejects non-ReadResponse, non-200, Header.Paging, and non-array Body.Zones.
+    let bad_disc: Vec<str> = [
+        "{\"CommuniqueType\":\"UpdateResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[]}}\n"
+        "{\"CommuniqueType\":\"SubscribeResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[]}}\n"
+        "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"204 NoContent\"},\"Body\":{\"Zones\":[]}}\n"
+        "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\"},\"Body\":{\"Zones\":[]}}\n"
+        "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"500 Error\"},\"Body\":{\"Zones\":[]}}\n"
+        "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\",\"Paging\":{\"Next\":2}},\"Body\":{\"Zones\":[]}}\n"
+        "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{}}\n"
+        "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":{}}}\n"
+    ]
+    for i in 0u64..bad_disc.len() {
+        assert (try lutron_step(inl_out.state_json, AdapterInput.TcpData {
+            conn_id: "leap", data: alut_test_bytes(bad_disc[i])
+        }, 40i64)) is Result.Err { error: AdapterError.ProtocolError { .. } }
+    }
+
+    // Valid empty ReadResponse with StatusCode="200" and Paging=null succeeds.
+    let ok_empty: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone\",\"StatusCode\":\"200\",\"Paging\":null},\"Body\":{\"Zones\":[]}}\n"
+    let o_ok: AdapterOutput = lutron_step(inl_out.state_json, AdapterInput.TcpData {
+        conn_id: "leap", data: alut_test_bytes(ok_empty)
+    }, 50i64)?
+    assert o_ok.effects.len() == 0u64
+
+    // Smuggled Body.Zones inside a /zone/status ReadResponse does not mutate topology.
+    let smuggled: str = "{\"CommuniqueType\":\"ReadResponse\",\"Header\":{\"Url\":\"/zone/status\",\"StatusCode\":\"200 OK\"},\"Body\":{\"Zones\":[{\"href\":\"/zone/77\",\"Name\":\"Spoof\",\"ControlType\":\"Switched\"}]}}\n"
+    let o_sm: AdapterOutput = lutron_step(o_ok.state_json, AdapterInput.TcpData {
+        conn_id: "leap", data: alut_test_bytes(smuggled)
+    }, 60i64)?
+    assert alut_test_count_mounts(o_sm.effects, "") == 0u64
+}

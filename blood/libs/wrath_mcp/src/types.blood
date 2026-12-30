@@ -1,0 +1,490 @@
+namespace wrath_mcp
+
+/// Maximum estimated token budget for static tools/list JSON (ceil(bytes / 4) < 1300).
+pub const MCP_TOOLS_TOKEN_BUDGET: u64 = 1300u64
+
+/// Target bus path for device toggle requests (handled serially by the flow adapter).
+pub const MCP_TOGGLE_PATH: str = "/adapters/flow"
+
+/// Canonical schema name for device toggle requests.
+pub const MCP_TOGGLE_SCHEMA: str = "device.toggle.request@1"
+
+/// Legacy MCP protocol version accepted during initialize negotiation.
+pub const MCP_PROTOCOL_VERSION_LEGACY: str = "2024-11-05"
+
+/// Default MCP protocol version offered during initialize negotiation.
+pub const MCP_PROTOCOL_VERSION_DEFAULT: str = "2025-03-26"
+
+/// Modern MCP protocol version accepted during initialize negotiation.
+pub const MCP_PROTOCOL_VERSION_MODERN: str = "2026-07-28"
+
+/// Default request deadline in milliseconds for ordinary device commands (60 s).
+pub const MCP_DEFAULT_CONTROL_DEADLINE_MS: u64 = 60_000u64
+
+/// Safety-critical device confirmation budget in milliseconds (90 s).
+pub const MCP_SAFETY_CONFIRM_BUDGET_MS: u64 = 90_000u64
+
+/// Maximum request deadline in milliseconds accepted by the kernel (300 s = 5 min).
+pub const MCP_MAX_REQUEST_DEADLINE_MS: u64 = 300_000u64
+
+/// Default approval wait window in milliseconds (MAX - SAFETY_CONFIRM_BUDGET = 210 s).
+pub const MCP_APPROVAL_WAIT_MS: u64 = 210_000u64
+
+/// Default deadline in milliseconds for ordinary scene and routine actions (30 s).
+pub const MCP_DEFAULT_ROUTINE_DEADLINE_MS: u64 = 30_000u64
+
+/// Nanoseconds per millisecond for converting deadlines to kernel ttl_ns.
+pub const MCP_NS_PER_MS: u64 = 1_000_000u64
+
+/// Maximum byte length accepted for a caller-supplied idempotency_key.
+pub const MCP_MAX_IDEMPOTENCY_KEY_BYTES: u64 = 128u64
+
+/// Default page limit for get_history and list_events when omitted.
+pub const MCP_DEFAULT_LIST_LIMIT: u64 = 100u64
+
+/// Maximum page limit for get_history and list_events.
+pub const MCP_MAX_LIST_LIMIT: u64 = 1000u64
+
+/// Readiness state of the MCP device index.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum McpIndexState {
+    Empty
+    Ready
+    Stale
+}
+
+/// One indexed device entry projected for MCP search and inspection.
+@derive(Eq, Show, std.Json)
+pub struct IndexedDevice {
+    pub thing_id: str
+    pub path: str
+    pub display_name: str
+    pub kind: wrath_traits.DeviceKind
+    pub summary: str
+    pub traits: Vec<str>
+    pub abilities: Vec<str>
+    pub has_critical: bool
+    pub available: bool = true
+    pub room: str = ""
+    pub state_text: str = ""
+    pub issue: str = ""
+    pub overridden: bool = false
+    pub hazard: str = "normal"
+}
+
+/// Deterministic in-memory MCP device index.
+pub struct McpIndex {
+    pub state: McpIndexState
+    pub devices: Vec<IndexedDevice>
+    pub by_path: std.BTreeMap<str, u64>
+    pub by_id: std.BTreeMap<str, u64>
+    pub revision: u64
+    pub last_invalidation_reason: Option<str>
+}
+
+/// JSON-RPC 2.0 request/response identifier (null, string, or exact numeric text).
+@derive(Eq, Show)
+pub enum JsonRpcId {
+    Null
+    Str { value: str }
+    Num { text: str }
+}
+
+impl std.Json for JsonRpcId {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            JsonRpcId.Null => std.json.put(mut out, mut at, "null")
+            JsonRpcId.Str { value } => std.json.put_str(mut out, mut at, value)
+            JsonRpcId.Num { text } => {
+                let num = std.json.Number { text: text.clone() }
+                std.Json.to_json(num, mut out, mut at)
+            }
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> JsonRpcId fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JsonRpcId fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let v: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        match v {
+            .Null => JsonRpcId.Null
+            .Str { value } => JsonRpcId.Str { value: value.clone() }
+            .Number { value } => JsonRpcId.Num { text: value.text.clone() }
+            .Bool { .. } => {
+                at = start
+                fail std.json.Bad {
+                    at: start
+                    field: Option<str>.None
+                    expected: "string, number, or null"
+                    found: std.json.Token.True
+                }
+            }
+            .List { .. } => {
+                at = start
+                fail std.json.Bad {
+                    at: start
+                    field: Option<str>.None
+                    expected: "string, number, or null"
+                    found: std.json.Token.OpenList
+                }
+            }
+            .Object { .. } => {
+                at = start
+                fail std.json.Bad {
+                    at: start
+                    field: Option<str>.None
+                    expected: "string, number, or null"
+                    found: std.json.Token.Open
+                }
+            }
+        }
+    }
+
+    fn absent() -> JsonRpcId fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0u64
+            field: Option<str>.None
+            expected: "JsonRpcId"
+            found: std.json.Token.Missing
+        }
+    }
+}
+
+/// JSON-RPC 2.0 request or notification envelope.
+/// `id` is `.None` iff `"id"` was omitted on the wire (a JSON-RPC notification).
+/// `params_json` stores the compact JSON object decoded from the wire `"params"` object.
+@derive(Eq, Show)
+pub struct JsonRpcRequest {
+    pub jsonrpc: str
+    pub id: Option<JsonRpcId>
+    pub method: str
+    pub params_json: str
+}
+
+/// JSON-RPC 2.0 error object.
+@derive(Eq, Show, std.Json)
+pub struct JsonRpcError {
+    pub code: i32
+    pub message: str
+}
+
+/// JSON-RPC 2.0 response envelope.
+/// Encodes as `{"jsonrpc":"2.0","id":<id>,"result":<raw>}` or with `"error"`, never both.
+@derive(Eq, Show)
+pub struct JsonRpcResponse {
+    pub jsonrpc: str
+    pub id: JsonRpcId
+    pub result_json: Option<str>
+    pub error: Option<JsonRpcError>
+}
+
+priv fn mc_types_val_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let found: Option<std.json.Value> = Option<std.json.Value>.None
+            for i in 0u64..n {
+                if keys.get(i) == key {
+                    found = Option<std.json.Value>.Some(values.get(i).clone())
+                }
+            }
+            found
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => Option<std.json.Value>.None
+    }
+}
+
+impl std.Json for JsonRpcResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"jsonrpc\":")
+        std.json.put_str(mut out, mut at, x.jsonrpc)
+        std.json.put(mut out, mut at, ",\"id\":")
+        std.Json.to_json(x.id, mut out, mut at)
+        if x.error is .Some(err) {
+            std.json.put(mut out, mut at, ",\"error\":")
+            std.Json.to_json(err, mut out, mut at)
+        } else if x.result_json is .Some(res) {
+            std.json.put(mut out, mut at, ",\"result\":")
+            std.json.put_raw_or_null(mut out, mut at, res)
+        } else {
+            std.json.put(mut out, mut at, ",\"result\":null")
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> JsonRpcResponse fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> JsonRpcResponse fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let v: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        let is_obj = match v {
+            .Object { .. } => true
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false
+        }
+        if !is_obj {
+            at = start
+            fail std.json.Bad {
+                at: start
+                field: Option<str>.None
+                expected: "JSON-RPC response object"
+                found: std.json.Token.Other
+            }
+        }
+        let jsonrpc: str = match mc_types_val_get(v, "jsonrpc") {
+            .None => {
+                at = start
+                fail std.json.Bad {
+                    at: start
+                    field: Option<str>.Some("jsonrpc")
+                    expected: "string"
+                    found: std.json.Token.Missing
+                }
+            }
+            .Some(jv) => match jv {
+                .Str { value } => value.clone()
+                .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+                    at = start
+                    fail std.json.Bad {
+                        at: start
+                        field: Option<str>.Some("jsonrpc")
+                        expected: "string"
+                        found: std.json.Token.Other
+                    }
+                }
+            }
+        }
+        let id: JsonRpcId = match mc_types_val_get(v, "id") {
+            .None => {
+                at = start
+                fail std.json.Bad {
+                    at: start
+                    field: Option<str>.Some("id")
+                    expected: "JsonRpcId"
+                    found: std.json.Token.Missing
+                }
+            }
+            .Some(iv) => match iv {
+                .Null => JsonRpcId.Null
+                .Str { value } => JsonRpcId.Str { value: value.clone() }
+                .Number { value } => JsonRpcId.Num { text: value.text.clone() }
+                .Bool { .. } | .List { .. } | .Object { .. } => {
+                    at = start
+                    fail std.json.Bad {
+                        at: start
+                        field: Option<str>.Some("id")
+                        expected: "string, number, or null"
+                        found: std.json.Token.Other
+                    }
+                }
+            }
+        }
+        let result_json: Option<str> = match mc_types_val_get(v, "result") {
+            .None => Option<str>.None
+            .Some(rv) => Option<str>.Some(std.json.encode(rv))
+        }
+        let error: Option<JsonRpcError> = match mc_types_val_get(v, "error") {
+            .None => Option<JsonRpcError>.None
+            .Some(ev) => {
+                let raw_err = std.json.encode(ev)
+                let decoded: JsonRpcError = std.json.decode<JsonRpcError>(raw_err)?
+                Option<JsonRpcError>.Some(move decoded)
+            }
+        }
+        if result_json is .Some(_) && error is .Some(_) {
+            at = start
+            fail std.json.Bad {
+                at: start
+                field: Option<str>.None
+                expected: "either result or error, not both"
+                found: std.json.Token.Other
+            }
+        }
+        JsonRpcResponse {
+            jsonrpc: move jsonrpc
+            id: move id
+            result_json: move result_json
+            error: move error
+        }
+    }
+
+    fn absent() -> JsonRpcResponse fails { std.json.Bad } {
+        fail std.json.Bad {
+            at: 0u64
+            field: Option<str>.None
+            expected: "JsonRpcResponse"
+            found: std.json.Token.Missing
+        }
+    }
+}
+
+/// Static MCP tool descriptor (never interpolated with dynamic device or user strings).
+@derive(Eq, Show, std.Json)
+pub struct McpToolDef {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+    pub read_only: bool
+}
+
+/// Arguments for the generic control_device MCP tool.
+@derive(Eq, Show, std.Json)
+pub struct McpControlInput {
+    pub device: str
+    pub action: Option<str>
+    pub field: Option<str>
+    pub value: Option<str>
+    pub dry_run: bool
+    pub idempotency_key: Option<str>
+    pub caused_by: Option<str>
+}
+
+/// Arguments for sending a raw device request through the kernel.
+@derive(Eq, Show, std.Json)
+pub struct McpSendRequestInput {
+    pub path: str
+    pub schema: str
+    pub payload_json: str
+    pub deadline_ms: Option<u64>
+    pub idempotency_key: Option<str>
+    pub caused_by: Option<str>
+}
+
+/// Result returned after submitting a device request through the kernel.
+@derive(Eq, Show, std.Json)
+pub struct McpSendRequestResult {
+    pub status: str
+    pub path: str
+    pub schema: str
+    pub deadline_ms: u64
+    pub correlation_id: Option<str>
+    pub event_id: Option<str>
+    pub effect_count: u64
+}
+
+/// Result returned by control_device planning or execution.
+@derive(Eq, Show, std.Json)
+pub struct McpControlResult {
+    pub dry_run: bool
+    pub executed: bool
+    pub status: str
+    pub requires_approval: bool
+    pub deadline_ms: u64
+    pub correlation_id: Option<str>
+    pub event_id: Option<str>
+    pub effect_count: u64
+    pub command: wrath_traits.PlannedCommand
+}
+
+/// Execution context for one MCP call.
+/// `deny_tainted_critical` is retained for caller compatibility; taint gating is always
+/// fail-closed for Critical and ProtectedLoad when `taint` is untrusted.
+@derive(Eq, Show, std.Json)
+pub struct McpContext {
+    pub caller_id: str
+    pub taint: wrath_core.Taint
+    pub deny_tainted_critical: bool
+    pub now_ns: i64
+}
+
+/// Constructs an McpContext with fail-closed taint enforcement enabled.
+pub fn mcp_context_new(caller_id: str, taint: wrath_core.Taint, now_ns: i64) -> McpContext {
+    McpContext {
+        caller_id: caller_id.clone()
+        taint: taint
+        deny_tainted_critical: true
+        now_ns: now_ns
+    }
+}
+
+/// One room record exposed by list_rooms.
+@derive(Eq, Show, std.Json)
+pub struct McpRoom {
+    pub id: str
+    pub name: str
+    pub device_paths: Vec<str>
+}
+
+/// One target command belonging to a scene exposed by list_scenes / activate_scene.
+@derive(Eq, Show, std.Json)
+pub struct McpSceneMember {
+    pub path: str
+    pub schema: str
+    pub payload_json: str
+    pub safety: wrath_traits.SafetyClass
+}
+
+/// One scene record exposed by list_scenes and triggered by activate_scene.
+@derive(Eq, Show, std.Json)
+pub struct McpScene {
+    pub id: str
+    pub name: str
+    pub members: Vec<McpSceneMember>
+}
+
+/// One automation routine summary exposed by list_routines.
+@derive(Eq, Show, std.Json)
+pub struct McpRoutine {
+    pub id: str
+    pub name: str
+    pub enabled: bool
+    pub trigger: str
+    pub action_count: u64
+}
+
+/// One recorded numeric history sample exposed by get_history.
+/// Omits Eq/Ord/Hash because `value` is `f64`.
+@derive(Show, std.Json)
+pub struct McpHistorySample {
+    pub timestamp_ns: i64
+    pub path: str
+    pub trait_tag: str
+    pub field: str
+    pub value: f64
+}
+
+/// Pure snapshot state backing the runtime MCP tools (rooms, scenes, routines, history, events).
+pub struct McpRuntime {
+    pub rooms: Vec<McpRoom>
+    pub scenes: Vec<McpScene>
+    pub routines: Vec<McpRoutine>
+    pub history: Vec<McpHistorySample>
+    pub events: Vec<wrath_core.Event>
+}
+
+/// Constructs an empty McpRuntime snapshot.
+pub fn mcp_runtime_new() -> McpRuntime {
+    McpRuntime {
+        rooms: []
+        scenes: []
+        routines: []
+        history: []
+        events: []
+    }
+}
+
+/// Structured errors returned by wrath_mcp.
+@derive(Eq, Show, std.Json)
+pub enum McpError {
+    Unwired
+    InvalidJsonRpc { detail: str }
+    UnknownMethod { method: str }
+    UnknownTool { name: str }
+    InvalidParams { detail: str }
+    IndexUnavailable { state: McpIndexState, reason: str }
+    DeviceNotFound { query: str }
+    AmbiguousDevice { query: str, matches: Vec<str> }
+    SceneNotFound { scene_id: str }
+    TaintedControlDenied { device: str, schema: str }
+    ApprovalRequired { path: str, schema: str }
+    DuplicateIdempotencyKey { key: str }
+    PlanFailed { detail: str }
+    TransportFailed { detail: str }
+    BackendUnavailable { tool: str, detail: str }
+    KernelFailed { detail: str }
+    TokenBudgetExceeded { estimated: u64, budget: u64 }
+}

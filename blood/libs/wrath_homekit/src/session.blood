@@ -1,0 +1,220 @@
+namespace wrath_homekit
+
+priv const hc_SESSION_KEY_LEN: u64 = 32u64
+
+/// Constructs a 12-byte HAP frame nonce: four zero bytes followed by counter in little-endian.
+priv fn hc_counter_nonce(counter: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0u8; 12]
+    nonce[4u64] = (counter & 0xFFu64).to_u8()
+    nonce[5u64] = ((counter >> 8u64) & 0xFFu64).to_u8()
+    nonce[6u64] = ((counter >> 16u64) & 0xFFu64).to_u8()
+    nonce[7u64] = ((counter >> 24u64) & 0xFFu64).to_u8()
+    nonce[8u64] = ((counter >> 32u64) & 0xFFu64).to_u8()
+    nonce[9u64] = ((counter >> 40u64) & 0xFFu64).to_u8()
+    nonce[10u64] = ((counter >> 48u64) & 0xFFu64).to_u8()
+    nonce[11u64] = ((counter >> 56u64) & 0xFFu64).to_u8()
+    nonce
+}
+
+/// Copies an exact 32-byte slice into a fixed [u8; 32] array.
+priv fn hc_slice_to_array32(src: [u8], detail: str) -> [u8; 32] fails { HapError } {
+    if src.len() != hc_SESSION_KEY_LEN {
+        fail HapError.CryptoFailed { detail: detail.clone() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, src)
+    out
+}
+
+/// Constructs an unverified or verified HapSession with separate 32-byte direction keys.
+pub fn hap_session_new(
+    session_id: u64,
+    controller_id: str,
+    is_admin: bool,
+    c2a_key: [u8],
+    a2c_key: [u8],
+) -> HapSession fails { HapError } {
+    if c2a_key.len() == 0u64 && a2c_key.len() == 0u64 {
+        return HapSession {
+            session_id: session_id
+            controller_id: controller_id.clone()
+            is_admin: is_admin
+            c2a_key: Vec.new<u8>()
+            a2c_key: Vec.new<u8>()
+            c2a_nonce: 0u64
+            a2c_nonce: 0u64
+            verified: false
+            auth_generation: 0u64
+            subscriptions: Vec.new<str>()
+        }
+    }
+    if c2a_key.len() == hc_SESSION_KEY_LEN && a2c_key.len() == hc_SESSION_KEY_LEN {
+        return HapSession {
+            session_id: session_id
+            controller_id: controller_id.clone()
+            is_admin: is_admin
+            c2a_key: hc_bytes_copy_vec(c2a_key)
+            a2c_key: hc_bytes_copy_vec(a2c_key)
+            c2a_nonce: 0u64
+            a2c_nonce: 0u64
+            verified: true
+            auth_generation: 0u64
+            subscriptions: Vec.new<str>()
+        }
+    }
+    fail HapError.CryptoFailed { detail: "session keys must both be empty or exactly 32 bytes" }
+}
+
+/// Encrypts plaintext into <=1024-byte HAP ChaCha20-Poly1305 AAD frames and advances a2c_nonce.
+pub fn hap_session_encrypt(mut session: HapSession, plaintext: [u8]) -> Vec<u8> fails { HapError } {
+    if !session.verified || session.a2c_key.len() != hc_SESSION_KEY_LEN {
+        fail HapError.InvalidState { detail: "session is not verified for encryption" }
+    }
+    if session.a2c_nonce == std.u64.MAX {
+        fail HapError.NonceExhausted
+    }
+    let total: u64 = plaintext.len()
+    if total == 0u64 {
+        return Vec.new<u8>()
+    }
+
+    let key: [u8; 32] = hc_slice_to_array32(session.a2c_key.view_of(), "invalid a2c session key length")?
+    defer std.mem.volatile_zero(mut key)
+
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let offset: u64 = 0u64
+    while offset < total {
+        if session.a2c_nonce == std.u64.MAX {
+            fail HapError.NonceExhausted
+        }
+        let rem: u64 = total - offset
+        let chunk_len: u64 = if rem > HAP_FRAME_MAX_PLAINTEXT { HAP_FRAME_MAX_PLAINTEXT } else { rem }
+        let aad: [u8; 2] = [
+            (chunk_len & 0xFFu64).to_u8(),
+            ((chunk_len >> 8u64) & 0xFFu64).to_u8(),
+        ]
+        let nonce: [u8; 12] = hc_counter_nonce(session.a2c_nonce)
+        let sealed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(chunk_len + HAP_AUTH_TAG_LEN)
+        try {
+            std.crypto.chacha20_poly1305_seal(key, nonce, aad, plaintext[offset..offset + chunk_len], mut sealed)?
+        } catch {
+            std.crypto.AeadSealError.InputTooLong => {
+                fail HapError.CryptoFailed { detail: "session frame AEAD input too long" }
+            }
+        }
+        wire.push_bytes(aad)
+        wire.push_bytes(sealed.view_of())
+        session.a2c_nonce += 1u64
+        offset += chunk_len
+    }
+    std.bytes.Bytes.into_vec(move wire)
+}
+
+/// Decrypts one or more complete HAP encrypted frames from ciphertext and advances c2a_nonce.
+pub fn hap_session_decrypt(
+    mut session: HapSession,
+    ciphertext: [u8],
+) -> HapDecodedFrame fails { HapError } {
+    if !session.verified || session.c2a_key.len() != hc_SESSION_KEY_LEN {
+        fail HapError.InvalidState { detail: "session is not verified for decryption" }
+    }
+    if session.c2a_nonce == std.u64.MAX {
+        fail HapError.NonceExhausted
+    }
+
+    let key: [u8; 32] = hc_slice_to_array32(session.c2a_key.view_of(), "invalid c2a session key length")?
+    defer std.mem.volatile_zero(mut key)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = ciphertext.len()
+    let pos: u64 = 0u64
+
+    while total - pos >= 2u64 {
+        let frame_len: u64 = ciphertext[pos].to_u64() | (ciphertext[pos + 1u64].to_u64() << 8u64)
+        if frame_len > HAP_FRAME_MAX_PLAINTEXT {
+            fail HapError.FrameTooLarge { len: frame_len, limit: HAP_FRAME_MAX_PLAINTEXT }
+        }
+        let frame_total: u64 = 2u64 + frame_len + HAP_AUTH_TAG_LEN
+        if total - pos < frame_total {
+            break
+        }
+        if session.c2a_nonce == std.u64.MAX {
+            fail HapError.NonceExhausted
+        }
+        let aad: [u8] = ciphertext[pos..pos + 2u64]
+        let sealed: [u8] = ciphertext[pos + 2u64..pos + frame_total]
+        let nonce: [u8; 12] = hc_counter_nonce(session.c2a_nonce)
+        let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame_len)
+        try {
+            std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut plain)?
+        } catch {
+            std.crypto.AeadOpenError.BadTag => {
+                fail HapError.AuthFailed { stage: 0u8, detail: "session frame authentication failed" }
+            }
+            std.crypto.AeadOpenError.InputTooLong => {
+                fail HapError.CryptoFailed { detail: "session frame AEAD input too long" }
+            }
+        }
+        out.push_bytes(plain.view_of())
+        session.c2a_nonce += 1u64
+        pos += frame_total
+    }
+
+    HapDecodedFrame {
+        plaintext: std.bytes.Bytes.into_vec(move out)
+        consumed: pos
+    }
+}
+
+/// Returns true when either directional nonce counter has reached u64.MAX.
+pub fn hap_session_is_exhausted(session: HapSession) -> bool {
+    session.c2a_nonce == std.u64.MAX || session.a2c_nonce == std.u64.MAX
+}
+
+/// Returns true when session's controller was revoked at or after its auth_generation.
+pub fn hap_session_is_revoked(bridge: HapBridgeState, session: HapSession) -> bool {
+    if session.controller_id.len() == 0u64 {
+        return false
+    }
+    if bridge.revoked_controllers.get_cloned(session.controller_id) is .Some(rev_gen) {
+        return session.auth_generation < rev_gen
+    }
+    false
+}
+
+/// Immediately closes a session, zeroizing AEAD keys and clearing verified state and subscriptions.
+pub fn hap_session_close(mut session: HapSession) {
+    std.Vec.zeroize(mut session.c2a_key)
+    session.c2a_key.clear()
+    std.Vec.zeroize(mut session.a2c_key)
+    session.a2c_key.clear()
+    session.c2a_nonce = 0u64
+    session.a2c_nonce = 0u64
+    session.verified = false
+    session.is_admin = false
+    session.subscriptions = Vec.new<str>()
+}
+
+/// Checks that session is verified and not revoked; closes it immediately and returns false if revoked.
+pub fn hap_session_enforce_active(bridge: HapBridgeState, mut session: HapSession) -> bool {
+    if !session.verified {
+        return false
+    }
+    if hap_session_is_revoked(bridge, session) {
+        hap_session_close(mut session)
+        return false
+    }
+    true
+}
+
+/// Closes every active verified session in `sessions` whose controller has been revoked; returns count closed.
+pub fn hap_revoke_sessions(bridge: HapBridgeState, mut sessions: Vec<HapSession>) -> u64 {
+    let closed: u64 = 0u64
+    for s in mut sessions {
+        if s.verified && hap_session_is_revoked(bridge, s) {
+            hap_session_close(mut s)
+            closed += 1u64
+        }
+    }
+    closed
+}

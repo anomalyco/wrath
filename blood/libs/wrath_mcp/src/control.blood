@@ -1,0 +1,930 @@
+namespace wrath_mcp
+
+priv struct McPreparedRequest {
+    pub input: wrath_core.KernelInput
+    pub path: wrath_core.ThingPath
+    pub schema: wrath_core.SchemaName
+    pub causality: wrath_core.Causality
+    pub deadline_ms: u64
+    pub path_raw: str
+    pub schema_tag: str
+}
+
+/// Returns true for safety-protected device kinds that may wait for approval and end-state confirm.
+pub fn mcp_is_protected_kind(kind: wrath_traits.DeviceKind) -> bool {
+    match kind {
+        wrath_traits.DeviceKind.GarageDoor
+        | wrath_traits.DeviceKind.Cover
+        | wrath_traits.DeviceKind.Lock
+        | wrath_traits.DeviceKind.Valve
+        | wrath_traits.DeviceKind.Alarm => true
+        wrath_traits.DeviceKind.Camera
+        | wrath_traits.DeviceKind.Vacuum
+        | wrath_traits.DeviceKind.Printer
+        | wrath_traits.DeviceKind.Thermostat
+        | wrath_traits.DeviceKind.MediaPlayer
+        | wrath_traits.DeviceKind.Fan
+        | wrath_traits.DeviceKind.Light
+        | wrath_traits.DeviceKind.Outlet
+        | wrath_traits.DeviceKind.Switch
+        | wrath_traits.DeviceKind.Sensor
+        | wrath_traits.DeviceKind.Energy
+        | wrath_traits.DeviceKind.Weather
+        | wrath_traits.DeviceKind.Helper
+        | wrath_traits.DeviceKind.Generic => false
+    }
+}
+
+/// Returns the default deadline in milliseconds for a device kind (60 s ordinary, 300 s protected).
+pub fn mcp_default_deadline_ms(kind: wrath_traits.DeviceKind) -> u64 {
+    if mcp_is_protected_kind(kind) {
+        MCP_MAX_REQUEST_DEADLINE_MS
+    } else {
+        MCP_DEFAULT_CONTROL_DEADLINE_MS
+    }
+}
+
+/// Returns the default deadline in milliseconds for a device kind and safety class.
+pub fn mcp_default_deadline_for_safety_ms(
+    kind: wrath_traits.DeviceKind,
+    safety: wrath_traits.SafetyClass,
+) -> u64 {
+    if mcp_is_protected_kind(kind) || safety == wrath_traits.SafetyClass.Critical {
+        MCP_MAX_REQUEST_DEADLINE_MS
+    } else {
+        MCP_DEFAULT_CONTROL_DEADLINE_MS
+    }
+}
+
+/// Resolves an effective request deadline: None or 0 uses default_ms; capped at 300_000 ms.
+pub fn mcp_resolve_deadline_ms(requested_ms: Option<u64>, default_ms: u64) -> u64 {
+    let eff_default = if default_ms == 0u64 {
+        MCP_DEFAULT_CONTROL_DEADLINE_MS
+    } else if default_ms > MCP_MAX_REQUEST_DEADLINE_MS {
+        MCP_MAX_REQUEST_DEADLINE_MS
+    } else {
+        default_ms
+    }
+    match requested_ms {
+        .None => eff_default
+        .Some(asked) => {
+            if asked == 0u64 {
+                eff_default
+            } else {
+                wrath_sdk.effective_deadline_ms(asked, MCP_MAX_REQUEST_DEADLINE_MS)
+            }
+        }
+    }
+}
+
+priv fn mc_deadline_ms_to_ttl_ns(deadline_ms: u64) -> i64 {
+    let ns = std.u64.saturating_mul(deadline_ms, MCP_NS_PER_MS)
+    let max_u64 = std.i64.MAX.to_u64()
+    if ns > max_u64 {
+        std.i64.MAX
+    } else {
+        ns.to_i64()
+    }
+}
+
+/// Returns the stricter of two safety tiers.
+priv fn mc_safety_rank(safety: wrath_traits.SafetyClass) -> u8 {
+    match safety {
+        wrath_traits.SafetyClass.Standard => 0u8
+        wrath_traits.SafetyClass.ProtectedLoad => 1u8
+        wrath_traits.SafetyClass.Critical => 2u8
+    }
+}
+
+priv fn mc_safety_max(a: wrath_traits.SafetyClass, b: wrath_traits.SafetyClass) -> wrath_traits.SafetyClass {
+    if mc_safety_rank(a) >= mc_safety_rank(b) { a } else { b }
+}
+
+/// Looks up the writable SafetyClass for a registered trait schema tag (Standard if absent/read-only).
+pub fn mcp_schema_safety(reg: wrath_traits.TraitRegistry, schema_tag: str) -> wrath_traits.SafetyClass {
+    if wrath_traits.registry_get(reg, schema_tag) is .Some(spec) {
+        match spec.control {
+            wrath_traits.TraitControl.Writable { safety, .. } => safety
+            wrath_traits.TraitControl.ReadOnly => wrath_traits.SafetyClass.Standard
+        }
+    } else {
+        wrath_traits.SafetyClass.Standard
+    }
+}
+
+/// Validates a non-empty, <= 128-byte idempotency key.
+priv fn mc_validate_idempotency_key(key: str) fails { McpError } {
+    if key.len() == 0u64 || key.len() > MCP_MAX_IDEMPOTENCY_KEY_BYTES {
+        fail .InvalidParams { detail: "idempotency_key must be 1..=128 bytes" }
+    }
+}
+
+/// Parses a 32-hex or 36-char canonical UUID string.
+priv fn mc_parse_uuid(raw: str, field_name: str) -> wrath_core.Uuid128 fails { McpError } {
+    if raw.len() == 36u64 {
+        return try {
+            wrath_core.uuid_from_canonical(raw)?
+        } catch {
+            err => fail .InvalidParams { detail: "invalid UUID in '$field_name': ${std.text.show(err)}" }
+        }
+    }
+    if raw.len() == 32u64 {
+        return try {
+            wrath_core.uuid_from_hex(raw)?
+        } catch {
+            err => fail .InvalidParams { detail: "invalid UUID in '$field_name': ${std.text.show(err)}" }
+        }
+    }
+    fail .InvalidParams { detail: "field '$field_name' must be a 32-hex or canonical UUID" }
+}
+
+/// Derives a deterministic CorrelationId from caller_id and idempotency_key via SHA-256.
+priv fn mc_idempotency_correlation(caller_id: str, key: str) -> wrath_core.CorrelationId fails { McpError } {
+    mc_validate_idempotency_key(key)?
+    let digest: [u8; 32] = std.crypto.sha256("wrath-mcp:idem:${caller_id}:${key}")
+    let hi: u64 = 0u64
+    for i in 0u64..8u64 {
+        hi = (hi << 8u64) | digest[i].to_u64()
+    }
+    let lo: u64 = 0u64
+    for i in 0u64..8u64 {
+        lo = (lo << 8u64) | digest[8u64 + i].to_u64()
+    }
+    wrath_core.CorrelationId { id: wrath_core.uuid_new(hi, lo) }
+}
+
+priv fn mc_payload_hash_hex(payload_json: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(payload_json)
+    std.enc.hex_32(digest)
+}
+
+priv fn mc_validate_json_text(raw: str, label: str) fails { McpError } {
+    let _ = try {
+        std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidParams { detail: "$label must be valid JSON" }
+    }
+}
+
+priv fn mc_lookup_parent_causality(
+    kernel: wrath_core.KernelState,
+    events: Vec<wrath_core.Event>,
+    cause_id: wrath_core.EventId,
+) -> Option<(u16, wrath_core.Taint)> {
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.id == cause_id {
+            return Option<(u16, wrath_core.Taint)>.Some((ev.causality.hop_count, ev.causality.taint))
+        }
+    }
+    let found: Option<(u16, wrath_core.Taint)> = Option<(u16, wrath_core.Taint)>.None
+    kernel.retained.for_each(|_k: wrath_core.RetainedKey, ev: wrath_core.Event| {
+        if found is .None && ev.id == cause_id {
+            found = Option<(u16, wrath_core.Taint)>.Some((ev.causality.hop_count, ev.causality.taint))
+        }
+    })
+    found
+}
+
+priv fn mc_build_causality(
+    ctx: McpContext,
+    kernel: wrath_core.KernelState,
+    events: Vec<wrath_core.Event>,
+    caused_by: Option<str>,
+    idempotency_key: Option<str>,
+) -> wrath_core.Causality fails { McpError } {
+    let cause_id: Option<wrath_core.EventId> = Option<wrath_core.EventId>.None
+    let hop_count: u16 = 0u16
+    let eff_taint: wrath_core.Taint = ctx.taint
+    if caused_by is .Some(raw_cb) {
+        let parsed_id = mc_parse_uuid(raw_cb, "caused_by")?
+        let ev_id = wrath_core.EventId { id: parsed_id }
+        cause_id = Option<wrath_core.EventId>.Some(ev_id)
+        match mc_lookup_parent_causality(kernel, events, ev_id) {
+            .Some((parent_hop, parent_taint)) => {
+                if parent_hop == 65535u16 {
+                    fail .InvalidParams { detail: "caused_by hop count overflow" }
+                }
+                hop_count = parent_hop + 1u16
+                eff_taint = wrath_core.merge_taint(ctx.taint, parent_taint)
+            }
+            .None => {
+                hop_count = 1u16
+            }
+        }
+    }
+    let corr_id: Option<wrath_core.CorrelationId> = match idempotency_key {
+        .Some(k) => Option<wrath_core.CorrelationId>.Some(mc_idempotency_correlation(ctx.caller_id, k)?)
+        .None => Option<wrath_core.CorrelationId>.None
+    }
+    wrath_core.Causality {
+        caused_by: cause_id
+        correlation_id: corr_id
+        hop_count: hop_count
+        taint: eff_taint
+    }
+}
+
+priv fn mc_map_core_error(
+    mut index: McpIndex,
+    err: wrath_core.CoreError,
+    idem_key: Option<str>,
+) -> McpError {
+    match err {
+        wrath_core.CoreError.Unwired => {
+            mcp_index_invalidate_reason(mut index, "kernel transport unwired")
+            McpError.TransportFailed { detail: "kernel transport unwired" }
+        }
+        wrath_core.CoreError.InvalidWireMessage { detail } => {
+            let msg = "kernel wire error: $detail"
+            mcp_index_invalidate_reason(mut index, msg)
+            McpError.TransportFailed { detail: move msg }
+        }
+        wrath_core.CoreError.ApprovalRequired { path, schema } => {
+            McpError.ApprovalRequired { path: path.clone(), schema: schema.clone() }
+        }
+        wrath_core.CoreError.DuplicateCorrelation { correlation_id } => match idem_key {
+            .Some(k) => McpError.DuplicateIdempotencyKey { key: k.clone() }
+            .None => McpError.KernelFailed { detail: "duplicate correlation: ${wrath_core.uuid_to_hex(correlation_id.id)}" }
+        }
+        other => McpError.KernelFailed { detail: std.text.show(other) }
+    }
+}
+
+priv fn mc_resolve_device_owned(
+    index: McpIndex,
+    query: str,
+) -> (str, Vec<str>, wrath_traits.DeviceKind) fails { McpError } {
+    let dev = mcp_index_find(index, query)?
+    (dev.path.clone(), dev.traits.clone(), dev.kind)
+}
+
+priv fn mc_lookup_kind_by_path(index: McpIndex, path_raw: str) -> wrath_traits.DeviceKind {
+    if index.by_path.get_cloned(path_raw) is .Some(i) {
+        if i < index.devices.len() {
+            return index.devices[i].kind
+        }
+    }
+    wrath_traits.DeviceKind.Generic
+}
+
+priv fn mc_extract_effect_ids(
+    effects: Vec<wrath_core.KernelEffect>,
+    fallback_corr: Option<wrath_core.CorrelationId>,
+) -> (Option<str>, Option<str>) {
+    let corr_id: Option<str> = Option<str>.None
+    let event_id: Option<str> = Option<str>.None
+    for i in 0u64..effects.len() {
+        if corr_id is .Some(_) && event_id is .Some(_) {
+            break
+        }
+        match effects[i] {
+            wrath_core.KernelEffect.DeliverEvent { event, .. } => {
+                if event.kind == wrath_core.EventKind.Request {
+                    if event_id is .None {
+                        event_id = Option<str>.Some(wrath_core.uuid_to_hex(event.id.id))
+                    }
+                    if corr_id is .None {
+                        if event.causality.correlation_id is .Some(c) {
+                            corr_id = Option<str>.Some(wrath_core.uuid_to_hex(c.id))
+                        }
+                    }
+                }
+            }
+            wrath_core.KernelEffect.ResolveRequest { .. }
+            | wrath_core.KernelEffect.ResolveAsk { .. }
+            | wrath_core.KernelEffect.SystemEvent { .. } => ()
+        }
+    }
+    if corr_id is .None {
+        if fallback_corr is .Some(c) {
+            corr_id = Option<str>.Some(wrath_core.uuid_to_hex(c.id))
+        }
+    }
+    (move corr_id, move event_id)
+}
+
+priv fn mc_find_pending_correlation(
+    kernel: wrath_core.KernelState,
+    caller_id: str,
+    path: wrath_core.ThingPath,
+    schema: wrath_core.SchemaName,
+) -> Option<str> {
+    let found: Option<str> = Option<str>.None
+    kernel.pending_requests.for_each(|cid: wrath_core.CorrelationId, req: wrath_core.PendingRequest| {
+        if found is .None
+            && req.requester_id == caller_id
+            && req.target_path == path
+            && req.schema == schema
+            && req.created_at_ns == kernel.clock.last_ns
+        {
+            found = Option<str>.Some(wrath_core.uuid_to_hex(cid.id))
+        }
+    })
+    found
+}
+
+priv fn mc_prepare_request(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    input: McpSendRequestInput,
+    min_safety: wrath_traits.SafetyClass,
+    base_ordinary_ms: u64,
+) -> McPreparedRequest fails { McpError } {
+    mcp_index_require_ready(index)?
+    let path = try {
+        wrath_core.parse_thing_path(input.path)?
+    } catch {
+        err => fail .InvalidParams { detail: "invalid path: ${std.text.show(err)}" }
+    }
+    let schema = try {
+        wrath_core.parse_schema_name(input.schema)?
+    } catch {
+        err => fail .InvalidParams { detail: "invalid schema: ${std.text.show(err)}" }
+    }
+    mc_validate_json_text(input.payload_json, "payload")?
+    let schema_tag = wrath_core.schema_name_text(schema)
+    let kind = mc_lookup_kind_by_path(index, path.raw)
+    let safety = mc_safety_max(min_safety, mcp_schema_safety(reg, schema_tag))
+    let causality = mc_build_causality(ctx, kernel, runtime.events, input.caused_by, input.idempotency_key)?
+    let eff_ctx = McpContext {
+        caller_id: ctx.caller_id.clone()
+        taint: causality.taint
+        deny_tainted_critical: true
+        now_ns: ctx.now_ns
+    }
+    mcp_check_taint_gate(eff_ctx, path.raw, schema_tag, safety)?
+    let default_ms = if mcp_is_protected_kind(kind) || safety == wrath_traits.SafetyClass.Critical {
+        MCP_MAX_REQUEST_DEADLINE_MS
+    } else {
+        base_ordinary_ms
+    }
+    let deadline_ms = mcp_resolve_deadline_ms(input.deadline_ms, default_ms)
+    let ttl_ns = mc_deadline_ms_to_ttl_ns(deadline_ms)
+    let payload_hash_hex = mc_payload_hash_hex(input.payload_json)
+    let path_raw = path.raw.clone()
+    let req_input = wrath_core.KernelInput.Request {
+        actor_id: ctx.caller_id.clone()
+        path: path.clone()
+        schema: schema.clone()
+        payload_json: input.payload_json.clone()
+        payload_hash_hex: move payload_hash_hex
+        causality: causality.clone()
+        ttl_ns: ttl_ns
+    }
+    McPreparedRequest {
+        input: move req_input
+        path: move path
+        schema: move schema
+        causality: move causality
+        deadline_ms: deadline_ms
+        path_raw: move path_raw
+        schema_tag: move schema_tag
+    }
+}
+
+priv fn mc_send_with_safety(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    input: McpSendRequestInput,
+    min_safety: wrath_traits.SafetyClass,
+    base_ordinary_ms: u64,
+) -> McpSendRequestResult fails { McpError } {
+    let prep = mc_prepare_request(reg, index, kernel, runtime, ctx, input, min_safety, base_ordinary_ms)?
+    let effects = try {
+        wrath_core.step(mut kernel, prep.input, ctx.now_ns)?
+    } catch {
+        err => fail mc_map_core_error(mut index, err, input.idempotency_key)
+    }
+    let (corr_opt, event_id) = mc_extract_effect_ids(effects, prep.causality.correlation_id)
+    let correlation_id = match corr_opt {
+        .Some(c) => Option<str>.Some(move c)
+        .None => mc_find_pending_correlation(kernel, ctx.caller_id, prep.path, prep.schema)
+    }
+    McpSendRequestResult {
+        status: "submitted"
+        path: prep.path_raw.clone()
+        schema: prep.schema_tag.clone()
+        deadline_ms: prep.deadline_ms
+        correlation_id: move correlation_id
+        event_id: move event_id
+        effect_count: effects.len()
+    }
+}
+
+/// Submits a raw device request through wrath_core.step with taint gating, default deadline
+/// (60 s ordinary, 300 s protected/critical), idempotency key, and caused_by causality.
+pub fn mcp_send_device_request(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    input: McpSendRequestInput,
+) -> McpSendRequestResult fails { McpError } {
+    mc_send_with_safety(
+        reg,
+        mut index,
+        mut kernel,
+        runtime,
+        ctx,
+        input,
+        wrath_traits.SafetyClass.Standard,
+        MCP_DEFAULT_CONTROL_DEADLINE_MS,
+    )?
+}
+
+/// Submits a prepared device request via a transport closure, immediately invalidating `index`
+/// if the transport fails with McpError.TransportFailed.
+pub fn mcp_send_device_request_with_transport(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    kernel_snapshot: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    input: McpSendRequestInput,
+    send: |wrath_core.KernelInput| -> Result<Vec<wrath_core.KernelEffect>, McpError>,
+) -> McpSendRequestResult fails { McpError } {
+    let prep = mc_prepare_request(
+        reg,
+        index,
+        kernel_snapshot,
+        runtime,
+        ctx,
+        input,
+        wrath_traits.SafetyClass.Standard,
+        MCP_DEFAULT_CONTROL_DEADLINE_MS,
+    )?
+    let effects = mcp_with_transport<Vec<wrath_core.KernelEffect>>(mut index, || -> Result<Vec<wrath_core.KernelEffect>, McpError> {
+        send(prep.input)
+    })?
+    let (correlation_id, event_id) = mc_extract_effect_ids(effects, prep.causality.correlation_id)
+    McpSendRequestResult {
+        status: "submitted"
+        path: prep.path_raw.clone()
+        schema: prep.schema_tag.clone()
+        deadline_ms: prep.deadline_ms
+        correlation_id: move correlation_id
+        event_id: move event_id
+        effect_count: effects.len()
+    }
+}
+
+/// Extracts the schema family prefix before `@major` (or the full tag if absent).
+priv fn mc_trait_family(tag: str) -> str {
+    let n = tag.len()
+    let at: u64 = n
+    for i in 0u64..n {
+        if tag.byte(i) == 64u8 {
+            at = i
+            break
+        }
+    }
+    tag[0u64..at].clone()
+}
+
+/// Returns true when a trait tag belongs to a switchable/power family that supports toggle.
+priv fn mc_is_toggleable_trait(tag: str) -> bool {
+    let fam = mc_trait_family(tag)
+    fam == "on_off"
+        || fam == "switch"
+        || fam == "outlet"
+        || fam == "power_control"
+        || fam == "power"
+        || fam == "fan"
+        || fam == "light"
+        || fam == "valve"
+}
+
+/// Plans a toggle action to /adapters/flow with device.toggle.request@1 and {"path": path}.
+priv fn mc_plan_toggle(
+    reg: wrath_traits.TraitRegistry,
+    path: str,
+    traits: Vec<str>,
+) -> wrath_traits.PlannedCommand fails { McpError } {
+    let supported = false
+    let safety = wrath_traits.SafetyClass.Standard
+    for i in 0u64..traits.len() {
+        let tag = traits[i].clone()
+        if mc_is_toggleable_trait(tag) {
+            supported = true
+            safety = mc_safety_max(safety, mcp_schema_safety(reg, tag))
+        }
+    }
+    if !supported {
+        fail .PlanFailed { detail: "device does not support toggle" }
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", path)
+    w.end_object()
+    wrath_traits.PlannedCommand {
+        target_path: MCP_TOGGLE_PATH
+        schema_tag: MCP_TOGGLE_SCHEMA
+        payload_json: w.finish()
+        safety: safety
+        reversible: true
+    }
+}
+
+/// Plans a verb or field assignment for a resolved device, wrapping TraitError as PlanFailed.
+priv fn mc_plan_device_cmd(
+    reg: wrath_traits.TraitRegistry,
+    path: str,
+    traits: Vec<str>,
+    input: McpControlInput,
+) -> wrath_traits.PlannedCommand fails { McpError } {
+    if input.action is .Some(verb) {
+        if std.text.ascii_lower_str(std.text.trim(verb)) == "toggle" {
+            return mc_plan_toggle(reg, path, traits)?
+        }
+        return try {
+            wrath_traits.plan_verb(reg, path, traits, verb, input.value.clone())?
+        } catch {
+            err => fail .PlanFailed { detail: std.json.encode(err) }
+        }
+    }
+    if input.field is .Some(field_name) {
+        if input.value is .Some(raw_value) {
+            return try {
+                wrath_traits.plan_set(reg, path, traits, field_name, raw_value)?
+            } catch {
+                err => fail .PlanFailed { detail: std.json.encode(err) }
+            }
+        }
+    }
+    fail .InvalidParams { detail: "control_device requires action or both field and value" }
+}
+
+/// Plans a control_device invocation via wrath_traits.plan_verb or plan_set with taint checks.
+/// Never executes; always returns `executed: false` and `status: "planned"`.
+pub fn mcp_plan_control(
+    reg: wrath_traits.TraitRegistry,
+    index: McpIndex,
+    ctx: McpContext,
+    input: McpControlInput,
+) -> McpControlResult fails { McpError } {
+    let (dev_path, dev_traits, dev_kind) = mc_resolve_device_owned(index, input.device)?
+    if input.idempotency_key is .Some(k) {
+        mc_validate_idempotency_key(k)?
+    }
+    if input.caused_by is .Some(cb) {
+        let _ = mc_parse_uuid(cb, "caused_by")?
+    }
+    let cmd = mc_plan_device_cmd(reg, dev_path, dev_traits, input)?
+    if !input.dry_run {
+        mcp_check_taint_gate(ctx, dev_path, cmd.schema_tag, cmd.safety)?
+    }
+    let requires_approval = cmd.safety == wrath_traits.SafetyClass.Critical
+        || cmd.safety == wrath_traits.SafetyClass.ProtectedLoad
+    let deadline_ms = mcp_default_deadline_for_safety_ms(dev_kind, cmd.safety)
+    McpControlResult {
+        dry_run: input.dry_run
+        executed: false
+        status: "planned"
+        requires_approval: requires_approval
+        deadline_ms: deadline_ms
+        correlation_id: Option<str>.None
+        event_id: Option<str>.None
+        effect_count: 0u64
+        command: move cmd
+    }
+}
+
+/// Plans and (when dry_run is false) submits a control_device command through wrath_core.step.
+pub fn mcp_execute_control(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    input: McpControlInput,
+    deadline_ms: Option<u64>,
+) -> McpControlResult fails { McpError } {
+    let (dev_path, dev_traits, dev_kind) = mc_resolve_device_owned(index, input.device)?
+    if input.idempotency_key is .Some(k) {
+        mc_validate_idempotency_key(k)?
+    }
+    if input.caused_by is .Some(cb) {
+        let _ = mc_parse_uuid(cb, "caused_by")?
+    }
+    let cmd = mc_plan_device_cmd(reg, dev_path, dev_traits, input)?
+    let requires_approval = cmd.safety == wrath_traits.SafetyClass.Critical
+        || cmd.safety == wrath_traits.SafetyClass.ProtectedLoad
+    let default_ms = mcp_default_deadline_for_safety_ms(dev_kind, cmd.safety)
+    if input.dry_run {
+        return McpControlResult {
+            dry_run: true
+            executed: false
+            status: "dry_run"
+            requires_approval: requires_approval
+            deadline_ms: mcp_resolve_deadline_ms(deadline_ms, default_ms)
+            correlation_id: Option<str>.None
+            event_id: Option<str>.None
+            effect_count: 0u64
+            command: move cmd
+        }
+    }
+    let send_in = McpSendRequestInput {
+        path: cmd.target_path.clone()
+        schema: cmd.schema_tag.clone()
+        payload_json: cmd.payload_json.clone()
+        deadline_ms: deadline_ms
+        idempotency_key: input.idempotency_key.clone()
+        caused_by: input.caused_by.clone()
+    }
+    let sent = mc_send_with_safety(
+        reg,
+        mut index,
+        mut kernel,
+        runtime,
+        ctx,
+        send_in,
+        cmd.safety,
+        MCP_DEFAULT_CONTROL_DEADLINE_MS,
+    )?
+    McpControlResult {
+        dry_run: false
+        executed: true
+        status: sent.status.clone()
+        requires_approval: requires_approval
+        deadline_ms: sent.deadline_ms
+        correlation_id: sent.correlation_id.clone()
+        event_id: sent.event_id.clone()
+        effect_count: sent.effect_count
+        command: move cmd
+    }
+}
+
+/// Rejects Critical and ProtectedLoad actuation whenever taint is untrusted.
+/// Always fails closed regardless of ctx.deny_tainted_critical.
+pub fn mcp_check_taint_gate(
+    ctx: McpContext,
+    device: str,
+    schema: str,
+    safety: wrath_traits.SafetyClass,
+) fails { McpError } {
+    let gated = match safety {
+        wrath_traits.SafetyClass.Critical | wrath_traits.SafetyClass.ProtectedLoad => true
+        wrath_traits.SafetyClass.Standard => false
+    }
+    if gated && wrath_core.taint_is_untrusted(ctx.taint) {
+        fail .TaintedControlDenied {
+            device: device.clone()
+            schema: schema.clone()
+        }
+    }
+}
+
+/// Opens a pending human approval in the kernel for a target device and schema.
+pub fn mcp_request_approval(
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    ctx: McpContext,
+    device: str,
+    schema_raw: str,
+    reason: str,
+    payload_json: str,
+    deadline_ms: Option<u64>,
+) -> str fails { McpError } {
+    let (dev_path, _traits, _kind) = mc_resolve_device_owned(index, device)?
+    let path = try {
+        wrath_core.parse_thing_path(dev_path)?
+    } catch {
+        err => fail .InvalidParams { detail: "invalid device path: ${std.text.show(err)}" }
+    }
+    let schema = try {
+        wrath_core.parse_schema_name(schema_raw)?
+    } catch {
+        err => fail .InvalidParams { detail: "invalid schema: ${std.text.show(err)}" }
+    }
+    mc_validate_json_text(payload_json, "payload")?
+    let eff_dl = mcp_resolve_deadline_ms(deadline_ms, MCP_APPROVAL_WAIT_MS)
+    let schema_tag = wrath_core.schema_name_text(schema)
+    let is_sys: bool = match kernel.principals.get_view(ctx.caller_id) {
+        .Some(p) => p.kind == wrath_core.PrincipalKind.System
+        .None => false
+    }
+    if !is_sys && ctx.taint == wrath_core.Taint.ExternalUntrusted {
+        fail .TaintedControlDenied { device: dev_path.clone(), schema: schema_tag.clone() }
+    }
+    let _ = try {
+        wrath_core.request_approval_with_taint(
+            mut kernel,
+            ctx.caller_id,
+            path,
+            schema,
+            payload_json,
+            reason,
+            ctx.taint,
+            mc_deadline_ms_to_ttl_ns(eff_dl),
+            ctx.now_ns,
+        )?
+    } catch {
+        err => fail mc_map_core_error(mut index, err, Option<str>.None)
+    }
+    let approval_id = ""
+    let clen = kernel.changes.entries.len()
+    if clen > 0u64 {
+        let last = kernel.changes.entries[clen - 1u64]
+        if last.kind == "request_approval" {
+            approval_id = last.detail.clone()
+        }
+    }
+    if approval_id.len() == 0u64 {
+        kernel.pending_approvals.for_each(|aid: wrath_core.Uuid128, ask: wrath_core.PendingApproval| {
+            if approval_id.len() == 0u64
+                && ask.requester_id == ctx.caller_id
+                && ask.path == path
+                && ask.schema == schema
+                && ask.created_at_ns == kernel.clock.last_ns
+            {
+                approval_id = wrath_core.uuid_to_hex(aid)
+            }
+        })
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", "pending_approval")
+    w.field_str("approval_id", approval_id)
+    w.field_str("device", dev_path)
+    w.field_str("schema", schema_tag)
+    w.field_u64("deadline_ms", eff_dl)
+    w.end_object()
+    w.finish()
+}
+
+/// Activates or previews a scene, checking taint and validity across all members before submitting.
+pub fn mcp_activate_scene(
+    reg: wrath_traits.TraitRegistry,
+    mut index: McpIndex,
+    mut kernel: wrath_core.KernelState,
+    runtime: McpRuntime,
+    ctx: McpContext,
+    scene_id: str,
+    dry_run: bool,
+    caused_by: Option<str>,
+    deadline_ms: Option<u64>,
+) -> str fails { McpError } {
+    let found_idx: Option<u64> = Option<u64>.None
+    for i in 0u64..runtime.scenes.len() {
+        if runtime.scenes[i].id == scene_id {
+            found_idx = Option<u64>.Some(i)
+            break
+        }
+    }
+    let .Some(sidx) = found_idx else {
+        fail .SceneNotFound { scene_id: scene_id.clone() }
+    }
+    let scene = runtime.scenes[sidx]
+    if caused_by is .Some(cb) {
+        let _ = mc_parse_uuid(cb, "caused_by")?
+    }
+    if dry_run {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("scene_id", scene.id)
+        w.field_bool("dry_run", true)
+        w.field_bool("executed", false)
+        w.field_u64("member_count", scene.members.len())
+        w.key("untrusted")
+        w.begin_object()
+        w.field_str("name", scene.name)
+        w.end_object()
+        w.key("members")
+        w.begin_array()
+        for i in 0u64..scene.members.len() {
+            let m = scene.members[i]
+            w.begin_object()
+            w.field_str("path", m.path)
+            w.field_str("schema", m.schema)
+            w.field("safety", m.safety)
+            mc_write_compact_raw_field(mut w, "payload", m.payload_json)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return w.finish()
+    }
+
+    mcp_index_require_ready(index)?
+    let base_causality = mc_build_causality(ctx, kernel, runtime.events, caused_by, Option<str>.None)?
+    let eff_ctx = McpContext {
+        caller_id: ctx.caller_id.clone()
+        taint: base_causality.taint
+        deny_tainted_critical: true
+        now_ns: ctx.now_ns
+    }
+    for i in 0u64..scene.members.len() {
+        let m = scene.members[i]
+        let _ = try {
+            wrath_core.parse_thing_path(m.path)?
+        } catch {
+            err => fail .InvalidParams { detail: "invalid scene member path: ${std.text.show(err)}" }
+        }
+        let _ = try {
+            wrath_core.parse_schema_name(m.schema)?
+        } catch {
+            err => fail .InvalidParams { detail: "invalid scene member schema: ${std.text.show(err)}" }
+        }
+        mc_validate_json_text(m.payload_json, "scene member payload")?
+        let eff_safety = mc_safety_max(m.safety, mcp_schema_safety(reg, m.schema))
+        mcp_check_taint_gate(eff_ctx, m.path, m.schema, eff_safety)?
+    }
+
+    let corr_ids: Vec<str> = []
+    let total_effects: u64 = 0u64
+    for i in 0u64..scene.members.len() {
+        let m = scene.members[i]
+        let send_in = McpSendRequestInput {
+            path: m.path.clone()
+            schema: m.schema.clone()
+            payload_json: m.payload_json.clone()
+            deadline_ms: deadline_ms
+            idempotency_key: Option<str>.None
+            caused_by: caused_by.clone()
+        }
+        let sent = mc_send_with_safety(
+            reg,
+            mut index,
+            mut kernel,
+            runtime,
+            ctx,
+            send_in,
+            m.safety,
+            MCP_DEFAULT_ROUTINE_DEADLINE_MS,
+        )?
+        total_effects = std.u64.saturating_add(total_effects, sent.effect_count)
+        if sent.correlation_id is .Some(cid) {
+            corr_ids.push(cid.clone())
+        }
+    }
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("scene_id", scene.id)
+    w.field_bool("dry_run", false)
+    w.field_bool("executed", true)
+    w.field_u64("submitted_count", scene.members.len())
+    w.field_u64("effect_count", total_effects)
+    w.field("correlation_ids", corr_ids)
+    w.end_object()
+    w.finish()
+}
+
+/// Writes a JSON field compacted to single line when valid JSON, or as an escaped string otherwise.
+priv fn mc_write_compact_raw_field(mut w: std.json.Writer, key: str, raw_json: str) {
+    let parsed_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(raw_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    match parsed_opt {
+        .Some(v) => w.field(key, v)
+        .None => w.field_str(key, raw_json)
+    }
+}
+
+/// Writes common IndexedDevice fields into an open JSON object, isolating untrusted text.
+priv fn mc_write_device_fields(mut w: std.json.Writer, device: IndexedDevice) {
+    w.field_str("thing_id", device.thing_id)
+    w.field_str("path", device.path)
+    w.field("kind", device.kind)
+    w.field("traits", device.traits)
+    w.field("abilities", device.abilities)
+    w.field_bool("has_critical", device.has_critical)
+    w.key("untrusted")
+    w.begin_object()
+    w.field_str("display_name", device.display_name)
+    w.field_str("summary", device.summary)
+    w.end_object()
+}
+
+/// Formats get_device JSON combining IndexedDevice fields with trait schema documents.
+/// Untrusted home-origin text (`display_name`, `summary`) is wrapped under `"untrusted"`.
+pub fn mcp_format_device_detail(reg: wrath_traits.TraitRegistry, device: IndexedDevice) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    mc_write_device_fields(mut w, device)
+    w.key("schemas")
+    w.begin_object()
+    let seen = std.BTreeSet.new<str>()
+    for i in 0u64..device.traits.len() {
+        let tag = device.traits[i]
+        if seen.insert(tag.clone()) {
+            if wrath_traits.registry_get(reg, tag) is .Some(spec) {
+                let raw = wrath_traits.emit_trait_schema_json(spec)
+                mc_write_compact_raw_field(mut w, tag, raw)
+            }
+        }
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

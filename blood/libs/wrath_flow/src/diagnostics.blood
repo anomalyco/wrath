@@ -1,0 +1,426 @@
+namespace wrath_flow
+
+priv const FL_REDACTED: str = "[REDACTED]"
+
+/// Classifies a single liveness age against stale and offline thresholds.
+priv fn fl_status_for_age(age: i64, stale_after_ns: i64, offline_after_ns: i64) -> LivenessStatus {
+    if age >= offline_after_ns {
+        LivenessStatus.Offline
+    } else if age >= stale_after_ns {
+        LivenessStatus.Stale
+    } else {
+        LivenessStatus.Online
+    }
+}
+
+/// Returns true if byte is an RFC 3986 unreserved URI character.
+priv fn fl_is_uri_unreserved(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+/// Encodes a 4-bit nibble as an uppercase or lowercase ASCII hex digit.
+priv fn fl_hex_digit(nibble: u8, upper: bool) -> u8 {
+    if nibble < 10u8 {
+        48u8 + nibble
+    } else if upper {
+        55u8 + nibble
+    } else {
+        87u8 + nibble
+    }
+}
+
+/// Percent-encodes bytes outside RFC 3986 unreserved set using upper or lowercase hex escapes.
+priv fn fl_percent_encode(s: str, upper: bool) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if fl_is_uri_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(fl_hex_digit(b / 16u8, upper))
+            out.push_byte(fl_hex_digit(b & 15u8, upper))
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Expands caller-supplied secrets with JSON-escaped and percent-encoded variants when they differ.
+priv fn fl_expand_secrets(secrets: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(secrets.len())
+    for s in secrets {
+        if s.len() == 0u64 {
+            continue
+        }
+        out.push(s.clone())
+        let json_enc: str = std.json.encode<str>(s)
+        if json_enc.len() >= 2u64 {
+            let end: u64 = json_enc.len() - 1u64
+            let inner: str = json_enc[1u64..end].clone()
+            if inner.len() > 0u64 && inner != s {
+                out.push(move inner)
+            }
+        }
+        let pct_hi: str = fl_percent_encode(s, true)
+        if pct_hi != s {
+            let pct_lo: str = fl_percent_encode(s, false)
+            let add_lo: bool = pct_lo != pct_hi
+            out.push(move pct_hi)
+            if add_lo {
+                out.push(move pct_lo)
+            }
+        }
+    }
+    out
+}
+
+/// Returns standard JSON object key names redacted via wrath_sdk.redact_json_fields.
+priv fn fl_json_sensitive_keys() -> Vec<str> {
+    [
+        "token",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "authorization",
+        "auth",
+    ]
+}
+
+/// Returns true if byte is an ASCII identifier character (alphanumeric or '_').
+priv fn fl_is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8
+}
+
+/// Returns true if byte terminates an embedded URL token in free-form diagnostic text.
+/// Preserves '[' and ']' so IPv6 literals and already-inserted "[REDACTED]" markers stay intact.
+priv fn fl_is_url_delim(b: u8) -> bool {
+    b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 34u8
+        || b == 39u8
+        || b == 60u8
+        || b == 62u8
+        || b == 40u8
+        || b == 41u8
+        || b == 123u8
+        || b == 125u8
+        || b == 44u8
+        || b == 59u8
+        || b == 92u8
+}
+
+/// Applies wrath_sdk.redact_url to each delimited token containing "://".
+priv fn fl_redact_urls_in_text(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        if fl_is_url_delim(s.byte(i)) {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        } else {
+            let start: u64 = i
+            while i < n && !fl_is_url_delim(s.byte(i)) {
+                i += 1u64
+            }
+            let tok: str = s[start..i].clone()
+            if std.text.contains(tok, "://") {
+                let clean: str = wrath_sdk.redact_url(tok)
+                out.push_str(clean)
+            } else {
+                out.push_str(tok)
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Returns true if s matches ASCII needle at pos, ignoring ASCII case.
+priv fn fl_matches_ascii_icase_at(s: str, pos: u64, needle: str) -> bool {
+    let nlen: u64 = needle.len()
+    if pos > s.len() || (s.len() - pos) < nlen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < nlen {
+        if std.text.ascii_lower(s.byte(pos + i)) != std.text.ascii_lower(needle.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the byte length of a sensitive "key=" prefix starting at pos (ASCII icase), or 0.
+/// Allows '_' immediately before the key so names like auth_token= and db_password= are matched.
+priv fn fl_match_secret_kv_len(s: str, pos: u64) -> u64 {
+    if pos > 0u64 && std.text.is_ascii_alnum(s.byte(pos - 1u64)) {
+        return 0u64
+    }
+    if fl_matches_ascii_icase_at(s, pos, "access_token=") {
+        13u64
+    } else if fl_matches_ascii_icase_at(s, pos, "refresh_token=") {
+        14u64
+    } else if fl_matches_ascii_icase_at(s, pos, "password=") {
+        9u64
+    } else if fl_matches_ascii_icase_at(s, pos, "api_key=") {
+        8u64
+    } else if fl_matches_ascii_icase_at(s, pos, "apikey=") {
+        7u64
+    } else if fl_matches_ascii_icase_at(s, pos, "secret=") {
+        7u64
+    } else if fl_matches_ascii_icase_at(s, pos, "token=") {
+        6u64
+    } else {
+        0u64
+    }
+}
+
+/// Returns true if byte ends an unquoted secret value token.
+priv fn fl_is_val_delim(b: u8) -> bool {
+    b == 32u8
+        || b == 9u8
+        || b == 10u8
+        || b == 13u8
+        || b == 38u8
+        || b == 59u8
+        || b == 44u8
+        || b == 34u8
+        || b == 39u8
+        || b == 41u8
+        || b == 93u8
+        || b == 125u8
+        || b == 62u8
+        || b == 35u8
+        || b == 92u8
+}
+
+/// Advances past an unquoted secret value (including an existing "[REDACTED]" marker).
+priv fn fl_skip_secret_value(s: str, start: u64) -> u64 {
+    let n: u64 = s.len()
+    let i: u64 = start
+    if std.text.matches_at(s, i, FL_REDACTED) {
+        i += FL_REDACTED.len()
+    }
+    while i < n && !fl_is_val_delim(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+/// Redacts "Bearer <token>" and sensitive "key=<value>" patterns (ASCII case-insensitive).
+priv fn fl_redact_patterns(s: str) -> str {
+    let n: u64 = s.len()
+    if n < 6u64 {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let at_boundary: bool = i == 0u64 || !fl_is_ident_byte(s.byte(i - 1u64))
+        if at_boundary
+            && (n - i) > 6u64
+            && fl_matches_ascii_icase_at(s, i, "bearer")
+            && (s.byte(i + 6u64) == 32u8 || s.byte(i + 6u64) == 9u8)
+        {
+            out.push_str("Bearer [REDACTED]")
+            i += 6u64
+            while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+                i += 1u64
+            }
+            i = fl_skip_secret_value(s, i)
+        } else {
+            let at_kv_boundary: bool = i == 0u64 || !std.text.is_ascii_alnum(s.byte(i - 1u64))
+            let kv_len: u64 = if at_kv_boundary { fl_match_secret_kv_len(s, i) } else { 0u64 }
+            if kv_len > 0u64 {
+                let k: u64 = 0u64
+                while k < kv_len {
+                    out.push_byte(s.byte(i + k))
+                    k += 1u64
+                }
+                i += kv_len
+                if i < n && (s.byte(i) == 34u8 || s.byte(i) == 39u8) {
+                    let q: u8 = s.byte(i)
+                    out.push_byte(q)
+                    out.push_str(FL_REDACTED)
+                    i += 1u64
+                    while i < n {
+                        let c: u8 = s.byte(i)
+                        if c == 10u8 || c == 13u8 {
+                            break
+                        }
+                        if q == 34u8 && c == 92u8 && (i + 1u64) < n {
+                            i += 2u64
+                            continue
+                        }
+                        if c == q {
+                            out.push_byte(q)
+                            i += 1u64
+                            break
+                        }
+                        i += 1u64
+                    }
+                } else if (i + 1u64) < n && s.byte(i) == 92u8 && s.byte(i + 1u64) == 34u8 {
+                    out.push_byte(92u8)
+                    out.push_byte(34u8)
+                    out.push_str(FL_REDACTED)
+                    i += 2u64
+                    while i < n {
+                        let c: u8 = s.byte(i)
+                        if c == 10u8 || c == 13u8 || c == 34u8 {
+                            break
+                        }
+                        if c == 92u8 && (i + 1u64) < n && s.byte(i + 1u64) == 34u8 {
+                            out.push_byte(92u8)
+                            out.push_byte(34u8)
+                            i += 2u64
+                            break
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    out.push_str(FL_REDACTED)
+                    i = fl_skip_secret_value(s, i)
+                }
+            } else {
+                out.push_byte(s.byte(i))
+                i += 1u64
+            }
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Redacts explicit secrets (raw, JSON-escaped, percent-encoded), JSON/URL credentials, and auth patterns.
+priv fn fl_redact_diag_text(text: str, expanded_secrets: Vec<str>, json_keys: Vec<str>) -> str {
+    let s1: str = wrath_sdk.redact_text(text, expanded_secrets)
+    let trimmed: str = std.text.trim_start(s1)
+    let s2: str = if trimmed.len() > 0u64 && (trimmed.byte(0u64) == 123u8 || trimmed.byte(0u64) == 91u8) {
+        wrath_sdk.redact_json_fields(s1, json_keys)
+    } else {
+        move s1
+    }
+    let s3: str = if std.text.contains(s2, "://") {
+        fl_redact_urls_in_text(s2)
+    } else {
+        move s2
+    }
+    fl_redact_patterns(s3)
+}
+
+/// Returns the path of the oldest liveness record (tie-broken lexicographically by path).
+priv fn fl_find_oldest_liveness(liveness: std.BTreeMap<str, ThingLiveness>) -> Option<str> {
+    let entries: Vec<(str, ThingLiveness)> = liveness.entries_cloned()
+    if entries.is_empty() {
+        return Option<str>.None
+    }
+    let best_path: str = entries[0].0.clone()
+    let best_ts: i64 = entries[0].1.last_seen_ns
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let ts: i64 = entries[i].1.last_seen_ns
+        if ts < best_ts || (ts == best_ts && (std.text.cmp(entries[i].0, best_path) is Ordering.Less)) {
+            best_ts = ts
+            best_path = entries[i].0.clone()
+        }
+        i += 1u64
+    }
+    Option<str>.Some(move best_path)
+}
+
+/// Records that path emitted an event at now_ns and marks it Online.
+/// Enforces state.max_liveness by evicting the oldest entry (tie-broken by path) on new insertions.
+pub fn liveness_record_seen(mut state: FlowState, path: str, now_ns: i64) {
+    if state.max_liveness == 0u64 {
+        state.liveness.clear()
+        return
+    }
+    if !state.liveness.contains(path) {
+        while state.liveness.len() >= state.max_liveness {
+            match fl_find_oldest_liveness(state.liveness) {
+                .Some(victim) => {
+                    let _ = state.liveness.remove(victim)
+                }
+                .None => break
+            }
+        }
+    }
+    let rec: ThingLiveness = ThingLiveness {
+        path: path.clone()
+        last_seen_ns: now_ns
+        status: LivenessStatus.Online
+    }
+    let key: str = path.clone()
+    state.liveness.insert(move key, move rec)
+}
+
+/// Classifies all tracked things against now_ns and returns updated records sorted by path.
+pub fn liveness_classify(mut state: FlowState, now_ns: i64) -> Vec<ThingLiveness> {
+    let keys: Vec<str> = state.liveness.keys_cloned()
+    let out: Vec<ThingLiveness> = Vec.with_capacity<ThingLiveness>(keys.len())
+    for key in keys {
+        let rec: ThingLiveness = match state.liveness.get_cloned(key) {
+            .Some(r) => r
+            .None => continue
+        }
+        let age: i64 = now_ns.saturating_sub(rec.last_seen_ns)
+        let status: LivenessStatus = fl_status_for_age(age, state.stale_after_ns, state.offline_after_ns)
+        let updated: ThingLiveness = ThingLiveness {
+            path: rec.path.clone()
+            last_seen_ns: rec.last_seen_ns
+            status: status
+        }
+        out.push(updated.clone())
+        if status != rec.status {
+            let k: str = key.clone()
+            state.liveness.insert(move k, move updated)
+        }
+    }
+    out
+}
+
+/// Builds a redacted DiagBundle scrubbing secrets and credential patterns from both keys and values.
+pub fn build_diagnostics(
+    state: FlowState,
+    now_ns: i64,
+    entries: Vec<DiagEntry>,
+    secrets: Vec<str>,
+) -> DiagBundle {
+    let expanded_secrets: Vec<str> = fl_expand_secrets(secrets)
+    let json_keys: Vec<str> = fl_json_sensitive_keys()
+    let redacted: Vec<DiagEntry> = Vec.with_capacity<DiagEntry>(entries.len())
+    for entry in entries {
+        redacted.push(DiagEntry {
+            key: fl_redact_diag_text(entry.key, expanded_secrets, json_keys)
+            value: fl_redact_diag_text(entry.value, expanded_secrets, json_keys)
+        })
+    }
+
+    let lv_entries: Vec<(str, ThingLiveness)> = state.liveness.entries_cloned()
+    let liveness: Vec<ThingLiveness> = Vec.with_capacity<ThingLiveness>(lv_entries.len())
+    for lv in lv_entries {
+        let age: i64 = now_ns.saturating_sub(lv.1.last_seen_ns)
+        let status: LivenessStatus = fl_status_for_age(age, state.stale_after_ns, state.offline_after_ns)
+        liveness.push(ThingLiveness {
+            path: lv.1.path.clone()
+            last_seen_ns: lv.1.last_seen_ns
+            status: status
+        })
+    }
+
+    DiagBundle {
+        generated_at_ns: now_ns
+        rule_count: state.rules.len()
+        scene_count: state.scenes.len()
+        liveness: move liveness
+        entries: move redacted
+    }
+}

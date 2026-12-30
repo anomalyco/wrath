@@ -1,0 +1,324 @@
+namespace wrath_core
+
+priv const KG_DEFAULT_WINDOW_NS: i64 = 60000000000i64
+
+/// Returns true when an optional expiry timestamp has elapsed at or before now_ns.
+priv fn kg_is_expired(expires_at_ns: Option<i64>, now_ns: i64) -> bool {
+    if expires_at_ns is .Some(exp) {
+        exp <= now_ns
+    } else {
+        false
+    }
+}
+
+/// Removes all root grants and their transitive descendants, returning sorted unique IDs.
+priv fn kg_revoke_roots(mut grants: GrantState, move roots: std.BTreeSet<Uuid128>) -> Vec<Uuid128> {
+    let to_remove: std.BTreeSet<Uuid128> = move roots
+    let changed = true
+    while changed {
+        changed = false
+        grants.by_id.for_each(|id: Uuid128, g: Grant| {
+            if !to_remove.contains(id) {
+                if g.parent_grant is .Some(pid) {
+                    if to_remove.contains(pid) {
+                        let _ = to_remove.insert(id)
+                        changed = true
+                    }
+                }
+            }
+        })
+    }
+    let affected: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let removed: Vec<Uuid128> = to_remove.to_vec_cloned()
+    for id in removed {
+        if grants.by_id.get_cloned(id) is .Some(g) {
+            let _ = affected.insert(g.principal_id.clone())
+        }
+        let _ = grants.by_id.remove(id)
+    }
+    let affected_list: Vec<str> = affected.to_vec_cloned()
+    for p in affected_list {
+        let _ = grant_bump_epoch(mut grants, p)
+    }
+    removed
+}
+
+/// Returns the current GrantEpoch for principal_id (1 if never bumped, matching Rust KernelGrantState).
+pub fn grant_current_epoch(grants: GrantState, principal_id: str) -> u64 {
+    grants.epochs.get_cloned(principal_id) ?? 1u64
+}
+
+/// Advances principal_id's GrantEpoch to the next global monotonic value (Invariant 10).
+pub fn grant_bump_epoch(mut grants: GrantState, principal_id: str) -> u64 {
+    let next = std.u64.saturating_add(grants.global_epoch, 1u64)
+    grants.global_epoch = next
+    let _ = grants.epochs.insert(principal_id.clone(), next)
+    next
+}
+
+/// Validates expiry and monotonic attenuation of child against parent.
+priv fn kg_check_delegation(parent: Grant, parent_id: Uuid128, child: Grant, now_ns: i64) fails { CoreError } {
+    if kg_is_expired(parent.expires_at_ns, now_ns) {
+        fail .GrantExpired { grant_id: parent_id }
+    }
+    if kg_is_expired(child.expires_at_ns, now_ns) {
+        fail .GrantExpired { grant_id: child.id }
+    }
+    if child.parent_grant is .Some(pid) {
+        if pid != parent_id {
+            fail .GrantEscalation { detail: "child parent_grant does not match parent_id" }
+        }
+    }
+    match parent.effect {
+        GrantEffect.Deny => fail .GrantEscalation { detail: "cannot delegate from Deny grant" }
+        GrantEffect.Ask => {
+            if child.effect == GrantEffect.Allow {
+                fail .GrantEscalation { detail: "cannot widen Ask grant to Allow" }
+            }
+        }
+        GrantEffect.Allow => ()
+    }
+    if child.action != parent.action {
+        fail .GrantEscalation { detail: "cannot change delegated action" }
+    }
+    if !glob_is_subset(child.path, parent.path) {
+        fail .GrantEscalation { detail: "child path glob is not a subset of parent" }
+    }
+    if !schema_pattern_is_subset(child.schema, parent.schema) {
+        fail .GrantEscalation { detail: "child schema pattern is not a subset of parent" }
+    }
+    if parent.expires_at_ns is .Some(p_exp) {
+        match child.expires_at_ns {
+            .None => fail .GrantEscalation { detail: "child must set expires_at_ns" }
+            .Some(c_exp) => {
+                if c_exp > p_exp {
+                    fail .GrantEscalation { detail: "child expires_at_ns exceeds parent" }
+                }
+            }
+        }
+    }
+    if parent.constraints.deny_tainted && !child.constraints.deny_tainted {
+        fail .GrantEscalation { detail: "child must preserve deny_tainted" }
+    }
+    if parent.constraints.deny_tainted_llm && !child.constraints.deny_tainted_llm {
+        fail .GrantEscalation { detail: "child must preserve deny_tainted_llm" }
+    }
+    if parent.constraints.max_hops is .Some(p_hops) {
+        match child.constraints.max_hops {
+            .None => fail .GrantEscalation { detail: "child must set max_hops" }
+            .Some(c_hops) => {
+                if c_hops > p_hops {
+                    fail .GrantEscalation { detail: "child max_hops exceeds parent" }
+                }
+            }
+        }
+    }
+    if parent.constraints.max_per_window is .Some(p_max) {
+        match child.constraints.max_per_window {
+            .None => fail .GrantEscalation { detail: "child must set max_per_window" }
+            .Some(c_max) => {
+                if c_max > p_max {
+                    fail .GrantEscalation { detail: "child max_per_window exceeds parent" }
+                }
+            }
+        }
+    }
+    if parent.constraints.window_ns is .Some(p_win) {
+        match child.constraints.window_ns {
+            .None => fail .GrantEscalation { detail: "child must set window_ns" }
+            .Some(c_win) => {
+                if c_win < p_win {
+                    fail .GrantEscalation { detail: "child window_ns is shorter than parent" }
+                }
+            }
+        }
+    } else if parent.constraints.max_per_window is .Some(_) {
+        if child.constraints.window_ns is .Some(c_win) && c_win < KG_DEFAULT_WINDOW_NS {
+            fail .GrantEscalation { detail: "child window_ns is shorter than default window" }
+        }
+    }
+    if parent.constraints.payload_hash_hex is .Some(p_hash) {
+        match child.constraints.payload_hash_hex {
+            .None => fail .GrantEscalation { detail: "child must preserve payload_hash_hex" }
+            .Some(c_hash) => {
+                if c_hash != p_hash {
+                    fail .GrantEscalation { detail: "child payload_hash_hex differs from parent" }
+                }
+            }
+        }
+    }
+}
+
+/// Creates an empty GrantState.
+pub fn grant_state_new() -> GrantState {
+    GrantState {
+        by_id: std.BTreeMap.new<Uuid128, Grant>()
+        epochs: std.BTreeMap.new<str, u64>()
+        global_epoch: 1u64
+    }
+}
+
+/// Inserts a new grant, rejecting duplicate IDs and already-expired grants.
+pub fn grant_add(mut grants: GrantState, move grant: Grant, now_ns: i64) fails { CoreError } {
+    let grant_id = grant.id
+    if grants.by_id.contains(grant_id) {
+        fail .DuplicateGrant { grant_id: grant_id }
+    }
+    if kg_is_expired(grant.expires_at_ns, now_ns) {
+        fail .GrantExpired { grant_id: grant_id }
+    }
+    grants.by_id.insert(grant_id, move grant)
+}
+
+/// Revokes a grant and all transitively delegated descendants, returning revoked IDs.
+pub fn grant_revoke(mut grants: GrantState, grant_id: Uuid128) -> Vec<Uuid128> fails { CoreError } {
+    if !grants.by_id.contains(grant_id) {
+        fail .GrantNotFound { grant_id: grant_id }
+    }
+    let roots: std.BTreeSet<Uuid128> = std.BTreeSet.new<Uuid128>()
+    let _ = roots.insert(grant_id)
+    kg_revoke_roots(mut grants, move roots)
+}
+
+/// Revokes all grants issued to principal_id and their descendants.
+/// Always advances principal_id's epoch even when it currently holds zero grants.
+pub fn grant_revoke_all_for(mut grants: GrantState, principal_id: str) -> Vec<Uuid128> {
+    let roots: std.BTreeSet<Uuid128> = std.BTreeSet.new<Uuid128>()
+    grants.by_id.for_each(|id: Uuid128, g: Grant| {
+        if g.principal_id == principal_id {
+            let _ = roots.insert(id)
+        }
+    })
+    let removed = kg_revoke_roots(mut grants, move roots)
+    if removed.is_empty() {
+        let _ = grant_bump_epoch(mut grants, principal_id)
+    }
+    removed
+}
+
+/// Inserts an active Deny grant and revokes conflicting Allow/Ask grants subsumed by it.
+/// Rejects already-expired Deny grants so they never revoke live grants.
+pub fn grant_add_revoking_deny(mut grants: GrantState, move deny: Grant, now_ns: i64) -> Vec<Uuid128> fails { CoreError } {
+    if deny.effect != GrantEffect.Deny {
+        fail .GrantEscalation { detail: "revoking deny requires Deny effect" }
+    }
+    let deny_id = deny.id
+    if grants.by_id.contains(deny_id) {
+        fail .DuplicateGrant { grant_id: deny_id }
+    }
+    if kg_is_expired(deny.expires_at_ns, now_ns) {
+        fail .GrantExpired { grant_id: deny_id }
+    }
+    let roots: std.BTreeSet<Uuid128> = std.BTreeSet.new<Uuid128>()
+    grants.by_id.for_each(|id: Uuid128, g: Grant| {
+        if g.effect != GrantEffect.Deny
+            && g.principal_id == deny.principal_id
+            && g.action == deny.action
+            && glob_is_subset(g.path, deny.path)
+            && schema_pattern_is_subset(g.schema, deny.schema)
+        {
+            let _ = roots.insert(id)
+        }
+    })
+    let deny_principal = deny.principal_id.clone()
+    let removed = kg_revoke_roots(mut grants, move roots)
+    grants.by_id.insert(deny_id, move deny)
+    if removed.is_empty() {
+        let _ = grant_bump_epoch(mut grants, deny_principal)
+    }
+    removed
+}
+
+/// Inserts a delegated child grant after verifying monotonic attenuation against parent_id.
+pub fn grant_delegate(mut grants: GrantState, parent_id: Uuid128, move child: Grant, now_ns: i64) fails { CoreError } {
+    if child.issued_by.len() == 0u64 {
+        fail .GrantEscalation { detail: "child issued_by must not be empty" }
+    }
+    if grants.by_id.get_view(parent_id) is .Some(parent) {
+        kg_check_delegation(parent, parent_id, child, now_ns)?
+    } else {
+        fail .GrantNotFound { grant_id: parent_id }
+    }
+    let child_id = child.id
+    if grants.by_id.contains(child_id) {
+        fail .DuplicateGrant { grant_id: child_id }
+    }
+    let delegated = move child
+    delegated.parent_grant = .Some(parent_id)
+    grants.by_id.insert(child_id, move delegated)
+}
+
+/// Returns schema pattern specificity rank (Exact > Family > Prefix > Any).
+priv fn kg_schema_specificity(pattern: SchemaPattern) -> u8 {
+    match pattern {
+        SchemaPattern.Exact { .. } => 3u8
+        SchemaPattern.Family { .. } => 2u8
+        SchemaPattern.Prefix { .. } => 1u8
+        SchemaPattern.Any => 0u8
+    }
+}
+
+/// Evaluates effective permission (monotone Deny wins; exact-path beats wildcard for Allow vs Ask,
+/// tie-breaking by schema specificity then Ask > Allow; default Deny).
+pub fn grant_evaluate(
+    grants: GrantState,
+    principal_id: str,
+    action: BusAction,
+    path: ThingPath,
+    schema: SchemaName,
+    taint: Taint,
+    now_ns: i64,
+) -> GrantEffect {
+    let saw_deny = false
+    let saw_exact_ask = false
+    let saw_exact_allow = false
+    let best_exact_ask_schema: u8 = 0u8
+    let best_exact_allow_schema: u8 = 0u8
+    let saw_ask = false
+    let saw_allow = false
+    grants.by_id.for_each(|_id: Uuid128, g: Grant| {
+        if !saw_deny
+            && !kg_is_expired(g.expires_at_ns, now_ns)
+            && g.principal_id == principal_id
+            && g.action == action
+            && glob_matches(g.path, path)
+            && schema_pattern_matches(g.schema, schema)
+        {
+            if g.effect == GrantEffect.Deny {
+                saw_deny = true
+            } else if !(g.constraints.deny_tainted && taint != Taint.Clean)
+                && !(g.constraints.deny_tainted_llm && taint == Taint.ExternalUntrusted)
+            {
+                let is_exact_path = !std.text.contains(g.path.raw, "*") && g.path.raw == path.raw
+                let s_rank = kg_schema_specificity(g.schema)
+                if g.effect == GrantEffect.Ask {
+                    saw_ask = true
+                    if is_exact_path {
+                        if !saw_exact_ask || s_rank > best_exact_ask_schema {
+                            best_exact_ask_schema = s_rank
+                        }
+                        saw_exact_ask = true
+                    }
+                } else {
+                    saw_allow = true
+                    if is_exact_path {
+                        if !saw_exact_allow || s_rank > best_exact_allow_schema {
+                            best_exact_allow_schema = s_rank
+                        }
+                        saw_exact_allow = true
+                    }
+                }
+            }
+        }
+    })
+    if saw_deny { return GrantEffect.Deny }
+    if saw_exact_ask || saw_exact_allow {
+        if saw_exact_allow && (!saw_exact_ask || best_exact_allow_schema > best_exact_ask_schema) {
+            return GrantEffect.Allow
+        }
+        return GrantEffect.Ask
+    }
+    if saw_ask { return GrantEffect.Ask }
+    if saw_allow { return GrantEffect.Allow }
+    GrantEffect.Deny
+}

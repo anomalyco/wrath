@@ -1,0 +1,1030 @@
+namespace wrath_adapters
+
+priv const ADSC_ADAPTER_ID: str = "discovery"
+priv const ADSC_DISPLAY_NAME: str = "Local discovery (mDNS/SSDP)"
+priv const ADSC_DEVICE_PATH: str = "/services/discovery"
+priv const ADSC_SIGHTING_SCHEMA: str = "discovery.sighting@1"
+priv const ADSC_TIMER_SCAN: str = "scan"
+priv const ADSC_SCAN_INTERVAL_MS: u64 = 60000u64
+priv const ADSC_SSDP_ADDR: str = "239.255.255.250"
+priv const ADSC_SSDP_PORT: u16 = 1900u16
+priv const ADSC_MDNS_ADDR: str = "224.0.0.251"
+priv const ADSC_MDNS_PORT: u16 = 5353u16
+priv const ADSC_MAX_SEEN_KEYS: u64 = 256u64
+priv const ADSC_MAX_HEADERS: u64 = 64u64
+priv const ADSC_MAX_SLUG_BYTES: u64 = 64u64
+priv const ADSC_MAX_DATAGRAM_BYTES: u64 = 16384u64
+priv const ADSC_DNS_HEADER_LEN: u64 = 12u64
+priv const ADSC_MAX_DNS_JUMPS: u64 = 16u64
+priv const ADSC_MAX_DNS_NAME_LEN: u64 = 255u64
+priv const ADSC_MAX_DNS_RECORDS: u64 = 256u64
+priv const ADSC_DNS_TYPE_A: u16 = 1u16
+priv const ADSC_DNS_TYPE_PTR: u16 = 12u16
+priv const ADSC_DNS_TYPE_TXT: u16 = 16u16
+priv const ADSC_DNS_TYPE_AAAA: u16 = 28u16
+priv const ADSC_DNS_TYPE_SRV: u16 = 33u16
+priv const ADSC_DNS_CLASS_IN: u16 = 1u16
+
+priv struct AdscHostPort {
+    pub host: str
+    pub port: u16
+}
+
+priv struct AdscDnsName {
+    pub name: str
+    pub next_pos: u64
+}
+
+/// Wire payload emitted for discovery.sighting@1 (superset of DiscoverySighting with identifier).
+@derive(Eq, Show, std.Json)
+priv struct AdscSightingPayload {
+    pub protocol: str
+    pub identifier: str
+    pub instance_id: str
+    pub service_type: str
+    pub host: str
+    pub port: u16
+    pub location: Option<str>
+    pub txt: Vec<wrath_traits.KeyValue>
+}
+
+/// Builds a declarative boolean toggle FormField for discovery settings.
+priv fn adsc_toggle_field(key: str, label: str, help: str) -> wrath_traits.FormField {
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: wrath_traits.FormFieldKind.Toggle
+        required: false
+        default_json: Option<str>.Some("true")
+        bounds: Option<wrath_traits.Bounds>.None
+        ip_only: false
+        options: Vec.new<wrath_traits.SelectOption>()
+        only_when: Vec.new<wrath_traits.OnlyWhen>()
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: help.clone()
+    }
+}
+
+/// Last-key-wins lookup for an optional boolean field inside a JSON object.
+priv fn adsc_obj_get_bool(
+    obj: std.json.Value,
+    key: str,
+    fallback: bool,
+) -> bool fails { AdapterError } {
+    let found: Option<bool> = Option<bool>.None
+    match obj {
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0u64..n {
+                if keys.get(i) == key {
+                    match values.get(i) {
+                        .Bool { value } => {
+                            found = Option<bool>.Some(value)
+                        }
+                        .Null => {
+                            found = Option<bool>.None
+                        }
+                        .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => {
+                            fail AdapterError.InvalidSettings {
+                                detail: "discovery boolean setting must be true or false"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail AdapterError.InvalidSettings { detail: "settings_json must be a JSON object" }
+        }
+    }
+    match found {
+        Option.Some(v) => v
+        Option.None => fallback
+    }
+}
+
+/// Encodes a standard SSDP M-SEARCH multicast discovery probe.
+priv fn adsc_encode_ssdp_probe() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(112u64)
+    b.push_str("M-SEARCH * HTTP/1.1\r\n")
+    b.push_str("HOST: 239.255.255.250:1900\r\n")
+    b.push_str("MAN: \"ssdp:discover\"\r\n")
+    b.push_str("MX: 3\r\n")
+    b.push_str("ST: ssdp:all\r\n\r\n")
+    b.into_vec()
+}
+
+/// Appends one DNS wire-format length-prefixed ASCII label.
+priv fn adsc_push_dns_label(mut b: std.bytes.Bytes, label: str) {
+    b.push_byte(label.len().to_u8())
+    b.push_str(label)
+}
+
+/// Encodes an RFC 6762/6763 mDNS PTR query for `_services._dns-sd._udp.local`.
+priv fn adsc_encode_mdns_probe() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    // Header: ID=0, FLAGS=0 (query), QDCOUNT=1, ANCOUNT=0, NSCOUNT=0, ARCOUNT=0.
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    adsc_push_dns_label(mut b, "_services")
+    adsc_push_dns_label(mut b, "_dns-sd")
+    adsc_push_dns_label(mut b, "_udp")
+    adsc_push_dns_label(mut b, "local")
+    b.push_byte(0u8)
+    b.push_u16_be(ADSC_DNS_TYPE_PTR)
+    b.push_u16_be(ADSC_DNS_CLASS_IN)
+    b.into_vec()
+}
+
+/// Appends outbound multicast discovery probe effects for enabled protocols.
+priv fn adsc_push_probes(mdns_enabled: bool, ssdp_enabled: bool, mut effects: Vec<AdapterEffect>) {
+    if ssdp_enabled {
+        let ssdp_probe: Vec<u8> = adsc_encode_ssdp_probe()
+        effects.push(AdapterEffect.UdpSend {
+            dst_addr: ADSC_SSDP_ADDR.clone()
+            dst_port: ADSC_SSDP_PORT
+            data: move ssdp_probe
+        })
+    }
+    if mdns_enabled {
+        let mdns_probe: Vec<u8> = adsc_encode_mdns_probe()
+        effects.push(AdapterEffect.UdpSend {
+            dst_addr: ADSC_MDNS_ADDR.clone()
+            dst_port: ADSC_MDNS_PORT
+            data: move mdns_probe
+        })
+    }
+}
+
+/// Returns true if `s` contains an ASCII NUL byte.
+priv fn adsc_contains_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a strict non-empty unsigned ASCII decimal TCP/UDP port number in 1..=65535.
+priv fn adsc_parse_port(raw: str) -> Option<u16> {
+    if raw.len() == 0u64 || raw.len() > 5u64 {
+        return Option<u16>.None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option<u16>.None
+        }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        if acc > 65535u32 {
+            return Option<u16>.None
+        }
+    }
+    if acc == 0u32 {
+        return Option<u16>.None
+    }
+    Option<u16>.Some(acc.to_u16())
+}
+
+/// Extracts host and port (applying default 80/443) from an http(s):// LOCATION URL.
+priv fn adsc_parse_location_host_port(raw_url: str) -> Option<AdscHostPort> {
+    let url: str = std.text.trim(raw_url)
+    let n: u64 = url.len()
+    let default_port: u16 = 0u16
+    let auth_start: u64 = 0u64
+    if n >= 7u64 && std.text.eq_ignore_ascii_case(url[0u64..7u64].clone(), "http://") {
+        default_port = 80u16
+        auth_start = 7u64
+    } else if n >= 8u64 && std.text.eq_ignore_ascii_case(url[0u64..8u64].clone(), "https://") {
+        default_port = 443u16
+        auth_start = 8u64
+    } else {
+        return Option<AdscHostPort>.None
+    }
+
+    let auth_end: u64 = auth_start
+    while auth_end < n {
+        let b: u8 = url.byte(auth_end)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            break
+        }
+        auth_end += 1u64
+    }
+    if auth_end <= auth_start {
+        return Option<AdscHostPort>.None
+    }
+
+    // Strip any userinfo component before the last '@' in authority.
+    let host_start: u64 = auth_start
+    for i in auth_start..auth_end {
+        if url.byte(i) == 64u8 {
+            host_start = i + 1u64
+        }
+    }
+    if host_start >= auth_end {
+        return Option<AdscHostPort>.None
+    }
+
+    if url.byte(host_start) == 91u8 {
+        // Bracketed IPv6 literal: [::1] or [::1]:8080.
+        let close_pos: Option<u64> = Option<u64>.None
+        let after_bracket: u64 = host_start + 1u64
+        for i in after_bracket..auth_end {
+            if url.byte(i) == 93u8 {
+                close_pos = Option<u64>.Some(i)
+                break
+            }
+        }
+        match close_pos {
+            Option.None => Option<AdscHostPort>.None
+            Option.Some(cp) => {
+                if cp <= host_start + 1u64 {
+                    return Option<AdscHostPort>.None
+                }
+                let host: str = url[(host_start + 1u64)..cp].clone()
+                if cp + 1u64 == auth_end {
+                    Option<AdscHostPort>.Some(AdscHostPort { host: move host, port: default_port })
+                } else if url.byte(cp + 1u64) == 58u8 {
+                    match adsc_parse_port(url[(cp + 2u64)..auth_end].clone()) {
+                        Option.Some(p) => Option<AdscHostPort>.Some(AdscHostPort {
+                            host: move host
+                            port: p
+                        })
+                        Option.None => Option<AdscHostPort>.None
+                    }
+                } else {
+                    Option<AdscHostPort>.None
+                }
+            }
+        }
+    } else {
+        let colon_pos: Option<u64> = Option<u64>.None
+        for i in host_start..auth_end {
+            if url.byte(i) == 58u8 {
+                colon_pos = Option<u64>.Some(i)
+                break
+            }
+        }
+        match colon_pos {
+            Option.Some(cp) => {
+                if cp <= host_start {
+                    return Option<AdscHostPort>.None
+                }
+                let host: str = url[host_start..cp].clone()
+                match adsc_parse_port(url[(cp + 1u64)..auth_end].clone()) {
+                    Option.Some(p) => Option<AdscHostPort>.Some(AdscHostPort {
+                        host: move host
+                        port: p
+                    })
+                    Option.None => Option<AdscHostPort>.None
+                }
+            }
+            Option.None => {
+                let host: str = url[host_start..auth_end].clone()
+                Option<AdscHostPort>.Some(AdscHostPort { host: move host, port: default_port })
+            }
+        }
+    }
+}
+
+/// Decodes a byte slice sub-range into a UTF-8 string using lossy replacement.
+priv fn adsc_slice_to_str_lossy(raw: [u8], start: u64, end: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(raw[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Returns true if `raw` begins with an ASCII prefix of `prefix`.
+priv fn adsc_bytes_starts_with_ascii(raw: [u8], prefix: str) -> bool {
+    let plen: u64 = prefix.len()
+    if raw.len() < plen {
+        return false
+    }
+    for i in 0u64..plen {
+        if raw[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if a UDP payload starts with an SSDP HTTP-over-UDP start line.
+priv fn adsc_looks_like_ssdp(raw: [u8]) -> bool {
+    adsc_bytes_starts_with_ascii(raw, "NOTIFY ")
+        || adsc_bytes_starts_with_ascii(raw, "HTTP/1.")
+        || adsc_bytes_starts_with_ascii(raw, "M-SEARCH ")
+}
+
+/// Decodes a DNS wire-format domain name with strict inline bounds and compression-loop checks.
+/// Rejects header pointers (< 12), self/forward/cyclic pointers (ptr >= min_ptr), and chains > 16.
+priv fn adsc_dns_read_name(
+    data: [u8],
+    start: u64,
+    inline_end: u64,
+    initial_min_ptr: u64,
+) -> AdscDnsName fails { AdapterError } {
+    let n: u64 = data.len()
+    let bound_end: u64 = if inline_end < n { inline_end } else { n }
+    let pos: u64 = start
+    let next_pos: u64 = start
+    let jumped: bool = false
+    let jumps: u64 = 0u64
+    let min_ptr: u64 = initial_min_ptr
+    let wire_len: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: bool = false
+
+    while !done {
+        let limit: u64 = if jumped { n } else { bound_end }
+        if pos >= limit {
+            fail AdapterError.ProtocolError { detail: "truncated DNS name" }
+        }
+        let b: u8 = data[pos]
+        if b == 0u8 {
+            wire_len += 1u64
+            if wire_len > ADSC_MAX_DNS_NAME_LEN {
+                fail AdapterError.ProtocolError { detail: "DNS name exceeds 255 bytes" }
+            }
+            if !jumped {
+                next_pos = pos + 1u64
+            }
+            done = true
+        } else {
+            let tag: u8 = b & 0xC0u8
+            if tag == 0xC0u8 {
+                if pos + 1u64 >= limit {
+                    fail AdapterError.ProtocolError { detail: "truncated DNS compression pointer" }
+                }
+                jumps += 1u64
+                if jumps > ADSC_MAX_DNS_JUMPS {
+                    fail AdapterError.ProtocolError { detail: "DNS compression pointer chain too deep" }
+                }
+                let hi: u64 = (b & 0x3Fu8).to_u64()
+                let lo: u64 = data[pos + 1u64].to_u64()
+                let ptr: u64 = (hi << 8u64) | lo
+                if ptr < ADSC_DNS_HEADER_LEN {
+                    fail AdapterError.ProtocolError {
+                        detail: "DNS compression pointer targets header"
+                    }
+                }
+                if ptr >= n {
+                    fail AdapterError.ProtocolError {
+                        detail: "DNS compression pointer out of bounds"
+                    }
+                }
+                if ptr == pos || ptr >= min_ptr {
+                    fail AdapterError.ProtocolError {
+                        detail: "DNS compression pointer loop or non-prior target"
+                    }
+                }
+                if !jumped {
+                    next_pos = pos + 2u64
+                    jumped = true
+                }
+                min_ptr = ptr
+                pos = ptr
+            } else if tag == 0u8 {
+                let label_len: u64 = b.to_u64()
+                pos += 1u64
+                if label_len > limit - pos {
+                    fail AdapterError.ProtocolError { detail: "truncated DNS label" }
+                }
+                if wire_len + label_len + 2u64 > ADSC_MAX_DNS_NAME_LEN {
+                    fail AdapterError.ProtocolError { detail: "DNS name exceeds 255 bytes" }
+                }
+                if out.len() > 0u64 {
+                    out.push_byte(46u8)
+                }
+                for k in 0u64..label_len {
+                    out.push_byte(data[pos + k])
+                }
+                wire_len += 1u64 + label_len
+                pos += label_len
+            } else {
+                fail AdapterError.ProtocolError { detail: "invalid DNS label type bits" }
+            }
+        }
+    }
+
+    let name: str = out.into_str_lossy()
+    AdscDnsName { name: move name, next_pos: next_pos }
+}
+
+/// Formats 4 IPv4 octets starting at `at` as a dotted-quad string.
+priv fn adsc_format_ipv4(data: [u8], at: u64) -> str {
+    let out: str = std.text.with_capacity(16u64)
+    std.text.push_u64(mut out, data[at].to_u64())
+    out.push(".")
+    std.text.push_u64(mut out, data[at + 1u64].to_u64())
+    out.push(".")
+    std.text.push_u64(mut out, data[at + 2u64].to_u64())
+    out.push(".")
+    std.text.push_u64(mut out, data[at + 3u64].to_u64())
+    out
+}
+
+/// Derives the DNS-SD service type suffix after the first dot of an instance name.
+priv fn adsc_service_type_from_instance(instance_id: str) -> str {
+    for i in 0u64..instance_id.len() {
+        if instance_id.byte(i) == 46u8 && i + 1u64 < instance_id.len() {
+            return instance_id[(i + 1u64)..instance_id.len()].clone()
+        }
+    }
+    instance_id.clone()
+}
+
+/// Parses an RFC 6762/6763 binary mDNS response packet into a DiscoverySighting.
+/// Returns None for query packets or responses with no PTR/SRV records.
+priv fn adsc_parse_mdns_response(
+    data: [u8],
+    src_addr: str,
+) -> Option<DiscoverySighting> fails { AdapterError } {
+    let n: u64 = data.len()
+    if n < ADSC_DNS_HEADER_LEN {
+        fail AdapterError.ProtocolError { detail: "truncated mDNS header" }
+    }
+    if n > ADSC_MAX_DATAGRAM_BYTES {
+        fail AdapterError.ProtocolError { detail: "mDNS packet exceeds maximum datagram size" }
+    }
+    let flags: u16 = std.bytes.load_u16_be(data, 2u64)
+    if (flags & 0x8000u16) == 0u16 {
+        return Option<DiscoverySighting>.None
+    }
+    let qdcount: u64 = std.bytes.load_u16_be(data, 4u64).to_u64()
+    let ancount: u64 = std.bytes.load_u16_be(data, 6u64).to_u64()
+    let nscount: u64 = std.bytes.load_u16_be(data, 8u64).to_u64()
+    let arcount: u64 = std.bytes.load_u16_be(data, 10u64).to_u64()
+    let total_rrs: u64 = ancount + nscount + arcount
+    if qdcount > ADSC_MAX_DNS_RECORDS || total_rrs > ADSC_MAX_DNS_RECORDS {
+        fail AdapterError.ProtocolError { detail: "mDNS packet record count exceeds limit" }
+    }
+
+    let pos: u64 = ADSC_DNS_HEADER_LEN
+    for qi in 0u64..qdcount {
+        let _ = qi
+        let qn: AdscDnsName = adsc_dns_read_name(data, pos, n, pos)?
+        pos = qn.next_pos
+        if 4u64 > n - pos {
+            fail AdapterError.ProtocolError { detail: "truncated mDNS question" }
+        }
+        pos += 4u64
+    }
+
+    let ptr_service: str = ""
+    let ptr_instance: str = ""
+    let srv_instance: str = ""
+    let srv_host: str = ""
+    let srv_port: u16 = 0u16
+    let a_host: str = ""
+    let txt: Vec<wrath_traits.KeyValue> = Vec.new<wrath_traits.KeyValue>()
+    let has_txt: bool = false
+
+    for ri in 0u64..total_rrs {
+        let _ = ri
+        let rn: AdscDnsName = adsc_dns_read_name(data, pos, n, pos)?
+        pos = rn.next_pos
+        if 10u64 > n - pos {
+            fail AdapterError.ProtocolError { detail: "truncated mDNS resource record header" }
+        }
+        let rtype: u16 = std.bytes.load_u16_be(data, pos)
+        let rdlen: u64 = std.bytes.load_u16_be(data, pos + 8u64).to_u64()
+        pos += 10u64
+        if rdlen > n - pos {
+            fail AdapterError.ProtocolError { detail: "truncated mDNS resource record data" }
+        }
+        let rdata_start: u64 = pos
+        let rdata_end: u64 = pos + rdlen
+        pos = rdata_end
+
+        if rtype == ADSC_DNS_TYPE_PTR {
+            let target: AdscDnsName = adsc_dns_read_name(data, rdata_start, rdata_end, rdata_start)?
+            if target.next_pos != rdata_end {
+                fail AdapterError.ProtocolError { detail: "mDNS PTR target length does not match rdlength" }
+            }
+            if ptr_instance.len() == 0u64 {
+                ptr_service = rn.name.clone()
+                ptr_instance = target.name.clone()
+            }
+        } else if rtype == ADSC_DNS_TYPE_SRV {
+            if rdlen < 7u64 {
+                fail AdapterError.ProtocolError { detail: "truncated mDNS SRV record" }
+            }
+            let port: u16 = std.bytes.load_u16_be(data, rdata_start + 4u64)
+            let target: AdscDnsName = adsc_dns_read_name(data, rdata_start + 6u64, rdata_end, rdata_start)?
+            if target.next_pos != rdata_end {
+                fail AdapterError.ProtocolError { detail: "mDNS SRV target length does not match rdlength" }
+            }
+            if srv_instance.len() == 0u64 {
+                srv_instance = rn.name.clone()
+                srv_host = target.name.clone()
+                srv_port = port
+            }
+        } else if rtype == ADSC_DNS_TYPE_TXT {
+            let parsed_txt: Vec<wrath_traits.KeyValue> =
+                discovery_parse_mdns_txt(data[rdata_start..rdata_end])?
+            if !has_txt {
+                txt = move parsed_txt
+                has_txt = true
+            }
+        } else if rtype == ADSC_DNS_TYPE_A {
+            if rdlen != 4u64 {
+                fail AdapterError.ProtocolError { detail: "invalid mDNS A record length" }
+            }
+            if a_host.len() == 0u64 {
+                a_host = adsc_format_ipv4(data, rdata_start)
+            }
+        } else if rtype == ADSC_DNS_TYPE_AAAA {
+            if rdlen != 16u64 {
+                fail AdapterError.ProtocolError { detail: "invalid mDNS AAAA record length" }
+            }
+        }
+    }
+
+    if ptr_instance.len() == 0u64 && srv_instance.len() == 0u64 {
+        return Option<DiscoverySighting>.None
+    }
+
+    let instance_id: str = if ptr_instance.len() > 0u64 {
+        ptr_instance.clone()
+    } else {
+        srv_instance.clone()
+    }
+    let service_type: str = if ptr_service.len() > 0u64 {
+        ptr_service.clone()
+    } else {
+        adsc_service_type_from_instance(instance_id)
+    }
+    let host: str = if srv_host.len() > 0u64 {
+        srv_host.clone()
+    } else if a_host.len() > 0u64 {
+        a_host.clone()
+    } else {
+        std.text.trim(src_addr)
+    }
+
+    Option<DiscoverySighting>.Some(DiscoverySighting {
+        protocol: "mdns"
+        instance_id: move instance_id
+        service_type: move service_type
+        host: move host
+        port: srv_port
+        location: Option<str>.None
+        txt: move txt
+    })
+}
+
+/// Builds a bounded, canonical thing-path segment from arbitrary untrusted text.
+priv fn adsc_safe_segment(raw: str) -> str {
+    let slug: str = wrath_sdk.slugify_segment(raw, 45u8)
+    let cut: u64 = if slug.len() > ADSC_MAX_SLUG_BYTES {
+        ADSC_MAX_SLUG_BYTES
+    } else {
+        slug.len()
+    }
+    while cut > 0u64 && slug.byte(cut - 1u64) == 45u8 {
+        cut -= 1u64
+    }
+    if cut == 0u64 {
+        return "unknown"
+    }
+    slug[0u64..cut].clone()
+}
+
+/// Builds a deterministic deduplication key for a sighting.
+priv fn adsc_sighting_key(s: DiscoverySighting) -> str {
+    let cap: u64 = s.protocol.len() + s.instance_id.len() + s.service_type.len() + s.host.len() + 12u64
+    let out: str = std.text.with_capacity(cap)
+    out.push(s.protocol)
+    out.push("|")
+    out.push(s.instance_id)
+    out.push("|")
+    out.push(s.service_type)
+    out.push("|")
+    out.push(s.host)
+    out.push(":")
+    std.text.push_u64(mut out, s.port.to_u64())
+    out
+}
+
+/// Records a sighting in bounded `state.seen_keys` and emits an untrusted EmitFact if new.
+priv fn adsc_record_sighting(
+    mut state: DiscoveryState,
+    sighting: DiscoverySighting,
+    mut effects: Vec<AdapterEffect>,
+) {
+    let key: str = adsc_sighting_key(sighting)
+    for i in 0u64..state.seen_keys.len() {
+        if state.seen_keys[i] == key {
+            return
+        }
+    }
+    while state.seen_keys.len() >= ADSC_MAX_SEEN_KEYS {
+        let _ = state.seen_keys.try_remove(0u64)
+    }
+    state.seen_keys.push(move key)
+
+    let proto_seg: str = adsc_safe_segment(sighting.protocol)
+    let id_seg: str = adsc_safe_segment(sighting.instance_id)
+    let path: str = std.text.with_capacity(ADSC_DEVICE_PATH.len() + 2u64 + proto_seg.len() + id_seg.len())
+    path.push(ADSC_DEVICE_PATH)
+    path.push("/")
+    path.push(proto_seg)
+    path.push("/")
+    path.push(id_seg)
+
+    let loc_copy: Option<str> = match sighting.location {
+        Option.Some(l) => Option<str>.Some(l.clone())
+        Option.None => Option<str>.None
+    }
+    let txt_copy: Vec<wrath_traits.KeyValue> = Vec.with_capacity<wrath_traits.KeyValue>(sighting.txt.len())
+    for i in 0u64..sighting.txt.len() {
+        txt_copy.push(wrath_traits.KeyValue {
+            key: sighting.txt[i].key.clone()
+            value: sighting.txt[i].value.clone()
+        })
+    }
+    let payload: AdscSightingPayload = AdscSightingPayload {
+        protocol: sighting.protocol.clone()
+        identifier: sighting.instance_id.clone()
+        instance_id: sighting.instance_id.clone()
+        service_type: sighting.service_type.clone()
+        host: sighting.host.clone()
+        port: sighting.port
+        location: move loc_copy
+        txt: move txt_copy
+    }
+    let payload_json: str = std.json.encode<AdscSightingPayload>(payload)
+    effects.push(AdapterEffect.EmitFact {
+        path: move path
+        schema: ADSC_SIGHTING_SCHEMA.clone()
+        payload_json: move payload_json
+        untrusted: true
+    })
+}
+
+/// Returns declarative metadata for the mDNS/SSDP local discovery adapter.
+pub fn discovery_meta() -> AdapterMeta {
+    let fields: Vec<wrath_traits.FormField> = Vec.new<wrath_traits.FormField>()
+    fields.push(adsc_toggle_field(
+        "mdns_enabled",
+        "Enable mDNS",
+        "Listen for and query local RFC 6762/6763 mDNS/DNS-SD announcements.",
+    ))
+    fields.push(adsc_toggle_field(
+        "ssdp_enabled",
+        "Enable SSDP",
+        "Listen for and query local UPnP/SSDP multicast announcements.",
+    ))
+    AdapterMeta {
+        id: ADSC_ADAPTER_ID.clone()
+        display_name: ADSC_DISPLAY_NAME.clone()
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.LocalLan
+        schemas_emitted: [ADSC_SIGHTING_SCHEMA.clone()]
+        schemas_accepted: Vec.new<str>()
+        form_fields: move fields
+    }
+}
+
+/// Validates mDNS/SSDP enable flags and schedules initial multicast discovery probes.
+pub fn discovery_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let parsed: std.json.Value = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidSettings {
+            detail: "settings_json must be valid JSON"
+        }
+    }
+    let is_obj: bool = match parsed {
+        .Object { .. } => true
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false
+    }
+    if !is_obj {
+        fail AdapterError.InvalidSettings { detail: "settings_json must be a JSON object" }
+    }
+    let mdns_enabled: bool = adsc_obj_get_bool(parsed, "mdns_enabled", true)?
+    let ssdp_enabled: bool = adsc_obj_get_bool(parsed, "ssdp_enabled", true)?
+
+    let state: DiscoveryState = DiscoveryState {
+        mdns_enabled: mdns_enabled
+        ssdp_enabled: ssdp_enabled
+        seen_keys: Vec.new<str>()
+        last_scan_ns: now_ns
+        mounted: true
+    }
+
+    let effects: Vec<AdapterEffect> = Vec.new<AdapterEffect>()
+    effects.push(AdapterEffect.MountDevice {
+        path: ADSC_DEVICE_PATH.clone()
+        display_name: ADSC_DISPLAY_NAME.clone()
+        schemas_emitted: [ADSC_SIGHTING_SCHEMA.clone()]
+        schemas_accepted: Vec.new<str>()
+        safety: wrath_traits.SafetyClass.Standard
+    })
+    adsc_push_probes(mdns_enabled, ssdp_enabled, mut effects)
+    effects.push(AdapterEffect.ScheduleTimer {
+        timer_id: ADSC_TIMER_SCAN.clone()
+        delay_ms: ADSC_SCAN_INTERVAL_MS
+    })
+
+    let state_json: str = std.json.encode<DiscoveryState>(state)
+    AdapterOutput {
+        state_json: move state_json
+        effects: move effects
+    }
+}
+
+/// Advances discovery on UDP multicast datagrams and emits untrusted discovery.sighting@1 facts.
+pub fn discovery_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: DiscoveryState = try {
+        std.json.decode<DiscoveryState>(state_json)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidState {
+            detail: "corrupt discovery state_json"
+        }
+    }
+
+    let effects: Vec<AdapterEffect> = Vec.new<AdapterEffect>()
+    match input {
+        AdapterInput.Tick { .. } => {
+            if !state.mounted {
+                effects.push(AdapterEffect.MountDevice {
+                    path: ADSC_DEVICE_PATH.clone()
+                    display_name: ADSC_DISPLAY_NAME.clone()
+                    schemas_emitted: [ADSC_SIGHTING_SCHEMA.clone()]
+                    schemas_accepted: Vec.new<str>()
+                    safety: wrath_traits.SafetyClass.Standard
+                })
+                state.mounted = true
+            }
+            state.last_scan_ns = now_ns
+            adsc_push_probes(state.mdns_enabled, state.ssdp_enabled, mut effects)
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: ADSC_TIMER_SCAN.clone()
+                delay_ms: ADSC_SCAN_INTERVAL_MS
+            })
+        }
+        AdapterInput.UdpDatagram { src_addr, src_port, data } => {
+            let raw_view: [u8] = data.view_of()
+            if raw_view.len() > ADSC_MAX_DATAGRAM_BYTES {
+                fail AdapterError.ProtocolError { detail: "discovery datagram exceeds maximum size" }
+            }
+            if src_port == ADSC_SSDP_PORT || adsc_looks_like_ssdp(raw_view) {
+                if state.ssdp_enabled {
+                    let text: str = try {
+                        std.text.from_utf8_slice(raw_view)?
+                    } catch {
+                        std.Malformed { .. } => fail AdapterError.ProtocolError {
+                            detail: "SSDP datagram is not valid UTF-8"
+                        }
+                    }
+                    let trimmed_start: str = std.text.trim_start(text)
+                    if !std.text.starts_with(trimmed_start, "M-SEARCH ") {
+                        let sighting: DiscoverySighting = discovery_parse_ssdp(text, src_addr)?
+                        adsc_record_sighting(mut state, sighting, mut effects)
+                    }
+                }
+            } else if src_port == ADSC_MDNS_PORT {
+                if state.mdns_enabled {
+                    if adsc_parse_mdns_response(raw_view, src_addr)? is Option.Some(sighting) {
+                        adsc_record_sighting(mut state, sighting, mut effects)
+                    }
+                }
+            }
+        }
+        AdapterInput.Command { .. } => {
+            fail AdapterError.PolicyDenied { detail: "discovery adapter accepts no commands" }
+        }
+        AdapterInput.HttpReply { .. }
+        | AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.TcpData { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.MqttMessage { .. }
+        | AdapterInput.BusFact { .. } => {}
+    }
+
+    let next_state_json: str = std.json.encode<DiscoveryState>(state)
+    AdapterOutput {
+        state_json: move next_state_json
+        effects: move effects
+    }
+}
+
+/// Parses an SSDP HTTP/1.1 NOTIFY or 200 OK M-SEARCH response datagram into a DiscoverySighting.
+pub fn discovery_parse_ssdp(raw: str, src_addr: str) -> DiscoverySighting fails { AdapterError } {
+    let lines: Vec<str> = std.text.lines(raw)
+    if lines.len() == 0u64 {
+        fail AdapterError.ProtocolError { detail: "empty SSDP datagram" }
+    }
+    let start_line: str = std.text.trim(lines[0u64])
+    if start_line.len() == 0u64 {
+        fail AdapterError.ProtocolError { detail: "empty SSDP start line" }
+    }
+    if raw.len() > ADSC_MAX_DATAGRAM_BYTES {
+        fail AdapterError.ProtocolError { detail: "SSDP datagram exceeds maximum size" }
+    }
+    let is_notify: bool = std.text.starts_with(start_line, "NOTIFY * ") || start_line == "NOTIFY *"
+    let is_response: bool = start_line == "HTTP/1.1 200"
+        || std.text.starts_with(start_line, "HTTP/1.1 200 ")
+        || start_line == "HTTP/1.0 200"
+        || std.text.starts_with(start_line, "HTTP/1.0 200 ")
+    if !is_notify && !is_response {
+        fail AdapterError.ProtocolError { detail: "unsupported SSDP start line" }
+    }
+
+    let usn: Option<str> = Option<str>.None
+    let st: Option<str> = Option<str>.None
+    let nt: Option<str> = Option<str>.None
+    let nts: Option<str> = Option<str>.None
+    let location: Option<str> = Option<str>.None
+    let server: Option<str> = Option<str>.None
+    let cache_control: Option<str> = Option<str>.None
+    let header_count: u64 = 0u64
+
+    for i in 1u64..lines.len() {
+        let line: str = std.text.trim(lines[i])
+        if line.len() == 0u64 {
+            break
+        }
+        if header_count >= ADSC_MAX_HEADERS {
+            fail AdapterError.ProtocolError { detail: "too many SSDP headers" }
+        }
+        let colon_pos: Option<u64> = Option<u64>.None
+        for j in 0u64..line.len() {
+            if line.byte(j) == 58u8 {
+                colon_pos = Option<u64>.Some(j)
+                break
+            }
+        }
+        let cp: u64 = match colon_pos {
+            Option.Some(idx) => idx
+            Option.None => fail AdapterError.ProtocolError { detail: "malformed SSDP header line" }
+        }
+        let name: str = std.text.trim(line[0u64..cp])
+        let value: str = std.text.trim(line[(cp + 1u64)..line.len()])
+        if name.len() == 0u64 {
+            fail AdapterError.ProtocolError { detail: "empty SSDP header name" }
+        }
+        if adsc_contains_nul(name) || adsc_contains_nul(value) {
+            fail AdapterError.ProtocolError { detail: "NUL byte in SSDP header" }
+        }
+
+        if std.text.eq_ignore_ascii_case(name, "usn") {
+            usn = Option<str>.Some(value.clone())
+        } else if std.text.eq_ignore_ascii_case(name, "st") {
+            st = Option<str>.Some(value.clone())
+        } else if std.text.eq_ignore_ascii_case(name, "nt") {
+            nt = Option<str>.Some(value.clone())
+        } else if std.text.eq_ignore_ascii_case(name, "nts") {
+            nts = Option<str>.Some(value.clone())
+        } else if std.text.eq_ignore_ascii_case(name, "location") {
+            location = Option<str>.Some(value.clone())
+        } else if std.text.eq_ignore_ascii_case(name, "server") {
+            server = Option<str>.Some(value.clone())
+        } else if std.text.eq_ignore_ascii_case(name, "cache-control") {
+            cache_control = Option<str>.Some(value.clone())
+        }
+        header_count += 1u64
+    }
+
+    let instance_id: str = match usn {
+        Option.Some(v) => {
+            if v.len() == 0u64 {
+                fail AdapterError.ProtocolError { detail: "empty SSDP USN header" }
+            }
+            v.clone()
+        }
+        Option.None => fail AdapterError.ProtocolError { detail: "missing SSDP USN header" }
+    }
+
+    let primary_type: Option<str> = if is_notify { nt.clone() } else { st.clone() }
+    let fallback_type: Option<str> = if is_notify { st.clone() } else { nt.clone() }
+    let service_type: str = match primary_type {
+        Option.Some(v) => {
+            if v.len() > 0u64 {
+                v.clone()
+            } else {
+                match fallback_type {
+                    Option.Some(fv) => {
+                        if fv.len() == 0u64 {
+                            fail AdapterError.ProtocolError { detail: "empty SSDP ST/NT header" }
+                        }
+                        fv.clone()
+                    }
+                    Option.None => fail AdapterError.ProtocolError {
+                        detail: "missing SSDP ST/NT header"
+                    }
+                }
+            }
+        }
+        Option.None => match fallback_type {
+            Option.Some(fv) => {
+                if fv.len() == 0u64 {
+                    fail AdapterError.ProtocolError { detail: "empty SSDP ST/NT header" }
+                }
+                fv.clone()
+            }
+            Option.None => fail AdapterError.ProtocolError { detail: "missing SSDP ST/NT header" }
+        }
+    }
+
+    let final_location: Option<str> = match location {
+        Option.Some(loc) => {
+            if loc.len() == 0u64 {
+                Option<str>.None
+            } else {
+                Option<str>.Some(loc.clone())
+            }
+        }
+        Option.None => Option<str>.None
+    }
+
+    let host: str = std.text.trim(src_addr)
+    let port: u16 = 0u16
+    if final_location is Option.Some(loc) {
+        if adsc_parse_location_host_port(loc) is Option.Some(hp) {
+            host = hp.host.clone()
+            port = hp.port
+        }
+    }
+
+    let txt: Vec<wrath_traits.KeyValue> = Vec.new<wrath_traits.KeyValue>()
+    if server is Option.Some(sv) {
+        if sv.len() > 0u64 {
+            txt.push(wrath_traits.KeyValue { key: "server", value: sv.clone() })
+        }
+    }
+    if nts is Option.Some(nv) {
+        if nv.len() > 0u64 {
+            txt.push(wrath_traits.KeyValue { key: "nts", value: nv.clone() })
+        }
+    }
+    if cache_control is Option.Some(cv) {
+        if cv.len() > 0u64 {
+            txt.push(wrath_traits.KeyValue { key: "cache-control", value: cv.clone() })
+        }
+    }
+
+    DiscoverySighting {
+        protocol: "ssdp"
+        instance_id: move instance_id
+        service_type: move service_type
+        host: move host
+        port: port
+        location: move final_location
+        txt: move txt
+    }
+}
+
+/// Parses length-prefixed DNS/mDNS TXT record bytes into KeyValue pairs.
+pub fn discovery_parse_mdns_txt(raw: [u8]) -> Vec<wrath_traits.KeyValue> fails { AdapterError } {
+    let out: Vec<wrath_traits.KeyValue> = Vec.new<wrath_traits.KeyValue>()
+    let n: u64 = raw.len()
+    if n > ADSC_MAX_DATAGRAM_BYTES {
+        fail AdapterError.ProtocolError { detail: "mDNS TXT record exceeds maximum size" }
+    }
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let entry_len: u64 = raw[pos].to_u64()
+        pos += 1u64
+        if entry_len > n - pos {
+            fail AdapterError.ProtocolError { detail: "truncated mDNS TXT record" }
+        }
+        let end: u64 = pos + entry_len
+        if entry_len > 0u64 {
+            let eq_pos: Option<u64> = Option<u64>.None
+            for i in pos..end {
+                if raw[i] == 61u8 {
+                    eq_pos = Option<u64>.Some(i)
+                    break
+                }
+            }
+            match eq_pos {
+                Option.Some(ep) => {
+                    if ep > pos {
+                        let key: str = adsc_slice_to_str_lossy(raw, pos, ep)
+                        let value: str = adsc_slice_to_str_lossy(raw, ep + 1u64, end)
+                        out.push(wrath_traits.KeyValue { key: move key, value: move value })
+                    }
+                }
+                Option.None => {
+                    let key: str = adsc_slice_to_str_lossy(raw, pos, end)
+                    out.push(wrath_traits.KeyValue { key: move key, value: "" })
+                }
+            }
+        }
+        pos = end
+    }
+
+    out
+}

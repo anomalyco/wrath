@@ -1,0 +1,1325 @@
+namespace wrath_adapters_ext
+
+priv const EMAT_CONN_ID: str = "matter:ws"
+priv const EMAT_CL_BASIC_INFO: u32 = 40u32
+priv const EMAT_CL_ON_OFF: u32 = 6u32
+priv const EMAT_CL_LEVEL: u32 = 8u32
+priv const EMAT_CL_COLOR: u32 = 768u32
+priv const EMAT_CL_DOOR_LOCK: u32 = 257u32
+priv const EMAT_CL_WINDOW_COVERING: u32 = 258u32
+priv const EMAT_CL_THERMOSTAT: u32 = 513u32
+priv const EMAT_CL_TEMP: u32 = 1026u32
+priv const EMAT_CL_HUMIDITY: u32 = 1029u32
+priv const EMAT_CL_OCCUPANCY: u32 = 1030u32
+
+@derive(std.Json)
+priv struct EmatEndpoint {
+    node_id: u64
+    endpoint_id: u16
+    path: str
+    display_name: str
+    clusters: Vec<u32> = []
+    emitted: Vec<str> = []
+    accepted: Vec<str> = []
+    last_mode: str = ""
+    has_current_c: bool = false
+    last_current_c: f64 = 0.0f64
+    has_heat_c: bool = false
+    last_heat_c: f64 = 0.0f64
+    has_cool_c: bool = false
+    last_cool_c: f64 = 0.0f64
+    has_hue: bool = false
+    last_hue: f64 = 0.0f64
+    has_sat: bool = false
+    last_sat: f64 = 0.0f64
+    has_cover_pos: bool = false
+    last_cover_pos: f64 = 0.0f64
+}
+
+@derive(std.Json)
+priv struct EmatPending {
+    message_id: str
+    correlation_id: str
+    kind: str
+    node_id: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct EmatState {
+    host: str = "127.0.0.1"
+    port: u16 = 5580u16
+    url: str = ""
+    owned_prefix: str = "/matter"
+    connected: bool = false
+    listening: bool = false
+    mounted: bool = false
+    next_msg_id: u64 = 1u64
+    fabric_id: u64 = 0u64
+    compressed_fabric_id: u64 = 0u64
+    schema_version: u32 = 0u32
+    sdk_version: str = ""
+    endpoints: Vec<EmatEndpoint> = []
+    pending: Vec<EmatPending> = []
+}
+
+priv struct EmatAttrPath {
+    endpoint_id: u16
+    cluster_id: u32
+    attr_id: u32
+}
+
+priv fn emat_blank() -> EmatState {
+    EmatState {
+        host: "127.0.0.1"
+        port: 5580u16
+        url: ""
+        owned_prefix: "/matter"
+        connected: false
+        listening: false
+        mounted: false
+        next_msg_id: 1u64
+        fabric_id: 0u64
+        compressed_fabric_id: 0u64
+        schema_version: 0u32
+        sdk_version: ""
+        endpoints: []
+        pending: []
+    }
+}
+
+priv fn emat_decode_state(raw: str) -> EmatState fails { wrath_adapters.AdapterError } {
+    let t: str = std.text.trim(raw)
+    if t.len() == 0u64 || t == "{}" {
+        return emat_blank()
+    }
+    try {
+        std.json.decode<EmatState>(t)?
+    } catch {
+        std.json.Bad { expected, .. } => fail .InvalidState { detail: "matter state JSON: expected ${expected}" }
+    }
+}
+
+priv fn emat_parse_json(raw: str, is_cmd: bool) -> std.json.Value fails { wrath_adapters.AdapterError } {
+    try {
+        std.json.decode_value_bytes(raw, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => {
+            if is_cmd {
+                fail .InvalidCommand { detail: "invalid JSON: expected ${expected}" }
+            }
+            fail .ProtocolError { detail: "invalid JSON: expected ${expected}" }
+        }
+    }
+}
+
+priv fn emat_get(o: std.json.Value, k: str) -> Option<std.json.Value> {
+    try {
+        .Some(o.get(k)?)
+    } catch {
+        std.NotFound { .. } => Option<std.json.Value>.None
+    }
+}
+
+priv fn emat_vs(o: std.json.Value, k: str) -> Option<str> {
+    if emat_get(o, k) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn emat_vb(o: std.json.Value, k: str) -> Option<bool> {
+    if emat_get(o, k) is .Some(v) {
+        return v.as_bool()
+    }
+    Option<bool>.None
+}
+
+priv fn emat_vu(o: std.json.Value, k: str) -> Option<u64> {
+    if emat_get(o, k) is .Some(v) {
+        if v.as_u64() is .Some(u) {
+            return .Some(u)
+        }
+        if v.as_i64() is .Some(iv) {
+            if iv >= 0i64 {
+                return .Some(iv.to_u64())
+            }
+        }
+        if v.as_str() is .Some(s) {
+            return emat_parse_u64(s)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn emat_vf(o: std.json.Value, k: str) -> Option<f64> {
+    if emat_get(o, k) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            if std.f64.is_finite(f) {
+                return .Some(f)
+            }
+        }
+    }
+    Option<f64>.None
+}
+
+priv fn emat_val_i64(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(iv) {
+        return .Some(iv)
+    }
+    if v.as_u64() is .Some(uv) {
+        if uv <= std.i64.MAX.to_u64() {
+            return .Some(uv.to_i64())
+        }
+    }
+    if v.as_f64() is .Some(fv) {
+        if std.f64.is_finite(fv) {
+            return .Some(std.f64.round(fv).to_i64())
+        }
+    }
+    Option<i64>.None
+}
+
+priv fn emat_val_u64(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(uv) {
+        return .Some(uv)
+    }
+    if v.as_i64() is .Some(iv) {
+        if iv >= 0i64 {
+            return .Some(iv.to_u64())
+        }
+    }
+    if v.as_str() is .Some(s) {
+        return emat_parse_u64(s)
+    }
+    Option<u64>.None
+}
+
+priv fn emat_parse_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(std.text.trim(s))?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None
+        std.Overflow { .. } => Option<u64>.None
+    }
+}
+
+priv fn emat_parse_attr_path(raw: str) -> Option<EmatAttrPath> {
+    let parts: Vec<str> = std.text.split(raw, "/")
+    if parts.len() != 3u64 {
+        return Option<EmatAttrPath>.None
+    }
+    let .Some(ep) = emat_parse_u64(parts[0u64]) else { return Option<EmatAttrPath>.None }
+    let .Some(cl) = emat_parse_u64(parts[1u64]) else { return Option<EmatAttrPath>.None }
+    let .Some(at) = emat_parse_u64(parts[2u64]) else { return Option<EmatAttrPath>.None }
+    if ep > 65535u64 || cl > std.u32.MAX.to_u64() || at > std.u32.MAX.to_u64() {
+        return Option<EmatAttrPath>.None
+    }
+    .Some(EmatAttrPath { endpoint_id: ep.to_u16(), cluster_id: cl.to_u32(), attr_id: at.to_u32() })
+}
+
+priv fn emat_u64_str(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn emat_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn emat_round_u64(x: f64, lo: f64, hi: f64) -> u64 {
+    std.f64.round(emat_clamp(x, lo, hi)).to_u64()
+}
+
+priv fn emat_js(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn emat_jb(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn emat_ju(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn emat_ji(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn emat_jf(x: f64) -> std.json.Value { std.json.Value.from_f64(x) }
+priv fn emat_jdone(move ob: std.json.ObjectBuilder) -> str { std.json.encode(std.json.ObjectBuilder.finish(move ob)) }
+
+priv fn emat_norm_prefix(raw: str) -> str {
+    let t: str = std.text.trim(raw)
+    while t.len() > 0u64 && std.text.starts_with(t, "/") {
+        t = t[1u64..t.len()].clone()
+    }
+    while t.len() > 0u64 && std.text.ends_with(t, "/") {
+        t = t[0u64..t.len() - 1u64].clone()
+    }
+    if t.len() == 0u64 { "/matter" } else { "/$t" }
+}
+
+priv fn emat_ctrl_path(st: EmatState) -> str {
+    "${emat_norm_prefix(st.owned_prefix)}/controller"
+}
+
+priv fn emat_ep_path(st: EmatState, node_id: u64, ep: u16) -> str {
+    "${emat_norm_prefix(st.owned_prefix)}/node/${node_id}/ep/${ep}"
+}
+
+priv fn emat_has_u32(xs: Vec<u32>, v: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn emat_has_u16(xs: Vec<u16>, v: u16) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn emat_has_str(xs: Vec<str>, s: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == s { return true }
+    }
+    false
+}
+
+priv fn emat_push_uniq_str(mut xs: Vec<str>, s: str) {
+    if !emat_has_str(xs, s) { xs.push(s.clone()) }
+}
+
+priv fn emat_push_uniq_u32(mut xs: Vec<u32>, v: u32) {
+    if !emat_has_u32(xs, v) { xs.push(v) }
+}
+
+priv fn emat_supported_cluster(cl: u32) -> bool {
+    cl == EMAT_CL_ON_OFF || cl == EMAT_CL_LEVEL || cl == EMAT_CL_COLOR
+        || cl == EMAT_CL_DOOR_LOCK || cl == EMAT_CL_WINDOW_COVERING
+        || cl == EMAT_CL_THERMOSTAT || cl == EMAT_CL_TEMP
+        || cl == EMAT_CL_HUMIDITY || cl == EMAT_CL_OCCUPANCY
+}
+
+priv fn emat_emit(mut fx: Vec<wrath_adapters.AdapterEffect>, path: str, schema: str, payload: str) {
+    fx.push(wrath_adapters.AdapterEffect.EmitFact {
+        path: path.clone()
+        schema: schema.clone()
+        payload_json: payload.clone()
+        untrusted: false
+    })
+}
+
+priv fn emat_ws_send_json(
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    payload: str,
+) {
+    fx.push(wrath_adapters.AdapterEffect.WsSend {
+        conn_id: EMAT_CONN_ID
+        is_text: true
+        data: std.bytes.of_str(payload)
+    })
+}
+
+priv fn emat_next_id(mut st: EmatState) -> str {
+    let id: str = emat_u64_str(st.next_msg_id)
+    st.next_msg_id += 1u64
+    id
+}
+
+priv fn emat_send_start_listening(mut st: EmatState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    let mid: str = emat_next_id(mut st)
+    let ob = std.json.object()
+    ob.push("message_id", emat_js(mid))
+    ob.push("command", emat_js("start_listening"))
+    emat_ws_send_json(mut fx, emat_jdone(move ob))
+    st.pending.push(EmatPending {
+        message_id: move mid
+        correlation_id: ""
+        kind: "start_listening"
+        node_id: 0u64
+    })
+    st.listening = true
+}
+
+priv fn emat_connect_and_mount(mut st: EmatState, mut fx: Vec<wrath_adapters.AdapterEffect>) {
+    st.owned_prefix = emat_norm_prefix(st.owned_prefix)
+    let cp: str = emat_ctrl_path(st)
+    if !st.mounted {
+        fx.push(wrath_adapters.AdapterEffect.MountDevice {
+            path: cp.clone()
+            display_name: "Matter Controller"
+            schemas_emitted: ["matter.info@1", "availability@1", "name@1"]
+            schemas_accepted: ["matter.commission@1", "matter.remove@1", "matter.info@1"]
+            safety: wrath_traits.SafetyClass.Critical
+        })
+        let nb = std.json.object()
+        nb.push("value", emat_js("Matter Controller"))
+        emat_emit(mut fx, cp, "name@1", emat_jdone(move nb))
+        st.mounted = true
+    }
+    if !st.connected {
+        let host: str = if std.text.trim(st.host).len() > 0u64 { std.text.trim(st.host) } else { "127.0.0.1" }
+        st.host = host.clone()
+        let url: str = if std.text.trim(st.url).len() > 0u64 {
+            std.text.trim(st.url)
+        } else {
+            "ws://${host}:${st.port}/ws"
+        }
+        st.url = url.clone()
+        fx.push(wrath_adapters.AdapterEffect.WsConnect {
+            conn_id: EMAT_CONN_ID
+            url: move url
+            headers: []
+            secret_headers: []
+            secret_refs: []
+        })
+        st.connected = true
+    } else if !st.listening {
+        emat_send_start_listening(mut st, mut fx)
+    }
+}
+
+priv fn emat_info_json(st: EmatState) -> str {
+    let nodes: Vec<u64> = []
+    for i in 0u64..st.endpoints.len() {
+        let nid: u64 = st.endpoints[i].node_id
+        let seen: bool = false
+        for j in 0u64..nodes.len() {
+            if nodes[j] == nid { seen = true }
+        }
+        if !seen { nodes.push(nid) }
+    }
+    let ob = std.json.object()
+    ob.push("fabric_id", emat_ju(st.fabric_id))
+    ob.push("compressed_fabric_id", emat_ju(st.compressed_fabric_id))
+    ob.push("schema_version", emat_ju(st.schema_version.to_u64()))
+    ob.push("sdk_version", emat_js(st.sdk_version))
+    ob.push("connected", emat_jb(st.connected))
+    ob.push("listening", emat_jb(st.listening))
+    ob.push("node_count", emat_ju(nodes.len()))
+    ob.push("endpoint_count", emat_ju(st.endpoints.len()))
+    emat_jdone(move ob)
+}
+
+priv fn emat_find_ep(st: EmatState, node_id: u64, ep_id: u16) -> Option<u64> {
+    for i in 0u64..st.endpoints.len() {
+        if st.endpoints[i].node_id == node_id && st.endpoints[i].endpoint_id == ep_id {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn emat_find_ep_path(st: EmatState, path: str) -> Option<u64> {
+    for i in 0u64..st.endpoints.len() {
+        if st.endpoints[i].path == path {
+            return .Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn emat_upsert_ep(mut st: EmatState, move ep: EmatEndpoint) {
+    let next: Vec<EmatEndpoint> = Vec.with_capacity<EmatEndpoint>(st.endpoints.len() + 1u64)
+    let replaced: bool = false
+    for i in 0u64..st.endpoints.len() {
+        if !replaced && st.endpoints[i].node_id == ep.node_id && st.endpoints[i].endpoint_id == ep.endpoint_id {
+            next.push(ep.clone())
+            replaced = true
+        } else {
+            next.push(st.endpoints[i].clone())
+        }
+    }
+    if !replaced {
+        next.push(move ep)
+    }
+    st.endpoints = move next
+}
+
+priv fn emat_remove_node(mut st: EmatState, mut fx: Vec<wrath_adapters.AdapterEffect>, node_id: u64) {
+    let next: Vec<EmatEndpoint> = Vec.with_capacity<EmatEndpoint>(st.endpoints.len())
+    for i in 0u64..st.endpoints.len() {
+        if st.endpoints[i].node_id == node_id {
+            fx.push(wrath_adapters.AdapterEffect.UnmountDevice { path: st.endpoints[i].path.clone() })
+        } else {
+            next.push(st.endpoints[i].clone())
+        }
+    }
+    st.endpoints = move next
+}
+
+priv fn emat_add_cluster_schemas(cl: u32, mut em: Vec<str>, mut ac: Vec<str>, mut crit: bool, mut prot: bool) {
+    if cl == EMAT_CL_ON_OFF {
+        emat_push_uniq_str(mut em, "on_off@1")
+        emat_push_uniq_str(mut em, "switch@1")
+        emat_push_uniq_str(mut ac, "on_off@1")
+        emat_push_uniq_str(mut ac, "switch@1")
+    } else if cl == EMAT_CL_LEVEL {
+        emat_push_uniq_str(mut em, "brightness@1")
+        emat_push_uniq_str(mut ac, "brightness@1")
+    } else if cl == EMAT_CL_COLOR {
+        emat_push_uniq_str(mut em, "color_temp@1")
+        emat_push_uniq_str(mut em, "color@1")
+        emat_push_uniq_str(mut ac, "color_temp@1")
+        emat_push_uniq_str(mut ac, "color@1")
+    } else if cl == EMAT_CL_DOOR_LOCK {
+        emat_push_uniq_str(mut em, "lock@1")
+        emat_push_uniq_str(mut ac, "lock@1")
+        crit = true
+    } else if cl == EMAT_CL_WINDOW_COVERING {
+        emat_push_uniq_str(mut em, "cover@1")
+        emat_push_uniq_str(mut ac, "cover@1")
+        crit = true
+    } else if cl == EMAT_CL_THERMOSTAT {
+        emat_push_uniq_str(mut em, "thermostat@1")
+        emat_push_uniq_str(mut ac, "thermostat@1")
+        emat_push_uniq_str(mut ac, "thermostat.request@1")
+        prot = true
+    } else if cl == EMAT_CL_TEMP {
+        emat_push_uniq_str(mut em, "temperature@1")
+    } else if cl == EMAT_CL_HUMIDITY {
+        emat_push_uniq_str(mut em, "humidity@1")
+    } else if cl == EMAT_CL_OCCUPANCY {
+        emat_push_uniq_str(mut em, "occupancy@1")
+    }
+}
+
+priv fn emat_emit_thermo(mut fx: Vec<wrath_adapters.AdapterEffect>, ep: EmatEndpoint) {
+    let ob = std.json.object()
+    if ep.last_mode.len() > 0u64 {
+        ob.push("mode", emat_js(ep.last_mode))
+    }
+    if ep.has_current_c {
+        ob.push("current_celsius", emat_jf(ep.last_current_c))
+    }
+    if ep.has_heat_c {
+        ob.push("heat_setpoint_celsius", emat_jf(ep.last_heat_c))
+    }
+    if ep.has_cool_c {
+        ob.push("cool_setpoint_celsius", emat_jf(ep.last_cool_c))
+    }
+    if ep.last_mode == "cool" && ep.has_cool_c {
+        ob.push("target_celsius", emat_jf(ep.last_cool_c))
+    } else if ep.has_heat_c {
+        ob.push("target_celsius", emat_jf(ep.last_heat_c))
+    } else if ep.has_cool_c {
+        ob.push("target_celsius", emat_jf(ep.last_cool_c))
+    }
+    emat_emit(mut fx, ep.path, "thermostat@1", emat_jdone(move ob))
+}
+
+priv fn emat_apply_attr(
+    mut ep: EmatEndpoint,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    cl: u32,
+    attr: u32,
+    val: std.json.Value,
+    emit_thermo: bool,
+) -> bool {
+    if val is std.json.Value.Null {
+        return false
+    }
+    if cl == EMAT_CL_ON_OFF && attr == 0u32 {
+        if val.as_bool() is .Some(b) {
+            let ob1 = std.json.object()
+            ob1.push("on", emat_jb(b))
+            emat_emit(mut fx, ep.path, "on_off@1", emat_jdone(move ob1))
+            let ob2 = std.json.object()
+            ob2.push("on", emat_jb(b))
+            emat_emit(mut fx, ep.path, "switch@1", emat_jdone(move ob2))
+        }
+        return false
+    }
+    if cl == EMAT_CL_LEVEL && attr == 0u32 {
+        if emat_val_u64(val) is .Some(lvl) {
+            let ob = std.json.object()
+            ob.push("level", emat_jf(emat_clamp(lvl.to_f64() / 254.0f64, 0.0f64, 1.0f64)))
+            emat_emit(mut fx, ep.path, "brightness@1", emat_jdone(move ob))
+        }
+        return false
+    }
+    if cl == EMAT_CL_COLOR {
+        if attr == 7u32 {
+            if emat_val_u64(val) is .Some(m) {
+                if m > 0u64 {
+                    let k: u64 = emat_round_u64(1000000.0f64 / m.to_f64(), 1000.0f64, 20000.0f64)
+                    let ob = std.json.object()
+                    ob.push("kelvin", emat_ju(k))
+                    ob.push("mireds", emat_ju(if m < 50u64 { 50u64 } else if m > 1000u64 { 1000u64 } else { m }))
+                    emat_emit(mut fx, ep.path, "color_temp@1", emat_jdone(move ob))
+                }
+            }
+            return false
+        }
+        if attr == 0u32 {
+            if emat_val_u64(val) is .Some(h) {
+                ep.has_hue = true
+                ep.last_hue = emat_clamp(h.to_f64() / 254.0f64 * 360.0f64, 0.0f64, 360.0f64)
+                if ep.has_sat {
+                    let ob = std.json.object()
+                    ob.push("hue", emat_jf(ep.last_hue))
+                    ob.push("saturation", emat_jf(ep.last_sat))
+                    emat_emit(mut fx, ep.path, "color@1", emat_jdone(move ob))
+                }
+                return true
+            }
+        }
+        if attr == 1u32 {
+            if emat_val_u64(val) is .Some(s) {
+                ep.has_sat = true
+                ep.last_sat = emat_clamp(s.to_f64() / 254.0f64, 0.0f64, 1.0f64)
+                if ep.has_hue {
+                    let ob = std.json.object()
+                    ob.push("hue", emat_jf(ep.last_hue))
+                    ob.push("saturation", emat_jf(ep.last_sat))
+                    emat_emit(mut fx, ep.path, "color@1", emat_jdone(move ob))
+                }
+                return true
+            }
+        }
+        return false
+    }
+    if cl == EMAT_CL_DOOR_LOCK && attr == 0u32 {
+        let code_opt: Option<u64> = emat_val_u64(val)
+        let ls: str = if code_opt is .Some(code) {
+            if code == 1u64 { "locked" } else if code == 2u64 { "unlocked" } else if code == 0u64 { "not_fully_locked" } else { "unknown" }
+        } else {
+            "unknown"
+        }
+        let ob = std.json.object()
+        ob.push("state", emat_js(ls))
+        if code_opt is .Some(code) {
+            if code == 1u64 {
+                ob.push("locked", emat_jb(true))
+            } else if code == 2u64 || code == 0u64 {
+                ob.push("locked", emat_jb(false))
+            }
+        }
+        emat_emit(mut fx, ep.path, "lock@1", emat_jdone(move ob))
+        return false
+    }
+    if cl == EMAT_CL_WINDOW_COVERING {
+        if attr == 14u32 {
+            if emat_val_u64(val) is .Some(raw_pct) {
+                let clamped: u64 = if raw_pct > 10000u64 { 10000u64 } else { raw_pct }
+                let open_pos: f64 = emat_clamp((10000u64 - clamped).to_f64() / 10000.0f64, 0.0f64, 1.0f64)
+                ep.has_cover_pos = true
+                ep.last_cover_pos = open_pos
+                let ob = std.json.object()
+                ob.push("state", emat_js(if open_pos <= 0.0f64 { "closed" } else { "open" }))
+                ob.push("position", emat_jf(open_pos))
+                emat_emit(mut fx, ep.path, "cover@1", emat_jdone(move ob))
+                return true
+            }
+        } else if attr == 8u32 {
+            if emat_val_u64(val) is .Some(raw_pct) {
+                let clamped: u64 = if raw_pct > 100u64 { 100u64 } else { raw_pct }
+                let open_pos: f64 = emat_clamp((100u64 - clamped).to_f64() / 100.0f64, 0.0f64, 1.0f64)
+                ep.has_cover_pos = true
+                ep.last_cover_pos = open_pos
+                let ob = std.json.object()
+                ob.push("state", emat_js(if open_pos <= 0.0f64 { "closed" } else { "open" }))
+                ob.push("position", emat_jf(open_pos))
+                emat_emit(mut fx, ep.path, "cover@1", emat_jdone(move ob))
+                return true
+            }
+        } else if attr == 10u32 {
+            if emat_val_u64(val) is .Some(ops) {
+                let lift_bits: u64 = ops & 3u64
+                let cs: str = if lift_bits == 1u64 { "opening" } else if lift_bits == 2u64 { "closing" } else if ep.has_cover_pos { if ep.last_cover_pos <= 0.0f64 { "closed" } else { "open" } } else { "stopped" }
+                let ob = std.json.object()
+                ob.push("state", emat_js(cs))
+                if ep.has_cover_pos {
+                    ob.push("position", emat_jf(ep.last_cover_pos))
+                }
+                emat_emit(mut fx, ep.path, "cover@1", emat_jdone(move ob))
+            }
+        }
+        return false
+    }
+    if cl == EMAT_CL_THERMOSTAT {
+        let changed: bool = false
+        if attr == 0u32 {
+            if emat_val_i64(val) is .Some(iv) {
+                ep.has_current_c = true
+                ep.last_current_c = iv.to_f64() / 100.0f64
+                changed = true
+            }
+        } else if attr == 17u32 {
+            if emat_val_i64(val) is .Some(iv) {
+                ep.has_cool_c = true
+                ep.last_cool_c = iv.to_f64() / 100.0f64
+                changed = true
+            }
+        } else if attr == 18u32 {
+            if emat_val_i64(val) is .Some(iv) {
+                ep.has_heat_c = true
+                ep.last_heat_c = iv.to_f64() / 100.0f64
+                changed = true
+            }
+        } else if attr == 28u32 {
+            if emat_val_u64(val) is .Some(m) {
+                ep.last_mode = if m == 0u64 { "off" } else if m == 1u64 { "auto" } else if m == 3u64 { "cool" } else if m == 4u64 { "heat" } else { "off" }
+                changed = true
+            }
+        }
+        if changed && emit_thermo {
+            emat_emit_thermo(mut fx, ep)
+        }
+        return changed
+    }
+    if cl == EMAT_CL_TEMP && attr == 0u32 {
+        if emat_val_i64(val) is .Some(iv) {
+            let ob = std.json.object()
+            ob.push("celsius", emat_jf(iv.to_f64() / 100.0f64))
+            emat_emit(mut fx, ep.path, "temperature@1", emat_jdone(move ob))
+        }
+        return false
+    }
+    if cl == EMAT_CL_HUMIDITY && attr == 0u32 {
+        if emat_val_u64(val) is .Some(uv) {
+            let ob = std.json.object()
+            ob.push("percent", emat_jf(emat_clamp(uv.to_f64() / 100.0f64, 0.0f64, 100.0f64)))
+            emat_emit(mut fx, ep.path, "humidity@1", emat_jdone(move ob))
+        }
+        return false
+    }
+    if cl == EMAT_CL_OCCUPANCY && attr == 0u32 {
+        if emat_val_u64(val) is .Some(uv) {
+            let ob = std.json.object()
+            ob.push("occupied", emat_jb((uv & 1u64) != 0u64))
+            emat_emit(mut fx, ep.path, "occupancy@1", emat_jdone(move ob))
+        }
+        return false
+    }
+    false
+}
+
+priv fn emat_ingest_node(mut st: EmatState, mut fx: Vec<wrath_adapters.AdapterEffect>, node: std.json.Value) {
+    if !(node is std.json.Value.Object { .. }) {
+        return
+    }
+    let .Some(node_id) = emat_vu(node, "node_id") else { return }
+    let available: bool = if emat_vb(node, "available") is .Some(b) { b } else { true }
+    let .Some(attrs_val) = emat_get(node, "attributes") else { return }
+    match attrs_val {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let node_label: str = ""
+            let product_name: str = ""
+            let ep_ids: Vec<u16> = []
+            for i in 0u64..n {
+                let k: str = keys.get(i)
+                if emat_parse_attr_path(k) is .Some(ap) {
+                    if ap.endpoint_id == 0u16 && ap.cluster_id == EMAT_CL_BASIC_INFO {
+                        if ap.attr_id == 5u32 {
+                            if values.get(i).as_str() is .Some(s) { node_label = s.clone() }
+                        } else if ap.attr_id == 3u32 {
+                            if values.get(i).as_str() is .Some(s) { product_name = s.clone() }
+                        }
+                    } else if ap.endpoint_id >= 1u16 && emat_supported_cluster(ap.cluster_id) {
+                        if !emat_has_u16(ep_ids, ap.endpoint_id) {
+                            ep_ids.push(ap.endpoint_id)
+                        }
+                    }
+                }
+            }
+            let base_name: str = if std.text.trim(node_label).len() > 0u64 {
+                node_label.clone()
+            } else if std.text.trim(product_name).len() > 0u64 {
+                product_name.clone()
+            } else {
+                "Matter Node ${node_id}"
+            }
+            for ei in 0u64..ep_ids.len() {
+                let ep_id: u16 = ep_ids[ei]
+                let clusters: Vec<u32> = []
+                for i in 0u64..n {
+                    if emat_parse_attr_path(keys.get(i)) is .Some(ap) {
+                        if ap.endpoint_id == ep_id && emat_supported_cluster(ap.cluster_id) {
+                            emat_push_uniq_u32(mut clusters, ap.cluster_id)
+                        }
+                    }
+                }
+                let em: Vec<str> = ["availability@1", "name@1"]
+                let ac: Vec<str> = []
+                let crit: bool = false
+                let prot: bool = false
+                for ci in 0u64..clusters.len() {
+                    emat_add_cluster_schemas(clusters[ci], mut em, mut ac, mut crit, mut prot)
+                }
+                let path: str = emat_ep_path(st, node_id, ep_id)
+                let clean: str = if ep_ids.len() > 1u64 {
+                    wrath_sdk.sanitize_name("${base_name} (${ep_id})", wrath_sdk.MAX_NAME_BYTES)
+                } else {
+                    wrath_sdk.sanitize_name(base_name, wrath_sdk.MAX_NAME_BYTES)
+                }
+                let disp: str = if clean.len() > 0u64 { clean } else { "Matter ${node_id}" }
+                let safety: wrath_traits.SafetyClass = if crit {
+                    wrath_traits.SafetyClass.Critical
+                } else if prot {
+                    wrath_traits.SafetyClass.ProtectedLoad
+                } else {
+                    wrath_traits.SafetyClass.Standard
+                }
+                fx.push(wrath_adapters.AdapterEffect.MountDevice {
+                    path: path.clone()
+                    display_name: disp.clone()
+                    schemas_emitted: em.clone()
+                    schemas_accepted: ac.clone()
+                    safety: safety
+                })
+                let nb = std.json.object()
+                nb.push("value", emat_js(disp))
+                emat_emit(mut fx, path, "name@1", emat_jdone(move nb))
+                let ab = std.json.object()
+                ab.push("status", emat_js(if available { "up" } else { "down" }))
+                emat_emit(mut fx, path, "availability@1", emat_jdone(move ab))
+                let ep = EmatEndpoint {
+                    node_id: node_id
+                    endpoint_id: ep_id
+                    path: move path
+                    display_name: move disp
+                    clusters: move clusters
+                    emitted: move em
+                    accepted: move ac
+                    last_mode: ""
+                    has_current_c: false
+                    last_current_c: 0.0f64
+                    has_heat_c: false
+                    last_heat_c: 0.0f64
+                    has_cool_c: false
+                    last_cool_c: 0.0f64
+                    has_hue: false
+                    last_hue: 0.0f64
+                    has_sat: false
+                    last_sat: 0.0f64
+                    has_cover_pos: false
+                    last_cover_pos: 0.0f64
+                }
+                let thermo_dirty: bool = false
+                for i in 0u64..n {
+                    if emat_parse_attr_path(keys.get(i)) is .Some(ap) {
+                        if ap.endpoint_id == ep_id && emat_supported_cluster(ap.cluster_id) {
+                            let ch: bool = emat_apply_attr(mut ep, mut fx, ap.cluster_id, ap.attr_id, values.get(i), false)
+                            if ch && ap.cluster_id == EMAT_CL_THERMOSTAT {
+                                thermo_dirty = true
+                            }
+                        }
+                    }
+                }
+                if thermo_dirty {
+                    emat_emit_thermo(mut fx, ep)
+                }
+                emat_upsert_ep(mut st, move ep)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn emat_take_pending(mut st: EmatState, mid: str) -> Option<EmatPending> {
+    let next: Vec<EmatPending> = Vec.with_capacity<EmatPending>(st.pending.len())
+    let found: Option<EmatPending> = Option<EmatPending>.None
+    for i in 0u64..st.pending.len() {
+        if (found is .None) && st.pending[i].message_id == mid {
+            found = .Some(st.pending[i].clone())
+        } else {
+            next.push(st.pending[i].clone())
+        }
+    }
+    st.pending = move next
+    found
+}
+
+priv fn emat_handle_ws(mut st: EmatState, mut fx: Vec<wrath_adapters.AdapterEffect>, text: str) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = emat_parse_json(text, false)?
+    if !(doc is std.json.Value.Object { .. }) {
+        fail .ProtocolError { detail: "matter WS frame must be JSON object" }
+    }
+    if (emat_get(doc, "fabric_id") is .Some(_)) || (emat_get(doc, "sdk_version") is .Some(_)) {
+        if emat_vu(doc, "fabric_id") is .Some(v) { st.fabric_id = v }
+        if emat_vu(doc, "compressed_fabric_id") is .Some(v) { st.compressed_fabric_id = v }
+        if emat_vu(doc, "schema_version") is .Some(v) { st.schema_version = v.to_u32() }
+        if emat_vs(doc, "sdk_version") is .Some(v) { st.sdk_version = move v }
+        let cp: str = emat_ctrl_path(st)
+        let ab = std.json.object()
+        ab.push("status", emat_js("up"))
+        emat_emit(mut fx, cp, "availability@1", emat_jdone(move ab))
+        emat_emit(mut fx, cp, "matter.info@1", emat_info_json(st))
+        if !st.listening {
+            emat_send_start_listening(mut st, mut fx)
+        }
+        return
+    }
+    if emat_get(doc, "message_id") is .Some(mid_val) {
+        let mid: str = if mid_val.as_str() is .Some(s) {
+            s.clone()
+        } else if emat_val_u64(mid_val) is .Some(u) {
+            emat_u64_str(u)
+        } else {
+            ""
+        }
+        let has_err: bool = if emat_get(doc, "error_code") is .Some(ev) {
+            !(ev is std.json.Value.Null)
+        } else {
+            false
+        }
+        if emat_take_pending(mut st, mid) is .Some(pend) {
+            if has_err {
+                if pend.correlation_id.len() > 0u64 {
+                    let ob = std.json.object()
+                    if emat_vu(doc, "error_code") is .Some(ec) { ob.push("error_code", emat_ju(ec)) }
+                    if emat_vs(doc, "details") is .Some(d) { ob.push("details", emat_js(d)) }
+                    fx.push(wrath_adapters.AdapterEffect.Respond {
+                        correlation_id: pend.correlation_id.clone()
+                        ok: false
+                        payload_json: emat_jdone(move ob)
+                    })
+                }
+                return
+            }
+            if pend.kind == "start_listening" {
+                if emat_get(doc, "result") is .Some(rv) {
+                    if rv is std.json.Value.List { items } {
+                        for i in 0u64..items.len() {
+                            emat_ingest_node(mut st, mut fx, items.get(i))
+                        }
+                    }
+                }
+            } else if pend.kind == "commission" {
+                if emat_get(doc, "result") is .Some(rv) {
+                    emat_ingest_node(mut st, mut fx, rv)
+                }
+            } else if pend.kind == "remove" {
+                emat_remove_node(mut st, mut fx, pend.node_id)
+            }
+            if pend.correlation_id.len() > 0u64 {
+                let res_json: str = if emat_get(doc, "result") is .Some(rv) {
+                    std.json.encode(rv)
+                } else {
+                    "{\"ok\":true}"
+                }
+                fx.push(wrath_adapters.AdapterEffect.Respond {
+                    correlation_id: pend.correlation_id.clone()
+                    ok: true
+                    payload_json: move res_json
+                })
+            }
+        }
+        return
+    }
+    if emat_vs(doc, "event") is .Some(ev_name) {
+        let .Some(data) = emat_get(doc, "data") else { return }
+        if ev_name == "node_added" || ev_name == "node_updated" {
+            emat_ingest_node(mut st, mut fx, data)
+        } else if ev_name == "node_removed" {
+            if emat_val_u64(data) is .Some(nid) {
+                emat_remove_node(mut st, mut fx, nid)
+            }
+        } else if ev_name == "attribute_updated" {
+            if data is std.json.Value.List { items } {
+                if items.len() >= 3u64 {
+                    if (emat_val_u64(items.get(0u64)) is .Some(nid)) && (items.get(1u64).as_str() is .Some(ap_str)) {
+                        if emat_parse_attr_path(ap_str) is .Some(ap) {
+                            if emat_find_ep(st, nid, ap.endpoint_id) is .Some(idx) {
+                                let ep: EmatEndpoint = st.endpoints[idx].clone()
+                                let ch: bool = emat_apply_attr(mut ep, mut fx, ap.cluster_id, ap.attr_id, items.get(2u64), true)
+                                if ch {
+                                    emat_upsert_ep(mut st, move ep)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn emat_send_dev_cmd(
+    mut st: EmatState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    corr: str,
+    node_id: u64,
+    ep_id: u16,
+    cluster_id: u32,
+    cmd_name: str,
+    move payload_val: std.json.Value,
+    timed_ms: Option<u64>,
+) {
+    let mid: str = emat_next_id(mut st)
+    let args = std.json.object()
+    args.push("node_id", emat_ju(node_id))
+    args.push("endpoint_id", emat_ju(ep_id.to_u64()))
+    args.push("cluster_id", emat_ju(cluster_id.to_u64()))
+    args.push("command_name", emat_js(cmd_name))
+    args.push("payload", payload_val)
+    if timed_ms is .Some(tms) {
+        args.push("timed_request_timeout_ms", emat_ju(tms))
+    }
+    let ob = std.json.object()
+    ob.push("message_id", emat_js(mid))
+    ob.push("command", emat_js("device_command"))
+    ob.push("args", std.json.ObjectBuilder.finish(move args))
+    emat_ws_send_json(mut fx, emat_jdone(move ob))
+    st.pending.push(EmatPending {
+        message_id: move mid
+        correlation_id: corr.clone()
+        kind: "device_command"
+        node_id: node_id
+    })
+}
+
+priv fn emat_send_write_attr(
+    mut st: EmatState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    corr: str,
+    node_id: u64,
+    attr_path: str,
+    move val: std.json.Value,
+) {
+    let mid: str = emat_next_id(mut st)
+    let args = std.json.object()
+    args.push("node_id", emat_ju(node_id))
+    args.push("attribute_path", emat_js(attr_path))
+    args.push("value", val)
+    let ob = std.json.object()
+    ob.push("message_id", emat_js(mid))
+    ob.push("command", emat_js("write_attribute"))
+    ob.push("args", std.json.ObjectBuilder.finish(move args))
+    emat_ws_send_json(mut fx, emat_jdone(move ob))
+    st.pending.push(EmatPending {
+        message_id: move mid
+        correlation_id: corr.clone()
+        kind: "write_attribute"
+        node_id: node_id
+    })
+}
+
+priv fn emat_handle_command(
+    mut st: EmatState,
+    mut fx: Vec<wrath_adapters.AdapterEffect>,
+    corr: str,
+    path: str,
+    schema: str,
+    payload: str,
+) fails { wrath_adapters.AdapterError } {
+    let doc: std.json.Value = emat_parse_json(payload, true)?
+    if !(doc is std.json.Value.Object { .. }) {
+        fail .InvalidCommand { detail: "command payload must be JSON object" }
+    }
+    let cp: str = emat_ctrl_path(st)
+    if path == cp {
+        if schema == "matter.info@1" {
+            let info: str = emat_info_json(st)
+            emat_emit(mut fx, cp, "matter.info@1", info)
+            fx.push(wrath_adapters.AdapterEffect.Respond {
+                correlation_id: corr.clone()
+                ok: true
+                payload_json: move info
+            })
+            return
+        }
+        if schema == "matter.commission@1" {
+            let .Some(code) = emat_vs(doc, "code") else {
+                fail .InvalidCommand { detail: "matter.commission@1 requires 'code'" }
+            }
+            if std.text.trim(code).len() == 0u64 {
+                fail .InvalidCommand { detail: "matter.commission@1 'code' must be non-empty" }
+            }
+            let mid: str = emat_next_id(mut st)
+            let args = std.json.object()
+            args.push("code", emat_js(code))
+            if emat_vb(doc, "network_only") is .Some(no) {
+                args.push("network_only", emat_jb(no))
+            }
+            let ob = std.json.object()
+            ob.push("message_id", emat_js(mid))
+            ob.push("command", emat_js("commission_with_code"))
+            ob.push("args", std.json.ObjectBuilder.finish(move args))
+            emat_ws_send_json(mut fx, emat_jdone(move ob))
+            st.pending.push(EmatPending {
+                message_id: move mid
+                correlation_id: corr.clone()
+                kind: "commission"
+                node_id: 0u64
+            })
+            return
+        }
+        if schema == "matter.remove@1" {
+            let .Some(nid) = emat_vu(doc, "node_id") else {
+                fail .InvalidCommand { detail: "matter.remove@1 requires 'node_id'" }
+            }
+            let mid: str = emat_next_id(mut st)
+            let args = std.json.object()
+            args.push("node_id", emat_ju(nid))
+            let ob = std.json.object()
+            ob.push("message_id", emat_js(mid))
+            ob.push("command", emat_js("remove_node"))
+            ob.push("args", std.json.ObjectBuilder.finish(move args))
+            emat_ws_send_json(mut fx, emat_jdone(move ob))
+            st.pending.push(EmatPending {
+                message_id: move mid
+                correlation_id: corr.clone()
+                kind: "remove"
+                node_id: nid
+            })
+            return
+        }
+        fail .PolicyDenied { detail: "unsupported matter controller schema $schema" }
+    }
+    let .Some(idx) = emat_find_ep_path(st, path) else {
+        fail .InvalidCommand { detail: "unknown matter endpoint path $path" }
+    }
+    let ep: EmatEndpoint = st.endpoints[idx].clone()
+    if !emat_has_str(ep.accepted, schema) {
+        fail .PolicyDenied { detail: "schema $schema not accepted by $path" }
+    }
+    let no_t: Option<u64> = Option<u64>.None
+    if schema == "on_off@1" || schema == "switch@1" {
+        let .Some(on) = emat_vb(doc, "on") else {
+            fail .InvalidCommand { detail: "missing bool 'on'" }
+        }
+        let empty = std.json.object()
+        let pv: std.json.Value = std.json.ObjectBuilder.finish(move empty)
+        emat_send_dev_cmd(mut st, mut fx, corr, ep.node_id, ep.endpoint_id, EMAT_CL_ON_OFF, if on { "On" } else { "Off" }, move pv, no_t)
+        return
+    }
+    if schema == "brightness@1" {
+        let .Some(lvl) = emat_vf(doc, "level") else {
+            fail .InvalidCommand { detail: "missing number 'level'" }
+        }
+        if lvl < 0.0f64 || lvl > 1.0f64 {
+            fail .InvalidCommand { detail: "level must be in [0, 1]" }
+        }
+        let pb = std.json.object()
+        pb.push("level", emat_ju(emat_round_u64(lvl * 254.0f64, 0.0f64, 254.0f64)))
+        pb.push("transitionTime", emat_ju(0u64))
+        let pv: std.json.Value = std.json.ObjectBuilder.finish(move pb)
+        emat_send_dev_cmd(mut st, mut fx, corr, ep.node_id, ep.endpoint_id, EMAT_CL_LEVEL, "MoveToLevelWithOnOff", move pv, no_t)
+        return
+    }
+    if schema == "color_temp@1" {
+        let .Some(k) = emat_vu(doc, "kelvin") else {
+            fail .InvalidCommand { detail: "missing uint 'kelvin'" }
+        }
+        if k == 0u64 {
+            fail .InvalidCommand { detail: "kelvin must be > 0" }
+        }
+        let m: u64 = (1000000u64 + (k / 2u64)) / k
+        let clamped_m: u64 = if m < 50u64 { 50u64 } else if m > 1000u64 { 1000u64 } else { m }
+        let pb = std.json.object()
+        pb.push("colorTemperatureMireds", emat_ju(clamped_m))
+        pb.push("transitionTime", emat_ju(0u64))
+        let pv: std.json.Value = std.json.ObjectBuilder.finish(move pb)
+        emat_send_dev_cmd(mut st, mut fx, corr, ep.node_id, ep.endpoint_id, EMAT_CL_COLOR, "MoveToColorTemperature", move pv, no_t)
+        return
+    }
+    if schema == "color@1" {
+        let .Some(h) = emat_vf(doc, "hue") else { fail .InvalidCommand { detail: "missing number 'hue'" } }
+        let .Some(s) = emat_vf(doc, "saturation") else { fail .InvalidCommand { detail: "missing number 'saturation'" } }
+        let pb = std.json.object()
+        pb.push("hue", emat_ju(emat_round_u64(h / 360.0f64 * 254.0f64, 0.0f64, 254.0f64)))
+        pb.push("saturation", emat_ju(emat_round_u64(s * 254.0f64, 0.0f64, 254.0f64)))
+        pb.push("transitionTime", emat_ju(0u64))
+        let pv: std.json.Value = std.json.ObjectBuilder.finish(move pb)
+        emat_send_dev_cmd(mut st, mut fx, corr, ep.node_id, ep.endpoint_id, EMAT_CL_COLOR, "MoveToHueAndSaturation", move pv, no_t)
+        return
+    }
+    if schema == "lock@1" {
+        let .Some(s) = emat_vs(doc, "state") else {
+            fail .InvalidCommand { detail: "lock@1 requires 'state'" }
+        }
+        let lc: str = std.text.ascii_lower_str(std.text.trim(s))
+        let cmd_name: str = if lc == "locked" || lc == "lock" {
+            "LockDoor"
+        } else if lc == "unlocked" || lc == "unlock" {
+            "UnlockDoor"
+        } else {
+            fail .InvalidCommand { detail: "invalid lock@1 state" }
+        }
+        let empty = std.json.object()
+        let pv: std.json.Value = std.json.ObjectBuilder.finish(move empty)
+        emat_send_dev_cmd(mut st, mut fx, corr, ep.node_id, ep.endpoint_id, EMAT_CL_DOOR_LOCK, cmd_name, move pv, .Some(5000u64))
+        return
+    }
+    if schema == "cover@1" {
+        let pos_opt: Option<f64> = match emat_vf(doc, "position") {
+            .Some(f) => .Some(f)
+            .None => match emat_vu(doc, "position") {
+                .Some(u) => .Some(u.to_f64())
+                .None => Option<f64>.None
+            }
+        }
+        if pos_opt is .Some(pos) {
+            if !std.f64.is_finite(pos) || pos < 0.0f64 || pos > 1.0f64 {
+                fail .InvalidCommand { detail: "cover position must be 0.0..=1.0" }
+            }
+            let lift: u64 = emat_round_u64((1.0f64 - pos) * 10000.0f64, 0.0f64, 10000.0f64)
+            let pb = std.json.object()
+            pb.push("liftPercent100thsValue", emat_ju(lift))
+            let pv: std.json.Value = std.json.ObjectBuilder.finish(move pb)
+            emat_send_dev_cmd(mut st, mut fx, corr, ep.node_id, ep.endpoint_id, EMAT_CL_WINDOW_COVERING, "GoToLiftPercentage", move pv, no_t)
+            return
+        }
+        if emat_vs(doc, "state") is .Some(s) {
+            let lc: str = std.text.ascii_lower_str(std.text.trim(s))
+            let cmd_name: str = if lc == "open" {
+                "UpOrOpen"
+            } else if lc == "closed" || lc == "close" {
+                "DownOrClose"
+            } else if lc == "stopped" || lc == "stop" {
+                "StopMotion"
+            } else {
+                fail .InvalidCommand { detail: "invalid cover@1 state" }
+            }
+            let empty = std.json.object()
+            let pv: std.json.Value = std.json.ObjectBuilder.finish(move empty)
+            emat_send_dev_cmd(mut st, mut fx, corr, ep.node_id, ep.endpoint_id, EMAT_CL_WINDOW_COVERING, cmd_name, move pv, no_t)
+            return
+        }
+        fail .InvalidCommand { detail: "cover@1 requires state or position" }
+    }
+    if schema == "thermostat@1" || schema == "thermostat.request@1" {
+        let sent_corr: bool = false
+        let eff_mode: str = std.text.ascii_lower_str(std.text.trim(ep.last_mode))
+        if emat_vs(doc, "mode") is .Some(m) {
+            let lc: str = std.text.ascii_lower_str(std.text.trim(m))
+            let is_auto: bool = lc == "auto" || lc == "heat_cool" || lc == "heatcool" || lc == "heat-cool"
+            let code: u64 = if lc == "off" { 0u64 } else if is_auto { 1u64 } else if lc == "cool" { 3u64 } else if lc == "heat" { 4u64 } else {
+                fail .InvalidCommand { detail: "invalid thermostat mode $m" }
+            }
+            eff_mode = if is_auto { "auto" } else { lc }
+            let mv: std.json.Value = emat_ju(code)
+            emat_send_write_attr(mut st, mut fx, corr, ep.node_id, "${ep.endpoint_id}/513/28", move mv)
+            sent_corr = true
+        }
+        let target_opt: Option<f64> = emat_vf(doc, "target_celsius")
+        let expl_heat: Option<f64> = if emat_vf(doc, "heat_setpoint_celsius") is .Some(v) { .Some(v) } else { emat_vf(doc, "heat_celsius") }
+        let expl_cool: Option<f64> = if emat_vf(doc, "cool_setpoint_celsius") is .Some(v) { .Some(v) } else { emat_vf(doc, "cool_celsius") }
+        let heat_opt: Option<f64> = if expl_heat is .Some(v) { .Some(v) } else if eff_mode != "cool" { target_opt } else { Option<f64>.None }
+        let cool_opt: Option<f64> = if expl_cool is .Some(v) { .Some(v) } else if eff_mode == "cool" { target_opt } else { Option<f64>.None }
+        if heat_opt is .Some(hc) {
+            let c100: i64 = std.f64.round(hc * 100.0f64).to_i64()
+            let hv: std.json.Value = emat_ji(c100)
+            let cid: str = if sent_corr { "" } else { corr.clone() }
+            emat_send_write_attr(mut st, mut fx, cid, ep.node_id, "${ep.endpoint_id}/513/18", move hv)
+            sent_corr = true
+        }
+        if cool_opt is .Some(cc) {
+            let c100: i64 = std.f64.round(cc * 100.0f64).to_i64()
+            let cv: std.json.Value = emat_ji(c100)
+            let cid: str = if sent_corr { "" } else { corr.clone() }
+            emat_send_write_attr(mut st, mut fx, cid, ep.node_id, "${ep.endpoint_id}/513/17", move cv)
+            sent_corr = true
+        }
+        if !sent_corr {
+            fail .InvalidCommand { detail: "thermostat command requires mode or setpoint" }
+        }
+        return
+    }
+    fail .Unsupported { detail: "unsupported matter command schema $schema" }
+}
+
+priv fn emat_ff(
+    key: str,
+    label: str,
+    kind: wrath_traits.FormFieldKind,
+    required: bool,
+    def_json: Option<str>,
+    bounds: Option<wrath_traits.Bounds>,
+    help: str,
+) -> wrath_traits.FormField {
+    wrath_traits.FormField {
+        key: key.clone()
+        label: label.clone()
+        kind: kind
+        required: required
+        default_json: match def_json { .Some(s) => .Some(s.clone()), .None => Option<str>.None }
+        bounds: bounds
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: help.clone()
+    }
+}
+
+/// Returns declarative metadata for the Matter Server WebSocket adapter.
+pub fn emat_meta() -> wrath_adapters.AdapterMeta {
+    let pb = wrath_traits.Bounds { min: 1.0f64, max: 65535.0f64 }
+    let no_b: Option<wrath_traits.Bounds> = Option<wrath_traits.Bounds>.None
+    let fields: Vec<wrath_traits.FormField> = [
+        emat_ff("host", "Matter server host", wrath_traits.FormFieldKind.Host, true, .Some("\"127.0.0.1\""), no_b, "Hostname or IP of the Matter Server sidecar"),
+        emat_ff("port", "WebSocket port", wrath_traits.FormFieldKind.Port, false, .Some("5580"), .Some(pb), "Matter Server WebSocket port (default 5580)"),
+        emat_ff("url", "WebSocket URL override", wrath_traits.FormFieldKind.Text, false, Option<str>.None, no_b, "Optional full ws:// or wss:// URL override"),
+        emat_ff("owned_prefix", "Path prefix", wrath_traits.FormFieldKind.Path, false, .Some("\"/matter\""), no_b, "Base device path prefix for Matter nodes"),
+    ]
+    wrath_adapters.AdapterMeta {
+        id: "matter"
+        display_name: "Matter Server"
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.LocalLan
+        schemas_emitted: [
+            "availability@1", "name@1", "matter.info@1",
+            "on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1",
+            "lock@1", "cover@1", "thermostat@1",
+            "temperature@1", "humidity@1", "occupancy@1",
+        ]
+        schemas_accepted: [
+            "on_off@1", "switch@1", "brightness@1", "color_temp@1", "color@1",
+            "lock@1", "cover@1", "thermostat@1", "thermostat.request@1",
+            "matter.commission@1", "matter.remove@1", "matter.info@1",
+        ]
+        form_fields: move fields
+    }
+}
+
+/// Initializes the Matter Server WS adapter and emits WsConnect and controller mount.
+pub fn emat_init(settings_json: str) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let t: str = std.text.trim(settings_json)
+    let st: EmatState = if t.len() == 0u64 || t == "{}" {
+        emat_blank()
+    } else {
+        try {
+            std.json.decode<EmatState>(t)?
+        } catch {
+            std.json.Bad { expected, .. } => fail .InvalidSettings { detail: "matter settings JSON: expected ${expected}" }
+        }
+    }
+    if st.port == 0u16 {
+        fail .InvalidSettings { detail: "matter port must be 1..=65535" }
+    }
+    st.connected = false
+    st.listening = false
+    st.mounted = false
+    let fx: Vec<wrath_adapters.AdapterEffect> = []
+    emat_connect_and_mount(mut st, mut fx)
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+
+/// Advances the Matter Server WS adapter on ticks, WebSocket frames, and commands.
+pub fn emat_step(
+    state_json: str,
+    input: wrath_adapters.AdapterInput,
+) -> wrath_adapters.AdapterOutput fails { wrath_adapters.AdapterError } {
+    let st: EmatState = emat_decode_state(state_json)?
+    let fx: Vec<wrath_adapters.AdapterEffect> = []
+    match input {
+        wrath_adapters.AdapterInput.Tick { .. } => {
+            emat_connect_and_mount(mut st, mut fx)
+        }
+        wrath_adapters.AdapterInput.WsMessage { data, .. } => {
+            if !st.mounted {
+                emat_connect_and_mount(mut st, mut fx)
+            }
+            let text: str = try {
+                std.text.from_utf8(data)?
+            } catch {
+                std.Malformed { .. } => fail .ProtocolError { detail: "non-UTF8 Matter WS frame" }
+            }
+            emat_handle_ws(mut st, mut fx, text)?
+        }
+        wrath_adapters.AdapterInput.Command { correlation_id, path, schema, payload_json, .. } => {
+            emat_handle_command(mut st, mut fx, correlation_id, path, schema, payload_json)?
+        }
+        _ => fail .Unsupported { detail: "matter rejects non-WebSocket transport input" }
+    }
+    wrath_adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}

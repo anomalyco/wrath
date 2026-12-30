@@ -1,0 +1,907 @@
+namespace wrath_adapters
+
+/// Canonical adapter identifier for the offline NOAA sun adapter.
+priv const ASUN_ADAPTER_ID: str = "sun"
+
+/// Human-readable display name for the offline NOAA sun adapter and mounted service thing.
+priv const ASUN_DISPLAY_NAME: str = "Sunrise and sunset"
+
+/// Canonical bus path of the mounted solar position service thing.
+priv const ASUN_DEVICE_PATH: str = "/services/sun"
+
+/// Retained solar position fact schema tag.
+priv const ASUN_SCHEMA_SUN: str = "sun@1"
+
+/// Transient horizon-crossing fact schema tag.
+priv const ASUN_SCHEMA_TRANSITION: str = "sun.transition@1"
+
+/// Canonical clock tick schema tag accepted on BusFact.
+priv const ASUN_SCHEMA_CLOCK_TICK: str = "clock_tick@1"
+
+/// Alternate dotted clock tick schema tag accepted on BusFact.
+priv const ASUN_SCHEMA_CLOCK_TICK_DOT: str = "clock.tick@1"
+
+/// Timer identifier scheduled between periodic solar evaluations.
+priv const ASUN_TIMER_ID: str = "sun_poll"
+
+/// Default polling interval in milliseconds (1 minute).
+priv const ASUN_POLL_INTERVAL_MS: u64 = 60000u64
+
+/// Nanoseconds per second.
+priv const ASUN_NS_PER_SEC: i64 = 1000000000i64
+
+/// Seconds per UTC calendar day.
+priv const ASUN_SECS_PER_DAY: i64 = 86400i64
+
+/// Standard NOAA solar zenith angle at sunrise/sunset (90 deg 50 min = 90.833 deg).
+priv const ASUN_ZENITH_DEG: f64 = 90.833f64
+
+/// Minimum allowed fixed UTC offset in minutes (UTC-12:00).
+priv const ASUN_MIN_UTC_OFFSET_MIN: i32 = -720i32
+
+/// Maximum allowed fixed UTC offset in minutes (UTC+14:00).
+priv const ASUN_MAX_UTC_OFFSET_MIN: i32 = 840i32
+
+/// Minimum supported proleptic Gregorian year for sun_compute_solar_times.
+priv const ASUN_MIN_YEAR: i32 = 1i32
+
+/// Maximum supported proleptic Gregorian year for sun_compute_solar_times.
+priv const ASUN_MAX_YEAR: i32 = 9999i32
+
+/// Degrees-to-radians conversion factor (pi / 180).
+priv const ASUN_DEG_TO_RAD: f64 = 0.017453292519943295f64
+
+/// Radians-to-degrees conversion factor (180 / pi).
+priv const ASUN_RAD_TO_DEG: f64 = 57.29577951308232f64
+
+/// Julian Day at Unix epoch 1970-01-01T00:00:00Z.
+priv const ASUN_JD_UNIX_EPOCH: f64 = 2440587.5f64
+
+/// Julian Day at J2000.0 (2000-01-01T12:00:00 TT/UTC).
+priv const ASUN_JD_J2000: f64 = 2451545.0f64
+
+/// Days per Julian century.
+priv const ASUN_DAYS_PER_CENTURY: f64 = 36525.0f64
+
+/// Proleptic Gregorian civil calendar date.
+@derive(Copy)
+priv struct AsunCivilDate {
+    year: i32
+    month: u8
+    day: u8
+}
+
+/// NOAA solar declination (radians) and equation of time (minutes).
+@derive(Copy)
+priv struct AsunEphemeris {
+    declination_rad: f64
+    eq_time_min: f64
+}
+
+/// Extended persisted state (JSON-compatible superset of SunState).
+@derive(Show, std.Json)
+priv struct AsunState {
+    pub latitude: f64
+    pub longitude: f64
+    pub utc_offset_min: i32
+    pub last_day_key: str
+    pub last_phase: str
+    pub mounted: bool
+    pub has_next_rising: bool = false
+    pub next_rising_ns: i64 = 0i64
+    pub has_next_setting: bool = false
+    pub next_setting_ns: i64 = 0i64
+    pub last_emitted_ns: i64 = 0i64
+}
+
+/// Transient payload emitted for sun.transition@1 on reported rising/setting crossing.
+@derive(Show, std.Json)
+priv struct AsunTransition {
+    transition: str
+    elevation: f64
+    azimuth: f64
+    occurred_at: str
+}
+
+/// Returns floor(a / b) for strictly positive b.
+priv fn asun_div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Returns a mod b in [0, b) for strictly positive b.
+priv fn asun_rem_floor(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+/// Returns true iff year is a proleptic Gregorian leap year.
+priv fn asun_is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || year % 400i32 == 0i32
+}
+
+/// Returns the number of calendar days in (year, month), or 0 for invalid month.
+priv fn asun_days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8
+        2u8 => if asun_is_leap_year(year) { 29u8 } else { 28u8 }
+        _ => 0u8
+    }
+}
+
+/// Converts a proleptic Gregorian date to days since 1970-01-01 (Hinnant algorithm).
+priv fn asun_days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let m = month.to_i64()
+    let y = year.to_i64() - (if m <= 2i64 { 1i64 } else { 0i64 })
+    let era = asun_div_floor(y, 400i64)
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Converts days since 1970-01-01 to a proleptic Gregorian date (Hinnant algorithm).
+priv fn asun_civil_from_days(days: i64) -> AsunCivilDate {
+    let z = days + 719468i64
+    let era = asun_div_floor(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = y0 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    AsunCivilDate {
+        year: y.to_i32()
+        month: m.to_u8()
+        day: d.to_u8()
+    }
+}
+
+/// Formats a non-negative integer with at least 2 decimal digits.
+priv fn asun_pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+/// Formats a non-negative integer with at least 3 decimal digits.
+priv fn asun_pad3(n: i64) -> str {
+    if n < 10i64 {
+        "00${n}"
+    } else if n < 100i64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Formats a non-negative integer with at least 4 decimal digits.
+priv fn asun_pad4(n: i64) -> str {
+    if n < 10i64 {
+        "000${n}"
+    } else if n < 100i64 {
+        "00${n}"
+    } else if n < 1000i64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+/// Formats a civil date as YYYY-MM-DD.
+priv fn asun_format_date(d: AsunCivilDate) -> str {
+    let ys = asun_pad4(d.year.to_i64())
+    let ms = asun_pad2(d.month.to_i64())
+    let ds = asun_pad2(d.day.to_i64())
+    "${ys}-${ms}-${ds}"
+}
+
+/// Formats a Unix nanosecond timestamp as RFC 3339 UTC (YYYY-MM-DDTHH:MM:SS[.mmm]Z).
+priv fn asun_format_rfc3339_ns(ns: i64) -> str {
+    let total_secs = asun_div_floor(ns, ASUN_NS_PER_SEC)
+    let sub_ns = asun_rem_floor(ns, ASUN_NS_PER_SEC)
+    let days = asun_div_floor(total_secs, ASUN_SECS_PER_DAY)
+    let sec_of_day = asun_rem_floor(total_secs, ASUN_SECS_PER_DAY)
+    let date_s = asun_format_date(asun_civil_from_days(days))
+    let hour_s = asun_pad2(sec_of_day / 3600i64)
+    let min_s = asun_pad2((sec_of_day % 3600i64) / 60i64)
+    let sec_s = asun_pad2(sec_of_day % 60i64)
+    let ms = sub_ns / 1000000i64
+    if ms > 0i64 {
+        let ms_s = asun_pad3(ms)
+        "${date_s}T${hour_s}:${min_s}:${sec_s}.${ms_s}Z"
+    } else {
+        "${date_s}T${hour_s}:${min_s}:${sec_s}Z"
+    }
+}
+
+/// Computes the local civil day index since 1970-01-01 for at_ns shifted by utc_offset_min.
+priv fn asun_local_days(at_ns: i64, utc_offset_min: i32) -> i64 {
+    let total_secs = asun_div_floor(at_ns, ASUN_NS_PER_SEC)
+    let local_secs = std.i64.saturating_add(total_secs, utc_offset_min.to_i64() * 60i64)
+    asun_div_floor(local_secs, ASUN_SECS_PER_DAY)
+}
+
+/// Computes the local YYYY-MM-DD day key for at_ns shifted by utc_offset_min.
+priv fn asun_local_day_key(at_ns: i64, utc_offset_min: i32) -> str {
+    asun_format_date(asun_civil_from_days(asun_local_days(at_ns, utc_offset_min)))
+}
+
+/// Clamps x into [-1.0, 1.0].
+priv fn asun_clamp_unit(x: f64) -> f64 {
+    if x < -1.0f64 { -1.0f64 } else if x > 1.0f64 { 1.0f64 } else { x }
+}
+
+/// Clamps solar elevation into [-90.0, 90.0].
+priv fn asun_clamp_elev(x: f64) -> f64 {
+    if x < -90.0f64 { -90.0f64 } else if x > 90.0f64 { 90.0f64 } else { x }
+}
+
+/// Converts Julian Day to Julian centuries since J2000.0.
+priv fn asun_julian_century(jd: f64) -> f64 {
+    (jd - ASUN_JD_J2000) / ASUN_DAYS_PER_CENTURY
+}
+
+/// Computes NOAA solar declination (radians) and equation of time (minutes) for Julian century t.
+priv fn asun_solar_ephemeris(t: f64) -> AsunEphemeris {
+    let l0_deg = std.f64.rem_euclid(280.46646f64 + t * (36000.76983f64 + t * 0.0003032f64), 360.0f64)
+    let m_deg = 357.52911f64 + t * (35999.05029f64 - 0.0001537f64 * t)
+    let ecc = 0.016708634f64 - t * (0.000042037f64 + 0.0000001267f64 * t)
+
+    let m_rad = m_deg * ASUN_DEG_TO_RAD
+    let eq_center_deg = std.f64.sin(m_rad) * (1.914602f64 - t * (0.004817f64 + 0.000014f64 * t))
+        + std.f64.sin(2.0f64 * m_rad) * (0.019993f64 - 0.000101f64 * t)
+        + std.f64.sin(3.0f64 * m_rad) * 0.000289f64
+
+    let true_lon_deg = l0_deg + eq_center_deg
+    let omega_rad = (125.04f64 - 1934.136f64 * t) * ASUN_DEG_TO_RAD
+    let app_lon_rad = (true_lon_deg - 0.00569f64 - 0.00478f64 * std.f64.sin(omega_rad)) * ASUN_DEG_TO_RAD
+
+    let mean_obliq_deg = 23.0f64
+        + (26.0f64 + (21.448f64 - t * (46.815f64 + t * (0.00059f64 - t * 0.001813f64))) / 60.0f64) / 60.0f64
+    let corr_obliq_rad = (mean_obliq_deg + 0.00256f64 * std.f64.cos(omega_rad)) * ASUN_DEG_TO_RAD
+
+    let sin_decl = asun_clamp_unit(std.f64.sin(corr_obliq_rad) * std.f64.sin(app_lon_rad))
+    let declination_rad = std.f64.asin(sin_decl)
+
+    let tan_half = std.f64.tan(corr_obliq_rad / 2.0f64)
+    let y = tan_half * tan_half
+    let l0_rad = l0_deg * ASUN_DEG_TO_RAD
+    let eq_time_rad = y * std.f64.sin(2.0f64 * l0_rad)
+        - 2.0f64 * ecc * std.f64.sin(m_rad)
+        + 4.0f64 * ecc * y * std.f64.sin(m_rad) * std.f64.cos(2.0f64 * l0_rad)
+        - 0.5f64 * y * y * std.f64.sin(4.0f64 * l0_rad)
+        - 1.25f64 * ecc * ecc * std.f64.sin(2.0f64 * m_rad)
+    let eq_time_min = 4.0f64 * eq_time_rad * ASUN_RAD_TO_DEG
+
+    AsunEphemeris {
+        declination_rad: declination_rad
+        eq_time_min: eq_time_min
+    }
+}
+
+/// Computes approximate NOAA atmospheric refraction correction (degrees) for raw elevation.
+priv fn asun_atmospheric_refraction_deg(raw_elevation_deg: f64) -> f64 {
+    if raw_elevation_deg > 85.0f64 {
+        0.0f64
+    } else if raw_elevation_deg > 5.0f64 {
+        let te = std.f64.tan(raw_elevation_deg * ASUN_DEG_TO_RAD)
+        let te2 = te * te
+        let te3 = te2 * te
+        let te5 = te3 * te2
+        (58.1f64 / te - 0.07f64 / te3 + 0.000086f64 / te5) / 3600.0f64
+    } else if raw_elevation_deg > -0.575f64 {
+        let e = raw_elevation_deg
+        (1735.0f64 + e * (-518.2f64 + e * (103.4f64 + e * (-12.79f64 + e * 0.711f64)))) / 3600.0f64
+    } else {
+        let te = std.f64.tan(raw_elevation_deg * ASUN_DEG_TO_RAD)
+        if std.f64.abs(te) < 0.000000001f64 {
+            0.0f64
+        } else {
+            (-20.772f64 / te) / 3600.0f64
+        }
+    }
+}
+
+/// Computes sunrise/sunset hour angle in degrees, or None during polar day/night or at exact poles.
+priv fn asun_sunrise_hour_angle_deg(latitude_deg: f64, declination_rad: f64) -> Option<f64> {
+    let lat_rad = latitude_deg * ASUN_DEG_TO_RAD
+    let cos_lat = std.f64.cos(lat_rad)
+    let cos_decl = std.f64.cos(declination_rad)
+    if std.f64.abs(cos_lat) < 0.000000000001f64 || std.f64.abs(cos_decl) < 0.000000000001f64 {
+        return Option<f64>.None
+    }
+    let cos_ha = std.f64.cos(ASUN_ZENITH_DEG * ASUN_DEG_TO_RAD) / (cos_lat * cos_decl)
+        - std.f64.tan(lat_rad) * std.f64.tan(declination_rad)
+    if cos_ha < -1.0f64 || cos_ha > 1.0f64 {
+        return Option<f64>.None
+    }
+    .Some(std.f64.acos(cos_ha) * ASUN_RAD_TO_DEG)
+}
+
+/// Performs two-pass NOAA refinement for sunrise or sunset in minutes since UTC midnight.
+/// Returns NaN when the sun does not cross the horizon (polar day or polar night).
+priv fn asun_refine_crossing_min(jd_midnight: f64, latitude: f64, longitude: f64, is_sunrise: bool) -> f64 {
+    let est0 = 720.0f64 - 4.0f64 * longitude
+    let eph1 = asun_solar_ephemeris(asun_julian_century(jd_midnight + est0 / 1440.0f64))
+    let ha1 = if asun_sunrise_hour_angle_deg(latitude, eph1.declination_rad) is .Some(h) {
+        h
+    } else {
+        return std.f64.NAN
+    }
+    let noon1 = 720.0f64 - 4.0f64 * longitude - eph1.eq_time_min
+    let est1 = if is_sunrise { noon1 - 4.0f64 * ha1 } else { noon1 + 4.0f64 * ha1 }
+
+    let eph2 = asun_solar_ephemeris(asun_julian_century(jd_midnight + est1 / 1440.0f64))
+    let ha2 = if asun_sunrise_hour_angle_deg(latitude, eph2.declination_rad) is .Some(h) {
+        h
+    } else {
+        return std.f64.NAN
+    }
+    let noon2 = 720.0f64 - 4.0f64 * longitude - eph2.eq_time_min
+    if is_sunrise { noon2 - 4.0f64 * ha2 } else { noon2 + 4.0f64 * ha2 }
+}
+
+/// Validates finite WGS-84 latitude/longitude bounds.
+priv fn asun_coords_valid(latitude: f64, longitude: f64) -> bool {
+    std.f64.is_finite(latitude)
+        && latitude >= -90.0f64
+        && latitude <= 90.0f64
+        && std.f64.is_finite(longitude)
+        && longitude >= -180.0f64
+        && longitude <= 180.0f64
+}
+
+/// Extracts a required finite numeric field from a parsed JSON settings object.
+priv fn asun_require_f64(doc: std.json.Value, key: str) -> f64 fails { AdapterError } {
+    if doc.get_view(key) is .Some(val) {
+        if val is std.json.Value.Number { .. } {
+            if val.as_f64() is .Some(fv) {
+                if std.f64.is_finite(fv) {
+                    return fv
+                }
+            }
+        }
+        fail AdapterError.InvalidSettings { detail: "field ${key} must be a finite number" }
+    }
+    fail AdapterError.InvalidSettings { detail: "missing required field ${key}" }
+}
+
+/// Extracts optional integer utc_offset_min (default 0) within [-720, 840].
+priv fn asun_optional_utc_offset(doc: std.json.Value) -> i32 fails { AdapterError } {
+    if doc.get_view("utc_offset_min") is .Some(val) {
+        if val is std.json.Value.Number { .. } {
+            if val.as_i64() is .Some(iv) {
+                if iv >= ASUN_MIN_UTC_OFFSET_MIN.to_i64() && iv <= ASUN_MAX_UTC_OFFSET_MIN.to_i64() {
+                    return iv.to_i32()
+                }
+                fail AdapterError.InvalidSettings { detail: "utc_offset_min must be within [-720, 840]" }
+            }
+        }
+        fail AdapterError.InvalidSettings { detail: "utc_offset_min must be an integer within [-720, 840]" }
+    }
+    0i32
+}
+
+/// Returns true iff `source` identifies a trusted built-in clock tick producer/path (or empty in unit tests).
+pub fn sun_is_trusted_clock_source(source: str) -> bool {
+    let s: str = std.text.trim(source)
+    if s.len() == 0u64 {
+        return true
+    }
+    if std.text.contains(s, "..") {
+        return false
+    }
+    s == "/adapters/clock"
+        || std.text.starts_with(s, "/adapters/clock/")
+        || s == "clock"
+        || s == "wrathd:system"
+}
+
+/// Extracts epoch_ns from a clock tick BusFact payload when present, else timestamp_ns or now_ns.
+priv fn asun_clock_tick_ns(payload_json: str, timestamp_ns: i64, now_ns: i64) -> i64 {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.decode_value_bytes(payload_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    if parsed is .Some(doc) {
+        if doc.get_view("epoch_ns") is .Some(val) {
+            if val is std.json.Value.Number { .. } {
+                if val.as_i64() is .Some(ep) {
+                    return ep
+                }
+            }
+        }
+    }
+    if timestamp_ns > 0i64 { timestamp_ns } else { now_ns }
+}
+
+/// Constructs the MountDevice effect for the canonical sun service thing.
+priv fn asun_mount_effect() -> AdapterEffect {
+    AdapterEffect.MountDevice {
+        path: ASUN_DEVICE_PATH
+        display_name: ASUN_DISPLAY_NAME
+        schemas_emitted: [ASUN_SCHEMA_SUN, ASUN_SCHEMA_TRANSITION]
+        schemas_accepted: []
+        safety: wrath_traits.SafetyClass.Standard
+    }
+}
+
+/// Normalizes -0.0 to 0.0 for deterministic JSON encoding.
+priv fn asun_clean_f64(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+/// Computes the refined UTC sunrise or sunset timestamp in Unix nanoseconds for a UTC day index.
+priv fn asun_crossing_ns_for_day(
+    utc_days: i64,
+    latitude: f64,
+    longitude: f64,
+    is_sunrise: bool,
+) -> Option<i64> {
+    let jd_midnight = utc_days.to_f64() + ASUN_JD_UNIX_EPOCH
+    let min_f = asun_refine_crossing_min(jd_midnight, latitude, longitude, is_sunrise)
+    if !std.f64.is_finite(min_f) {
+        return Option<i64>.None
+    }
+    let ms_f = std.f64.round(min_f * 60000.0f64)
+    if !std.f64.is_finite(ms_f) {
+        return Option<i64>.None
+    }
+    let midnight_secs = std.i64.saturating_mul(utc_days, ASUN_SECS_PER_DAY)
+    let midnight_ns = std.i64.saturating_mul(midnight_secs, ASUN_NS_PER_SEC)
+    let offset_ns = std.i64.saturating_mul(ms_f.to_i64(), 1000000i64)
+    Option<i64>.Some(std.i64.saturating_add(midnight_ns, offset_ns))
+}
+
+/// Encodes the canonical retained sun@1 payload, omitting absent optional fields.
+priv fn asun_encode_fact(
+    elevation: f64,
+    azimuth: f64,
+    above_horizon: bool,
+    next_rising_ns: Option<i64>,
+    next_setting_ns: Option<i64>,
+    rises_today: bool,
+    sets_today: bool,
+    today: Option<str>,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("elevation", asun_clean_f64(elevation))
+    w.field_f64("azimuth", asun_clean_f64(azimuth))
+    w.field_bool("above_horizon", above_horizon)
+    if next_rising_ns is .Some(r) {
+        w.field_str("next_rising", asun_format_rfc3339_ns(r))
+    }
+    if next_setting_ns is .Some(s) {
+        w.field_str("next_setting", asun_format_rfc3339_ns(s))
+    }
+    w.field_bool("rises_today", rises_today)
+    w.field_bool("sets_today", sets_today)
+    if today is .Some(tw) {
+        w.field_str("today", tw)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Appends a canonical transient sun.transition@1 EmitFact effect.
+priv fn asun_push_transition(
+    mut effects: Vec<AdapterEffect>,
+    kind: str,
+    elevation: f64,
+    azimuth: f64,
+    when_ns: i64,
+) {
+    let tr = AsunTransition {
+        transition: kind.clone()
+        elevation: asun_clean_f64(elevation)
+        azimuth: asun_clean_f64(azimuth)
+        occurred_at: asun_format_rfc3339_ns(when_ns)
+    }
+    effects.push(AdapterEffect.EmitFact {
+        path: ASUN_DEVICE_PATH
+        schema: ASUN_SCHEMA_TRANSITION
+        payload_json: std.json.encode(tr)
+        untrusted: false
+    })
+}
+
+/// Computes solar position at at_ns, updates state, and appends emitted effects.
+priv fn asun_advance(
+    mut state: AsunState,
+    at_ns: i64,
+    schedule_next: bool,
+) -> AdapterOutput fails { AdapterError } {
+    if state.mounted
+        && state.last_emitted_ns > 0i64
+        && at_ns >= state.last_emitted_ns
+        && (at_ns - state.last_emitted_ns) < ASUN_NS_PER_SEC
+    {
+        let effects: Vec<AdapterEffect> = []
+        if schedule_next {
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: ASUN_TIMER_ID
+                delay_ms: ASUN_POLL_INTERVAL_MS
+            })
+        }
+        return AdapterOutput {
+            state_json: std.json.encode(state)
+            effects: move effects
+        }
+    }
+
+    let total_secs = asun_div_floor(at_ns, ASUN_NS_PER_SEC)
+    let sub_ns = asun_rem_floor(at_ns, ASUN_NS_PER_SEC)
+    let utc_days = asun_div_floor(total_secs, ASUN_SECS_PER_DAY)
+    let sec_of_day = asun_rem_floor(total_secs, ASUN_SECS_PER_DAY)
+    let civil = asun_civil_from_days(utc_days)
+    let utc_minutes = (sec_of_day.to_f64() + sub_ns.to_f64() / 1000000000.0f64) / 60.0f64
+
+    let solar = sun_compute_solar_times(
+        civil.year,
+        civil.month,
+        civil.day,
+        utc_minutes,
+        state.latitude,
+        state.longitude,
+    )?
+
+    let next_rising_ns: Option<i64> = Option<i64>.None
+    let next_setting_ns: Option<i64> = Option<i64>.None
+    for k in 0u64..4u64 {
+        let d = std.i64.saturating_add(utc_days, k.to_i64() - 1i64)
+        if asun_crossing_ns_for_day(d, state.latitude, state.longitude, true) is .Some(r) {
+            if r > at_ns {
+                let better = match next_rising_ns {
+                    .Some(best) => r < best
+                    .None => true
+                }
+                if better {
+                    next_rising_ns = .Some(r)
+                }
+            }
+        }
+        if asun_crossing_ns_for_day(d, state.latitude, state.longitude, false) is .Some(s) {
+            if s > at_ns {
+                let better = match next_setting_ns {
+                    .Some(best) => s < best
+                    .None => true
+                }
+                if better {
+                    next_setting_ns = .Some(s)
+                }
+            }
+        }
+    }
+
+    let local_days = asun_local_days(at_ns, state.utc_offset_min)
+    let rises_today: bool = false
+    let sets_today: bool = false
+    for k in 0u64..5u64 {
+        let d = std.i64.saturating_add(local_days, k.to_i64() - 2i64)
+        if asun_crossing_ns_for_day(d, state.latitude, state.longitude, true) is .Some(r) {
+            if asun_local_days(r, state.utc_offset_min) == local_days {
+                rises_today = true
+            }
+        }
+        if asun_crossing_ns_for_day(d, state.latitude, state.longitude, false) is .Some(s) {
+            if asun_local_days(s, state.utc_offset_min) == local_days {
+                sets_today = true
+            }
+        }
+    }
+    let today_opt: Option<str> = if rises_today && sets_today {
+        Option<str>.None
+    } else if !rises_today && sets_today {
+        .Some("no_sunrise")
+    } else if rises_today && !sets_today {
+        .Some("no_sunset")
+    } else if solar.is_daylight {
+        .Some("no_sunset")
+    } else {
+        .Some("no_sunrise")
+    }
+
+    let phase = if solar.is_daylight { "day" } else { "night" }
+    let day_key = asun_local_day_key(at_ns, state.utc_offset_min)
+
+    let effects: Vec<AdapterEffect> = []
+    if !state.mounted {
+        effects.push(asun_mount_effect())
+        state.mounted = true
+    }
+
+    let fact_json = asun_encode_fact(
+        solar.elevation_deg,
+        solar.azimuth_deg,
+        solar.is_daylight,
+        next_rising_ns,
+        next_setting_ns,
+        rises_today,
+        sets_today,
+        today_opt,
+    )
+    effects.push(AdapterEffect.EmitFact {
+        path: ASUN_DEVICE_PATH
+        schema: ASUN_SCHEMA_SUN
+        payload_json: move fact_json
+        untrusted: false
+    })
+
+    // Emit transitions for the previous tick's reported next_rising/next_setting once passed, in order.
+    let crossed_rise: bool = state.has_next_rising && state.next_rising_ns <= at_ns
+    let crossed_set: bool = state.has_next_setting && state.next_setting_ns <= at_ns
+    if crossed_rise && crossed_set {
+        if state.next_rising_ns <= state.next_setting_ns {
+            asun_push_transition(mut effects, "sunrise", solar.elevation_deg, solar.azimuth_deg, state.next_rising_ns)
+            asun_push_transition(mut effects, "sunset", solar.elevation_deg, solar.azimuth_deg, state.next_setting_ns)
+        } else {
+            asun_push_transition(mut effects, "sunset", solar.elevation_deg, solar.azimuth_deg, state.next_setting_ns)
+            asun_push_transition(mut effects, "sunrise", solar.elevation_deg, solar.azimuth_deg, state.next_rising_ns)
+        }
+    } else if crossed_rise {
+        asun_push_transition(mut effects, "sunrise", solar.elevation_deg, solar.azimuth_deg, state.next_rising_ns)
+    } else if crossed_set {
+        asun_push_transition(mut effects, "sunset", solar.elevation_deg, solar.azimuth_deg, state.next_setting_ns)
+    }
+
+    state.has_next_rising = next_rising_ns is .Some(_)
+    state.next_rising_ns = match next_rising_ns {
+        .Some(v) => v
+        .None => 0i64
+    }
+    state.has_next_setting = next_setting_ns is .Some(_)
+    state.next_setting_ns = match next_setting_ns {
+        .Some(v) => v
+        .None => 0i64
+    }
+    state.last_phase = move phase
+    state.last_day_key = move day_key
+    state.last_emitted_ns = at_ns
+
+    if schedule_next {
+        effects.push(AdapterEffect.ScheduleTimer {
+            timer_id: ASUN_TIMER_ID
+            delay_ms: ASUN_POLL_INTERVAL_MS
+        })
+    }
+
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: move effects
+    }
+}
+
+/// Returns declarative metadata for the offline NOAA sun adapter.
+pub fn sun_meta() -> AdapterMeta {
+    let lat_field = wrath_traits.FormField {
+        key: "latitude"
+        label: "Latitude"
+        kind: wrath_traits.FormFieldKind.Number
+        required: true
+        default_json: Option<str>.None
+        bounds: .Some(wrath_traits.Bounds { min: -90.0f64, max: 90.0f64 })
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Geographic latitude in decimal degrees (-90 to 90, positive north)."
+    }
+    let lon_field = wrath_traits.FormField {
+        key: "longitude"
+        label: "Longitude"
+        kind: wrath_traits.FormFieldKind.Number
+        required: true
+        default_json: Option<str>.None
+        bounds: .Some(wrath_traits.Bounds { min: -180.0f64, max: 180.0f64 })
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Geographic longitude in decimal degrees (-180 to 180, positive east)."
+    }
+    let tz_field = wrath_traits.FormField {
+        key: "utc_offset_min"
+        label: "UTC offset (minutes)"
+        kind: wrath_traits.FormFieldKind.Number
+        required: false
+        default_json: .Some("0")
+        bounds: .Some(wrath_traits.Bounds { min: -720.0f64, max: 840.0f64 })
+        ip_only: false
+        options: []
+        only_when: []
+        credential_scope: Option<wrath_traits.CredentialScope>.None
+        help: "Optional fixed UTC offset in minutes (-720 to 840) for local day rollover."
+    }
+    AdapterMeta {
+        id: ASUN_ADAPTER_ID
+        display_name: ASUN_DISPLAY_NAME
+        safety: wrath_traits.SafetyClass.Standard
+        egress_scope: wrath_sdk.EgressScope.None
+        schemas_emitted: [ASUN_SCHEMA_SUN, ASUN_SCHEMA_TRANSITION]
+        schemas_accepted: []
+        form_fields: [move lat_field, move lon_field, move tz_field]
+    }
+}
+
+/// Validates latitude/longitude/utc_offset_min settings and returns initial SunState JSON and mount effects.
+pub fn sun_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let _ = now_ns
+    let doc = try {
+        std.json.decode_value_bytes(settings_json, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { expected, .. } => fail AdapterError.InvalidSettings {
+            detail: "invalid settings JSON: expected ${expected}"
+        }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail AdapterError.InvalidSettings { detail: "settings JSON must be an object" }
+    }
+
+    let latitude = asun_require_f64(doc, "latitude")?
+    let longitude = asun_require_f64(doc, "longitude")?
+    if !asun_coords_valid(latitude, longitude) {
+        fail AdapterError.InvalidSettings {
+            detail: "latitude must be in [-90, 90] and longitude must be in [-180, 180]"
+        }
+    }
+    let utc_offset_min = asun_optional_utc_offset(doc)?
+
+    let state = AsunState {
+        latitude: latitude
+        longitude: longitude
+        utc_offset_min: utc_offset_min
+        last_day_key: ""
+        last_phase: ""
+        mounted: true
+        has_next_rising: false
+        next_rising_ns: 0i64
+        has_next_setting: false
+        next_setting_ns: 0i64
+        last_emitted_ns: 0i64
+    }
+    let mount_eff = asun_mount_effect()
+    let timer_eff = AdapterEffect.ScheduleTimer {
+        timer_id: ASUN_TIMER_ID
+        delay_ms: ASUN_POLL_INTERVAL_MS
+    }
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: [move mount_eff, move timer_eff]
+    }
+}
+
+/// Advances the sun adapter on tick/clock events, emitting sun@1 and transient sun.transition@1.
+pub fn sun_step(state_json: str, input: AdapterInput, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state = try {
+        std.json.decode<AsunState>(state_json)?
+    } catch {
+        std.json.Bad { expected, .. } => fail AdapterError.InvalidState {
+            detail: "invalid SunState JSON: expected ${expected}"
+        }
+    }
+    if !asun_coords_valid(state.latitude, state.longitude) {
+        fail AdapterError.InvalidState { detail: "SunState coordinates out of range" }
+    }
+    if state.utc_offset_min < ASUN_MIN_UTC_OFFSET_MIN || state.utc_offset_min > ASUN_MAX_UTC_OFFSET_MIN {
+        fail AdapterError.InvalidState { detail: "SunState utc_offset_min out of range" }
+    }
+
+    match input {
+        AdapterInput.Tick { .. } => asun_advance(mut state, now_ns, true)?
+        AdapterInput.BusFact { path, schema, payload_json, timestamp_ns } => {
+            if schema == ASUN_SCHEMA_CLOCK_TICK || schema == ASUN_SCHEMA_CLOCK_TICK_DOT {
+                if !sun_is_trusted_clock_source(path) {
+                    AdapterOutput {
+                        state_json: state_json.clone()
+                        effects: [AdapterEffect.Log {
+                            level: "warn"
+                            message: "ignoring ${schema} fact from untrusted path '${path}'"
+                        }]
+                    }
+                } else {
+                    let effective_ns = asun_clock_tick_ns(payload_json, timestamp_ns, now_ns)
+                    asun_advance(mut state, effective_ns, false)?
+                }
+            } else {
+                AdapterOutput {
+                    state_json: state_json.clone()
+                    effects: []
+                }
+            }
+        }
+        AdapterInput.Command { .. } => fail AdapterError.PolicyDenied {
+            detail: "sun adapter is read-only and accepts no commands"
+        }
+        AdapterInput.HttpReply { .. }
+        | AdapterInput.SseEvent { .. }
+        | AdapterInput.WsMessage { .. }
+        | AdapterInput.TcpData { .. }
+        | AdapterInput.UdpDatagram { .. }
+        | AdapterInput.SerialBytes { .. }
+        | AdapterInput.MqttMessage { .. } => fail AdapterError.Unsupported {
+            detail: "sun adapter is offline and does not accept transport inputs"
+        }
+    }
+}
+
+/// Computes NOAA sunrise, sunset, solar noon, elevation, and azimuth for a UTC date/minute and location.
+pub fn sun_compute_solar_times(
+    year: i32,
+    month: u8,
+    day: u8,
+    utc_minutes: f64,
+    latitude: f64,
+    longitude: f64,
+) -> SolarTimes fails { AdapterError } {
+    if !asun_coords_valid(latitude, longitude) {
+        fail AdapterError.InvalidInput {
+            detail: "latitude must be finite in [-90, 90] and longitude finite in [-180, 180]"
+        }
+    }
+    if year < ASUN_MIN_YEAR || year > ASUN_MAX_YEAR {
+        fail AdapterError.InvalidInput { detail: "year must be within [1, 9999]" }
+    }
+    let max_day = asun_days_in_month(year, month)
+    if max_day == 0u8 {
+        fail AdapterError.InvalidInput { detail: "month must be within [1, 12]" }
+    }
+    if day == 0u8 || day > max_day {
+        fail AdapterError.InvalidInput { detail: "day out of range for given year and month" }
+    }
+    if !std.f64.is_finite(utc_minutes) || utc_minutes < 0.0f64 || utc_minutes > 1440.0f64 {
+        fail AdapterError.InvalidInput { detail: "utc_minutes must be finite within [0, 1440]" }
+    }
+
+    let days = asun_days_from_civil(year, month, day)
+    let jd_midnight = days.to_f64() + ASUN_JD_UNIX_EPOCH
+    let jd = jd_midnight + utc_minutes / 1440.0f64
+    let eph = asun_solar_ephemeris(asun_julian_century(jd))
+
+    let true_solar_time = std.f64.rem_euclid(utc_minutes + eph.eq_time_min + 4.0f64 * longitude, 1440.0f64)
+    let hour_angle_deg = true_solar_time / 4.0f64 - 180.0f64
+    let hour_angle_rad = hour_angle_deg * ASUN_DEG_TO_RAD
+
+    let lat_rad = latitude * ASUN_DEG_TO_RAD
+    let sin_lat = std.f64.sin(lat_rad)
+    let cos_lat = std.f64.cos(lat_rad)
+    let sin_decl = std.f64.sin(eph.declination_rad)
+    let cos_decl = std.f64.cos(eph.declination_rad)
+
+    let cos_zenith = asun_clamp_unit(sin_lat * sin_decl + cos_lat * cos_decl * std.f64.cos(hour_angle_rad))
+    let zenith_rad = std.f64.acos(cos_zenith)
+    let raw_elevation = 90.0f64 - zenith_rad * ASUN_RAD_TO_DEG
+    let elevation_deg = asun_clamp_elev(raw_elevation + asun_atmospheric_refraction_deg(raw_elevation))
+
+    let denom = cos_lat * std.f64.sin(zenith_rad)
+    let azimuth_raw = if std.f64.abs(denom) < 0.000000000001f64 {
+        if latitude >= eph.declination_rad * ASUN_RAD_TO_DEG { 180.0f64 } else { 0.0f64 }
+    } else {
+        let cos_az = asun_clamp_unit((sin_lat * cos_zenith - sin_decl) / denom)
+        let az_deg = std.f64.acos(cos_az) * ASUN_RAD_TO_DEG
+        if hour_angle_deg > 0.0f64 {
+            std.f64.rem_euclid(az_deg + 180.0f64, 360.0f64)
+        } else {
+            std.f64.rem_euclid(540.0f64 - az_deg, 360.0f64)
+        }
+    }
+    let azimuth_deg = if azimuth_raw >= 360.0f64 { 0.0f64 } else { azimuth_raw }
+
+    let solar_noon_utc_min = 720.0f64 - 4.0f64 * longitude - eph.eq_time_min
+    let sunrise_utc_min = asun_refine_crossing_min(jd_midnight, latitude, longitude, true)
+    let sunset_utc_min = asun_refine_crossing_min(jd_midnight, latitude, longitude, false)
+
+    SolarTimes {
+        sunrise_utc_min: sunrise_utc_min
+        sunset_utc_min: sunset_utc_min
+        solar_noon_utc_min: solar_noon_utc_min
+        elevation_deg: elevation_deg
+        azimuth_deg: azimuth_deg
+        is_daylight: elevation_deg >= 0.0f64
+    }
+}
