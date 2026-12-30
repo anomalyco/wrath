@@ -968,27 +968,32 @@ async fn script_discovery_filters_the_source_and_service_and_deduplicates_state(
     let handle = harness.mount_adapter(Arc::new(adapter)).await.unwrap();
     let state = || harness.next_fact_matching("/sensor/one", hub::schema("switch@1"), WAIT);
     assert_eq!(state().await.unwrap().payload, json!({"on":false}));
-    let payload = json!({"fingerprint":"right","service_type":"_sample._tcp","transport":"mdns"});
+    let found_payload =
+        json!({"fingerprint":"right","service_type":"_sample._tcp.local","transport":"mdns"});
+    let lost_payload =
+        json!({"fingerprint":"right","service_type":"_SAMPLE._TCP.local.","transport":"mdns"});
     harness
         .emit(
             principal,
             found.clone(),
-            json!({"fingerprint":"fake","service_type":"_sample._tcp","transport":"mdns"}),
+            json!({"fingerprint":"fake","service_type":"_sample._tcp.local","transport":"mdns"}),
         )
         .unwrap();
+    for wrong in ["_another._tcp", "_sample._tcp.example"] {
+        harness
+            .emit_as(
+                &discovery,
+                principal,
+                found.clone(),
+                json!({"fingerprint":"wrong","service_type":wrong,"transport":"mdns"}),
+            )
+            .unwrap();
+    }
     harness
-        .emit_as(
-            &discovery,
-            principal,
-            found.clone(),
-            json!({"fingerprint":"wrong","service_type":"_another._tcp","transport":"mdns"}),
-        )
+        .emit_as(&discovery, principal, found, found_payload)
         .unwrap();
     harness
-        .emit_as(&discovery, principal, found, payload.clone())
-        .unwrap();
-    harness
-        .emit_as(&discovery, principal, lost, payload)
+        .emit_as(&discovery, principal, lost, lost_payload)
         .unwrap();
     assert_eq!(
         state().await.ok().map(|event| event.payload),

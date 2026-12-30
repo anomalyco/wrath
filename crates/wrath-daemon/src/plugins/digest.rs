@@ -528,6 +528,18 @@ pub(super) fn check_service(
     Ok(())
 }
 
+fn safe_relative_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains("..")
+        && !path.contains(['?', '#', '\\'])
+        && !path.chars().any(char::is_control)
+        && !lower.contains("%2e")
+        && !lower.contains("%2f")
+        && !lower.contains("%5c")
+}
+
 pub(super) fn check_devices(
     derived: &Derived,
     checked: &super::Checked,
@@ -535,7 +547,15 @@ pub(super) fn check_devices(
 ) -> Result<(), FormProblem> {
     if matches!(
         derived.id.as_str(),
-        "tv" | "hvac" | "tuya" | "vacuum" | "irrigation" | "solar"
+        "tv" | "hvac"
+            | "tuya"
+            | "vacuum"
+            | "irrigation"
+            | "solar"
+            | "thread"
+            | "upnp"
+            | "ipp"
+            | "dlna"
     ) {
         let mut names = std::collections::BTreeSet::new();
         for device in checked
@@ -548,8 +568,29 @@ pub(super) fn check_devices(
             let Some(slot) = key(device, credential_name(&derived.id)) else {
                 return problem("devices", "Enter a device name.");
             };
-            if derived.id == "vacuum" && !names.insert(slot.clone()) {
+            if matches!(
+                derived.id.as_str(),
+                "vacuum" | "thread" | "upnp" | "ipp" | "dlna"
+            ) && !names.insert(slot.clone())
+            {
                 return problem("devices", "Choose a different device name.");
+            }
+            if matches!(derived.id.as_str(), "upnp" | "dlna" | "ipp") {
+                let path_key = if derived.id == "ipp" {
+                    "path"
+                } else {
+                    "description_path"
+                };
+                if device
+                    .get(path_key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !safe_relative_path(p))
+                {
+                    return problem(
+                        "devices",
+                        "Enter a path starting with / without .., a query or a fragment.",
+                    );
+                }
             }
             if derived.id == "tuya" {
                 for field in ["device_id", "uid"] {
@@ -576,18 +617,25 @@ pub(super) fn check_devices(
             }
             let present = checked.secrets.contains_key(&slot) || sealed.contains(&slot);
             if let Some(port) = device.get("port") {
-                let low_port = match derived.id.as_str() {
-                    "solar" if device["dialect"] == "sunspec" => 502,
-                    "solar" if device["dialect"] == "envoy" && device["scheme"] != "http" => 443,
-                    "solar" if device["dialect"] == "envoy" => 80,
-                    "hvac" if device["kind"] == "venstar" => 80,
-                    "tv" | "irrigation" | "vacuum" => 80,
-                    _ => 0,
+                let allowed = |n: u64| match derived.id.as_str() {
+                    "ipp" => matches!(n, 80 | 443 | 631 | 1024..=65535),
+                    "thread" | "upnp" | "dlna" => matches!(n, 80 | 443 | 1024..=65535),
+                    "solar" if device["dialect"] == "sunspec" => {
+                        n == 502 || (1024..=65535).contains(&n)
+                    }
+                    "solar" if device["dialect"] == "envoy" && device["scheme"] != "http" => {
+                        n == 443 || (1024..=65535).contains(&n)
+                    }
+                    "solar" if device["dialect"] == "envoy" => {
+                        n == 80 || (1024..=65535).contains(&n)
+                    }
+                    "hvac" if device["kind"] == "venstar" => {
+                        n == 80 || (1024..=65535).contains(&n)
+                    }
+                    "tv" | "irrigation" | "vacuum" => n == 80 || (1024..=65535).contains(&n),
+                    _ => (1024..=65535).contains(&n),
                 };
-                if port
-                    .as_u64()
-                    .is_none_or(|n| n == 0 || (n != low_port && !(1024..=65535).contains(&n)))
-                {
+                if !port.as_u64().is_some_and(allowed) {
                     return problem(
                         "devices",
                         "Choose the usual device port or one from 1024 to 65535.",
@@ -977,5 +1025,27 @@ mod tests {
             assert_eq!(response.payload, json!({"on":true}));
         }
         hub.shutdown();
+    }
+
+    #[test]
+    fn lan_plugins_validate_ports_and_relative_paths() {
+        let plugins = super::super::bundled::catalog(None);
+        let empty = Map::new();
+        let sealed = std::collections::BTreeSet::new();
+        let check = |id: &str, device: Value| {
+            let body = json!({ "devices": [device] });
+            super::super::check_form(&plugins[id].derived, body.as_object().unwrap(), &empty, &sealed)
+        };
+        assert!(check("ipp", json!({"name": "Office", "host": "192.168.1.30", "port": 631, "path": "/ipp/print", "tls": true})).is_ok());
+        assert!(check("ipp", json!({"name": "Office", "host": "192.168.1.30", "port": 22})).is_err());
+        assert!(check("thread", json!({"name": "OTBR", "host": "192.168.1.31", "port": 8081})).is_ok());
+        assert!(check("thread", json!({"name": "OTBR", "host": "192.168.1.31", "port": 631})).is_err());
+        assert!(check("upnp", json!({"name": "Router", "host": "192.168.1.1", "port": 49000, "description_path": "/igd.xml"})).is_ok());
+        assert!(check("dlna", json!({"name": "Living", "host": "192.168.1.32", "port": 49152, "description_path": "/desc.xml"})).is_ok());
+        for bad in ["rootDesc.xml", "//evil/x", "http://192.168.1.9/x", "/a/../b", "/a/%2e%2e/b", "/x?y=1", "/x#y", "/a\\b"] {
+            assert!(check("upnp", json!({"name": "Router", "host": "192.168.1.1", "description_path": bad})).is_err(), "{bad}");
+            assert!(check("dlna", json!({"name": "Living", "host": "192.168.1.32", "description_path": bad})).is_err(), "{bad}");
+            assert!(check("ipp", json!({"name": "Office", "host": "192.168.1.30", "path": bad})).is_err(), "{bad}");
+        }
     }
 }

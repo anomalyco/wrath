@@ -85,6 +85,10 @@ fn first_party_specs_have_valid_authority_and_profiles() {
                 | "sonos"
                 | "unifi"
                 | "sunrun"
+                | "thread"
+                | "upnp"
+                | "ipp"
+                | "dlna"
         ) {
             let legacy = load_plugin(&example(id), None).unwrap().derived;
             assert_eq!(derived.secret_fields, legacy.secret_fields, "{id}");
@@ -116,7 +120,7 @@ fn first_party_specs_have_valid_authority_and_profiles() {
         count += 1;
     }
     assert!(errors.is_empty(), "{}", errors.join("\n"));
-    assert_eq!(count, 35);
+    assert_eq!(count, 39);
 }
 
 fn script_source(id: &str) -> String {
@@ -5179,6 +5183,1470 @@ async fn bundled_unifi_reads_clients_and_protect() {
     hub.shutdown();
 }
 
+async fn mount_script_stub(
+    source: &str,
+    params: Value,
+    settings: Value,
+    log_sink: Option<Arc<Mutex<Vec<String>>>>,
+    stub: impl Fn(&wrath_adapter_vault::EgressRequest) -> Option<wrath_adapter_vault::EgressResponse>
+        + Send
+        + Sync
+        + 'static,
+) -> wrath_adapter_sdk::testing::TestHarness {
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let Value::Object(params) = params else {
+        panic!("spec params must be an object")
+    };
+    let script =
+        ScriptPackage::compile_with_params(source, &params, Some(&["127.0.0.1/32"])).unwrap();
+    let id = script.derived().id.clone();
+    let mut adapter = ScriptAdapter::new(
+        script,
+        vault_broker(&id, &[]),
+        Arc::new(MemoryKv::new()),
+        settings,
+    )
+    .with_clock(hub::clock())
+    .with_http_stub(stub);
+    if let Some(sink) = log_sink {
+        adapter = adapter.with_log_sink(sink);
+    }
+    let harness = hub::hub();
+    for schema in wrath_plugin_host::traits::service_schemas()
+        .into_iter()
+        .chain([wrath_adapter_sdk::schemas::media_player_schema()])
+    {
+        harness.register_schema(schema).unwrap();
+    }
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    harness
+}
+
+fn stub_reply(status: u16, body: impl Into<Vec<u8>>) -> Option<wrath_adapter_vault::EgressResponse> {
+    Some(wrath_adapter_vault::EgressResponse {
+        status,
+        headers: Vec::new(),
+        body: body.into(),
+    })
+}
+
+fn tick_hook(steps: usize, step_ms: u64) -> String {
+    format!(
+        r#"
+        let __skew = 0, __ticks = 0;
+        const __origNow = ctx.clock.now;
+        ctx.clock.now = () => __origNow() + __skew;
+        const __origNext = ctx.bus.nextCommand;
+        ctx.bus.nextCommand = async (ms, events) => {{
+            if (__ticks < {steps}) {{
+                __ticks++;
+                __skew += {step_ms};
+                return null;
+            }}
+            return __origNext(ms, events);
+        }};
+        "#
+    )
+}
+
+// These integrations reach only the devices listed in their settings.
+fn assert_manual_only(compiled: &wrath_plugin_host::ScriptPackage) {
+    let discovery = &compiled.derived().discovery;
+    assert_eq!(discovery.targets.as_deref(), Some("devices"));
+    assert_eq!(discovery.mdns, None);
+    assert_eq!(discovery.ssdp_st, None);
+    assert!(!discovery.broadcast);
+}
+#[tokio::test]
+async fn bundled_thread_parses_otbr_strips_secrets_and_marks_down_after_failures() {
+    let raw = script_source("thread");
+    let compiled = wrath_plugin_host::ScriptPackage::compile(&raw, None).unwrap();
+    assert_manual_only(&compiled);
+    assert!(!compiled.derived().controls_devices);
+
+    let secret_key = "00112233445566778899aabbccddeeff";
+    let secret_pskc = "ffeeddccbbaa99887766554433221100";
+    // LOCK-JUSTIFICATION: synchronous LogSink shared with the script runtime.
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let node_calls = Arc::new(AtomicUsize::new(0));
+    let dataset_accept_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls = Arc::clone(&node_calls);
+    let accept_ok = Arc::clone(&dataset_accept_ok);
+
+    let source = raw + &tick_hook(3, 1_800_000);
+    let hub = mount_script_stub(
+        &source,
+        json!({"port": 8081}),
+        json!({"devices": [{"name": "Hall OTBR", "host": "127.0.0.1"}]}),
+        Some(Arc::clone(&logs)),
+        move |req| {
+            let path = req.url.strip_prefix("http://127.0.0.1:8081")?;
+            match path {
+                "/node" => {
+                    if calls.fetch_add(1, Ordering::SeqCst) >= 1 {
+                        return stub_reply(503, "unavailable");
+                    }
+                    stub_reply(
+                        200,
+                        json!({
+                            "BaId": "0102030405060708090A0B0C0D0E0F10",
+                            "State": "leader",
+                            "NumOfRouter": 3,
+                            "Rloc16": 0x1000,
+                            "ExtPanId": "DEAD00BEEF00CAFE",
+                            "NetworkName": "HomeThread",
+                            "Version": "OPENTHREAD/thread-reference",
+                            "LeaderData": { "PartitionId": 123456789 }
+                        })
+                        .to_string(),
+                    )
+                }
+                "/node/state" => stub_reply(200, "\"leader\""),
+                "/node/num-of-router" => stub_reply(200, "3"),
+                "/node/leader-data" => stub_reply(200, json!({"PartitionId": 123456789}).to_string()),
+                "/node/dataset/active" => {
+                    if req.headers.iter().any(|(k, v)| k == "accept" && v == "application/json") {
+                        accept_ok.store(true, Ordering::SeqCst);
+                    }
+                    stub_reply(
+                        200,
+                        json!({
+                            "NetworkName": "HomeThread",
+                            "ExtPanId": "DEAD00BEEF00CAFE",
+                            "PanId": 0x1234,
+                            "Channel": 15,
+                            "NetworkKey": secret_key,
+                            "PSKc": secret_pskc
+                        })
+                        .to_string(),
+                    )
+                }
+                _ => stub_reply(404, ""),
+            }
+        },
+    )
+    .await;
+
+    let path = "/thread/hall-otbr";
+    let fact = first_fact(&hub, path, "thread.router@1").await;
+    assert_eq!(
+        fact,
+        json!({
+            "state": "leader",
+            "network_name": "HomeThread",
+            "ext_pan_id": "dead00beef00cafe",
+            "pan_id": "0x1234",
+            "channel": 15,
+            "rloc16": "0x1000",
+            "router_count": 3,
+            "partition_id": 123456789,
+            "border_agent_id": "0102030405060708090a0b0c0d0e0f10",
+            "version": "OPENTHREAD/thread-reference"
+        })
+    );
+    let encoded = fact.to_string();
+    assert!(!encoded.contains("NetworkKey") && !encoded.contains(secret_key));
+    assert!(!encoded.contains("PSKc") && !encoded.contains(secret_pskc));
+    assert!(dataset_accept_ok.load(Ordering::SeqCst));
+
+    assert_eq!(first_fact(&hub, path, "availability@1").await, json!({"status": "up"}));
+    assert_eq!(first_fact(&hub, path, "availability@1").await, json!({"status": "down"}));
+    let joined_logs = logs.lock().join("\n");
+    assert!(!joined_logs.contains(secret_key) && !joined_logs.contains(secret_pskc));
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_upnp_parses_igd_soap_and_handles_u32_wraparound_and_reset() {
+    let raw = script_source("upnp");
+    let compiled = wrath_plugin_host::ScriptPackage::compile(&raw, None).unwrap();
+    assert_manual_only(&compiled);
+    assert!(!compiled.derived().controls_devices);
+
+    let desc = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <friendlyName>Edge Gateway</friendlyName>
+    <deviceList>
+      <device>
+        <serviceList>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>
+            <controlURL>/ctl/CmnIfCfg</controlURL>
+          </service>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>
+            <controlURL>IPConn</controlURL>
+          </service>
+        </serviceList>
+      </device>
+    </deviceList>
+  </device>
+</root>"#;
+
+    // (uptime, rx_bytes, tx_bytes) for 3 polls spaced 15s apart.
+    // Poll 0 -> 1 wraps rx across 2^32 by (1000 + 14000) = 15000 bytes (1000 B/s).
+    // Poll 1 -> 2 simulates a router reboot/reset; rates must be omitted.
+    let samples: [(u64, u64, u64); 3] = [
+        (100, 4_294_966_296, 1_000),
+        (115, 14_000, 16_000),
+        (5, 500, 100),
+    ];
+    let poll_idx = Arc::new(AtomicUsize::new(0));
+    let idx = Arc::clone(&poll_idx);
+    let source = raw + &tick_hook(2, 15_000);
+
+    let hub = mount_script_stub(
+        &source,
+        json!({"port": 49000}),
+        json!({"devices": [{"name": "Gateway", "host": "127.0.0.1", "description_path": "/igd/rootDesc.xml"}]}),
+        None,
+        move |req| {
+            let path = req.url.strip_prefix("http://127.0.0.1:49000")?;
+            if req.method == "GET" && path == "/igd/rootDesc.xml" {
+                return stub_reply(200, desc);
+            }
+            if req.method != "POST" {
+                return stub_reply(405, "");
+            }
+            let action = req
+                .headers
+                .iter()
+                .find(|(k, _)| k == "soapaction")
+                .map(|(_, v)| v.as_str())?;
+            let (uptime, rx, tx) = if action.ends_with("#GetStatusInfo\"") {
+                let cur = idx.fetch_add(1, Ordering::SeqCst).min(samples.len() - 1);
+                samples[cur]
+            } else {
+                let cur = idx.load(Ordering::SeqCst).saturating_sub(1).min(samples.len() - 1);
+                samples[cur]
+            };
+            let xml = match (path, action.rsplit('#').next()?.trim_end_matches('"')) {
+                ("/igd/IPConn", "GetStatusInfo") => format!(
+                    "<s:Envelope><s:Body><u:GetStatusInfoResponse><NewConnectionStatus>Connected</NewConnectionStatus><NewLastConnectionError>ERROR_NONE</NewLastConnectionError><NewUptime>{uptime}</NewUptime></u:GetStatusInfoResponse></s:Body></s:Envelope>"
+                ),
+                ("/igd/IPConn", "GetExternalIPAddress") => {
+                    "<NewExternalIPAddress>198.51.100.42</NewExternalIPAddress>".to_owned()
+                }
+                ("/ctl/CmnIfCfg", "GetCommonLinkProperties") => {
+                    "<NewWANAccessType>Ethernet</NewWANAccessType><NewLayer1UpstreamMaxBitRate>100000000</NewLayer1UpstreamMaxBitRate><NewLayer1DownstreamMaxBitRate>1000000000</NewLayer1DownstreamMaxBitRate><NewPhysicalLinkStatus>Up</NewPhysicalLinkStatus>".to_owned()
+                }
+                ("/ctl/CmnIfCfg", "GetTotalBytesReceived") => {
+                    format!("<NewTotalBytesReceived>{rx}</NewTotalBytesReceived>")
+                }
+                ("/ctl/CmnIfCfg", "GetTotalBytesSent") => {
+                    format!("<NewTotalBytesSent>{tx}</NewTotalBytesSent>")
+                }
+                ("/ctl/CmnIfCfg", "GetTotalPacketsReceived") => {
+                    "<NewTotalPacketsReceived>500</NewTotalPacketsReceived>".to_owned()
+                }
+                ("/ctl/CmnIfCfg", "GetTotalPacketsSent") => {
+                    "<NewTotalPacketsSent>250</NewTotalPacketsSent>".to_owned()
+                }
+                _ => return stub_reply(404, ""),
+            };
+            stub_reply(200, xml)
+        },
+    )
+    .await;
+
+    let path = "/upnp/gateway";
+    let first = first_fact(&hub, path, "router.stats@1").await;
+    assert_eq!(first["connection_status"], "Connected");
+    assert_eq!(first["connected"], true);
+    assert_eq!(first["external_ip"], "198.51.100.42");
+    assert_eq!(first["rx_bytes"], 4_294_966_296u64);
+    assert_eq!(first["rx_packets"], 500);
+    assert_eq!(first["tx_packets"], 250);
+    assert!(first.get("rx_bytes_per_sec").is_none());
+
+    let wrapped = first_fact(&hub, path, "router.stats@1").await;
+    assert_eq!(wrapped["rx_bytes"], 14_000);
+    assert_eq!(wrapped["rx_bytes_per_sec"], 1000);
+    assert_eq!(wrapped["tx_bytes_per_sec"], 1000);
+
+    let reset = first_fact(&hub, path, "router.stats@1").await;
+    assert_eq!(reset["uptime_secs"], 5);
+    assert!(reset.get("rx_bytes_per_sec").is_none());
+    assert!(reset.get("tx_bytes_per_sec").is_none());
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_upnp_rejects_off_host_and_traversal_control_urls() {
+    for bad in [
+        "http://169.254.169.254/latest/meta-data",
+        "//192.168.1.99/ctl/IPConn",
+        "/ctl/../admin",
+        "/ctl/%2e%2e/admin",
+    ] {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let seen_posts = Arc::clone(&posts);
+        let desc = format!(
+            "<root><device><friendlyName>Bad</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>{bad}</controlURL></service></serviceList></device></root>"
+        );
+        let source = script_source("upnp") + &tick_hook(2, 1_800_000);
+        let hub = mount_script_stub(
+            &source,
+            json!({"port": 5000}),
+            json!({"devices": [{"name": "Bad", "host": "127.0.0.1"}]}),
+            None,
+            move |req| {
+                if req.method == "POST" {
+                    seen_posts.fetch_add(1, Ordering::SeqCst);
+                    return stub_reply(500, "");
+                }
+                stub_reply(200, desc.clone())
+            },
+        )
+        .await;
+        assert_eq!(
+            first_fact(&hub, "/upnp/bad", "availability@1").await,
+            json!({"status": "down"}),
+            "controlURL {bad}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "must never POST to {bad}");
+        hub.shutdown();
+    }
+}
+
+fn push_ipp_attr(out: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn sample_ipp_response(request_id: u32) -> Vec<u8> {
+    let mut out = vec![0x01, 0x01, 0x00, 0x00]; // IPP/1.1, successful-ok
+    out.extend_from_slice(&request_id.to_be_bytes());
+    out.push(0x01); // operation-attributes-tag
+    push_ipp_attr(&mut out, 0x47, "attributes-charset", b"utf-8");
+    push_ipp_attr(&mut out, 0x48, "attributes-natural-language", b"en");
+    out.push(0x04); // printer-attributes-tag
+    push_ipp_attr(&mut out, 0x42, "printer-name", b"Office Laser");
+    push_ipp_attr(&mut out, 0x41, "printer-make-and-model", b"Example HL-2350");
+    push_ipp_attr(&mut out, 0x23, "printer-state", &3i32.to_be_bytes());
+    push_ipp_attr(&mut out, 0x44, "printer-state-reasons", b"none");
+    push_ipp_attr(&mut out, 0x21, "printer-up-time", &3600i32.to_be_bytes());
+    push_ipp_attr(&mut out, 0x21, "queued-job-count", &0i32.to_be_bytes());
+    for (i, name) in ["Black", "Cyan", "Waste", "Drum"].iter().enumerate() {
+        push_ipp_attr(&mut out, 0x42, if i == 0 { "marker-names" } else { "" }, name.as_bytes());
+    }
+    for (i, level) in [82i32, -2, -3, -1].iter().enumerate() {
+        push_ipp_attr(&mut out, 0x21, if i == 0 { "marker-levels" } else { "" }, &level.to_be_bytes());
+    }
+    for (i, kind) in ["toner", "toner", "waste-toner", "opc"].iter().enumerate() {
+        push_ipp_attr(&mut out, 0x44, if i == 0 { "marker-types" } else { "" }, kind.as_bytes());
+    }
+    for (i, color) in ["#000000", "#00FFFF", "#000000", "#000000"].iter().enumerate() {
+        push_ipp_attr(&mut out, 0x42, if i == 0 { "marker-colors" } else { "" }, color.as_bytes());
+    }
+    out.push(0x03); // end-of-attributes-tag
+    out
+}
+
+#[tokio::test]
+async fn bundled_ipp_encodes_rfc8010_request_and_decodes_markers_and_sentinels() {
+    let raw = script_source("ipp");
+    let compiled = wrath_plugin_host::ScriptPackage::compile(&raw, None).unwrap();
+    assert_manual_only(&compiled);
+    assert!(!compiled.derived().controls_devices);
+
+    // LOCK-JUSTIFICATION: synchronous HttpStub Fn callback captures the wire request bytes.
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let seen = Arc::clone(&captured);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+
+    let source = raw + &tick_hook(3, 1_800_000);
+    let hub = mount_script_stub(
+        &source,
+        json!({"port": 631}),
+        json!({"devices": [{"name": "Office", "host": "127.0.0.1"}]}),
+        None,
+        move |req| {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.url, "http://127.0.0.1:631/ipp/print");
+            assert!(req.headers.iter().any(|(k, v)| k == "content-type" && v == "application/ipp"));
+            let body = req.body.as_deref()?;
+            let req_id = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+            match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    *seen.lock() = body.to_vec();
+                    stub_reply(200, sample_ipp_response(req_id))
+                }
+                // Truncated mid-attribute
+                1 => {
+                    let mut bad = sample_ipp_response(req_id);
+                    bad.truncate(24);
+                    stub_reply(200, bad)
+                }
+                // IPP client-error-bad-request (0x0400)
+                2 => {
+                    let mut err = vec![0x01, 0x01, 0x04, 0x00];
+                    err.extend_from_slice(&req_id.to_be_bytes());
+                    err.push(0x03);
+                    stub_reply(200, err)
+                }
+                // Missing end-of-attributes-tag (0x03)
+                _ => {
+                    let mut bad = sample_ipp_response(req_id);
+                    bad.pop();
+                    stub_reply(200, bad)
+                }
+            }
+        },
+    )
+    .await;
+
+    let path = "/ipp/office";
+    let fact = first_fact(&hub, path, "printer@1").await;
+    assert_eq!(
+        fact,
+        json!({
+            "state": "idle",
+            "printer_name": "Office Laser",
+            "make_and_model": "Example HL-2350",
+            "state_reasons": ["none"],
+            "uptime_secs": 3600,
+            "queued_jobs": 0,
+            "markers": [
+                {"name": "Black", "level_percent": 82, "level_status": "ok", "type": "toner", "color": "#000000"},
+                {"name": "Cyan", "level_status": "unknown", "type": "toner", "color": "#00FFFF"},
+                {"name": "Waste", "level_status": "some_remaining", "type": "waste-toner", "color": "#000000"},
+                {"name": "Drum", "level_status": "other", "type": "opc", "color": "#000000"}
+            ]
+        })
+    );
+
+    let wire = captured.lock().clone();
+    assert_eq!(&wire[0..4], &[0x01, 0x01, 0x00, 0x0b]); // IPP/1.1 Get-Printer-Attributes
+    assert_eq!(wire[8], 0x01); // operation-attributes-tag
+    assert_eq!(*wire.last().unwrap(), 0x03); // end-of-attributes-tag
+    let wire_text = String::from_utf8_lossy(&wire);
+    assert!(wire_text.contains("attributes-charset"));
+    assert!(wire_text.contains("attributes-natural-language"));
+    assert!(wire_text.contains("ipp://127.0.0.1:631/ipp/print"));
+    assert!(wire_text.contains("requested-attributes"));
+    // Verify 1setOf empty-name continuation before "printer-make-and-model".
+    let cont = b"\x44\x00\x00\x00\x16printer-make-and-model";
+    assert!(wire.windows(cont.len()).any(|w| w == cont));
+
+    assert_eq!(first_fact(&hub, path, "availability@1").await, json!({"status": "up"}));
+    assert_eq!(first_fact(&hub, path, "availability@1").await, json!({"status": "down"}));
+    hub.shutdown();
+
+    // Verify optional TLS (IPPS) selects https:// origin and ipps:// printer-uri.
+    let tls_hub = mount_script_stub(
+        &script_source("ipp"),
+        json!({"port": 443, "tls": true}),
+        json!({"devices": [{"name": "Secure", "host": "127.0.0.1", "path": "/printers/main", "tls": true}]}),
+        None,
+        |req| {
+            assert_eq!(req.url, "https://127.0.0.1/printers/main");
+            let body = req.body.as_deref()?;
+            assert!(String::from_utf8_lossy(body).contains("ipps://127.0.0.1:443/printers/main"));
+            let req_id = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+            stub_reply(200, sample_ipp_response(req_id))
+        },
+    )
+    .await;
+    assert_eq!(first_fact(&tls_hub, "/ipp/secure", "printer@1").await["state"], "idle");
+    tls_hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_dlna_polls_didl_executes_commands_and_refuses_failures() {
+    let raw = script_source("dlna");
+    let compiled = wrath_plugin_host::ScriptPackage::compile(&raw, None).unwrap();
+    assert_manual_only(&compiled);
+    assert!(compiled.derived().controls_devices);
+
+    let desc = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <friendlyName>Living Room Amp</friendlyName>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>/upnp/control/AVTransport</controlURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+        <controlURL>/upnp/control/RenderingControl</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#;
+
+    struct Renderer {
+        state: &'static str,
+        volume: u8,
+        muted: bool,
+        fail_play: bool,
+    }
+    // LOCK-JUSTIFICATION: synchronous HttpStub Fn callback mutates simulated renderer state.
+    let renderer = Arc::new(Mutex::new(Renderer {
+        state: "PAUSED_PLAYBACK",
+        volume: 30,
+        muted: false,
+        fail_play: false,
+    }));
+    let sim = Arc::clone(&renderer);
+
+    let hub = mount_script_stub(
+        &raw,
+        json!({"port": 49152}),
+        json!({"devices": [{"name": "Living Room", "host": "127.0.0.1"}]}),
+        None,
+        move |req| {
+            let path = req.url.strip_prefix("http://127.0.0.1:49152")?;
+            if req.method == "GET" && path == "/description.xml" {
+                return stub_reply(200, desc);
+            }
+            let action = req
+                .headers
+                .iter()
+                .find(|(k, _)| k == "soapaction")
+                .and_then(|(_, v)| v.rsplit('#').next())?
+                .trim_end_matches('"');
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+            let mut r = sim.lock();
+            let xml = match (path, action) {
+                ("/upnp/control/AVTransport", "GetTransportInfo") => {
+                    format!("<CurrentTransportState>{}</CurrentTransportState>", r.state)
+                }
+                ("/upnp/control/AVTransport", "GetPositionInfo") => {
+                    "<TrackMetaData>&lt;DIDL-Lite&gt;&lt;item&gt;&lt;dc:title&gt;Song &amp;amp; Dance&lt;/dc:title&gt;&lt;dc:creator&gt;Test Artist&lt;/dc:creator&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</TrackMetaData>".to_owned()
+                }
+                ("/upnp/control/RenderingControl", "GetVolume") => {
+                    format!("<CurrentVolume>{}</CurrentVolume>", r.volume)
+                }
+                ("/upnp/control/RenderingControl", "GetMute") => {
+                    format!("<CurrentMute>{}</CurrentMute>", u8::from(r.muted))
+                }
+                ("/upnp/control/AVTransport", "Play") => {
+                    if r.fail_play {
+                        return stub_reply(500, "<s:Envelope><s:Body><s:Fault><faultstring>UPnPError</faultstring></s:Fault></s:Body></s:Envelope>");
+                    }
+                    assert!(body.contains("<Speed>1</Speed>"));
+                    r.state = "PLAYING";
+                    "<PlayResponse/>".to_owned()
+                }
+                ("/upnp/control/AVTransport", "Pause") => {
+                    r.state = "PAUSED_PLAYBACK";
+                    "<PauseResponse/>".to_owned()
+                }
+                ("/upnp/control/AVTransport", "Stop") => {
+                    r.state = "STOPPED";
+                    "<StopResponse/>".to_owned()
+                }
+                ("/upnp/control/RenderingControl", "SetVolume") => {
+                    assert!(body.contains("<Channel>Master</Channel>"));
+                    let start = body.find("<DesiredVolume>")? + "<DesiredVolume>".len();
+                    let end = body[start..].find("</DesiredVolume>")? + start;
+                    r.volume = body[start..end].parse().ok()?;
+                    "<SetVolumeResponse/>".to_owned()
+                }
+                ("/upnp/control/RenderingControl", "SetMute") => {
+                    r.muted = body.contains("<DesiredMute>1</DesiredMute>");
+                    "<SetMuteResponse/>".to_owned()
+                }
+                _ => return stub_reply(404, ""),
+            };
+            stub_reply(200, xml)
+        },
+    )
+    .await;
+
+    let path = "/dlna/living-room";
+    assert_eq!(
+        first_fact(&hub, path, "media_player@1").await,
+        json!({
+            "state": "paused",
+            "title": "Song & Dance",
+            "artist": "Test Artist",
+            "volume": 0.3,
+            "muted": false
+        })
+    );
+
+    let schema = hub::schema("media_player@1");
+    assert_eq!(
+        hub.request(path, schema.clone(), json!({"action": "play"})).await.unwrap().payload["state"],
+        "playing"
+    );
+    assert_eq!(
+        hub.request(path, schema.clone(), json!({"action": "pause"})).await.unwrap().payload["state"],
+        "paused"
+    );
+    assert_eq!(
+        hub.request(path, schema.clone(), json!({"action": "stop"})).await.unwrap().payload["state"],
+        "idle"
+    );
+    assert_eq!(
+        hub.request(path, schema.clone(), json!({"action": "set_volume", "volume": 0.64})).await.unwrap().payload["volume"],
+        0.64
+    );
+    assert_eq!(
+        hub.request(path, schema.clone(), json!({"action": "mute"})).await.unwrap().payload["muted"],
+        true
+    );
+
+    let unsupported = hub
+        .request(path, schema.clone(), json!({"action": "select_source", "source": "hdmi1"}))
+        .await
+        .unwrap();
+    assert_eq!(unsupported.schema, hub::schema("adapter.error@1"));
+    assert_eq!(unsupported.payload["code"], "unsupported_capability");
+
+    renderer.lock().fail_play = true;
+    let failed = hub
+        .request(path, schema, json!({"action": "play"}))
+        .await
+        .unwrap();
+    assert_eq!(failed.schema, hub::schema("adapter.error@1"));
+    assert_eq!(failed.payload["ok"], false);
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_dlna_rejects_off_host_control_url() {
+    for bad in ["http://192.0.2.99/AVTransport", "//192.0.2.99/AVTransport", "/upnp/../secret"] {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let seen_posts = Arc::clone(&posts);
+        let desc = format!(
+            "<root><device><friendlyName>Bad</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>{bad}</controlURL></service></serviceList></device></root>"
+        );
+        let hub = mount_script_stub(
+            &script_source("dlna"),
+            json!({"port": 8200}),
+            json!({"devices": [{"name": "Bad", "host": "127.0.0.1"}]}),
+            None,
+            move |req| {
+                if req.method == "POST" {
+                    seen_posts.fetch_add(1, Ordering::SeqCst);
+                    return stub_reply(500, "");
+                }
+                stub_reply(200, desc.clone())
+            },
+        )
+        .await;
+        assert_eq!(
+            first_fact(&hub, "/dlna/bad", "availability@1").await,
+            json!({"status": "down"}),
+            "controlURL {bad}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 0, "must never POST to {bad}");
+        hub.shutdown();
+    }
+}
+
+fn register_discovery(
+    harness: &wrath_adapter_sdk::testing::TestHarness,
+) -> (PrincipalId, wrath_core::SchemaName, wrath_core::SchemaName) {
+    use wrath_core::{BusAction, PrincipalKind, Schema, SchemaPattern, SubscriberClass};
+    let principal = "/adapters/discovery";
+    let discovery = harness
+        .register_principal(principal, PrincipalKind::Adapter, SubscriberClass::Standard)
+        .unwrap();
+    let found = hub::schema("discovery.found@1");
+    let lost = hub::schema("discovery.lost@1");
+    for schema in [&found, &lost] {
+        harness
+            .register_schema(Schema::new(schema.clone(), json!({"type": "object"})))
+            .unwrap();
+    }
+    harness
+        .register_thing(principal, vec![found.clone(), lost.clone()], vec![])
+        .unwrap();
+    harness
+        .allow(&discovery, BusAction::Emit, principal, SchemaPattern::Any)
+        .unwrap();
+    (discovery, found, lost)
+}
+
+fn discovery_hub() -> (
+    wrath_adapter_sdk::testing::TestHarness,
+    PrincipalId,
+    wrath_core::SchemaName,
+    wrath_core::SchemaName,
+) {
+    let harness = hub::hub();
+    for schema in wrath_plugin_host::traits::service_schemas()
+        .into_iter()
+        .chain([wrath_adapter_sdk::schemas::media_player_schema()])
+    {
+        harness.register_schema(schema).unwrap();
+    }
+    let (discovery, found, lost) = register_discovery(&harness);
+    (harness, discovery, found, lost)
+}
+
+fn script_stub_adapter(
+    source: &str,
+    params: Value,
+    settings: Value,
+    stub: impl Fn(&wrath_adapter_vault::EgressRequest) -> Option<wrath_adapter_vault::EgressResponse>
+        + Send
+        + Sync
+        + 'static,
+) -> wrath_plugin_host::ScriptAdapter {
+    use wrath_plugin_host::{ScriptAdapter, ScriptPackage};
+    let Value::Object(params) = params else {
+        panic!("spec params must be an object")
+    };
+    let script = ScriptPackage::compile_with_params(source, &params, Some(LOOPBACK)).unwrap();
+    let id = script.derived().id.clone();
+    ScriptAdapter::new(
+        script,
+        vault_broker(&id, &[]),
+        Arc::new(MemoryKv::new()),
+        settings,
+    )
+    .with_clock(hub::clock())
+    .with_http_stub(stub)
+}
+
+struct PairAdapter(
+    wrath_plugin_host::ScriptAdapter,
+    wrath_plugin_host::ScriptAdapter,
+);
+
+#[async_trait]
+impl wrath_core::Adapter for PairAdapter {
+    fn manifest(&self) -> &wrath_core::AdapterManifest {
+        wrath_core::Adapter::manifest(&self.0)
+    }
+
+    async fn run(
+        &self,
+        ctx: wrath_core::AdapterContext,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), wrath_core::CoreError> {
+        tokio::try_join!(
+            wrath_core::Adapter::run(&self.0, ctx.clone(), shutdown.clone()),
+            wrath_core::Adapter::run(&self.1, ctx, shutdown),
+        )?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn bundled_thread_and_ipp_ignore_mdns_sightings_and_loss() {
+    let is_mounted = |harness: &wrath_adapter_sdk::testing::TestHarness, raw: &str| {
+        let path = wrath_core::Path::new(raw).unwrap();
+        harness.bus().paths().resolve(&path).is_some()
+    };
+
+    // Two configured Thread instances on non-default ports must never duplicate
+    // configured devices under advertised mDNS names, mount extra sightings, or
+    // unmount a configured router on discovery.lost@1.
+    let (thread_hub, discovery, found, lost) = discovery_hub();
+    let bad_thread = Arc::new(AtomicUsize::new(0));
+    let thread_src = script_source("thread");
+    let make_thread = |name: &str, host: &'static str, port: u16| {
+        let bad = Arc::clone(&bad_thread);
+        let origin = format!("http://{host}:{port}");
+        script_stub_adapter(
+            &thread_src,
+            json!({"port": port}),
+            json!({"devices": [{"name": name, "host": host, "port": port}]}),
+            move |req| {
+                let Some(path) = req.url.strip_prefix(&origin) else {
+                    bad.fetch_add(1, Ordering::SeqCst);
+                    return stub_reply(500, "");
+                };
+                match path {
+                    "/node" => {
+                        stub_reply(200, json!({"State": "leader", "NetworkName": "Home"}).to_string())
+                    }
+                    "/node/state" => stub_reply(200, "\"leader\""),
+                    "/node/num-of-router" | "/node/leader-data" | "/node/dataset/active" => {
+                        stub_reply(404, "")
+                    }
+                    _ => {
+                        bad.fetch_add(1, Ordering::SeqCst);
+                        stub_reply(404, "")
+                    }
+                }
+            },
+        )
+    };
+    thread_hub
+        .mount_adapter(Arc::new(PairAdapter(
+            make_thread("Hall", "127.0.0.1", 8082),
+            make_thread("Study", "127.0.0.2", 8083),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(first_fact(&thread_hub, "/thread/hall", "thread.router@1").await["state"], "leader");
+    assert_eq!(first_fact(&thread_hub, "/thread/study", "thread.router@1").await["state"], "leader");
+
+    for (fp, service_type, instance_name, ip) in [
+        ("wrong-thread", "_meshcop._tcp.local", "Wrong", "127.0.0.9"),
+        ("fp-hall", "_meshcop._udp.local", "Advertised OTBR", "127.0.0.1"),
+        ("fp-study", "_meshcop._udp.local.", "Study", "127.0.0.2"),
+        ("fp-extra", "_meshcop._udp.local", "Extra OTBR", "127.0.0.3"),
+    ] {
+        thread_hub
+            .emit_as(
+                &discovery,
+                "/adapters/discovery",
+                found.clone(),
+                json!({
+                    "fingerprint": fp,
+                    "transport": "mdns",
+                    "service_type": service_type,
+                    "instance_name": instance_name,
+                    "addresses": [ip]
+                }),
+            )
+            .unwrap();
+    }
+    for (fp, service_type) in [
+        ("fp-hall", "_meshcop._udp.local"),
+        ("fp-study", "_meshcop._udp.local."),
+    ] {
+        thread_hub
+            .emit_as(
+                &discovery,
+                "/adapters/discovery",
+                lost.clone(),
+                json!({"fingerprint": fp, "transport": "mdns", "service_type": service_type}),
+            )
+            .unwrap();
+    }
+    for dup in [
+        "/thread/advertised-otbr",
+        "/thread/extra-otbr",
+        "/thread/d-127-0-0-1",
+        "/thread/d-127-0-0-3",
+    ] {
+        assert!(
+            thread_hub
+                .next_fact_matching(dup, hub::schema("name@1"), Duration::from_millis(100))
+                .await
+                .is_err(),
+            "unexpected duplicate mount {dup}"
+        );
+        assert!(!is_mounted(&thread_hub, dup), "unexpected mount {dup}");
+    }
+    assert!(is_mounted(&thread_hub, "/thread/hall"));
+    assert!(is_mounted(&thread_hub, "/thread/study"));
+    assert_eq!(bad_thread.load(Ordering::SeqCst), 0);
+    thread_hub.shutdown();
+
+    // Two configured IPP instances on non-default ports and paths must never
+    // bind a configured mount to an mDNS fingerprint, duplicate-mount siblings
+    // or extra printers, or unmount on discovery.lost@1.
+    let (ipp_hub, discovery, found, lost) = discovery_hub();
+    let bad_ipp = Arc::new(AtomicUsize::new(0));
+    let ipp_src = script_source("ipp");
+    let make_ipp = |name: &str, host: &'static str, port: u16, printer_path: &'static str| {
+        let bad = Arc::clone(&bad_ipp);
+        let expected_url = format!("http://{host}:{port}{printer_path}");
+        let expected_uri = format!("ipp://{host}:{port}{printer_path}");
+        script_stub_adapter(
+            &ipp_src,
+            json!({"port": port}),
+            json!({"devices": [{"name": name, "host": host, "port": port, "path": printer_path}]}),
+            move |req| {
+                if req.url != expected_url {
+                    bad.fetch_add(1, Ordering::SeqCst);
+                    return stub_reply(500, "");
+                }
+                let body = req.body.as_deref()?;
+                if !String::from_utf8_lossy(body).contains(&expected_uri) {
+                    bad.fetch_add(1, Ordering::SeqCst);
+                    return stub_reply(400, "");
+                }
+                let req_id = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                stub_reply(200, sample_ipp_response(req_id))
+            },
+        )
+    };
+    ipp_hub
+        .mount_adapter(Arc::new(PairAdapter(
+            make_ipp("Office", "127.0.0.1", 8631, "/printers/office"),
+            make_ipp("Studio", "127.0.0.2", 8632, "/printers/studio"),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(first_fact(&ipp_hub, "/ipp/office", "printer@1").await["state"], "idle");
+    assert_eq!(first_fact(&ipp_hub, "/ipp/studio", "printer@1").await["state"], "idle");
+
+    for (fp, service_type, instance_name, ip) in [
+        ("wrong-ipp", "_ipps._tcp.local", "Wrong", "127.0.0.9"),
+        ("fp-office", "_ipp._tcp.local.", "Advertised Laser", "127.0.0.1"),
+        ("fp-studio", "_ipp._tcp.local", "Studio", "127.0.0.2"),
+        ("fp-extra", "_ipp._tcp.local", "Extra Laser", "127.0.0.3"),
+    ] {
+        ipp_hub
+            .emit_as(
+                &discovery,
+                "/adapters/discovery",
+                found.clone(),
+                json!({
+                    "fingerprint": fp,
+                    "transport": "mdns",
+                    "service_type": service_type,
+                    "instance_name": instance_name,
+                    "addresses": [ip]
+                }),
+            )
+            .unwrap();
+    }
+    for (fp, service_type) in [
+        ("fp-office", "_ipp._tcp.local."),
+        ("fp-studio", "_ipp._tcp.local"),
+    ] {
+        ipp_hub
+            .emit_as(
+                &discovery,
+                "/adapters/discovery",
+                lost.clone(),
+                json!({"fingerprint": fp, "transport": "mdns", "service_type": service_type}),
+            )
+            .unwrap();
+    }
+    for dup in [
+        "/ipp/advertised-laser",
+        "/ipp/extra-laser",
+        "/ipp/d-127-0-0-1",
+        "/ipp/d-127-0-0-3",
+    ] {
+        assert!(
+            ipp_hub
+                .next_fact_matching(dup, hub::schema("name@1"), Duration::from_millis(100))
+                .await
+                .is_err(),
+            "unexpected duplicate mount {dup}"
+        );
+        assert!(!is_mounted(&ipp_hub, dup), "unexpected mount {dup}");
+    }
+    assert!(is_mounted(&ipp_hub, "/ipp/office"));
+    assert!(is_mounted(&ipp_hub, "/ipp/studio"));
+    assert_eq!(bad_ipp.load(Ordering::SeqCst), 0);
+    ipp_hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_upnp_keeps_status_only_gateway_up_when_counters_fault() {
+    let desc = r#"<root><device><friendlyName>Status Only</friendlyName><serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>
+        <controlURL>/ctl/CmnIfCfg</controlURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+        <controlURL>IPConn</controlURL>
+      </service>
+    </serviceList></device></root>"#;
+    let fault = "<s:Envelope><s:Body><s:Fault><faultstring>UPnPError</faultstring></s:Fault></s:Body></s:Envelope>";
+    let polls = Arc::new(AtomicUsize::new(0));
+    let seen_polls = Arc::clone(&polls);
+    let source = script_source("upnp") + &tick_hook(3, 15_000);
+
+    let hub = mount_script_stub(
+        &source,
+        json!({"port": 49001}),
+        json!({"devices": [{"name": "Status Router", "host": "127.0.0.1", "description_path": "/custom/igd.xml"}]}),
+        None,
+        move |req| {
+            let path = req.url.strip_prefix("http://127.0.0.1:49001")?;
+            if req.method == "GET" && path == "/custom/igd.xml" {
+                return stub_reply(200, desc);
+            }
+            let action = req
+                .headers
+                .iter()
+                .find(|(k, _)| k == "soapaction")
+                .and_then(|(_, v)| v.rsplit('#').next())?
+                .trim_end_matches('"');
+            match (path, action) {
+                ("/custom/IPConn", "GetStatusInfo") => {
+                    let n = seen_polls.fetch_add(1, Ordering::SeqCst);
+                    let uptime = 10 + n * 15;
+                    stub_reply(
+                        200,
+                        format!("<NewConnectionStatus>Connected</NewConnectionStatus><NewUptime>{uptime}</NewUptime>"),
+                    )
+                }
+                ("/ctl/CmnIfCfg", "GetCommonLinkProperties") => stub_reply(
+                    200,
+                    "<NewWANAccessType>Ethernet</NewWANAccessType><NewPhysicalLinkStatus>Up</NewPhysicalLinkStatus>",
+                ),
+                (
+                    "/custom/IPConn",
+                    "GetExternalIPAddress",
+                )
+                | (
+                    "/ctl/CmnIfCfg",
+                    "GetTotalBytesReceived"
+                    | "GetTotalBytesSent"
+                    | "GetTotalPacketsReceived"
+                    | "GetTotalPacketsSent",
+                ) => stub_reply(500, fault),
+                _ => stub_reply(404, ""),
+            }
+        },
+    )
+    .await;
+
+    let path = "/upnp/status-router";
+    for expected_uptime in [10, 25, 40, 55] {
+        let fact = first_fact(&hub, path, "router.stats@1").await;
+        assert_eq!(fact["connection_status"], "Connected");
+        assert_eq!(fact["connected"], true);
+        assert_eq!(fact["physical_link_status"], "Up");
+        assert_eq!(fact["uptime_secs"], expected_uptime);
+        for key in ["rx_bytes", "tx_bytes", "rx_bytes_per_sec", "tx_bytes_per_sec"] {
+            assert!(fact.get(key).is_none(), "unexpected {key} in {fact}");
+        }
+    }
+    assert_eq!(
+        first_fact(&hub, path, "availability@1").await,
+        json!({"status": "up"})
+    );
+    assert!(
+        hub.next_fact_matching(path, hub::schema("availability@1"), Duration::from_millis(100))
+            .await
+            .is_err(),
+        "status-only gateway must stay up past downAfter"
+    );
+    hub.shutdown();
+}
+
+#[tokio::test]
+async fn bundled_dlna_reads_scpd_volume_range_and_isolates_optional_rc_faults() {
+    let desc = r#"<root><device><friendlyName>Custom Amp</friendlyName><serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>av</controlURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+        <SCPDURL>rc-scpd.xml</SCPDURL>
+        <controlURL>rc</controlURL>
+      </service>
+    </serviceList></device></root>"#;
+    let scpd = r#"<scpd>
+      <actionList>
+        <action><name>GetVolume</name><argumentList><argument><name>InstanceID</name></argument></argumentList></action>
+        <action><name>SetVolume</name><argumentList><argument><name>DesiredVolume</name></argument></argumentList></action>
+      </actionList>
+      <serviceStateTable>
+        <stateVariable sendEvents="no">
+          <name>Volume</name>
+          <dataType>ui2</dataType>
+          <allowedValueRange><minimum>0</minimum><maximum>64</maximum><step>2</step></allowedValueRange>
+        </stateVariable>
+      </serviceStateTable>
+    </scpd>"#;
+
+    let volume = Arc::new(AtomicUsize::new(16));
+    let ignore_set_volume = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mute_calls = Arc::new(AtomicUsize::new(0));
+    let vol = Arc::clone(&volume);
+    let ignore_vol = Arc::clone(&ignore_set_volume);
+    let mutes = Arc::clone(&mute_calls);
+    let hub = mount_script_stub(
+        &script_source("dlna"),
+        json!({"port": 49155}),
+        json!({"devices": [{"name": "Studio", "host": "127.0.0.1", "description_path": "/dmr/device.xml"}]}),
+        None,
+        move |req| {
+            let path = req.url.strip_prefix("http://127.0.0.1:49155")?;
+            if req.method == "GET" {
+                return match path {
+                    "/dmr/device.xml" => stub_reply(200, desc),
+                    "/dmr/rc-scpd.xml" => stub_reply(200, scpd),
+                    _ => stub_reply(404, ""),
+                };
+            }
+            let action = req
+                .headers
+                .iter()
+                .find(|(k, _)| k == "soapaction")
+                .and_then(|(_, v)| v.rsplit('#').next())?
+                .trim_end_matches('"');
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+            match (path, action) {
+                ("/dmr/av", "GetTransportInfo") => {
+                    stub_reply(200, "<CurrentTransportState>PLAYING</CurrentTransportState>")
+                }
+                ("/dmr/av", "GetPositionInfo") => stub_reply(200, "<TrackMetaData>NOT_IMPLEMENTED</TrackMetaData>"),
+                ("/dmr/rc", "GetVolume") => {
+                    stub_reply(200, format!("<CurrentVolume>{}</CurrentVolume>", vol.load(Ordering::SeqCst)))
+                }
+                ("/dmr/rc", "SetVolume") => {
+                    let start = body.find("<DesiredVolume>")? + "<DesiredVolume>".len();
+                    let end = body[start..].find("</DesiredVolume>")? + start;
+                    let level: usize = body[start..end].parse().ok()?;
+                    if !ignore_vol.load(Ordering::SeqCst) {
+                        vol.store(level, Ordering::SeqCst);
+                    }
+                    stub_reply(200, "<SetVolumeResponse/>")
+                }
+                ("/dmr/rc", "GetMute" | "SetMute") => {
+                    mutes.fetch_add(1, Ordering::SeqCst);
+                    stub_reply(500, "<s:Fault/>")
+                }
+                _ => stub_reply(404, ""),
+            }
+        },
+    )
+    .await;
+
+    let path = "/dlna/studio";
+    let initial = first_fact(&hub, path, "media_player@1").await;
+    assert_eq!(initial, json!({"state": "playing", "volume": 0.25}));
+    let schema = hub::schema("media_player@1");
+    let updated = hub
+        .request(path, schema.clone(), json!({"action": "set_volume", "volume": 0.75}))
+        .await
+        .unwrap();
+    assert_eq!(volume.load(Ordering::SeqCst), 48);
+    assert_eq!(updated.payload["volume"], 0.75);
+    // Nonrepresentable requests (0..64, step 2) confirm against the quantized
+    // target while reporting the true physical reading (beyond the 0.01 margin).
+    let rounded_up = hub
+        .request(path, schema.clone(), json!({"action": "set_volume", "volume": 0.30}))
+        .await
+        .unwrap();
+    assert_eq!(rounded_up.schema, schema);
+    assert_eq!(volume.load(Ordering::SeqCst), 20);
+    assert_eq!(rounded_up.payload["volume"], 0.3125);
+    let rounded_down = hub
+        .request(path, schema.clone(), json!({"action": "set_volume", "volume": 0.296}))
+        .await
+        .unwrap();
+    assert_eq!(rounded_down.schema, schema);
+    assert_eq!(volume.load(Ordering::SeqCst), 18);
+    assert_eq!(rounded_down.payload["volume"], 0.2813);
+    // Staying on the adjacent step (18/64) must not confirm a request for 20/64.
+    ignore_set_volume.store(true, Ordering::SeqCst);
+    let stuck = hub
+        .request(path, schema.clone(), json!({"action": "set_volume", "volume": 0.30}))
+        .await
+        .unwrap();
+    assert_eq!(stuck.schema, hub::schema("adapter.error@1"));
+    assert_eq!(stuck.payload["code"], "not_confirmed");
+    assert_eq!(volume.load(Ordering::SeqCst), 18);
+    let refused = hub
+        .request(path, schema, json!({"action": "mute"}))
+        .await
+        .unwrap();
+    assert_eq!(refused.schema, hub::schema("adapter.error@1"));
+    assert_eq!(refused.payload["code"], "unsupported_capability");
+    assert_eq!(mute_calls.load(Ordering::SeqCst), 0);
+    hub.shutdown();
+
+    // Without SCPD, SOAP faults on optional GetVolume and GetMute keep the renderer up.
+    let no_scpd_desc = r#"<root><device><friendlyName>Basic</friendlyName><serviceList>
+      <service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av</controlURL></service>
+      <service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/rc</controlURL></service>
+    </serviceList></device></root>"#;
+    let fault = "<s:Envelope><s:Body><s:Fault><faultstring>Invalid Action</faultstring></s:Fault></s:Body></s:Envelope>";
+    let basic_hub = mount_script_stub(
+        &script_source("dlna"),
+        json!({"port": 8200}),
+        json!({"devices": [{"name": "Basic", "host": "127.0.0.1"}]}),
+        None,
+        move |req| {
+            let path = req.url.strip_prefix("http://127.0.0.1:8200")?;
+            if req.method == "GET" && path == "/description.xml" {
+                return stub_reply(200, no_scpd_desc);
+            }
+            let action = req
+                .headers
+                .iter()
+                .find(|(k, _)| k == "soapaction")
+                .and_then(|(_, v)| v.rsplit('#').next())?
+                .trim_end_matches('"');
+            match (path, action) {
+                ("/av", "GetTransportInfo") => {
+                    stub_reply(200, "<CurrentTransportState>PLAYING</CurrentTransportState>")
+                }
+                ("/av", "GetPositionInfo") => stub_reply(500, fault),
+                ("/rc", "GetVolume" | "GetMute") => stub_reply(500, fault),
+                _ => stub_reply(404, ""),
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        first_fact(&basic_hub, "/dlna/basic", "media_player@1").await,
+        json!({"state": "playing"})
+    );
+    assert_eq!(
+        first_fact(&basic_hub, "/dlna/basic", "availability@1").await,
+        json!({"status": "up"})
+    );
+    basic_hub.shutdown();
+
+    // Off-host or traversal SCPDURL values are refused before any fetch.
+    for bad in ["http://192.0.2.99/scpd.xml", "/dmr/../secret.xml"] {
+        let extra = Arc::new(AtomicUsize::new(0));
+        let seen_extra = Arc::clone(&extra);
+        let bad_desc = format!(
+            "<root><device><serviceList>\
+             <service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av</controlURL></service>\
+             <service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><SCPDURL>{bad}</SCPDURL><controlURL>/rc</controlURL></service>\
+             </serviceList></device></root>"
+        );
+        let bad_hub = mount_script_stub(
+            &script_source("dlna"),
+            json!({"port": 8200}),
+            json!({"devices": [{"name": "Bad", "host": "127.0.0.1"}]}),
+            None,
+            move |req| {
+                if req.method == "GET" && req.url == "http://127.0.0.1:8200/description.xml" {
+                    return stub_reply(200, bad_desc.clone());
+                }
+                seen_extra.fetch_add(1, Ordering::SeqCst);
+                stub_reply(500, "")
+            },
+        )
+        .await;
+        assert_eq!(
+            first_fact(&bad_hub, "/dlna/bad", "availability@1").await,
+            json!({"status": "down"}),
+            "SCPDURL {bad}"
+        );
+        assert_eq!(extra.load(Ordering::SeqCst), 0, "must never fetch {bad}");
+        bad_hub.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn bundled_dlna_and_upnp_ignore_ssdp_sightings_and_loss() {
+    let is_mounted = |harness: &wrath_adapter_sdk::testing::TestHarness, raw: &str| {
+        let path = wrath_core::Path::new(raw).unwrap();
+        harness.bus().paths().resolve(&path).is_some()
+    };
+    let dlna_desc = "<root><device><friendlyName>Player</friendlyName><serviceList>\
+        <service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>av</controlURL></service>\
+        </serviceList></device></root>";
+    let dlna_st = "urn:schemas-upnp-org:device:MediaRenderer:1";
+
+    // Two configured DLNA instances on non-default ports and description paths
+    // must not duplicate-mount each other or unconfigured SSDP sightings.
+    let (dlna_hub, discovery, found, lost) = discovery_hub();
+    let bad_dlna = Arc::new(AtomicUsize::new(0));
+    let living_playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bad_a = Arc::clone(&bad_dlna);
+    let playing_a = Arc::clone(&living_playing);
+    let dlna_src = script_source("dlna");
+    let inst_a = script_stub_adapter(
+        &dlna_src,
+        json!({"port": 49152}),
+        json!({"devices": [{"name": "Living", "host": "127.0.0.1", "port": 49152, "description_path": "/dmr/living.xml"}]}),
+        move |req| {
+            let Some(path) = req.url.strip_prefix("http://127.0.0.1:49152") else {
+                bad_a.fetch_add(1, Ordering::SeqCst);
+                return stub_reply(500, "");
+            };
+            match (req.method.as_str(), path) {
+                ("GET", "/dmr/living.xml") => stub_reply(200, dlna_desc),
+                ("POST", "/dmr/av") => {
+                    let action = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k == "soapaction")
+                        .and_then(|(_, v)| v.rsplit('#').next())?
+                        .trim_end_matches('"');
+                    match action {
+                        "Play" => {
+                            playing_a.store(true, Ordering::SeqCst);
+                            stub_reply(200, "<PlayResponse/>")
+                        }
+                        "GetTransportInfo" => {
+                            let state = if playing_a.load(Ordering::SeqCst) { "PLAYING" } else { "STOPPED" };
+                            stub_reply(200, format!("<CurrentTransportState>{state}</CurrentTransportState>"))
+                        }
+                        _ => stub_reply(200, "<TrackMetaData>NOT_IMPLEMENTED</TrackMetaData>"),
+                    }
+                }
+                _ => {
+                    bad_a.fetch_add(1, Ordering::SeqCst);
+                    stub_reply(404, "")
+                }
+            }
+        },
+    );
+    let bad_b = Arc::clone(&bad_dlna);
+    let inst_b = script_stub_adapter(
+        &dlna_src,
+        json!({"port": 49153}),
+        json!({"devices": [{"name": "Bedroom", "host": "127.0.0.2", "port": 49153, "description_path": "/dmr/bedroom.xml"}]}),
+        move |req| {
+            let Some(path) = req.url.strip_prefix("http://127.0.0.2:49153") else {
+                bad_b.fetch_add(1, Ordering::SeqCst);
+                return stub_reply(500, "");
+            };
+            match (req.method.as_str(), path) {
+                ("GET", "/dmr/bedroom.xml") => stub_reply(200, dlna_desc),
+                ("POST", "/dmr/av") => {
+                    stub_reply(200, "<CurrentTransportState>STOPPED</CurrentTransportState>")
+                }
+                _ => {
+                    bad_b.fetch_add(1, Ordering::SeqCst);
+                    stub_reply(404, "")
+                }
+            }
+        },
+    );
+    dlna_hub.mount_adapter(Arc::new(PairAdapter(inst_a, inst_b))).await.unwrap();
+    assert_eq!(first_fact(&dlna_hub, "/dlna/living", "media_player@1").await["state"], "idle");
+    assert_eq!(first_fact(&dlna_hub, "/dlna/bedroom", "media_player@1").await["state"], "idle");
+
+    for (fp, ip, loc) in [
+        ("fp-living", "127.0.0.1", "http://127.0.0.1:49152/dmr/living.xml"),
+        ("fp-other", "127.0.0.1", "http://127.0.0.1:49152/other/dmr.xml"),
+        ("fp-port", "127.0.0.1", "http://127.0.0.1:9999/other.xml"),
+        ("fp-trav", "127.0.0.1", "http://127.0.0.1:49152/dmr/../secret.xml"),
+        ("fp-extra", "127.0.0.3", "http://127.0.0.3:49152/dmr/extra.xml"),
+        ("fp-evil", "127.0.0.1", "http://192.0.2.99:49152/evil.xml"),
+    ] {
+        dlna_hub
+            .emit_as(
+                &discovery,
+                "/adapters/discovery",
+                found.clone(),
+                json!({
+                    "fingerprint": fp,
+                    "transport": "ssdp",
+                    "service_type": dlna_st,
+                    "addresses": [ip],
+                    "location": loc
+                }),
+            )
+            .unwrap();
+    }
+    dlna_hub
+        .emit_as(
+            &discovery,
+            "/adapters/discovery",
+            lost,
+            json!({"fingerprint": "fp-living", "transport": "ssdp", "service_type": dlna_st}),
+        )
+        .unwrap();
+    for dup in ["/dlna/d-127-0-0-1", "/dlna/d-127-0-0-3"] {
+        assert!(
+            dlna_hub
+                .next_fact_matching(dup, hub::schema("name@1"), Duration::from_millis(100))
+                .await
+                .is_err(),
+            "unexpected duplicate mount {dup}"
+        );
+        assert!(!is_mounted(&dlna_hub, dup), "unexpected mount {dup}");
+    }
+    assert_eq!(
+        dlna_hub
+            .request("/dlna/living", hub::schema("media_player@1"), json!({"action": "play"}))
+            .await
+            .unwrap()
+            .payload["state"],
+        "playing"
+    );
+    assert!(is_mounted(&dlna_hub, "/dlna/living"));
+    assert!(is_mounted(&dlna_hub, "/dlna/bedroom"));
+    assert_eq!(bad_dlna.load(Ordering::SeqCst), 0);
+    dlna_hub.shutdown();
+
+    // Two configured UPnP instances on non-default ports and description paths
+    // similarly ignore passive SSDP sightings.
+    let upnp_desc = "<root><device><friendlyName>Router</friendlyName><serviceList>\
+        <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>ip</controlURL></service>\
+        </serviceList></device></root>";
+    let upnp_st = "urn:schemas-upnp-org:device:InternetGatewayDevice:1";
+    let (upnp_hub, discovery, found, lost) = discovery_hub();
+    let bad_upnp = Arc::new(AtomicUsize::new(0));
+    let upnp_src = script_source("upnp");
+    let make_upnp = |name: &str, host: &'static str, port: u16, desc_path: &'static str| {
+        let bad = Arc::clone(&bad_upnp);
+        let origin = format!("http://{host}:{port}");
+        let ctl = "/igd/ip";
+        script_stub_adapter(
+            &upnp_src,
+            json!({"port": port}),
+            json!({"devices": [{"name": name, "host": host, "port": port, "description_path": desc_path}]}),
+            move |req| {
+                let Some(path) = req.url.strip_prefix(&origin) else {
+                    bad.fetch_add(1, Ordering::SeqCst);
+                    return stub_reply(500, "");
+                };
+                if req.method == "GET" && path == desc_path {
+                    return stub_reply(200, upnp_desc);
+                }
+                if req.method == "POST" && path == ctl {
+                    return stub_reply(200, "<NewConnectionStatus>Connected</NewConnectionStatus>");
+                }
+                bad.fetch_add(1, Ordering::SeqCst);
+                stub_reply(404, "")
+            },
+        )
+    };
+    upnp_hub
+        .mount_adapter(Arc::new(PairAdapter(
+            make_upnp("Main", "127.0.0.1", 49000, "/igd/main.xml"),
+            make_upnp("Backup", "127.0.0.2", 49001, "/igd/backup.xml"),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(first_fact(&upnp_hub, "/upnp/main", "router.stats@1").await["connected"], true);
+    assert_eq!(first_fact(&upnp_hub, "/upnp/backup", "router.stats@1").await["connected"], true);
+    for (fp, ip, loc) in [
+        ("fp-main", "127.0.0.1", "http://127.0.0.1:49000/igd/main.xml"),
+        ("fp-other", "127.0.0.1", "http://127.0.0.1:49000/other/igd.xml"),
+        ("fp-port", "127.0.0.1", "http://127.0.0.1:9999/other.xml"),
+        ("fp-trav", "127.0.0.1", "http://127.0.0.1:49000/igd/../secret.xml"),
+        ("fp-extra", "127.0.0.3", "http://127.0.0.3:49000/igd/extra.xml"),
+        ("fp-evil", "127.0.0.1", "http://192.0.2.99:49000/evil.xml"),
+    ] {
+        upnp_hub
+            .emit_as(
+                &discovery,
+                "/adapters/discovery",
+                found.clone(),
+                json!({
+                    "fingerprint": fp,
+                    "transport": "ssdp",
+                    "service_type": upnp_st,
+                    "addresses": [ip],
+                    "location": loc
+                }),
+            )
+            .unwrap();
+    }
+    upnp_hub
+        .emit_as(
+            &discovery,
+            "/adapters/discovery",
+            lost,
+            json!({"fingerprint": "fp-main", "transport": "ssdp", "service_type": upnp_st}),
+        )
+        .unwrap();
+    for dup in ["/upnp/d-127-0-0-1", "/upnp/d-127-0-0-3"] {
+        assert!(
+            upnp_hub
+                .next_fact_matching(dup, hub::schema("name@1"), Duration::from_millis(100))
+                .await
+                .is_err(),
+            "unexpected duplicate mount {dup}"
+        );
+        assert!(!is_mounted(&upnp_hub, dup), "unexpected mount {dup}");
+    }
+    assert!(is_mounted(&upnp_hub, "/upnp/main"));
+    assert!(is_mounted(&upnp_hub, "/upnp/backup"));
+    assert_eq!(bad_upnp.load(Ordering::SeqCst), 0);
+    upnp_hub.shutdown();
+}
+
 #[tokio::test]
 async fn bundled_sonos_encodes_soap_and_reads_back_volume() {
     let source = script_source("sonos")
@@ -6193,6 +7661,10 @@ export async function run(ctx) {}
             ("vacuum", 80),
             ("irrigation", 80),
             ("solar", 443),
+            ("thread", 8081),
+            ("upnp", 5000),
+            ("ipp", 631),
+            ("dlna", 8200),
         ] {
             let source = std::fs::read_to_string(root.join(id).join("index.js")).unwrap();
             assert!(!source.contains("Do not reformat"), "{id}");

@@ -462,6 +462,7 @@ pub fn contract() -> PluginContract {
             item("wrath.udpRequest(ctx, host, bytes, decode)", "Sends a datagram and waits for a matching reply."),
             item("wrath.discoverUdp(ctx, bytes, identify)", "Probes targets (and broadcasts) and collects device records."),
             item("wrath.dsmr.telegram(input)", "Checks a DSMR P1 telegram's CRC; returns import_w, export_w, import_wh, export_wh."),
+            item("wrath.upnp.{escapeXml, unescapeXml, tag, blocks, safePath, resolvePath}", "UPnP XML extraction and escaping, plus strict same-origin relative path checks."),
             item("wrath.lightReadings(percent, kelvin, rgb)", "Light facts from raw readings."),
             item("wrath.rgbToHs, wrath.hsToRgb, wrath.kelvinToMireds", "Color conversions."),
             item("wrath.cameraId(cameras, key, name, fallback)", "A unique camera slug."),

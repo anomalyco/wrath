@@ -26,12 +26,14 @@ const BUNDLES: &[Bundle] = &[
     bundle!("bambu"),
     bundle!("calendar"),
     bundle!("came-connect"),
+    bundle!("dlna"),
     bundle!("ecobee"),
     bundle!("ev"),
     bundle!("frigate"),
     bundle!("govee"),
     bundle!("govee-cloud"),
     bundle!("hvac"),
+    bundle!("ipp"),
     bundle!("irrigation"),
     bundle!("kasa"),
     bundle!("lifx"),
@@ -49,9 +51,11 @@ const BUNDLES: &[Bundle] = &[
     bundle!("sonos"),
     bundle!("sunrun"),
     bundle!("tesla"),
+    bundle!("thread"),
     bundle!("tuya"),
     bundle!("tv"),
     bundle!("unifi"),
+    bundle!("upnp"),
     bundle!("ups"),
     bundle!("vacuum"),
     bundle!("wiz"),
@@ -186,6 +190,13 @@ pub(super) fn instance(
         "tuya" => (bundle!("tuya").source, 6668),
         "vacuum" => (bundle!("vacuum").source, 80),
         "irrigation" => (bundle!("irrigation").source, 80),
+        "thread" => (bundle!("thread").source, 8081),
+        "upnp" => (bundle!("upnp").source, 5000),
+        "ipp" => {
+            param(&mut params, "tls", device["tls"] == true);
+            (bundle!("ipp").source, 631)
+        }
+        "dlna" => (bundle!("dlna").source, 8200),
         "solar" => {
             let (transport, port) = match device["dialect"].as_str() {
                 Some("sunspec") => ("sunspec", 502),
@@ -282,6 +293,14 @@ mod tests {
             ("tuya", json!({}), true, 6668, true, true),
             ("tuya", json!({"port":6669}), true, 6669, true, true),
             ("vacuum", json!({}), false, 80, false, false),
+            ("thread", json!({}), false, 8081, false, false),
+            ("thread", json!({"port": 8082}), false, 8082, false, false),
+            ("upnp", json!({}), false, 5000, false, false),
+            ("upnp", json!({"port": 49000}), false, 49000, false, false),
+            ("ipp", json!({}), false, 631, false, false),
+            ("ipp", json!({"port": 443, "tls": true}), false, 443, false, false),
+            ("dlna", json!({}), false, 8200, false, false),
+            ("dlna", json!({"port": 49152}), false, 49152, false, false),
             ("irrigation", json!({}), true, 80, false, true),
             ("irrigation", json!({"port":8080}), false, 8080, false, false),
             ("solar", json!({"dialect":"envoy"}), true, 443, false, true),
@@ -324,6 +343,10 @@ mod tests {
             all["solar"].derived.transport,
             Transport::LanHttp { port: 443 }
         ));
+        for id in ["thread", "upnp", "ipp"] {
+            assert!(!all[id].derived.controls_devices, "{id} must be read-only");
+        }
+        assert!(all["dlna"].derived.controls_devices, "dlna controls media players");
     }
 
     #[test]

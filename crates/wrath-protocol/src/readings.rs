@@ -1011,6 +1011,9 @@ fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
     }
     project_energy(facts, p, lead);
     project_adaptive_lighting(facts, p, lead);
+    project_thread_router(facts, p, lead);
+    project_router_stats(facts, p, lead);
+    project_ipp_printer(facts, p, lead);
     // Only typed, bounded radio readings become part of the home view.
     for (field, min, max) in [("lqi", 0, 255), ("rssi_dbm", -127, 20)] {
         if let Some(value) = ["link_quality", "signal", "battery"]
@@ -1111,6 +1114,166 @@ fn project_energy(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
             if let Some(text) = wrath_routines::payload::energy_reading(family, payload) {
                 p.part(text);
             }
+        }
+    }
+}
+
+fn project_thread_router(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
+    let family = "thread.router";
+    if facts.get(family).is_none() {
+        return;
+    }
+    let state = facts.str(family, "state").filter(|w| !w.is_empty());
+    if let Some(word) = state {
+        p.set("state", word);
+    }
+    for key in ["network_name", "ext_pan_id", "pan_id", "rloc16", "border_agent_id", "version"] {
+        if let Some(value) = facts.str(family, key) {
+            p.set(key, value);
+        }
+    }
+    let channel = facts.int(family, "channel").filter(|n| (11..=26).contains(n));
+    if let Some(ch) = channel {
+        p.set("channel", ch);
+    }
+    let router_count = facts.int(family, "router_count").filter(|n| (0..=64).contains(n));
+    if let Some(count) = router_count {
+        p.set("router_count", count);
+    }
+    if let Some(partition) = facts.int(family, "partition_id").filter(|&n| n >= 0) {
+        p.set("partition_id", partition);
+    }
+    if !lead {
+        return;
+    }
+    if let Some(word) = state {
+        p.part(sentence_word(word));
+    }
+    if let Some(ch) = channel {
+        p.part(format!("ch {ch}"));
+    } else if let Some(count) = router_count.filter(|&n| n > 0) {
+        let noun = if count == 1 { "router" } else { "routers" };
+        p.part(format!("{count} {noun}"));
+    }
+}
+
+fn project_router_stats(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
+    let family = "router.stats";
+    if facts.get(family).is_none() {
+        return;
+    }
+    let status = facts.str(family, "connection_status").filter(|w| !w.is_empty());
+    if let Some(word) = status {
+        p.set("connection_status", word);
+    }
+    let connected = facts.bool(family, "connected");
+    if let Some(flag) = connected {
+        p.set("connected", flag);
+    }
+    for key in ["last_error", "external_ip", "wan_access_type", "physical_link_status"] {
+        if let Some(value) = facts.str(family, key) {
+            p.set(key, value);
+        }
+    }
+    for key in [
+        "uptime_secs", "max_downstream_bps", "max_upstream_bps",
+        "rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
+    ] {
+        if let Some(value) = facts.int(family, key).filter(|&n| n >= 0) {
+            p.set(key, value);
+        }
+    }
+    let rx_rate = facts.num(family, "rx_bytes_per_sec").filter(|v| v.is_finite() && *v >= 0.0);
+    if let Some(rate) = rx_rate {
+        p.set("rx_bytes_per_sec", rate);
+    }
+    if let Some(rate) = facts.num(family, "tx_bytes_per_sec").filter(|v| v.is_finite() && *v >= 0.0) {
+        p.set("tx_bytes_per_sec", rate);
+    }
+    if !lead {
+        return;
+    }
+    match (connected, status) {
+        (Some(true), _) => p.part("Connected"),
+        (Some(false), _) => p.part("Disconnected"),
+        (None, Some(word)) => p.part(sentence_word(word)),
+        (None, None) => {}
+    }
+    if connected != Some(false) {
+        if let Some(rx) = rx_rate.filter(|&v| v > 0.0) {
+            let bps = rx * 8.0;
+            if bps >= 1_000_000.0 {
+                p.part(format!("{} Mbps down", number_text(bps / 1_000_000.0)));
+            } else if bps >= 1_000.0 {
+                p.part(format!("{} Kbps down", number_text(bps / 1_000.0)));
+            }
+        }
+    }
+}
+
+fn project_ipp_printer(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
+    let family = "printer";
+    if facts.get(family).is_none() {
+        return;
+    }
+    let state = facts.str(family, "state").filter(|w| !w.is_empty());
+    if let Some(word) = state {
+        p.set("state", word);
+    }
+    for key in ["printer_name", "make_and_model"] {
+        if let Some(value) = facts.str(family, key) {
+            p.set(key, value);
+        }
+    }
+    if let Some(uptime) = facts.int(family, "uptime_secs").filter(|&n| n >= 0) {
+        p.set("uptime_secs", uptime);
+    }
+    let queued = facts.int(family, "queued_jobs").filter(|&n| n >= 0);
+    if let Some(count) = queued {
+        p.set("queued_jobs", count);
+    }
+    if let Some(reasons) = facts.read(family, "state_reasons", |v| {
+        let items = v.as_array()?;
+        Some(Value::Array(
+            items.iter().filter_map(Value::as_str).take(16).map(Value::from).collect(),
+        ))
+    }) {
+        p.set("state_reasons", reasons);
+    }
+    let markers = facts.rows(
+        family,
+        "markers",
+        16,
+        &["name", "level_percent", "level_status", "type", "color"],
+    );
+    if let Some(list) = &markers {
+        p.set("markers", list.clone());
+    }
+    if !lead {
+        return;
+    }
+    if let Some(word) = state {
+        p.part(sentence_word(word));
+    }
+    if let Some(count) = queued.filter(|&n| n > 0) {
+        p.part(format!("{count} queued"));
+    } else if state != Some("stopped") {
+        let lowest = markers
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let name = row.get("name")?.as_str()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let level = row.get("level_percent")?.as_i64()?;
+                (0..=100).contains(&level).then_some((name, level))
+            })
+            .min_by_key(|&(_, level)| level);
+        if let Some((name, level)) = lowest {
+            p.part(format!("{name} {level}%"));
         }
     }
 }
@@ -1340,5 +1503,68 @@ mod tests {
             ]),
         );
         assert!(!project(kind, Some(&conflicting), None, false).available);
+    }
+
+    #[test]
+    fn thread_router_summaries_and_seed_drop_unexpected_fields() {
+        let kind = DeviceKind::Other;
+        let leader = json!({
+            "state": "leader", "network_name": "HomeThread", "channel": 15,
+            "router_count": 3, "pan_id": "0x1234", "ext_pan_id": "dead00beef00cafe",
+            "NetworkKey": "00112233445566778899aabbccddeeff", "PSKc": "secret"
+        });
+        let retained = seed(kind, BTreeMap::from([("thread.router".into(), leader)]));
+        assert!(retained["thread.router"].get("NetworkKey").is_none());
+        assert!(retained["thread.router"].get("PSKc").is_none());
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.summary, "Leader, ch 15");
+        assert_eq!(reading.state["channel"], 15);
+
+        let router = BTreeMap::from([("thread.router".into(), json!({"state": "router", "router_count": 3}))]);
+        assert_eq!(project(kind, Some(&router), None, false).summary, "Router, 3 routers");
+
+        let single = BTreeMap::from([("thread.router".into(), json!({"state": "router", "router_count": 1}))]);
+        assert_eq!(project(kind, Some(&single), None, false).summary, "Router, 1 router");
+    }
+
+    #[test]
+    fn router_stats_summaries_format_link_and_downstream_rate() {
+        let kind = DeviceKind::Other;
+        let active = json!({
+            "connection_status": "Connected", "connected": true,
+            "external_ip": "198.51.100.4", "rx_bytes_per_sec": 1_550_000.0, "tx_bytes_per_sec": 125_000.0,
+            "extra": "ignored"
+        });
+        let retained = seed(kind, BTreeMap::from([("router.stats".into(), active)]));
+        assert!(retained["router.stats"].get("extra").is_none());
+        assert_eq!(project(kind, Some(&retained), None, false).summary, "Connected, 12.4 Mbps down");
+
+        let idle = BTreeMap::from([("router.stats".into(), json!({"connection_status": "Connected", "connected": true}))]);
+        assert_eq!(project(kind, Some(&idle), None, false).summary, "Connected");
+
+        let down = BTreeMap::from([("router.stats".into(), json!({"connection_status": "Disconnected", "connected": false, "rx_bytes_per_sec": 500_000.0}))]);
+        assert_eq!(project(kind, Some(&down), None, false).summary, "Disconnected");
+    }
+
+    #[test]
+    fn ipp_printer_summaries_show_queue_or_lowest_valid_marker() {
+        let kind = DeviceKind::Other;
+        let idle = json!({
+            "state": "idle", "queued_jobs": 0, "state_reasons": ["none"],
+            "markers": [
+                {"name": "Cyan", "level_percent": 90, "level_status": "ok"},
+                {"name": "Black", "level_percent": 82, "level_status": "ok", "serial": "private"},
+                {"name": "Waste", "level_status": "some_remaining"}
+            ]
+        });
+        let retained = seed(kind, BTreeMap::from([("printer".into(), idle)]));
+        assert!(!retained["printer"].to_string().contains("private"));
+        assert_eq!(project(kind, Some(&retained), None, false).summary, "Idle, Black 82%");
+
+        let busy = BTreeMap::from([("printer".into(), json!({"state": "printing", "queued_jobs": 2, "markers": [{"name": "Black", "level_percent": 82}]}))]);
+        assert_eq!(project(kind, Some(&busy), None, false).summary, "Printing, 2 queued");
+
+        let stopped = BTreeMap::from([("printer".into(), json!({"state": "stopped", "queued_jobs": 0, "markers": [{"name": "Black", "level_percent": 10}]}))]);
+        assert_eq!(project(kind, Some(&stopped), None, false).summary, "Stopped");
     }
 }
