@@ -127,7 +127,7 @@ pub use schemas::{
     zigbee_schemas,
 };
 pub use transport::{
-    ChannelTransport, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError,
+    ChannelTransport, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError, ZigbeeTransportEvent,
     DEFAULT_CHANNEL_CAPACITY,
 };
 pub use native::{

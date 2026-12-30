@@ -29,6 +29,16 @@ pub struct ZigbeeMessage {
     pub retained: bool,
 }
 
+/// What a transport hands over next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZigbeeTransportEvent {
+    /// The broker accepted a connection: the first one, or a new one after a loss. The broker may
+    /// have forgotten the subscriptions of the one before.
+    Connected,
+    /// One inbound message.
+    Message(ZigbeeMessage),
+}
+
 /// Why a transport operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZigbeeTransportError {
@@ -54,16 +64,16 @@ impl std::error::Error for ZigbeeTransportError {}
 
 /// A host-owned MQTT connection.
 ///
-/// `subscribe` is called once per filter the codec derives before the first message is read;
-/// `next_message` returns `None` when the transport is gone for good; `publish` is only called
-/// for commands.
+/// `subscribe` is called once per filter the codec derives before the first event is read, and
+/// again after every [`ZigbeeTransportEvent::Connected`]; `next_event` returns `None` when the
+/// transport is gone for good; `publish` is only called for commands.
 #[async_trait]
 pub trait ZigbeeTransport: Send + Sync + 'static {
     /// Subscribes to one MQTT topic filter.
     async fn subscribe(&self, topic_filter: &str) -> Result<(), ZigbeeTransportError>;
 
-    /// Awaits the next inbound message.
-    async fn next_message(&self) -> Option<Result<ZigbeeMessage, ZigbeeTransportError>>;
+    /// Awaits the next connection or inbound message.
+    async fn next_event(&self) -> Option<Result<ZigbeeTransportEvent, ZigbeeTransportError>>;
 
     /// Publishes one outbound message.
     async fn publish(
@@ -83,8 +93,8 @@ where
         (**self).subscribe(topic_filter).await
     }
 
-    async fn next_message(&self) -> Option<Result<ZigbeeMessage, ZigbeeTransportError>> {
-        (**self).next_message().await
+    async fn next_event(&self) -> Option<Result<ZigbeeTransportEvent, ZigbeeTransportError>> {
+        (**self).next_event().await
     }
 
     async fn publish(
@@ -159,8 +169,8 @@ impl ZigbeeTransport for ChannelTransport {
         Ok(())
     }
 
-    async fn next_message(&self) -> Option<Result<ZigbeeMessage, ZigbeeTransportError>> {
-        self.inbound.lock().await.recv().await.map(Ok)
+    async fn next_event(&self) -> Option<Result<ZigbeeTransportEvent, ZigbeeTransportError>> {
+        self.inbound.lock().await.recv().await.map(|message| Ok(ZigbeeTransportEvent::Message(message)))
     }
 
     async fn publish(
@@ -201,11 +211,10 @@ mod tests {
             })
             .await
             .expect("send");
-        let received = transport
-            .next_message()
-            .await
-            .expect("message")
-            .expect("ok message");
+        let received = transport.next_event().await.expect("event").expect("ok event");
+        let ZigbeeTransportEvent::Message(received) = received else {
+            panic!("expected a message, got {received:?}");
+        };
         assert_eq!(received.topic, "zigbee2mqtt/kitchen");
 
         transport
@@ -223,7 +232,7 @@ mod tests {
         let (transport, inbound, outbound) = ChannelTransport::pair();
         drop(inbound);
         drop(outbound);
-        assert!(transport.next_message().await.is_none());
+        assert!(transport.next_event().await.is_none());
         assert_eq!(
             transport.publish("a/b", b"", false).await,
             Err(ZigbeeTransportError::Closed)

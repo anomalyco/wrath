@@ -49,7 +49,7 @@ use crate::codec::{
 use crate::schemas::{
     capability_schema, command_schema_names, emitted_schema_names, zigbee_schemas,
 };
-use crate::transport::{ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError};
+use crate::transport::{ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError, ZigbeeTransportEvent};
 
 /// The topic prefix a Zigbee2MQTT bridge uses by default.
 pub const DEFAULT_TOPIC_PREFIX: &str = "zigbee2mqtt";
@@ -602,6 +602,17 @@ fn broker_reason(err: &ZigbeeTransportError) -> &'static str {
     }
 }
 
+/// Asks the broker for every topic the codec reads.
+async fn subscribe(rt: &AdapterRuntime<ZigbeeShared>) {
+    let shared = rt.state();
+    for filter in shared.codec.subscription_filters() {
+        if let Err(err) = shared.transport.subscribe(&filter).await {
+            tracing::warn!(filter = %filter, error = %err, "The Zigbee server refused to send its updates");
+            rt.not_connected(broker_reason(&err));
+        }
+    }
+}
+
 /// Reads messages off the transport and applies the deltas they imply.
 async fn pump(
     rt: AdapterRuntime<ZigbeeShared>,
@@ -649,12 +660,7 @@ async fn pump(
         updates.send_replace(snapshot.clone());
         sync_names(&rt, &snapshot, &mut named);
     }
-    for filter in shared.codec.subscription_filters() {
-        if let Err(err) = shared.transport.subscribe(&filter).await {
-            tracing::warn!(filter = %filter, error = %err, "The Zigbee server refused to send its updates");
-            rt.not_connected(broker_reason(&err));
-        }
-    }
+    subscribe(&rt).await;
 
     let mut shutdown = rt.shutdown();
     loop {
@@ -664,13 +670,19 @@ async fn pump(
                     break;
                 }
             }
-            message = shared.transport.next_message() => {
-                let message = match message {
+            event = shared.transport.next_event() => {
+                let message = match event {
                     None => {
                         tracing::warn!("The connection to the Zigbee server closed; Zigbee stops until the hub reconnects");
                         break;
                     }
-                    Some(Ok(message)) => message,
+                    // The broker forgets the subscriptions of a lost connection, and sends nothing
+                    // until it is asked again.
+                    Some(Ok(ZigbeeTransportEvent::Connected)) => {
+                        subscribe(&rt).await;
+                        continue;
+                    }
+                    Some(Ok(ZigbeeTransportEvent::Message(message))) => message,
                     Some(Err(err)) => {
                         tracing::warn!(error = %err, "The connection to the Zigbee server failed");
                         rt.not_connected(broker_reason(&err));
