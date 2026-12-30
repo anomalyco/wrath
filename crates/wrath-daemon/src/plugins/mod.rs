@@ -4,6 +4,7 @@
 pub mod bundled;
 mod digest;
 mod discovery;
+mod everyday;
 mod fixed_replies;
 pub(crate) mod legacy;
 pub(crate) mod local;
@@ -731,6 +732,8 @@ fn check_value(
                         | "upnp"
                         | "ipp"
                         | "dlna"
+                        | "generic-camera"
+                        | "wake-on-lan"
                 ) =>
             {
                 if n.fract() != 0. || !(0.0..=65535.0).contains(&n) {
@@ -1203,7 +1206,7 @@ impl IntegrationDriver for Installed {
             Program::Script(script) => {
                 let package = if self.bundled && self.id() == "kasa" && values["tcp"] == true {
                     bundled::kasa_tcp(ranges(ctx.network).as_deref())?
-                } else if self.bundled && matches!(self.id(), "media" | "calendar") {
+                } else if self.bundled && matches!(self.id(), "media" | "calendar" | "wake-on-lan") {
                     bundled::instance(script, &values, !settings.secrets.is_empty())?
                 } else {
                     (**script).clone()

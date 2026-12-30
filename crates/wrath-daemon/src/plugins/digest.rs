@@ -10,6 +10,7 @@ pub(super) fn grouped(d: &Derived) -> bool {
         || (matches!(
             d.id.as_str(),
             "tv" | "tuya" | "hvac" | "solar" | "irrigation" | "bambu" | "ev" | "frigate"
+                | "generic-camera"
         ) && d.discovery.targets.as_deref() == Some("devices")
             && d.secret_fields == [credential_name(&d.id)])
         || (d.id == "shelly"
@@ -27,7 +28,7 @@ pub(super) fn grouped(d: &Derived) -> bool {
 
 pub(super) fn credential_name(id: &str) -> &'static str {
     match id {
-        "shelly" | "irrigation" | "ev" => "password",
+        "shelly" | "irrigation" | "ev" | "generic-camera" => "password",
         "bambu" => "access_code",
         "frigate" => "token",
         "tuya" => "local_key",
@@ -334,6 +335,7 @@ pub(super) fn check_service(
     saved: &Map<String, Value>,
     sealed: &std::collections::BTreeSet<String>,
 ) -> Result<(), FormProblem> {
+    super::everyday::check(d, checked, saved, sealed)?;
     let values = &mut checked.values;
     let port_ok = |port: u64| matches!(port, 80 | 443 | 1024..=65535);
     if matches!(d.id.as_str(), "calendar" | "media") {
@@ -714,38 +716,12 @@ pub(super) async fn adapter(
     mqtt: Option<&crate::config::MqttSection>,
 ) -> Result<Arc<dyn Adapter>, String> {
     let mut instances = Vec::new();
-    let principal = script.derived().principal();
-    let group = group(field(script.derived()));
+    let field = field(script.derived());
+    let group = group(field);
     let targets = settings.values[group].as_array().ok_or("Enter a device.")?;
     for device in targets {
-        let field = field(script.derived());
         let key = key(device, field).ok_or("Enter a device name.")?;
-        let scoped = Arc::new(super::VaultStore::in_memory());
-        if settings.secrets.contains(&key) {
-            let mut entry = vault
-                .ok_or("Turn on the vault.")?
-                .get(&principal, settings.secret_name(&key))
-                .map_err(|e| e.to_string())?
-                .ok_or("Secret not found in vault")?;
-            let address = host(&settings.values, &key).ok_or("Enter the device address.")?;
-            let host = address.as_str();
-            let kind = secret_kind(&settings.values, &key);
-            let legacy_signer = settings.legacy_names.contains_key(&key)
-                && kind == wrath_adapter_vault::SecretKind::HmacSigningKey
-                && entry.metadata.allowed_hosts.is_empty();
-            if entry.metadata.kind != kind || !(legacy_signer || entry.metadata.allows_host(host)) {
-                return Err("Save the credential again for the new address.".into());
-            }
-            if script.derived().id == "irrigation"
-                && !(entry.value.as_bytes().len() == 32
-                    && entry.value.as_bytes().iter().all(u8::is_ascii_hexdigit))
-            {
-                return Err("Save the controller password again.".into());
-            }
-            entry.metadata.secret_name = field.into();
-            entry.metadata.allowed_hosts = vec![host.into()];
-            scoped.put(entry).map_err(|e| e.to_string())?;
-        }
+        let scoped = scoped_vault(script, settings, vault, &key)?;
         let broker = Arc::new(super::EgressBroker::new(scoped));
         let mut target = device.clone();
         if script.derived().id == "tv" {
@@ -773,6 +749,44 @@ pub(super) async fn adapter(
         return Err("Enter a device.".into());
     }
     Ok(Arc::new(Instances(instances)))
+}
+
+/// The one credential of one device, under the name its script declares.
+pub(super) fn scoped_vault(
+    script: &super::ScriptPackage,
+    settings: &super::PluginSettings,
+    vault: Option<&Arc<super::VaultStore>>,
+    key: &str,
+) -> Result<Arc<super::VaultStore>, String> {
+    let principal = script.derived().principal();
+    let field = field(script.derived());
+    let scoped = Arc::new(super::VaultStore::in_memory());
+    if settings.secrets.iter().any(|saved| saved == key) {
+        let mut entry = vault
+            .ok_or("Turn on the vault.")?
+            .get(&principal, settings.secret_name(key))
+            .map_err(|e| e.to_string())?
+            .ok_or("Secret not found in vault")?;
+        let address = host(&settings.values, key).ok_or("Enter the device address.")?;
+        let host = address.as_str();
+        let kind = secret_kind(&settings.values, key);
+        let legacy_signer = settings.legacy_names.contains_key(key)
+            && kind == wrath_adapter_vault::SecretKind::HmacSigningKey
+            && entry.metadata.allowed_hosts.is_empty();
+        if entry.metadata.kind != kind || !(legacy_signer || entry.metadata.allows_host(host)) {
+            return Err("Save the credential again for the new address.".into());
+        }
+        if script.derived().id == "irrigation"
+            && !(entry.value.as_bytes().len() == 32
+                && entry.value.as_bytes().iter().all(u8::is_ascii_hexdigit))
+        {
+            return Err("Save the controller password again.".into());
+        }
+        entry.metadata.secret_name = field.into();
+        entry.metadata.allowed_hosts = vec![host.into()];
+        scoped.put(entry).map_err(|e| e.to_string())?;
+    }
+    Ok(scoped)
 }
 
 /// A solar meter's topic, under a client id named after the meter.

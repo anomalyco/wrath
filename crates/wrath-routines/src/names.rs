@@ -127,7 +127,7 @@ pub fn stateless_button<'a>(schemas: impl Iterator<Item = &'a str>) -> bool {
     let mut button = false;
     for schema in schemas {
         match schema {
-            "button@1" => button = true,
+            "button@1" | "button.press@1" => button = true,
             "battery@1" | "name@1" | "availability@1" | "identify.request@1" | "adapter.error@1" => {}
             _ => return false,
         }

@@ -1014,6 +1014,8 @@ fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
     project_thread_router(facts, p, lead);
     project_router_stats(facts, p, lead);
     project_ipp_printer(facts, p, lead);
+    project_solar_forecast(facts, p, lead);
+    project_carbon_intensity(facts, p, lead);
     // Only typed, bounded radio readings become part of the home view.
     for (field, min, max) in [("lqi", 0, 255), ("rssi_dbm", -127, 20)] {
         if let Some(value) = ["link_quality", "signal", "battery"]
@@ -1278,6 +1280,80 @@ fn project_ipp_printer(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
     }
 }
 
+/// The same ceilings the forecast integration applies: 40 MW from one site, and 1 GWh,
+/// which covers a full day at that output.
+const MAX_FORECAST_WATTS: f64 = 40_000_000.0;
+const MAX_FORECAST_KWH_PER_DAY: f64 = 1_000_000.0;
+/// Several times the carbon intensity of a grid run entirely on coal.
+const MAX_CARBON_G_PER_KWH: f64 = 5_000.0;
+
+/// Copy one finite number from 0 to `max` into the state.
+fn bounded_num(facts: &mut Facts<'_>, p: &mut Projection, family: &str, key: &str, max: f64) -> Option<f64> {
+    let value = facts.read(family, key, |v| v.as_f64().filter(|v| (0.0..=max).contains(v)))?;
+    p.set(key, value);
+    Some(value)
+}
+
+/// Expected output keeps its own state keys, so it never reads as measured `power_watts`.
+fn project_solar_forecast(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
+    let family = "solar.forecast";
+    if facts.get(family).is_none() {
+        return;
+    }
+    for key in ["date", "peak_at", "updated_at"] {
+        if let Some(value) = facts.str(family, key) {
+            p.set(key, value);
+        }
+    }
+    let (watts, kwh) = (MAX_FORECAST_WATTS, MAX_FORECAST_KWH_PER_DAY);
+    let mut num = |key: &str, max: f64| bounded_num(facts, p, family, key, max);
+    let now = num("power_w", watts);
+    let today = num("today_kwh", kwh);
+    let tomorrow = num("tomorrow_kwh", kwh);
+    num("remaining_today_kwh", kwh);
+    num("peak_w", watts);
+    if !lead {
+        return;
+    }
+    if let Some(watts) = now {
+        p.part(format!("{} W expected", number_text(watts)));
+    }
+    if let Some(kwh) = today {
+        p.part(format!("{} kWh today", number_text(kwh)));
+    }
+    if let Some(kwh) = tomorrow {
+        p.part(format!("{} kWh tomorrow", number_text(kwh)));
+    }
+}
+
+fn project_carbon_intensity(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
+    let family = "carbon.intensity";
+    if facts.get(family).is_none() {
+        return;
+    }
+    for key in ["zone", "updated_at"] {
+        if let Some(value) = facts.str(family, key) {
+            p.set(key, value);
+        }
+    }
+    if let Some(estimated) = facts.bool(family, "is_estimated") {
+        p.set("is_estimated", estimated);
+    }
+    let grams = bounded_num(facts, p, family, "carbon_intensity_g_per_kwh", MAX_CARBON_G_PER_KWH);
+    let renewable = bounded_num(facts, p, family, "renewable_percent", 100.0);
+    let fossil_free = bounded_num(facts, p, family, "fossil_free_percent", 100.0);
+    if !lead {
+        return;
+    }
+    if let Some(grams) = grams {
+        p.part(format!("{} gCO2/kWh", number_text(grams)));
+    }
+    if let Some(share) = renewable {
+        p.part(format!("{}% renewable", number_text(share)));
+    } else if let Some(share) = fossil_free {
+        p.part(format!("{}% fossil-free", number_text(share)));
+    }
+}
 /// Whether the device itself says it is unreachable.
 fn reports_offline(facts: &mut Facts<'_>) -> bool {
     // Read every field without short-circuiting so `input` captures both keys.
@@ -1566,5 +1642,92 @@ mod tests {
 
         let stopped = BTreeMap::from([("printer".into(), json!({"state": "stopped", "queued_jobs": 0, "markers": [{"name": "Black", "level_percent": 10}]}))]);
         assert_eq!(project(kind, Some(&stopped), None, false).summary, "Stopped");
+    }
+    #[test]
+    fn solar_forecast_summaries_stay_apart_from_measured_energy() {
+        let kind = DeviceKind::Other;
+        let forecast = json!({
+            "date": "2026-06-01", "power_w": 2400, "today_kwh": 18.4, "remaining_today_kwh": 9.1,
+            "tomorrow_kwh": 21, "peak_w": 4100, "peak_at": "2026-06-01T11:00:00Z",
+            "updated_at": "2026-06-01T09:00:00Z", "extra": "ignored"
+        });
+        let raw = BTreeMap::from([("solar.forecast".into(), forecast)]);
+        let retained = seed(kind, raw.clone());
+        assert!(retained["solar.forecast"].get("extra").is_none());
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.state, project(kind, Some(&raw), None, false).state);
+        assert_eq!(reading.summary, "2400 W expected, 18.4 kWh today, 21 kWh tomorrow");
+        assert_eq!(reading.state["remaining_today_kwh"], 9.1);
+        for measured in ["power_watts", "energy_kwh", "solar_kwh"] {
+            assert!(reading.state.get(measured).is_none(), "{measured}");
+        }
+
+        let partial = BTreeMap::from([("solar.forecast".into(), json!({"power_w": -5, "today_kwh": 3}))]);
+        assert_eq!(project(kind, Some(&partial), None, false).summary, "3 kWh today");
+    }
+
+    #[test]
+    fn carbon_intensity_summaries_show_grams_and_clean_share() {
+        let kind = DeviceKind::Other;
+        let grid = json!({
+            "zone": "DK-DK2", "carbon_intensity_g_per_kwh": 184, "renewable_percent": 62,
+            "fossil_free_percent": 80, "is_estimated": false,
+            "updated_at": "2026-06-01T09:00:00Z", "extra": "ignored"
+        });
+        let retained = seed(kind, BTreeMap::from([("carbon.intensity".into(), grid)]));
+        assert!(retained["carbon.intensity"].get("extra").is_none());
+        let reading = project(kind, Some(&retained), None, false);
+        assert_eq!(reading.summary, "184 gCO2/kWh, 62% renewable");
+        assert_eq!(reading.state["zone"], "DK-DK2");
+        assert_eq!(reading.state["is_estimated"], false);
+
+        let summary = |payload: Value| {
+            project(kind, Some(&BTreeMap::from([("carbon.intensity".into(), payload)])), None, false).summary
+        };
+        assert_eq!(summary(json!({"carbon_intensity_g_per_kwh": 412.5})), "412.5 gCO2/kWh");
+        assert_eq!(
+            summary(json!({"carbon_intensity_g_per_kwh": 90, "renewable_percent": 140, "fossil_free_percent": 75})),
+            "90 gCO2/kWh, 75% fossil-free"
+        );
+    }
+
+    #[test]
+    fn forecast_and_carbon_readings_drop_impossible_finite_values() {
+        let kind = DeviceKind::Other;
+        let forecast = |watts: f64, kwh: f64| {
+            let payload = json!({
+                "power_w": watts, "peak_w": watts, "today_kwh": kwh,
+                "remaining_today_kwh": kwh, "tomorrow_kwh": kwh
+            });
+            BTreeMap::from([("solar.forecast".to_string(), payload)])
+        };
+        let carbon = |grams: f64| {
+            let payload = json!({"carbon_intensity_g_per_kwh": grams});
+            BTreeMap::from([("carbon.intensity".to_string(), payload)])
+        };
+        let (watts, kwh, grams) = (MAX_FORECAST_WATTS, MAX_FORECAST_KWH_PER_DAY, MAX_CARBON_G_PER_KWH);
+
+        let edge = project(kind, Some(&forecast(watts, kwh)), None, false);
+        assert_eq!(edge.summary, "40000000 W expected, 1000000 kWh today, 1000000 kWh tomorrow");
+        assert_eq!(edge.state.len(), 5);
+        let edge = project(kind, Some(&carbon(grams)), None, false);
+        assert_eq!(edge.summary, "5000 gCO2/kWh");
+
+        for impossible in [
+            forecast(f64::MAX, f64::MAX),
+            forecast(f64::MIN, f64::MIN),
+            forecast(watts + 1.0, kwh + 1.0),
+            carbon(f64::MAX),
+            carbon(f64::MIN),
+            carbon(grams + 1.0),
+        ] {
+            let reading = project(kind, Some(&impossible), None, false);
+            assert_eq!(reading.summary, NO_DATA, "{impossible:?}");
+            assert!(reading.state.is_empty(), "{impossible:?}");
+            assert!(seed(kind, impossible).is_empty());
+        }
+
+        let mixed = BTreeMap::from([("solar.forecast".to_string(), json!({"power_w": f64::MAX, "today_kwh": 3}))]);
+        assert_eq!(project(kind, Some(&mixed), None, false).summary, "3 kWh today");
     }
 }

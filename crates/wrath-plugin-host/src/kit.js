@@ -500,7 +500,115 @@ const wrath = (() => {
         return resolved + query;
     }
 
+    // Strict readers for setup values and replies.
+    const absent = value => value === undefined || value === null || value === "";
+
+    function numberSetting(settings, key, { min, max, fallback, whole = false }) {
+        const value = settings?.[key];
+        if (absent(value) && fallback !== undefined) return fallback;
+        if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max
+            || (whole && !Number.isInteger(value))) {
+            throw new Error("Invalid setting " + key + ": expected a " + (whole ? "whole " : "")
+                + "number from " + min + " to " + max);
+        }
+        return value;
+    }
+
+    // Seconds between polls, as milliseconds. Never shorter than `min`.
+    function intervalSetting(settings, { fallback, min, max = 86400 }) {
+        return numberSetting(settings, "poll_interval_secs", { min, max, fallback, whole: true }) * 1000;
+    }
+
+    function isRecord(value) {
+        return value !== null && typeof value === "object" && !Array.isArray(value);
+    }
+
+    function replyHeader(reply, name) {
+        const headers = reply?.headers || {};
+        const key = Object.keys(headers).find(k => k.toLowerCase() === name);
+        return key !== undefined && typeof headers[key] === "string" ? headers[key] : undefined;
+    }
+
+    function replyJson(reply) {
+        try {
+            return reply.json();
+        } catch (failure) {
+            throw new Error("The reply was not JSON");
+        }
+    }
+
+    const INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})$/;
+    // An ISO 8601 time with an offset: { ms, offsetMs }. Undefined for anything else.
+    function instant(text) {
+        const m = typeof text === "string" ? INSTANT.exec(text) : null;
+        if (!m) return undefined;
+        const [year, month, day, hour, minute, second] = m.slice(1, 7).map(v => Number(v || 0));
+        if (year < 2000 || year > 2200 || hour > 23 || minute > 59 || second > 60) return undefined;
+        const wall = Date.UTC(year, month - 1, day, hour, minute, second);
+        const check = new Date(Date.UTC(year, month - 1, day));
+        if (check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return undefined;
+        const zone = m[8];
+        let offsetMs = 0;
+        if (zone !== "Z") {
+            const digits = zone.replace(":", "");
+            const hours = Number(digits.slice(1, 3)), minutes = Number(digits.slice(3, 5));
+            if (hours > 18 || minutes > 59) return undefined;
+            offsetMs = (hours * 60 + minutes) * 60000 * (zone[0] === "-" ? -1 : 1);
+        }
+        const millis = Number(((m[7] || "") + "000").slice(0, 3));
+        return { ms: wall + millis - offsetMs, offsetMs };
+    }
+
+    // A failure `read` throws when waiting longer is the right answer.
+    function refusal(message, { down = false, retryMs } = {}) {
+        const failure = new Error(message);
+        failure.down = down;
+        failure.retryMs = retryMs;
+        return failure;
+    }
+
+    // One fixed, read-only device refreshed forever. `read` reports the device's
+    // readings and may return the delay before the next try. Failures never speed
+    // polling up; `downAfter` in a row, or one marked `down`, report it down and
+    // call `offline` first, for devices that also report their own status.
+    async function refreshForever(ctx, device, { everyMs, downAfter = 3, read, idle, offline }) {
+        const { id } = device;
+        await ctx.bus.mount(device);
+        let failures = 0;
+        while (true) {
+            let delay = everyMs;
+            try {
+                delay = (await read()) ?? everyMs;
+                failures = 0;
+                await ctx.bus.emit(id, "availability", { status: "up" });
+            } catch (failure) {
+                rethrowBug(failure);
+                failures += 1;
+                delay = failure.retryMs || everyMs;
+                ctx.log?.warn(String(failure.message || failure));
+                if (failure.down || failures >= downAfter) {
+                    if (offline) await offline();
+                    await ctx.bus.emit(id, "availability", { status: "down" });
+                }
+            }
+            const next = ctx.clock.now() + Math.min(86400000, Math.max(0, Math.round(delay)));
+            while (ctx.clock.now() < next) {
+                let wait = next - ctx.clock.now();
+                if (idle) wait = Math.min(wait, await idle());
+                const command = await ctx.bus.nextCommand(Math.max(1, Math.min(86400000, Math.round(wait))));
+                if (command) await ctx.bus.refuse();
+            }
+        }
+    }
     return Object.freeze({
+        numberSetting,
+        intervalSetting,
+        isRecord,
+        replyHeader,
+        replyJson,
+        instant,
+        refusal,
+        refreshForever,
         dsmr: Object.freeze({ telegram: dsmrTelegram }),
         upnp: Object.freeze({
             escapeXml: upnpEscapeXml,

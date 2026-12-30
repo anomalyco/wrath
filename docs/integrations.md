@@ -4,7 +4,7 @@ What each integration connects and how to add it. In the `wrath.toml` examples, 
 like `192.168.1.11` are placeholders for your own network.
 
 Open **Settings > Integrations > Add an integration** and search by name. The hub includes
-the [39 integrations below](#bundled-integrations) and the integrations in the
+the [43 integrations below](#bundled-integrations) and the integrations in the
 [configuration reference](#all-integrations). Of those with a `wrath.toml` section, 20 are
 added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 8
 need settings in `wrath.toml`, such as rules or a cloud sign-in (see
@@ -34,8 +34,11 @@ the hub's vault first if the form asks for a password, key or token.
 | [CAME Connect](#came-connect) | Cloud | Client ID, client secret, username and password |
 | [DLNA media players](#dlna-media-players) | Home network | Name and address of each renderer |
 | [Ecobee](#ecobee) | Cloud | Existing developer API key and refresh token |
+| [Electricity Maps](#electricity-maps) | Cloud | API key and your grid zone |
 | [EV chargers](#ev-chargers) | Home network | OpenEVSE address or OCPP settings |
+| [Forecast.Solar](#forecastsolar) | Cloud | Location, tilt, direction and size of your panels |
 | [Frigate cameras](#frigate-cameras) | Home network | Recorder or Reolink camera address |
+| [Generic cameras](#generic-cameras) | Home network | Camera address and snapshot path |
 | [Govee Cloud](#govee) | Cloud | API key from Govee Home under **Profile > Settings > Apply for API Key** |
 | [Govee LAN](#govee) | Home network | Lights with LAN Control on |
 | [Heating and cooling](#heating-and-cooling) | Home network | Venstar or Midea controller address |
@@ -63,6 +66,7 @@ the hub's vault first if the form asks for a password, key or token.
 | [Tuya](#tuya) | Home network | Address, device ID, protocol version and local key |
 | [UniFi](#unifi) | Home network | Console address and API key |
 | [UPnP router stats](#upnp-router-stats) | Home network | Name and address of each UPnP router |
+| [Wake on LAN](#wake-on-lan) | Home network | Name and MAC address of each device |
 | [WiZ](#wiz) | Home network | Lights and plugs on your network |
 | [WLED](#wled) | Home network | Controller address |
 | [Yeelight](#yeelight) | Home network | Name and address of each bulb or strip |
@@ -174,7 +178,8 @@ the TV requires one. It crosses your home network unencrypted. Roku supports
 remote keys and app launches. Sony supports power, mute and volume.
 Keep the TV's `id` when renaming it to preserve paths used by routines.
 Set `poll_interval_secs` to change the default 30-second update interval.
-The bundled version does not support webOS, Tizen, Vidaa, or Wake-on-LAN.
+The bundled version does not support webOS, Tizen or Vidaa. To wake a device from the hub,
+add it under [Wake on LAN](#wake-on-lan).
 A TV list that includes an unsupported set cannot start. Keep the old file
 and move the supported sets to `[integrations.tv]` before upgrading.
 
@@ -476,6 +481,69 @@ description path (default `/rootDesc.xml`). The hub connects only to the routers
 reads WAN connection status, uptime, external IP address, link properties, byte and packet
 counters, and download and upload rates. It is read-only and follows only same-origin relative
 control paths.
+
+### Forecast.Solar
+
+Choose **Forecast.Solar** to see how much power your panels should produce now, today, for
+the rest of today and tomorrow, and when today's peak falls. Enter the location, the tilt
+(0 flat to 90 upright), the direction (0 south, -90 east, 90 west, 180 north) and the total
+peak power in kW. The hub rounds tilt and direction to whole degrees. These values go to
+Forecast.Solar with each request.
+
+Forecasts are reported as `solar.forecast@1` and never count toward your measured energy
+totals. The hub asks for a new forecast once an hour, or at most every 15 minutes with
+`poll_interval_secs`, keeps the answer across restarts and waits when the service asks it to.
+
+Only the free public service is supported. Paid Forecast.Solar keys travel inside the web
+address, where the hub cannot insert a secret from the vault, so there is no field for one.
+
+Forecast data from [Forecast.Solar](https://forecast.solar/ "The restful API for solar production forecast data").
+
+### Electricity Maps
+
+Choose **Electricity Maps** to see the carbon intensity of your local grid in grams of CO2
+per kWh. Enter your zone, such as `DK-DK2`, and an API key from your Electricity Maps
+account, which the hub keeps in the vault. Turn on **Include renewable and fossil-free
+shares** to add those percentages when your key allows them. That uses two more requests
+per update. The hub reads every 30 minutes by default and at most every 5 minutes, using
+version 5 of the Electricity Maps API. When Electricity Maps asks for fewer requests, the hub
+keeps the carbon reading it has and waits as long as asked, up to a day.
+
+### Wake on LAN
+
+Choose **Wake on LAN** to wake computers, NAS boxes and other devices that support it. For
+each device, enter a name and the MAC address of its wired network port. Turn on Wake on LAN
+in the device's own firmware settings first. The hub broadcasts a standard magic packet to
+your network. An optional fixed address sends the packet to that address only, which works
+only while your network still remembers where the sleeping device is.
+
+Packets go to UDP port 40000, and you can choose another from 1024 to 65535. Network cards
+accept any port. Port 9 is unavailable because the hub keeps ports below 1024 closed.
+
+To wake a device now, run `wrath send "Desk PC" button.press@1 '{"pressed":true}'`. Success
+means the packet was sent. The device does not answer, so the hub cannot tell whether it woke.
+
+### Generic cameras
+
+Choose **Generic cameras** for network cameras that offer a JPEG still over HTTP. For each
+camera, enter a name, address and snapshot path (default `/snapshot.jpg`, at most 128
+characters). A short query such as `?channel=1` is fine. Put sign-in details in the user
+name and password fields, never in the path. The hub uses port 80, or 443 when **Use HTTPS**
+is on. HTTPS needs a certificate from a public authority.
+
+Everyone who sees the camera can see its snapshot path, so a query may hold only these
+settings: `channel`, `chn`, `-chn`, `ch`, `cam`, `camera`, `subtype`, `type`, `profileid`,
+`width`, `height`, `videoresolutionwidth`, `videoresolutionheight`, `compression`,
+`rotation`, `resolution`, `res`, `size`, `quality`, `stream`, `snaptype`, `cmd`, `command`,
+`action`, `msubmenu`, `profile`, `streamprofile`. Values are short numbers, sizes such as
+`640x480`, or known words such as `cmd=Snap` and `stream=sub`. A bare profile such as
+`?Profile_1` also works. The hub refuses any other setting.
+
+Sign-in uses digest by default, which keeps the password off the network. Choose basic only
+if the camera requires it, because without HTTPS the password crosses your network readable.
+
+The hub checks each camera once a minute and shows it offline after three failed checks in a
+row. It fetches the picture, up to 4 MiB, when you look at it.
 ## All integrations
 
 Integrations with a `wrath.toml` section, by category. For the other integrations, see
