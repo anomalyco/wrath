@@ -13,19 +13,25 @@ use wrath_adapter_ble::bthome::{
     BthomeError, BthomeFrame, BthomeObject, BthomeObjects, BthomeStop, BTHOME_SERVICE_UUID,
 };
 use wrath_adapter_ble::hex::{decode_hex, encode_hex, MAX_HEX_LEN};
+use wrath_adapter_ble::ibeacon::{
+    decode_ibeacon, decode_ibeacon_manufacturer_data, estimate_distance_m, IbeaconError, IbeaconId,
+    IbeaconUuid, APPLE_COMPANY_ID, DEFAULT_PATH_LOSS_EXPONENT, IBEACON_RECORD_LEN,
+    MAX_ESTIMATED_DISTANCE_M,
+};
 use wrath_adapter_ble::mibeacon::{
     decode_mibeacon, decode_mibeacon_object, decode_mibeacon_service_data, MibeaconDoorState,
     MibeaconError, MibeaconFrame, MibeaconObject,
 };
 use wrath_adapter_ble::pure_codec::{
     advertisement_from_bus_payload, decode_advertisement, facts_from_readings, readings_from_frame,
-    reduce, slugify_segment, BleEffect, MAX_NAME_BYTES, BleFact, BleInput, BleProtocol, BleReducer, BleSchema,
-    ButtonAction, DecodedFrame, DedupToken, SensorReading, LOW_BATTERY_PERCENT, MAX_SLUG_CHARS,
+    reduce, slugify_segment, BleEffect, BleFact, BleInput, BleProtocol, BleReducer, BleSchema,
+    ButtonAction, DecodedFrame, DedupToken, SensorReading, LOW_BATTERY_PERCENT, MAX_DEVICES,
+    MAX_NAME_BYTES, MAX_SLUG_CHARS,
 };
 use wrath_adapter_ble::ruuvi::{decode_ruuvi, decode_ruuvi_rawv2, RuuviError};
 use wrath_adapter_ble::schemas::{
-    battery_schema, ble_advertisement_schema, button_schema, co2_schema, contact_schema,
-    illuminance_schema, motion_schema, pressure_schema, BleAdvertisementPayload,
+    battery_schema, ble_advertisement_schema, ble_beacon_schema, button_schema, co2_schema,
+    contact_schema, illuminance_schema, motion_schema, pressure_schema, BleAdvertisementPayload,
 };
 use wrath_adapter_ble::switchbot::{
     decode_switchbot, ContactState, SwitchBotError, SwitchBotModel, SWITCHBOT_SERVICE_UUID,
@@ -1389,6 +1395,12 @@ fn temperature_and_humidity_descriptors_come_from_the_sdk() {
 fn owned_descriptors_are_what_this_adapter_says_they_are() {
     assert!(pressure_schema().retained);
     assert!(!pressure_schema().ephemeral);
+    let beacon = ble_beacon_schema();
+    assert_eq!(beacon.name.as_str(), "ble.beacon@1");
+    assert!(beacon.retained);
+    assert!(!beacon.ephemeral);
+    assert_eq!(beacon.json_schema["properties"]["rssi_dbm"]["minimum"], -127);
+    assert_eq!(beacon.json_schema["properties"]["rssi_dbm"]["maximum"], 20);
     let advertisement = ble_advertisement_schema();
     assert!(!advertisement.retained);
     assert!(advertisement.ephemeral);
@@ -1506,4 +1518,521 @@ fn a_long_name_is_cut_on_a_character_boundary_and_keeps_its_reading() {
         assert!(name.len() <= MAX_NAME_BYTES, "{name}");
         assert!(name.ends_with(" Temperature") || name.ends_with(" Humidity"), "{name}");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Apple iBeacon
+// ---------------------------------------------------------------------------------------
+
+const SAMPLE_UUID_BYTES: [u8; 16] = [
+    0xE2, 0xC5, 0x6D, 0xB5, 0xDF, 0xFB, 0x48, 0xD2, 0xB0, 0x60, 0xD0, 0xF5, 0xA7, 0x10, 0x96, 0xE0,
+];
+const SAMPLE_UUID_STR: &str = "e2c56db5-dffb-48d2-b060-d0f5a71096e0";
+
+fn ibeacon_record(uuid: [u8; 16], major: u16, minor: u16, tx_power_dbm: i8) -> [u8; 23] {
+    let mut record = [0u8; IBEACON_RECORD_LEN];
+    record[0] = 0x02;
+    record[1] = 0x15;
+    record[2..18].copy_from_slice(&uuid);
+    record[18..20].copy_from_slice(&major.to_be_bytes());
+    record[20..22].copy_from_slice(&minor.to_be_bytes());
+    record[22] = tx_power_dbm.to_be_bytes()[0];
+    record
+}
+
+fn manufacturer_advertisement(company_id: u16, record: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0x02, 0x01, 0x06];
+    let length = u8::try_from(record.len() + 3).expect("fits in one AD element");
+    payload.push(length);
+    payload.push(AD_TYPE_MANUFACTURER_SPECIFIC);
+    payload.extend_from_slice(&company_id.to_le_bytes());
+    payload.extend_from_slice(record);
+    payload
+}
+
+#[test]
+fn ibeacon_decodes_valid_frame_and_formats_canonical_uuid() {
+    let record = ibeacon_record(SAMPLE_UUID_BYTES, 0x0102, 0x0304, -59);
+    let payload = manufacturer_advertisement(APPLE_COMPANY_ID, &record);
+    // Verify little-endian Apple company ID 0x4C, 0x00 on the wire.
+    assert_eq!(&payload[3..9], &[0x1A, 0xFF, 0x4C, 0x00, 0x02, 0x15]);
+
+    let frame = decode_ibeacon(&payload).expect("decodes");
+    assert_eq!(frame.uuid.as_bytes(), SAMPLE_UUID_BYTES);
+    assert_eq!(frame.uuid.to_string(), SAMPLE_UUID_STR);
+    assert_eq!(frame.major, 258);
+    assert_eq!(frame.minor, 772);
+    assert_eq!(frame.tx_power_dbm, -59);
+    assert_eq!(frame.calibrated_tx_power_dbm(), Some(-59));
+    assert_eq!(
+        frame.id(),
+        IbeaconId {
+            uuid: IbeaconUuid::new(SAMPLE_UUID_BYTES),
+            major: 258,
+            minor: 772,
+        }
+    );
+    assert_eq!(frame.id().to_string(), format!("{SAMPLE_UUID_STR}-258-772"));
+
+    // Boundary major/minor values and extreme negative/zero tx_power bytes decode cleanly.
+    let edges = decode_ibeacon_manufacturer_data(&ibeacon_record([0u8; 16], 0, u16::MAX, -128))
+        .expect("decodes");
+    assert_eq!(
+        edges.uuid.to_string(),
+        "00000000-0000-0000-0000-000000000000"
+    );
+    assert_eq!(edges.major, 0);
+    assert_eq!(edges.minor, u16::MAX);
+    assert_eq!(edges.tx_power_dbm, -128);
+    assert_eq!(edges.calibrated_tx_power_dbm(), None);
+}
+
+#[test]
+fn ibeacon_rejects_wrong_company_subtype_and_lengths() {
+    let valid = ibeacon_record(SAMPLE_UUID_BYTES, 1, 2, -59);
+
+    // Missing manufacturer data, wrong company ID, and swapped-endian company ID (0x4C00).
+    assert_eq!(decode_ibeacon(&[0x02, 0x01, 0x06]), Err(IbeaconError::NotIbeacon));
+    for wrong_company in [0x004Du16, 0x4C00, 0x0499, 0x0000] {
+        let payload = manufacturer_advertisement(wrong_company, &valid);
+        assert_eq!(decode_ibeacon(&payload), Err(IbeaconError::NotIbeacon));
+    }
+
+    // Non-iBeacon Apple Continuity subtypes: AirDrop, AirPods, Handoff, Nearby Action,
+    // Nearby Info, Find My, plus 0x00 and 0xFF.
+    for subtype in [0x00u8, 0x05, 0x07, 0x0C, 0x0F, 0x10, 0x12, 0xFF] {
+        let mut continuity = valid;
+        continuity[0] = subtype;
+        let payload = manufacturer_advertisement(APPLE_COMPANY_ID, &continuity);
+        assert_eq!(
+            decode_ibeacon(&payload),
+            Err(IbeaconError::UnsupportedSubtype(subtype))
+        );
+        assert_eq!(decode_advertisement(&payload), None);
+    }
+
+    // Wrong declared remaining-length byte.
+    for bad_len in [0x00u8, 0x14, 0x16, 0xFF] {
+        let mut mutated = valid;
+        mutated[1] = bad_len;
+        assert_eq!(
+            decode_ibeacon_manufacturer_data(&mutated),
+            Err(IbeaconError::InvalidLengthByte(bad_len))
+        );
+    }
+
+    // Short records.
+    for actual in [0usize, 1, 2, 10, 22] {
+        assert_eq!(
+            decode_ibeacon_manufacturer_data(&valid[..actual]),
+            Err(IbeaconError::WrongLength {
+                actual,
+                expected: IBEACON_RECORD_LEN,
+            })
+        );
+    }
+
+    // Trailing garbage is strictly rejected.
+    for extra in [1usize, 2, 8] {
+        let mut long = valid.to_vec();
+        long.extend(std::iter::repeat_n(0xAA, extra));
+        let payload = manufacturer_advertisement(APPLE_COMPANY_ID, &long);
+        assert_eq!(
+            decode_ibeacon(&payload),
+            Err(IbeaconError::WrongLength {
+                actual: IBEACON_RECORD_LEN + extra,
+                expected: IBEACON_RECORD_LEN,
+            })
+        );
+    }
+}
+
+#[test]
+fn ibeacon_distance_estimation_handles_edge_cases_without_nan_or_inf() {
+    assert!(close(
+        estimate_distance_m(-59, -59, DEFAULT_PATH_LOSS_EXPONENT).expect("1 m"),
+        1.0
+    ));
+    assert!(close(
+        estimate_distance_m(-59, -79, DEFAULT_PATH_LOSS_EXPONENT).expect("10 m"),
+        10.0
+    ));
+    assert!(close(
+        estimate_distance_m(-59, -39, DEFAULT_PATH_LOSS_EXPONENT).expect("0.1 m"),
+        0.1
+    ));
+    // Clamped to MAX_ESTIMATED_DISTANCE_M when exponent is within bounds.
+    assert!(close(
+        estimate_distance_m(-59, -127, DEFAULT_PATH_LOSS_EXPONENT).expect("clamped"),
+        MAX_ESTIMATED_DISTANCE_M
+    ));
+    // Exponent (-1 - (-127)) / 20 = 6.3 exceeds the 6.0 magnitude guard.
+    assert_eq!(estimate_distance_m(-1, -127, DEFAULT_PATH_LOSS_EXPONENT), None);
+
+    // Uncalibrated or sentinel tx_power_dbm values.
+    for bad_tx in [-128i8, 0, 1, 20, 127] {
+        let frame = decode_ibeacon_manufacturer_data(&ibeacon_record(SAMPLE_UUID_BYTES, 1, 1, bad_tx))
+            .expect("decodes");
+        assert_eq!(frame.calibrated_tx_power_dbm(), None);
+        assert_eq!(frame.estimate_distance_m(-60), None);
+    }
+
+    // Out-of-range or sentinel RSSI values.
+    for bad_rssi in [-128i8, 21, 127] {
+        assert_eq!(
+            estimate_distance_m(-59, bad_rssi, DEFAULT_PATH_LOSS_EXPONENT),
+            None
+        );
+    }
+
+    // Invalid path-loss exponents.
+    for bad_n in [0.0f64, -0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(estimate_distance_m(-59, -65, bad_n), None);
+    }
+
+    // Exhaustive check over every (i8, i8) pair: never NaN, Inf, negative or over the cap.
+    for tx in i8::MIN..=i8::MAX {
+        for rssi in i8::MIN..=i8::MAX {
+            if let Some(distance) = estimate_distance_m(tx, rssi, DEFAULT_PATH_LOSS_EXPONENT) {
+                assert!(distance.is_finite(), "tx={tx} rssi={rssi} -> {distance}");
+                assert!(
+                    (0.0..=MAX_ESTIMATED_DISTANCE_M).contains(&distance),
+                    "tx={tx} rssi={rssi} -> {distance}"
+                );
+            }
+        }
+    }
+
+    // `facts_from_readings` also strips non-finite or out-of-range distances.
+    for bad_distance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1000.1] {
+        let facts = facts_from_readings(&[SensorReading::Beacon {
+            uuid: IbeaconUuid::new(SAMPLE_UUID_BYTES),
+            major: 1,
+            minor: 2,
+            tx_power_dbm: -59,
+            rssi_dbm: Some(-60),
+            distance_m: Some(bad_distance),
+        }]);
+        assert_eq!(facts.len(), 1);
+        let BleFact::Beacon(reading) = &facts[0].fact else {
+            panic!("expected beacon fact");
+        };
+        assert_eq!(reading.distance_m, None);
+    }
+
+    // `facts_from_readings` also strips out-of-range RSSI values (and any paired distance).
+    for bad_rssi in [-128i8, 21, 127] {
+        let facts = facts_from_readings(&[SensorReading::Beacon {
+            uuid: IbeaconUuid::new(SAMPLE_UUID_BYTES),
+            major: 1,
+            minor: 2,
+            tx_power_dbm: -59,
+            rssi_dbm: Some(bad_rssi),
+            distance_m: Some(1.0),
+        }]);
+        assert_eq!(facts.len(), 1);
+        let BleFact::Beacon(reading) = &facts[0].fact else {
+            panic!("expected beacon fact");
+        };
+        assert_eq!(reading.uuid, SAMPLE_UUID_STR);
+        assert_eq!(reading.major, 1);
+        assert_eq!(reading.minor, 2);
+        assert_eq!(reading.tx_power_dbm, -59);
+        assert_eq!(reading.rssi_dbm, None);
+        assert_eq!(reading.distance_m, None);
+    }
+}
+
+#[test]
+fn ibeacon_normalizes_invalid_rssi_while_preserving_identity() {
+    let record = ibeacon_record(SAMPLE_UUID_BYTES, 10, 20, -59);
+    let payload = manufacturer_advertisement(APPLE_COMPANY_ID, &record);
+    let id = IbeaconId {
+        uuid: IbeaconUuid::new(SAMPLE_UUID_BYTES),
+        major: 10,
+        minor: 20,
+    };
+    let expected_device_path = format!("/ble/ibeacon-{SAMPLE_UUID_STR}-10-20");
+    let expected_cap_path = format!("{expected_device_path}/beacon");
+
+    for bad_rssi in [-128i8, 21, 127] {
+        let mut reducer = BleReducer::new("/ble", true);
+        let effects = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+            MAC,
+            Some(bad_rssi),
+            payload.clone(),
+        )));
+        assert!(effects.contains(&BleEffect::MountThing {
+            path: expected_cap_path.clone(),
+            schema: BleSchema::Beacon,
+        }));
+        let reading = effects
+            .iter()
+            .find_map(|effect| match effect {
+                BleEffect::EmitFact {
+                    path,
+                    fact: BleFact::Beacon(reading),
+                } if path == &expected_cap_path => Some(reading),
+                _ => None,
+            })
+            .expect("emits beacon fact");
+        assert_eq!(reading.uuid, SAMPLE_UUID_STR);
+        assert_eq!(reading.major, 10);
+        assert_eq!(reading.minor, 20);
+        assert_eq!(reading.tx_power_dbm, -59);
+        assert_eq!(reading.rssi_dbm, None, "rssi={bad_rssi}");
+        assert_eq!(reading.distance_m, None, "rssi={bad_rssi}");
+        assert!(reducer.state().ibeacon(&id).is_some());
+        assert_eq!(
+            reducer.state().path_for_ibeacon(&id),
+            Some(expected_device_path.as_str())
+        );
+    }
+
+    // Valid RSSI bounds remain retained; a subsequent invalid RSSI clears RSSI and distance and
+    // deduplicates across distinct invalid sentinels.
+    let mut reducer = BleReducer::new("/ble", true);
+    for valid_rssi in [-127i8, 20] {
+        let effects = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+            MAC,
+            Some(valid_rssi),
+            payload.clone(),
+        )));
+        let reading = effects
+            .iter()
+            .find_map(|effect| match effect {
+                BleEffect::EmitFact {
+                    path,
+                    fact: BleFact::Beacon(reading),
+                } if path == &expected_cap_path => Some(reading),
+                _ => None,
+            })
+            .expect("emits beacon fact for valid boundary RSSI");
+        assert_eq!(reading.rssi_dbm, Some(valid_rssi));
+        assert!(reading.distance_m.is_some());
+    }
+
+    let cleared = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+        MAC,
+        Some(127),
+        payload.clone(),
+    )));
+    assert_eq!(cleared.len(), 1);
+    let BleEffect::EmitFact {
+        path,
+        fact: BleFact::Beacon(reading),
+    } = &cleared[0]
+    else {
+        panic!("expected a single updated beacon fact, got {cleared:?}");
+    };
+    assert_eq!(path, &expected_cap_path);
+    assert_eq!(reading.uuid, SAMPLE_UUID_STR);
+    assert_eq!(reading.major, 10);
+    assert_eq!(reading.minor, 20);
+    assert_eq!(reading.rssi_dbm, None);
+    assert_eq!(reading.distance_m, None);
+
+    for bad_rssi in [-128i8, 21] {
+        let effects = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+            MAC,
+            Some(bad_rssi),
+            payload.clone(),
+        )));
+        assert!(effects.is_empty(), "normalized invalid rssi={bad_rssi} should dedup");
+    }
+}
+
+#[test]
+fn ibeacon_integrates_with_pure_codec_and_stays_stable_across_rotating_macs() {
+    let record = ibeacon_record(SAMPLE_UUID_BYTES, 10, 20, -59);
+    let payload = manufacturer_advertisement(APPLE_COMPANY_ID, &record);
+
+    let decoded = decode_advertisement(&payload).expect("decodes");
+    assert_eq!(decoded.protocol(), BleProtocol::Ibeacon);
+    assert_eq!(wrath_adapter_ble::pure_codec::dedup_token(&decoded), None);
+    let frame_readings = readings_from_frame(&decoded);
+    assert!(frame_readings.contains(&SensorReading::TxPower { dbm: -59 }));
+
+    let id = IbeaconId {
+        uuid: IbeaconUuid::new(SAMPLE_UUID_BYTES),
+        major: 10,
+        minor: 20,
+    };
+    let expected_device_path = format!("/ble/ibeacon-{SAMPLE_UUID_STR}-10-20");
+    let expected_cap_path = format!("{expected_device_path}/beacon");
+
+    let mut reducer = BleReducer::new("/ble", true);
+    let first = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+        MAC,
+        Some(-59),
+        payload.clone(),
+    )));
+    assert!(first.contains(&BleEffect::MountThing {
+        path: expected_cap_path.clone(),
+        schema: BleSchema::Beacon,
+    }));
+    assert!(first.contains(&BleEffect::PublishName {
+        path: expected_cap_path.clone(),
+        name: format!("iBeacon {SAMPLE_UUID_STR} 10:20 Beacon"),
+    }));
+    let emitted = first
+        .iter()
+        .find_map(|effect| match effect {
+            BleEffect::EmitFact {
+                path,
+                fact: BleFact::Beacon(reading),
+            } if path == &expected_cap_path => Some(reading),
+            _ => None,
+        })
+        .expect("emits beacon fact");
+    assert_eq!(emitted.uuid, SAMPLE_UUID_STR);
+    assert_eq!(emitted.major, 10);
+    assert_eq!(emitted.minor, 20);
+    assert_eq!(emitted.tx_power_dbm, -59);
+    assert_eq!(emitted.rssi_dbm, Some(-59));
+    assert!(close(emitted.distance_m.expect("distance"), 1.0));
+
+    // Rotate through more distinct MAC addresses than MAX_DEVICES with unchanged RSSI.
+    let mut last_mac = MAC;
+    for index in 0..(MAX_DEVICES + 100) {
+        let high = u8::try_from(index / 256).expect("fits");
+        let low = u8::try_from(index % 256).expect("fits");
+        last_mac = MacAddress::new([0x40, 0x00, 0x00, 0x00, high, low]);
+        let effects = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+            last_mac,
+            Some(-59),
+            payload.clone(),
+        )));
+        assert!(effects.is_empty(), "unchanged beacon on rotated MAC emits nothing");
+    }
+    assert!(reducer.state().devices().is_empty());
+    assert!(reducer.state().device_paths().is_empty());
+    assert!(reducer.state().capability_paths().is_empty());
+    assert_eq!(reducer.state().ibeacons().len(), 1);
+    assert_eq!(reducer.state().ibeacon_paths().len(), 1);
+    assert_eq!(
+        reducer.state().ibeacon_paths().get(&expected_device_path),
+        Some(&id)
+    );
+    assert_eq!(reducer.state().ibeacon_capability_paths().len(), 1);
+    assert_eq!(
+        reducer
+            .state()
+            .ibeacon_capability_paths()
+            .get(&expected_cap_path),
+        Some(&(id, BleSchema::Beacon, 0))
+    );
+    assert!(reducer.state().allocated_paths().contains(&expected_device_path));
+    assert!(reducer.state().allocated_paths().contains(&expected_cap_path));
+    assert_eq!(reducer.state().dropped_unknown_devices(), 0);
+    assert_eq!(
+        reducer.state().path_for_ibeacon(&id),
+        Some(expected_device_path.as_str())
+    );
+    assert_eq!(
+        reducer.state().ibeacon(&id).expect("tracked").mac,
+        last_mac
+    );
+
+    // A changed RSSI on another rotated MAC emits an updated fact without remounting or renaming.
+    let rotated = MacAddress::new([0x7E, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let updated = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+        rotated,
+        Some(-79),
+        payload.clone(),
+    )));
+    assert_eq!(updated.len(), 1);
+    let BleEffect::EmitFact {
+        path,
+        fact: BleFact::Beacon(reading),
+    } = &updated[0]
+    else {
+        panic!("expected a single updated beacon fact, got {updated:?}");
+    };
+    assert_eq!(path, &expected_cap_path);
+    assert_eq!(reading.rssi_dbm, Some(-79));
+    assert!(close(reading.distance_m.expect("distance"), 10.0));
+
+    // Forgetting the capability path lets a subsequent rotated-MAC advertisement remount it.
+    assert!(reducer
+        .reduce(BleInput::Forget {
+            path: expected_cap_path.clone(),
+        })
+        .is_empty());
+    let remounted = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+        MacAddress::new([0x7E, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]),
+        Some(-79),
+        payload,
+    )));
+    assert!(remounted.contains(&BleEffect::MountThing {
+        path: expected_cap_path,
+        schema: BleSchema::Beacon,
+    }));
+
+    // A distinct (uuid, major, minor) from the same MAC gets its own device and path.
+    let other_payload = manufacturer_advertisement(
+        APPLE_COMPANY_ID,
+        &ibeacon_record(SAMPLE_UUID_BYTES, 10, 21, -59),
+    );
+    reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+        rotated,
+        Some(-60),
+        other_payload,
+    )));
+    assert_eq!(reducer.state().ibeacons().len(), 2);
+    assert_eq!(reducer.state().ibeacon_paths().len(), 2);
+    assert_eq!(reducer.state().ibeacon_capability_paths().len(), 2);
+}
+
+#[test]
+fn ibeacon_shares_the_max_devices_cap_and_drops_continuity_frames() {
+    let mut reducer = BleReducer::new("/ble", true);
+
+    // One Apple Nearby Info frame is ignored without consuming a device slot.
+    let nearby = manufacturer_advertisement(APPLE_COMPANY_ID, &[0x10, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05]);
+    assert!(reducer
+        .reduce(BleInput::Advertisement(RawAdvertisement::new(
+            MAC,
+            Some(-50),
+            nearby,
+        )))
+        .is_empty());
+    assert_eq!(reducer.state().dropped_undecodable(), 1);
+    assert!(reducer.state().ibeacons().is_empty());
+
+    // One MAC-keyed BTHome sensor takes one slot from the shared MAX_DEVICES budget.
+    reducer.reduce(BleInput::Advertisement(adv(&bthome_payload(&[0x02, 0xC4, 0x09]))));
+    assert_eq!(reducer.state().devices().len(), 1);
+
+    // Fill past MAX_DEVICES with distinct iBeacons.
+    for index in 0..(MAX_DEVICES + 15) {
+        let minor = u16::try_from(index).expect("fits");
+        let payload = manufacturer_advertisement(
+            APPLE_COMPANY_ID,
+            &ibeacon_record(SAMPLE_UUID_BYTES, 1, minor, -59),
+        );
+        reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+            MAC,
+            Some(-60),
+            payload,
+        )));
+    }
+    assert_eq!(
+        reducer.state().devices().len() + reducer.state().ibeacons().len(),
+        MAX_DEVICES
+    );
+    assert_eq!(reducer.state().dropped_unknown_devices(), 16);
+
+    // An already-tracked iBeacon still updates when the table is full, even after MAC rotation.
+    let first_payload = manufacturer_advertisement(
+        APPLE_COMPANY_ID,
+        &ibeacon_record(SAMPLE_UUID_BYTES, 1, 0, -59),
+    );
+    let effects = reducer.reduce(BleInput::Advertisement(RawAdvertisement::new(
+        MacAddress::new([0x66, 0x55, 0x44, 0x33, 0x22, 0x11]),
+        Some(-70),
+        first_payload,
+    )));
+    assert_eq!(effects.len(), 1);
+    assert_eq!(reducer.state().dropped_unknown_devices(), 16);
 }

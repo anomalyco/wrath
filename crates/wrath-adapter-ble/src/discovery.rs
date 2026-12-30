@@ -8,8 +8,8 @@
 //!
 //! # The authoritative fingerprint is the advertisement itself
 //!
-//! None of the four formats this Adapter decodes announces anything over mDNS or SSDP. A
-//! BTHome sensor, a RuuviTag, a SwitchBot meter and a Xiaomi MiBeacon device are found by
+//! None of the five formats this Adapter decodes announces anything over mDNS or SSDP. A
+//! BTHome sensor, a RuuviTag, a SwitchBot meter, a Xiaomi MiBeacon and an iBeacon are found by
 //! listening for their advertisements, which is what [`crate::BleAdapter`] does for whatever
 //! source it is given. No rule is declared for any of them, because a rule that cannot match
 //! is worse than no rule: it would report a device that is not there.

@@ -6,7 +6,7 @@
 //! by construction — there is no cloud, no account and no credential, so it declares no secret
 //! capability and no network egress at all.
 //!
-//! # Four formats, one decode path
+//! # Five formats, one decode path
 //!
 //! | Format | Identified by | Read as |
 //! | --- | --- | --- |
@@ -14,10 +14,11 @@
 //! | RuuviTag RAWv2 | manufacturer data `0x0499`, format 5 | temperature, humidity, pressure, voltage, transmit power, movement |
 //! | SwitchBot | service data `0xFD3D` (or `0x000D`) | meter family, contact sensor, motion sensor |
 //! | Xiaomi MiBeacon | service data `0xFE95` | plaintext objects `0x1004`…`0x1019` and event `0x000F` |
+//! | Apple iBeacon | manufacturer data `0x004C`, type `0x02`, length `0x15` | proximity UUID, major, minor, calibrated 1 m RSSI |
 //!
 //! # Split of responsibility
 //!
-//! - **The pure core** ([`adv`], [`hex`], [`bthome`], [`ruuvi`], [`switchbot`], [`mibeacon`] and
+//! - **The pure core** ([`adv`], [`hex`], [`bthome`], [`ibeacon`], [`ruuvi`], [`switchbot`], [`mibeacon`] and
 //!   [`pure_codec`], always compiled) is a total function from values to values. The protocol
 //!   modules decode bytes into plain values without allocating; [`pure_codec`] owns every
 //!   decision: which Wrath paths exist, which schema a Thing publishes, what a reading becomes
@@ -41,6 +42,7 @@
 //! | `co2@1` | emits | carbon-dioxide concentration in parts per million |
 //! | `battery@1` | emits | battery level in percent with its low flag |
 //! | `button@1` | emits | a momentary button action |
+//! | `ble.beacon@1` | emits | an iBeacon proximity observation and optional estimated distance |
 //! | `name@1` | emits | the name each Thing is shown by, such as `Sensor A Temperature` |
 //! | `ble.advertisement@1` | receives | one raw advertisement, from any source |
 //!
@@ -157,6 +159,19 @@ pub mod hex;
         clippy::arithmetic_side_effects
     )
 )]
+pub mod ibeacon;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )
+)]
 pub mod mibeacon;
 #[cfg_attr(
     not(test),
@@ -222,6 +237,13 @@ pub use crate::discovery::{
     BLE_DISPLAY_NAME, BLE_MDNS_RULE_NAME, BLE_MDNS_SERVICE_TYPE,
 };
 pub use crate::hex::{decode_hex, encode_hex, MAX_HEX_LEN};
+pub use crate::ibeacon::{
+    decode_ibeacon, decode_ibeacon_manufacturer_data, estimate_distance_m, IbeaconError,
+    IbeaconFrame, IbeaconId, IbeaconUuid, APPLE_COMPANY_ID, DEFAULT_PATH_LOSS_EXPONENT,
+    IBEACON_DATA_LEN, IBEACON_RECORD_LEN, IBEACON_TYPE, IBEACON_UUID_LEN,
+    MAX_CALIBRATED_TX_POWER_DBM, MAX_ESTIMATED_DISTANCE_M, MAX_VALID_RSSI_DBM,
+    MIN_CALIBRATED_TX_POWER_DBM, MIN_VALID_RSSI_DBM,
+};
 pub use crate::mibeacon::{
     decode_mibeacon, decode_mibeacon_service_data, MibeaconDoorState, MibeaconError, MibeaconFrame,
     MibeaconHeader, MibeaconObject, MAX_MIBEACON_OBJECTS, MAX_MIBEACON_OBJECT_LEN,
@@ -240,11 +262,12 @@ pub use crate::ruuvi::{
     RUUVI_MANUFACTURER_ID, RUUVI_RAWV2_LEN,
 };
 pub use crate::schemas::{
-    battery, battery_schema, ble_advertisement, ble_advertisement_schema, ble_emitted_schema_names,
-    ble_schemas, button, button_schema, co2, co2_schema, contact, contact_schema, humidity,
-    humidity_schema, illuminance, illuminance_schema, motion, motion_schema, pressure,
-    pressure_schema, temperature, temperature_schema, BatteryReading, BleAdvertisementPayload,
-    ButtonPress, Co2Reading, ContactReading, IlluminanceReading, MotionReading, PressureReading,
+    battery, battery_schema, ble_advertisement, ble_advertisement_schema, ble_beacon,
+    ble_beacon_schema, ble_emitted_schema_names, ble_schemas, button, button_schema, co2,
+    co2_schema, contact, contact_schema, humidity, humidity_schema, illuminance,
+    illuminance_schema, motion, motion_schema, pressure, pressure_schema, temperature,
+    temperature_schema, BatteryReading, BeaconReading, BleAdvertisementPayload, ButtonPress,
+    Co2Reading, ContactReading, IlluminanceReading, MotionReading, PressureReading,
     BLE_SAFETY_CLASS,
 };
 pub use crate::source::{

@@ -23,6 +23,7 @@ const PURE_MODULES: &[&str] = &[
     "src/adv.rs",
     "src/hex.rs",
     "src/bthome.rs",
+    "src/ibeacon.rs",
     "src/ruuvi.rs",
     "src/switchbot.rs",
     "src/mibeacon.rs",
@@ -34,6 +35,7 @@ const ALLOWED_USE_ROOTS: &[(&str, &[&str])] = &[
     ("src/adv.rs", &["std::fmt"]),
     ("src/hex.rs", &["crate::adv"]),
     ("src/bthome.rs", &["thiserror", "crate::adv"]),
+    ("src/ibeacon.rs", &["std::fmt", "thiserror", "crate::adv"]),
     ("src/ruuvi.rs", &["thiserror", "crate::adv"]),
     ("src/switchbot.rs", &["thiserror", "crate::adv"]),
     ("src/mibeacon.rs", &["thiserror", "crate::adv"]),
@@ -45,6 +47,7 @@ const ALLOWED_USE_ROOTS: &[(&str, &[&str])] = &[
             "crate::adv",
             "crate::bthome",
             "crate::hex",
+            "crate::ibeacon",
             "crate::mibeacon",
             "crate::ruuvi",
             "crate::schemas",
@@ -149,6 +152,7 @@ const SHELL_FORBIDDEN: &[&str] = &[
     "decode_ruuvi",
     "decode_switchbot",
     "decode_mibeacon",
+    "decode_ibeacon",
     "decode_object",
     "decode_mibeacon_object",
     "decode_advertisement",
@@ -160,6 +164,7 @@ const SHELL_FORBIDDEN: &[&str] = &[
     "ad_elements",
     "local_name",
     "BthomeObject",
+    "IbeaconFrame",
     "RuuviRawV2",
     "SwitchBotReading",
     "MibeaconObject",
@@ -187,6 +192,7 @@ const SOURCE_FORBIDDEN: &[&str] = &[
     "decode_ruuvi",
     "decode_switchbot",
     "decode_mibeacon",
+    "decode_ibeacon",
     "decode_advertisement",
     "readings_from_frame",
     "facts_from_readings",
@@ -194,6 +200,7 @@ const SOURCE_FORBIDDEN: &[&str] = &[
     "manufacturer_data",
     "ad_elements",
     "BthomeObject",
+    "IbeaconFrame",
     "RuuviRawV2",
     "SwitchBotReading",
     "MibeaconObject",
@@ -220,6 +227,14 @@ const REQUIRED_FUNCTIONS: &[(&str, &[&str])] = &[
             "fn decode_object",
             "fn parse",
             "fn object_width",
+        ],
+    ),
+    (
+        "src/ibeacon.rs",
+        &[
+            "fn decode_ibeacon",
+            "fn decode_ibeacon_manufacturer_data",
+            "fn estimate_distance_m",
         ],
     ),
     (
@@ -273,7 +288,7 @@ const PURE_DENIED_LINTS: &[&str] = &[
 ];
 
 /// How many module declarations must carry the denied lints: one per pure module.
-const PURE_MODULE_COUNT: usize = 7;
+const PURE_MODULE_COUNT: usize = 8;
 
 /// Personal absolute path prefixes that must never appear in this public repository.
 ///

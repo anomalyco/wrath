@@ -1617,8 +1617,8 @@ address = "AA:BB:CC:DD:EE:01"
 
 ### Bluetooth sensors
 
-`[ble]`. Reads Bluetooth thermometers and sensors that broadcast their readings: BTHome,
-RuuviTag, SwitchBot and Xiaomi. It never connects to them.
+`[ble]`. Reads Bluetooth thermometers, sensors and beacons that broadcast their readings:
+BTHome, RuuviTag, SwitchBot, Xiaomi and iBeacon. It never connects to them.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Bluetooth
 sensors**. It asks for nothing. The configuration file below is the alternative.
@@ -1627,8 +1627,9 @@ sensors**. It asks for nothing. The configuration file below is the alternative.
 no Bluetooth radio or scanner of its own, and no bundled integration, ESPHome included, publishes
 Bluetooth advertisements yet. Until one does, enabling `[ble]` alone finds no devices.
 
-**Devices that appear:** temperature, humidity, pressure, light, contact, motion, CO2, battery
-and button readings.
+**Devices that appear:** temperature, humidity, pressure, light, contact, motion, CO2, battery,
+button and iBeacon proximity readings (`ble.beacon@1`). iBeacons are tracked by UUID, major and
+minor so rotating Bluetooth addresses stay one device.
 
 ```toml
 [ble]
