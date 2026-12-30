@@ -83,7 +83,8 @@ pub(super) struct DriverLifecycle {
 }
 
 impl DriverLifecycle {
-    /// Starts a new lifecycle awaiting EZSP version negotiation.
+    /// Starts a new lifecycle awaiting EZSP version negotiation. `persist_on_up` is saved only
+    /// if this run forms the network with it.
     #[must_use]
     pub(super) const fn new(persist_on_up: Option<StoredNetwork>) -> Self {
         Self {
@@ -147,20 +148,19 @@ impl DriverLifecycle {
                     ncp,
                     persist_on_up: Some(network),
                 },
-                DriverEvent::NetworkUp { formed },
+                DriverEvent::NetworkUp { formed: true },
             ) => (
                 State::PersistingNetwork {
-                    info: ncp.into_ready(formed),
+                    info: ncp.into_ready(true),
                 },
                 vec![DriverEffect::PersistNetwork(network)],
             ),
-            (
-                State::AwaitingNetworkUp {
-                    ncp,
-                    persist_on_up: None,
-                },
-                DriverEvent::NetworkUp { formed },
-            ) => ready(ncp.into_ready(formed)),
+            // A resumed network runs on the NCP's own keys, so the unused initial network
+            // is dropped here rather than saved as if it were the active one. The vault
+            // keeps whatever it already held.
+            (State::AwaitingNetworkUp { ncp, .. }, DriverEvent::NetworkUp { formed }) => {
+                ready(ncp.into_ready(formed))
+            }
             (
                 state @ State::AwaitingNetworkUp { .. },
                 DriverEvent::NetworkPersisted | DriverEvent::NetworkDown,
@@ -328,6 +328,24 @@ mod tests {
         assert_eq!(fsm.status(), CoordinatorStatus::Ready(expected));
         assert!(fsm.is_ready());
         assert!(!fsm.is_terminal());
+    }
+
+    #[test]
+    fn resumed_network_never_persists_unused_initial_keys() {
+        let mut fsm = DriverLifecycle::new(Some(sample_network()));
+        assert!(fsm.step(DriverEvent::NcpVersion(ncp(13))).is_empty());
+
+        let expected = ncp(13).into_ready(false);
+        let ready = vec![
+            DriverEffect::PublishStatus(CoordinatorStatus::Ready(expected)),
+            DriverEffect::MarkConnected,
+        ];
+        assert_eq!(fsm.step(DriverEvent::NetworkUp { formed: false }), ready);
+        assert!(fsm.is_ready());
+
+        // Recovering from a network drop does not bring the unused keys back.
+        let _ = fsm.step(DriverEvent::NetworkDown);
+        assert_eq!(fsm.step(DriverEvent::NetworkUp { formed: false }), ready);
     }
 
     #[test]

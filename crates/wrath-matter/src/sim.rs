@@ -633,6 +633,12 @@ impl SimulatedNode {
         self.timed.clear();
     }
 
+    /// Sets every cluster's data version, as a reboot that draws new random ones does.
+    pub fn set_data_versions(&mut self, version: DataVersion) {
+        for held in self.versions.values_mut() {
+            *held = version.get();
+        }
+    }
     /// The earliest time [`SimulatedNode::tick`] has work to do.
     pub fn next_deadline(&self) -> Option<Instant> {
         let links = self

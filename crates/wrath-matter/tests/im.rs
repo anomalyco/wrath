@@ -689,6 +689,42 @@ fn a_stale_data_version_never_regresses_state() {
 }
 
 #[test]
+fn a_new_session_accepts_a_lower_data_version_after_a_reboot() {
+    let mut cache = AttributeCache::new();
+    let level = path(1, 0x0008, 0);
+    cache
+        .apply(&data(on_off(), 5000, TlvValue::Bool(false)))
+        .unwrap();
+    cache
+        .apply(&data(level, 7000, TlvValue::UInt(10)))
+        .unwrap();
+    let filters = cache.data_version_filters();
+
+    cache.begin_session();
+    // The last known values and the cheap resubscribe survive the new session.
+    assert_eq!(cache.get(on_off()), Some(&TlvValue::Bool(false)));
+    assert_eq!(cache.data_version_filters(), filters);
+
+    assert_eq!(
+        cache.apply(&data(on_off(), 20, TlvValue::Bool(true))),
+        Ok(ApplyOutcome::Applied)
+    );
+    assert_eq!(cache.get(on_off()), Some(&TlvValue::Bool(true)));
+    // Within the new session the guard holds again.
+    assert_eq!(
+        cache.apply(&data(on_off(), 19, TlvValue::Bool(false))),
+        Ok(ApplyOutcome::Stale {
+            current: DataVersion::new(20),
+            offered: DataVersion::new(19)
+        })
+    );
+    // A cluster the resubscribe skipped stays incomparable until it reports.
+    assert_eq!(
+        cache.apply(&data(level, 3, TlvValue::UInt(11))),
+        Ok(ApplyOutcome::Applied)
+    );
+}
+#[test]
 fn the_cache_turns_into_data_version_filters_for_a_cheap_resubscribe() {
     let mut cache = AttributeCache::new();
     cache

@@ -486,6 +486,18 @@ pub struct ZigbeeDevice {
     pub available: Option<bool>,
     /// The last state fields seen for this device.
     pub fields: BTreeMap<String, Value>,
+    /// Every thermostat setpoint property the inventory declares, with its access. Empty
+    /// when the inventory says nothing about setpoints.
+    pub exposed_setpoints: BTreeMap<&'static str, SetpointAccess>,
+}
+
+/// Whether a declared thermostat setpoint property accepts writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetpointAccess {
+    /// The inventory declares the property without write access.
+    ReadOnly,
+    /// The inventory allows writes, or does not say.
+    Writable,
 }
 
 impl ZigbeeDevice {
@@ -821,6 +833,8 @@ impl ZigbeeCodec {
             let mut capabilities = capabilities_from_exposes(&document.exposes);
             capabilities.extend(capabilities_from_fields(&fields));
             normalize_capabilities(&mut capabilities);
+            let mut exposed_setpoints = BTreeMap::new();
+            collect_setpoints(&document.exposes, &mut exposed_setpoints);
             devices.insert(
                 document.friendly_name.clone(),
                 ZigbeeDevice {
@@ -832,6 +846,7 @@ impl ZigbeeCodec {
                     capabilities,
                     available,
                     fields,
+                    exposed_setpoints,
                 },
             );
         }
@@ -992,8 +1007,7 @@ impl ZigbeeCodec {
             });
         }
 
-        let cached_mode = field_str(&device.fields, "system_mode").and_then(thermostat_mode);
-        let payload = encode_capability_command(capability, &command.payload, cached_mode)?;
+        let payload = encode_capability_command(capability, &command.payload, device)?;
         let body = serde_json::to_vec(&payload).map_err(|err| AlgebraError::Encode {
             message: err.to_string(),
         })?;
@@ -2030,6 +2044,82 @@ fn cover_word(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Heating setpoint properties a bridge may use, in order of preference.
+const HEATING_SETPOINTS: [&str; 2] = ["current_heating_setpoint", "occupied_heating_setpoint"];
+/// Cooling setpoint properties a bridge may use, in order of preference.
+const COOLING_SETPOINTS: [&str; 2] = ["current_cooling_setpoint", "occupied_cooling_setpoint"];
+
+/// The setpoint property that holds a thermostat's target in `mode`: cooling while cooling
+/// and heating otherwise, falling back to the other one on a device that has only that.
+fn setpoint_key(mode: Option<&str>, has: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let [preferred, other] = if mode == Some("cool") {
+        [COOLING_SETPOINTS, HEATING_SETPOINTS]
+    } else {
+        [HEATING_SETPOINTS, COOLING_SETPOINTS]
+    };
+    preferred.into_iter().chain(other).find(|key| has(key))
+}
+
+/// Adds every setpoint property declared by `exposes` to `out`, read-only ones included.
+fn collect_setpoints(exposes: &[ZigbeeExpose], out: &mut BTreeMap<&'static str, SetpointAccess>) {
+    for expose in exposes {
+        // Bit 2 of `access` marks a writable property; 0 means the bridge did not say.
+        let access = if expose.access == 0 || expose.access & 0b010 != 0 {
+            SetpointAccess::Writable
+        } else {
+            SetpointAccess::ReadOnly
+        };
+        for key in HEATING_SETPOINTS.into_iter().chain(COOLING_SETPOINTS) {
+            if expose.property.eq_ignore_ascii_case(key) {
+                let held = out.entry(key).or_insert(access);
+                if access == SetpointAccess::Writable {
+                    *held = access;
+                }
+            }
+        }
+        collect_setpoints(&expose.features, out);
+    }
+}
+
+/// The setpoint property to write: a writable one the device declares, else, when it
+/// declares none, one it reported, else the default for the mode. A command that asks for
+/// `heat` or `cool` never falls back to the other side's property.
+fn writable_setpoint(
+    device: &ZigbeeDevice,
+    requested: Option<&str>,
+) -> Result<&'static str, AlgebraError> {
+    let mode =
+        requested.or_else(|| field_str(&device.fields, "system_mode").and_then(thermostat_mode));
+    let reported = |key: &str| field_f64(&device.fields, key).is_some();
+    let declared = !device.exposed_setpoints.is_empty();
+    if !declared && setpoint_key(mode, reported).is_none() {
+        return Ok(if mode == Some("cool") {
+            COOLING_SETPOINTS[0]
+        } else {
+            HEATING_SETPOINTS[0]
+        });
+    }
+    let writable = |key: &str| {
+        if declared {
+            device.exposed_setpoints.get(key) == Some(&SetpointAccess::Writable)
+        } else {
+            reported(key)
+        }
+    };
+    let only_side = |side: [&'static str; 2]| side.into_iter().find(|key| writable(key));
+    let key = match requested {
+        Some("heat") => only_side(HEATING_SETPOINTS),
+        Some("cool") => only_side(COOLING_SETPOINTS),
+        _ => setpoint_key(mode, writable),
+    };
+    key.ok_or_else(|| {
+        unsupported(match mode {
+            Some(mode) => format!("this thermostat has no writable setpoint for '{mode}'"),
+            None => "this thermostat has no writable setpoint".to_string(),
+        })
+    })
+}
+
 /// Builds a `thermostat@1` payload from whichever fields the device reported.
 fn thermostat_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     let mut out = Map::new();
@@ -2037,11 +2127,8 @@ fn thermostat_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
         out.insert("current_celsius".to_string(), json!(current));
     }
     let mode = field_str(fields, "system_mode").and_then(thermostat_mode);
-    let heating = field_f64(fields, "current_heating_setpoint")
-        .or_else(|| field_f64(fields, "occupied_heating_setpoint"));
-    let cooling = field_f64(fields, "current_cooling_setpoint")
-        .or_else(|| field_f64(fields, "occupied_cooling_setpoint"));
-    let target = if mode == Some("cool") { cooling.or(heating) } else { heating.or(cooling) };
+    let target = setpoint_key(mode, |key| field_f64(fields, key).is_some())
+        .and_then(|key| field_f64(fields, key));
     if let Some(target) = target {
         out.insert("target_celsius".to_string(), json!(target));
     }
@@ -2175,7 +2262,7 @@ fn round1(value: f64) -> f64 {
 fn encode_capability_command(
     capability: ZigbeeCapability,
     payload: &Value,
-    cached_mode: Option<&str>,
+    device: &ZigbeeDevice,
 ) -> Result<Value, AlgebraError> {
     match capability {
         ZigbeeCapability::Switch | ZigbeeCapability::Outlet => {
@@ -2315,11 +2402,7 @@ fn encode_capability_command(
                         "target_celsius must be within {MIN_SETPOINT_CELSIUS}..={MAX_SETPOINT_CELSIUS}"
                     )));
                 }
-                let key = if mode.or(cached_mode) == Some("cool") {
-                    "current_cooling_setpoint"
-                } else {
-                    "current_heating_setpoint"
-                };
+                let key = writable_setpoint(device, mode)?;
                 out.insert(key.to_string(), json!(target));
             }
             if let Some(word) = mode {
@@ -2717,7 +2800,7 @@ mod tests {
     fn canonical_colours_and_dual_temperature_encode() {
         for value in [json!({"hex":"#00ff00"}), json!({"r":0,"g":255,"b":0})] {
             assert_eq!(
-                encode_capability_command(ZigbeeCapability::Color, &value, None).unwrap(),
+                encode_capability_command(ZigbeeCapability::Color, &value, &ZigbeeDevice::default()).unwrap(),
                 json!({"color":{"hue":120.0,"saturation":100.0}})
             );
         }
@@ -2725,7 +2808,7 @@ mod tests {
             encode_capability_command(
                 ZigbeeCapability::ColorTemp,
                 &json!({"mireds":250,"kelvin":5000}),
-                None
+                &ZigbeeDevice::default()
             )
             .unwrap(),
             json!({"color_temp":250})
@@ -3767,6 +3850,153 @@ mod tests {
             encode(&cool_state, json!({ "mode": "heat", "target_celsius": 20.0 })),
             json!({ "current_heating_setpoint": 20.0, "system_mode": "heat" })
         );
+    }
+
+    #[test]
+    fn thermostat_writes_the_setpoint_the_device_has() {
+        let encode = |state: &ZigbeeState, payload: Value| {
+            let published = codec()
+                .encode_command(
+                    state,
+                    &key("hall/thermostat"),
+                    command(THERMOSTAT_SCHEMA_TAG, payload),
+                )
+                .expect("command encodes");
+            serde_json::from_slice::<Value>(&published.payload).expect("json")
+        };
+        let decode = |state: &ZigbeeState, topic: &str, payload: Value| {
+            codec()
+                .decode_frame(state, frame(topic, &payload.to_string()))
+                .expect("frame decodes")
+                .0
+        };
+        let target = || json!({ "target_celsius": 21.5 });
+        let only = |name: &str| Value::Object(Map::from_iter([(name.to_string(), json!(21.5))]));
+
+        // With no mode given, each device gets the one setpoint property it reported.
+        for name in HEATING_SETPOINTS.into_iter().chain(COOLING_SETPOINTS) {
+            let state = decode(&ZigbeeState::default(), "zigbee2mqtt/hall", only(name));
+            assert_eq!(encode(&state, target()), only(name));
+        }
+
+        let both = decode(
+            &ZigbeeState::default(),
+            "zigbee2mqtt/hall",
+            json!({ "occupied_heating_setpoint": 19.0, "occupied_cooling_setpoint": 24.0 }),
+        );
+        assert_eq!(encode(&both, target()), only("occupied_heating_setpoint"));
+        assert_eq!(
+            encode(&both, json!({ "mode": "cool", "target_celsius": 22.0 })),
+            json!({ "occupied_cooling_setpoint": 22.0, "system_mode": "cool" })
+        );
+
+        // A declared setpoint is used before any report, and again after one.
+        let declared = decode(
+            &ZigbeeState::default(),
+            "zigbee2mqtt/bridge/devices",
+            json!([{ "friendly_name": "hall", "definition": { "exposes": [
+                { "type": "climate", "features": [
+                    { "type": "numeric", "property": "occupied_cooling_setpoint", "access": 7 },
+                    { "type": "numeric", "property": "current_heating_setpoint", "access": 1 }
+                ] }
+            ] } }]),
+        );
+        let cooling = only("occupied_cooling_setpoint");
+        assert_eq!(encode(&declared, target()), cooling);
+        let reported = decode(
+            &declared,
+            "zigbee2mqtt/hall",
+            json!({ "current_heating_setpoint": 18.0, "occupied_cooling_setpoint": 24.0 }),
+        );
+        assert_eq!(encode(&reported, target()), cooling);
+    }
+
+    /// A `hall` thermostat whose inventory declares these setpoint properties.
+    fn declared_thermostat(setpoints: &[(&str, u8)]) -> ZigbeeState {
+        let features: Vec<Value> = setpoints
+            .iter()
+            .map(|(name, access)| json!({ "type": "numeric", "property": name, "access": access }))
+            .collect();
+        let inventory = json!([{ "friendly_name": "hall", "definition": { "exposes": [
+            { "type": "climate", "features": features }
+        ] } }]);
+        hall_after(&ZigbeeState::default(), "bridge/devices", inventory)
+    }
+
+    fn hall_after(state: &ZigbeeState, topic: &str, payload: Value) -> ZigbeeState {
+        let topic = format!("zigbee2mqtt/{topic}");
+        codec()
+            .decode_frame(state, frame(&topic, &payload.to_string()))
+            .expect("frame decodes")
+            .0
+    }
+
+    fn hall_command(state: &ZigbeeState, payload: Value) -> Result<Value, AlgebraError> {
+        let command = command(THERMOSTAT_SCHEMA_TAG, payload);
+        let published = codec().encode_command(state, &key("hall/thermostat"), command)?;
+        Ok(serde_json::from_slice(&published.payload).expect("json"))
+    }
+
+    #[test]
+    fn thermostat_keeps_read_only_setpoints_read_only_after_a_report() {
+        let target = || json!({ "target_celsius": 21.5 });
+        let declared = declared_thermostat(&[("current_heating_setpoint", 5)]);
+        let reported = hall_after(
+            &declared,
+            "hall",
+            json!({ "current_heating_setpoint": 19.0, "system_mode": "heat" }),
+        );
+        for state in [&declared, &reported] {
+            for payload in [
+                target(),
+                json!({ "mode": "heat", "target_celsius": 21.5 }),
+                json!({ "mode": "auto", "target_celsius": 21.5 }),
+            ] {
+                assert!(matches!(
+                    hall_command(state, payload),
+                    Err(AlgebraError::UnsupportedCommand { .. })
+                ));
+            }
+            assert_eq!(
+                hall_command(state, json!({ "mode": "off" })).expect("mode encodes"),
+                json!({ "system_mode": "off" })
+            );
+        }
+    }
+
+    #[test]
+    fn thermostat_refuses_an_explicit_mode_without_a_writable_setpoint_for_it() {
+        let cool = || json!({ "mode": "cool", "target_celsius": 24.0 });
+        let heat = || json!({ "mode": "heat", "target_celsius": 20.0 });
+        let heating = json!({ "occupied_heating_setpoint": 19.0 });
+        for state in [
+            declared_thermostat(&[("occupied_heating_setpoint", 7)]),
+            declared_thermostat(&[
+                ("occupied_heating_setpoint", 7),
+                ("occupied_cooling_setpoint", 1),
+            ]),
+            hall_after(
+                &declared_thermostat(&[("occupied_heating_setpoint", 7)]),
+                "hall",
+                heating.clone(),
+            ),
+            hall_after(&ZigbeeState::default(), "hall", heating.clone()),
+        ] {
+            assert!(matches!(
+                hall_command(&state, cool()),
+                Err(AlgebraError::UnsupportedCommand { .. })
+            ));
+            assert_eq!(
+                hall_command(&state, heat()).expect("heat encodes"),
+                json!({ "occupied_heating_setpoint": 20.0, "system_mode": "heat" })
+            );
+        }
+
+        let cooling = declared_thermostat(&[("occupied_cooling_setpoint", 7)]);
+        assert!(matches!(
+            hall_command(&cooling, heat()),
+            Err(AlgebraError::UnsupportedCommand { .. })
+        ));
     }
 
     #[test]

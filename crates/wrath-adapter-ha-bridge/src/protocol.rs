@@ -257,6 +257,29 @@ pub struct HaStateChangedData {
     pub new_state: Option<HaStateObject>,
 }
 
+/// Payload inside a Home Assistant `entity_registry_updated` event that renamed an object.
+/// Home Assistant announces the rename before it removes the old state and adds the new one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct HaRegistryRename {
+    action: String,
+    #[serde(rename = "entity_id")]
+    ha_id: String,
+    #[serde(rename = "old_entity_id", default)]
+    old_ha_id: Option<String>,
+}
+
+impl HaRegistryRename {
+    /// The `(old, new)` wire ids of a rename within one domain; `None` for any other update.
+    pub(crate) fn parse(data: Value) -> Option<(String, String)> {
+        let update: Self = serde_json::from_value(data).ok()?;
+        let old = update.old_ha_id?;
+        let (domain, _) = old.split_once('.')?;
+        let (new_domain, _) = update.ha_id.split_once('.')?;
+        (update.action == "update" && old != update.ha_id && domain == new_domain)
+            .then_some((old, update.ha_id))
+    }
+}
+
 /// One record returned by `config/entity_registry/list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HaRegistryItem {

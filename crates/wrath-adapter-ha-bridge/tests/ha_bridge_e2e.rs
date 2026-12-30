@@ -1049,6 +1049,229 @@ async fn lock_pin_is_stripped_from_confirmation_and_fahrenheit_climate_writes_co
 }
 
 #[tokio::test]
+async fn shared_unique_ids_stay_apart_and_live_renames_keep_their_thing_id() {
+    let mock = MockHaServer::start("rename-token").await;
+    mock.set_areas(vec![HaAreaRecord {
+        area_id: "kitchen".to_string(),
+        name: "Kitchen".to_string(),
+    }]);
+    mock.set_registry(
+        ["light.plug", "switch.plug"]
+            .into_iter()
+            .map(|ha_id| HaRegistryItem {
+                ha_id: ha_id.to_string(),
+                unique_id: Some("plug-1".to_string()),
+                area_id: Some("kitchen".to_string()),
+                platform: Some("tuya".to_string()),
+                ..HaRegistryItem::default()
+            })
+            .collect(),
+    );
+    mock.set_states(vec![
+        HaStateObject::new("light.plug", "off", json!({})),
+        HaStateObject::new("switch.plug", "off", json!({})),
+    ]);
+
+    let bus = EventBus::new("bus-ha-rename");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = HaBridgeConfig::new(
+        mock.ws_url(),
+        SecretToken::from_token("secret://ha_local", "rename-token"),
+    )
+    .with_reconnect(fast_reconnect());
+    let bridge = Arc::new(HaBridgeAdapter::try_new(cfg).unwrap());
+    let mut status_rx = bridge.status_watcher();
+    sup.start_root_adapter(Arc::clone(&bridge) as Arc<dyn Adapter>)
+        .unwrap();
+
+    assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 2);
+    let light = bus.paths().resolve(&p("/ha/kitchen/light.plug")).unwrap();
+    let switch = bus.paths().resolve(&p("/ha/kitchen/switch.plug")).unwrap();
+    assert_ne!(light, switch);
+
+    mock.rename_entity(
+        "switch.plug",
+        HaStateObject::new("switch.kettle", "on", json!({})),
+    );
+    let renamed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(tid) = bus.paths().resolve(&p("/ha/kitchen/switch.kettle")) {
+                break tid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("renamed switch kept its area");
+    assert_eq!(renamed, switch, "a live rename must keep the ThingId");
+    assert!(bus.paths().resolve(&p("/ha/kitchen/switch.plug")).is_none());
+    assert_eq!(bus.paths().resolve(&p("/ha/kitchen/light.plug")), Some(light));
+
+    sup.shutdown_all();
+    mock.shutdown();
+}
+
+#[tokio::test]
+async fn rename_between_registry_and_state_snapshots_on_reconnect_keeps_the_thing_id() {
+    let mock = MockHaServer::start("rename-sync-token").await;
+    mock.set_areas(vec![HaAreaRecord {
+        area_id: "kitchen".to_string(),
+        name: "Kitchen".to_string(),
+    }]);
+    mock.set_registry(vec![HaRegistryItem {
+        ha_id: "switch.plug".to_string(),
+        unique_id: Some("plug-1".to_string()),
+        area_id: Some("kitchen".to_string()),
+        platform: Some("tuya".to_string()),
+        ..HaRegistryItem::default()
+    }]);
+    mock.set_states(vec![HaStateObject::new("switch.plug", "off", json!({}))]);
+
+    let bus = EventBus::new("bus-ha-rename-sync");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = HaBridgeConfig::new(
+        mock.ws_url(),
+        SecretToken::from_token("secret://ha_local", "rename-sync-token"),
+    )
+    .with_reconnect(fast_reconnect());
+    let bridge = Arc::new(HaBridgeAdapter::try_new(cfg).unwrap());
+    let mut status_rx = bridge.status_watcher();
+    sup.start_root_adapter(Arc::clone(&bridge) as Arc<dyn Adapter>)
+        .unwrap();
+
+    assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 1);
+    let plug = bus.paths().resolve(&p("/ha/kitchen/switch.plug")).unwrap();
+
+    mock.rename_entity_before_next_states(
+        "switch.plug",
+        HaStateObject::new("switch.kettle", "on", json!({})),
+    );
+    mock.drop_active_connections();
+
+    assert_eq!(wait_for_sync_count(&mut status_rx, 2).await, 1);
+    assert_eq!(
+        bus.paths().resolve(&p("/ha/kitchen/switch.kettle")),
+        Some(plug),
+        "the rename during sync must keep the ThingId and its registry entry"
+    );
+    assert!(bus.paths().resolve(&p("/ha/kitchen/switch.plug")).is_none());
+    assert!(bus
+        .paths()
+        .resolve(&p("/ha/unassigned/switch.kettle"))
+        .is_none());
+    assert_eq!(
+        bus.retained_event(plug, &schema_switch()).unwrap().payload["on"],
+        json!(true)
+    );
+
+    sup.shutdown_all();
+    mock.shutdown();
+}
+
+#[tokio::test]
+async fn rename_during_reconnect_onto_the_id_of_a_device_removed_offline_keeps_its_own_thing() {
+    let mock = MockHaServer::start("rename-reuse-token").await;
+    mock.set_areas(vec![HaAreaRecord {
+        area_id: "kitchen".to_string(),
+        name: "Kitchen".to_string(),
+    }]);
+    let entry = |ha_id: &str, uid: &str| HaRegistryItem {
+        ha_id: ha_id.to_string(),
+        unique_id: Some(uid.to_string()),
+        area_id: Some("kitchen".to_string()),
+        platform: Some("tuya".to_string()),
+        ..HaRegistryItem::default()
+    };
+    mock.set_registry(vec![
+        entry("switch.plug", "plug-1"),
+        entry("switch.kettle", "kettle-1"),
+    ]);
+    mock.set_states(vec![
+        HaStateObject::new("switch.plug", "off", json!({})),
+        HaStateObject::new("switch.kettle", "off", json!({})),
+    ]);
+
+    let bus = EventBus::new("bus-ha-rename-reuse");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let cfg = HaBridgeConfig::new(
+        mock.ws_url(),
+        SecretToken::from_token("secret://ha_local", "rename-reuse-token"),
+    )
+    .with_reconnect(fast_reconnect());
+    let bridge = Arc::new(HaBridgeAdapter::try_new(cfg).unwrap());
+    let mut status_rx = bridge.status_watcher();
+    sup.start_root_adapter(Arc::clone(&bridge) as Arc<dyn Adapter>)
+        .unwrap();
+
+    assert_eq!(wait_for_sync_count(&mut status_rx, 1).await, 2);
+    let plug_path = p("/ha/kitchen/switch.plug");
+    let kettle_path = p("/ha/kitchen/switch.kettle");
+    let plug = bus.paths().resolve(&plug_path).unwrap();
+    let kettle = bus.paths().resolve(&kettle_path).unwrap();
+    assert_ne!(plug, kettle);
+    assert!(bus.retained_event(kettle, &schema_switch()).is_some());
+
+    // The kettle disappears unannounced while offline. On reconnect the registry lists
+    // only the plug, which then takes the kettle's id before the states are read.
+    mock.set_registry(vec![entry("switch.plug", "plug-1")]);
+    mock.set_states(vec![HaStateObject::new("switch.plug", "off", json!({}))]);
+    mock.rename_entity_before_next_states(
+        "switch.plug",
+        HaStateObject::new("switch.kettle", "on", json!({})),
+    );
+    mock.drop_active_connections();
+
+    assert_eq!(wait_for_sync_count(&mut status_rx, 2).await, 1);
+    assert_eq!(
+        bus.paths().resolve(&kettle_path),
+        Some(plug),
+        "the reused id must belong to the renamed device, not the removed one"
+    );
+    assert!(bus.paths().resolve(&plug_path).is_none());
+    assert!(bus.retained_event(kettle, &schema_switch()).is_none());
+    assert_eq!(
+        bus.retained_event(plug, &schema_switch()).unwrap().payload["on"],
+        json!(true)
+    );
+
+    let caller = principal("/clients/rename-reuse");
+    bus.grants().register_principal(
+        caller.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    for action in [BusAction::Request, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                caller.clone(),
+                action,
+                GrantTarget::Thing(plug),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let req = Event::request(
+        plug,
+        kettle_path,
+        schema_switch(),
+        json!({ "on": false }),
+        2_000,
+        caller,
+        Origin::Human,
+    );
+    let resp = bus.request(req).await.unwrap();
+    assert_eq!(resp.schema, schema_ha_confirmation());
+    let calls = mock.recorded_service_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].target_ha_id.as_deref(), Some("switch.kettle"));
+
+    sup.shutdown_all();
+    mock.shutdown();
+}
+
+#[tokio::test]
 async fn reconnect_promotes_id_to_uid_without_collision_preserves_thing_id_and_sends_keepalive() {
     let mock = MockHaServer::start("reconnect-token").await;
     mock.set_areas(vec![
@@ -1727,6 +1950,7 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
     impl WsConnection for ScriptedConnection {
         async fn send_text(&mut self, text: String) -> Result<(), BridgeError> {
             let msg: HaClientMessage = serde_json::from_str(&text)?;
+            let is_get_states = matches!(msg, HaClientMessage::GetStates { .. });
             let reply = match msg {
                 HaClientMessage::Auth { .. } => HaServerMessage::AuthOk {
                     ha_version: Some("2026.12.0-scripted".to_string()),
@@ -1770,8 +1994,10 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
                     }])),
                     error: None,
                 },
-                HaClientMessage::SubscribeEvents { id, .. } => {
-                    self.subscription = Some(id);
+                HaClientMessage::SubscribeEvents { id, event_type } => {
+                    if event_type.as_deref() == Some("state_changed") {
+                        self.subscription = Some(id);
+                    }
                     HaServerMessage::Result {
                         id,
                         success: true,
@@ -1787,7 +2013,7 @@ async fn custom_pluggable_ws_transport_drives_full_sync_with_external_untrusted_
                     error: None,
                 },
             };
-            if matches!(msg, HaClientMessage::GetStates { .. }) {
+            if is_get_states {
                 let id = self.subscription.expect("subscribe before get_states");
                 // An event received between subscription and the stale get_states result.
                 self.rx_queue.push_back(json!({

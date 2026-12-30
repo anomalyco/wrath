@@ -704,6 +704,29 @@ fn a_lapsed_subscription_reconnects_with_resumption_and_resubscribes() {
 }
 
 #[test]
+fn a_rebooted_node_with_lower_data_versions_is_still_heard() {
+    use wrath_matter::im::DataVersion;
+    let mut world = World::new(29, true);
+    world.node.set_data_versions(DataVersion::new(5000));
+    let node = commission(&mut world);
+    let onoff = at(LIGHT, on_off::ID, 0x0000);
+    assert_eq!(reports(&world.take_log(), onoff), vec![TlvValue::Bool(false)]);
+
+    // The reboot redraws data versions below the ones the controller holds.
+    world.node.reboot();
+    world.node.set_data_versions(DataVersion::new(20));
+    world.node.set_attribute(onoff, TlvValue::Bool(true));
+    world.run_for(75_000, 500);
+    assert!(world.controller.is_subscribed(node));
+    assert_eq!(reports(&world.take_log(), onoff), vec![TlvValue::Bool(true)]);
+    assert_eq!(world.controller.cached(node, onoff), Some(&TlvValue::Bool(true)));
+
+    // Later changes on the new subscription arrive too.
+    world.node.set_attribute(onoff, TlvValue::Bool(false));
+    world.run_for(2_000, 50);
+    assert_eq!(reports(&world.take_log(), onoff), vec![TlvValue::Bool(false)]);
+}
+#[test]
 fn a_command_while_unreachable_waits_for_the_session_then_runs() {
     let mut world = World::new(19, true);
     let node = commission(&mut world);

@@ -43,6 +43,85 @@ struct MockState {
     states: Vec<HaStateObject>,
     service_calls: Vec<RecordedServiceCall>,
     service_errors: HashMap<(String, String), HaApiError>,
+    rename_before_states: Option<(String, HaStateObject)>,
+}
+
+/// One live event broadcast to subscribers, in order.
+#[derive(Clone)]
+enum MockEvent {
+    State(Box<HaStateChangedData>),
+    Registry(Value),
+}
+
+#[derive(Default)]
+struct MockSubscriptions {
+    states: Option<u64>,
+    registry: Option<u64>,
+}
+
+impl MockState {
+    fn put(&mut self, new_state: HaStateObject) -> MockEvent {
+        let old_state = match self.states.iter_mut().find(|s| s.ha_id == new_state.ha_id) {
+            Some(existing) => Some(std::mem::replace(existing, new_state.clone())),
+            None => {
+                self.states.push(new_state.clone());
+                None
+            }
+        };
+        MockEvent::State(Box::new(HaStateChangedData {
+            ha_id: new_state.ha_id.clone(),
+            old_state,
+            new_state: Some(new_state),
+        }))
+    }
+
+    fn remove(&mut self, ha_id: &str) -> Option<MockEvent> {
+        let index = self.states.iter().position(|s| s.ha_id == ha_id)?;
+        Some(MockEvent::State(Box::new(HaStateChangedData {
+            ha_id: ha_id.to_owned(),
+            old_state: Some(self.states.remove(index)),
+            new_state: None,
+        })))
+    }
+
+    fn rename(&mut self, old_ha_id: &str, new_state: HaStateObject) -> Vec<MockEvent> {
+        for item in &mut self.registry {
+            if item.ha_id == old_ha_id {
+                item.ha_id = new_state.ha_id.clone();
+            }
+        }
+        let mut events = vec![MockEvent::Registry(json!({
+            "action": "update",
+            "entity_id": new_state.ha_id,
+            "old_entity_id": old_ha_id,
+            "changes": { "entity_id": old_ha_id },
+        }))];
+        events.extend(self.remove(old_ha_id));
+        events.push(self.put(new_state));
+        events
+    }
+}
+
+impl MockSubscriptions {
+    fn frame(&self, event: MockEvent) -> Option<HaServerMessage> {
+        let (id, event_type, data) = match event {
+            MockEvent::State(changed) => {
+                let data = serde_json::to_value(&changed).unwrap_or(Value::Null);
+                (self.states?, "state_changed", data)
+            }
+            MockEvent::Registry(data) => (self.registry?, "entity_registry_updated", data),
+        };
+        Some(HaServerMessage::Event {
+            id,
+            event: HaEventEnvelope {
+                event_type: event_type.to_string(),
+                data,
+                time_fired: Some(chrono::Utc::now().to_rfc3339()),
+                origin: Some("LOCAL".to_string()),
+                context: None,
+            },
+        })
+    }
 }
 
 /// Controllable handle to a running [`MockHaServer`].
@@ -53,7 +132,7 @@ pub struct MockHaServer {
     connections: Arc<AtomicUsize>,
     pings_received: Arc<AtomicUsize>,
     ignore_pings: Arc<AtomicBool>,
-    event_tx: broadcast::Sender<HaStateChangedData>,
+    event_tx: broadcast::Sender<MockEvent>,
     drop_tx: broadcast::Sender<()>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -195,38 +274,31 @@ impl MockHaServer {
     /// Updates the in-memory state table and broadcasts a live `state_changed` event to
     /// all active WebSocket subscribers.
     pub fn push_state_changed(&self, new_state: HaStateObject) {
-        let old_state = {
-            let mut guard = self.state.write();
-            if let Some(existing) = guard.states.iter_mut().find(|s| s.ha_id == new_state.ha_id) {
-                let prev = existing.clone();
-                *existing = new_state.clone();
-                Some(prev)
-            } else {
-                guard.states.push(new_state.clone());
-                None
-            }
-        };
-        let _ = self.event_tx.send(HaStateChangedData {
-            ha_id: new_state.ha_id.clone(),
-            old_state,
-            new_state: Some(new_state),
-        });
+        let event = self.state.write().put(new_state);
+        let _ = self.event_tx.send(event);
     }
 
     /// Removes an entity and sends a state change with an explicit null new state.
     pub fn remove_state(&self, ha_id: &str) {
-        let old_state = {
-            let mut state = self.state.write();
-            let Some(index) = state.states.iter().position(|s| s.ha_id == ha_id) else {
-                return;
-            };
-            state.states.remove(index)
-        };
-        let _ = self.event_tx.send(HaStateChangedData {
-            ha_id: ha_id.to_owned(),
-            old_state: Some(old_state),
-            new_state: None,
-        });
+        let event = self.state.write().remove(ha_id);
+        if let Some(event) = event {
+            let _ = self.event_tx.send(event);
+        }
+    }
+
+    /// Renames a registered entity the way Home Assistant does: announce the registry
+    /// update, remove the old state, then publish `new_state` under the new id.
+    pub fn rename_entity(&self, old_ha_id: &str, new_state: HaStateObject) {
+        let events = self.state.write().rename(old_ha_id, new_state);
+        for event in events {
+            let _ = self.event_tx.send(event);
+        }
+    }
+
+    /// Performs a rename during the next sync, after the registry was read and just before
+    /// the state snapshot is, so the client receives its events ahead of that snapshot.
+    pub fn rename_entity_before_next_states(&self, old_ha_id: &str, new_state: HaStateObject) {
+        self.state.write().rename_before_states = Some((old_ha_id.to_owned(), new_state));
     }
 
     /// Returns all `call_service` commands recorded so far.
@@ -258,7 +330,7 @@ async fn handle_connection(
     connections: Arc<AtomicUsize>,
     pings_received: Arc<AtomicUsize>,
     ignore_pings: Arc<AtomicBool>,
-    mut event_rx: broadcast::Receiver<HaStateChangedData>,
+    mut event_rx: broadcast::Receiver<MockEvent>,
     mut drop_rx: broadcast::Receiver<()>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -323,7 +395,7 @@ async fn handle_connection(
         return;
     }
 
-    let mut state_changed_sub_id: Option<u64> = None;
+    let mut subscriptions = MockSubscriptions::default();
 
     loop {
         tokio::select! {
@@ -338,17 +410,7 @@ async fn handle_connection(
                 break;
             }
             ev = event_rx.recv() => {
-                if let (Ok(changed), Some(sub_id)) = (ev, state_changed_sub_id) {
-                    let frame = HaServerMessage::Event {
-                        id: sub_id,
-                        event: HaEventEnvelope {
-                            event_type: "state_changed".to_string(),
-                            data: serde_json::to_value(&changed).unwrap_or(Value::Null),
-                            time_fired: Some(chrono::Utc::now().to_rfc3339()),
-                            origin: Some("LOCAL".to_string()),
-                            context: None,
-                        },
-                    };
+                if let Some(frame) = ev.ok().and_then(|event| subscriptions.frame(event)) {
                     if send_server_msg(&mut ws, &frame).await.is_err() {
                         break;
                     }
@@ -363,17 +425,32 @@ async fn handle_connection(
                         let Ok(client_msg) = serde_json::from_str::<HaClientMessage>(&text) else {
                             continue;
                         };
-                        let reply = process_client_message(
+                        let mut frames = Vec::new();
+                        if matches!(client_msg, HaClientMessage::GetStates { .. }) {
+                            let mut guard = state.write();
+                            if let Some((old, new_state)) = guard.rename_before_states.take() {
+                                let events = guard.rename(&old, new_state);
+                                frames.extend(
+                                    events.into_iter().filter_map(|e| subscriptions.frame(e)),
+                                );
+                            }
+                        }
+                        frames.extend(process_client_message(
                             client_msg,
                             &state,
                             &pings_received,
                             &ignore_pings,
-                            &mut state_changed_sub_id,
-                        );
-                        if let Some(frame) = reply {
-                            if send_server_msg(&mut ws, &frame).await.is_err() {
+                            &mut subscriptions,
+                        ));
+                        let mut failed = false;
+                        for frame in &frames {
+                            if send_server_msg(&mut ws, frame).await.is_err() {
+                                failed = true;
                                 break;
                             }
+                        }
+                        if failed {
+                            break;
                         }
                     }
                     Message::Ping(p) => {
@@ -392,7 +469,7 @@ fn process_client_message(
     state: &Arc<RwLock<MockState>>,
     pings_received: &Arc<AtomicUsize>,
     ignore_pings: &Arc<AtomicBool>,
-    state_changed_sub_id: &mut Option<u64>,
+    subscriptions: &mut MockSubscriptions,
 ) -> Option<HaServerMessage> {
     match msg {
         HaClientMessage::GetConfig { id } => {
@@ -446,7 +523,9 @@ fn process_client_message(
         }
         HaClientMessage::SubscribeEvents { id, event_type } => {
             if event_type.is_none() || event_type.as_deref() == Some("state_changed") {
-                *state_changed_sub_id = Some(id);
+                subscriptions.states = Some(id);
+            } else if event_type.as_deref() == Some("entity_registry_updated") {
+                subscriptions.registry = Some(id);
             }
             Some(HaServerMessage::Result {
                 id,

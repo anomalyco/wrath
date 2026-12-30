@@ -38,6 +38,7 @@ use crate::projection::{
     build_thing_path_with_leaf, detect_state_temperature_unit, light_supports_brightness,
     project_ha_state_with_context, resolve_leaf_segment, sanitize_path_segment, schemas_for_state,
     service_confirmation_payload, should_bridge_entity, slugify_friendly_name, stable_ha_key,
+    sync_order_key,
     translate_request_to_service_with_unit, HaDomain, HaServiceCall, TemperatureUnit,
 };
 use crate::protocol::{
@@ -546,6 +547,7 @@ struct ThingBinding {
 }
 
 mod mounts;
+mod renames;
 
 #[derive(Debug, Default)]
 struct BridgeRegistryState {
@@ -1084,7 +1086,7 @@ impl Adapter for HaBridgeAdapter {
             info!(
                 sync_count,
                 thing_count,
-                subscription_id = sub_id,
+                subscription_id = sub_id.states(),
                 "ha bridge synchronized"
             );
             self.set_status(BridgeStatus::Synced {
@@ -1327,7 +1329,7 @@ pub async fn read_local_snapshot(
         let (_keep_alive, mut shutdown) = watch::channel(false);
         config.perform_handshake(&mut *conn, &mut shutdown).await?;
         let mut next_id = 1;
-        let snapshot = config
+        let (snapshot, _) = config
             .read_snapshot(&mut *conn, &mut next_id, &mut shutdown, &mut Vec::new())
             .await?;
         conn.close().await?;
@@ -1377,7 +1379,7 @@ impl HaBridgeConfig {
         next_id: &mut u64,
         shutdown: &mut watch::Receiver<bool>,
         events: &mut Vec<HaServerMessage>,
-    ) -> Result<HaSnapshot, BridgeError> {
+    ) -> Result<(HaSnapshot, usize), BridgeError> {
         let mut read = SnapshotReader {
             events,
             conn,
@@ -1403,6 +1405,8 @@ impl HaBridgeConfig {
         let entities = read
             .optional(|id| HaClientMessage::RegistryList { id })
             .await?;
+        // Events buffered up to here predate the registry reading just taken.
+        let reflected = read.events.len();
         let states = read
             .request(|id| HaClientMessage::GetStates { id })
             .await?
@@ -1411,13 +1415,14 @@ impl HaBridgeConfig {
                 message: err.message,
             })?
             .ok_or_else(|| BridgeError::Protocol("Missing state list".into()))?;
-        HaSnapshot::try_from(SnapshotReply {
+        let snapshot = HaSnapshot::try_from(SnapshotReply {
             config,
             areas,
             devices,
             entities,
             states,
-        })
+        })?;
+        Ok((snapshot, reflected))
     }
 }
 
@@ -1468,7 +1473,7 @@ impl HaBridgeAdapter {
         state: &mut BridgeRegistryState,
         next_id: &mut u64,
         shutdown: &mut watch::Receiver<bool>,
-    ) -> Result<u64, BridgeError> {
+    ) -> Result<renames::Subscriptions, BridgeError> {
         let mut events = Vec::new();
         let sub_req_id = alloc_id(next_id);
         send_message(
@@ -1491,18 +1496,32 @@ impl HaBridgeAdapter {
             code: err.code,
             message: err.message,
         })?;
-        let snapshot = self
+        let mut reader = SnapshotReader {
+            events: &mut events,
+            conn: &mut *conn,
+            next_id: &mut *next_id,
+            shutdown: &mut *shutdown,
+            timeout: self.config.sync_timeout,
+        };
+        let subscriptions = renames::Subscriptions::follow_renames(sub_req_id, &mut reader).await?;
+        let (snapshot, reflected) = self
             .config
             .read_snapshot(conn, next_id, shutdown, &mut events)
             .await?;
+        // A kept, older registry reflects none of this connection's renames.
+        let fresh = matches!(snapshot.registry, RegistryFetch::Complete { .. });
+        let reflected = if fresh { reflected } else { 0 };
         state.apply_registry(snapshot.registry)?;
+        let events = subscriptions.settle_renames(state, events, reflected, |state, ha_id| {
+            self.retire(ctx, state, ha_id);
+        });
         let mut snapshots = snapshot.states;
-        // Sort deterministically by stable key (pinned to immutable unique_id when present)
-        // with wire identifier as tie-breaker so collision suffixes stay order-stable across
+        // Sort deterministically (by immutable unique_id when present), with the wire
+        // identifier as tie-breaker, so collision suffixes stay order-stable across
         // restarts and entity_id renames.
         snapshots.sort_by(|a, b| {
-            let ka = stable_ha_key(&a.ha_id, state.registry.get(&a.ha_id));
-            let kb = stable_ha_key(&b.ha_id, state.registry.get(&b.ha_id));
+            let ka = sync_order_key(&a.ha_id, state.registry.get(&a.ha_id));
+            let kb = sync_order_key(&b.ha_id, state.registry.get(&b.ha_id));
             ka.cmp(&kb).then_with(|| a.ha_id.cmp(&b.ha_id))
         });
         for snapshot in &snapshots {
@@ -1511,12 +1530,10 @@ impl HaBridgeAdapter {
 
         for message in events {
             if let HaServerMessage::Event { id, event } = message {
-                if id == sub_req_id && event.event_type == "state_changed" {
-                    self.apply_change(ctx, state, event.data);
-                }
+                self.apply_event(ctx, state, subscriptions, id, event);
             }
         }
-        Ok(sub_req_id)
+        Ok(subscriptions)
     }
 
     fn apply_change(&self, ctx: &AdapterContext, state: &mut BridgeRegistryState, data: Value) {
@@ -1777,7 +1794,7 @@ impl HaBridgeAdapter {
         state: &mut BridgeRegistryState,
         in_flight: &mut HashMap<u64, PendingServiceCall>,
         pending_ping: &mut Option<(u64, tokio::time::Instant)>,
-        subscription_id: u64,
+        subscriptions: renames::Subscriptions,
     ) -> Option<PendingServiceCall> {
         let msg: HaServerMessage = match serde_json::from_str(raw) {
             Ok(m) => m,
@@ -1789,9 +1806,7 @@ impl HaBridgeAdapter {
 
         match msg {
             HaServerMessage::Event { id, event } => {
-                if id == subscription_id && event.event_type == "state_changed" {
-                    self.apply_change(ctx, state, event.data);
-                }
+                self.apply_event(ctx, state, subscriptions, id, event);
             }
             HaServerMessage::Result {
                 id,
@@ -2168,7 +2183,7 @@ mod tests {
             let path = Path::new(format!("/test/{uid}")).unwrap();
             state.mounts.put(
                 None,
-                format!("uid:lock:{uid}"),
+                format!("uid:lock::{uid}"),
                 ThingBinding {
                     thing_id: id,
                     path: path.clone(),
@@ -2200,11 +2215,11 @@ mod tests {
 
         // A one-sided move must still take the hardware replacement path.
         let peer = state.registry.remove("lock.a").unwrap();
-        assert!(!state.swap_wire_ids("lock.b", "uid:lock:a"));
+        assert!(!state.swap_wire_ids("lock.b", "uid:lock::a"));
         state.registry.insert("lock.a".into(), peer);
-        assert!(state.swap_wire_ids("lock.b", "uid:lock:a"));
-        assert_eq!(state.mounts.key_for("lock.a"), Some("uid:lock:b"));
-        assert_eq!(state.mounts.key_for("lock.b"), Some("uid:lock:a"));
+        assert!(state.swap_wire_ids("lock.b", "uid:lock::a"));
+        assert_eq!(state.mounts.key_for("lock.a"), Some("uid:lock::b"));
+        assert_eq!(state.mounts.key_for("lock.b"), Some("uid:lock::a"));
         assert_eq!(state.binding_by_thing(first).unwrap().ha_id, "lock.b");
         assert_eq!(state.binding_by_thing(second).unwrap().ha_id, "lock.a");
         let mut retried = 0;

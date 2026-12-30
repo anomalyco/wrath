@@ -79,7 +79,8 @@ data_model_id!(
 );
 
 /// A cluster instance's data version. It increases (wrapping) whenever any attribute of the
-/// cluster instance changes, so it orders reports.
+/// cluster instance changes, so it orders reports within one boot of the node. Every boot
+/// starts from a random value, so versions from different boots only compare for equality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DataVersion(u32);
 
@@ -1713,10 +1714,25 @@ pub enum ApplyOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HeldVersion {
+    /// Reported in the current session, so comparable with what arrives next.
+    Current(DataVersion),
+    /// Left from an earlier session: the node may have rebooted and picked a new one.
+    Inherited(DataVersion),
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 struct ClusterState {
-    version: Option<DataVersion>,
+    version: Option<HeldVersion>,
     attributes: BTreeMap<AttributeId, TlvValue>,
+}
+
+impl ClusterState {
+    fn version(&self) -> Option<DataVersion> {
+        self.version
+            .map(|(HeldVersion::Current(v) | HeldVersion::Inherited(v))| v)
+    }
 }
 
 /// Last known attribute values per cluster instance, guarded by data version.
@@ -1731,7 +1747,19 @@ impl AttributeCache {
         AttributeCache::default()
     }
 
-    /// Stores one value unless its data version is older than the cluster instance's.
+    /// Starts a new session with the node. Values and filters are kept, but the node may
+    /// have rebooted since and redrawn its data versions, so the first value reported for
+    /// each cluster instance is taken whatever its version.
+    pub fn begin_session(&mut self) {
+        for state in self.clusters.values_mut() {
+            if let Some(HeldVersion::Current(version)) = state.version {
+                state.version = Some(HeldVersion::Inherited(version));
+            }
+        }
+    }
+
+    /// Stores one value unless its data version is older than the one this session holds
+    /// for the cluster instance.
     pub fn apply(&mut self, data: &AttributeData) -> Result<ApplyOutcome, ImError> {
         if data.path.list_index.is_some() {
             return Err(ImError::OrphanListItem);
@@ -1745,12 +1773,12 @@ impl AttributeCache {
                 cluster: path.cluster,
             })
             .or_default();
-        if let Some(current) = state.version {
+        if let Some(HeldVersion::Current(current)) = state.version {
             if offered.is_older_than(current) {
                 return Ok(ApplyOutcome::Stale { current, offered });
             }
         }
-        state.version = Some(offered);
+        state.version = Some(HeldVersion::Current(offered));
         state.attributes.insert(path.attribute, data.data.clone());
         Ok(ApplyOutcome::Applied)
     }
@@ -1783,7 +1811,7 @@ impl AttributeCache {
 
     /// The data version held for a cluster instance.
     pub fn data_version(&self, path: ClusterPath) -> Option<DataVersion> {
-        self.clusters.get(&path).and_then(|c| c.version)
+        self.clusters.get(&path).and_then(ClusterState::version)
     }
 
     /// Filters for every cluster instance held, for a cheap resubscribe.
@@ -1791,7 +1819,7 @@ impl AttributeCache {
         self.clusters
             .iter()
             .filter_map(|(path, state)| {
-                state.version.map(|data_version| DataVersionFilter {
+                state.version().map(|data_version| DataVersionFilter {
                     path: *path,
                     data_version,
                 })

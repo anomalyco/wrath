@@ -1897,6 +1897,8 @@ fn on_operational<R: CryptoRng + ?Sized>(
     resumption: ResumptionRecord,
     cx: &mut Cx<'_, R>,
 ) {
+    // The node may have rebooted and redrawn its data versions since the last session.
+    node.cache.begin_session();
     cx.out.push(ControllerOutput::NodeStatus {
         node: node.id,
         reachable: true,

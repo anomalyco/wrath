@@ -1227,6 +1227,44 @@ async fn native_coordinator_boots_interviews_controls_and_persists_keys_across_r
 }
 
 #[tokio::test]
+async fn resuming_an_unknown_network_does_not_save_unused_keys() {
+    let harness = TestHarness::new();
+    for descriptor in zigbee_schemas() {
+        harness
+            .register_schema(descriptor)
+            .expect("register zigbee schema");
+    }
+
+    let (host_stream, ncp_stream) = tokio::io::duplex(4096);
+    let ncp = SimNcpHandle::spawn(ncp_stream, 14, true);
+    let adapter = Arc::new(
+        NativeZigbeeAdapter::new(
+            NativeZigbeeConfig::new().with_initial_network(sample_network()),
+            Arc::new(VaultStore::in_memory()),
+            host_stream,
+        )
+        .expect("build adapter"),
+    );
+    let mounted: Arc<dyn Adapter> = adapter.clone();
+    tokio::time::timeout(TEST_TIMEOUT, harness.mount_adapter(mounted))
+        .await
+        .expect("mount timeout")
+        .expect("mount adapter");
+    let ready = tokio::time::timeout(TEST_TIMEOUT, adapter.wait_network_up())
+        .await
+        .expect("network up timeout")
+        .expect("network up");
+    assert!(!ready.formed, "existing NCP network is resumed");
+    assert_eq!(
+        adapter.network_store().load().expect("load vault"),
+        None,
+        "keys that never formed a network must not be saved as the active ones"
+    );
+
+    ncp.shutdown().await;
+}
+
+#[tokio::test]
 async fn critical_cover_thermostat_sensors_and_ias_zones_work_over_ezsp_v14() {
     let vault = Arc::new(VaultStore::in_memory());
     let cover_eui = eui("00:11:22:33:44:55:66:77");

@@ -2002,24 +2002,44 @@ async fn await_result(
     }
 }
 
-/// Rejects a `node.set_value` result payload that explicitly reports failure.
+/// `SetValueStatus.Working`: the device accepted the write and is carrying it out.
+const SET_VALUE_WORKING: u64 = 0x01;
+/// `SetValueStatus.SuccessUnsupervised`: sent, but the device gives no confirmation.
+const SET_VALUE_SUCCESS_UNSUPERVISED: u64 = 0xfe;
+/// `SetValueStatus.Success`: the device confirmed the write.
+const SET_VALUE_SUCCESS: u64 = 0xff;
+
+/// Rejects a `node.set_value` result payload that does not report an accepted write.
 ///
 /// A `success: true` frame only means the server *understood* the command; the device answer
-/// is in `result`. Treating `{ "status": 254 }` (Fail) or `false` as success would publish a
-/// state the hardware never reached.
+/// is in `result`: `{ "success": bool }` before API version 29 and
+/// `{ "result": { "status": n } }` from then on. Treating `{ "status": 2 }` (Fail) or `false`
+/// as success would publish a state the hardware never reached. Only the statuses known to
+/// mean acceptance pass; every other `SetValueStatus` (see
+/// <https://zwave-js.github.io/zwave-js/#/api/node?id=setvalue>) is a refusal.
 fn validate_set_value_result(outcome: Value) -> SdkResult<Value> {
     let failure = match &outcome {
         Value::Bool(false) => Some("the server reported the write as unsuccessful".to_string()),
         Value::Object(map) => {
-            let status = map.get("status");
+            let status = map
+                .get("result")
+                .and_then(|inner| inner.get("status"))
+                .or_else(|| map.get("status"));
             let failed = match status {
                 Some(Value::Bool(false)) => true,
-                Some(Value::Number(number)) => number
-                    .as_u64()
-                    .is_some_and(|status| status == 0 || status == u64::from(DOOR_LOCK_JAMMED)),
+                Some(Value::Number(number)) => !matches!(
+                    number.as_u64(),
+                    Some(SET_VALUE_WORKING | SET_VALUE_SUCCESS_UNSUPERVISED | SET_VALUE_SUCCESS)
+                ),
                 Some(Value::String(text)) => matches!(
-                    text.trim().to_ascii_lowercase().as_str(),
-                    "fail" | "failed" | "failure" | "no_device_support"
+                    text.trim().to_ascii_lowercase().replace('_', "").as_str(),
+                    "fail"
+                        | "failed"
+                        | "failure"
+                        | "nodevicesupport"
+                        | "endpointnotfound"
+                        | "notimplemented"
+                        | "invalidvalue"
                 ),
                 _ => false,
             };
@@ -3818,7 +3838,7 @@ mod tests {
     fn set_value_results_report_explicit_failures() {
         // A `success: true` frame with a failed device result is still a failure.
         for payload in [
-            json!({ "status": 254 }),
+            json!({ "status": 2 }),
             json!({ "status": 0 }),
             json!({ "status": "fail" }),
             json!({ "status": "NO_DEVICE_SUPPORT" }),
@@ -3843,6 +3863,39 @@ mod tests {
                 validate_set_value_result(payload.clone()).is_ok(),
                 "payload {payload} must be accepted"
             );
+        }
+    }
+
+    #[test]
+    fn set_value_results_follow_the_server_status_codes() {
+        // Accepted: Working, SuccessUnsupervised, Success, flat and in the server's nesting.
+        for status in [1, 254, 255] {
+            for payload in [
+                json!({ "status": status }),
+                json!({ "result": { "status": status } }),
+            ] {
+                assert!(
+                    validate_set_value_result(payload.clone()).is_ok(),
+                    "payload {payload} must be accepted"
+                );
+            }
+        }
+        assert!(validate_set_value_result(json!({ "success": true })).is_ok());
+
+        // NoDeviceSupport, Fail, EndpointNotFound, NotImplemented, InvalidValue, unknown.
+        for status in [0, 2, 3, 4, 5, 6, -1] {
+            for payload in [
+                json!({ "status": status }),
+                json!({ "result": { "status": status, "message": "refused" } }),
+            ] {
+                assert!(
+                    validate_set_value_result(payload.clone()).is_err(),
+                    "payload {payload} must be refused"
+                );
+            }
+        }
+        for status in ["EndpointNotFound", "NotImplemented", "invalid_value"] {
+            assert!(validate_set_value_result(json!({ "status": status })).is_err());
         }
     }
 
