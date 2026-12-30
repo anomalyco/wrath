@@ -16,8 +16,8 @@
 //!   the other five so a future drift is caught here rather than at a host's start-up. The
 //!   canonical copies live in `wrath-adapter-camera`, `wrath-adapter-zigbee` and
 //!   `wrath-adapter-homekit-controller`.
-//! - **Owned here.** `pressure@1` and `ble.advertisement@1` have no canonical descriptor in
-//!   this workspace.
+//! - **Owned here.** `pressure@1`, `ble.beacon@1` and `ble.advertisement@1` have no canonical
+//!   descriptor in this workspace.
 //!
 //! # Safety classification
 //!
@@ -41,6 +41,8 @@ use wrath_adapter_sdk::schemas::{
 };
 use wrath_adapter_sdk::names;
 use wrath_adapter_sdk::wrath_core::{SafetyClass, Schema, SchemaName};
+
+use crate::ibeacon::{MAX_VALID_RSSI_DBM, MIN_VALID_RSSI_DBM};
 
 /// The canonical `temperature@1` and `humidity@1` descriptors, re-exported so a caller does
 /// not need a second path to reach them.
@@ -89,6 +91,11 @@ pub fn battery() -> SchemaName {
 /// Canonical schema name for `button@1`.
 pub fn button() -> SchemaName {
     SchemaName::parse("button@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `ble.beacon@1`.
+pub fn ble_beacon() -> SchemaName {
+    SchemaName::parse("ble.beacon@1").expect("static schema valid")
 }
 
 /// Canonical schema name for `ble.advertisement@1`.
@@ -168,6 +175,28 @@ pub fn battery_schema() -> Schema {
 /// retained nor replayed to a late subscriber.
 pub fn button_schema() -> Schema {
     wrath_adapter_sdk::schemas::button_schema()
+}
+
+/// Descriptor for `ble.beacon@1` (retained, `SafetyClass::Standard`).
+pub fn ble_beacon_schema() -> Schema {
+    Schema::new(
+        ble_beacon(),
+        json!({
+            "type": "object",
+            "required": ["uuid", "major", "minor", "tx_power_dbm"],
+            "properties": {
+                "uuid": { "type": "string", "minLength": 36, "maxLength": 36 },
+                "major": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "minor": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "tx_power_dbm": { "type": "integer", "minimum": -128, "maximum": 127 },
+                "rssi_dbm": { "type": "integer", "minimum": MIN_VALID_RSSI_DBM, "maximum": MAX_VALID_RSSI_DBM },
+                "distance_m": { "type": "number", "minimum": 0.0, "maximum": 1000.0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Decoded Bluetooth Low Energy iBeacon proximity observation")
 }
 
 /// Descriptor for `ble.advertisement@1` (non-retained, `ephemeral`, `SafetyClass::Standard`).
@@ -317,6 +346,35 @@ impl TypedSchema for ButtonPress {
     }
 }
 
+/// Payload for `ble.beacon@1`: one decoded iBeacon proximity observation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeaconReading {
+    /// Canonical lowercase hyphenated proximity UUID (`8-4-4-4-12`).
+    pub uuid: String,
+    /// Major group identifier.
+    pub major: u16,
+    /// Minor identifier.
+    pub minor: u16,
+    /// Calibrated RSSI at one metre in dBm, as broadcast.
+    pub tx_power_dbm: i8,
+    /// Observed RSSI in dBm (`-127..=20`), when the source reports a valid measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi_dbm: Option<i8>,
+    /// Estimated distance in metres, when both signal values are valid for estimation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_m: Option<f64>,
+}
+
+impl TypedSchema for BeaconReading {
+    fn schema_name() -> SchemaName {
+        ble_beacon()
+    }
+
+    fn schema_descriptor() -> Schema {
+        ble_beacon_schema()
+    }
+}
+
 /// Payload for `ble.advertisement@1`: one advertisement as a source observed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BleAdvertisementPayload {
@@ -354,6 +412,7 @@ pub fn ble_schemas() -> Vec<Schema> {
         co2_schema(),
         battery_schema(),
         button_schema(),
+        ble_beacon_schema(),
         ble_advertisement_schema(),
         names::name_schema(),
     ]
@@ -374,6 +433,7 @@ pub fn ble_emitted_schema_names() -> Vec<SchemaName> {
         co2(),
         battery(),
         button(),
+        ble_beacon(),
         names::name(),
     ]
 }
@@ -406,6 +466,7 @@ mod tests {
                 "co2@1".to_string(),
                 "battery@1".to_string(),
                 "button@1".to_string(),
+                "ble.beacon@1".to_string(),
                 "ble.advertisement@1".to_string(),
                 "name@1".to_string(),
             ]
@@ -420,6 +481,8 @@ mod tests {
         assert!(motion_schema().retained);
         assert!(co2_schema().retained);
         assert!(battery_schema().retained);
+        assert!(ble_beacon_schema().retained);
+        assert!(!ble_beacon_schema().ephemeral);
         assert!(!button_schema().retained, "a press is an edge, not state");
         let advertisement = ble_advertisement_schema();
         assert!(!advertisement.retained);
@@ -449,6 +512,18 @@ mod tests {
         };
         let value = serde_json::to_value(press).expect("serializes");
         assert_eq!(value["action"], "double_press");
+
+        let beacon = BeaconReading {
+            uuid: "e2c56db5-dffb-48d2-b060-d0f5a71096e0".to_string(),
+            major: 1,
+            minor: 2,
+            tx_power_dbm: -59,
+            rssi_dbm: Some(-65),
+            distance_m: Some(1.995),
+        };
+        let value = serde_json::to_value(&beacon).expect("serializes");
+        let back: BeaconReading = serde_json::from_value(value).expect("deserializes");
+        assert_eq!(back, beacon);
     }
 
     #[test]
@@ -458,7 +533,8 @@ mod tests {
             .map(|name| name.as_str().to_string())
             .collect();
         assert!(!emitted.contains(&"ble.advertisement@1".to_string()));
+        assert!(emitted.contains(&"ble.beacon@1".to_string()));
         assert!(emitted.contains(&"name@1".to_string()));
-        assert_eq!(emitted.len(), 10);
+        assert_eq!(emitted.len(), 11);
     }
 }

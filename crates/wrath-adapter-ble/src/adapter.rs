@@ -210,6 +210,7 @@ fn schema_name(schema: BleSchema) -> SchemaName {
         BleSchema::Co2 => schemas::co2(),
         BleSchema::Battery => schemas::battery(),
         BleSchema::Button => schemas::button(),
+        BleSchema::Beacon => schemas::ble_beacon(),
     }
 }
 
@@ -224,6 +225,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &BleFact) {
         BleFact::Co2(state) => handle.emit_typed(state),
         BleFact::Battery(state) => handle.emit_typed(state),
         BleFact::Button(state) => handle.emit_typed(state),
+        BleFact::Beacon(state) => handle.emit_typed(state),
     };
     if let Err(err) = outcome {
         tracing::warn!(path = %path, error = %err, "Could not publish a Bluetooth sensor reading");
@@ -536,6 +538,7 @@ mod tests {
             "co2@1",
             "battery@1",
             "button@1",
+            "ble.beacon@1",
             "name@1",
         ] {
             assert!(emitted.contains(&expected), "missing {expected}");

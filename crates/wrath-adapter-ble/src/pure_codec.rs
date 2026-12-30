@@ -67,10 +67,14 @@ use wrath_adapter_sdk::{HumidityReading, TemperatureReading};
 use crate::adv::{local_name, MacAddress, RawAdvertisement, MAX_ADV_PAYLOAD_LEN};
 use crate::bthome::{decode_bthome, BthomeButtonEvent, BthomeFrame, BthomeObject};
 use crate::hex::decode_hex;
+use crate::ibeacon::{
+    decode_ibeacon, IbeaconFrame, IbeaconId, IbeaconUuid, MAX_ESTIMATED_DISTANCE_M,
+    MAX_VALID_RSSI_DBM, MIN_VALID_RSSI_DBM,
+};
 use crate::mibeacon::{decode_mibeacon, MibeaconDoorState, MibeaconFrame, MibeaconObject};
 use crate::ruuvi::{decode_ruuvi, RuuviRawV2};
 use crate::schemas::{
-    BatteryReading, BleAdvertisementPayload, ButtonPress, Co2Reading, ContactReading,
+    BatteryReading, BeaconReading, BleAdvertisementPayload, ButtonPress, Co2Reading, ContactReading,
     IlluminanceReading, MotionReading, PressureReading,
 };
 use crate::switchbot::{decode_switchbot, ContactState as SwitchBotContactState, SwitchBotReading};
@@ -113,6 +117,8 @@ pub enum BleProtocol {
     SwitchBot,
     /// Xiaomi MiBeacon.
     Mibeacon,
+    /// Apple iBeacon.
+    Ibeacon,
 }
 
 /// A per-format token that identifies one measurement, used to drop retransmissions.
@@ -147,11 +153,13 @@ pub enum BleSchema {
     Battery,
     /// `button@1`.
     Button,
+    /// `ble.beacon@1`.
+    Beacon,
 }
 
 impl BleSchema {
     /// Every schema this Adapter can emit, in declaration order.
-    pub const ALL: [BleSchema; 9] = [
+    pub const ALL: [BleSchema; 10] = [
         BleSchema::Temperature,
         BleSchema::Humidity,
         BleSchema::Pressure,
@@ -161,6 +169,7 @@ impl BleSchema {
         BleSchema::Co2,
         BleSchema::Battery,
         BleSchema::Button,
+        BleSchema::Beacon,
     ];
 
     /// Path segment of the Thing that publishes this schema.
@@ -175,6 +184,7 @@ impl BleSchema {
             Self::Co2 => "co2",
             Self::Battery => "battery",
             Self::Button => "button",
+            Self::Beacon => "beacon",
         }
     }
 
@@ -190,6 +200,7 @@ impl BleSchema {
             Self::Co2 => "CO2",
             Self::Battery => "Battery",
             Self::Button => "Button",
+            Self::Beacon => "Beacon",
         }
     }
 }
@@ -215,6 +226,8 @@ pub enum BleFact {
     Battery(BatteryReading),
     /// `button@1` payload.
     Button(ButtonPress),
+    /// `ble.beacon@1` payload.
+    Beacon(BeaconReading),
 }
 
 enum Publication<'a> {
@@ -233,7 +246,8 @@ impl BleFact {
             | Self::Contact(_)
             | Self::Motion(_)
             | Self::Co2(_)
-            | Self::Battery(_) => Publication::State(self),
+            | Self::Battery(_)
+            | Self::Beacon(_) => Publication::State(self),
         }
     }
 
@@ -249,6 +263,7 @@ impl BleFact {
             Self::Co2(_) => BleSchema::Co2,
             Self::Battery(_) => BleSchema::Battery,
             Self::Button(_) => BleSchema::Button,
+            Self::Beacon(_) => BleSchema::Beacon,
         }
     }
 }
@@ -310,7 +325,7 @@ impl ButtonAction {
 
 /// One measurement taken out of an advertisement, before it is mapped to a schema.
 ///
-/// The variants after [`SensorReading::Button`] have no canonical Wrath schema in this
+/// The variants after [`SensorReading::Beacon`] have no canonical Wrath schema in this
 /// workspace; they are decoded and then dropped on purpose.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SensorReading {
@@ -362,6 +377,21 @@ pub enum SensorReading {
         index: u8,
         /// Action reported.
         action: ButtonAction,
+    },
+    /// An iBeacon proximity observation.
+    Beacon {
+        /// 128-bit proximity UUID.
+        uuid: IbeaconUuid,
+        /// Major group identifier.
+        major: u16,
+        /// Minor identifier.
+        minor: u16,
+        /// Calibrated RSSI at one metre in dBm, as broadcast.
+        tx_power_dbm: i8,
+        /// Observed RSSI in dBm (`-127..=20`), when a valid measurement is reported by the source.
+        rssi_dbm: Option<i8>,
+        /// Estimated distance in metres, when valid.
+        distance_m: Option<f64>,
     },
     /// Soil or surface moisture in percent; no canonical schema.
     Moisture {
@@ -427,6 +457,8 @@ pub enum DecodedFrame {
     SwitchBot(SwitchBotReading),
     /// A MiBeacon frame.
     Mibeacon(MibeaconFrame),
+    /// An Apple iBeacon frame.
+    Ibeacon(IbeaconFrame),
 }
 
 impl DecodedFrame {
@@ -437,14 +469,15 @@ impl DecodedFrame {
             Self::Ruuvi(_) => BleProtocol::Ruuvi,
             Self::SwitchBot(_) => BleProtocol::SwitchBot,
             Self::Mibeacon(_) => BleProtocol::Mibeacon,
+            Self::Ibeacon(_) => BleProtocol::Ibeacon,
         }
     }
 }
 
 /// Decodes one advertising payload as the first format whose framing validates.
 ///
-/// The order is fixed: SwitchBot, BTHome, MiBeacon, Ruuvi. The four formats key off different
-/// service UUIDs or company identifiers, so the order only matters for a device that
+/// The order is fixed: SwitchBot, BTHome, MiBeacon, Ruuvi, iBeacon. The five formats key off
+/// different service UUIDs or company identifiers, so the order only matters for a device that
 /// broadcasts more than one of them at once, and a fixed order keeps the answer deterministic.
 pub fn decode_advertisement(payload: &[u8]) -> Option<DecodedFrame> {
     if let Ok(reading) = decode_switchbot(payload) {
@@ -458,6 +491,9 @@ pub fn decode_advertisement(payload: &[u8]) -> Option<DecodedFrame> {
     }
     if let Ok(record) = decode_ruuvi(payload) {
         return Some(DecodedFrame::Ruuvi(record));
+    }
+    if let Ok(frame) = decode_ibeacon(payload) {
+        return Some(DecodedFrame::Ibeacon(frame));
     }
     None
 }
@@ -477,7 +513,8 @@ pub fn dedup_token(frame: &DecodedFrame) -> Option<DedupToken> {
         DecodedFrame::Ruuvi(record) => record.measurement_sequence.map(DedupToken::RuuviSequence),
         DecodedFrame::Bthome(BthomeFrame::Encrypted(_))
         | DecodedFrame::Mibeacon(MibeaconFrame::Encrypted { .. })
-        | DecodedFrame::SwitchBot(_) => None,
+        | DecodedFrame::SwitchBot(_)
+        | DecodedFrame::Ibeacon(_) => None,
     }
 }
 
@@ -653,6 +690,27 @@ fn readings_from_mibeacon(objects: &[MibeaconObject]) -> Vec<SensorReading> {
     out
 }
 
+fn normalize_rssi_dbm(rssi_dbm: Option<i8>) -> Option<i8> {
+    rssi_dbm.filter(|rssi| (MIN_VALID_RSSI_DBM..=MAX_VALID_RSSI_DBM).contains(rssi))
+}
+
+fn readings_from_ibeacon(frame: &IbeaconFrame, rssi_dbm: Option<i8>) -> Vec<SensorReading> {
+    let rssi_dbm = normalize_rssi_dbm(rssi_dbm);
+    let distance_m = rssi_dbm.and_then(|rssi| frame.estimate_distance_m(rssi));
+    let mut out = vec![SensorReading::Beacon {
+        uuid: frame.uuid,
+        major: frame.major,
+        minor: frame.minor,
+        tx_power_dbm: frame.tx_power_dbm,
+        rssi_dbm,
+        distance_m,
+    }];
+    if let Some(dbm) = frame.calibrated_tx_power_dbm() {
+        out.push(SensorReading::TxPower { dbm });
+    }
+    out
+}
+
 /// Turns one decoded frame into every measurement it carries.
 pub fn readings_from_frame(frame: &DecodedFrame) -> Vec<SensorReading> {
     let mut out = match frame {
@@ -666,6 +724,7 @@ pub fn readings_from_frame(frame: &DecodedFrame) -> Vec<SensorReading> {
             readings_from_mibeacon(objects)
         }
         DecodedFrame::Mibeacon(MibeaconFrame::Encrypted { .. }) => Vec::new(),
+        DecodedFrame::Ibeacon(beacon) => readings_from_ibeacon(beacon, None),
     };
     out.truncate(MAX_READINGS_PER_FRAME);
     out
@@ -746,6 +805,31 @@ fn fact_from_reading(reading: &SensorReading) -> Option<CapabilityFact> {
                 action: action.as_str().to_string(),
             }),
         ),
+        SensorReading::Beacon {
+            uuid,
+            major,
+            minor,
+            tx_power_dbm,
+            rssi_dbm,
+            distance_m,
+        } => {
+            let rssi_dbm = normalize_rssi_dbm(rssi_dbm);
+            let distance_m = rssi_dbm
+                .and(distance_m)
+                .filter(|d| d.is_finite() && (0.0..=MAX_ESTIMATED_DISTANCE_M).contains(d));
+            (
+                BleSchema::Beacon,
+                0,
+                BleFact::Beacon(BeaconReading {
+                    uuid: uuid.to_string(),
+                    major,
+                    minor,
+                    tx_power_dbm,
+                    rssi_dbm,
+                    distance_m,
+                }),
+            )
+        }
         SensorReading::Moisture { .. }
         | SensorReading::Occupancy { .. }
         | SensorReading::Pm25 { .. }
@@ -896,25 +980,64 @@ fn readable_mac(mac: MacAddress) -> String {
         .join(":")
 }
 
-/// Names `mac` from its label, or its address when it has none. A device whose name another
-/// device already holds untagged is tagged with its own address, so no two read the same.
-/// Returns whether the name changed.
-fn name_device(state: &mut BleState, mac: MacAddress) -> bool {
-    let Some(device) = state.devices.get(&mac) else {
+/// Stable internal key for one tracked device.
+///
+/// iBeacons are keyed by `(uuid, major, minor)` so rotating Bluetooth addresses do not create
+/// duplicate devices or exhaust [`MAX_DEVICES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceKey {
+    Mac(MacAddress),
+    Ibeacon(IbeaconId),
+}
+
+impl DeviceKey {
+    fn fallback_slug(self) -> String {
+        match self {
+            Self::Mac(mac) => mac_slug(mac),
+            Self::Ibeacon(id) => format!("ibeacon-{id}"),
+        }
+    }
+
+    fn default_name(self) -> String {
+        match self {
+            Self::Mac(mac) => format!("BLE {}", readable_mac(mac)),
+            Self::Ibeacon(id) => format!("iBeacon {} {}:{}", id.uuid, id.major, id.minor),
+        }
+    }
+
+    fn name_tag(self) -> String {
+        match self {
+            Self::Mac(mac) => readable_mac(mac),
+            Self::Ibeacon(id) => id.to_string(),
+        }
+    }
+}
+
+/// Names `key` from its label, or its stable identifier when it has none. A device whose name
+/// another device already holds untagged is tagged with its own identifier, so no two read the
+/// same. Returns whether the name changed.
+fn name_device(state: &mut BleState, key: DeviceKey) -> bool {
+    let Some(device) = state.device_by_key(key) else {
         return false;
     };
     let label = device.label.as_deref().map(clean_name).unwrap_or_default();
     let name = if label.is_empty() {
-        format!("BLE {}", readable_mac(mac))
+        key.default_name()
     } else {
         label
     };
-    let key = name.to_lowercase();
-    let taken = state.devices.values().any(|other| {
-        other.mac != mac && other.name_tag.is_none() && other.name.to_lowercase() == key
+    let lowered = name.to_lowercase();
+    let taken = state.devices.iter().any(|(other_mac, other)| {
+        key != DeviceKey::Mac(*other_mac)
+            && other.name_tag.is_none()
+            && other.name.to_lowercase() == lowered
+    }) || state.ibeacons.iter().any(|(other_id, other)| {
+        key != DeviceKey::Ibeacon(*other_id)
+            && other.name_tag.is_none()
+            && other.name.to_lowercase() == lowered
     });
-    let tag = taken.then(|| readable_mac(mac));
-    let Some(device) = state.devices.get_mut(&mac) else {
+    let tag = taken.then(|| key.name_tag());
+    let Some(device) = state.device_by_key_mut(key) else {
         return false;
     };
     if device.name == name && device.name_tag == tag {
@@ -1010,8 +1133,11 @@ pub struct BleState {
     prefix: String,
     dedup_retransmissions: bool,
     devices: BTreeMap<MacAddress, BleDevice>,
+    ibeacons: BTreeMap<IbeaconId, BleDevice>,
     device_paths: BTreeMap<String, MacAddress>,
+    ibeacon_paths: BTreeMap<String, IbeaconId>,
     capability_paths: BTreeMap<String, (MacAddress, BleSchema, u8)>,
+    ibeacon_capability_paths: BTreeMap<String, (IbeaconId, BleSchema, u8)>,
     allocated_paths: BTreeSet<String>,
     dropped_oversized: u64,
     dropped_undecodable: u64,
@@ -1032,8 +1158,11 @@ impl BleState {
             prefix,
             dedup_retransmissions,
             devices: BTreeMap::new(),
+            ibeacons: BTreeMap::new(),
             device_paths: BTreeMap::new(),
+            ibeacon_paths: BTreeMap::new(),
             capability_paths: BTreeMap::new(),
+            ibeacon_capability_paths: BTreeMap::new(),
             allocated_paths: BTreeSet::new(),
             dropped_oversized: 0,
             dropped_undecodable: 0,
@@ -1053,31 +1182,104 @@ impl BleState {
         self.dedup_retransmissions
     }
 
-    /// Returns every tracked device, ordered by address.
+    /// Returns every tracked MAC-keyed device, ordered by address.
+    ///
+    /// iBeacons are keyed by `(uuid, major, minor)` and returned by [`Self::ibeacons`].
     pub fn devices(&self) -> &BTreeMap<MacAddress, BleDevice> {
         &self.devices
     }
 
-    /// Returns one tracked device.
+    /// Returns one tracked MAC-keyed device.
     pub fn device(&self, mac: &MacAddress) -> Option<&BleDevice> {
         self.devices.get(mac)
     }
 
-    /// Returns the path allocated to one device.
+    /// Returns the path allocated to one tracked MAC-keyed device.
     pub fn path_for(&self, mac: &MacAddress) -> Option<&str> {
         self.devices
             .get(mac)
             .and_then(|device| device.path.as_deref())
     }
 
-    /// Returns every device path, ordered.
+    /// Returns every tracked iBeacon, ordered by `(uuid, major, minor)`.
+    pub fn ibeacons(&self) -> &BTreeMap<IbeaconId, BleDevice> {
+        &self.ibeacons
+    }
+
+    /// Returns one tracked iBeacon by its `(uuid, major, minor)` identity.
+    pub fn ibeacon(&self, id: &IbeaconId) -> Option<&BleDevice> {
+        self.ibeacons.get(id)
+    }
+
+    /// Returns the path allocated to one tracked iBeacon.
+    pub fn path_for_ibeacon(&self, id: &IbeaconId) -> Option<&str> {
+        self.ibeacons
+            .get(id)
+            .and_then(|device| device.path.as_deref())
+    }
+
+    fn total_devices(&self) -> usize {
+        self.devices.len().saturating_add(self.ibeacons.len())
+    }
+
+    fn device_by_key(&self, key: DeviceKey) -> Option<&BleDevice> {
+        match key {
+            DeviceKey::Mac(mac) => self.devices.get(&mac),
+            DeviceKey::Ibeacon(id) => self.ibeacons.get(&id),
+        }
+    }
+
+    fn device_by_key_mut(&mut self, key: DeviceKey) -> Option<&mut BleDevice> {
+        match key {
+            DeviceKey::Mac(mac) => self.devices.get_mut(&mac),
+            DeviceKey::Ibeacon(id) => self.ibeacons.get_mut(&id),
+        }
+    }
+
+    fn insert_device(&mut self, key: DeviceKey, device: BleDevice) {
+        match key {
+            DeviceKey::Mac(mac) => {
+                self.devices.insert(mac, device);
+            }
+            DeviceKey::Ibeacon(id) => {
+                self.ibeacons.insert(id, device);
+            }
+        }
+    }
+
+    fn capability_for_path(&self, path: &str) -> Option<(BleSchema, u8)> {
+        self.capability_paths
+            .get(path)
+            .map(|(_, schema, index)| (*schema, *index))
+            .or_else(|| {
+                self.ibeacon_capability_paths
+                    .get(path)
+                    .map(|(_, schema, index)| (*schema, *index))
+            })
+    }
+
+    /// Returns every MAC-keyed device path, ordered.
+    ///
+    /// iBeacon device paths are returned by [`Self::ibeacon_paths`].
     pub fn device_paths(&self) -> &BTreeMap<String, MacAddress> {
         &self.device_paths
     }
 
-    /// Returns every capability path and what it publishes, ordered.
+    /// Returns every iBeacon device path, ordered.
+    pub fn ibeacon_paths(&self) -> &BTreeMap<String, IbeaconId> {
+        &self.ibeacon_paths
+    }
+
+    /// Returns every MAC-keyed capability path and what it publishes, ordered.
+    ///
+    /// iBeacon capability paths are returned by [`Self::ibeacon_capability_paths`].
     pub fn capability_paths(&self) -> &BTreeMap<String, (MacAddress, BleSchema, u8)> {
         &self.capability_paths
+    }
+
+    /// Returns every iBeacon capability path and what it publishes, ordered.
+    pub fn ibeacon_capability_paths(&self) -> &BTreeMap<String, (IbeaconId, BleSchema, u8)> {
+        &self.ibeacon_capability_paths
     }
 
     /// Returns every path ever allocated, ordered.
@@ -1166,14 +1368,9 @@ fn unique_path(state: &BleState, base: &str) -> Option<String> {
     None
 }
 
-fn ensure_device_path(
-    state: &mut BleState,
-    mac: MacAddress,
-    label: Option<&str>,
-) -> Option<String> {
+fn ensure_device_path(state: &mut BleState, key: DeviceKey, label: Option<&str>) -> Option<String> {
     if let Some(existing) = state
-        .devices
-        .get(&mac)
+        .device_by_key(key)
         .and_then(|device| device.path.clone())
     {
         return Some(existing);
@@ -1183,12 +1380,19 @@ fn ensure_device_path(
     }
     let base = match label {
         Some(text) => slugify_segment(text),
-        None => mac_slug(mac),
+        None => key.fallback_slug(),
     };
     let path = unique_path(state, &base)?;
     state.allocated_paths.insert(path.clone());
-    state.device_paths.insert(path.clone(), mac);
-    if let Some(device) = state.devices.get_mut(&mac) {
+    match key {
+        DeviceKey::Mac(mac) => {
+            state.device_paths.insert(path.clone(), mac);
+        }
+        DeviceKey::Ibeacon(id) => {
+            state.ibeacon_paths.insert(path.clone(), id);
+        }
+    }
+    if let Some(device) = state.device_by_key_mut(key) {
         device.path = Some(path.clone());
     }
     Some(path)
@@ -1196,7 +1400,7 @@ fn ensure_device_path(
 
 fn ensure_capability_path(
     state: &mut BleState,
-    mac: MacAddress,
+    key: DeviceKey,
     device_path: &str,
     schema: BleSchema,
     index: u8,
@@ -1209,9 +1413,18 @@ fn ensure_capability_path(
         return None;
     }
     state.allocated_paths.insert(candidate.clone());
-    state
-        .capability_paths
-        .insert(candidate.clone(), (mac, schema, index));
+    match key {
+        DeviceKey::Mac(mac) => {
+            state
+                .capability_paths
+                .insert(candidate.clone(), (mac, schema, index));
+        }
+        DeviceKey::Ibeacon(id) => {
+            state
+                .ibeacon_capability_paths
+                .insert(candidate.clone(), (id, schema, index));
+        }
+    }
     Some(candidate)
 }
 
@@ -1231,17 +1444,21 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
     };
 
     let mac = advertisement.mac;
-    let is_new = !state.devices.contains_key(&mac);
-    if is_new && state.devices.len() >= MAX_DEVICES {
+    let key = match &frame {
+        DecodedFrame::Ibeacon(beacon) => DeviceKey::Ibeacon(beacon.id()),
+        _ => DeviceKey::Mac(mac),
+    };
+    let is_new = state.device_by_key(key).is_none();
+    if is_new && state.total_devices() >= MAX_DEVICES {
         state.dropped_unknown_devices = state.dropped_unknown_devices.saturating_add(1);
         return Vec::new();
     }
     if is_new {
-        state.devices.insert(mac, BleDevice::new(mac));
+        state.insert_device(key, BleDevice::new(mac));
     }
 
     let label = local_name(&advertisement.payload);
-    let Some(device_path) = ensure_device_path(state, mac, label) else {
+    let Some(device_path) = ensure_device_path(state, key, label) else {
         state.dropped_path_exhausted = state.dropped_path_exhausted.saturating_add(1);
         return Vec::new();
     };
@@ -1250,8 +1467,7 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
     let token = dedup_token(&frame);
     let already_seen = match (dedup, token) {
         (true, Some(token)) => state
-            .devices
-            .get(&mac)
+            .device_by_key(key)
             .map(|device| device.last_token == Some(token))
             .unwrap_or(false),
         _ => false,
@@ -1263,7 +1479,8 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
 
     let protocol = frame.protocol();
     let bounded = bounded_label(label);
-    if let Some(device) = state.devices.get_mut(&mac) {
+    if let Some(device) = state.device_by_key_mut(key) {
+        device.mac = mac;
         device.protocol = Some(protocol);
         if bounded.is_some() {
             device.label = bounded;
@@ -1274,10 +1491,10 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
     }
 
     let mut effects = Vec::new();
-    if name_device(state, mac) {
-        if let Some(device) = state.devices.get(&mac) {
+    if name_device(state, key) {
+        if let Some(device) = state.device_by_key(key) {
             for path in &device.mounted {
-                if let Some((_, schema, index)) = state.capability_paths.get(path).copied() {
+                if let Some((schema, index)) = state.capability_for_path(path) {
                     effects.push(BleEffect::PublishName {
                         path: path.clone(),
                         name: thing_name(device, schema, index),
@@ -1287,13 +1504,16 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
         }
     }
 
-    let readings = readings_from_frame(&frame);
+    let readings = match &frame {
+        DecodedFrame::Ibeacon(beacon) => readings_from_ibeacon(beacon, advertisement.rssi),
+        _ => readings_from_frame(&frame),
+    };
     let capabilities = facts_from_readings(&readings);
 
     for capability in capabilities {
         let Some(path) = ensure_capability_path(
             state,
-            mac,
+            key,
             &device_path,
             capability.schema,
             capability.index,
@@ -1301,7 +1521,7 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
             state.dropped_path_exhausted = state.dropped_path_exhausted.saturating_add(1);
             continue;
         };
-        let Some(device) = state.devices.get_mut(&mac) else {
+        let Some(device) = state.device_by_key_mut(key) else {
             continue;
         };
         if !device.mounted.contains(&path) {
@@ -1316,11 +1536,11 @@ fn advertisement_step(state: &mut BleState, advertisement: RawAdvertisement) -> 
             });
         }
         if let Publication::State(reading) = capability.fact.publication() {
-            let key = (capability.schema, capability.index);
-            if device.emitted.get(&key) == Some(reading) {
+            let cap_key = (capability.schema, capability.index);
+            if device.emitted.get(&cap_key) == Some(reading) {
                 continue;
             }
-            device.emitted.insert(key, reading.clone());
+            device.emitted.insert(cap_key, reading.clone());
         }
         effects.push(BleEffect::EmitFact {
             path,
@@ -1335,6 +1555,11 @@ fn forget(state: &mut BleState, path: &str) -> Vec<BleEffect> {
     // first given, and a device that renames itself cannot make the bookkeeping grow.
     if let Some((mac, schema, index)) = state.capability_paths.get(path).copied() {
         if let Some(device) = state.devices.get_mut(&mac) {
+            device.mounted.remove(path);
+            device.emitted.remove(&(schema, index));
+        }
+    } else if let Some((id, schema, index)) = state.ibeacon_capability_paths.get(path).copied() {
+        if let Some(device) = state.ibeacons.get_mut(&id) {
             device.mounted.remove(path);
             device.emitted.remove(&(schema, index));
         }
