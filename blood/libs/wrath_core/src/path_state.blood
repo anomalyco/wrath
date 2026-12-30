@@ -34,18 +34,115 @@ pub fn path_mount(mut paths: PathState, move record: ThingRecord) fails { CoreEr
     paths.by_id.insert(thing_id, move record)
 }
 
+/// Outcome of removing a single mounted path from `PathState` (ADR 0025).
+@derive(Eq, Show)
+pub enum PathUnmountOutcome {
+    AliasRemoved { record: ThingRecord }
+    PrimaryPromoted { record: ThingRecord, new_primary: ThingPath }
+    LastRemoved { record: ThingRecord }
+}
+
+/// Returns true iff `thing_id` is currently mounted and claimed by its live owner.
+pub fn path_is_claimed(paths: PathState, thing_id: ThingId) -> bool {
+    match paths.by_id.get_view(thing_id) {
+        .Some(rec) => rec.claimed && paths.by_path.get_cloned(rec.path) == Option<ThingId>.Some(thing_id)
+        .None => false
+    }
+}
+
+/// Restores a persisted owned Thing as unclaimed (`claimed = false`) before its adapter starts,
+/// without requiring its owner principal or schemas to be registered yet (ADR 0022).
+/// Mounts the primary path (failing if unowned, invalid, or already mounted) and attaches each
+/// valid non-conflicting alias, returning any aliases skipped due to collision or invalid path.
+pub fn path_restore_unclaimed(mut paths: PathState, move record: ThingRecord) -> Vec<ThingPath> fails { CoreError } {
+    if record.owner_id.len() == 0u64 {
+        fail .InvalidPrincipalId { id: "" }
+    }
+    let _ = parse_thing_path(record.path.raw)?
+    let restored = move record
+    let requested_aliases = restored.aliases.clone()
+    restored.aliases = Vec.new<ThingPath>()
+    restored.claimed = false
+    let thing_id = restored.thing_id
+    path_mount(mut paths, move restored)?
+    let skipped: Vec<ThingPath> = Vec.new<ThingPath>()
+    for alias in requested_aliases {
+        let valid = match (try parse_thing_path(alias.raw)) {
+            Result.Ok { .. } => true
+            Result.Err { .. } => false
+        }
+        if !valid || paths.by_path.contains(alias) {
+            skipped.push(alias.clone())
+        } else {
+            path_mount_alias(mut paths, thing_id, alias.clone())?
+        }
+    }
+    skipped
+}
+
+/// Returns true iff `items` already contains `target`.
+priv fn kg_schema_list_contains(items: Vec<SchemaName>, target: SchemaName) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Claims an unclaimed Thing (adopting the new schemas) or additively merges schemas onto an
+/// already-claimed Thing when `path` is its primary path and `owner_id` matches its owner.
+/// Returns `None` when `path` is not mounted. Fails `PathAlreadyMounted` when `owner_id` is
+/// empty, differs from the mounted owner, or `path` is mounted only as an alias.
+pub fn path_claim_or_refresh(
+    mut paths: PathState,
+    path: ThingPath,
+    owner_id: str,
+    schemas_emitted: Vec<SchemaName>,
+    schemas_accepted: Vec<SchemaName>,
+) -> Option<ThingId> fails { CoreError } {
+    let .Some(existing_id) = paths.by_path.get_cloned(path) else {
+        return Option<ThingId>.None
+    }
+    let .Some(rec) = paths.by_id.get_cloned(existing_id) else {
+        fail .PathAlreadyMounted { path: path.raw.clone() }
+    }
+    if owner_id.len() == 0u64 || rec.owner_id != owner_id || rec.path != path {
+        fail .PathAlreadyMounted { path: path.raw.clone() }
+    }
+    let updated = move rec
+    if !updated.claimed {
+        updated.claimed = true
+        updated.schemas_emitted = schemas_emitted.clone()
+        updated.schemas_accepted = schemas_accepted.clone()
+    } else {
+        for s in schemas_emitted {
+            if !kg_schema_list_contains(updated.schemas_emitted, s) {
+                updated.schemas_emitted.push(s.clone())
+            }
+        }
+        for s in schemas_accepted {
+            if !kg_schema_list_contains(updated.schemas_accepted, s) {
+                updated.schemas_accepted.push(s.clone())
+            }
+        }
+    }
+    paths.by_id.insert(existing_id, move updated)
+    Option<ThingId>.Some(existing_id)
+}
+
 /// Binds an additional alias path to an existing mounted thing.
 pub fn path_mount_alias(mut paths: PathState, thing_id: ThingId, alias: ThingPath) fails { CoreError } {
-    if !paths.by_id.contains(thing_id) {
+    let .Some(existing) = paths.by_id.get_cloned(thing_id) else {
+        fail .ThingNotFound { thing_id: thing_id }
+    }
+    if paths.by_path.get_cloned(existing.path) != Option<ThingId>.Some(thing_id) {
         fail .ThingNotFound { thing_id: thing_id }
     }
     if paths.by_path.contains(alias) {
         fail .PathAlreadyMounted { path: alias.raw.clone() }
     }
-    let .Some(rec) = paths.by_id.remove(thing_id) else {
-        fail .ThingNotFound { thing_id: thing_id }
-    }
-    let updated = move rec
+    let updated = move existing
     let alias_key = alias.clone()
     let alias_item = alias.clone()
     updated.aliases.push(move alias_item)
@@ -54,6 +151,7 @@ pub fn path_mount_alias(mut paths: PathState, thing_id: ThingId, alias: ThingPat
 }
 
 /// Moves a mounted thing's primary path (or alias) from old_path to new_path.
+/// Renamed aliases are appended to the end of `aliases` to preserve insertion-order promotion.
 pub fn path_rename(mut paths: PathState, old_path: ThingPath, new_path: ThingPath) fails { CoreError } {
     let .Some(thing_id) = paths.by_path.get_cloned(old_path) else {
         fail .PathNotFound { path: old_path.raw.clone() }
@@ -69,14 +167,18 @@ pub fn path_rename(mut paths: PathState, old_path: ThingPath, new_path: ThingPat
         updated.path = new_path.clone()
     } else {
         let next_aliases: Vec<ThingPath> = Vec.new<ThingPath>()
+        let found_alias = false
         for alias in updated.aliases {
             if alias == old_path {
-                let replacement = new_path.clone()
-                next_aliases.push(move replacement)
+                found_alias = true
             } else {
                 let kept = alias.clone()
                 next_aliases.push(move kept)
             }
+        }
+        if found_alias {
+            let replacement = new_path.clone()
+            next_aliases.push(move replacement)
         }
         updated.aliases = move next_aliases
     }
@@ -84,6 +186,45 @@ pub fn path_rename(mut paths: PathState, old_path: ThingPath, new_path: ThingPat
     let new_key = new_path.clone()
     paths.by_path.insert(move new_key, thing_id)
     paths.by_id.insert(thing_id, move updated)
+}
+
+/// Removes a single mounted path (primary or alias) without dropping remaining mounts (ADR 0025).
+/// When the primary path is removed and aliases remain, promotes the earliest-inserted alias.
+/// Removes the Thing from `by_id` only when its last mount is removed.
+pub fn path_unmount_path(mut paths: PathState, path: ThingPath) -> PathUnmountOutcome fails { CoreError } {
+    let .Some(thing_id) = paths.by_path.get_cloned(path) else {
+        fail .PathNotFound { path: path.raw.clone() }
+    }
+    let .Some(rec) = paths.by_id.remove(thing_id) else {
+        fail .ThingNotFound { thing_id: thing_id }
+    }
+    let _ = paths.by_path.remove(path)
+    let updated = move rec
+    if updated.path == path {
+        if updated.aliases.len() == 0u64 {
+            return PathUnmountOutcome.LastRemoved { record: move updated }
+        }
+        let new_primary = updated.aliases[0u64].clone()
+        let rest: Vec<ThingPath> = Vec.with_capacity<ThingPath>(updated.aliases.len() - 1u64)
+        for i in 1u64..updated.aliases.len() {
+            rest.push(updated.aliases[i].clone())
+        }
+        updated.path = new_primary.clone()
+        updated.aliases = move rest
+        let snap = updated.clone()
+        paths.by_id.insert(thing_id, move updated)
+        return PathUnmountOutcome.PrimaryPromoted { record: move snap, new_primary: move new_primary }
+    }
+    let kept: Vec<ThingPath> = Vec.new<ThingPath>()
+    for alias in updated.aliases {
+        if alias != path {
+            kept.push(alias.clone())
+        }
+    }
+    updated.aliases = move kept
+    let snap = updated.clone()
+    paths.by_id.insert(thing_id, move updated)
+    PathUnmountOutcome.AliasRemoved { record: move snap }
 }
 
 /// Removes a record's primary path and all aliases from by_path.
@@ -105,6 +246,29 @@ pub fn path_unmount(mut paths: PathState, path: ThingPath) -> ThingRecord fails 
     kg_remove_record_paths(mut paths.by_path, record)
     let _ = paths.by_path.remove(path)
     record
+}
+
+/// Clears `claimed` on every mounted Thing owned by `owner_id`, returning the count updated.
+pub fn path_clear_claims_for_owner(mut paths: PathState, owner_id: str) -> u64 {
+    if owner_id.len() == 0u64 {
+        return 0u64
+    }
+    let owned_ids: Vec<ThingId> = Vec.new<ThingId>()
+    paths.by_id.for_each(|tid: ThingId, rec: ThingRecord| {
+        if rec.owner_id == owner_id && rec.claimed {
+            owned_ids.push(tid)
+        }
+    })
+    let cleared: u64 = 0u64
+    for tid in owned_ids {
+        if paths.by_id.get_cloned(tid) is .Some(rec) {
+            let updated = move rec
+            updated.claimed = false
+            paths.by_id.insert(tid, move updated)
+            cleared += 1u64
+        }
+    }
+    cleared
 }
 
 /// Unmounts all things owned by owner_id and returns their removed records sorted by primary path.

@@ -34,6 +34,7 @@ priv fn dm_record_adapter_error(
 
 /// Upserts a named one-shot timer `(adapter_id, timer_id, due_ns)` into `state.scheduled_timers`.
 priv fn dm_upsert_adapter_timer(mut state: DaemonState, adapter_id: str, timer_id: str, due_ns: i64) {
+    let cur_gen = dm_adapter_launch_gen(state, adapter_id)
     let empty: Vec<DmAdapterTimer> = Vec.new<DmAdapterTimer>()
     let prev = std.mem.replace<Vec<DmAdapterTimer>>(mut state.scheduled_timers, move empty)
     let next: Vec<DmAdapterTimer> = Vec.with_capacity<DmAdapterTimer>(prev.len() + 1u64)
@@ -46,6 +47,7 @@ priv fn dm_upsert_adapter_timer(mut state: DaemonState, adapter_id: str, timer_i
                     adapter_id: adapter_id.clone()
                     timer_id: timer_id.clone()
                     due_ns: due_ns
+                    launch_gen: cur_gen
                 })
                 replaced = true
             }
@@ -54,6 +56,7 @@ priv fn dm_upsert_adapter_timer(mut state: DaemonState, adapter_id: str, timer_i
                 adapter_id: t.adapter_id.clone()
                 timer_id: t.timer_id.clone()
                 due_ns: t.due_ns
+                launch_gen: t.launch_gen
             })
         }
     }
@@ -62,6 +65,7 @@ priv fn dm_upsert_adapter_timer(mut state: DaemonState, adapter_id: str, timer_i
             adapter_id: adapter_id.clone()
             timer_id: timer_id.clone()
             due_ns: due_ns
+            launch_gen: cur_gen
         })
     }
     state.scheduled_timers = move next
@@ -228,10 +232,18 @@ priv fn dm_tick_due_named_timers(
             adapter_id: t.adapter_id.clone()
             timer_id: t.timer_id.clone()
             due_ns: t.due_ns
+            launch_gen: t.launch_gen
+        }
+        let gen_ok: bool = match dm_find_adapter_index(state, t.adapter_id) {
+            .Some(idx) => t.launch_gen == 0u64 || state.adapters[idx].launch_gen == t.launch_gen
+            .None => false
+        }
+        if !gen_ok {
+            continue
         }
         if is_enabled && t.due_ns <= now_ns {
             due_timers.push(move copy_t)
-        } else if dm_find_adapter_index(state, t.adapter_id) is .Some(_) {
+        } else {
             keep_timers.push(move copy_t)
         }
     }
@@ -240,7 +252,7 @@ priv fn dm_tick_due_named_timers(
     for i in 0u64..due_timers.len() {
         let dt = due_timers[i]
         if dm_find_adapter_index(state, dt.adapter_id) is .Some(idx) {
-            if state.adapters[idx].enabled {
+            if state.adapters[idx].enabled && (dt.launch_gen == 0u64 || state.adapters[idx].launch_gen == dt.launch_gen) {
                 ticked += 1u64
                 dm_step_single_adapter_tick(
                     mut state,
@@ -392,12 +404,26 @@ priv fn dm_dispatch_pending_queues(mut state: DaemonState, now_ns: i64)
     }
     for i in 0u64..cmds.len() {
         let cmd = cmds[i]
+        let is_unclaimed = dm_is_path_unclaimed(state, cmd.path)
         let is_disabled = dm_is_adapter_disabled(state, cmd.adapter_id)
         let is_missing = dm_find_adapter_index(state, cmd.adapter_id) is .None && dm_js_find_index(state, cmd.adapter_id) is .None
-        if is_disabled || is_missing {
-            let err_code = if is_disabled { "adapter_disabled" } else { "adapter_not_running" }
-            let miss_msg = if is_disabled {
+        let is_stale_gen = cmd.launch_gen != 0u64 && dm_adapter_launch_gen(state, cmd.adapter_id) != cmd.launch_gen
+        if is_unclaimed || is_disabled || is_missing || is_stale_gen {
+            let err_code = if is_unclaimed {
+                "no_route"
+            } else if is_disabled {
+                "adapter_disabled"
+            } else if is_stale_gen {
+                "adapter_restarted"
+            } else {
+                "adapter_not_running"
+            }
+            let miss_msg = if is_unclaimed {
+                "device '${cmd.path}' is unclaimed"
+            } else if is_disabled {
                 "adapter '${cmd.adapter_id}' is disabled"
+            } else if is_stale_gen {
+                "adapter '${cmd.adapter_id}' restarted before command delivery"
             } else {
                 "adapter '${cmd.adapter_id}' is not running"
             }
@@ -536,13 +562,13 @@ priv fn dm_dispatch_hap_writes(
                 if w.is_critical && !state.homekit.allow_critical_control {
                     let target_ok = match state.api.kernel.paths.by_path.get_cloned(tp.clone()) {
                         .Some(tid) => match state.api.kernel.paths.by_id.get_cloned(tid) {
-                            .Some(rec) => !dm_is_adapter_disabled(state, rec.owner_id)
+                            .Some(rec) => rec.claimed && !dm_is_adapter_disabled(state, rec.owner_id)
                             .None => false
                         }
                         .None => false
                     }
                     if !target_ok || dm_is_principal_token_revoked(state.api, "wrathd:homekit") {
-                        dm_push_log(mut state, "warn", "homekit", "critical HAP approval skipped for ${w.path}: target missing/disabled or requester revoked")
+                        dm_push_log(mut state, "warn", "homekit", "critical HAP approval skipped for ${w.path}: target missing/unclaimed/disabled or requester revoked")
                         continue
                     }
                     let app_in = wrath_core.KernelInput.RequestApproval {
@@ -603,6 +629,10 @@ priv fn dm_dispatch_hap_writes(
                         Result.Err { error } => {
                             let detail = std.text.show(error)
                             if std.text.contains(detail, "ApprovalRequired") {
+                                if dm_is_path_unclaimed(state, w.path) {
+                                    dm_push_log(mut state, "warn", "homekit", "HAP approval skipped for ${w.path} (${w.trait_tag}): target is unclaimed")
+                                    continue
+                                }
                                 dm_push_log(mut state, "warn", "homekit", "HAP write to ${w.path} (${w.trait_tag}) requires approval")
                                 let app_in = wrath_core.KernelInput.RequestApproval {
                                     actor_id: "wrathd:homekit"

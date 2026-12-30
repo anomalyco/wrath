@@ -868,46 +868,90 @@ priv fn dm_js_all_instances_disabled(state: DaemonState, plugin_id: str) -> bool
     true
 }
 
-/// Returns the trailing path segment of `dev_id` (after the last `'/'`), or `dev_id` if flat.
-priv fn dm_js_device_id_tail(dev_id: str) -> str {
-    let start: u64 = 0u64
-    for i in 0u64..dev_id.len() {
-        if dev_id.byte(i) == '/' {
-            start = i + 1u64
+/// Returns true iff `mounted_devices` tracks `dev_id` directly or resolves to `target_tid` (so
+/// aliases of a tracked Thing, including promoted paths outside `/<plugin_id>/`, stay bound to
+/// their owning row).
+priv fn dm_js_instance_owns_device(
+    state: DaemonState,
+    plugin_id: str,
+    mounted_devices: Vec<str>,
+    dev_id: str,
+    target_tid: Option<wrath_core.ThingId>,
+) -> bool {
+    if dm_vec_contains_str(mounted_devices, dev_id) {
+        return true
+    }
+    let .Some(want_tid) = target_tid else { return false }
+    for i in 0u64..mounted_devices.len() {
+        if dm_js_resolve_device_tid(state, plugin_id, mounted_devices[i]) == Option<wrath_core.ThingId>.Some(want_tid) {
+            return true
         }
     }
-    dev_id[start..dev_id.len()].clone()
+    false
 }
 
 /// Selects the active `state.js_plugins` index that owns `dev_id` for `plugin_id`, preferring an
-/// instance that mounted `dev_id`, then matching `instance_key`, then the first active instance.
+/// instance that mounted `dev_id` (or its live `ThingId`), then matching the exact `instance_key`
+/// (never a trailing path segment, so a promoted alias cannot route to a sibling). Rejects
+/// unclaimed Things and falls back to the first active instance only for single-row plugins.
 priv fn dm_js_find_command_index(state: DaemonState, plugin_id: str, dev_id: str) -> Option<u64> {
     let cid = dm_canonical_integration_id(plugin_id)
+    let target_tid: Option<wrath_core.ThingId> = match dm_js_resolve_device_tid(state, plugin_id, dev_id) {
+        .Some(tid) => Option<wrath_core.ThingId>.Some(tid)
+        .None => if cid != plugin_id { dm_js_resolve_device_tid(state, cid, dev_id) } else { Option<wrath_core.ThingId>.None }
+    }
+    if target_tid is .Some(tid) {
+        if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+            if !rec.claimed {
+                return Option<u64>.None
+            }
+        }
+    }
     let first_active: Option<u64> = Option<u64>.None
+    let is_multi = false
+    let owned_by_disabled = false
+    let matching_count: u64 = 0u64
     for i in 0u64..state.js_plugins.len() {
         let pid = state.js_plugins[i].instance.plugin_id
-        if (pid != plugin_id && pid != cid) || state.js_plugins[i].disabled {
+        if pid != plugin_id && pid != cid {
+            continue
+        }
+        matching_count += 1u64
+        if state.js_plugins[i].multi_row {
+            is_multi = true
+        }
+        let owns = dm_js_instance_owns_device(state, pid, state.js_plugins[i].mounted_devices, dev_id, target_tid)
+        if state.js_plugins[i].disabled {
+            if owns {
+                owned_by_disabled = true
+            }
             continue
         }
         if first_active is Option.None {
             first_active = Option<u64>.Some(i)
         }
-        if dm_vec_contains_str(state.js_plugins[i].mounted_devices, dev_id) {
+        if owns {
             return Option<u64>.Some(i)
         }
     }
-    let tail = dm_js_device_id_tail(dev_id)
+    if owned_by_disabled {
+        return Option<u64>.None
+    }
     let want_full = "${cid}#${dev_id}"
-    let want_tail = "${cid}#${tail}"
     for i in 0u64..state.js_plugins.len() {
         let pid = state.js_plugins[i].instance.plugin_id
         if (pid != plugin_id && pid != cid) || state.js_plugins[i].disabled {
             continue
         }
-        let ik = state.js_plugins[i].instance_key
-        if ik == want_full || ik == want_tail {
+        if (target_tid is .Some(_)) && state.js_plugins[i].mounted_devices.len() > 0u64 {
+            continue
+        }
+        if state.js_plugins[i].instance_key == want_full {
             return Option<u64>.Some(i)
         }
+    }
+    if is_multi || matching_count > 1u64 {
+        return Option<u64>.None
     }
     first_active
 }
@@ -1127,10 +1171,12 @@ priv fn dm_js_prune_disabled_plugins(mut state: DaemonState)
         }
         dm_js_dispose_plugin_vm(mut plug)
         if last_one {
-            let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, pid)
+            dm_teardown_adapter_access(mut state, pid, 0i64)
             if pid == DM_CAMERA_PLUGIN_ID {
                 dm_js_clear_camera_broker_rules(mut state)
             }
+        } else {
+            dm_js_clear_instance_claims(mut state, pid, plug.mounted_devices)
         }
     }
 }
@@ -1260,12 +1306,16 @@ priv fn dm_js_start_planned_instances(
         let row_default_tls = base_default_tls
         let row_default_port = base_default_port
         let row_egress = dm_js_clone_egress_policy(base_egress)
-        dm_js_apply_adopted_transport(move adopted_opt, mut inst, mut row_transport, mut row_default_tls, mut row_default_port, mut row_egress)
+        let row_tls_policy = dm_js_base_tls_policy(spec, base_rules, base_transport)
+        dm_js_apply_adopted_transport(move adopted_opt, mut inst, mut row_transport, mut row_default_tls, mut row_default_port, mut row_egress, mut row_tls_policy)
         started.push(DmJsPlugin {
             instance: move inst
             transport: row_transport
             default_tls: row_default_tls
             default_port: row_default_port
+            tls_policy: move row_tls_policy
+            discovery_targets: spec.discovery_targets.clone()
+            has_secret_fields: dm_js_spec_has_secret_fields(spec)
             http_base_url: move http_base_url
             http_headers_json: move http_headers_json
             http_query_json: move http_query_json

@@ -1667,3 +1667,169 @@ test "em_test_ha_bridge_states_first_hidden_reuse_retires_stale_binding" {
     let c_mv = em_t_step("ha_bridge", mv2.state_json, em_t_cmd("cm", "/ha/lock_a", "lock@1", "{\"state\":\"unlocked\"}"))?
     assert std.text.contains(em_t_first_ws(c_mv.effects)?, "\"entity_id\":\"lock.c\"")
 }
+
+test "em_test_matter_thermostat_alias_conflict_and_bounds" {
+    let t0: wrath_adapters.AdapterOutput = emat_init(r#"{"host":"10.0.0.5","port":5580}"#)?
+    let t1: wrath_adapters.AdapterOutput = emat_step(t0.state_json, em_t_ws(r#"{"fabric_id":7,"schema_version":11,"sdk_version":"1.3"}"#))?
+    let nodes: str = r#"{"message_id":"1","result":[{"node_id":10,"available":true,"attributes":{"0/40/5":"Hall","4/513/28":3,"4/513/0":2300,"4/513/17":2400,"4/513/18":2000}}]}"#
+    let t2: wrath_adapters.AdapterOutput = emat_step(t1.state_json, em_t_ws(nodes))?
+
+    // Matching canonical + alias pairs and mode succeed.
+    let ok_pair: wrath_adapters.AdapterOutput = emat_step(
+        t2.state_json,
+        em_t_cmd("mp1", "/matter/node/10/ep/4", "thermostat.request@1", r#"{"mode":"auto","heat_setpoint_celsius":19.0,"heat_celsius":19.0,"cool_setpoint_celsius":24.0,"cool_celsius":24.0}"#),
+    )?
+    assert em_w18_has_ws(ok_pair.effects, "4/513/28", r#""value":1"#)
+    assert em_w18_has_ws(ok_pair.effects, "4/513/18", "1900")
+    assert em_w18_has_ws(ok_pair.effects, "4/513/17", "2400")
+
+    // Null alias is ignored; matching target + cool in cached cool mode succeeds; bounds -50..=100 succeed.
+    let ok_null: wrath_adapters.AdapterOutput = emat_step(
+        t2.state_json,
+        em_t_cmd("mp2", "/matter/node/10/ep/4", "thermostat@1", r#"{"heat_setpoint_celsius":19.5,"heat_celsius":null}"#),
+    )?
+    assert em_w18_has_ws(ok_null.effects, "4/513/18", "1950")
+    let ok_tgt: wrath_adapters.AdapterOutput = emat_step(
+        t2.state_json,
+        em_t_cmd("mp3", "/matter/node/10/ep/4", "thermostat@1", r#"{"target_celsius":21.0,"cool_setpoint_celsius":21.0}"#),
+    )?
+    assert em_w18_has_ws(ok_tgt.effects, "4/513/17", "2100")
+    let ok_edge: wrath_adapters.AdapterOutput = emat_step(
+        t2.state_json,
+        em_t_cmd("mp4", "/matter/node/10/ep/4", "thermostat@1", r#"{"heat_celsius":-50.0,"cool_celsius":100.0}"#),
+    )?
+    assert em_w18_has_ws(ok_edge.effects, "4/513/18", "-5000")
+    assert em_w18_has_ws(ok_edge.effects, "4/513/17", "10000")
+
+    // Conflicting, out-of-range, non-finite, non-numeric, and empty payloads fail BEFORE writing mode.
+    let bad: Vec<str> = [
+        r#"{"mode":"heat","heat_setpoint_celsius":19.0,"heat_celsius":20.0}"#,
+        r#"{"mode":"heat","cool_setpoint_celsius":24.0,"cool_celsius":24.5}"#,
+        r#"{"mode":"heat","target_celsius":21.0,"heat_setpoint_celsius":22.0}"#,
+        r#"{"mode":"cool","target_celsius":21.0,"cool_celsius":22.0}"#,
+        r#"{"mode":"heat","heat_celsius":100.5}"#,
+        r#"{"mode":"cool","cool_setpoint_celsius":-50.5}"#,
+        r#"{"mode":"heat","target_celsius":1e309}"#,
+        r#"{"mode":"heat","heat_celsius":"warm"}"#,
+        r#"{}"#,
+    ]
+    for i in 0u64..bad.len() {
+        let st: EmatState = emat_decode_state(t2.state_json)?
+        let fx: Vec<wrath_adapters.AdapterEffect> = []
+        let res: Result<(), wrath_adapters.AdapterError> = try emat_handle_command(
+            mut st,
+            mut fx,
+            "mb",
+            "/matter/node/10/ep/4",
+            "thermostat@1",
+            bad[i],
+        )
+        assert res is Result.Err { error: wrath_adapters.AdapterError.InvalidCommand { .. } }
+        assert fx.len() == 0u64
+        assert std.json.encode(st) == t2.state_json
+    }
+
+    // Direct non-finite checks on the shared setpoint resolver.
+    let no_f: Option<f64> = Option<f64>.None
+    assert (try em_resolve_thermo_setpoint("heat_setpoint_celsius", .Some(std.f64.NAN), "heat_celsius", .Some(std.f64.NAN))) is Result.Err { error: wrath_adapters.AdapterError.InvalidCommand { .. } }
+    assert (try em_resolve_thermo_setpoint("heat_setpoint_celsius", .Some(19.0f64), "heat_celsius", .Some(std.f64.NAN))) is Result.Err { error: wrath_adapters.AdapterError.InvalidCommand { .. } }
+    assert (try em_resolve_thermo_setpoint("heat_setpoint_celsius", .Some(std.f64.INFINITY), "heat_celsius", .Some(std.f64.INFINITY))) is Result.Err { error: wrath_adapters.AdapterError.InvalidCommand { .. } }
+    assert (try em_resolve_thermo_setpoint("heat_setpoint_celsius", no_f, "heat_celsius", .Some(std.f64.NEG_INFINITY))) is Result.Err { error: wrath_adapters.AdapterError.InvalidCommand { .. } }
+}
+
+test "em_test_z2m_thermostat_validation_and_fallback" {
+    // Mode normalization and equal duplicate aliases succeed.
+    let c_norm: std.json.Value = std.json.Value.parse(em_z2m_cmd("thermostat@1", std.json.Value.parse(r#"{"mode":"cooling","cool_setpoint_celsius":23.0,"cool_celsius":23.0,"target_celsius":23.0}"#)?, "")?)?
+    assert c_norm.get("system_mode")?.as_str() == .Some("cool")
+    assert em_t_close(c_norm.get("current_cooling_setpoint")?.as_f64() ?? -1.0f64, 23.0f64)
+    let c_fan: std.json.Value = std.json.Value.parse(em_z2m_cmd("thermostat.request@1", std.json.Value.parse(r#"{"mode":"fan only"}"#)?, "")?)?
+    assert c_fan.get("system_mode")?.as_str() == .Some("fan_only")
+
+    // Invalid mode, conflicting aliases/target, out-of-range, and empty requests fail.
+    let bad: Vec<str> = [
+        r#"{"mode":"bogus"}"#,
+        r#"{"heat_setpoint_celsius":19.0,"heat_celsius":19.5}"#,
+        r#"{"cool_setpoint_celsius":24.0,"cool_celsius":25.0}"#,
+        r#"{"target_celsius":21.0,"target_c":22.0}"#,
+        r#"{"mode":"heat","heat_setpoint_celsius":20.0,"target_celsius":21.0}"#,
+        r#"{"mode":"cool","cool_celsius":23.0,"target_celsius":24.0}"#,
+        r#"{"target_celsius":60.5}"#,
+        r#"{"target_celsius":-50.5}"#,
+        r#"{}"#,
+    ]
+    for i in 0u64..bad.len() {
+        let doc: std.json.Value = std.json.Value.parse(bad[i])?
+        let res: Result<str, wrath_adapters.AdapterError> = try em_z2m_cmd("thermostat@1", doc, "")
+        assert res is Result.Err { error: wrath_adapters.AdapterError.InvalidCommand { .. } }
+    }
+
+    // Inbound state falls back to the opposite setpoint when the preferred side has never been reported.
+    let inv: str = r#"[{"type":"Router","friendly_name":"T1","ieee_address":"0x5555","definition":{"exposes":[{"type":"climate"}]}},{"type":"Router","friendly_name":"T2","ieee_address":"0x6666","definition":{"exposes":[{"type":"climate"}]}}]"#
+    let s0 = em_t_step("zigbee2mqtt", "{}", em_t_mqtt("zigbee2mqtt/bridge/devices", inv))?
+    let s1 = em_t_step("zigbee2mqtt", s0.state_json, em_t_mqtt("zigbee2mqtt/T1", r#"{"system_mode":"cool","current_heating_setpoint":19.0}"#))?
+    let f1: std.json.Value = std.json.Value.parse(em_t_find_fact(s1.effects, "/zigbee/t1", "thermostat@1") ?? "")?
+    assert f1.get("mode")?.as_str() == .Some("cool")
+    assert em_t_close(f1.get("target_celsius")?.as_f64() ?? -1.0f64, 19.0f64)
+    let s2 = em_t_step("zigbee2mqtt", s1.state_json, em_t_mqtt("zigbee2mqtt/T2", r#"{"system_mode":"heat","occupied_cooling_setpoint":23.5}"#))?
+    let f2: std.json.Value = std.json.Value.parse(em_t_find_fact(s2.effects, "/zigbee/t2", "thermostat@1") ?? "")?
+    assert f2.get("mode")?.as_str() == .Some("heat")
+    assert em_t_close(f2.get("target_celsius")?.as_f64() ?? -1.0f64, 23.5f64)
+}
+
+test "em_test_z2m_thermostat_inbound_mode_normalization" {
+    let inv: str = r#"[{"type":"Router","friendly_name":"Thermostat","ieee_address":"0x7777","definition":{"exposes":[{"type":"climate"}]}}]"#
+    let o0 = em_t_step("zigbee2mqtt", "{}", em_t_mqtt("zigbee2mqtt/bridge/devices", inv))?
+
+    // Inbound "cooling" with both setpoints selects cooling, caches "cool", and routes target-only writes to cooling.
+    let o1 = em_t_step("zigbee2mqtt", o0.state_json, em_t_mqtt("zigbee2mqtt/Thermostat", r#"{"system_mode":"  Cooling ","current_cooling_setpoint":24.0,"current_heating_setpoint":18.0}"#))?
+    let f1: std.json.Value = std.json.Value.parse(em_t_find_fact(o1.effects, "/zigbee/thermostat", "thermostat@1") ?? "")?
+    assert f1.get("mode")?.as_str() == .Some("cool")
+    assert em_t_close(f1.get("target_celsius")?.as_f64() ?? -1.0f64, 24.0f64)
+    let c1 = em_t_step("zigbee2mqtt", o1.state_json, em_t_cmd("tc1", "/zigbee/thermostat", "thermostat@1", r#"{"target_celsius":22.5}"#))?
+    let p1: std.json.Value = std.json.Value.parse(em_t_first_pub(c1.effects)?)?
+    assert em_t_close(p1.get("current_cooling_setpoint")?.as_f64() ?? -1.0f64, 22.5f64)
+    assert em_get(p1, "current_heating_setpoint") is .None
+    let ign_h = em_t_step("zigbee2mqtt", c1.state_json, em_t_mqtt("zigbee2mqtt/Thermostat", r#"{"current_heating_setpoint":17.0}"#))?
+    assert em_t_find_fact(ign_h.effects, "/zigbee/thermostat", "thermostat@1") is .None
+
+    // Unrecognized inbound system_mode is ignored without clobbering the cached mode.
+    let ign_m = em_t_step("zigbee2mqtt", c1.state_json, em_t_mqtt("zigbee2mqtt/Thermostat", r#"{"system_mode":"bogus"}"#))?
+    assert em_t_find_fact(ign_m.effects, "/zigbee/thermostat", "thermostat@1") is .None
+    let c1b = em_t_step("zigbee2mqtt", ign_m.state_json, em_t_cmd("tc1b", "/zigbee/thermostat", "thermostat@1", r#"{"target_celsius":23.0}"#))?
+    let p1b: std.json.Value = std.json.Value.parse(em_t_first_pub(c1b.effects)?)?
+    assert em_t_close(p1b.get("current_cooling_setpoint")?.as_f64() ?? -1.0f64, 23.0f64)
+    assert em_get(p1b, "current_heating_setpoint") is .None
+
+    // Inbound "heating" with both setpoints selects heating, caches "heat", and routes target-only writes to heating.
+    let o2 = em_t_step("zigbee2mqtt", c1b.state_json, em_t_mqtt("zigbee2mqtt/Thermostat", r#"{"system_mode":"heating","current_cooling_setpoint":24.0,"current_heating_setpoint":18.5}"#))?
+    let f2: std.json.Value = std.json.Value.parse(em_t_find_fact(o2.effects, "/zigbee/thermostat", "thermostat@1") ?? "")?
+    assert f2.get("mode")?.as_str() == .Some("heat")
+    assert em_t_close(f2.get("target_celsius")?.as_f64() ?? -1.0f64, 18.5f64)
+    let c2 = em_t_step("zigbee2mqtt", o2.state_json, em_t_cmd("tc2", "/zigbee/thermostat", "thermostat@1", r#"{"target_celsius":19.5}"#))?
+    let p2: std.json.Value = std.json.Value.parse(em_t_first_pub(c2.effects)?)?
+    assert em_t_close(p2.get("current_heating_setpoint")?.as_f64() ?? -1.0f64, 19.5f64)
+    assert em_get(p2, "current_cooling_setpoint") is .None
+    let ign_c = em_t_step("zigbee2mqtt", c2.state_json, em_t_mqtt("zigbee2mqtt/Thermostat", r#"{"current_cooling_setpoint":26.0}"#))?
+    assert em_t_find_fact(ign_c.effects, "/zigbee/thermostat", "thermostat@1") is .None
+
+    // Inbound "fan only" normalizes to "fan_only".
+    let o3 = em_t_step("zigbee2mqtt", c2.state_json, em_t_mqtt("zigbee2mqtt/Thermostat", r#"{"system_mode":"fan only"}"#))?
+    let f3: std.json.Value = std.json.Value.parse(em_t_find_fact(o3.effects, "/zigbee/thermostat", "thermostat@1") ?? "")?
+    assert f3.get("mode")?.as_str() == .Some("fan_only")
+
+    // Outbound "heating"/"cooling" and legacy unnormalized cached prev_mode both route to the matching side.
+    let oh: std.json.Value = std.json.Value.parse(em_z2m_cmd("thermostat@1", std.json.Value.parse(r#"{"mode":"heating","target_celsius":20.0}"#)?, "cool")?)?
+    assert oh.get("system_mode")?.as_str() == .Some("heat")
+    assert em_t_close(oh.get("current_heating_setpoint")?.as_f64() ?? -1.0f64, 20.0f64)
+    assert em_get(oh, "current_cooling_setpoint") is .None
+    let oc: std.json.Value = std.json.Value.parse(em_z2m_cmd("thermostat@1", std.json.Value.parse(r#"{"mode":"cooling","target_celsius":23.5}"#)?, "heat")?)?
+    assert oc.get("system_mode")?.as_str() == .Some("cool")
+    assert em_t_close(oc.get("current_cooling_setpoint")?.as_f64() ?? -1.0f64, 23.5f64)
+    assert em_get(oc, "current_heating_setpoint") is .None
+    let prev_c: std.json.Value = std.json.Value.parse(em_z2m_cmd("thermostat@1", std.json.Value.parse(r#"{"target_celsius":21.5}"#)?, "cooling")?)?
+    assert em_t_close(prev_c.get("current_cooling_setpoint")?.as_f64() ?? -1.0f64, 21.5f64)
+    assert em_get(prev_c, "current_heating_setpoint") is .None
+    let prev_h: std.json.Value = std.json.Value.parse(em_z2m_cmd("thermostat@1", std.json.Value.parse(r#"{"target_celsius":20.5}"#)?, "heating")?)?
+    assert em_t_close(prev_h.get("current_heating_setpoint")?.as_f64() ?? -1.0f64, 20.5f64)
+    assert em_get(prev_h, "current_cooling_setpoint") is .None
+}
