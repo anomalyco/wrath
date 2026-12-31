@@ -959,21 +959,25 @@ priv fn st_sql_promote_thing_mount_inner(
     updated_at: str,
     migrate_identity: bool,
 ) needs { wrath_hw.WrathHwSys } fails { StoreError } {
-    if old_primary_path != new_primary_path {
+    let save_promoted: bool = (owner is .Some(_)) && is_device_mount_path(new_primary_path)
+    let remove_evicted: bool = is_device_mount_path(old_primary_path) && (!save_promoted || old_primary_path != new_primary_path)
+    if save_promoted {
+        sql_state_upsert_thing_mount(
+            mut db,
+            new_primary_path,
+            thing_uuid,
+            generation,
+            aliases,
+            schemas_emitted,
+            schemas_accepted,
+            owner,
+            created_at,
+            updated_at,
+        )?
+    }
+    if remove_evicted {
         let _ = sql_state_delete_thing_mount(mut db, old_primary_path)?
     }
-    sql_state_upsert_thing_mount(
-        mut db,
-        new_primary_path,
-        thing_uuid,
-        generation,
-        aliases,
-        schemas_emitted,
-        schemas_accepted,
-        owner,
-        created_at,
-        updated_at,
-    )?
     if migrate_identity && old_primary_path != new_primary_path {
         let w: std.json.Writer = std.json.Writer.new()
         w.begin_array()
@@ -1043,6 +1047,137 @@ pub fn sql_state_promote_thing_mount(
         }
         Result.Err { error } => {
             let _ = try st_sql_exec(mut db, "ROLLBACK;", "state promote thing_mount rollback")
+            fail error
+        }
+    }
+}
+
+/// Executes the body of `sql_state_evict_thing_path` inside an active SQLite transaction.
+/// Removes the mount row before the identity row (ADR 0024).
+priv fn st_sql_evict_thing_path_inner(mut db: wrath_hw.SqliteDb, path: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    let removed_mount: bool = if is_device_mount_path(path) {
+        sql_state_delete_thing_mount(mut db, path)?
+    } else {
+        false
+    }
+    let removed_id: bool = sql_state_delete_thing_identity(mut db, path)?
+    removed_mount || removed_id
+}
+
+/// Atomically deletes any saved `thing_mounts` row (for device paths) and `thing_identities` row
+/// at `path` inside one SQLite `BEGIN IMMEDIATE` transaction (ADR 0024). Rolls back on any error
+/// and returns `true` iff either row existed.
+pub fn sql_state_evict_thing_path(mut db: wrath_hw.SqliteDb, path: str) -> bool
+    needs { wrath_hw.WrathHwSys }
+    fails { StoreError }
+{
+    st_sql_require_nonempty(path, "thing_identities.path")?
+    st_sql_exec(mut db, "BEGIN IMMEDIATE;", "state evict thing_path begin")?
+    let step_res: Result<bool, StoreError> = try st_sql_evict_thing_path_inner(mut db, path)
+    match step_res {
+        Result.Ok { value } => {
+            let commit_res: Result<(), StoreError> = try st_sql_exec(mut db, "COMMIT;", "state evict thing_path commit")
+            if commit_res is Result.Err { error } {
+                let _ = try st_sql_exec(mut db, "ROLLBACK;", "state evict thing_path rollback")
+                fail error
+            }
+            value
+        }
+        Result.Err { error } => {
+            let _ = try st_sql_exec(mut db, "ROLLBACK;", "state evict thing_path rollback")
+            fail error
+        }
+    }
+}
+
+/// Executes the body of `sql_state_evict_thing_alias` inside an active SQLite transaction.
+priv fn st_sql_evict_thing_alias_inner(
+    mut db: wrath_hw.SqliteDb,
+    evicted_alias: str,
+    primary_path: str,
+    thing_uuid: str,
+    generation: u64,
+    aliases: Vec<str>,
+    schemas_emitted: Vec<str>,
+    schemas_accepted: Vec<str>,
+    owner: Option<str>,
+    created_at: str,
+    updated_at: str,
+    delete_alias_identity: bool,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    if (owner is .Some(_)) && is_device_mount_path(primary_path) {
+        sql_state_upsert_thing_mount(
+            mut db,
+            primary_path,
+            thing_uuid,
+            generation,
+            aliases,
+            schemas_emitted,
+            schemas_accepted,
+            owner,
+            created_at,
+            updated_at,
+        )?
+    }
+    if is_device_mount_path(evicted_alias) && evicted_alias != primary_path {
+        let _ = sql_state_delete_thing_mount(mut db, evicted_alias)?
+    }
+    if delete_alias_identity && evicted_alias != primary_path {
+        let _ = sql_state_delete_thing_identity(mut db, evicted_alias)?
+    }
+}
+
+/// Atomically rewrites the surviving primary `thing_mounts` row (when owned and a device path),
+/// removes any orphaned `thing_mounts` row at `evicted_alias`, and (when `delete_alias_identity`
+/// is true) removes any `thing_identities` row at `evicted_alias` inside one SQLite
+/// `BEGIN IMMEDIATE` transaction (ADR 0024). Rolls back on any error.
+pub fn sql_state_evict_thing_alias(
+    mut db: wrath_hw.SqliteDb,
+    evicted_alias: str,
+    primary_path: str,
+    thing_uuid: str,
+    generation: u64,
+    aliases: Vec<str>,
+    schemas_emitted: Vec<str>,
+    schemas_accepted: Vec<str>,
+    owner: Option<str>,
+    created_at: str,
+    updated_at: str,
+    delete_alias_identity: bool,
+) needs { wrath_hw.WrathHwSys } fails { StoreError } {
+    st_sql_require_nonempty(evicted_alias, "thing_mounts.evicted_alias")?
+    st_sql_require_nonempty(primary_path, "thing_mounts.primary_path")?
+    st_sql_require_nonempty(thing_uuid, "thing_mounts.thing_uuid")?
+    st_sql_require_nonempty(created_at, "thing_mounts.created_at")?
+    st_sql_require_nonempty(updated_at, "thing_mounts.updated_at")?
+    st_sql_exec(mut db, "BEGIN IMMEDIATE;", "state evict thing_alias begin")?
+    let step_res: Result<(), StoreError> = try st_sql_evict_thing_alias_inner(
+        mut db,
+        evicted_alias,
+        primary_path,
+        thing_uuid,
+        generation,
+        aliases,
+        schemas_emitted,
+        schemas_accepted,
+        owner,
+        created_at,
+        updated_at,
+        delete_alias_identity,
+    )
+    match step_res {
+        Result.Ok { .. } => {
+            let commit_res: Result<(), StoreError> = try st_sql_exec(mut db, "COMMIT;", "state evict thing_alias commit")
+            if commit_res is Result.Err { error } {
+                let _ = try st_sql_exec(mut db, "ROLLBACK;", "state evict thing_alias rollback")
+                fail error
+            }
+        }
+        Result.Err { error } => {
+            let _ = try st_sql_exec(mut db, "ROLLBACK;", "state evict thing_alias rollback")
             fail error
         }
     }

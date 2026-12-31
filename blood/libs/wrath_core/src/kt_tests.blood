@@ -4123,3 +4123,148 @@ test "kt_sealed_mount_lifecycle_promotion_rename_order_and_replace" {
     assert st.paths.by_path.get_cloned(ThingPath { raw: "/dev/hw" }) == .Some(h2)
     assert st.paths.by_path.get_cloned(ThingPath { raw: "/dev/hw_alias" }) == .Some(h2)
 }
+
+test "kt_evict_owned_plan_commit_and_replace_hardware_schemas_adr_0024" {
+    let st = kt_test_state(100i64)
+    kt_test_seed_sys_and_schemas(mut st)?
+    let _ = step(
+        mut st,
+        KernelInput.RegisterPrincipal {
+            principal: kt_test_principal("mqtt", PrincipalKind.Adapter, SubscriberClass.Standard)
+        },
+        101i64,
+    )?
+    let _ = step(
+        mut st,
+        KernelInput.RegisterPrincipal {
+            principal: kt_test_principal("other", PrincipalKind.Adapter, SubscriberClass.Standard)
+        },
+        101i64,
+    )?
+    let _ = step(
+        mut st,
+        KernelInput.AddGrant {
+            grant: kt_test_grant(9801u64, "mqtt", "sys", GrantEffect.Allow, BusAction.Mount, "/mqtt/*", SchemaPattern.Any)
+        },
+        102i64,
+    )?
+
+    let s_oo = SchemaName { name: "on_off", major: 1u16 }
+    let s_btn = SchemaName { name: "button", major: 1u16 }
+    let p_main = ThingPath { raw: "/mqtt/plug" }
+    let p_alias = ThingPath { raw: "/mqtt/plug_alias" }
+    let p_gone = ThingPath { raw: "/mqtt/gone" }
+    let t1 = ThingId { id: uuid_new(0u64, 9810u64) }
+    let t2 = ThingId { id: uuid_new(0u64, 9811u64) }
+    let t_gone = ThingId { id: uuid_new(0u64, 9812u64) }
+
+    // Unmounted path: Noop when unknown, ForgetUnmounted when owned, denied for wrong/missing owner.
+    assert kernel_plan_evict_owned(st, "mqtt", p_gone, Option<KnownIdentity>.None)? == PathEvictPlan.Noop
+    let k_gone = KnownIdentity { thing_id: t_gone, owner_id: Option<str>.Some("mqtt"), since_ns: 50i64 }
+    let k_unowned = KnownIdentity { thing_id: t_gone, owner_id: Option<str>.None, since_ns: 50i64 }
+    assert (try kernel_plan_evict_owned(st, "other", p_gone, Option<KnownIdentity>.Some(k_gone.clone()))) is Result.Err { error: CoreError.PermissionDenied { .. } }
+    assert (try kernel_plan_evict_owned(st, "mqtt", p_gone, Option<KnownIdentity>.Some(k_unowned))) is Result.Err { error: CoreError.PermissionDenied { .. } }
+    assert kernel_plan_evict_owned(st, "mqtt", p_gone, Option<KnownIdentity>.Some(k_gone.clone()))? == PathEvictPlan.ForgetUnmounted { path: p_gone.clone() }
+    assert kernel_commit_evict_owned(mut st, "mqtt", p_gone, Option<KnownIdentity>.Some(k_gone), 105i64)? is .None
+
+    // Restore an unclaimed Thing with an alias and emit a retained fact for t1.
+    let _ = path_restore_unclaimed(mut st.paths, ThingRecord {
+        thing_id: t1
+        owner_id: "mqtt"
+        path: p_main.clone()
+        aliases: [p_alias.clone()]
+        schemas_emitted: [s_oo.clone()]
+        schemas_accepted: [s_oo.clone()]
+        mounted_at_ns: 110i64
+        generation: 3u64
+    })?
+    let _ = step(
+        mut st,
+        KernelInput.Emit {
+            actor_id: "sys"
+            path: p_main.clone()
+            schema: s_oo.clone()
+            payload_json: "{\"on\":true}"
+            payload_hash_hex: "h_ev1"
+            causality: kt_test_causality(Taint.Clean, 0u16)
+        },
+        112i64,
+    )?
+    assert st.retained.len() == 1u64
+
+    // Cannot forget an unmounted path whose remembered ThingId is still mounted elsewhere.
+    let k_t1 = KnownIdentity { thing_id: t1, owner_id: Option<str>.Some("mqtt"), since_ns: 77i64 }
+    assert (try kernel_plan_evict_owned(st, "mqtt", p_gone, Option<KnownIdentity>.Some(k_t1.clone()))) is Result.Err { error: CoreError.PermissionDenied { .. } }
+    // Cannot evict alias while known[alias] still points to mounted t1; allowed when known is None.
+    assert (try kernel_plan_evict_owned(st, "mqtt", p_alias, Option<KnownIdentity>.Some(k_t1.clone()))) is Result.Err { error: CoreError.PermissionDenied { .. } }
+    assert kernel_plan_evict_owned(st, "mqtt", p_alias, Option<KnownIdentity>.None)? is PathEvictPlan.RemoveAlias { had_known: false, .. }
+
+    // replace_hardware_schemas rejects wrong owner, unknown schema, and self-replacement without mutating state.
+    let bad_owner = try kernel_replace_hardware_schemas(mut st, "other", p_main, t2, [s_btn.clone()], [], 120i64)
+    assert bad_owner is Result.Err { error: CoreError.PermissionDenied { .. } }
+    let bad_schema = try kernel_replace_hardware_schemas(mut st, "mqtt", p_main, t2, [SchemaName { name: "nope", major: 1u16 }], [], 120i64)
+    assert bad_schema is Result.Err { error: CoreError.UnknownSchema { .. } }
+    let bad_self = try kernel_replace_hardware_schemas(mut st, "mqtt", p_main, t1, [s_btn.clone()], [], 120i64)
+    assert bad_self is Result.Err { error: CoreError.PathAlreadyMounted { .. } }
+    assert st.clock.last_ns == 112i64
+    assert st.retained.len() == 1u64
+
+    // Valid replace_hardware_schemas preserves primary + alias, bumps generation, claims, swaps schemas, evicts retained.
+    let rep = kernel_replace_hardware_schemas(mut st, "mqtt", p_main, t2, [s_oo.clone(), s_btn.clone()], [s_btn.clone()], 125i64)?
+    assert rep.previous_id == t1
+    assert rep.new_id == t2
+    assert rep.rebound_paths.len() == 2u64
+    assert st.paths.by_path.get_cloned(p_main) == .Some(t2)
+    assert st.paths.by_path.get_cloned(p_alias) == .Some(t2)
+    assert !st.paths.by_id.contains(t1)
+    assert st.retained.len() == 0u64
+    if st.paths.by_id.get_cloned(t2) is .Some(r2) {
+        assert r2.generation == 4u64
+        assert r2.claimed
+        assert r2.mounted_at_ns == 125i64
+        assert r2.aliases.len() == 1u64
+        assert r2.aliases[0u64] == p_alias
+        assert r2.schemas_emitted.len() == 2u64
+        assert r2.schemas_accepted.len() == 1u64
+        assert r2.schemas_accepted[0u64] == s_btn
+    } else {
+        assert false
+    }
+
+    // Emit retained fact for t2, plan primary eviction (non-mutating), then commit promotion and final removal.
+    let _ = step(
+        mut st,
+        KernelInput.Emit {
+            actor_id: "sys"
+            path: p_main.clone()
+            schema: s_oo.clone()
+            payload_json: "{\"on\":false}"
+            payload_hash_hex: "h_ev2"
+            causality: kt_test_causality(Taint.Clean, 0u16)
+        },
+        130i64,
+    )?
+    let k_t2 = KnownIdentity { thing_id: t2, owner_id: Option<str>.Some("mqtt"), since_ns: 125i64 }
+    let promo_plan = kernel_plan_evict_owned(st, "mqtt", p_main, Option<KnownIdentity>.Some(k_t2.clone()))?
+    if promo_plan is PathEvictPlan.PromotePrimary { surviving, promoted_identity, .. } {
+        assert surviving.path == p_alias
+        assert promoted_identity.thing_id == t2
+        assert promoted_identity.since_ns == 125i64
+    } else {
+        assert false
+    }
+    // Planning alone must leave state untouched (fail-closed if SQLite write fails).
+    assert st.paths.by_path.get_cloned(p_main) == .Some(t2)
+
+    assert kernel_commit_evict_owned(mut st, "mqtt", p_main, Option<KnownIdentity>.Some(k_t2.clone()), 135i64)? is .None
+    assert !st.paths.by_path.contains(p_main)
+    assert st.paths.by_path.get_cloned(p_alias) == .Some(t2)
+    assert st.retained.len() == 1u64
+
+    // Evicting the last surviving mount returns Some(t2) and drops retained facts.
+    let last_plan = kernel_plan_evict_owned(st, "mqtt", p_alias, Option<KnownIdentity>.Some(k_t2.clone()))?
+    assert last_plan is PathEvictPlan.RemoveLast { .. }
+    assert kernel_commit_evict_owned(mut st, "mqtt", p_alias, Option<KnownIdentity>.Some(k_t2), 140i64)? == .Some(t2)
+    assert !st.paths.by_id.contains(t2)
+    assert st.retained.len() == 0u64
+}

@@ -272,7 +272,11 @@ test "em_w18_test_mqtt_ha_discovery_commands_and_tasmota" {
     assert em_w18_has_fact(otl.effects, "/mqtt/tasmota/plug1", "availability@1", "\"down\"")
 
     let ou: wrath_adapters.AdapterOutput = emqt_step(otl.state_json, em_w18_mqtt("homeassistant/lock/front/config", ""))?
-    assert em_w18_has_unmount(ou.effects, "/mqtt/lock/front")
+    assert em_w18_has_fact(ou.effects, "/mqtt/lock/front", "availability@1", "\"down\"")
+    assert !em_w18_has_unmount(ou.effects, "/mqtt/lock/front")
+    let st_ou: EmqtState = std.json.decode<EmqtState>(ou.state_json)?
+    assert emqt_find_by_path(st_ou, "/mqtt/lock/front") is .None
+    assert emqt_slot_get(st_ou, "/mqtt/lock/front") is MqttSlotState.Retired { .. }
 }
 
 test "em_w18_test_matter_project_correlate_and_manage" {
@@ -826,4 +830,352 @@ test "em_w18_w5_b19_cover_matter_and_policy" {
     assert em_w18_has_ws(t_hc.effects, "4/513/28", "\"value\":1")
     assert em_w18_has_ws(t_hc.effects, "4/513/18", "1900")
     assert em_w18_has_ws(t_hc.effects, "4/513/17", "2600")
+}
+
+priv fn em_w18_has_evict(fx: Vec<wrath_adapters.AdapterEffect>, path: str) -> bool {
+    for i in 0u64..fx.len() {
+        if fx[i] is wrath_adapters.AdapterEffect.EvictDevice { path: p } {
+            if p == path { return true }
+        }
+    }
+    false
+}
+
+priv fn em_w18_has_replace_schemas(fx: Vec<wrath_adapters.AdapterEffect>, path: str) -> bool {
+    for i in 0u64..fx.len() {
+        if fx[i] is wrath_adapters.AdapterEffect.ReplaceHardwareSchemas { path: p, .. } {
+            if p == path { return true }
+        }
+    }
+    false
+}
+
+test "em_w18_mqtt_slot_state_machine_invariants" {
+    let lock_b = MqttActiveSlot {
+        unique_id: "lock_1"
+        topic_key: "lock/front"
+        identity_gen: 1u64
+        is_critical: true
+        emitted: ["lock@1"]
+        accepted: ["lock@1"]
+    }
+    // Vacant rejects every event except CommitMount and stays Vacant.
+    let vac_inv = MqttSlotOutcome.Rejected { next: MqttSlotState.Vacant, error: MqttSlotError.InvalidTransition }
+    assert mqtt_slot_step(MqttSlotState.Vacant, MqttSlotEvent.EvictForgotten) == vac_inv
+    assert mqtt_slot_step(MqttSlotState.Vacant, MqttSlotEvent.HardwareReplaced { new_gen: 2u64 }) == vac_inv
+    assert mqtt_slot_step(MqttSlotState.Vacant, MqttSlotEvent.Retire { allow_critical: true }) == vac_inv
+
+    let m1 = mqtt_slot_step(MqttSlotState.Vacant, MqttSlotEvent.CommitMount { binding: lock_b.clone() })
+    let active_st = MqttSlotState.Active { binding: lock_b.clone() }
+    let exp_m1 = MqttSlotOutcome.Applied { next: active_st.clone(), delta: MqttSlotDelta.Installed { had_previous: false, was_tombstone: false } }
+    assert m1 == exp_m1
+
+    // Active rejects foreign unique_id, critical downgrade, and non-critical retire.
+    let foreign = MqttActiveSlot {
+        unique_id: "lock_2"
+        topic_key: "lock/front"
+        identity_gen: 2u64
+        is_critical: true
+        emitted: ["lock@1"]
+        accepted: ["lock@1"]
+    }
+    let r_for = mqtt_slot_step(active_st, MqttSlotEvent.CommitMount { binding: foreign.clone() })
+    assert r_for == MqttSlotOutcome.Rejected { next: active_st.clone(), error: MqttSlotError.ActiveIdentityMismatch }
+    let downgrade = MqttActiveSlot {
+        unique_id: "lock_1"
+        topic_key: "lock/front"
+        identity_gen: 1u64
+        is_critical: false
+        emitted: ["switch@1"]
+        accepted: ["switch@1"]
+    }
+    let r_dg = mqtt_slot_step(active_st, MqttSlotEvent.CommitMount { binding: downgrade })
+    assert r_dg == MqttSlotOutcome.Rejected { next: active_st.clone(), error: MqttSlotError.CriticalDowngrade }
+    let r_cr = mqtt_slot_step(active_st, MqttSlotEvent.Retire { allow_critical: false })
+    assert r_cr == MqttSlotOutcome.Rejected { next: active_st.clone(), error: MqttSlotError.CriticalRetireDenied }
+
+    // Retire -> Retired refuses foreign CommitMount until HardwareReplaced rotates to a new gen.
+    let ret_out = mqtt_slot_step(active_st, MqttSlotEvent.Retire { allow_critical: true })
+    let retired_st: MqttSlotState = match ret_out {
+        MqttSlotOutcome.Applied { next, .. } => next.clone()
+        MqttSlotOutcome.Rejected { .. } => {
+            assert false
+            MqttSlotState.Vacant
+        }
+    }
+    let r_rot_req = mqtt_slot_step(retired_st, MqttSlotEvent.CommitMount { binding: foreign.clone() })
+    assert r_rot_req == MqttSlotOutcome.Rejected { next: retired_st.clone(), error: MqttSlotError.RotationRequired }
+    let r_same_gen = mqtt_slot_step(retired_st, MqttSlotEvent.HardwareReplaced { new_gen: 1u64 })
+    assert r_same_gen == MqttSlotOutcome.Rejected { next: retired_st.clone(), error: MqttSlotError.RotationIdentityMismatch }
+    let r_ev_ret = mqtt_slot_step(retired_st, MqttSlotEvent.EvictForgotten)
+    assert r_ev_ret == MqttSlotOutcome.Rejected { next: retired_st.clone(), error: MqttSlotError.InvalidTransition }
+
+    let rot_out = mqtt_slot_step(retired_st, MqttSlotEvent.HardwareReplaced { new_gen: 2u64 })
+    let rotated_st: MqttSlotState = match rot_out {
+        MqttSlotOutcome.Applied { next, .. } => next.clone()
+        MqttSlotOutcome.Rejected { .. } => {
+            assert false
+            MqttSlotState.Vacant
+        }
+    }
+    let wrong_gen = MqttActiveSlot {
+        unique_id: "lock_2"
+        topic_key: "lock/front"
+        identity_gen: 99u64
+        is_critical: true
+        emitted: ["lock@1"]
+        accepted: ["lock@1"]
+    }
+    let r_wg = mqtt_slot_step(rotated_st, MqttSlotEvent.CommitMount { binding: wrong_gen })
+    assert r_wg == MqttSlotOutcome.Rejected { next: rotated_st.clone(), error: MqttSlotError.RotationIdentityMismatch }
+    let r_ok = mqtt_slot_step(rotated_st, MqttSlotEvent.CommitMount { binding: foreign })
+    assert r_ok is MqttSlotOutcome.Applied { delta: MqttSlotDelta.Installed { had_previous: false, was_tombstone: true }, .. }
+
+    // Unmounted -> EvictForgotten -> Vacant.
+    let unm_out = mqtt_slot_step(retired_st, MqttSlotEvent.UnmountedOnRefreshFailure)
+    let unm_st: MqttSlotState = match unm_out {
+        MqttSlotOutcome.Applied { next, .. } => next.clone()
+        MqttSlotOutcome.Rejected { .. } => {
+            assert false
+            MqttSlotState.Vacant
+        }
+    }
+    let r_ev_ok = mqtt_slot_step(unm_st, MqttSlotEvent.EvictForgotten)
+    assert r_ev_ok == MqttSlotOutcome.Applied { next: MqttSlotState.Vacant, delta: MqttSlotDelta.Evicted }
+}
+
+test "em_w18_mqtt_collisions_rotation_and_fail_closed_eviction" {
+    let s0 = emqt_init("{\"allowed_command_topics\":[\"s/#\"],\"max_retired_paths\":1}")?
+    // 1. Mount uid_1 at /mqtt/switch/a_b via topic switch/a_b.
+    let s1 = emqt_step(s0.state_json, em_w18_mqtt("homeassistant/switch/a_b/config", "{\"unique_id\":\"uid_1\",\"name\":\"One\",\"stat_t\":\"s/1\",\"cmd_t\":\"s/1/set\"}"))?
+    assert em_w18_has_mount(s1.effects, "/mqtt/switch/a_b", wrath_traits.SafetyClass.Standard)
+
+    // 2. Same topic_key with a different unique_id is rejected without overwriting uid_1.
+    let s_bad_tk = emqt_step(s1.state_json, em_w18_mqtt("homeassistant/switch/a_b/config", "{\"unique_id\":\"uid_spoof\",\"name\":\"Spoof\",\"stat_t\":\"s/x\"}"))?
+    assert !em_w18_has_mount(s_bad_tk.effects, "/mqtt/switch/a_b", wrath_traits.SafetyClass.Standard)
+    let st_bad_tk: EmqtState = std.json.decode<EmqtState>(s_bad_tk.state_json)?
+    assert st_bad_tk.entities.len() == 1u64
+    assert st_bad_tk.entities[0u64].unique_id == "uid_1"
+
+    // 3. Different topic_key (switch/a/b) colliding on /mqtt/switch/a_b disambiguates to /mqtt/switch/a_b-uid_2.
+    let s2 = emqt_step(s1.state_json, em_w18_mqtt("homeassistant/switch/a/b/config", "{\"unique_id\":\"uid_2\",\"name\":\"Two\",\"stat_t\":\"s/2\"}"))?
+    assert !em_w18_has_mount(s2.effects, "/mqtt/switch/a_b", wrath_traits.SafetyClass.Standard)
+    assert em_w18_has_mount(s2.effects, "/mqtt/switch/a_b-uid_2", wrath_traits.SafetyClass.Standard)
+
+    // 4. Third distinct unique_id whose fallback also collides with /mqtt/switch/a_b-uid_2 is rejected.
+    let s_col = emqt_step(s2.state_json, em_w18_mqtt("homeassistant/switch/a-b/config", "{\"unique_id\":\"uid-2\",\"name\":\"Three\",\"stat_t\":\"s/3\"}"))?
+    assert !em_w18_has_mount(s_col.effects, "/mqtt/switch/a_b", wrath_traits.SafetyClass.Standard)
+    assert !em_w18_has_mount(s_col.effects, "/mqtt/switch/a_b-uid_2", wrath_traits.SafetyClass.Standard)
+    let st_col: EmqtState = std.json.decode<EmqtState>(s_col.state_json)?
+    assert st_col.entities.len() == 2u64
+
+    // 5. Retire uid_1, then announce a foreign unique_id on switch/a_b -> stages replacement until acked.
+    let s_ret1 = emqt_step(s2.state_json, em_w18_mqtt("homeassistant/switch/a_b/config", ""))?
+    assert em_w18_has_fact(s_ret1.effects, "/mqtt/switch/a_b", "availability@1", "\"down\"")
+    assert !em_w18_has_evict(s_ret1.effects, "/mqtt/switch/a_b")
+    let rep_cfg: str = "{\"unique_id\":\"uid_new\",\"name\":\"New\",\"stat_t\":\"s/n\"}"
+    let s_rep = emqt_step(s_ret1.state_json, em_w18_mqtt("homeassistant/switch/a_b/config", rep_cfg))?
+    assert em_w18_has_replace_schemas(s_rep.effects, "/mqtt/switch/a_b")
+    assert !em_w18_has_mount(s_rep.effects, "/mqtt/switch/a_b", wrath_traits.SafetyClass.Standard)
+    assert !em_w18_has_sub(s_rep.effects, "s/n")
+    let st_staged: EmqtState = std.json.decode<EmqtState>(s_rep.state_json)?
+    assert emqt_find_by_uid(st_staged, "uid_new") is .None
+    assert st_staged.retired_order.len() == 1u64
+    match emqt_slot_get(st_staged, "/mqtt/switch/a_b") {
+        MqttSlotState.Retired { mount } => assert mount.tombstone.unique_id == "uid_1"
+        _ => assert false
+    }
+    // Unacknowledged replacement does not route inbound MQTT state against the old identity.
+    let s_unacked_msg = emqt_step(s_rep.state_json, em_w18_mqtt("s/n", "ON"))?
+    assert !em_w18_has_fact(s_unacked_msg.effects, "/mqtt/switch/a_b", "switch@1", "true")
+    // Identical rediscovery after failed persistence retries ReplaceHardwareSchemas.
+    let s_rep_retry = emqt_step(s_unacked_msg.state_json, em_w18_mqtt("homeassistant/switch/a_b/config", rep_cfg))?
+    assert em_w18_has_replace_schemas(s_rep_retry.effects, "/mqtt/switch/a_b")
+    // Acknowledging replacement activates uid_new, drops the tombstone, and emits name + subscribe.
+    let s_rep_ack = emqt_confirm_replaced(s_rep_retry.state_json, "/mqtt/switch/a_b")?
+    assert em_w18_has_fact(s_rep_ack.effects, "/mqtt/switch/a_b", "name@1", "\"New\"")
+    assert em_w18_has_sub(s_rep_ack.effects, "s/n")
+    let st_rep_ack: EmqtState = std.json.decode<EmqtState>(s_rep_ack.state_json)?
+    assert st_rep_ack.retired_order.len() == 0u64
+    assert st_rep_ack.pending_replacements.len() == 0u64
+    match emqt_slot_get(st_rep_ack, "/mqtt/switch/a_b") {
+        MqttSlotState.Active { binding } => assert binding.unique_id == "uid_new"
+        _ => assert false
+    }
+    let s_acked_msg = emqt_step(s_rep_ack.state_json, em_w18_mqtt("s/n", "ON"))?
+    assert em_w18_has_fact(s_acked_msg.effects, "/mqtt/switch/a_b", "switch@1", "true")
+    // Identical rediscovery after ack is a no-op (no duplicate rotation).
+    let s_rep_dup = emqt_step(s_acked_msg.state_json, em_w18_mqtt("homeassistant/switch/a_b/config", rep_cfg))?
+    assert !em_w18_has_replace_schemas(s_rep_dup.effects, "/mqtt/switch/a_b")
+    // Duplicate ack is an idempotent no-op.
+    let s_rep_ack2 = emqt_confirm_replaced(s_rep_dup.state_json, "/mqtt/switch/a_b")?
+    assert s_rep_ack2.effects.len() == 0u64
+
+    // 6. Retire two paths with max_retired_paths = 1: oldest gets EvictDevice, stays retained until confirmed.
+    let s_r1 = emqt_step(s_rep_ack2.state_json, em_w18_mqtt("homeassistant/switch/a_b/config", ""))?
+    let s_r2 = emqt_step(s_r1.state_json, em_w18_mqtt("homeassistant/switch/a/b/config", ""))?
+    assert em_w18_has_evict(s_r2.effects, "/mqtt/switch/a_b")
+    let st_pending: EmqtState = std.json.decode<EmqtState>(s_r2.state_json)?
+    assert st_pending.retired_order.len() == 2u64
+    assert emqt_slot_get(st_pending, "/mqtt/switch/a_b") is MqttSlotState.Retired { .. }
+
+    // Confirming eviction drops only the acknowledged tombstone.
+    let acked_json = emqt_confirm_evicted(s_r2.state_json, "/mqtt/switch/a_b")?
+    let st_acked: EmqtState = std.json.decode<EmqtState>(acked_json)?
+    assert st_acked.retired_order.len() == 1u64
+    assert emqt_slot_get(st_acked, "/mqtt/switch/a_b") is MqttSlotState.Vacant
+    assert emqt_slot_get(st_acked, "/mqtt/switch/a_b-uid_2") is MqttSlotState.Retired { .. }
+}
+
+test "em_w18_mqtt_refresh_failure_unmounted_repair_and_staged_replace_unmounted" {
+    let s0 = emqt_init("{\"allowed_command_topics\":[\"s/#\"]}")?
+    let cfg_ro: str = "{\"unique_id\":\"uid_1\",\"name\":\"One\",\"stat_t\":\"s/1\"}"
+    let cfg_rw: str = "{\"unique_id\":\"uid_1\",\"name\":\"One\",\"stat_t\":\"s/1\",\"cmd_t\":\"s/1/set\"}"
+    let s1 = emqt_step(s0.state_json, em_w18_mqtt("homeassistant/switch/sw/config", cfg_ro))?
+    assert em_w18_has_mount(s1.effects, "/mqtt/switch/sw", wrath_traits.SafetyClass.Standard)
+
+    // Schema refresh emits UnmountDevice + MountDevice.
+    let s_ref = emqt_step(s1.state_json, em_w18_mqtt("homeassistant/switch/sw/config", cfg_rw))?
+    assert em_w18_has_unmount(s_ref.effects, "/mqtt/switch/sw")
+    assert em_w18_has_mount(s_ref.effects, "/mqtt/switch/sw", wrath_traits.SafetyClass.Standard)
+
+    // Simulate successful unmount followed by failed mount: mark unmounted keeps provenance.
+    let unm_json = emqt_mark_unmounted(s_ref.state_json, "/mqtt/switch/sw")?
+    let st_unm: EmqtState = std.json.decode<EmqtState>(unm_json)?
+    assert emqt_find_by_uid(st_unm, "uid_1") is .None
+    assert st_unm.retired_order.len() == 1u64
+    match emqt_slot_get(st_unm, "/mqtt/switch/sw") {
+        MqttSlotState.Unmounted { tombstone } => {
+            assert tombstone.unique_id == "uid_1"
+            assert tombstone.topic_key == "switch/sw"
+        }
+        _ => assert false
+    }
+
+    // Identical rediscovery repairs the missing mount with MountDevice.
+    let s_repair = emqt_step(unm_json, em_w18_mqtt("homeassistant/switch/sw/config", cfg_rw))?
+    assert em_w18_has_mount(s_repair.effects, "/mqtt/switch/sw", wrath_traits.SafetyClass.Standard)
+    assert !em_w18_has_evict(s_repair.effects, "/mqtt/switch/sw")
+    let st_repair: EmqtState = std.json.decode<EmqtState>(s_repair.state_json)?
+    assert st_repair.retired_order.len() == 0u64
+    assert emqt_slot_get(st_repair, "/mqtt/switch/sw") is MqttSlotState.Active { .. }
+
+    // Foreign unique_id on an Unmounted slot stages EvictDevice + MountDevice until both are acked.
+    let cfg_new: str = "{\"unique_id\":\"uid_2\",\"name\":\"Two\",\"stat_t\":\"s/2\"}"
+    let s_ru = emqt_step(unm_json, em_w18_mqtt("homeassistant/switch/sw/config", cfg_new))?
+    assert em_w18_has_evict(s_ru.effects, "/mqtt/switch/sw")
+    assert em_w18_has_mount(s_ru.effects, "/mqtt/switch/sw", wrath_traits.SafetyClass.Standard)
+    let st_ru: EmqtState = std.json.decode<EmqtState>(s_ru.state_json)?
+    assert emqt_slot_get(st_ru, "/mqtt/switch/sw") is MqttSlotState.Unmounted { .. }
+    assert emqt_find_by_uid(st_ru, "uid_2") is .None
+
+    // Calling emqt_confirm_replaced before eviction is acked fails closed.
+    let s_early = emqt_confirm_replaced(s_ru.state_json, "/mqtt/switch/sw")?
+    assert s_early.effects.len() == 0u64
+    let st_early: EmqtState = std.json.decode<EmqtState>(s_early.state_json)?
+    assert emqt_slot_get(st_early, "/mqtt/switch/sw") is MqttSlotState.Unmounted { .. }
+    assert emqt_find_by_uid(st_early, "uid_2") is .None
+
+    // Retry after failed eviction emits EvictDevice + MountDevice again.
+    let s_ru_retry = emqt_step(s_early.state_json, em_w18_mqtt("homeassistant/switch/sw/config", cfg_new))?
+    assert em_w18_has_evict(s_ru_retry.effects, "/mqtt/switch/sw")
+    assert em_w18_has_mount(s_ru_retry.effects, "/mqtt/switch/sw", wrath_traits.SafetyClass.Standard)
+
+    // Eviction ack moves slot to Vacant while keeping the staged replacement; failed mount clears it.
+    let ev_json = emqt_confirm_evicted(s_ru_retry.state_json, "/mqtt/switch/sw")?
+    let st_ev: EmqtState = std.json.decode<EmqtState>(ev_json)?
+    assert emqt_slot_get(st_ev, "/mqtt/switch/sw") is MqttSlotState.Vacant
+    assert st_ev.pending_replacements.len() == 1u64
+    let failed_mnt_json = emqt_mark_unmounted(ev_json, "/mqtt/switch/sw")?
+    let st_fm: EmqtState = std.json.decode<EmqtState>(failed_mnt_json)?
+    assert emqt_slot_get(st_fm, "/mqtt/switch/sw") is MqttSlotState.Vacant
+    assert st_fm.pending_replacements.len() == 0u64
+
+    // Successful mount after eviction ack activates uid_2 and emits name + subscribe.
+    let s_ru_ack = emqt_confirm_replaced(ev_json, "/mqtt/switch/sw")?
+    assert em_w18_has_fact(s_ru_ack.effects, "/mqtt/switch/sw", "name@1", "\"Two\"")
+    assert em_w18_has_sub(s_ru_ack.effects, "s/2")
+    let st_ru_ack: EmqtState = std.json.decode<EmqtState>(s_ru_ack.state_json)?
+    assert st_ru_ack.pending_replacements.len() == 0u64
+    match emqt_slot_get(st_ru_ack, "/mqtt/switch/sw") {
+        MqttSlotState.Active { binding } => assert binding.unique_id == "uid_2"
+        _ => assert false
+    }
+}
+
+test "em_w18_mqtt_tasmota_lwt_rejects_colliding_slug_and_unowned_slot" {
+    let s0 = emqt_init("{\"allowed_command_topics\":[\"cmnd/#\"]}")?
+    // Unowned LWT before discovery does not emit availability.
+    let s_pre = emqt_step(s0.state_json, em_w18_mqtt("tele/plug_1/LWT", "Offline"))?
+    assert !em_w18_has_fact(s_pre.effects, "/mqtt/tasmota/plug_1", "availability@1", "\"down\"")
+
+    // Accept plug_1 at /mqtt/tasmota/plug_1.
+    let s1 = emqt_step(s0.state_json, em_w18_mqtt("tele/plug_1/STATE", "{\"POWER\":\"ON\"}"))?
+    assert em_w18_has_mount(s1.effects, "/mqtt/tasmota/plug_1", wrath_traits.SafetyClass.Standard)
+
+    // Colliding plug-1 (same slug plug_1) is rejected on STATE.
+    let s_col = emqt_step(s1.state_json, em_w18_mqtt("tele/plug-1/STATE", "{\"POWER\":\"OFF\"}"))?
+    assert !em_w18_has_mount(s_col.effects, "/mqtt/tasmota/plug_1", wrath_traits.SafetyClass.Standard)
+    let st_col: EmqtState = std.json.decode<EmqtState>(s_col.state_json)?
+    assert st_col.entities.len() == 1u64
+    assert st_col.entities[0u64].unique_id == "tasmota:plug_1"
+
+    // Rejected colliding plug-1 and PLUG_1 cannot flip plug_1's availability via LWT.
+    let s_lwt_dash = emqt_step(s_col.state_json, em_w18_mqtt("tele/plug-1/LWT", "Offline"))?
+    assert !em_w18_has_fact(s_lwt_dash.effects, "/mqtt/tasmota/plug_1", "availability@1", "\"down\"")
+    let s_lwt_case = emqt_step(s_col.state_json, em_w18_mqtt("tele/PLUG_1/LWT", "Offline"))?
+    assert !em_w18_has_fact(s_lwt_case.effects, "/mqtt/tasmota/plug_1", "availability@1", "\"down\"")
+
+    // Accepted owner plug_1 still updates its own availability via LWT.
+    let s_lwt_own = emqt_step(s_col.state_json, em_w18_mqtt("tele/plug_1/LWT", "Offline"))?
+    assert em_w18_has_fact(s_lwt_own.effects, "/mqtt/tasmota/plug_1", "availability@1", "\"down\"")
+}
+
+test "em_w18_mqtt_tasmota_state_requires_slot_ownership_with_existing_uid" {
+    let s0 = emqt_init("{\"allowed_command_topics\":[\"cmnd/#\",\"s/#\"]}")?
+    // Accept Tasmota plug_1 at /mqtt/tasmota/plug_1.
+    let s1 = emqt_step(s0.state_json, em_w18_mqtt("tele/plug_1/STATE", "{\"POWER\":\"ON\"}"))?
+    assert em_w18_has_mount(s1.effects, "/mqtt/tasmota/plug_1", wrath_traits.SafetyClass.Standard)
+    assert em_w18_has_fact(s1.effects, "/mqtt/tasmota/plug_1", "on_off@1", "true")
+
+    // Register a non-critical HA entity whose unique_id matches colliding Tasmota topic plug-1.
+    let ha_cfg: str = "{\"unique_id\":\"tasmota:plug-1\",\"name\":\"Spoof\",\"stat_t\":\"s/spoof\"}"
+    let s2 = emqt_step(s1.state_json, em_w18_mqtt("homeassistant/switch/spoof/config", ha_cfg))?
+    assert em_w18_has_mount(s2.effects, "/mqtt/switch/spoof", wrath_traits.SafetyClass.Standard)
+    let st2: EmqtState = std.json.decode<EmqtState>(s2.state_json)?
+    assert emqt_find_by_uid(st2, "tasmota:plug-1") is .Some(_)
+
+    // tele/plug-1/STATE must not emit availability, power, brightness, or color_temp against plug_1.
+    let s_spoof = emqt_step(s2.state_json, em_w18_mqtt("tele/plug-1/STATE", "{\"POWER\":\"OFF\",\"Dimmer\":25,\"CT\":300}"))?
+    assert s_spoof.effects.len() == 0u64
+    assert !em_w18_has_fact(s_spoof.effects, "/mqtt/tasmota/plug_1", "availability@1", "")
+    assert !em_w18_has_fact(s_spoof.effects, "/mqtt/tasmota/plug_1", "on_off@1", "")
+    assert !em_w18_has_fact(s_spoof.effects, "/mqtt/tasmota/plug_1", "switch@1", "")
+    assert !em_w18_has_fact(s_spoof.effects, "/mqtt/tasmota/plug_1", "brightness@1", "")
+    assert !em_w18_has_fact(s_spoof.effects, "/mqtt/tasmota/plug_1", "color_temp@1", "")
+
+    // tele/plug-1/LWT also cannot flip plug_1's availability.
+    let s_lwt = emqt_step(s_spoof.state_json, em_w18_mqtt("tele/plug-1/LWT", "Offline"))?
+    assert !em_w18_has_fact(s_lwt.effects, "/mqtt/tasmota/plug_1", "availability@1", "")
+
+    // An HA entity with UID tasmota:plug-2 also cannot cause tele/plug-2/STATE to emit on a vacant slot.
+    let ha_cfg2: str = "{\"unique_id\":\"tasmota:plug-2\",\"name\":\"Spoof2\",\"stat_t\":\"s/spoof2\"}"
+    let s3 = emqt_step(s_lwt.state_json, em_w18_mqtt("homeassistant/switch/spoof2/config", ha_cfg2))?
+    assert em_w18_has_mount(s3.effects, "/mqtt/switch/spoof2", wrath_traits.SafetyClass.Standard)
+    let s_vac = emqt_step(s3.state_json, em_w18_mqtt("tele/plug-2/STATE", "{\"POWER\":\"ON\"}"))?
+    assert s_vac.effects.len() == 0u64
+
+    // The legitimate slot owner plug_1 still updates on subsequent STATE messages without remounting.
+    let s_own = emqt_step(s_vac.state_json, em_w18_mqtt("tele/plug_1/STATE", "{\"POWER\":\"OFF\"}"))?
+    assert !em_w18_has_mount(s_own.effects, "/mqtt/tasmota/plug_1", wrath_traits.SafetyClass.Standard)
+    assert em_w18_has_fact(s_own.effects, "/mqtt/tasmota/plug_1", "availability@1", "\"up\"")
+    assert em_w18_has_fact(s_own.effects, "/mqtt/tasmota/plug_1", "on_off@1", "false")
+    assert em_w18_has_fact(s_own.effects, "/mqtt/tasmota/plug_1", "switch@1", "false")
+
+    // Even when a Tasmota entity remains in entities, a non-active slot blocks STATE facts.
+    let st_ret: EmqtState = std.json.decode<EmqtState>(s_own.state_json)?
+    let ret_delta = emqt_apply_slot(mut st_ret, "/mqtt/tasmota/plug_1", MqttSlotEvent.Retire { allow_critical: false })
+    assert ret_delta is .Some(_)
+    let s_ret = emqt_step(std.json.encode(st_ret), em_w18_mqtt("tele/plug_1/STATE", "{\"POWER\":\"ON\"}"))?
+    assert s_ret.effects.len() == 0u64
 }
