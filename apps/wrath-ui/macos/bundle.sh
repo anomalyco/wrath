@@ -77,25 +77,46 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/Wrath"
 
-# Icon: every size iconutil expects, drawn from the 512 px source.
-iconset="$(mktemp -d)/Wrath.iconset"
-mkdir -p "$iconset"
-# The macOS shape (an inset rounded square), as the Dock and Finder show app icons.
-source_icon="$app_root/assets/wrath-icon-macos-512.png"
-for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" "$source_icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-  double=$((size * 2))
-  if [[ "$double" -le 512 ]]; then
-    sips -z "$double" "$double" "$source_icon" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-  fi
-done
-iconutil --convert icns "$iconset" --output "$app/Contents/Resources/Wrath.icns"
-rm -rf "$(dirname "$iconset")"
+# Icon: compile the Icon Composer bundle when actool supports .icon (Xcode 26+) so
+# macOS 26+ gets the native Assets.car alongside a full-resolution Wrath.icns;
+# fall back to iconutil from the pre-rendered 512 px PNG on older Xcode.
+icon_tmp="$(mktemp -d)"
+has_asset_catalog=0
+if command -v xcrun >/dev/null 2>&1 && xcrun actool "$app_root/assets/AppIcon.icon" \
+    --compile "$icon_tmp" \
+    --platform macosx \
+    --minimum-deployment-target 12.0 \
+    --app-icon AppIcon \
+    --standalone-icon-behavior all \
+    --output-partial-info-plist "$icon_tmp/Info.plist" \
+    --output-format human-readable-text >/dev/null 2>&1 \
+    && [[ -f "$icon_tmp/AppIcon.icns" && -f "$icon_tmp/Assets.car" ]]; then
+  cp "$icon_tmp/AppIcon.icns" "$app/Contents/Resources/Wrath.icns"
+  cp "$icon_tmp/Assets.car" "$app/Contents/Resources/Assets.car"
+  has_asset_catalog=1
+else
+  iconset="$icon_tmp/Wrath.iconset"
+  mkdir -p "$iconset"
+  # The macOS shape (an inset rounded square), as the Dock and Finder show app icons.
+  source_icon="$app_root/assets/wrath-icon-macos-512.png"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$source_icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    if [[ "$double" -le 512 ]]; then
+      sips -z "$double" "$double" "$source_icon" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    fi
+  done
+  iconutil --convert icns "$iconset" --output "$app/Contents/Resources/Wrath.icns"
+fi
+rm -rf "$icon_tmp"
 
 sed \
   -e "s/@VERSION@/$version/g" \
   -e "s/@BUILD_VERSION@/$build_version/g" \
   "$here/Info.plist.in" > "$app/Contents/Info.plist"
+if [[ "$has_asset_catalog" -eq 1 ]]; then
+  plutil -replace CFBundleIconName -string AppIcon "$app/Contents/Info.plist"
+fi
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 printf 'APPL????' > "$app/Contents/PkgInfo"
 
