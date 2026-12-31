@@ -29,6 +29,7 @@
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
@@ -73,6 +74,16 @@
 #define WRATH_TLS_ERR_SNI_FAIL (-12)
 #define WRATH_TLS_ERR_SPKI_FAIL (-13)
 #define WRATH_TLS_ERR_CLOSED (-14)
+
+#define WRATH_AES128_KEY_LEN 16u
+#define WRATH_AES128_IV_LEN 16u
+#define WRATH_AES_BLOCK_LEN 16u
+#define WRATH_CRYPTO_MAX_INPUT_BYTES (16u * 1024u * 1024u)
+
+#define WRATH_CRYPTO_ERR_BAD_ARG (-1)
+#define WRATH_CRYPTO_ERR_BUF_TOO_SMALL (-2)
+#define WRATH_CRYPTO_ERR_BAD_PADDING (-3)
+#define WRATH_CRYPTO_ERR_CIPHER (-4)
 
 static int32_t hw_neg_errno(int fallback) {
     int e = errno;
@@ -1817,6 +1828,219 @@ int32_t wrath_hw_tls_close(int32_t handle) {
     return 0;
 }
 
+/* ---------- OpenSSL EVP AES-128-CBC + PKCS#7 (Linux + macOS) ---------- */
+
+static void hw_crypto_ctx_free(EVP_CIPHER_CTX *ctx) {
+    if (ctx != NULL) {
+        (void)EVP_CIPHER_CTX_reset(ctx);
+        EVP_CIPHER_CTX_free(ctx);
+    }
+}
+
+int64_t wrath_hw_aes128_cbc_encrypt(
+    const uint8_t *key, uint64_t key_len,
+    const uint8_t *iv, uint64_t iv_len,
+    const uint8_t *plaintext, uint64_t plaintext_len,
+    uint8_t *out, uint64_t out_cap
+) {
+    if (key == NULL || key_len != (uint64_t)WRATH_AES128_KEY_LEN) {
+        return (int64_t)WRATH_CRYPTO_ERR_BAD_ARG;
+    }
+    if (iv == NULL || iv_len != (uint64_t)WRATH_AES128_IV_LEN) {
+        return (int64_t)WRATH_CRYPTO_ERR_BAD_ARG;
+    }
+    if (plaintext_len > (uint64_t)WRATH_CRYPTO_MAX_INPUT_BYTES
+        || plaintext_len > (uint64_t)(INT_MAX - (int)WRATH_AES_BLOCK_LEN)) {
+        return (int64_t)WRATH_CRYPTO_ERR_BAD_ARG;
+    }
+    if (plaintext_len > 0u && plaintext == NULL) {
+        return (int64_t)WRATH_CRYPTO_ERR_BAD_ARG;
+    }
+
+    uint64_t pad_len = (uint64_t)WRATH_AES_BLOCK_LEN
+        - (plaintext_len % (uint64_t)WRATH_AES_BLOCK_LEN);
+    uint64_t need = plaintext_len + pad_len;
+    if (out_cap < need) {
+        return (int64_t)WRATH_CRYPTO_ERR_BUF_TOO_SMALL;
+    }
+    if (out == NULL) {
+        return (int64_t)WRATH_CRYPTO_ERR_BAD_ARG;
+    }
+
+#ifdef __APPLE__
+    (void)pthread_once(&g_tls_ossl_once, hw_tls_init_openssl_once);
+#endif
+    ERR_clear_error();
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (ctx == NULL) {
+        ERR_clear_error();
+        return (int64_t)WRATH_CRYPTO_ERR_CIPHER;
+    }
+    if (EVP_EncryptInit_ex(ctx, EVP_aes_128_cbc(), NULL, key, iv) != 1
+        || EVP_CIPHER_CTX_set_padding(ctx, 1) != 1) {
+        ERR_clear_error();
+        hw_crypto_ctx_free(ctx);
+        return (int64_t)WRATH_CRYPTO_ERR_CIPHER;
+    }
+
+    int len1 = 0;
+    if (plaintext_len > 0u) {
+        if (EVP_EncryptUpdate(ctx, out, &len1, plaintext, (int)plaintext_len) != 1
+            || len1 < 0
+            || (uint64_t)len1 > need - (uint64_t)WRATH_AES_BLOCK_LEN) {
+            OPENSSL_cleanse(out, (size_t)need);
+            ERR_clear_error();
+            hw_crypto_ctx_free(ctx);
+            return (int64_t)WRATH_CRYPTO_ERR_CIPHER;
+        }
+    }
+
+    int len2 = 0;
+    if (EVP_EncryptFinal_ex(ctx, out + len1, &len2) != 1 || len2 < 0) {
+        OPENSSL_cleanse(out, (size_t)need);
+        ERR_clear_error();
+        hw_crypto_ctx_free(ctx);
+        return (int64_t)WRATH_CRYPTO_ERR_CIPHER;
+    }
+
+    uint64_t total = (uint64_t)len1 + (uint64_t)len2;
+    if (total != need) {
+        OPENSSL_cleanse(out, (size_t)need);
+        ERR_clear_error();
+        hw_crypto_ctx_free(ctx);
+        return (int64_t)WRATH_CRYPTO_ERR_CIPHER;
+    }
+
+    hw_crypto_ctx_free(ctx);
+    return (int64_t)total;
+}
+
+#define WRATH_CRYPTO_FAIL_NONE 0
+#define WRATH_CRYPTO_FAIL_ALLOC 1
+#define WRATH_CRYPTO_FAIL_INIT 2
+
+static int64_t hw_aes128_cbc_decrypt_impl(
+    const uint8_t *key, uint64_t key_len,
+    const uint8_t *iv, uint64_t iv_len,
+    const uint8_t *ciphertext, uint64_t ciphertext_len,
+    uint8_t *out, uint64_t out_cap,
+    int32_t fail_stage
+) {
+    EVP_CIPHER_CTX *ctx = NULL;
+    int64_t err = (int64_t)WRATH_CRYPTO_ERR_BAD_ARG;
+    int clear_err = 0;
+
+    if (fail_stage != WRATH_CRYPTO_FAIL_NONE
+        && fail_stage != WRATH_CRYPTO_FAIL_ALLOC
+        && fail_stage != WRATH_CRYPTO_FAIL_INIT) {
+        goto fail;
+    }
+    if (key == NULL || key_len != (uint64_t)WRATH_AES128_KEY_LEN) {
+        goto fail;
+    }
+    if (iv == NULL || iv_len != (uint64_t)WRATH_AES128_IV_LEN) {
+        goto fail;
+    }
+    uint64_t max_ct = (uint64_t)WRATH_CRYPTO_MAX_INPUT_BYTES + (uint64_t)WRATH_AES_BLOCK_LEN;
+    if (ciphertext_len == 0u
+        || (ciphertext_len % (uint64_t)WRATH_AES_BLOCK_LEN) != 0u
+        || ciphertext_len > max_ct
+        || ciphertext_len > (uint64_t)INT_MAX) {
+        goto fail;
+    }
+    if (ciphertext == NULL) {
+        goto fail;
+    }
+    if (out_cap < ciphertext_len) {
+        err = (int64_t)WRATH_CRYPTO_ERR_BUF_TOO_SMALL;
+        goto fail;
+    }
+    if (out == NULL) {
+        goto fail;
+    }
+
+#ifdef __APPLE__
+    (void)pthread_once(&g_tls_ossl_once, hw_tls_init_openssl_once);
+#endif
+    ERR_clear_error();
+    clear_err = 1;
+    err = (int64_t)WRATH_CRYPTO_ERR_CIPHER;
+
+    ctx = (fail_stage == WRATH_CRYPTO_FAIL_ALLOC) ? NULL : EVP_CIPHER_CTX_new();
+    if (ctx == NULL) {
+        goto fail;
+    }
+    const EVP_CIPHER *cipher = (fail_stage == WRATH_CRYPTO_FAIL_INIT) ? NULL : EVP_aes_128_cbc();
+    if (EVP_DecryptInit_ex(ctx, cipher, NULL, key, iv) != 1
+        || EVP_CIPHER_CTX_set_padding(ctx, 1) != 1) {
+        goto fail;
+    }
+
+    int len1 = 0;
+    if (EVP_DecryptUpdate(ctx, out, &len1, ciphertext, (int)ciphertext_len) != 1
+        || len1 < 0
+        || (uint64_t)len1 > ciphertext_len - (uint64_t)WRATH_AES_BLOCK_LEN) {
+        goto fail;
+    }
+
+    int len2 = 0;
+    if (EVP_DecryptFinal_ex(ctx, out + len1, &len2) != 1 || len2 < 0) {
+        err = (int64_t)WRATH_CRYPTO_ERR_BAD_PADDING;
+        goto fail;
+    }
+
+    uint64_t total = (uint64_t)len1 + (uint64_t)len2;
+    if (total >= ciphertext_len) {
+        goto fail;
+    }
+
+    OPENSSL_cleanse(out + total, (size_t)(ciphertext_len - total));
+    hw_crypto_ctx_free(ctx);
+    return (int64_t)total;
+
+fail:
+    if (out != NULL && out_cap > 0u) {
+        OPENSSL_cleanse(out, (size_t)out_cap);
+    }
+    if (clear_err) {
+        ERR_clear_error();
+    }
+    hw_crypto_ctx_free(ctx);
+    return err;
+}
+
+int64_t wrath_hw_aes128_cbc_decrypt(
+    const uint8_t *key, uint64_t key_len,
+    const uint8_t *iv, uint64_t iv_len,
+    const uint8_t *ciphertext, uint64_t ciphertext_len,
+    uint8_t *out, uint64_t out_cap
+) {
+    return hw_aes128_cbc_decrypt_impl(
+        key, key_len,
+        iv, iv_len,
+        ciphertext, ciphertext_len,
+        out, out_cap,
+        WRATH_CRYPTO_FAIL_NONE
+    );
+}
+
+int64_t wrath_hw_aes128_cbc_decrypt_fail_stage_for_test(
+    const uint8_t *key, uint64_t key_len,
+    const uint8_t *iv, uint64_t iv_len,
+    const uint8_t *ciphertext, uint64_t ciphertext_len,
+    uint8_t *out, uint64_t out_cap,
+    int32_t fail_stage
+) {
+    return hw_aes128_cbc_decrypt_impl(
+        key, key_len,
+        iv, iv_len,
+        ciphertext, ciphertext_len,
+        out, out_cap,
+        fail_stage
+    );
+}
+
 #else
 
 int32_t wrath_hw_tls_available(void) {
@@ -1877,6 +2101,59 @@ int64_t wrath_hw_tls_read(int32_t handle, uint8_t *buf, uint64_t cap, uint32_t t
 int32_t wrath_hw_tls_close(int32_t handle) {
     (void)handle;
     return -ENOSYS;
+}
+
+int64_t wrath_hw_aes128_cbc_encrypt(
+    const uint8_t *key, uint64_t key_len,
+    const uint8_t *iv, uint64_t iv_len,
+    const uint8_t *plaintext, uint64_t plaintext_len,
+    uint8_t *out, uint64_t out_cap
+) {
+    (void)key;
+    (void)key_len;
+    (void)iv;
+    (void)iv_len;
+    (void)plaintext;
+    (void)plaintext_len;
+    (void)out;
+    (void)out_cap;
+    return (int64_t)-ENOSYS;
+}
+
+int64_t wrath_hw_aes128_cbc_decrypt(
+    const uint8_t *key, uint64_t key_len,
+    const uint8_t *iv, uint64_t iv_len,
+    const uint8_t *ciphertext, uint64_t ciphertext_len,
+    uint8_t *out, uint64_t out_cap
+) {
+    (void)key;
+    (void)key_len;
+    (void)iv;
+    (void)iv_len;
+    (void)ciphertext;
+    (void)ciphertext_len;
+    (void)out;
+    (void)out_cap;
+    return (int64_t)-ENOSYS;
+}
+
+int64_t wrath_hw_aes128_cbc_decrypt_fail_stage_for_test(
+    const uint8_t *key, uint64_t key_len,
+    const uint8_t *iv, uint64_t iv_len,
+    const uint8_t *ciphertext, uint64_t ciphertext_len,
+    uint8_t *out, uint64_t out_cap,
+    int32_t fail_stage
+) {
+    (void)key;
+    (void)key_len;
+    (void)iv;
+    (void)iv_len;
+    (void)ciphertext;
+    (void)ciphertext_len;
+    (void)out;
+    (void)out_cap;
+    (void)fail_stage;
+    return (int64_t)-ENOSYS;
 }
 
 #endif

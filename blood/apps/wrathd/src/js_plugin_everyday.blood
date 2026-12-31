@@ -310,7 +310,7 @@ priv fn dm_js_has_body_auth(auth_json_opt: Option<str>, raw_spec_json: str) -> b
         if t.len() > 0u64 && t != "{}" {
             if (try std.json.decode_value_bytes(t, std.json.MAX_DEPTH)) is Result.Ok { value: av } {
                 let sc = std.text.ascii_lower_str(std.text.trim(dm_js_obj_str(av, "scheme", "")))
-                if sc == "body" || sc == "body_auth" || sc == "hmac" || sc == "hmacsha256" {
+                if sc == "body" || sc == "body_auth" || sc == "hmac" || dm_js_is_body_auth_scheme(sc) {
                     return true
                 }
             }
@@ -387,39 +387,78 @@ priv fn dm_js_http_limits(
     (timeout_ms, max_resp)
 }
 
-/// Executes a JS plugin `http.fetch` request with optional single same-origin RFC 7616 Digest 401 retry
-/// and clears `resp.body` before returning when `headers_only` is true.
+/// Executes a JS plugin `http.fetch` request with optional body-auth envelope seal/open, optional
+/// single same-origin RFC 7616 Digest 401 retry, and clears `resp.body` when `headers_only` is true.
 priv fn dm_js_execute_http_fetch_req(
     state: DaemonState,
     plug: DmJsPlugin,
+    spec_opt: Option<wrath_plugins.PluginSpec>,
     plugin_id: str,
     mut net_req: wrath_net.NetRequest,
     http_policy: wrath_sdk.EgressPolicy,
     tls_opts: wrath_net.TlsRequestOpts,
     had_caller_auth: bool,
     headers_only: bool,
+    has_body: bool,
+    now_ns: i64,
 ) -> Result<wrath_net.NetResponse, str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
 {
+    let eff_auth = dm_js_effective_http_auth_json(state.vault, plug, plugin_id, net_req.scheme, net_req.host, net_req.port)
+    let env_opt = match dm_js_envelope_seal(state.broker, state.vault, spec_opt, plugin_id, eff_auth.clone(), has_body, now_ns, mut net_req) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
     let digest_creds: Option<(str, str)> = if had_caller_auth {
         Option<(str, str)>.None
     } else {
-        let eff_auth = dm_js_effective_http_auth_json(state.vault, plug, plugin_id, net_req.scheme, net_req.host, net_req.port)
         match dm_js_resolve_digest_creds(state.broker, state.vault, plugin_id, eff_auth, net_req.scheme, net_req.host, net_req.port) {
             Result.Ok { value } => value
-            Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+            Result.Err { error } => {
+                match move env_opt {
+                    Option.Some(ev_raw) => {
+                        let ev = ev_raw
+                        dm_js_envelope_zeroize(mut ev)
+                    }
+                    Option.None => {}
+                }
+                return Result<wrath_net.NetResponse, str>.Err { error }
+            }
         }
     }
     let res = dm_http_execute_with_digest_retry(mut net_req, http_policy, tls_opts, move digest_creds)
     match move res {
         Result.Ok { value: resp_raw } => {
             let resp = resp_raw
+            match move env_opt {
+                Option.Some(ev_raw) => {
+                    let ev = ev_raw
+                    let opened = dm_js_envelope_open(ev, resp.body.view_of())
+                    dm_js_envelope_zeroize(mut ev)
+                    match move opened {
+                        Result.Ok { value: clear_body } => {
+                            resp.body = move clear_body
+                        }
+                        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+                    }
+                }
+                Option.None => {}
+            }
             if headers_only {
                 resp.body = Vec.new<u8>()
             }
             Result<wrath_net.NetResponse, str>.Ok { value: move resp }
         }
-        Result.Err { error } => Result<wrath_net.NetResponse, str>.Err { error: std.text.show(error) }
+        Result.Err { error } => {
+            match move env_opt {
+                Option.Some(ev_raw) => {
+                    let ev = ev_raw
+                    dm_js_envelope_zeroize(mut ev)
+                }
+                Option.None => {}
+            }
+            Result<wrath_net.NetResponse, str>.Err { error: std.text.show(error) }
+        }
     }
 }
 

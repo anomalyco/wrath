@@ -1,0 +1,175 @@
+namespace wrath_hw
+
+/// Required AES-128 key length in bytes.
+pub const HW_AES128_KEY_BYTES: u64 = 16u64
+
+/// Required AES-128-CBC initialization vector length in bytes.
+pub const HW_AES128_IV_BYTES: u64 = 16u64
+
+/// AES block size in bytes (also the PKCS#7 padding alignment).
+pub const HW_AES_BLOCK_BYTES: u64 = 16u64
+
+/// Maximum plaintext length accepted by `aes128_cbc_encrypt` (16 MiB; ciphertext allows +16 bytes).
+pub const HW_CRYPTO_MAX_INPUT_BYTES: u64 = 16_777_216u64
+
+/// Structured errors returned by native OpenSSL EVP AES-128-CBC + PKCS#7 operations.
+@derive(Eq, Show, std.Json)
+pub enum CryptoCompatError {
+    InvalidArg { detail: str }
+    BufferTooSmall { detail: str }
+    BadPadding
+    CipherFailed { detail: str }
+    UnsupportedOnPlatform { detail: str }
+}
+
+/// Maps a negative `wrath_hw_aes128_cbc_*` return code into `CryptoCompatError`.
+priv fn hw_crypto_map_err(rc: i64, op: str) -> CryptoCompatError {
+    if rc == HW_CRYPTO_ERR_BAD_ARG {
+        CryptoCompatError.InvalidArg { detail: "AES-128-CBC ${op} rejected invalid argument" }
+    } else if rc == HW_CRYPTO_ERR_BUF_TOO_SMALL {
+        CryptoCompatError.BufferTooSmall { detail: "AES-128-CBC ${op} output buffer is too small" }
+    } else if rc == HW_CRYPTO_ERR_BAD_PADDING {
+        CryptoCompatError.BadPadding
+    } else if rc == HW_CRYPTO_ERR_CIPHER {
+        CryptoCompatError.CipherFailed { detail: "AES-128-CBC ${op} OpenSSL EVP failure" }
+    } else if hw_ffi_errno_abs_i64(rc) == std.os.ENOSYS.to_i64() {
+        CryptoCompatError.UnsupportedOnPlatform { detail: "AES-128-CBC OpenSSL shim is unsupported on this platform" }
+    } else {
+        CryptoCompatError.CipherFailed { detail: "AES-128-CBC ${op} failed (code ${rc})" }
+    }
+}
+
+/// Validates AES-128-CBC key and IV lengths (both must be 16 bytes).
+priv fn hw_crypto_check_key_iv(key: [u8], iv: [u8]) fails { CryptoCompatError } {
+    if key.len() != HW_AES128_KEY_BYTES {
+        fail CryptoCompatError.InvalidArg { detail: "AES-128-CBC key must be 16 bytes" }
+    }
+    if iv.len() != HW_AES128_IV_BYTES {
+        fail CryptoCompatError.InvalidArg { detail: "AES-128-CBC IV must be 16 bytes" }
+    }
+}
+
+/// Validates AES-128-CBC encrypt inputs and returns the exact PKCS#7-padded ciphertext length.
+priv fn hw_crypto_check_encrypt_args(key: [u8], iv: [u8], plaintext: [u8]) -> u64 fails { CryptoCompatError } {
+    hw_crypto_check_key_iv(key, iv)?
+    let len: u64 = plaintext.len()
+    if len > HW_CRYPTO_MAX_INPUT_BYTES {
+        fail CryptoCompatError.InvalidArg { detail: "AES-128-CBC plaintext exceeds 16 MiB limit" }
+    }
+    let pad_len: u64 = HW_AES_BLOCK_BYTES - (len % HW_AES_BLOCK_BYTES)
+    len + pad_len
+}
+
+/// Validates AES-128-CBC decrypt inputs (non-empty 16-byte-aligned ciphertext within limit).
+priv fn hw_crypto_check_decrypt_args(key: [u8], iv: [u8], ciphertext: [u8]) fails { CryptoCompatError } {
+    hw_crypto_check_key_iv(key, iv)?
+    let len: u64 = ciphertext.len()
+    if len == 0u64 || (len % HW_AES_BLOCK_BYTES) != 0u64 {
+        fail CryptoCompatError.InvalidArg { detail: "AES-128-CBC ciphertext must be a non-empty multiple of 16 bytes" }
+    }
+    if len > HW_CRYPTO_MAX_INPUT_BYTES + HW_AES_BLOCK_BYTES {
+        fail CryptoCompatError.InvalidArg { detail: "AES-128-CBC ciphertext exceeds 16 MiB + 16 byte limit" }
+    }
+}
+
+/// Encrypts `plaintext` into `buf[0..cap]` so the mutable slice borrow ends before truncation.
+priv fn hw_crypto_encrypt_bytes(
+    key: [u8],
+    iv: [u8],
+    plaintext: [u8],
+    mut buf: std.bytes.Bytes,
+    cap: u64,
+) -> u64 needs { WrathHwSys } fails { CryptoCompatError } {
+    let out_slice: [u8] = buf.slice_mut(0u64, cap)
+    aes128_cbc_encrypt_into(key, iv, plaintext, mut out_slice)?
+}
+
+/// Decrypts `ciphertext` into `buf[0..cap]` so the mutable slice borrow ends before truncation.
+priv fn hw_crypto_decrypt_bytes(
+    key: [u8],
+    iv: [u8],
+    ciphertext: [u8],
+    mut buf: std.bytes.Bytes,
+    cap: u64,
+) -> u64 needs { WrathHwSys } fails { CryptoCompatError } {
+    let out_slice: [u8] = buf.slice_mut(0u64, cap)
+    aes128_cbc_decrypt_into(key, iv, ciphertext, mut out_slice)?
+}
+
+/// Encrypts `plaintext` with AES-128-CBC and PKCS#7 padding into `out`, returning bytes written.
+/// Requires a 16-byte `key`, 16-byte `iv`, and `out.len() >= plaintext.len() + (16 - plaintext.len() % 16)`.
+pub fn aes128_cbc_encrypt_into(
+    key: [u8],
+    iv: [u8],
+    plaintext: [u8],
+    mut out: [u8],
+) -> u64 needs { WrathHwSys } fails { CryptoCompatError } {
+    let need: u64 = hw_crypto_check_encrypt_args(key, iv, plaintext)?
+    if out.len() < need {
+        fail CryptoCompatError.BufferTooSmall { detail: "AES-128-CBC encrypt output buffer requires at least ${need} bytes" }
+    }
+    let rc: i64 = hw_ffi_aes128_cbc_encrypt(key, iv, plaintext, mut out)
+    if rc < 0i64 {
+        fail hw_crypto_map_err(rc, "encrypt")
+    }
+    let written: u64 = rc.to_u64()
+    if written != need {
+        fail CryptoCompatError.CipherFailed { detail: "AES-128-CBC encrypt returned unexpected length ${written}" }
+    }
+    written
+}
+
+/// Decrypts `ciphertext` with AES-128-CBC and verifies/strips PKCS#7 padding into `out`, returning bytes written.
+/// Requires a 16-byte `key`, 16-byte `iv`, non-empty 16-byte-aligned `ciphertext`, and `out.len() >= ciphertext.len()`.
+/// Cleanses `out[0..ciphertext.len()]` on padding or cipher failure (and unused trailing bytes on success).
+pub fn aes128_cbc_decrypt_into(
+    key: [u8],
+    iv: [u8],
+    ciphertext: [u8],
+    mut out: [u8],
+) -> u64 needs { WrathHwSys } fails { CryptoCompatError } {
+    hw_crypto_check_decrypt_args(key, iv, ciphertext)?
+    let need: u64 = ciphertext.len()
+    if out.len() < need {
+        fail CryptoCompatError.BufferTooSmall { detail: "AES-128-CBC decrypt output buffer requires at least ${need} bytes" }
+    }
+    let rc: i64 = hw_ffi_aes128_cbc_decrypt(key, iv, ciphertext, mut out)
+    if rc < 0i64 {
+        fail hw_crypto_map_err(rc, "decrypt")
+    }
+    let written: u64 = rc.to_u64()
+    if written >= need {
+        fail CryptoCompatError.CipherFailed { detail: "AES-128-CBC decrypt returned unexpected length ${written}" }
+    }
+    written
+}
+
+/// Encrypts `plaintext` with AES-128-CBC and PKCS#7 padding, returning the owned ciphertext bytes.
+pub fn aes128_cbc_encrypt(
+    key: [u8],
+    iv: [u8],
+    plaintext: [u8],
+) -> Vec<u8> needs { WrathHwSys } fails { CryptoCompatError } {
+    let need: u64 = hw_crypto_check_encrypt_args(key, iv, plaintext)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(need)
+    let written: u64 = hw_crypto_encrypt_bytes(key, iv, plaintext, mut buf, need)?
+    buf.truncate(written)
+    buf.into_vec()
+}
+
+/// Decrypts `ciphertext` with AES-128-CBC and verifies/strips PKCS#7 padding, returning the owned plaintext bytes.
+pub fn aes128_cbc_decrypt(
+    key: [u8],
+    iv: [u8],
+    ciphertext: [u8],
+) -> Vec<u8> needs { WrathHwSys } fails { CryptoCompatError } {
+    hw_crypto_check_decrypt_args(key, iv, ciphertext)?
+    let cap: u64 = ciphertext.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let written: u64 = hw_crypto_decrypt_bytes(key, iv, ciphertext, mut buf, cap)?
+    if written == 0u64 {
+        return std.Vec.new<u8>()
+    }
+    buf.truncate(written)
+    buf.into_vec()
+}

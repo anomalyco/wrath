@@ -2645,6 +2645,7 @@ priv fn dm_js_inject_broker_secrets(
     vault: wrath_vault.VaultSnapshot,
     plugin_id: str,
     mut req: wrath_net.NetRequest,
+    allow_cleartext: bool,
 ) fails { DaemonError } {
     if req.secret_refs.len() == 0u64 && req.secret_headers.len() == 0u64 {
         return
@@ -2652,13 +2653,14 @@ priv fn dm_js_inject_broker_secrets(
     if plugin_id.len() == 0u64 || req.secret_headers.len() != req.secret_refs.len() {
         fail DaemonError.VaultFailed { detail: "broker secret injection requires valid plugin caller and header/ref parity" }
     }
-    let is_plain: bool = std.text.eq_ignore_ascii_case(req.scheme, "http")
-        || std.text.eq_ignore_ascii_case(req.scheme, "ws")
-    if is_plain {
+    if dm_js_is_plain_scheme(req.scheme) {
         for i in 0u64..req.secret_headers.len() {
             if std.text.eq_ignore_ascii_case(req.secret_headers[i], "refreshtoken") {
                 fail DaemonError.VaultFailed { detail: "RefreshToken header requires TLS" }
             }
+        }
+        if !allow_cleartext {
+            fail DaemonError.VaultFailed { detail: DM_JS_CLEARTEXT_ERR }
         }
     }
     let scoped = dm_js_scoped_broker(broker, plugin_id)
@@ -2714,6 +2716,7 @@ priv fn dm_js_inject_ws_broker_secrets(
     plugin_id: str,
     parsed: DmParsedWsUrl,
     req_tls: bool,
+    allow_cleartext: bool,
     headers: Vec<wrath_adapters.AdapterHeader>,
     secret_headers: Vec<str>,
     secret_refs: Vec<str>,
@@ -2754,19 +2757,20 @@ priv fn dm_js_inject_ws_broker_secrets(
         timeout_ms: DM_TRANSPORT_IO_TIMEOUT_MS
         max_response_bytes: 0u64
     }
-    let first_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(broker, vault, plugin_id, mut tmp_req)
+    let eff_clear = allow_cleartext && !req_tls
+    let first_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(broker, vault, plugin_id, mut tmp_req, eff_clear)
     match first_res {
         Result.Ok { .. } => tmp_req.headers
         Result.Err { error: first_err } => {
             if parsed.scheme == "wss" {
                 tmp_req.scheme = "https"
-            } else if parsed.scheme == "ws" && !req_tls {
+            } else if parsed.scheme == "ws" && eff_clear {
                 tmp_req.scheme = "http"
             } else {
                 dm_wipe_net_req_headers(mut tmp_req)
                 fail first_err
             }
-            let second_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(broker, vault, plugin_id, mut tmp_req)
+            let second_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(broker, vault, plugin_id, mut tmp_req, eff_clear)
             if second_res is Result.Err { error } {
                 dm_wipe_net_req_headers(mut tmp_req)
                 fail error
@@ -2867,7 +2871,8 @@ priv fn dm_js_handle_http_fetch(
         plug.pending_inbox.push(dm_js_reply_err(call_id, error))
         return
     }
-    if dm_js_append_manifest_query(state.broker, state.vault, plugin_id, scheme, host, port, mut pq, plug.http_query_json) is Result.Err { error } {
+    let allow_cleartext = dm_js_plug_allows_cleartext(plug, spec_opt)
+    if dm_js_append_manifest_query(state.broker, state.vault, plugin_id, scheme, host, port, mut pq, plug.http_query_json, allow_cleartext) is Result.Err { error } {
         std.text.zeroize(mut pq)
         plug.pending_inbox.push(dm_js_reply_err(call_id, error))
         return
@@ -2944,14 +2949,15 @@ priv fn dm_js_handle_http_fetch(
         plug.pending_inbox.push(dm_js_reply_err(call_id, error))
         return
     }
-    let inj_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(state.broker, state.vault, plugin_id, mut net_req)
+    let inj_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(state.broker, state.vault, plugin_id, mut net_req, allow_cleartext)
     if inj_res is Result.Err { error } {
         std.text.zeroize(mut net_req.path_and_query)
         dm_wipe_net_req_headers(mut net_req)
         plug.pending_inbox.push(dm_js_reply_err(call_id, std.text.show(error)))
         return
     }
-    let res = dm_js_execute_http_fetch_req(state, plug, plugin_id, mut net_req, http_policy, tls_opts, had_caller_auth, headers_only)
+    let has_body = dm_js_args_has_body(args)
+    let res = dm_js_execute_http_fetch_req(state, plug, spec_opt, plugin_id, mut net_req, http_policy, tls_opts, had_caller_auth, headers_only, has_body, now_ns)
     std.text.zeroize(mut net_req.path_and_query)
     dm_wipe_net_req_headers(mut net_req)
     match move res {
@@ -5484,6 +5490,7 @@ priv fn dm_js_handle_stream_open(
             plugin_id,
             parsed,
             req_tls,
+            dm_js_plug_allows_cleartext(plug, spec_opt),
             plain_headers,
             secret_headers,
             secret_refs,

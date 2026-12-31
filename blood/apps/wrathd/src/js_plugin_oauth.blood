@@ -1,0 +1,788 @@
+namespace wrathd
+
+/// Default OAuth2 access token TTL (seconds) when omitted by the endpoint (matches Rust `oauth.rs`).
+priv const DM_JS_OAUTH_DEFAULT_TTL_SECS: i64 = 3000i64
+
+/// Maximum accepted OAuth2 access token TTL (one year in seconds, matches Rust `oauth.rs`).
+priv const DM_JS_OAUTH_MAX_TTL_SECS: i64 = 31_536_000i64
+
+/// Epoch values above this threshold are treated as milliseconds (matches Rust `oauth.rs`).
+priv const DM_JS_OAUTH_MS_EPOCH_THRESHOLD: i64 = 10_000_000_000i64
+
+/// Validated PKCE authorization-code bootstrap configuration matching Rust `BootstrapPlan`.
+@derive(Eq, Show)
+priv struct DmJsBootstrapPlan {
+    auth_code_url: str
+    redirect_uri: str
+    username_field: str
+    password_key: str
+}
+
+/// Reads a trimmed string field from `av`, checking `camel` first and falling back to `snake`.
+priv fn dm_js_oauth_str(av: std.json.Value, camel: str, snake: str) -> str {
+    let a = std.text.trim(dm_js_obj_str(av, camel, ""))
+    if a.len() > 0u64 {
+        move a
+    } else {
+        std.text.trim(dm_js_obj_str(av, snake, ""))
+    }
+}
+
+/// Returns true iff `av` sets `rawHeader` or `raw_header` to `true`.
+priv fn dm_js_oauth_raw_header(av: std.json.Value) -> bool {
+    dm_js_obj_bool(av, "rawHeader", false) || dm_js_obj_bool(av, "raw_header", false)
+}
+
+/// Returns true iff `av` contains either `camel` or `snake` with a non-null value.
+priv fn dm_js_oauth_has_key(av: std.json.Value, camel: str, snake: str) -> bool {
+    if dm_json_get_opt(av, camel) is Option.Some(v) {
+        if !(v is std.json.Value.Null) { return true }
+    }
+    if snake != camel {
+        if dm_json_get_opt(av, snake) is Option.Some(v2) {
+            if !(v2 is std.json.Value.Null) { return true }
+        }
+    }
+    false
+}
+
+/// Validates an OAuth2 HTTPS endpoint URL, rejecting cleartext, userinfo, fragments, and metadata hosts.
+priv fn dm_js_oauth_parse_https_endpoint(raw: str, label: str) -> Result<DmJsParsedUrl, str> {
+    let t = std.text.trim(raw)
+    if !std.text.starts_with(std.text.ascii_lower_str(t), "https://") {
+        return Result<DmJsParsedUrl, str>.Err { error: "oauth2 ${label} must use https://" }
+    }
+    let parsed = match dm_js_parse_http_url_strict(t, "malformed oauth2 ${label}") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<DmJsParsedUrl, str>.Err { error }
+    }
+    if parsed.scheme != "https" || parsed.host.len() == 0u64 || parsed.port == 0u16 {
+        return Result<DmJsParsedUrl, str>.Err { error: "oauth2 ${label} requires valid https host and port" }
+    }
+    if dm_js_is_blocked_metadata_host(parsed.host) {
+        return Result<DmJsParsedUrl, str>.Err { error: "oauth2 ${label} blocked metadata host '${parsed.host}'" }
+    }
+    Result<DmJsParsedUrl, str>.Ok { value: move parsed }
+}
+
+/// Appends one validated HTTPS OAuth2 endpoint host/port (`tokenUrl` or `authCodeUrl`) to `egress`.
+priv fn dm_js_append_one_oauth_egress_url(raw_url: str, mut egress: wrath_sdk.EgressPolicy) {
+    if raw_url.len() == 0u64 { return }
+    let u_res = dm_js_oauth_parse_https_endpoint(raw_url, "endpoint")
+    let Result.Ok { value: u } = move u_res else { return }
+    let DmJsParsedUrl { scheme: _sc, host, port, path: _p, query: _q } = move u
+    if (try wrath_sdk.egress_policy_check_host(egress, host, port, "https")) is Result.Ok { .. } { return }
+    let pat_res: Result<wrath_core.HostPattern, wrath_core.CoreError> = try wrath_core.parse_host_pattern(host)
+    let Result.Ok { value: pat } = pat_res else { return }
+    if !(pat is wrath_core.HostPattern.Exact { .. } || pat is wrath_core.HostPattern.Ip { .. }) { return }
+    egress.rules.push(wrath_core.EgressRule { host: move pat, port: port, scheme: "https" })
+    egress.max_hosts = egress.rules.len().to_u32()
+}
+
+/// Parses an optional `DmJsBootstrapPlan` from an `oauth2` auth JSON object, requiring either all
+/// four fields (`authCodeUrl`, `redirectUri`, `username`, `password`) or none.
+priv fn dm_js_parse_oauth_bootstrap(av: std.json.Value) -> Result<Option<DmJsBootstrapPlan>, str> {
+    let has_url = dm_js_oauth_has_key(av, "authCodeUrl", "auth_code_url")
+    let has_uri = dm_js_oauth_has_key(av, "redirectUri", "redirect_uri")
+    let has_user = dm_js_oauth_has_key(av, "username", "username")
+    let has_pass = dm_js_oauth_has_key(av, "password", "password")
+    if !has_url && !has_uri && !has_user && !has_pass {
+        return Result<Option<DmJsBootstrapPlan>, str>.Ok { value: Option<DmJsBootstrapPlan>.None }
+    }
+    if !has_url || !has_uri || !has_user || !has_pass {
+        return Result<Option<DmJsBootstrapPlan>, str>.Err {
+            error: "oauth2 needs a refresh secret or all of auth_code_url, redirect_uri, username and password"
+        }
+    }
+    let auth_code_url = dm_js_oauth_str(av, "authCodeUrl", "auth_code_url")
+    let redirect_uri = dm_js_oauth_str(av, "redirectUri", "redirect_uri")
+    if dm_js_oauth_parse_https_endpoint(auth_code_url, "authCodeUrl") is Result.Err { error } {
+        return Result<Option<DmJsBootstrapPlan>, str>.Err { error }
+    }
+    if dm_js_oauth_parse_https_endpoint(redirect_uri, "redirectUri") is Result.Err { error } {
+        return Result<Option<DmJsBootstrapPlan>, str>.Err { error }
+    }
+    let raw_user = std.text.trim(dm_js_obj_str(av, "username", ""))
+    if !std.text.starts_with(raw_user, "field://") {
+        return Result<Option<DmJsBootstrapPlan>, str>.Err { error: "oauth2 bootstrap username must be field://<field>" }
+    }
+    let username_field = std.text.trim(raw_user[8u64..raw_user.len()].clone())
+    if username_field.len() == 0u64 || std.text.contains(username_field, "://") {
+        return Result<Option<DmJsBootstrapPlan>, str>.Err { error: "oauth2 bootstrap username must be field://<field>" }
+    }
+    let password_key = match dm_js_parse_opt_auth_secret(av, "password", "") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<Option<DmJsBootstrapPlan>, str>.Err { error }
+    }
+    if password_key.len() == 0u64 {
+        return Result<Option<DmJsBootstrapPlan>, str>.Err { error: "oauth2 bootstrap password must be a secret field" }
+    }
+    Result<Option<DmJsBootstrapPlan>, str>.Ok {
+        value: Option<DmJsBootstrapPlan>.Some(DmJsBootstrapPlan {
+            auth_code_url: move auth_code_url
+            redirect_uri: move redirect_uri
+            username_field: move username_field
+            password_key: move password_key
+        })
+    }
+}
+
+/// Parses a non-negative integer or whole-number decimal text (e.g. `"1700000000"` or `"1700000000.0"`)
+/// into Unix epoch seconds, dividing millisecond values above `DM_JS_OAUTH_MS_EPOCH_THRESHOLD`.
+priv fn dm_js_epoch_secs_from_text(raw: str) -> Option<i64> {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 { return Option<i64>.None }
+    let dot_opt: Option<u64> = Option<u64>.None
+    for i in 0u64..t.len() {
+        if t.byte(i) == '.' {
+            if dot_opt is Option.Some(_) { return Option<i64>.None }
+            dot_opt = Option<u64>.Some(i)
+        }
+    }
+    let int_part: str = match dot_opt {
+        Option.None => t.clone()
+        Option.Some(di) => {
+            if di == 0u64 || di + 1u64 >= t.len() { return Option<i64>.None }
+            for j in (di + 1u64)..t.len() {
+                if t.byte(j) != '0' { return Option<i64>.None }
+            }
+            t[0u64..di].clone()
+        }
+    }
+    let Option.Some(u) = dm_parse_u64_opt(int_part) else { return Option<i64>.None }
+    if (dot_opt is Option.Some(_)) && u >= 9_000_000_000_000_000u64 {
+        return Option<i64>.None
+    }
+    if u > std.i64.MAX.to_u64() { return Option<i64>.None }
+    let ts = u.to_i64()
+    let secs = if ts > DM_JS_OAUTH_MS_EPOCH_THRESHOLD { ts / 1000i64 } else { ts }
+    Option<i64>.Some(secs)
+}
+
+/// Reads an epoch timestamp (seconds or milliseconds) from a JSON number or numeric string.
+priv fn dm_js_epoch_secs_from_json(val: std.json.Value) -> Option<i64> {
+    match val {
+        std.json.Value.Number { value } => dm_js_epoch_secs_from_text(value.text)
+        std.json.Value.Str { value } => dm_js_epoch_secs_from_text(value)
+        std.json.Value.Null
+        | std.json.Value.Bool { .. }
+        | std.json.Value.List { .. }
+        | std.json.Value.Object { .. } => Option<i64>.None
+    }
+}
+
+/// Parses a `raw_get` token endpoint JSON body (`{ data: { accessToken, refreshToken, accessTokenExp } }`)
+/// returning `(access_token, rotated_refresh_token, ttl_secs)` matching Rust `oauth.rs::refresh_raw_get`.
+priv fn dm_js_parse_raw_get_token_response(
+    resp_text: str,
+    current_access: str,
+    now_secs: i64,
+) -> Result<(str, Option<str>, i64), str> {
+    let Result.Ok { value: doc } = (try std.json.decode_value_bytes(resp_text, std.json.MAX_DEPTH)) else {
+        return Result<(str, Option<str>, i64), str>.Err { error: "invalid token response" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        return Result<(str, Option<str>, i64), str>.Err { error: "invalid token response" }
+    }
+    let data_opt = dm_json_get_opt(doc, "data")
+    let new_access: str = ""
+    let new_refresh: Option<str> = Option<str>.None
+    let exp_hint: Option<i64> = Option<i64>.None
+    if data_opt is Option.Some(dv) {
+        if dv is std.json.Value.Object { .. } {
+            let at = std.text.trim(dm_js_obj_str(dv, "accessToken", ""))
+            if at.len() > 0u64 { new_access = move at }
+            let rt = std.text.trim(dm_js_obj_str(dv, "refreshToken", ""))
+            if rt.len() > 0u64 { new_refresh = Option<str>.Some(move rt) }
+            if dm_json_get_opt(dv, "accessTokenExp") is Option.Some(ev) {
+                exp_hint = dm_js_epoch_secs_from_json(ev)
+            }
+        } else if !(dv is std.json.Value.Null) {
+            return Result<(str, Option<str>, i64), str>.Err { error: "invalid token response" }
+        }
+    }
+    if new_access.len() > 0u64 {
+        let exp_opt: Option<i64> = match exp_hint {
+            Option.Some(e) => Option<i64>.Some(e)
+            Option.None => dm_decode_jwt_exp_secs(new_access)
+        }
+        let ttl: i64 = match exp_opt {
+            Option.Some(e) => if e > now_secs {
+                let rem = e - now_secs
+                if rem > DM_JS_OAUTH_MAX_TTL_SECS { DM_JS_OAUTH_MAX_TTL_SECS } else { rem }
+            } else {
+                DM_JS_OAUTH_DEFAULT_TTL_SECS
+            }
+            Option.None => DM_JS_OAUTH_DEFAULT_TTL_SECS
+        }
+        return Result<(str, Option<str>, i64), str>.Ok { value: (move new_access, move new_refresh, ttl) }
+    }
+    if current_access.len() > 0u64 {
+        // Keep the existing token only when its JWT exp is demonstrably more than 60s in the future.
+        let Option.Some(exp) = dm_decode_jwt_exp_secs(current_access) else {
+            return Result<(str, Option<str>, i64), str>.Err { error: "token response did not include a refreshed accessToken" }
+        }
+        if exp <= std.i64.saturating_add(now_secs, 60i64) {
+            return Result<(str, Option<str>, i64), str>.Err { error: "token response did not include a refreshed accessToken" }
+        }
+        let rem = exp - now_secs
+        let ttl = if rem > DM_JS_OAUTH_MAX_TTL_SECS { DM_JS_OAUTH_MAX_TTL_SECS } else { rem }
+        return Result<(str, Option<str>, i64), str>.Ok { value: (current_access.clone(), move new_refresh, ttl) }
+    }
+    Result<(str, Option<str>, i64), str>.Err { error: "token response did not include an accessToken" }
+}
+
+/// Parses a PKCE authorization-code response (`{ code, state? }`), checking `state` in constant time.
+priv fn dm_js_parse_oauth_code_response(resp_text: str, expected_state: str) -> Result<str, str> {
+    let Result.Ok { value: doc } = (try std.json.decode_value_bytes(resp_text, std.json.MAX_DEPTH)) else {
+        return Result<str, str>.Err { error: "invalid authorization code response" }
+    }
+    let Option.Some(code_val) = dm_json_get_opt(doc, "code") else {
+        return Result<str, str>.Err { error: "invalid authorization code response" }
+    }
+    let std.json.Value.Str { value: code } = code_val else {
+        return Result<str, str>.Err { error: "invalid authorization code response" }
+    }
+    if std.text.trim(code).len() == 0u64 {
+        return Result<str, str>.Err { error: "missing authorization code or mismatched state" }
+    }
+    if dm_json_get_opt(doc, "state") is Option.Some(sv) {
+        match sv {
+            std.json.Value.Null => {}
+            std.json.Value.Str { value: got_state } => {
+                if got_state.len() != expected_state.len() || !std.crypto.ct_eq(got_state, expected_state) {
+                    return Result<str, str>.Err { error: "missing authorization code or mismatched state" }
+                }
+            }
+            std.json.Value.Bool { .. }
+            | std.json.Value.Number { .. }
+            | std.json.Value.List { .. }
+            | std.json.Value.Object { .. } => {
+                return Result<str, str>.Err { error: "invalid authorization code response" }
+            }
+        }
+    }
+    Result<str, str>.Ok { value: code.clone() }
+}
+
+/// Returns true iff `resp_body` is JSON `{ "error": "invalid_grant" }`.
+priv fn dm_js_oauth_is_invalid_grant(resp_body: [u8]) -> bool {
+    let Result.Ok { value: doc } = (try std.json.decode_value_bytes(resp_body, std.json.MAX_DEPTH)) else {
+        return false
+    }
+    dm_js_obj_str(doc, "error", "") == "invalid_grant"
+}
+
+/// Formats `path` and optional `query` from a `DmJsParsedUrl` into `path_and_query`.
+priv fn dm_js_parsed_url_pq(path: str, query: Option<str>) -> str {
+    let pq: str = if path.len() > 0u64 { path.clone() } else { "/" }
+    if query is Option.Some(q) {
+        pq.push("?${q}")
+    }
+    pq
+}
+
+/// Builds an HTTPS `application/x-www-form-urlencoded` OAuth2 POST request for `body` or `basic` auth.
+priv fn dm_js_build_oauth_form_post(
+    host: str,
+    port: u16,
+    pq: str,
+    token_auth: str,
+    client_id: str,
+    client_secret: str,
+    pairs: Vec<(str, str)>,
+    budget_ms: u64,
+) -> Result<wrath_net.NetRequest, str> {
+    if token_auth != "body" && token_auth != "basic" {
+        return Result<wrath_net.NetRequest, str>.Err { error: "unsupported oauth2 tokenAuth '${token_auth}'" }
+    }
+    let form_body: str = std.text.with_capacity(128u64 + client_id.len() + client_secret.len())
+    defer std.text.zeroize(mut form_body)
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { form_body.push("&") }
+        std.url.encode_form(mut form_body, pairs[i].0)
+        form_body.push("=")
+        std.url.encode_form(mut form_body, pairs[i].1)
+    }
+    let req_headers: Vec<wrath_net.NetHeader> = [
+        wrath_net.NetHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }
+        wrath_net.NetHeader { name: "Accept", value: "application/json" }
+        wrath_net.NetHeader { name: "Connection", value: "close" }
+    ]
+    if token_auth == "basic" {
+        if std.text.trim(client_id).len() == 0u64 {
+            return Result<wrath_net.NetRequest, str>.Err { error: "oauth2 basic tokenAuth requires clientId" }
+        }
+        let pair: str = std.text.with_capacity(client_id.len() + client_secret.len() + 1u64)
+        defer std.text.zeroize(mut pair)
+        std.url.encode_form(mut pair, client_id)
+        pair.push(":")
+        std.url.encode_form(mut pair, client_secret)
+        let b64 = std.enc.base64_str(pair, std.enc.Base64.Standard)
+        defer std.text.zeroize(mut b64)
+        req_headers.push(wrath_net.NetHeader { name: "Authorization", value: "Basic ${b64}" })
+    } else {
+        if client_id.len() > 0u64 {
+            if form_body.len() > 0u64 { form_body.push("&") }
+            form_body.push("client_id=")
+            std.url.encode_form(mut form_body, client_id)
+        }
+        if client_secret.len() > 0u64 {
+            if form_body.len() > 0u64 { form_body.push("&") }
+            form_body.push("client_secret=")
+            std.url.encode_form(mut form_body, client_secret)
+        }
+    }
+    Result<wrath_net.NetRequest, str>.Ok {
+        value: wrath_net.NetRequest {
+            method: wrath_net.NetMethod.Post
+            scheme: "https"
+            host: host.clone()
+            port: port
+            path_and_query: pq.clone()
+            headers: move req_headers
+            secret_headers: Vec.new<str>()
+            secret_refs: Vec.new<str>()
+            body: std.bytes.of_str(form_body)
+            timeout_ms: budget_ms
+            max_response_bytes: 65_536u64
+        }
+    }
+}
+
+/// Builds an HTTPS `raw_get` OAuth2 refresh GET request (`RefreshToken` + optional `Authorization`).
+priv fn dm_js_build_oauth_raw_get_req(
+    host: str,
+    port: u16,
+    pq: str,
+    refresh_tok: str,
+    current_access: str,
+    budget_ms: u64,
+) -> wrath_net.NetRequest {
+    let req_headers: Vec<wrath_net.NetHeader> = [
+        wrath_net.NetHeader { name: "Accept", value: "application/json" }
+        wrath_net.NetHeader { name: "Connection", value: "close" }
+        wrath_net.NetHeader { name: "RefreshToken", value: refresh_tok.clone() }
+    ]
+    if current_access.len() > 0u64 {
+        req_headers.push(wrath_net.NetHeader { name: "Authorization", value: current_access.clone() })
+    }
+    wrath_net.NetRequest {
+        method: wrath_net.NetMethod.Get
+        scheme: "https"
+        host: host.clone()
+        port: port
+        path_and_query: pq.clone()
+        headers: move req_headers
+        secret_headers: Vec.new<str>()
+        secret_refs: Vec.new<str>()
+        body: Vec.new<u8>()
+        timeout_ms: budget_ms
+        max_response_bytes: 65_536u64
+    }
+}
+
+/// Executes an HTTPS OAuth2 request with `require_tls = true` and no redirects (enforced by `wrath_net`).
+priv fn dm_js_send_oauth_https(
+    state: DaemonState,
+    plugin_id: str,
+    mut req: wrath_net.NetRequest,
+    policy: wrath_sdk.EgressPolicy,
+    budget_ms: u64,
+) -> Result<wrath_net.NetResponse, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    defer dm_wipe_net_req(mut req)
+    let eff_policy = policy.clone()
+    eff_policy.request_timeout_ms = budget_ms
+    eff_policy.connect_timeout_ms = budget_ms
+    let tls_opts = dm_tls_opts_for_adapter(state, plugin_id)
+    if tls_opts.timeout_ms == 0u32 || tls_opts.timeout_ms.to_u64() > budget_ms {
+        tls_opts.timeout_ms = budget_ms.to_u32()
+    }
+    tls_opts.require_tls = true
+    match (try wrath_net.http_execute_tls(req, eff_policy, tls_opts)) {
+        Result.Ok { value } => Result<wrath_net.NetResponse, str>.Ok { value }
+        Result.Err { error } => Result<wrath_net.NetResponse, str>.Err { error: std.text.show(error) }
+    }
+}
+
+/// Generates a 256-bit URL-safe base64 (no padding) PKCE token.
+priv fn dm_js_oauth_random_b64url() -> Result<str, str> needs { std.sys.Random } {
+    let raw = match (try dm_random_bytes(32u64)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<str, str>.Err { error: "randomness unavailable" }
+    }
+    defer std.Vec.zeroize(mut raw)
+    Result<str, str>.Ok { value: std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad) }
+}
+
+/// Runs the RFC 7636 S256 PKCE `BootstrapPlan` exchange against `authCodeUrl` and `tokenUrl`.
+priv fn dm_js_run_oauth_bootstrap(
+    state: DaemonState,
+    plug: DmJsPlugin,
+    plugin_id: str,
+    plan: DmJsBootstrapPlan,
+    token_host: str,
+    token_port: u16,
+    token_pq: str,
+    token_auth: str,
+    client_id: str,
+    client_secret: str,
+    http_policy: wrath_sdk.EgressPolicy,
+    budget_ms: u64,
+) -> Result<wrath_net.NetResponse, str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys }
+{
+    if state.config.shadow {
+        return Result<wrath_net.NetResponse, str>.Err { error: "oauth2 bootstrap skipped in shadow mode" }
+    }
+    let auth_u = match dm_js_oauth_parse_https_endpoint(plan.auth_code_url, "authCodeUrl") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    let DmJsParsedUrl { scheme: _asc, host: auth_host, port: auth_port, path: apath, query: aquery } = move auth_u
+    let auth_pq = dm_js_parsed_url_pq(apath, aquery)
+    if (try wrath_sdk.egress_policy_check_host(http_policy, auth_host, auth_port, "https")) is Result.Err { .. } {
+        return Result<wrath_net.NetResponse, str>.Err { error: "oauth2 authCodeUrl host '${auth_host}' is not permitted by plugin egress policy" }
+    }
+    let username: str = match (try std.json.decode_value_bytes(plug.non_secret_settings_json, std.json.MAX_DEPTH)) {
+        Result.Ok { value: nsv } => dm_js_obj_str(nsv, plan.username_field, "")
+        Result.Err { .. } => ""
+    }
+    if std.text.trim(username).len() == 0u64 {
+        return Result<wrath_net.NetResponse, str>.Err { error: "oauth2 bootstrap username field '${plan.username_field}' is missing" }
+    }
+    let password = match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", auth_host, auth_port, plan.password_key) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    defer std.text.zeroize(mut password)
+    let verifier = match dm_js_oauth_random_b64url() {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    defer std.text.zeroize(mut verifier)
+    let pkce_state = match dm_js_oauth_random_b64url() {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    let nonce = match dm_js_oauth_random_b64url() {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    let v_digest: [u8; 32] = std.crypto.sha256(verifier)
+    let challenge = std.enc.base64_str(v_digest, std.enc.Base64.UrlNoPad)
+    std.mem.volatile_zero(mut v_digest)
+    let code_pairs: Vec<(str, str)> = [
+        ("response_type", "code"),
+        ("username", username.clone()),
+        ("password", password.clone()),
+        ("redirect_uri", plan.redirect_uri.clone()),
+        ("code_challenge_method", "S256"),
+        ("code_challenge", challenge),
+        ("state", pkce_state.clone()),
+        ("nonce", nonce),
+    ]
+    if token_auth == "basic" {
+        code_pairs.push(("client_id", client_id.clone()))
+    }
+    let code_req_res = dm_js_build_oauth_form_post(auth_host, auth_port, auth_pq, token_auth, client_id, client_secret, code_pairs, budget_ms)
+    loop {
+        match code_pairs.try_pop() {
+            Option.Some { value: item } => {
+                let (_k, v) = move item
+                std.text.zeroize(mut v)
+            }
+            Option.None => break
+        }
+    }
+    let code_req = match move code_req_res {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    let code_resp = match dm_js_send_oauth_https(state, plugin_id, mut code_req, http_policy, budget_ms) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    let wrath_net.NetResponse { status: c_status, reason: _cr, headers: c_hdrs, body: c_body } = move code_resp
+    defer dm_wipe_net_headers(mut c_hdrs)
+    defer std.Vec.zeroize(mut c_body)
+    if c_status < 200u16 || c_status >= 300u16 {
+        return Result<wrath_net.NetResponse, str>.Err { error: "authorization code request was refused" }
+    }
+    let c_text = match (try std.text.from_utf8_slice(c_body.view_of())) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<wrath_net.NetResponse, str>.Err { error: "invalid authorization code response" }
+    }
+    defer std.text.zeroize(mut c_text)
+    let code = match dm_js_parse_oauth_code_response(c_text, pkce_state) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    defer std.text.zeroize(mut code)
+    let tok_pairs: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", plan.redirect_uri.clone()),
+        ("code", code.clone()),
+        ("code_verifier", verifier.clone()),
+    ]
+    let tok_req_res = dm_js_build_oauth_form_post(token_host, token_port, token_pq, token_auth, client_id, client_secret, tok_pairs, budget_ms)
+    loop {
+        match tok_pairs.try_pop() {
+            Option.Some { value: item } => {
+                let (_k, v) = move item
+                std.text.zeroize(mut v)
+            }
+            Option.None => break
+        }
+    }
+    let tok_req = match move tok_req_res {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<wrath_net.NetResponse, str>.Err { error }
+    }
+    dm_js_send_oauth_https(state, plugin_id, mut tok_req, http_policy, budget_ms)
+}
+
+/// Caches `new_at` on `plug` and durably persists any rotated refresh token.
+priv fn dm_js_finish_oauth_token(
+    mut state: DaemonState,
+    mut plug: DmJsPlugin,
+    plugin_id: str,
+    sec_key: str,
+    token_url: str,
+    move new_at: str,
+    move rot_rt_opt: Option<str>,
+    raw_ttl_secs: i64,
+    now_ns: i64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    match move rot_rt_opt {
+        Option.Some(rot_rt_raw) => {
+            let rot_rt = rot_rt_raw
+            defer std.text.zeroize(mut rot_rt)
+            if rot_rt.len() > 0u64 {
+                if dm_js_persist_rotated_refresh_token(mut state, plugin_id, sec_key, token_url, rot_rt, now_ns) is Result.Err { error } {
+                    std.text.zeroize(mut new_at)
+                    return Result<str, str>.Err { error }
+                }
+                dm_js_register_oauth_refresh_broker_rules(mut state, plug, plugin_id, sec_key, token_url)
+            }
+        }
+        Option.None => {}
+    }
+    let usable_secs: i64 = dm_oauth_usable_ttl_secs(raw_ttl_secs)
+    std.text.zeroize(mut plug.oauth_access_token)
+    if usable_secs > 0i64 {
+        plug.oauth_access_token = new_at.clone()
+        plug.oauth_expires_ns = std.i64.saturating_add(now_ns, std.i64.saturating_mul(usable_secs, 1_000_000_000i64))
+    } else {
+        plug.oauth_access_token = ""
+        plug.oauth_expires_ns = 0i64
+    }
+    Result<str, str>.Ok { value: move new_at }
+}
+
+/// Returns a fresh OAuth2 access token for `plug`, supporting `body`, `basic`, and `raw_get`
+/// `tokenAuth` modes as well as PKCE `BootstrapPlan` exchanges over HTTPS.
+priv fn dm_js_ensure_oauth2_bearer(
+    mut state: DaemonState,
+    mut plug: DmJsPlugin,
+    now_ns: i64,
+    max_wait_ms: u64,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } {
+    if max_wait_ms == 0u64 {
+        return Result<str, str>.Err { error: "plugin poll time budget exceeded before oauth2 token refresh" }
+    }
+    if plug.oauth_access_token.len() > 0u64 && now_ns < plug.oauth_expires_ns {
+        return Result<str, str>.Ok { value: plug.oauth_access_token.clone() }
+    }
+    if state.config.shadow {
+        return Result<str, str>.Err { error: "oauth2 token refresh skipped in shadow mode" }
+    }
+    let aj: str = match plug.http_auth_json {
+        Option.Some(s) => std.text.trim(s)
+        Option.None => return Result<str, str>.Err { error: "oauth2 auth config missing" }
+    }
+    let av = match (try std.json.decode_value_bytes(aj, std.json.MAX_DEPTH)) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<str, str>.Err { error: "malformed manifest http auth JSON" }
+    }
+    let plugin_id = plug.instance.plugin_id.clone()
+    let sec_key = match dm_js_parse_opt_auth_secret(av, "secret", "refresh_token") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error }
+    }
+    let bootstrap_opt = match dm_js_parse_oauth_bootstrap(av) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error }
+    }
+    let token_url = dm_js_oauth_str(av, "tokenUrl", "token_url")
+    let parsed_url = match dm_js_oauth_parse_https_endpoint(token_url, "tokenUrl") {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error }
+    }
+    let DmJsParsedUrl { scheme: _tsc, host: token_host, port: token_port, path: tpath, query: tquery } = move parsed_url
+    let token_pq = dm_js_parsed_url_pq(tpath, tquery)
+    let http_policy = dm_js_filter_policy_schemes(plug.egress, "https", "")
+    if (try wrath_sdk.egress_policy_check_host(http_policy, token_host, token_port, "https")) is Result.Err { .. } {
+        return Result<str, str>.Err { error: "oauth2 tokenUrl host '${token_host}' is not permitted by plugin egress policy" }
+    }
+    let ta_raw = std.text.ascii_lower_str(dm_js_oauth_str(av, "tokenAuth", "token_auth"))
+    let token_auth = if ta_raw.len() > 0u64 { move ta_raw } else { "body" }
+    if token_auth != "body" && token_auth != "basic" && token_auth != "raw_get" {
+        return Result<str, str>.Err { error: "unsupported oauth2 tokenAuth '${token_auth}'" }
+    }
+    let budget_ms: u64 = std.num.min<u64>(max_wait_ms, 15_000u64)
+    if token_auth == "raw_get" {
+        let refresh_tok = match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, sec_key) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<str, str>.Err { error }
+        }
+        defer std.text.zeroize(mut refresh_tok)
+        if refresh_tok.len() == 0u64 {
+            return Result<str, str>.Err { error: "no refresh token is sealed" }
+        }
+        let acc_key_raw = dm_js_strip_opt_secret_ref(dm_js_oauth_str(av, "accessSecret", "access_secret"))
+        let acc_key = if acc_key_raw.len() > 0u64 { move acc_key_raw } else { "access_token" }
+        let cur_access: str = if plug.oauth_access_token.len() > 0u64 {
+            plug.oauth_access_token.clone()
+        } else {
+            match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, acc_key) {
+                Result.Ok { value } => value
+                Result.Err { .. } => ""
+            }
+        }
+        defer std.text.zeroize(mut cur_access)
+        let rg_req = dm_js_build_oauth_raw_get_req(token_host, token_port, token_pq, refresh_tok, cur_access, budget_ms)
+        let rg_resp = match dm_js_send_oauth_https(state, plugin_id, mut rg_req, http_policy, budget_ms) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<str, str>.Err { error }
+        }
+        let wrath_net.NetResponse { status: rg_status, reason: _rgr, headers: rg_hdrs, body: rg_body } = move rg_resp
+        defer dm_wipe_net_headers(mut rg_hdrs)
+        defer std.Vec.zeroize(mut rg_body)
+        if rg_status < 200u16 || rg_status >= 300u16 {
+            return Result<str, str>.Err { error: "token endpoint answered HTTP ${rg_status}" }
+        }
+        let rg_text = match (try std.text.from_utf8_slice(rg_body.view_of())) {
+            Result.Ok { value } => value
+            Result.Err { .. } => return Result<str, str>.Err { error: "oauth2 token response is not valid UTF-8" }
+        }
+        defer std.text.zeroize(mut rg_text)
+        let now_secs = std.i64.div_floor(now_ns, 1_000_000_000i64)
+        let (new_at, rot_rt_opt, ttl_secs) = match dm_js_parse_raw_get_token_response(rg_text, cur_access, now_secs) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<str, str>.Err { error }
+        }
+        return dm_js_finish_oauth_token(mut state, mut plug, plugin_id, sec_key, token_url, move new_at, move rot_rt_opt, ttl_secs, now_ns)
+    }
+    let raw_cid = dm_js_oauth_str(av, "clientId", "client_id")
+    let ns_json = plug.non_secret_settings_json.clone()
+    let client_id: str = if std.text.starts_with(raw_cid, "field://") {
+        let fname = std.text.trim(raw_cid[8u64..raw_cid.len()].clone())
+        let from_ns = if fname.len() > 0u64 {
+            match (try std.json.decode_value_bytes(ns_json, std.json.MAX_DEPTH)) {
+                Result.Ok { value: nsv } => dm_js_obj_str(nsv, fname, "")
+                Result.Err { .. } => ""
+            }
+        } else { "" }
+        if from_ns.len() > 0u64 {
+            move from_ns
+        } else if fname.len() > 0u64 && dm_js_is_secret_key(fname) {
+            match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, fname) {
+                Result.Ok { value } => value
+                Result.Err { .. } => ""
+            }
+        } else { "" }
+    } else { move raw_cid }
+    defer std.text.zeroize(mut client_id)
+    let raw_cs = dm_js_strip_opt_secret_ref(dm_js_oauth_str(av, "clientSecret", "client_secret"))
+    let client_secret: str = if raw_cs.len() > 0u64 {
+        match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, raw_cs) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<str, str>.Err { error }
+        }
+    } else { "" }
+    defer std.text.zeroize(mut client_secret)
+    let rt_slot = dm_js_vault_ref_for_secret_field(state.vault, plugin_id, sec_key)
+    let has_rt_slot = dm_slot_belongs_strictly_to(state.vault, rt_slot, plugin_id)
+    let resp_res: Result<wrath_net.NetResponse, str> = if !has_rt_slot && (bootstrap_opt is Option.Some(_)) {
+        let Option.Some(plan) = bootstrap_opt else {
+            return Result<str, str>.Err { error: "no refresh token is sealed" }
+        }
+        dm_js_run_oauth_bootstrap(state, plug, plugin_id, plan, token_host, token_port, token_pq, token_auth, client_id, client_secret, http_policy, budget_ms)
+    } else {
+        let refresh_tok = match dm_js_resolve_broker_secret_value(state.broker, state.vault, plugin_id, "https", token_host, token_port, sec_key) {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<str, str>.Err { error }
+        }
+        defer std.text.zeroize(mut refresh_tok)
+        let pairs: Vec<(str, str)> = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_tok.clone()),
+        ]
+        let req_res = dm_js_build_oauth_form_post(token_host, token_port, token_pq, token_auth, client_id, client_secret, pairs, budget_ms)
+        loop {
+            match pairs.try_pop() {
+                Option.Some { value: item } => {
+                    let (_k, v) = move item
+                    std.text.zeroize(mut v)
+                }
+                Option.None => break
+            }
+        }
+        let req = match move req_res {
+            Result.Ok { value } => value
+            Result.Err { error } => return Result<str, str>.Err { error }
+        }
+        let first = dm_js_send_oauth_https(state, plugin_id, mut req, http_policy, budget_ms)
+        match move first {
+            Result.Ok { value: r } => {
+                if (r.status == 400u16 || r.status == 401u16) && (bootstrap_opt is Option.Some(_)) {
+                    let is_ig = dm_js_oauth_is_invalid_grant(r.body.view_of())
+                    let wrath_net.NetResponse { status: _rs, reason: _rr, headers: rh, body: rb } = move r
+                    dm_wipe_net_headers(mut rh)
+                    std.Vec.zeroize(mut rb)
+                    if !is_ig {
+                        Result<wrath_net.NetResponse, str>.Err { error: "token endpoint refused refresh" }
+                    } else {
+                        let Option.Some(plan) = bootstrap_opt else {
+                            return Result<str, str>.Err { error: "token endpoint refused refresh" }
+                        }
+                        dm_js_run_oauth_bootstrap(state, plug, plugin_id, plan, token_host, token_port, token_pq, token_auth, client_id, client_secret, http_policy, budget_ms)
+                    }
+                } else {
+                    Result<wrath_net.NetResponse, str>.Ok { value: move r }
+                }
+            }
+            Result.Err { error } => Result<wrath_net.NetResponse, str>.Err { error }
+        }
+    }
+    let resp = match move resp_res {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error }
+    }
+    let wrath_net.NetResponse { status: resp_status, reason: _rr, headers: resp_headers, body: resp_body } = move resp
+    defer dm_wipe_net_headers(mut resp_headers)
+    defer std.Vec.zeroize(mut resp_body)
+    if resp_status < 200u16 || resp_status >= 300u16 {
+        return Result<str, str>.Err { error: "oauth2 token exchange failed with HTTP ${resp_status}" }
+    }
+    let resp_text = match (try std.text.from_utf8_slice(resp_body.view_of())) {
+        Result.Ok { value } => value
+        Result.Err { .. } => return Result<str, str>.Err { error: "oauth2 token response is not valid UTF-8" }
+    }
+    defer std.text.zeroize(mut resp_text)
+    let parsed = match (try wrath_net.oauth2_parse_token_response(resp_text, now_ns / 1_000_000i64)) {
+        Result.Ok { value } => value
+        Result.Err { error } => return Result<str, str>.Err { error: std.text.show(error) }
+    }
+    defer wrath_net.oauth2_token_zeroize(mut parsed)
+    if parsed.access_token.len() == 0u64 {
+        return Result<str, str>.Err { error: "oauth2 token response missing access_token" }
+    }
+    let new_at = parsed.access_token.clone()
+    let rot_rt_opt: Option<str> = std.Option.take<str>(mut parsed.refresh_token)
+    dm_js_finish_oauth_token(mut state, mut plug, plugin_id, sec_key, token_url, move new_at, move rot_rt_opt, parsed.expires_in_secs.to_i64(), now_ns)
+}
+

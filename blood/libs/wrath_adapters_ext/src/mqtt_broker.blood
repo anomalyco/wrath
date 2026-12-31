@@ -77,6 +77,11 @@ priv struct EmqtState {
     mounted: bool = false
     subscribed_topics: Vec<str> = []
     entities: Vec<EmqtEntity> = []
+    max_retired_paths: u64 = 2048u64
+    next_identity_gen: u64 = 1u64
+    slots: Vec<MqttSlotEntry> = []
+    retired_order: Vec<str> = []
+    pending_replacements: Vec<EmqtPendingReplacement> = []
 }
 
 priv fn emqt_blank_state() -> EmqtState {
@@ -101,6 +106,11 @@ priv fn emqt_blank_state() -> EmqtState {
         mounted: false
         subscribed_topics: []
         entities: []
+        max_retired_paths: EMQT_DEFAULT_MAX_RETIRED_PATHS
+        next_identity_gen: 1u64
+        slots: []
+        retired_order: []
+        pending_replacements: []
     }
 }
 
@@ -597,6 +607,7 @@ priv fn emqt_handle_discovery(
     reg: wrath_traits.TraitRegistry,
     mut st: EmqtState,
     mut fx: Vec<wrath_adapters.AdapterEffect>,
+    topic_key: str,
     component: str,
     fallback_id: str,
     payload_str: str,
@@ -607,14 +618,7 @@ priv fn emqt_handle_discovery(
     let trimmed: str = std.text.trim(payload_str)
     let fallback_uid: str = "${component}:${fallback_id}"
     if trimmed.len() == 0u64 {
-        let target_uid: str = if emqt_find_by_uid(st, fallback_uid) is .Some(_) { fallback_uid.clone() } else { fallback_id.clone() }
-        if emqt_find_by_uid(st, target_uid) is .Some(idx) && emqt_entity_is_critical(st.entities[idx]) && !emqt_is_critical_component(component) {
-            fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "mqtt discovery rejected non-critical removal of critical entity '$target_uid'" })
-            return
-        }
-        if emqt_remove_entity(mut st, target_uid) is .Some(p) {
-            fx.push(wrath_adapters.AdapterEffect.UnmountDevice { path: move p })
-        }
+        emqt_retire_discovery(reg, mut st, mut fx, topic_key, component, fallback_id)
         return
     }
     let doc: std.json.Value = emqt_parse_json(trimmed, false)?
@@ -766,27 +770,7 @@ priv fn emqt_handle_discovery(
         has_cover_pos: false
         last_cover_pos: 0u64
     }
-    if emqt_entity_is_critical(ent) { emqt_strip_topics_from_non_critical(mut st, mut fx, ent) }
-    let need_mount: bool = true
-    if emqt_find_by_uid(st, ent.unique_id) is .Some(pi) {
-        if st.entities[pi].path == path && em_strs_eq(st.entities[pi].emitted, em) && em_strs_eq(st.entities[pi].accepted, ac) {
-            need_mount = false
-        } else {
-            fx.push(wrath_adapters.AdapterEffect.UnmountDevice { path: st.entities[pi].path.clone() })
-        }
-    }
-    if need_mount {
-        fx.push(wrath_adapters.AdapterEffect.MountDevice {
-            path: path.clone()
-            display_name: disp.clone()
-            schemas_emitted: move em
-            schemas_accepted: move ac
-            safety: emqt_safety_for(component)
-        })
-    }
-    emqt_emit_name(reg, mut fx, path, disp)
-    emqt_subscribe_entity(mut st, mut fx, ent.clone())
-    emqt_upsert_entity(mut st, move ent)
+    emqt_commit_discovery(reg, mut st, mut fx, topic_key, move ent)
 }
 
 priv fn emqt_parse_bool_payload(raw: str, pl_on: str, pl_off: str) -> Option<bool> {
@@ -1033,9 +1017,12 @@ priv fn emqt_handle_tasmota_state(
     let has_dim: bool = emqt_vf(doc, "Dimmer") is .Some(_)
     let has_ct: bool = emqt_vf(doc, "CT") is .Some(_)
     let existing: Option<u64> = emqt_find_by_uid(st, uid)
-    if existing is .Some(idx) && emqt_entity_is_critical(st.entities[idx]) {
-        fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "mqtt discovery rejected non-critical overwrite of critical entity '$uid'" })
-        return
+    if existing is .Some(idx) {
+        if emqt_entity_is_critical(st.entities[idx]) {
+            fx.push(wrath_adapters.AdapterEffect.Log { level: "warn", message: "mqtt discovery rejected non-critical overwrite of critical entity '$uid'" })
+            return
+        }
+        if !st.entities[idx].is_tasmota { return }
     }
     if existing is .None {
         if st.entities.len() >= EMQT_MAX_ENTITIES {
@@ -1105,6 +1092,7 @@ priv fn emqt_handle_tasmota_state(
             has_cover_pos: false
             last_cover_pos: 0u64
         }
+        if !emqt_record_tasmota_slot(mut st, ent) { return }
         fx.push(wrath_adapters.AdapterEffect.MountDevice {
             path: path.clone()
             display_name: dev.clone()
@@ -1115,6 +1103,7 @@ priv fn emqt_handle_tasmota_state(
         emqt_emit_name(reg, mut fx, path, dev)
         emqt_upsert_entity(mut st, move ent)
     }
+    if !emqt_tasmota_owns_path(st, path, dev) { return }
     emqt_emit_avail(reg, mut fx, path, "up")
     let pwr_opt: Option<str> = emqt_vs2(doc, "POWER", "POWER1")
     if pwr_opt is .Some(pv) {
@@ -1168,11 +1157,11 @@ priv fn emqt_handle_message(
             let parts: Vec<str> = std.text.split(topic, "/")
             let n: u64 = parts.len()
             if n == 4u64 && parts[0u64] == dp && parts[3u64] == "config" {
-                emqt_handle_discovery(reg, mut st, mut fx, parts[1u64], parts[2u64], text)?
+                emqt_handle_discovery(reg, mut st, mut fx, "${parts[1u64]}/${parts[2u64]}", parts[1u64], parts[2u64], text)?
                 return
             }
             if n == 5u64 && parts[0u64] == dp && parts[4u64] == "config" {
-                emqt_handle_discovery(reg, mut st, mut fx, parts[1u64], "${parts[2u64]}_${parts[3u64]}", text)?
+                emqt_handle_discovery(reg, mut st, mut fx, "${parts[1u64]}/${parts[2u64]}/${parts[3u64]}", parts[1u64], "${parts[2u64]}_${parts[3u64]}", text)?
                 return
             }
         }
@@ -1188,11 +1177,13 @@ priv fn emqt_handle_message(
                 let pfx: str = emqt_norm_prefix(st.owned_prefix)
                 let slug: str = emqt_slug(parts[1u64], "device")
                 let path: str = "${pfx}/tasmota/${slug}"
-                let lc: str = std.text.ascii_lower_str(std.text.trim(text))
-                if lc == "online" {
-                    emqt_emit_avail(reg, mut fx, path, "up")
-                } else if lc == "offline" {
-                    emqt_emit_avail(reg, mut fx, path, "down")
+                if emqt_tasmota_owns_path(st, path, parts[1u64]) {
+                    let lc: str = std.text.ascii_lower_str(std.text.trim(text))
+                    if lc == "online" {
+                        emqt_emit_avail(reg, mut fx, path, "up")
+                    } else if lc == "offline" {
+                        emqt_emit_avail(reg, mut fx, path, "down")
+                    }
                 }
             }
         }
