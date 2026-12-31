@@ -49,7 +49,12 @@ priv fn dm_format_rust_owner_principal(owner_id: str) -> Option<str> {
     if trimmed.len() == 0u64 {
         return Option<str>.None
     }
-    let candidate: str = if std.text.starts_with(trimmed, "/") {
+    let lower = std.text.ascii_lower_str(trimmed)
+    let candidate: str = if trimmed == "/adapters/insteon" || (!std.text.starts_with(trimmed, "/") && lower == "insteon") {
+        "/adapters/insteon-plm"
+    } else if std.text.starts_with(trimmed, "/adapters/insteon/") {
+        "/adapters/insteon-plm/${trimmed[18u64..trimmed.len()]}"
+    } else if std.text.starts_with(trimmed, "/") {
         trimmed.clone()
     } else if trimmed == "wrathd:flow" {
         "/adapters/flow"
@@ -60,7 +65,7 @@ priv fn dm_format_rust_owner_principal(owner_id: str) -> Option<str> {
     } else if std.text.contains(trimmed, ":") {
         return Option<str>.None
     } else {
-        "/adapters/${std.text.ascii_lower_str(trimmed)}"
+        "/adapters/${lower}"
     }
     for i in 0u64..candidate.len() {
         let b = candidate.byte(i)
@@ -75,22 +80,570 @@ priv fn dm_format_rust_owner_principal(owner_id: str) -> Option<str> {
     }
 }
 
+/// Maps a persisted Rust `PrincipalId` owner path (such as `/adapters/hue`) back to a Blood owner ID.
+priv fn dm_parse_rust_owner_principal(raw: str) -> Option<str> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 {
+        return Option<str>.None
+    }
+    if trimmed == "/adapters/flow" {
+        return Option<str>.Some("wrathd:flow")
+    }
+    if trimmed == "/adapters/homekit" {
+        return Option<str>.Some("wrathd:homekit")
+    }
+    if trimmed == "/principals/root" {
+        return Option<str>.Some("wrathd:system")
+    }
+    if std.text.starts_with(trimmed, "/adapters/") {
+        let rest = trimmed[10u64..trimmed.len()].clone()
+        if rest.len() == 0u64 || std.text.contains(rest, "/") {
+            return Option<str>.None
+        }
+        let lower_rest = std.text.ascii_lower_str(rest)
+        if lower_rest == "insteon-plm" {
+            return Option<str>.Some("insteon")
+        }
+        return Option<str>.Some(move lower_rest)
+    }
+    Option<str>.Some(trimmed.clone())
+}
+
+/// Captures `(thing_id, primary_path)` for `path` immediately before a `KernelInput.Unmount`.
+priv fn dm_snapshot_mount_target(
+    state: DaemonState,
+    path: wrath_core.ThingPath,
+) -> (Option<wrath_core.ThingId>, Option<str>) {
+    let .Some(tid) = state.api.kernel.paths.by_path.get_cloned(path) else {
+        return (Option<wrath_core.ThingId>.None, Option<str>.None)
+    }
+    let primary: Option<str> = match state.api.kernel.paths.by_id.get_cloned(tid) {
+        .Some(rec) => Option<str>.Some(rec.path.raw.clone())
+        .None => Option<str>.None
+    }
+    (Option<wrath_core.ThingId>.Some(tid), move primary)
+}
+
+/// Returns the reserved `ThingId` for `path_raw` iff `owner_id` matches the recorded canonical
+/// owner and the `ThingId` is not currently mounted (matching Rust `known_identity`).
+priv fn dm_reserved_thing_id_for_owner(
+    state: DaemonState,
+    path_raw: str,
+    owner_id: str,
+) -> Option<wrath_core.ThingId> {
+    let .Some(owner_canon) = dm_format_rust_owner_principal(owner_id) else {
+        return Option<wrath_core.ThingId>.None
+    }
+    let .Some(ri) = state.reserved_identities.get_cloned(path_raw) else {
+        return Option<wrath_core.ThingId>.None
+    }
+    if ri.owner != Option<str>.Some(owner_canon) {
+        return Option<wrath_core.ThingId>.None
+    }
+    let candidate = wrath_core.ThingId { id: ri.uuid }
+    if state.api.kernel.paths.by_id.contains(candidate) {
+        Option<wrath_core.ThingId>.None
+    } else {
+        Option<wrath_core.ThingId>.Some(candidate)
+    }
+}
+
+/// Collects device-path aliases and formatted emitted/accepted schema tags for `rec`.
+priv fn dm_collect_mount_row_lists(rec: wrath_core.ThingRecord) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let aliases: Vec<str> = Vec.new<str>()
+    for i in 0u64..rec.aliases.len() {
+        let a = rec.aliases[i].raw
+        if wrath_store.is_device_mount_path(a) {
+            aliases.push(a.clone())
+        }
+    }
+    let emitted: Vec<str> = Vec.with_capacity<str>(rec.schemas_emitted.len())
+    for i in 0u64..rec.schemas_emitted.len() {
+        emitted.push(wrath_core.schema_name_text(rec.schemas_emitted[i]))
+    }
+    let accepted: Vec<str> = Vec.with_capacity<str>(rec.schemas_accepted.len())
+    for i in 0u64..rec.schemas_accepted.len() {
+        accepted.push(wrath_core.schema_name_text(rec.schemas_accepted[i]))
+    }
+    (aliases, emitted, accepted)
+}
+
+/// Upserts `rec` (for `tid`) into `state.db` `thing_mounts`, returning `DaemonError.StoreFailed`
+/// on SQLite error (skipped in `--shadow` and for control paths).
+priv fn dm_persist_thing_mount_record_checked(
+    mut state: DaemonState,
+    tid: wrath_core.ThingId,
+    rec: wrath_core.ThingRecord,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    if state.config.shadow || state.state_db is Option.None || !wrath_store.is_device_mount_path(rec.path.raw) {
+        return
+    }
+    let gen: u64 = match state.reserved_identities.get_cloned(rec.path.raw) {
+        .Some(ri) => if ri.uuid == tid.id { ri.generation } else { rec.generation }
+        .None => rec.generation
+    }
+    let (aliases, emitted, accepted) = dm_collect_mount_row_lists(rec)
+    let primary_raw = rec.path.raw.clone()
+    let uuid_str = wrath_core.uuid_to_canonical(tid.id)
+    let owner_opt = dm_format_rust_owner_principal(rec.owner_id)
+    let now_rfc = dm_format_rfc3339_ns(now_ns)
+    let created_rfc = if rec.mounted_at_ns > 0i64 { dm_format_rfc3339_ns(rec.mounted_at_ns) } else { now_rfc.clone() }
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let res: Result<(), wrath_store.StoreError> = try wrath_store.sql_state_upsert_thing_mount(
+                mut db,
+                primary_raw,
+                uuid_str,
+                gen,
+                aliases,
+                emitted,
+                accepted,
+                owner_opt,
+                created_rfc,
+                now_rfc,
+            )
+            state.state_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            if res is Result.Err { error } {
+                fail DaemonError.StoreFailed { detail: "failed persisting thing mount '${primary_raw}': ${std.text.show(error)}" }
+            }
+        }
+        Option.None => {}
+    }
+}
+
+/// Upserts the live `ThingRecord` at `path_raw` into `state.db` `thing_mounts`, returning
+/// `DaemonError.StoreFailed` on SQLite error (skipped in `--shadow` and for control paths).
+priv fn dm_persist_thing_mount_checked(
+    mut state: DaemonState,
+    path_raw: str,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    if state.config.shadow || state.state_db is Option.None || !wrath_store.is_device_mount_path(path_raw) {
+        return
+    }
+    let tp = wrath_core.ThingPath { raw: path_raw.clone() }
+    let .Some(tid) = state.api.kernel.paths.by_path.get_cloned(tp) else { return }
+    let .Some(rec) = state.api.kernel.paths.by_id.get_cloned(tid) else { return }
+    dm_persist_thing_mount_record_checked(mut state, tid, rec, now_ns)?
+}
+
+/// Upserts the live `ThingRecord` at `path_raw` into `state.db` `thing_mounts` (skipped in `--shadow`
+/// and for `/system` or `/adapters` control paths).
+priv fn dm_persist_thing_mount(
+    mut state: DaemonState,
+    path_raw: str,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } {
+    if (try dm_persist_thing_mount_checked(mut state, path_raw, now_ns)) is Result.Err { error } {
+        dm_push_log(mut state, "warn", "store", std.text.show(error))
+    }
+}
+
+/// Deletes `primary_path` from `state.db` `thing_mounts`, returning `DaemonError.StoreFailed` on
+/// SQLite error (skipped in `--shadow` and for control paths).
+priv fn dm_delete_thing_mount_checked(
+    mut state: DaemonState,
+    primary_path: str,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    if state.config.shadow || state.state_db is Option.None || !wrath_store.is_device_mount_path(primary_path) {
+        return
+    }
+    let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+    match move db_opt {
+        Option.Some(db_raw) => {
+            let db = db_raw
+            let res: Result<bool, wrath_store.StoreError> = try wrath_store.sql_state_delete_thing_mount(mut db, primary_path)
+            state.state_db = Option<wrath_hw.SqliteDb>.Some(move db)
+            if res is Result.Err { error } {
+                fail DaemonError.StoreFailed { detail: "failed deleting thing mount '${primary_path}': ${std.text.show(error)}" }
+            }
+        }
+        Option.None => {}
+    }
+}
+
+/// Deletes `primary_path` from `state.db` `thing_mounts` (skipped in `--shadow` and for control paths).
+priv fn dm_delete_thing_mount(
+    mut state: DaemonState,
+    primary_path: str,
+) needs { wrath_hw.WrathHwSys } {
+    if (try dm_delete_thing_mount_checked(mut state, primary_path)) is Result.Err { error } {
+        dm_push_log(mut state, "warn", "store", std.text.show(error))
+    }
+}
+
+/// Moves an in-memory `reserved_identities` and `thing_generations` entry from `prev_primary` to
+/// `new_primary` when `prev_primary` is still reserved for `tid`.
+priv fn dm_migrate_reserved_identity_for_promotion(
+    mut state: DaemonState,
+    prev_primary: str,
+    new_primary: str,
+    tid: wrath_core.ThingId,
+) {
+    if prev_primary == new_primary {
+        return
+    }
+    if state.reserved_identities.get_cloned(prev_primary) is .Some(ri) {
+        if ri.uuid == tid.id {
+            let gen = ri.generation
+            let _ = state.reserved_identities.remove(prev_primary)
+            let _ = state.api.thing_generations.remove(prev_primary)
+            state.reserved_identities.insert(new_primary.clone(), move ri)
+            state.api.thing_generations.insert(new_primary.clone(), gen)
+            if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+                if rec.generation != gen {
+                    let upd = rec
+                    upd.generation = gen
+                    state.api.kernel.paths.by_id.insert(tid, move upd)
+                }
+            }
+        }
+    }
+}
+
+/// Migrates only the in-memory `reserved_identities` entry after a primary-path unmount promotes
+/// an alias (used in readonly mode where SQLite writes are forbidden).
+priv fn dm_migrate_unmounted_reserved_identity(
+    mut state: DaemonState,
+    old_primary: Option<str>,
+    old_tid: Option<wrath_core.ThingId>,
+    unmounted_path: str,
+) {
+    let prev_primary: str = match old_primary {
+        .Some(p) => p.clone()
+        .None => unmounted_path.clone()
+    }
+    if old_tid is .Some(tid) {
+        if state.api.kernel.paths.by_id.get_cloned(tid) is .Some(rec) {
+            if rec.path.raw != prev_primary {
+                dm_migrate_reserved_identity_for_promotion(mut state, prev_primary, rec.path.raw, tid)
+            }
+        }
+    }
+}
+
+/// Persists the `state.db` `thing_mounts` and `thing_identities` transition for a staged
+/// `KernelInput.Unmount` using the post-unmount record `next_rec_opt`, without mutating live
+/// kernel paths or `reserved_identities`. Alias promotion runs inside a single SQLite transaction.
+/// SQLite writes are skipped in `--shadow`.
+priv fn dm_persist_thing_unmount_db(
+    mut state: DaemonState,
+    old_primary: Option<str>,
+    old_tid: Option<wrath_core.ThingId>,
+    next_rec_opt: Option<wrath_core.ThingRecord>,
+    unmounted_path: str,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    let prev_primary: str = match old_primary {
+        .Some(p) => p.clone()
+        .None => unmounted_path.clone()
+    }
+    if old_tid is .Some(tid) {
+        if next_rec_opt is .Some(rec) {
+            if rec.path.raw != prev_primary {
+                let new_primary = rec.path.raw.clone()
+                let old_ri_opt: Option<DmReservedIdentity> = match state.reserved_identities.get_cloned(prev_primary) {
+                    .Some(ri) => if ri.uuid == tid.id { Option<DmReservedIdentity>.Some(move ri) } else { Option<DmReservedIdentity>.None }
+                    .None => Option<DmReservedIdentity>.None
+                }
+                let migrate_id: bool = old_ri_opt is Option.Some(_)
+                let gen: u64 = match old_ri_opt {
+                    .Some(ri) => ri.generation
+                    .None => match state.reserved_identities.get_cloned(new_primary) {
+                        .Some(nri) => if nri.uuid == tid.id { nri.generation } else { rec.generation }
+                        .None => rec.generation
+                    }
+                }
+                if !state.config.shadow && state.state_db is Option.Some(_) {
+                    if wrath_store.is_device_mount_path(new_primary) {
+                        let (aliases, emitted, accepted) = dm_collect_mount_row_lists(rec)
+                        let uuid_str = wrath_core.uuid_to_canonical(tid.id)
+                        let owner_opt = dm_format_rust_owner_principal(rec.owner_id)
+                        let now_rfc = dm_format_rfc3339_ns(now_ns)
+                        let created_rfc = if rec.mounted_at_ns > 0i64 { dm_format_rfc3339_ns(rec.mounted_at_ns) } else { now_rfc.clone() }
+                        let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
+                        match move db_opt {
+                            Option.Some(db_raw) => {
+                                let db = db_raw
+                                let res: Result<(), wrath_store.StoreError> = try wrath_store.sql_state_promote_thing_mount(
+                                    mut db,
+                                    prev_primary,
+                                    new_primary,
+                                    uuid_str,
+                                    gen,
+                                    aliases,
+                                    emitted,
+                                    accepted,
+                                    owner_opt,
+                                    created_rfc,
+                                    now_rfc,
+                                    migrate_id,
+                                )
+                                state.state_db = Option<wrath_hw.SqliteDb>.Some(move db)
+                                if res is Result.Err { error } {
+                                    let msg = "failed promoting thing mount '${prev_primary}' -> '${new_primary}': ${std.text.show(error)}"
+                                    dm_push_log(mut state, "error", "store", msg)
+                                    fail DaemonError.StoreFailed { detail: move msg }
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    } else if wrath_store.is_device_mount_path(prev_primary) {
+                        dm_delete_thing_mount_checked(mut state, prev_primary)?
+                    }
+                }
+                return
+            }
+            dm_persist_thing_mount_record_checked(mut state, tid, rec, now_ns)?
+            return
+        }
+    }
+    dm_delete_thing_mount_checked(mut state, prev_primary)?
+}
+
+/// Reconciles `state.db` `thing_mounts` and `thing_identities` (plus in-memory
+/// `reserved_identities`) after an already-applied `KernelInput.Unmount`. Prefer
+/// `dm_unmount_thing_durable` / `dm_unmount_thing_durable_csprng` on live paths so persistence
+/// commits before kernel paths change.
+priv fn dm_persist_thing_unmount(
+    mut state: DaemonState,
+    old_primary: Option<str>,
+    old_tid: Option<wrath_core.ThingId>,
+    unmounted_path: str,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    let next_rec_opt: Option<wrath_core.ThingRecord> = match old_tid {
+        .Some(tid) => state.api.kernel.paths.by_id.get_cloned(tid)
+        .None => Option<wrath_core.ThingRecord>.None
+    }
+    dm_persist_thing_unmount_db(mut state, old_primary, old_tid, next_rec_opt, unmounted_path, now_ns)?
+    dm_migrate_unmounted_reserved_identity(mut state, old_primary, old_tid, unmounted_path)
+}
+
+/// Stages `KernelInput.Unmount` on a cloned kernel, commits the corresponding `state.db` change
+/// first (when `persist_db` is true and not in `--shadow`), and only then swaps in the updated
+/// kernel state and migrates `reserved_identities`. On storage failure, live kernel paths,
+/// retained facts, and reservations remain unchanged.
+priv fn dm_unmount_thing_stage_and_commit(
+    mut state: DaemonState,
+    actor_id: str,
+    move path: wrath_core.ThingPath,
+    persist_db: bool,
+    now_ns: i64,
+) -> Vec<wrath_core.KernelEffect> needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    let unmounted_raw = path.raw.clone()
+    let (old_tid, old_primary) = dm_snapshot_mount_target(state, path)
+    let next_kernel = state.api.kernel.clone()
+    let input = wrath_core.KernelInput.Unmount {
+        actor_id: actor_id.clone()
+        path: move path
+    }
+    let effects = try {
+        wrath_core.step(mut next_kernel, input, now_ns)?
+    } catch {
+        err => fail DaemonError.CoreFailed { detail: std.text.show(err) }
+    }
+    let next_rec_opt: Option<wrath_core.ThingRecord> = match old_tid {
+        .Some(tid) => next_kernel.paths.by_id.get_cloned(tid)
+        .None => Option<wrath_core.ThingRecord>.None
+    }
+    if persist_db {
+        dm_persist_thing_unmount_db(mut state, old_primary, old_tid, next_rec_opt, unmounted_raw, now_ns)?
+    }
+    state.api.kernel = move next_kernel
+    dm_migrate_unmounted_reserved_identity(mut state, old_primary, old_tid, unmounted_raw)
+    effects
+}
+
+/// Durably unmounts `path` for `actor_id`, committing SQLite before updating live kernel paths,
+/// then dispatches any emitted kernel effects.
+priv fn dm_unmount_thing_durable(
+    mut state: DaemonState,
+    actor_id: str,
+    move path: wrath_core.ThingPath,
+    persist_db: bool,
+    now_ns: i64,
+) needs { wrath_hw.WrathHwSys } fails { DaemonError } {
+    let effects = dm_unmount_thing_stage_and_commit(mut state, actor_id, move path, persist_db, now_ns)?
+    for i in 0u64..effects.len() {
+        dm_dispatch_kernel_effect(mut state, effects[i], now_ns)?
+    }
+}
+
+/// CSPRNG-backed variant of `dm_unmount_thing_durable` for callers holding `std.sys.Random`.
+priv fn dm_unmount_thing_durable_csprng(
+    mut state: DaemonState,
+    actor_id: str,
+    move path: wrath_core.ThingPath,
+    persist_db: bool,
+    now_ns: i64,
+) needs { std.sys.Random, wrath_hw.WrathHwSys } fails { DaemonError } {
+    let effects = dm_unmount_thing_stage_and_commit(mut state, actor_id, move path, persist_db, now_ns)?
+    for i in 0u64..effects.len() {
+        dm_dispatch_kernel_effect_csprng(mut state, effects[i], now_ns)?
+    }
+}
+
+/// Restores persisted `thing_identities` and owned non-control `thing_mounts` (as unclaimed) before
+/// grants are loaded. Skips identity/owner mismatches and tolerates unregistered owners/schemas.
+priv fn dm_restore_imported_identities_and_mounts(
+    mut state: DaemonState,
+    imp: wrath_store.ImportedState,
+    now_ns: i64,
+) {
+    for i in 0u64..imp.thing_identities.len() {
+        let ti = imp.thing_identities[i]
+        let norm_path = dm_normalize_bus_path(ti.path)
+        let path_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(norm_path)
+        let uuid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(ti.uuid)
+        if path_res is Result.Ok { value: parsed_path } {
+            if uuid_res is Result.Ok { value: parsed_uuid } {
+                let owner_canon: Option<str> = match ti.owner {
+                    .Some(o) => dm_format_rust_owner_principal(o)
+                    .None => Option<str>.None
+                }
+                state.reserved_identities.insert(
+                    parsed_path.raw.clone(),
+                    DmReservedIdentity {
+                        uuid: parsed_uuid
+                        generation: ti.generation
+                        owner: move owner_canon
+                    },
+                )
+            }
+        }
+    }
+
+    for i in 0u64..imp.thing_mounts.len() {
+        let tm = imp.thing_mounts[i]
+        let .Some(raw_owner) = tm.owner else { continue }
+        let .Some(owner_id) = dm_parse_rust_owner_principal(raw_owner) else {
+            dm_push_log(mut state, "warn", "import", "skipping saved device '${tm.primary_path}' with invalid owner")
+            continue
+        }
+        let .Some(owner_canon) = dm_format_rust_owner_principal(raw_owner) else {
+            dm_push_log(mut state, "warn", "import", "skipping saved device '${tm.primary_path}' with invalid owner")
+            continue
+        }
+        let norm_path = dm_normalize_bus_path(tm.primary_path)
+        if !wrath_store.is_device_mount_path(norm_path) {
+            continue
+        }
+        let path_res: Result<wrath_core.ThingPath, DaemonError> = try dm_parse_path(norm_path)
+        let uuid_res: Result<wrath_core.Uuid128, DaemonError> = try dm_parse_uuid(tm.uuid)
+        let Result.Ok { value: parsed_path } = path_res else {
+            dm_push_log(mut state, "warn", "import", "skipping saved device with invalid path '${tm.primary_path}'")
+            continue
+        }
+        let Result.Ok { value: parsed_uuid } = uuid_res else {
+            dm_push_log(mut state, "warn", "import", "skipping saved device '${parsed_path.raw}' with invalid uuid")
+            continue
+        }
+        if !wrath_store.is_device_mount_path(parsed_path.raw) {
+            continue
+        }
+        let mount_gen: u64 = if tm.generation == 0u64 { 1u64 } else { tm.generation }
+        match state.reserved_identities.get_cloned(parsed_path.raw) {
+            .Some(known) => {
+                let id_mismatch: bool = known.uuid != parsed_uuid || known.generation != tm.generation
+                let owner_mismatch: bool = known.owner != Option<str>.Some(owner_canon.clone())
+                if id_mismatch || owner_mismatch {
+                    dm_push_log(mut state, "warn", "import", "skipping saved device '${parsed_path.raw}' whose identity changed")
+                    continue
+                }
+            }
+            .None => {
+                state.reserved_identities.insert(
+                    parsed_path.raw.clone(),
+                    DmReservedIdentity {
+                        uuid: parsed_uuid
+                        generation: mount_gen
+                        owner: Option<str>.Some(owner_canon)
+                    },
+                )
+            }
+        }
+        let tid = wrath_core.ThingId { id: parsed_uuid }
+        if state.api.kernel.paths.by_path.get_cloned(parsed_path) == Option<wrath_core.ThingId>.Some(tid) {
+            state.api.thing_generations.insert(parsed_path.raw.clone(), mount_gen)
+            continue
+        }
+        let aliases: Vec<wrath_core.ThingPath> = Vec.new<wrath_core.ThingPath>()
+        for ai in 0u64..tm.aliases.len() {
+            let na = dm_normalize_bus_path(tm.aliases[ai])
+            if !wrath_store.is_device_mount_path(na) {
+                continue
+            }
+            if (try dm_parse_path(na)) is Result.Ok { value: ap } {
+                if wrath_store.is_device_mount_path(ap.raw) {
+                    aliases.push(move ap)
+                }
+            }
+        }
+        let emitted: Vec<wrath_core.SchemaName> = Vec.new<wrath_core.SchemaName>()
+        for si in 0u64..tm.schemas_emitted.len() {
+            if (try dm_parse_schema(tm.schemas_emitted[si])) is Result.Ok { value: sn } {
+                emitted.push(move sn)
+            }
+        }
+        let accepted: Vec<wrath_core.SchemaName> = Vec.new<wrath_core.SchemaName>()
+        for si in 0u64..tm.schemas_accepted.len() {
+            if (try dm_parse_schema(tm.schemas_accepted[si])) is Result.Ok { value: sn } {
+                accepted.push(move sn)
+            }
+        }
+        let mounted_at_ns: i64 = dm_stat_parse_rfc3339_opt(tm.created_at) ?? now_ns
+        let rec = wrath_core.ThingRecord {
+            thing_id: tid
+            owner_id: move owner_id
+            path: parsed_path.clone()
+            aliases: move aliases
+            schemas_emitted: move emitted
+            schemas_accepted: move accepted
+            mounted_at_ns: mounted_at_ns
+            generation: mount_gen
+            claimed: false
+        }
+        let restore_res: Result<Vec<wrath_core.ThingPath>, wrath_core.CoreError> = try wrath_core.path_restore_unclaimed(
+            mut state.api.kernel.paths,
+            move rec,
+        )
+        match restore_res {
+            Result.Ok { value: skipped } => {
+                state.api.thing_generations.insert(parsed_path.raw.clone(), mount_gen)
+                if skipped.len() > 0u64 {
+                    dm_push_log(mut state, "info", "import", "skipped ${skipped.len()} conflicting alias(es) for '${parsed_path.raw}'")
+                }
+            }
+            Result.Err { error } => {
+                dm_push_log(mut state, "warn", "import", "could not restore saved device '${parsed_path.raw}': ${std.text.show(error)}")
+            }
+        }
+    }
+}
+
 /// Persists a newly mounted device's `(path, uuid, generation)` into `state.db` `thing_identities`
-/// without overwriting existing Rust-owned rows whose UUID already matches.
+/// without overwriting existing Rust-owned rows whose UUID already matches, and upserts `thing_mounts`
+/// (both SQLite writes are skipped in `--shadow`).
 priv fn dm_persist_thing_identity_if_new(
     mut state: DaemonState,
     path_raw: str,
     owner_id: str,
     now_ns: i64,
 ) needs { wrath_hw.WrathHwSys } {
-    if path_raw.len() == 0u64 || std.text.starts_with(path_raw, "/adapters/") || std.text.starts_with(path_raw, "/system/") {
+    if !wrath_store.is_device_mount_path(path_raw) {
         return
     }
     let tp = wrath_core.ThingPath { raw: path_raw.clone() }
     let .Some(tid) = state.api.kernel.paths.by_path.get_cloned(tp) else { return }
+    let owner_opt = dm_format_rust_owner_principal(owner_id)
     let next_gen: u64 = 1u64
     if state.reserved_identities.get_cloned(path_raw) is .Some(ri) {
-        if ri.uuid == tid.id {
+        if ri.uuid == tid.id && ri.owner == owner_opt {
+            dm_persist_thing_mount(mut state, path_raw, now_ns)
             return
         }
         next_gen = std.u64.saturating_add(ri.generation, 1u64)
@@ -100,6 +653,7 @@ priv fn dm_persist_thing_identity_if_new(
         DmReservedIdentity {
             uuid: tid.id
             generation: next_gen
+            owner: owner_opt.clone()
         },
     )
     state.api.thing_generations.insert(path_raw.clone(), next_gen)
@@ -114,7 +668,6 @@ priv fn dm_persist_thing_identity_if_new(
         return
     }
     let uuid_str = wrath_core.uuid_to_canonical(tid.id)
-    let owner_opt = dm_format_rust_owner_principal(owner_id)
     let now_rfc = dm_format_rfc3339_ns(now_ns)
     let db_opt = std.Option.take<wrath_hw.SqliteDb>(mut state.state_db)
     match move db_opt {
@@ -136,6 +689,7 @@ priv fn dm_persist_thing_identity_if_new(
         }
         Option.None => {}
     }
+    dm_persist_thing_mount(mut state, path_raw, now_ns)
 }
 
 /// Persists a `protected_loads` toggle into `state.protected_loads` and `state.db` when open.

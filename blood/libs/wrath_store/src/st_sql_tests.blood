@@ -87,6 +87,7 @@ test "st_sql_test_state_db_crud_and_principal_encoding" {
         assert empty.grants_json.is_empty()
         assert empty.principals.is_empty()
         assert empty.thing_identities.is_empty()
+        assert empty.thing_mounts.is_empty()
         assert empty.protected_loads.is_empty()
         assert empty.energy_daily.is_empty()
 
@@ -1210,5 +1211,176 @@ test "st_sql_test_w25_recorder_retention_prune_preserves_energy_and_rollups" {
         assert im_req_u64(dy_rows[0u64], "c", "statistics_daily")? == 1u64
         let ed_rows = sql_rec_load_energy_daily(mut db, 10u64)?
         assert ed_rows.len() == 1u64
+    }
+}
+
+test "st_sql_test_thing_mounts_crud_and_load_all" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            return
+        }
+        let db: wrath_hw.SqliteDb = sql_state_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+
+        // Insert out of order to verify ORDER BY primary_path ASC.
+        sql_state_upsert_thing_mount(
+            mut db,
+            "/sensors/temp",
+            "550e8400-e29b-41d4-a716-446655440011",
+            1u64,
+            [],
+            ["temperature@1"],
+            [],
+            Option<str>.None,
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+        )?
+        sql_state_upsert_thing_mount(
+            mut db,
+            "/lights/desk",
+            "550e8400-e29b-41d4-a716-446655440010",
+            1u64,
+            ["/rooms/office/desk"],
+            ["switch@1"],
+            ["switch@1"],
+            Option<str>.Some("/adapters/hue"),
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        )?
+        // Upsert updates existing row in place.
+        sql_state_upsert_thing_mount(
+            mut db,
+            "/lights/desk",
+            "550e8400-e29b-41d4-a716-446655440010",
+            2u64,
+            ["/rooms/office/desk", "/aliases/lamp"],
+            ["switch@1", "brightness@1"],
+            ["switch@1"],
+            Option<str>.Some("/adapters/hue"),
+            "2026-01-01T00:00:00Z",
+            "2026-12-30T00:00:00Z",
+        )?
+
+        let loaded: ImportedState = sql_state_load_all(mut db)?
+        assert loaded.thing_mounts.len() == 2u64
+        let m0 = loaded.thing_mounts[0u64].clone()
+        assert m0.primary_path == "/lights/desk"
+        assert m0.uuid == "550e8400-e29b-41d4-a716-446655440010"
+        assert m0.generation == 2u64
+        assert m0.aliases.len() == 2u64
+        assert m0.aliases[0u64] == "/rooms/office/desk"
+        assert m0.aliases[1u64] == "/aliases/lamp"
+        assert m0.schemas_emitted.len() == 2u64
+        assert m0.schemas_emitted[0u64] == "switch@1"
+        assert m0.schemas_emitted[1u64] == "brightness@1"
+        assert m0.schemas_accepted.len() == 1u64
+        assert m0.schemas_accepted[0u64] == "switch@1"
+        assert m0.owner == Option<str>.Some("/adapters/hue")
+        assert m0.created_at == "2026-01-01T00:00:00Z"
+
+        let m1 = loaded.thing_mounts[1u64].clone()
+        assert m1.primary_path == "/sensors/temp"
+        assert m1.generation == 1u64
+        assert m1.aliases.is_empty()
+        assert m1.schemas_accepted.is_empty()
+        assert m1.owner is Option.None
+
+        // Delete returns true once, false when absent.
+        assert sql_state_delete_thing_mount(mut db, "/sensors/temp")?
+        assert !(sql_state_delete_thing_mount(mut db, "/sensors/temp")?)
+        assert !(sql_state_delete_thing_mount(mut db, "/missing")?)
+        let after: ImportedState = sql_state_load_all(mut db)?
+        assert after.thing_mounts.len() == 1u64
+        assert after.thing_mounts[0u64].primary_path == "/lights/desk"
+
+        // Empty required columns fail closed.
+        let bad_path: Result<(), StoreError> = try sql_state_upsert_thing_mount(
+            mut db, "", "550e8400-e29b-41d4-a716-446655440012", 1u64, [], [], [], Option<str>.None, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z",
+        )
+        assert bad_path is Result.Err { error: StoreError.InvalidConfig { .. } }
+        let bad_uuid: Result<(), StoreError> = try sql_state_upsert_thing_mount(
+            mut db, "/lights/x", "", 1u64, [], [], [], Option<str>.None, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z",
+        )
+        assert bad_uuid is Result.Err { error: StoreError.InvalidConfig { .. } }
+
+        // Malformed JSON array in thing_mounts fails sql_state_load_all with InvalidJson.
+        wrath_hw.sql_exec(mut db, "INSERT INTO thing_mounts (primary_path, thing_uuid, generation, aliases_json, schemas_emitted_json, schemas_accepted_json, owner, created_at, updated_at) VALUES ('/lights/bad', '550e8400-e29b-41d4-a716-446655440013', 1, '[123]', '[]', '[]', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');")?
+        let bad_load: Result<ImportedState, StoreError> = try sql_state_load_all(mut db)
+        assert bad_load is Result.Err { error: StoreError.InvalidJson { .. } }
+    }
+}
+
+test "st_sql_test_promote_thing_mount_atomic_and_owner_delete" {
+    provide { wrath_hw.WrathHwSys } {
+        if !(std.os.target() is .Linux | .MacOs) {
+            return
+        }
+        let db: wrath_hw.SqliteDb = sql_state_open_and_init(":memory:", false)?
+        defer wrath_hw.sql_close(mut db)
+
+        let u1 = "550e8400-e29b-41d4-a716-446655440091"
+        let u2 = "550e8400-e29b-41d4-a716-446655440092"
+        sql_state_upsert_thing_identity(
+            mut db, "/lights/old", u1, 4u64, Option<str>.Some("/adapters/hue"), "2025-06-01T00:00:00Z", "2026-01-01T00:00:00Z",
+        )?
+        sql_state_upsert_thing_mount(
+            mut db, "/lights/old", u1, 4u64, ["/lights/new"], ["switch@1"], ["switch@1"],
+            Option<str>.Some("/adapters/hue"), "2025-06-01T00:00:00Z", "2026-01-01T00:00:00Z",
+        )?
+        sql_state_upsert_thing_identity(
+            mut db, "/sensors/keep", u2, 1u64, Option<str>.Some("/adapters/nest"), "2025-07-01T00:00:00Z", "2026-01-01T00:00:00Z",
+        )?
+        sql_state_upsert_thing_mount(
+            mut db, "/sensors/keep", u2, 1u64, [], ["temperature@1"], [],
+            Option<str>.Some("/adapters/nest"), "2025-07-01T00:00:00Z", "2026-01-01T00:00:00Z",
+        )?
+
+        // Force failure on the identity-migration step and verify the entire promotion rolls back.
+        wrath_hw.sql_exec(
+            mut db,
+            "CREATE TRIGGER fail_promote_id BEFORE INSERT ON thing_identities WHEN NEW.path = '/lights/fail' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )?
+        let fail_res: Result<(), StoreError> = try sql_state_promote_thing_mount(
+            mut db, "/lights/old", "/lights/fail", u1, 4u64, [], ["switch@1"], ["switch@1"],
+            Option<str>.Some("/adapters/hue"), "2025-06-01T00:00:00Z", "2026-02-01T00:00:00Z", true,
+        )
+        assert fail_res is Result.Err { .. }
+        let after_fail: ImportedState = sql_state_load_all(mut db)?
+        assert after_fail.thing_mounts.len() == 2u64
+        assert after_fail.thing_mounts[0u64].primary_path == "/lights/old"
+        assert after_fail.thing_identities.len() == 2u64
+        assert after_fail.thing_identities[0u64].path == "/lights/old"
+        assert after_fail.thing_identities[0u64].generation == 4u64
+
+        // Successful promotion moves both thing_mounts and thing_identities and preserves since.
+        sql_state_promote_thing_mount(
+            mut db, "/lights/old", "/lights/new", u1, 4u64, [], ["switch@1"], ["switch@1"],
+            Option<str>.Some("/adapters/hue"), "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z", true,
+        )?
+        let after_ok: ImportedState = sql_state_load_all(mut db)?
+        assert after_ok.thing_mounts.len() == 2u64
+        assert after_ok.thing_mounts[0u64].primary_path == "/lights/new"
+        assert after_ok.thing_mounts[0u64].generation == 4u64
+        assert after_ok.thing_identities.len() == 2u64
+        assert after_ok.thing_identities[0u64].path == "/lights/new"
+        assert after_ok.thing_identities[0u64].uuid == u1
+        assert after_ok.thing_identities[0u64].generation == 4u64
+        let since_json: str = st_sql_query_json(
+            mut db,
+            "SELECT since FROM thing_identities WHERE path = '/lights/new'",
+            "[]",
+            "check preserved since",
+        )?
+        assert std.text.contains(since_json, "2025-06-01T00:00:00Z")
+
+        // Owner-scoped deletes remove only the matching owner's rows.
+        assert sql_state_delete_thing_mounts_by_owner(mut db, "/adapters/hue")? == 1u64
+        assert sql_state_delete_thing_identities_by_owner(mut db, "/adapters/hue")? == 1u64
+        assert !(sql_state_delete_thing_identity(mut db, "/lights/new")?)
+        let after_del: ImportedState = sql_state_load_all(mut db)?
+        assert after_del.thing_mounts.len() == 1u64
+        assert after_del.thing_mounts[0u64].primary_path == "/sensors/keep"
+        assert after_del.thing_identities.len() == 1u64
+        assert after_del.thing_identities[0u64].path == "/sensors/keep"
     }
 }

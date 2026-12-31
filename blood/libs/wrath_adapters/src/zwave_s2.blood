@@ -1,0 +1,515 @@
+namespace wrath_adapters
+
+/// Internal controller phase representing a cancelled S2 bootstrap.
+/// Published externally as `idle` while suppressing stale S2 grant and DSK PIN prompts
+/// until a terminal inclusion event or a new operation moves the session on.
+priv const AZWV_PHASE_CANCELLED_BOOTSTRAP: str = "cancelled_bootstrap"
+
+/// Lifecycle status of an unconfirmed commit still awaiting a server result.
+priv const AZWV_COMMIT_IN_FLIGHT: u8 = 0u8
+
+/// Lifecycle status of a commit refused while a newer commit remained in flight above it.
+priv const AZWV_COMMIT_REFUSED: u8 = 1u8
+
+/// One unconfirmed controller commit retained so overlapping refusals unwind cleanly
+/// in either arrival order without losing ancestry or reusing revisions.
+@derive(std.Json)
+priv struct AzwvCtrlPendingCommit {
+    revision: u64
+    parent_revision: u64
+    inclusion_ends: u64
+    previous: AzwvCtrlPhaseState
+    previous_last: Option<AzwvCtrlOutcome>
+    committed: AzwvCtrlPhaseState
+    committed_last: Option<AzwvCtrlOutcome>
+    status: u8
+}
+
+/// Identity of one committed controller transition so server refusal/timeout can roll it
+/// back or acceptance can retire it via `azwv_ctrl_confirm`.
+@derive(std.Json)
+priv struct AzwvCtrlUndo {
+    session_id: u64
+    revision: u64
+    committed: AzwvCtrlPhaseState
+    committed_last: Option<AzwvCtrlOutcome>
+}
+
+/// Controller-management session state (never stores a DSK PIN or network key).
+@derive(std.Json)
+priv struct AzwvCtrlSession {
+    session_id: u64
+    state: AzwvCtrlPhaseState
+    last: Option<AzwvCtrlOutcome>
+    revision: u64
+    next_revision: u64
+    inclusion_ends: u64
+    pending: Vec<AzwvCtrlPendingCommit>
+}
+
+/// Wrapping increment for monotonic u64 counters.
+priv fn azwv_u64_wrap_inc(x: u64) -> u64 {
+    if x == std.u64.MAX { 0u64 } else { x + 1u64 }
+}
+
+/// Returns the next non-zero session identifier when resuming a controller session.
+priv fn azwv_ctrl_next_session_id(cur: u64) -> u64 {
+    if cur == std.u64.MAX { 1u64 } else { cur + 1u64 }
+}
+
+/// Builds the internal cancelled-S2-bootstrap phase state (published externally as `idle`).
+priv fn azwv_ctrl_phase_cancelled_bootstrap() -> AzwvCtrlPhaseState {
+    let p: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    p.phase = AZWV_PHASE_CANCELLED_BOOTSTRAP
+    p
+}
+
+/// Maps an internal controller phase name to its published `zwave.controller_status@1` phase.
+priv fn azwv_ctrl_public_phase(phase: str) -> str {
+    if phase == AZWV_PHASE_CANCELLED_BOOTSTRAP {
+        "idle"
+    } else {
+        phase.clone()
+    }
+}
+
+/// Returns true iff `phase` is published externally as `idle` (plain idle or cancelled bootstrap).
+priv fn azwv_ctrl_is_idle_like(phase: str) -> bool {
+    phase == "idle" || phase == AZWV_PHASE_CANCELLED_BOOTSTRAP
+}
+
+/// Returns true iff two phase states publish the same external `zwave.controller_status@1` state.
+priv fn azwv_ctrl_public_phase_eq(a: AzwvCtrlPhaseState, b: AzwvCtrlPhaseState) -> bool {
+    azwv_ctrl_public_phase(a.phase) == azwv_ctrl_public_phase(b.phase)
+        && a.strategy == b.strategy
+        && a.client_side_auth == b.client_side_auth
+        && a.partial_dsk == b.partial_dsk
+        && azwv_u8_vec_eq(a.requested_classes, b.requested_classes)
+        && azwv_routes_eq(a.route_progress, b.route_progress)
+}
+
+/// Builds an empty controller session in the idle phase with an explicit session identifier.
+priv fn azwv_ctrl_session_with_id(session_id: u64) -> AzwvCtrlSession {
+    AzwvCtrlSession {
+        session_id: session_id
+        state: azwv_ctrl_phase_idle()
+        last: Option<AzwvCtrlOutcome>.None
+        revision: 0u64
+        next_revision: 1u64
+        inclusion_ends: 0u64
+        pending: Vec.new<AzwvCtrlPendingCommit>()
+    }
+}
+
+/// Builds an empty controller session in the idle phase.
+priv fn azwv_ctrl_session_new() -> AzwvCtrlSession {
+    azwv_ctrl_session_with_id(1u64)
+}
+
+/// Clones an AzwvCtrlPendingCommit.
+priv fn azwv_clone_pending_commit(e: AzwvCtrlPendingCommit) -> AzwvCtrlPendingCommit {
+    AzwvCtrlPendingCommit {
+        revision: e.revision
+        parent_revision: e.parent_revision
+        inclusion_ends: e.inclusion_ends
+        previous: azwv_clone_ctrl_phase(e.previous)
+        previous_last: azwv_clone_opt_outcome(e.previous_last)
+        committed: azwv_clone_ctrl_phase(e.committed)
+        committed_last: azwv_clone_opt_outcome(e.committed_last)
+        status: e.status
+    }
+}
+
+/// Clones an Option<AzwvCtrlUndo>.
+priv fn azwv_clone_opt_undo(opt: Option<AzwvCtrlUndo>) -> Option<AzwvCtrlUndo> {
+    match opt {
+        Option.None => Option<AzwvCtrlUndo>.None
+        Option.Some(u) => Option<AzwvCtrlUndo>.Some(AzwvCtrlUndo {
+            session_id: u.session_id
+            revision: u.revision
+            committed: azwv_clone_ctrl_phase(u.committed)
+            committed_last: azwv_clone_opt_outcome(u.committed_last)
+        })
+    }
+}
+
+/// Allocates a strictly fresh revision so rolled-back revisions are never reused.
+priv fn azwv_ctrl_alloc_revision(mut session: AzwvCtrlSession) -> u64 {
+    let rev: u64 = session.next_revision
+    session.next_revision = azwv_u64_wrap_inc(rev)
+    rev
+}
+
+/// Clears all unconfirmed commits and advances the session to a fresh revision.
+priv fn azwv_ctrl_invalidate_pending(mut session: AzwvCtrlSession) {
+    session.pending = Vec.new<AzwvCtrlPendingCommit>()
+    let rev: u64 = azwv_ctrl_alloc_revision(mut session)
+    session.revision = rev
+}
+
+/// Finds the index of an in-flight pending commit matching `undo` on `session`.
+priv fn azwv_ctrl_find_in_flight(session: AzwvCtrlSession, undo: AzwvCtrlUndo) -> Option<u64> {
+    if session.session_id != undo.session_id {
+        return Option<u64>.None
+    }
+    for i in 0u64..session.pending.len() {
+        if session.pending[i].status == AZWV_COMMIT_IN_FLIGHT
+            && session.pending[i].revision == undo.revision
+            && azwv_ctrl_phase_eq(session.pending[i].committed, undo.committed)
+            && azwv_opt_outcome_eq(session.pending[i].committed_last, undo.committed_last)
+        {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Commits a planned controller transition, returning the undo record for confirm or rollback.
+priv fn azwv_ctrl_commit(
+    mut session: AzwvCtrlSession,
+    move next_state: AzwvCtrlPhaseState,
+    move next_outcome: Option<AzwvCtrlOutcome>,
+) -> AzwvCtrlUndo {
+    let parent_revision: u64 = session.revision
+    let prev_state: AzwvCtrlPhaseState = azwv_clone_ctrl_phase(session.state)
+    let prev_last: Option<AzwvCtrlOutcome> = azwv_clone_opt_outcome(session.last)
+    session.state = move next_state
+    if next_outcome is Option.Some(o) {
+        session.last = Option<AzwvCtrlOutcome>.Some(azwv_clone_ctrl_outcome(o))
+    }
+    let revision: u64 = azwv_ctrl_alloc_revision(mut session)
+    session.revision = revision
+    let committed: AzwvCtrlPhaseState = azwv_clone_ctrl_phase(session.state)
+    let committed_last: Option<AzwvCtrlOutcome> = azwv_clone_opt_outcome(session.last)
+    let entry: AzwvCtrlPendingCommit = AzwvCtrlPendingCommit {
+        revision: revision
+        parent_revision: parent_revision
+        inclusion_ends: session.inclusion_ends
+        previous: move prev_state
+        previous_last: move prev_last
+        committed: azwv_clone_ctrl_phase(committed)
+        committed_last: azwv_clone_opt_outcome(committed_last)
+        status: AZWV_COMMIT_IN_FLIGHT
+    }
+    session.pending.push(move entry)
+    AzwvCtrlUndo {
+        session_id: session.session_id
+        revision: revision
+        committed: move committed
+        committed_last: move committed_last
+    }
+}
+
+/// Marks a committed command as accepted by the server, retiring it and any older
+/// unconfirmed ancestors it supersedes. Returns true when `undo` matched an in-flight commit.
+priv fn azwv_ctrl_confirm(mut session: AzwvCtrlSession, undo: AzwvCtrlUndo) -> bool {
+    let idx: u64 = match azwv_ctrl_find_in_flight(session, undo) {
+        Option.Some(i) => i
+        Option.None => return false
+    }
+    let kept: Vec<AzwvCtrlPendingCommit> = Vec.new<AzwvCtrlPendingCommit>()
+    let start: u64 = idx + 1u64
+    for i in start..session.pending.len() {
+        kept.push(azwv_clone_pending_commit(session.pending[i]))
+    }
+    session.pending = move kept
+    true
+}
+
+/// Undoes a refused controller commit, preserving overlapping-commit ancestry in either
+/// refusal order and preserving `cancelled_bootstrap` unless a terminal inclusion event
+/// arrived while a later operation was pending. Never resurrects an inclusion that ended.
+priv fn azwv_ctrl_rollback(mut session: AzwvCtrlSession, undo: AzwvCtrlUndo) -> bool {
+    let idx: u64 = match azwv_ctrl_find_in_flight(session, undo) {
+        Option.Some(i) => i
+        Option.None => return false
+    }
+    session.pending[idx].status = AZWV_COMMIT_REFUSED
+    if idx + 1u64 != session.pending.len() {
+        return false
+    }
+    let rolled_back: bool = false
+    let invalidated: bool = false
+    let keep_len: u64 = session.pending.len()
+    while keep_len > 0u64 {
+        let last_idx: u64 = keep_len - 1u64
+        if session.pending[last_idx].status != AZWV_COMMIT_REFUSED {
+            break
+        }
+        keep_len = last_idx
+        let entry: AzwvCtrlPendingCommit = azwv_clone_pending_commit(session.pending[last_idx])
+        if session.inclusion_ends == entry.inclusion_ends {
+            session.state = azwv_clone_ctrl_phase(entry.previous)
+            session.last = azwv_clone_opt_outcome(entry.previous_last)
+            session.revision = entry.parent_revision
+            rolled_back = true
+        } else if entry.previous.phase == AZWV_PHASE_CANCELLED_BOOTSTRAP {
+            session.state = azwv_ctrl_phase_idle()
+            session.last = azwv_clone_opt_outcome(entry.previous_last)
+            azwv_ctrl_invalidate_pending(mut session)
+            invalidated = true
+            rolled_back = true
+            break
+        } else if azwv_ctrl_is_including(entry.previous.phase) {
+            azwv_ctrl_invalidate_pending(mut session)
+            invalidated = true
+            break
+        } else {
+            session.state = azwv_clone_ctrl_phase(entry.previous)
+            session.last = azwv_clone_opt_outcome(entry.previous_last)
+            session.revision = entry.parent_revision
+            rolled_back = true
+        }
+    }
+    if !invalidated {
+        let kept: Vec<AzwvCtrlPendingCommit> = Vec.new<AzwvCtrlPendingCommit>()
+        for i in 0u64..keep_len {
+            kept.push(azwv_clone_pending_commit(session.pending[i]))
+        }
+        session.pending = move kept
+    }
+    rolled_back
+}
+
+/// Resets the controller session phase to idle (preserving last) and invalidates pending
+/// commits. Returns true iff the published phase changed.
+priv fn azwv_ctrl_reset(mut session: AzwvCtrlSession) -> bool {
+    let idle: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    let changed: bool = !azwv_ctrl_public_phase_eq(session.state, idle)
+    session.state = move idle
+    azwv_ctrl_invalidate_pending(mut session)
+    changed
+}
+
+/// Records a terminal inclusion event (`node added`, `inclusion failed`, `inclusion aborted`)
+/// even while another operation owns the controller phase.
+priv fn azwv_ctrl_record_inclusion_end(mut session: AzwvCtrlSession) {
+    session.inclusion_ends = azwv_u64_wrap_inc(session.inclusion_ends)
+}
+
+/// Finalizes a controller server event: invalidates pending commits when the internal phase
+/// or last outcome changed, and returns true iff the published status changed.
+priv fn azwv_ctrl_finish_event(
+    mut session: AzwvCtrlSession,
+    before_phase: AzwvCtrlPhaseState,
+    before_last: Option<AzwvCtrlOutcome>,
+) -> bool {
+    let phase_changed: bool = !azwv_ctrl_phase_eq(before_phase, session.state)
+    let state_changed: bool = !azwv_ctrl_public_phase_eq(before_phase, session.state)
+    let last_changed: bool = !azwv_opt_outcome_eq(before_last, session.last)
+    if phase_changed || last_changed {
+        azwv_ctrl_invalidate_pending(mut session)
+    }
+    state_changed || last_changed
+}
+
+/// Pre-revision-tracking controller undo snapshot retained for state_json migration.
+@derive(std.Json)
+priv struct AzwvV2CtrlUndo {
+    previous: AzwvCtrlPhaseState
+    previous_last: Option<AzwvCtrlOutcome>
+    committed: AzwvCtrlPhaseState
+    committed_last: Option<AzwvCtrlOutcome>
+}
+
+/// Pre-revision-tracking controller session layout with the sibling `bootstrap_cancelled` flag.
+@derive(std.Json)
+priv struct AzwvV2CtrlSession {
+    state: AzwvCtrlPhaseState
+    last: Option<AzwvCtrlOutcome>
+    bootstrap_cancelled: bool
+}
+
+/// Pre-revision-tracking pending command layout carrying `AzwvV2CtrlUndo`.
+@derive(std.Json)
+priv struct AzwvV2PendingCmd {
+    message_ids: Vec<u64>
+    correlation_id: str
+    deadline_ns: i64
+    kind: str
+    ok_payload_json: str
+    carried_pin: bool
+    legacy_retry: u8
+    is_legacy: bool
+    undo: Option<AzwvV2CtrlUndo>
+}
+
+/// Pre-revision-tracking full-state layout retained for backward-compatible state_json decoding.
+@derive(std.Json)
+priv struct AzwvV2FullState {
+    ws_host: str
+    ws_port: u16
+    connected: bool
+    schema_version: u32
+    next_msg_id: u64
+    node_ids: Vec<u32>
+    mounted: bool
+    endpoints: Vec<AzwvMountedEndpoint>
+    init_msg_id: Option<u64>
+    use_tls: bool
+    synced: bool
+    active_conn_id: str
+    listen_msg_id: Option<u64>
+    init_fallback_sent: bool
+    handshake_deadline_ns: i64
+    legacy_routes: bool
+    ctrl: AzwvV2CtrlSession
+    pending_cmds: Vec<AzwvV2PendingCmd>
+    retired_gens: Vec<AzwvRetiredGen>
+}
+
+/// Returns true iff a full-state JSON object uses the pre-revision-tracking controller layout.
+priv fn azwv_is_v2_full_state(doc: std.json.Value) -> bool {
+    if azwv_obj_get(doc, "ctrl") is Option.Some(ctrl) {
+        return (azwv_obj_get(ctrl, "bootstrap_cancelled") is Option.Some(_))
+            && (azwv_obj_get(ctrl, "session_id") is Option.None)
+    }
+    false
+}
+
+/// Returns true iff a legacy pending command's undo matches the saved controller phase and outcome.
+priv fn azwv_v2_cmd_undo_matches(
+    cmd: AzwvV2PendingCmd,
+    raw_state: AzwvCtrlPhaseState,
+    raw_last: Option<AzwvCtrlOutcome>,
+) -> bool {
+    match cmd.undo {
+        Option.Some(u) => azwv_ctrl_phase_eq(raw_state, u.committed)
+            && azwv_opt_outcome_eq(raw_last, u.committed_last)
+        Option.None => false
+    }
+}
+
+/// Migrates one legacy pending command, registering its undo on `session` only when `is_live`
+/// (stale legacy undos that no longer match the saved controller state become None).
+priv fn azwv_migrate_v2_pending_cmd(
+    cmd: AzwvV2PendingCmd,
+    is_live: bool,
+    mut session: AzwvCtrlSession,
+) -> AzwvPendingCmd {
+    let next_undo: Option<AzwvCtrlUndo> = if is_live {
+        match cmd.undo {
+            Option.Some(u) => {
+                let parent_rev: u64 = session.revision
+                let rev: u64 = azwv_ctrl_alloc_revision(mut session)
+                session.revision = rev
+                let committed: AzwvCtrlPhaseState = azwv_clone_ctrl_phase(session.state)
+                let committed_last: Option<AzwvCtrlOutcome> = azwv_clone_opt_outcome(session.last)
+                let entry: AzwvCtrlPendingCommit = AzwvCtrlPendingCommit {
+                    revision: rev
+                    parent_revision: parent_rev
+                    inclusion_ends: 0u64
+                    previous: azwv_clone_ctrl_phase(u.previous)
+                    previous_last: azwv_clone_opt_outcome(u.previous_last)
+                    committed: azwv_clone_ctrl_phase(committed)
+                    committed_last: azwv_clone_opt_outcome(committed_last)
+                    status: AZWV_COMMIT_IN_FLIGHT
+                }
+                session.pending.push(move entry)
+                Option<AzwvCtrlUndo>.Some(AzwvCtrlUndo {
+                    session_id: session.session_id
+                    revision: rev
+                    committed: move committed
+                    committed_last: move committed_last
+                })
+            }
+            Option.None => Option<AzwvCtrlUndo>.None
+        }
+    } else {
+        Option<AzwvCtrlUndo>.None
+    }
+    AzwvPendingCmd {
+        message_ids: azwv_clone_u64_vec(cmd.message_ids)
+        correlation_id: cmd.correlation_id.clone()
+        deadline_ns: cmd.deadline_ns
+        kind: cmd.kind.clone()
+        ok_payload_json: cmd.ok_payload_json.clone()
+        carried_pin: cmd.carried_pin
+        legacy_retry: cmd.legacy_retry
+        is_legacy: cmd.is_legacy
+        undo: move next_undo
+    }
+}
+
+/// Decodes a pre-revision-tracking full-state snapshot and migrates its controller session
+/// and latest matching pending undo into `AzwvFullState`, preserving cancelled-bootstrap suppression.
+priv fn azwv_decode_v2_full_state(state_json: str) -> AzwvFullState fails { AdapterError } {
+    let v2: AzwvV2FullState = try {
+        std.json.decode<AzwvV2FullState>(state_json)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidState { detail: "corrupt zwave state json" }
+    }
+    if v2.pending_cmds.len() > AZWV_MAX_PENDING_COMMANDS {
+        fail AdapterError.InvalidState { detail: "zwave state exceeds tracking limits" }
+    }
+    let AzwvV2FullState {
+        ws_host,
+        ws_port,
+        connected,
+        schema_version,
+        next_msg_id,
+        node_ids,
+        mounted,
+        endpoints,
+        init_msg_id,
+        use_tls,
+        synced,
+        active_conn_id,
+        listen_msg_id,
+        init_fallback_sent,
+        handshake_deadline_ns,
+        legacy_routes,
+        ctrl,
+        pending_cmds,
+        retired_gens,
+    } = move v2
+    let AzwvV2CtrlSession {
+        state,
+        last,
+        bootstrap_cancelled,
+    } = move ctrl
+    let session: AzwvCtrlSession = azwv_ctrl_session_new()
+    let migrated_state: AzwvCtrlPhaseState = azwv_clone_ctrl_phase(state)
+    if bootstrap_cancelled && migrated_state.phase == "idle" {
+        migrated_state.phase = AZWV_PHASE_CANCELLED_BOOTSTRAP
+    }
+    session.state = move migrated_state
+    session.last = azwv_clone_opt_outcome(last)
+
+    let live_undo_idx: Option<u64> = Option<u64>.None
+    for i in 0u64..pending_cmds.len() {
+        if azwv_v2_cmd_undo_matches(pending_cmds[i], state, last) {
+            live_undo_idx = Option<u64>.Some(i)
+        }
+    }
+    let migrated_pending: Vec<AzwvPendingCmd> = Vec.new<AzwvPendingCmd>()
+    for i in 0u64..pending_cmds.len() {
+        let is_live: bool = match live_undo_idx {
+            Option.Some(li) => li == i
+            Option.None => false
+        }
+        let item: AzwvPendingCmd = azwv_migrate_v2_pending_cmd(pending_cmds[i], is_live, mut session)
+        migrated_pending.push(move item)
+    }
+    AzwvFullState {
+        ws_host: move ws_host
+        ws_port: ws_port
+        connected: connected
+        schema_version: schema_version
+        next_msg_id: next_msg_id
+        node_ids: move node_ids
+        mounted: mounted
+        endpoints: move endpoints
+        init_msg_id: init_msg_id
+        use_tls: use_tls
+        synced: synced
+        active_conn_id: move active_conn_id
+        listen_msg_id: listen_msg_id
+        init_fallback_sent: init_fallback_sent
+        handshake_deadline_ns: handshake_deadline_ns
+        legacy_routes: legacy_routes
+        ctrl: move session
+        pending_cmds: move migrated_pending
+        retired_gens: move retired_gens
+    }
+}

@@ -484,6 +484,11 @@ test "kt_mount_alias_rename_unmount_and_owned_by" {
     assert st.retained.len() == 1u64
 
     let _ = step(mut st, KernelInput.Unmount { actor_id: "adp", path: ThingPath { raw: "/lights/main" } }, 160i64)?
+    assert st.paths.by_id.len() == 1u64
+    assert !st.paths.by_path.contains(ThingPath { raw: "/lights/main" })
+    assert path_resolve_id(st.paths, tid1) is .Some(prom) && prom.path.raw == "/rooms/kitchen" && prom.aliases.len() == 0u64
+    assert st.retained.len() == 1u64
+    let _ = step(mut st, KernelInput.Unmount { actor_id: "adp", path: ThingPath { raw: "/rooms/kitchen" } }, 165i64)?
     assert st.paths.by_id.len() == 0u64
     assert st.retained.len() == 0u64
 
@@ -3744,4 +3749,377 @@ test "kt_w23c_approval_taint_epoch_and_delivery_protected" {
     assert !delivery_allows_subscriber(st, "sub_std", ev_prot, false, false, 210i64)
     assert delivery_allows_subscriber(st, "owner", ev_prot, false, false, 210i64)
     assert delivery_allows_subscriber(st, "sys", ev_prot, true, true, 210i64)
+}
+
+test "kt_unclaimed_restore_dispatch_refusal_and_same_owner_claim" {
+    let st = kt_test_state(100i64)
+    kt_test_seed_sys_and_schemas(mut st)?
+
+    // Reject restoring an unowned Thing.
+    let unowned_rec = ThingRecord {
+        thing_id: ThingId { id: uuid_new(0u64, 9600u64) }
+        owner_id: ""
+        path: ThingPath { raw: "/lights/unowned" }
+        aliases: []
+        schemas_emitted: []
+        schemas_accepted: []
+        mounted_at_ns: 50i64
+    }
+    let unowned_res: Result<Vec<ThingPath>, CoreError> = try path_restore_unclaimed(mut st.paths, move unowned_rec)
+    assert unowned_res is Result.Err { error: CoreError.InvalidPrincipalId { .. } }
+
+    // Occupy one alias path first so restore skips it without dropping the primary mount.
+    let blocker_id = ThingId { id: uuid_new(0u64, 9601u64) }
+    path_mount(mut st.paths, ThingRecord {
+        thing_id: blocker_id
+        owner_id: "sys"
+        path: ThingPath { raw: "/aliases/taken" }
+        aliases: []
+        schemas_emitted: []
+        schemas_accepted: []
+        mounted_at_ns: 60i64
+    })?
+
+    // Restore with unregistered owner and unregistered schema, plus valid/duplicate/colliding aliases.
+    let tid = ThingId { id: uuid_new(0u64, 9602u64) }
+    let skipped = path_restore_unclaimed(mut st.paths, ThingRecord {
+        thing_id: tid
+        owner_id: "adp"
+        path: ThingPath { raw: "/lights/restored" }
+        aliases: [
+            ThingPath { raw: "/aliases/ok" },
+            ThingPath { raw: "/aliases/ok" },
+            ThingPath { raw: "/aliases/taken" },
+            ThingPath { raw: "not-a-path" },
+        ]
+        schemas_emitted: [SchemaName { name: "legacy_stale", major: 1u16 }]
+        schemas_accepted: [SchemaName { name: "legacy_stale", major: 1u16 }]
+        mounted_at_ns: 70i64
+        generation: 2u64
+        claimed: true
+    })?
+    assert skipped.len() == 3u64
+    assert !path_is_claimed(st.paths, tid)
+    assert st.paths.by_path.get_cloned(ThingPath { raw: "/aliases/ok" }) == .Some(tid)
+    assert st.paths.by_path.get_cloned(ThingPath { raw: "/aliases/taken" }) == .Some(blocker_id)
+    if st.paths.by_id.get_cloned(tid) is .Some(r0) {
+        assert !r0.claimed
+        assert r0.generation == 2u64
+        assert r0.aliases.len() == 1u64
+    } else {
+        assert false
+    }
+
+    // Subscribe sys to /lights/* and verify unclaimed dispatch rejects with synthetic no_route.
+    let _ = step(
+        mut st,
+        KernelInput.Subscribe {
+            subscriber_id: "sys"
+            path_glob: PathGlob { raw: "/lights/*" }
+            schema: SchemaPattern.Any
+            include_retained: false
+        },
+        110i64,
+    )?
+    let cid1 = CorrelationId { id: uuid_new(0u64, 9610u64) }
+    let rej_effs = step(
+        mut st,
+        KernelInput.Request {
+            actor_id: "sys"
+            path: ThingPath { raw: "/lights/restored" }
+            schema: SchemaName { name: "on_off", major: 1u16 }
+            payload_json: "{\"on\":true}"
+            payload_hash_hex: "h1"
+            causality: Causality {
+                caused_by: Option<EventId>.None
+                correlation_id: .Some(cid1)
+                hop_count: 0u16
+                taint: Taint.Clean
+            }
+            ttl_ns: 1000i64
+        },
+        120i64,
+    )?
+    assert st.pending_requests.len() == 0u64
+    assert rej_effs.len() == 1u64
+    let expected_payload = "{\"correlation_id\":\"${uuid_to_canonical(cid1.id)}\",\"reason\":{\"code\":\"no_route\"}}"
+    match rej_effs.get_cloned(0u64) {
+        .Some(KernelEffect.ResolveRequest { correlation_id, event }) => {
+            assert correlation_id == cid1
+            assert event.kind == EventKind.System
+            assert event.thing_id == tid
+            assert event.schema == SchemaName { name: "request.rejected", major: 1u16 }
+            assert event.payload_json == expected_payload
+            assert event.payload_hash_hex == std.enc.hex_32(std.crypto.sha256(expected_payload))
+        }
+        _ => assert false
+    }
+
+    // Admission still runs on unclaimed Things: grantless caller is denied, Ask caller skips wait -> no_route.
+    let _ = step(mut st, KernelInput.RegisterPrincipal { principal: kt_test_principal("caller", PrincipalKind.Client, SubscriberClass.Standard) }, 121i64)?
+    let denied = kt_test_step_err(
+        mut st,
+        KernelInput.Request {
+            actor_id: "caller"
+            path: ThingPath { raw: "/lights/restored" }
+            schema: SchemaName { name: "on_off", major: 1u16 }
+            payload_json: "{\"on\":true}"
+            payload_hash_hex: "h2"
+            causality: kt_test_causality(Taint.Clean, 0u16)
+            ttl_ns: 1000i64
+        },
+        122i64,
+    )
+    assert denied is .Some(CoreError.PermissionDenied { .. })
+    let _ = step(mut st, KernelInput.AddGrant { grant: kt_test_grant(961u64, "caller", "sys", GrantEffect.Ask, BusAction.Request, "/lights/*", SchemaPattern.Any) }, 123i64)?
+    let ask_effs = step(
+        mut st,
+        KernelInput.Request {
+            actor_id: "caller"
+            path: ThingPath { raw: "/lights/restored" }
+            schema: SchemaName { name: "on_off", major: 1u16 }
+            payload_json: "{\"on\":true}"
+            payload_hash_hex: "h3"
+            causality: kt_test_causality(Taint.Clean, 0u16)
+            ttl_ns: 1000i64
+        },
+        124i64,
+    )?
+    assert ask_effs.len() == 1u64
+    assert ask_effs.get_cloned(0u64) is .Some(KernelEffect.ResolveRequest { .. })
+    assert st.pending_requests.len() == 0u64
+
+    // Register owners; different owner, alias path, and mismatched explicit ThingId are refused.
+    let _ = step(mut st, KernelInput.RegisterPrincipal { principal: kt_test_principal("adp", PrincipalKind.Adapter, SubscriberClass.Standard) }, 130i64)?
+    let _ = step(mut st, KernelInput.RegisterPrincipal { principal: kt_test_principal("other", PrincipalKind.Adapter, SubscriberClass.Standard) }, 130i64)?
+    let _ = step(mut st, KernelInput.AddGrant { grant: kt_test_grant(962u64, "adp", "sys", GrantEffect.Allow, BusAction.Mount, "/lights/*", SchemaPattern.Any) }, 131i64)?
+    let _ = step(mut st, KernelInput.AddGrant { grant: kt_test_grant(963u64, "adp", "sys", GrantEffect.Allow, BusAction.Mount, "/aliases/*", SchemaPattern.Any) }, 131i64)?
+    let _ = step(mut st, KernelInput.AddGrant { grant: kt_test_grant(964u64, "other", "sys", GrantEffect.Allow, BusAction.Mount, "/lights/*", SchemaPattern.Any) }, 131i64)?
+
+    let wrong_owner = kt_test_step_err(
+        mut st,
+        KernelInput.MountThing {
+            actor_id: "other"
+            owner_id: "other"
+            path: ThingPath { raw: "/lights/restored" }
+            thing_id: Option<ThingId>.None
+            schemas_emitted: [SchemaName { name: "on_off", major: 1u16 }]
+            schemas_accepted: []
+        },
+        132i64,
+    )
+    assert wrong_owner is .Some(CoreError.PathAlreadyMounted { .. })
+    let on_alias = kt_test_step_err(
+        mut st,
+        KernelInput.MountThing {
+            actor_id: "adp"
+            owner_id: "adp"
+            path: ThingPath { raw: "/aliases/ok" }
+            thing_id: Option<ThingId>.None
+            schemas_emitted: [SchemaName { name: "on_off", major: 1u16 }]
+            schemas_accepted: []
+        },
+        133i64,
+    )
+    assert on_alias is .Some(CoreError.PathAlreadyMounted { .. })
+    let diff_id = kt_test_step_err(
+        mut st,
+        KernelInput.MountThing {
+            actor_id: "adp"
+            owner_id: "adp"
+            path: ThingPath { raw: "/lights/restored" }
+            thing_id: .Some(ThingId { id: uuid_new(0u64, 9699u64) })
+            schemas_emitted: [SchemaName { name: "on_off", major: 1u16 }]
+            schemas_accepted: []
+        },
+        134i64,
+    )
+    assert diff_id is .Some(CoreError.PathAlreadyMounted { .. })
+    assert !path_is_claimed(st.paths, tid)
+
+    // Same-owner claim preserves identity/generation/mounted_at_ns/aliases and adopts new schemas.
+    let _ = step(
+        mut st,
+        KernelInput.MountThing {
+            actor_id: "adp"
+            owner_id: "adp"
+            path: ThingPath { raw: "/lights/restored" }
+            thing_id: Option<ThingId>.None
+            schemas_emitted: [SchemaName { name: "on_off", major: 1u16 }]
+            schemas_accepted: [SchemaName { name: "on_off", major: 1u16 }]
+        },
+        140i64,
+    )?
+    assert path_is_claimed(st.paths, tid)
+    if st.paths.by_id.get_cloned(tid) is .Some(r1) {
+        assert r1.claimed
+        assert r1.generation == 2u64
+        assert r1.mounted_at_ns == 70i64
+        assert r1.aliases.len() == 1u64 && r1.aliases[0u64].raw == "/aliases/ok"
+        assert r1.schemas_emitted.len() == 1u64 && r1.schemas_emitted[0u64].name == "on_off"
+        assert r1.schemas_accepted.len() == 1u64 && r1.schemas_accepted[0u64].name == "on_off"
+    } else {
+        assert false
+    }
+
+    // Re-mounting an already-claimed Thing by the same owner merges schemas additively without duplicates.
+    let _ = step(
+        mut st,
+        KernelInput.MountThing {
+            actor_id: "adp"
+            owner_id: "adp"
+            path: ThingPath { raw: "/lights/restored" }
+            thing_id: .Some(tid)
+            schemas_emitted: [SchemaName { name: "on_off", major: 1u16 }, SchemaName { name: "button", major: 1u16 }]
+            schemas_accepted: []
+        },
+        145i64,
+    )?
+    if st.paths.by_id.get_cloned(tid) is .Some(r2) {
+        assert r2.schemas_emitted.len() == 2u64
+        assert r2.schemas_emitted[0u64].name == "on_off"
+        assert r2.schemas_emitted[1u64].name == "button"
+        assert r2.schemas_accepted.len() == 1u64 && r2.schemas_accepted[0u64].name == "on_off"
+    } else {
+        assert false
+    }
+
+    // Once claimed, dispatch delivers to the subscriber and opens a pending request.
+    let ok_effs = step(
+        mut st,
+        KernelInput.Request {
+            actor_id: "sys"
+            path: ThingPath { raw: "/lights/restored" }
+            schema: SchemaName { name: "on_off", major: 1u16 }
+            payload_json: "{\"on\":true}"
+            payload_hash_hex: "h4"
+            causality: kt_test_causality(Taint.Clean, 0u16)
+            ttl_ns: 1000i64
+        },
+        150i64,
+    )?
+    assert ok_effs.len() == 1u64
+    assert ok_effs.get_cloned(0u64) is .Some(KernelEffect.DeliverEvent { .. })
+    assert st.pending_requests.len() == 1u64
+}
+
+test "kt_sealed_mount_lifecycle_promotion_rename_order_and_replace" {
+    let st = kt_test_state(100i64)
+    kt_test_seed_sys_and_schemas(mut st)?
+
+    let tid = ThingId { id: uuid_new(0u64, 9701u64) }
+    let _ = step(
+        mut st,
+        KernelInput.MountThing {
+            actor_id: "sys"
+            owner_id: "sys"
+            path: ThingPath { raw: "/dev/p" }
+            thing_id: .Some(tid)
+            schemas_emitted: [SchemaName { name: "on_off", major: 1u16 }]
+            schemas_accepted: []
+        },
+        110i64,
+    )?
+    let _ = step(mut st, KernelInput.MountAlias { actor_id: "sys", thing_id: tid, alias: ThingPath { raw: "/dev/a1" } }, 111i64)?
+    let _ = step(mut st, KernelInput.MountAlias { actor_id: "sys", thing_id: tid, alias: ThingPath { raw: "/dev/a2" } }, 112i64)?
+    let _ = step(mut st, KernelInput.MountAlias { actor_id: "sys", thing_id: tid, alias: ThingPath { raw: "/dev/a3" } }, 113i64)?
+
+    // Renaming an alias appends it instead of replacing in place.
+    let _ = step(mut st, KernelInput.RenamePath { actor_id: "sys", old_path: ThingPath { raw: "/dev/a1" }, new_path: ThingPath { raw: "/dev/a1_new" } }, 114i64)?
+    if st.paths.by_id.get_cloned(tid) is .Some(r) {
+        assert r.aliases.len() == 3u64
+        assert r.aliases[0u64].raw == "/dev/a2"
+        assert r.aliases[1u64].raw == "/dev/a3"
+        assert r.aliases[2u64].raw == "/dev/a1_new"
+    } else {
+        assert false
+    }
+
+    let _ = step(
+        mut st,
+        KernelInput.Emit {
+            actor_id: "sys"
+            path: ThingPath { raw: "/dev/p" }
+            schema: SchemaName { name: "on_off", major: 1u16 }
+            payload_json: "{\"on\":true}"
+            payload_hash_hex: "hp"
+            causality: kt_test_causality(Taint.Clean, 0u16)
+        },
+        115i64,
+    )?
+    assert st.retained.len() == 1u64
+
+    // Partial unmount of alias keeps primary and retained state.
+    let _ = step(mut st, KernelInput.Unmount { actor_id: "sys", path: ThingPath { raw: "/dev/a3" } }, 116i64)?
+    assert path_resolve_id(st.paths, tid) is .Some(ra) && ra.path.raw == "/dev/p" && ra.aliases.len() == 2u64
+    assert st.retained.len() == 1u64
+
+    // Unmounting primary promotes earliest-inserted alias (/dev/a2, not renamed /dev/a1_new).
+    let _ = step(mut st, KernelInput.Unmount { actor_id: "sys", path: ThingPath { raw: "/dev/p" } }, 117i64)?
+    assert path_resolve_id(st.paths, tid) is .Some(rb) && rb.path.raw == "/dev/a2" && rb.aliases.len() == 1u64 && rb.aliases[0u64].raw == "/dev/a1_new"
+    assert st.retained.len() == 1u64
+
+    // Unmounting /dev/a2 promotes /dev/a1_new; retained state stays until last mount is removed.
+    let _ = step(mut st, KernelInput.Unmount { actor_id: "sys", path: ThingPath { raw: "/dev/a2" } }, 118i64)?
+    assert path_resolve_id(st.paths, tid) is .Some(rc) && rc.path.raw == "/dev/a1_new" && rc.aliases.len() == 0u64
+    assert st.retained.len() == 1u64
+
+    let _ = step(mut st, KernelInput.Unmount { actor_id: "sys", path: ThingPath { raw: "/dev/a1_new" } }, 119i64)?
+    assert !st.paths.by_id.contains(tid)
+    assert st.retained.len() == 0u64
+    let after_unm = kt_test_step_err(mut st, KernelInput.MountAlias { actor_id: "sys", thing_id: tid, alias: ThingPath { raw: "/dev/late" } }, 120i64)
+    assert after_unm is .Some(CoreError.ThingNotFound { .. })
+
+    // A by_id-only (unmounted) record cannot receive an alias.
+    let ghost_id = ThingId { id: uuid_new(0u64, 9702u64) }
+    st.paths.by_id.insert(ghost_id, ThingRecord {
+        thing_id: ghost_id
+        owner_id: "sys"
+        path: ThingPath { raw: "/dev/ghost" }
+        aliases: []
+        schemas_emitted: []
+        schemas_accepted: []
+        mounted_at_ns: 121i64
+    })
+    let ghost_res: Result<(), CoreError> = try path_mount_alias(mut st.paths, ghost_id, ThingPath { raw: "/dev/ghost_alias" })
+    assert ghost_res is Result.Err { error: CoreError.ThingNotFound { .. } }
+    assert !path_is_claimed(st.paths, ghost_id)
+
+    // ReplaceHardware rejects old == new, checks by_path ownership, bumps generation, preserves claimed.
+    let h1 = ThingId { id: uuid_new(0u64, 9710u64) }
+    let h2 = ThingId { id: uuid_new(0u64, 9711u64) }
+    let intruder = ThingId { id: uuid_new(0u64, 9712u64) }
+    let _ = path_restore_unclaimed(mut st.paths, ThingRecord {
+        thing_id: h1
+        owner_id: "sys"
+        path: ThingPath { raw: "/dev/hw" }
+        aliases: [ThingPath { raw: "/dev/hw_alias" }]
+        schemas_emitted: []
+        schemas_accepted: []
+        mounted_at_ns: 130i64
+        generation: 1u64
+    })?
+    let self_rep = kt_test_step_err(mut st, KernelInput.ReplaceHardware { actor_id: "sys", old_thing_id: h1, new_thing_id: h1 }, 131i64)
+    assert self_rep is .Some(CoreError.PathAlreadyMounted { .. })
+    assert path_resolve_id(st.paths, h1) is .Some(rh1) && rh1.generation == 1u64
+
+    // Simulate alias path taken over by another ThingId: ReplaceHardware must refuse without clobbering it.
+    st.paths.by_path.insert(ThingPath { raw: "/dev/hw_alias" }, intruder)
+    let stolen = kt_test_step_err(mut st, KernelInput.ReplaceHardware { actor_id: "sys", old_thing_id: h1, new_thing_id: h2 }, 132i64)
+    assert stolen is .Some(CoreError.PathAlreadyMounted { .. })
+    assert st.paths.by_path.get_cloned(ThingPath { raw: "/dev/hw_alias" }) == .Some(intruder)
+    assert st.paths.by_id.contains(h1) && !st.paths.by_id.contains(h2)
+
+    // Restore valid by_path ownership and replace: generation bumps 1 -> 2, claimed stays false.
+    st.paths.by_path.insert(ThingPath { raw: "/dev/hw_alias" }, h1)
+    let _ = step(mut st, KernelInput.ReplaceHardware { actor_id: "sys", old_thing_id: h1, new_thing_id: h2 }, 135i64)?
+    if st.paths.by_id.get_cloned(h2) is .Some(rh2) {
+        assert rh2.generation == 2u64
+        assert rh2.mounted_at_ns == 135i64
+        assert !rh2.claimed
+    } else {
+        assert false
+    }
+    assert st.paths.by_path.get_cloned(ThingPath { raw: "/dev/hw" }) == .Some(h2)
+    assert st.paths.by_path.get_cloned(ThingPath { raw: "/dev/hw_alias" }) == .Some(h2)
 }

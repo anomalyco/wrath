@@ -1911,3 +1911,249 @@ test "azwv_test_set_value_status_codes" {
     }
     assert azwv_is_failed_set_value_result(std.json.decode_value_bytes("{\"result\":{\"status\":null},\"status\":255}", 16u64)?)
 }
+
+priv fn azwv_t_first_msg_id(effects: Vec<AdapterEffect>) -> u64 fails { std.Malformed, std.json.Bad, std.NotFound } {
+    let sends: Vec<str> = azwv_t_ws_sends(effects)?
+    assert sends.len() == 1u64
+    let v: std.json.Value = std.json.Value.parse(sends[0u64])?
+    v.get("messageId")?.as_u64() ?? 0u64
+}
+
+priv fn azwv_t_ctrl_cmd(corr: str, payload: str) -> AdapterInput {
+    AdapterInput.Command {
+        correlation_id: corr.clone()
+        path: "/zwave/controller"
+        schema: "zwave.controller@1"
+        payload_json: payload.clone()
+        deadline_ms: 5000u64
+    }
+}
+
+test "azwv_test_cancelled_s2_bootstrap_survives_refused_command_and_clears_on_terminal" {
+    let st0: str = azwv_t_connected_state()?
+    let o_inc: AdapterOutput = zwave_step(st0, azwv_t_ctrl_cmd("inc-1", r#"{"action":"begin_inclusion","strategy":"security_s2"}"#), 300i64)?
+    let grant_ev: str = r#"{"type":"event","event":{"source":"controller","event":"grant security classes","requested":{"securityClasses":[1,0],"clientSideAuth":false}}}"#
+    let pin_ev: str = r#"{"type":"event","event":{"source":"controller","event":"validate dsk and enter pin","dsk":"-12345-12345-12345-12345-12345-12345-12345"}}"#
+    let fail_ev: str = r#"{"type":"event","event":{"source":"controller","event":"inclusion failed"}}"#
+    let o_ge: AdapterOutput = zwave_step(o_inc.state_json, azwv_t_ws(grant_ev), 310i64)?
+
+    // Cancel S2 bootstrap: encoded externally as idle, never leaking cancelled_bootstrap.
+    let o_stop: AdapterOutput = zwave_step(o_ge.state_json, azwv_t_ctrl_cmd("stop-1", r#"{"action":"stop_inclusion"}"#), 320i64)?
+    let stop_mid: u64 = azwv_t_first_msg_id(o_stop.effects)?
+    let stop_cs: str = azwv_t_last_fact(o_stop.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(stop_cs, r#""phase":"idle""#)
+    assert !std.text.contains(stop_cs, "cancelled_bootstrap")
+
+    // Confirming the cancel retires the pending commit record.
+    let stop_ok: str = "{\"type\":\"result\",\"messageId\":${azwv_u64_to_str(stop_mid)},\"success\":true}"
+    let o_conf: AdapterOutput = zwave_step(o_stop.state_json, azwv_t_ws(stop_ok), 325i64)?
+    let conf_st: AzwvFullState = std.json.decode<AzwvFullState>(o_conf.state_json)?
+    assert conf_st.ctrl.pending.len() == 0u64
+    assert conf_st.ctrl.state.phase == AZWV_PHASE_CANCELLED_BOOTSTRAP
+
+    // A later refused begin_exclusion rolls back to cancelled_bootstrap, still dropping stale prompts.
+    let o_ex: AdapterOutput = zwave_step(o_conf.state_json, azwv_t_ctrl_cmd("ex-1", r#"{"action":"begin_exclusion"}"#), 330i64)?
+    let ex_mid: u64 = azwv_t_first_msg_id(o_ex.effects)?
+    let ex_no: str = "{\"type\":\"result\",\"messageId\":${azwv_u64_to_str(ex_mid)},\"success\":false,\"errorCode\":\"zwave_error\"}"
+    let o_rb: AdapterOutput = zwave_step(o_ex.state_json, azwv_t_ws(ex_no), 335i64)?
+    let rb_cs: str = azwv_t_last_fact(o_rb.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(rb_cs, r#""phase":"idle""#)
+    let o_stale_g: AdapterOutput = zwave_step(o_rb.state_json, azwv_t_ws(grant_ev), 340i64)?
+    assert azwv_t_last_fact(o_stale_g.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+    let o_stale_p: AdapterOutput = zwave_step(o_rb.state_json, azwv_t_ws(pin_ev), 341i64)?
+    assert azwv_t_last_fact(o_stale_p.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+
+    // If inclusion failed arrives while begin_exclusion is pending, rollback returns to plain idle.
+    let o_ex2: AdapterOutput = zwave_step(o_rb.state_json, azwv_t_ctrl_cmd("ex-2", r#"{"action":"begin_exclusion"}"#), 350i64)?
+    let ex2_mid: u64 = azwv_t_first_msg_id(o_ex2.effects)?
+    let o_masked: AdapterOutput = zwave_step(o_ex2.state_json, azwv_t_ws(fail_ev), 352i64)?
+    assert azwv_t_last_fact(o_masked.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+    let ex2_no: str = "{\"type\":\"result\",\"messageId\":${azwv_u64_to_str(ex2_mid)},\"success\":false,\"errorCode\":\"zwave_error\"}"
+    let o_rb2: AdapterOutput = zwave_step(o_masked.state_json, azwv_t_ws(ex2_no), 355i64)?
+    let o_fresh: AdapterOutput = zwave_step(o_rb2.state_json, azwv_t_ws(grant_ev), 360i64)?
+    let fresh_cs: str = azwv_t_last_fact(o_fresh.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(fresh_cs, r#""phase":"awaiting_grant""#)
+
+    // node removed and rebuild routes done preserve cancelled_bootstrap while publishing their outcome.
+    let rm_ev: str = r#"{"type":"event","event":{"source":"controller","event":"node removed","node":{"nodeId":9}}}"#
+    let o_rm: AdapterOutput = zwave_step(o_conf.state_json, azwv_t_ws(rm_ev), 370i64)?
+    let rm_cs: str = azwv_t_last_fact(o_rm.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(rm_cs, r#""phase":"idle""#)
+    assert std.text.contains(rm_cs, r#""kind":"node_removed""#)
+    let o_rm_stale: AdapterOutput = zwave_step(o_rm.state_json, azwv_t_ws(grant_ev), 371i64)?
+    assert azwv_t_last_fact(o_rm_stale.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+
+    let done_ev: str = r#"{"type":"event","event":{"source":"controller","event":"rebuild routes done","result":{"2":"done"}}}"#
+    let o_done: AdapterOutput = zwave_step(o_conf.state_json, azwv_t_ws(done_ev), 372i64)?
+    let done_cs: str = azwv_t_last_fact(o_done.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(done_cs, r#""phase":"idle""#)
+    assert std.text.contains(done_cs, r#""kind":"routes_rebuilt""#)
+    let o_done_stale: AdapterOutput = zwave_step(o_done.state_json, azwv_t_ws(grant_ev), 373i64)?
+    assert azwv_t_last_fact(o_done_stale.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+
+    // inclusion failed in cancelled_bootstrap clears it silently (no redundant idle fact) and keeps last.
+    let o_end: AdapterOutput = zwave_step(o_conf.state_json, azwv_t_ws(fail_ev), 380i64)?
+    assert azwv_t_last_fact(o_end.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+    let end_st: AzwvFullState = std.json.decode<AzwvFullState>(o_end.state_json)?
+    assert end_st.ctrl.state.phase == "idle"
+    let o_after_end: AdapterOutput = zwave_step(o_end.state_json, azwv_t_ws(grant_ev), 385i64)?
+    let after_cs: str = azwv_t_last_fact(o_after_end.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(after_cs, r#""phase":"awaiting_grant""#)
+
+    // node added in cancelled_bootstrap clears it and publishes node_added.
+    let add_ev: str = r#"{"type":"event","event":{"source":"controller","event":"node added","node":{"nodeId":5},"result":{"lowSecurity":true}}}"#
+    let o_add: AdapterOutput = zwave_step(o_conf.state_json, azwv_t_ws(add_ev), 390i64)?
+    let add_cs: str = azwv_t_last_fact(o_add.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(add_cs, r#""kind":"node_added""#)
+    let add_st: AzwvFullState = std.json.decode<AzwvFullState>(o_add.state_json)?
+    assert add_st.ctrl.state.phase == "idle"
+}
+
+test "azwv_test_ctrl_session_undo_identity_and_overlapping_rollback" {
+    let s1: AzwvCtrlSession = azwv_ctrl_session_with_id(1u64)
+    let s2: AzwvCtrlSession = azwv_ctrl_session_with_id(2u64)
+    let p_ex1: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    p_ex1.phase = "excluding"
+    let p_ex2: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    p_ex2.phase = "excluding"
+    let no_o1: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.None
+    let no_o2: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.None
+    let u1: AzwvCtrlUndo = azwv_ctrl_commit(mut s1, move p_ex1, move no_o1)
+    let _u2: AzwvCtrlUndo = azwv_ctrl_commit(mut s2, move p_ex2, move no_o2)
+
+    // Cross-session undo is rejected for both confirm and rollback.
+    assert !azwv_ctrl_confirm(mut s2, u1)
+    assert !azwv_ctrl_rollback(mut s2, u1)
+    assert s2.state.phase == "excluding"
+
+    // Confirming retires the undo so a subsequent rollback is a no-op.
+    assert azwv_ctrl_confirm(mut s1, u1)
+    assert !azwv_ctrl_rollback(mut s1, u1)
+    assert s1.pending.len() == 0u64
+
+    // Overlapping commits: refusing older first waits until newer is also refused, then unwinds both.
+    let sa: AzwvCtrlSession = azwv_ctrl_session_with_id(10u64)
+    let pg: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    pg.phase = "awaiting_grant"
+    sa.state = move pg
+    let ca: AzwvCtrlPhaseState = azwv_ctrl_phase_cancelled_bootstrap()
+    let oa: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.Some(azwv_ctrl_outcome_simple("inclusion_stopped"))
+    let ua: AzwvCtrlUndo = azwv_ctrl_commit(mut sa, move ca, move oa)
+    let pe: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    pe.phase = "excluding"
+    let no_ob: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.None
+    let ub: AzwvCtrlUndo = azwv_ctrl_commit(mut sa, move pe, move no_ob)
+    assert !azwv_ctrl_rollback(mut sa, ua)
+    assert sa.state.phase == "excluding"
+    assert azwv_ctrl_rollback(mut sa, ub)
+    assert sa.state.phase == "awaiting_grant"
+    assert sa.last is Option.None
+    assert sa.pending.len() == 0u64
+
+    // Overlapping commits: refusing newer first restores cancelled_bootstrap, then older restores awaiting_grant.
+    let sb: AzwvCtrlSession = azwv_ctrl_session_with_id(11u64)
+    let pg2: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    pg2.phase = "awaiting_grant"
+    sb.state = move pg2
+    let ca2: AzwvCtrlPhaseState = azwv_ctrl_phase_cancelled_bootstrap()
+    let oa2: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.Some(azwv_ctrl_outcome_simple("inclusion_stopped"))
+    let ua2: AzwvCtrlUndo = azwv_ctrl_commit(mut sb, move ca2, move oa2)
+    let pe2: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    pe2.phase = "excluding"
+    let no_ob2: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.None
+    let ub2: AzwvCtrlUndo = azwv_ctrl_commit(mut sb, move pe2, move no_ob2)
+    assert azwv_ctrl_rollback(mut sb, ub2)
+    assert sb.state.phase == AZWV_PHASE_CANCELLED_BOOTSTRAP
+    assert azwv_ctrl_rollback(mut sb, ua2)
+    assert sb.state.phase == "awaiting_grant"
+
+    // Refused stop never resurrects an inclusion after a terminal inclusion event.
+    let sc: AzwvCtrlSession = azwv_ctrl_session_with_id(12u64)
+    let pi: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    pi.phase = "including"
+    sc.state = move pi
+    let pi_idle: AzwvCtrlPhaseState = azwv_ctrl_phase_idle()
+    let os: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.Some(azwv_ctrl_outcome_simple("inclusion_stopped"))
+    let us: AzwvCtrlUndo = azwv_ctrl_commit(mut sc, move pi_idle, move os)
+    azwv_ctrl_record_inclusion_end(mut sc)
+    assert !azwv_ctrl_rollback(mut sc, us)
+    assert sc.state.phase == "idle"
+    assert sc.pending.len() == 0u64
+
+    // Reset from cancelled_bootstrap reports no published phase change and invalidates pending undos.
+    let sd: AzwvCtrlSession = azwv_ctrl_session_with_id(13u64)
+    let cd: AzwvCtrlPhaseState = azwv_ctrl_phase_cancelled_bootstrap()
+    let no_od: Option<AzwvCtrlOutcome> = Option<AzwvCtrlOutcome>.None
+    let ud: AzwvCtrlUndo = azwv_ctrl_commit(mut sd, move cd, move no_od)
+    assert !azwv_ctrl_reset(mut sd)
+    assert sd.state.phase == "idle"
+    assert !azwv_ctrl_rollback(mut sd, ud)
+}
+
+test "azwv_test_v2_full_state_migration_preserves_cancelled_bootstrap_and_undo" {
+    // Pre-change full-state snapshot: bootstrap_cancelled=true on idle, one stale undo (msg 8),
+    // and one live stop_inclusion undo (msg 9) matching the saved controller state and outcome.
+    let v2_json: str = r#"{"ws_host":"192.168.1.50","ws_port":3000,"connected":true,"schema_version":40,"next_msg_id":10,"node_ids":[],"mounted":true,"endpoints":[],"init_msg_id":null,"use_tls":false,"synced":true,"active_conn_id":"ws-1","listen_msg_id":null,"init_fallback_sent":false,"handshake_deadline_ns":0,"legacy_routes":false,"ctrl":{"state":{"phase":"idle","strategy":"","requested_classes":[],"client_side_auth":false,"partial_dsk":"","route_progress":[]},"last":{"kind":"inclusion_stopped","node_id":0,"low_security":false,"result":[]},"bootstrap_cancelled":true},"pending_cmds":[{"message_ids":[8],"correlation_id":"inc-old","deadline_ns":9000000000,"kind":"controller","ok_payload_json":"{}","carried_pin":false,"legacy_retry":0,"is_legacy":false,"undo":{"previous":{"phase":"idle","strategy":"","requested_classes":[],"client_side_auth":false,"partial_dsk":"","route_progress":[]},"previous_last":null,"committed":{"phase":"including","strategy":"security_s2","requested_classes":[],"client_side_auth":false,"partial_dsk":"","route_progress":[]},"committed_last":null}},{"message_ids":[9],"correlation_id":"stop-1","deadline_ns":9000000000,"kind":"controller","ok_payload_json":"{}","carried_pin":false,"legacy_retry":0,"is_legacy":false,"undo":{"previous":{"phase":"awaiting_grant","strategy":"security_s2","requested_classes":[0,1],"client_side_auth":false,"partial_dsk":"","route_progress":[]},"previous_last":null,"committed":{"phase":"idle","strategy":"","requested_classes":[],"client_side_auth":false,"partial_dsk":"","route_progress":[]},"committed_last":{"kind":"inclusion_stopped","node_id":0,"low_security":false,"result":[]}}}],"retired_gens":[]}"#
+    let grant_ev: str = r#"{"type":"event","event":{"source":"controller","event":"grant security classes","requested":{"securityClasses":[1,0],"clientSideAuth":false}}}"#
+    let pin_ev: str = r#"{"type":"event","event":{"source":"controller","event":"validate dsk and enter pin","dsk":"-12345-12345-12345-12345-12345-12345-12345"}}"#
+    let fail_ev: str = r#"{"type":"event","event":{"source":"controller","event":"inclusion failed"}}"#
+
+    // Stale S2 prompts remain suppressed after migrating bootstrap_cancelled=true.
+    let o_stale_g: AdapterOutput = zwave_step(v2_json, azwv_t_ws(grant_ev), 300i64)?
+    assert azwv_t_last_fact(o_stale_g.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+    assert !std.text.contains(o_stale_g.state_json, "bootstrap_cancelled")
+    let st_mig: AzwvFullState = std.json.decode<AzwvFullState>(o_stale_g.state_json)?
+    assert st_mig.ctrl.session_id == 1u64
+    assert st_mig.ctrl.state.phase == AZWV_PHASE_CANCELLED_BOOTSTRAP
+    assert st_mig.ctrl.pending.len() == 1u64
+    assert st_mig.pending_cmds.len() == 2u64
+    assert st_mig.pending_cmds[0u64].undo is Option.None
+    assert st_mig.pending_cmds[1u64].undo is Option.Some(_)
+    let o_stale_p: AdapterOutput = zwave_step(o_stale_g.state_json, azwv_t_ws(pin_ev), 305i64)?
+    assert azwv_t_last_fact(o_stale_p.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+
+    // Refusing the stale pending command responds without rolling back cancelled_bootstrap.
+    let old_no: str = r#"{"type":"result","messageId":8,"success":false,"errorCode":"zwave_error"}"#
+    let o_old: AdapterOutput = zwave_step(o_stale_p.state_json, azwv_t_ws(old_no), 310i64)?
+    assert azwv_t_count_responds(o_old.effects) == 1u64
+    assert azwv_t_last_fact(o_old.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+    let st_old: AzwvFullState = std.json.decode<AzwvFullState>(o_old.state_json)?
+    assert st_old.ctrl.state.phase == AZWV_PHASE_CANCELLED_BOOTSTRAP
+    assert st_old.ctrl.pending.len() == 1u64
+
+    // Confirming the live stop_inclusion retires the pending commit while keeping suppression until terminal.
+    let stop_ok: str = r#"{"type":"result","messageId":9,"success":true}"#
+    let o_conf: AdapterOutput = zwave_step(o_old.state_json, azwv_t_ws(stop_ok), 320i64)?
+    assert azwv_t_count_responds(o_conf.effects) == 1u64
+    let st_conf: AzwvFullState = std.json.decode<AzwvFullState>(o_conf.state_json)?
+    assert st_conf.ctrl.pending.len() == 0u64
+    assert st_conf.ctrl.state.phase == AZWV_PHASE_CANCELLED_BOOTSTRAP
+    let o_still: AdapterOutput = zwave_step(o_conf.state_json, azwv_t_ws(grant_ev), 325i64)?
+    assert azwv_t_last_fact(o_still.effects, "/zwave/controller", "zwave.controller_status@1") is Option.None
+    let o_end: AdapterOutput = zwave_step(o_still.state_json, azwv_t_ws(fail_ev), 330i64)?
+    let o_fresh: AdapterOutput = zwave_step(o_end.state_json, azwv_t_ws(grant_ev), 335i64)?
+    let fresh_cs: str = azwv_t_last_fact(o_fresh.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(fresh_cs, r#""phase":"awaiting_grant""#)
+
+    // Refusing the live stop_inclusion directly from the migrated snapshot rolls back to awaiting_grant.
+    let stop_no: str = r#"{"type":"result","messageId":9,"success":false,"errorCode":"zwave_error"}"#
+    let o_rb: AdapterOutput = zwave_step(v2_json, azwv_t_ws(stop_no), 340i64)?
+    let rb_cs: str = azwv_t_last_fact(o_rb.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(rb_cs, r#""phase":"awaiting_grant""#)
+    let st_rb: AzwvFullState = std.json.decode<AzwvFullState>(o_rb.state_json)?
+    assert st_rb.ctrl.state.phase == "awaiting_grant"
+    assert st_rb.ctrl.state.requested_classes.len() == 2u64
+    assert st_rb.ctrl.last is Option.None
+    assert st_rb.ctrl.pending.len() == 0u64
+
+    // Plain idle (bootstrap_cancelled=false) accepts prompts; non-idle ignores bootstrap_cancelled=true.
+    let v2_plain: str = r#"{"ws_host":"192.168.1.50","ws_port":3000,"connected":true,"schema_version":40,"next_msg_id":3,"node_ids":[],"mounted":true,"endpoints":[],"init_msg_id":null,"use_tls":false,"synced":true,"active_conn_id":"ws-1","listen_msg_id":null,"init_fallback_sent":false,"handshake_deadline_ns":0,"legacy_routes":false,"ctrl":{"state":{"phase":"idle","strategy":"","requested_classes":[],"client_side_auth":false,"partial_dsk":"","route_progress":[]},"last":null,"bootstrap_cancelled":false},"pending_cmds":[],"retired_gens":[]}"#
+    let o_plain: AdapterOutput = zwave_step(v2_plain, azwv_t_ws(grant_ev), 350i64)?
+    let plain_cs: str = azwv_t_last_fact(o_plain.effects, "/zwave/controller", "zwave.controller_status@1") ?? ""
+    assert std.text.contains(plain_cs, r#""phase":"awaiting_grant""#)
+
+    let v2_excl: str = r#"{"ws_host":"192.168.1.50","ws_port":3000,"connected":true,"schema_version":40,"next_msg_id":3,"node_ids":[],"mounted":true,"endpoints":[],"init_msg_id":null,"use_tls":false,"synced":true,"active_conn_id":"ws-1","listen_msg_id":null,"init_fallback_sent":false,"handshake_deadline_ns":0,"legacy_routes":false,"ctrl":{"state":{"phase":"excluding","strategy":"","requested_classes":[],"client_side_auth":false,"partial_dsk":"","route_progress":[]},"last":null,"bootstrap_cancelled":true},"pending_cmds":[],"retired_gens":[]}"#
+    let o_excl: AdapterOutput = zwave_step(v2_excl, AdapterInput.Tick { timer_id: Option<str>.Some("heartbeat") }, 360i64)?
+    let st_excl: AzwvFullState = std.json.decode<AzwvFullState>(o_excl.state_json)?
+    assert st_excl.ctrl.state.phase == "excluding"
+}

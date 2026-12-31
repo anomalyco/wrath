@@ -809,23 +809,6 @@ priv fn dm_broadcast_integration_status(mut state: DaemonState, it: wrath_api.Ap
     dm_push_sse_frame_with_meta(mut state, move frame, path, "integration.status@1", false)
 }
 
-/// Removes an existing `AdapterInstance` matching `adapter_id` from `state.adapters`, if present.
-priv fn dm_remove_adapter_instance(mut state: DaemonState, adapter_id: str) {
-    if dm_find_adapter_index(state, adapter_id) is .Some(idx) {
-        let _ = try state.adapters.remove(idx)
-    }
-}
-
-/// Updates the `enabled` flag on an existing `AdapterInstance` matching `adapter_id`, if present.
-priv fn dm_set_adapter_enabled(mut state: DaemonState, adapter_id: str, enabled: bool) {
-    if dm_find_adapter_index(state, adapter_id) is .Some(idx) {
-        let rem_res: Result<AdapterInstance, std.NotFound> = try state.adapters.remove(idx)
-        if rem_res is Result.Ok { value: inst } {
-            inst.enabled = enabled
-            let _ = try state.adapters.insert(idx, move inst)
-        }
-    }
-}
 
 /// Inserts a `DmPairingSession` into `state.pairing_sessions`, evicting the smallest key when full.
 priv fn dm_store_pairing_session(mut state: DaemonState, move sess: DmPairingSession) {
@@ -1096,6 +1079,7 @@ priv fn dm_handle_integration_admin(
                                 return wrath_api.error_response(500u16, "internal_error", std.text.show(error))
                             }
                             let eg = dm_egress_policy_for_adapter(id, meta.egress_scope, init_values_json)
+                            let lgen = dm_next_adapter_launch_gen(mut state)
                             state.adapters.push(AdapterInstance {
                                 adapter_id: id.clone()
                                 enabled: true
@@ -1104,6 +1088,7 @@ priv fn dm_handle_integration_admin(
                                 backoff: wrath_sdk.backoff_new(wrath_sdk.backoff_default())
                                 next_tick_ns: now_ns
                                 error_count: 0u32
+                                launch_gen: lgen
                             })
                         }
                     }
@@ -1114,6 +1099,7 @@ priv fn dm_handle_integration_admin(
                 let save_res: Result<(), DaemonError> = try dm_save_managed_integration_toml(state.config.data_dir, id, true, clean_values_json, toml_secrets)
                 if save_res is Result.Err { error } {
                     dm_remove_adapter_instance(mut state, id)
+                    dm_teardown_adapter_access(mut state, id, now_ns)
                     return wrath_api.error_response(500u16, "storage_failed", "failed to save integration settings: ${std.text.show(error)}")
                 }
             }
@@ -1246,19 +1232,24 @@ priv fn dm_handle_integration_admin(
             }
             base_refs_w.end_object()
             let next_init_values = dm_merge_json_objects(dm_merge_json_objects(base_refs_w.finish(), next_values), init_overlay_json)
+            let was_enabled = existing.enabled && dm_native_adapter_is_enabled(state, id)
             dm_set_adapter_enabled(mut state, id, next_enabled)
             let next_status: str = "Stopped"
             let next_detail: str = ""
+            let disable_err: str = ""
             let is_bundled_js = dm_integration_backend(id) is .Some(DmIntegrationBackend.BundledJs)
             if !next_enabled {
-                dm_js_stop_plugin(mut state, id)
-                dm_close_adapter_transports(mut state, id)
+                if (try dm_stop_adapter_for_disable(mut state, id, now_ns)) is Result.Err { error } {
+                    disable_err = "failed to retire integration mounts: ${std.text.show(error)}"
+                    next_detail = disable_err.clone()
+                }
             } else if id == "homekit" {
                 next_status = "Running"
                 next_detail = if state.config.shadow { "shadow mode (listener skipped)" } else { existing.detail.clone() }
             } else if !is_bundled_js && dm_find_adapter_index(state, id) is .Some(_) {
+                dm_reenable_native_adapter_if_needed(mut state, id, was_enabled, now_ns)
                 next_status = "Running"
-                next_detail = existing.detail.clone()
+                next_detail = if was_enabled { existing.detail.clone() } else { "" }
             } else if dm_js_find_index(state, id) is .Some(_) {
                 if has_values_overlay {
                     dm_js_stop_plugin(mut state, id)
@@ -1294,10 +1285,13 @@ priv fn dm_handle_integration_admin(
                 since_ms: now_ms
                 retry_at_ms: Option<i64>.None
             }
-            let resp_body = dm_encode_integration_change_resp(updated)
+            let resp_body = if disable_err.len() == 0u64 { dm_encode_integration_change_resp(updated) } else { "" }
             dm_broadcast_integration_status(mut state, updated, now_ns)
             state.api.integrations.insert(id.clone(), move updated)
             dm_rebuild_integration_catalog(mut state)
+            if disable_err.len() > 0u64 {
+                return wrath_api.error_response(500u16, "storage_failed", disable_err)
+            }
             wrath_api.json_response(200u16, resp_body)
         }
         wrath_api.IntegrationAdminRoute.Remove { id: raw_id } => {
@@ -1343,11 +1337,9 @@ priv fn dm_handle_integration_admin(
             for si in 0u64..3u64 {
                 let sk = stop_keys[si]
                 if sk.len() > 0u64 && !dm_vec_contains_str(stop_seen, sk) {
-                    dm_remove_adapter_instance(mut state, sk)
-                    dm_js_stop_plugin(mut state, sk)
-                    dm_close_adapter_transports(mut state, sk)
-                    let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, sk)
-                    let _ = state.api.integrations.remove(std.text.trim(sk))
+                    if (try dm_stop_adapter_for_remove(mut state, sk, now_ns)) is Result.Err { error } {
+                        return wrath_api.error_response(500u16, "storage_failed", "failed to remove integration state: ${std.text.show(error)}")
+                    }
                     dm_push_str_unique(mut stop_seen, sk)
                 }
             }

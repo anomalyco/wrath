@@ -1456,6 +1456,7 @@ priv fn dm_js_boot_script_source(
             transport: spec.transport
             port: spec.port
             tls: spec.tls
+            tls_policy: spec.tls_policy.clone()
             cleartext: spec.cleartext
             require_tls: default_tls
             allowed_cidrs: spec.allowed_cidrs.clone()
@@ -1531,13 +1532,16 @@ priv fn dm_js_boot_script_source(
         }
     }
     dm_js_register_plugin_broker_rules(mut state, plugin_id, spec, frozen_rules, default_tls, transport, eff_settings)
+    let js_lgen = dm_next_adapter_launch_gen(mut state)
     while started.len() > 0u64 {
         let p_opt: Option<DmJsPlugin> = try {
             Option<DmJsPlugin>.Some(started.remove(0u64)?)
         } catch {
             std.NotFound { .. } => Option<DmJsPlugin>.None
         }
-        let Option.Some(plug_item) = p_opt else { break }
+        let Option.Some(plug_raw) = p_opt else { break }
+        let plug_item = plug_raw
+        plug_item.launch_gen = js_lgen
         state.js_plugins.push(move plug_item)
     }
     dm_js_record_booted_status(mut state, plugin_id, display_name, source, spec, settings_json, eff_settings, now_ns)
@@ -1972,6 +1976,9 @@ priv fn dm_js_stop_plugin(mut state: DaemonState, id: str)
         }
         let Option.Some(plug_raw) = popped else { break }
         let plug = plug_raw
+        if state.next_adapter_launch_gen <= plug.launch_gen {
+            state.next_adapter_launch_gen = std.u64.saturating_add(plug.launch_gen, 1u64)
+        }
         if stopped_pid.len() == 0u64 {
             stopped_pid = plug.instance.plugin_id.clone()
             dm_js_close_plugin_handles(mut state, stopped_pid)
@@ -1979,7 +1986,7 @@ priv fn dm_js_stop_plugin(mut state: DaemonState, id: str)
         dm_js_dispose_plugin_vm(mut plug)
     }
     if stopped_pid.len() > 0u64 {
-        let _ = wrath_core.grant_revoke_all_for(mut state.api.kernel.grants, stopped_pid)
+        dm_teardown_adapter_access(mut state, stopped_pid, 0i64)
     }
     if stopped_pid == DM_CAMERA_PLUGIN_ID || dm_canonical_integration_id(id) == DM_CAMERA_PLUGIN_ID {
         dm_js_clear_camera_broker_rules(mut state)
@@ -2109,32 +2116,17 @@ priv fn dm_js_handle_mount(
             .Some(rec) => rec.owner_id == plugin_id
             .None => false
         }
-        if same_owner {
-            if !dm_vec_contains_str(plug.mounted_devices, dev_id) {
-                plug.mounted_devices.push(move dev_id)
-            }
-            plug.pending_inbox.push(dm_js_reply_ok_raw(call_id, "true"))
-        } else {
+        if !same_owner {
             plug.pending_inbox.push(dm_js_reply_err(call_id, "path '$full_raw' already mounted by another owner"))
+            return
         }
-        return
     }
     if !dm_vec_contains_str(plug.mounted_devices, dev_id) && plug.mounted_devices.len() >= DM_JS_MAX_DEVICES {
         plug.pending_inbox.push(dm_js_reply_err(call_id, "device limit ($DM_JS_MAX_DEVICES) exceeded"))
         return
     }
     let (emitted, accepted) = dm_js_collect_mount_schemas(state, plugin_id, spec_opt, plug.profiles, args)
-    let reserved_tid: Option<wrath_core.ThingId> = match state.reserved_identities.get_cloned(parsed_path.raw) {
-        .Some(ri) => {
-            let candidate = wrath_core.ThingId { id: ri.uuid }
-            if state.api.kernel.paths.by_id.contains(candidate) {
-                Option<wrath_core.ThingId>.None
-            } else {
-                Option<wrath_core.ThingId>.Some(candidate)
-            }
-        }
-        .None => Option<wrath_core.ThingId>.None
-    }
+    let reserved_tid: Option<wrath_core.ThingId> = dm_reserved_thing_id_for_owner(state, parsed_path.raw, plugin_id)
     let persist_path_raw = parsed_path.raw.clone()
     let persist_owner = plugin_id.clone()
     let input = wrath_core.KernelInput.MountThing {
@@ -2168,7 +2160,7 @@ priv fn dm_js_handle_unmount(
     call_id: u64,
     args: std.json.Value,
     now_ns: i64,
-) {
+) needs { wrath_hw.WrathHwSys } {
     let dev_id = std.text.trim(dm_js_obj_str(args, "id", ""))
     if !dm_js_validate_device_id(dev_id) {
         plug.pending_inbox.push(dm_js_reply_err(call_id, "invalid device id '$dev_id'"))
@@ -2183,17 +2175,21 @@ priv fn dm_js_handle_unmount(
             return
         }
     }
-    let input = wrath_core.KernelInput.Unmount {
-        actor_id: plugin_id
-        path: move parsed_path
-    }
-    match (try dm_step_kernel(mut state, input, now_ns)) {
+    let check_path = parsed_path.clone()
+    let (old_tid, _old_primary) = dm_snapshot_mount_target(state, parsed_path)
+    let was_tracked = dm_vec_contains_str(plug.mounted_devices, dev_id)
+    let persist_db = !dm_is_readonly_mode(state)
+    match (try dm_unmount_thing_durable(mut state, plugin_id, move parsed_path, persist_db, now_ns)) {
         Result.Ok { .. } => {
-            plug.mounted_devices = dm_js_remove_str(plug.mounted_devices, dev_id)
+            dm_js_record_unmount_tracking(state, mut plug, plugin_id, dev_id, old_tid, was_tracked)
             plug.pending_inbox.push(dm_js_reply_ok_raw(call_id, "true"))
         }
         Result.Err { error } => {
-            plug.mounted_devices = dm_js_remove_str(plug.mounted_devices, dev_id)
+            if !state.api.kernel.paths.by_path.contains(check_path) {
+                dm_js_record_unmount_tracking(state, mut plug, plugin_id, dev_id, old_tid, was_tracked)
+            } else if !(error is DaemonError.StoreFailed { .. }) {
+                plug.mounted_devices = dm_js_remove_str(plug.mounted_devices, dev_id)
+            }
             plug.pending_inbox.push(dm_js_reply_err(call_id, std.text.show(error)))
         }
     }
@@ -2866,6 +2862,11 @@ priv fn dm_js_handle_http_fetch(
         reply_overflow = true
         return
     }
+    if dm_js_precheck_tls_policy_secrets(plug, spec_opt, http_tr, scheme) is Result.Err { error } {
+        std.text.zeroize(mut pq)
+        plug.pending_inbox.push(dm_js_reply_err(call_id, error))
+        return
+    }
     if dm_js_append_manifest_query(state.broker, state.vault, plugin_id, scheme, host, port, mut pq, plug.http_query_json) is Result.Err { error } {
         std.text.zeroize(mut pq)
         plug.pending_inbox.push(dm_js_reply_err(call_id, error))
@@ -2930,19 +2931,25 @@ priv fn dm_js_handle_http_fetch(
         timeout_ms: timeout_ms
         max_response_bytes: max_resp
     }
-    let inj_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(state.broker, state.vault, plugin_id, mut net_req)
-    if inj_res is Result.Err { error } {
-        std.text.zeroize(mut net_req.path_and_query)
-        dm_wipe_net_req_headers(mut net_req)
-        plug.pending_inbox.push(dm_js_reply_err(call_id, std.text.show(error)))
-        return
-    }
     let tls_opts = dm_tls_opts_for_adapter(state, plugin_id)
     if tls_opts.timeout_ms == 0u32 || tls_opts.timeout_ms.to_u64() > timeout_ms {
         tls_opts.timeout_ms = timeout_ms.to_u32()
     }
     if req_tls || is_https {
         tls_opts.require_tls = true
+    }
+    if dm_js_apply_tls_pin_policy(state, plug, spec_opt, plugin_id, http_tr, mut net_req, http_policy, mut tls_opts) is Result.Err { error } {
+        std.text.zeroize(mut net_req.path_and_query)
+        dm_wipe_net_req_headers(mut net_req)
+        plug.pending_inbox.push(dm_js_reply_err(call_id, error))
+        return
+    }
+    let inj_res: Result<(), DaemonError> = try dm_js_inject_broker_secrets(state.broker, state.vault, plugin_id, mut net_req)
+    if inj_res is Result.Err { error } {
+        std.text.zeroize(mut net_req.path_and_query)
+        dm_wipe_net_req_headers(mut net_req)
+        plug.pending_inbox.push(dm_js_reply_err(call_id, std.text.show(error)))
+        return
     }
     let res = dm_js_execute_http_fetch_req(state, plug, plugin_id, mut net_req, http_policy, tls_opts, had_caller_auth, headers_only)
     std.text.zeroize(mut net_req.path_and_query)
@@ -5339,7 +5346,7 @@ priv fn dm_js_handle_stream_open(
     call_id: u64,
     args: std.json.Value,
     max_wait_ms: u64,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, wrath_hw.WrathHwSys } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, wrath_hw.WrathHwSys } {
     if !dm_js_has_stream_cap(plug, spec_opt) {
         plug.pending_inbox.push(dm_js_reply_err(call_id, "stream capability is not declared by plugin"))
         return
@@ -5460,6 +5467,17 @@ priv fn dm_js_handle_stream_open(
                 }
             }
         }
+        let tls_opts = dm_tls_opts_for_adapter(state, plugin_id)
+        if req_tls || parsed.scheme == "wss" {
+            tls_opts.require_tls = true
+        }
+        if dm_js_apply_ws_tls_pin_policy(
+            state, plug, spec_opt, plugin_id, http_tr, parsed, ws_policy, timeout_ms,
+            mut plain_headers, secret_headers, secret_refs, mut tls_opts,
+        ) is Result.Err { error } {
+            plug.pending_inbox.push(dm_js_reply_err(call_id, error))
+            return
+        }
         let net_headers: Vec<wrath_net.NetHeader> = match (try dm_js_inject_ws_broker_secrets(
             state.broker,
             state.vault,
@@ -5475,10 +5493,6 @@ priv fn dm_js_handle_stream_open(
                 plug.pending_inbox.push(dm_js_reply_err(call_id, std.text.show(error)))
                 return
             }
-        }
-        let tls_opts = dm_tls_opts_for_adapter(state, plugin_id)
-        if req_tls || parsed.scheme == "wss" {
-            tls_opts.require_tls = true
         }
         let conn_res: Result<wrath_net.WsClient, wrath_net.NetError> = try wrath_net.ws_connect(
             ws_url,
@@ -6338,10 +6352,16 @@ priv fn dm_js_step_one(mut state: DaemonState, mut plug: DmJsPlugin, now_ns: i64
                 dm_push_log(mut state, "warn", plug.instance.plugin_id, "JS plugin step error: $msg")
                 if plug.consecutive_errors >= DM_JS_MAX_CONSECUTIVE_ERRORS {
                     let dead_id = plug.instance.plugin_id.clone()
-                    dm_js_close_plugin_handles(mut state, dead_id)
-                    dm_js_wipe_all_crypt_keys(mut plug.instance.tcp_rx)
-                    wrath_plugins.pl_js_stop(mut plug.instance)
+                    if !plug.multi_row {
+                        dm_js_close_plugin_handles(mut state, dead_id)
+                    }
+                    dm_js_dispose_plugin_vm(mut plug)
                     plug.disabled = true
+                    if plug.multi_row {
+                        dm_js_clear_instance_claims(mut state, dead_id, plug.mounted_devices)
+                    } else {
+                        dm_teardown_adapter_access(mut state, dead_id, now_ns)
+                    }
                     dm_record_integration_status(
                         mut state,
                         plug.instance.plugin_id,
@@ -6390,6 +6410,7 @@ priv fn dm_js_poll_all(mut state: DaemonState, now_ns: i64)
         kept.push(move plug)
     }
     state.js_plugins = move kept
+    dm_js_prune_disabled_plugins(mut state)
 }
 
 /// Routes an inbound `AdapterInput.Command` (under `/<plugin_id>/**`) or `AdapterInput.MqttMessage`
@@ -6407,7 +6428,7 @@ priv fn dm_js_deliver_adapter_input(
     match input {
         wrath_adapters.AdapterInput.Command { correlation_id, path, schema, payload_json, deadline_ms } => {
             let prefix = "/$plugin_id/"
-            if !path.starts_with(prefix) {
+            if !path.starts_with(prefix) || dm_is_path_unclaimed(state, path) {
                 return
             }
             let dev_id = path[prefix.len()..path.len()].clone()

@@ -161,14 +161,23 @@ priv fn pl_diff_cidrs(
 }
 
 /// Returns true when `old_r` permits everything `new_r` permits (including same-port `LanHttp`
-/// `tls: false -> true`, tightening `require_tls`, and clearing `cleartext`).
-priv fn pl_transport_rule_covers(old_r: PluginTransportRule, new_r: PluginTransportRule) -> bool {
+/// `tls: false -> true`, tightening `require_tls`, and clearing `cleartext`), including the
+/// `discovery_targets` selector whenever `PinByHost` is active.
+priv fn pl_transport_rule_covers(
+    old_r: PluginTransportRule,
+    old_targets: Option<str>,
+    new_r: PluginTransportRule,
+    new_targets: Option<str>,
+) -> bool {
     if old_r.transport != new_r.transport || old_r.port != new_r.port {
         return false
     }
     let tls_ok: bool = old_r.tls == new_r.tls
         || (old_r.transport == PluginTransport.LanHttp && !old_r.tls && new_r.tls)
     if !tls_ok {
+        return false
+    }
+    if !pl_tls_trust_covers(old_r.tls, old_r.tls_policy, old_targets, new_r.tls, new_r.tls_policy, new_targets) {
         return false
     }
     if old_r.require_tls && !new_r.require_tls {
@@ -203,6 +212,9 @@ priv fn pl_transport_rule_covers(old_r: PluginTransportRule, new_r: PluginTransp
 /// Formats a `PluginTransportRule` deterministically for capability summaries and diffs.
 pub fn pl_format_transport_rule(rule: PluginTransportRule) -> str {
     let out: str = "${pl_transport_name(rule.transport)} port=${pl_fmt_opt_port(rule.port)} tls=${pl_fmt_bool(rule.tls)}"
+    if rule.tls_policy is .Some(_) {
+        out.push(" tls_policy=${pl_format_tls_policy(rule.tls_policy)}")
+    }
     if rule.require_tls {
         out.push(" require_tls=true")
     }
@@ -251,6 +263,7 @@ priv fn pl_effective_transport_rules(spec: PluginSpec) -> Vec<PluginTransportRul
             transport: spec.transport
             port: spec.port
             tls: spec.tls
+            tls_policy: spec.tls_policy.clone()
             cleartext: spec.cleartext
             require_tls: spec.transport == PluginTransport.CloudHttp || (spec.tls && !spec.cleartext)
             allowed_cidrs: spec.allowed_cidrs.clone()
@@ -260,35 +273,49 @@ priv fn pl_effective_transport_rules(spec: PluginSpec) -> Vec<PluginTransportRul
     out
 }
 
+/// Formats a `PluginTransportRule` for capability diffs, attaching the `discovery_targets`
+/// selector when `PinByHost` is active so pin-source swaps produce distinct added/removed lines.
+priv fn pl_format_transport_rule_for_diff(rule: PluginTransportRule, targets: Option<str>) -> str {
+    let out: str = pl_format_transport_rule(rule)
+    if rule.tls_policy == Option<PluginTlsPolicy>.Some(PluginTlsPolicy.PinByHost) {
+        if targets is .Some(group) {
+            out.push(" discovery_targets=$group")
+        }
+    }
+    out
+}
+
 /// Diffs per-transport egress rules using coverage so same-port `LanHttp` TLS upgrades and
 /// CIDR narrowings are reported only as removals, never as expansions.
 priv fn pl_diff_transport_rules(
     old_rules: Vec<PluginTransportRule>,
+    old_targets: Option<str>,
     new_rules: Vec<PluginTransportRule>,
+    new_targets: Option<str>,
     mut changes: Vec<str>,
 ) {
     let added: std.BTreeSet<str> = std.BTreeSet.new<str>()
     for i in 0u64..new_rules.len() {
         let covered: bool = false
         for j in 0u64..old_rules.len() {
-            if pl_transport_rule_covers(old_rules[j], new_rules[i]) {
+            if pl_transport_rule_covers(old_rules[j], old_targets, new_rules[i], new_targets) {
                 covered = true
             }
         }
         if !covered {
-            let _ = added.insert(pl_format_transport_rule(new_rules[i]))
+            let _ = added.insert(pl_format_transport_rule_for_diff(new_rules[i], new_targets))
         }
     }
     let removed: std.BTreeSet<str> = std.BTreeSet.new<str>()
     for i in 0u64..old_rules.len() {
         let covered: bool = false
         for j in 0u64..new_rules.len() {
-            if pl_transport_rule_covers(new_rules[j], old_rules[i]) {
+            if pl_transport_rule_covers(new_rules[j], new_targets, old_rules[i], old_targets) {
                 covered = true
             }
         }
         if !covered {
-            let _ = removed.insert(pl_format_transport_rule(old_rules[i]))
+            let _ = removed.insert(pl_format_transport_rule_for_diff(old_rules[i], old_targets))
         }
     }
     let added_vec: Vec<str> = added.to_vec_cloned()
@@ -613,6 +640,9 @@ pub fn pl_capability_diff(old_spec: PluginSpec, new_spec: PluginSpec) -> Vec<str
     if old_spec.tls != new_spec.tls {
         changes.push("tls changed: ${pl_fmt_bool(old_spec.tls)} -> ${pl_fmt_bool(new_spec.tls)}")
     }
+    if old_spec.tls_policy != new_spec.tls_policy {
+        changes.push("tls_policy changed: ${pl_format_tls_policy(old_spec.tls_policy)} -> ${pl_format_tls_policy(new_spec.tls_policy)}")
+    }
     if old_spec.cleartext != new_spec.cleartext {
         changes.push("cleartext changed: ${pl_fmt_bool(old_spec.cleartext)} -> ${pl_fmt_bool(new_spec.cleartext)}")
     }
@@ -628,7 +658,13 @@ pub fn pl_capability_diff(old_spec: PluginSpec, new_spec: PluginSpec) -> Vec<str
     if old_spec.transport_rules.len() > 0u64 || new_spec.transport_rules.len() > 0u64 {
         let old_eff_rules: Vec<PluginTransportRule> = pl_effective_transport_rules(old_spec)
         let new_eff_rules: Vec<PluginTransportRule> = pl_effective_transport_rules(new_spec)
-        pl_diff_transport_rules(old_eff_rules, new_eff_rules, mut changes)
+        pl_diff_transport_rules(
+            old_eff_rules,
+            old_spec.discovery_targets,
+            new_eff_rules,
+            new_spec.discovery_targets,
+            mut changes,
+        )
     }
     let old_hosts: std.BTreeSet<str> = std.BTreeSet.new<str>()
     for i in 0u64..old_spec.egress_hosts.len() {
@@ -667,6 +703,7 @@ pub fn pl_capability_diff(old_spec: PluginSpec, new_spec: PluginSpec) -> Vec<str
     if old_spec.discovery_broadcast != new_spec.discovery_broadcast {
         changes.push("discovery_broadcast changed: ${pl_fmt_bool(old_spec.discovery_broadcast)} -> ${pl_fmt_bool(new_spec.discovery_broadcast)}")
     }
+    pl_diff_opt_slot("discovery_targets", old_spec.discovery_targets, new_spec.discovery_targets, mut changes)
     pl_diff_opt_slot("discovery_mdns", pl_opt_nonempty(old_spec.discovery_mdns), pl_opt_nonempty(new_spec.discovery_mdns), mut changes)
     pl_diff_opt_slot("discovery_ssdp_st", pl_opt_nonempty(old_spec.discovery_ssdp_st), pl_opt_nonempty(new_spec.discovery_ssdp_st), mut changes)
     pl_diff_opt_slot("topic_field", old_spec.topic_field, new_spec.topic_field, mut changes)
