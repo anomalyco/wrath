@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate or verify blood/libs/wrath_hw/wrath_bundled_js.c from the shared
+# Generate or verify blood/libs/wrath/hw/wrath_bundled_js.c from the shared
 # crates/wrath-plugin-host/src/kit.js and integrations/*/index.js.
 set -euo pipefail
 export LC_ALL=C
@@ -18,7 +18,7 @@ blood_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo_root="$(cd "$blood_root/.." && pwd)"
 kit="$repo_root/crates/wrath-plugin-host/src/kit.js"
 int_dir="$repo_root/integrations"
-target="$blood_root/libs/wrath_hw/wrath_bundled_js.c"
+target="$blood_root/libs/wrath/hw/wrath_bundled_js.c"
 
 [ -f "$kit" ] || { echo "gen-bundled-js: missing $kit" >&2; exit 1; }
 [ -d "$int_dir" ] || { echo "gen-bundled-js: missing $int_dir" >&2; exit 1; }

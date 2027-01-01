@@ -10,7 +10,7 @@
 
 # Keep equal to rust-toolchain.toml (used for the web UI) and blood/blood-toolchain.txt (hub).
 ARG RUST_VERSION=1.100.0
-ARG BLOOD_VERSION=0.0.28
+ARG BLOOD_VERSION=0.0.30
 
 # ---------------------------------------------------------------------------
 # Hub, CLI, and MCP server (Blood)
@@ -19,19 +19,24 @@ FROM debian:bookworm-slim AS hub
 
 ARG BLOOD_VERSION
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in \
+        arm64) clang_ver=19 ;; \
+        *) clang_ver=16 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
         binutils \
         ca-certificates \
-        clang-16 \
+        "clang-${clang_ver}" \
         curl \
         dpkg-dev \
         git \
         libsqlite3-dev \
         libssl-dev \
-        lld-16 \
-    && rm -rf /var/lib/apt/lists/* \
-    && ln -sf /usr/bin/clang-16 /usr/local/bin/clang
+        "lld-${clang_ver}"; \
+    rm -rf /var/lib/apt/lists/*; \
+    ln -sf "/usr/bin/clang-${clang_ver}" /usr/local/bin/clang
 
 WORKDIR /build
 COPY blood/blood-toolchain.txt ./

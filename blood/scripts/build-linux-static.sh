@@ -4,7 +4,7 @@
 # sqlite3, ssl, and crypto are linked statically.
 #
 # Set IN_CONTAINER=1 (or --in-container) when already running inside a Bookworm container
-# with clang-16, libsqlite3-dev, libssl-dev, binutils, and Blood installed at BLOOD_DIR.
+# with clang-16 (clang-19 on arm64), libsqlite3-dev, libssl-dev, binutils, and Blood installed at BLOOD_DIR.
 set -euo pipefail
 
 IN_CONTAINER="${IN_CONTAINER:-0}"
@@ -46,7 +46,12 @@ if [ "$IN_CONTAINER" != "1" ]; then
 fi
 
 BLOOD_DIR="${BLOOD_DIR:-/opt/blood}"
-CLANG_BIN="${CLANG_BIN:-$(command -v clang-16 || command -v clang)}"
+if [ -z "${CLANG_BIN:-}" ]; then
+  case "$ARCH" in
+    aarch64|arm64) CLANG_BIN="$(command -v clang-19 || command -v clang-18 || command -v clang)" ;;
+    *) CLANG_BIN="$(command -v clang-16 || command -v clang)" ;;
+  esac
+fi
 MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "${ARCH}-linux-gnu")"
 STORE="${BLOOD_STORE_DIR:-.blood/store-linux-${VER}}"
 
@@ -88,7 +93,7 @@ mkdir -p "${OUT_DIR}"
 "${BLOOD_DIR}/blood" --db "${STORE}" --no-color check --all-errors
 "${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrathd.main -o "${OUT_DIR}/wrathd"
 "${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrath.main -o "${OUT_DIR}/wrath"
-"${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrath_mcp_bin.main -o "${OUT_DIR}/wrath-mcp"
+"${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrath.mcp.bin.main -o "${OUT_DIR}/wrath-mcp"
 
 command -v readelf >/dev/null 2>&1 || { echo "build-linux-static.sh: readelf not found" >&2; exit 1; }
 for b in wrathd wrath wrath-mcp; do

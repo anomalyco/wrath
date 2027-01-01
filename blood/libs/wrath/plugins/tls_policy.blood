@@ -1,0 +1,716 @@
+namespace wrath.plugins
+
+/// Exact byte length of a lowercase hexadecimal SHA-256 SPKI fingerprint.
+pub const PL_TLS_SPKI_HEX_LEN: u64 = 64u64
+
+/// Per-target group item key holding an optional operator-supplied SPKI SHA-256 pin.
+pub const PL_TLS_SPKI_PIN_FIELD: str = "tls_spki_pin"
+
+/// Returns true iff `text` is exactly 64 lowercase ASCII hexadecimal characters (`0-9`, `a-f`).
+pub fn pl_is_spki_fingerprint(text: str) -> bool {
+    if text.len() != PL_TLS_SPKI_HEX_LEN {
+        return false
+    }
+    for i in 0u64..text.len() {
+        let b: u8 = text.byte(i)
+        let is_digit: bool = b >= '0' && b <= '9'
+        let is_lower_hex: bool = b >= 'a' && b <= 'f'
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the effective TLS pinning policy for `transport` on `spec`, if any.
+/// Prefers an explicit pinned rule for `transport` and falls back to `spec.tls_policy` when
+/// `spec.transport == transport` so an unpinned rule cannot silently drop a top-level pin.
+pub fn pl_transport_tls_policy(spec: PluginSpec, transport: PluginTransport) -> Option<PluginTlsPolicy> {
+    for i in 0u64..spec.transport_rules.len() {
+        if spec.transport_rules[i].transport == transport && spec.transport_rules[i].tls_policy is .Some(_) {
+            return spec.transport_rules[i].tls_policy.clone()
+        }
+    }
+    if spec.transport == transport {
+        spec.tls_policy.clone()
+    } else {
+        Option<PluginTlsPolicy>.None
+    }
+}
+
+/// Formats an optional `PluginTlsPolicy` deterministically for capability summaries and diffs.
+pub fn pl_format_tls_policy(policy: Option<PluginTlsPolicy>) -> str {
+    match policy {
+        .None => "none"
+        .Some(pol) => match pol {
+            .Tofu => "tofu"
+            .SpkiSha256 { digest } => "spki-sha256:$digest"
+            .PinByHost => "pin-by-host"
+        }
+    }
+}
+
+/// Returns true when `(old_tls, old_policy)` permits `(new_tls, new_policy)` without weakening
+/// or altering TLS trust. Because system roots, TOFU, static SPKI pins, and per-host pins are
+/// distinct trust anchors, only an unchanged policy (or upgrading plaintext to standard
+/// system-roots TLS) is covered.
+pub fn pl_tls_policy_covers(
+    old_tls: bool,
+    old_policy: Option<PluginTlsPolicy>,
+    new_tls: bool,
+    new_policy: Option<PluginTlsPolicy>,
+) -> bool {
+    if old_tls && !new_tls {
+        return false
+    }
+    if !old_tls && new_tls {
+        return old_policy is .None && new_policy is .None
+    }
+    old_policy == new_policy
+}
+
+/// Returns true when `(old_tls, old_policy, old_targets)` permits
+/// `(new_tls, new_policy, new_targets)` without weakening or altering TLS trust.
+/// When `PinByHost` is active, the `discovery_targets` group selector is part of the trust
+/// anchor and must match exactly (without trimming, matching settings-key lookup).
+pub fn pl_tls_trust_covers(
+    old_tls: bool,
+    old_policy: Option<PluginTlsPolicy>,
+    old_targets: Option<str>,
+    new_tls: bool,
+    new_policy: Option<PluginTlsPolicy>,
+    new_targets: Option<str>,
+) -> bool {
+    if !pl_tls_policy_covers(old_tls, old_policy, new_tls, new_policy) {
+        return false
+    }
+    if old_policy == Option<PluginTlsPolicy>.Some(.PinByHost)
+        || new_policy == Option<PluginTlsPolicy>.Some(.PinByHost)
+    {
+        return old_targets == new_targets
+    }
+    true
+}
+
+/// Formats the TOFU KV storage key (`tls:<ascii-origin>`) for an HTTPS `host` and `port`,
+/// omitting `:443` for the default HTTPS port to match RFC 6454 ASCII origin serialization.
+pub fn pl_tls_tofu_kv_key(host: str, port: u16) -> str {
+    let raw: str = std.text.ascii_lower_str(std.text.trim(host))
+    let needs_brackets: bool = std.text.contains(raw, ":") && !std.text.starts_with(raw, "[")
+    let fmt_host: str = if needs_brackets { "[$raw]" } else { move raw }
+    if port == 0u16 || port == 443u16 {
+        "tls:https://$fmt_host"
+    } else {
+        "tls:https://$fmt_host:$port"
+    }
+}
+
+/// Parses a capability block's `tls` JSON value (`bool` or `{ tofu?, spkiSha256?, pinByHost? }`),
+/// rejecting unknown/duplicate fields, combined pin modes, invalid fingerprints, and custom
+/// pinning policies on transports other than `LanHttp`.
+pub fn pl_parse_tls_option(
+    val: std.json.Value,
+    transport: PluginTransport,
+) -> (bool, Option<PluginTlsPolicy>) fails { PluginError } {
+    if val.as_bool() is .Some(tb) {
+        return (tb, Option<PluginTlsPolicy>.None)
+    }
+    match val {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            let seen_tofu: bool = false
+            let seen_spki: bool = false
+            let seen_pbh: bool = false
+            let tofu: bool = false
+            let pin_by_host: bool = false
+            let spki: Option<str> = Option<str>.None
+            for i in 0u64..n {
+                let k: str = ks[i]
+                if k == "tofu" {
+                    if seen_tofu {
+                        fail .InvalidSpec { detail: "duplicate tls field 'tofu'" }
+                    }
+                    seen_tofu = true
+                    let .Some(b) = vs[i].as_bool() else {
+                        fail .InvalidSpec { detail: "tls.tofu must be a boolean" }
+                    }
+                    tofu = b
+                } else if k == "spkiSha256" {
+                    if seen_spki {
+                        fail .InvalidSpec { detail: "duplicate tls field 'spkiSha256'" }
+                    }
+                    seen_spki = true
+                    if vs[i].is_null() {
+                        spki = Option<str>.None
+                    } else if vs[i].as_str() is .Some(s) {
+                        spki = Option<str>.Some(move s)
+                    } else {
+                        fail .InvalidSpec { detail: "tls.spkiSha256 must be a string" }
+                    }
+                } else if k == "pinByHost" {
+                    if seen_pbh {
+                        fail .InvalidSpec { detail: "duplicate tls field 'pinByHost'" }
+                    }
+                    seen_pbh = true
+                    let .Some(b) = vs[i].as_bool() else {
+                        fail .InvalidSpec { detail: "tls.pinByHost must be a boolean" }
+                    }
+                    pin_by_host = b
+                } else {
+                    fail .InvalidSpec { detail: "unknown tls field '$k'" }
+                }
+            }
+            if pin_by_host && (tofu || spki is .Some(_)) {
+                fail .InvalidSpec { detail: "pinByHost cannot be combined with another TLS pin" }
+            }
+            let policy: Option<PluginTlsPolicy> = if spki is .Some(digest) {
+                if tofu || !pl_is_spki_fingerprint(digest) {
+                    fail .InvalidSpec { detail: "choose tofu or a SHA-256 SPKI fingerprint" }
+                }
+                Option<PluginTlsPolicy>.Some(.SpkiSha256 { digest: digest.clone() })
+            } else if tofu {
+                Option<PluginTlsPolicy>.Some(.Tofu)
+            } else if pin_by_host {
+                Option<PluginTlsPolicy>.Some(.PinByHost)
+            } else {
+                Option<PluginTlsPolicy>.None
+            }
+            if policy is .Some(_) && transport != .LanHttp {
+                fail .InvalidSpec { detail: "TLS pinning policy is only supported on lanHttp" }
+            }
+            (true, move policy)
+        }
+        .Null
+        | .Bool
+        | .Number
+        | .Str
+        | .List => {
+            fail .InvalidSpec { detail: "tls must be a boolean or an object" }
+        }
+    }
+}
+
+/// Decodes `raw_spec_json` when non-empty; returns `None` if empty or invalid JSON.
+priv fn pl_decode_raw_spec(raw_spec_json: str) -> Option<std.json.Value> {
+    if raw_spec_json.len() == 0u64 {
+        return Option<std.json.Value>.None
+    }
+    try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(raw_spec_json, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+}
+
+/// Returns true when `raw_spec` declares any `kind: "secret"` field, including inside group `items`.
+priv fn pl_raw_spec_has_secret_field(raw_opt: Option<std.json.Value>) -> bool {
+    let .Some(root) = raw_opt else {
+        return false
+    }
+    let .Some(fv) = pl_js_obj_get(root, "fields") else {
+        return false
+    }
+    if fv is .List { items } {
+        let n: u64 = items.len()
+        let elems: [std.json.Value] = items.slice(0u64, n)
+        for i in 0u64..n {
+            let kind: str = std.text.ascii_lower_str(std.text.trim(pl_js_obj_str(elems[i], "kind", "")))
+            if kind == "secret" {
+                return true
+            }
+            if pl_js_obj_get(elems[i], "items") is .Some(sub_val) {
+                if sub_val is .List { items: sub_items } {
+                    let sn: u64 = sub_items.len()
+                    let selems: [std.json.Value] = sub_items.slice(0u64, sn)
+                    for j in 0u64..sn {
+                        let skind: str = std.text.ascii_lower_str(std.text.trim(pl_js_obj_str(selems[j], "kind", "")))
+                        if skind == "secret" {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when `raw_spec` contains a field named `targets_key` whose `items` array defines
+/// a `tls_spki_pin` item with `kind: "text"`.
+priv fn pl_raw_spec_has_target_pin_field(raw_opt: Option<std.json.Value>, targets_key: str) -> bool {
+    if targets_key.len() == 0u64 {
+        return false
+    }
+    let .Some(root) = raw_opt else {
+        return false
+    }
+    let .Some(fv) = pl_js_obj_get(root, "fields") else {
+        return false
+    }
+    if fv is .List { items } {
+        let n: u64 = items.len()
+        let elems: [std.json.Value] = items.slice(0u64, n)
+        for i in 0u64..n {
+            if pl_js_obj_str(elems[i], "key", "") != targets_key {
+                continue
+            }
+            if pl_js_obj_get(elems[i], "items") is .Some(sub_val) {
+                if sub_val is .List { items: sub_items } {
+                    let sn: u64 = sub_items.len()
+                    let selems: [std.json.Value] = sub_items.slice(0u64, sn)
+                    for j in 0u64..sn {
+                        let ikey: str = pl_js_obj_str(selems[j], "key", "")
+                        let ikind: str = std.text.ascii_lower_str(std.text.trim(pl_js_obj_str(selems[j], "kind", "")))
+                        if ikey == PL_TLS_SPKI_PIN_FIELD && ikind == "text" {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when a JSON object carries a non-null `body_auth` or `bodyAuth` field.
+priv fn pl_obj_has_body_auth(obj: std.json.Value) -> bool {
+    if pl_js_obj_get(obj, "body_auth") is .Some(v1) {
+        if !v1.is_null() {
+            return true
+        }
+    }
+    if pl_js_obj_get(obj, "bodyAuth") is .Some(v2) {
+        if !v2.is_null() {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when `raw_spec` configures `body_auth` / `bodyAuth` on its HTTP transport block.
+priv fn pl_raw_spec_has_body_auth(raw_opt: Option<std.json.Value>) -> bool {
+    let .Some(root) = raw_opt else {
+        return false
+    }
+    if pl_js_obj_get(root, "http") is .Some(hv) {
+        if pl_obj_has_body_auth(hv) {
+            return true
+        }
+    }
+    if pl_js_obj_get(root, "capabilities") is .Some(cv) {
+        if pl_js_obj_get(cv, "lanHttp") is .Some(lv) {
+            if pl_obj_has_body_auth(lv) {
+                return true
+            }
+        }
+        if pl_js_obj_get(cv, "lan_http") is .Some(lv2) {
+            if pl_obj_has_body_auth(lv2) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when a JSON-encoded string or object contains a `secret://` placeholder in any value.
+priv fn pl_json_values_have_secret(json_text: str) -> bool {
+    let t: str = std.text.trim(json_text)
+    if t.len() == 0u64 || t == "{}" {
+        return false
+    }
+    let qv_opt: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode_value_bytes(t, std.json.MAX_DEPTH)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    let .Some(qv) = qv_opt else {
+        return std.text.contains(t, "secret://")
+    }
+    if qv.as_str() is .Some(s) {
+        return std.text.contains(s, "secret://")
+    }
+    if qv is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        let vs: [std.json.Value] = values.slice(0u64, n)
+        for i in 0u64..n {
+            if vs[i].as_str() is .Some(sv) {
+                if std.text.contains(sv, "secret://") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validates one `(transport, tls, cleartext, policy)` tuple against `spec`'s fields and HTTP config.
+priv fn pl_validate_one_tls_policy(
+    spec: PluginSpec,
+    transport: PluginTransport,
+    tls: bool,
+    cleartext: bool,
+    policy: PluginTlsPolicy,
+    has_secrets: bool,
+    raw_opt: Option<std.json.Value>,
+) fails { PluginError } {
+    if transport != .LanHttp {
+        fail .InvalidSpec { detail: "TLS pinning policy is only supported on lanHttp" }
+    }
+    if !tls || cleartext {
+        fail .InvalidSpec { detail: "TLS pinning policy requires tls and excludes cleartext" }
+    }
+    match policy {
+        .Tofu => {
+            if has_secrets {
+                fail .InvalidSpec { detail: "vault credentials require public roots or a host-supplied pin" }
+            }
+        }
+        .SpkiSha256 { digest } => {
+            if !pl_is_spki_fingerprint(digest) {
+                fail .InvalidSpec { detail: "choose tofu or a SHA-256 SPKI fingerprint" }
+            }
+            if has_secrets {
+                fail .InvalidSpec { detail: "vault credentials require public roots or a host-supplied pin" }
+            }
+        }
+        .PinByHost => {
+            let has_pin: bool = match spec.discovery_targets {
+                .Some(targets_key) => pl_raw_spec_has_target_pin_field(raw_opt, targets_key)
+                .None => false
+            }
+            if !has_pin {
+                fail .InvalidSpec { detail: "pinByHost needs a tls_spki_pin text field per target" }
+            }
+            let has_auth: bool = match spec.http_auth_json {
+                .Some(aj) => {
+                    let at: str = std.text.trim(aj)
+                    at.len() > 0u64 && at != "null"
+                }
+                .None => false
+            }
+            if has_auth || pl_raw_spec_has_body_auth(raw_opt) || pl_json_values_have_secret(spec.http_query_json) {
+                fail .InvalidSpec { detail: "pinByHost supports static header secrets only" }
+            }
+        }
+    }
+}
+
+/// Maps a `capabilities` object key (and its value for `http`) to its `PluginTransport`, if it
+/// declares a network transport capability block.
+priv fn pl_capability_key_transport(key: str, val: std.json.Value) -> Option<PluginTransport> {
+    if key == "lanHttp" || key == "lan_http" {
+        Option<PluginTransport>.Some(.LanHttp)
+    } else if key == "cloudHttp" || key == "cloud_http" {
+        Option<PluginTransport>.Some(.CloudHttp)
+    } else if key == "http" {
+        let bu: str = pl_js_obj_str(val, "baseUrl", "")
+        let bu2: str = if bu.len() > 0u64 { move bu } else { pl_js_obj_str(val, "base_url", "") }
+        if std.text.starts_with(bu2, "https://") {
+            Option<PluginTransport>.Some(.CloudHttp)
+        } else {
+            Option<PluginTransport>.Some(.LanHttp)
+        }
+    } else if key == "tcp" {
+        Option<PluginTransport>.Some(.Tcp)
+    } else if key == "udp" {
+        Option<PluginTransport>.Some(.Udp)
+    } else if key == "mqtt" {
+        Option<PluginTransport>.Some(.Mqtt)
+    } else {
+        Option<PluginTransport>.None
+    }
+}
+
+/// Parses an optional unique `tls` field on a transport config JSON object, returning
+/// `(present, tls_enabled, policy)`. Rejects duplicate `tls` keys in the same object.
+priv fn pl_parse_obj_tls_field(
+    obj: std.json.Value,
+    transport: PluginTransport,
+) -> (bool, bool, Option<PluginTlsPolicy>) fails { PluginError } {
+    if obj is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        let ks: [str] = keys.slice(0u64, n)
+        let vs: [std.json.Value] = values.slice(0u64, n)
+        let found: Option<u64> = Option<u64>.None
+        for i in 0u64..n {
+            if ks[i] == "tls" {
+                if found is .Some(_) {
+                    fail .InvalidSpec { detail: "duplicate 'tls' field in transport block" }
+                }
+                found = Option<u64>.Some(i)
+            }
+        }
+        if found is .Some(idx) {
+            let (tb, tpol) = pl_parse_tls_option(vs[idx], transport)?
+            return (true, tb, move tpol)
+        }
+    }
+    (false, false, Option<PluginTlsPolicy>.None)
+}
+
+/// Rejects duplicate transport capability aliases (such as `lanHttp` alongside `lan_http` or
+/// `http`), duplicate `transports` aliases or blocks, duplicate `tls` keys inside a transport
+/// block, conflicting `tls` declarations between `capabilities` and a root `http` block, and
+/// unapplied root `http.tls` pinning policies so a pin can never be silently overwritten or
+/// ignored during parsing.
+priv fn pl_validate_raw_transport_declarations(root: std.json.Value) fails { PluginError } {
+    if root is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        let ks: [str] = keys.slice(0u64, n)
+        let vs: [std.json.Value] = values.slice(0u64, n)
+        let seen_caps: Vec<PluginTransport> = []
+        let seen_transports: Vec<PluginTransport> = []
+        let seen_caps_obj: bool = false
+        let seen_transports_list: bool = false
+        let first_cap_transport: Option<PluginTransport> = Option<PluginTransport>.None
+        let first_list_transport: Option<PluginTransport> = Option<PluginTransport>.None
+        let cap_http_transport: Option<PluginTransport> = Option<PluginTransport>.None
+        let cap_http_has_tls: bool = false
+        let cap_http_tls: bool = false
+        let cap_http_pol: Option<PluginTlsPolicy> = Option<PluginTlsPolicy>.None
+        let root_http_idx: Option<u64> = Option<u64>.None
+        let has_native_transport: bool = false
+        for i in 0u64..n {
+            let k: str = ks[i]
+            if k == "transport" {
+                has_native_transport = true
+            } else if k == "transports" {
+                if seen_transports_list {
+                    fail .InvalidSpec { detail: "duplicate 'transports' block" }
+                }
+                seen_transports_list = true
+                if vs[i] is .List { items } {
+                    let tn: u64 = items.len()
+                    let elems: [std.json.Value] = items.slice(0u64, tn)
+                    for j in 0u64..tn {
+                        if elems[j].as_str() is .Some(ts) {
+                            if pl_parse_transport_token(ts) is .Some(tk) {
+                                if pl_transports_contains(seen_transports, tk) {
+                                    fail .InvalidSpec {
+                                        detail: "duplicate transport declaration for '${pl_transport_name(tk)}'"
+                                    }
+                                }
+                                seen_transports.push(tk)
+                                if tk != .None && first_list_transport is .None {
+                                    first_list_transport = Option<PluginTransport>.Some(tk)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if k == "capabilities" {
+                if seen_caps_obj {
+                    fail .InvalidSpec { detail: "duplicate 'capabilities' block" }
+                }
+                seen_caps_obj = true
+                if vs[i] is .Object { keys: ckeys, values: cvals } {
+                    let cn: u64 = std.num.min<u64>(ckeys.len(), cvals.len())
+                    let cks: [str] = ckeys.slice(0u64, cn)
+                    let cvs: [std.json.Value] = cvals.slice(0u64, cn)
+                    for j in 0u64..cn {
+                        if pl_capability_key_transport(cks[j], cvs[j]) is .Some(tk) {
+                            if pl_transports_contains(seen_caps, tk) {
+                                fail .InvalidSpec {
+                                    detail: "duplicate capability declaration for transport '${pl_transport_name(tk)}'"
+                                }
+                            }
+                            seen_caps.push(tk)
+                            if first_cap_transport is .None {
+                                first_cap_transport = Option<PluginTransport>.Some(tk)
+                            }
+                            let (has_t, tb, tpol) = pl_parse_obj_tls_field(cvs[j], tk)?
+                            if tk == .LanHttp || tk == .CloudHttp {
+                                cap_http_transport = Option<PluginTransport>.Some(tk)
+                                if has_t {
+                                    cap_http_has_tls = true
+                                    cap_http_tls = tb
+                                    cap_http_pol = move tpol
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if k == "http" {
+                if root_http_idx is .Some(_) {
+                    fail .InvalidSpec { detail: "duplicate 'http' block" }
+                }
+                root_http_idx = Option<u64>.Some(i)
+            }
+        }
+        if root_http_idx is .Some(hidx) {
+            if has_native_transport {
+                let (h_has_t, _, h_pol) = pl_parse_obj_tls_field(vs[hidx], .LanHttp)?
+                if h_has_t && h_pol is .Some(_) {
+                    fail .InvalidSpec {
+                        detail: "root http.tls pinning policy cannot be combined with native 'transport'"
+                    }
+                }
+            } else {
+                let http_tk: PluginTransport = match cap_http_transport {
+                    .Some(tk) => tk
+                    .None => if pl_transports_contains(seen_transports, .CloudHttp) {
+                        .CloudHttp
+                    } else {
+                        .LanHttp
+                    }
+                }
+                let (h_has_t, h_tb, h_pol) = pl_parse_obj_tls_field(vs[hidx], http_tk)?
+                if h_has_t {
+                    if cap_http_has_tls && (cap_http_tls != h_tb || cap_http_pol != h_pol) {
+                        fail .InvalidSpec {
+                            detail: "conflicting tls declarations between capabilities and http"
+                        }
+                    }
+                    // Root `http` is only merged when the primary transport is HTTP; `capabilities`
+                    // precedes `transports` regardless of JSON key order.
+                    let primary_transport: Option<PluginTransport> = match first_cap_transport {
+                        .Some(tk) => Option<PluginTransport>.Some(tk)
+                        .None => first_list_transport
+                    }
+                    let root_http_applied: bool = match primary_transport {
+                        .Some(ptk) => ptk == .LanHttp || ptk == .CloudHttp
+                        .None => false
+                    }
+                    if !root_http_applied && (h_pol is .Some(_) || cap_http_has_tls) {
+                        fail .InvalidSpec {
+                            detail: "root http.tls cannot override or configure a non-primary '${pl_transport_name(http_tk)}' transport"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validates TLS pinning invariants across `spec` and all of its `transport_rules`, rejecting
+/// duplicate per-transport rules and conflicting top-level vs transport-rule declarations.
+pub fn pl_validate_spec_tls_policy(spec: PluginSpec) fails { PluginError } {
+    let seen_rules: Vec<PluginTransport> = []
+    let any_policy: bool = spec.tls_policy is .Some(_)
+    for i in 0u64..spec.transport_rules.len() {
+        let rt: PluginTransport = spec.transport_rules[i].transport
+        if pl_transports_contains(seen_rules, rt) {
+            fail .InvalidSpec { detail: "duplicate transport rule for '${pl_transport_name(rt)}'" }
+        }
+        seen_rules.push(rt)
+        if spec.transport_rules[i].tls_policy is .Some(_) {
+            any_policy = true
+        }
+    }
+    let raw_opt: Option<std.json.Value> = pl_decode_raw_spec(spec.raw_spec_json)
+    if raw_opt is .Some(raw_root) {
+        pl_validate_raw_transport_declarations(raw_root)?
+    }
+    if !any_policy {
+        return
+    }
+    for i in 0u64..spec.transport_rules.len() {
+        if spec.transport_rules[i].transport == spec.transport
+            && spec.transport_rules[i].tls_policy != spec.tls_policy
+        {
+            fail .InvalidSpec {
+                detail: "conflicting TLS pinning policy between top-level '${pl_transport_name(spec.transport)}' and transport rule"
+            }
+        }
+    }
+    let has_secrets: bool = false
+    for i in 0u64..spec.fields.len() {
+        if spec.fields[i].kind == .Secret {
+            has_secrets = true
+            break
+        }
+    }
+    if !has_secrets {
+        has_secrets = pl_raw_spec_has_secret_field(raw_opt)
+            || pl_json_values_have_secret(spec.http_headers_json)
+            || pl_json_values_have_secret(spec.http_query_json)
+    }
+    if spec.tls_policy is .Some(pol) {
+        pl_validate_one_tls_policy(spec, spec.transport, spec.tls, spec.cleartext, pol, has_secrets, raw_opt)?
+    }
+    for i in 0u64..spec.transport_rules.len() {
+        if spec.transport_rules[i].tls_policy is .Some(rpol) {
+            pl_validate_one_tls_policy(
+                spec,
+                spec.transport_rules[i].transport,
+                spec.transport_rules[i].tls,
+                spec.transport_rules[i].cleartext,
+                rpol,
+                has_secrets,
+                raw_opt,
+            )?
+        }
+    }
+}
+
+/// Resolves `policy` for a concrete HTTPS target `host` from the host's immutable `settings` JSON.
+/// For `PinByHost`, requires exactly one row in `settings[discovery_targets]` whose trimmed `host`
+/// equals `host`; returns `Some(SpkiSha256 { digest })` when `tls_spki_pin` is present and valid
+/// (trimmed, ASCII-lowercased, 64 hex digits), or `None` (public roots) when the key is absent.
+pub fn pl_resolve_tls_policy_for_host(
+    policy: Option<PluginTlsPolicy>,
+    discovery_targets: Option<str>,
+    settings: std.json.Value,
+    host: str,
+) -> Option<PluginTlsPolicy> fails { PluginError } {
+    let .Some(pol) = policy else {
+        return Option<PluginTlsPolicy>.None
+    }
+    match pol {
+        .Tofu => Option<PluginTlsPolicy>.Some(.Tofu)
+        .SpkiSha256 { digest } => {
+            if !pl_is_spki_fingerprint(digest) {
+                fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+            }
+            Option<PluginTlsPolicy>.Some(.SpkiSha256 { digest: digest.clone() })
+        }
+        .PinByHost => {
+            if host.len() == 0u64 {
+                fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+            }
+            let .Some(group) = discovery_targets else {
+                fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+            }
+            if group.len() == 0u64 {
+                fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+            }
+            let .Some(rows_val) = pl_js_obj_get(settings, group) else {
+                fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+            }
+            if rows_val is .List { items } {
+                let n: u64 = items.len()
+                let rows: [std.json.Value] = items.slice(0u64, n)
+                let matched_idx: Option<u64> = Option<u64>.None
+                for i in 0u64..n {
+                    if pl_js_obj_get(rows[i], "host") is .Some(hv) {
+                        if hv.as_str() is .Some(hs) {
+                            if std.text.trim(hs) == host {
+                                if matched_idx is .Some(_) {
+                                    fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+                                }
+                                matched_idx = Option<u64>.Some(i)
+                            }
+                        }
+                    }
+                }
+                let .Some(idx) = matched_idx else {
+                    fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+                }
+                if pl_js_obj_get(rows[idx], PL_TLS_SPKI_PIN_FIELD) is .Some(pv) {
+                    let .Some(raw_pin) = pv.as_str() else {
+                        fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+                    }
+                    let pin: str = std.text.ascii_lower_str(std.text.trim(raw_pin))
+                    if !pl_is_spki_fingerprint(pin) {
+                        fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+                    }
+                    return Option<PluginTlsPolicy>.Some(.SpkiSha256 { digest: move pin })
+                }
+                return Option<PluginTlsPolicy>.None
+            }
+            fail .InvalidSpec { detail: "invalid HTTPS target or SPKI pin" }
+        }
+    }
+}
