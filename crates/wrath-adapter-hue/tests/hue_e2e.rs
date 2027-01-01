@@ -308,6 +308,9 @@ async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
                         resource_id: id.clone(),
                         body,
                     });
+                    if let Some((status, err_body)) = st.device_put_overrides.lock().get(&id).cloned() {
+                        return (status, Json(err_body)).into_response();
+                    }
                     Json(json!({
                         "errors": [],
                         "data": [{ "rid": id, "rtype": "grouped_light" }]
@@ -1143,7 +1146,7 @@ async fn zigbee_connectivity_reaches_the_light_at_discovery_and_on_ownerless_upd
 }
 
 #[tokio::test]
-async fn communication_issues_allow_acknowledged_off_but_give_advice_for_on() {
+async fn communication_issues_reject_both_off_and_on_for_lights_and_groups() {
     let (base_url, bridge) = start_mock_hue_bridge().await;
     let harness = TestHarness::new();
     let hue = HueAdapter::build(HueAdapterConfig::new(base_url, TEST_APP_KEY)).unwrap();
@@ -1155,15 +1158,93 @@ async fn communication_issues_allow_acknowledged_off_but_give_advice_for_on() {
             "device (light) {LIGHT_DESK_ID} has communication issues, command (.on.on) may not have effect"
         )}]
     }));
+    bridge.reject_device_put(GROUPED_ALPHA_ID, StatusCode::OK, json!({
+        "data":[{"rid": GROUPED_ALPHA_ID, "rtype": "grouped_light"}],
+        "errors":[{"description":format!(
+            "device (light) {LIGHT_DESK_ID} has communication issues, command (.on.on) may not have effect"
+        )}]
+    }));
+    harness.drain_events();
     let path = "/hue/rooms/zone-alpha/desk-lamp";
-    let off = harness.request(path, schemas::switch(), json!({"on":false})).await.unwrap();
-    assert_eq!(off.schema, schemas::switch());
-    assert_eq!(off.payload, json!({"on":false}));
-    let reply = harness.request(path, schemas::switch(), json!({"on":true}))
-        .await.unwrap();
-    assert_eq!(reply.schema, schemas::adapter_error());
-    assert_eq!(reply.payload["message"],
-        "This light is not answering the Hue bridge. Check that its wall switch is on.");
+    for on in [false, true] {
+        let reply = harness.request(path, schemas::switch(), json!({"on":on})).await.unwrap();
+        assert_eq!(reply.schema, schemas::adapter_error(), "on={on}");
+        assert_eq!(reply.payload["code"], "hue_unreachable", "on={on}");
+        assert_eq!(reply.payload["message"],
+            "This light is not answering the Hue bridge. Check that its wall switch is on.");
+    }
+    assert!(
+        harness.next_fact_matching(path, schemas::switch(), Duration::from_millis(100)).await.is_err(),
+        "unreachable switch request must not publish a confirmed switch@1 fact"
+    );
+
+    let room = "/hue/rooms/zone-alpha";
+    let room_off = harness.request(room, schemas::switch(), json!({"on":false})).await.unwrap();
+    assert_eq!(room_off.schema, schemas::adapter_error());
+    assert_eq!(room_off.payload["code"], "hue_unreachable");
+    assert_eq!(room_off.payload["message"],
+        "A light in this group is not answering the Hue bridge. Check that its wall switch is on.");
+    assert!(
+        harness.next_fact_matching(room, schemas::switch(), Duration::from_millis(100)).await.is_err(),
+        "unreachable grouped switch-off must not publish a confirmed switch@1 fact"
+    );
+
+    // Room without grouped_light: an unreachable first member must not stop remaining members
+    // from receiving switch-off, must still fail without confirming, and must not mask a real error.
+    bridge.wait_sse_connected().await;
+    let second_id = "00000000-0000-4000-8000-000000000309";
+    bridge.push_sse(json!([{
+        "id": "ev-add-beta-2",
+        "type": "add",
+        "data": [{
+            "id": second_id,
+            "type": "light",
+            "owner": { "rid": DEV_HALL_ID, "rtype": "device" },
+            "metadata": { "name": "Sconce" },
+            "on": { "on": true },
+            "dimming": { "brightness": 50.0 }
+        }]
+    }]));
+    harness
+        .next_fact_matching("/hue/rooms/zone-beta/sconce", schemas::brightness(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    bridge.reject_device_put(LIGHT_HALL_ID, StatusCode::OK, json!({
+        "data":[{"rid": LIGHT_HALL_ID, "rtype": "light"}],
+        "errors":[{"description":format!(
+            "device (light) {LIGHT_HALL_ID} has communication issues, command (.on.on) may not have effect"
+        )}]
+    }));
+    let _ = bridge.take_puts();
+    harness.drain_events();
+    let beta = "/hue/rooms/zone-beta";
+    let beta_off = harness.request(beta, schemas::switch(), json!({"on":false})).await.unwrap();
+    assert_eq!(beta_off.schema, schemas::adapter_error());
+    assert_eq!(beta_off.payload["code"], "hue_unreachable");
+    assert_eq!(beta_off.payload["message"],
+        "A light in this group is not answering the Hue bridge. Check that its wall switch is on.");
+    let beta_puts = bridge.take_puts();
+    assert_eq!(beta_puts.len(), 2, "{beta_puts:?}");
+    assert_eq!(beta_puts[0].resource_id, LIGHT_HALL_ID);
+    assert_eq!(beta_puts[1].resource_id, second_id);
+    assert_eq!(beta_puts[1].body, json!({"on":{"on":false}}));
+    assert!(
+        harness.next_fact_matching(beta, schemas::switch(), Duration::from_millis(100)).await.is_err(),
+        "unreachable fan-out switch-off must not publish a confirmed switch@1 fact"
+    );
+
+    // A real bridge error on a later member takes precedence over an earlier hue_unreachable.
+    bridge.reject_device_put(second_id, StatusCode::OK, json!({
+        "data":[{"rid": second_id, "rtype": "light"}],
+        "errors":[{"description":"invalid value"}]
+    }));
+    let beta_err = harness.request(beta, schemas::switch(), json!({"on":false})).await.unwrap();
+    assert_eq!(beta_err.schema, schemas::adapter_error());
+    assert_eq!(beta_err.payload["code"], "hue_bridge_error");
+    assert!(
+        harness.next_fact_matching(beta, schemas::switch(), Duration::from_millis(100)).await.is_err(),
+        "failed fan-out switch-off must not publish a confirmed switch@1 fact"
+    );
     harness.shutdown();
 }
 

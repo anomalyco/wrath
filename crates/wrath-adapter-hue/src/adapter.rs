@@ -28,7 +28,7 @@ use crate::path_store::PathStore;
 use crate::payloads::{self, ColorRequest};
 use crate::pure_codec;
 use crate::pure_codec::{
-    HueEffect, HueFact, HueInput, HueReducer, HueResourceType, HueSchema, PathAllocations, UpdateIntent,
+    HueEffect, HueFact, HueInput, HueReducer, HueResourceType, HueSchema, PathAllocations,
 };
 use crate::transport::{parse_bridge_transport, BridgeTransport};
 
@@ -801,7 +801,6 @@ impl HueShell {
         resource: HueResourceType,
         id: &str,
         update: &impl serde::Serialize,
-        intent: UpdateIntent,
     ) -> SdkResult<()> {
         let url = format!(
             "{}/clip/v2/resource/{}/{id}",
@@ -809,7 +808,7 @@ impl HueShell {
             resource.as_path_segment()
         );
         let resp: ClipResponse<ClipResourceRef> = self.http.put_json(&url, update).await?;
-        resource.check_update(resp, intent)
+        resource.check_update(resp)
     }
 }
 
@@ -827,23 +826,27 @@ async fn handle_request(
     // A confirmation is valid as of the bridge's last answer: an event-stream word read after
     // it is newer and wins.
     let mut as_of = shell.words.stamp();
-    let intent = input.update_intent();
+    let mut deferred_unreachable: Option<SdkError> = None;
+    let mut put_count = 0usize;
     for effect in submit(&inbox, input, None).await? {
         let result = match effect {
             HueEffect::PutClip {
                 resource_type,
                 resource_id,
                 update,
-            } => shell.put(resource_type, &resource_id, &update, intent).await,
+            } => {
+                put_count += 1;
+                shell.put(resource_type, &resource_id, &update).await
+            }
             HueEffect::PutDeviceIdentify {
                 resource_id,
                 update,
                 fallback_light,
-            } => match shell.put(HueResourceType::Device, &resource_id, &update, intent).await {
+            } => match shell.put(HueResourceType::Device, &resource_id, &update).await {
                 Err(err) if is_identify_bridge_rejection(&err) => match fallback_light {
                     Some(fallback) => {
                         let (light_id, light_update) = *fallback;
-                        shell.put(HueResourceType::Light, &light_id, &light_update, intent).await
+                        shell.put(HueResourceType::Light, &light_id, &light_update).await
                     }
                     None => Err(err),
                 },
@@ -852,8 +855,20 @@ async fn handle_request(
             HueEffect::PutScene {
                 resource_id,
                 update,
-            } => shell.put(HueResourceType::Scene, &resource_id, &update, intent).await,
+            } => shell.put(HueResourceType::Scene, &resource_id, &update).await,
             HueEffect::Confirmed { fact } => {
+                if let Some(err) = deferred_unreachable {
+                    let err = if put_count > 1 {
+                        SdkError::plain(
+                            "hue_unreachable",
+                            "A light in this group is not answering the Hue bridge. Check that its wall switch is on.",
+                        )
+                    } else {
+                        err
+                    };
+                    tracing::warn!(path = %req.path(), code = err.error_code(), "Hue command failed");
+                    return Err(err);
+                }
                 let when = Confirmation { command, as_of };
                 return confirm(&shell.words, when, &req, &fact);
             }
@@ -867,10 +882,20 @@ async fn handle_request(
             }
         };
         if let Err(err) = result {
+            // Keep fanning out to remaining members when one bulb is unreachable so reachable
+            // lights still receive the command; any non-unreachable rejection fails immediately.
+            if err.error_code() == "hue_unreachable" {
+                deferred_unreachable.get_or_insert(err);
+                continue;
+            }
             tracing::warn!(path = %req.path(), code = err.error_code(), "Hue command failed");
             return Err(err);
         }
         as_of = shell.words.stamp();
+    }
+    if let Some(err) = deferred_unreachable {
+        tracing::warn!(path = %req.path(), code = err.error_code(), "Hue command failed");
+        return Err(err);
     }
     Err(SdkError::Protocol(
         "hue request produced no confirmation".into(),
