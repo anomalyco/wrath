@@ -312,31 +312,31 @@ pub enum HueResourceType {
     Scene,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UpdateIntent {
-    TurnOff,
-    Other,
-}
-
 impl HueResourceType {
-    /// Only an acknowledged switch-off can tolerate an unreachable light.
-    /// Availability still comes from the bridge's connectivity reports.
+    /// A bridge may echo `data` on HTTP 200 while reporting that a light did not answer.
+    /// Only advisory `soft off ... may not have effect` warnings are accepted.
+    /// Communication issues always fail with `hue_unreachable`, including on switch-off,
+    /// because an unreachable bulb may still be powered and physically on.
     pub(crate) fn check_update(
         self,
         response: ClipResponse<ClipResourceRef>,
-        intent: UpdateIntent,
     ) -> Result<(), SdkError> {
         let mut warnings_only = true;
+        let mut unreachable = false;
         for error in &response.errors {
             let description = error.description.to_ascii_lowercase();
-            if !description.contains("has communication issues") {
-                warnings_only &= description.contains("soft off")
-                    && description.contains("may not have effect");
-                continue;
+            if description.contains("has communication issues") {
+                unreachable = true;
+            } else if !(description.contains("soft off")
+                && description.contains("may not have effect"))
+            {
+                warnings_only = false;
             }
-            if intent == UpdateIntent::TurnOff && !response.data.is_empty() {
-                continue;
-            }
+        }
+        if !warnings_only {
+            return Err(SdkError::handler("hue_bridge_error", "Hue bridge rejected the update"));
+        }
+        if unreachable {
             let subject = match self {
                 Self::GroupedLight | Self::Scene => "A light in this group",
                 Self::Light | Self::Device => "This light",
@@ -346,10 +346,9 @@ impl HueResourceType {
                 format!("{subject} is not answering the Hue bridge. Check that its wall switch is on."),
             ));
         }
-        if !response.data.is_empty() && warnings_only {
+        if !response.data.is_empty() {
             return Ok(());
         }
-        response.into_data()?;
         Err(SdkError::handler("hue_bridge_error", "No resource acknowledged the Hue update"))
     }
 
@@ -505,16 +504,6 @@ pub enum HueInput {
         /// Wrath path to unmount.
         path: String,
     },
-}
-
-impl HueInput {
-    pub(crate) fn update_intent(&self) -> UpdateIntent {
-        // Zero brightness encodes the same PUT as switch-off, but is a dimming request.
-        match self {
-            Self::SwitchRequest { on: false, .. } => UpdateIntent::TurnOff,
-            _ => UpdateIntent::Other,
-        }
-    }
 }
 
 /// Whether a controllable group is a CLIP v2 room or zone. The distinction is kept only
@@ -2994,58 +2983,66 @@ mod tests {
     #[test]
     fn acknowledged_soft_off_warnings_are_advisory() {
         let response = update_response(&[SOFT_OFF, "soft off, dimming may not have effect"]);
-        assert!(HueResourceType::Light.check_update(response, UpdateIntent::Other).is_ok());
+        assert!(HueResourceType::Light.check_update(response).is_ok());
     }
 
     #[test]
     fn warnings_cannot_acknowledge_an_empty_update() {
-        for descriptions in [vec![SOFT_OFF], vec![COMMUNICATION], vec![]] {
+        for (descriptions, expected) in [
+            (vec![SOFT_OFF], "hue_bridge_error"),
+            (vec![COMMUNICATION], "hue_unreachable"),
+            (vec![], "hue_bridge_error"),
+        ] {
             let mut response = update_response(&descriptions);
             response.data.clear();
-            assert!(HueResourceType::Light.check_update(response, UpdateIntent::TurnOff).is_err());
+            let result = HueResourceType::Light.check_update(response);
+            assert!(
+                result.is_err_and(|err| {
+                    err.error_code() == expected && !err.to_string().contains("lamp")
+                }),
+                "{descriptions:?}"
+            );
         }
     }
 
     #[test]
-    fn communication_issues_still_fail_requests_that_need_a_reachable_light() {
-        let path = "/hue/lights/lamp";
-        for input in [
-            HueInput::SwitchRequest { path: path.into(), on: true },
-            HueInput::BrightnessRequest { path: path.into(), level: 0.0 },
-            HueInput::BrightnessRequest { path: path.into(), level: 0.5 },
-            HueInput::ColorTempRequest { path: path.into(), kelvin: 3000, mireds: None },
-            HueInput::ColorRequest {
-                path: path.into(), hue: Some(120.0), saturation: Some(0.5),
-                r: None, g: None, b: None,
-            },
-            HueInput::IdentifyRequest { path: path.into(), payload: serde_json::json!({}) },
+    fn communication_issues_fail_even_when_bridge_echoes_data() {
+        for (resource, subject) in [
+            (HueResourceType::Light, "This light"),
+            (HueResourceType::Device, "This light"),
+            (HueResourceType::GroupedLight, "A light in this group"),
+            (HueResourceType::Scene, "A light in this group"),
         ] {
-            let result = HueResourceType::Light
-                .check_update(update_response(&[COMMUNICATION]), input.update_intent());
-            assert!(result.is_err_and(|err| err.error_code() == "hue_unreachable"), "{input:?}");
-        }
-    }
-
-    #[test]
-    fn acknowledged_switch_off_tolerates_communication_and_soft_off_warnings() {
-        let input = HueInput::SwitchRequest { path: "/hue/lights/lamp".into(), on: false };
-        for descriptions in [vec![COMMUNICATION], vec![SOFT_OFF, COMMUNICATION]] {
-            assert!(HueResourceType::Light
-                .check_update(update_response(&descriptions), input.update_intent())
-                .is_ok());
+            for descriptions in [vec![COMMUNICATION], vec![SOFT_OFF, COMMUNICATION]] {
+                let result = resource.check_update(update_response(&descriptions));
+                assert!(
+                    result.is_err_and(|err| {
+                        err.error_code() == "hue_unreachable" && err.to_string().starts_with(subject)
+                    }),
+                    "{resource:?} {descriptions:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn warnings_never_hide_a_bridge_error() {
         for descriptions in [
-            vec![SOFT_OFF, "invalid value"],
-            vec!["invalid value", COMMUNICATION],
+            vec![SOFT_OFF, "invalid value for rid-secret-1"],
+            vec!["invalid value for rid-secret-1", COMMUNICATION],
+            vec![COMMUNICATION, "invalid value for rid-secret-1"],
             vec!["soft off is unsupported"],
         ] {
-            let result = HueResourceType::Light
-                .check_update(update_response(&descriptions), UpdateIntent::TurnOff);
-            assert!(result.is_err_and(|err| err.error_code() == "hue_bridge_error"));
+            let result = HueResourceType::Light.check_update(update_response(&descriptions));
+            assert!(
+                result.is_err_and(|err| {
+                    let msg = err.to_string();
+                    err.error_code() == "hue_bridge_error"
+                        && !msg.contains("rid-secret-1")
+                        && !msg.contains("lamp")
+                }),
+                "{descriptions:?}"
+            );
         }
     }
 
