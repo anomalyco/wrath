@@ -93,7 +93,7 @@ mkdir -p "${OUT_DIR}"
 "${BLOOD_DIR}/blood" --db "${STORE}" --no-color check --all-errors
 "${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrathd.main -o "${OUT_DIR}/wrathd"
 "${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrath.main -o "${OUT_DIR}/wrath"
-"${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrath_mcp_bin.main -o "${OUT_DIR}/wrath-mcp"
+"${BLOOD_DIR}/blood" --db "${STORE}" --no-color --frozen build wrath.mcp.bin.main -o "${OUT_DIR}/wrath-mcp"
 
 command -v readelf >/dev/null 2>&1 || { echo "build-linux-static.sh: readelf not found" >&2; exit 1; }
 for b in wrathd wrath wrath-mcp; do

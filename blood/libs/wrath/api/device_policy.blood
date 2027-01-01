@@ -1,0 +1,111 @@
+namespace wrath.api
+
+/// Returns true iff `schema` is registered as retained in the kernel or trait registry.
+priv fn ap_schema_is_retained(state: ApiState, schema: wrath.core.SchemaName) -> bool {
+    if wrath.core.schema_get(state.kernel.schemas, schema) is .Some(entry) {
+        return entry.retention == wrath.traits.Retention.Retained
+    }
+    let tag = wrath.core.schema_name_text(schema)
+    if wrath.traits.registry_get(state.registry, tag) is .Some(spec) {
+        return spec.retention == wrath.traits.Retention.Retained
+    }
+    false
+}
+
+/// Writes the `retained` schema list and `readings` family map for one `DevicePolicy` entry,
+/// scoped strictly to schemas the caller is allowed to read.
+priv fn ap_write_policy_retained_and_readings(
+    mut w: std.json.Writer,
+    state: ApiState,
+    tid: wrath.core.ThingId,
+    rec: wrath.core.ThingRecord,
+    actor_id: str,
+    now_ns: i64,
+) {
+    let retained_tags: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for s in rec.schemas_emitted {
+        if ap_schema_is_retained(state, s) && ap_caller_can_read_event_at(state, actor_id, rec.path, s, now_ns) {
+            let _ = retained_tags.insert(wrath.core.schema_name_text(s))
+        }
+    }
+    let readings: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let reading_ts: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>()
+    let ret_keys = state.kernel.retained.keys_cloned()
+    for key in ret_keys {
+        let .Some(ev) = state.kernel.retained.get_cloned(key.clone()) else { continue }
+        if ev.thing_id != tid && key.path.raw != rec.path.raw {
+            continue
+        }
+        let allowed = ap_caller_can_read_event_at(state, actor_id, key.path, key.schema, now_ns)
+            && (key.path.raw == rec.path.raw || ap_caller_can_read_event_at(state, actor_id, rec.path, key.schema, now_ns))
+        if !allowed {
+            continue
+        }
+        let _ = retained_tags.insert(wrath.core.schema_name_text(key.schema))
+        let family = key.schema.name.clone()
+        let replace = match reading_ts.get_cloned(family) {
+            .Some(prev_ts) => ev.timestamp_ns >= prev_ts
+            .None => true
+        }
+        if replace {
+            reading_ts.insert(family.clone(), ev.timestamp_ns)
+            readings.insert(move family, ev.payload_json.clone())
+        }
+    }
+    w.key("retained")
+    w.begin_array()
+    let tags = retained_tags.to_vec_cloned()
+    for tag in tags {
+        w.str(tag)
+    }
+    w.end_array()
+    w.key("readings")
+    w.begin_object()
+    let families = readings.keys_cloned()
+    for fam in families {
+        if readings.get_cloned(fam) is .Some(raw) {
+            ap_write_raw_object_field(mut w, fam, raw)
+        }
+    }
+    w.end_object()
+}
+
+/// Writes the `"policies"` array matching Rust `Vec<DevicePolicy>` for `GET /v1/devices?policy=true`.
+priv fn ap_write_device_policies(
+    mut w: std.json.Writer,
+    state: ApiState,
+    paths: Vec<str>,
+    actor_id: str,
+    taint: wrath.core.Taint,
+    now_ns: i64,
+) {
+    w.key("policies")
+    w.begin_array()
+    for path_raw in paths {
+        let tp = wrath.core.ThingPath { raw: path_raw.clone() }
+        let .Some(tid) = state.kernel.paths.by_path.get_cloned(tp) else { continue }
+        let .Some(rec) = state.kernel.paths.by_id.get_cloned(tid) else { continue }
+        let (hazard, _protected) = ap_resolve_thing_hazard(state, tid)
+        w.begin_object()
+        w.field_str("id", wrath.core.uuid_to_canonical(tid.id))
+        w.field_str("hazard", hazard)
+        w.field_null("active_override")
+        w.key("commands")
+        w.begin_array()
+        for s in rec.schemas_accepted {
+            if !ap_caller_can_read_event_at(state, actor_id, rec.path, s, now_ns) {
+                continue
+            }
+            let tag = wrath.core.schema_name_text(s)
+            w.begin_object()
+            w.field_str("schema", tag)
+            w.key("plan")
+            ap_write_actuation_plan(mut w, state, tid, rec.path, s, false, actor_id, taint, now_ns)
+            w.end_object()
+        }
+        w.end_array()
+        ap_write_policy_retained_and_readings(mut w, state, tid, rec, actor_id, now_ns)
+        w.end_object()
+    }
+    w.end_array()
+}

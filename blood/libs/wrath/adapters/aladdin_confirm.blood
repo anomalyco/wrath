@@ -1,0 +1,193 @@
+namespace wrath.adapters
+
+/// Computes an absolute request deadline in nanoseconds, saturating at std.i64.MAX; 0 means unbounded.
+priv fn aal_compute_deadline_ns(now_ns: i64, deadline_ms: u64) -> Option<i64> {
+    if deadline_ms == 0u64 { return Option<i64>.None }
+    let delta_ns: u64 = aal_sat_mul_u64(deadline_ms, 1000000u64)
+    let headroom: u64 = if now_ns >= 0i64 {
+        (std.i64.MAX - now_ns).to_u64()
+    } else if now_ns == std.i64.MIN {
+        std.u64.MAX
+    } else {
+        (0i64 - now_ns).to_u64() + std.i64.MAX.to_u64()
+    }
+    if delta_ns >= headroom {
+        return Option<i64>.Some(std.i64.MAX)
+    }
+    if now_ns >= 0i64 {
+        Option<i64>.Some(now_ns + delta_ns.to_i64())
+    } else if now_ns == std.i64.MIN {
+        if delta_ns <= std.i64.MAX.to_u64() {
+            Option<i64>.Some(now_ns + delta_ns.to_i64())
+        } else {
+            Option<i64>.Some((delta_ns - 9223372036854775808u64).to_i64())
+        }
+    } else {
+        let neg_part: u64 = (0i64 - now_ns).to_u64()
+        if delta_ns >= neg_part {
+            Option<i64>.Some((delta_ns - neg_part).to_i64())
+        } else {
+            Option<i64>.Some(0i64 - (neg_part - delta_ns).to_i64())
+        }
+    }
+}
+
+/// Returns remaining confirmation budget in milliseconds (at least 1 when live), or None once expired.
+priv fn aal_confirm_remaining_ms(extra: AalExtraState, now_ns: i64) -> Option<u64> {
+    let elapsed_ms: u64 = aal_elapsed_ms(extra.pending_started_ns, now_ns)
+    let timeout_ms: u64 = aal_sat_mul_u64(extra.confirm_timeout_secs, 1000u64)
+    if elapsed_ms > timeout_ms { return Option<u64>.None }
+    let raw_plan_left: u64 = timeout_ms - elapsed_ms
+    let plan_left_ms: u64 = if raw_plan_left == 0u64 { 1u64 } else { raw_plan_left }
+    if extra.pending_deadline_ns is .Some(dl) {
+        let .Some(req_left_ms) = wrath.sdk.remaining_deadline_ms(dl, now_ns) else {
+            return Option<u64>.None
+        }
+        if req_left_ms < plan_left_ms {
+            return Option<u64>.Some(req_left_ms)
+        }
+    }
+    Option<u64>.Some(plan_left_ms)
+}
+
+/// Returns true once either the confirmation window or the request deadline has elapsed.
+priv fn aal_is_confirm_expired(extra: AalExtraState, now_ns: i64) -> bool {
+    aal_confirm_remaining_ms(extra, now_ns) is .None
+}
+
+/// Returns the next confirm poll delay, capped to the remaining confirmation and request budget.
+priv fn aal_confirm_delay_ms(extra: AalExtraState, now_ns: i64) -> u64 {
+    let base: u64 = extra.confirm_poll_interval_ms
+    match aal_confirm_remaining_ms(extra, now_ns) {
+        .Some(left_ms) => if left_ms < base { left_ms } else { base }
+        .None => 1u64
+    }
+}
+
+/// Builds a GET /devices confirmation request with its timeout clamped to the remaining budget.
+priv fn aal_build_confirm_req(state: AladdinState, extra: AalExtraState, now_ns: i64) -> AdapterHttpReq {
+    let req: AdapterHttpReq = aal_build_poll_req(state.api_host, extra.api_base_path, extra.auth_ref, extra.api_key_ref)
+    if aal_confirm_remaining_ms(extra, now_ns) is .Some(left_ms) {
+        req.timeout_ms = wrath.sdk.effective_deadline_ms(left_ms, req.timeout_ms)
+    }
+    req
+}
+
+/// Encodes a JSON response payload for command outcomes without echoing raw vendor bodies.
+priv fn aal_err_respond_json(code: str, fault_opt: Option<str>, status_opt: Option<u16>, poll_only_opt: Option<bool>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("code", code)
+    w.field_str("error", code)
+    if fault_opt is .Some(f) { w.field_str("fault", f) }
+    if status_opt is .Some(st) { w.field_u64("status", st.to_u64()) }
+    if poll_only_opt is .Some(po) { w.field_bool("poll_only", po) }
+    w.field_bool("confirmed", false)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a confirmed cover state response JSON payload.
+priv fn aal_ok_respond_json(state_word: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", state_word)
+    w.field_bool("confirmed", true)
+    w.end_object()
+    w.finish()
+}
+
+/// Clears any pending command tracking fields on `state` and `extra`.
+priv fn aal_clear_pending(mut state: AladdinState, mut extra: AalExtraState) {
+    state.pending_corr_id = Option<str>.None
+    state.pending_door_id = Option<str>.None
+    state.pending_poll_only = false
+    extra.pending_target = Option<AalAction>.None
+    extra.pending_started_ns = 0i64
+    extra.pending_deadline_ns = Option<i64>.None
+    extra.pending_rejected = false
+}
+
+/// Clears an active pending command and responds with `confirmation_timeout`; returns true if one was active.
+priv fn aal_fail_unconfirmed(
+    mut state: AladdinState,
+    mut extra: AalExtraState,
+    status_opt: Option<u16>,
+    mut effects: Vec<AdapterEffect>,
+) -> bool {
+    let corr_id: str = match state.pending_corr_id {
+        .Some(s) => s.clone()
+        .None => return false
+    }
+    let was_poll_only: bool = state.pending_poll_only
+    aal_clear_pending(mut state, mut extra)
+    effects.push(AdapterEffect.Respond {
+        correlation_id: move corr_id
+        ok: false
+        payload_json: aal_err_respond_json(
+            "confirmation_timeout",
+            Option<str>.None,
+            status_opt,
+            .Some(was_poll_only),
+        )
+    })
+    true
+}
+
+/// Fails and clears a pending command if its confirmation window or request deadline has elapsed.
+priv fn aal_fail_if_timed_out(
+    mut state: AladdinState,
+    mut extra: AalExtraState,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) -> bool {
+    if state.pending_corr_id is .None { return false }
+    if !aal_is_confirm_expired(extra, now_ns) { return false }
+    aal_fail_unconfirmed(mut state, mut extra, Option<u16>.None, mut effects)
+}
+
+/// Re-arms Aladdin's `confirm` timer after a transient confirmation-poll transport failure,
+/// or clears and fails the pending command with `confirmation_timeout` if its budget has elapsed.
+pub fn aladdin_rearm_confirm_after_error(state_json: str, now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: AladdinState = try {
+        std.json.decode<AladdinState>(state_json)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.InvalidState { detail: "state_json is not a valid AladdinState" }
+    }
+    let extra: AalExtraState = aal_decode_extra_state(state_json)?
+    let effects: Vec<AdapterEffect> = []
+    if state.pending_corr_id is .Some(_) {
+        if !aal_fail_if_timed_out(mut state, mut extra, now_ns, mut effects) {
+            effects.push(AdapterEffect.ScheduleTimer {
+                timer_id: AAL_TIMER_CONFIRM
+                delay_ms: aal_confirm_delay_ms(extra, now_ns)
+            })
+        }
+    }
+    AdapterOutput {
+        state_json: aal_encode_state(state, extra)
+        effects: move effects
+    }
+}
+
+/// Validates and decodes a 2xx GET /devices poll body for the configured auth mode.
+priv fn aal_decode_poll_body(body: Vec<u8>, auth_mode: str) -> AalPollDecode fails { AdapterError } {
+    if body.len() > AAL_MAX_BODY_BYTES {
+        fail AdapterError.ProtocolError { detail: "poll response exceeds size limit" }
+    }
+    let body_view: [u8] = body.view_of()
+    let doc: std.json.Value = try {
+        std.json.decode_value_bytes(body_view, std.json.MAX_DEPTH)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.ProtocolError { detail: "poll response is not valid JSON" }
+    }
+    if !(doc is std.json.Value.Object { .. }) {
+        fail AdapterError.ProtocolError { detail: "poll response must be a JSON object" }
+    }
+    if auth_mode == AAL_MODE_OAUTH2 {
+        aal_decode_oauth2_poll(doc)?
+    } else {
+        aal_decode_mobile_poll(doc)?
+    }
+}

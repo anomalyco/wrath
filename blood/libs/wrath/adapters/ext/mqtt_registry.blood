@@ -1,0 +1,706 @@
+namespace wrath.adapters.ext
+
+/// Staged MQTT discovery replacement awaiting durable hub persistence acknowledgment.
+@derive(std.Json)
+priv struct EmqtPendingReplacement {
+    path: str
+    topic_key: str
+    entity: EmqtEntity
+    after_evict: bool = false
+}
+
+priv fn emqt_pending_take(mut st: EmqtState, path: str) -> Option<EmqtPendingReplacement> {
+    let kept: Vec<EmqtPendingReplacement> = Vec.with_capacity<EmqtPendingReplacement>(st.pending_replacements.len())
+    let found: Option<EmqtPendingReplacement> = Option<EmqtPendingReplacement>.None
+    for i in 0u64..st.pending_replacements.len() {
+        if (found is .None) && st.pending_replacements[i].path == path {
+            found = Option<EmqtPendingReplacement>.Some(st.pending_replacements[i].clone())
+        } else if st.pending_replacements[i].path != path {
+            kept.push(st.pending_replacements[i].clone())
+        }
+    }
+    st.pending_replacements = move kept
+    found
+}
+
+priv fn emqt_pending_set(mut st: EmqtState, move entry: EmqtPendingReplacement) {
+    let path: str = entry.path.clone()
+    let next: Vec<EmqtPendingReplacement> = Vec.with_capacity<EmqtPendingReplacement>(st.pending_replacements.len() + 1u64)
+    let placed: bool = false
+    for i in 0u64..st.pending_replacements.len() {
+        if st.pending_replacements[i].path == path {
+            if !placed {
+                next.push(entry.clone())
+                placed = true
+            }
+        } else {
+            next.push(st.pending_replacements[i].clone())
+        }
+    }
+    if !placed {
+        next.push(move entry)
+    }
+    st.pending_replacements = move next
+}
+
+priv fn emqt_pending_remove(mut st: EmqtState, path: str) {
+    let _ = emqt_pending_take(mut st, path)
+}
+
+priv fn emqt_pending_remove_non_evict(mut st: EmqtState, path: str) {
+    let kept: Vec<EmqtPendingReplacement> = Vec.with_capacity<EmqtPendingReplacement>(st.pending_replacements.len())
+    for i in 0u64..st.pending_replacements.len() {
+        if st.pending_replacements[i].path != path || st.pending_replacements[i].after_evict {
+            kept.push(st.pending_replacements[i].clone())
+        }
+    }
+    st.pending_replacements = move kept
+}
+
+priv fn emqt_pending_remove_by_topic_key(mut st: EmqtState, topic_key: str) {
+    let kept: Vec<EmqtPendingReplacement> = Vec.with_capacity<EmqtPendingReplacement>(st.pending_replacements.len())
+    for i in 0u64..st.pending_replacements.len() {
+        if st.pending_replacements[i].topic_key != topic_key {
+            kept.push(st.pending_replacements[i].clone())
+        }
+    }
+    st.pending_replacements = move kept
+}
+
+priv fn emqt_alloc_gen(mut st: EmqtState) -> u64 {
+    let g: u64 = if st.next_identity_gen > 0u64 { st.next_identity_gen } else { 1u64 }
+    st.next_identity_gen = std.u64.saturating_add(g, 1u64)
+    g
+}
+
+priv fn emqt_slot_get(st: EmqtState, path: str) -> MqttSlotState {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].path == path {
+            return st.slots[i].state.clone()
+        }
+    }
+    MqttSlotState.Vacant
+}
+
+priv fn emqt_slot_set(mut st: EmqtState, path: str, move state: MqttSlotState) {
+    let next: Vec<MqttSlotEntry> = Vec.with_capacity<MqttSlotEntry>(st.slots.len() + 1u64)
+    let is_vacant: bool = state is MqttSlotState.Vacant
+    let placed: bool = false
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].path == path {
+            if !is_vacant && !placed {
+                next.push(MqttSlotEntry { path: path.clone(), state: state.clone() })
+                placed = true
+            }
+        } else {
+            next.push(st.slots[i].clone())
+        }
+    }
+    if !is_vacant && !placed {
+        next.push(MqttSlotEntry { path: path.clone(), state: move state })
+    }
+    st.slots = move next
+}
+
+priv fn emqt_retired_remove(mut st: EmqtState, path: str) {
+    let kept: Vec<str> = Vec.with_capacity<str>(st.retired_order.len())
+    for i in 0u64..st.retired_order.len() {
+        if st.retired_order[i] != path {
+            kept.push(st.retired_order[i].clone())
+        }
+    }
+    st.retired_order = move kept
+}
+
+priv fn emqt_apply_slot(mut st: EmqtState, path: str, event: MqttSlotEvent) -> Option<MqttSlotDelta> {
+    let cur: MqttSlotState = emqt_slot_get(st, path)
+    let out: MqttSlotOutcome = mqtt_slot_step(cur, event)
+    match move out {
+        MqttSlotOutcome.Applied { next, delta } => {
+            emqt_slot_set(mut st, path, move next)
+            match delta {
+                MqttSlotDelta.Installed { was_tombstone, .. } => {
+                    if was_tombstone {
+                        emqt_retired_remove(mut st, path)
+                    }
+                }
+                MqttSlotDelta.Deactivated { .. } => {
+                    emqt_retired_remove(mut st, path)
+                    st.retired_order.push(path.clone())
+                }
+                MqttSlotDelta.Evicted => {
+                    emqt_retired_remove(mut st, path)
+                }
+                MqttSlotDelta.None | MqttSlotDelta.Refreshed { .. } => ()
+            }
+            Option<MqttSlotDelta>.Some(move delta)
+        }
+        MqttSlotOutcome.Rejected { .. } => Option<MqttSlotDelta>.None
+    }
+}
+
+priv fn emqt_find_active_by_topic_key(st: EmqtState, topic_key: str) -> Option<(str, MqttActiveSlot)> {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].state is MqttSlotState.Active { binding } {
+            if binding.topic_key == topic_key {
+                return Option<(str, MqttActiveSlot)>.Some((st.slots[i].path.clone(), binding.clone()))
+            }
+        }
+    }
+    Option<(str, MqttActiveSlot)>.None
+}
+
+priv fn emqt_find_active_by_uid(st: EmqtState, uid: str) -> Option<(str, MqttActiveSlot)> {
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].state is MqttSlotState.Active { binding } {
+            if binding.unique_id == uid {
+                return Option<(str, MqttActiveSlot)>.Some((st.slots[i].path.clone(), binding.clone()))
+            }
+        }
+    }
+    Option<(str, MqttActiveSlot)>.None
+}
+
+priv fn emqt_sync_active_slot_schemas(mut st: EmqtState) {
+    for i in 0u64..st.entities.len() {
+        let e: EmqtEntity = st.entities[i].clone()
+        if emqt_slot_get(st, e.path) is MqttSlotState.Active { binding } {
+            if binding.unique_id == e.unique_id
+                && (!em_strs_eq(binding.emitted, e.emitted) || !em_strs_eq(binding.accepted, e.accepted))
+            {
+                let _ = emqt_apply_slot(mut st, e.path, MqttSlotEvent.CommitRefresh {
+                    unique_id: e.unique_id.clone()
+                    identity_gen: binding.identity_gen
+                    emitted: e.emitted.clone()
+                    accepted: e.accepted.clone()
+                })
+            }
+        }
+    }
+}
+
+/// Emits `EvictDevice` for the oldest tombstones exceeding `max(1, st.max_retired_paths)`.
+/// Tombstones remain tracked in `st.slots` and `st.retired_order` until `emqt_confirm_evicted`
+/// acknowledges durable deletion (fail-closed per ADR 0024).
+priv fn emqt_request_excess_evictions(
+    mut st: EmqtState,
+    mut fx: Vec<wrath.adapters.AdapterEffect>,
+) {
+    let cap: u64 = if st.max_retired_paths > 0u64 { st.max_retired_paths } else { 1u64 }
+    let pruned: Vec<str> = Vec.with_capacity<str>(st.retired_order.len())
+    for i in 0u64..st.retired_order.len() {
+        let p: str = st.retired_order[i].clone()
+        let cur: MqttSlotState = emqt_slot_get(st, p)
+        if cur is MqttSlotState.Retired { .. }
+            || cur is MqttSlotState.Rotated { .. }
+            || cur is MqttSlotState.Unmounted { .. }
+        {
+            pruned.push(move p)
+        }
+    }
+    st.retired_order = move pruned
+    if st.retired_order.len() <= cap {
+        return
+    }
+    let excess: u64 = st.retired_order.len() - cap
+    for i in 0u64..excess {
+        fx.push(wrath.adapters.AdapterEffect.EvictDevice { path: st.retired_order[i].clone() })
+    }
+}
+
+/// Acknowledges that `wrathd` durably evicted `path` (ADR 0024), transitioning a retired,
+/// rotated, or unmounted tombstone to `Vacant`. Active slots are never evicted.
+pub fn emqt_confirm_evicted(state_json: str, path: str) -> str fails { wrath.adapters.AdapterError } {
+    let st: EmqtState = emqt_decode_state(state_json)?
+    let cur: MqttSlotState = emqt_slot_get(st, path)
+    match cur {
+        MqttSlotState.Retired { .. } | MqttSlotState.Rotated { .. } => {
+            if emqt_apply_slot(mut st, path, MqttSlotEvent.UnmountedOnRefreshFailure) is .Some(_) {
+                let _ = emqt_apply_slot(mut st, path, MqttSlotEvent.EvictForgotten)
+            }
+        }
+        MqttSlotState.Unmounted { .. } => {
+            let _ = emqt_apply_slot(mut st, path, MqttSlotEvent.EvictForgotten)
+        }
+        MqttSlotState.Vacant | MqttSlotState.Active { .. } => {
+            emqt_retired_remove(mut st, path)
+        }
+    }
+    emqt_pending_remove_non_evict(mut st, path)
+    std.json.encode(st)
+}
+
+/// Acknowledges that `wrathd` durably committed a staged replacement at `path` (either
+/// `ReplaceHardwareSchemas` for a retired/rotated slot, or `MountDevice` after an acknowledged
+/// `EvictDevice` for an unmounted slot). Activates the staged binding, releases its tombstone,
+/// and returns follow-up effects (`name@1`, `MqttSubscribe`, and any critical topic-strip remounts).
+pub fn emqt_confirm_replaced(
+    state_json: str,
+    path: str,
+) -> wrath.adapters.AdapterOutput fails { wrath.adapters.AdapterError } {
+    let st: EmqtState = emqt_decode_state(state_json)?
+    let fx: Vec<wrath.adapters.AdapterEffect> = []
+    let .Some(pending) = emqt_pending_take(mut st, path) else {
+        return wrath.adapters.AdapterOutput { state_json: state_json.clone(), effects: move fx }
+    }
+    let EmqtPendingReplacement { path: _p, topic_key, entity: ent, after_evict } = move pending
+    let cur: MqttSlotState = emqt_slot_get(st, path)
+    if after_evict && (cur is MqttSlotState.Unmounted { .. }) {
+        emqt_pending_set(mut st, EmqtPendingReplacement {
+            path: path.clone()
+            topic_key: move topic_key
+            entity: move ent
+            after_evict: true
+        })
+        return wrath.adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+    }
+    if emqt_find_active_by_uid(st, ent.unique_id) is .Some(_)
+        || emqt_find_active_by_topic_key(st, topic_key) is .Some(_)
+    {
+        fx.push(wrath.adapters.AdapterEffect.Log {
+            level: "warn"
+            message: "mqtt discovery dropped staged replacement at '$path' for '${ent.unique_id}' due to active conflict"
+        })
+        return wrath.adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+    }
+    let slot_gen: u64 = 0u64
+    if after_evict {
+        if !(cur is MqttSlotState.Vacant) {
+            return wrath.adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+        }
+        slot_gen = emqt_alloc_gen(mut st)
+    } else {
+        if !(cur is MqttSlotState.Retired { .. }) && !(cur is MqttSlotState.Rotated { .. }) {
+            return wrath.adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+        }
+        slot_gen = emqt_alloc_gen(mut st)
+        if emqt_apply_slot(mut st, path, MqttSlotEvent.HardwareReplaced { new_gen: slot_gen }) is .None {
+            return wrath.adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+        }
+    }
+    let is_crit: bool = emqt_entity_is_critical(ent)
+    let active = MqttActiveSlot {
+        unique_id: ent.unique_id.clone()
+        topic_key: move topic_key
+        identity_gen: slot_gen
+        is_critical: is_crit
+        emitted: ent.emitted.clone()
+        accepted: ent.accepted.clone()
+    }
+    if emqt_apply_slot(mut st, path, MqttSlotEvent.CommitMount { binding: move active }) is .None {
+        fx.push(wrath.adapters.AdapterEffect.Log {
+            level: "warn"
+            message: "mqtt discovery rejected staged slot transition at '$path' for '${ent.unique_id}'"
+        })
+        return wrath.adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+    }
+    let reg: wrath.traits.TraitRegistry = wrath.traits.registry_default()
+    if is_crit {
+        emqt_strip_topics_from_non_critical(mut st, mut fx, ent)
+        emqt_sync_active_slot_schemas(mut st)
+    }
+    let disp: str = ent.name.clone()
+    emqt_emit_name(reg, mut fx, path, disp)
+    emqt_subscribe_entity(mut st, mut fx, ent.clone())
+    emqt_upsert_entity(mut st, move ent)
+    wrath.adapters.AdapterOutput { state_json: std.json.encode(st), effects: move fx }
+}
+
+/// Records that `path` was unmounted in the hub after a failed refresh or partial mount so its
+/// tombstone stays tracked as `Unmounted` instead of being lost, and drops any staged replacement.
+pub fn emqt_mark_unmounted(state_json: str, path: str) -> str fails { wrath.adapters.AdapterError } {
+    let st: EmqtState = emqt_decode_state(state_json)?
+    if emqt_apply_slot(mut st, path, MqttSlotEvent.UnmountedOnRefreshFailure) is .Some(delta) {
+        if delta is MqttSlotDelta.Deactivated { binding } {
+            let _ = emqt_remove_entity(mut st, binding.unique_id)
+        }
+    }
+    emqt_pending_remove(mut st, path)
+    std.json.encode(st)
+}
+
+/// Retires an entity on an empty HA MQTT discovery payload, keeping its `Retired` tombstone
+/// and emitting `availability@1` (`down`) plus `EvictDevice` for any excess tombstones.
+priv fn emqt_retire_discovery(
+    reg: wrath.traits.TraitRegistry,
+    mut st: EmqtState,
+    mut fx: Vec<wrath.adapters.AdapterEffect>,
+    topic_key: str,
+    component: str,
+    fallback_id: str,
+) {
+    emqt_pending_remove_by_topic_key(mut st, topic_key)
+    let allow_crit: bool = emqt_is_critical_component(component)
+    if emqt_find_active_by_topic_key(st, topic_key) is .Some(tk_pair) {
+        let (path, binding) = tk_pair
+        if binding.is_critical && !allow_crit {
+            fx.push(wrath.adapters.AdapterEffect.Log {
+                level: "warn"
+                message: "mqtt discovery rejected non-critical removal of critical entity '${binding.unique_id}'"
+            })
+            return
+        }
+        if emqt_apply_slot(mut st, path, MqttSlotEvent.Retire { allow_critical: allow_crit }) is .Some(_) {
+            let _ = emqt_remove_entity(mut st, binding.unique_id)
+            emqt_emit_avail(reg, mut fx, path, "down")
+            emqt_request_excess_evictions(mut st, mut fx)
+        }
+        return
+    }
+    let fallback_uid: str = "${component}:${fallback_id}"
+    let target_uid: str = if emqt_find_by_uid(st, fallback_uid) is .Some(_) {
+        fallback_uid.clone()
+    } else {
+        fallback_id.clone()
+    }
+    let .Some(idx) = emqt_find_by_uid(st, target_uid) else {
+        return
+    }
+    let is_crit: bool = emqt_entity_is_critical(st.entities[idx])
+    if is_crit && !allow_crit {
+        fx.push(wrath.adapters.AdapterEffect.Log {
+            level: "warn"
+            message: "mqtt discovery rejected non-critical removal of critical entity '$target_uid'"
+        })
+        return
+    }
+    if emqt_find_active_by_uid(st, target_uid) is .Some(uid_pair) {
+        let (_p, binding) = uid_pair
+        if binding.topic_key != topic_key {
+            fx.push(wrath.adapters.AdapterEffect.Log {
+                level: "warn"
+                message: "mqtt discovery rejected cross-topic removal of '$target_uid'"
+            })
+            return
+        }
+    }
+    let legacy_path: str = st.entities[idx].path.clone()
+    let legacy_em: Vec<str> = st.entities[idx].emitted.clone()
+    let legacy_ac: Vec<str> = st.entities[idx].accepted.clone()
+    let gen: u64 = emqt_alloc_gen(mut st)
+    let _ = emqt_apply_slot(mut st, legacy_path, MqttSlotEvent.CommitMount {
+        binding: MqttActiveSlot {
+            unique_id: target_uid.clone()
+            topic_key: topic_key.clone()
+            identity_gen: gen
+            is_critical: is_crit
+            emitted: move legacy_em
+            accepted: move legacy_ac
+        }
+    })
+    if emqt_apply_slot(mut st, legacy_path, MqttSlotEvent.Retire { allow_critical: allow_crit }) is .Some(_) {
+        let _ = emqt_remove_entity(mut st, target_uid)
+        emqt_emit_avail(reg, mut fx, legacy_path, "down")
+        emqt_request_excess_evictions(mut st, mut fx)
+    }
+}
+
+priv enum EmqtMountPlan {
+    Reject { message: str }
+    UpdateActive { path: str, identity_gen: u64 }
+    CreateFresh { path: str }
+    RestoreRetired { path: str, identity_gen: u64, schemas_changed: bool }
+    ReplaceRetired { path: str }
+    RestoreUnmounted { path: str, identity_gen: u64 }
+    ReplaceUnmounted { path: str }
+}
+
+priv fn emqt_resolve_retired(
+    mount: MqttRetiredMount,
+    path: str,
+    topic_key: str,
+    uid: str,
+    is_crit: bool,
+    em: Vec<str>,
+    ac: Vec<str>,
+    is_fallback: bool,
+) -> EmqtMountPlan {
+    if mount.tombstone.unique_id == uid {
+        if mount.tombstone.topic_key != topic_key {
+            return EmqtMountPlan.Reject { message: "mqtt discovery rejected retired unique_id takeover for '$uid'" }
+        }
+        if mount.tombstone.was_critical && !is_crit {
+            return EmqtMountPlan.Reject { message: "mqtt discovery rejected non-critical overwrite of critical entity '$uid'" }
+        }
+        let changed: bool = !em_strs_eq(mount.emitted, em) || !em_strs_eq(mount.accepted, ac)
+        EmqtMountPlan.RestoreRetired {
+            path: path.clone()
+            identity_gen: mount.tombstone.identity_gen
+            schemas_changed: changed
+        }
+    } else if is_fallback && mount.tombstone.was_critical && !is_crit {
+        EmqtMountPlan.Reject { message: "mqtt discovery rejected fallback collision with retired critical path '$path'" }
+    } else {
+        EmqtMountPlan.ReplaceRetired { path: path.clone() }
+    }
+}
+
+priv fn emqt_path_held_by_other_entity(st: EmqtState, path: str, uid: str) -> bool {
+    if emqt_find_by_path(st, path) is .Some(idx) {
+        return st.entities[idx].unique_id != uid
+    }
+    false
+}
+
+priv fn emqt_resolve_slot(
+    st: EmqtState,
+    path: str,
+    topic_key: str,
+    uid: str,
+    is_crit: bool,
+    em: Vec<str>,
+    ac: Vec<str>,
+    is_fallback: bool,
+) -> EmqtMountPlan {
+    let cur: MqttSlotState = emqt_slot_get(st, path)
+    match cur {
+        MqttSlotState.Vacant => {
+            if emqt_path_held_by_other_entity(st, path, uid) {
+                if !is_fallback {
+                    let uid_slug: str = emqt_slug(uid, "id")
+                    let fb: str = "${path}-${uid_slug}"
+                    if fb != path {
+                        return emqt_resolve_slot(st, fb, topic_key, uid, is_crit, em, ac, true)
+                    }
+                }
+                return EmqtMountPlan.Reject { message: "mqtt discovery rejected active path collision at '$path' for '$uid'" }
+            }
+            EmqtMountPlan.CreateFresh { path: path.clone() }
+        }
+        MqttSlotState.Active { binding } => {
+            if !is_fallback && binding.unique_id != uid {
+                let uid_slug: str = emqt_slug(uid, "id")
+                let fb: str = "${path}-${uid_slug}"
+                if fb != path {
+                    return emqt_resolve_slot(st, fb, topic_key, uid, is_crit, em, ac, true)
+                }
+            }
+            EmqtMountPlan.Reject { message: "mqtt discovery rejected active path collision at '$path' for '$uid'" }
+        }
+        MqttSlotState.Retired { mount } => emqt_resolve_retired(mount, path, topic_key, uid, is_crit, em, ac, is_fallback)
+        MqttSlotState.Rotated { mount } => emqt_resolve_retired(mount, path, topic_key, uid, is_crit, em, ac, is_fallback)
+        MqttSlotState.Unmounted { tombstone } => {
+            if tombstone.unique_id == uid {
+                if tombstone.topic_key != topic_key {
+                    return EmqtMountPlan.Reject { message: "mqtt discovery rejected retired unique_id takeover for '$uid'" }
+                }
+                if tombstone.was_critical && !is_crit {
+                    return EmqtMountPlan.Reject { message: "mqtt discovery rejected non-critical overwrite of critical entity '$uid'" }
+                }
+                EmqtMountPlan.RestoreUnmounted { path: path.clone(), identity_gen: tombstone.identity_gen }
+            } else if is_fallback && tombstone.was_critical && !is_crit {
+                EmqtMountPlan.Reject { message: "mqtt discovery rejected fallback collision with retired critical path '$path'" }
+            } else {
+                EmqtMountPlan.ReplaceUnmounted { path: path.clone() }
+            }
+        }
+    }
+}
+
+priv fn emqt_plan_discovery(
+    st: EmqtState,
+    topic_key: str,
+    desired_path: str,
+    uid: str,
+    is_crit: bool,
+    em: Vec<str>,
+    ac: Vec<str>,
+) -> EmqtMountPlan {
+    if emqt_find_active_by_topic_key(st, topic_key) is .Some(tk_pair) {
+        let (_p, existing_tk) = tk_pair
+        if existing_tk.unique_id != uid {
+            return EmqtMountPlan.Reject {
+                message: "mqtt discovery rejected identity change on active topic '$topic_key' for '$uid'"
+            }
+        }
+    }
+    if emqt_find_active_by_uid(st, uid) is .Some(uid_pair) {
+        let (active_path, existing_uid) = uid_pair
+        if existing_uid.topic_key != topic_key {
+            return EmqtMountPlan.Reject {
+                message: "mqtt discovery rejected unique_id takeover for '$uid' from '$topic_key'"
+            }
+        }
+        if existing_uid.is_critical && !is_crit {
+            return EmqtMountPlan.Reject {
+                message: "mqtt discovery rejected non-critical overwrite of critical entity '$uid'"
+            }
+        }
+        return EmqtMountPlan.UpdateActive { path: active_path.clone(), identity_gen: existing_uid.identity_gen }
+    }
+    if emqt_find_by_uid(st, uid) is .Some(pi) {
+        return EmqtMountPlan.UpdateActive { path: st.entities[pi].path.clone(), identity_gen: 0u64 }
+    }
+    emqt_resolve_slot(st, desired_path, topic_key, uid, is_crit, em, ac, false)
+}
+
+priv fn emqt_preserve_cached_state(mut ent: EmqtEntity, prev: EmqtEntity) {
+    if em_strs_eq(prev.emitted, ent.emitted) && em_strs_eq(prev.accepted, ent.accepted) {
+        ent.last_mode = prev.last_mode.clone()
+        ent.has_target_c = prev.has_target_c
+        ent.last_target_c = prev.last_target_c
+        ent.has_current_c = prev.has_current_c
+        ent.last_current_c = prev.last_current_c
+        ent.has_cover_pos = prev.has_cover_pos
+        ent.last_cover_pos = prev.last_cover_pos
+    }
+}
+
+/// Commits a parsed HA MQTT discovery entity through the sealed path-slot state machine.
+priv fn emqt_commit_discovery(
+    reg: wrath.traits.TraitRegistry,
+    mut st: EmqtState,
+    mut fx: Vec<wrath.adapters.AdapterEffect>,
+    topic_key: str,
+    move ent_in: EmqtEntity,
+) {
+    let ent: EmqtEntity = move ent_in
+    let is_crit: bool = emqt_entity_is_critical(ent)
+    let plan: EmqtMountPlan = emqt_plan_discovery(st, topic_key, ent.path, ent.unique_id, is_crit, ent.emitted, ent.accepted)
+    let final_path: str = ent.path.clone()
+    let slot_gen: u64 = 0u64
+    let emit_unmount: bool = false
+    let emit_mount: bool = false
+    match move plan {
+        EmqtMountPlan.Reject { message } => {
+            fx.push(wrath.adapters.AdapterEffect.Log { level: "warn", message: move message })
+            return
+        }
+        EmqtMountPlan.UpdateActive { path, identity_gen } => {
+            final_path = move path
+            slot_gen = if identity_gen > 0u64 { identity_gen } else { emqt_alloc_gen(mut st) }
+            if emqt_find_by_uid(st, ent.unique_id) is .Some(pi) {
+                let prev: EmqtEntity = st.entities[pi].clone()
+                if prev.path != final_path || !em_strs_eq(prev.emitted, ent.emitted) || !em_strs_eq(prev.accepted, ent.accepted) {
+                    emit_unmount = true
+                    emit_mount = true
+                } else {
+                    emqt_preserve_cached_state(mut ent, prev)
+                }
+            } else {
+                emit_mount = true
+            }
+        }
+        EmqtMountPlan.CreateFresh { path } => {
+            final_path = move path
+            slot_gen = emqt_alloc_gen(mut st)
+            emit_mount = true
+        }
+        EmqtMountPlan.RestoreRetired { path, identity_gen, schemas_changed } => {
+            final_path = move path
+            slot_gen = identity_gen
+            if schemas_changed {
+                emit_unmount = true
+                emit_mount = true
+            }
+        }
+        EmqtMountPlan.ReplaceRetired { path } => {
+            ent.path = path.clone()
+            fx.push(wrath.adapters.AdapterEffect.ReplaceHardwareSchemas {
+                path: path.clone()
+                schemas_emitted: ent.emitted.clone()
+                schemas_accepted: ent.accepted.clone()
+            })
+            emqt_pending_set(mut st, EmqtPendingReplacement {
+                path: move path
+                topic_key: topic_key.clone()
+                entity: move ent
+                after_evict: false
+            })
+            return
+        }
+        EmqtMountPlan.RestoreUnmounted { path, identity_gen } => {
+            final_path = move path
+            slot_gen = identity_gen
+            emit_mount = true
+        }
+        EmqtMountPlan.ReplaceUnmounted { path } => {
+            ent.path = path.clone()
+            fx.push(wrath.adapters.AdapterEffect.EvictDevice { path: path.clone() })
+            fx.push(wrath.adapters.AdapterEffect.MountDevice {
+                path: path.clone()
+                display_name: ent.name.clone()
+                schemas_emitted: ent.emitted.clone()
+                schemas_accepted: ent.accepted.clone()
+                safety: emqt_safety_for(ent.component)
+            })
+            emqt_pending_set(mut st, EmqtPendingReplacement {
+                path: move path
+                topic_key: topic_key.clone()
+                entity: move ent
+                after_evict: true
+            })
+            return
+        }
+    }
+    let active = MqttActiveSlot {
+        unique_id: ent.unique_id.clone()
+        topic_key: topic_key.clone()
+        identity_gen: slot_gen
+        is_critical: is_crit
+        emitted: ent.emitted.clone()
+        accepted: ent.accepted.clone()
+    }
+    if emqt_apply_slot(mut st, final_path, MqttSlotEvent.CommitMount { binding: move active }) is .None {
+        fx.push(wrath.adapters.AdapterEffect.Log {
+            level: "warn"
+            message: "mqtt discovery rejected slot transition at '$final_path' for '${ent.unique_id}'"
+        })
+        return
+    }
+    emqt_pending_remove(mut st, final_path)
+    ent.path = final_path.clone()
+    if emit_unmount {
+        fx.push(wrath.adapters.AdapterEffect.UnmountDevice { path: final_path.clone() })
+    }
+    if emit_mount {
+        fx.push(wrath.adapters.AdapterEffect.MountDevice {
+            path: final_path.clone()
+            display_name: ent.name.clone()
+            schemas_emitted: ent.emitted.clone()
+            schemas_accepted: ent.accepted.clone()
+            safety: emqt_safety_for(ent.component)
+        })
+    }
+    if is_crit {
+        emqt_strip_topics_from_non_critical(mut st, mut fx, ent)
+        emqt_sync_active_slot_schemas(mut st)
+    }
+    let disp: str = ent.name.clone()
+    emqt_emit_name(reg, mut fx, final_path, disp)
+    emqt_subscribe_entity(mut st, mut fx, ent.clone())
+    emqt_upsert_entity(mut st, move ent)
+}
+
+/// Registers a newly discovered Tasmota entity in `st.slots`, rejecting active-path collisions.
+priv fn emqt_record_tasmota_slot(mut st: EmqtState, ent: EmqtEntity) -> bool {
+    let gen: u64 = emqt_alloc_gen(mut st)
+    let active = MqttActiveSlot {
+        unique_id: ent.unique_id.clone()
+        topic_key: ent.unique_id.clone()
+        identity_gen: gen
+        is_critical: false
+        emitted: ent.emitted.clone()
+        accepted: ent.accepted.clone()
+    }
+    emqt_apply_slot(mut st, ent.path, MqttSlotEvent.CommitMount { binding: move active }) is .Some(_)
+}
+
+/// Returns true iff `tele/<dev>/STATE` or `tele/<dev>/LWT` may update `path`: the slot must be actively
+/// owned by `tasmota:<dev>` (or, for legacy pre-slot state, held by that Tasmota entity).
+priv fn emqt_tasmota_owns_path(st: EmqtState, path: str, dev: str) -> bool {
+    let uid: str = "tasmota:${dev}"
+    match emqt_slot_get(st, path) {
+        MqttSlotState.Active { binding } => binding.unique_id == uid && binding.topic_key == uid
+        MqttSlotState.Vacant => {
+            if emqt_find_by_path(st, path) is .Some(idx) {
+                st.entities[idx].unique_id == uid && st.entities[idx].is_tasmota
+            } else {
+                false
+            }
+        }
+        MqttSlotState.Retired { .. }
+        | MqttSlotState.Rotated { .. }
+        | MqttSlotState.Unmounted { .. } => false
+    }
+}

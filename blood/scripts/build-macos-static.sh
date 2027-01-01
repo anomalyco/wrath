@@ -87,10 +87,10 @@ run_blood() {
 
 run_blood --db "${STORE}" --no-color load .
 run_blood --db "${STORE}" --no-color check --all-errors
-run_blood --db "${STORE}" --no-color --frozen test libs/wrath_hw/src/hw_tests.blood
+run_blood --db "${STORE}" --no-color --frozen test libs/wrath/hw/hw_tests.blood
 run_blood --db "${STORE}" --no-color --frozen build wrathd.main -o "${OUT_DIR}/wrathd"
 run_blood --db "${STORE}" --no-color --frozen build wrath.main -o "${OUT_DIR}/wrath"
-run_blood --db "${STORE}" --no-color --frozen build wrath_mcp_bin.main -o "${OUT_DIR}/wrath-mcp"
+run_blood --db "${STORE}" --no-color --frozen build wrath.mcp.bin.main -o "${OUT_DIR}/wrath-mcp"
 
 for b in wrathd wrath wrath-mcp; do
   bin_path="${OUT_DIR}/${b}"

@@ -1,0 +1,296 @@
+namespace wrath.adapters.ext
+
+/// Default bound on remembered retired MQTT discovery path tombstones (ADR 0024).
+pub const EMQT_DEFAULT_MAX_RETIRED_PATHS: u64 = 2048u64
+
+/// Identity and criticality remembered for a retired or unmounted MQTT discovery path.
+@derive(Eq, Show, std.Json)
+pub struct MqttTombstone {
+    pub unique_id: str
+    pub topic_key: str
+    pub identity_gen: u64
+    pub was_critical: bool
+}
+
+/// A retired MQTT path that remains mounted in the hub with its last registered schemas.
+@derive(Eq, Show, std.Json)
+pub struct MqttRetiredMount {
+    pub tombstone: MqttTombstone
+    pub emitted: Vec<str>
+    pub accepted: Vec<str>
+}
+
+/// Metadata for an actively mounted MQTT discovery path slot.
+@derive(Eq, Show, std.Json)
+pub struct MqttActiveSlot {
+    pub unique_id: str
+    pub topic_key: str
+    pub identity_gen: u64
+    pub is_critical: bool
+    pub emitted: Vec<str>
+    pub accepted: Vec<str>
+}
+
+/// Lifecycle state of a single MQTT discovery path slot.
+@derive(Eq, Show, std.Json)
+pub enum MqttSlotState {
+    Vacant
+    Active { binding: MqttActiveSlot }
+    Retired { mount: MqttRetiredMount }
+    Rotated { mount: MqttRetiredMount }
+    Unmounted { tombstone: MqttTombstone }
+}
+
+/// Serializable `(path, state)` entry stored in `EmqtState.slots`.
+@derive(Eq, Show, std.Json)
+pub struct MqttSlotEntry {
+    pub path: str
+    pub state: MqttSlotState
+}
+
+/// Closed set of lifecycle events for a single MQTT discovery path slot.
+@derive(Eq, Show)
+pub enum MqttSlotEvent {
+    CommitMount { binding: MqttActiveSlot }
+    CommitRefresh { unique_id: str, identity_gen: u64, emitted: Vec<str>, accepted: Vec<str> }
+    HardwareReplaced { new_gen: u64 }
+    RemountedBeforeReplace { identity_gen: u64 }
+    UnmountedOnRefreshFailure
+    Retire { allow_critical: bool }
+    EvictForgotten
+}
+
+/// Index-maintenance delta produced by an accepted `mqtt_slot_step` transition.
+@derive(Eq, Show)
+pub enum MqttSlotDelta {
+    None
+    Installed { had_previous: bool, was_tombstone: bool }
+    Refreshed { unique_id: str, old_gen: u64, new_gen: u64 }
+    Deactivated { binding: MqttActiveSlot }
+    Evicted
+}
+
+/// Reason `mqtt_slot_step` refused a transition (leaving `next` equal to `current`).
+@derive(Copy, Eq, Show)
+pub enum MqttSlotError {
+    ActiveIdentityMismatch
+    CriticalDowngrade
+    TombstoneTopicMismatch
+    RotationRequired
+    RotationIdentityMismatch
+    CriticalRetireDenied
+    InvalidTransition
+}
+
+/// Outcome of `mqtt_slot_step`, always carrying the slot state to store back.
+@derive(Eq, Show)
+pub enum MqttSlotOutcome {
+    Applied { next: MqttSlotState, delta: MqttSlotDelta }
+    Rejected { next: MqttSlotState, error: MqttSlotError }
+}
+
+priv fn emqt_tombstone_from_active(b: MqttActiveSlot) -> MqttTombstone {
+    MqttTombstone {
+        unique_id: b.unique_id.clone()
+        topic_key: b.topic_key.clone()
+        identity_gen: b.identity_gen
+        was_critical: b.is_critical
+    }
+}
+
+priv fn emqt_retired_from_active(b: MqttActiveSlot) -> MqttRetiredMount {
+    MqttRetiredMount {
+        tombstone: emqt_tombstone_from_active(b)
+        emitted: b.emitted.clone()
+        accepted: b.accepted.clone()
+    }
+}
+
+priv fn emqt_check_same_tombstone(t: MqttTombstone, b: MqttActiveSlot) -> Option<MqttSlotError> {
+    if t.topic_key != b.topic_key {
+        return Option<MqttSlotError>.Some(MqttSlotError.TombstoneTopicMismatch)
+    }
+    if t.was_critical && !b.is_critical {
+        return Option<MqttSlotError>.Some(MqttSlotError.CriticalDowngrade)
+    }
+    Option<MqttSlotError>.None
+}
+
+priv fn emqt_slot_reject(current: MqttSlotState, error: MqttSlotError) -> MqttSlotOutcome {
+    MqttSlotOutcome.Rejected { next: current.clone(), error: error }
+}
+
+priv fn emqt_rotate_mount(current: MqttSlotState, mount: MqttRetiredMount, new_gen: u64) -> MqttSlotOutcome {
+    if new_gen == mount.tombstone.identity_gen {
+        return emqt_slot_reject(current, MqttSlotError.RotationIdentityMismatch)
+    }
+    let updated: MqttRetiredMount = mount.clone()
+    updated.tombstone.identity_gen = new_gen
+    MqttSlotOutcome.Applied {
+        next: MqttSlotState.Rotated { mount: move updated }
+        delta: MqttSlotDelta.None
+    }
+}
+
+/// Pure, exhaustive transition function over `(MqttSlotState, MqttSlotEvent)`.
+/// Rejected transitions always return `current` unchanged.
+pub fn mqtt_slot_step(current: MqttSlotState, event: MqttSlotEvent) -> MqttSlotOutcome {
+    match event {
+        MqttSlotEvent.CommitMount { binding } => match current {
+            MqttSlotState.Vacant => MqttSlotOutcome.Applied {
+                next: MqttSlotState.Active { binding: binding.clone() }
+                delta: MqttSlotDelta.Installed { had_previous: false, was_tombstone: false }
+            }
+            MqttSlotState.Active { binding: old } => {
+                if old.unique_id != binding.unique_id || old.topic_key != binding.topic_key {
+                    emqt_slot_reject(current, MqttSlotError.ActiveIdentityMismatch)
+                } else if old.is_critical && !binding.is_critical {
+                    emqt_slot_reject(current, MqttSlotError.CriticalDowngrade)
+                } else {
+                    MqttSlotOutcome.Applied {
+                        next: MqttSlotState.Active { binding: binding.clone() }
+                        delta: MqttSlotDelta.Installed { had_previous: true, was_tombstone: false }
+                    }
+                }
+            }
+            MqttSlotState.Retired { mount } => {
+                if mount.tombstone.unique_id != binding.unique_id {
+                    emqt_slot_reject(current, MqttSlotError.RotationRequired)
+                } else if emqt_check_same_tombstone(mount.tombstone, binding) is .Some(err) {
+                    emqt_slot_reject(current, err)
+                } else {
+                    MqttSlotOutcome.Applied {
+                        next: MqttSlotState.Active { binding: binding.clone() }
+                        delta: MqttSlotDelta.Installed { had_previous: false, was_tombstone: true }
+                    }
+                }
+            }
+            MqttSlotState.Rotated { mount } => {
+                if binding.identity_gen != mount.tombstone.identity_gen {
+                    emqt_slot_reject(current, MqttSlotError.RotationIdentityMismatch)
+                } else if mount.tombstone.unique_id == binding.unique_id {
+                    if emqt_check_same_tombstone(mount.tombstone, binding) is .Some(err) {
+                        emqt_slot_reject(current, err)
+                    } else {
+                        MqttSlotOutcome.Applied {
+                            next: MqttSlotState.Active { binding: binding.clone() }
+                            delta: MqttSlotDelta.Installed { had_previous: false, was_tombstone: true }
+                        }
+                    }
+                } else {
+                    MqttSlotOutcome.Applied {
+                        next: MqttSlotState.Active { binding: binding.clone() }
+                        delta: MqttSlotDelta.Installed { had_previous: false, was_tombstone: true }
+                    }
+                }
+            }
+            MqttSlotState.Unmounted { tombstone } => {
+                if tombstone.unique_id != binding.unique_id {
+                    emqt_slot_reject(current, MqttSlotError.InvalidTransition)
+                } else if emqt_check_same_tombstone(tombstone, binding) is .Some(err) {
+                    emqt_slot_reject(current, err)
+                } else {
+                    MqttSlotOutcome.Applied {
+                        next: MqttSlotState.Active { binding: binding.clone() }
+                        delta: MqttSlotDelta.Installed { had_previous: false, was_tombstone: true }
+                    }
+                }
+            }
+        }
+        MqttSlotEvent.CommitRefresh { unique_id, identity_gen, emitted, accepted } => match current {
+            MqttSlotState.Active { binding } => {
+                if binding.unique_id != unique_id {
+                    emqt_slot_reject(current, MqttSlotError.ActiveIdentityMismatch)
+                } else {
+                    let old_gen: u64 = binding.identity_gen
+                    let updated: MqttActiveSlot = binding.clone()
+                    updated.identity_gen = identity_gen
+                    updated.emitted = emitted.clone()
+                    updated.accepted = accepted.clone()
+                    MqttSlotOutcome.Applied {
+                        next: MqttSlotState.Active { binding: move updated }
+                        delta: MqttSlotDelta.Refreshed {
+                            unique_id: unique_id.clone()
+                            old_gen: old_gen
+                            new_gen: identity_gen
+                        }
+                    }
+                }
+            }
+            MqttSlotState.Vacant
+            | MqttSlotState.Retired { .. }
+            | MqttSlotState.Rotated { .. }
+            | MqttSlotState.Unmounted { .. } => emqt_slot_reject(current, MqttSlotError.InvalidTransition)
+        }
+        MqttSlotEvent.HardwareReplaced { new_gen } => match current {
+            MqttSlotState.Retired { mount } => emqt_rotate_mount(current, mount, new_gen)
+            MqttSlotState.Rotated { mount } => emqt_rotate_mount(current, mount, new_gen)
+            MqttSlotState.Vacant
+            | MqttSlotState.Active { .. }
+            | MqttSlotState.Unmounted { .. } => emqt_slot_reject(current, MqttSlotError.InvalidTransition)
+        }
+        MqttSlotEvent.RemountedBeforeReplace { identity_gen } => match current {
+            MqttSlotState.Unmounted { tombstone } => {
+                let updated: MqttTombstone = tombstone.clone()
+                updated.identity_gen = identity_gen
+                MqttSlotOutcome.Applied {
+                    next: MqttSlotState.Retired {
+                        mount: MqttRetiredMount {
+                            tombstone: move updated
+                            emitted: []
+                            accepted: []
+                        }
+                    }
+                    delta: MqttSlotDelta.None
+                }
+            }
+            MqttSlotState.Vacant
+            | MqttSlotState.Active { .. }
+            | MqttSlotState.Retired { .. }
+            | MqttSlotState.Rotated { .. } => emqt_slot_reject(current, MqttSlotError.InvalidTransition)
+        }
+        MqttSlotEvent.UnmountedOnRefreshFailure => match current {
+            MqttSlotState.Active { binding } => MqttSlotOutcome.Applied {
+                next: MqttSlotState.Unmounted { tombstone: emqt_tombstone_from_active(binding) }
+                delta: MqttSlotDelta.Deactivated { binding: binding.clone() }
+            }
+            MqttSlotState.Retired { mount } => MqttSlotOutcome.Applied {
+                next: MqttSlotState.Unmounted { tombstone: mount.tombstone.clone() }
+                delta: MqttSlotDelta.None
+            }
+            MqttSlotState.Rotated { mount } => MqttSlotOutcome.Applied {
+                next: MqttSlotState.Unmounted { tombstone: mount.tombstone.clone() }
+                delta: MqttSlotDelta.None
+            }
+            MqttSlotState.Vacant | MqttSlotState.Unmounted { .. } => {
+                emqt_slot_reject(current, MqttSlotError.InvalidTransition)
+            }
+        }
+        MqttSlotEvent.Retire { allow_critical } => match current {
+            MqttSlotState.Active { binding } => {
+                if !allow_critical && binding.is_critical {
+                    emqt_slot_reject(current, MqttSlotError.CriticalRetireDenied)
+                } else {
+                    MqttSlotOutcome.Applied {
+                        next: MqttSlotState.Retired { mount: emqt_retired_from_active(binding) }
+                        delta: MqttSlotDelta.Deactivated { binding: binding.clone() }
+                    }
+                }
+            }
+            MqttSlotState.Vacant
+            | MqttSlotState.Retired { .. }
+            | MqttSlotState.Rotated { .. }
+            | MqttSlotState.Unmounted { .. } => emqt_slot_reject(current, MqttSlotError.InvalidTransition)
+        }
+        MqttSlotEvent.EvictForgotten => match current {
+            MqttSlotState.Unmounted { .. } => MqttSlotOutcome.Applied {
+                next: MqttSlotState.Vacant
+                delta: MqttSlotDelta.Evicted
+            }
+            MqttSlotState.Vacant
+            | MqttSlotState.Active { .. }
+            | MqttSlotState.Retired { .. }
+            | MqttSlotState.Rotated { .. } => emqt_slot_reject(current, MqttSlotError.InvalidTransition)
+        }
+    }
+}
