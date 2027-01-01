@@ -4,7 +4,7 @@
 # sqlite3, ssl, and crypto are linked statically.
 #
 # Set IN_CONTAINER=1 (or --in-container) when already running inside a Bookworm container
-# with clang-16, libsqlite3-dev, libssl-dev, binutils, and Blood installed at BLOOD_DIR.
+# with clang-16 (clang-19 on arm64), libsqlite3-dev, libssl-dev, binutils, and Blood installed at BLOOD_DIR.
 set -euo pipefail
 
 IN_CONTAINER="${IN_CONTAINER:-0}"
