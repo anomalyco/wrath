@@ -2,7 +2,7 @@
 
 This directory holds the parallel Blood implementation of `wrathd`, `wrath`, and `wrath-mcp`
 (`workspace.blood`, `libs/`, `apps/{wrath,wrath_mcp,wrathd}`), pinned to `blood-toolchain.txt`
-(`0.0.28`). The Rust hub in `../crates/` remains the default build and release, and both hubs
+(`0.0.30`). The Rust hub in `../crates/` remains the default build and release, and both hubs
 share `../integrations/*/index.js`, `../crates/wrath-plugin-host/src/kit.js`, and
 `../apps/wrath-ui` (see `../docs/decisions/0026-parallel-blood-workspace.md`).
 

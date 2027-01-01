@@ -46,7 +46,12 @@ if [ "$IN_CONTAINER" != "1" ]; then
 fi
 
 BLOOD_DIR="${BLOOD_DIR:-/opt/blood}"
-CLANG_BIN="${CLANG_BIN:-$(command -v clang-16 || command -v clang)}"
+if [ -z "${CLANG_BIN:-}" ]; then
+  case "$ARCH" in
+    aarch64|arm64) CLANG_BIN="$(command -v clang-19 || command -v clang-18 || command -v clang)" ;;
+    *) CLANG_BIN="$(command -v clang-16 || command -v clang)" ;;
+  esac
+fi
 MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "${ARCH}-linux-gnu")"
 STORE="${BLOOD_STORE_DIR:-.blood/store-linux-${VER}}"
 
