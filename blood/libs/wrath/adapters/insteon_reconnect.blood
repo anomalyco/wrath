@@ -1,0 +1,369 @@
+namespace wrath.adapters
+
+/// Consecutive unanswered 0x60 Get IM Info probes tolerated before declaring a serial PLM hung.
+pub const INSTEON_MAX_MISSED_IM_PROBES: u8 = 2u8
+
+/// Extracts and canonicalizes the optional `modem` address from a wrapped `insteon-catalog.json`
+/// object (`{version, modem, devices}`). Returns `""` when absent, invalid, or `00.00.00`.
+priv fn ains_extract_catalog_modem(catalog_opt: Option<std.json.Value>) -> str {
+    let .Some(val) = catalog_opt else {
+        return ""
+    }
+    let has_devices: bool = match (try val.get("devices")) {
+        .Ok { value: dv } => dv is .Object
+        .Err => false
+    }
+    if !has_devices {
+        return ""
+    }
+    let raw: str = match (try val.get("modem")) {
+        .Ok { value: .Str { value: s } } => s
+        _ => return ""
+    }
+    let .Some(parsed) = ains_parse_addr(raw) else {
+        return ""
+    }
+    let canon: str = ains_format_addr(parsed.a0, parsed.a1, parsed.a2)
+    if canon == AINS_ZERO_ADDR {
+        return ""
+    }
+    canon
+}
+
+/// Builds the ordered initial status-poll queue (configured device_paths first, then other non-thermostat devices).
+priv fn ains_build_status_queue(
+    device_addrs: Vec<str>,
+    ignore_addrs: Vec<str>,
+    catalog: Vec<AinsCatalogEntry>,
+    device_paths: Vec<AinsKv>,
+    poll_initial_status: bool,
+) -> Vec<str> {
+    let status_queue: Vec<str> = Vec.new<str>()
+    if !poll_initial_status {
+        return status_queue
+    }
+    for i in 0u64..device_addrs.len() {
+        if !ains_has_addr(ignore_addrs, device_addrs[i])
+            && ains_catalog_devcat(catalog, device_addrs[i]) != AINS_DEVCAT_THERMOSTAT
+            && ains_kv_has(device_paths, device_addrs[i])
+        {
+            status_queue.push(device_addrs[i].clone())
+        }
+    }
+    for i in 0u64..device_addrs.len() {
+        if !ains_has_addr(ignore_addrs, device_addrs[i])
+            && ains_catalog_devcat(catalog, device_addrs[i]) != AINS_DEVCAT_THERMOSTAT
+            && !ains_kv_has(device_paths, device_addrs[i])
+        {
+            status_queue.push(device_addrs[i].clone())
+        }
+    }
+    status_queue
+}
+
+/// Emits `availability@1` (`{"status":"up"}` or `{"status":"down"}`) for one tracked Insteon device.
+priv fn ains_emit_device_availability(state: AinsWireState, addr_canon: str, up: bool, mut effects: Vec<AdapterEffect>) {
+    let payload: str = if up { r#"{"status":"up"}"# } else { r#"{"status":"down"}"# }
+    effects.push(.EmitFact {
+        path: ains_resolve_device_path(state, addr_canon)
+        schema: "availability@1"
+        payload_json: payload
+        untrusted: false
+    })
+}
+
+/// Emits `availability@1` (`{"status":"up"}` or `{"status":"down"}`) for every tracked Insteon device.
+priv fn ains_emit_all_availability(state: AinsWireState, up: bool, mut effects: Vec<AdapterEffect>) {
+    for i in 0u64..state.device_addrs.len() {
+        ains_emit_device_availability(state, state.device_addrs[i], up, mut effects)
+    }
+}
+
+/// Handles a 0x60 Get IM Info ACK, restoring readiness/availability (or resetting stale modem state
+/// when the PLM identity changed) and starting the ALDB walk + status fallback timer when needed.
+priv fn ains_handle_im_info_ack(
+    mut state: AinsWireState,
+    mut lw: wrath.core.LastWord,
+    payload: Vec<u8>,
+    now_ns: i64,
+    mut effects: Vec<AdapterEffect>,
+) {
+    if state.pending_retry_frame.len() >= 2u64 && state.pending_retry_frame[1u64] == AINS_CMD_GET_IM_INFO {
+        state.pending_retry_frame = Vec.new<u8>()
+    }
+    state.retries_left = AINS_MAX_NAK_RETRIES
+    state.im_probe_pending = false
+    state.missed_im_probes = 0u8
+    state.mounted = true
+    let was_ready: bool = state.im_ready
+    let was_disconnected: bool = state.disconnected
+    if !was_ready {
+        state.im_ready = true
+        lw = wrath.core.last_word_new()
+    }
+    state.disconnected = false
+    let modem_addr: str = ains_format_addr(
+        payload[0u64],
+        payload[1u64],
+        payload[2u64],
+    )
+    let modem_changed: bool = state.modem_addr.len() > 0u64 && state.modem_addr != modem_addr
+    if modem_changed {
+        let prev_modem: str = state.modem_addr.clone()
+        effects.push(.Log {
+            level: "warn"
+            message: "Insteon PLM identity changed ($prev_modem -> $modem_addr); clearing stale modem state and re-walking ALDB"
+        })
+        if !was_disconnected {
+            ains_emit_all_availability(state, false, mut effects)
+        }
+        state.device_addrs = Vec.new<str>()
+        state.catalog = Vec.new<AinsCatalogEntry>()
+        state.catalog_dirty = true
+        state.id_request_queue = Vec.new<str>()
+        state.pending_id_addr = ""
+        state.status_queue = Vec.new<str>()
+        state.status_retry_queue = Vec.new<str>()
+        state.status_retried = false
+        state.pending_status_addr = ""
+        state.aldb_done = false
+        state.aldb_walk_started = false
+        state.aldb_active = false
+        state.aldb_count = 0u64
+        state.aldb_deadline_ns = 0u64
+        state.aldb_filter_strict = false
+        lw = wrath.core.last_word_new()
+    }
+    state.modem_addr = modem_addr.clone()
+    effects.push(.Log {
+        level: "info"
+        message: "Insteon PLM ready: $modem_addr"
+    })
+    if !modem_changed && (!was_ready || was_disconnected) {
+        ains_emit_all_availability(state, true, mut effects)
+    }
+    if !was_ready || was_disconnected {
+        effects.push(.ScheduleTimer {
+            timer_id: AINS_POLL_TIMER_ID
+            delay_ms: AINS_POLL_INTERVAL_MS
+        })
+    }
+    if !state.aldb_done && !state.aldb_walk_started {
+        state.aldb_count = 0u64
+        state.aldb_active = true
+        state.aldb_walk_started = true
+        state.aldb_deadline_ns = ains_add_ns(now_ns, AINS_STATUS_FALLBACK_NS)
+        effects.push(ains_tx_effect(state, ains_short_cmd(AINS_CMD_GET_FIRST_LINK)))
+        if state.status_queue.len() > 0u64 {
+            effects.push(.ScheduleTimer {
+                timer_id: AINS_STATUS_TIMER_ID
+                delay_ms: AINS_STATUS_FALLBACK_MS
+            })
+        }
+    }
+}
+
+/// Applies the serial-disconnected transition in place (idempotent on `availability@1: down`).
+priv fn ains_apply_serial_disconnected(mut state: AinsWireState, reason: str, mut effects: Vec<AdapterEffect>) {
+    state.rx_buf = Vec.new<u8>()
+    state.pending_retry_frame = Vec.new<u8>()
+    state.retries_left = AINS_MAX_NAK_RETRIES
+    state.im_ready = false
+    state.im_probe_pending = false
+    state.missed_im_probes = 0u8
+    state.aldb_active = false
+    state.aldb_walk_started = false
+    state.aldb_done = false
+    state.aldb_count = 0u64
+    state.aldb_deadline_ns = 0u64
+    state.pending_status_addr = ""
+    state.pending_id_addr = ""
+    state.status_queue = Vec.new<str>()
+    state.status_retry_queue = Vec.new<str>()
+    state.status_retried = false
+
+    let err_msg: str = if reason.len() > 0u64 {
+        "Insteon PLM serial disconnected: $reason"
+    } else {
+        "Insteon PLM serial disconnected"
+    }
+    for i in 0u64..state.pending_cmds.len() {
+        effects.push(.Respond {
+            correlation_id: state.pending_cmds[i].corr_id.clone()
+            ok: false
+            payload_json: ains_encode_error_json("disconnected", err_msg)
+        })
+    }
+    state.pending_cmds = Vec.new<AinsPendingCmd>()
+    state.therm_followups = Vec.new<AinsThermFollowup>()
+
+    if !state.disconnected {
+        state.disconnected = true
+        ains_emit_all_availability(state, false, mut effects)
+    }
+}
+
+/// Handles a named `insteon-poll` heartbeat tick, detecting consecutive unanswered 0x60 probes
+/// while `im_ready` in serial mode and transitioning to disconnected once bounded misses hit.
+priv fn ains_handle_poll_tick(mut state: AinsWireState, mut effects: Vec<AdapterEffect>) {
+    effects.push(.ScheduleTimer {
+        timer_id: AINS_POLL_TIMER_ID
+        delay_ms: AINS_POLL_INTERVAL_MS
+    })
+    if !state.mounted {
+        return
+    }
+    if state.transport_mode == "serial" {
+        if state.disconnected {
+            return
+        }
+        if state.im_ready && state.im_probe_pending {
+            state.missed_im_probes = if state.missed_im_probes < 255u8 {
+                state.missed_im_probes + 1u8
+            } else {
+                255u8
+            }
+            if state.missed_im_probes >= INSTEON_MAX_MISSED_IM_PROBES {
+                ains_apply_serial_disconnected(mut state, "PLM stopped answering 0x60 heartbeat probes", mut effects)
+                return
+            }
+        }
+        state.retries_left = AINS_MAX_NAK_RETRIES
+        state.im_probe_pending = true
+        effects.push(ains_tx_effect(state, ains_short_cmd(AINS_CMD_GET_IM_INFO)))
+        return
+    }
+    state.retries_left = AINS_MAX_NAK_RETRIES
+    effects.push(ains_tx_effect(state, ains_short_cmd(AINS_CMD_GET_IM_INFO)))
+}
+
+/// Immediately fails an inbound command while the serial PLM is disconnected or awaiting 0x60 ACK.
+priv fn ains_reject_disconnected_cmd(state: AinsWireState, correlation_id: str) -> AdapterOutput {
+    let msg: str = if state.disconnected {
+        "Insteon PLM serial port is disconnected"
+    } else {
+        "Insteon PLM is not ready (awaiting 0x60 response)"
+    }
+    let effects: Vec<AdapterEffect> = [
+        .Respond {
+            correlation_id: correlation_id.clone()
+            ok: false
+            payload_json: ains_encode_error_json("disconnected", msg)
+        },
+    ]
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: move effects
+    }
+}
+
+/// Returns true iff the serialized Insteon adapter state uses `transport_mode == "serial"`.
+pub fn insteon_is_serial_mode(state_json: str) -> bool fails { AdapterError } {
+    let state: AinsWireState = ains_decode_state(state_json)?
+    state.transport_mode == "serial"
+}
+
+/// Returns the configured `port_id` from serialized Insteon adapter state, or empty string if unreadable.
+pub fn insteon_serial_port_id(state_json: str) -> str {
+    match (try ains_decode_state(state_json)) {
+        .Ok { value: state } => state.port_id
+        .Err => ""
+    }
+}
+
+/// Returns true iff the PLM has answered 0x60 Get IM Info and is not currently disconnected.
+pub fn insteon_is_im_ready(state_json: str) -> bool fails { AdapterError } {
+    let state: AinsWireState = ains_decode_state(state_json)?
+    state.im_ready && !state.disconnected
+}
+
+/// Returns true iff the serial PLM is currently marked disconnected.
+pub fn insteon_is_disconnected(state_json: str) -> bool fails { AdapterError } {
+    let state: AinsWireState = ains_decode_state(state_json)?
+    state.disconnected
+}
+
+/// Increments the unanswered 0x60 probe counter while awaiting handshake on an open serial fd.
+/// Returns `(updated_state_json, exhausted)` where `exhausted` is true once
+/// `INSTEON_MAX_MISSED_IM_PROBES` consecutive probes have gone unanswered.
+pub fn insteon_note_im_probe_timeout(state_json: str) -> (str, bool) fails { AdapterError } {
+    let state: AinsWireState = ains_decode_state(state_json)?
+    if state.transport_mode != "serial" {
+        return (state_json.clone(), false)
+    }
+    state.missed_im_probes = if state.missed_im_probes < 255u8 {
+        state.missed_im_probes + 1u8
+    } else {
+        255u8
+    }
+    let exhausted: bool = state.missed_im_probes >= INSTEON_MAX_MISSED_IM_PROBES
+    if !exhausted {
+        state.im_probe_pending = true
+    }
+    (std.json.encode(state), exhausted)
+}
+
+/// Transitions a serial-mode Insteon adapter to disconnected: clears RX/handshake/ALDB in-flight state,
+/// fails all pending commands, and emits `availability@1: {"status":"down"}` once on transition.
+/// Preserves mounted devices, paths, names, and catalog; no-op in `tcp` transport mode.
+pub fn insteon_on_serial_disconnected(state_json: str, reason: str) -> AdapterOutput fails { AdapterError } {
+    let state: AinsWireState = ains_decode_state(state_json)?
+    if state.transport_mode != "serial" {
+        return AdapterOutput {
+            state_json: state_json.clone()
+            effects: Vec.new<AdapterEffect>()
+        }
+    }
+    let effects: Vec<AdapterEffect> = Vec.new<AdapterEffect>()
+    ains_apply_serial_disconnected(mut state, reason, mut effects)
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: move effects
+    }
+}
+
+/// Resets PLM handshake/discovery state after reopening a serial port and emits a 0x60 Get IM Info probe.
+/// Leaves `disconnected` set (and devices `down`) and defers the ALDB walk / 15s status fallback timer
+/// until the PLM answers with a 0x60 ACK. No-op in `tcp` transport mode.
+pub fn insteon_on_serial_reconnected(state_json: str, _now_ns: i64) -> AdapterOutput fails { AdapterError } {
+    let state: AinsWireState = ains_decode_state(state_json)?
+    if state.transport_mode != "serial" {
+        return AdapterOutput {
+            state_json: state_json.clone()
+            effects: Vec.new<AdapterEffect>()
+        }
+    }
+    state.rx_buf = Vec.new<u8>()
+    state.pending_retry_frame = Vec.new<u8>()
+    state.retries_left = AINS_MAX_NAK_RETRIES
+    state.im_ready = false
+    state.im_probe_pending = true
+    state.missed_im_probes = 0u8
+    state.aldb_count = 0u64
+    state.aldb_walk_started = false
+    state.aldb_done = false
+    state.aldb_active = false
+    state.aldb_deadline_ns = 0u64
+    state.pending_status_addr = ""
+    state.pending_id_addr = ""
+    state.status_retry_queue = Vec.new<str>()
+    state.status_retried = false
+    state.status_queue = ains_build_status_queue(
+        state.device_addrs,
+        state.ignore_addrs,
+        state.catalog,
+        state.device_paths,
+        state.poll_initial_status,
+    )
+
+    let effects: Vec<AdapterEffect> = Vec.new<AdapterEffect>()
+    effects.push(ains_tx_effect(state, ains_short_cmd(AINS_CMD_GET_IM_INFO)))
+    effects.push(.ScheduleTimer {
+        timer_id: AINS_POLL_TIMER_ID
+        delay_ms: AINS_POLL_INTERVAL_MS
+    })
+    AdapterOutput {
+        state_json: std.json.encode(state)
+        effects: move effects
+    }
+}

@@ -1,0 +1,579 @@
+namespace wrathd
+
+/// Opens `/dev/null` with raw POSIX `flags` (`0` = O_RDONLY, `2` = O_RDWR) wrapped as a `SerialPort`.
+priv fn dm_ins_t_open_null_port(dev_path: str, flags: i32) -> wrath.hw.SerialPort
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let fd_owned: std.os.Fd = std.os.open("/dev/null", flags, 0u32)?
+    let raw_fd: i32 = std.os.into_raw(move fd_owned)
+    wrath.hw.SerialPort {
+        config: wrath.hw.serial_config_plm_default(dev_path)
+        is_open: true
+        fd: raw_fd
+    }
+}
+
+/// Reads the retained `availability@1` payload JSON for `path_raw`, if present.
+priv fn dm_ins_t_avail_payload(state: DaemonState, path_raw: str) -> Option<str> {
+    let key = wrath.core.RetainedKey {
+        path: wrath.core.ThingPath { raw: path_raw.clone() }
+        schema: wrath.core.SchemaName { name: "availability", major: 1u16 }
+    }
+    match state.api.kernel.retained.get_cloned(key) {
+        .Some(ev) => Option<str>.Some(ev.payload_json)
+        .None => Option<str>.None
+    }
+}
+
+/// Reads the retained `adapter.health@1` payload JSON for `path_raw`, if present.
+priv fn dm_ins_t_health_payload(state: DaemonState, path_raw: str) -> Option<str> {
+    let key = wrath.core.RetainedKey {
+        path: wrath.core.ThingPath { raw: path_raw.clone() }
+        schema: wrath.core.SchemaName { name: "adapter.health", major: 1u16 }
+    }
+    match state.api.kernel.retained.get_cloned(key) {
+        .Some(ev) => Option<str>.Some(ev.payload_json)
+        .None => Option<str>.None
+    }
+}
+
+/// Returns the current integration status string for `insteon`, or empty string if absent.
+priv fn dm_ins_t_status(state: DaemonState) -> str {
+    match state.api.integrations.get_cloned("insteon") {
+        .Some(it) => it.status
+        .None => ""
+    }
+}
+
+/// Returns the scheduled `due_ns` for `("insteon", timer_id)` in `state.scheduled_timers`, if armed.
+priv fn dm_ins_t_timer_due(state: DaemonState, timer_id: str) -> Option<i64> {
+    for i in 0u64..state.scheduled_timers.len() {
+        let t = state.scheduled_timers[i]
+        if t.adapter_id == "insteon" && t.timer_id == timer_id {
+            return Option<i64>.Some(t.due_ns)
+        }
+    }
+    Option<i64>.None
+}
+
+/// Mounts a serial-mode `insteon` adapter with one configured device and a pre-attached `/dev/null` port.
+priv fn dm_ins_t_setup_serial(
+    dev_path: str,
+    shadow: bool,
+    attach_port: bool,
+    now_ns: i64,
+) -> DaemonState
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+    fails { DaemonError, std.os.Errno }
+{
+    let cfg = daemon_config_default()
+    cfg.data_dir = ""
+    cfg.shadow = shadow
+    let state = dm_state_new(move cfg, now_ns)
+    dm_register_builtin_traits(mut state, now_ns)?
+    dm_ensure_internal_principals(mut state, now_ns + 1i64)?
+    state.adapter_prefixes.insert("insteon", "/home/insteon")
+    state.insteon_serial_path = dev_path.clone()
+    dm_register_adapter_friendly_path(mut state, "insteon", "/home/insteon/room/lamp", "/home/insteon/room/lamp")
+    if attach_port {
+        let port = dm_ins_t_open_null_port(dev_path, 2i32)?
+        state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move port)
+    }
+    let settings = "{\"transport_mode\":\"serial\",\"port_id\":\"$dev_path\",\"poll_initial_status\":false,\"device_paths\":{\"11.22.33\":\"/home/insteon/room/lamp\"},\"catalog\":{\"11.22.33\":{\"devcat\":1,\"subcat\":32,\"firmware\":68}}}"
+    let eg = dm_egress_policy_for_scope(.None)
+    let _ = dm_mount_full_adapter(
+        mut state,
+        "insteon",
+        "Insteon",
+        settings,
+        eg,
+        Option<wrath.net.TlsRequestOpts>.None,
+        [],
+        "config",
+        now_ns + 2i64,
+    )?
+    state
+}
+
+test "dm_insteon_serial_read_eof_closes_and_marks_down" {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.os.Libc,
+        wrath.hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_200_000_000_000_000i64
+        let dev = "/dev/wrath_nonexistent_plm_eof"
+        let lamp = "/home/insteon/room/lamp"
+        let state = dm_ins_t_setup_serial(dev, false, true, t0)?
+        defer { let _ = dm_insteon_close_serial(mut state) }
+
+        // Cold serial startup stays "starting" until the first 0x60 ACK arrives.
+        assert dm_ins_t_status(state) == "starting"
+
+        // Deliver 0x60 ACK to reach ready state, availability@1 up, and adapter.health@1 running.
+        let im_ack: Vec<u8> = [0x02u8, 0x60u8, 0x01u8, 0x02u8, 0x03u8, 0x03u8, 0x15u8, 0x9Bu8, 0x06u8]
+        dm_deliver_adapter_reply(mut state, "insteon", .SerialBytes { port_id: dev.clone(), data: im_ack }, t0 + 10i64, 0u8)?
+        dm_insteon_maybe_mark_ready(mut state, false, dev, t0 + 10i64)
+        assert dm_ins_t_avail_payload(state, lamp) == Option<str>.Some(r#"{"status":"up"}"#)
+        assert dm_ins_t_status(state) == "Running"
+        assert dm_ins_t_health_payload(state, "/home/insteon/connection") == Option<str>.Some(r#"{"adapter":"insteon","status":"running"}"#)
+
+        // Seed a partial frame in insteon_framer and an in-flight command.
+        let _ = wrath.hw.plm_framer_push(mut state.insteon_framer, [0x02u8, 0x50u8])?
+        assert !state.insteon_framer.rx_buf.is_empty()
+        dm_deliver_adapter_reply(mut state, "insteon", .Command {
+            correlation_id: "00000000-0000-4000-8000-0000000000a1"
+            path: lamp.clone()
+            schema: "switch@1"
+            payload_json: r#"{"on":true}"#
+            deadline_ms: 2000u64
+        }, t0 + 20i64, 0u8)?
+
+        // Polling /dev/null hits POLLIN + read() == 0 -> -EIO -> immediate close & disconnect.
+        let _ = dm_poll_external_transports(mut state, t0 + 30i64)
+        assert state.insteon_serial is .None
+        assert state.insteon_framer.rx_buf.is_empty()
+        assert dm_ins_t_status(state) == "retrying"
+        assert dm_ins_t_avail_payload(state, lamp) == Option<str>.Some(r#"{"status":"down"}"#)
+        let .Some(hp) = dm_ins_t_health_payload(state, "/home/insteon/connection") else {
+            fail DaemonError.AdapterFailed { detail: "missing adapter.health@1 on disconnect" }
+        }
+        assert hp.contains(r#""adapter":"insteon""#)
+        assert hp.contains(r#""status":"disconnected""#)
+        assert hp.contains(r#""retry_at_ms":"#)
+        assert state.api.kernel.paths.by_path.contains(wrath.core.ThingPath { raw: lamp })
+
+        let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon adapter" }
+        }
+        assert state.adapters[idx].error_count == 1u32
+        assert state.adapters[idx].backoff.attempt == 1u32
+        assert wrath.adapters.insteon_is_disconnected(state.adapters[idx].state_json)?
+        assert !wrath.adapters.insteon_is_im_ready(state.adapters[idx].state_json)?
+        assert std.text.contains(state.adapters[idx].state_json, "\"pending_cmds\":[]")
+
+        // Subsequent poll ticks while disconnected are quiet no-ops (no error_count bump).
+        let _ = dm_poll_external_transports(mut state, t0 + 40i64)
+        assert state.adapters[idx].error_count == 1u32
+        assert state.adapters[idx].backoff.attempt == 1u32
+    }
+}
+
+test "dm_insteon_serial_write_io_error_closes_and_marks_down" {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.os.Libc,
+        wrath.hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_200_000_000_000_000i64
+        let dev = "/dev/wrath_nonexistent_plm_wr"
+        let lamp = "/home/insteon/room/lamp"
+        let state = dm_ins_t_setup_serial(dev, false, true, t0)?
+        defer { let _ = dm_insteon_close_serial(mut state) }
+
+        // Replace with an O_RDONLY /dev/null fd so serial_write fails with IoFailed (EBADF).
+        let _ = dm_insteon_close_serial(mut state)
+        let ro_port = dm_ins_t_open_null_port(dev, 0i32)?
+        state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move ro_port)
+        let _ = wrath.hw.plm_framer_push(mut state.insteon_framer, [0x02u8, 0x50u8])?
+
+        let wr = try dm_dispatch_adapter_effect(
+            mut state,
+            "insteon",
+            .SerialWrite { port_id: dev, data: [0x02u8, 0x60u8] },
+            t0 + 50i64,
+        )
+        assert wr is .Err { error: .IoFailed }
+        assert state.insteon_serial is .None
+        assert state.insteon_framer.rx_buf.is_empty()
+        assert dm_ins_t_status(state) == "retrying"
+        assert dm_ins_t_avail_payload(state, lamp) == Option<str>.Some(r#"{"status":"down"}"#)
+        let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon adapter" }
+        }
+        assert state.adapters[idx].error_count == 1u32
+    }
+}
+
+test "dm_insteon_serial_reconnect_preserves_backoff_and_restores_on_ack" {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.os.Libc,
+        wrath.hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_200_000_000_000_000i64
+        let dev = "/dev/wrath_nonexistent_plm_bo"
+        let lamp = "/home/insteon/room/lamp"
+        let state = dm_ins_t_setup_serial(dev, false, true, t0)?
+        defer { let _ = dm_insteon_close_serial(mut state) }
+
+        // Disconnect via shared helper (attempt 0 -> 1).
+        dm_insteon_serial_disconnect(mut state, "unplugged", t0 + 100i64)
+        let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon adapter" }
+        }
+        assert state.adapters[idx].backoff.attempt == 1u32
+        let cur1: u64 = state.adapters[idx].backoff.current_ms
+        let next1: i64 = state.adapters[idx].next_tick_ns
+        assert next1 > t0 + 100i64
+
+        // Early named timer before next_tick_ns must neither reset nor advance backoff, and keeps insteon-poll armed.
+        state.scheduled_timers = Vec.new<DmAdapterTimer>()
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.Some("insteon-poll"), t0 + 200i64, 1_000_000_000i64)?
+        assert state.adapters[idx].backoff.attempt == 1u32
+        assert state.adapters[idx].next_tick_ns == next1
+        assert dm_ins_t_timer_due(state, "insteon-poll") == Option<i64>.Some(t0 + 200i64 + dm_ms_to_ns(DM_INSTEON_POLL_INTERVAL_MS))
+
+        // Two failed reconnect ticks advance backoff exponentially instead of resetting to attempt 0.
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.None, next1, 1_000_000_000i64)?
+        assert state.adapters[idx].backoff.attempt == 2u32
+        assert state.adapters[idx].error_count == 2u32
+        let cur2: u64 = state.adapters[idx].backoff.current_ms
+        assert cur2 > cur1
+        let next2: i64 = state.adapters[idx].next_tick_ns
+
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.None, next2, 1_000_000_000i64)?
+        assert state.adapters[idx].backoff.attempt == 3u32
+        assert state.adapters[idx].error_count == 3u32
+        assert state.adapters[idx].backoff.current_ms > cur2
+        let next3: i64 = state.adapters[idx].next_tick_ns
+
+        // Simulate serial_open succeeding and sending the 0x60 reopen probe:
+        // integration must stay retrying and device must stay down until 0x60 ACK arrives.
+        let rw_port = dm_ins_t_open_null_port(dev, 2i32)?
+        state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move rw_port)
+        dm_insteon_send_reopen_probe(mut state, idx, dev, next3)?
+        assert dm_ins_t_status(state) == "retrying"
+        assert dm_ins_t_avail_payload(state, lamp) == Option<str>.Some(r#"{"status":"down"}"#)
+        assert state.adapters[idx].error_count == 3u32
+        let probe_due: i64 = state.adapters[idx].next_tick_ns
+        assert probe_due == next3 + dm_ms_to_ns(DM_INSTEON_PROBE_TIMEOUT_MS)
+
+        // Named timer while awaiting 0x60 ACK must not clear backoff or flip status to Running.
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.Some("insteon-retry"), next3 + 1_000i64, 1_000_000_000i64)?
+        assert dm_ins_t_status(state) == "retrying"
+        assert state.adapters[idx].error_count == 3u32
+        assert state.adapters[idx].backoff.attempt == 3u32
+
+        // Silent PLM probe timeout re-probes 0x60, keeps retrying, and advances backoff.
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.None, probe_due, 1_000_000_000i64)?
+        assert dm_ins_t_status(state) == "retrying"
+        assert state.adapters[idx].error_count == 4u32
+        assert state.adapters[idx].backoff.attempt == 4u32
+
+        // Receiving 0x60 ACK restores availability@1 up, re-arms insteon-poll even if dropped, resets backoff, and marks Running.
+        state.scheduled_timers = Vec.new<DmAdapterTimer>()
+        let ack_t: i64 = probe_due + 50_000_000i64
+        let im_ack: Vec<u8> = [0x02u8, 0x60u8, 0x01u8, 0x02u8, 0x03u8, 0x03u8, 0x15u8, 0x9Bu8, 0x06u8]
+        let was_ready = dm_insteon_is_im_ready(state)
+        assert !was_ready
+        dm_deliver_adapter_reply(mut state, "insteon", .SerialBytes { port_id: dev.clone(), data: im_ack }, ack_t, 0u8)?
+        dm_insteon_maybe_mark_ready(mut state, was_ready, dev, ack_t)
+        assert dm_ins_t_avail_payload(state, lamp) == Option<str>.Some(r#"{"status":"up"}"#)
+        assert dm_ins_t_status(state) == "Running"
+        assert state.adapters[idx].error_count == 0u32
+        assert state.adapters[idx].backoff.attempt == 0u32
+        assert dm_ins_t_timer_due(state, "insteon-poll") == Option<i64>.Some(ack_t + dm_ms_to_ns(DM_INSTEON_POLL_INTERVAL_MS))
+    }
+}
+
+test "dm_insteon_serial_skips_shadow_and_tcp_modes" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.os.Libc,
+        wrath.hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_200_000_000_000_000i64
+        let dev = "/dev/wrath_nonexistent_plm_skip"
+
+        // Shadow mode skips serial disconnect and reconnect probing.
+        let sstate = dm_ins_t_setup_serial(dev, true, false, t0)?
+        let .Some(sidx) = dm_find_adapter_index(sstate, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing shadow insteon adapter" }
+        }
+        dm_insteon_serial_disconnect(mut sstate, "ignored", t0 + 10i64)
+        dm_step_single_adapter_tick(mut sstate, sidx, "insteon", Option<str>.None, t0 + 20i64, 1_000_000_000i64)?
+        assert sstate.adapters[sidx].error_count == 0u32
+        assert dm_ins_t_status(sstate) == "Running"
+        assert !wrath.adapters.insteon_is_disconnected(sstate.adapters[sidx].state_json)?
+
+        // TCP mode skips serial disconnect and never tries to open insteon_serial_path.
+        let tcfg = daemon_config_default()
+        tcfg.data_dir = ""
+        tcfg.shadow = false
+        let tstate = dm_state_new(move tcfg, t0)
+        tstate.insteon_serial_path = dev
+        let tcp_init = wrath.adapters.insteon_init(
+            r#"{"transport_mode":"tcp","tcp_host":"127.0.0.1","tcp_port":2000}"#,
+            t0,
+        )?
+        tstate.adapters.push(AdapterInstance {
+            adapter_id: "insteon"
+            enabled: true
+            state_json: tcp_init.state_json
+            egress: dm_test_empty_egress()
+            backoff: wrath.sdk.backoff_new(wrath.sdk.backoff_default())
+            next_tick_ns: t0
+            error_count: 0u32
+        })
+        dm_record_integration_status(mut tstate, "insteon", "Insteon", "Running", "", true, "config", [], t0)
+        dm_insteon_serial_disconnect(mut tstate, "ignored", t0 + 10i64)
+        dm_step_single_adapter_tick(mut tstate, 0u64, "insteon", Option<str>.None, t0 + 20i64, 1_000_000_000i64)?
+        assert tstate.adapters[0u64].error_count == 0u32
+        assert dm_ins_t_status(tstate) == "Running"
+        assert tstate.insteon_serial is .None
+    }
+}
+
+test "dm_insteon_serial_cold_start_and_reopen_close_silent_fd" {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.os.Libc,
+        wrath.hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_200_000_000_000_000i64
+        let dev = "/dev/wrath_nonexistent_plm_silent"
+        let lamp = "/home/insteon/room/lamp"
+        let state = dm_ins_t_setup_serial(dev, false, true, t0)?
+        defer { let _ = dm_insteon_close_serial(mut state) }
+
+        let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon adapter" }
+        }
+        assert dm_ins_t_status(state) == "starting"
+        assert state.adapters[idx].error_count == 0u32
+        let probe1_due: i64 = state.adapters[idx].next_tick_ns
+        assert probe1_due == (t0 + 2i64) + dm_ms_to_ns(DM_INSTEON_PROBE_TIMEOUT_MS)
+
+        // dm_tick_adapters must fire the 5s probe deadline even though named insteon-poll (60s) is scheduled.
+        let _ = dm_tick_adapters(mut state, probe1_due)?
+        assert state.insteon_serial is .Some(_)
+        assert dm_ins_t_status(state) == "retrying"
+        assert state.adapters[idx].error_count == 1u32
+        let probe2_due: i64 = state.adapters[idx].next_tick_ns
+        assert probe2_due > probe1_due
+
+        // Second consecutive unanswered 0x60 probe closes the silent fd and enters serial_open backoff.
+        let _ = dm_tick_adapters(mut state, probe2_due)?
+        assert state.insteon_serial is .None
+        assert dm_ins_t_status(state) == "retrying"
+        assert state.adapters[idx].error_count == 2u32
+        assert dm_ins_t_avail_payload(state, lamp) == Option<str>.Some(r#"{"status":"down"}"#)
+        let .Some(hp) = dm_ins_t_health_payload(state, "/home/insteon/connection") else {
+            fail DaemonError.AdapterFailed { detail: "missing adapter.health@1 after silent close" }
+        }
+        assert hp.contains(r#""status":"disconnected""#)
+
+        // Reopened silent fd is likewise closed after 2 consecutive unanswered 0x60 probes.
+        let reopen_t: i64 = state.adapters[idx].next_tick_ns
+        let rw_port = dm_ins_t_open_null_port(dev, 2i32)?
+        state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move rw_port)
+        dm_insteon_send_reopen_probe(mut state, idx, dev, reopen_t)?
+        let r1_due: i64 = state.adapters[idx].next_tick_ns
+        let _ = dm_tick_adapters(mut state, r1_due)?
+        assert state.insteon_serial is .Some(_)
+        assert state.adapters[idx].error_count == 3u32
+        let r2_due: i64 = state.adapters[idx].next_tick_ns
+        let _ = dm_tick_adapters(mut state, r2_due)?
+        assert state.insteon_serial is .None
+        assert state.adapters[idx].error_count == 4u32
+    }
+}
+
+test "dm_insteon_serial_ready_silent_hang_closes_fd" {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.os.Libc,
+        wrath.hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_200_000_000_000_000i64
+        let dev = "/dev/wrath_nonexistent_plm_hang"
+        let lamp = "/home/insteon/room/lamp"
+        let state = dm_ins_t_setup_serial(dev, false, true, t0)?
+        defer { let _ = dm_insteon_close_serial(mut state) }
+
+        let im_ack: Vec<u8> = [0x02u8, 0x60u8, 0x01u8, 0x02u8, 0x03u8, 0x03u8, 0x15u8, 0x9Bu8, 0x06u8]
+        dm_deliver_adapter_reply(mut state, "insteon", .SerialBytes { port_id: dev.clone(), data: im_ack }, t0 + 10i64, 0u8)?
+        dm_insteon_maybe_mark_ready(mut state, false, dev, t0 + 10i64)
+        assert dm_ins_t_status(state) == "Running"
+
+        dm_deliver_adapter_reply(mut state, "insteon", .Command {
+            correlation_id: "00000000-0000-4000-8000-0000000000b2"
+            path: lamp.clone()
+            schema: "switch@1"
+            payload_json: r#"{"on":true}"#
+            deadline_ms: 5000u64
+        }, t0 + 20i64, 0u8)?
+
+        let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon adapter" }
+        }
+        // Poll 1 sends 0x60; poll 2 records miss 1; poll 3 hits miss 2 and closes the hung fd.
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.Some("insteon-poll"), t0 + 1_000i64, 1_000_000_000i64)?
+        assert state.insteon_serial is .Some(_)
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.Some("insteon-poll"), t0 + 2_000i64, 1_000_000_000i64)?
+        assert state.insteon_serial is .Some(_)
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.Some("insteon-poll"), t0 + 3_000i64, 1_000_000_000i64)?
+        assert state.insteon_serial is .None
+        assert dm_ins_t_status(state) == "retrying"
+        assert state.adapters[idx].error_count == 1u32
+        assert state.adapters[idx].backoff.attempt == 1u32
+        assert dm_ins_t_avail_payload(state, lamp) == Option<str>.Some(r#"{"status":"down"}"#)
+        assert std.text.contains(state.adapters[idx].state_json, "\"pending_cmds\":[]")
+        let .Some(hp) = dm_ins_t_health_payload(state, "/home/insteon/connection") else {
+            fail DaemonError.AdapterFailed { detail: "missing adapter.health@1 after hang" }
+        }
+        assert hp.contains(r#""status":"disconnected""#)
+    }
+}
+
+test "dm_insteon_serial_custom_port_single_backoff_and_short_write" {
+    if !(std.os.target() is .Linux | .MacOs) {
+        return
+    }
+    provide {
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.os.Libc,
+        wrath.hw.WrathHwSys,
+    } {
+        let t0: i64 = 1_766_200_000_000_000_000i64
+        let custom_dev = "/dev/serial/by-id/usb-wrath-test-plm"
+        let cfg = daemon_config_default()
+        cfg.data_dir = ""
+        cfg.shadow = false
+        let state = dm_state_new(move cfg, t0)
+        dm_register_builtin_traits(mut state, t0)?
+        dm_ensure_internal_principals(mut state, t0 + 1i64)?
+        state.adapter_prefixes.insert("insteon", "/home/insteon")
+        assert state.insteon_serial_path == "/dev/ttyUSB0"
+
+        // Initial serial_open failure during dm_mount_full_adapter must increment error_count/backoff ONCE
+        // and trailing ScheduleTimer(insteon-poll, 60s) must NOT overwrite the backoff deadline.
+        let settings = "{\"transport_mode\":\"serial\",\"port_id\":\"$custom_dev\",\"poll_initial_status\":true,\"device_paths\":{\"11.22.33\":\"/home/insteon/room/lamp\"}}"
+        let eg = dm_egress_policy_for_scope(.None)
+        let ok = dm_mount_full_adapter(mut state, "insteon", "Insteon", settings, eg, Option<wrath.net.TlsRequestOpts>.None, [], "config", t0 + 2i64)?
+        assert !ok
+        let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon adapter" }
+        }
+        assert state.insteon_serial_path == custom_dev
+        assert state.adapters[idx].error_count == 1u32
+        assert state.adapters[idx].backoff.attempt == 1u32
+        let bo_due: i64 = state.adapters[idx].next_tick_ns
+        assert bo_due > t0 + 2i64 && bo_due < (t0 + 2i64) + dm_ms_to_ns(60_000u64)
+
+        // Explicit ScheduleTimer while disconnected must not overwrite next_tick_ns.
+        dm_dispatch_adapter_effect(mut state, "insteon", .ScheduleTimer { timer_id: "insteon-poll", delay_ms: 60_000u64 }, t0 + 10i64)?
+        assert state.adapters[idx].next_tick_ns == bo_due
+
+        // Even if state.insteon_serial_path is clobbered back to /dev/ttyUSB0, reconnect opens configured port_id.
+        state.insteon_serial_path = "/dev/ttyUSB0"
+        dm_step_single_adapter_tick(mut state, idx, "insteon", Option<str>.None, bo_due, 1_000_000_000i64)?
+        assert state.insteon_serial_path == custom_dev
+        assert state.adapters[idx].error_count == 2u32
+        let .Some(it) = state.api.integrations.get_cloned("insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon integration entry" }
+        }
+        assert it.detail.contains(custom_dev)
+        assert !it.detail.contains("/dev/ttyUSB0")
+
+        // Short write (written < expected_len) closes and retires the port as a fatal IoFailed.
+        let sw_dev = "/dev/wrath_nonexistent_plm_short"
+        let lamp = "/home/insteon/room/lamp"
+        let sw_state = dm_ins_t_setup_serial(sw_dev, false, true, t0)?
+        defer { let _ = dm_insteon_close_serial(mut sw_state) }
+        let .Some(port) = Option.take<wrath.hw.SerialPort>(mut sw_state.insteon_serial) else {
+            fail DaemonError.AdapterFailed { detail: "expected attached port" }
+        }
+        let sw_res = try dm_finish_serial_write(
+            mut sw_state,
+            "insteon",
+            sw_dev,
+            move port,
+            8u64,
+            Result<u64, wrath.hw.SerialError>.Ok { value: 1u64 },
+            t0 + 50i64,
+        )
+        assert sw_res is .Err { error: .IoFailed }
+        assert sw_state.insteon_serial is .None
+        assert dm_ins_t_status(sw_state) == "retrying"
+        assert dm_ins_t_avail_payload(sw_state, lamp) == Option<str>.Some(r#"{"status":"down"}"#)
+        let .Some(sw_idx) = dm_find_adapter_index(sw_state, "insteon") else {
+            fail DaemonError.AdapterFailed { detail: "missing insteon adapter" }
+        }
+        assert sw_state.adapters[sw_idx].error_count == 1u32
+
+        // Reopen probe write failure still dispatches trailing ScheduleTimer(insteon-poll) without losing heartbeat.
+        sw_state.scheduled_timers = Vec.new<DmAdapterTimer>()
+        let ro_port = dm_ins_t_open_null_port(sw_dev, 0i32)?
+        sw_state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move ro_port)
+        let rp_t: i64 = t0 + 100i64
+        dm_insteon_send_reopen_probe(mut sw_state, sw_idx, sw_dev, rp_t)?
+        assert dm_ins_t_timer_due(sw_state, "insteon-poll") == Option<i64>.Some(rp_t + dm_ms_to_ns(DM_INSTEON_POLL_INTERVAL_MS))
+        assert sw_state.adapters[sw_idx].next_tick_ns < rp_t + dm_ms_to_ns(DM_INSTEON_POLL_INTERVAL_MS)
+
+        // Saved insteon-catalog.json loader preserves "modem" so offline PLM swap is detected on first 0x60 ACK.
+        std.sys.Fs.make_dir_all("/ins-cat-swap")?
+        let saved = r#"{"version":1,"modem":"01.02.03","devices":{"11.22.33":{"devcat":1,"subcat":32,"firmware":68}}}"#
+        std.sys.Fs.write_atomic("/ins-cat-swap/insteon-catalog.json", saved)?
+        let .Some(loaded_cat) = dm_load_insteon_catalog_devices_json("/ins-cat-swap")? else {
+            fail DaemonError.AdapterFailed { detail: "expected saved insteon catalog" }
+        }
+        assert loaded_cat.contains(r#""modem":"01.02.03""#)
+        let cat_settings = "{\"transport_mode\":\"serial\",\"port_id\":\"/dev/ttyUSB0\",\"catalog\":$loaded_cat}"
+        let cat_init = wrath.adapters.insteon_init(cat_settings, t0)?
+        assert !wrath.adapters.insteon_is_im_ready(cat_init.state_json)?
+        let swap_ack = wrath.adapters.insteon_step(cat_init.state_json, .SerialBytes {
+            port_id: "/dev/ttyUSB0"
+            data: [0x02u8, 0x60u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x03u8, 0x15u8, 0x9Bu8, 0x06u8]
+        }, t0 + 10i64)?
+        assert wrath.adapters.insteon_catalog_dirty(swap_ack.state_json)?
+        let exported = wrath.adapters.insteon_export_catalog_json(swap_ack.state_json)?
+        assert exported.contains(r#""modem":"0a.0b.0c""#)
+        assert exported.contains(r#""devices":{}"#)
+    }
+}

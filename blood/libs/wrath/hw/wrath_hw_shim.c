@@ -339,7 +339,7 @@ int64_t wrath_hw_serial_write(int32_t fd, const uint8_t *buf, uint64_t len, uint
             if (pfd.revents & POLLNVAL) {
                 return (int64_t)-EBADF;
             }
-            if ((pfd.revents & (POLLERR | POLLHUP)) && !(pfd.revents & POLLOUT)) {
+            if (pfd.revents & (POLLERR | POLLHUP)) {
                 return (int64_t)-EIO;
             }
             continue;
@@ -392,9 +392,13 @@ int64_t wrath_hw_serial_read(int32_t fd, uint8_t *buf, uint64_t cap, uint32_t ti
             return (int64_t)n;
         }
         if (n == 0) {
-            return 0;
+            /* poll() reported readiness (e.g. POLLIN | POLLHUP on USB-serial unplug); EOF is disconnect, not timeout. */
+            return (int64_t)-EIO;
         }
         if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && (pfd.revents & (POLLERR | POLLHUP))) {
+                return (int64_t)-EIO;
+            }
             if (hw_remaining_ms(deadline) <= 0) {
                 return 0;
             }

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
@@ -33,9 +34,12 @@ use crate::device::{
     hvac_action_from_wire, mode_control_byte, mode_from_wire, mode_name, DeviceCategory,
     DiscoverySummary, ManagedDevice, ModemInfo, ThermostatMode, ThermostatWrite,
 };
+use crate::lifecycle::{
+    is_transport_error, run_plm_loop, wait_previous_session_closed, BoxedTransport, PlmLoopConfig,
+    ReconnectPolicy, SessionSlot, TransportOpener,
+};
 use crate::plm::{
-    InsteonPlmSession, PlmSessionConfig, Positioned, ThermostatStatusReply,
-    UnsolicitedInsteonMessage, WalkOutcome,
+    InsteonPlmSession, PlmSessionConfig, Positioned, ThermostatStatusReply, WalkOutcome,
 };
 use crate::protocol::{
     celsius_to_insteon_half_f, encode_level, insteon_half_f_to_celsius, insteon_to_brightness,
@@ -54,6 +58,7 @@ const CLEANUP_WINDOW: u64 = 16;
 
 /// Hardware specification reported by an Adapter built without a concrete device path.
 const DEFAULT_HARDWARE_SPEC: &str = "serial:insteon-2413s";
+
 
 /// Configuration for building an [`InsteonAdapter`].
 #[derive(Debug, Clone)]
@@ -78,6 +83,15 @@ pub struct InsteonConfig {
     pub poll_initial_status: bool,
     /// Optional file for the modem's last complete device inventory.
     pub catalog_path: Option<PathBuf>,
+    /// How long the serial link may stay idle (no inbound frames from the PLM) before sending a
+    /// `0x60` Get IM Info probe to confirm the PLM is still answering. `None` disables probing.
+    pub keepalive_interval: Option<Duration>,
+    /// Consecutive failed keepalive probes before treating the PLM as disconnected (minimum 1).
+    pub keepalive_failures: u8,
+    /// Initial delay before reopening the serial port after a disconnect.
+    pub reconnect_min_delay: Duration,
+    /// Maximum delay between reconnect attempts (exponential backoff cap).
+    pub reconnect_max_delay: Duration,
 }
 
 impl Default for InsteonConfig {
@@ -93,14 +107,18 @@ impl Default for InsteonConfig {
             hide_unresponsive: false,
             poll_initial_status: true,
             catalog_path: None,
+            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_failures: 2,
+            reconnect_min_delay: Duration::from_secs(1),
+            reconnect_max_delay: Duration::from_secs(30),
         }
     }
 }
 
 #[derive(Default)]
-struct DeviceRegistry {
+pub(crate) struct DeviceRegistry {
     modem: Option<InsteonAddress>,
-    by_address: HashMap<InsteonAddress, ManagedDevice>,
+    pub(crate) by_address: HashMap<InsteonAddress, ManagedDevice>,
     by_path: HashMap<Path, InsteonAddress>,
 }
 
@@ -137,15 +155,17 @@ impl DeviceRegistry {
 }
 
 #[derive(Default)]
-struct AdapterState {
-    session: Mutex<Option<InsteonPlmSession>>,
+pub(crate) struct AdapterState {
+    // LOCK-JUSTIFICATION: synchronous request handlers, init/run hooks, and session Drop share the active session and close barrier.
+    pub(crate) session: Mutex<SessionSlot>,
+    pub(crate) next_session_id: AtomicU64,
     // LOCK-JUSTIFICATION: synchronous LastWord callbacks update the same cache as request handlers.
-    devices: RwLock<DeviceRegistry>,
+    pub(crate) devices: RwLock<DeviceRegistry>,
     /// The ordered path every publish about a device goes through: what the event loop hears
     /// and what a command's Direct ACK confirms are published in the order the modem passed
     /// them on, never in the order two tasks happen to get there.
-    words: LastWord,
-    positions: Arc<AtomicU64>,
+    pub(crate) words: LastWord,
+    pub(crate) positions: Arc<AtomicU64>,
 }
 
 impl AdapterState {
@@ -185,10 +205,14 @@ impl AdapterState {
 
 impl AdapterState {
     fn session(&self) -> SdkResult<InsteonPlmSession> {
-        self.session
-            .lock()
-            .clone()
-            .ok_or_else(|| SdkError::Disconnected("Insteon PLM session is not ready".to_string()))
+        match &*self.session.lock() {
+            SessionSlot::Active { session, .. } => Ok(session.clone()),
+            SessionSlot::Idle | SessionSlot::Starting { .. } | SessionSlot::Closing { .. } => {
+                Err(SdkError::Disconnected(
+                    "Insteon PLM session is not ready".to_string(),
+                ))
+            }
+        }
     }
 
     fn device_by_path(&self, path: &Path) -> SdkResult<ManagedDevice> {
@@ -212,38 +236,50 @@ pub struct InsteonAdapter {
     discovery_rx: watch::Receiver<Option<Result<DiscoverySummary, String>>>,
 }
 
-/// [`ByteTransport`] wrapper that lets [`InsteonAdapter`] hold either an in-memory test channel
-/// or a real serial port behind one `dyn` slot, so both constructors share a single runtime path.
-struct BoxedTransport(Box<dyn ByteTransport>);
-
-impl BoxedTransport {
-    fn new<T: ByteTransport>(transport: T) -> Self {
-        Self(Box::new(transport))
+fn bind_serial_hardware_spec(
+    port_cfg: &SerialPortConfig,
+    config: &mut InsteonConfig,
+) -> SdkResult<()> {
+    let expected_spec = format!("serial:{}", port_cfg.path);
+    if config.hardware_spec == DEFAULT_HARDWARE_SPEC {
+        config.hardware_spec = expected_spec;
+    } else if config.hardware_spec != expected_spec {
+        return Err(SdkError::Protocol(format!(
+            "InsteonConfig.hardware_spec '{}' does not match serial path '{}'",
+            config.hardware_spec, port_cfg.path
+        )));
     }
+    Ok(())
 }
 
-#[async_trait::async_trait]
-impl ByteTransport for BoxedTransport {
-    async fn read(&self, buf: &mut [u8]) -> SdkResult<usize> {
-        self.0.read(buf).await
-    }
-
-    async fn write_all(&self, data: &[u8]) -> SdkResult<()> {
-        self.0.write_all(data).await
-    }
-
-    async fn flush(&self) -> SdkResult<()> {
-        self.0.flush().await
-    }
+fn serial_opener(port_cfg: SerialPortConfig) -> TransportOpener {
+    Arc::new(move || {
+        Ok(BoxedTransport::new(SerialPortTransport::open_config(
+            &port_cfg,
+        )?))
+    })
 }
-
-/// Opens a fresh transport every time the Supervisor starts the adapter.
-type TransportOpener = Arc<dyn Fn() -> SdkResult<BoxedTransport> + Send + Sync>;
 
 impl InsteonAdapter {
-    /// Builds a validated [`InsteonAdapter`] over any [`ByteTransport`].
+    /// Builds a validated, one-shot [`InsteonAdapter`] over any [`ByteTransport`].
+    ///
+    /// When the transport closes, the adapter clears its session, marks devices unavailable,
+    /// reports itself disconnected, and exits its runner with an error. Use
+    /// [`Self::build_with_opener`], [`Self::open_serial`], or [`Self::from_serial_transport`] to
+    /// reconnect automatically.
     pub fn build<T: ByteTransport>(transport: T, config: InsteonConfig) -> SdkResult<Self> {
         Self::build_app(config, Some(BoxedTransport::new(transport)), None)
+    }
+
+    /// Builds a validated [`InsteonAdapter`] that obtains a fresh [`ByteTransport`] from `opener`
+    /// on startup and on every reconnect after a disconnect.
+    pub fn build_with_opener<T, F>(opener: F, config: InsteonConfig) -> SdkResult<Self>
+    where
+        T: ByteTransport,
+        F: Fn() -> SdkResult<T> + Send + Sync + 'static,
+    {
+        let opener: TransportOpener = Arc::new(move || Ok(BoxedTransport::new(opener()?)));
+        Self::build_app(config, None, Some(opener))
     }
 
     /// Opens a real OS serial port carrying a SmartLabs Insteon 2413S Serial PLM (19200 8N1)
@@ -252,8 +288,8 @@ impl InsteonAdapter {
     /// The device node is **not** opened here. The path is validated, the manifest's hardware
     /// capability is bound to it, and the manifest is validated; the OS device itself is opened
     /// lazily by the startup hook once the Supervisor starts the adapter (and again on every
-    /// restart), so a bad manifest or a busy host fails at mount time with a clear error rather
-    /// than during configuration.
+    /// restart or reconnect), so a bad manifest or a busy host fails at mount time with a clear
+    /// error rather than during configuration.
     ///
     /// When `config.hardware_spec` is still the placeholder default it is replaced with
     /// `serial:<path>`; an explicit spec that names a different path is rejected so the
@@ -262,29 +298,32 @@ impl InsteonAdapter {
         // 1. Validate the device path and bind it to the manifest's hardware capability.
         let port_cfg = SerialPortConfig::new(path.as_ref());
         port_cfg.validate()?;
-
-        let expected_spec = format!("serial:{}", port_cfg.path);
-        if config.hardware_spec == DEFAULT_HARDWARE_SPEC {
-            config.hardware_spec = expected_spec;
-        } else if config.hardware_spec != expected_spec {
-            return Err(SdkError::Protocol(format!(
-                "InsteonConfig.hardware_spec '{}' does not match serial path '{}'",
-                config.hardware_spec, port_cfg.path
-            )));
-        }
+        bind_serial_hardware_spec(&port_cfg, &mut config)?;
 
         // 2. The OS device is opened by the `on_init` hook, i.e. only after `manifest.validate()`
         //    has succeeded and the Supervisor actually starts the adapter.
-        let opener: TransportOpener = Arc::new(move || {
-            Ok(BoxedTransport::new(SerialPortTransport::open_config(
-                &port_cfg,
-            )?))
-        });
-        Self::build_app(config, None, Some(opener))
+        Self::build_app(config, None, Some(serial_opener(port_cfg)))
     }
 
-    /// Shared builder: `initial_transport` is used verbatim (mock/test channels) while `opener`
-    /// supplies a fresh transport from an `on_init` hook (real serial ports).
+    /// Builds an [`InsteonAdapter`] from an already-open [`SerialPortTransport`] while keeping its
+    /// [`SerialPortConfig`] so the adapter can reopen the port automatically after a disconnect or
+    /// restart without holding two exclusive file descriptors open at startup.
+    pub fn from_serial_transport(
+        transport: SerialPortTransport,
+        mut config: InsteonConfig,
+    ) -> SdkResult<Self> {
+        let port_cfg = transport.config().clone();
+        bind_serial_hardware_spec(&port_cfg, &mut config)?;
+        Self::build_app(
+            config,
+            Some(BoxedTransport::new(transport)),
+            Some(serial_opener(port_cfg)),
+        )
+    }
+
+    /// Shared builder: `initial_transport` is used for the first session when provided, while
+    /// `opener` supplies a fresh transport on `on_init` (when no initial transport is staged) and
+    /// on every reconnect after a disconnect.
     fn build_app(
         config: InsteonConfig,
         initial_transport: Option<BoxedTransport>,
@@ -301,7 +340,17 @@ impl InsteonAdapter {
             hide_unresponsive,
             poll_initial_status,
             catalog_path,
+            keepalive_interval,
+            keepalive_failures,
+            reconnect_min_delay,
+            reconnect_max_delay,
         } = config;
+        let policy = ReconnectPolicy::new(
+            keepalive_interval,
+            keepalive_failures,
+            reconnect_min_delay,
+            reconnect_max_delay,
+        );
         let state = Arc::new(AdapterState::default());
         let (discovery_tx, discovery_rx) =
             watch::channel::<Option<Result<DiscoverySummary, String>>>(None);
@@ -340,9 +389,16 @@ impl InsteonAdapter {
         let dimmer_state = Arc::clone(&state);
         let thermo_state = Arc::clone(&state);
         let run_state = Arc::clone(&state);
-        let run_prefix = prefix.clone();
-        let run_session_cfg = session;
+        let loop_cfg = PlmLoopConfig {
+            session,
+            policy,
+            owned_prefix: prefix,
+            discovery,
+        };
         let init_slot = Arc::clone(&transport_slot);
+        let init_state = Arc::clone(&state);
+        let init_opener = opener.clone();
+        let run_opener = opener;
 
         let app = AdapterApp::builder(name, owned_prefix)?
             .hardware(hardware_spec)
@@ -369,40 +425,35 @@ impl InsteonAdapter {
                     async move { handle_thermostat_request(state, req).await }
                 },
             )?
-            .on_init(move |_rt| {
+            .on_init(move |rt| {
                 let transport_slot = Arc::clone(&init_slot);
-                let opener = opener.clone();
+                let state = Arc::clone(&init_state);
+                let opener = init_opener.clone();
                 async move {
-                    if let Some(opener) = opener {
-                        let transport = opener()?;
-                        *transport_slot.lock() = Some(transport);
+                    if transport_slot.lock().is_none() {
+                        if let Some(opener) = opener {
+                            let mut shutdown = rt.shutdown();
+                            wait_previous_session_closed(&state, &mut shutdown).await?;
+                            let transport = opener()?;
+                            *transport_slot.lock() = Some(transport);
+                        }
                     }
                     Ok::<(), SdkError>(())
                 }
             })
             .on_run(move |rt| {
                 let transport_slot = Arc::clone(&transport_slot);
+                let opener = run_opener.clone();
                 let state = Arc::clone(&run_state);
-                let prefix = run_prefix.clone();
-                let session_cfg = run_session_cfg.clone();
+                let loop_cfg = loop_cfg.clone();
                 let discovery_tx = discovery_tx.clone();
-                let discovery = discovery.clone();
                 async move {
                     let Some(transport) = transport_slot.lock().take() else {
                         return Err(SdkError::Disconnected(
                             "Insteon serial transport already consumed".to_string(),
                         ));
                     };
-                    run_plm_loop(
-                        rt,
-                        transport,
-                        session_cfg,
-                        prefix,
-                        discovery,
-                        state,
-                        discovery_tx,
-                    )
-                    .await
+                    run_plm_loop(rt, transport, opener, loop_cfg, state, discovery_tx).await
                 }
             })
             .build()?;
@@ -452,7 +503,7 @@ impl InsteonAdapter {
 }
 
 #[derive(Clone)]
-struct Discovery {
+pub(crate) struct Discovery {
     paths: BTreeMap<InsteonAddress, String>,
     /// Configured names, cleaned and told apart, by address.
     names: BTreeMap<InsteonAddress, String>,
@@ -520,105 +571,32 @@ fn apply_level(
     }
 }
 
-async fn run_plm_loop<T: ByteTransport>(
-    rt: AdapterRuntime,
-    transport: T,
-    session_cfg: PlmSessionConfig,
-    owned_prefix: String,
-    discovery: Discovery,
-    state: Arc<AdapterState>,
-    discovery_tx: watch::Sender<Option<Result<DiscoverySummary, String>>>,
-) -> SdkResult<()> {
-    let mut shutdown = rt.shutdown();
-    let (session, mut unsolicited_rx) = InsteonPlmSession::spawn_router(
-        transport,
-        session_cfg,
-        shutdown.clone(),
-        Arc::clone(&state.positions),
-    );
-    let _ = discovery_tx.send_replace(None);
-    *state.session.lock() = None;
-    // A new session reads every device again; publish each state even when it did not change.
-    state.words.forget_published();
-    let run = DiscoveryRun {
-        rt: &rt,
-        session: &session,
-        config: &discovery,
-        state: &state,
-        prefix: &owned_prefix,
-    };
-    let (summary, cached) = match run.start().await {
-        Ok(ready) => ready,
-        Err(err) => {
-            rt.not_connected(&err);
-            let _ = discovery_tx.send(Some(Err(err.to_string())));
-            return Err(err);
-        }
-    };
-    rt.connected();
-    tracing::info!(
-        modem = %summary.modem.address,
-        devices = summary.devices.len(),
-        cached = cached.is_some(),
-        "Insteon 2413S PLM ready"
-    );
-    let _ = discovery_tx.send(Some(Ok(summary.clone())));
-
-    // Keep one pinned future across unsolicited messages. Dropping this loop
-    // cancels discovery, the idle wait and status polling together.
-    let background = run.finish(summary, cached);
-    tokio::pin!(background);
-    let mut finished = false;
-    loop {
-        tokio::select! {
-            result = &mut background, if !finished => {
-                finished = true;
-                if let Err(error) = result {
-                    tracing::warn!(%error, "Insteon discovery failed, keeping known devices");
-                }
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
-            maybe_msg = unsolicited_rx.recv() => {
-                let Some(msg) = maybe_msg else {
-                    break;
-                };
-                let position = msg.position;
-                match msg.message {
-                    UnsolicitedInsteonMessage::Standard(std_msg) => {
-                        handle_unsolicited_standard(&state, std_msg, position);
-                    }
-                    UnsolicitedInsteonMessage::Extended(ext_msg) => {
-                        handle_unsolicited_extended(&state, ext_msg, position);
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-struct DiscoveryRun<'a> {
-    rt: &'a AdapterRuntime,
-    session: &'a InsteonPlmSession,
-    config: &'a Discovery,
-    state: &'a AdapterState,
-    prefix: &'a str,
+pub(crate) struct DiscoveryRun<'a> {
+    pub(crate) rt: &'a AdapterRuntime,
+    pub(crate) session_id: u64,
+    pub(crate) session: &'a InsteonPlmSession,
+    pub(crate) config: &'a Discovery,
+    pub(crate) state: &'a AdapterState,
+    pub(crate) prefix: &'a str,
 }
 
 impl DiscoveryRun<'_> {
     /// A cache returned alongside the summary still needs a complete ALDB walk.
-    async fn start(&self) -> SdkResult<(DiscoverySummary, Option<Identities>)> {
+    pub(crate) async fn start(&self) -> SdkResult<(DiscoverySummary, Option<Identities>)> {
         let modem = self.session.get_im_info().await?;
         self.state
             .devices
             .write()
             .bind(modem.address, &self.config.ignored);
-        *self.state.session.lock() = Some(self.session.clone());
+        {
+            let mut slot = self.state.session.lock();
+            if slot.id() == Some(self.session_id) {
+                *slot = SessionSlot::Active {
+                    id: self.session_id,
+                    session: self.session.clone(),
+                };
+            }
+        }
         let cache = match &self.config.catalog_path {
             Some(path) => catalog::load(path, modem.address).await,
             None => None,
@@ -644,7 +622,7 @@ impl DiscoveryRun<'_> {
         Ok((summary, None))
     }
 
-    async fn finish(
+    pub(crate) async fn finish(
         &self,
         mut summary: DiscoverySummary,
         cached: Option<Identities>,
@@ -665,9 +643,10 @@ impl DiscoveryRun<'_> {
                 let Some(device) = self.state.device_by_address(info.address) else {
                     continue;
                 };
-                if let Ok(status) = Status::query(self.session, info.address, device.category).await
-                {
-                    status.publish(self.state, &device);
+                match Status::query(self.session, info.address, device.category).await {
+                    Ok(status) => status.publish(self.state, &device),
+                    Err(err) if is_transport_error(&err) => return Err(err),
+                    Err(_) => {}
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
@@ -696,6 +675,7 @@ impl DiscoveryRun<'_> {
             } else {
                 match self.session.request_device_id(addr).await {
                     Ok(id) => id,
+                    Err(err) if is_transport_error(&err) => return Err(err),
                     Err(err) => {
                         tracing::debug!(address = %addr, error = %err, "skipping unidentified ALDB device");
                         continue;
@@ -709,6 +689,7 @@ impl DiscoveryRun<'_> {
             let initial = if self.config.hide_unresponsive {
                 match Status::query(self.session, addr, category).await {
                     Ok(status) => Some(status),
+                    Err(err) if is_transport_error(&err) => return Err(err),
                     Err(err) => {
                         tracing::debug!(address = %addr, error = %err, "skipping unresponsive ALDB device");
                         continue;
@@ -1128,7 +1109,11 @@ fn echoes_press(press: Option<(u64, u8, u8)>, position: u64, group: u8, cmd1: u8
     })
 }
 
-fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, position: u64) {
+pub(crate) fn handle_unsolicited_standard(
+    state: &AdapterState,
+    msg: StandardMessage,
+    position: u64,
+) {
     let Some(device) = state.device_by_address(msg.from) else {
         tracing::debug!(from = %msg.from, cmd1 = format!("0x{:02X}", msg.cmd1), "ignored message from unknown Insteon address");
         return;
@@ -1207,7 +1192,11 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
     }
 }
 
-fn handle_unsolicited_extended(state: &AdapterState, msg: ExtendedMessage, position: u64) {
+pub(crate) fn handle_unsolicited_extended(
+    state: &AdapterState,
+    msg: ExtendedMessage,
+    position: u64,
+) {
     let Some(device) = state.device_by_address(msg.from) else {
         return;
     };
@@ -1839,5 +1828,51 @@ mod tests {
             }
             harness.shutdown();
         }
+    }
+
+    #[tokio::test]
+    async fn sleep_or_shutdown_wakes_immediately_and_positions_stay_monotonic() {
+        let (tx, mut rx) = watch::channel(false);
+        let waiter = tokio::spawn(async move { crate::lifecycle::sleep_or_shutdown(Duration::from_secs(60), &mut rx).await });
+        let _ = tx.send_replace(true);
+        let completed = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("backoff sleep must wake immediately on shutdown")
+            .unwrap();
+        assert!(!completed);
+
+        let positions = Arc::new(AtomicU64::new(0));
+        let (port1, peer1) = wrath_adapter_sdk::ByteChannel::pair(256);
+        let (stop1, rx1) = watch::channel(false);
+        let (session1, mut events1) = InsteonPlmSession::spawn_router(
+            port1,
+            PlmSessionConfig::default(),
+            rx1,
+            Arc::clone(&positions),
+        );
+        peer1
+            .write_bytes(&[2, 0x50, 1, 2, 3, 0, 0, 1, 0xc7, CMD_LIGHT_ON, 0xff])
+            .await
+            .unwrap();
+        let first = events1.recv().await.unwrap().position;
+        let _ = stop1.send_replace(true);
+        session1.closed().await;
+
+        let (port2, peer2) = wrath_adapter_sdk::ByteChannel::pair(256);
+        let (stop2, rx2) = watch::channel(false);
+        let (session2, mut events2) = InsteonPlmSession::spawn_router(
+            port2,
+            PlmSessionConfig::default(),
+            rx2,
+            Arc::clone(&positions),
+        );
+        peer2
+            .write_bytes(&[2, 0x50, 1, 2, 3, 0, 0, 1, 0xc7, CMD_LIGHT_OFF, 0x00])
+            .await
+            .unwrap();
+        let second = events2.recv().await.unwrap().position;
+        assert!(second > first, "expected monotonic positions: {first} -> {second}");
+        let _ = stop2.send_replace(true);
+        session2.closed().await;
     }
 }

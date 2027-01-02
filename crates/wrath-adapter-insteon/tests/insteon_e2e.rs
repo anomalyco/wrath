@@ -2,8 +2,9 @@
 //! `TestHarness` and an in-memory duplex Mock 2413S Serial PLM byte stream (`ByteChannel`).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use parking_lot::Mutex;
@@ -28,9 +29,13 @@ use wrath_adapter_sdk::schemas::{
     ThermostatState,
 };
 use wrath_adapter_sdk::names;
-use wrath_adapter_sdk::{ByteChannel, FrameCodec, SdkError, SerialFrameConfig, TestHarness};
+use wrath_adapter_sdk::{
+    ByteChannel, ByteTransport, FrameCodec, HealthReport, HealthStatus, SdkError, SdkResult,
+    SerialFrameConfig, TestHarness,
+};
 use wrath_core::{
-    Adapter, EventKind, Path, PrincipalKind, RejectionReason, SandboxCapability, SubscriberClass,
+    Adapter, EventKind, Path, PrincipalKind, RejectionReason, SandboxCapability, SchemaName,
+    SubscriberClass,
 };
 
 const MODEM_ADDR: InsteonAddress = InsteonAddress::new(0xAA, 0xBB, 0xCC);
@@ -60,6 +65,12 @@ struct MockPlmState {
     /// Bytes written right after the Direct ACK of the next matching `(to, cmd1)` command:
     /// what the device does next, for example someone pressing its paddle.
     follow_ups: FollowUps,
+    /// When true, the mock keeps the serial channel open and records outbound commands without
+    /// sending any replies (simulating a hung PLM).
+    silent: Arc<AtomicBool>,
+    /// When true, ACKs the next `0x69` Get First ALL-Link Record without sending its `0x57`
+    /// record (cleared after firing once) to simulate a transient ALDB walk timeout.
+    drop_first_aldb_record: Arc<AtomicBool>,
 }
 
 impl MockPlmState {
@@ -135,6 +146,8 @@ impl MockPlmState {
             standard_status: false,
             id_responses: Arc::new(Mutex::new(std::collections::HashMap::new())),
             follow_ups: Arc::new(Mutex::new(VecDeque::new())),
+            silent: Arc::new(AtomicBool::new(false)),
+            drop_first_aldb_record: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -190,6 +203,9 @@ fn spawn_mock_2413s_plm(peer: ByteChannel, state: MockPlmState) -> MockPlmHandle
                     while let Some(frame_len) = next_host_frame_len(&rx_buf) {
                         let cmd_bytes: Vec<u8> = rx_buf.drain(..frame_len).collect();
                         task_state.recorded_tx.lock().push(cmd_bytes.clone());
+                        if task_state.silent.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         let responses =
                             build_mock_plm_responses(&task_state, &cmd_bytes, &mut aldb_cursor);
                         for resp in responses {
@@ -252,12 +268,17 @@ fn build_mock_plm_responses(
                 *aldb_cursor = None;
                 vec![vec![STX, PLM_CMD_GET_FIRST_ALL_LINK_RECORD, PLM_NAK]]
             } else {
-                *aldb_cursor = Some(0);
-                let rec = state.aldb[0];
-                vec![
-                    vec![STX, PLM_CMD_GET_FIRST_ALL_LINK_RECORD, PLM_ACK],
-                    encode_aldb_record(rec),
-                ]
+                if state.drop_first_aldb_record.swap(false, Ordering::SeqCst) {
+                    *aldb_cursor = None;
+                    vec![vec![STX, PLM_CMD_GET_FIRST_ALL_LINK_RECORD, PLM_ACK]]
+                } else {
+                    *aldb_cursor = Some(0);
+                    let rec = state.aldb[0];
+                    vec![
+                        vec![STX, PLM_CMD_GET_FIRST_ALL_LINK_RECORD, PLM_ACK],
+                        encode_aldb_record(rec),
+                    ]
+                }
             }
         }
         PLM_CMD_GET_NEXT_ALL_LINK_RECORD => {
@@ -1515,4 +1536,626 @@ async fn startup_reads_the_remaining_fields_after_a_standard_temperature_ack() {
     assert_eq!(state.target_celsius, Some(20.0));
     assert!(state.current_celsius.is_some());
     harness.shutdown();
+}
+
+struct TrackedTransport {
+    inner: ByteChannel,
+    dropped: Arc<AtomicBool>,
+}
+
+impl TrackedTransport {
+    fn new(inner: ByteChannel) -> (Self, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                inner,
+                dropped: Arc::clone(&dropped),
+            },
+            dropped,
+        )
+    }
+}
+
+impl Drop for TrackedTransport {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl ByteTransport for TrackedTransport {
+    async fn read(&self, buf: &mut [u8]) -> SdkResult<usize> {
+        self.inner.read(buf).await
+    }
+
+    async fn write_all(&self, data: &[u8]) -> SdkResult<()> {
+        self.inner.write_all(data).await
+    }
+
+    async fn flush(&self) -> SdkResult<()> {
+        self.inner.flush().await
+    }
+}
+
+async fn wait_health(harness: &TestHarness, expected: HealthStatus) -> HealthReport {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = harness
+            .next_fact_matching("/insteon/connection", SchemaName::adapter_health(), remaining)
+            .await
+            .unwrap_or_else(|err| panic!("timed out waiting for health {expected:?}: {err}"));
+        let report: HealthReport = serde_json::from_value(ev.payload).unwrap();
+        if report.status == expected {
+            return report;
+        }
+    }
+}
+
+async fn wait_availability(harness: &TestHarness, path: &str, expected: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = harness
+            .next_fact_matching(path, schemas::availability(), remaining)
+            .await
+            .unwrap_or_else(|err| {
+                panic!("timed out waiting for {path} availability '{expected}': {err}")
+            });
+        if ev.payload["status"] == expected {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn eof_disconnect_marks_down_drops_old_transport_retries_and_reconnects() {
+    const SWITCH_PATH: &str = "/insteon/switch/22.33.44";
+    let dir = std::env::temp_dir().join(format!(
+        "wrath-insteon-e2e-reconnect-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let catalog_path = dir.join("insteon-catalog.json");
+
+    let (chan1, peer1) = ByteChannel::pair(4096);
+    let (chan2, peer2) = ByteChannel::pair(4096);
+    let (tracked1, dropped1) = TrackedTransport::new(chan1);
+    let (tracked2, _dropped2) = TrackedTransport::new(chan2);
+    let mock1 = spawn_mock_2413s_plm(peer1, MockPlmState::standard_fixture());
+    let mock2 = spawn_mock_2413s_plm(peer2, MockPlmState::standard_fixture());
+
+    let allow_reconnect = Arc::new(AtomicBool::new(false));
+    let failed_opens = Arc::new(AtomicUsize::new(0));
+    let dropped_before_every_reopen = Arc::new(AtomicBool::new(true));
+    // LOCK-JUSTIFICATION: synchronous opener Fn callback pops staged test transports.
+    let first_slot = Arc::new(Mutex::new(Some(tracked1)));
+    // LOCK-JUSTIFICATION: synchronous opener Fn callback pops the replacement test transport.
+    let second_slot = Arc::new(Mutex::new(Some(tracked2)));
+    // LOCK-JUSTIFICATION: synchronous opener Fn callback records retry timestamps for backoff check.
+    let retry_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+
+    let opener = {
+        let first_slot = Arc::clone(&first_slot);
+        let second_slot = Arc::clone(&second_slot);
+        let dropped1 = Arc::clone(&dropped1);
+        let allow_reconnect = Arc::clone(&allow_reconnect);
+        let failed_opens = Arc::clone(&failed_opens);
+        let dropped_before_every_reopen = Arc::clone(&dropped_before_every_reopen);
+        let retry_times = Arc::clone(&retry_times);
+        move || -> SdkResult<TrackedTransport> {
+            if let Some(first) = first_slot.lock().take() {
+                return Ok(first);
+            }
+            if !dropped1.load(Ordering::SeqCst) {
+                dropped_before_every_reopen.store(false, Ordering::SeqCst);
+            }
+            retry_times.lock().push(Instant::now());
+            if !allow_reconnect.load(Ordering::SeqCst) {
+                failed_opens.fetch_add(1, Ordering::SeqCst);
+                return Err(SdkError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "serial device unplugged",
+                )));
+            }
+            second_slot.lock().take().ok_or_else(|| {
+                SdkError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no more staged transports",
+                ))
+            })
+        }
+    };
+
+    let mut config = fast_test_config();
+    config.catalog_path = Some(catalog_path);
+    config.keepalive_interval = None;
+    config.reconnect_min_delay = Duration::from_millis(30);
+    config.reconnect_max_delay = Duration::from_millis(120);
+
+    let harness = TestHarness::new();
+    let adapter = InsteonAdapter::build_with_opener(opener, config).unwrap();
+    harness.mount_app(adapter.app()).await.unwrap();
+    let summary = tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+    let device_paths: Vec<String> = summary.devices.iter().map(|d| d.path.clone()).collect();
+    assert_eq!(device_paths.len(), 4);
+    wait_health(&harness, HealthStatus::Running).await;
+
+    // Advance LastWord / router positions before disconnecting.
+    let resp = harness
+        .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(resp.payload, json!({ "on": true }));
+    mock1
+        .send_raw(encode_standard_rx(
+            SWITCH_ADDR,
+            InsteonAddress::new(0, 0, 1),
+            0xC7,
+            CMD_LIGHT_OFF,
+            0x00,
+        ))
+        .await;
+    loop {
+        let ev = harness
+            .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        if ev.payload["on"] == false {
+            break;
+        }
+    }
+    harness.drain_events();
+
+    // Simulate USB disconnect (EOF on the serial stream).
+    drop(mock1);
+
+    wait_health(&harness, HealthStatus::Disconnected).await;
+    for path in &device_paths {
+        wait_availability(&harness, path, "down").await;
+    }
+    assert!(
+        dropped1.load(Ordering::SeqCst),
+        "old serial transport must be dropped when transitioning to disconnected"
+    );
+
+    // Commands must fail fast with `disconnected` while the session is cleared.
+    let err_resp = tokio::time::timeout(
+        Duration::from_secs(1),
+        harness.request(SWITCH_PATH, schemas::switch(), json!({ "on": true })),
+    )
+    .await
+    .expect("command while disconnected must fail fast")
+    .unwrap();
+    assert_eq!(err_resp.schema, schemas::adapter_error());
+    let err_payload: AdapterErrorPayload = serde_json::from_value(err_resp.payload).unwrap();
+    assert_eq!(err_payload.code, "disconnected");
+    assert!(matches!(
+        adapter.refresh_device_status(SWITCH_ADDR).await,
+        Err(SdkError::Disconnected(_))
+    ));
+
+    // Wait for at least two failed reopen attempts and verify backoff occurred.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while failed_opens.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("adapter should retry reopening with backoff");
+    assert!(
+        dropped_before_every_reopen.load(Ordering::SeqCst),
+        "old transport must be dropped before the first reopen attempt"
+    );
+    {
+        let times = retry_times.lock();
+        assert!(times.len() >= 2);
+        // Second retry waits 2 * min_delay (60ms); allow small timer slack.
+        assert!(
+            times[1].duration_since(times[0]) >= Duration::from_millis(45),
+            "expected exponential backoff between retries, got {:?}",
+            times[1].duration_since(times[0])
+        );
+    }
+    // Failed reopen retries must not re-emit `down`.
+    assert!(harness
+        .next_fact_matching(SWITCH_PATH, schemas::availability(), Duration::ZERO)
+        .await
+        .is_err());
+
+    // Replug the PLM: cached-catalog reconnect must restore health and availability.
+    allow_reconnect.store(true, Ordering::SeqCst);
+    wait_health(&harness, HealthStatus::Running).await;
+    for path in &device_paths {
+        wait_availability(&harness, path, "up").await;
+    }
+
+    // Commands and unsolicited frames work again (positions stayed monotonic for LastWord).
+    let resp = harness
+        .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(resp.payload, json!({ "on": true }));
+    let on_ev = harness
+        .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(on_ev.payload["on"], true);
+
+    mock2
+        .send_raw(encode_standard_rx(
+            SWITCH_ADDR,
+            InsteonAddress::new(0, 0, 1),
+            0xC7,
+            CMD_LIGHT_OFF,
+            0x00,
+        ))
+        .await;
+    let off_ev = harness
+        .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(off_ev.payload["on"], false);
+
+    harness.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn silent_plm_triggers_keepalive_disconnect_and_reconnects() {
+    const SWITCH_PATH: &str = "/insteon/switch/22.33.44";
+    let (chan1, peer1) = ByteChannel::pair(4096);
+    let (chan2, peer2) = ByteChannel::pair(4096);
+    let (tracked1, dropped1) = TrackedTransport::new(chan1);
+    let (tracked2, _dropped2) = TrackedTransport::new(chan2);
+    let mock1 = spawn_mock_2413s_plm(peer1, MockPlmState::standard_fixture());
+    let _mock2 = spawn_mock_2413s_plm(peer2, MockPlmState::standard_fixture());
+
+    let dropped_before_reopen = Arc::new(AtomicBool::new(false));
+    // LOCK-JUSTIFICATION: synchronous opener Fn callback pops staged test transports.
+    let queue = Arc::new(Mutex::new(VecDeque::from([tracked1, tracked2])));
+    let opener = {
+        let queue = Arc::clone(&queue);
+        let dropped1 = Arc::clone(&dropped1);
+        let dropped_before_reopen = Arc::clone(&dropped_before_reopen);
+        move || -> SdkResult<TrackedTransport> {
+            let mut guard = queue.lock();
+            if guard.len() == 1 {
+                dropped_before_reopen.store(dropped1.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            guard.pop_front().ok_or_else(|| {
+                SdkError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no more staged transports",
+                ))
+            })
+        }
+    };
+
+    let mut config = fast_test_config();
+    config.session.serial = SerialFrameConfig::default().with_timeout_and_retries(
+        Duration::from_millis(50),
+        0,
+        Duration::ZERO,
+    );
+    config.keepalive_interval = Some(Duration::from_millis(40));
+    config.keepalive_failures = 2;
+    config.reconnect_min_delay = Duration::from_millis(20);
+    config.reconnect_max_delay = Duration::from_millis(40);
+
+    let harness = TestHarness::new();
+    let adapter = InsteonAdapter::build_with_opener(opener, config).unwrap();
+    harness.mount_app(adapter.app()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_health(&harness, HealthStatus::Running).await;
+    harness.drain_events();
+
+    // Keep the channel open, but stop answering 0x60 keepalive probes.
+    mock1.clear_recorded_tx();
+    mock1.state.silent.store(true, Ordering::SeqCst);
+
+    wait_health(&harness, HealthStatus::Disconnected).await;
+    wait_availability(&harness, SWITCH_PATH, "down").await;
+
+    let probes = mock1
+        .recorded_tx()
+        .into_iter()
+        .filter(|frame| frame.as_slice() == [STX, PLM_CMD_GET_IM_INFO])
+        .count();
+    assert!(
+        probes >= 2,
+        "expected at least 2 missed keepalive probes before disconnect, saw {probes}"
+    );
+
+    wait_health(&harness, HealthStatus::Running).await;
+    wait_availability(&harness, SWITCH_PATH, "up").await;
+    assert!(
+        dropped_before_reopen.load(Ordering::SeqCst),
+        "hung transport must be dropped before reopening"
+    );
+
+    let resp = harness
+        .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(resp.payload, json!({ "on": true }));
+
+    drop(mock1);
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn shutdown_during_reconnect_backoff_exits_promptly() {
+    let (chan, peer) = ByteChannel::pair(4096);
+    let mock = spawn_mock_2413s_plm(peer, MockPlmState::standard_fixture());
+    let opens = Arc::new(AtomicUsize::new(0));
+    // LOCK-JUSTIFICATION: synchronous opener Fn callback hands out the initial test transport once.
+    let slot = Arc::new(Mutex::new(Some(chan)));
+    let opener = {
+        let opens = Arc::clone(&opens);
+        let slot = Arc::clone(&slot);
+        move || -> SdkResult<ByteChannel> {
+            opens.fetch_add(1, Ordering::SeqCst);
+            slot.lock().take().ok_or_else(|| {
+                SdkError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "unplugged",
+                ))
+            })
+        }
+    };
+
+    let mut config = fast_test_config();
+    config.keepalive_interval = None;
+    config.reconnect_min_delay = Duration::from_secs(60);
+    config.reconnect_max_delay = Duration::from_secs(60);
+
+    let harness = TestHarness::new();
+    let adapter = InsteonAdapter::build_with_opener(opener, config).unwrap();
+    let app = adapter.app();
+    harness.mount_app(Arc::clone(&app)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_health(&harness, HealthStatus::Running).await;
+    harness.drain_events();
+
+    drop(mock);
+    wait_health(&harness, HealthStatus::Disconnected).await;
+
+    let started = Instant::now();
+    harness.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app.wait_ready().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("adapter must stop promptly during reconnect backoff");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn one_shot_build_disconnect_marks_down_and_clears_session() {
+    let (chan, peer) = ByteChannel::pair(4096);
+    let (tracked, dropped) = TrackedTransport::new(chan);
+    let mock = spawn_mock_2413s_plm(peer, MockPlmState::standard_fixture());
+
+    let mut config = fast_test_config();
+    config.keepalive_interval = None;
+
+    let harness = TestHarness::new();
+    let adapter = InsteonAdapter::build(tracked, config).unwrap();
+    harness.mount_app(adapter.app()).await.unwrap();
+    let summary = tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_health(&harness, HealthStatus::Running).await;
+    harness.drain_events();
+
+    drop(mock);
+
+    wait_health(&harness, HealthStatus::Disconnected).await;
+    for device in &summary.devices {
+        wait_availability(&harness, &device.path, "down").await;
+    }
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(matches!(
+        adapter.refresh_device_status(SWITCH_ADDR).await,
+        Err(SdkError::Disconnected(_))
+    ));
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn silent_plm_reconnects_even_under_rapid_failing_commands() {
+    const SWITCH_PATH: &str = "/insteon/switch/22.33.44";
+    let (chan1, peer1) = ByteChannel::pair(4096);
+    let (chan2, peer2) = ByteChannel::pair(4096);
+    let (tracked1, dropped1) = TrackedTransport::new(chan1);
+    let (tracked2, _dropped2) = TrackedTransport::new(chan2);
+    let mock1 = spawn_mock_2413s_plm(peer1, MockPlmState::standard_fixture());
+    let _mock2 = spawn_mock_2413s_plm(peer2, MockPlmState::standard_fixture());
+
+    let dropped_before_reopen = Arc::new(AtomicBool::new(false));
+    // LOCK-JUSTIFICATION: synchronous opener Fn callback pops staged test transports.
+    let queue = Arc::new(Mutex::new(VecDeque::from([tracked1, tracked2])));
+    let opener = {
+        let queue = Arc::clone(&queue);
+        let dropped1 = Arc::clone(&dropped1);
+        let dropped_before_reopen = Arc::clone(&dropped_before_reopen);
+        move || -> SdkResult<TrackedTransport> {
+            let mut guard = queue.lock();
+            if guard.len() == 1 {
+                dropped_before_reopen.store(dropped1.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            guard.pop_front().ok_or_else(|| {
+                SdkError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no more staged transports",
+                ))
+            })
+        }
+    };
+
+    let mut config = fast_test_config();
+    config.session.serial = SerialFrameConfig::default().with_timeout_and_retries(
+        Duration::from_millis(25),
+        0,
+        Duration::ZERO,
+    );
+    config.keepalive_interval = Some(Duration::from_millis(80));
+    config.keepalive_failures = 2;
+    config.reconnect_min_delay = Duration::from_millis(20);
+    config.reconnect_max_delay = Duration::from_millis(40);
+
+    let harness = TestHarness::new();
+    let adapter = Arc::new(InsteonAdapter::build_with_opener(opener, config).unwrap());
+    harness.mount_app(adapter.app()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_health(&harness, HealthStatus::Running).await;
+    harness.drain_events();
+
+    mock1.clear_recorded_tx();
+    mock1.state.silent.store(true, Ordering::SeqCst);
+
+    // Send unanswered commands faster than `keepalive_interval` (~30ms < 80ms).
+    let stop_spam = Arc::new(AtomicBool::new(false));
+    let failed_cmds = Arc::new(AtomicUsize::new(0));
+    let spam_task = {
+        let adapter = Arc::clone(&adapter);
+        let stop_spam = Arc::clone(&stop_spam);
+        let failed_cmds = Arc::clone(&failed_cmds);
+        tokio::spawn(async move {
+            while !stop_spam.load(Ordering::SeqCst) {
+                if adapter.refresh_device_status(SWITCH_ADDR).await.is_err() {
+                    failed_cmds.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+
+    wait_health(&harness, HealthStatus::Disconnected).await;
+    stop_spam.store(true, Ordering::SeqCst);
+    let _ = spam_task.await;
+    assert!(
+        failed_cmds.load(Ordering::SeqCst) >= 2,
+        "expected repeated failing commands while PLM was hung"
+    );
+    wait_availability(&harness, SWITCH_PATH, "down").await;
+
+    wait_health(&harness, HealthStatus::Running).await;
+    wait_availability(&harness, SWITCH_PATH, "up").await;
+    assert!(
+        dropped_before_reopen.load(Ordering::SeqCst),
+        "hung transport must be dropped before reopening"
+    );
+
+    let resp = harness
+        .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(resp.payload, json!({ "on": true }));
+
+    drop(mock1);
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn cached_reconnect_retries_aldb_timeout_and_keeps_absent_link_down() {
+    const SWITCH_PATH: &str = "/insteon/switch/22.33.44";
+    let dir = std::env::temp_dir().join(format!(
+        "wrath-insteon-e2e-aldb-retry-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let catalog_path = dir.join("insteon-catalog.json");
+
+    let (chan1, peer1) = ByteChannel::pair(4096);
+    let (chan2, peer2) = ByteChannel::pair(4096);
+    let mock1 = spawn_mock_2413s_plm(peer1, MockPlmState::standard_fixture());
+
+    let mut fixture2 = MockPlmState::standard_fixture();
+    fixture2.aldb.retain(|rec| rec.address != SWITCH_ADDR);
+    fixture2.drop_first_aldb_record.store(true, Ordering::SeqCst);
+    let mock2 = spawn_mock_2413s_plm(peer2, fixture2);
+
+    // LOCK-JUSTIFICATION: synchronous opener Fn callback pops staged test transports.
+    let queue = Arc::new(Mutex::new(VecDeque::from([chan1, chan2])));
+    let opener = move || -> SdkResult<ByteChannel> {
+        queue.lock().pop_front().ok_or_else(|| {
+            SdkError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no more staged transports",
+            ))
+        })
+    };
+
+    let mut config = fast_test_config();
+    config.catalog_path = Some(catalog_path);
+    config.session.aldb_record_timeout = Duration::from_millis(50);
+    config.keepalive_interval = None;
+    config.reconnect_min_delay = Duration::from_millis(20);
+    config.reconnect_max_delay = Duration::from_millis(40);
+
+    let harness = TestHarness::new();
+    let adapter = InsteonAdapter::build_with_opener(opener, config).unwrap();
+    harness.mount_app(adapter.app()).await.unwrap();
+    let summary = tokio::time::timeout(Duration::from_secs(3), adapter.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+    let device_paths: Vec<String> = summary.devices.iter().map(|d| d.path.clone()).collect();
+    assert_eq!(device_paths.len(), 4);
+    wait_health(&harness, HealthStatus::Running).await;
+    harness.drain_events();
+
+    drop(mock1);
+    wait_health(&harness, HealthStatus::Disconnected).await;
+    for path in &device_paths {
+        wait_availability(&harness, path, "down").await;
+    }
+
+    // Reconnect succeeds via catalog, first ALDB walk times out, and the retry restores found
+    // links to `up` while keeping the removed link `down`.
+    wait_health(&harness, HealthStatus::Running).await;
+    for path in &device_paths {
+        if path != SWITCH_PATH {
+            wait_availability(&harness, path, "up").await;
+        }
+    }
+    wait_availability(&harness, SWITCH_PATH, "down").await;
+    assert!(
+        harness
+            .next_fact_matching(SWITCH_PATH, schemas::availability(), Duration::ZERO)
+            .await
+            .is_err(),
+        "absent link must not be resurrected to up"
+    );
+
+    let walks = mock2
+        .recorded_tx()
+        .into_iter()
+        .filter(|frame| frame.as_slice() == [STX, PLM_CMD_GET_FIRST_ALL_LINK_RECORD])
+        .count();
+    assert!(walks >= 2, "expected ALDB walk retry after timeout, saw {walks}");
+
+    harness.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

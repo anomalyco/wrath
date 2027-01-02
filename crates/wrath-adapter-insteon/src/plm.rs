@@ -256,6 +256,9 @@ impl InsteonPlmSession {
         let mut router_shutdown = shutdown;
         tokio::spawn(async move {
             loop {
+                if *router_shutdown.borrow() {
+                    break;
+                }
                 tokio::select! {
                     changed = router_shutdown.changed() => {
                         if changed.is_err() || *router_shutdown.borrow() {
@@ -437,6 +440,22 @@ impl InsteonPlmSession {
             .await
             .is_ok()
         {}
+    }
+
+    /// Returns the total number of complete frames received from the PLM on this session.
+    pub(crate) fn received_frames(&self) -> u64 {
+        self.client.received_frames()
+    }
+
+    /// Returns a receiver that becomes `true` once the underlying serial I/O task has exited and
+    /// dropped its transport.
+    pub(crate) fn closed_rx(&self) -> watch::Receiver<bool> {
+        self.client.closed_rx()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn closed(&self) {
+        self.client.closed().await;
     }
 
     async fn direct_command(&self) -> tokio::sync::MutexGuard<'_, ()> {

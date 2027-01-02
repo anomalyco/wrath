@@ -1,0 +1,623 @@
+namespace wrathd
+
+/// Wait window (5 s) for a 0x60 Get IM Info ACK after opening/reopening the Insteon serial port before re-probing.
+priv const DM_INSTEON_PROBE_TIMEOUT_MS: u64 = 5_000u64
+
+/// Poll timer interval (60 s) matching `wrath.adapters` `insteon-poll` when deferred while awaiting 0x60 ACK.
+priv const DM_INSTEON_POLL_INTERVAL_MS: u64 = 60_000u64
+
+/// Raw adapter path where Insteon publishes its retained `adapter.health@1` fact (rewritten to `<prefix>/connection`).
+priv const DM_INSTEON_HEALTH_PATH: str = "/insteon/connection"
+
+/// Returns true iff adapter at `idx` is `insteon` configured with `transport_mode == "serial"`.
+priv fn dm_insteon_is_serial_mode(state: DaemonState, idx: u64) -> bool {
+    if idx >= state.adapters.len() || state.adapters[idx].adapter_id != "insteon" {
+        return false
+    }
+    wrath.adapters.insteon_is_serial_mode(state.adapters[idx].state_json) ?? false
+}
+
+/// Returns true iff the Insteon adapter at `idx` has received 0x60 ACK and is not disconnected.
+priv fn dm_insteon_is_im_ready_at(state: DaemonState, idx: u64) -> bool {
+    if idx >= state.adapters.len() || state.adapters[idx].adapter_id != "insteon" {
+        return false
+    }
+    wrath.adapters.insteon_is_im_ready(state.adapters[idx].state_json) ?? false
+}
+
+/// Returns true iff the Insteon adapter at `idx` is currently marked disconnected.
+priv fn dm_insteon_is_disconnected_at(state: DaemonState, idx: u64) -> bool {
+    if idx >= state.adapters.len() || state.adapters[idx].adapter_id != "insteon" {
+        return false
+    }
+    wrath.adapters.insteon_is_disconnected(state.adapters[idx].state_json) ?? false
+}
+
+/// Returns true iff the registered `insteon` adapter has received 0x60 ACK and is not disconnected.
+priv fn dm_insteon_is_im_ready(state: DaemonState) -> bool {
+    match dm_find_adapter_index(state, "insteon") {
+        .Some(idx) => dm_insteon_is_im_ready_at(state, idx)
+        .None => false
+    }
+}
+
+/// Resolves the configured serial device path for `insteon` at `idx`, preferring `state_json.port_id`
+/// and falling back to `state.insteon_serial_path` only when `port_id` is empty.
+priv fn dm_insteon_resolve_port_path(state: DaemonState, idx: u64) -> str {
+    if idx < state.adapters.len() && state.adapters[idx].adapter_id == "insteon" {
+        let pid = wrath.adapters.insteon_serial_port_id(state.adapters[idx].state_json)
+        if pid.len() > 0u64 {
+            return pid
+        }
+    }
+    state.insteon_serial_path.clone()
+}
+
+/// Syncs `state.insteon_serial_path` from the `insteon` adapter's configured `port_id` when non-empty.
+priv fn dm_insteon_sync_port_path(mut state: DaemonState, idx: u64) {
+    if !dm_insteon_is_serial_mode(state, idx) {
+        return
+    }
+    let pid = wrath.adapters.insteon_serial_port_id(state.adapters[idx].state_json)
+    if pid.len() > 0u64 {
+        state.insteon_serial_path = move pid
+    }
+}
+
+/// Returns true when `dm_step_single_adapter_tick` must preserve backoff/error_count and refrain from
+/// marking `insteon` Running because its serial PLM has not yet answered 0x60 Get IM Info.
+priv fn dm_insteon_should_hold_backoff(state: DaemonState, idx: u64, adapter_id: str) -> bool {
+    adapter_id == "insteon"
+        && !dm_is_readonly_mode(state)
+        && dm_insteon_is_serial_mode(state, idx)
+        && !dm_insteon_is_im_ready_at(state, idx)
+}
+
+/// Returns true when `ScheduleTimer` must not overwrite `insteon`'s `next_tick_ns` because it holds
+/// a serial reconnect backoff or 0x60 probe deadline.
+priv fn dm_insteon_holds_next_tick(state: DaemonState, adapter_id: str) -> bool {
+    if adapter_id != "insteon" {
+        return false
+    }
+    match dm_find_adapter_index(state, "insteon") {
+        .Some(idx) => dm_insteon_should_hold_backoff(state, idx, "insteon")
+        .None => false
+    }
+}
+
+/// Arms the bounded 0x60 probe deadline on `insteon` when waiting for its initial/reopen handshake ACK.
+priv fn dm_insteon_arm_probe_deadline(mut state: DaemonState, idx: u64, now_ns: i64) fails { DaemonError } {
+    if !dm_insteon_should_hold_backoff(state, idx, "insteon") || state.insteon_serial is .None {
+        return
+    }
+    let probe_due_ns = std.i64.saturating_add(now_ns, dm_ms_to_ns(DM_INSTEON_PROBE_TIMEOUT_MS))
+    dm_set_adapter_next_tick(mut state, "insteon", probe_due_ns)?
+}
+
+/// Mounts `/insteon/connection` (if needed) owned by `insteon` and emits a retained `adapter.health@1` fact
+/// matching `wrath.traits` catalog (`adapter`, `status`, optional `reason`, optional `retry_at_ms`).
+priv fn dm_insteon_emit_adapter_health(
+    mut state: DaemonState,
+    status: str,
+    reason: str,
+    retry_at_ms: Option<i64>,
+    now_ns: i64,
+)
+    needs { std.sys.Random, wrath.hw.WrathHwSys }
+{
+    if dm_is_readonly_mode(state) || !state.api.kernel.principals.contains("insteon") {
+        return
+    }
+    let emit_ns: i64 = if now_ns >= state.api.kernel.clock.last_ns {
+        now_ns
+    } else {
+        state.api.kernel.clock.last_ns
+    }
+    let mapped = dm_rewrite_adapter_path(state, "insteon", DM_INSTEON_HEALTH_PATH)
+    let path_res: Result<wrath.core.ThingPath, DaemonError> = try dm_parse_path(mapped)
+    let parsed_path = match move path_res {
+        .Ok { value } => value
+        .Err => return
+    }
+    if !state.api.kernel.paths.by_path.contains(parsed_path) {
+        let m_res: Result<wrath.core.ThingPath, DaemonError> = try dm_mount_thing_durable(
+            mut state,
+            "insteon",
+            DM_INSTEON_HEALTH_PATH,
+            ["adapter.health@1"],
+            Vec.new<str>(),
+            emit_ns,
+        )
+        if m_res is .Err { error } {
+            dm_push_log(mut state, "warn", "insteon", "failed mounting $mapped for adapter.health@1: ${std.text.show(error)}")
+            return
+        }
+    }
+    let pw: std.json.Writer = std.json.Writer.new()
+    pw.begin_object()
+    pw.field_str("adapter", "insteon")
+    pw.field_str("status", status)
+    if reason.len() > 0u64 {
+        pw.field_str("reason", reason)
+    }
+    if retry_at_ms is .Some(rms) {
+        pw.field_i64("retry_at_ms", rms)
+    }
+    pw.end_object()
+    let payload_json = pw.finish()
+    if !dm_validate_adapter_emit(mut state, "insteon", mapped, "adapter.health@1", payload_json) {
+        return
+    }
+    let e_res: Result<(), DaemonError> = try dm_emit_adapter_fact(
+        mut state,
+        "insteon",
+        DM_INSTEON_HEALTH_PATH,
+        "adapter.health@1",
+        payload_json,
+        false,
+        Option<wrath.core.CorrelationId>.None,
+        emit_ns,
+    )
+    if e_res is .Err { error } {
+        dm_push_log(mut state, "warn", "insteon", "failed emitting adapter.health@1: ${std.text.show(error)}")
+    }
+}
+
+/// Closes any currently held `state.insteon_serial` descriptor immediately and resets `state.insteon_framer`.
+/// Returns true iff an open/attached descriptor was closed.
+priv fn dm_insteon_close_serial(mut state: DaemonState) -> bool
+    needs { wrath.hw.WrathHwSys }
+{
+    let had_port = false
+    if Option.take<wrath.hw.SerialPort>(mut state.insteon_serial) is .Some(p_raw) {
+        let port = p_raw
+        had_port = port.is_open || port.fd >= 0i32
+        wrath.hw.serial_close(mut port)
+    }
+    state.insteon_framer = wrath.hw.plm_framer_new(wrath.hw.HW_PLM_MAX_FRAME_BYTES)
+    had_port
+}
+
+/// Applies Insteon serial disconnect handling after the dead port has been closed (or failed to open):
+/// logs a warning once on transition, marks mounted devices `availability@1: {"status":"down"}`, fails
+/// pending commands, (when `record_error` is true) records adapter error/backoff and `retrying` status,
+/// and emits retained `adapter.health@1` (`disconnected`) on transition.
+/// Skipped in shadow/readonly mode and when `insteon` is configured in `tcp` transport mode.
+priv fn dm_insteon_serial_disconnect_after_close(
+    mut state: DaemonState,
+    had_port: bool,
+    reason: str,
+    record_error: bool,
+    now_ns: i64,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+{
+    if dm_is_readonly_mode(state) {
+        return
+    }
+    let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+        if had_port {
+            dm_push_log(mut state, "warn", "insteon", "serial PLM disconnected: $reason")
+        }
+        return
+    }
+    if !dm_insteon_is_serial_mode(state, idx) {
+        return
+    }
+    let state_json = state.adapters[idx].state_json.clone()
+    let was_disconnected: bool = wrath.adapters.insteon_is_disconnected(state_json) ?? false
+    if had_port || !was_disconnected {
+        dm_push_log(mut state, "warn", "insteon", "serial PLM disconnected: $reason")
+    }
+    let disc_res: Result<wrath.adapters.AdapterOutput, wrath.adapters.AdapterError> =
+        try wrath.adapters.insteon_on_serial_disconnected(state_json, reason)
+    if disc_res is .Ok { value: out } {
+        let persisted = dm_persist_adapter_state(mut state, "insteon", out.state_json, now_ns)
+        let _ = try dm_set_adapter_state_json_at(mut state, idx, persisted)
+        for j in 0u64..out.effects.len() {
+            let _ = try dm_dispatch_adapter_effect_inner(mut state, "insteon", out.effects[j], now_ns, 1u8)
+        }
+    }
+    let recorded = false
+    if record_error {
+        if dm_find_adapter_index(state, "insteon") is .Some(cur_idx) {
+            if had_port || !was_disconnected || state.adapters[cur_idx].error_count == 0u32 {
+                let _ = try dm_record_adapter_error(mut state, cur_idx, "insteon", now_ns, reason)
+                dm_mark_adapter_status_from_tick(mut state, "insteon", false, reason, now_ns)
+                recorded = true
+            }
+        }
+    }
+    if record_error && (had_port || !was_disconnected || recorded) {
+        let retry_ms = dm_adapter_retry_at_ms(state, "insteon")
+        dm_insteon_emit_adapter_health(mut state, "disconnected", reason, retry_ms, now_ns)
+    }
+}
+
+/// Immediately closes `state.insteon_serial`, resets `state.insteon_framer`, and runs serial disconnect handling.
+priv fn dm_insteon_serial_disconnect(mut state: DaemonState, reason: str, now_ns: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+{
+    if dm_is_readonly_mode(state) {
+        return
+    }
+    if dm_find_adapter_index(state, "insteon") is .Some(idx) {
+        if !dm_insteon_is_serial_mode(state, idx) {
+            return
+        }
+    }
+    let had_port = dm_insteon_close_serial(mut state)
+    dm_insteon_serial_disconnect_after_close(mut state, had_port, reason, true, now_ns)
+}
+
+/// Closes the dead serial fd and enters reconnect backoff when a normal `insteon` step (such as
+/// `insteon-poll` hitting consecutive unanswered 0x60 probes) transitions a ready PLM to disconnected.
+priv fn dm_insteon_after_step_check(mut state: DaemonState, idx: u64, was_ready: bool, now_ns: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+{
+    if !was_ready || dm_is_readonly_mode(state) {
+        return
+    }
+    if state.insteon_serial is .Some(_) && dm_insteon_is_serial_mode(state, idx) && dm_insteon_is_disconnected_at(state, idx) {
+        dm_insteon_serial_disconnect(mut state, "PLM stopped answering 0x60 heartbeat probes", now_ns)
+    }
+}
+
+/// Restores `insteon` backoff/error_count, emits `adapter.health@1: running`, and marks the integration
+/// `Running` once a 0x60 ACK makes it ready.
+priv fn dm_insteon_maybe_mark_ready(mut state: DaemonState, was_ready: bool, port_id: str, now_ns: i64)
+    needs { std.sys.Random, wrath.hw.WrathHwSys }
+{
+    if dm_is_readonly_mode(state) || state.insteon_serial is .None {
+        return
+    }
+    let .Some(idx) = dm_find_adapter_index(state, "insteon") else {
+        return
+    }
+    if !dm_insteon_is_serial_mode(state, idx) || !dm_insteon_is_im_ready_at(state, idx) {
+        return
+    }
+    if was_ready && state.adapters[idx].error_count == 0u32 {
+        return
+    }
+    let earliest_opt = dm_earliest_adapter_timer_ns(state, "insteon")
+    let inst = try {
+        state.adapters.remove(idx)?
+    } catch {
+        NotFound { .. } => return
+    }
+    wrath.sdk.backoff_reset(mut inst.backoff, wrath.sdk.backoff_default())
+    inst.error_count = 0u32
+    if earliest_opt is .Some(earliest) {
+        inst.next_tick_ns = earliest
+    }
+    let _ = try state.adapters.insert(idx, move inst)
+    dm_mark_adapter_status_from_tick(mut state, "insteon", true, "", now_ns)
+    dm_insteon_emit_adapter_health(mut state, "running", "", Option<i64>.None, now_ns)
+    dm_push_log(mut state, "info", "insteon", "serial PLM connected and ready on '$port_id'")
+}
+
+/// Non-blocking poll of the open Insteon PLM serial port; closes and disconnects on EOF/I/O error.
+priv fn dm_poll_insteon_serial(mut state: DaemonState, now_ns: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+{
+    if dm_is_readonly_mode(state) {
+        return
+    }
+    let sp_opt = Option.take<wrath.hw.SerialPort>(mut state.insteon_serial)
+    let rx_chunk: Vec<u8> = Vec.new<u8>()
+    let port_id: str = ""
+    let disc_reason: Option<str> = Option<str>.None
+    match move sp_opt {
+        .Some(p_raw) => {
+            let port = p_raw
+            if port.is_open {
+                port_id = port.config.device_path.clone()
+                let r_res: Result<Vec<u8>, wrath.hw.SerialError> = try wrath.hw.serial_read(mut port, 4_096u64, 0u64)
+                match r_res {
+                    .Ok { value: bytes } => {
+                        rx_chunk = bytes
+                        state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move port)
+                    }
+                    .Err { error } => {
+                        if error is .Timeout {
+                            state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move port)
+                        } else {
+                            wrath.hw.serial_close(mut port)
+                            state.insteon_framer = wrath.hw.plm_framer_new(wrath.hw.HW_PLM_MAX_FRAME_BYTES)
+                            disc_reason = Option<str>.Some("serial read '$port_id': ${std.text.show(error)}")
+                        }
+                    }
+                }
+            } else {
+                wrath.hw.serial_close(mut port)
+                state.insteon_framer = wrath.hw.plm_framer_new(wrath.hw.HW_PLM_MAX_FRAME_BYTES)
+            }
+        }
+        .None => {}
+    }
+    if disc_reason is .Some(reason) {
+        dm_insteon_serial_disconnect_after_close(mut state, true, reason, true, now_ns)
+        return
+    }
+    if rx_chunk.len() > 0u64 {
+        let was_ready = dm_insteon_is_im_ready(state)
+        let pid_copy = port_id.clone()
+        let inp = wrath.adapters.AdapterInput.SerialBytes {
+            port_id: move port_id
+            data: move rx_chunk
+        }
+        let _ = try dm_deliver_adapter_reply(mut state, "insteon", inp, now_ns, 0u8)
+        dm_insteon_maybe_mark_ready(mut state, was_ready, pid_copy, now_ns)
+    }
+}
+
+/// Applies the result of `wrath.hw.serial_write`, treating short writes (`written < expected_len`),
+/// `.IoFailed`, and `.InvalidConfig` as fatal (closing & retiring the port) while keeping it open on `.Timeout`.
+priv fn dm_finish_serial_write(
+    mut state: DaemonState,
+    adapter_id: str,
+    dev_path: str,
+    move port_in: wrath.hw.SerialPort,
+    expected_len: u64,
+    wr_res: Result<u64, wrath.hw.SerialError>,
+    now_ns: i64,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+    fails { DaemonError }
+{
+    let port = move port_in
+    match wr_res {
+        .Ok { value: written } => {
+            if written < expected_len {
+                let detail = "serial short write '$dev_path': wrote $written of $expected_len bytes"
+                wrath.hw.serial_close(mut port)
+                state.insteon_framer = wrath.hw.plm_framer_new(wrath.hw.HW_PLM_MAX_FRAME_BYTES)
+                if adapter_id == "insteon" {
+                    dm_insteon_serial_disconnect_after_close(mut state, true, detail, true, now_ns)
+                } else {
+                    dm_push_log(mut state, "warn", adapter_id, detail)
+                }
+                fail .IoFailed { detail: move detail }
+            }
+            state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move port)
+        }
+        .Err { error } => {
+            let detail = "serial write '$dev_path': ${std.text.show(error)}"
+            if error is .IoFailed || error is .InvalidConfig {
+                wrath.hw.serial_close(mut port)
+                state.insteon_framer = wrath.hw.plm_framer_new(wrath.hw.HW_PLM_MAX_FRAME_BYTES)
+                if adapter_id == "insteon" {
+                    dm_insteon_serial_disconnect_after_close(mut state, true, detail, true, now_ns)
+                } else {
+                    dm_push_log(mut state, "warn", adapter_id, detail)
+                }
+            } else {
+                state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move port)
+                dm_push_log(mut state, "warn", adapter_id, detail)
+            }
+            fail .IoFailed { detail: move detail }
+        }
+    }
+}
+
+/// Executes an `AdapterEffect.SerialWrite`, closing the dead port and triggering Insteon disconnect
+/// handling on short write / `.IoFailed` / `.InvalidConfig` while leaving the port open on transient `.Timeout`.
+priv fn dm_dispatch_serial_write(
+    mut state: DaemonState,
+    adapter_id: str,
+    port_id: str,
+    data: Vec<u8>,
+    now_ns: i64,
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if dm_is_readonly_mode(state) {
+        dm_push_log(mut state, "info", "shadow", "suppressed serial write to '$port_id'")
+        return
+    }
+    let dev_path = if port_id.len() > 0u64 {
+        port_id.clone()
+    } else if adapter_id == "insteon" {
+        match dm_find_adapter_index(state, "insteon") {
+            .Some(idx) => dm_insteon_resolve_port_path(state, idx)
+            .None => state.insteon_serial_path.clone()
+        }
+    } else {
+        state.insteon_serial_path.clone()
+    }
+    if adapter_id == "insteon" && dev_path.len() > 0u64 {
+        state.insteon_serial_path = dev_path.clone()
+    }
+    let taken = Option.take<wrath.hw.SerialPort>(mut state.insteon_serial)
+    let port: wrath.hw.SerialPort = match move taken {
+        .Some(p_raw) => {
+            let p = p_raw
+            if p.is_open && p.config.device_path == dev_path {
+                p
+            } else {
+                let had_old = p.is_open || p.fd >= 0i32
+                wrath.hw.serial_close(mut p)
+                state.insteon_framer = wrath.hw.plm_framer_new(wrath.hw.HW_PLM_MAX_FRAME_BYTES)
+                try {
+                    wrath.hw.serial_open(wrath.hw.serial_config_plm_default(dev_path))?
+                } catch {
+                    err => {
+                        let detail = "serial open '$dev_path': ${std.text.show(err)}"
+                        if adapter_id == "insteon" {
+                            dm_insteon_serial_disconnect_after_close(mut state, had_old, detail, true, now_ns)
+                        } else {
+                            dm_push_log(mut state, "warn", adapter_id, detail)
+                        }
+                        fail .IoFailed { detail: move detail }
+                    }
+                }
+            }
+        }
+        .None => try {
+            wrath.hw.serial_open(wrath.hw.serial_config_plm_default(dev_path))?
+        } catch {
+            err => {
+                let detail = "serial open '$dev_path': ${std.text.show(err)}"
+                if adapter_id == "insteon" {
+                    dm_insteon_serial_disconnect_after_close(mut state, false, detail, true, now_ns)
+                } else {
+                    dm_push_log(mut state, "warn", adapter_id, detail)
+                }
+                fail .IoFailed { detail: move detail }
+            }
+        }
+    }
+    let data_view = data.view_of()
+    let expected_len = data_view.len()
+    let wr_res: Result<u64, wrath.hw.SerialError> = try wrath.hw.serial_write(
+        mut port,
+        data_view,
+        wrath.hw.HW_PLM_TIMEOUT_MS,
+    )
+    dm_finish_serial_write(mut state, adapter_id, dev_path, move port, expected_len, wr_res, now_ns)?
+}
+
+/// Resets Insteon PLM handshake state and sends a 0x60 Get IM Info probe on a freshly reopened serial port.
+/// Keeps the integration in `retrying` (with a bounded probe deadline) until the 0x60 ACK arrives.
+priv fn dm_insteon_send_reopen_probe(mut state: DaemonState, idx: u64, dev_path: str, now_ns: i64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+    fails { DaemonError }
+{
+    let state_json = state.adapters[idx].state_json.clone()
+    let out = try {
+        wrath.adapters.insteon_on_serial_reconnected(state_json, now_ns)?
+    } catch {
+        err => fail .AdapterFailed { detail: std.text.show(err) }
+    }
+    let persisted = dm_persist_adapter_state(mut state, "insteon", out.state_json, now_ns)
+    let inst = try {
+        state.adapters.remove(idx)?
+    } catch {
+        NotFound { .. } => fail .AdapterFailed { detail: "adapter index out of bounds" }
+    }
+    inst.state_json = move persisted
+    if inst.error_count == 0u32 {
+        inst.error_count = 1u32
+    }
+    let probe_due_ns = std.i64.saturating_add(now_ns, dm_ms_to_ns(DM_INSTEON_PROBE_TIMEOUT_MS))
+    inst.next_tick_ns = probe_due_ns
+    let err_before = inst.error_count
+    try {
+        state.adapters.insert(idx, move inst)?
+    } catch {
+        NotFound { .. } => fail .AdapterFailed { detail: "adapter insert out of bounds" }
+    }
+    let had_err = false
+    for j in 0u64..out.effects.len() {
+        if had_err && !(out.effects[j] is .ScheduleTimer) {
+            continue
+        }
+        let eff_res: Result<(), DaemonError> = try dm_dispatch_adapter_effect_inner(mut state, "insteon", out.effects[j], now_ns, 0u8)
+        if eff_res is .Err { error } {
+            if !had_err {
+                had_err = true
+                let msg = std.text.show(error)
+                if state.adapters[idx].error_count == err_before {
+                    dm_record_adapter_error(mut state, idx, "insteon", now_ns, msg)?
+                    dm_mark_adapter_status_from_tick(mut state, "insteon", false, msg, now_ns)
+                }
+            }
+        }
+    }
+    if !had_err && state.insteon_serial is .Some(_) && !dm_insteon_is_im_ready_at(state, idx) {
+        dm_set_adapter_next_tick(mut state, "insteon", probe_due_ns)?
+        let wait_msg = "waiting for PLM 0x60 response on '$dev_path'"
+        dm_mark_adapter_status_from_tick(mut state, "insteon", false, wait_msg, now_ns)
+    }
+}
+
+/// Handles Insteon serial reconnect and silent-PLM 0x60 re-probing before `dm_step_single_adapter_tick`
+/// resets backoff. Returns true if the tick was consumed, or false to proceed with normal stepping.
+priv fn dm_insteon_handle_serial_tick(
+    mut state: DaemonState,
+    idx: u64,
+    timer_id_opt: Option<str>,
+    now_ns: i64,
+) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
+    fails { DaemonError }
+{
+    if dm_is_readonly_mode(state) || !dm_insteon_is_serial_mode(state, idx) {
+        return false
+    }
+    let sp = dm_insteon_resolve_port_path(state, idx)
+    if sp.len() > 0u64 {
+        state.insteon_serial_path = sp.clone()
+    }
+    if state.insteon_serial is .None {
+        if sp.len() == 0u64 {
+            return false
+        }
+        if timer_id_opt is .Some(tid) {
+            if tid == "insteon-poll" {
+                let next_poll = std.i64.saturating_add(now_ns, dm_ms_to_ns(DM_INSTEON_POLL_INTERVAL_MS))
+                dm_upsert_adapter_timer(mut state, "insteon", "insteon-poll", next_poll)
+            }
+            if state.adapters[idx].error_count > 0u32 && now_ns < state.adapters[idx].next_tick_ns {
+                return true
+            }
+        }
+        match (try wrath.hw.serial_open(wrath.hw.serial_config_plm_default(sp))) {
+            .Ok { value: port } => {
+                state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move port)
+                state.insteon_framer = wrath.hw.plm_framer_new(wrath.hw.HW_PLM_MAX_FRAME_BYTES)
+                dm_push_log(mut state, "info", "insteon", "reopened serial port '$sp'; probing PLM (0x60)")
+                dm_insteon_send_reopen_probe(mut state, idx, sp, now_ns)?
+            }
+            .Err { error } => {
+                let smsg = "could not open serial port '$sp': ${std.text.show(error)}"
+                let was_disc = dm_insteon_is_disconnected_at(state, idx)
+                dm_insteon_serial_disconnect_after_close(mut state, false, smsg, false, now_ns)
+                dm_record_adapter_error(mut state, idx, "insteon", now_ns, smsg)?
+                dm_mark_adapter_status_from_tick(mut state, "insteon", false, smsg, now_ns)
+                if !was_disc {
+                    let retry_ms = dm_adapter_retry_at_ms(state, "insteon")
+                    dm_insteon_emit_adapter_health(mut state, "disconnected", smsg, retry_ms, now_ns)
+                }
+            }
+        }
+        return true
+    }
+    if !dm_insteon_is_im_ready_at(state, idx) {
+        if timer_id_opt is .Some(tid) {
+            if tid == "insteon-poll" {
+                let next_poll = std.i64.saturating_add(now_ns, dm_ms_to_ns(DM_INSTEON_POLL_INTERVAL_MS))
+                dm_upsert_adapter_timer(mut state, "insteon", "insteon-poll", next_poll)
+                return true
+            }
+            return false
+        }
+        let (next_json, exhausted) = try {
+            wrath.adapters.insteon_note_im_probe_timeout(state.adapters[idx].state_json)?
+        } catch {
+            err => fail .AdapterFailed { detail: std.text.show(err) }
+        }
+        let persisted = dm_persist_adapter_state(mut state, "insteon", next_json, now_ns)
+        let _ = try dm_set_adapter_state_json_at(mut state, idx, persisted)
+        if exhausted {
+            let msg = "PLM did not answer 0x60 probe on '$sp'; closing serial port"
+            dm_insteon_serial_disconnect(mut state, msg, now_ns)
+            return true
+        }
+        let err_before = state.adapters[idx].error_count
+        let probe: Vec<u8> = [0x02u8, 0x60u8]
+        let wr_res: Result<(), DaemonError> = try dm_dispatch_serial_write(mut state, "insteon", sp, probe, now_ns)
+        if state.adapters[idx].error_count == err_before {
+            let msg = match wr_res {
+                .Ok => "waiting for PLM 0x60 response on '$sp'"
+                .Err { error } => std.text.show(error)
+            }
+            dm_record_adapter_error(mut state, idx, "insteon", now_ns, msg)?
+            dm_mark_adapter_status_from_tick(mut state, "insteon", false, msg, now_ns)
+        }
+        return true
+    }
+    false
+}

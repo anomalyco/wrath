@@ -103,6 +103,10 @@ priv fn dm_step_single_adapter_tick(
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Random, std.os.Libc, wrath.hw.WrathHwSys }
     fails { DaemonError }
 {
+    if adapter_id == "insteon" && dm_insteon_handle_serial_tick(mut state, idx, timer_id_opt.clone(), now_ns)? {
+        return
+    }
+    let was_ins_ready = adapter_id == "insteon" && dm_insteon_is_im_ready_at(state, idx)
     let state_json = state.adapters[idx].state_json.clone()
     let tick_in = wrath.adapters.AdapterInput.Tick { timer_id: timer_id_opt.clone() }
     let step_res: Result<wrath.adapters.AdapterOutput, DaemonError> = try dm_step_adapter_by_id(
@@ -119,15 +123,18 @@ priv fn dm_step_single_adapter_tick(
         }
         .Ok { value: out } => {
             let persisted_state = dm_persist_adapter_state(mut state, adapter_id, out.state_json, now_ns)
+            let hold_backoff = dm_insteon_should_hold_backoff(state, idx, adapter_id)
             let inst = try {
                 state.adapters.remove(idx)?
             } catch {
                 NotFound { .. } => fail .AdapterFailed { detail: "adapter index out of bounds" }
             }
             inst.state_json = move persisted_state
-            wrath.sdk.backoff_reset(mut inst.backoff, wrath.sdk.backoff_default())
-            inst.error_count = 0u32
-            inst.next_tick_ns = std.i64.saturating_add(now_ns, default_delay_ns)
+            if !hold_backoff {
+                wrath.sdk.backoff_reset(mut inst.backoff, wrath.sdk.backoff_default())
+                inst.error_count = 0u32
+                inst.next_tick_ns = std.i64.saturating_add(now_ns, default_delay_ns)
+            }
             try {
                 state.adapters.insert(idx, move inst)?
             } catch {
@@ -142,6 +149,7 @@ priv fn dm_step_single_adapter_tick(
                 if had_eff_err && !(out.effects[j] is .ScheduleTimer) {
                     continue
                 }
+                let err_before = state.adapters[idx].error_count
                 let eff_res: Result<(), DaemonError> = try dm_dispatch_adapter_effect_step(mut state, adapter_id, out.effects, j, corrs, mut done, now_ns, 0u8)
                 match eff_res {
                     .Ok => {}
@@ -153,8 +161,10 @@ priv fn dm_step_single_adapter_tick(
                                 }
                             }
                             let msg = std.text.show(error)
-                            dm_record_adapter_error(mut state, idx, adapter_id, now_ns, msg)?
-                            dm_mark_adapter_status_from_tick(mut state, adapter_id, false, msg, now_ns)
+                            if !(adapter_id == "insteon" && state.adapters[idx].error_count > err_before) {
+                                dm_record_adapter_error(mut state, idx, adapter_id, now_ns, msg)?
+                                dm_mark_adapter_status_from_tick(mut state, adapter_id, false, msg, now_ns)
+                            }
                             had_eff_err = true
                         }
                     }
@@ -171,35 +181,14 @@ priv fn dm_step_single_adapter_tick(
                     }
                 }
             }
-            if state.adapters[idx].error_count == 0u32 {
-                let serial_missing_msg: Option<str> = if adapter_id == "insteon"
-                    && !state.config.shadow
-                    && state.insteon_serial is .None
-                    && state.insteon_serial_path.len() > 0u64
-                {
-                    let sp = state.insteon_serial_path.clone()
-                    match (try wrath.hw.serial_open(wrath.hw.serial_config_plm_default(sp))) {
-                        .Ok { value: port } => {
-                            state.insteon_serial = Option<wrath.hw.SerialPort>.Some(move port)
-                            Option<str>.None
-                        }
-                        .Err { error } => Option<str>.Some("could not open serial port '$sp': ${std.text.show(error)}")
-                    }
-                } else {
-                    Option<str>.None
+            if adapter_id == "insteon" {
+                dm_insteon_after_step_check(mut state, idx, was_ins_ready, now_ns)
+            }
+            if !had_eff_err && state.adapters[idx].error_count == 0u32 && !dm_insteon_should_hold_backoff(state, idx, adapter_id) {
+                if dm_earliest_adapter_timer_ns(state, adapter_id) is .Some(earliest) {
+                    dm_set_adapter_next_tick(mut state, adapter_id, earliest)?
                 }
-                match move serial_missing_msg {
-                    .Some(smsg) => {
-                        dm_record_adapter_error(mut state, idx, adapter_id, now_ns, smsg)?
-                        dm_mark_adapter_status_from_tick(mut state, adapter_id, false, smsg, now_ns)
-                    }
-                    .None => {
-                        if dm_earliest_adapter_timer_ns(state, adapter_id) is .Some(earliest) {
-                            dm_set_adapter_next_tick(mut state, adapter_id, earliest)?
-                        }
-                        dm_mark_adapter_status_from_tick(mut state, adapter_id, true, "", now_ns)
-                    }
-                }
+                dm_mark_adapter_status_from_tick(mut state, adapter_id, true, "", now_ns)
             }
         }
     }
@@ -302,7 +291,8 @@ priv fn dm_tick_adapters(
     for i in 0u64..count {
         let adapter_id = state.adapters[i].adapter_id.clone()
         let inst_next: i64 = state.adapters[i].next_tick_ns
-        let retry_due: bool = state.adapters[i].error_count > 0u32 && inst_next > 0i64 && now_ns >= inst_next
+        let probe_or_retry: bool = state.adapters[i].error_count > 0u32 || dm_insteon_should_hold_backoff(state, i, adapter_id)
+        let retry_due: bool = probe_or_retry && inst_next > 0i64 && now_ns >= inst_next
         if !state.adapters[i].enabled
             || (!retry_due && adapters_with_named.contains(adapter_id))
             || inst_next > now_ns

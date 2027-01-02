@@ -2690,8 +2690,8 @@ async fn start_insteon_adapter(
         catalog_path: Some(data_dir.join(INSTEON_CATALOG_FILE)),
         ..InsteonConfig::default()
     };
-    let adapter =
-        InsteonAdapter::build(transport, config).map_err(|err| adapter_failed("insteon", err))?;
+    let adapter = InsteonAdapter::from_serial_transport(transport, config)
+        .map_err(|err| adapter_failed("insteon", err))?;
     start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
     Ok(())
 }
