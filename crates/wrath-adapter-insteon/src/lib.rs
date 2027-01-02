@@ -14,6 +14,7 @@
 pub mod adapter;
 mod catalog;
 pub mod device;
+mod lifecycle;
 pub mod plm;
 pub mod protocol;
 pub mod serial_port;

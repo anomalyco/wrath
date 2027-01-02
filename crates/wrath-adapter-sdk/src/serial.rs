@@ -9,6 +9,7 @@
 //!   configurable retries, and unsolicited inbound frame streaming.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,19 @@ pub const DEFAULT_MAX_SERIAL_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Maximum number of half-duplex exchanges queued behind the active one.
 pub const MAX_PENDING_EXCHANGES: usize = 64;
+
+/// Floor for outbound write timeouts so a zero `command_timeout` still yields a real deadline.
+const MIN_WRITE_TIMEOUT: Duration = Duration::from_millis(1);
+
+/// Flips `closed_tx` on drop so `closed()` always resolves after `transport` is dropped,
+/// including when `run_serial_loop` panics or the spawned task is aborted.
+struct ClosedGuard(watch::Sender<bool>);
+
+impl Drop for ClosedGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send_replace(true);
+    }
+}
 
 /// `Instant::now() + d`, saturating instead of panicking on overflow.
 fn deadline_after(d: Duration) -> Instant {
@@ -241,6 +255,8 @@ struct ActiveExchange<F> {
 #[derive(Clone)]
 pub struct SerialFrameClient<F> {
     cmd_tx: mpsc::Sender<SerialCommand<F>>,
+    closed_rx: watch::Receiver<bool>,
+    received_frames: Arc<AtomicU64>,
 }
 
 impl<F: Send + Sync + 'static> SerialFrameClient<F> {
@@ -260,12 +276,52 @@ impl<F: Send + Sync + 'static> SerialFrameClient<F> {
     {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SerialCommand<F>>(64);
         let (inbound_tx, inbound_rx) = mpsc::channel::<F>(config.inbound_buffer.max(1));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let received_frames = Arc::new(AtomicU64::new(0));
+        let loop_received_frames = Arc::clone(&received_frames);
 
-        tokio::spawn(run_serial_loop(
-            transport, codec, config, cmd_rx, inbound_tx, shutdown,
-        ));
+        let owned = (transport, ClosedGuard(closed_tx));
+        tokio::spawn(async move {
+            // Capture the tuple as one value so `transport` drops before `ClosedGuard` even if
+            // aborted before first poll; binding `_closed` before awaiting does so once polled.
+            let (transport, _closed) = std::convert::identity(owned);
+            run_serial_loop(
+                transport,
+                codec,
+                config,
+                cmd_rx,
+                inbound_tx,
+                shutdown,
+                loop_received_frames,
+            )
+            .await;
+        });
 
-        (Self { cmd_tx }, inbound_rx)
+        (
+            Self {
+                cmd_tx,
+                closed_rx,
+                received_frames,
+            },
+            inbound_rx,
+        )
+    }
+
+    /// Waits until the background serial I/O loop has exited and dropped its transport.
+    pub async fn closed(&self) {
+        let mut rx = self.closed_rx.clone();
+        wait_shutdown(&mut rx).await;
+    }
+
+    /// Returns a receiver that becomes `true` once the background serial I/O loop has exited and
+    /// dropped its transport, without keeping the command channel open.
+    pub fn closed_rx(&self) -> watch::Receiver<bool> {
+        self.closed_rx.clone()
+    }
+
+    /// Returns the total number of complete frames decoded from the transport so far.
+    pub fn received_frames(&self) -> u64 {
+        self.received_frames.load(Ordering::Acquire)
     }
 
     /// Encodes and writes a single frame without waiting for a reply.
@@ -328,6 +384,7 @@ async fn run_serial_loop<T, C, F>(
     mut cmd_rx: mpsc::Receiver<SerialCommand<F>>,
     inbound_tx: mpsc::Sender<F>,
     mut shutdown: watch::Receiver<bool>,
+    received_frames: Arc<AtomicU64>,
 ) where
     T: ByteTransport,
     C: FrameCodec<Frame = F>,
@@ -339,13 +396,14 @@ async fn run_serial_loop<T, C, F>(
     let mut pending_exchanges: VecDeque<ActiveExchange<F>> = VecDeque::new();
     let mut active: Option<ActiveExchange<F>> = None;
 
-    loop {
+    'io: loop {
         if *shutdown.borrow() {
             break;
         }
 
         // Start next queued exchange if idle. Skipping closed waiters and continuing after a
-        // failed write keeps one dead exchange from starving every queued exchange behind it.
+        // transient failed write keeps one dead exchange from starving queued exchanges behind
+        // it; a fatal write error closes the loop so the caller can release and reopen the port.
         while active.is_none() {
             let Some(mut next_ex) = pending_exchanges.pop_front() else {
                 break;
@@ -353,8 +411,20 @@ async fn run_serial_loop<T, C, F>(
             if next_ex.reply.is_closed() {
                 continue;
             }
-            if let Err(err) = write_and_flush(&transport, &next_ex.encoded_bytes).await {
+            if let Err(err) =
+                write_and_flush(
+                    &transport,
+                    &next_ex.encoded_bytes,
+                    config.command_timeout,
+                    &mut shutdown,
+                )
+                .await
+            {
+                let fatal = log_if_fatal_write(&err, &shutdown);
                 let _ = next_ex.reply.send(Err(err));
+                if fatal {
+                    break 'io;
+                }
                 continue;
             }
             next_ex.deadline = deadline_after(config.command_timeout);
@@ -373,7 +443,9 @@ async fn run_serial_loop<T, C, F>(
             read_res = transport.read(&mut read_scratch) => {
                 match read_res {
                     Ok(0) => {
-                        tracing::debug!("serial byte transport reached EOF");
+                        if !*shutdown.borrow() {
+                            tracing::warn!("The device's serial port closed");
+                        }
                         break;
                     }
                     Ok(n) => {
@@ -400,6 +472,7 @@ async fn run_serial_loop<T, C, F>(
                             let len_before = rx_buf.len();
                             match codec.decode(&mut rx_buf) {
                                 Ok(Some(frame)) => {
+                                    received_frames.fetch_add(1, Ordering::Release);
                                     // H10: while a retry is armed, stray/late NAKs must not eat
                                     // retry budget — they are treated as unsolicited traffic.
                                     let action = match active.as_ref() {
@@ -428,10 +501,19 @@ async fn run_serial_loop<T, C, F>(
                                                 continue;
                                             }
                                             ex.retries_remaining -= 1;
-                                            if let Some(next) =
-                                                schedule_retry(&transport, &config, ex).await
+                                            match schedule_retry(
+                                                &transport,
+                                                &config,
+                                                ex,
+                                                &mut shutdown,
+                                            )
+                                            .await
                                             {
-                                                active = Some(next);
+                                                RetryOutcome::Scheduled(next) => {
+                                                    active = Some(next);
+                                                }
+                                                RetryOutcome::Failed => {}
+                                                RetryOutcome::Fatal => break 'io,
                                             }
                                         }
                                         ReplyAction::Ignore => {
@@ -482,11 +564,22 @@ async fn run_serial_loop<T, C, F>(
                 match cmd {
                     SerialCommand::Send { frame, ack } => {
                         tx_buf.clear();
-                        let res = match codec.encode(&frame, &mut tx_buf) {
-                            Ok(()) => write_and_flush(&transport, &tx_buf).await,
-                            Err(err) => Err(err),
+                        let (res, fatal) = match codec.encode(&frame, &mut tx_buf) {
+                            Ok(()) => {
+                                match write_and_flush(&transport, &tx_buf, config.command_timeout, &mut shutdown).await {
+                                    Ok(()) => (Ok(()), false),
+                                    Err(err) => {
+                                        let fatal = log_if_fatal_write(&err, &shutdown);
+                                        (Err(err), fatal)
+                                    }
+                                }
+                            }
+                            Err(err) => (Err(err), false),
                         };
                         let _ = ack.send(res);
+                        if fatal {
+                            break 'io;
+                        }
                     }
                     SerialCommand::Exchange {
                         frame,
@@ -525,8 +618,20 @@ async fn run_serial_loop<T, C, F>(
             } => {
                 if let Some(mut ex) = active.take() {
                     if ex.waiting_retry_delay {
-                        if let Err(err) = write_and_flush(&transport, &ex.encoded_bytes).await {
+                        if let Err(err) =
+                            write_and_flush(
+                                &transport,
+                                &ex.encoded_bytes,
+                                config.command_timeout,
+                                &mut shutdown,
+                            )
+                            .await
+                        {
+                            let fatal = log_if_fatal_write(&err, &shutdown);
                             let _ = ex.reply.send(Err(err));
+                            if fatal {
+                                break 'io;
+                            }
                         } else {
                             ex.waiting_retry_delay = false;
                             ex.deadline = deadline_after(config.command_timeout);
@@ -534,8 +639,10 @@ async fn run_serial_loop<T, C, F>(
                         }
                     } else if ex.retries_remaining > 0 {
                         ex.retries_remaining -= 1;
-                        if let Some(next) = schedule_retry(&transport, &config, ex).await {
-                            active = Some(next);
+                        match schedule_retry(&transport, &config, ex, &mut shutdown).await {
+                            RetryOutcome::Scheduled(next) => active = Some(next),
+                            RetryOutcome::Failed => {}
+                            RetryOutcome::Fatal => break 'io,
                         }
                     } else {
                         let _ = ex.reply.send(Err(SdkError::Timeout(
@@ -559,9 +666,75 @@ async fn run_serial_loop<T, C, F>(
     }
 }
 
-async fn write_and_flush<T: ByteTransport>(transport: &T, bytes: &[u8]) -> SdkResult<()> {
-    transport.write_all(bytes).await?;
-    transport.flush().await
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn write_and_flush<T: ByteTransport>(
+    transport: &T,
+    bytes: &[u8],
+    timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> SdkResult<()> {
+    let deadline = deadline_after(timeout.max(MIN_WRITE_TIMEOUT));
+    let write = async {
+        transport.write_all(bytes).await?;
+        transport.flush().await
+    };
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => Err(SdkError::Disconnected(
+            "serial frame loop stopped".to_string(),
+        )),
+        res = tokio::time::timeout_at(deadline, write) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(SdkError::Timeout("serial write timed out".to_string())),
+        },
+    }
+}
+
+/// Returns `true` for write errors that mean the underlying serial device is gone or may have
+/// received a partial frame (timeout), rather than being transiently busy.
+fn is_fatal_write_error(err: &SdkError) -> bool {
+    match err {
+        SdkError::Disconnected(_) | SdkError::Timeout(_) => true,
+        SdkError::Io(io_err) => {
+            use std::io::ErrorKind;
+            if matches!(
+                io_err.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::NotConnected
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::WriteZero
+            ) {
+                return true;
+            }
+            #[cfg(unix)]
+            {
+                // EIO (5), ENXIO (6), EBADF (9), ENODEV (19) across Linux, macOS, and BSD.
+                matches!(io_err.raw_os_error(), Some(5 | 6 | 9 | 19))
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn log_if_fatal_write(err: &SdkError, shutdown: &watch::Receiver<bool>) -> bool {
+    let fatal = is_fatal_write_error(err);
+    if fatal && !*shutdown.borrow() {
+        tracing::warn!(error = %err, "Could not write to the device's serial port");
+    }
+    fatal
 }
 
 /// Forwards an unsolicited frame to the inbound stream without ever blocking the I/O loop.
@@ -578,34 +751,195 @@ fn forward_inbound<F: Send + 'static>(inbound_tx: &mpsc::Sender<F>, frame: F) {
     }
 }
 
+enum RetryOutcome<F> {
+    Scheduled(ActiveExchange<F>),
+    Failed,
+    Fatal,
+}
+
 /// Resends an active exchange immediately or arms the retry delay before resending.
 ///
-/// Returns `None` when the write fails; the caller's exchange has already been answered with
-/// the write error.
+/// When the write fails, the caller's exchange has already been answered with the write error.
 async fn schedule_retry<T, F>(
     transport: &T,
     config: &SerialFrameConfig,
     mut exchange: ActiveExchange<F>,
-) -> Option<ActiveExchange<F>>
+    shutdown: &mut watch::Receiver<bool>,
+) -> RetryOutcome<F>
 where
     T: ByteTransport,
     F: Send + Sync + 'static,
 {
     if config.retry_delay.is_zero() {
-        match write_and_flush(transport, &exchange.encoded_bytes).await {
+        match write_and_flush(
+            transport,
+            &exchange.encoded_bytes,
+            config.command_timeout,
+            shutdown,
+        )
+        .await
+        {
             Ok(()) => {
                 exchange.waiting_retry_delay = false;
                 exchange.deadline = deadline_after(config.command_timeout);
-                Some(exchange)
+                RetryOutcome::Scheduled(exchange)
             }
             Err(err) => {
+                let fatal = log_if_fatal_write(&err, shutdown);
                 let _ = exchange.reply.send(Err(err));
-                None
+                if fatal {
+                    RetryOutcome::Fatal
+                } else {
+                    RetryOutcome::Failed
+                }
             }
         }
     } else {
         exchange.waiting_retry_delay = true;
         exchange.deadline = deadline_after(config.retry_delay);
-        Some(exchange)
+        RetryOutcome::Scheduled(exchange)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct ByteCodec;
+
+    impl FrameCodec for ByteCodec {
+        type Frame = u8;
+
+        fn decode(&mut self, src: &mut BytesMut) -> SdkResult<Option<u8>> {
+            if src.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(src.split_to(1)[0]))
+            }
+        }
+
+        fn encode(&mut self, frame: &u8, dst: &mut BytesMut) -> SdkResult<()> {
+            dst.extend_from_slice(&[*frame]);
+            Ok(())
+        }
+    }
+
+    struct FailingWriteTransport {
+        kind: std::io::ErrorKind,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for FailingWriteTransport {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ByteTransport for FailingWriteTransport {
+        async fn read(&self, _buf: &mut [u8]) -> SdkResult<usize> {
+            std::future::pending().await
+        }
+
+        async fn write_all(&self, _data: &[u8]) -> SdkResult<()> {
+            Err(SdkError::Io(std::io::Error::new(self.kind, "gone")))
+        }
+    }
+
+    #[tokio::test]
+    async fn fatal_write_error_stops_loop_and_drops_transport_before_closed() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let transport = FailingWriteTransport {
+            kind: std::io::ErrorKind::BrokenPipe,
+            dropped: Arc::clone(&dropped),
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (client, mut inbound) =
+            SerialFrameClient::spawn(transport, ByteCodec, SerialFrameConfig::default(), shutdown_rx);
+
+        let err = client.send(0x60).await.expect_err("write must fail");
+        assert!(matches!(err, SdkError::Io(_)), "unexpected: {err:?}");
+
+        tokio::time::timeout(Duration::from_secs(2), client.closed())
+            .await
+            .expect("serial loop must exit after fatal write error");
+        assert!(dropped.load(Ordering::SeqCst), "transport must be dropped before closed() returns");
+        assert!(inbound.recv().await.is_none(), "inbound channel must close");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_transport_before_closed() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let transport = FailingWriteTransport {
+            kind: std::io::ErrorKind::TimedOut,
+            dropped: Arc::clone(&dropped),
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (client, _inbound) =
+            SerialFrameClient::spawn(transport, ByteCodec, SerialFrameConfig::default(), shutdown_rx);
+
+        // A non-fatal write error leaves the loop alive.
+        let err = client.send(0x60).await.expect_err("write must fail");
+        assert!(matches!(err, SdkError::Io(_)));
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        let _ = shutdown_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), client.closed())
+            .await
+            .expect("serial loop must exit on shutdown");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    struct PendingWriteTransport {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for PendingWriteTransport {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ByteTransport for PendingWriteTransport {
+        async fn read(&self, _buf: &mut [u8]) -> SdkResult<usize> {
+            std::future::pending().await
+        }
+
+        async fn write_all(&self, _data: &[u8]) -> SdkResult<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_write_times_out_stops_loop_and_drops_transport_before_closed() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let transport = PendingWriteTransport {
+            dropped: Arc::clone(&dropped),
+        };
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let config = SerialFrameConfig::default().with_timeout_and_retries(
+            Duration::from_millis(30),
+            0,
+            Duration::ZERO,
+        );
+        let (client, mut inbound) =
+            SerialFrameClient::spawn(transport, ByteCodec, config, shutdown_rx);
+
+        let err = tokio::time::timeout(Duration::from_secs(2), client.send(0x60))
+            .await
+            .expect("pending write must not hang forever")
+            .expect_err("pending write must time out");
+        assert!(matches!(err, SdkError::Timeout(_)), "unexpected: {err:?}");
+
+        tokio::time::timeout(Duration::from_secs(2), client.closed())
+            .await
+            .expect("serial loop must exit after write timeout");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "transport must be dropped before closed() returns"
+        );
+        assert!(inbound.recv().await.is_none(), "inbound channel must close");
     }
 }

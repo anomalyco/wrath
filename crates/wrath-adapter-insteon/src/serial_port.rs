@@ -481,7 +481,25 @@ mod tests {
         // an acceptable *serial* line is a separate policy decision made by `validate()`.
         if std::fs::metadata("/dev/null").is_ok() {
             assert!(check_is_char_device("/dev/null").is_ok());
+
+            // Symlinks (such as `/dev/serial/by-id/...`) must be followed to their target.
+            let char_link = dir.join("by-id-char");
+            std::os::unix::fs::symlink("/dev/null", &char_link)
+                .expect("symlink to character device should be creatable");
+            assert!(check_is_char_device(&char_link.to_string_lossy()).is_ok());
         }
+
+        let file_link = dir.join("by-id-file");
+        std::os::unix::fs::symlink(&file, &file_link)
+            .expect("symlink to regular file should be creatable");
+        let err = check_is_char_device(&file_link.to_string_lossy()).unwrap_err();
+        assert!(matches!(err, SdkError::Protocol(_)), "unexpected: {err:?}");
+
+        let dangling_link = dir.join("by-id-dangling");
+        std::os::unix::fs::symlink(&missing, &dangling_link)
+            .expect("dangling symlink should be creatable");
+        let err = check_is_char_device(&dangling_link.to_string_lossy()).unwrap_err();
+        assert!(matches!(err, SdkError::Io(_)), "unexpected: {err:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
