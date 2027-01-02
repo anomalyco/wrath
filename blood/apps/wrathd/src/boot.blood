@@ -3823,8 +3823,17 @@ priv fn dm_mount_prebuilt_adapter(
         launch_gen: lgen
     }
     state.adapters.push(move inst)
+    if adapter_id == "insteon" {
+        dm_insteon_sync_port_path(mut state, inst_idx)
+    }
+    let awaiting_im_ack = dm_insteon_should_hold_backoff(state, inst_idx, adapter_id)
     if record_status {
-        dm_record_integration_status(mut state, adapter_id, display_name, "Running", "", true, source, saved_keys.clone(), now_ns)
+        if awaiting_im_ack {
+            let sp = dm_insteon_resolve_port_path(state, inst_idx)
+            dm_record_integration_status(mut state, adapter_id, display_name, "starting", "waiting for PLM 0x60 response on '$sp'", true, source, saved_keys.clone(), now_ns)
+        } else {
+            dm_record_integration_status(mut state, adapter_id, display_name, "Running", "", true, source, saved_keys.clone(), now_ns)
+        }
     }
 
     let corrs = dm_collect_batch_correlations(state, adapter_id, init_out.effects, now_ns)
@@ -3834,13 +3843,16 @@ priv fn dm_mount_prebuilt_adapter(
         if !ok && !(init_out.effects[j] is .ScheduleTimer) {
             continue
         }
+        let err_before = state.adapters[inst_idx].error_count
         let eff_res: Result<(), DaemonError> = try dm_dispatch_adapter_effect_step(mut state, adapter_id, init_out.effects, j, corrs, mut done, now_ns, 0u8)
         match eff_res {
             .Ok => {}
             .Err { error } => {
                 if ok {
                     let msg = std.text.show(error)
-                    dm_record_adapter_error(mut state, inst_idx, adapter_id, now_ns, msg)?
+                    if !(adapter_id == "insteon" && state.adapters[inst_idx].error_count > err_before) {
+                        dm_record_adapter_error(mut state, inst_idx, adapter_id, now_ns, msg)?
+                    }
                     if record_status {
                         let retry_ms = dm_adapter_retry_at_ms(state, adapter_id)
                         dm_record_integration_status_with_retry(mut state, adapter_id, display_name, "retrying", msg, true, source, saved_keys, retry_ms, now_ns)
@@ -3849,6 +3861,9 @@ priv fn dm_mount_prebuilt_adapter(
                 }
             }
         }
+    }
+    if ok && dm_insteon_should_hold_backoff(state, inst_idx, adapter_id) {
+        dm_insteon_arm_probe_deadline(mut state, inst_idx, now_ns)?
     }
     ok
 }
@@ -4135,7 +4150,8 @@ priv fn dm_load_hue_paths(
     }
 }
 
-/// Loads optional `data_dir/insteon-catalog.json` and returns its encoded `"devices"` JSON object.
+/// Loads optional `data_dir/insteon-catalog.json`, validates its `"devices"` object, and returns
+/// the encoded catalog wrapper so the saved `"modem"` identity survives restarts.
 priv fn dm_load_insteon_catalog_devices_json(data_dir: str) -> Option<str>
     needs { std.sys.Fs }
     fails { DaemonError }
@@ -4151,7 +4167,7 @@ priv fn dm_load_insteon_catalog_devices_json(data_dir: str) -> Option<str>
     if !(dev_val is .Object) {
         fail .ConfigFailed { detail: "insteon-catalog.json 'devices' must be a JSON object" }
     }
-    Option<str>.Some(std.json.encode<std.json.Value>(dev_val))
+    Option<str>.Some(std.json.encode<std.json.Value>(doc))
 }
 
 /// Loads optional `data_dir/adaptive-lighting.json` and returns its persisted `sleep` boolean if present.
@@ -5795,8 +5811,10 @@ priv fn dm_boot_full_integrations(
             if mounted_ok && serial_ok {
                 if state.config.shadow {
                     dm_record_integration_status(mut state, "insteon", "Insteon", "Running", "shadow mode (serial skipped)", true, "config", [], now_ns)
+                    running += 1u64
+                } else if dm_insteon_is_im_ready(state) {
+                    running += 1u64
                 }
-                running += 1u64
             } else if !serial_ok {
                 if dm_find_adapter_index(state, "insteon") is .Some(i_idx) {
                     if state.adapters[i_idx].error_count == 0u32 {

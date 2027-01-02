@@ -227,6 +227,9 @@ priv struct AinsWireState {
     thermostats: Vec<AinsThermState>
     therm_followups: Vec<AinsThermFollowup>
     pending_retry_frame: Vec<u8> = []
+    disconnected: bool = false
+    im_probe_pending: bool = false
+    missed_im_probes: u8 = 0u8
 }
 
 /// Decoded raw JSON fields from insteon_init settings.
@@ -939,11 +942,11 @@ priv fn ains_addr_for_command_path(state: AinsWireState, target_path: str) -> Op
 priv fn ains_mount_device_effect(state: AinsWireState, addr_canon: str) -> AdapterEffect {
     let devcat: u8 = ains_catalog_devcat(state.catalog, addr_canon)
     let emitted: Vec<str> = if devcat == AINS_DEVCAT_SWITCH {
-        ["on_off@1", "switch@1", "name@1"]
+        ["on_off@1", "switch@1", "name@1", "availability@1"]
     } else if devcat == AINS_DEVCAT_THERMOSTAT {
-        ["temperature@1", "humidity@1", "thermostat@1", "name@1"]
+        ["temperature@1", "humidity@1", "thermostat@1", "name@1", "availability@1"]
     } else {
-        ["on_off@1", "switch@1", "brightness@1", "name@1"]
+        ["on_off@1", "switch@1", "brightness@1", "name@1", "availability@1"]
     }
     let accepted: Vec<str> = if devcat == AINS_DEVCAT_SWITCH {
         ["on_off@1", "switch@1"]
@@ -2207,6 +2210,10 @@ priv fn ains_handle_frame(
     now_ns: i64,
     mut effects: Vec<AdapterEffect>,
 ) fails { AdapterError } {
+    if state.im_ready {
+        state.im_probe_pending = false
+        state.missed_im_probes = 0u8
+    }
     let plen: u64 = frame.payload.len()
     if frame.cmd == AINS_CMD_SEND_MSG && (plen == 7u64 || plen == 21u64) {
         let status_idx: u64 = plen - 1u64
@@ -2295,34 +2302,7 @@ priv fn ains_handle_frame(
     if frame.cmd == AINS_CMD_GET_IM_INFO && plen == 7u64 {
         let status: u8 = frame.payload[6u64]
         if status == AINS_ACK {
-            if state.pending_retry_frame.len() >= 2u64 && state.pending_retry_frame[1u64] == AINS_CMD_GET_IM_INFO {
-                state.pending_retry_frame = Vec.new<u8>()
-            }
-            state.retries_left = AINS_MAX_NAK_RETRIES
-            state.mounted = true
-            if !state.im_ready {
-                state.im_ready = true
-                lw = wrath.core.last_word_new()
-            }
-            let modem_addr: str = ains_format_addr(
-                frame.payload[0u64],
-                frame.payload[1u64],
-                frame.payload[2u64],
-            )
-            state.modem_addr = modem_addr.clone()
-            effects.push(.Log {
-                level: "info"
-                message: "Insteon PLM ready: $modem_addr"
-            })
-            if !state.aldb_done && !state.aldb_walk_started {
-                state.aldb_count = 0u64
-                state.aldb_active = true
-                state.aldb_walk_started = true
-                if state.aldb_deadline_ns == 0u64 {
-                    state.aldb_deadline_ns = ains_add_ns(now_ns, AINS_STATUS_FALLBACK_NS)
-                }
-                effects.push(ains_tx_effect(state, ains_short_cmd(AINS_CMD_GET_FIRST_LINK)))
-            }
+            ains_handle_im_info_ack(mut state, mut lw, frame.payload, now_ns, mut effects)
         } else if status == AINS_NAK {
             ains_handle_nak(mut state, "0x60 get IM info", ains_short_cmd(AINS_CMD_GET_IM_INFO), mut effects)
         } else {
@@ -2334,6 +2314,9 @@ priv fn ains_handle_frame(
         return
     }
     if (frame.cmd == AINS_CMD_GET_FIRST_LINK || frame.cmd == AINS_CMD_GET_NEXT_LINK) && plen == 1u64 {
+        if state.transport_mode == "serial" && !state.im_ready {
+            return
+        }
         let status: u8 = frame.payload[0u64]
         if status == AINS_ACK {
             state.retries_left = AINS_MAX_NAK_RETRIES
@@ -2350,6 +2333,9 @@ priv fn ains_handle_frame(
         return
     }
     if frame.cmd == AINS_CMD_ALL_LINK_REC && plen == 8u64 {
+        if state.transport_mode == "serial" && !state.im_ready {
+            return
+        }
         if state.aldb_count >= AINS_MAX_ALDB_RECORDS {
             state.aldb_active = false
             state.aldb_walk_started = false
@@ -2380,6 +2366,9 @@ priv fn ains_handle_frame(
                 }
                 let was_known: bool = ains_has_addr(state.device_addrs, addr_canon)
                 ains_ensure_device(mut state, addr_canon.clone(), mut effects)
+                if !was_known && state.im_ready && ains_has_addr(state.device_addrs, addr_canon) {
+                    ains_emit_device_availability(state, addr_canon, true, mut effects)
+                }
                 if !was_known
                     && state.poll_initial_status
                     && ains_catalog_devcat(state.catalog, addr_canon) != AINS_DEVCAT_THERMOSTAT
@@ -2881,6 +2870,18 @@ priv fn ains_read_wire_state(state_json: str) -> AinsWireState fails { std.json.
         .Some(sub) => sub.decode<Vec<u8>>()?
         .None => Vec.new<u8>()
     }
+    let disconnected: bool = match c.opt_bool("disconnected")? {
+        .Some(v) => v
+        .None => false
+    }
+    let im_probe_pending: bool = match c.opt_bool("im_probe_pending")? {
+        .Some(v) => v
+        .None => false
+    }
+    let missed_im_probes: u8 = match c.opt_field("missed_im_probes")? {
+        .Some(sub) => sub.decode<u8>()?
+        .None => 0u8
+    }
     AinsWireState {
         port_id: move port_id
         transport_mode: move transport_mode
@@ -2919,6 +2920,9 @@ priv fn ains_read_wire_state(state_json: str) -> AinsWireState fails { std.json.
         thermostats: move thermostats
         therm_followups: move therm_followups
         pending_retry_frame: move pending_retry_frame
+        disconnected: disconnected
+        im_probe_pending: im_probe_pending
+        missed_im_probes: missed_im_probes
     }
 }
 
@@ -3098,7 +3102,7 @@ pub fn insteon_meta() -> AdapterMeta {
         display_name: "Insteon 2413S PLM"
         safety: .Standard
         egress_scope: .LocalLan
-        schemas_emitted: ["on_off@1", "switch@1", "brightness@1", "name@1", "temperature@1", "humidity@1", "thermostat@1"]
+        schemas_emitted: ["on_off@1", "switch@1", "brightness@1", "name@1", "temperature@1", "humidity@1", "thermostat@1", "availability@1", "adapter.health@1"]
         schemas_accepted: ["on_off@1", "switch@1", "brightness@1", "brightness.request@1", "thermostat@1", "thermostat.request@1"]
         form_fields: [move f_mode, move f_port, move f_host, move f_tcp_port]
     }
@@ -3194,6 +3198,7 @@ pub fn insteon_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { Ad
         .Some(v) => ains_build_device_names(ains_extract_str_map("device_names", v)?)?
         .None => Vec.new<AinsKv>()
     }
+    let saved_modem: str = ains_extract_catalog_modem(raw.catalog)
     let catalog: Vec<AinsCatalogEntry> = match raw.catalog {
         .Some(v) => ains_build_catalog(v)?
         .None => Vec.new<AinsCatalogEntry>()
@@ -3242,27 +3247,9 @@ pub fn insteon_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { Ad
         }
     }
 
-    let status_queue: Vec<str> = Vec.new<str>()
-    if poll_initial_status {
-        // Queue configured device_paths addresses first, then unconfigured catalog/device_addrs.
-        for i in 0u64..device_addrs.len() {
-            if !ains_has_addr(ignore_addrs, device_addrs[i])
-                && ains_catalog_devcat(catalog, device_addrs[i]) != AINS_DEVCAT_THERMOSTAT
-                && ains_kv_has(device_paths, device_addrs[i])
-            {
-                status_queue.push(device_addrs[i].clone())
-            }
-        }
-        for i in 0u64..device_addrs.len() {
-            if !ains_has_addr(ignore_addrs, device_addrs[i])
-                && ains_catalog_devcat(catalog, device_addrs[i]) != AINS_DEVCAT_THERMOSTAT
-                && !ains_kv_has(device_paths, device_addrs[i])
-            {
-                status_queue.push(device_addrs[i].clone())
-            }
-        }
-    }
-    let aldb_active: bool = status_queue.len() > 0u64
+    let is_serial: bool = mode == "serial"
+    let status_queue: Vec<str> = ains_build_status_queue(device_addrs, ignore_addrs, catalog, device_paths, poll_initial_status)
+    let aldb_active: bool = !is_serial && status_queue.len() > 0u64
     let aldb_deadline_ns: u64 = if aldb_active {
         ains_add_ns(now_ns, AINS_STATUS_FALLBACK_NS)
     } else {
@@ -3304,10 +3291,11 @@ pub fn insteon_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { Ad
         catalog_dirty: false
         id_request_queue: Vec.new<str>()
         pending_id_addr: ""
-        modem_addr: ""
+        modem_addr: move saved_modem
         thermostats: Vec.new<AinsThermState>()
         therm_followups: Vec.new<AinsThermFollowup>()
         pending_retry_frame: Vec.new<u8>()
+        im_probe_pending: is_serial
     }
 
     let effects: Vec<AdapterEffect> = Vec.new<AdapterEffect>()
@@ -3321,7 +3309,7 @@ pub fn insteon_init(settings_json: str, now_ns: i64) -> AdapterOutput fails { Ad
         timer_id: AINS_POLL_TIMER_ID
         delay_ms: AINS_POLL_INTERVAL_MS
     })
-    if state.status_queue.len() > 0u64 {
+    if !is_serial && state.status_queue.len() > 0u64 {
         effects.push(.ScheduleTimer {
             timer_id: AINS_STATUS_TIMER_ID
             delay_ms: AINS_STATUS_FALLBACK_MS
@@ -3374,6 +3362,9 @@ pub fn insteon_step(state_json: str, input: AdapterInput, now_ns: i64) -> Adapte
             }
         }
         .Command { correlation_id, path, schema, payload_json, deadline_ms } => {
+            if state.transport_mode == "serial" && (state.disconnected || !state.im_ready) {
+                return ains_reject_disconnected_cmd(state, correlation_id)
+            }
             let addr: AinsAddr = match ains_addr_for_command_path(state, path) {
                 .Some(a) => a
                 .None => fail .InvalidCommand { detail: "invalid Insteon device path: expected configured device_paths entry or /insteon/<aa.bb.cc>" }
@@ -3485,7 +3476,9 @@ pub fn insteon_step(state_json: str, input: AdapterInput, now_ns: i64) -> Adapte
                     ains_dispatch_next_pending_cmd(mut state, mut effects)
                 }
             } else if is_status {
-                if state.mounted {
+                if state.transport_mode == "serial" && !state.im_ready {
+                    // Defer ALDB fallback and initial status polling until 0x60 ACK confirms the PLM.
+                } else if state.mounted {
                     if state.aldb_active {
                         let now_u64: u64 = ains_add_ns(now_ns, 0u64)
                         if state.aldb_deadline_ns > 0u64 && now_u64 < state.aldb_deadline_ns {
@@ -3557,14 +3550,7 @@ pub fn insteon_step(state_json: str, input: AdapterInput, now_ns: i64) -> Adapte
                     state.pending_status_addr = ""
                 }
             } else if is_poll && !is_retry {
-                effects.push(.ScheduleTimer {
-                    timer_id: AINS_POLL_TIMER_ID
-                    delay_ms: AINS_POLL_INTERVAL_MS
-                })
-                if state.mounted {
-                    state.retries_left = AINS_MAX_NAK_RETRIES
-                    effects.push(ains_tx_effect(state, ains_short_cmd(AINS_CMD_GET_IM_INFO)))
-                }
+                ains_handle_poll_tick(mut state, mut effects)
             }
         }
         _ => {}
